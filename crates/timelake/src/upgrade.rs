@@ -2,27 +2,28 @@
 //!
 //! Every step is an ordinary commit, so nothing is lost: the previous snapshots stay readable,
 //! and the upgrade first sets `timelake.keep-snapshots-until` so none of them expires for a while
-//! (7 days by default). Within that time, [`Table::rollback`] returns the table to the snapshot it
+//! ([`DEFAULT_KEEP_SNAPSHOTS`] unless told otherwise). Within that time, [`Table::rollback`] returns the table to the snapshot it
 //! had before the upgrade.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::time::Duration;
 
 use arrow::compute::concat_batches;
-use iceberg::spec::{MAIN_BRANCH, SnapshotReference, SnapshotRetention, TableMetadataBuilder};
-use timelake_format::head::NO_HEAD;
-use timelake_format::{FORMAT_VERSION, FormatVersion};
+use iceberg::spec::{MAIN_BRANCH, SnapshotReference, SnapshotRetention};
+use timelake_format::rows::align_batch;
+use timelake_format::{FORMAT_VERSION, FormatVersion, duration_millis};
 
 use crate::alter::write_properties;
-use crate::commit::{Change, commit, publish};
+use crate::commit::{Change, commit, publish_retrying};
 use crate::error::{Error, Result};
-use crate::lake::metadata_uri;
 use crate::maintain::{MaintainOptions, compaction_plan};
-use crate::schema::align_batch;
 use crate::storage::Uploads;
 use crate::table::Table;
 use crate::{Session, head, property, summary};
+
+/// How long an upgrade keeps every snapshot unless told otherwise: [`UpgradeOptions::keep_snapshots`].
+pub const DEFAULT_KEEP_SNAPSHOTS: Duration = Duration::from_hours(7 * 24);
 
 /// Options for [`Table::upgrade`].
 #[derive(Clone, Debug)]
@@ -37,7 +38,7 @@ pub struct UpgradeOptions {
 
 impl Default for UpgradeOptions {
     fn default() -> Self {
-        Self { dry_run: false, compact: true, keep_snapshots: Duration::from_hours(7 * 24) }
+        Self { dry_run: false, compact: true, keep_snapshots: DEFAULT_KEEP_SNAPSHOTS }
     }
 }
 
@@ -112,8 +113,7 @@ impl Table {
             head::write(&table).await?;
             return Ok((table, report));
         }
-        let keep_ms = i64::try_from(opts.keep_snapshots.as_millis()).unwrap_or(i64::MAX);
-        let until = chrono::Utc::now().timestamp_millis().saturating_add(keep_ms);
+        let until = chrono::Utc::now().timestamp_millis().saturating_add(duration_millis(opts.keep_snapshots));
         report.keep_snapshots_until_ms = Some(until);
 
         // Protect the snapshots before anything else commits, and record the format.
@@ -129,10 +129,7 @@ impl Table {
         for step in &report.steps {
             table = match step {
                 UpgradeStep::BuildLastValueIndex => build_index(&table).await?,
-                UpgradeStep::Compact { .. } => {
-                    let o = MaintainOptions { retention: false, expire: false, ..Default::default() };
-                    table.maintain(o).await?.0
-                }
+                UpgradeStep::Compact { .. } => compact(table).await?,
                 UpgradeStep::SetFormatVersion { .. } | UpgradeStep::WriteHead => table,
             };
         }
@@ -146,21 +143,30 @@ impl Table {
     /// data is that snapshot's. Later snapshots stay in the history until they expire, so a
     /// rollback can be rolled back too. Returns the new version.
     pub async fn rollback(&self, snapshot_id: i64) -> Result<Table> {
-        let mut base = self.refresh().await?;
-        loop {
-            if base.metadata().snapshot_by_id(snapshot_id).is_none() {
-                return Err(Error::NotFound(format!("{}: snapshot {snapshot_id}", base.name())));
-            }
-            let previous = Some(metadata_uri(base.location(), base.version()));
-            let reference = SnapshotReference::new(snapshot_id, SnapshotRetention::branch(None, None, None));
-            let metadata = TableMetadataBuilder::new_from_metadata(base.metadata().clone(), previous)
-                .set_ref(MAIN_BRANCH, reference)?
-                .build()?
-                .metadata;
-            match publish(&base, metadata, None).await? {
-                Some(table) => return Ok(table),
-                None => base = base.refresh().await?,
-            }
+        Ok(publish_retrying(&self.refresh().await?, |base| {
+            Box::pin(async move {
+                if base.metadata().snapshot_by_id(snapshot_id).is_none() {
+                    return Err(Error::NotFound(format!("{}: snapshot {snapshot_id}", base.name())));
+                }
+                let reference = SnapshotReference::new(snapshot_id, SnapshotRetention::branch(None, None, None));
+                let metadata = base.next_metadata().set_ref(MAIN_BRANCH, reference)?.build()?.metadata;
+                Ok(Some((metadata, None, ())))
+            })
+        })
+        .await?
+        .0)
+    }
+}
+
+/// Compacts `table` until no run has more to merge (a group of more files than one merge takes is
+/// merged in parts).
+async fn compact(mut table: Table) -> Result<Table> {
+    loop {
+        let o = MaintainOptions { retention: false, expire: false, ..Default::default() };
+        let (compacted, report) = table.maintain(o).await?;
+        table = compacted;
+        if !report.more_to_compact || report.files_rewritten == 0 {
+            return Ok(table);
         }
     }
 }
@@ -178,14 +184,15 @@ async fn plan(table: &Table, opts: &UpgradeOptions) -> Result<Vec<UpgradeStep>> 
     }
     if opts.compact {
         let o = MaintainOptions { retention: false, expire: false, ..Default::default() };
-        let compaction = compaction_plan(table, &o).await?;
+        let compaction = compaction_plan(table, &o).await?.groups;
         if !compaction.is_empty() {
             let files = compaction.iter().map(|(_, files)| files.len()).sum();
-            steps.push(UpgradeStep::Compact { partitions: compaction.len(), files });
+            let partitions = compaction.iter().map(|(p, _)| p).collect::<HashSet<_>>().len();
+            steps.push(UpgradeStep::Compact { partitions, files });
         }
     }
     let head_current = head::stored_version(table).await? == Some(table.version());
-    if c.head_format != NO_HEAD && (!steps.is_empty() || !head_current) {
+    if c.head_format.is_some() && (!steps.is_empty() || !head_current) {
         steps.push(UpgradeStep::WriteHead);
     }
     Ok(steps)
@@ -196,7 +203,7 @@ async fn build_index(table: &Table) -> Result<Table> {
     let session = Session::new(table.lake().clone());
     let batches = session.latest(table.name().clone()).await?.collect().await?;
     let schema = table.schema();
-    let aligned = batches.iter().map(|b| align_batch(b, &schema)).collect::<Result<Vec<_>>>()?;
+    let aligned = batches.iter().map(|b| align_batch(b, &schema)).collect::<Result<Vec<_>, _>>()?;
     let latest = concat_batches(&schema, &aligned)?;
     Ok(commit(table, Change::Index { latest }, HashMap::new(), Uploads::default()).await?.0)
 }
@@ -206,7 +213,7 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
-    use crate::testing::{T0, append_without_index, batch, faulty_lake, opts};
+    use crate::testing::{T0, append_without_index, batch, faulty_lake, no_maintenance, opts};
     use crate::{AppendOptions, MaintainOptions};
 
     fn rows(t: &Table) -> u64 {
@@ -218,7 +225,7 @@ mod tests {
     async fn old_table() -> (crate::Lake, Table) {
         let (lake, _store) = faulty_lake();
         let mut o = opts();
-        o.properties = HashMap::from([(property::HEAD_FORMAT.into(), NO_HEAD.into())]);
+        o.properties = HashMap::from([(property::HEAD_FORMAT.into(), timelake_format::NO_HEAD.into())]);
         let t = lake.create_table("iot.r", &crate::testing::schema(), o).await.unwrap();
         let unversioned = [(property::FORMAT_VERSION.into(), FormatVersion::UNVERSIONED.to_string())];
         let t = write_properties(&t, &unversioned, &[]).await.unwrap();
@@ -228,7 +235,7 @@ mod tests {
         let props = [(property::HEAD_FORMAT.into(), "arrow".to_string())];
         let t = write_properties(&t, &props, &[]).await.unwrap();
         crate::flush().await;
-        lake.storage().delete(&head::uri(t.location())).await.unwrap();
+        lake.storage().delete(&timelake_format::layout::head_uri(t.location())).await.unwrap();
         (lake, t)
     }
 
@@ -274,7 +281,7 @@ mod tests {
     async fn rolled_back_batches_can_be_appended_again() {
         let (lake, _store) = faulty_lake();
         let t = lake.create_table("iot.r", &crate::testing::schema(), opts()).await.unwrap();
-        let o = |id: &str| AppendOptions { batch_id: Some(id.into()), maintain: Some(false), ..Default::default() };
+        let o = |id: &str| AppendOptions { batch_id: Some(id.into()), ..no_maintenance() };
         let (t, _) = t.append(&[batch(&[(T0, 1, 1.0)])], o("a")).await.unwrap();
         let before = t.metadata().current_snapshot_id().unwrap();
         let (t, _) = t.append(&[batch(&[(T0 + 1, 1, 2.0)])], o("b")).await.unwrap();

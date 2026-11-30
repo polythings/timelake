@@ -13,7 +13,8 @@
  */
 
 import { ensureWasm } from "./init.ts"
-import { Writer as WasmWriter } from "./wasm/timelake_wasm.js"
+import { trimTrailingSlashes } from "./util.ts"
+import { Writer as WasmWriter, tableLocation } from "./wasm/timelake_wasm.js"
 
 /** An object in a store, as {@link Store.list} returns it. */
 export interface StoredObject {
@@ -67,6 +68,7 @@ export interface MaintainOptions {
   maxBytes?: number
 }
 
+/** What maintenance did: the fields of the engine's report (and Python's), in camelCase. */
 export interface MaintainReport {
   partitionsCompacted: number
   filesRewritten: number
@@ -74,12 +76,17 @@ export interface MaintainReport {
   rowsRewritten: number
   bytesRewritten: number
   duplicatesRemoved: number
-  /** Compaction stopped at `maxBytes` with more to do. */
+  /** Compaction left files a later run merges: it stopped at `maxBytes`, or merged a large group in parts. */
   moreToCompact: boolean
   partitionsDropped: number
   filesDropped: number
+  /** Always 0 here: the engine refreshes rollups, the WebAssembly writer doesn't. */
+  rollupsRefreshed: number
+  rollupRows: number
   snapshotsExpired: number
   objectsDeleted: number
+  /** Time the run took. */
+  seconds: number
   /** The table version after maintenance. */
   version: number
 }
@@ -210,13 +217,6 @@ export function memoryStore(): Store & { keys(): string[] } {
 }
 
 /** `scheme://authority` of a warehouse URI, which store keys leave out. */
-/** `s` without trailing slashes. Not `/\/+$/`: on a string with many slashes that regex backtracks in quadratic time. */
-export function trimTrailingSlashes(s: string): string {
-  let end = s.length
-  while (end > 0 && s[end - 1] === "/") end--
-  return s.slice(0, end)
-}
-
 function rootOf(warehouse: string): string {
   const m = /^([a-z][a-z0-9+.-]*:\/\/[^/]*)/i.exec(warehouse)
   if (!m?.[1]) throw new Error(`warehouse must be a URI like s3://bucket/prefix, got ${warehouse}`)
@@ -257,14 +257,12 @@ export class TableWriter {
   /**
    * @param store where the warehouse's objects are
    * @param warehouse the warehouse root as table metadata records it, e.g. `s3://bucket/lake`
-   * @param table `namespace.table`
+   * @param table `namespace.table`, or `table` in the namespace `default`
    */
   constructor(store: Store, warehouse: string, table: string) {
     ensureWasm()
-    const [namespace, name, ...rest] = table.split(".")
-    if (!namespace || !name || rest.length) throw new Error(`table must be namespace.table, got ${table}`)
     const base = trimTrailingSlashes(warehouse)
-    this.location = `${base}/${namespace}/${name}`
+    this.location = tableLocation(base, table)
     const root = rootOf(base)
     const key = (uri: string): string => {
       if (!uri.startsWith(root + "/")) throw new Error(`${uri} is outside ${root}`)

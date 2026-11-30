@@ -76,6 +76,8 @@ const WRITE_THROUGH_SHARE: u64 = 8;
 const KNOWN_OBJECTS: usize = 1 << 16;
 /// Disk blocks used again get a new modification time (their age for eviction) at most this often.
 const TOUCH_AFTER: Duration = Duration::from_secs(60);
+/// Blocks read from the disk cache at once.
+const DISK_READS: usize = 16;
 /// The disk cache is swept for its budget after about this share of it has been written.
 const SWEEP_SHARE: u64 = 10;
 
@@ -108,6 +110,12 @@ impl CachedStore {
             inflight: Mutex::default(),
             counters: Counters::default(),
         }
+    }
+
+    /// What names the store in disk keys.
+    #[cfg(test)]
+    pub(crate) fn scope(&self) -> &str {
+        &self.scope
     }
 
     pub(crate) fn stats(&self) -> CacheStats {
@@ -160,7 +168,7 @@ impl CachedStore {
                 continue;
             }
             let data = bytes.slice_ref(chunk);
-            self.memory().insert((location.clone(), index), data.clone());
+            self.memory().insert(location, index, data.clone());
             if let Some(disk) = &self.disk {
                 disk.write(info.clone(), index, data);
             }
@@ -171,17 +179,47 @@ impl CachedStore {
         self.memory.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// A cached block: from memory, or from disk (then also kept in memory).
-    async fn cached(&self, location: &Path, index: u64, info: Option<&ObjectInfo>) -> Option<Bytes> {
-        if let Some(b) = self.memory().get(&(location.clone(), index)) {
-            self.counters.memory_hits.fetch_add(1, Ordering::Relaxed);
-            return Some(b);
+    /// The blocks `indices` of an object kept in memory, into `blocks`; returns the others.
+    fn read_memory(&self, location: &Path, indices: &[u64], blocks: &mut BTreeMap<u64, Bytes>) -> Vec<u64> {
+        let mut memory = self.memory();
+        let mut missing = vec![];
+        for &b in indices {
+            match memory.get(location, b) {
+                Some(bytes) => {
+                    blocks.insert(b, bytes);
+                }
+                None => missing.push(b),
+            }
         }
-        let (disk, info) = (self.disk.as_ref()?, info?);
-        let b = disk.read(&info.key, index, self.block_len(index, info.size)).await?;
-        self.counters.disk_hits.fetch_add(1, Ordering::Relaxed);
-        self.memory().insert((location.clone(), index), b.clone());
-        Some(b)
+        self.counters.memory_hits.fetch_add((indices.len() - missing.len()) as u64, Ordering::Relaxed);
+        missing
+    }
+
+    /// The blocks `indices` of an object on disk, read a few at a time into `blocks` and kept in
+    /// memory too; returns the others.
+    async fn read_disk(
+        &self,
+        location: &Path,
+        info: Option<&ObjectInfo>,
+        indices: Vec<u64>,
+        blocks: &mut BTreeMap<u64, Bytes>,
+    ) -> Vec<u64> {
+        let (Some(disk), Some(info)) = (&self.disk, info) else { return indices };
+        let reads = futures::stream::iter(indices)
+            .map(|b| async move { (b, disk.read(&info.key, b, self.block_len(b, info.size)).await) })
+            .buffered(DISK_READS);
+        let mut missing = vec![];
+        for (b, read) in reads.collect::<Vec<_>>().await {
+            match read {
+                Some(bytes) => {
+                    self.counters.disk_hits.fetch_add(1, Ordering::Relaxed);
+                    self.memory().insert(location, b, bytes.clone());
+                    blocks.insert(b, bytes);
+                }
+                None => missing.push(b),
+            }
+        }
+        missing
     }
 
     /// The bytes of `ranges` of an immutable object, from cached blocks and one ranged GET per run
@@ -204,44 +242,13 @@ impl CachedStore {
             indices.retain(|&b| b < last);
         }
         let mut blocks: BTreeMap<u64, Bytes> = BTreeMap::new();
-        let mut missing = vec![];
-        for &b in &indices {
-            match self.cached(location, b, info.as_ref()).await {
-                Some(bytes) => {
-                    blocks.insert(b, bytes);
-                }
-                None => missing.push(b),
-            }
-        }
-        // Blocks another read is already fetching are awaited, not fetched again.
-        let mut waits: Vec<(u64, Fetch)> = vec![];
-        {
-            let mut inflight = self.inflight.lock().unwrap_or_else(PoisonError::into_inner);
-            missing.retain(|&b| match inflight.get(&(location.clone(), b)) {
-                Some(f) => {
-                    waits.push((b, f.clone()));
-                    false
-                }
-                None => true,
-            });
-            let max_blocks = if self.config.request == 0 { u64::MAX } else { (self.config.request / block).max(1) };
-            for run in runs(&missing, max_blocks) {
-                let fetch = self.clone().fetch_run(location.clone(), run.clone()).shared();
-                for (i, b) in run.clone().enumerate() {
-                    let one: Fetch = fetch
-                        .clone()
-                        .map(move |r| r.map(|v: Arc<Vec<Bytes>>| v.get(i).cloned().unwrap_or_default()))
-                        .boxed()
-                        .shared();
-                    inflight.insert((location.clone(), b), one.clone());
-                    waits.push((b, one));
-                }
-            }
-        }
+        let on_disk = self.read_memory(location, &indices, &mut blocks);
+        let missing = self.read_disk(location, info.as_ref(), on_disk, &mut blocks).await;
+        let waits = self.fetches(location, missing);
         // The runs are fetched at the same time, not one after another.
         let fetched = futures::future::try_join_all(waits.into_iter().map(|(b, f)| f.map(move |r| r.map(|v| (b, v)))))
             .await
-            .map_err(|e| object_store::Error::Generic { store: "cache", source: Box::new(ArcError(e)) })?;
+            .map_err(unshared)?;
         blocks.extend(fetched);
         if info.is_none() {
             info = self.objects.get(location);
@@ -251,46 +258,80 @@ impl CachedStore {
         Ok((info, out))
     }
 
+    /// The fetches that bring blocks `missing` of an object: those another read already started,
+    /// so a block isn't fetched twice, and a GET of each run of the others.
+    fn fetches(self: &Arc<Self>, location: &Path, mut missing: Vec<u64>) -> Vec<(u64, Fetch)> {
+        let mut waits: Vec<(u64, Fetch)> = vec![];
+        let mut inflight = self.inflight.lock().unwrap_or_else(PoisonError::into_inner);
+        missing.retain(|&b| match inflight.get(&(location.clone(), b)) {
+            Some(f) => {
+                waits.push((b, f.clone()));
+                false
+            }
+            None => true,
+        });
+        let block = self.config.block;
+        let max_blocks = if self.config.request == 0 { u64::MAX } else { (self.config.request / block).max(1) };
+        for run in runs(&missing, max_blocks) {
+            // A task of its own, so the GET runs to its end and its blocks are stored even if
+            // every read waiting for it is dropped (a LIMIT, a timeout).
+            let task = tokio::spawn(self.clone().fetch_run(location.clone(), run.clone()));
+            let fetch = async move {
+                task.await.unwrap_or_else(|e| {
+                    Err(Arc::new(object_store::Error::Generic { store: "cache", source: Box::new(e) }))
+                })
+            }
+            .boxed()
+            .shared();
+            for (i, b) in run.clone().enumerate() {
+                let one: Fetch = fetch
+                    .clone()
+                    .map(move |r| r.map(|v: Arc<Vec<Bytes>>| v.get(i).cloned().unwrap_or_default()))
+                    .boxed()
+                    .shared();
+                inflight.insert((location.clone(), b), one.clone());
+                waits.push((b, one));
+            }
+        }
+        waits
+    }
+
     /// Fetches blocks `run` in one ranged GET and caches them; one result per block (empty past the
     /// end of the object).
-    fn fetch_run(
+    async fn fetch_run(
         self: Arc<Self>,
         location: Path,
         run: Range<u64>,
-    ) -> BoxFuture<'static, Result<Arc<Vec<Bytes>>, Arc<object_store::Error>>> {
-        async move {
-            let block = self.config.block;
-            let options =
-                GetOptions { range: Some(GetRange::Bounded(run.start * block..run.end * block)), ..Default::default() };
-            let fetched = async {
-                let result = self.inner.get_opts(&location, options).await?;
-                let meta = result.meta.clone();
-                let start = result.range.start;
-                Ok::<_, object_store::Error>((meta, start, result.bytes().await?))
-            }
-            .await;
-            {
-                let mut inflight = self.inflight.lock().unwrap_or_else(PoisonError::into_inner);
-                for b in run.clone() {
-                    inflight.remove(&(location.clone(), b));
-                }
-            }
-            let (meta, start, bytes) = fetched.map_err(Arc::new)?;
-            self.counters.misses.fetch_add(run.end - run.start, Ordering::Relaxed);
-            self.counters.bytes_fetched.fetch_add(bytes.len() as u64, Ordering::Relaxed);
-            let info = self.learn(&location, &meta);
-            let first = start / block;
-            self.store_blocks(&location, &info, first, &bytes);
-            let size = usize::try_from(block).unwrap_or(usize::MAX);
-            let per_block = (run.start..run.end)
-                .map(|b| {
-                    let from = usize::try_from(b.saturating_sub(first)).unwrap_or(usize::MAX).saturating_mul(size);
-                    bytes.slice(from.min(bytes.len())..from.saturating_add(size).min(bytes.len()))
-                })
-                .collect();
-            Ok(Arc::new(per_block))
+    ) -> Result<Arc<Vec<Bytes>>, Arc<object_store::Error>> {
+        let fetched = self.fetch_and_store(&location, run.clone()).await;
+        // Only now, with the blocks stored: a read that no longer finds the fetch finds its blocks.
+        let mut inflight = self.inflight.lock().unwrap_or_else(PoisonError::into_inner);
+        for b in run {
+            inflight.remove(&(location.clone(), b));
         }
-        .boxed()
+        fetched.map_err(Arc::new)
+    }
+
+    async fn fetch_and_store(&self, location: &Path, run: Range<u64>) -> object_store::Result<Arc<Vec<Bytes>>> {
+        let block = self.config.block;
+        let options =
+            GetOptions { range: Some(GetRange::Bounded(run.start * block..run.end * block)), ..Default::default() };
+        let result = self.inner.get_opts(location, options).await?;
+        let (meta, start) = (result.meta.clone(), result.range.start);
+        let bytes = result.bytes().await?;
+        self.counters.misses.fetch_add(run.end - run.start, Ordering::Relaxed);
+        self.counters.bytes_fetched.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        let info = self.learn(location, &meta);
+        let first = start / block;
+        self.store_blocks(location, &info, first, &bytes);
+        let size = usize::try_from(block).unwrap_or(usize::MAX);
+        let per_block = (run.start..run.end)
+            .map(|b| {
+                let from = usize::try_from(b.saturating_sub(first)).unwrap_or(usize::MAX).saturating_mul(size);
+                bytes.slice(from.min(bytes.len())..from.saturating_add(size).min(bytes.len()))
+            })
+            .collect();
+        Ok(Arc::new(per_block))
     }
 
     /// Answers a whole-object, offset or suffix read of an object whose size the cache doesn't know:
@@ -397,6 +438,17 @@ fn cacheable(location: &Path, options: &GetOptions) -> bool {
 /// named with a UUID (as Iceberg files are by every engine).
 fn is_immutable(location: &Path) -> bool {
     matches!(location.extension(), Some("parquet" | "avro"))
+}
+
+/// A shared fetch's error for one of the reads waiting for it: a missing object stays
+/// `NotFound`, which callers act on.
+fn unshared(e: Arc<object_store::Error>) -> object_store::Error {
+    match e.as_ref() {
+        object_store::Error::NotFound { path, .. } => {
+            object_store::Error::NotFound { path: path.clone(), source: Box::new(ArcError(e)) }
+        }
+        _ => object_store::Error::Generic { store: "cache", source: Box::new(ArcError(e)) },
+    }
 }
 
 #[derive(Debug)]
@@ -538,54 +590,73 @@ struct MemoryBlocks {
     budget: u64,
     used: u64,
     tick: u64,
-    blocks: HashMap<(Path, u64), (Bytes, u64)>,
-    order: BTreeMap<u64, (Path, u64)>,
+    /// Each object's blocks by index: the bytes, and when they were last used. By object, so an
+    /// object's blocks are forgotten without a pass over every block.
+    objects: HashMap<Arc<Path>, HashMap<u64, (Bytes, u64)>>,
+    /// The blocks by when they were last used, the oldest first.
+    order: BTreeMap<u64, (Arc<Path>, u64)>,
 }
 
 impl MemoryBlocks {
     fn new(budget: u64) -> Self {
-        Self { budget, used: 0, tick: 0, blocks: HashMap::new(), order: BTreeMap::new() }
+        Self { budget, used: 0, tick: 0, objects: HashMap::new(), order: BTreeMap::new() }
     }
 
-    fn get(&mut self, key: &(Path, u64)) -> Option<Bytes> {
-        let (bytes, tick) = self.blocks.get_mut(key)?;
-        self.order.remove(tick);
+    fn get(&mut self, location: &Path, index: u64) -> Option<Bytes> {
+        let (path, blocks) = self.objects.get_key_value(location)?;
+        let path = Arc::clone(path);
+        let (bytes, tick) = blocks.get(&index)?.clone();
+        self.order.remove(&tick);
         self.tick += 1;
-        *tick = self.tick;
-        self.order.insert(self.tick, key.clone());
-        Some(bytes.clone())
+        self.order.insert(self.tick, (path, index));
+        if let Some(block) = self.objects.get_mut(location).and_then(|b| b.get_mut(&index)) {
+            block.1 = self.tick;
+        }
+        Some(bytes)
     }
 
-    fn insert(&mut self, key: (Path, u64), bytes: Bytes) {
+    fn insert(&mut self, location: &Path, index: u64, bytes: Bytes) {
         let len = bytes.len() as u64;
         if len > self.budget {
             return;
         }
-        self.remove(&key);
+        self.remove(location, index);
         while self.used + len > self.budget
-            && let Some((_, oldest)) = self.order.pop_first()
+            && let Some((_, (oldest, i))) = self.order.pop_first()
         {
-            if let Some((b, _)) = self.blocks.remove(&oldest) {
-                self.used -= b.len() as u64;
-            }
+            self.take(&oldest, i);
         }
+        let path = match self.objects.get_key_value(location) {
+            Some((path, _)) => Arc::clone(path),
+            None => Arc::new(location.clone()),
+        };
         self.tick += 1;
-        self.order.insert(self.tick, key.clone());
-        self.blocks.insert(key, (bytes, self.tick));
+        self.order.insert(self.tick, (Arc::clone(&path), index));
+        self.objects.entry(path).or_default().insert(index, (bytes, self.tick));
         self.used += len;
     }
 
-    fn remove(&mut self, key: &(Path, u64)) {
-        if let Some((b, tick)) = self.blocks.remove(key) {
+    fn remove(&mut self, location: &Path, index: u64) {
+        if let Some(tick) = self.take(location, index) {
             self.order.remove(&tick);
-            self.used -= b.len() as u64;
         }
     }
 
+    /// Takes a block out of `objects` (not `order`), and returns when it was last used.
+    fn take(&mut self, location: &Path, index: u64) -> Option<u64> {
+        let blocks = self.objects.get_mut(location)?;
+        let (bytes, tick) = blocks.remove(&index)?;
+        if blocks.is_empty() {
+            self.objects.remove(location);
+        }
+        self.used -= bytes.len() as u64;
+        Some(tick)
+    }
+
     fn remove_object(&mut self, location: &Path) {
-        let keys: Vec<(Path, u64)> = self.blocks.keys().filter(|(p, _)| p == location).cloned().collect();
-        for key in keys {
-            self.remove(&key);
+        for (bytes, tick) in self.objects.remove(location).into_iter().flat_map(HashMap::into_values) {
+            self.order.remove(&tick);
+            self.used -= bytes.len() as u64;
         }
     }
 }
@@ -698,10 +769,13 @@ fn touch(path: &std::path::Path) {
 }
 
 fn sweep(dir: &std::path::Path, budget: u64) -> std::io::Result<()> {
+    // Entries that can't be listed (a stray file such as `.DS_Store`, an object directory another
+    // sweep just removed) are passed over: one of them must not stop every sweep.
+    let entries = |dir: PathBuf| std::fs::read_dir(dir).into_iter().flatten().flatten();
     let mut blocks: Vec<(SystemTime, u64, PathBuf)> = vec![];
     for prefix in std::fs::read_dir(dir)?.flatten() {
-        for object in std::fs::read_dir(prefix.path())?.flatten() {
-            for file in std::fs::read_dir(object.path())?.flatten() {
+        for object in entries(prefix.path()) {
+            for file in entries(object.path()) {
                 let name = file.file_name();
                 if name == "meta.json" || name.to_string_lossy().contains(".tmp-") {
                     continue;
@@ -738,56 +812,15 @@ fn sweep(dir: &std::path::Path, budget: u64) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use object_store::ObjectStoreExt;
-    use object_store::memory::InMemory;
 
     use super::*;
+    use crate::testing::FaultyStore;
 
-    /// An in-memory store that counts its reads.
-    #[derive(Debug, Default)]
-    struct Counting {
-        inner: InMemory,
-        gets: AtomicU64,
-    }
-
-    impl fmt::Display for Counting {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("Counting")
-        }
-    }
-
-    #[async_trait]
-    impl ObjectStore for Counting {
-        async fn put_opts(&self, l: &Path, p: PutPayload, o: PutOptions) -> object_store::Result<PutResult> {
-            self.inner.put_opts(l, p, o).await
-        }
-        async fn put_multipart_opts(
-            &self,
-            l: &Path,
-            o: PutMultipartOptions,
-        ) -> object_store::Result<Box<dyn MultipartUpload>> {
-            self.inner.put_multipart_opts(l, o).await
-        }
-        async fn get_opts(&self, l: &Path, o: GetOptions) -> object_store::Result<GetResult> {
-            self.gets.fetch_add(1, Ordering::SeqCst);
-            // A little latency, so concurrent reads overlap.
-            tokio::time::sleep(Duration::from_millis(5)).await;
-            self.inner.get_opts(l, o).await
-        }
-        fn delete_stream(
-            &self,
-            l: BoxStream<'static, object_store::Result<Path>>,
-        ) -> BoxStream<'static, object_store::Result<Path>> {
-            self.inner.delete_stream(l)
-        }
-        fn list(&self, p: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-            self.inner.list(p)
-        }
-        async fn list_with_delimiter(&self, p: Option<&Path>) -> object_store::Result<ListResult> {
-            self.inner.list_with_delimiter(p).await
-        }
-        async fn copy_opts(&self, f: &Path, t: &Path, o: CopyOptions) -> object_store::Result<()> {
-            self.inner.copy_opts(f, t, o).await
-        }
+    /// A store that counts its reads and answers after 5 ms, so concurrent reads overlap.
+    fn slow_store() -> Arc<FaultyStore> {
+        let store = Arc::new(FaultyStore::default());
+        store.set_latency(Duration::from_millis(5));
+        store
     }
 
     const BLOCK: u64 = 4096;
@@ -797,24 +830,24 @@ mod tests {
     }
 
     /// A cache over `store`, with blocks of 4 KiB, and a disk cache in `dir` if given.
-    fn cached(store: &Arc<Counting>, dir: Option<&std::path::Path>) -> Cached {
+    fn cached(store: &Arc<FaultyStore>, dir: Option<&std::path::Path>) -> Cached {
         let config =
             CacheConfig { block: BLOCK, request: 0, memory: 1 << 20, disk: dir.map(|d| (d.to_path_buf(), 1 << 20)) };
         Cached(Arc::new(CachedStore::new(store.clone(), "memory://".into(), config)))
     }
 
-    async fn gets_for<F: Future<Output = ()>>(store: &Counting, f: F) -> u64 {
-        let before = store.gets.load(Ordering::SeqCst);
+    async fn gets_for<F: Future<Output = ()>>(store: &FaultyStore, f: F) -> usize {
+        let before = store.gets();
         f.await;
-        store.gets.load(Ordering::SeqCst) - before
+        store.gets() - before
     }
 
     #[tokio::test]
     async fn repeat_reads_come_from_memory() {
-        let store = Arc::new(Counting::default());
+        let store = slow_store();
         let path = Path::from("t/data/a.parquet");
         let bytes = data(10_000); // 2 whole blocks and a part
-        store.inner.put(&path, bytes.clone().into()).await.unwrap();
+        store.put(&path, bytes.clone().into()).await.unwrap();
         let c = cached(&store, None);
         let ranges = [100..200, 4000..9000, 9990..10_000];
         let n = gets_for(&store, async {
@@ -838,12 +871,12 @@ mod tests {
     }
 
     /// Runs of missing blocks apart from each other are fetched at the same time: three runs take
-    /// one request's latency (5 ms in `Counting`), not three.
+    /// one request's latency (5 ms), not three.
     #[tokio::test(start_paused = true)]
     async fn separate_runs_are_fetched_at_once() {
-        let store = Arc::new(Counting::default());
+        let store = slow_store();
         let path = Path::from("t/data/b.parquet");
-        store.inner.put(&path, data(40_000).into()).await.unwrap();
+        store.put(&path, data(40_000).into()).await.unwrap();
         let c = cached(&store, None);
         let started = tokio::time::Instant::now();
         let n = gets_for(&store, async {
@@ -856,9 +889,9 @@ mod tests {
 
     #[tokio::test]
     async fn only_immutable_objects_are_cached() {
-        let store = Arc::new(Counting::default());
+        let store = slow_store();
         let hint = Path::from("t/metadata/version-hint.text");
-        store.inner.put(&hint, Bytes::from("1").into()).await.unwrap();
+        store.put(&hint, Bytes::from("1").into()).await.unwrap();
         let c = cached(&store, None);
         let n = gets_for(&store, async {
             for _ in 0..3 {
@@ -871,7 +904,7 @@ mod tests {
 
     #[tokio::test]
     async fn writes_and_deletes_update_the_cache() {
-        let store = Arc::new(Counting::default());
+        let store = slow_store();
         let c = cached(&store, None);
         let path = Path::from("t/metadata/snap-1.avro");
         c.put(&path, data(5000).into()).await.unwrap();
@@ -886,9 +919,9 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_reads_share_one_fetch() {
-        let store = Arc::new(Counting::default());
+        let store = slow_store();
         let path = Path::from("t/data/b.parquet");
-        store.inner.put(&path, data(3 * 4096).into()).await.unwrap();
+        store.put(&path, data(3 * 4096).into()).await.unwrap();
         let c = Arc::new(cached(&store, None));
         let n = gets_for(&store, async {
             let reads = (0..8).map(|_| {
@@ -903,12 +936,43 @@ mod tests {
         assert_eq!(n, 1);
     }
 
+    /// A read dropped while its GET is out (a LIMIT, a timeout) neither keeps the cache alive nor
+    /// leaves the GET for a later read to resume: it finishes on its own and its blocks are kept.
+    #[tokio::test(start_paused = true)]
+    async fn a_dropped_read_leaves_nothing_behind() {
+        let store = slow_store();
+        let path = Path::from("t/data/d.parquet");
+        store.put(&path, data(5000).into()).await.unwrap();
+        let c = cached(&store, None);
+        let read = c.get_range(&path, 0..100);
+        assert!(tokio::time::timeout(Duration::from_millis(1), read).await.is_err(), "dropped before its GET returns");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let n = gets_for(&store, async { assert_eq!(c.get_range(&path, 0..100).await.unwrap(), data(100)) }).await;
+        assert_eq!(n, 0, "the dropped read's GET finished and its block is cached");
+
+        let weak = Arc::downgrade(&c.0);
+        let read = c.get_range(&path, 4096..4196);
+        assert!(tokio::time::timeout(Duration::from_millis(1), read).await.is_err());
+        drop(c);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(weak.upgrade().is_none(), "nothing holds the cache once its fetches are done");
+    }
+
+    /// A missing object is `NotFound`, as from the store: callers tell it from other errors.
+    #[tokio::test]
+    async fn a_missing_object_is_not_found() {
+        let store = slow_store();
+        let c = cached(&store, None);
+        let err = c.get_range(&Path::from("t/data/gone.parquet"), 0..100).await.unwrap_err();
+        assert!(matches!(err, object_store::Error::NotFound { .. }), "{err:?}");
+    }
+
     #[tokio::test]
     async fn the_disk_cache_serves_another_process() {
         let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(Counting::default());
+        let store = slow_store();
         let path = Path::from("t/data/c.parquet");
-        store.inner.put(&path, data(9000).into()).await.unwrap();
+        store.put(&path, data(9000).into()).await.unwrap();
         let first = cached(&store, Some(dir.path()));
         first.get(&path).await.unwrap().bytes().await.unwrap();
         // Disk writes run in the background: wait for the three blocks (a slow runner took over 200 ms).
@@ -944,15 +1008,20 @@ mod tests {
     #[test]
     fn memory_evicts_the_least_recently_used() {
         let mut m = MemoryBlocks::new(10);
-        let key = |i| (Path::from("a.parquet"), i);
-        m.insert(key(0), Bytes::from_static(b"aaaa"));
-        m.insert(key(1), Bytes::from_static(b"bbbb"));
-        assert!(m.get(&key(0)).is_some());
-        m.insert(key(2), Bytes::from_static(b"cccc"));
-        assert!(m.get(&key(1)).is_none() && m.get(&key(0)).is_some() && m.get(&key(2)).is_some());
+        let (a, b) = (Path::from("a.parquet"), Path::from("b.parquet"));
+        m.insert(&a, 0, Bytes::from_static(b"aaaa"));
+        m.insert(&a, 1, Bytes::from_static(b"bbbb"));
+        assert!(m.get(&a, 0).is_some());
+        m.insert(&a, 2, Bytes::from_static(b"cccc"));
+        assert!(m.get(&a, 1).is_none() && m.get(&a, 0).is_some() && m.get(&a, 2).is_some());
         assert_eq!(m.used, 8);
-        m.remove_object(&Path::from("a.parquet"));
-        assert_eq!(m.used, 0);
+        // A block replaced, then an object forgotten with its blocks only.
+        m.insert(&b, 0, Bytes::from_static(b"dd"));
+        m.insert(&b, 0, Bytes::from_static(b"d"));
+        assert_eq!((m.used, m.get(&b, 0)), (9, Some(Bytes::from_static(b"d"))));
+        m.remove_object(&a);
+        assert_eq!((m.used, m.order.len(), m.objects.len()), (1, 1, 1));
+        assert!(m.get(&a, 0).is_none() && m.get(&b, 0).is_some());
     }
 
     #[test]
@@ -964,6 +1033,10 @@ mod tests {
             write_block(&disk.object_dir(k), &info(k), 0, &[0; 1000]).unwrap();
             std::thread::sleep(Duration::from_millis(20));
         }
+        // Files that aren't the cache's, where directories are expected, are passed over.
+        std::fs::write(dir.path().join(".DS_Store"), b"").unwrap();
+        let prefix = disk.object_dir("z").parent().unwrap().to_path_buf();
+        std::fs::write(prefix.join(".DS_Store"), b"").unwrap();
         sweep(dir.path(), 2500).unwrap();
         let left: Vec<bool> = ["x", "y", "z"].iter().map(|k| disk.object_dir(k).join("0").exists()).collect();
         assert_eq!(left, [false, true, true], "the oldest block goes, and its directory with it");

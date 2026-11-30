@@ -15,11 +15,13 @@ use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, AsArray, Float64Array};
 use arrow::compute::cast;
-use arrow::datatypes::{DataType, Field, FieldRef, Float64Type, Int64Type, TimeUnit};
+use arrow::datatypes::{DataType, Field, FieldRef, Float64Type};
 use datafusion::common::{exec_err, plan_err};
 use datafusion::error::Result as DfResult;
 use datafusion::logical_expr::function::{PartitionEvaluatorArgs, WindowUDFFieldArgs};
 use datafusion::logical_expr::{PartitionEvaluator, Signature, Volatility, WindowUDF, WindowUDFImpl};
+
+use super::time;
 
 /// Which change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -92,7 +94,7 @@ struct ChangeEvaluator(Change);
 impl PartitionEvaluator for ChangeEvaluator {
     fn evaluate_all(&mut self, values: &[ArrayRef], num_rows: usize) -> DfResult<ArrayRef> {
         let (time, x) = match (self.0, values) {
-            (Change::Rate, [t, x]) => (Some(seconds(t)?), x),
+            (Change::Rate, [t, x]) => (Some(time::seconds_array(t)?), x),
             (_, [x]) => (None, x),
             _ => return exec_err!("a change takes its column"),
         };
@@ -120,28 +122,13 @@ impl PartitionEvaluator for ChangeEvaluator {
     }
 }
 
-/// A timestamp column as seconds since the epoch.
-fn seconds(t: &ArrayRef) -> DfResult<Vec<Option<f64>>> {
-    let micros = cast(t, &DataType::Timestamp(TimeUnit::Microsecond, None))?;
-    let micros = cast(&micros, &DataType::Int64)?;
-    #[expect(clippy::cast_precision_loss, reason = "microseconds since the epoch fit a double's 53 bits until 2255")]
-    Ok(micros.as_primitive::<Int64Type>().iter().map(|v| v.map(|v| v as f64 / 1e6)).collect())
-}
-
 #[cfg(test)]
 mod tests {
-    use crate::Session;
-    use crate::testing::faulty_lake;
-
-    async fn answer(sql: &str) -> crate::Result<String> {
-        let s = Session::new(faulty_lake().0);
-        let rows = s.sql(sql).await?.collect().await?;
-        Ok(arrow::util::pretty::pretty_format_batches(&rows).unwrap().to_string())
-    }
+    use crate::testing::answer_on_empty_lake;
 
     #[tokio::test]
     async fn changes_from_the_row_before() {
-        let got = answer(
+        let got = answer_on_empty_lake(
             "SELECT d, diff(x) OVER w AS diff, pct_change(x) OVER w AS pct, rate(t, x) OVER w AS rate
              FROM (SELECT d, CAST(t AS TIMESTAMP) AS t, x FROM (VALUES
                  (1, '2026-01-01 00:00:10', 20.0), (1, '2026-01-01 00:00:00', 10.0),
@@ -164,6 +151,6 @@ mod tests {
             ],
             "{got}"
         );
-        assert!(answer("SELECT rate(x, x) OVER () FROM (VALUES (1.0)) AS v(x)").await.is_err());
+        assert!(answer_on_empty_lake("SELECT rate(x, x) OVER () FROM (VALUES (1.0)) AS v(x)").await.is_err());
     }
 }

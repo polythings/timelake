@@ -11,9 +11,8 @@ use std::time::Instant;
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 use timelake::datafusion::prelude::DataFrame;
-use timelake::{Lake, MaintainOptions, RollupRefresh, Session, TableName, UpgradeOptions};
+use timelake::{Lake, MaintainOptions, MaintainReport, MaintainSteps, Session, TableName, UpgradeOptions};
 
-use crate::info::TableInfo;
 use crate::load::{LoadArgs, TableDef};
 
 #[derive(Parser)]
@@ -65,10 +64,13 @@ enum Cmd {
     /// Compact, apply retention, refresh rollups, expire snapshots. All tables if none given.
     Maintain {
         tables: Vec<String>,
+        /// Don't compact small or unsorted files.
         #[arg(long)]
         no_compact: bool,
+        /// Don't drop partitions older than the table's retention.
         #[arg(long)]
         no_retention: bool,
+        /// Don't expire old snapshots (nor delete the files only they use).
         #[arg(long)]
         no_expire: bool,
         /// Don't refresh the tables' rollups.
@@ -87,7 +89,7 @@ enum Cmd {
         #[arg(long)]
         no_compact: bool,
         /// How long every snapshot is kept, so the upgrade can be rolled back.
-        #[arg(long, default_value = "7d", value_parser = parse_keep)]
+        #[arg(long, default_value = timelake::format_duration(timelake::DEFAULT_KEEP_SNAPSHOTS), value_parser = timelake::parse_duration)]
         keep_snapshots: std::time::Duration,
     },
     /// Change a table's settings: --set read-dedup=false, --unset retention (back to the default).
@@ -176,19 +178,20 @@ async fn main() {
     }
 }
 
-/// An error and its causes, joined by ": ", leaving out a cause the messages before it already say: DataFusion's errors
+/// An error and its causes, joined by ": ", leaving out a cause the message before it ends with: DataFusion's errors
 /// repeat their source in their own message.
 fn report(e: &anyhow::Error) -> String {
     let mut out = String::new();
+    let mut previous = String::new();
     for cause in e.chain() {
         let text = cause.to_string();
-        if out.contains(&text) {
-            continue;
+        if !previous.ends_with(&text) {
+            if !out.is_empty() {
+                out.push_str(": ");
+            }
+            out.push_str(&text);
         }
-        if !out.is_empty() {
-            out.push_str(": ");
-        }
-        out.push_str(&text);
+        previous = text;
     }
     out
 }
@@ -203,14 +206,13 @@ async fn run(cli: Cli) -> Result<()> {
         Cmd::Sql(args) => sql(lake, args, started).await,
         Cmd::Latest { table, format } => print_df(Session::new(lake).latest(&table).await?, format).await,
         Cmd::Maintain { tables, no_compact, no_retention, no_expire, no_rollups } => {
-            let opts = MaintainOptions {
+            let steps = MaintainSteps {
                 compact: !no_compact,
                 retention: !no_retention,
+                rollups: !no_rollups,
                 expire: !no_expire,
-                rollups: if no_rollups { RollupRefresh::Never } else { RollupRefresh::Always },
-                ..Default::default()
             };
-            maintain(&lake, tables, opts).await
+            maintain(&lake, tables, steps.into()).await
         }
         Cmd::Upgrade { tables, dry_run, no_compact, keep_snapshots } => {
             let opts = UpgradeOptions { dry_run, compact: !no_compact, keep_snapshots };
@@ -241,11 +243,11 @@ async fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Info { table, json } => {
-            let info = TableInfo::load(&lake.table(&table).await?).await?;
+            let info = lake.table(&table).await?.info().await?;
             if json {
-                println!("{}", info.to_json());
+                println!("{}", serde_json::to_string(&info)?);
             } else {
-                print!("{info}");
+                print!("{}", info::Text(&info));
             }
             Ok(())
         }
@@ -266,7 +268,7 @@ async fn run(cli: Cli) -> Result<()> {
 
 async fn create(lake: &Lake, table: &str, def: &TableDef) -> Result<()> {
     let schema = def.schema(None).await?;
-    let t = lake.create_table(table, &schema, def.options()?).await?;
+    let t = lake.create_table(table, &schema, def.options()).await?;
     println!("created {} at {}", t.name(), t.location());
     Ok(())
 }
@@ -276,7 +278,7 @@ async fn import(lake: &Lake, table: &str, files: &[String], def: &TableDef, load
         Ok(t) => t,
         Err(timelake::Error::NotFound(_)) => {
             let schema = def.schema(files.first().map(String::as_str)).await?;
-            let t = lake.create_table(table, &schema, def.options()?).await?;
+            let t = lake.create_table(table, &schema, def.options()).await?;
             eprintln!("created {}", t.name());
             t
         }
@@ -295,7 +297,7 @@ async fn sql(lake: Lake, args: SqlArgs, started: Instant) -> Result<()> {
     };
     let mut config = Session::config().with_default_catalog_and_schema("timelake", &args.namespace);
     for (k, v) in &args.settings {
-        config.options_mut().set(k, v)?;
+        config.options_mut().set(&timelake::session_key(k), v)?;
     }
     let session = Session::with_config(lake, config);
     if let Some(runs) = args.bench_runs {
@@ -305,10 +307,6 @@ async fn sql(lake: Lake, args: SqlArgs, started: Instant) -> Result<()> {
         print_df(session.execute(statement).await?, args.format).await?;
     }
     Ok(())
-}
-
-fn parse_keep(s: &str) -> Result<std::time::Duration, String> {
-    timelake::parse_duration(s).map_err(|e| e.to_string())
 }
 
 /// Each table with the name to print: as the user wrote it, or qualified when listing them all.
@@ -342,23 +340,31 @@ async fn upgrade(lake: &Lake, tables: Vec<String>, opts: &UpgradeOptions) -> Res
 async fn maintain(lake: &Lake, tables: Vec<String>, opts: MaintainOptions) -> Result<()> {
     for (name, label) in targets(lake, tables).await? {
         let (t, r) = lake.table(name).await?.maintain(opts.clone()).await?;
-        println!(
-            "{label}: compacted {} partitions ({} → {} files, {} rows, {} duplicates removed), dropped {} partitions, refreshed {} rollups ({} rows), expired {} snapshots, deleted {} objects in {:.2}s → v{}",
-            r.partitions_compacted,
-            r.files_rewritten,
-            r.files_written,
-            r.rows_rewritten,
-            r.duplicates_removed,
-            r.partitions_dropped,
-            r.rollups_refreshed,
-            r.rollup_rows,
-            r.snapshots_expired,
-            r.objects_deleted,
-            r.duration.as_secs_f64(),
-            t.version()
-        );
+        println!("{label}: {} → v{}", maintained(&r), t.version());
     }
     Ok(())
+}
+
+/// What a maintenance run did, in one line.
+fn maintained(r: &MaintainReport) -> String {
+    let more = if r.more_to_compact { "; more to compact, run again" } else { "" };
+    format!(
+        "compacted {} partitions ({} → {} files, {} rows, {} duplicates removed, {:.1} MB read{more}), dropped {} \
+         partitions ({} files), refreshed {} rollups ({} rows), expired {} snapshots, deleted {} objects in {:.2}s",
+        r.partitions_compacted,
+        r.files_rewritten,
+        r.files_written,
+        r.rows_rewritten,
+        r.duplicates_removed,
+        info::megabytes(r.bytes_rewritten),
+        r.partitions_dropped,
+        r.files_dropped,
+        r.rollups_refreshed,
+        r.rollup_rows,
+        r.snapshots_expired,
+        r.objects_deleted,
+        r.duration.as_secs_f64(),
+    )
 }
 
 async fn ls(lake: &Lake, json: bool) -> Result<()> {
@@ -389,13 +395,25 @@ async fn duckdb(lake: &Lake, table: &str) -> Result<()> {
     Ok(())
 }
 
+/// Prints a result. A result without rows keeps its columns (a header, an empty table); a statement without columns
+/// (`SET`) prints nothing.
 async fn print_df(df: DataFrame, format: Format) -> Result<()> {
+    let schema = std::sync::Arc::new(df.schema().as_arrow().clone());
     let batches = df.collect().await?;
     let mut out = std::io::stdout().lock();
+    if schema.fields().is_empty() && !matches!(format, Format::None) {
+        return Ok(());
+    }
     match format {
-        Format::Table => writeln!(out, "{}", timelake::arrow::util::pretty::pretty_format_batches(&batches)?)?,
+        Format::Table => {
+            let table = timelake::arrow::util::pretty::pretty_format_batches_with_schema(schema, &batches)?;
+            writeln!(out, "{table}")?;
+        }
         Format::Csv => {
             let mut w = timelake::arrow::csv::Writer::new(out);
+            if batches.is_empty() {
+                w.write(&timelake::arrow::array::RecordBatch::new_empty(schema))?;
+            }
             for b in &batches {
                 w.write(b)?;
             }
@@ -414,4 +432,32 @@ async fn print_df(df: DataFrame, format: Format) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The maintenance line counts dropped files and says when compaction left work for a next run.
+    #[test]
+    fn maintenance_lines_say_what_each_step_did() {
+        let r = MaintainReport {
+            files_dropped: 3,
+            bytes_rewritten: 2_500_000,
+            more_to_compact: true,
+            ..Default::default()
+        };
+        let line = maintained(&r);
+        assert!(line.contains("2.5 MB read; more to compact, run again)"), "{line}");
+        assert!(line.contains("dropped 0 partitions (3 files)"), "{line}");
+    }
+
+    /// A cause the message before it ends with is left out; one that only appears inside it is kept.
+    #[test]
+    fn report_leaves_out_repeated_causes() {
+        let repeated = anyhow::anyhow!("No field named nope").context("Schema error: No field named nope");
+        assert_eq!(report(&repeated), "Schema error: No field named nope");
+        let inside = anyhow::anyhow!("iot.r").context("loading iot.r failed");
+        assert_eq!(report(&inside), "loading iot.r failed: iot.r");
+    }
 }

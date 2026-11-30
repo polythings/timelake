@@ -1,18 +1,8 @@
-//! Newest-first scans (#72): `ORDER BY time DESC LIMIT k` over a time-partitioned table reads the
-//! newest partition first, in parallel within it, then each older one only while it can still
-//! hold one of the `k` newest rows: once `k` rows newer than an older partition's newest time are
-//! in, the rest is never read. Each partition is planned as the ordinary scan of its files, so
-//! pruning, dedup and the sort above work as before; this only orders and stops them.
-//!
-//! The same holds for the newest buckets of a `GROUP BY time_bucket(…)` sorted by the bucket,
-//! descending, with a limit (`groupby-orderby-limit`): once `k` buckets start after an older
-//! partition's newest time, that partition holds no row of them, nor of any newer bucket.
-//!
-//! The idea is threshold-style top-k (Fagin, Lotem and Naor, PODS 2001): visit candidates in order
-//! of their upper bound, here a partition's newest time, and stop once the k-th result beats every
-//! bound left.
+//! Newest-first scans (spec 25): `ORDER BY time DESC LIMIT k`, or the newest `k` buckets of a
+//! `GROUP BY time_bucket(…)`, reads time partitions newest first and stops once older ones can't
+//! hold any of the `k` newest rows or buckets. This is threshold-style top-k (Fagin, Lotem and
+//! Naor, PODS 2001), a partition's newest time its bound.
 
-use std::any::Any;
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap};
 use std::fmt;
@@ -20,18 +10,20 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use arrow::array::{AsArray, RecordBatch};
 use arrow::datatypes::{SchemaRef, TimestampMicrosecondType};
-use datafusion::common::tree_node::{Transformed, TreeNode};
+use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
 use datafusion::config::ConfigOptions;
-use datafusion::datasource::{provider_as_source, source_as_provider};
+use datafusion::datasource::provider_as_source;
 use datafusion::error::{DataFusionError, Result as DfResult};
 use datafusion::execution::TaskContext;
 use datafusion::logical_expr::{Expr, LogicalPlan, Sort};
 use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
 use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_expr::utils::conjunction_opt;
 use datafusion::physical_expr::{EquivalenceProperties, Partitioning};
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
+use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::filter_pushdown::{
-    ChildPushdownResult, FilterDescription, FilterPushdownPhase, FilterPushdownPropagation,
+    ChildPushdownResult, FilterDescription, FilterPushdownPhase, FilterPushdownPropagation, PushedDown,
 };
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
@@ -40,10 +32,9 @@ use datafusion::physical_plan::{
 };
 use futures::StreamExt;
 
-use super::provider::{Kind, TimelakeProvider};
+use super::provider::{Kind, TimelakeProvider, scan_under};
 use super::rollup::{bucket_width, unalias};
-use super::settings::SessionSettings;
-use crate::property;
+use super::settings::NEWEST_FIRST;
 
 /// The optimizer rule: a sort by the time column, descending, with a limit, over a scan of a
 /// time-partitioned Timelake table (through filters and plain projections) makes the scan
@@ -58,10 +49,9 @@ impl OptimizerRule for NewestFirst {
 
     fn rewrite(&self, plan: LogicalPlan, config: &dyn OptimizerConfig) -> DfResult<Transformed<LogicalPlan>> {
         let options = config.options();
-        let session = options.extensions.get::<SessionSettings>().and_then(|s| s.flag(property::NEWEST_FIRST));
         plan.transform_down(|node| {
             let LogicalPlan::Sort(sort) = &node else { return Ok(Transformed::no(node)) };
-            match newest_first(sort, session)? {
+            match newest_first(sort, &options)? {
                 Some(input) => Ok(Transformed::yes(LogicalPlan::Sort(Sort { input: Arc::new(input), ..sort.clone() }))),
                 None => Ok(Transformed::no(node)),
             }
@@ -70,8 +60,8 @@ impl OptimizerRule for NewestFirst {
 }
 
 /// The sort's input with its scan made newest-first, if the sort qualifies.
-/// `session` is the session's `timelake.newest_first`, else the table's setting applies.
-fn newest_first(sort: &Sort, session: Option<bool>) -> DfResult<Option<LogicalPlan>> {
+/// The setting `newest-first` (the session's, else the table's) can turn it off.
+fn newest_first(sort: &Sort, options: &ConfigOptions) -> DfResult<Option<LogicalPlan>> {
     let (Some(k), [by]) = (sort.fetch, sort.expr.as_slice()) else { return Ok(None) };
     let Expr::Column(column) = &by.expr else { return Ok(None) };
     if by.asc {
@@ -82,41 +72,30 @@ fn newest_first(sort: &Sort, session: Option<bool>) -> DfResult<Option<LogicalPl
     let mut name = column.name.clone();
     let mut bucket: Option<&Expr> = None;
     let mut filtered = false;
-    let mut input = sort.input.as_ref();
-    loop {
-        input = match input {
-            LogicalPlan::Filter(f) => {
-                filtered |= bucket.is_none();
-                &f.input
-            }
-            LogicalPlan::SubqueryAlias(s) => &s.input,
-            LogicalPlan::Projection(p) if bucket.is_none() => {
-                let fields = p.schema.fields().iter();
-                let Some((e, _)) = p.expr.iter().zip(fields).find(|(_, f)| *f.name() == name) else { return Ok(None) };
-                let Expr::Column(c) = unalias(e) else { return Ok(None) };
-                name.clone_from(&c.name);
-                &p.input
-            }
-            LogicalPlan::Projection(p) if p.expr.iter().all(|e| matches!(e, Expr::Column(_))) => &p.input,
-            // A filter above the aggregate (`HAVING`) drops buckets: more than k could be needed.
-            LogicalPlan::Aggregate(a) if bucket.is_none() && !filtered => {
-                let fields = a.schema.fields().iter();
-                let Some((e, _)) = a.group_expr.iter().zip(fields).find(|(_, f)| *f.name() == name) else {
-                    return Ok(None);
-                };
-                bucket = Some(e);
-                &a.input
-            }
-            LogicalPlan::TableScan(_) => break,
-            _ => return Ok(None),
-        };
-    }
-    let LogicalPlan::TableScan(scan) = input else { return Ok(None) };
-    let provider = source_as_provider(&scan.source)?;
-    let Some(p) = (provider.as_ref() as &dyn Any).downcast_ref::<TimelakeProvider>() else { return Ok(None) };
+    let scan = scan_under(&sort.input, |node| match node {
+        LogicalPlan::Filter(f) => {
+            filtered |= bucket.is_none();
+            Some(&f.input)
+        }
+        LogicalPlan::Projection(p) if bucket.is_none() => {
+            let (e, _) = p.expr.iter().zip(p.schema.fields().iter()).find(|(_, f)| *f.name() == name)?;
+            let Expr::Column(c) = unalias(e) else { return None };
+            name.clone_from(&c.name);
+            Some(&p.input)
+        }
+        // A filter above the aggregate (`HAVING`) drops buckets: more than k could be needed.
+        LogicalPlan::Aggregate(a) if bucket.is_none() && !filtered => {
+            let (e, _) = a.group_expr.iter().zip(a.schema.fields().iter()).find(|(_, f)| *f.name() == name)?;
+            bucket = Some(e);
+            Some(&a.input)
+        }
+        _ => None,
+    });
+    let Some(scan) = scan else { return Ok(None) };
+    let Some(p) = TimelakeProvider::of_scan(scan) else { return Ok(None) };
     let contract = p.table().contract();
     let partitioned = contract.chunk.is_some();
-    if !session.unwrap_or(contract.newest_first) {
+    if !NEWEST_FIRST.of(options, contract) {
         return Ok(None);
     }
     let Some(time) = contract.time_column.as_deref() else { return Ok(None) };
@@ -223,6 +202,13 @@ impl ExecutionPlan for NewestFirstExec {
         Ok(Arc::new(Self::with_waves(waves, self.newest, self.time)))
     }
 
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DfResult<TreeNodeRecursion>,
+    ) -> DfResult<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
+
     // Filters above (the query's, and the sort's runtime filter) go into every partition's scan.
     fn gather_filters_for_pushdown(
         &self,
@@ -233,13 +219,30 @@ impl ExecutionPlan for NewestFirstExec {
         FilterDescription::from_children(parent_filters, &self.children())
     }
 
+    // A scan that doesn't filter its rows (filter pushdown off) gets the filters it didn't take
+    // right above it, below this node: the rows counted toward k must be the ones the query keeps.
     fn handle_child_pushdown_result(
         &self,
         _phase: FilterPushdownPhase,
         child_pushdown_result: ChildPushdownResult,
         _config: &ConfigOptions,
     ) -> DfResult<FilterPushdownPropagation<Arc<dyn ExecutionPlan>>> {
-        Ok(FilterPushdownPropagation::if_all(child_pushdown_result))
+        let filters = &child_pushdown_result.parent_filters;
+        let mut waves = self.waves.clone();
+        let mut changed = false;
+        for (i, (scan, _)) in waves.iter_mut().enumerate() {
+            let missed = filters.iter().filter(|f| matches!(f.child_results.get(i), Some(PushedDown::No)));
+            if let Some(predicate) = conjunction_opt(missed.map(|f| Arc::clone(&f.filter))) {
+                *scan = Arc::new(FilterExec::try_new(predicate, Arc::clone(scan))?);
+                changed = true;
+            }
+        }
+        let propagation = FilterPushdownPropagation::with_parent_pushdown_result(vec![PushedDown::Yes; filters.len()]);
+        Ok(if changed {
+            propagation.with_updated_node(Arc::new(Self::with_waves(waves, self.newest, self.time)))
+        } else {
+            propagation
+        })
     }
 
     fn execute(&self, partition: usize, context: Arc<TaskContext>) -> DfResult<SendableRecordBatchStream> {
@@ -386,10 +389,62 @@ impl NewestFirstRead {
 
 #[cfg(test)]
 mod tests {
-    use crate::testing::{T0, batch, faulty_lake, opts};
-    use crate::{AppendOptions, Session};
+    use crate::Session;
+    use crate::testing::{T0, answer, batch, faulty_lake, no_maintenance, opts};
 
     const MINUTE: i64 = 60_000_000;
+
+    /// With filter pushdown off, the scan returns rows the filter above drops: newest-first must
+    /// count only the rows that pass it, or it stops before reaching the older partitions that hold
+    /// them.
+    #[tokio::test]
+    async fn newest_first_counts_filtered_rows_without_pushdown() {
+        let (lake, _) = faulty_lake();
+        let t = lake.create_table("iot.r", &crate::testing::schema(), opts()).await.unwrap();
+        // Three days, one reading a minute; values grow with time, so `value % 10000 < 100` (which file
+        // statistics can't prune with) is in the first day.
+        let rows: Vec<(i64, i32, f64)> = (0..3 * 24 * 60).map(|i| (T0 + i * MINUTE, 1, i as f64)).collect();
+        t.append(&[batch(&rows)], no_maintenance()).await.unwrap();
+        for sql in [
+            "SELECT time, value FROM iot.r WHERE value % 10000 < 100 ORDER BY time DESC LIMIT 10",
+            "SELECT time_bucket(INTERVAL '10 minutes', time) AS b, count(*) AS n FROM iot.r WHERE value % 10000 < 100
+             GROUP BY 1 ORDER BY 1 DESC LIMIT 3",
+        ] {
+            let mut answers = vec![];
+            for on in ["true", "false"] {
+                let s = Session::new(lake.clone());
+                s.sql("SET timelake.filter_pushdown = false").await.unwrap();
+                s.sql(&format!("SET timelake.newest_first = {on}")).await.unwrap();
+                let plan = answer(&s, &format!("EXPLAIN {sql}")).await.unwrap();
+                assert_eq!(plan.contains("NewestFirstExec"), on == "true", "{sql}\n{plan}");
+                answers.push(answer(&s, sql).await.unwrap());
+            }
+            assert_eq!(answers[0], answers[1], "{sql}");
+            assert!(answers[0].contains("| 99.0  |") || answers[0].contains("| 10 |"), "{sql}\n{}", answers[0]);
+        }
+    }
+
+    /// Planning a newest-first scan reads the partitions' footers at once, not one after another.
+    #[tokio::test(start_paused = true)]
+    async fn partitions_are_planned_concurrently() {
+        const RTT: std::time::Duration = std::time::Duration::from_millis(100);
+        let (lake, store) = faulty_lake();
+        let mut o = opts();
+        // No head, so the footers aren't in it.
+        o.properties.insert(crate::property::HEAD_FORMAT.into(), "none".into());
+        let t = lake.create_table("iot.r", &crate::testing::schema(), o).await.unwrap();
+        let rows: Vec<(i64, i32, f64)> = (0..6).map(|d| (T0 + d * 24 * 60 * MINUTE, 1, 1.0)).collect();
+        t.append(&[batch(&rows)], no_maintenance()).await.unwrap();
+        let s = Session::new(crate::testing::reopen(&store));
+        // Loads the table, but no footer.
+        s.sql("DESCRIBE iot.r").await.unwrap().collect().await.unwrap();
+        store.set_latency(RTT);
+        let started = tokio::time::Instant::now();
+        let df = s.sql("SELECT * FROM iot.r ORDER BY time DESC LIMIT 3").await.unwrap();
+        df.create_physical_plan().await.unwrap();
+        let round_trips = started.elapsed().as_millis() / RTT.as_millis();
+        assert!(round_trips <= 2, "{round_trips} round trips for 6 partitions");
+    }
 
     /// Newest-first gives the rows a full scan gives, across partitions, with filters, and
     /// shows in the plan.
@@ -400,7 +455,7 @@ mod tests {
         // Five days, one reading a minute, each from one of 7 devices: every time is distinct.
         let rows: Vec<(i64, i32, f64)> =
             (0..5 * 24 * 60).map(|i| (T0 + i * MINUTE, i32::try_from(i % 7).unwrap(), i as f64)).collect();
-        t.append(&[batch(&rows)], AppendOptions { maintain: Some(false), ..Default::default() }).await.unwrap();
+        t.append(&[batch(&rows)], no_maintenance()).await.unwrap();
         let queries = [
             "SELECT time, device, value FROM iot.r ORDER BY time DESC LIMIT 3",
             // More rows than the newest day holds.
@@ -420,11 +475,9 @@ mod tests {
             for on in ["true", "false"] {
                 let s = Session::new(lake.clone());
                 s.sql(&format!("SET timelake.newest_first = {on}")).await.unwrap();
-                let plan = s.sql(&format!("EXPLAIN {sql}")).await.unwrap().collect().await.unwrap();
-                let plan = arrow::util::pretty::pretty_format_batches(&plan).unwrap().to_string();
+                let plan = answer(&s, &format!("EXPLAIN {sql}")).await.unwrap();
                 assert_eq!(plan.contains("NewestFirstExec"), on == "true", "{sql}\n{plan}");
-                let rows = s.sql(sql).await.unwrap().collect().await.unwrap();
-                answers.push(arrow::util::pretty::pretty_format_batches(&rows).unwrap().to_string());
+                answers.push(answer(&s, sql).await.unwrap());
             }
             assert_eq!(answers[0], answers[1], "{sql}");
         }
@@ -437,8 +490,7 @@ mod tests {
             "SELECT date_bin(INTERVAL '1 hour', time, TIMESTAMP '2026-01-01 00:30:00') AS h, max(value) FROM iot.r
              GROUP BY 1 ORDER BY 1 DESC LIMIT 5",
         ] {
-            let plan = s.sql(&format!("EXPLAIN {sql}")).await.unwrap().collect().await.unwrap();
-            let plan = arrow::util::pretty::pretty_format_batches(&plan).unwrap().to_string();
+            let plan = answer(&s, &format!("EXPLAIN {sql}")).await.unwrap();
             assert!(!plan.contains("NewestFirstExec"), "{sql}\n{plan}");
         }
     }

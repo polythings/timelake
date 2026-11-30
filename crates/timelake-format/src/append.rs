@@ -5,15 +5,17 @@
 use std::collections::{HashMap, HashSet};
 
 use arrow_array::RecordBatch;
-use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataWriter};
 
 use crate::commit::{Change, CommitInfo, commit};
 use crate::error::{WriteError, WriteResult};
 use crate::file::{FileStats, FileWriter, writer_properties};
+use crate::footer;
 use crate::iceberg::{DataFile, partition_values};
+use crate::layout::{data_file_uri, partition_dir};
 use crate::maintain::{MaintainOptions, MaintainReport, maintain};
+use crate::metadata::TimelakeMetadata;
 use crate::rows::{latest_of_sorted, sort_and_split};
-use crate::store::{Clock, Random, Store, Upload, WriteLimits, uuid_v7};
+use crate::store::{Host, Upload, uuid_v7};
 use crate::summary;
 use crate::table::TableState;
 
@@ -36,7 +38,7 @@ pub struct AppendOptions {
 }
 
 /// What [`append`] did.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct AppendReport {
     /// Rows committed (after in-append dedup); 0 for a duplicate batch.
     pub rows: usize,
@@ -48,17 +50,17 @@ pub struct AppendReport {
     pub commit: CommitInfo,
     /// Inline maintenance after the commit: `None` if it didn't run or had nothing to do. An
     /// error here means the append is committed but maintenance failed: don't retry the append.
-    pub maintenance: Option<Result<MaintainReport, String>>,
+    pub maintenance: Option<WriteResult<MaintainReport>>,
 }
 
 /// Appends `batches` to `table` as one commit; returns the new version.
-pub async fn append<H: Store + Clock + Random + WriteLimits>(
-    store: &H,
+pub async fn append<H: Host>(
+    host: &H,
     table: TableState,
     batches: &[RecordBatch],
     opts: &AppendOptions,
 ) -> WriteResult<(TableState, AppendReport)> {
-    let now_us = store.now_ms().saturating_mul(1000);
+    let now_us = host.now_ms().saturating_mul(1000);
     let partitions = sort_and_split(&table.schema, &table.contract, batches, now_us)?;
     let rows = partitions.iter().flat_map(|(_, b)| b).map(RecordBatch::num_rows).sum();
     let touched: HashSet<Option<i32>> = partitions.iter().map(|(p, _)| *p).collect();
@@ -67,7 +69,7 @@ pub async fn append<H: Store + Clock + Random + WriteLimits>(
     let mut footers = vec![];
     let result = async {
         for (partition, batches) in &partitions {
-            for (file, footer) in write_files(store, &table, *partition, batches).await? {
+            for (file, footer) in write_files(host, &table, *partition, batches).await? {
                 footers.push((file.path.clone(), footer));
                 files.push(file);
             }
@@ -77,7 +79,7 @@ pub async fn append<H: Store + Clock + Random + WriteLimits>(
     .await;
     let paths: Vec<String> = files.iter().map(|f: &DataFile| f.path.clone()).collect();
     if let Err(e) = result {
-        let _ = store.delete(&paths).await;
+        let _ = host.delete(&paths).await;
         return Err(e);
     }
     if files.is_empty() {
@@ -89,32 +91,33 @@ pub async fn append<H: Store + Clock + Random + WriteLimits>(
     if let Some(id) = &opts.batch_id {
         props.insert(summary::BATCH_ID.into(), id.clone());
     }
-    let committed = commit(store, table, &Change::Append { files, latest }, &props).await;
+    let committed = commit(host, table, &Change::Append { files, latest }, &props).await;
     if !matches!(&committed, Ok((_, info)) if !info.duplicate)
         && !matches!(committed, Err(WriteError::CommitUnknown(_)))
     {
         // Nothing references the data files.
-        let _ = store.delete(&paths).await;
+        let _ = host.delete(&paths).await;
     }
     let (mut table, info) = committed?;
     if info.duplicate {
         return Ok((table, AppendReport { commit: info, ..AppendReport::default() }));
     }
     table.footers.extend(footers);
-    let _ = table.write_head(store).await;
+    let _ = table.write_head(host).await;
     let mut report = AppendReport { rows, files: n_files, bytes, commit: info, maintenance: None };
     if !opts.maintain.unwrap_or(table.contract.auto_maintain) {
         return Ok((table, report));
     }
-    let mut maintain_opts = MaintainOptions::inline(&table, touched, store.now_ms());
+    let snapshot_times = table.metadata.snapshot_list().into_iter().map(|s| s.timestamp_ms);
+    let mut maintain_opts = MaintainOptions::inline(&table.contract, snapshot_times, touched, host.now_ms());
     maintain_opts.max_bytes = opts.max_compact_bytes;
-    match maintain(store, table.clone(), &maintain_opts).await {
+    match maintain(host, table.clone(), &maintain_opts).await {
         Ok((maintained, done)) => {
             report.maintenance = (!done.is_noop()).then_some(Ok(done));
             Ok((maintained, report))
         }
         Err(e) => {
-            report.maintenance = Some(Err(e.to_string()));
+            report.maintenance = Some(Err(e));
             Ok((table, report))
         }
     }
@@ -122,13 +125,13 @@ pub async fn append<H: Store + Clock + Random + WriteLimits>(
 
 /// Writes the sorted rows of one partition as data files of the table's target size, each with its
 /// encoded footer (for the head).
-pub async fn write_files<H: Store + Clock + Random + WriteLimits>(
-    store: &H,
+pub async fn write_files<H: Host>(
+    host: &H,
     table: &TableState,
     partition: Option<i32>,
     batches: &[RecordBatch],
 ) -> WriteResult<Vec<(DataFile, Vec<u8>)>> {
-    let mut writer = PartitionFiles::new(store, table, partition)?;
+    let mut writer = PartitionFiles::new(host, table, partition)?;
     for rows in batches {
         if let Err(e) = writer.write(rows).await {
             writer.abort().await;
@@ -140,15 +143,15 @@ pub async fn write_files<H: Store + Clock + Random + WriteLimits>(
 
 /// Writes sorted batches of one partition into files of the target size, uploading as they grow.
 /// After a failed [`write`](Self::write), [`abort`](Self::abort) removes what was written.
-pub struct PartitionFiles<'a, H: Store + Clock + Random + WriteLimits> {
-    store: &'a H,
+pub struct PartitionFiles<'a, H: Host> {
+    host: &'a H,
     table: &'a TableState,
     partition: Option<i32>,
     open: Option<OpenFile<H::Upload>>,
     done: Vec<(DataFile, Vec<u8>)>,
 }
 
-impl<H: Store + Clock + Random + WriteLimits> std::fmt::Debug for PartitionFiles<'_, H> {
+impl<H: Host> std::fmt::Debug for PartitionFiles<'_, H> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PartitionFiles").field("partition", &self.partition).finish_non_exhaustive()
     }
@@ -196,20 +199,10 @@ impl Pending {
     }
 }
 
-impl<'a, H: Store + Clock + Random + WriteLimits> PartitionFiles<'a, H> {
+impl<'a, H: Host> PartitionFiles<'a, H> {
     /// A writer of `partition`'s files for `table`.
-    pub fn new(store: &'a H, table: &'a TableState, partition: Option<i32>) -> WriteResult<Self> {
-        Ok(Self { store, table, partition, open: None, done: vec![] })
-    }
-
-    fn dir(&self) -> String {
-        let c = &self.table.contract;
-        match (self.partition, &c.time_column, c.chunk) {
-            (Some(v), Some(time_column), Some(chunk)) => {
-                format!("{}/data/{time_column}_{chunk}={}", self.table.location, chunk.label(v))
-            }
-            _ => format!("{}/data", self.table.location),
-        }
+    pub fn new(host: &'a H, table: &'a TableState, partition: Option<i32>) -> WriteResult<Self> {
+        Ok(Self { host, table, partition, open: None, done: vec![] })
     }
 
     /// Writes rows that sort after every row written so far.
@@ -220,12 +213,15 @@ impl<'a, H: Store + Clock + Random + WriteLimits> PartitionFiles<'a, H> {
         let file = if let Some(f) = self.open.take() {
             f
         } else {
-            let page_rows = self.store.data_page_rows();
-            let props = writer_properties(&self.table.schema, &self.table.contract, &created_by(), page_rows)?;
+            let page_rows = self.host.data_page_rows();
+            let props = writer_properties(&self.table.schema, &self.table.contract, page_rows)?;
             OpenFile {
-                uri: format!("{}/{}.parquet", self.dir(), uuid_v7(self.store, self.store)),
+                uri: data_file_uri(
+                    &partition_dir(&self.table.location, &self.table.contract, self.partition),
+                    uuid_v7(self.host, self.host),
+                ),
                 writer: FileWriter::new(self.table.schema.clone(), props)?
-                    .with_max_row_group_bytes(self.store.max_row_group_bytes()),
+                    .with_max_row_group_bytes(self.host.max_row_group_bytes()),
                 pending: Pending::default(),
                 upload: None,
             }
@@ -237,7 +233,7 @@ impl<'a, H: Store + Clock + Random + WriteLimits> PartitionFiles<'a, H> {
         // Parts of exactly PART_BYTES: R2 requires every part but the last to have the same size.
         while file.pending.len >= PART_BYTES {
             if file.upload.is_none() {
-                file.upload = Some(self.store.upload(&file.uri).await?);
+                file.upload = Some(self.host.upload(&file.uri).await?);
             }
             if let Some(upload) = &mut file.upload {
                 upload.put_part(file.pending.take(PART_BYTES)).await?;
@@ -270,7 +266,7 @@ impl<'a, H: Store + Clock + Random + WriteLimits> PartitionFiles<'a, H> {
             match sent {
                 Ok(stats) => {
                     if let Err(e) = u.complete().await {
-                        let _ = self.store.delete(std::slice::from_ref(&uri)).await;
+                        let _ = self.host.delete(std::slice::from_ref(&uri)).await;
                         return Err(e.into());
                     }
                     stats
@@ -284,13 +280,13 @@ impl<'a, H: Store + Clock + Random + WriteLimits> PartitionFiles<'a, H> {
             let (rest, stats) = finished?;
             pending.extend(rest);
             let all = pending.len;
-            if let Err(e) = self.store.put(&uri, pending.take(all)).await {
-                let _ = self.store.delete(std::slice::from_ref(&uri)).await;
+            if let Err(e) = self.host.put(&uri, pending.take(all)).await {
+                let _ = self.host.delete(std::slice::from_ref(&uri)).await;
                 return Err(e.into());
             }
             stats
         };
-        let footer = footer_bytes(&stats.metadata)?;
+        let footer = footer::encode(&stats.metadata)?;
         self.done.push((data_file(self.table, uri, self.partition, &stats), footer));
         Ok(())
     }
@@ -315,27 +311,26 @@ impl<'a, H: Store + Clock + Random + WriteLimits> PartitionFiles<'a, H> {
         }
         let paths: Vec<String> = self.done.into_iter().map(|(f, _)| f.path).collect();
         if !paths.is_empty() {
-            let _ = self.store.delete(&paths).await;
+            let _ = self.host.delete(&paths).await;
         }
     }
-}
-
-/// What data files record as their writer: the same as the engine's, so files are identical.
-fn created_by() -> String {
-    format!("timelake {}", env!("CARGO_PKG_VERSION"))
 }
 
 /// The Iceberg entry of a written file.
 pub fn data_file(table: &TableState, uri: String, partition: Option<i32>, stats: &FileStats) -> DataFile {
     DataFile {
+        path: uri,
+        partition: partition_values(table.contract.chunk, partition),
+        record_count: stats.record_count,
+        file_size: stats.file_size,
+        column_sizes: stats.column_sizes.clone(),
+        value_counts: stats.value_counts.clone(),
+        null_counts: stats.null_counts.clone(),
+        nan_counts: stats.nan_counts.clone(),
+        lower_bounds: stats.lower_bounds.clone(),
+        upper_bounds: stats.upper_bounds.clone(),
+        split_offsets: Some(stats.split_offsets.clone()),
         sort_order_id: (!table.contract.sort_columns().is_empty()).then(|| table.metadata.sort_order_id()),
-        ..stats.iceberg.data_file(uri, partition_values(table.contract.chunk, partition))
+        ..DataFile::default()
     }
-}
-
-/// A footer as the head stores it (`ParquetMetaDataWriter`: page indexes, metadata, length, magic).
-pub fn footer_bytes(metadata: &ParquetMetaData) -> WriteResult<Vec<u8>> {
-    let mut buf = vec![];
-    ParquetMetaDataWriter::new(&mut buf, metadata).finish()?;
-    Ok(buf)
 }

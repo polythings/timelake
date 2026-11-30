@@ -14,7 +14,8 @@ use datafusion::error::Result as DfResult;
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::utils::format_state_name;
 use datafusion::logical_expr::{Accumulator, AggregateUDF, AggregateUDFImpl, Signature, Volatility};
-use datafusion::physical_expr::expressions::Literal;
+
+use super::functions::literal_arg;
 
 /// The `histogram` aggregate function.
 pub(super) fn udaf() -> AggregateUDF {
@@ -32,7 +33,7 @@ struct Histogram {
 
 /// The literal at `i` of a call, as a double.
 fn literal(args: &AccumulatorArgs<'_>, i: usize) -> Option<f64> {
-    let value = args.exprs.get(i)?.downcast_ref::<Literal>()?.value().cast_to(&DataType::Float64).ok()?;
+    let value = literal_arg(args.exprs, i)?.cast_to(&DataType::Float64).ok()?;
     if let ScalarValue::Float64(v) = value { v } else { None }
 }
 
@@ -141,7 +142,7 @@ impl Accumulator for HistogramAccumulator {
 #[cfg(test)]
 mod tests {
     use crate::Session;
-    use crate::testing::faulty_lake;
+    use crate::testing::{answer, faulty_lake};
 
     #[tokio::test]
     async fn counts_per_bin() {
@@ -149,8 +150,7 @@ mod tests {
         // numpy.histogram([0, 1, 2.5, 4.9, 5, 7, 10, 11, -1], bins=4, range=(0, 10)) counts [2, 2, 2, 1].
         let sql = "SELECT histogram(x, 0, 10, 4) AS h
                    FROM (VALUES (0.0), (1.0), (2.5), (4.9), (5.0), (7.0), (10.0), (11.0), (-1.0), (NULL)) AS v(x)";
-        let rows = s.sql(sql).await.unwrap().collect().await.unwrap();
-        let got = arrow::util::pretty::pretty_format_batches(&rows).unwrap().to_string();
+        let got = answer(&s, sql).await.unwrap();
         assert!(got.contains("[2, 2, 2, 1]"), "{got}");
         let bad = "SELECT histogram(x, 5, 1, 4) FROM (VALUES (1.0)) AS v(x)";
         let err = match s.sql(bad).await {

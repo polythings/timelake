@@ -7,37 +7,39 @@
 //! optimizer rules can't do I/O: [`prepare`] works it out before planning, and [`RollupRewrite`]
 //! uses it while optimizing.
 
-use std::any::Any;
 use std::collections::{HashMap, HashSet};
+use std::ops::Range;
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
 
-use arrow::datatypes::{DataType, IntervalMonthDayNano, TimeUnit};
+use arrow::datatypes::{DataType, TimeUnit};
+use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TreeNode};
-use datafusion::common::{Column, ScalarValue, TableReference};
-use datafusion::datasource::{provider_as_source, source_as_provider};
+use datafusion::common::{Column, DFSchema, ScalarValue, TableReference};
+use datafusion::datasource::provider_as_source;
 use datafusion::error::Result as DfResult;
 use datafusion::functions::datetime::date_bin;
 use datafusion::functions_aggregate::expr_fn as agg;
 use datafusion::logical_expr::utils::split_conjunction;
 use datafusion::logical_expr::{
     Aggregate, BinaryExpr, Expr, ExprSchemable, Filter, JoinType, LogicalPlan, LogicalPlanBuilder, Operator,
-    Projection, TableScan, Union,
+    Projection, TableScanBuilder, Union,
 };
 use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
 use datafusion::prelude::{cast, coalesce, ident, lit};
+use timelake_format::rollup::FunctionFamily;
 
 use super::PLANNING_REUSE;
 use super::gaps;
-use super::provider::{Kind, TimelakeProvider};
+use super::provider::{Kind, TimelakeProvider, scan_under};
 use super::rollup::{aggregate_of, bucket_width, is_time, unalias};
-use super::settings::SessionSettings;
-use super::signal::{Method, Output, of_rollup, state_type, udaf};
+use super::settings::{READ_DEDUP, ROLLUP_ROUTING, VERSION_CHECK_INTERVAL};
+use super::signal::{Method, Output, state_type, udaf};
+use super::time;
+use crate::TableName;
 use crate::lake::Lake;
-use crate::name::TableName;
-use crate::property;
-use crate::rollup::{Definition, Ranges, changed, floor, in_history, layout, micros, recorded_sequence};
-use crate::table::Table;
+use crate::rollup::{Definition, Ranges, Reflects, RollupFunction, changed, floor, in_history, layout};
+use crate::table::{LiveEntry, Table};
 
 /// Stands for no bound: beyond any time a table holds (about ±73,000 years), with room to add a
 /// bucket width without overflow.
@@ -74,18 +76,18 @@ const STATE_ROWS: u64 = 4;
 /// Routes by raw table, shared by a session and its optimizer rule.
 pub(super) type RouteMap = Arc<RwLock<HashMap<TableName, Arc<Routes>>>>;
 
-/// Works out the routes of raw table `name` for the next query, or forgets them when it has no
-/// rollups to route to. The table version is confirmed current first, so the rule only routes a
-/// version that won't be replaced while it is scanned. `interval` is the session's
-/// `version-check-interval`, if it sets one; rollup `except` is left out (the one being refreshed).
+/// Works out the routes of raw table `name` for the next query with session `options`, or forgets
+/// them when it has no rollups to route to. The table version is confirmed current first, so the
+/// rule only routes a version that won't be replaced while it is scanned. Rollup `except` is left
+/// out (the one being refreshed).
 pub(super) async fn prepare(
     lake: &Lake,
     name: &TableName,
-    interval: Option<Duration>,
+    options: &ConfigOptions,
     routes: &RouteMap,
     except: Option<&TableName>,
 ) {
-    let prepared = routes_for(lake, name, interval, except).await;
+    let prepared = routes_for(lake, name, options, except).await;
     let mut map = routes.write().unwrap_or_else(PoisonError::into_inner);
     match prepared {
         Some(r) => map.insert(name.clone(), Arc::new(r)),
@@ -96,46 +98,68 @@ pub(super) async fn prepare(
 async fn routes_for(
     lake: &Lake,
     name: &TableName,
-    interval: Option<Duration>,
+    options: &ConfigOptions,
     except: Option<&TableName>,
 ) -> Option<Routes> {
+    let interval = VERSION_CHECK_INTERVAL.session(options);
     let mut raw = lake.table_recent(name, interval, PLANNING_REUSE).await.ok()?;
-    if raw.contract().rollups.is_empty() || !raw.contract().rollup_routing {
+    if raw.contract().rollups.is_empty() || !routable(&raw, options) {
         return None;
     }
     if raw.is_stale().await.ok()? {
         raw = lake.load(name).await.ok()?;
     }
     let files = raw.files().await.ok()?;
-    let rows = |files: &[crate::table::LiveEntry]| files.iter().map(|f| f.data_file.record_count()).sum::<u64>();
-    let raw_rows = rows(&files);
-    let now = chrono::Utc::now().timestamp_micros();
-    let mut rollups = vec![];
-    for rollup_name in &raw.contract().rollups {
-        let Ok(rollup_name) = rollup_name.parse::<TableName>() else { continue };
-        if Some(&rollup_name) == except {
-            continue;
-        }
-        let Ok(rollup) = lake.table_recent(&rollup_name, interval, PLANNING_REUSE).await else { continue };
-        let Ok(def) = Definition::of(&rollup) else { continue };
-        let Some(recorded) = recorded_sequence(&rollup) else { continue };
-        if def.source != *name || !in_history(&raw, &rollup) {
-            continue;
-        }
-        let Some(dirty) = changed(&raw, &files, Some(recorded), def.width) else { continue };
-        // Retention drops whole partitions that end before now minus the retention: buckets from
-        // there on are complete in a table (and were when the rollup computed them).
-        let kept = |t: &Table| t.contract().retention.map(|r| now.saturating_sub(micros(r)));
-        let from = [kept(&raw), kept(&rollup)].into_iter().flatten().max();
-        let from = from.map_or(-FAR, |t| ceil(t, def.width));
-        let clean = complement(&dirty, from, FAR);
-        let Ok(rollup_files) = rollup.files().await else { continue };
-        let raw_rows_per_row = raw_rows / rows(&rollup_files).max(1);
-        rollups.push(Candidate { def, rollup: rollup.without_check(), clean, raw_rows_per_row });
-    }
+    let (raw, files) = (&raw, files.as_slice());
+    let names = raw.contract().rollups.iter().filter_map(|n| n.parse::<TableName>().ok());
+    let candidates = names
+        .filter(|n| Some(n) != except)
+        .map(|rollup| async move { candidate(lake, raw, files, &rollup, interval).await });
+    let mut rollups: Vec<Candidate> = futures::future::join_all(candidates).await.into_iter().flatten().collect();
     // The widest first: fewer rows to read and merge for the queries it answers.
     rollups.sort_by_key(|c| std::cmp::Reverse(c.def.width));
     (!rollups.is_empty()).then_some(Routes { version: raw.version(), rollups })
+}
+
+/// Rollup `name` of `raw` (whose live files are `files`) as a candidate for its queries: what it
+/// has right of this version of `raw`. `None` if it isn't a rollup of `raw` or reflects a version
+/// `raw` went back from.
+async fn candidate(
+    lake: &Lake,
+    raw: &Table,
+    files: &[LiveEntry],
+    name: &TableName,
+    interval: Option<Duration>,
+) -> Option<Candidate> {
+    let rollup = lake.table_recent(name, interval, PLANNING_REUSE).await.ok()?;
+    let def = Definition::of(&rollup).ok()?;
+    let reflects = Reflects::of(&rollup)?;
+    if def.source != *raw.name() || !in_history(raw, &rollup) {
+        return None;
+    }
+    let dirty = changed(raw, files, reflects.sequence(), def.width)?;
+    // Retention drops whole partitions that end before now minus the retention: buckets from
+    // there on are complete in a table (and were when the rollup computed them).
+    let now = chrono::Utc::now().timestamp_micros();
+    let kept = |t: &Table| t.contract().retention_cutoff(now);
+    let from = [kept(raw), kept(&rollup)].into_iter().flatten().max();
+    let from = from.map_or(-FAR, |t| ceil(t, def.width));
+    let clean = complement(&dirty, from, FAR);
+    let rollup_files = rollup.files().await.ok()?;
+    let raw_rows_per_row = rows(files) / rows(&rollup_files).max(1);
+    Some(Candidate { def, rollup: rollup.without_check(), clean, raw_rows_per_row })
+}
+
+/// The rows of `files`.
+fn rows(files: &[LiveEntry]) -> u64 {
+    files.iter().map(|f| f.data_file.record_count()).sum()
+}
+
+/// Whether queries on `table` may be routed with session `options`: routing is on for it, and it
+/// is read with dedup where it has dedup on, since a rollup counts each reading once.
+fn routable(table: &Table, options: &ConfigOptions) -> bool {
+    let contract = table.contract();
+    ROLLUP_ROUTING.of(options, contract) && (!contract.dedup || READ_DEDUP.of(options, contract))
 }
 
 /// The start of the first bucket at or after `t`.
@@ -145,19 +169,19 @@ fn ceil(t: i64, width: i64) -> i64 {
 }
 
 /// `[from, to)` minus the (sorted, merged) `ranges`.
-fn complement(ranges: &[(i64, i64)], from: i64, to: i64) -> Ranges {
+fn complement(ranges: &[Range<i64>], from: i64, to: i64) -> Ranges {
     let mut out = vec![];
     let mut start = from;
-    for &(lo, hi) in ranges {
-        if lo > start {
-            out.push((start, lo.min(to)));
+    for r in ranges {
+        if r.start > start {
+            out.push(start..r.start.min(to));
         }
-        start = start.max(hi);
+        start = start.max(r.end);
     }
     if start < to {
-        out.push((start, to));
+        out.push(start..to);
     }
-    out.retain(|(lo, hi)| lo < hi);
+    out.retain(|r| !r.is_empty());
     out
 }
 
@@ -174,14 +198,9 @@ impl OptimizerRule for RollupRewrite {
 
     fn rewrite(&self, plan: LogicalPlan, config: &dyn OptimizerConfig) -> DfResult<Transformed<LogicalPlan>> {
         let options = config.options();
-        let settings = options.extensions.get::<SessionSettings>();
-        if settings.and_then(|s| s.flag(property::ROLLUP_ROUTING)) == Some(false) {
-            return Ok(Transformed::no(plan));
-        }
-        let read_dedup = settings.and_then(|s| s.flag(property::READ_DEDUP));
         plan.transform_down(|node| {
             let LogicalPlan::Aggregate(a) = &node else { return Ok(Transformed::no(node)) };
-            match self.route(a, read_dedup)? {
+            match self.route(a, &options)? {
                 Some(routed) => Ok(Transformed::yes(routed)),
                 None => Ok(Transformed::no(node)),
             }
@@ -196,7 +215,7 @@ struct Query<'a> {
     /// The bucket width, or `None` for a query over its whole time range.
     width: Option<i64>,
     keys: HashSet<&'a str>,
-    aggregates: Vec<(String, Option<String>)>,
+    aggregates: Vec<(RollupFunction, Option<String>)>,
     /// Inclusive bounds on the time column, in microseconds.
     from: i64,
     to: i64,
@@ -209,44 +228,45 @@ struct Query<'a> {
 }
 
 impl RollupRewrite {
-    fn route(&self, a: &Aggregate, read_dedup: Option<bool>) -> DfResult<Option<LogicalPlan>> {
+    /// The routes prepared for this version of `table`, if any.
+    fn routes_of(&self, table: &Table) -> Option<Arc<Routes>> {
+        let routes = self.routes.read().unwrap_or_else(PoisonError::into_inner).get(table.name()).cloned();
+        routes.filter(|r| r.version == table.version())
+    }
+
+    fn route(&self, a: &Aggregate, options: &ConfigOptions) -> DfResult<Option<LogicalPlan>> {
         let Some(q) = read_query(a) else { return Ok(None) };
-        let Some(width) = q.width else { return self.route_range(a, &q, read_dedup) };
-        let contract = q.table.contract();
-        if contract.dedup && read_dedup == Some(false) {
+        if !routable(&q.table, options) {
             return Ok(None);
         }
-        let routes = self.routes.read().unwrap_or_else(PoisonError::into_inner).get(q.table.name()).cloned();
-        let Some(routes) = routes.filter(|r| r.version == q.table.version()) else { return Ok(None) };
+        let Some(width) = q.width else { return self.route_range(a, &q, options) };
+        let Some(routes) = self.routes_of(&q.table) else { return Ok(None) };
         for candidate in &routes.rollups {
             let Some(answer) = candidate.answers(&q) else { continue };
-            let Some((first, last)) = full_buckets(q.from, q.to, width) else { return Ok(None) };
+            let Some(full) = full_buckets(q.from, q.to, width) else { return Ok(None) };
             // A query bucket comes from the rollup only if all of the rollup's buckets in it do.
             let from_rollup: Ranges = candidate
                 .clean
                 .iter()
-                .map(|&(lo, hi)| (ceil(lo, width).max(first), floor(hi, width).min(last)))
-                .filter(|(lo, hi)| lo < hi)
+                .map(|r| ceil(r.start, width).max(full.start)..floor(r.end, width).min(full.end))
+                .filter(|r| !r.is_empty())
                 .collect();
             if from_rollup.is_empty() {
                 continue;
             }
-            return Ok(Some(rewrite(a, &q, candidate, &answer, &from_rollup)?));
+            return rewrite(a, &q, candidate, &answer, &from_rollup);
         }
         Ok(None)
     }
-}
 
-impl RollupRewrite {
     /// A query over a time range without a bucket: its aggregates in mergeable form (states,
     /// sums and counts) per bucket of a rollup's width, routed as a bucketed query, then merged by
     /// the query's keys. The widest rollup that answers goes first.
-    fn route_range(&self, a: &Aggregate, q: &Query<'_>, read_dedup: Option<bool>) -> DfResult<Option<LogicalPlan>> {
+    fn route_range(&self, a: &Aggregate, q: &Query<'_>, options: &ConfigOptions) -> DfResult<Option<LogicalPlan>> {
         let Some(parts) = a.aggr_expr.iter().map(|e| partial(e, &q.time)).collect::<Option<Vec<_>>>() else {
             return Ok(None);
         };
-        let routes = self.routes.read().unwrap_or_else(PoisonError::into_inner).get(q.table.name()).cloned();
-        let Some(routes) = routes.filter(|r| r.version == q.table.version()) else { return Ok(None) };
+        let Some(routes) = self.routes_of(&q.table) else { return Ok(None) };
         let mut widths: Vec<i64> = routes.rollups.iter().map(|c| c.def.width).collect();
         widths.sort_unstable_by(|x, y| y.cmp(x));
         widths.dedup();
@@ -260,11 +280,11 @@ impl RollupRewrite {
             .map(|(i, e)| e.alias(format!("__part{i}")))
             .collect();
         for width in widths {
-            let stride = lit(ScalarValue::IntervalMonthDayNano(Some(IntervalMonthDayNano::new(0, 0, width * 1_000))));
+            let stride = lit(time::micros_interval(width));
             let bucket = date_bin().call(vec![stride, time.clone()]).alias("__bucket");
             let groups = a.group_expr.iter().cloned().chain([bucket]).collect();
             let inner = Aggregate::try_new(input.clone(), groups, inputs.clone())?;
-            let Some(routed) = self.route(&inner, read_dedup)? else { continue };
+            let Some(routed) = self.route(&inner, options)? else { continue };
             // Merged by the query's keys: the inner query's grouping columns, then the merges.
             let schema = routed.schema().clone();
             let keys = (0..a.group_expr.len()).map(|i| Expr::Column(Column::from(schema.qualified_field(i))));
@@ -276,14 +296,8 @@ impl RollupRewrite {
             });
             let merged = LogicalPlanBuilder::from(routed).aggregate(keys, merges)?.build()?;
             let merged_schema = merged.schema().clone();
-            let mut exprs = vec![];
-            for (i, (qualifier, field)) in a.schema.iter().enumerate() {
-                let mut e = Expr::Column(Column::from(merged_schema.qualified_field(i)));
-                if e.get_type(&merged_schema)? != *field.data_type() {
-                    e = e.cast_to(field.data_type(), &merged_schema)?;
-                }
-                exprs.push(e.alias_qualified(qualifier.cloned(), field.name()));
-            }
+            let columns = merged_schema.columns().into_iter().map(Expr::Column);
+            let exprs = as_schema(columns, &merged_schema, &a.schema)?;
             let plan = Projection::try_new_with_schema(exprs, Arc::new(merged), a.schema.clone())?;
             return Ok(Some(LogicalPlan::Projection(plan)));
         }
@@ -322,7 +336,12 @@ fn with_column(plan: LogicalPlan, name: &str) -> DfResult<LogicalPlan> {
             if let Some(projection) = scan.projection.as_mut().filter(|p| !p.contains(&index)) {
                 projection.push(index);
                 let projection = Some(projection.clone());
-                let s = TableScan::try_new(scan.table_name, scan.source, projection, scan.filters, scan.fetch)?;
+                let s = TableScanBuilder::new(scan.table_name, scan.source)
+                    .with_projection(projection)
+                    .with_filters(scan.filters)
+                    .with_fetch(scan.fetch)
+                    .with_statistics_requests(scan.statistics_requests)
+                    .build()?;
                 return Ok(Transformed::yes(LogicalPlan::TableScan(s)));
             }
             Ok(Transformed::no(LogicalPlan::TableScan(scan)))
@@ -428,100 +447,114 @@ impl Candidate {
     fn answers(&self, q: &Query<'_>) -> Option<Answer> {
         let keys: HashSet<&str> = self.def.keys.iter().map(String::as_str).collect();
         let width = q.width?;
-        if width % self.def.width != 0 || !q.keys.is_subset(&keys) {
+        if width % self.def.width != 0 || !q.keys.is_subset(&keys) || !self.enough_rows_per_row(q) {
             return None;
         }
-        // Stored states answer only where the rollup holds enough readings per row to be cheaper.
-        let needs = q.aggregates.iter().map(|(f, _)| match f.as_str() {
-            _ if of_rollup(f).is_some() => SIGNAL_STATE_ROWS,
-            "m4" => STATE_ROWS,
-            _ if gaps::of_rollup(f).is_some() => STATE_ROWS,
-            _ => 0,
-        });
-        if needs.max().unwrap_or(0) > self.raw_rows_per_row {
-            return None;
-        }
-        let stored = |function: &str, column: &Option<String>| {
-            self.def.aggregates.iter().find(|a| a.function == function && a.column == *column).map(|a| a.name.clone())
-        };
-        // A signal aggregate's stored state (its segments) answers any signal aggregate of the same
-        // column and method (a counter's growth doesn't depend on the method), once merged. A state
-        // of another layout (an older version's) answers nothing.
-        let schema = self.rollup.schema();
-        let state = |(output, method): (Output, Method), column: &Option<String>| {
-            let fits = |(_, m): (Output, Method)| m == method || !output.takes_method();
-            let a =
-                self.def.aggregates.iter().find(|a| a.column == *column && of_rollup(&a.function).is_some_and(fits))?;
-            let current = schema.field_with_name(&a.name).is_ok_and(|f| layout(f.data_type()) == layout(&state_type()));
-            current.then(|| a.name.clone())
-        };
-        // The gap aggregates' stored state answers both for its threshold.
-        let gap_state = |threshold: i64| {
-            let a = self
-                .def
-                .aggregates
-                .iter()
-                .find(|a| gaps::of_rollup(&a.function).is_some_and(|(_, t)| t == threshold))?;
-            let current =
-                schema.field_with_name(&a.name).is_ok_and(|f| layout(f.data_type()) == layout(&gaps::state_type()));
-            current.then(|| a.name.clone())
-        };
-        // At the rollup's own buckets and keys, each row is a query row: stored values and states are
-        // read as they are. A stored state's value (a signal or gap aggregate's) has to be computed.
-        let as_stored =
-            |(function, column): &(String, Option<String>)| match (of_rollup(function), gaps::of_rollup(function)) {
-                (Some((Output::State, method)), _) => state((Output::State, method), column),
-                (None, Some((gaps::Output::State, threshold))) => gap_state(threshold),
-                (None, None) => stored(function, column),
-                _ => None,
-            };
+        // At the rollup's own buckets and keys, each row is a query row.
         if self.def.width == width
             && keys == q.keys
-            && let Some(columns) = q.aggregates.iter().map(as_stored).collect::<Option<_>>()
+            && let Some(columns) = q.aggregates.iter().map(|a| self.as_stored(a)).collect::<Option<_>>()
         {
             return Some(Answer::Stored(columns));
         }
-        let by_bucket = || vec![ident(&self.def.bucket).sort(true, false)];
-        let merged = q.aggregates.iter().map(|(function, column)| {
-            Some(match function.as_str() {
-                // `count(column)` is `count(*)` where the column can't be null.
-                "count" => agg::sum(ident(match column {
-                    Some(c) => stored(function, column).or_else(|| self.count_of(c, q))?,
-                    None => stored(function, column)?,
-                })),
-                "sum" => agg::sum(ident(stored(function, column)?)),
-                "min" => agg::min(ident(stored(function, column)?)),
-                "max" => agg::max(ident(stored(function, column)?)),
-                "first_value" => agg::first_value(ident(stored(function, column)?), by_bucket()),
-                "last_value" => agg::last_value(ident(stored(function, column)?), by_bucket()),
-                // The stored points merge into the wider bucket's.
-                "m4" => super::m4::m4_udaf().call(vec![ident(stored(function, column)?)]),
-                // A mean of means weighted by the rows each counted.
-                "avg" => {
-                    let n = self.count_of(column.as_deref()?, q)?;
-                    let total = match stored("sum", column) {
-                        Some(sum) => ident(sum),
-                        // Rules run after type coercion: the operands' types must match already.
-                        None => ident(stored("avg", column)?) * cast(ident(n.clone()), DataType::Float64),
-                    };
-                    cast(agg::sum(total), DataType::Float64) / cast(agg::sum(ident(n)), DataType::Float64)
-                }
-                f => match (of_rollup(f), gaps::of_rollup(f)) {
-                    (Some((output, method)), _) => {
-                        let mut args = vec![ident(state((output, method), column)?)];
-                        if method == Method::Linear {
-                            args.push(lit("linear"));
-                        }
-                        udaf(output).call(args)
-                    }
-                    (None, Some((output, threshold))) => {
-                        gaps::udaf(output).call(vec![ident(gap_state(threshold)?), gaps::threshold_literal(threshold)])
-                    }
-                    (None, None) => return None,
-                },
-            })
+        q.aggregates.iter().map(|a| self.merged(a, q)).collect::<Option<_>>().map(Answer::Merged)
+    }
+
+    /// Whether the rollup holds enough readings per row for its stored states to be cheaper to
+    /// merge than the readings are to read, if the query needs them.
+    fn enough_rows_per_row(&self, q: &Query<'_>) -> bool {
+        let needs = q.aggregates.iter().map(|(f, _)| match f {
+            RollupFunction::Signal(..) => SIGNAL_STATE_ROWS,
+            RollupFunction::M4 | RollupFunction::Gap(..) => STATE_ROWS,
+            _ => 0,
         });
-        merged.collect::<Option<_>>().map(Answer::Merged)
+        needs.max().unwrap_or(0) <= self.raw_rows_per_row
+    }
+
+    /// The rollup column storing `function` of `column`.
+    fn stored(&self, function: RollupFunction, column: Option<&str>) -> Option<String> {
+        let a = self.def.aggregates.iter().find(|a| a.function == function && a.column.as_deref() == column)?;
+        Some(a.name.clone())
+    }
+
+    /// The rollup column storing a signal aggregate's state (its segments) that answers `output`
+    /// of `column` by `method`: any of the same column and method (a counter's growth doesn't
+    /// depend on the method), once merged. A state of another layout (an older version's) answers
+    /// nothing.
+    fn signal_state(&self, output: Output, method: Method, column: Option<&str>) -> Option<String> {
+        let fits = |m: Method| m == method || !output.takes_method();
+        let a =
+            self.def.aggregates.iter().find(|a| {
+                a.column.as_deref() == column && matches!(a.function, RollupFunction::Signal(_, m) if fits(m))
+            })?;
+        self.in_layout(&a.name, &state_type())
+    }
+
+    /// The rollup column storing the gap aggregates' state for `threshold`, which answers both.
+    fn gap_state(&self, threshold: i64) -> Option<String> {
+        let a =
+            self.def.aggregates.iter().find(|a| matches!(a.function, RollupFunction::Gap(_, t) if t == threshold))?;
+        self.in_layout(&a.name, &gaps::state_type())
+    }
+
+    /// `column`, if the rollup stores it in the layout of `state`.
+    fn in_layout(&self, column: &str, state: &DataType) -> Option<String> {
+        let schema = self.rollup.schema();
+        let current = schema.field_with_name(column).is_ok_and(|f| layout(f.data_type()) == layout(state));
+        current.then(|| column.to_string())
+    }
+
+    /// The rollup column holding aggregate `a` as it is, at the rollup's own buckets and keys:
+    /// stored values and states. A signal or gap aggregate's value has to be computed from its
+    /// state.
+    fn as_stored(&self, &(function, ref column): &(RollupFunction, Option<String>)) -> Option<String> {
+        let column = column.as_deref();
+        match function {
+            RollupFunction::Signal(Output::State, method) => self.signal_state(Output::State, method, column),
+            RollupFunction::Gap(gaps::Output::State, threshold) => self.gap_state(threshold),
+            RollupFunction::Signal(..) | RollupFunction::Gap(..) => None,
+            plain => self.stored(plain, column),
+        }
+    }
+
+    /// Aggregate `a` over the rollup's rows merged into the query's wider buckets or fewer keys.
+    fn merged(&self, &(function, ref column): &(RollupFunction, Option<String>), q: &Query<'_>) -> Option<Expr> {
+        let stored = |function| self.stored(function, column.as_deref()).map(ident);
+        let by_bucket = || vec![ident(&self.def.bucket).sort(true, false)];
+        Some(match function {
+            // `count(column)` is `count(*)` where the column can't be null.
+            RollupFunction::Count => match column {
+                Some(c) => agg::sum(stored(function).or_else(|| self.count_of(c, q).map(ident))?),
+                None => agg::sum(stored(function)?),
+            },
+            RollupFunction::Sum => agg::sum(stored(function)?),
+            RollupFunction::Min => agg::min(stored(function)?),
+            RollupFunction::Max => agg::max(stored(function)?),
+            RollupFunction::FirstValue => agg::first_value(stored(function)?, by_bucket()),
+            RollupFunction::LastValue => agg::last_value(stored(function)?, by_bucket()),
+            // The stored points merge into the wider bucket's.
+            RollupFunction::M4 => super::m4::m4_udaf().call(vec![stored(function)?]),
+            // A mean of means weighted by the rows each counted.
+            RollupFunction::Avg => {
+                let n = self.count_of(column.as_deref()?, q)?;
+                let total = match stored(RollupFunction::Sum) {
+                    Some(sum) => sum,
+                    // Rules run after type coercion: the operands' types must match already.
+                    None => stored(RollupFunction::Avg)? * cast(ident(n.clone()), DataType::Float64),
+                };
+                cast(agg::sum(total), DataType::Float64) / cast(agg::sum(ident(n)), DataType::Float64)
+            }
+            RollupFunction::Signal(output, method) => {
+                let mut args = vec![ident(self.signal_state(output, method, column.as_deref())?)];
+                if method == Method::Linear {
+                    args.push(lit("linear"));
+                }
+                udaf(output).call(args)
+            }
+            RollupFunction::Gap(output, threshold) => {
+                gaps::udaf(output).call(vec![ident(self.gap_state(threshold)?), gaps::threshold_literal(threshold)])
+            }
+        })
     }
 
     /// The rollup column counting a bucket's non-null values of `column`: `count(column)`, or
@@ -531,7 +564,7 @@ impl Candidate {
             self.def
                 .aggregates
                 .iter()
-                .find(|a| a.function == "count" && a.column.as_deref() == c)
+                .find(|a| a.function == RollupFunction::Count && a.column.as_deref() == c)
                 .map(|a| a.name.clone())
         };
         let required = q.table.schema().field_with_name(column).is_ok_and(|f| !f.is_nullable());
@@ -543,28 +576,21 @@ impl Candidate {
 fn read_query(a: &Aggregate) -> Option<Query<'_>> {
     let mut filters: Vec<&Expr> = vec![];
     let mut joins = vec![];
-    let mut input = a.input.as_ref();
-    let scan = loop {
-        match input {
-            LogicalPlan::Filter(f) => {
-                filters.extend(split_conjunction(&f.predicate));
-                input = &f.input;
-            }
-            LogicalPlan::Join(j) if j.join_type == JoinType::LeftSemi && j.filter.is_none() => {
-                joins.push((j.right.as_ref(), j.on.as_slice()));
-                input = &j.left;
-            }
-            LogicalPlan::SubqueryAlias(s) => input = &s.input,
-            LogicalPlan::Projection(p) if p.expr.iter().all(|e| matches!(e, Expr::Column(_))) => input = &p.input,
-            LogicalPlan::TableScan(s) => break s,
-            _ => return None,
+    let scan = scan_under(&a.input, |node| match node {
+        LogicalPlan::Filter(f) => {
+            filters.extend(split_conjunction(&f.predicate));
+            Some(&f.input)
         }
-    };
+        LogicalPlan::Join(j) if j.join_type == JoinType::LeftSemi && j.filter.is_none() => {
+            joins.push((j.right.as_ref(), j.on.as_slice()));
+            Some(&j.left)
+        }
+        _ => None,
+    })?;
     if scan.fetch.is_some() {
         return None;
     }
-    let provider = source_as_provider(&scan.source).ok()?;
-    let p = (provider.as_ref() as &dyn Any).downcast_ref::<TimelakeProvider>()?;
+    let p = TimelakeProvider::of_scan(scan)?;
     if p.kind() != Kind::Data || p.is_routed() {
         return None;
     }
@@ -572,17 +598,7 @@ fn read_query(a: &Aggregate) -> Option<Query<'_>> {
     let time = table.contract().time_column.clone()?;
     filters.extend(scan.filters.iter());
 
-    let mut width = None;
-    let mut keys = HashSet::new();
-    for g in &a.group_expr {
-        match (bucket_width(g, &time), unalias(g)) {
-            (Some(w), _) if width.is_none() => width = Some(w),
-            (None, Expr::Column(c)) => {
-                keys.insert(c.name.as_str());
-            }
-            _ => return None,
-        }
-    }
+    let (width, keys) = grouping(&a.group_expr, &time)?;
     let aggregates = a.aggr_expr.iter().map(|e| aggregate_of(e, &time)).collect::<Option<Vec<_>>>()?;
     let on_key = |e: &Expr| {
         let columns = e.column_refs();
@@ -591,6 +607,29 @@ fn read_query(a: &Aggregate) -> Option<Query<'_>> {
     if !joins.iter().all(|(_, on)| on.iter().all(|(l, _)| on_key(l))) {
         return None;
     }
+    let (from, to, key_filters) = split_filters(filters, &keys, &time)?;
+    Some(Query { table, time, width, keys, aggregates, from, to, key_filters, key_joins: joins })
+}
+
+/// What a query groups by: a bucket's width (none for the whole time range), and key columns.
+fn grouping<'a>(group_expr: &'a [Expr], time: &str) -> Option<(Option<i64>, HashSet<&'a str>)> {
+    let mut width = None;
+    let mut keys = HashSet::new();
+    for g in group_expr {
+        match (bucket_width(g, time), unalias(g)) {
+            (Some(w), _) if width.is_none() => width = Some(w),
+            (None, Expr::Column(c)) => {
+                keys.insert(c.name.as_str());
+            }
+            _ => return None,
+        }
+    }
+    Some((width, keys))
+}
+
+/// A query's filters as inclusive bounds (µs) on the time column, and the filters on grouping
+/// columns `keys`; `None` if one is neither.
+fn split_filters<'a>(filters: Vec<&'a Expr>, keys: &HashSet<&str>, time: &str) -> Option<(i64, i64, Vec<&'a Expr>)> {
     let (mut from, mut to) = (i64::MIN, i64::MAX);
     let mut key_filters = vec![];
     for f in filters {
@@ -601,10 +640,10 @@ fn read_query(a: &Aggregate) -> Option<Query<'_>> {
             }
             continue;
         }
-        let (lo, hi) = time_bounds(f, &time)?;
+        let (lo, hi) = time_bounds(f, time)?;
         (from, to) = (from.max(lo), to.min(hi));
     }
-    Some(Query { table, time, width, keys, aggregates, from, to, key_filters, key_joins: joins })
+    Some((from, to, key_filters))
 }
 
 /// The inclusive bounds (µs) a comparison of the time column with a constant puts on it.
@@ -643,65 +682,85 @@ fn clamp(v: i128) -> i64 {
 /// A timestamp constant in nanoseconds.
 fn nanos(e: &Expr) -> Option<i128> {
     let Expr::Literal(v, _) = e else { return None };
-    Some(match v {
-        ScalarValue::TimestampSecond(Some(t), _) => i128::from(*t) * 1_000_000_000,
-        ScalarValue::TimestampMillisecond(Some(t), _) => i128::from(*t) * 1_000_000,
-        ScalarValue::TimestampMicrosecond(Some(t), _) => i128::from(*t) * 1_000,
-        ScalarValue::TimestampNanosecond(Some(t), _) => i128::from(*t),
-        _ => return None,
-    })
+    time::timestamp_nanos(v)
 }
 
 /// The buckets entirely within `[from, to]` (inclusive µs), as a half-open range of bucket starts.
-fn full_buckets(from: i64, to: i64, width: i64) -> Option<(i64, i64)> {
+fn full_buckets(from: i64, to: i64, width: i64) -> Option<Range<i64>> {
     let first = if from == i64::MIN { -FAR } else { ceil(from, width).max(-FAR) };
     let last = if to == i64::MAX { FAR } else { floor(to.checked_add(1)?, width).min(FAR) };
-    (first < last).then_some((first, last))
+    (first < last).then_some(first..last)
 }
 
 /// `UNION ALL` of the aggregate over the raw rows outside `from_rollup` and the rollup's rows in
-/// it, under the aggregate's own schema.
+/// it, under the aggregate's own schema; `None` if the time column isn't in microseconds.
 fn rewrite(
     a: &Aggregate,
     q: &Query<'_>,
     candidate: &Candidate,
     answer: &Answer,
-    from_rollup: &[(i64, i64)],
-) -> DfResult<LogicalPlan> {
-    // Raw side: the same aggregate, over the rows of the other buckets.
+    from_rollup: &[Range<i64>],
+) -> DfResult<Option<LogicalPlan>> {
+    let Some((raw, tz)) = raw_side(a, q, from_rollup)? else { return Ok(None) };
+    let builder = rollup_rows(q, candidate, from_rollup, tz.as_ref())?;
+    let from_rollup = rollup_side(a, q, candidate, answer, builder)?;
+    let union = LogicalPlan::Union(Union::try_new_with_loose_types(vec![Arc::new(raw), Arc::new(from_rollup)])?);
+    // A union's columns have no qualifier: give them the aggregate's back for the plan above.
+    let names: Vec<Expr> = union
+        .schema()
+        .fields()
+        .iter()
+        .zip(a.schema.iter())
+        .map(|(f, (qualifier, original))| {
+            Expr::Column(Column::new_unqualified(f.name())).alias_qualified(qualifier.cloned(), original.name())
+        })
+        .collect();
+    Ok(Some(LogicalPlan::Projection(Projection::try_new_with_schema(names, Arc::new(union), a.schema.clone())?)))
+}
+
+/// The aggregate over the raw rows outside `from_rollup`, and the time column's time zone; `None`
+/// if the time column isn't in microseconds.
+fn raw_side(
+    a: &Aggregate,
+    q: &Query<'_>,
+    from_rollup: &[Range<i64>],
+) -> DfResult<Option<(LogicalPlan, Option<Arc<str>>)>> {
     let input_schema = a.input.schema();
     let (qualifier, field) = input_schema.qualified_field_with_unqualified_name(&q.time)?;
-    let tz = match field.data_type() {
-        DataType::Timestamp(TimeUnit::Microsecond, tz) => tz.clone(),
-        _ => return Ok(LogicalPlan::Aggregate(a.clone())),
-    };
+    let DataType::Timestamp(TimeUnit::Microsecond, tz) = field.data_type() else { return Ok(None) };
     let time = Expr::Column(Column::new(qualifier.cloned(), &q.time));
-    let at =
-        |t: i64, tz: &Option<Arc<str>>| Expr::Literal(ScalarValue::TimestampMicrosecond(Some(t), tz.clone()), None);
+    let at = |t: i64| time::timestamp_literal(t, tz.clone());
     // Open ends (no time filter on that side) need no bound.
     let (open_from, open_to) = (FAR.saturating_neg(), FAR);
     let outside = from_rollup
         .iter()
-        .filter_map(|&(lo, hi)| {
-            let before = (lo > open_from).then(|| time.clone().lt(at(lo, &tz)));
-            let after = (hi < open_to).then(|| time.clone().gt_eq(at(hi, &tz)));
+        .filter_map(|r| {
+            let before = (r.start > open_from).then(|| time.clone().lt(at(r.start)));
+            let after = (r.end < open_to).then(|| time.clone().gt_eq(at(r.end)));
             match (before, after) {
                 (Some(b), Some(a)) => Some(b.or(a)),
                 (b, a) => b.or(a),
             }
         })
         .reduce(Expr::and)
-        .unwrap_or_else(|| datafusion::prelude::lit(false));
+        .unwrap_or_else(|| lit(false));
     let input = mark_routed(a.input.as_ref().clone())?;
     let raw = LogicalPlan::Aggregate(Aggregate::try_new(
         Arc::new(LogicalPlan::Filter(Filter::try_new(outside, Arc::new(input))?)),
         a.group_expr.clone(),
         a.aggr_expr.clone(),
     )?);
+    Ok(Some((raw, tz.clone())))
+}
 
-    // Rollup side: its rows in those buckets, as the aggregate's columns.
-    let mut builder = rollup_rows(q, candidate, from_rollup, tz.as_ref())?;
-    let n_group = a.group_expr.len();
+/// The aggregate's columns from the rollup's rows that `builder` reads, as `answer` says.
+fn rollup_side(
+    a: &Aggregate,
+    q: &Query<'_>,
+    candidate: &Candidate,
+    answer: &Answer,
+    mut builder: LogicalPlanBuilder,
+) -> DfResult<LogicalPlan> {
     // The rollup side's column for each of the aggregate's outputs.
     let outputs: Vec<String> = match answer {
         Answer::Stored(columns) => {
@@ -722,32 +781,26 @@ fn rewrite(
             });
             let merged = aggregates.iter().enumerate().map(|(i, e)| e.clone().alias(format!("a{i}")));
             builder = builder.aggregate(groups.collect::<DfResult<Vec<_>>>()?, merged)?;
-            (0..n_group).map(|i| format!("g{i}")).chain((0..aggregates.len()).map(|i| format!("a{i}"))).collect()
+            let groups = (0..a.group_expr.len()).map(|i| format!("g{i}"));
+            groups.chain((0..aggregates.len()).map(|i| format!("a{i}"))).collect()
         }
     };
-    let scan_schema = builder.schema().clone();
-    let mut exprs = vec![];
-    for (i, (qualifier, field)) in a.schema.iter().enumerate() {
-        let mut e = ident(&outputs[i]);
-        if e.get_type(&scan_schema)? != *field.data_type() {
-            e = e.cast_to(field.data_type(), &scan_schema)?;
-        }
-        exprs.push(e.alias_qualified(qualifier.cloned(), field.name()));
-    }
-    let from_rollup_plan = builder.project(exprs)?.build()?;
+    let exprs = as_schema(outputs.iter().map(ident), builder.schema(), &a.schema)?;
+    builder.project(exprs)?.build()
+}
 
-    let union = LogicalPlan::Union(Union::try_new_with_loose_types(vec![Arc::new(raw), Arc::new(from_rollup_plan)])?);
-    // A union's columns have no qualifier: give them the aggregate's back for the plan above.
-    let names: Vec<Expr> = union
-        .schema()
-        .fields()
-        .iter()
-        .zip(a.schema.iter())
-        .map(|(f, (qualifier, original))| {
-            Expr::Column(Column::new_unqualified(f.name())).alias_qualified(qualifier.cloned(), original.name())
+/// `columns` of `input`, each cast to the type of the field of `schema` at its place, and named
+/// as that field.
+fn as_schema(columns: impl Iterator<Item = Expr>, input: &DFSchema, schema: &DFSchema) -> DfResult<Vec<Expr>> {
+    columns
+        .zip(schema.iter())
+        .map(|(mut e, (qualifier, field))| {
+            if e.get_type(input)? != *field.data_type() {
+                e = e.cast_to(field.data_type(), input)?;
+            }
+            Ok(e.alias_qualified(qualifier.cloned(), field.name()))
         })
-        .collect();
-    Ok(LogicalPlan::Projection(Projection::try_new_with_schema(names, Arc::new(union), a.schema.clone())?))
+        .collect()
 }
 
 /// The rollup's rows in the buckets `from_rollup`, kept by the query's filters and semi-joins on grouping columns.
@@ -755,11 +808,10 @@ fn rewrite(
 fn rollup_rows(
     q: &Query<'_>,
     candidate: &Candidate,
-    from_rollup: &[(i64, i64)],
+    from_rollup: &[Range<i64>],
     tz: Option<&Arc<str>>,
 ) -> DfResult<LogicalPlanBuilder> {
-    let at =
-        |t: i64, tz: &Option<Arc<str>>| Expr::Literal(ScalarValue::TimestampMicrosecond(Some(t), tz.clone()), None);
+    let at = |t: i64, tz: &Option<Arc<str>>| time::timestamp_literal(t, tz.clone());
     let (open_from, open_to) = (FAR.saturating_neg(), FAR);
     let rollup = &candidate.rollup;
     let reference = TableReference::partial(rollup.name().namespace(), rollup.name().name());
@@ -771,9 +823,9 @@ fn rollup_rows(
     let bucket = ident(&candidate.def.bucket);
     let inside = from_rollup
         .iter()
-        .map(|&(lo, hi)| {
-            let from = (lo > open_from).then(|| bucket.clone().gt_eq(at(lo, &bucket_tz)));
-            let to = (hi < open_to).then(|| bucket.clone().lt(at(hi, &bucket_tz)));
+        .map(|r| {
+            let from = (r.start > open_from).then(|| bucket.clone().gt_eq(at(r.start, &bucket_tz)));
+            let to = (r.end < open_to).then(|| bucket.clone().lt(at(r.end, &bucket_tz)));
             match (from, to) {
                 (Some(f), Some(t)) => f.and(t),
                 (f, t) => f.or(t).unwrap_or_else(|| datafusion::prelude::lit(true)),
@@ -804,10 +856,7 @@ fn rollup_rows(
 fn mark_routed(plan: LogicalPlan) -> DfResult<LogicalPlan> {
     transform_rows(plan, &mut |node| {
         let LogicalPlan::TableScan(scan) = &node else { return Ok(Transformed::no(node)) };
-        let provider = source_as_provider(&scan.source)?;
-        let Some(p) = (provider.as_ref() as &dyn Any).downcast_ref::<TimelakeProvider>() else {
-            return Ok(Transformed::no(node));
-        };
+        let Some(p) = TimelakeProvider::of_scan(scan) else { return Ok(Transformed::no(node)) };
         let mut scan = scan.clone();
         scan.source = provider_as_source(Arc::new(p.routed()));
         Ok(Transformed::yes(LogicalPlan::TableScan(scan)))
@@ -830,13 +879,13 @@ mod tests {
 
     #[test]
     fn complement_and_full_buckets() {
-        assert_eq!(complement(&[(10, 20), (30, 40)], 0, 50), vec![(0, 10), (20, 30), (40, 50)]);
-        assert_eq!(complement(&[(0, 60)], 0, 60), vec![]);
-        assert_eq!(complement(&[], 5, 10), vec![(5, 10)]);
+        assert_eq!(complement(&[10..20, 30..40], 0, 50), vec![0..10, 20..30, 40..50]);
+        assert_eq!(complement(std::slice::from_ref(&(0..60)), 0, 60), vec![]);
+        assert_eq!(complement(&[], 5, 10), vec![5..10]);
         // [30, 179] holds the 60-wide buckets at 60 and 120 whole; [30, 178] only the one at 60.
-        assert_eq!(full_buckets(30, 179, 60), Some((60, 180)));
-        assert_eq!(full_buckets(30, 178, 60), Some((60, 120)));
-        assert_eq!(full_buckets(60, 119, 60), Some((60, 120)));
+        assert_eq!(full_buckets(30, 179, 60), Some(60..180));
+        assert_eq!(full_buckets(30, 178, 60), Some(60..120));
+        assert_eq!(full_buckets(60, 119, 60), Some(60..120));
         assert_eq!(full_buckets(61, 119, 60), None);
         assert_eq!(ceil(61, 60), 120);
     }

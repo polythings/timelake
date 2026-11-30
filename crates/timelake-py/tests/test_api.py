@@ -20,7 +20,7 @@ def test_lake_location_is_a_url(lake: timelake.Lake) -> None:
 
 
 def test_lake_repr_shows_location(lake: timelake.Lake) -> None:
-    assert repr(lake) == f"Lake({lake.location!r})".replace("'", '"')
+    assert repr(lake) == f"Lake({lake.location!r})"
 
 
 def test_new_table_is_at_version_one(table: timelake.Table) -> None:
@@ -184,19 +184,8 @@ def test_maintain_compacts_partitions(table: timelake.Table) -> None:
 
 
 def test_maintain_report_has_documented_keys(table: timelake.Table) -> None:
-    assert set(table.maintain()) == {
-        "partitions_compacted",
-        "files_rewritten",
-        "files_written",
-        "rows_rewritten",
-        "duplicates_removed",
-        "partitions_dropped",
-        "snapshots_expired",
-        "objects_deleted",
-        "rollups_refreshed",
-        "rollup_rows",
-        "seconds",
-    }
+    assert set(table.maintain()) == set(timelake.MaintainReport.__annotations__)
+    assert "more_to_compact" in timelake.MaintainReport.__annotations__
 
 
 def as_written_by_timelake_0_2(lake: timelake.Lake, table: timelake.Table) -> timelake.Table:
@@ -301,7 +290,10 @@ def test_info_counts_rows_and_files(table: timelake.Table) -> None:
     table.append(readings())
     table.append(readings(START - dt.timedelta(days=1), minutes=10))
     info = table.info()
-    assert (info["rows"], info["files"]) == (350, 2)
+    assert (info["rows"], info["files"], info["snapshot_count"]) == (350, 2, 2)
+    assert [(p["partition"], p["rows"]) for p in info["partitions"]] == [("2026-01-01", 300), ("2025-12-31", 50)]
+    assert [s["total_records"] for s in info["snapshots"]] == [350, 300]
+    assert info["current_snapshot"] == info["snapshots"][0]["id"]
 
 
 def test_info_of_plain_table_has_no_contract(lake: timelake.Lake) -> None:
@@ -310,22 +302,12 @@ def test_info_of_plain_table_has_no_contract(lake: timelake.Lake) -> None:
 
 
 def test_info_has_documented_keys(table: timelake.Table) -> None:
-    assert set(table.info()) == {
-        "name",
-        "version",
-        "location",
-        "time_column",
-        "ingest_time_column",
-        "series_key",
-        "chunk",
-        "dedup",
-        "rows",
-        "files",
-        "bytes",
-        "snapshots",
-        "manifests",
-        "last_value_index",
-    }
+    table.append(readings())
+    info = table.info()
+    assert set(info) == timelake.TableInfo.__required_keys__
+    assert set(info["schema"][0]) == timelake.ColumnInfo.__required_keys__
+    assert set(info["partitions"][0]) == timelake.PartitionInfo.__required_keys__
+    assert set(info["snapshots"][0]) == timelake.SnapshotInfo.__required_keys__
 
 
 @pytest.mark.network  # DuckDB downloads its iceberg extension on first use
@@ -333,7 +315,7 @@ def test_duckdb_reads_the_table(table: timelake.Table) -> None:
     table.append(readings())
     con = duckdb.connect()
     con.execute("INSTALL iceberg; LOAD iceberg")
-    assert con.sql(f"SELECT count(*) FROM iceberg_scan('{table.location}')").fetchone() == (300,)  # noqa: S608 (the test's own table location)
+    assert con.execute(f"SELECT count(*) FROM iceberg_scan('{table.location}')").fetchone() == (300,)  # noqa: S608 (the test's own table location)
 
 
 def test_rows_sent_twice_count_once_unless_a_session_turns_dedup_off(

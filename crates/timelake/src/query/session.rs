@@ -4,11 +4,11 @@ use std::time::Duration;
 
 use arrow::array::{RecordBatch, StringArray, UInt64Array};
 use arrow::datatypes::{DataType, Field, Schema};
+use datafusion::common::TableReference;
 use datafusion::execution::SessionStateBuilder;
 use datafusion::functions_window::expr_fn::row_number;
-use datafusion::logical_expr::ExprFunctionExt;
+use datafusion::logical_expr::{AggregateUDF, ExprFunctionExt};
 use datafusion::prelude::{DataFrame, SessionConfig, SessionContext, ident, lit};
-use datafusion::sql::TableReference;
 use datafusion::sql::sqlparser::dialect::dialect_from_str;
 
 use super::CATALOG;
@@ -17,13 +17,14 @@ use super::provider::TimelakeProvider;
 use super::rewrite::LatestRewrite;
 use super::rollup::{definition_of, refresh_session, rollup_frame};
 use super::route::{RollupRewrite, RouteMap, prepare};
-use super::settings::SessionSettings;
-use super::statement::{self, RollupStatement, Statement};
+use super::settings::{SessionSettings, VERSION_CHECK_INTERVAL};
+use super::statement::{self, Options, RollupStatement, Statement, only};
 use crate::error::{Error, Result};
 use crate::lake::Lake;
-use crate::name::{DEFAULT_NAMESPACE, TableName};
 use crate::rollup::{Definition, RollupRefresh};
 use crate::{Chunk, TableOptions, parse_duration, property};
+use crate::{DEFAULT_NAMESPACE, TableName};
+use timelake_format::rollup::FunctionFamily;
 
 /// Name of the helper column of [`Session::latest`]'s fallback query.
 const ROW_NUMBER: &str = "__timelake_row_number";
@@ -64,28 +65,7 @@ impl Session {
     /// A session with a custom DataFusion configuration. Its default schema, if set, is the
     /// namespace unqualified table names resolve in.
     pub fn with_config(lake: Lake, config: SessionConfig) -> Self {
-        let namespace = match config.options().catalog.default_schema.as_str() {
-            "public" => DEFAULT_NAMESPACE.to_string(),
-            s => s.to_string(),
-        };
-        // Raise the default (one partition per core) on remote storage, unless the caller changed it.
-        let cores = std::thread::available_parallelism().map_or(8, std::num::NonZero::get);
-        let config = if lake.storage().is_remote() && config.target_partitions() == cores {
-            config.with_target_partitions((cores * REMOTE_PARTITIONS_PER_CORE).max(MIN_REMOTE_PARTITIONS))
-        } else {
-            config
-        };
-        let config = if config.options().extensions.get::<SessionSettings>().is_some() {
-            config
-        } else {
-            config.with_option_extension(SessionSettings::default())
-        };
-        // Rollup routing unions a raw table's rows with a rollup's, whose columns carry other Iceberg
-        // field ids: DataFusion's logical union drops metadata its inputs disagree on, the physical
-        // union merges it, and its check of an aggregate's input schema rejects the difference.
-        let mut config = config;
-        config.options_mut().execution.skip_physical_aggregate_schema_check = true;
-        let config = config.with_information_schema(true).with_default_catalog_and_schema(CATALOG, namespace);
+        let config = session_config(&lake, config);
         let routes = RouteMap::default();
         let state = SessionStateBuilder::new()
             .with_config(config)
@@ -95,48 +75,15 @@ impl Session {
             .with_optimizer_rule(Arc::new(super::series_order::SeriesOrder))
             .with_optimizer_rule(Arc::new(RollupRewrite { routes: routes.clone() }))
             .with_optimizer_rule(Arc::new(super::shared_state::SharedState))
-            .with_optimizer_rule(Arc::new(super::asof::AsofRule))
+            .with_optimizer_rule(Arc::new(super::asof::AsofFilterPushdown))
+            .with_analyzer_rule(Arc::new(super::asof::AsofRule))
             .with_query_planner(Arc::new(Planner))
             .build();
         let ctx = SessionContext::new_with_state(state);
         ctx.register_object_store(lake.storage().url(), lake.storage().object_store());
         let catalog = Arc::new(LakeCatalog::new(lake.clone()));
         ctx.register_catalog(CATALOG, catalog.clone());
-        // time_bucket(width, ts [, origin]) is the name time-series users know for date_bin.
-        let time_bucket = datafusion::functions::datetime::date_bin().as_ref().clone().with_aliases(["time_bucket"]);
-        ctx.register_udf(time_bucket);
-        ctx.register_udf(super::asof::marker_udf());
-        ctx.register_udaf(super::m4::m4_udaf());
-        ctx.register_udaf(super::ohlc::udaf());
-        ctx.register_udaf(super::lttb::udaf());
-        ctx.register_udaf(super::histogram::udaf());
-        for f in super::selection::udafs().into_iter().chain(super::moments::udafs()).chain(super::quantile::udafs()) {
-            ctx.register_udaf(f);
-        }
-        // pandas' names for DataFusion's sample standard deviation and covariance.
-        ctx.register_udaf(
-            datafusion::functions_aggregate::stddev::stddev_udaf().as_ref().clone().with_aliases(["std"]),
-        );
-        ctx.register_udaf(
-            datafusion::functions_aggregate::covariance::covar_samp_udaf().as_ref().clone().with_aliases(["cov"]),
-        );
-        ctx.register_udtf("time_buckets", Arc::new(super::gapfill::TimeBuckets));
-        for f in super::gapfill::window_udfs()
-            .into_iter()
-            .chain(super::changes::window_udfs())
-            .chain(super::rolling::window_udfs())
-        {
-            ctx.register_udwf(f);
-        }
-        for output in super::signal::Output::ALL {
-            ctx.register_udaf(super::signal::udaf(output));
-        }
-        for output in super::gaps::Output::ALL {
-            ctx.register_udaf(super::gaps::udaf(output));
-        }
-        for output in super::flatline::Output::ALL {
-            ctx.register_udaf(super::flatline::udaf(output));
-        }
+        register_functions(&ctx);
         Self { lake, ctx, catalog, routes }
     }
 
@@ -152,11 +99,8 @@ impl Session {
 
     /// Plans one SQL statement.
     pub async fn sql(&self, sql: &str) -> Result<DataFrame> {
-        let mut statements = self.parse(sql)?;
-        match (statements.pop(), statements.is_empty()) {
-            (Some(statement), true) => self.execute(statement).await,
-            _ => Err(Error::invalid("expected one SQL statement")),
-        }
+        let statement = only(self.parse(sql)?).ok_or_else(|| Error::invalid("expected one SQL statement"))?;
+        self.execute(statement).await
     }
 
     /// Splits SQL text into statements (so a `;` inside a string literal or comment doesn't
@@ -166,7 +110,7 @@ impl Session {
         let options = &state.config().options().sql_parser;
         let dialect = dialect_from_str(options.dialect)
             .ok_or_else(|| Error::config(format!("unsupported SQL dialect {}", options.dialect)))?;
-        statement::parse(sql, dialect.as_ref(), options.recursion_limit)
+        statement::parse(sql, dialect.as_ref(), options.recursion_limit.get())
     }
 
     /// Plans one parsed statement. Statements about rollups run here and return a summary.
@@ -184,7 +128,8 @@ impl Session {
         // query references concurrently first, so planning finds them all in cache.
         if let Ok(references) = state.resolve_table_references(&statement) {
             // DataFusion lists namespaces and tables synchronously; list them up front instead.
-            if references.iter().any(|r| r.schema() == Some(INFORMATION_SCHEMA)) {
+            let create = matches!(statement, datafusion::sql::parser::Statement::CreateExternalTable(_));
+            if create || references.iter().any(|r| r.schema() == Some(INFORMATION_SCHEMA)) {
                 self.catalog.refresh_listing().await?;
             }
             let default_namespace = &state.config().options().catalog.default_schema;
@@ -196,7 +141,8 @@ impl Session {
             let interval = self.version_check_interval();
             self.catalog.set_interval(interval);
             futures::future::join_all(names.iter().map(|n| self.prefetch(n, interval))).await;
-            futures::future::join_all(names.iter().map(|n| prepare(&self.lake, n, interval, &self.routes, None))).await;
+            let options = state.config().options();
+            futures::future::join_all(names.iter().map(|n| prepare(&self.lake, n, options, &self.routes, None))).await;
         }
         let plan = state.statement_to_plan(statement).await?;
         Ok(self.ctx.execute_logical_plan(plan).await?)
@@ -245,13 +191,12 @@ impl Session {
     }
 
     /// Creates rollup `name` defined by `query` and computes it. Returns the rows written.
-    async fn create_rollup(&self, name: &TableName, query: &str, options: Vec<(String, String)>) -> Result<u64> {
+    async fn create_rollup(&self, name: &TableName, query: &str, options: Options) -> Result<u64> {
         // Plan the definition as written, not routed to another rollup.
         let mut config = self.ctx.copied_config();
         config.options_mut().set("timelake.rollup_routing", "false")?;
         let planner = Session::with_config(self.lake.clone(), config);
-        let mut statements = planner.parse(query)?;
-        let (Some(Statement::Sql(select)), true) = (statements.pop(), statements.is_empty()) else {
+        let Some(Statement::Sql(select)) = only(planner.parse(query)?) else {
             return Err(Error::invalid(format!("rollup {name}: AS must be followed by one SELECT")));
         };
         let plan = planner.execute_sql(*select).await?.into_optimized_plan()?;
@@ -263,18 +208,19 @@ impl Session {
         crate::rollup::create(&raw, name, &def, &schema, rollup_options(&def, options)?).await
     }
 
-    /// A table name, in the session's default namespace when it has none.
-    fn table_name(&self, name: &str) -> Result<TableName> {
-        match name.split_once('.') {
-            Some((namespace, table)) => TableName::new(namespace, table),
-            None => TableName::new(&self.ctx.state().config().options().catalog.default_schema, name),
+    /// A table of the lake, in the session's default namespace when `name` has none.
+    fn table_name(&self, name: &TableReference) -> Result<TableName> {
+        if name.catalog().is_some_and(|c| c != CATALOG) {
+            return Err(Error::invalid(format!("{name} isn't in the lake's catalog, {CATALOG}")));
         }
+        let state = self.ctx.state();
+        let namespace = name.schema().unwrap_or(&state.config().options().catalog.default_schema);
+        Ok(TableName::new(namespace, name.table())?)
     }
 
     /// The session's `version-check-interval`, if it sets one.
     fn version_check_interval(&self) -> Option<Duration> {
-        let state = self.ctx.state();
-        state.config().options().extensions.get::<SessionSettings>()?.duration(property::VERSION_CHECK_INTERVAL)
+        VERSION_CHECK_INTERVAL.session(self.ctx.state().config().options())
     }
 
     /// Loads a table's metadata, file list and last-value index into the lake's caches: the
@@ -321,14 +267,89 @@ impl Session {
     }
 }
 
+/// The smallest scan DataFusion splits into byte ranges by default, and the smallest Timelake splits.
+const DATAFUSION_FILE_MIN_SIZE: usize = 1024 * 1024;
+const FILE_MIN_SIZE: usize = 10 * 1024 * 1024;
+
+/// `config` with what a Timelake session needs: its settings, the lake's catalog with the default
+/// schema as the namespace of unqualified names, more partitions on remote storage, and larger
+/// scans before files are split.
+fn session_config(lake: &Lake, config: SessionConfig) -> SessionConfig {
+    let namespace = match config.options().catalog.default_schema.as_str() {
+        "public" => DEFAULT_NAMESPACE.to_string(),
+        s => s.to_string(),
+    };
+    // Raise the default (one partition per core) on remote storage, unless the caller changed it.
+    let cores = std::thread::available_parallelism().map_or(8, std::num::NonZero::get);
+    let config = if lake.storage().is_remote() && config.target_partitions() == cores {
+        config.with_target_partitions((cores * REMOTE_PARTITIONS_PER_CORE).max(MIN_REMOTE_PARTITIONS))
+    } else {
+        config
+    };
+    let mut config = if config.options().extensions.get::<SessionSettings>().is_some() {
+        config
+    } else {
+        config.with_option_extension(SessionSettings::default())
+    };
+    // Rollup routing unions a raw table's rows with a rollup's, whose columns carry other Iceberg
+    // field ids: DataFusion's logical union drops metadata its inputs disagree on, the physical
+    // union merges it, and its check of an aggregate's input schema rejects the difference.
+    config.options_mut().execution.skip_physical_aggregate_schema_check = true;
+    // Split files into byte ranges from 10 MiB of a scan on, as DataFusion did before 55 (now 1 MiB), unless the
+    // caller changed it: a Timelake file holds few row groups, a range without one reads nothing, and a smaller scan
+    // runs on more cores with its batches spread after it.
+    let optimizer = &mut config.options_mut().optimizer;
+    if optimizer.repartition_file_min_size == DATAFUSION_FILE_MIN_SIZE {
+        optimizer.repartition_file_min_size = FILE_MIN_SIZE;
+    }
+    config.with_information_schema(true).with_default_catalog_and_schema(CATALOG, namespace)
+}
+
+/// Registers Timelake's SQL functions with `ctx`.
+fn register_functions(ctx: &SessionContext) {
+    // time_bucket(width, ts [, origin]) is the name time-series users know for date_bin.
+    let time_bucket = datafusion::functions::datetime::date_bin().as_ref().clone().with_aliases(["time_bucket"]);
+    ctx.register_udf(time_bucket);
+    ctx.register_udf(super::asof::marker_udf());
+    ctx.register_udaf(super::m4::m4_udaf());
+    ctx.register_udaf(super::ohlc::udaf());
+    ctx.register_udaf(super::lttb::udaf());
+    ctx.register_udaf(super::histogram::udaf());
+    for f in super::selection::udafs().into_iter().chain(super::moments::udafs()).chain(super::quantile::udafs()) {
+        ctx.register_udaf(f);
+    }
+    // pandas' names for DataFusion's sample standard deviation and covariance.
+    ctx.register_udaf(datafusion::functions_aggregate::stddev::stddev_udaf().as_ref().clone().with_aliases(["std"]));
+    ctx.register_udaf(
+        datafusion::functions_aggregate::covariance::covar_samp_udaf().as_ref().clone().with_aliases(["cov"]),
+    );
+    ctx.register_udtf("time_buckets", Arc::new(super::gapfill::TimeBuckets));
+    for f in super::gapfill::window_udfs()
+        .into_iter()
+        .chain(super::changes::window_udfs())
+        .chain(super::rolling::window_udfs())
+    {
+        ctx.register_udwf(f);
+    }
+    register_family(ctx, super::signal::udaf);
+    register_family(ctx, super::gaps::udaf);
+    register_family(ctx, super::flatline::udaf);
+}
+
+/// Registers an aggregate for each function of family `F`, made by `udaf`.
+fn register_family<F: FunctionFamily>(ctx: &SessionContext, udaf: fn(F) -> AggregateUDF) {
+    for &f in F::ALL {
+        ctx.register_udaf(udaf(f));
+    }
+}
+
 /// The rollup table's options: bucket and keys from the definition, dedup on, no insertion time,
 /// and the `WITH` options (`chunk_interval`, `retention`, `refresh_interval`, or any table setting).
-fn rollup_options(def: &Definition, options: Vec<(String, String)>) -> Result<TableOptions> {
-    const HOUR_MICROS: i64 = 3_600_000_000;
+fn rollup_options(def: &Definition, options: Options) -> Result<TableOptions> {
     let mut opts = TableOptions {
         time_column: Some(def.bucket.clone()),
         series_key: def.keys.clone(),
-        chunk: Some(if def.width < HOUR_MICROS { Chunk::Day } else { Chunk::Month }),
+        chunk: Some(if def.width < super::time::HOUR_MICROS { Chunk::Day } else { Chunk::Month }),
         dedup: Some(true),
         ingest_time: Some(false),
         ..Default::default()
@@ -351,6 +372,24 @@ fn rollup_options(def: &Definition, options: Vec<(String, String)>) -> Result<Ta
 impl fmt::Debug for Session {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Session").field("lake", &self.lake).finish_non_exhaustive()
+    }
+}
+
+/// DataFusion's physical planner, with Timelake's own nodes (the ASOF join).
+#[derive(Debug)]
+struct Planner;
+
+#[async_trait::async_trait]
+impl datafusion::execution::context::QueryPlanner for Planner {
+    async fn create_physical_plan(
+        &self,
+        logical_plan: &datafusion::logical_expr::LogicalPlan,
+        session: &dyn datafusion::catalog::Session,
+    ) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
+        use datafusion::physical_planner::{DefaultPhysicalPlanner, PhysicalPlanner};
+        DefaultPhysicalPlanner::with_extension_planners(vec![Arc::new(super::asof::AsofPlanner)])
+            .create_physical_plan(logical_plan, session)
+            .await
     }
 }
 
@@ -401,6 +440,44 @@ mod tests {
         assert_eq!(values.values(), &[2.0, 4.0]);
     }
 
+    /// With rollup routing off, a query doesn't look up the table's rollups.
+    #[tokio::test]
+    async fn no_routes_are_prepared_with_routing_off() {
+        let (lake, _store) = faulty_lake();
+        let t = lake.create_table("iot.r", &crate::testing::schema(), crate::testing::opts()).await.unwrap();
+        t.append(&[crate::testing::batch(&[(T0, 1, 1.0)])], crate::AppendOptions::default()).await.unwrap();
+        let s = Session::new(lake);
+        let create = "CREATE MATERIALIZED ROLLUP iot.r_1h AS SELECT device, time_bucket(INTERVAL '1 hour', time) AS \
+                      bucket, count(value) AS n FROM iot.r GROUP BY device, bucket";
+        s.sql(create).await.unwrap().collect().await.unwrap();
+        let query = "SELECT device, time_bucket(INTERVAL '1 hour', time) AS b, count(value) FROM iot.r GROUP BY 1, 2";
+        let prepared = || s.routes.read().unwrap().contains_key(&"iot.r".parse::<TableName>().unwrap());
+        s.sql("SET timelake.rollup_routing = false").await.unwrap();
+        s.sql(query).await.unwrap().collect().await.unwrap();
+        assert!(!prepared());
+        s.sql("SET timelake.rollup_routing = true").await.unwrap();
+        s.sql(query).await.unwrap().collect().await.unwrap();
+        assert!(prepared());
+    }
+
+    /// Scans are split into byte ranges from 10 MiB on, unless the caller chose otherwise.
+    #[tokio::test]
+    async fn files_split_from_ten_mib_unless_set() {
+        let min_size = |s: &Session| s.context().state().config().options().optimizer.repartition_file_min_size;
+        assert_eq!(min_size(&Session::new(faulty_lake().0)), FILE_MIN_SIZE);
+        let mut config = Session::config();
+        config.options_mut().optimizer.repartition_file_min_size = 4096;
+        assert_eq!(min_size(&Session::with_config(faulty_lake().0, config)), 4096);
+    }
+
+    /// Planning can run on a multi-threaded runtime (the Python package's does), DDL included.
+    #[tokio::test]
+    async fn sql_future_is_send() {
+        fn assert_send<T: Send>(_: &T) {}
+        let s = Session::new(faulty_lake().0);
+        assert_send(&s.sql("DROP MATERIALIZED ROLLUP iot.r_1h"));
+    }
+
     #[tokio::test]
     async fn parse_splits_statements_outside_literals() {
         let (lake, _store) = faulty_lake();
@@ -408,23 +485,5 @@ mod tests {
         let statements = s.parse("SELECT 'a;b'; -- c;d\nSELECT 2;;").unwrap();
         assert_eq!(statements.len(), 2);
         assert!(s.parse("SELECT 'unterminated").is_err());
-    }
-}
-
-/// DataFusion's physical planner, with Timelake's own nodes (the ASOF join).
-#[derive(Debug)]
-struct Planner;
-
-#[async_trait::async_trait]
-impl datafusion::execution::context::QueryPlanner for Planner {
-    async fn create_physical_plan(
-        &self,
-        logical_plan: &datafusion::logical_expr::LogicalPlan,
-        session_state: &datafusion::execution::SessionState,
-    ) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
-        use datafusion::physical_planner::{DefaultPhysicalPlanner, PhysicalPlanner};
-        DefaultPhysicalPlanner::with_extension_planners(vec![Arc::new(super::asof::AsofPlanner)])
-            .create_physical_plan(logical_plan, session_state)
-            .await
     }
 }

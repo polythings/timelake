@@ -2,8 +2,8 @@
 
 Each client is its own process, like a dashboard backend; it opens the system's own reader once and loops over the
 queries (starting at a different one per client) for a fixed time. The clients start querying together, once every
-one has opened its reader, so they overlap for the whole time. Reported: queries per second over all clients, latency
-percentiles, and errors.
+one has opened its reader, so they overlap for the whole time. Reported: queries per second over all clients (the
+queries that finished within the time), latency percentiles (of every query), and errors.
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from timebench.worker import command
+from timebench.worker import command, failure, job_for
 
 if TYPE_CHECKING:
     from timebench.results import ConcurrencyRecord
@@ -37,17 +37,9 @@ def dashboards(
     ``queries`` are the dashboard's queries (``name``, ``sql``) in the system's own reader's SQL.
     """
     reader = type(system).readers[0]
-    place = system.place
-    job = {
-        "mode": "client",
-        "system": system.name,
-        "reader": reader,
-        "target": place.target.name,
-        "dataset": place.dataset,
-        "tuning": place.tuning,
-        "queries": queries,
-        "seconds": seconds,
-    }
+    job = job_for(system, reader)
+    job.update(mode="client", queries=queries, seconds=seconds)
+    env = system.place.config.environ()
     procs = [
         subprocess.Popen(
             command({**job, "offset": i}),
@@ -55,18 +47,20 @@ def dashboards(
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
+            env=env,
         )
         for i in range(clients)
     ]
     ready = opened(procs, SETUP_GRACE_S)
     start_at = time.time() + START_DELAY_S
     latencies: list[float] = []
+    finished = 0  # queries that finished within the seconds
     errors: list[str] = []
     for proc, is_ready in zip(procs, ready, strict=True):
         if not is_ready:
             proc.kill()  # if it's still opening its reader
             _, stderr = proc.communicate()
-            errors.append((stderr.strip().splitlines() or ["client didn't open its reader in time"])[-1][:200])
+            errors.append((failure(stderr) if stderr.strip() else "client didn't open its reader in time")[:200])
             continue
         if proc.stdin:
             proc.stdin.write(f"{start_at}\n")
@@ -82,10 +76,11 @@ def dashboards(
             errors.append("client timed out")
             continue
         if proc.returncode != 0:
-            errors.append((stderr.strip().splitlines() or ["?"])[-1][:200])
+            errors.append(failure(stderr)[:200])
             continue
         out = json.loads(stdout.strip().splitlines()[-1])
         latencies += [t for _, t in out["latencies"]]
+        finished += out["finished"]
         errors += out["errors"]
     record: ConcurrencyRecord = {
         "kind": "concurrency",
@@ -94,8 +89,8 @@ def dashboards(
         "checkpoint": checkpoint,
         "clients": clients,
         "seconds": seconds,
-        "queries": len(latencies),
-        "qps": round(len(latencies) / seconds, 2),
+        "queries": finished,
+        "qps": round(finished / seconds, 2),
         "errors": len(errors),
     }
     if latencies:

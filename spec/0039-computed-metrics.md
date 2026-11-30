@@ -3,15 +3,14 @@ number: 39
 title: Computed metrics
 area: Services
 status: planned
-updated: 2026-10-13
+updated: 2026-11-30
 versions: []
 related: [27, 37, 38]
-issues: [114]
 ---
 
 # 39. Computed metrics
 
-**Planned** · updated 2026-10-13 · milestone: [Apps and dashboards](milestones/apps.md)
+**Planned** · updated 2026-11-30 · milestone: [Apps and dashboards](milestones/apps.md)
 · related: [spec 27](0027-rollups.md), [spec 37](0037-data-to-events.md), [spec 38](0038-read-models.md)
 
 ## Summary
@@ -35,6 +34,7 @@ Let users define a Python function and the result it produces, for example a com
 
 ## Open questions and issues
 
+None open.
 
 ## History
 

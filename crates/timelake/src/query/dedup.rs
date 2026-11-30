@@ -17,6 +17,7 @@ use arrow::compute::kernels::cmp::not_distinct;
 use arrow::compute::{and, concat_batches, filter_record_batch};
 use arrow::datatypes::SchemaRef;
 use datafusion::common::Statistics;
+use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::config::ConfigOptions;
 use datafusion::error::Result as DfResult;
 use datafusion::execution::TaskContext;
@@ -24,16 +25,17 @@ use datafusion::logical_expr::utils::split_conjunction;
 use datafusion::logical_expr::{Expr, Operator};
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::{EquivalenceProperties, LexOrdering, OrderingRequirements, PhysicalExpr};
+use datafusion::physical_plan::execution_plan::apply_expression_roots;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::filter_pushdown::{ChildFilterDescription, FilterDescription, FilterPushdownPhase};
 use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
-    DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties, SendableRecordBatchStream,
+    ChildStats, DisplayAs, DisplayFormatType, ExecutionPlan, Partitioning, PlanProperties, SendableRecordBatchStream,
+    StatisticsArgs,
 };
 use futures::StreamExt;
-use iceberg::spec::{Datum, PrimitiveLiteral};
 
 use super::stats::field_id;
 use crate::table::LiveEntry;
@@ -78,15 +80,10 @@ pub(super) fn overlapping_groups(schema: &SchemaRef, keys: &[usize], files: &[Li
     groups.into_values().filter(|g| g.len() > 1).collect()
 }
 
-/// The file's time bounds in the column's unit (unbounded where the manifest has none).
+/// The file's time bounds (unbounded where the manifest has none).
 fn time_span(f: &LiveEntry, id: Option<i32>) -> (i64, i64) {
-    let bound = |b: Option<&Datum>| match b.map(Datum::literal) {
-        Some(PrimitiveLiteral::Long(v)) => Some(*v),
-        _ => None,
-    };
-    let Some(id) = id else { return (i64::MIN, i64::MAX) };
-    let df = &f.data_file;
-    (bound(df.lower_bounds().get(&id)).unwrap_or(i64::MIN), bound(df.upper_bounds().get(&id)).unwrap_or(i64::MAX))
+    let (lo, hi) = id.map_or((None, None), |id| f.time_bounds(id));
+    (lo.unwrap_or(i64::MIN), hi.unwrap_or(i64::MAX))
 }
 
 /// Whether two files' bounds on a column overlap (or can't be compared).
@@ -143,6 +140,24 @@ pub(super) enum Keep {
     All,
 }
 
+/// How [`DedupExec`] splits rows into slices, its output partitions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Split {
+    /// How many slices.
+    pub slices: usize,
+    /// What the hash that picks a row's slice is of.
+    pub by: SplitBy,
+}
+
+/// What [`DedupExec`] hashes to pick a row's slice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SplitBy {
+    /// The series: each series whole in one slice, sorted by time.
+    Series,
+    /// The whole key, series and time: every core busy when a query reads few series.
+    Key,
+}
+
 /// Keeps the newest write of each key. Its input is sorted by the key and the commit rank (each
 /// partition on its own); it splits the rows into `slices` by a hash of the series (of the key,
 /// without a series), so every copy of a key lands in the same slice, merges each slice in order
@@ -158,35 +173,44 @@ pub(super) struct DedupExec {
     /// Key column indices in the input schema.
     keys: Vec<usize>,
     ordering: LexOrdering,
-    by_series: bool,
+    split_by: SplitBy,
     keep: Keep,
     properties: Arc<PlanProperties>,
     metrics: ExecutionPlanMetricsSet,
 }
 
 impl DedupExec {
-    /// `ordering` is the input's sort order, the key columns `keys` first; `slices` the number of
-    /// output partitions, split by a hash of the series (`by_series`) or of the whole key.
+    /// `ordering` is the input's sort order, the key columns `keys` first.
     pub(super) fn try_new(
         input: Arc<dyn ExecutionPlan>,
         keys: Vec<usize>,
         ordering: LexOrdering,
-        slices: usize,
-        by_series: bool,
+        split: Split,
         keep: Keep,
     ) -> DfResult<Self> {
         let schema = input.schema();
         // Copies share the series, so splitting by it alone is enough, and leaves each series whole
         // in one slice, sorted by time: what windows and groups by series need downstream. When a
         // query reads only a few series, splitting by the whole key keeps every core busy.
-        let by = if by_series && keys.len() > 1 { &keys[..keys.len() - 1] } else { &keys[..] };
+        let by = if split.by == SplitBy::Series && keys.len() > 1 { &keys[..keys.len() - 1] } else { &keys[..] };
         let hash = by.iter().map(|&k| Arc::new(Column::new(schema.field(k).name(), k)) as Arc<dyn PhysicalExpr>);
-        let partitioning = Partitioning::Hash(hash.collect(), slices.max(1));
-        let split = Arc::new(RepartitionExec::try_new(input.clone(), partitioning.clone())?.with_preserve_order());
+        let partitioning = Partitioning::Hash(hash.collect(), split.slices.max(1));
+        let repartition =
+            Arc::new(RepartitionExec::try_new(input.clone(), partitioning.clone())?.with_preserve_order());
         let eq = EquivalenceProperties::new_with_orderings(schema, [ordering.clone()]);
         let properties =
             Arc::new(PlanProperties::new(eq, partitioning, EmissionType::Incremental, Boundedness::Bounded));
-        Ok(Self { input, split, keys, ordering, by_series, keep, properties, metrics: ExecutionPlanMetricsSet::new() })
+        let split_by = split.by;
+        Ok(Self {
+            input,
+            split: repartition,
+            keys,
+            ordering,
+            split_by,
+            keep,
+            properties,
+            metrics: ExecutionPlanMetricsSet::new(),
+        })
     }
 }
 
@@ -233,9 +257,16 @@ impl ExecutionPlan for DedupExec {
         self: Arc<Self>,
         mut children: Vec<Arc<dyn ExecutionPlan>>,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
-        let slices = self.properties.output_partitioning().partition_count();
-        let (keys, ordering, by_series, keep) = (self.keys.clone(), self.ordering.clone(), self.by_series, self.keep);
-        Ok(Arc::new(Self::try_new(children.swap_remove(0), keys, ordering, slices, by_series, keep)?))
+        let split = Split { slices: self.properties.output_partitioning().partition_count(), by: self.split_by };
+        let (keys, ordering, keep) = (self.keys.clone(), self.ordering.clone(), self.keep);
+        Ok(Arc::new(Self::try_new(children.swap_remove(0), keys, ordering, split, keep)?))
+    }
+
+    fn apply_expressions(
+        &self,
+        f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DfResult<TreeNodeRecursion>,
+    ) -> DfResult<TreeNodeRecursion> {
+        apply_expression_roots(self.ordering.iter().map(|sort| &sort.expr), f)
     }
 
     fn execute(&self, partition: usize, context: Arc<TaskContext>) -> DfResult<SendableRecordBatchStream> {
@@ -280,9 +311,17 @@ impl ExecutionPlan for DedupExec {
         Ok(FilterDescription::new().with_child(child))
     }
 
-    fn partition_statistics(&self, partition: Option<usize>) -> DfResult<Arc<Statistics>> {
+    fn child_stats_requests(&self, partition: Option<usize>) -> Vec<ChildStats> {
+        vec![ChildStats::At(partition)]
+    }
+
+    fn statistics_from_inputs(
+        &self,
+        input_stats: &[Arc<Statistics>],
+        _args: &StatisticsArgs,
+    ) -> DfResult<Arc<Statistics>> {
         // Fewer rows than the input: the counts are an upper bound.
-        Ok(Arc::new(Arc::unwrap_or_clone(self.input.partition_statistics(partition)?).to_inexact()))
+        Ok(Arc::new(Statistics::clone(&input_stats[0]).to_inexact()))
     }
 }
 
@@ -441,9 +480,10 @@ mod tests {
 
         let (lake, _store) = faulty_lake();
         let t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
-        let day = crate::write::sort_and_split(&t, &[rows(&[(T0, 1, 0.0)])]).unwrap()[0].0;
+        let day =
+            timelake_format::rows::sort_and_split(&t.schema(), t.contract(), &[rows(&[(T0, 1, 0.0)])], 0).unwrap()[0].0;
         let t = append_unsorted(&t, day, rows(&[(T0 + 5, 2, 1.0), (T0, 1, 2.0), (T0 + 5, 2, 3.0)])).await;
-        let later = T0 + 2 * 86_400_000_000;
+        let later = T0 + 2 * crate::query::time::DAY_MICROS;
         t.append(&[rows(&[(later, 1, 4.0)])], crate::append::AppendOptions::default()).await.unwrap();
         let session = crate::Session::new(lake.clone());
         let sql = "SELECT device, value FROM iot.r ORDER BY time, device";

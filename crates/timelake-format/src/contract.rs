@@ -10,11 +10,15 @@ use std::time::Duration;
 
 use chrono::Datelike;
 
+use crate::value::{AutoBool, Choice, Compression, CompressionError, FloatEncoding, ReadDedupStrategy, SeriesOrder};
 use crate::{FORMAT_VERSION, FormatError, FormatVersion, Result, property};
 
 const HOUR_MICROS: i64 = 3_600_000_000;
 const DAY_MICROS: i64 = 24 * HOUR_MICROS;
 const DAY_SECS: u64 = 86_400;
+
+/// `timelake.head-format` value that turns the head off.
+pub const NO_HEAD: &str = "none";
 
 /// Time partition granularity: how much time one partition covers.
 ///
@@ -37,6 +41,21 @@ impl Chunk {
             Self::Day => "day",
             Self::Month => "month",
         }
+    }
+
+    /// The Iceberg partition transform that partitions by this chunk (`hour`, `day` or `month`).
+    pub fn transform_name(self) -> &'static str {
+        match self {
+            Self::Hour => "hour",
+            Self::Day => "day",
+            Self::Month => "month",
+        }
+    }
+
+    /// The chunk an Iceberg partition transform partitions by; `None` for transforms other than
+    /// `hour`, `day` and `month`.
+    pub fn from_transform(transform: &str) -> Option<Self> {
+        [Self::Hour, Self::Day, Self::Month].into_iter().find(|c| c.transform_name() == transform)
     }
 
     /// Iceberg transform value (hours/days/months since the epoch) of a timestamp in microseconds.
@@ -90,22 +109,43 @@ impl Chunk {
     }
 }
 
+impl Choice for Chunk {
+    const ALL: &'static [Self] = &[Self::Hour, Self::Day, Self::Month];
+
+    fn name(self) -> &'static str {
+        self.as_str()
+    }
+
+    fn aliases(self) -> &'static [&'static str] {
+        match self {
+            Self::Hour => &["1h", "1 hour"],
+            Self::Day => &["1d", "1 day", "24h"],
+            Self::Month => &["1 month"],
+        }
+    }
+}
+
 impl FromStr for Chunk {
     type Err = FormatError;
 
     fn from_str(s: &str) -> Result<Self> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "hour" | "1h" | "1 hour" => Ok(Self::Hour),
-            "day" | "1d" | "1 day" | "24h" => Ok(Self::Day),
-            "month" | "1 month" => Ok(Self::Month),
-            other => Err(FormatError::new(format!("chunk interval must be hour, day or month, got {other:?}"))),
-        }
+        crate::value::find(s).ok_or_else(|| {
+            let names = crate::value::describe::<Self>();
+            FormatError::new(format!("chunk interval must be {names}, got {:?}", s.trim().to_ascii_lowercase()))
+        })
     }
 }
 
 impl fmt::Display for Chunk {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
+    }
+}
+
+/// As its name (`day`).
+impl serde::Serialize for Chunk {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
     }
 }
 
@@ -163,20 +203,20 @@ pub struct Contract {
     pub compact_cold_after: Option<Duration>,
     /// The Timelake reader removes copies of a `(series…, time)` when reading.
     pub read_dedup: bool,
-    /// How the Timelake reader removes copies: `merge` or `keys-first`.
-    pub read_dedup_strategy: String,
-    /// Whether the Timelake reader filters rows while decoding Parquet: `auto`, `true` or `false`.
-    pub filter_pushdown: String,
+    /// How the Timelake reader removes copies.
+    pub read_dedup_strategy: ReadDedupStrategy,
+    /// Whether the Timelake reader filters rows while decoding Parquet.
+    pub filter_pushdown: AutoBool,
     /// The Timelake reader prunes row groups and pages with `IN` lists of more than 20 values.
     pub in_list_pruning: bool,
     /// `ORDER BY time DESC LIMIT k` reads time partitions newest first and stops early.
     pub newest_first: bool,
-    /// How the signal aggregates get readings in time order: `auto`, `segments` or `merge`.
-    pub series_order: String,
-    /// Whether windows over each series in time order read it merged in order: `auto`, `true` or `false`.
-    pub window_series_order: String,
-    /// Format of the head object, or `none` to not write one.
-    pub head_format: String,
+    /// How the signal aggregates get readings in time order.
+    pub series_order: SeriesOrder,
+    /// Whether windows over each series in time order read it merged in order.
+    pub window_series_order: AutoBool,
+    /// The codec of the head object, lowercase; `None` (`none`) to not write one.
+    pub head_format: Option<String>,
     /// Bytes the head may spend on optional sections (the last-value index).
     pub head_inline_bytes: u64,
     /// The table format version (see [`crate::FORMAT_VERSION`]).
@@ -195,12 +235,11 @@ pub struct Contract {
     pub version_check_interval: Duration,
     /// Rows per Parquet data page in the files written (`None`: the writer's default).
     pub data_page_rows: Option<usize>,
-    /// How data files encode float columns: `dictionary` or `byte-stream-split`.
-    pub float_encoding: String,
-    /// Iceberg's `write.parquet.compression-codec` (`zstd` when unset), lowercase.
-    pub compression_codec: String,
-    /// Iceberg's `write.parquet.compression-level`, for codecs with levels.
-    pub compression_level: Option<i32>,
+    /// How data files encode float columns.
+    pub float_encoding: FloatEncoding,
+    /// Iceberg's `write.parquet.compression-codec` and `-level` (ZSTD 3 when unset). Iceberg's own
+    /// properties, which other engines set too: an invalid one fails writes, never reads.
+    pub compression: std::result::Result<Compression, CompressionError>,
 }
 
 impl Contract {
@@ -227,26 +266,25 @@ impl Contract {
             dedup: p.flag(property::DEDUP, false)?,
             ingest_time_column: p.get(property::INGEST_TIME_COLUMN).map(str::to_string),
             retention: p.duration(property::RETENTION)?,
-            target_file_size: p.number(property::TARGET_FILE_SIZE, Self::DEFAULT_TARGET_FILE_SIZE)?,
-            row_group_rows: p.number(property::ROW_GROUP_ROWS, Self::DEFAULT_ROW_GROUP_ROWS)?,
+            target_file_size: p.positive(property::TARGET_FILE_SIZE, Self::DEFAULT_TARGET_FILE_SIZE)?,
+            row_group_rows: p.positive(property::ROW_GROUP_ROWS, Self::DEFAULT_ROW_GROUP_ROWS)?,
             auto_maintain: p.flag(property::AUTO_MAINTAIN, true)?,
             snapshot_retention: p.duration(property::SNAPSHOT_RETENTION)?.unwrap_or(Self::DEFAULT_SNAPSHOT_RETENTION),
             min_snapshots: p.number(property::MIN_SNAPSHOTS, Self::DEFAULT_MIN_SNAPSHOTS)?,
             max_snapshots: p.number(property::MAX_SNAPSHOTS, Self::DEFAULT_MAX_SNAPSHOTS)?,
             compact_min_files: p.number(property::COMPACT_MIN_FILES, Self::DEFAULT_COMPACT_MIN_FILES)?,
-            compact_cold_after: match p.get(property::COMPACT_COLD_AFTER) {
-                Some(s) if s.eq_ignore_ascii_case("off") => None,
-                Some(s) => Some(parse_duration(s)?),
-                None => Some(Self::DEFAULT_COMPACT_COLD_AFTER),
-            },
+            compact_cold_after: p.duration_or_off(property::COMPACT_COLD_AFTER, Self::DEFAULT_COMPACT_COLD_AFTER)?,
             read_dedup: p.flag(property::READ_DEDUP, p.flag(property::DEDUP, false)?)?,
-            read_dedup_strategy: p.get(property::READ_DEDUP_STRATEGY).unwrap_or("merge").to_ascii_lowercase(),
-            filter_pushdown: p.get(property::FILTER_PUSHDOWN).unwrap_or("auto").to_ascii_lowercase(),
+            read_dedup_strategy: p.choice(property::READ_DEDUP_STRATEGY, ReadDedupStrategy::Merge)?,
+            filter_pushdown: p.choice(property::FILTER_PUSHDOWN, AutoBool::Auto)?,
             in_list_pruning: p.flag(property::IN_LIST_PRUNING, true)?,
             newest_first: p.flag(property::NEWEST_FIRST, true)?,
-            series_order: p.get(property::SERIES_ORDER).unwrap_or("auto").to_ascii_lowercase(),
-            window_series_order: p.get(property::WINDOW_SERIES_ORDER).unwrap_or("auto").to_ascii_lowercase(),
-            head_format: p.get(property::HEAD_FORMAT).unwrap_or(Self::DEFAULT_HEAD_FORMAT).to_ascii_lowercase(),
+            series_order: p.choice(property::SERIES_ORDER, SeriesOrder::Auto)?,
+            window_series_order: p.choice(property::WINDOW_SERIES_ORDER, AutoBool::Auto)?,
+            head_format: match p.get(property::HEAD_FORMAT).unwrap_or(Self::DEFAULT_HEAD_FORMAT) {
+                s if s.eq_ignore_ascii_case(NO_HEAD) => None,
+                s => Some(s.to_ascii_lowercase()),
+            },
             head_inline_bytes: p.number(property::HEAD_INLINE_BYTES, Self::DEFAULT_HEAD_INLINE_BYTES)?,
             format_version: p.get(property::FORMAT_VERSION).map_or(Ok(FormatVersion::UNVERSIONED), str::parse)?,
             keep_snapshots_until: p
@@ -255,22 +293,17 @@ impl Contract {
                 .transpose()?,
             rollups: p.list(property::ROLLUPS),
             rollup_routing: p.flag(property::ROLLUP_ROUTING, true)?,
-            rollup_refresh_interval: match p.get(property::ROLLUP_REFRESH_INTERVAL) {
-                Some(s) if s.eq_ignore_ascii_case("off") => None,
-                Some(s) => Some(parse_duration(s)?),
-                None => Some(Self::DEFAULT_ROLLUP_REFRESH_INTERVAL),
-            },
+            rollup_refresh_interval: p
+                .duration_or_off(property::ROLLUP_REFRESH_INTERVAL, Self::DEFAULT_ROLLUP_REFRESH_INTERVAL)?,
             version_check_interval: p
                 .duration(property::VERSION_CHECK_INTERVAL)?
                 .unwrap_or(Self::DEFAULT_VERSION_CHECK_INTERVAL),
             data_page_rows: p
                 .get(property::DATA_PAGE_ROWS)
-                .map(|_| p.number(property::DATA_PAGE_ROWS, 0))
+                .map(|_| p.positive(property::DATA_PAGE_ROWS, 1))
                 .transpose()?,
-            float_encoding: p.get(property::FLOAT_ENCODING).unwrap_or("dictionary").to_ascii_lowercase(),
-            // Iceberg's own properties: checked when a file is written, so a bad value never blocks reads.
-            compression_codec: p.get(property::COMPRESSION_CODEC).unwrap_or("zstd").to_ascii_lowercase(),
-            compression_level: p.get(property::COMPRESSION_LEVEL).and_then(|v| v.parse().ok()),
+            float_encoding: p.choice(property::FLOAT_ENCODING, FloatEncoding::Dictionary)?,
+            compression: Compression::parse(p.get(property::COMPRESSION_CODEC), p.get(property::COMPRESSION_LEVEL)),
         })
     }
 
@@ -296,6 +329,18 @@ impl Contract {
             "table format {} is newer than this Timelake writes ({FORMAT_VERSION}): upgrade Timelake",
             self.format_version
         )))
+    }
+
+    /// Rows older than this (µs since the epoch) are past the table's retention at `now_micros`:
+    /// partitions ending by then are dropped. `None` without a retention.
+    pub fn retention_cutoff(&self, now_micros: i64) -> Option<i64> {
+        self.retention.map(|r| now_micros.saturating_sub(duration_micros(r)))
+    }
+
+    /// Snapshots made before this (ms since the epoch) are past the snapshot retention at
+    /// `now_ms`, and may expire.
+    pub fn snapshot_cutoff_ms(&self, now_ms: i64) -> i64 {
+        now_ms.saturating_sub(duration_millis(self.snapshot_retention))
     }
 
     /// Whether the table has a time column.
@@ -333,6 +378,15 @@ impl Properties<'_> {
         })
     }
 
+    /// A count or size where 0 would mean nothing (a row group of no rows).
+    fn positive<T: FromStr + Default + PartialEq>(&self, key: &str, default: T) -> Result<T> {
+        let n = self.number(key, default)?;
+        if n == T::default() {
+            return Err(FormatError::new(format!("{key} must be a positive integer, got 0")));
+        }
+        Ok(n)
+    }
+
     fn flag(&self, key: &str, default: bool) -> Result<bool> {
         self.get(key).map_or(Ok(default), |s| {
             s.to_ascii_lowercase()
@@ -345,11 +399,20 @@ impl Properties<'_> {
         self.get(key).map(parse_duration).transpose()
     }
 
+    /// A duration, or `None` for `off`.
+    fn duration_or_off(&self, key: &str, default: Duration) -> Result<Option<Duration>> {
+        self.get(key).map_or(Ok(Some(default)), parse_duration_or_off)
+    }
+
+    /// One of a fixed set of names.
+    fn choice<T: FromStr<Err = FormatError>>(&self, key: &str, default: T) -> Result<T> {
+        self.get(key).map_or(Ok(default), |s| s.parse().map_err(|e| FormatError::new(format!("{key} {e}"))))
+    }
+
     /// A comma-separated list (empty items dropped).
     fn list(&self, key: &str) -> Vec<String> {
         self.get(key)
-            .map(|s| s.split(',').map(str::trim).filter(|c| !c.is_empty()).map(str::to_string).collect())
-            .unwrap_or_default()
+            .map_or_default(|s| s.split(',').map(str::trim).filter(|c| !c.is_empty()).map(str::to_string).collect())
     }
 }
 
@@ -370,6 +433,21 @@ pub fn parse_duration(s: &str) -> Result<Duration> {
     };
     let secs = n.checked_mul(unit_secs).ok_or_else(|| FormatError::new(format!("duration {s:?} is too long")))?;
     Ok(Duration::from_secs(secs))
+}
+
+/// Parses a duration as [`parse_duration`] does, or `off` (in any case) as `None`.
+pub fn parse_duration_or_off(s: &str) -> Result<Option<Duration>> {
+    if s.trim().eq_ignore_ascii_case("off") { Ok(None) } else { parse_duration(s).map(Some) }
+}
+
+/// Whole microseconds of `d`, at most `i64::MAX` (settings can name durations of centuries).
+pub fn duration_micros(d: Duration) -> i64 {
+    i64::try_from(d.as_micros()).unwrap_or(i64::MAX)
+}
+
+/// Whole milliseconds of `d`, at most `i64::MAX`.
+pub fn duration_millis(d: Duration) -> i64 {
+    i64::try_from(d.as_millis()).unwrap_or(i64::MAX)
 }
 
 /// Formats whole seconds of a duration in the largest exact unit (`90d`, `36h`, `45s`), the
@@ -393,12 +471,32 @@ mod tests {
     const T: i64 = 1_767_225_600_000_000; // 2026-01-01T00:00:00Z
 
     #[test]
+    fn cutoffs_follow_the_retentions() {
+        let c = Contract::from_properties(&HashMap::from([
+            (RETENTION.to_string(), "1d".to_string()),
+            (SNAPSHOT_RETENTION.to_string(), "2h".to_string()),
+        ]))
+        .unwrap();
+        assert_eq!(c.retention_cutoff(T), Some(T - 86_400_000_000));
+        assert_eq!(c.snapshot_cutoff_ms(T / 1000), T / 1000 - 7_200_000);
+        assert_eq!(Contract::from_properties(&HashMap::new()).unwrap().retention_cutoff(T), None);
+        // Durations past what i64 holds saturate rather than wrap.
+        let forever = Duration::from_secs(u64::MAX);
+        assert_eq!((duration_micros(forever), duration_millis(forever)), (i64::MAX, i64::MAX));
+        assert_eq!(duration_micros(Duration::from_millis(1500)), 1_500_000);
+    }
+
+    #[test]
     fn chunk_values_round_trip() {
         for c in [Chunk::Hour, Chunk::Day, Chunk::Month] {
             let v = c.value(T + 1).unwrap();
             assert_eq!(c.start_micros(v).unwrap(), T, "{c:?}");
             assert!(c.end_micros(v).unwrap() > T);
         }
+        for c in [Chunk::Hour, Chunk::Day, Chunk::Month] {
+            assert_eq!(Chunk::from_transform(c.transform_name()), Some(c));
+        }
+        assert_eq!(Chunk::from_transform("bucket[16]"), None);
         assert_eq!(Chunk::Day.label(Chunk::Day.value(T).unwrap()), "2026-01-01");
         assert_eq!(Chunk::Hour.label(Chunk::Hour.value(T).unwrap()), "2026-01-01-00");
         assert_eq!(Chunk::Month.label(Chunk::Month.value(T).unwrap()), "2026-01");
@@ -478,8 +576,8 @@ mod tests {
         assert_eq!(c.snapshot_retention, Duration::from_secs(3600));
         assert_eq!((c.min_snapshots, c.max_snapshots, c.compact_min_files), (5, 100, 8));
         assert_eq!(
-            (c.head_format.as_str(), c.head_inline_bytes, c.format_version),
-            ("arrow", 1 << 20, FormatVersion::UNVERSIONED)
+            (c.head_format.as_deref(), c.head_inline_bytes, c.format_version),
+            (Some("arrow"), 1 << 20, FormatVersion::UNVERSIONED)
         );
         assert_eq!((c.compact_cold_after, c.read_dedup), (Some(Duration::from_hours(1)), false));
         let dedup = Contract::from_properties(&props(&[(property::DEDUP, "true")])).unwrap();
@@ -508,7 +606,7 @@ mod tests {
             (HEAD_INLINE_BYTES, "0"),
         ]))
         .unwrap();
-        assert_eq!((c.head_format.as_str(), c.head_inline_bytes), ("json", 0));
+        assert_eq!((c.head_format.as_deref(), c.head_inline_bytes), (Some("json"), 0));
         assert_eq!(c.sort_columns(), ["site", "device", "time"]);
         assert_eq!(c.chunk, Some(Chunk::Hour));
         assert!(c.dedup && !c.auto_maintain);
@@ -518,9 +616,53 @@ mod tests {
 
     #[test]
     fn contract_rejects_bad_values() {
-        for kv in [(DEDUP, "yes"), (AUTO_MAINTAIN, "0"), (CHUNK, "week"), (RETENTION, "forever"), (MAX_SNAPSHOTS, "-1")]
-        {
+        for kv in [
+            (DEDUP, "yes"),
+            (AUTO_MAINTAIN, "0"),
+            (CHUNK, "week"),
+            (RETENTION, "forever"),
+            (MAX_SNAPSHOTS, "-1"),
+            (ROW_GROUP_ROWS, "0"),
+            (TARGET_FILE_SIZE, "0"),
+            (DATA_PAGE_ROWS, "0"),
+            (READ_DEDUP_STRATEGY, "hash"),
+            (FILTER_PUSHDOWN, "sometimes"),
+            (SERIES_ORDER, "sorted"),
+            (WINDOW_SERIES_ORDER, "yes"),
+            (FLOAT_ENCODING, "plain"),
+            (COMPACT_COLD_AFTER, "never"),
+        ] {
             assert!(Contract::from_properties(&props(&[kv])).is_err(), "{kv:?}");
         }
+        let err = Contract::from_properties(&props(&[(SERIES_ORDER, "sorted")])).unwrap_err().to_string();
+        assert_eq!(err, "timelake.series-order must be auto, segments, or merge, got \"sorted\"");
+    }
+
+    #[test]
+    fn contract_parses_choices_in_any_case() {
+        let c = Contract::from_properties(&props(&[
+            (READ_DEDUP_STRATEGY, "Keys_First"),
+            (FILTER_PUSHDOWN, "TRUE"),
+            (SERIES_ORDER, " segments "),
+            (WINDOW_SERIES_ORDER, "false"),
+            (FLOAT_ENCODING, "Byte-Stream-Split"),
+            (HEAD_FORMAT, "None"),
+            (ROLLUP_REFRESH_INTERVAL, "OFF"),
+        ]))
+        .unwrap();
+        assert_eq!(c.read_dedup_strategy, ReadDedupStrategy::KeysFirst);
+        assert_eq!((c.filter_pushdown, c.window_series_order), (AutoBool::True, AutoBool::False));
+        assert_eq!((c.series_order, c.float_encoding), (SeriesOrder::Segments, FloatEncoding::ByteStreamSplit));
+        assert_eq!((c.head_format, c.rollup_refresh_interval), (None, None));
+    }
+
+    /// Iceberg's compression properties are checked when a file is written, so a codec Timelake
+    /// lacks doesn't stop reads.
+    #[test]
+    fn bad_compression_opens_and_fails_only_writes() {
+        let c = Contract::from_properties(&props(&[(COMPRESSION_CODEC, "lzo")])).unwrap();
+        assert!(c.compression.is_err());
+        let c = Contract::from_properties(&props(&[(COMPRESSION_CODEC, "GZIP"), (COMPRESSION_LEVEL, "9")])).unwrap();
+        assert_eq!(c.compression.map(|c| (c.codec(), c.level())), Ok((crate::value::CompressionCodec::Gzip, Some(9))));
     }
 }

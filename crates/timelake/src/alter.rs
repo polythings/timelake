@@ -2,13 +2,12 @@
 
 use std::collections::HashMap;
 
-use iceberg::spec::TableMetadataBuilder;
-use timelake_format::Contract;
 use timelake_format::settings::{self, Level};
+use timelake_format::{Contract, FormatError};
 
-use crate::commit::publish;
+use crate::commit::publish_retrying;
 use crate::error::Result;
-use crate::lake::metadata_uri;
+use crate::property;
 use crate::table::Table;
 
 impl Table {
@@ -49,7 +48,11 @@ impl Table {
         }
         merged.extend(set.clone());
         let contract = Contract::from_properties(&merged)?;
-        self.lake().check_head_format(&contract.head_format)?;
+        self.lake().check_head_format(contract.head_format.as_deref())?;
+        let compression = [property::COMPRESSION_CODEC, property::COMPRESSION_LEVEL];
+        if set.iter().map(|(k, _)| k).chain(&remove).any(|k| compression.contains(&k.as_str())) {
+            contract.compression.map_err(FormatError::from)?;
+        }
         write_properties(self, &set, &remove).await
     }
 }
@@ -78,26 +81,26 @@ pub(crate) async fn update_properties(
     table: &Table,
     change: impl Fn(&Table) -> (Vec<(String, String)>, Vec<String>),
 ) -> Result<Table> {
-    let mut base = table.clone();
-    loop {
-        let (set, remove) = change(&base);
-        let previous = Some(metadata_uri(base.location(), base.version()));
-        let metadata = TableMetadataBuilder::new_from_metadata(base.metadata().clone(), previous)
-            .set_properties(set.into_iter().collect())?
-            .remove_properties(&remove)?
-            .build()?
-            .metadata;
-        match publish(&base, metadata, base.known_files().cloned()).await? {
-            Some(table) => return Ok(table),
-            None => base = base.refresh().await?,
-        }
-    }
+    Ok(publish_retrying(table, |base| {
+        let (set, remove) = change(base);
+        Box::pin(async move {
+            let metadata = base
+                .next_metadata()
+                .set_properties(set.into_iter().collect())?
+                .remove_properties(&remove)?
+                .build()?
+                .metadata;
+            Ok(Some((metadata, base.known_files().cloned(), ())))
+        })
+    })
+    .await?
+    .0)
 }
 
 #[cfg(test)]
 mod tests {
     use crate::property;
-    use crate::testing::{faulty_lake, opts, schema};
+    use crate::testing::{faulty_lake, no_maintenance, opts, schema};
 
     #[tokio::test]
     async fn settings_change_after_creation() {
@@ -118,10 +121,68 @@ mod tests {
             (("min-snapshots", Some("many")), "non-negative integer"),
             (("head-format", Some("avro")), "unknown head format"),
             (("no-such-setting", Some("1")), "unknown setting"),
+            (("series-order", Some("sorted")), "must be auto, segments, or merge"),
+            (("write.parquet.compression-codec", Some("lzo")), "use zstd, lz4"),
+            (("write.parquet.compression-level", Some("30")), "out of range for zstd (1 to 22)"),
         ] {
             let err = t.set_properties(&[change]).await.unwrap_err().to_string();
             assert!(err.contains(msg), "{change:?}: {err}");
         }
+    }
+
+    /// A change that keeps losing the race to publish gives up, as commits do, rather than trying
+    /// forever: settings, rollback and expiry.
+    #[tokio::test(start_paused = true)]
+    async fn publishing_gives_up_after_losing_too_often() {
+        use std::time::Duration;
+
+        use crate::testing::{Op, T0, batch};
+        use crate::{Error, MaintainOptions};
+
+        let (lake, store) = faulty_lake();
+        let mut o = opts();
+        o.properties.insert(property::SNAPSHOT_RETENTION.into(), "0s".into());
+        o.properties.insert(property::MIN_SNAPSHOTS.into(), "1".into());
+        let mut t = lake.create_table("iot.r", &schema(), o).await.unwrap();
+        for i in 0..2 {
+            t = t.append(&[batch(&[(T0 + i, 1, 1.0)])], no_maintenance()).await.unwrap().0;
+        }
+        let first = t.metadata().snapshots().map(|s| s.snapshot_id()).min().unwrap();
+        // Every version is taken by "another writer", which never shows up.
+        store.set_latency(Duration::from_millis(10));
+        store.fail(Op::LoseCreate, ".metadata.json");
+        let expire = MaintainOptions { compact: false, retention: false, ..MaintainOptions::default() };
+        let within = Duration::from_secs(30);
+        let set = tokio::time::timeout(within, t.set_properties(&[("retention", Some("1d"))])).await;
+        let rollback = tokio::time::timeout(within, t.rollback(first)).await;
+        let expired = tokio::time::timeout(within, t.maintain(expire)).await.map(|r| r.map(|_| ()));
+        for (what, result) in [
+            ("settings", set.map(|r| r.map(|_| ()))),
+            ("rollback", rollback.map(|r| r.map(|_| ()))),
+            ("expiry", expired),
+        ] {
+            assert!(matches!(result, Ok(Err(Error::Conflict(_)))), "{what}: {result:?}");
+        }
+    }
+
+    /// A value outside a setting's set, as another engine could write it, is an error naming the
+    /// setting when the table is opened, as a bad boolean is.
+    #[tokio::test]
+    async fn a_table_with_a_value_outside_a_settings_set_is_refused() {
+        use crate::testing::reopen;
+
+        use timelake_format::layout::{head_uri, metadata_uri};
+
+        let (lake, store) = faulty_lake();
+        let t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+        let uri = metadata_uri(t.location(), t.version());
+        let mut metadata: serde_json::Value =
+            serde_json::from_slice(&lake.storage().read(&uri).await.unwrap()).unwrap();
+        metadata["properties"][property::SERIES_ORDER] = "sorted".into();
+        lake.storage().write(&uri, serde_json::to_vec(&metadata).unwrap().into()).await.unwrap();
+        lake.storage().delete(&head_uri(t.location())).await.unwrap();
+        let err = reopen(&store).table("iot.r").await.unwrap_err().to_string();
+        assert!(err.contains("timelake.series-order must be auto, segments, or merge"), "{err}");
     }
 
     #[tokio::test]

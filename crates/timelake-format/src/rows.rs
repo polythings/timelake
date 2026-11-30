@@ -17,7 +17,7 @@ use arrow_select::zip::zip;
 
 use crate::Contract;
 use crate::error::{WriteError, WriteResult};
-use crate::merge::{Merge, Step};
+use crate::merge::{Merge, MergeOptions, Step};
 
 /// Ascending with nulls first: the order Timelake writes and declares for `(series…, time)`.
 pub const ASCENDING: SortOptions = SortOptions { descending: false, nulls_first: true };
@@ -58,7 +58,7 @@ enum Conversion {
     /// parse) rather than making it null.
     Checked,
     /// Each value must come back unchanged when cast back (between integers, floats and decimals,
-    /// where a cast may round).
+    /// where a cast may round, and to a coarser time unit, where it truncates).
     RoundTrip,
 }
 
@@ -86,8 +86,10 @@ fn conversion(from: &DataType, to: &DataType) -> Option<Conversion> {
             let each = a.iter().zip(b).map(|(x, y)| conversion(x.data_type(), y.data_type()));
             each.collect::<Option<Vec<_>>>()?.into_iter().max().unwrap_or(Conversion::Checked)
         }
-        (Null, _) | (Timestamp(..) | Date32 | Date64, Timestamp(..)) | (Date32 | Date64, Date32 | Date64) => {
-            Conversion::Checked
+        (Null, _) => Conversion::Checked,
+        // A finer unit holds every value (a cast errs on overflow); a coarser one truncates.
+        (Timestamp(..) | Date32 | Date64, Timestamp(..)) | (Date32 | Date64, Date32 | Date64) => {
+            if tick_nanos(from)? >= tick_nanos(to)? { Conversion::Checked } else { Conversion::RoundTrip }
         }
         _ if int(from) && int(to) => Conversion::Checked,
         _ if float_bits(from).zip(float_bits(to)).is_some_and(|(f, t)| f <= t) => Conversion::Checked,
@@ -96,6 +98,18 @@ fn conversion(from: &DataType, to: &DataType) -> Option<Conversion> {
             Conversion::Checked
         }
         (Binary | LargeBinary | BinaryView, Binary | LargeBinary | BinaryView) => Conversion::Checked,
+        _ => return None,
+    })
+}
+
+/// Nanoseconds in one unit of a date or timestamp type.
+fn tick_nanos(t: &DataType) -> Option<i64> {
+    Some(match t {
+        DataType::Date32 => 86_400_000_000_000,
+        DataType::Date64 | DataType::Timestamp(TimeUnit::Millisecond, _) => 1_000_000,
+        DataType::Timestamp(TimeUnit::Second, _) => 1_000_000_000,
+        DataType::Timestamp(TimeUnit::Microsecond, _) => 1_000,
+        DataType::Timestamp(TimeUnit::Nanosecond, _) => 1,
         _ => return None,
     })
 }
@@ -138,7 +152,8 @@ pub fn with_ingest_time(batch: &RecordBatch, column: &str, now: i64) -> WriteRes
     if batch.column(i).null_count() == 0 {
         return Ok(batch.clone());
     }
-    let given = cast(batch.column(i), &ty)?;
+    // Strict, so a value that doesn't convert is an error rather than a null stamped with `now`.
+    let given = cast_with_options(batch.column(i), &ty, &CastOptions { safe: false, ..CastOptions::default() })?;
     let filled = zip(&arrow_arith::boolean::is_not_null(&given)?, &given, &fill())?;
     let mut fields: Vec<_> = schema.fields().iter().cloned().collect();
     fields[i] = Arc::new(Field::new(column, filled.data_type().clone(), false));
@@ -272,7 +287,8 @@ fn merge_groups(
     let unique =
         if contract.dedup && !sort_columns.is_empty() { usize::from(partitioned) + sort_columns.len() } else { 0 };
     let names: Vec<&str> = keys.iter().map(String::as_str).collect();
-    let mut merge = Merge::new(keyed, &names, unique, runs.len(), contract.row_group_rows)?;
+    let options = MergeOptions { inputs: runs.len(), unique, batch_rows: contract.row_group_rows };
+    let mut merge = Merge::new(keyed, &names, options)?;
     let mut out: Vec<PartitionRows> = vec![];
     loop {
         match merge.step()? {
@@ -400,7 +416,8 @@ pub fn merge_latest(
     }
     let order = contract.write_order();
     let keys: Vec<&str> = order.iter().map(String::as_str).collect();
-    let mut merge = Merge::new(schema.clone(), &keys, contract.series_key.len(), parts.len(), rows)?;
+    let options = MergeOptions { inputs: parts.len(), unique: contract.series_key.len(), batch_rows: rows };
+    let mut merge = Merge::new(schema.clone(), &keys, options)?;
     let mut inputs: Vec<Option<RecordBatch>> = parts.into_iter().cloned().map(Some).collect();
     let mut out = vec![];
     loop {
@@ -471,7 +488,7 @@ mod tests {
     #[test]
     fn converts_only_without_loss() {
         use arrow_array::{
-            BooleanArray, Date32Array, DictionaryArray, Float32Array, Float64Array, Int8Array, Int64Array,
+            BooleanArray, Date32Array, Date64Array, DictionaryArray, Float32Array, Float64Array, Int8Array, Int64Array,
             LargeStringArray, TimestampNanosecondArray, types::Int8Type,
         };
         let ts = DataType::Timestamp(TimeUnit::Microsecond, Some(UTC.into()));
@@ -486,6 +503,9 @@ mod tests {
             (Arc::new(StringArray::from(vec!["2026-01-01T00:00:00Z"])), ts.clone()),
             (Arc::new(StringArray::from(vec!["12", "-4"])), DataType::Int32),
             (Arc::new(Date32Array::from(vec![20_454])), ts.clone()),
+            (Arc::new(TimestampNanosecondArray::from(vec![2_000, 3_000])), ts.clone()),
+            (Arc::new(Date64Array::from(vec![2 * 86_400_000])), DataType::Date32),
+            (Arc::new(Date32Array::from(vec![2])), DataType::Date64),
             (Arc::new(LargeStringArray::from(vec!["a"])), DataType::Utf8),
             (Arc::new(DictionaryArray::<Int8Type>::from_iter(["a", "b", "a"])), DataType::Utf8),
             (new_null_array(&DataType::Null, 2), DataType::Float64),
@@ -505,6 +525,9 @@ mod tests {
             (Arc::new(StringArray::from(vec!["yesterday"])), ts.clone(), "can't be cast"),
             (Arc::new(BooleanArray::from(vec![true])), DataType::Int32, "can't be written"),
             (Arc::new(TimestampNanosecondArray::from(vec![1])), DataType::Int64, "can't be written"),
+            // Two values a truncating cast would make one.
+            (Arc::new(TimestampNanosecondArray::from(vec![1_001, 1_002])), ts.clone(), "not exactly"),
+            (Arc::new(Date64Array::from(vec![86_400_000 + 1])), DataType::Date32, "not exactly"),
             (Arc::new(Int32Array::from(vec![1])), DataType::Utf8, "can't be written"),
         ];
         for (values, to, msg) in rejected {
@@ -512,6 +535,15 @@ mod tests {
             let err = convert(values, to.clone()).map(|_| ()).unwrap_err().to_string();
             assert!(err.contains("column \"c\"") && err.contains(msg), "{from} → {to}: {err}");
         }
+    }
+
+    /// A supplied insertion time that doesn't parse is an error, not a null stamped with `now`.
+    #[test]
+    fn a_bad_ingest_time_is_an_error() {
+        let schema = Schema::new(vec![Field::new("_ingest_ts", DataType::Utf8, true)]);
+        let given = StringArray::from(vec![Some("2026-01-01T00:00:00Z"), None, Some("soon")]);
+        let b = RecordBatch::try_new(Arc::new(schema), vec![Arc::new(given)]).unwrap();
+        assert!(with_ingest_time(&b, "_ingest_ts", 7).is_err());
     }
 
     #[test]
@@ -663,5 +695,148 @@ mod tests {
         assert_eq!(merged, latest_per_series(&schema, &contract, &parts).unwrap().unwrap());
         let values = merged.column(2).as_any().downcast_ref::<Float64Array>().unwrap().values().to_vec();
         assert_eq!(values, [7.0, 9.0, 6.0, 8.0, 4.0, 10.0]);
+    }
+
+    /// Batches matched to a table by column name (moved from the engine with `align_batch`).
+    mod align {
+        use arrow_array::{Array, Int8Array, Int32Array, StringArray};
+        use arrow_schema::{DataType, Field, Schema};
+
+        use super::super::*;
+
+        fn table_schema() -> SchemaRef {
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int32, false),
+                Field::new("name", DataType::Utf8, true),
+            ]))
+        }
+
+        #[test]
+        fn aligns_by_name_and_casts() {
+            let input = Arc::new(Schema::new(vec![Field::new("id", DataType::Int8, false)]));
+            let batch = RecordBatch::try_new(input, vec![Arc::new(Int8Array::from(vec![1, 2]))]).unwrap();
+            let aligned = align_batch(&batch, &table_schema()).unwrap();
+            assert_eq!(aligned.schema(), table_schema());
+            assert_eq!(aligned.column(0).as_any().downcast_ref::<Int32Array>().unwrap().values(), &[1, 2]);
+            assert_eq!(aligned.column(1).null_count(), 2);
+
+            let reordered = RecordBatch::try_new(
+                Arc::new(Schema::new(vec![
+                    Field::new("name", DataType::Utf8, true),
+                    Field::new("id", DataType::Int32, false),
+                ])),
+                vec![Arc::new(StringArray::from(vec!["a"])), Arc::new(Int32Array::from(vec![7]))],
+            )
+            .unwrap();
+            let aligned = align_batch(&reordered, &table_schema()).unwrap();
+            assert_eq!(aligned.column(0).as_any().downcast_ref::<Int32Array>().unwrap().value(0), 7);
+        }
+
+        #[test]
+        fn rejects_extra_and_missing_required_columns() {
+            let extra = RecordBatch::try_new(
+                Arc::new(Schema::new(vec![
+                    Field::new("id", DataType::Int32, false),
+                    Field::new("x", DataType::Int32, true),
+                ])),
+                vec![Arc::new(Int32Array::from(vec![1])), Arc::new(Int32Array::from(vec![1]))],
+            )
+            .unwrap();
+            assert!(align_batch(&extra, &table_schema()).is_err());
+
+            let missing = RecordBatch::try_new(
+                Arc::new(Schema::new(vec![Field::new("name", DataType::Utf8, true)])),
+                vec![Arc::new(StringArray::from(vec!["a"]))],
+            )
+            .unwrap();
+            assert!(align_batch(&missing, &table_schema()).is_err());
+        }
+    }
+
+    /// The newest row per series (moved from the engine with `latest_per_series`).
+    mod latest {
+        use std::collections::HashMap;
+
+        use arrow_array::{Array, Float64Array, Int64Array, StringArray};
+        use arrow_schema::{DataType, Field, Schema};
+
+        use super::super::*;
+        use crate::property;
+
+        fn schema() -> SchemaRef {
+            Arc::new(Schema::new(vec![
+                Field::new("time", DataType::Int64, false),
+                Field::new("device", DataType::Utf8, true),
+                Field::new("value", DataType::Float64, true),
+            ]))
+        }
+
+        fn batch(rows: &[(i64, Option<&str>, f64)]) -> RecordBatch {
+            RecordBatch::try_new(
+                schema(),
+                vec![
+                    Arc::new(Int64Array::from_iter_values(rows.iter().map(|r| r.0))),
+                    Arc::new(rows.iter().map(|r| r.1).collect::<StringArray>()),
+                    Arc::new(Float64Array::from_iter_values(rows.iter().map(|r| r.2))),
+                ],
+            )
+            .unwrap()
+        }
+
+        fn contract(time: Option<&str>, key: &str) -> Contract {
+            let mut p = HashMap::from([(property::SERIES_KEY.to_string(), key.to_string())]);
+            if let Some(t) = time {
+                p.insert(property::TIME_COLUMN.into(), t.into());
+            }
+            Contract::from_properties(&p).unwrap()
+        }
+
+        fn values(b: &RecordBatch) -> Vec<f64> {
+            b.column(2).as_any().downcast_ref::<Float64Array>().unwrap().values().to_vec()
+        }
+
+        #[test]
+        fn newest_row_per_series() {
+            let c = contract(Some("time"), "device");
+            let b = batch(&[(2, Some("a"), 1.0), (1, Some("b"), 2.0), (3, Some("a"), 3.0), (1, Some("b"), 4.0)]);
+            let latest = latest_per_series(&schema(), &c, &[b]).unwrap().unwrap();
+            // Device b has two rows at time 1: the later one wins.
+            assert_eq!(values(&latest), [3.0, 4.0]);
+        }
+
+        #[test]
+        fn equal_times_across_batches_take_the_later_batch() {
+            let c = contract(Some("time"), "device");
+            let first = batch(&[(5, Some("a"), 1.0)]);
+            let second = batch(&[(5, Some("a"), 2.0), (4, Some("a"), 3.0)]);
+            let latest = latest_per_series(&schema(), &c, &[first, second]).unwrap().unwrap();
+            assert_eq!(values(&latest), [2.0]);
+        }
+
+        #[test]
+        fn null_series_key_is_its_own_series() {
+            let c = contract(Some("time"), "device");
+            let b = batch(&[(1, None, 1.0), (2, Some("a"), 2.0), (3, None, 3.0)]);
+            let latest = latest_per_series(&schema(), &c, &[b]).unwrap().unwrap();
+            assert_eq!(values(&latest), [3.0, 2.0]);
+            assert!(latest.column(1).is_null(0));
+        }
+
+        #[test]
+        fn empty_series_key_keeps_the_single_newest_row() {
+            let c = contract(Some("time"), "");
+            let b = batch(&[(2, Some("a"), 1.0), (9, Some("b"), 2.0), (9, Some("c"), 3.0), (1, Some("d"), 4.0)]);
+            let latest = latest_per_series(&schema(), &c, &[b]).unwrap().unwrap();
+            assert_eq!(values(&latest), [3.0]);
+        }
+
+        #[test]
+        fn nothing_without_time_column_or_rows() {
+            let b = batch(&[(1, Some("a"), 1.0)]);
+            assert!(latest_per_series(&schema(), &contract(None, "device"), &[b]).unwrap().is_none());
+            let c = contract(Some("time"), "device");
+            assert!(latest_per_series(&schema(), &c, &[]).unwrap().is_none());
+            assert!(latest_per_series(&schema(), &c, &[batch(&[])]).unwrap().is_none());
+        }
     }
 }

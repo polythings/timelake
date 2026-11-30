@@ -1,32 +1,13 @@
-//! Series order for the run aggregates ([`super::runs`]: `time_weighted_mean`, `integral`,
-//! `counter_diff`, `counter_rate`, `gap_count`, `gap_seconds`). Each partition sums its runs of a series' readings, and the runs of all
-//! partitions are joined in time order: exact when no partition has readings of the series inside
-//! another's run. A scan under a signal aggregate gives that:
-//! - files that must be merged (copies to remove with dedup on read; without, files that overlap
-//!   another on the series and time or aren't sorted) are merged in `(series…, time)` order, each
-//!   series in one slice, with every file in the time they span (the dedup scan's merge, keeping
-//!   every row without dedup);
-//! - the files before and after that time are read as they are, each partition a stretch of time
-//!   in time order, and kept to its files (DataFusion otherwise lets idle partitions take others').
-//!
-//! Setting `series-order`: `auto` (the default) merges what has to be, `segments` only copies
-//! (overlaps are then an error), `merge` everything. Measured alternatives: a window over every
-//! reading (550 s and 20 GB for hourly means of 370 M readings, against 2 s); files spread over
-//! partitions by size, as other scans do, which makes runs with gaps that other partitions fill.
-//!
-//! A window over each series in time order (`lead(…) OVER (PARTITION BY <series key> ORDER BY
-//! time)`) can read every file merged the same way: split by series and sorted, so DataFusion
-//! neither repartitions nor sorts. Setting `window-series-order`: on the industrial benchmark,
-//! gaps of a day's 1-second readings (one file) 265 → 217 ms, but of a week (seven) 2.0 → 3.0 s:
-//! merging sorted files costs more than DataFusion's sort once there are several. `auto` (the
-//! default) merges when the files are in one time partition, `true` always, `false` never.
+//! Series order (spec 26): scans under a run aggregate ([`super::runs`]) or a window over each
+//! series in time order read each series' rows in time order, so runs from different partitions
+//! join exactly and windows need no sort. Settings `series-order` and `window-series-order` choose
+//! which files are merged for it.
 
-use std::any::Any;
 use std::collections::HashSet;
 use std::sync::Arc;
 
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion::datasource::{provider_as_source, source_as_provider};
+use datafusion::datasource::provider_as_source;
 use datafusion::error::Result as DfResult;
 use datafusion::logical_expr::LogicalPlan;
 use datafusion::logical_expr::expr::Sort;
@@ -36,8 +17,10 @@ use datafusion::prelude::Expr;
 use super::provider::{Kind, TimelakeProvider};
 use super::rollup::unalias;
 use super::runs::over_readings;
-use super::settings::SessionSettings;
-use crate::property;
+use super::settings::{SERIES_ORDER, WINDOW_SERIES_ORDER};
+use crate::table::LiveEntry;
+use crate::write::file_partition;
+use timelake_format::{AutoBool, SeriesOrder as Setting};
 
 /// How a scan under a signal aggregate reads each series in time order (setting `series-order`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,11 +37,24 @@ pub(crate) enum Order {
 }
 
 impl Order {
-    fn parse(s: &str) -> Self {
-        match s.to_ascii_lowercase().as_str() {
-            "segments" => Self::Segments,
-            "merge" => Self::Merge,
-            _ => Self::Auto,
+    /// How `files` are read: [`Order::MergeOnePartition`] is a merge if they're all in one time
+    /// partition, else no particular order.
+    pub(crate) fn for_files<'a>(self, files: impl IntoIterator<Item = &'a LiveEntry>) -> Option<Self> {
+        if self != Self::MergeOnePartition {
+            return Some(self);
+        }
+        let mut partitions = files.into_iter().map(|f| file_partition(&f.data_file));
+        let first = partitions.next();
+        partitions.all(|p| Some(p) == first).then_some(Self::Merge)
+    }
+}
+
+impl From<Setting> for Order {
+    fn from(setting: Setting) -> Self {
+        match setting {
+            Setting::Auto => Self::Auto,
+            Setting::Segments => Self::Segments,
+            Setting::Merge => Self::Merge,
         }
     }
 }
@@ -75,14 +71,11 @@ impl OptimizerRule for SeriesOrder {
 
     fn rewrite(&self, plan: LogicalPlan, config: &dyn OptimizerConfig) -> DfResult<Transformed<LogicalPlan>> {
         let options = config.options();
-        let session = options.extensions.get::<SessionSettings>().and_then(|s| s.get(property::SERIES_ORDER));
-        let session = session.map(Order::parse);
-        let settings = options.extensions.get::<SessionSettings>();
-        let windows_session = settings.and_then(|s| s.get(property::WINDOW_SERIES_ORDER)).map(str::to_ascii_lowercase);
+        let options = options.as_ref();
         plan.transform_down(|node| {
-            let wants: Box<Wants> = match &node {
+            let wants: Box<Wants<'_>> = match &node {
                 LogicalPlan::Aggregate(a) if a.aggr_expr.iter().any(|e| over_readings(e, a.input.schema())) => {
-                    Box::new(move |p| Some(session.unwrap_or_else(|| Order::parse(&p.table().contract().series_order))))
+                    Box::new(|p| Some(SERIES_ORDER.of(options, p.table().contract()).into()))
                 }
                 LogicalPlan::Window(w) => {
                     let windows: Vec<(HashSet<String>, String)> =
@@ -90,45 +83,41 @@ impl OptimizerRule for SeriesOrder {
                     if windows.is_empty() {
                         return Ok(Transformed::no(node));
                     }
-                    let session = windows_session.clone();
                     Box::new(move |p| {
                         let contract = p.table().contract();
                         let keys: HashSet<String> = contract.series_key.iter().cloned().collect();
                         let fits = windows
                             .iter()
                             .any(|(by, order)| *by == keys && contract.time_column.as_ref() == Some(order));
-                        match session.as_deref().unwrap_or(&contract.window_series_order) {
-                            "false" => None,
-                            "true" => fits.then_some(Order::Merge),
-                            _ => fits.then_some(Order::MergeOnePartition),
+                        match WINDOW_SERIES_ORDER.of(options, contract) {
+                            AutoBool::False => None,
+                            AutoBool::True => fits.then_some(Order::Merge),
+                            AutoBool::Auto => fits.then_some(Order::MergeOnePartition),
                         }
                     })
                 }
                 _ => return Ok(Transformed::no(node)),
             };
-            let marked = node.map_children(|child| child.transform_up(|n| mark(n, &wants)))?;
+            let marked = node.map_children(|child| child.transform_up(|n| Ok(mark(n, &wants))))?;
             Ok(Transformed::new(marked.data, marked.transformed, TreeNodeRecursion::Jump))
         })
     }
 }
 
 /// How a node needs a Timelake scan read, if it does.
-type Wants = dyn Fn(&TimelakeProvider) -> Option<Order>;
+type Wants<'a> = dyn Fn(&TimelakeProvider) -> Option<Order> + 'a;
 
 /// `node` with its Timelake scan reading in series order, if `wants` says so.
-fn mark(node: LogicalPlan, wants: &Wants) -> DfResult<Transformed<LogicalPlan>> {
-    let LogicalPlan::TableScan(scan) = &node else { return Ok(Transformed::no(node)) };
-    let provider = source_as_provider(&scan.source)?;
-    let Some(p) = (provider.as_ref() as &dyn Any).downcast_ref::<TimelakeProvider>() else {
-        return Ok(Transformed::no(node));
-    };
+fn mark(node: LogicalPlan, wants: &Wants<'_>) -> Transformed<LogicalPlan> {
+    let LogicalPlan::TableScan(scan) = &node else { return Transformed::no(node) };
+    let Some(p) = TimelakeProvider::of_scan(scan) else { return Transformed::no(node) };
     if p.kind() != Kind::Data || p.reads_in_series_order() {
-        return Ok(Transformed::no(node));
+        return Transformed::no(node);
     }
-    let Some(order) = wants(p) else { return Ok(Transformed::no(node)) };
+    let Some(order) = wants(p) else { return Transformed::no(node) };
     let mut scan = scan.clone();
     scan.source = provider_as_source(Arc::new(p.in_series_order(order)));
-    Ok(Transformed::yes(LogicalPlan::TableScan(scan)))
+    Transformed::yes(LogicalPlan::TableScan(scan))
 }
 
 /// The columns a window partitions by and the one it orders by, if it partitions by columns and
@@ -148,15 +137,10 @@ fn series_window(e: &Expr) -> Option<(HashSet<String>, String)> {
 
 #[cfg(test)]
 mod tests {
-    use crate::testing::{T0, batch, faulty_lake, opts, schema};
+    use crate::testing::{T0, answer, batch, faulty_lake, no_maintenance, opts, schema};
     use crate::{AppendOptions, Session, TableOptions};
 
     const SECOND: i64 = 1_000_000;
-
-    async fn answer(s: &Session, sql: &str) -> crate::Result<String> {
-        let rows = s.sql(sql).await?.collect().await?;
-        Ok(arrow::util::pretty::pretty_format_batches(&rows).unwrap().to_string())
-    }
 
     /// Two appends whose readings interleave in time for the same devices, dedup off: the segments
     /// would overlap, so `auto` merges the files in series order, which gives the definition's
@@ -166,12 +150,11 @@ mod tests {
         let (lake, _) = faulty_lake();
         let o = TableOptions { dedup: Some(false), ..opts() };
         let t = lake.create_table("iot.r", &schema(), o).await.unwrap();
-        let no_maintenance = AppendOptions { maintain: Some(false), ..Default::default() };
         // Device 1: values 0, 10, 20… every 10 s from one append, 5, 15… at the odd 5 s from another.
         let even: Vec<(i64, i32, f64)> = (0..30).map(|i| (T0 + i * 10 * SECOND, 1, (i * 10) as f64)).collect();
         let odd: Vec<(i64, i32, f64)> = (0..30).map(|i| (T0 + (i * 10 + 5) * SECOND, 1, (i * 10 + 5) as f64)).collect();
-        let (t, _) = t.append(&[batch(&even)], no_maintenance.clone()).await.unwrap();
-        t.append(&[batch(&odd)], no_maintenance).await.unwrap();
+        let (t, _) = t.append(&[batch(&even)], no_maintenance()).await.unwrap();
+        t.append(&[batch(&odd)], no_maintenance()).await.unwrap();
 
         let sql =
             "SELECT device, time_weighted_mean(time, value) AS ff, time_weighted_mean(time, value, 'linear') AS lin,
@@ -212,18 +195,12 @@ mod tests {
             let t = lake.create_table("iot.r", &schema(), TableOptions { dedup: Some(dedup), ..opts() }).await.unwrap();
             let mut t = t;
             for d in 0..12 {
-                t = t
-                    .append(&[batch(&day(d))], AppendOptions { maintain: Some(false), ..Default::default() })
-                    .await
-                    .unwrap()
-                    .0;
+                t = t.append(&[batch(&day(d))], no_maintenance()).await.unwrap().0;
             }
             let modes: &[&str] = &["auto", "segments", "merge"];
             for copy in [false, true] {
                 if copy {
-                    t.append(&[batch(&day(5))], AppendOptions { maintain: Some(false), ..Default::default() })
-                        .await
-                        .unwrap();
+                    t.append(&[batch(&day(5))], no_maintenance()).await.unwrap();
                 }
                 for mode in modes.iter().filter(|m| !(copy && !dedup && **m == "segments")) {
                     let s = Session::new(lake.clone());

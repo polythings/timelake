@@ -50,7 +50,7 @@ Milestones are done, in progress, planned, or exploring (an idea being looked in
 
 <!-- index:start -->
 
-46 specs: 19 done, 9 in progress, 18 planned. Milestones group them on the [roadmap](milestones/README.md).
+47 specs: 19 done, 9 in progress, 19 planned. Milestones group them on the [roadmap](milestones/README.md).
 
 ### Tables and storage
 
@@ -60,12 +60,13 @@ Milestones are done, in progress, planned, or exploring (an idea being looked in
 | 2 | [Commits](0002-commits.md) | Done | 0.1.0, 0.2.0, unreleased | 2026-10-20 |
 | 3 | [Object-store catalog](0003-object-store-catalog.md) | Done | 0.1.0 | 2026-10-12 |
 | 4 | [Time-series table contract](0004-table-contract.md) | In progress | 0.1.0, 0.5.0 | 2026-10-18 |
-| 5 | [File layout and encodings](0005-file-layout.md) | In progress | 0.1.0, 0.6.0, 0.7.0, unreleased | 2026-10-19 |
+| 5 | [File layout and encodings](0005-file-layout.md) | In progress | 0.1.0, 0.6.0, 0.7.0, unreleased | 2026-10-20 |
 | 6 | [Last-value index](0006-last-value-index.md) | In progress | 0.1.0, 0.5.0, unreleased | 2026-10-19 |
-| 7 | [One-request table state and version checks](0007-table-head.md) | Done | 0.3.0, 0.6.0, 0.7.0 | 2026-10-17 |
+| 7 | [One-request table state and version checks](0007-table-head.md) | Done | 0.3.0, 0.6.0, 0.7.0, unreleased | 2026-10-21 |
 | 8 | [Table format versions and upgrades](0008-format-versions.md) | Done | 0.3.0, 0.4.0, 0.5.0 | 2026-10-14 |
-| 9 | [Settings](0009-settings.md) | Done | 0.5.0 | 2026-10-19 |
+| 9 | [Settings](0009-settings.md) | Done | 0.5.0, unreleased | 2026-10-20 |
 | 10 | [Supplemental timestamps](0010-supplemental-timestamps.md) | Planned | – | 2026-10-16 |
+| 47 | [Table and file formats behind boundaries](0047-format-boundaries.md) | Planned | – | 2026-10-21 |
 
 ### Writing
 
@@ -73,10 +74,10 @@ Milestones are done, in progress, planned, or exploring (an idea being looked in
 |---:|---|---|---|---|
 | 11 | [Appends](0011-appends.md) | Done | 0.1.0, 0.5.0, 0.6.0, 0.7.0, unreleased | 2026-10-20 |
 | 12 | [Late data and dedup on read](0012-late-data-and-dedup.md) | Done | 0.5.0 | 2026-10-16 |
-| 13 | [Writes from WebAssembly](0013-wasm-writes.md) | Done | 0.6.0, unreleased | 2026-10-21 |
+| 13 | [Writes from WebAssembly](0013-wasm-writes.md) | Done | 0.6.0, unreleased | 2026-11-30 |
 | 14 | [Hot tier and seconds-fresh reads](0014-hot-tier.md) | Planned | – | 2026-10-12 |
 | 15 | [Backfill](0015-backfill.md) | Planned | – | 2026-10-11 |
-| 16 | [Import and migration](0016-import.md) | In progress | 0.1.0 | 2026-10-12 |
+| 16 | [Import and migration](0016-import.md) | In progress | 0.1.0 | 2026-11-30 |
 | 17 | [Deletes](0017-deletes.md) | Planned | – | 2026-10-11 |
 | 18 | [GDPR erasure](0018-gdpr-erasure.md) | Planned | – | 2026-10-11 |
 
@@ -84,20 +85,20 @@ Milestones are done, in progress, planned, or exploring (an idea being looked in
 
 | # | Spec | Status | Versions | Updated |
 |---:|---|---|---|---|
-| 19 | [Compaction](0019-compaction.md) | Done | 0.1.0, 0.5.0, 0.6.0, 0.7.0 | 2026-10-17 |
+| 19 | [Compaction](0019-compaction.md) | Done | 0.1.0, 0.5.0, 0.6.0, 0.7.0, unreleased | 2026-10-20 |
 | 20 | [Maintenance runs, retention and expiry](0020-maintenance.md) | In progress | 0.1.0, 0.3.0, 0.5.0, unreleased | 2026-10-20 |
 
 ### Reading
 
 | # | Spec | Status | Versions | Updated |
 |---:|---|---|---|---|
-| 21 | [Timelake reader](0021-reader.md) | In progress | 0.1.0 | 2026-10-17 |
+| 21 | [Timelake reader](0021-reader.md) | In progress | 0.1.0 | 2026-10-20 |
 | 22 | [Block cache](0022-block-cache.md) | Done | 0.5.0, 0.7.0 | 2026-10-18 |
 | 23 | [Filter pushdown](0023-filter-pushdown.md) | Done | 0.7.0 | 2026-10-17 |
 | 24 | [Pruning with long IN lists](0024-in-list-pruning.md) | Done | 0.7.0 | 2026-10-18 |
 | 25 | [Newest-first scans](0025-newest-first.md) | Done | 0.7.0, unreleased | 2026-10-19 |
 | 26 | [Scans in series order](0026-series-order.md) | Done | 0.7.0, unreleased | 2026-10-19 |
-| 27 | [Materialized rollups](0027-rollups.md) | Done | 0.5.0, 0.7.0, unreleased | 2026-10-20 |
+| 27 | [Materialized rollups](0027-rollups.md) | Done | 0.5.0, 0.7.0, unreleased | 2026-10-21 |
 
 ### SQL functions
 
@@ -114,7 +115,7 @@ Milestones are done, in progress, planned, or exploring (an idea being looked in
 |---:|---|---|---|---|
 | 32 | [REST catalog](0032-rest-catalog.md) | Planned | – | 2026-10-12 |
 | 33 | [DuckDB extension](0033-duckdb-extension.md) | Planned | – | 2026-10-12 |
-| 34 | [Snowflake connection](0034-snowflake.md) | Planned | – | 2026-10-13 |
+| 34 | [Snowflake connection](0034-snowflake.md) | Planned | – | 2026-11-30 |
 | 35 | [Multitenancy](0035-multitenancy.md) | Planned | – | 2026-10-16 |
 
 ### Services
@@ -124,10 +125,10 @@ Milestones are done, in progress, planned, or exploring (an idea being looked in
 | 36 | [Ingestion and rules](0036-ingest-and-rules.md) | Planned | – | 2026-10-11 |
 | 37 | [Data to events](0037-data-to-events.md) | Planned | – | 2026-10-13 |
 | 38 | [Static read models](0038-read-models.md) | Planned | – | 2026-10-13 |
-| 39 | [Computed metrics](0039-computed-metrics.md) | Planned | – | 2026-10-13 |
-| 40 | [Agent access with permission sets](0040-agent-access.md) | Planned | – | 2026-10-13 |
-| 41 | [Device sync](0041-device-sync.md) | Planned | – | 2026-10-13 |
-| 42 | [Edge gateway](0042-edge-gateway.md) | Planned | – | 2026-10-13 |
+| 39 | [Computed metrics](0039-computed-metrics.md) | Planned | – | 2026-11-30 |
+| 40 | [Agent access with permission sets](0040-agent-access.md) | Planned | – | 2026-11-30 |
+| 41 | [Device sync](0041-device-sync.md) | Planned | – | 2026-11-30 |
+| 42 | [Edge gateway](0042-edge-gateway.md) | Planned | – | 2026-11-30 |
 | 43 | [Server mode](0043-server-mode.md) | Planned | – | 2026-10-15 |
 
 ### Benchmarks
@@ -174,10 +175,15 @@ Every decision has an ID and lives in the spec or page it shapes.
 | D17 | The v0 catalog is Hadoop-catalog compatible: put-if-absent metadata and a version hint | [3. Object-store catalog](0003-object-store-catalog.md) |
 | D18 | The last-value index is a Parquet sidecar per snapshot, readable by any engine | [6. Last-value index](0006-last-value-index.md) |
 | D19 | Inline maintenance compacts size-tiered; `maintain` rewrites each partition into one file | [19. Compaction](0019-compaction.md) |
-| D20 | DataFusion pinned to 54.1, the newest release on iceberg-rust's Arrow | [Embedded engine](engine.md) |
+| D20 | DataFusion pinned to 54.1, the newest release on iceberg-rust's Arrow (superseded by D29) | [Embedded engine](engine.md) |
 | D21 | Benchmarks include every opponent, publish losses, and report cost and growth | [44. Benchmark harness: timebench](0044-timebench.md) |
 | D22 | Descriptive function names with pandas aliases; continuous aggregates are materialized rollups | [28. Function library](0028-function-library.md) |
 | D23 | Every benchmarked system runs default (as installed) and tuned (its docs' recommendations, precomputation and tuned queries included) | [44. Benchmark harness: timebench](0044-timebench.md) |
+| D24 | The reader has its own DataFusion table provider, not `iceberg-datafusion` | [Embedded engine](engine.md) |
+| D26 | Tables and data files are reached only through lakekit's common table view and `FileFormat`; iceberg-rust only in interop tests | [47. Table and file formats behind boundaries](0047-format-boundaries.md) |
+| D27 | Iceberg and Parquet stay the defaults, and the last-value index stays Parquet | [47. Table and file formats behind boundaries](0047-format-boundaries.md) |
+| D28 | A table's data format is a setting for new files; a table may hold files of several formats | [47. Table and file formats behind boundaries](0047-format-boundaries.md) |
+| D29 | DataFusion follows its newest release; iceberg 0.10.1 on newer Arrow (`polythings-iceberg`) until iceberg-rust catches up | [Embedded engine](engine.md) |
 
 Until 2026-10-19 all of this was one file, `SPEC.md`, with the original plan's phases; on 2026-10-19 the specs were
 regrouped one per feature, with milestones in place of the hand-written roadmap. Both are in git history.

@@ -2,16 +2,17 @@
 
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use futures::StreamExt;
 use timelake::arrow::array::RecordBatch;
-use timelake::arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
+use timelake::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use timelake::datafusion::datasource::file_format::file_compression_type::FileCompressionType;
 use timelake::datafusion::prelude::{CsvReadOptions, DataFrame, ParquetReadOptions, SessionContext};
-use timelake::{AppendOptions, AppendResult, Table, TableOptions, parse_duration};
+use timelake::{AppendOptions, AppendResult, Chunk, IcebergType, Table, TableOptions};
 
+use crate::info::megabytes;
 use crate::parse_kv;
 
 /// How to create a table.
@@ -20,7 +21,8 @@ pub(crate) struct TableDef {
     /// Take the schema from this Parquet or CSV file.
     #[arg(long)]
     from: Option<String>,
-    /// Schema as "name:type,…" (types: int, bigint, double, float, string, bool, date, timestamp, timestamptz).
+    /// Schema as "name:type,…": Iceberg types (int, long, double, string, boolean, date, timestamptz, decimal(10,2), …),
+    /// also as bigint, text, bool.
     #[arg(long)]
     schema: Option<String>,
     /// The time column (makes this a time-series table).
@@ -31,10 +33,10 @@ pub(crate) struct TableDef {
     series_key: Vec<String>,
     /// Time partition size: hour, day or month (default day).
     #[arg(long)]
-    chunk: Option<String>,
+    chunk: Option<Chunk>,
     /// Drop data older than this, e.g. 90d.
-    #[arg(long)]
-    retention: Option<String>,
+    #[arg(long, value_parser = timelake::parse_duration)]
+    retention: Option<Duration>,
     /// Disable dedup of identical (series, time) rows during compaction.
     #[arg(long)]
     no_dedup: bool,
@@ -47,16 +49,16 @@ pub(crate) struct TableDef {
 }
 
 impl TableDef {
-    pub(crate) fn options(&self) -> Result<TableOptions> {
-        Ok(TableOptions {
+    pub(crate) fn options(&self) -> TableOptions {
+        TableOptions {
             time_column: self.time_column.clone(),
             series_key: self.series_key.clone(),
-            chunk: self.chunk.as_deref().map(str::parse).transpose()?,
+            chunk: self.chunk,
             dedup: self.no_dedup.then_some(false),
             ingest_time: self.no_ingest_time.then_some(false),
-            retention: self.retention.as_deref().map(parse_duration).transpose()?,
+            retention: self.retention,
             properties: self.props.iter().cloned().collect(),
-        })
+        }
     }
 
     /// The schema from `--schema`, else from `--from` or `fallback_file`.
@@ -85,33 +87,66 @@ pub(crate) struct LoadArgs {
 }
 
 fn parse_schema(s: &str) -> Result<SchemaRef> {
-    let fields = s
-        .split(',')
+    let fields = columns(s)
+        .into_iter()
         .map(|f| {
             let (name, ty) = f.trim().split_once(':').with_context(|| format!("expected name:type, got {f:?}"))?;
-            let dt = match ty.trim().to_ascii_lowercase().as_str() {
-                "int" | "int32" | "integer" => DataType::Int32,
-                "bigint" | "long" | "int64" => DataType::Int64,
-                "double" | "float64" => DataType::Float64,
-                "float" | "float32" | "real" => DataType::Float32,
-                "string" | "text" | "varchar" => DataType::Utf8,
-                "bool" | "boolean" => DataType::Boolean,
-                "date" => DataType::Date32,
-                "timestamp" => DataType::Timestamp(TimeUnit::Microsecond, None),
-                "timestamptz" => DataType::Timestamp(TimeUnit::Microsecond, Some("+00:00".into())),
-                other => bail!("unknown type {other:?}"),
-            };
-            Ok(Field::new(name.trim(), dt, true))
+            Ok(Field::new(name.trim(), column_type(ty)?, true))
         })
         .collect::<Result<Vec<_>>>()?;
     Ok(Arc::new(Schema::new(fields)))
+}
+
+/// `s` split at the commas outside parentheses, so `decimal(10,2)` stays whole.
+fn columns(s: &str) -> Vec<&str> {
+    let (mut parts, mut start, mut depth) = (vec![], 0, 0_usize);
+    for (i, c) in s.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(&s[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&s[start..]);
+    parts
+}
+
+/// The Arrow type of a `--schema` type: an Iceberg type name (`long`, `timestamptz`, `decimal(10,2)`), or one of a few
+/// SQL spellings of them, in any case.
+fn column_type(name: &str) -> Result<DataType> {
+    let name = name.trim().to_ascii_lowercase();
+    let ty = match name.as_str() {
+        "integer" | "int32" => IcebergType::Int,
+        "bigint" | "int64" => IcebergType::Long,
+        "real" | "float32" => IcebergType::Float,
+        "float64" => IcebergType::Double,
+        "text" | "varchar" => IcebergType::String,
+        "bool" => IcebergType::Boolean,
+        other => IcebergType::named(other),
+    };
+    ty.arrow_type().with_context(|| format!("unknown type {name:?}"))
 }
 
 fn has_extension(path: &Path, extension: &str) -> bool {
     path.extension().is_some_and(|e| e.eq_ignore_ascii_case(extension))
 }
 
-/// Reads a `.parquet` file or directory, or a `.csv`, `.csv.gz` or `.tsv` file with a header.
+/// The last `parts` extensions of `path` as written, with the dot: `.CSV.gz`. DataFusion checks a
+/// file's name against the extension it is given, in its case.
+fn suffix(path: &Path, parts: usize) -> String {
+    let name = path.file_name().map_or_default(|n| n.to_string_lossy().into_owned());
+    let pieces: Vec<&str> = name.rsplitn(parts + 1, '.').collect();
+    let mut extensions: Vec<&str> = pieces.into_iter().take(parts).collect();
+    extensions.reverse();
+    format!(".{}", extensions.join("."))
+}
+
+/// Reads a `.parquet` file or directory, or a `.csv`, `.csv.gz` or `.tsv` file with a header, the
+/// extension in any case.
 async fn read_file(ctx: &SessionContext, path: &str) -> Result<DataFrame> {
     let p = Path::new(path);
     let gzip = has_extension(p, "gz");
@@ -124,14 +159,18 @@ async fn read_file(ctx: &SessionContext, path: &str) -> Result<DataFrame> {
     if csv || tsv {
         let mut o = CsvReadOptions::new().has_header(true);
         if tsv {
-            o = o.delimiter(b'\t').file_extension(".tsv");
+            o = o.delimiter(b'\t');
         }
         if gzip {
-            o = o.file_compression_type(FileCompressionType::GZIP).file_extension(".csv.gz");
+            o = o.file_compression_type(FileCompressionType::GZIP);
         }
-        Ok(ctx.read_csv(path, o).await?)
-    } else if has_extension(p, "parquet") || p.is_dir() {
+        let extension = suffix(p, if gzip { 2 } else { 1 });
+        Ok(ctx.read_csv(path, o.file_extension(&extension)).await?)
+    } else if p.is_dir() {
         Ok(ctx.read_parquet(path, ParquetReadOptions::default()).await?)
+    } else if has_extension(p, "parquet") {
+        let extension = suffix(p, 1);
+        Ok(ctx.read_parquet(path, ParquetReadOptions::default().file_extension(&extension)).await?)
     } else {
         bail!("unsupported file type: {path} (use .parquet or .csv)")
     }
@@ -223,7 +262,7 @@ impl<'a> Loader<'a> {
             self.appends,
             r.rows,
             r.files,
-            r.bytes as f64 / 1e6,
+            megabytes(r.bytes),
             r.commit.duration.as_secs_f64() * 1000.0,
             self.started.elapsed().as_secs_f64()
         );
@@ -253,17 +292,24 @@ mod tests {
 
     #[test]
     fn parses_schema_strings() {
-        let s = parse_schema("time:timestamptz, device:INT, value:double").unwrap();
+        let s = parse_schema("time:timestamptz, device:INT, value:double, price:decimal(10, 2), n:bigint").unwrap();
         let types: Vec<_> = s.fields().iter().map(|f| (f.name().as_str(), f.data_type().clone())).collect();
-        assert_eq!(
-            types,
-            [
-                ("time", DataType::Timestamp(TimeUnit::Microsecond, Some("+00:00".into()))),
-                ("device", DataType::Int32),
-                ("value", DataType::Float64),
-            ]
-        );
+        let expected = [
+            ("time", IcebergType::Timestamptz),
+            ("device", IcebergType::Int),
+            ("value", IcebergType::Double),
+            ("price", IcebergType::Decimal { precision: 10, scale: 2 }),
+            ("n", IcebergType::Long),
+        ];
+        assert_eq!(types, expected.map(|(name, ty)| (name, ty.arrow_type().unwrap())));
         assert!(parse_schema("time").is_err());
         assert!(parse_schema("x:decimal").is_err());
+        assert!(parse_schema("x:list").is_err());
+    }
+
+    #[test]
+    fn suffixes_keep_their_case() {
+        assert_eq!(suffix(Path::new("/d/a.b.CSV"), 1), ".CSV");
+        assert_eq!(suffix(Path::new("/d/a.b.CSV.Gz"), 2), ".CSV.Gz");
     }
 }

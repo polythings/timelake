@@ -15,7 +15,8 @@ one wins:
   Set it at creation (`--prop`, `properties=`) or later (`timelake alter`, `Table.set_properties`). Other engines
   ignore these properties.
 - **Session:** for one SQL session, overriding the table's value: `SET timelake.read_dedup = false` in SQL,
-  `--set timelake.read_dedup=false` on the CLI, `Lake(..., settings={...})` in Python. `SHOW timelake.read_dedup`
+  `--set read_dedup=false` on the CLI, `Lake(..., settings={...})` in Python (any spelling: `read-dedup`,
+  `timelake.read_dedup`). `SHOW timelake.read_dedup`
   shows the session's value.
 - **Call:** for one append or maintenance run, through its options (`AppendOptions`, `MaintainOptions`, or the
   method's keyword arguments in Python).
@@ -55,7 +56,7 @@ for local files and off on object storage. Timelake's scans ignore DataFusion's 
 
 ## Iceberg properties set at creation
 
-- `write.format.default = parquet` and `write.parquet.compression-codec = zstd`. Timelake writes data files with the codec this names, at `write.parquet.compression-level` where the codec has levels (ZSTD 3 by default): `zstd`, `lz4`, `snappy`, `gzip`, `brotli`, or `uncompressed` (from JavaScript: `zstd` and `snappy`). Set it with `timelake alter tsbs.readings --set write.parquet.compression-codec=lz4`. On TSBS IoT, repeat queries on local disk took 11.5 ms with ZSTD 3, 11.1 ms with ZSTD 1, 12.3 ms with LZ4 and 10.8 ms with Snappy, while the data took 200, 204, 242 and 277 MB: reading doesn't wait on decompression, and on object storage bytes cost time and money, so ZSTD 3 stays the default.
+- `write.format.default = parquet` and `write.parquet.compression-codec = zstd`. Timelake writes data files with the codec this names, at `write.parquet.compression-level` where the codec has levels (ZSTD 3 by default). Table creation and `timelake alter` reject an unknown codec, or a level the codec doesn't have such as `high` or a negative one for `gzip`; set by another engine, such a value fails writes, never reads. Codecs: `zstd`, `lz4`, `snappy`, `gzip`, `brotli`, or `uncompressed` (from JavaScript: `zstd` and `snappy`). Set it with `timelake alter tsbs.readings --set write.parquet.compression-codec=lz4`. On TSBS IoT, repeat queries on local disk took 11.5 ms with ZSTD 3, 11.1 ms with ZSTD 1, 12.3 ms with LZ4 and 10.8 ms with Snappy, while the data took 200, 204, 242 and 277 MB: reading doesn't wait on decompression, and on object storage bytes cost time and money, so ZSTD 3 stays the default.
 - `write.metadata.previous-versions-max = 20`: keeps `metadata.json`, which every query reads, small. Older metadata files are deleted by snapshot expiry.
 
 ## Schema

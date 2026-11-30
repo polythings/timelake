@@ -23,8 +23,6 @@
 
 #![warn(missing_docs)]
 
-use std::fmt;
-
 #[cfg(feature = "write")]
 pub mod append;
 pub mod bounds;
@@ -35,16 +33,23 @@ pub mod contract;
 pub mod error;
 #[cfg(feature = "write")]
 pub mod file;
+#[cfg(feature = "write")]
+pub mod footer;
 #[cfg(feature = "head")]
 pub mod head;
 #[cfg(feature = "write")]
 pub mod iceberg;
+pub mod layout;
+#[cfg(feature = "write")]
+pub mod lvi;
 #[cfg(feature = "write")]
 pub mod maintain;
 #[cfg(feature = "write")]
 pub mod merge;
 #[cfg(feature = "write")]
 pub mod metadata;
+pub mod name;
+pub mod rollup;
 #[cfg(feature = "write")]
 pub mod rows;
 pub mod settings;
@@ -52,9 +57,16 @@ pub mod settings;
 pub mod store;
 #[cfg(feature = "write")]
 pub mod table;
+pub mod types;
+pub mod value;
 pub mod version;
 
-pub use contract::{Chunk, Contract, TableOptions, format_duration, parse_duration};
+pub use contract::{
+    Chunk, Contract, NO_HEAD, TableOptions, duration_micros, duration_millis, format_duration, parse_duration,
+    parse_duration_or_off,
+};
+pub use types::IcebergType;
+pub use value::{AutoBool, Compression, CompressionCodec, FloatEncoding, ReadDedupStrategy, SeriesOrder};
 pub use version::FormatVersion;
 
 /// Table property keys holding the [`Contract`].
@@ -138,10 +150,14 @@ pub mod property {
     pub const COMPRESSION_CODEC: &str = "write.parquet.compression-codec";
     /// Iceberg's Parquet compression level, for `zstd`, `gzip` and `brotli`.
     pub const COMPRESSION_LEVEL: &str = "write.parquet.compression-level";
+    /// Iceberg's count of earlier metadata files the metadata log keeps.
+    pub const METADATA_PREVIOUS_VERSIONS_MAX: &str = "write.metadata.previous-versions-max";
 }
 
 /// Snapshot summary keys: Timelake's own, and the standard Iceberg counters Timelake maintains.
 pub mod summary {
+    /// Iceberg's snapshot operation (`append`, `replace`, `delete`).
+    pub const OPERATION: &str = "operation";
     /// Location of the snapshot's last-value index.
     pub const LAST_VALUE_INDEX: &str = "timelake.last-value-index";
     /// The writer-supplied idempotency key of an append.
@@ -193,23 +209,34 @@ pub const INGEST_TIME_COLUMN: &str = "_ingest_ts";
 /// Optional warehouse-level index of table names, for stores that cannot list (plain HTTPS).
 pub const TABLES_INDEX: &str = "timelake-tables.json";
 
-/// An invalid contract property, duration, or partition value.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FormatError(pub String);
+/// How many snapshots a table's description lists, newest first: `timelake info`, Python's `Table.info()` and the
+/// WebAssembly reader's table info. Each also says how many there are in all.
+pub const LISTED_SNAPSHOTS: usize = 50;
+
+/// An error in Timelake's table conventions.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum FormatError {
+    /// An invalid setting, duration, table name or partition value, or a malformed head object.
+    #[error("{0}")]
+    Invalid(String),
+    /// From Arrow, encoding or decoding the head object.
+    #[cfg(feature = "head")]
+    #[error(transparent)]
+    Arrow(#[from] arrow_schema::ArrowError),
+    /// From JSON: the head object, or a rollup's aggregates.
+    #[error(transparent)]
+    Json(#[from] serde_json::Error),
+    /// Iceberg compression properties a file can't be written with.
+    #[error(transparent)]
+    Compression(#[from] value::CompressionError),
+}
 
 impl FormatError {
     fn new(msg: impl Into<String>) -> Self {
-        Self(msg.into())
+        Self::Invalid(msg.into())
     }
 }
-
-impl fmt::Display for FormatError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for FormatError {}
 
 /// `Result` with [`FormatError`].
 pub type Result<T> = std::result::Result<T, FormatError>;

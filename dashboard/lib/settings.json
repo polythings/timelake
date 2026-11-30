@@ -136,7 +136,7 @@
       "value": "auto"
     },
     "description": "The Timelake reader applies filters while decoding Parquet pages, cheapest first, and decodes the other columns only for the rows that pass. Less decoding when filters keep few rows, but each row group's filter columns and other columns are fetched one after the other. `auto` is on for local files and off on object storage, where first queries wait for the extra round trip; `true` suits repeat queries served from the cache.",
-    "kind": "auto, true or false",
+    "kind": "auto, true, or false",
     "levels": ["table", "session"],
     "name": "filter-pushdown",
     "property": "timelake.filter-pushdown",
@@ -148,7 +148,7 @@
       "value": "auto"
     },
     "description": "How the signal aggregates (`time_weighted_mean`, `integral`, `counter_diff`, `counter_rate`) get each series' readings in time order. They sum runs of readings in order and join them; runs that overlap in time can't be joined. Files are read in time order, each partition a stretch of time. `auto`: files that overlap another on the series and time, or aren't sorted, are merged in order first (as dedup on read does), with the other files of the time they span. `segments`: only copies are merged (with dedup on read); overlaps are an error. `merge`: every file is merged.",
-    "kind": "auto, segments or merge",
+    "kind": "auto, segments, or merge",
     "levels": ["table", "session"],
     "name": "series-order",
     "property": "timelake.series-order",
@@ -160,7 +160,7 @@
       "value": "auto"
     },
     "description": "A window over each series in time order (`lead(…) OVER (PARTITION BY <series key> ORDER BY time)`) reads the series merged in order, already split by series, so the reader neither repartitions nor sorts the rows. Faster on one large file (a day of readings: 18% less), slower over many (a week: 50% more), with less memory either way. `auto`: when the files read are in one time partition.",
-    "kind": "auto, true or false",
+    "kind": "auto, true, or false",
     "levels": ["table", "session"],
     "name": "window-series-order",
     "property": "timelake.window-series-order",
@@ -303,7 +303,7 @@
     "default": {
       "value": "true"
     },
-    "description": "The Timelake reader answers a `GROUP BY time_bucket(…)` query on this table from a rollup that matches it. Buckets changed since the rollup's last refresh, and partial buckets at the edges of the time range, still come from this table, so the answer is the same either way.",
+    "description": "The Timelake reader answers a `GROUP BY time_bucket(…)` query on this table from a rollup that matches it. Buckets changed since the rollup's last refresh, and partial buckets at the edges of the time range, still come from this table, so the answer is the same either way. A table read without dedup (`read-dedup` off) isn't routed, since a rollup counts each reading once.",
     "kind": "boolean",
     "levels": ["table", "session"],
     "name": "rollup-routing",
@@ -351,7 +351,7 @@
     "default": {
       "value": "1s"
     },
-    "description": "The Timelake reader uses a table version it loaded or checked this long before checking for a newer one, so queries in that time send no request for it and can miss commits by other processes. `0s` checks on every query. This process's own commits are seen at once, and writers always check.",
+    "description": "The Timelake reader (the engine, and the TypeScript client unless given `cacheMs`) uses a table version it loaded or checked this long before checking for a newer one, so queries in that time send no request for it and can miss commits by other processes. `0s` checks on every query. This process's own commits are seen at once, and writers always check.",
     "kind": "duration",
     "levels": ["table", "session"],
     "name": "version-check-interval",

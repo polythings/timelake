@@ -1,6 +1,6 @@
 ---
 title: License
-updated: 2026-10-12
+updated: 2026-11-30
 ---
 
 # License
@@ -22,6 +22,5 @@ None open.
 ## History
 
 - 2026-10-12: D7, Apache 2.0, repository public
-- 2026-10-13: D12 drafted (SPEC.md §20)
 - 2026-10-19: moved from SPEC.md into its own spec.
 - 2026-10-19: was spec 8; a background page since the specs were regrouped one per feature.

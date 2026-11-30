@@ -60,7 +60,7 @@ pub(super) fn long_in_lists(filters: &[Expr]) -> Vec<InList> {
             .collect();
         let Some(mut values) = values else { continue };
         values.retain(|v| !v.is_null());
-        values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+        let Some(mut values) = sorted(values) else { continue };
         values.dedup();
         out.push(InList { column: column.name.clone(), values });
     }
@@ -160,15 +160,35 @@ fn overlaps(values: &[ScalarValue], mins: &ArrayRef, maxes: &ArrayRef, i: usize)
 }
 
 /// `values` cast to the statistics' type (a list of `Utf8` literals against `Utf8View` statistics,
-/// say), still sorted; `None` if a value doesn't cast.
+/// say), still sorted; `None` if a value doesn't cast or the values can't be sorted.
 fn values_as(values: &[ScalarValue], data_type: &arrow::datatypes::DataType) -> Option<Vec<ScalarValue>> {
     let cast: Option<Vec<ScalarValue>> = values
         .iter()
         .map(|v| if v.data_type() == *data_type { Some(v.clone()) } else { v.cast_to(data_type).ok() })
         .collect();
-    let mut cast = cast?;
-    cast.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
-    Some(cast)
+    sorted(cast?)
+}
+
+/// `values` sorted, or `None` (prune nothing) if two of them don't compare or one is NaN, which
+/// Parquet statistics leave out of a page's bounds.
+fn sorted(mut values: Vec<ScalarValue>) -> Option<Vec<ScalarValue>> {
+    let nan = |v: &ScalarValue| match v {
+        ScalarValue::Float16(Some(f)) => f.is_nan(),
+        ScalarValue::Float32(Some(f)) => f.is_nan(),
+        ScalarValue::Float64(Some(f)) => f.is_nan(),
+        _ => false,
+    };
+    if values.iter().any(nan) {
+        return None;
+    }
+    let mut comparable = true;
+    values.sort_by(|a, b| {
+        a.partial_cmp(b).unwrap_or_else(|| {
+            comparable = false;
+            Ordering::Equal
+        })
+    });
+    comparable.then_some(values)
 }
 
 /// Adapts each file's scan predicate as DataFusion's default adapter does, and adds to each long
@@ -243,8 +263,8 @@ mod tests {
     use parquet::file::properties::WriterProperties;
 
     use super::*;
-    use crate::testing::{T0, batch, faulty_lake, opts};
-    use crate::{AppendOptions, Session, property};
+    use crate::testing::{T0, answer, batch, faulty_lake, no_maintenance, opts};
+    use crate::{Session, property};
 
     /// Devices 0..100, 100 rows each, one page per device and 50 devices per row group.
     fn file() -> (Schema, ParquetMetaData) {
@@ -304,6 +324,25 @@ mod tests {
         assert!(access_plan(&metadata, &schema, &long_in_lists(&[device_in(0..100)])).is_none());
     }
 
+    /// Parquet statistics leave NaN out, so a list with NaN must keep a row group that holds one.
+    #[test]
+    fn a_list_with_nan_keeps_row_groups() {
+        let schema = Schema::new(vec![Field::new("x", DataType::Float64, false)]);
+        let x = arrow::array::Float64Array::from(vec![1.0, f64::NAN, 3.0]);
+        let batch = RecordBatch::try_new(Arc::new(schema.clone()), vec![Arc::new(x)]).unwrap();
+        let mut out = vec![];
+        let mut writer = ArrowWriter::try_new(&mut out, batch.schema(), None).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let metadata = ParquetMetaDataReader::new()
+            .with_page_index_policy(PageIndexPolicy::Optional)
+            .parse_and_finish(&Bytes::from(out))
+            .unwrap();
+        let values = [f64::NAN].into_iter().chain((10..40).map(f64::from)).map(lit).collect();
+        let lists = long_in_lists(&[col("x").in_list(values, false)]);
+        assert!(access_plan(&metadata, &schema, &lists).is_none_or(|plan| plan.should_scan(0)));
+    }
+
     #[test]
     fn runtime_filters_get_lists_to_prune_with() {
         use datafusion::physical_expr::expressions::{Column, lit as plit};
@@ -336,8 +375,7 @@ mod tests {
         let t = lake.create_table("iot.r", &crate::testing::schema(), o).await.unwrap();
         let rows: Vec<(i64, i32, f64)> =
             (0..60).flat_map(|d| (0..30).map(move |i| (T0 + i, d, f64::from(d)))).collect();
-        let no_maintenance = AppendOptions { maintain: Some(false), ..Default::default() };
-        t.append(&[batch(&rows)], no_maintenance.clone()).await.unwrap();
+        t.append(&[batch(&rows)], no_maintenance()).await.unwrap();
         let dims =
             Schema::new(vec![Field::new("device", DataType::Int32, false), Field::new("grp", DataType::Int32, false)]);
         let d = lake.create_table("iot.d", &dims, crate::TableOptions::default()).await.unwrap();
@@ -345,7 +383,7 @@ mod tests {
         let devices =
             RecordBatch::try_new(Arc::new(dims), vec![Arc::new(Int32Array::from_iter_values(0..60)), Arc::new(grp)])
                 .unwrap();
-        d.append(&[devices], no_maintenance).await.unwrap();
+        d.append(&[devices], no_maintenance()).await.unwrap();
 
         let list: Vec<String> = (10..35).map(|d| d.to_string()).collect();
         let queries = [
@@ -358,8 +396,7 @@ mod tests {
             for on in ["true", "false"] {
                 let session = Session::new(lake.clone());
                 session.sql(&format!("SET timelake.in_list_pruning = {on}")).await.unwrap();
-                let batches = session.sql(&sql).await.unwrap().collect().await.unwrap();
-                answers.push(arrow::util::pretty::pretty_format_batches(&batches).unwrap().to_string());
+                answers.push(answer(&session, &sql).await.unwrap());
             }
             assert_eq!(answers[0], answers[1], "{sql}");
             assert!(answers[0].contains("| 750 |"), "{sql}: {}", answers[0]);
