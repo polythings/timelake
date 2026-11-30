@@ -57,8 +57,9 @@ GitHub Actions on `main` can assume to start it, run commands on it and read its
    go to the bucket as soon as they're done, and the instance stops itself at the end (or after 24 hours).
    `weekly.sh start <commit> <profile>` runs any profile the same way.
 2. **collect** (hourly, Monday to Friday): copy the finished run files that aren't in `bench/results/runs` yet from
-   the bucket, and commit them to `main` with the website's copy. A run file already in the repository is never
-   replaced.
+   the bucket and, with the website's copy, push them to the `bench/runs` branch and keep one pull request open for
+   them (`main` takes changes only through pull requests). Merging it publishes the runs. A run file already in the
+   repository is never replaced.
 
 Same machine, workloads and pinned competitor versions every week, so the history shows Timelake's changes. Stopped,
 the instance costs only its 100 GB EBS volume.
