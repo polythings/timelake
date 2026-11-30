@@ -310,7 +310,7 @@ def duckdb_connection(s3: S3Endpoint | None) -> Any:  # noqa: ANN401 (duckdb is 
 
 def duckdb_runner(con: Any) -> Runner:  # noqa: ANN401
     """A runner over a DuckDB connection."""
-    return lambda sql: arrow_result(con.execute(sql).fetch_arrow_table())
+    return lambda sql: arrow_result(con.sql(sql).to_arrow_table())
 
 
 def duckdb_iceberg_runner(place: Place, tables: Mapping[str, str]) -> Runner:

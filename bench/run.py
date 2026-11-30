@@ -151,7 +151,16 @@ def setup_duckdb(cfg: RunConfig, *, iceberg: bool = False, vortex: bool = False)
         _duckdb_iceberg_views(con, cfg)
     else:
         _duckdb_parquet_views(con, cfg)
-    return lambda sql: con.execute(sql).fetch_arrow_table()
+    return lambda sql: _duckdb_arrow(con, sql)
+
+
+def _duckdb_arrow(con: duckdb.DuckDBPyConnection, sql: str) -> pa.Table:
+    """Runs one query and returns its rows as an Arrow table."""
+    table = con.sql(sql).to_arrow_table()
+    if table is None:
+        msg = f"DuckDB returned no result for: {sql}"
+        raise RuntimeError(msg)
+    return table
 
 
 def _duckdb_s3(con: duckdb.DuckDBPyConnection, cfg: RunConfig) -> None:
