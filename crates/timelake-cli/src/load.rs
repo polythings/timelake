@@ -138,7 +138,7 @@ fn has_extension(path: &Path, extension: &str) -> bool {
 /// The last `parts` extensions of `path` as written, with the dot: `.CSV.gz`. DataFusion checks a
 /// file's name against the extension it is given, in its case.
 fn suffix(path: &Path, parts: usize) -> String {
-    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let name = path.file_name().map_or_default(|n| n.to_string_lossy().into_owned());
     let pieces: Vec<&str> = name.rsplitn(parts + 1, '.').collect();
     let mut extensions: Vec<&str> = pieces.into_iter().take(parts).collect();
     extensions.reverse();

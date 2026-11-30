@@ -41,7 +41,7 @@ impl fmt::Display for Text<'_> {
         for s in info.snapshots.iter().take(TEXT_SNAPSHOTS) {
             let when = chrono::DateTime::from_timestamp_millis(s.timestamp_ms).map(|t| t.format("%Y-%m-%dT%H:%M:%SZ"));
             let current = if Some(s.id) == info.current_snapshot { "  ← current" } else { "" };
-            let when = when.map(|w| w.to_string()).unwrap_or_default();
+            let when = when.map_or_default(|w| w.to_string());
             writeln!(f, "  {:<20} {when} {:<8} {:>12} rows{current}", s.id, s.operation, s.total_records)?;
         }
         writeln!(f, "last-value {}", info.last_value_index.as_deref().unwrap_or("-"))?;

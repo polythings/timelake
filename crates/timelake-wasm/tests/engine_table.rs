@@ -7,7 +7,6 @@
 //! ```
 //!
 //! Regenerate it when the table format changes.
-#![expect(clippy::unwrap_used, reason = "test helpers panic on bad fixtures")]
 
 use std::path::PathBuf;
 
