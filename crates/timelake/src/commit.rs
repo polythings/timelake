@@ -286,8 +286,7 @@ impl<'a> SnapshotWriter<'a> {
     }
 
     async fn commit(&self, props: &HashMap<String, String>, data: &Uploads) -> Result<Attempt> {
-        let base_summary =
-            self.base.current_snapshot().map(|s| s.summary().additional_properties.clone()).unwrap_or_default();
+        let base_summary = self.base.current_snapshot().map_or_default(|s| s.summary().additional_properties.clone());
         // Manifests and the last-value index don't depend on each other: prepare them concurrently.
         let (manifests, index) = futures::join!(self.write_manifests(), self.write_index(&base_summary));
         let (manifests, index) = (manifests?, index?);

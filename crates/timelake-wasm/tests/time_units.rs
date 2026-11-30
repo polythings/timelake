@@ -1,6 +1,5 @@
 //! Time columns in nanoseconds or milliseconds: queries give times in microseconds, so the reader
 //! scales the column, its row-group statistics and its file bounds to match.
-#![expect(clippy::unwrap_used, reason = "test helpers panic on bad fixtures")]
 
 use std::sync::Arc;
 

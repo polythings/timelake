@@ -443,7 +443,8 @@ fn flush_background_writes(py: Python<'_>) {
 }
 
 #[pymodule]
-fn _timelake(m: &Bound<'_, PyModule>) -> PyResult<()> {
+#[pyo3(name = "_timelake")]
+fn timelake_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Lake>()?;
     m.add_class::<Table>()?;
     m.add("ConflictError", m.py().get_type::<ConflictError>())?;

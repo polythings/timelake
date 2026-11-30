@@ -412,8 +412,7 @@ impl Properties<'_> {
     /// A comma-separated list (empty items dropped).
     fn list(&self, key: &str) -> Vec<String> {
         self.get(key)
-            .map(|s| s.split(',').map(str::trim).filter(|c| !c.is_empty()).map(str::to_string).collect())
-            .unwrap_or_default()
+            .map_or_default(|s| s.split(',').map(str::trim).filter(|c| !c.is_empty()).map(str::to_string).collect())
     }
 }
 
