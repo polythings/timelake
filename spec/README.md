@@ -76,7 +76,7 @@ Milestones are done, in progress, planned, or exploring (an idea being looked in
 | 13 | [Writes from WebAssembly](0013-wasm-writes.md) | Done | 0.6.0 | 2026-10-17 |
 | 14 | [Hot tier and seconds-fresh reads](0014-hot-tier.md) | Planned | – | 2026-10-12 |
 | 15 | [Backfill](0015-backfill.md) | Planned | – | 2026-10-11 |
-| 16 | [Import and migration](0016-import.md) | In progress | 0.1.0 | 2026-10-12 |
+| 16 | [Import and migration](0016-import.md) | In progress | 0.1.0 | 2026-11-30 |
 | 17 | [Deletes](0017-deletes.md) | Planned | – | 2026-10-11 |
 | 18 | [GDPR erasure](0018-gdpr-erasure.md) | Planned | – | 2026-10-11 |
 
@@ -114,7 +114,7 @@ Milestones are done, in progress, planned, or exploring (an idea being looked in
 |---:|---|---|---|---|
 | 32 | [REST catalog](0032-rest-catalog.md) | Planned | – | 2026-10-12 |
 | 33 | [DuckDB extension](0033-duckdb-extension.md) | Planned | – | 2026-10-12 |
-| 34 | [Snowflake connection](0034-snowflake.md) | Planned | – | 2026-10-13 |
+| 34 | [Snowflake connection](0034-snowflake.md) | Planned | – | 2026-11-30 |
 | 35 | [Multitenancy](0035-multitenancy.md) | Planned | – | 2026-10-16 |
 
 ### Services
@@ -124,10 +124,10 @@ Milestones are done, in progress, planned, or exploring (an idea being looked in
 | 36 | [Ingestion and rules](0036-ingest-and-rules.md) | Planned | – | 2026-10-11 |
 | 37 | [Data to events](0037-data-to-events.md) | Planned | – | 2026-10-13 |
 | 38 | [Static read models](0038-read-models.md) | Planned | – | 2026-10-13 |
-| 39 | [Computed metrics](0039-computed-metrics.md) | Planned | – | 2026-10-13 |
-| 40 | [Agent access with permission sets](0040-agent-access.md) | Planned | – | 2026-10-13 |
-| 41 | [Device sync](0041-device-sync.md) | Planned | – | 2026-10-13 |
-| 42 | [Edge gateway](0042-edge-gateway.md) | Planned | – | 2026-10-13 |
+| 39 | [Computed metrics](0039-computed-metrics.md) | Planned | – | 2026-11-30 |
+| 40 | [Agent access with permission sets](0040-agent-access.md) | Planned | – | 2026-11-30 |
+| 41 | [Device sync](0041-device-sync.md) | Planned | – | 2026-11-30 |
+| 42 | [Edge gateway](0042-edge-gateway.md) | Planned | – | 2026-11-30 |
 | 43 | [Server mode](0043-server-mode.md) | Planned | – | 2026-10-15 |
 
 ### Benchmarks
@@ -144,7 +144,7 @@ Milestones are done, in progress, planned, or exploring (an idea being looked in
 - [Deployment and cost model](deployment-and-cost.md): The minimum deployment is a bucket, a catalog and the library in the user's app, plus scheduled maintenance; no always-on Timelake server. Cost comes down through fewer, bigger files, rollups and tiered retention.
 - [Embedded engine: DataFusion](engine.md): Compaction, rollup refresh, ingest rules and the reader all run queries inside Timelake's own Rust processes, so Timelake embeds a query engine: Apache DataFusion, extended with table providers, optimizer rules and functions. DuckDB stays the main external SQL path; a DuckDB extension is planned.
 - [Landscape and positioning](landscape.md)
-- [License and open core](license.md): Everything in this repository is Apache 2.0 (decided). What is open source and what could be premium (industrial historian connectors, a managed control plane, enterprise features) is a draft.
+- [License](license.md): Everything in this repository is Apache 2.0 (decided).
 - [Purpose and requirements](purpose.md): Timelake is an open-source, serverless time-series lake on Apache Iceberg: frequent small writes, late data, rollups and retention, with every byte readable by DuckDB, Spark, Trino or Snowflake. This page holds the vision, the requirements R1–R27 as stated, and the goals and non-goals the other specs refer to.
 - [Releases](releases.md): One version for every package, following Cargo's semver rules, cut by a script with a changelog section and a tag, and published by tag to crates.io, PyPI and npm with trusted publishing. Table format versions and `timelake upgrade` are a feature of their own ([spec 8](0008-format-versions.md)).
 
@@ -162,12 +162,11 @@ Every decision has an ID and lives in the spec or page it shapes.
 | D4 | Any database-backed component is an optional upgrade, never a requirement | [Architecture](architecture.md) |
 | D5 | User-defined schemas with a time-series table contract | [4. Time-series table contract](0004-table-contract.md) |
 | D6 | Deletes are immutable: logical, audited and reversible; purge is separate and explicit | [17. Deletes](0017-deletes.md) |
-| D7 | Apache License 2.0 for everything in this repository | [License and open core](license.md) |
+| D7 | Apache License 2.0 for everything in this repository | [License](license.md) |
 | D8 | GDPR erasure: an immediate logical delete, then a batched physical purge of every copy | [18. GDPR erasure](0018-gdpr-erasure.md) |
 | D9 | Backfill as one command: final layout, staged on a branch, published atomically | [15. Backfill](0015-backfill.md) |
 | D10 | `import` = contract inference + create or adopt + backfill | [16. Import and migration](0016-import.md) |
 | D11 | Ingestion as a library-first pipeline, deployable embedded, on Lambda, as a container or at the edge | [36. Ingestion and rules](0036-ingest-and-rules.md) |
-| D12 | Open core: the lake is open source; historian connectors and managed operations may be premium | [License and open core](license.md) |
 | D13 | Timelake owns its commit layer on iceberg-rust's public types | [2. Commits](0002-commits.md) |
 | D14 | Rust for the core; Python as the client layer | [Architecture](architecture.md) |
 | D15 | timebench: TSBS IoT plus lake extensions, against every alternative | [44. Benchmark harness: timebench](0044-timebench.md) |
