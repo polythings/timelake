@@ -1,7 +1,8 @@
 # The weekly regression benchmark (spec 44) on a fixed instance in us-east-2, at the newest commit on main.
 # "start" starts the instance and a run: bench/profiles/weekly.toml on Mondays, iiot.toml (industrial IoT) on
-# Thursdays; the instance stops itself when done. "collect" (hourly, Monday to Friday) commits finished run files to
-# bench/results/runs and the website's copy, so the history on timelake.dev/benchmarks grows each week.
+# Thursdays; the instance stops itself when done. "collect" (hourly, Monday to Friday) puts finished run files in
+# bench/results/runs and the website's copy on the bench/runs branch and keeps one pull request open for them; merging
+# it grows the history on timelake.dev/benchmarks. main only takes changes through pull requests.
 # Setup: bench/infra/README.md, "Weekly runs".
 name: Weekly benchmark
 
@@ -62,7 +63,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
-      contents: write # commit the results
+      contents: write # push the bench/runs branch
+      pull-requests: write # open its pull request
       id-token: write # assume the benchmark role in AWS
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -75,12 +77,21 @@ jobs:
         with:
           bun-version-file: dashboard/package.json
       - run: bun dashboard/scripts/sync-results.ts
-      - name: Commit the run files
+      # Every collect starts from main and copies all finished runs that aren't on main yet, so the branch is rebuilt
+      # each time and the open pull request always holds every unmerged run.
+      - name: Open or update the pull request with the run files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: bench/runs
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add bench/results/runs dashboard/data
           git diff --cached --quiet && { echo "no new runs"; exit 0; }
-          git commit -m "Bench: weekly runs of $(date -u +%F)"
-          git pull --rebase origin main
-          git push origin HEAD:main
+          git switch -c "$BRANCH"
+          git commit -m "Bench: runs collected $(date -u +%F)"
+          git push --force origin "HEAD:refs/heads/$BRANCH"
+          if [ -z "$(gh pr list --head "$BRANCH" --state open --json number --jq '.[].number')" ]; then
+            gh pr create --base main --head "$BRANCH" --title "Bench: new benchmark runs" \
+              --body "Finished runs from the weekly benchmark (bench/results/runs) and the website's copy. Updated by each hourly collect; merge to publish them on timelake.dev/benchmarks."
+          fi
