@@ -16,8 +16,7 @@ use crate::spec::QuerySpec;
 /// RFC 3339 in UTC, like the engine's JSON output (`2026-01-03T23:00:00Z`).
 pub(crate) fn iso(micros: i64) -> String {
     chrono::DateTime::from_timestamp_micros(micros)
-        .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true))
-        .unwrap_or_default()
+        .map_or_default(|t| t.to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true))
 }
 
 /// Batches as one JSON array of objects, with nulls written out.
