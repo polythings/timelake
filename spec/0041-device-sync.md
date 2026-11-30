@@ -3,15 +3,15 @@ number: 41
 title: Device sync
 area: Services
 status: planned
-updated: 2026-10-13
+updated: 2026-11-30
 versions: []
 related: [14, 42]
-issues: [116, 117]
+issues: [116]
 ---
 
 # 41. Device sync
 
-**Planned** · updated 2026-10-13 · milestone: [Edge and devices](milestones/edge.md)
+**Planned** · updated 2026-11-30 · milestone: [Edge and devices](milestones/edge.md)
 · related: [spec 14](0014-hot-tier.md), [spec 42](0042-edge-gateway.md)
 
 ## Summary

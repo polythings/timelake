@@ -76,7 +76,7 @@ Milestones are done, in progress, planned, or exploring (an idea being looked in
 | 13 | [Writes from WebAssembly](0013-wasm-writes.md) | Done | 0.6.0 | 2026-10-17 |
 | 14 | [Hot tier and seconds-fresh reads](0014-hot-tier.md) | Planned | – | 2026-10-12 |
 | 15 | [Backfill](0015-backfill.md) | Planned | – | 2026-10-11 |
-| 16 | [Import and migration](0016-import.md) | In progress | 0.1.0 | 2026-10-12 |
+| 16 | [Import and migration](0016-import.md) | In progress | 0.1.0 | 2026-11-30 |
 | 17 | [Deletes](0017-deletes.md) | Planned | – | 2026-10-11 |
 | 18 | [GDPR erasure](0018-gdpr-erasure.md) | Planned | – | 2026-10-11 |
 
@@ -114,7 +114,7 @@ Milestones are done, in progress, planned, or exploring (an idea being looked in
 |---:|---|---|---|---|
 | 32 | [REST catalog](0032-rest-catalog.md) | Planned | – | 2026-10-12 |
 | 33 | [DuckDB extension](0033-duckdb-extension.md) | Planned | – | 2026-10-12 |
-| 34 | [Snowflake connection](0034-snowflake.md) | Planned | – | 2026-10-13 |
+| 34 | [Snowflake connection](0034-snowflake.md) | Planned | – | 2026-11-30 |
 | 35 | [Multitenancy](0035-multitenancy.md) | Planned | – | 2026-10-16 |
 
 ### Services
@@ -124,10 +124,10 @@ Milestones are done, in progress, planned, or exploring (an idea being looked in
 | 36 | [Ingestion and rules](0036-ingest-and-rules.md) | Planned | – | 2026-10-11 |
 | 37 | [Data to events](0037-data-to-events.md) | Planned | – | 2026-10-13 |
 | 38 | [Static read models](0038-read-models.md) | Planned | – | 2026-10-13 |
-| 39 | [Computed metrics](0039-computed-metrics.md) | Planned | – | 2026-10-13 |
-| 40 | [Agent access with permission sets](0040-agent-access.md) | Planned | – | 2026-10-13 |
-| 41 | [Device sync](0041-device-sync.md) | Planned | – | 2026-10-13 |
-| 42 | [Edge gateway](0042-edge-gateway.md) | Planned | – | 2026-10-13 |
+| 39 | [Computed metrics](0039-computed-metrics.md) | Planned | – | 2026-11-30 |
+| 40 | [Agent access with permission sets](0040-agent-access.md) | Planned | – | 2026-11-30 |
+| 41 | [Device sync](0041-device-sync.md) | Planned | – | 2026-11-30 |
+| 42 | [Edge gateway](0042-edge-gateway.md) | Planned | – | 2026-11-30 |
 | 43 | [Server mode](0043-server-mode.md) | Planned | – | 2026-10-15 |
 
 ### Benchmarks

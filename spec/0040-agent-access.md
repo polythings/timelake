@@ -3,15 +3,15 @@ number: 40
 title: Agent access with permission sets
 area: Services
 status: planned
-updated: 2026-10-13
+updated: 2026-11-30
 versions: []
 related: [21, 35, 46]
-issues: [111]
+issues: [219]
 ---
 
 # 40. Agent access with permission sets
 
-**Planned** · updated 2026-10-13 · milestone: [AI agents](milestones/agents.md)
+**Planned** · updated 2026-11-30 · milestone: [AI agents](milestones/agents.md)
 · related: [spec 21](0021-reader.md), [spec 35](0035-multitenancy.md), [spec 46](0046-agent-benchmark.md)
 
 ## Summary
@@ -31,7 +31,7 @@ LLM agents should be able to find, understand and read time-series data without 
 
 ## Open questions and issues
 
-- [#111](https://github.com/polythings/timelake/issues/111) Question: agent permission sets and the policy format
+- [#219](https://github.com/polythings/timelake/issues/219) Question: agent permission sets and the policy format
 
 ## History
 

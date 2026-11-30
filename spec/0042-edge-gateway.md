@@ -3,15 +3,14 @@ number: 42
 title: Edge gateway
 area: Services
 status: planned
-updated: 2026-10-13
+updated: 2026-11-30
 versions: []
 related: [36, 41, 43]
-issues: [117]
 ---
 
 # 42. Edge gateway
 
-**Planned** · updated 2026-10-13 · milestone: [Edge and devices](milestones/edge.md)
+**Planned** · updated 2026-11-30 · milestone: [Edge and devices](milestones/edge.md)
 · related: [spec 36](0036-ingest-and-rules.md), [spec 41](0041-device-sync.md), [spec 43](0043-server-mode.md)
 
 ## Summary
@@ -36,6 +35,7 @@ A single binary on site (factory, vessel, rig, substation) that devices send dat
 
 ## Open questions and issues
 
+None open.
 
 ## History
 
