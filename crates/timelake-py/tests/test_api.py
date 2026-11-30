@@ -315,7 +315,7 @@ def test_duckdb_reads_the_table(table: timelake.Table) -> None:
     table.append(readings())
     con = duckdb.connect()
     con.execute("INSTALL iceberg; LOAD iceberg")
-    assert con.sql(f"SELECT count(*) FROM iceberg_scan('{table.location}')").fetchone() == (300,)  # noqa: S608 (the test's own table location)
+    assert con.execute(f"SELECT count(*) FROM iceberg_scan('{table.location}')").fetchone() == (300,)  # noqa: S608 (the test's own table location)
 
 
 def test_rows_sent_twice_count_once_unless_a_session_turns_dedup_off(
