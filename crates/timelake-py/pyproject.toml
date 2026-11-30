@@ -9,7 +9,7 @@ description = "The open time-series lakehouse: fast queries on your own object s
 requires-python = ">=3.10"
 license = "Apache-2.0"
 readme = "README.md"
-dependencies = ["pyarrow>=14"]
+dependencies = ["pyarrow>=26.0.1"]
 
 [project.urls]
 Homepage = "https://timelake.dev"
