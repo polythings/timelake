@@ -3,15 +3,15 @@ number: 34
 title: Snowflake connection
 area: Integrations
 status: planned
-updated: 2026-10-13
+updated: 2026-11-30
 versions: []
 related: [3, 27, 28]
-issues: [115]
+issues: [220]
 ---
 
 # 34. Snowflake connection
 
-**Planned** · updated 2026-10-13 · milestones: [Any engine can attach](milestones/any-engine.md), [Technical preview](milestones/technical-preview.md)
+**Planned** · updated 2026-11-30 · milestones: [Any engine can attach](milestones/any-engine.md), [Technical preview](milestones/technical-preview.md)
 · related: [spec 3](0003-object-store-catalog.md), [spec 27](0027-rollups.md), [spec 28](0028-function-library.md)
 
 ## Summary
@@ -33,7 +33,7 @@ Pitch: **an optimized time-series store for your Snowflake.** Many data teams, i
 
 ## Open questions and issues
 
-- [#115](https://github.com/polythings/timelake/issues/115) Question: what Snowflake reads from external Iceberg catalogs
+- [#220](https://github.com/polythings/timelake/issues/220) Question: what Snowflake reads from external Iceberg catalogs
 
 ## History
 
