@@ -8,15 +8,20 @@ use arrow_array::types::Int64Type;
 use arrow_array::{Array, ArrayRef, BooleanArray, Float64Array, Int64Array, RecordBatch, Scalar, StringArray};
 use arrow_cast::cast;
 use arrow_ord::cmp::{eq, gt_eq, lt};
-use arrow_schema::DataType;
+use arrow_schema::{DataType, TimeUnit};
 use arrow_select::filter::filter_record_batch;
 use serde_json::Value as Json;
 
 use crate::error::Result;
 use crate::spec::QuerySpec;
 
-/// A time column as microseconds since the epoch.
+/// A time column as microseconds since the epoch, whatever unit it is stored in.
 pub(crate) fn micros(col: &ArrayRef) -> Result<Int64Array> {
+    let col = match col.data_type() {
+        DataType::Timestamp(TimeUnit::Microsecond, _) | DataType::Int64 => col,
+        DataType::Timestamp(..) => &cast(col, &DataType::Timestamp(TimeUnit::Microsecond, None))?,
+        _ => col,
+    };
     Ok(cast(col, &DataType::Int64)?.as_primitive::<Int64Type>().clone())
 }
 
@@ -68,22 +73,32 @@ pub(crate) fn filter(batch: &RecordBatch, spec: &QuerySpec) -> Result<RecordBatc
         });
         Ok(())
     };
-    if let Some(time) = spec.time_column.as_ref().and_then(|tc| batch.column_by_name(tc))
+    // A file without a filtered column (written before the column was added) holds nulls there,
+    // which match no value and no time range.
+    let none = || BooleanArray::from(vec![false; batch.num_rows()]);
+    if let Some(tc) = &spec.time_column
         && (spec.from.is_some() || spec.to.is_some())
     {
-        let time = micros(time)?;
-        if let Some(from) = spec.from {
-            and(gt_eq(&time, &Int64Array::new_scalar(from))?)?;
-        }
-        if let Some(to) = spec.to {
-            and(lt(&time, &Int64Array::new_scalar(to))?)?;
+        match batch.column_by_name(tc) {
+            Some(time) => {
+                let time = micros(time)?;
+                if let Some(from) = spec.from {
+                    and(gt_eq(&time, &Int64Array::new_scalar(from))?)?;
+                }
+                if let Some(to) = spec.to {
+                    and(lt(&time, &Int64Array::new_scalar(to))?)?;
+                }
+            }
+            None => and(none())?,
         }
     }
     for (name, values) in &spec.series {
-        if let Some(col) = batch.column_by_name(name)
-            && !values.is_empty()
-        {
-            and(eq_any(col, values)?)?;
+        if values.is_empty() {
+            continue;
+        }
+        match batch.column_by_name(name) {
+            Some(col) => and(eq_any(col, values)?)?,
+            None => and(none())?,
         }
     }
     match mask {
@@ -145,9 +160,18 @@ mod tests {
         assert_eq!(times(json!({ "series": { "tag": [] } })), [10, 20, 30, 40, 50]);
     }
 
+    /// A batch without a filtered column (a file older than the column) has no matching rows.
+    #[test]
+    fn a_missing_filter_column_matches_nothing() {
+        assert_eq!(times(json!({ "series": { "added_later": [1] } })), Vec::<i64>::new());
+        assert_eq!(times(json!({ "series": { "added_later": [] } })), [10, 20, 30, 40, 50]);
+        let spec: QuerySpec = serde_json::from_value(json!({ "timeColumn": "t2", "from": 0 })).unwrap();
+        assert_eq!(filter(&batch(), &spec).unwrap().num_rows(), 0);
+    }
+
     #[test]
     fn values_a_column_cannot_hold_match_nothing() {
-        // B3: 1.5 used to become 0 and 2^32 + 1 wrapped to 1.
+        // Values an int column can't hold exactly match nothing: they aren't truncated or wrapped.
         assert_eq!(times(json!({ "series": { "tag": [1.5] } })), Vec::<i64>::new());
         assert_eq!(times(json!({ "series": { "tag": [4_294_967_297_i64] } })), Vec::<i64>::new());
         assert_eq!(times(json!({ "series": { "tag": [-2_147_483_649_i64] } })), Vec::<i64>::new());

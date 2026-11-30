@@ -20,9 +20,10 @@ use datafusion::logical_expr::expr::AggregateFunction;
 use datafusion::logical_expr::{Aggregate, LogicalPlan, Projection};
 use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
 use datafusion::prelude::{Expr, lit};
+use timelake_format::rollup::FunctionFamily;
 
 use super::rollup::unalias;
-use super::settings::SessionSettings;
+use super::settings::session;
 use super::signal::{Method, Output, of_state_udf, udaf};
 use crate::property;
 
@@ -37,8 +38,7 @@ impl OptimizerRule for SharedState {
 
     fn rewrite(&self, plan: LogicalPlan, config: &dyn OptimizerConfig) -> DfResult<Transformed<LogicalPlan>> {
         let options = config.options();
-        let settings = options.extensions.get::<SessionSettings>();
-        if settings.and_then(|s| s.flag(property::SHARED_SIGNAL_STATE)) == Some(false) {
+        if session::<bool>(&options, property::SHARED_SIGNAL_STATE) == Some(false) {
             return Ok(Transformed::no(plan));
         }
         plan.transform_up(share)
@@ -62,7 +62,7 @@ fn signal(position: usize, e: &Expr) -> Option<Signal> {
         return None;
     }
     let (readings, method) = match params.args.as_slice() {
-        [rest @ .., Expr::Literal(ScalarValue::Utf8(Some(m)), _)] => (rest.to_vec(), Method::parse(m).ok()?),
+        [rest @ .., Expr::Literal(ScalarValue::Utf8(Some(m)), _)] => (rest.to_vec(), m.parse().ok()?),
         args => (args.to_vec(), Method::ForwardFill),
     };
     Some(Signal { position, output, readings, method })
@@ -128,13 +128,8 @@ fn share(node: LogicalPlan) -> DfResult<Transformed<LogicalPlan>> {
 
 #[cfg(test)]
 mod tests {
-    use crate::testing::{T0, batch, faulty_lake, opts, schema};
+    use crate::testing::{T0, answer, batch, faulty_lake, opts, schema};
     use crate::{AppendOptions, Session};
-
-    async fn answer(s: &Session, sql: &str) -> String {
-        let rows = s.sql(sql).await.unwrap().collect().await.unwrap();
-        arrow::util::pretty::pretty_format_batches(&rows).unwrap().to_string()
-    }
 
     /// The four aggregates of one column by both methods, with others: two states (one per
     /// method, the counters with the first), and the answers they give without sharing.
@@ -151,13 +146,13 @@ mod tests {
                           counter_rate(time, value) AS rate, integral(time, value) AS ff_area, count(*) AS n
                    FROM iot.r GROUP BY 1, 2 ORDER BY 1, 2";
         let shared = Session::new(lake.clone());
-        let plan = answer(&shared, &format!("EXPLAIN {sql}")).await;
+        let plan = answer(&shared, &format!("EXPLAIN {sql}")).await.unwrap();
         let states = plan.lines().find(|l| l.contains("Aggregate:")).unwrap().matches("time_weighted_state(").count();
         assert_eq!(states, 2, "{plan}");
         assert!(plan.contains("counter_rate_of_state("), "{plan}");
         let alone = Session::new(lake);
         alone.sql("SET timelake.shared_signal_state = false").await.unwrap();
-        assert!(!answer(&alone, &format!("EXPLAIN {sql}")).await.contains("time_weighted_state("));
-        assert_eq!(answer(&shared, sql).await, answer(&alone, sql).await);
+        assert!(!answer(&alone, &format!("EXPLAIN {sql}")).await.unwrap().contains("time_weighted_state("));
+        assert_eq!(answer(&shared, sql).await.unwrap(), answer(&alone, sql).await.unwrap());
     }
 }

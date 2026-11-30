@@ -141,7 +141,7 @@ Both readings for 10:10 are in the table for now. `maintain` tidies the table: i
 
 ```console
 $ timelake maintain iot.readings
-iot.readings: compacted 1 partitions (2 → 1 files, 8 rows, 1 duplicates removed), … → v4
+iot.readings: compacted 1 partitions (2 → 1 files, 8 rows, 1 duplicates removed, 0.0 MB read), … → v4
 
 $ timelake sql "SELECT * FROM iot.readings WHERE device_id = 'pump-1' ORDER BY time"
 +---------------------+-----------+------+----------+
@@ -160,7 +160,7 @@ You rarely need to run `maintain` yourself: every append already does the cheap 
 
 ```console
 $ timelake info iot.readings
-table      iot.readings (v4, Iceberg V2)
+table      iot.readings (v4, Iceberg v2)
 time       time (chunk day)
 series key device_id
 dedup      true
@@ -312,4 +312,3 @@ Every design uses the same Timelake pieces: one commit per append, a batch id wh
 - [How it works](/docs/how-it-works): what happens on a write and a read.
 - [Querying](/docs/querying): time buckets, latest values, and which queries are fastest.
 - [Settings](/docs/settings): partition size, retention, deduplication, and every other switch.
-- [Explorer](/explore): browse a demo warehouse in the browser.

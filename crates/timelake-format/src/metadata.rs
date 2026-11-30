@@ -2,15 +2,15 @@
 //! Timelake doesn't know are kept, and updated the way iceberg-rust's metadata builder updates it
 //! when a snapshot is added.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use arrow_schema::{DataType, Field, Fields, Schema, SchemaRef, TimeUnit};
+use arrow_schema::{DataType, Field, Fields, Schema, SchemaRef};
 use serde_json::{Map, Value, json};
 
 use crate::error::{WriteError, WriteResult};
-use crate::rows::UTC;
-use crate::{Chunk, Contract};
+use crate::iceberg::PartitionField;
+use crate::{Chunk, Contract, IcebergType, property, summary};
 
 /// The Arrow metadata key carrying an Iceberg field id, as Parquet and iceberg-rust use it.
 pub const FIELD_ID_KEY: &str = "PARQUET:field_id";
@@ -29,10 +29,12 @@ impl Metadata {
     /// Parses `vN.metadata.json`.
     pub fn parse(bytes: &[u8]) -> WriteResult<Self> {
         let value: Value = serde_json::from_slice(bytes).map_err(|e| corrupt(&e.to_string()))?;
-        if value.get("format-version").and_then(Value::as_u64) != Some(2) {
-            return Err(WriteError::invalid("only Iceberg format version 2 tables can be written"));
-        }
         Ok(Self(value))
+    }
+
+    /// The Iceberg format version (1, 2, …).
+    pub fn format_version(&self) -> u64 {
+        self.0.get("format-version").and_then(Value::as_u64).unwrap_or(1)
     }
 
     /// The metadata as JSON text.
@@ -47,8 +49,7 @@ impl Metadata {
 
     /// The table properties.
     pub fn properties(&self) -> HashMap<String, String> {
-        let Some(Value::Object(p)) = self.0.get("properties") else { return HashMap::new() };
-        p.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect()
+        string_map(self.0.get("properties"))
     }
 
     /// The Timelake contract in the properties.
@@ -76,16 +77,15 @@ impl Metadata {
 
     /// The current snapshot's summary.
     pub fn summary(&self) -> HashMap<String, String> {
-        let summary = self.current_snapshot_id().and_then(|id| self.snapshot(id)?.get("summary"));
-        let Some(Value::Object(s)) = summary else { return HashMap::new() };
-        s.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect()
+        string_map(self.current_snapshot_id().and_then(|id| self.snapshot(id)?.get("summary")))
     }
 
-    /// The batch ids of the current snapshot and its ancestors (`timelake.batch-id`).
+    /// Whether the current snapshot or one of its ancestors committed batch `batch_id`
+    /// (`timelake.batch-id`).
     pub fn history_has_batch(&self, batch_id: &str) -> bool {
         let mut id = self.current_snapshot_id();
         while let Some(s) = id.and_then(|id| self.snapshot(id)) {
-            if s.pointer("/summary/timelake.batch-id").and_then(Value::as_str) == Some(batch_id) {
+            if s.get("summary").and_then(|m| m.get(summary::BATCH_ID)).and_then(Value::as_str) == Some(batch_id) {
                 return true;
             }
             id = s.get("parent-snapshot-id").and_then(Value::as_i64);
@@ -118,6 +118,31 @@ impl Metadata {
             .ok_or_else(|| corrupt("no current schema"))
     }
 
+    /// The current schema's top-level columns.
+    pub fn columns(&self) -> WriteResult<Vec<Column>> {
+        let fields = self.schema_json()?.get("fields").and_then(Value::as_array);
+        let fields = fields.ok_or_else(|| corrupt("schema without fields"))?;
+        fields
+            .iter()
+            .map(|f| {
+                Ok(Column {
+                    id: f
+                        .get("id")
+                        .and_then(Value::as_i64)
+                        .and_then(|id| i32::try_from(id).ok())
+                        .ok_or_else(|| corrupt("field id"))?,
+                    name: f
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| corrupt("field without a name"))?
+                        .to_string(),
+                    iceberg_type: f.get("type").and_then(Value::as_str).map_or(IcebergType::Nested, IcebergType::named),
+                    required: f.get("required").and_then(Value::as_bool).unwrap_or(false),
+                })
+            })
+            .collect()
+    }
+
     /// The current schema as Arrow, fields carrying their Iceberg field ids (as iceberg-rust's
     /// `schema_to_arrow_schema` makes it).
     pub fn arrow_schema(&self) -> WriteResult<SchemaRef> {
@@ -138,18 +163,32 @@ impl Metadata {
         Ok((i32::try_from(id).map_err(|_| corrupt("spec id"))?, fields))
     }
 
-    /// The partition field's name and chunk, for tables partitioned by time.
-    pub fn partition_field(&self) -> WriteResult<Option<(String, Chunk)>> {
+    /// The partition field, for tables partitioned by time. A spec of more than one field is an
+    /// error: Timelake partitions by time alone.
+    pub fn partition_field(&self) -> WriteResult<Option<PartitionField>> {
         let (_, fields) = self.partition_spec()?;
-        let Some(field) = fields.as_array().and_then(|f| f.first()) else { return Ok(None) };
-        let chunk = match field.get("transform").and_then(Value::as_str) {
-            Some("hour") => Chunk::Hour,
-            Some("day") => Chunk::Day,
-            Some("month") => Chunk::Month,
-            other => return Err(WriteError::invalid(format!("unsupported partition transform {other:?}"))),
+        let fields = fields.as_array().map_or(&[][..], Vec::as_slice);
+        let field = match fields {
+            [] => return Ok(None),
+            [field] => field,
+            _ => {
+                return Err(WriteError::invalid(format!(
+                    "{} partition fields: only one, by time, is supported",
+                    fields.len()
+                )));
+            }
+        };
+        let transform = field.get("transform").and_then(Value::as_str);
+        let Some(chunk) = transform.and_then(Chunk::from_transform) else {
+            return Err(WriteError::invalid(format!("unsupported partition transform {transform:?}")));
         };
         let name = field.get("name").and_then(Value::as_str).ok_or_else(|| corrupt("partition field name"))?;
-        Ok(Some((name.to_string(), chunk)))
+        let field_id = field
+            .get("field-id")
+            .and_then(Value::as_i64)
+            .and_then(|id| i32::try_from(id).ok())
+            .ok_or_else(|| corrupt("partition field id"))?;
+        Ok(Some(PartitionField { name: name.to_string(), field_id, chunk }))
     }
 
     /// The default sort order's id.
@@ -162,7 +201,7 @@ impl Metadata {
         self.0.get("last-updated-ms").and_then(Value::as_i64).unwrap_or(0)
     }
 
-    /// Every snapshot: id, timestamp (ms), manifest list, and last-value index.
+    /// Every snapshot with a manifest list.
     pub fn snapshot_list(&self) -> Vec<SnapshotRef> {
         self.snapshots()
             .iter()
@@ -172,12 +211,30 @@ impl Metadata {
                     timestamp_ms: s.get("timestamp-ms").and_then(Value::as_i64).unwrap_or(0),
                     manifest_list: s.get("manifest-list")?.as_str()?.to_string(),
                     last_value_index: s
-                        .pointer("/summary/timelake.last-value-index")
+                        .get("summary")
+                        .and_then(|m| m.get(summary::LAST_VALUE_INDEX))
                         .and_then(Value::as_str)
                         .map(str::to_string),
+                    summary: string_map(s.get("summary")),
                 })
             })
             .collect()
+    }
+
+    /// The snapshots a branch or tag points at (`main` among them).
+    pub fn referenced_snapshots(&self) -> HashSet<i64> {
+        let Some(Value::Object(refs)) = self.0.get("refs") else { return HashSet::new() };
+        refs.values().filter_map(|r| r.get("snapshot-id")?.as_i64()).collect()
+    }
+
+    /// How many earlier metadata files the metadata log keeps (Iceberg's
+    /// `write.metadata.previous-versions-max`), at least one.
+    fn previous_versions_max(&self) -> usize {
+        self.properties()
+            .get(property::METADATA_PREVIOUS_VERSIONS_MAX)
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(PREVIOUS_VERSIONS_MAX)
+            .max(1)
     }
 
     /// Entries in the metadata log.
@@ -210,12 +267,7 @@ impl Metadata {
             *log = kept;
         }
         push(obj, "metadata-log", json!({"metadata-file": previous, "timestamp-ms": self.last_updated_ms()}));
-        let keep = self
-            .properties()
-            .get("write.metadata.previous-versions-max")
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(PREVIOUS_VERSIONS_MAX)
-            .max(1);
+        let keep = self.previous_versions_max();
         if let Some(Value::Array(log)) = obj.get_mut("metadata-log")
             && log.len() > keep
         {
@@ -244,12 +296,7 @@ impl Metadata {
         push(obj, "snapshots", s);
         push(obj, "snapshot-log", json!({"snapshot-id": snapshot.snapshot_id, "timestamp-ms": snapshot.timestamp_ms}));
         push(obj, "metadata-log", json!({"metadata-file": previous, "timestamp-ms": self.last_updated_ms()}));
-        let keep = self
-            .properties()
-            .get("write.metadata.previous-versions-max")
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(PREVIOUS_VERSIONS_MAX)
-            .max(1);
+        let keep = self.previous_versions_max();
         if let Some(Value::Array(log)) = obj.get_mut("metadata-log")
             && log.len() > keep
         {
@@ -266,6 +313,12 @@ impl Metadata {
     }
 }
 
+/// The string values of a JSON object.
+fn string_map(object: Option<&Value>) -> HashMap<String, String> {
+    let Some(Value::Object(m)) = object else { return HashMap::new() };
+    m.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect()
+}
+
 fn push(obj: &mut Map<String, Value>, key: &str, value: Value) {
     match obj.get_mut(key) {
         Some(Value::Array(a)) => a.push(value),
@@ -275,7 +328,20 @@ fn push(obj: &mut Map<String, Value>, key: &str, value: Value) {
     }
 }
 
-/// A snapshot as expiry needs it.
+/// A top-level column of a schema.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Column {
+    /// Its field id.
+    pub id: i32,
+    /// Its name.
+    pub name: String,
+    /// Its Iceberg type ([`IcebergType::Nested`] for structs, lists and maps).
+    pub iceberg_type: IcebergType,
+    /// Whether it has a value in every row.
+    pub required: bool,
+}
+
+/// A snapshot in the metadata.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SnapshotRef {
     /// Its id.
@@ -286,6 +352,30 @@ pub struct SnapshotRef {
     pub manifest_list: String,
     /// Its last-value index.
     pub last_value_index: Option<String>,
+    /// Its summary (`operation` among it).
+    pub summary: HashMap<String, String>,
+}
+
+/// Iceberg's snapshot operation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Operation {
+    /// Only adds files.
+    Append,
+    /// Replaces files with files holding the same rows (or changes no data).
+    Replace,
+    /// Only removes files.
+    Delete,
+}
+
+impl Operation {
+    /// The name in the snapshot summary.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Append => "append",
+            Self::Replace => "replace",
+            Self::Delete => "delete",
+        }
+    }
 }
 
 /// A snapshot to add (see [`Metadata::with_snapshot`]).
@@ -299,8 +389,8 @@ pub struct NewSnapshot {
     pub timestamp_ms: i64,
     /// Its manifest list.
     pub manifest_list: String,
-    /// `append`, `replace`, `overwrite` or `delete`.
-    pub operation: String,
+    /// What it does.
+    pub operation: Operation,
     /// Summary properties besides the operation.
     pub summary: HashMap<String, String>,
 }
@@ -308,7 +398,7 @@ pub struct NewSnapshot {
 impl NewSnapshot {
     fn summary_json(&self) -> Value {
         let mut s: Map<String, Value> = self.summary.iter().map(|(k, v)| (k.clone(), json!(v))).collect();
-        s.insert("operation".into(), json!(self.operation));
+        s.insert(summary::OPERATION.into(), json!(self.operation.as_str()));
         Value::Object(s)
     }
 }
@@ -328,7 +418,7 @@ fn field(f: &Value) -> WriteResult<Field> {
 
 fn data_type(t: &Value) -> WriteResult<DataType> {
     if let Some(name) = t.as_str() {
-        return primitive(name);
+        return primitive(&IcebergType::named(name));
     }
     match t.get("type").and_then(Value::as_str) {
         Some("struct") => Ok(DataType::Struct(Fields::from(struct_fields(t)?))),
@@ -360,33 +450,6 @@ fn data_type(t: &Value) -> WriteResult<DataType> {
     }
 }
 
-fn primitive(name: &str) -> WriteResult<DataType> {
-    Ok(match name {
-        "boolean" => DataType::Boolean,
-        "int" => DataType::Int32,
-        "long" => DataType::Int64,
-        "float" => DataType::Float32,
-        "double" => DataType::Float64,
-        "date" => DataType::Date32,
-        "time" => DataType::Time64(TimeUnit::Microsecond),
-        "timestamp" => DataType::Timestamp(TimeUnit::Microsecond, None),
-        "timestamptz" => DataType::Timestamp(TimeUnit::Microsecond, Some(UTC.into())),
-        "timestamp_ns" => DataType::Timestamp(TimeUnit::Nanosecond, None),
-        "timestamptz_ns" => DataType::Timestamp(TimeUnit::Nanosecond, Some(UTC.into())),
-        "string" => DataType::Utf8,
-        "uuid" => DataType::FixedSizeBinary(16),
-        "binary" => DataType::LargeBinary,
-        other => {
-            if let Some(n) = other.strip_prefix("fixed[").and_then(|s| s.strip_suffix(']')) {
-                DataType::FixedSizeBinary(n.parse().map_err(|_| corrupt("fixed length"))?)
-            } else if let Some(ps) = other.strip_prefix("decimal(").and_then(|s| s.strip_suffix(')')) {
-                let (p, s) = ps.split_once(',').ok_or_else(|| corrupt("decimal"))?;
-                let p: u8 = p.trim().parse().map_err(|_| corrupt("decimal precision"))?;
-                let s: i8 = s.trim().parse().map_err(|_| corrupt("decimal scale"))?;
-                DataType::Decimal128(p, s)
-            } else {
-                return Err(corrupt(&format!("unknown type {other}")));
-            }
-        }
-    })
+fn primitive(t: &IcebergType) -> WriteResult<DataType> {
+    t.arrow_type().ok_or_else(|| corrupt(&format!("unknown type {t}")))
 }

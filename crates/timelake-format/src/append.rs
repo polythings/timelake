@@ -5,13 +5,14 @@
 use std::collections::{HashMap, HashSet};
 
 use arrow_array::RecordBatch;
-use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataWriter};
 
 use crate::commit::{Change, CommitInfo, commit};
-use crate::error::WriteResult;
+use crate::error::{WriteError, WriteResult};
 use crate::file::{FileStats, FileWriter, writer_properties};
+use crate::footer;
 use crate::host::{Host, Upload, uuid_v7};
-use crate::iceberg::DataFile;
+use crate::iceberg::{Content, DataFile};
+use crate::layout::{data_file_uri, partition_dir};
 use crate::maintain::{MaintainOptions, MaintainReport, maintain};
 use crate::rows::{latest_of_sorted, sort_and_split};
 use crate::summary;
@@ -36,7 +37,7 @@ pub struct AppendOptions {
 }
 
 /// What [`append`] did.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct AppendReport {
     /// Rows committed (after in-append dedup); 0 for a duplicate batch.
     pub rows: usize,
@@ -48,7 +49,7 @@ pub struct AppendReport {
     pub commit: CommitInfo,
     /// Inline maintenance after the commit: `None` if it didn't run or had nothing to do. An
     /// error here means the append is committed but maintenance failed: don't retry the append.
-    pub maintenance: Option<Result<MaintainReport, String>>,
+    pub maintenance: Option<WriteResult<MaintainReport>>,
 }
 
 /// Appends `batches` to `table` as one commit; returns the new version.
@@ -90,7 +91,9 @@ pub async fn append<H: Host>(
         props.insert(summary::BATCH_ID.into(), id.clone());
     }
     let committed = commit(host, table, &Change::Append { files, latest }, &props).await;
-    if !matches!(&committed, Ok((_, info)) if !info.duplicate) {
+    if !matches!(&committed, Ok((_, info)) if !info.duplicate)
+        && !matches!(committed, Err(WriteError::CommitUnknown(_)))
+    {
         // Nothing references the data files.
         let _ = host.delete(&paths).await;
     }
@@ -104,7 +107,8 @@ pub async fn append<H: Host>(
     if !opts.maintain.unwrap_or(table.contract.auto_maintain) {
         return Ok((table, report));
     }
-    let mut maintain_opts = MaintainOptions::inline(&table, touched, host.now_ms());
+    let snapshot_times = table.metadata.snapshot_list().into_iter().map(|s| s.timestamp_ms);
+    let mut maintain_opts = MaintainOptions::inline(&table.contract, snapshot_times, touched, host.now_ms());
     maintain_opts.max_bytes = opts.max_compact_bytes;
     match maintain(host, table.clone(), &maintain_opts).await {
         Ok((maintained, done)) => {
@@ -112,7 +116,7 @@ pub async fn append<H: Host>(
             Ok((maintained, report))
         }
         Err(e) => {
-            report.maintenance = Some(Err(e.to_string()));
+            report.maintenance = Some(Err(e));
             Ok((table, report))
         }
     }
@@ -128,12 +132,16 @@ pub async fn write_files<H: Host>(
 ) -> WriteResult<Vec<(DataFile, Vec<u8>)>> {
     let mut writer = PartitionFiles::new(host, table, partition)?;
     for rows in batches {
-        writer.write(rows).await?;
+        if let Err(e) = writer.write(rows).await {
+            writer.abort().await;
+            return Err(e);
+        }
     }
     writer.finish().await
 }
 
 /// Writes sorted batches of one partition into files of the target size, uploading as they grow.
+/// After a failed [`write`](Self::write), [`abort`](Self::abort) removes what was written.
 pub struct PartitionFiles<'a, H: Host> {
     host: &'a H,
     table: &'a TableState,
@@ -196,89 +204,121 @@ impl<'a, H: Host> PartitionFiles<'a, H> {
         Ok(Self { host, table, partition, open: None, done: vec![] })
     }
 
-    fn dir(&self) -> String {
-        let c = &self.table.contract;
-        match (self.partition, &c.time_column, c.chunk) {
-            (Some(v), Some(time_column), Some(chunk)) => {
-                format!("{}/data/{time_column}_{chunk}={}", self.table.location, chunk.label(v))
-            }
-            _ => format!("{}/data", self.table.location),
-        }
-    }
-
     /// Writes rows that sort after every row written so far.
     pub async fn write(&mut self, batch: &RecordBatch) -> WriteResult<()> {
         if batch.num_rows() == 0 {
             return Ok(());
         }
-        let mut file = if let Some(f) = self.open.take() {
+        let file = if let Some(f) = self.open.take() {
             f
         } else {
             let page_rows = self.host.data_page_rows();
-            let props = writer_properties(&self.table.schema, &self.table.contract, &created_by(), page_rows)?;
+            let props = writer_properties(&self.table.schema, &self.table.contract, page_rows)?;
             OpenFile {
-                uri: format!("{}/{}.parquet", self.dir(), uuid_v7(self.host)),
+                uri: data_file_uri(
+                    &partition_dir(&self.table.location, &self.table.contract, self.partition),
+                    uuid_v7(self.host),
+                ),
                 writer: FileWriter::new(self.table.schema.clone(), props)?
                     .with_max_row_group_bytes(self.host.max_row_group_bytes()),
                 pending: Pending::default(),
                 upload: None,
             }
         };
+        // Kept in `open` until closed, so `abort` finds its upload if anything below fails.
+        let file = self.open.insert(file);
         file.writer.write(batch)?;
         file.pending.extend(file.writer.take_chunks());
         // Parts of exactly PART_BYTES: R2 requires every part but the last to have the same size.
         while file.pending.len >= PART_BYTES {
-            let mut upload = match file.upload.take() {
-                Some(u) => u,
-                None => self.host.upload(&file.uri).await?,
-            };
-            upload.put_part(file.pending.take(PART_BYTES)).await?;
-            file.upload = Some(upload);
+            if file.upload.is_none() {
+                file.upload = Some(self.host.upload(&file.uri).await?);
+            }
+            if let Some(upload) = &mut file.upload {
+                upload.put_part(file.pending.take(PART_BYTES)).await?;
+            }
         }
-        if file.writer.size() >= self.table.contract.target_file_size {
+        if file.writer.size() >= self.table.contract.target_file_size
+            && let Some(file) = self.open.take()
+        {
             self.close(file).await?;
-        } else {
-            self.open = Some(file);
         }
         Ok(())
     }
 
+    /// Writes out `file`. If that fails, nothing of it is left: its upload is aborted, or the
+    /// object it may have written is deleted.
     async fn close(&mut self, file: OpenFile<H::Upload>) -> WriteResult<()> {
         let OpenFile { uri, writer, mut pending, upload } = file;
-        let (rest, stats) = writer.finish_chunks()?;
-        pending.extend(rest);
-        if let Some(mut u) = upload {
-            // Full parts first: R2 takes a last part no larger than the others.
-            while pending.len > 0 {
-                u.put_part(pending.take(PART_BYTES)).await?;
+        let finished = writer.finish_chunks();
+        let stats = if let Some(mut u) = upload {
+            let sent = async {
+                let (rest, stats) = finished?;
+                pending.extend(rest);
+                // Full parts first: R2 takes a last part no larger than the others.
+                while pending.len > 0 {
+                    u.put_part(pending.take(PART_BYTES)).await?;
+                }
+                Ok(stats)
             }
-            u.complete().await?;
+            .await;
+            match sent {
+                Ok(stats) => {
+                    if let Err(e) = u.complete().await {
+                        let _ = self.host.delete(std::slice::from_ref(&uri)).await;
+                        return Err(e);
+                    }
+                    stats
+                }
+                Err(e) => {
+                    u.abort().await;
+                    return Err(e);
+                }
+            }
         } else {
+            let (rest, stats) = finished?;
+            pending.extend(rest);
             let all = pending.len;
-            self.host.put(&uri, pending.take(all)).await?;
-        }
-        let footer = footer_bytes(&stats.metadata)?;
+            if let Err(e) = self.host.put(&uri, pending.take(all)).await {
+                let _ = self.host.delete(std::slice::from_ref(&uri)).await;
+                return Err(e);
+            }
+            stats
+        };
+        let footer = footer::encode(&stats.metadata)?;
         self.done.push((data_file(self.table, uri, self.partition, &stats), footer));
         Ok(())
     }
 
-    /// Closes the last file; returns the files written with their footers.
+    /// Closes the last file; returns the files written with their footers. If that fails, the
+    /// files are deleted.
     pub async fn finish(mut self) -> WriteResult<Vec<(DataFile, Vec<u8>)>> {
-        if let Some(file) = self.open.take() {
-            self.close(file).await?;
+        if let Some(file) = self.open.take()
+            && let Err(e) = self.close(file).await
+        {
+            self.abort().await;
+            return Err(e);
         }
         Ok(self.done)
     }
-}
 
-/// What data files record as their writer: the same as the engine's, so files are identical.
-fn created_by() -> String {
-    format!("timelake {}", env!("CARGO_PKG_VERSION"))
+    /// After a failed write: aborts the open file's upload and deletes the files already written.
+    /// Best effort: what can't be removed is left for orphan cleanup.
+    pub async fn abort(self) {
+        if let Some(OpenFile { upload: Some(u), .. }) = self.open {
+            u.abort().await;
+        }
+        let paths: Vec<String> = self.done.into_iter().map(|(f, _)| f.path).collect();
+        if !paths.is_empty() {
+            let _ = self.host.delete(&paths).await;
+        }
+    }
 }
 
 /// The Iceberg entry of a written file.
 pub fn data_file(table: &TableState, uri: String, partition: Option<i32>, stats: &FileStats) -> DataFile {
     DataFile {
+        content: Content::Data,
         path: uri,
         partition,
         record_count: stats.record_count,
@@ -292,11 +332,4 @@ pub fn data_file(table: &TableState, uri: String, partition: Option<i32>, stats:
         split_offsets: Some(stats.split_offsets.clone()),
         sort_order_id: (!table.contract.sort_columns().is_empty()).then(|| table.metadata.sort_order_id()),
     }
-}
-
-/// A footer as the head stores it (`ParquetMetaDataWriter`: page indexes, metadata, length, magic).
-pub fn footer_bytes(metadata: &ParquetMetaData) -> WriteResult<Vec<u8>> {
-    let mut buf = vec![];
-    ParquetMetaDataWriter::new(&mut buf, metadata).finish()?;
-    Ok(buf)
 }

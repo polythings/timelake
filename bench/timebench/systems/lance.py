@@ -3,39 +3,46 @@
 from __future__ import annotations
 
 import datetime as dt
-import os
 from typing import TYPE_CHECKING, Any, override
 
-from timebench.meta import version
-from timebench.s3 import PROXY, SETUP_PROXY
-from timebench.systems import Runner, System, arrow_result, duckdb_connection, duckdb_runner
+from timebench.s3 import S3Endpoint
+from timebench.systems import (
+    Runner,
+    System,
+    datafusion_runner,
+    duckdb_connection,
+    duckdb_runner,
+    package_versions,
+    store_options,
+)
+from timebench.targets import Tuning
 
 if TYPE_CHECKING:
     import pyarrow as pa
 
     from timebench.targets import Place
-    from timebench.workloads import TableSpec
 
 
 class Lance(System):
-    """One Lance dataset per table. Maintenance is ``compact_files()`` and ``cleanup_old_versions()``."""
+    """One Lance dataset per table, appended to per commit.
+
+    Default: no maintenance. Tuned: maintenance is ``compact_files()`` and ``cleanup_old_versions()``, then scalar
+    indexes as Lance's docs suggest for filters: a B-tree on each series-key column and a zone map on the time column.
+    """
 
     name = "lance"
     title = "Lance"
     readers = ("duckdb", "datafusion")
+    tunings = (Tuning.TUNED, Tuning.DEFAULT)
 
     def __init__(self, place: Place, namespace: str) -> None:
         super().__init__(place, namespace)
-        self.options = PROXY.lance_options() if place.target.s3 else None
+        self.options = store_options(place, S3Endpoint.lance_options) or None
         self.created: set[str] = set()
 
     def uri(self, table: str) -> str:
         """Where a table's dataset lives."""
         return f"{self.place.root}/{table}.lance"
-
-    @override
-    def create(self, spec: TableSpec, schema: pa.Schema) -> None:
-        """Lance creates a dataset on its first write."""
 
     @override
     def append(self, table: str, data: pa.Table) -> None:
@@ -49,37 +56,39 @@ class Lance(System):
     def maintain(self) -> None:
         import lance
 
-        options = self.options
-        if options and os.environ.get("BENCH_LANCE_DIRECT"):
-            # Lance's multipart uploads fail through tools/s3proxy on RustFS; compact directly against it.
-            options = SETUP_PROXY.lance_options()
-        for table in self.place.load_state()["tables"]:
-            lance.dataset(self.uri(table), storage_options=options).optimize.compact_files()
-            lance.dataset(self.uri(table), storage_options=options).cleanup_old_versions(older_than=dt.timedelta(0))
+        if not self.tuned:
+            return
+        state = self.place.load_state()
+        specs = self.saved_specs()
+        for table in state["tables"]:
+            lance.dataset(self.uri(table), storage_options=self.options).optimize.compact_files()
+            ds = lance.dataset(self.uri(table), storage_options=self.options)
+            ds.cleanup_old_versions(older_than=dt.timedelta(0))
+            spec = specs.get(table)
+            for column in spec["series_key"] if spec else []:
+                ds.create_scalar_index(column, "BTREE")
+            if spec and spec["time_column"]:
+                ds.create_scalar_index(spec["time_column"], "ZONEMAP")
 
     @override
     def state(self) -> dict[str, Any]:
         tables = self.created or set(self.place.load_state()["tables"])
-        return {"tables": {t: self.uri(t) for t in sorted(tables)}}
+        return {"tables": {t: self.uri(t) for t in sorted(tables)}, "specs": self.saved_specs()}
 
     @override
     @classmethod
-    def version(cls) -> dict[str, str]:
-        return {
-            "pylance": version("pylance") or "?",
-            "duckdb": version("duckdb") or "?",
-            "datafusion": version("datafusion") or "?",
-        }
+    def version(cls, place: Place) -> dict[str, str]:
+        return package_versions("pylance", "duckdb", "datafusion")
 
     @override
     @classmethod
     def open_reader(cls, reader: str, place: Place, state: dict[str, Any]) -> Runner:
         import lance
 
-        options = PROXY.lance_options() if place.target.s3 else None
+        options = store_options(place, S3Endpoint.lance_options) or None
         datasets = {t: lance.dataset(uri, storage_options=options) for t, uri in state["tables"].items()}
         if reader == "duckdb":
-            con = duckdb_connection(place.target)
+            con = duckdb_connection(place.s3)
             for t, ds in datasets.items():
                 con.register(t, ds)
             return duckdb_runner(con)
@@ -89,4 +98,4 @@ class Lance(System):
         ctx = SessionContext()
         for t, ds in datasets.items():
             ctx.register_table(t, lance.FFILanceTableProvider(ds))
-        return lambda sql: arrow_result(ctx.sql(sql).to_arrow_table())
+        return datafusion_runner(ctx)

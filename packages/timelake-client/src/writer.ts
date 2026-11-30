@@ -13,7 +13,8 @@
  */
 
 import { ensureWasm } from "./init.ts"
-import { Writer as WasmWriter } from "./wasm/timelake_wasm.js"
+import { trimTrailingSlashes } from "./util.ts"
+import { Writer as WasmWriter, tableLocation } from "./wasm/timelake_wasm.js"
 
 /** An object in a store, as {@link Store.list} returns it. */
 export interface StoredObject {
@@ -67,6 +68,7 @@ export interface MaintainOptions {
   maxBytes?: number
 }
 
+/** What maintenance did: the fields of the engine's report (and Python's), in camelCase. */
 export interface MaintainReport {
   partitionsCompacted: number
   filesRewritten: number
@@ -74,12 +76,17 @@ export interface MaintainReport {
   rowsRewritten: number
   bytesRewritten: number
   duplicatesRemoved: number
-  /** Compaction stopped at `maxBytes` with more to do. */
+  /** Compaction left files a later run merges: it stopped at `maxBytes`, or merged a large group in parts. */
   moreToCompact: boolean
   partitionsDropped: number
   filesDropped: number
+  /** Always 0 here: the engine refreshes rollups, the WebAssembly writer doesn't. */
+  rollupsRefreshed: number
+  rollupRows: number
   snapshotsExpired: number
   objectsDeleted: number
+  /** Time the run took. */
+  seconds: number
   /** The table version after maintenance. */
   version: number
 }
@@ -216,9 +223,19 @@ function rootOf(warehouse: string): string {
   return m[1]
 }
 
-/** Rows as newline-delimited JSON: Dates as ISO strings (as JSON does), bigints as numbers. */
+/**
+ * Rows as newline-delimited JSON: Dates as ISO strings (as JSON does), bigints as exact number
+ * literals. `JSON.rawJSON` (ES2025) writes the digits; without it, a bigint beyond 2^53 is an error.
+ */
 function rowsJson(rows: readonly Record<string, unknown>[]): string {
-  const replacer = (_: string, v: unknown) => (typeof v === "bigint" ? Number(v) : v)
+  const { rawJSON } = JSON as { rawJSON?: (text: string) => unknown }
+  const replacer = (key: string, v: unknown) => {
+    if (typeof v !== "bigint") return v
+    if (rawJSON) return rawJSON(v.toString())
+    const n = Number(v)
+    if (!Number.isSafeInteger(n)) throw new RangeError(`${key}: bigint ${v} needs JSON.rawJSON to be written exactly`)
+    return n
+  }
   return rows.map((r) => JSON.stringify(r, replacer)).join("\n")
 }
 
@@ -240,14 +257,12 @@ export class TableWriter {
   /**
    * @param store where the warehouse's objects are
    * @param warehouse the warehouse root as table metadata records it, e.g. `s3://bucket/lake`
-   * @param table `namespace.table`
+   * @param table `namespace.table`, or `table` in the namespace `default`
    */
   constructor(store: Store, warehouse: string, table: string) {
     ensureWasm()
-    const [namespace, name, ...rest] = table.split(".")
-    if (!namespace || !name || rest.length) throw new Error(`table must be namespace.table, got ${table}`)
-    const base = warehouse.replace(/\/+$/, "")
-    this.location = `${base}/${namespace}/${name}`
+    const base = trimTrailingSlashes(warehouse)
+    this.location = tableLocation(base, table)
     const root = rootOf(base)
     const key = (uri: string): string => {
       if (!uri.startsWith(root + "/")) throw new Error(`${uri} is outside ${root}`)

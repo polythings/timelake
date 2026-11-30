@@ -9,32 +9,16 @@ use iceberg::spec::{
 };
 use parquet::file::properties::WriterProperties;
 use timelake_format::file::{FileStats, FileWriter};
+use timelake_format::layout::{data_file_uri, partition_dir};
 
 use crate::error::{Error, Result};
 use crate::storage::{DeferredWriter, Uploads};
 use crate::table::Table;
 
-pub(crate) use timelake_format::rows::PartitionRows;
-
-/// Concatenates, sorts by `(partition, series…, time)` with input order as the tiebreak, splits by
-/// partition and, when dedup is on, keeps the last of rows with the same `(series…, time)`: every
-/// file is then free of duplicates on its own, which dedup on read relies on.
-pub(crate) fn sort_and_split(table: &Table, batches: &[RecordBatch]) -> Result<Vec<PartitionRows>> {
-    let now = chrono::Utc::now().timestamp_micros();
-    Ok(timelake_format::rows::sort_and_split(&table.schema(), table.contract(), batches, now)?)
-}
-
-/// `batch` with its insertion-time `column` set to `now` where it is missing or null.
-#[cfg(test)]
-pub(crate) fn with_ingest_time(batch: &RecordBatch, column: &str, now: i64) -> Result<RecordBatch> {
-    Ok(timelake_format::rows::with_ingest_time(batch, column, now)?)
-}
-
 /// Parquet settings for the table's data files (see `timelake_format::file::writer_properties`).
 pub(crate) fn writer_properties(table: &Table) -> Result<WriterProperties> {
-    let created_by = format!("timelake {}", env!("CARGO_PKG_VERSION"));
     let page_rows = timelake_format::file::DATA_PAGE_ROWS;
-    Ok(timelake_format::file::writer_properties(&table.schema(), table.contract(), &created_by, page_rows)?)
+    Ok(timelake_format::file::writer_properties(&table.schema(), table.contract(), page_rows)?)
 }
 
 /// Partition value of a data file written by Timelake (`None` if unpartitioned).
@@ -56,7 +40,10 @@ pub(crate) async fn write_partition(
 ) -> Result<Vec<DataFile>> {
     let mut writer = PartitionWriter::new(table, partition, props, uploads);
     for batch in batches {
-        writer.write(&batch).await?;
+        if let Err(e) = writer.write(&batch).await {
+            writer.abort().await;
+            return Err(e);
+        }
     }
     writer.finish().await
 }
@@ -84,53 +71,65 @@ impl<'a> PartitionWriter<'a> {
         uploads: &'a Uploads,
     ) -> Self {
         let contract = table.contract();
-        let dir = match (partition, &contract.time_column, contract.chunk) {
-            (Some(v), Some(time_column), Some(chunk)) => {
-                format!("{}/data/{time_column}_{chunk}={}", table.location(), chunk.label(v))
-            }
-            _ => format!("{}/data", table.location()),
-        };
+        let dir = partition_dir(table.location(), contract, partition);
         let props = props.clone();
         Self { table, partition, props, uploads, dir, target: contract.target_file_size, open: None, files: vec![] }
     }
 
-    /// Writes rows that sort after every row written so far.
+    /// Writes rows that sort after every row written so far. After an error, call
+    /// [`abort`](Self::abort).
     pub(crate) async fn write(&mut self, batch: &RecordBatch) -> Result<()> {
         if batch.num_rows() == 0 {
             return Ok(());
         }
-        let (uri, mut writer, mut upload) = if let Some(open) = self.open.take() {
-            open
-        } else {
-            let uri = format!("{}/{}.parquet", self.dir, uuid::Uuid::now_v7());
+        // Kept in `open` while it is written, so `abort` finds its upload if anything fails.
+        if self.open.is_none() {
+            let uri = data_file_uri(&self.dir, uuid::Uuid::now_v7());
             let writer = FileWriter::new(self.table.schema(), self.props.clone())?;
             let upload = self.table.lake().storage().deferred_writer(&uri, self.uploads)?;
-            (uri, writer, upload)
-        };
+            self.open = Some((uri, writer, upload));
+        }
+        let (_, writer, upload) = self.open.as_mut().expect("a file was opened above");
         writer.write(batch)?;
         upload.put(writer.take()).await?;
         if writer.size() >= self.target {
-            self.close(uri, writer, upload).await?;
-        } else {
-            self.open = Some((uri, writer, upload));
+            self.close().await?;
         }
         Ok(())
     }
 
-    async fn close(&mut self, uri: String, writer: FileWriter, mut upload: DeferredWriter) -> Result<()> {
-        let (rest, stats) = writer.finish()?;
-        upload.put(rest).await?;
-        upload.close();
-        self.files.push(data_file(self.table, uri, self.partition, &stats)?);
-        Ok(())
+    /// Finishes the open file and queues the end of its upload.
+    async fn close(&mut self) -> Result<()> {
+        let Some((uri, writer, mut upload)) = self.open.take() else { return Ok(()) };
+        let finished = match writer.finish() {
+            Ok((rest, stats)) => upload.put(rest).await.map(|()| stats),
+            Err(e) => Err(e.into()),
+        };
+        match finished {
+            Ok(stats) => {
+                upload.close();
+                self.files.push(data_file(self.table, uri, self.partition, &stats)?);
+                Ok(())
+            }
+            Err(e) => {
+                upload.abort().await;
+                Err(e)
+            }
+        }
     }
 
     /// Closes the last file; returns the files written.
     pub(crate) async fn finish(mut self) -> Result<Vec<DataFile>> {
-        if let Some((uri, writer, upload)) = self.open.take() {
-            self.close(uri, writer, upload).await?;
-        }
+        self.close().await?;
         Ok(self.files)
+    }
+
+    /// After a failed write: aborts the open file's upload. The files already closed are queued
+    /// in the uploads, for their owner to send or abort.
+    pub(crate) async fn abort(self) {
+        if let Some((_, _, upload)) = self.open {
+            upload.abort().await;
+        }
     }
 }
 
@@ -190,6 +189,7 @@ pub(crate) fn row_groups(batch: RecordBatch, rows: usize) -> impl Iterator<Item 
 #[cfg(test)]
 mod tests {
     use iceberg::writer::file_writer::{FileWriter as _, FileWriterBuilder, ParquetWriterBuilder};
+    use timelake_format::rows::sort_and_split;
 
     use super::*;
     use crate::testing::{T0, batch, faulty_lake, opts, schema};
@@ -203,7 +203,7 @@ mod tests {
         let rows: Vec<(i64, i32, f64)> = (0..50_000)
             .map(|i| (T0 + i64::from(i), i % 9, if i % 7 == 0 { f64::NAN } else { f64::from(i) / 3.0 }))
             .collect();
-        let (partition, mut sorted) = sort_and_split(&t, &[batch(&rows)]).unwrap().remove(0);
+        let (partition, mut sorted) = sort_and_split(&t.schema(), t.contract(), &[batch(&rows)], 0).unwrap().remove(0);
         let sorted = sorted.remove(0);
         let props = writer_properties(&t).unwrap();
 
@@ -241,34 +241,7 @@ mod shared_iceberg_tests {
     use iceberg::spec::{FormatVersion, Manifest, ManifestList, ManifestStatus};
     use timelake_format::iceberg::{self as shared, ManifestContext, ManifestWrite, Status};
 
-    use super::file_partition;
-    use crate::append::AppendOptions;
-    use crate::testing::{T0, batch, faulty_lake, opts, schema};
-
-    fn no_maintenance() -> AppendOptions {
-        AppendOptions { maintain: Some(false), ..AppendOptions::default() }
-    }
-
-    fn shared_file(f: &iceberg::spec::DataFile) -> shared::DataFile {
-        let bytes = |m: &std::collections::HashMap<i32, iceberg::spec::Datum>| {
-            m.iter().map(|(k, d)| (*k, d.to_bytes().unwrap().to_vec())).collect()
-        };
-        let counts = |m: &std::collections::HashMap<i32, u64>| m.iter().map(|(k, v)| (*k, *v)).collect();
-        shared::DataFile {
-            path: f.file_path().to_string(),
-            partition: file_partition(f),
-            record_count: f.record_count(),
-            file_size: f.file_size_in_bytes(),
-            column_sizes: counts(f.column_sizes()),
-            value_counts: counts(f.value_counts()),
-            null_counts: counts(f.null_value_counts()),
-            nan_counts: counts(f.nan_value_counts()),
-            lower_bounds: bytes(f.lower_bounds()),
-            upper_bounds: bytes(f.upper_bounds()),
-            split_offsets: f.split_offsets().map(<[i64]>::to_vec),
-            sort_order_id: f.sort_order_id(),
-        }
-    }
+    use crate::testing::{T0, batch, faulty_lake, no_maintenance, opts, schema};
 
     #[tokio::test]
     async fn shared_manifests_match_iceberg_rust() {
@@ -285,12 +258,12 @@ mod shared_iceberg_tests {
         for m in &list {
             ours.extend(shared::read_manifest(m, &storage.read(&m.path).await.unwrap()).unwrap());
         }
-        let mut theirs = t.files().await.unwrap();
+        let mut theirs = t.files().await.unwrap().to_vec();
         theirs.sort_by(|a, b| a.data_file.file_path().cmp(b.data_file.file_path()));
         ours.sort_by(|a, b| a.file.path.cmp(&b.file.path));
         assert_eq!(ours.len(), theirs.len());
         for (o, e) in ours.iter().zip(&theirs) {
-            assert_eq!(*o.file, shared_file(&e.data_file));
+            assert_eq!(o.file, e.to_shared().unwrap().file);
             assert_eq!(
                 (o.snapshot_id, o.sequence_number, o.file_sequence_number),
                 (e.snapshot_id, e.sequence_number, e.file_sequence_number)
@@ -307,7 +280,11 @@ mod shared_iceberg_tests {
             schema_id: metadata.current_schema_id(),
             spec_fields_json: &spec_json,
             spec_id: spec.spec_id(),
-            partition: Some(("time_day", t.contract().chunk.unwrap())),
+            partition: Some(&shared::PartitionField {
+                name: "time_day".into(),
+                field_id: spec.fields()[0].field_id,
+                chunk: t.contract().chunk.unwrap(),
+            }),
         };
         let writes: Vec<ManifestWrite> = ours
             .iter()
@@ -328,7 +305,7 @@ mod shared_iceberg_tests {
         for (entry, theirs) in entries.iter().zip(&theirs) {
             assert_eq!(entry.data_file, *theirs.data_file);
         }
-        let mf = shared::manifest_file("memory://test/m.avro", &bytes, spec.spec_id(), 42, &writes, true);
+        let (mf, _) = shared::write_manifest_file(&ctx, "memory://test/m.avro", 42, &writes).unwrap();
         let list = shared::write_manifest_list(&[mf], 42, Some(7), 9).unwrap();
         let parsed = ManifestList::parse_with_version(&list, FormatVersion::V2).unwrap();
         let parsed = &parsed.entries()[0];
@@ -345,7 +322,8 @@ mod codec_tests {
     use crate::append::AppendOptions;
     use crate::testing::{T0, batch, faulty_lake, opts, schema};
 
-    /// Iceberg's `write.parquet.compression-codec` picks the codec; an unknown one fails the write.
+    /// Iceberg's `write.parquet.compression-codec` picks the codec. An unknown one is refused at
+    /// creation; set by another engine, it fails writes, not reads.
     #[tokio::test]
     async fn the_iceberg_codec_property_picks_the_codec() {
         let (lake, _store) = faulty_lake();
@@ -353,14 +331,19 @@ mod codec_tests {
         o.properties.insert(timelake_format::property::COMPRESSION_CODEC.into(), "LZ4".into());
         let t = lake.create_table("iot.lz4", &schema(), o).await.unwrap();
         let (t, _) = t.append(&[batch(&[(T0, 1, 1.0)])], AppendOptions::default()).await.unwrap();
-        let file = t.files().await.unwrap().remove(0);
+        let file = t.files().await.unwrap()[0].clone();
         let bytes = lake.storage().read(file.data_file.file_path()).await.unwrap();
         let reader = SerializedFileReader::new(bytes).unwrap();
         assert_eq!(reader.metadata().row_group(0).column(0).compression(), Compression::LZ4_RAW);
 
         let mut o = opts();
-        o.properties.insert(timelake_format::property::COMPRESSION_CODEC.into(), "zip".into());
-        let t = lake.create_table("iot.zip", &schema(), o).await.unwrap();
+        let zip = (timelake_format::property::COMPRESSION_CODEC.to_string(), "zip".to_string());
+        o.properties.extend([zip.clone()]);
+        let err = lake.create_table("iot.zip", &schema(), o).await.unwrap_err();
+        assert!(err.to_string().contains("compression-codec \"zip\""), "{err}");
+        let t = lake.create_table("iot.zip", &schema(), opts()).await.unwrap();
+        let t = crate::alter::write_properties(&t, &[zip], &[]).await.unwrap();
+        assert!(t.contract().compression.is_err());
         let err = t.append(&[batch(&[(T0, 1, 1.0)])], AppendOptions::default()).await.unwrap_err();
         assert!(err.to_string().contains("compression-codec \"zip\""), "{err}");
     }

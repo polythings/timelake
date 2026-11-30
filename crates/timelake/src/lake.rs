@@ -1,18 +1,10 @@
 //! [`Lake`]: a warehouse location, and the object-store-only catalog of its tables.
 //!
-//! Catalog layout (Hadoop-catalog compatible, so `DuckDB` `iceberg_scan('<table dir>')` and Spark's
-//! `HadoopCatalog` can read it):
-//!
-//! ```text
-//! <warehouse>/<namespace>/<table>/metadata/v<N>.metadata.json   committed with put-if-absent
-//! <warehouse>/<namespace>/<table>/metadata/version-hint.text    "<N>", best-effort pointer
-//! <warehouse>/<namespace>/<table>/metadata/timelake-head        state of version N for readers
-//! <warehouse>/<namespace>/<table>/data/<partition>/<file>.parquet
-//! ```
-//!
-//! A commit is "create `v<N+1>.metadata.json` if it doesn't exist". Exactly one writer wins; the
-//! others get [`Error::Conflict`] and rebase. No database or catalog server is involved. The
-//! version hint and the head (see [`crate::head`]) are written after the commit, as shortcuts.
+//! Tables are laid out as a Hadoop catalog (see [`timelake_format::layout`]), so `DuckDB`
+//! `iceberg_scan('<table dir>')` and Spark's `HadoopCatalog` can read them. A commit is "create
+//! `v<N+1>.metadata.json` if it doesn't exist". Exactly one writer wins; the others get
+//! [`Error::Conflict`] and rebase. No database or catalog server is involved. The version hint and
+//! the head (see [`crate::head`]) are written after the commit, as shortcuts.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -29,17 +21,22 @@ use iceberg::spec::{
     SortOrder, TableMetadata, TableMetadataBuilder, Transform, UnboundPartitionSpec,
 };
 
+use crate::TableName;
+use crate::alter::property_key;
 use crate::cache::Caches;
 use crate::contract::{Chunk, Contract, TableOptions, format_duration};
 use crate::error::{Error, Result};
 use crate::head::{self, Codecs, HeadCodec};
-use crate::name::TableName;
 use crate::property;
 use crate::schema::{UTC, normalize_schema};
 use crate::settings::{self, Level};
 use crate::storage::{Storage, warehouse_url};
 use crate::table::{FreshnessCheck, LiveEntry, Table};
-use timelake_format::INGEST_TIME_COLUMN;
+use timelake_format::iceberg::{Status, inherit_sequence};
+use timelake_format::layout::{
+    hint_uri, metadata_prefix, metadata_uri, metadata_version, partition_field_name, table_location, tables_index_uri,
+};
+use timelake_format::{CompressionCodec, INGEST_TIME_COLUMN};
 
 /// Where a cold load starts.
 enum Start {
@@ -123,7 +120,7 @@ impl Lake {
 
     /// Where a table lives: `<warehouse>/<namespace>/<table>`.
     pub fn table_location(&self, name: &TableName) -> String {
-        format!("{}/{}/{}", self.inner.root, name.namespace(), name.name())
+        table_location(&self.inner.root, name)
     }
 
     /// Namespaces in the warehouse, sorted.
@@ -171,11 +168,11 @@ impl Lake {
     async fn indexed_tables(&self) -> Result<Vec<TableName>> {
         let Some(bytes) = self.storage().read_opt(&self.tables_index_uri()).await? else { return Ok(vec![]) };
         let names: Vec<String> = serde_json::from_slice(&bytes)?;
-        names.iter().map(|n| n.parse()).collect()
+        Ok(names.iter().map(|n| n.parse()).collect::<Result<_, _>>()?)
     }
 
     fn tables_index_uri(&self) -> String {
-        format!("{}/{}", self.inner.root, timelake_format::TABLES_INDEX)
+        tables_index_uri(&self.inner.root)
     }
 
     /// Rewrites `timelake-tables.json`, the table index used by readers that cannot list (HTTPS,
@@ -212,12 +209,15 @@ impl Lake {
             return Err(Error::AlreadyExists(name.to_string()));
         }
         let metadata = new_table_metadata(&name, &location, schema, &opts, managed)?;
-        self.check_head_format(&Contract::from_properties(metadata.properties())?.head_format)?;
+        let contract = Contract::from_properties(metadata.properties())?;
+        self.check_head_format(contract.head_format.as_deref())?;
+        contract.compression.map_err(timelake_format::FormatError::from)?;
         if !storage.write_if_absent(&metadata_uri(&location, 1), Bytes::from(serde_json::to_vec(&metadata)?)).await? {
             return Err(Error::AlreadyExists(name.to_string()));
         }
         storage.write(&hint_uri(&location), Bytes::from("1")).await?;
         let table = Table::new(self.clone(), name, location, 1, metadata)?.with_files(Arc::default());
+        self.remember(&table);
         head::update(&table);
         if storage.can_list() {
             // The index only serves readers that can't list; a stale one is repaired by the next
@@ -227,12 +227,14 @@ impl Lake {
         Ok(table)
     }
 
-    /// Errors unless `format` is `none` or a head codec this lake has.
-    pub(crate) fn check_head_format(&self, format: &str) -> Result<()> {
-        if format == timelake_format::head::NO_HEAD || self.head_codecs().get(format).is_some() {
-            return Ok(());
+    /// Errors unless `format` is `None` (no head) or a head codec this lake has.
+    pub(crate) fn check_head_format(&self, format: Option<&str>) -> Result<()> {
+        match format {
+            Some(f) if self.head_codecs().get(f).is_none() => {
+                Err(Error::invalid(format!("unknown head format {f:?} (built in: arrow, json, none)")))
+            }
+            _ => Ok(()),
         }
-        Err(Error::invalid(format!("unknown head format {format:?} (built in: arrow, json, none)")))
     }
 
     /// Loads the current version of a table.
@@ -322,7 +324,7 @@ impl Lake {
     /// `timelake_version_lookup=hint`) the version hint.
     async fn newest_version(&self, location: &str, hint_uri: &str) -> Result<Newest> {
         if self.storage().list_on_load()
-            && let Some(listed) = self.storage().list_prefix(&format!("{location}/metadata/v")).await?
+            && let Some(listed) = self.storage().list_prefix(&metadata_prefix(location)).await?
         {
             return Ok(Newest::Listed(listed.iter().filter_map(|uri| metadata_version(uri)).max()));
         }
@@ -423,8 +425,8 @@ impl Lake {
             entries
                 .iter()
                 .map(|e| {
-                    let added = e.status == ManifestStatus::Added;
-                    let inherit = |v: Option<i64>| v.or(added.then_some(mf.sequence_number)).unwrap_or(0);
+                    let status = if e.status == ManifestStatus::Added { Status::Added } else { Status::Existing };
+                    let inherit = |v: Option<i64>| inherit_sequence(status, v, mf.sequence_number);
                     LiveEntry {
                         status: e.status,
                         data_file: Arc::new(e.data_file.clone()),
@@ -446,21 +448,8 @@ impl fmt::Debug for Lake {
     }
 }
 
-pub(crate) fn metadata_uri(location: &str, version: u64) -> String {
-    format!("{location}/metadata/v{version}.metadata.json")
-}
-
 fn next_metadata_uri(table: &Table) -> String {
     metadata_uri(table.location(), table.version() + 1)
-}
-
-/// The version of a `…/v<N>.metadata.json` URI.
-fn metadata_version(uri: &str) -> Option<u64> {
-    uri.rsplit('/').next()?.strip_prefix('v')?.strip_suffix(".metadata.json")?.parse().ok()
-}
-
-pub(crate) fn hint_uri(location: &str) -> String {
-    format!("{location}/metadata/version-hint.text")
 }
 
 /// Metadata of a new table: schema, partitioning and sort order from the options, and the
@@ -487,13 +476,16 @@ fn new_table_metadata(
     let mut props: HashMap<String, String> = HashMap::from([
         (property::FORMAT_VERSION.into(), timelake_format::FORMAT_VERSION.to_string()),
         ("write.format.default".into(), "parquet".into()),
-        ("write.parquet.compression-codec".into(), "zstd".into()),
+        (property::COMPRESSION_CODEC.into(), CompressionCodec::Zstd.to_string()),
         // Keep metadata.json small: it is read by every query.
-        ("write.metadata.previous-versions-max".into(), "20".into()),
+        (property::METADATA_PREVIOUS_VERSIONS_MAX.into(), "20".into()),
     ]);
     match &opts.time_column {
         Some(time_column) => {
-            time_series_layout(&mut creation, &mut props, &ice_schema, &normalized, time_column, opts)?;
+            let layout = time_series_layout(&ice_schema, &normalized, time_column, opts)?;
+            creation.partition_spec = Some(layout.partition_spec);
+            creation.sort_order = Some(layout.sort_order);
+            props.extend(layout.properties);
         }
         None if !opts.series_key.is_empty() => return Err(Error::invalid("series_key requires a time_column")),
         None => {}
@@ -504,7 +496,10 @@ fn new_table_metadata(
     if let Some(retention) = opts.retention {
         props.insert(property::RETENTION.into(), format_duration(retention));
     }
-    props.extend(settings::check_properties(&opts.properties, Level::Table)?);
+    // Settings in any spelling, as `alter` takes them (`retention`, `timelake.read_dedup`).
+    let named =
+        opts.properties.iter().map(|(k, v)| Ok((property_key(k)?, v.clone()))).collect::<Result<HashMap<_, _>>>()?;
+    props.extend(settings::check_properties(&named, Level::Table)?);
     props.extend(managed);
     Contract::from_properties(&props)?; // validate
     creation.properties = props;
@@ -526,16 +521,22 @@ fn with_ingest_time_column(schema: &ArrowSchema) -> Result<ArrowSchema> {
     Ok(ArrowSchema::new(fields))
 }
 
-/// Partitions a time-series table by time, sorts it by `(series_key…, time)`, and records the
-/// contract.
+/// How a time-series table is laid out: partitioned by time, sorted by `(series_key…, time)`, with
+/// its contract in its properties.
+struct TimeSeriesLayout {
+    partition_spec: UnboundPartitionSpec,
+    sort_order: SortOrder,
+    properties: Vec<(String, String)>,
+}
+
+/// The layout of a time-series table with `schema` (as Iceberg's and as `normalized` Arrow) and
+/// `opts`, whose time column is `time_column`.
 fn time_series_layout(
-    creation: &mut TableCreation,
-    props: &mut HashMap<String, String>,
     schema: &Schema,
     normalized: &ArrowSchema,
     time_column: &str,
     opts: &TableOptions,
-) -> Result<()> {
+) -> Result<TimeSeriesLayout> {
     let field_id = |column: &str, role: &str| {
         schema
             .field_by_name(column)
@@ -548,32 +549,28 @@ fn time_series_layout(
         other => return Err(Error::invalid(format!("time column {time_column:?} must be a timestamp, got {other}"))),
     }
     let chunk = opts.chunk.unwrap_or(Chunk::Day);
-    let transform = match chunk {
-        Chunk::Hour => Transform::Hour,
-        Chunk::Day => Transform::Day,
-        Chunk::Month => Transform::Month,
-    };
-    creation.partition_spec = Some(
-        UnboundPartitionSpec::builder()
-            .add_partition_field(time_id, format!("{time_column}_{chunk}"), transform)?
-            .build(),
-    );
+    let transform: Transform = chunk.transform_name().parse()?;
+    let partition_spec = UnboundPartitionSpec::builder()
+        .add_partition_field(time_id, partition_field_name(time_column, chunk), transform)?
+        .build();
     let mut order = SortOrder::builder();
     order.with_order_id(1);
     for column in &opts.series_key {
         order.with_sort_field(ascending(field_id(column, "series key")?));
     }
     order.with_sort_field(ascending(time_id));
-    creation.sort_order = Some(order.build(schema)?);
+    let sort_order = order.build(schema)?;
 
-    props.insert(property::TIME_COLUMN.into(), time_column.to_string());
-    props.insert(property::CHUNK.into(), chunk.to_string());
+    let mut properties = vec![
+        (property::TIME_COLUMN.into(), time_column.to_string()),
+        (property::CHUNK.into(), chunk.to_string()),
+        // Dedup defaults on when rows have an identity (series key + time).
+        (property::DEDUP.into(), opts.dedup.unwrap_or(!opts.series_key.is_empty()).to_string()),
+    ];
     if !opts.series_key.is_empty() {
-        props.insert(property::SERIES_KEY.into(), opts.series_key.join(","));
+        properties.push((property::SERIES_KEY.into(), opts.series_key.join(",")));
     }
-    // Dedup defaults on when rows have an identity (series key + time).
-    props.insert(property::DEDUP.into(), opts.dedup.unwrap_or(!opts.series_key.is_empty()).to_string());
-    Ok(())
+    Ok(TimeSeriesLayout { partition_spec, sort_order, properties })
 }
 
 fn ascending(source_id: i32) -> SortField {

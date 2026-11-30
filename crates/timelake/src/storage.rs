@@ -49,11 +49,16 @@ pub struct Storage {
     check: FreshnessCheck,
     /// Connections opened ahead of a cold table load (P3); 0 for local stores.
     warm_connections: usize,
-    /// A cold table load lists the metadata files to find the newest version (else reads the hint).
-    list_on_load: bool,
+    /// How a cold table load finds the newest version.
+    version_lookup: VersionLookup,
     /// The block cache under `store`, if on.
     cache: Option<Arc<CachedStore>>,
+    /// Bytes a file's upload buffers before it becomes a multipart upload.
+    upload_buffer: usize,
 }
+
+/// What a file's upload buffers before it becomes a multipart upload: `object_store`'s default.
+const UPLOAD_BUFFER: usize = 10 << 20;
 
 /// A store's raw-prefix listing.
 #[derive(Clone)]
@@ -113,6 +118,139 @@ enum FreshnessCheck {
     List,
 }
 
+impl FromStr for FreshnessCheck {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "head" => Ok(Self::Head),
+            "list" => Ok(Self::List),
+            _ => Err(Error::config(format!("{FRESHNESS_CHECK_OPTION} must be head or list, got {s:?}"))),
+        }
+    }
+}
+
+/// How a table's first load in a process finds the newest version (see [`VERSION_LOOKUP_OPTION`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VersionLookup {
+    /// LIST the metadata files, together with the head GET.
+    List,
+    /// GET the version hint with the head, then check for the next version.
+    Hint,
+}
+
+impl FromStr for VersionLookup {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "list" => Ok(Self::List),
+            "hint" => Ok(Self::Hint),
+            _ => Err(Error::config(format!("{VERSION_LOOKUP_OPTION} must be list or hint, got {s:?}"))),
+        }
+    }
+}
+
+/// The block cache (see [`CACHE_OPTION`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CacheMode {
+    Off,
+    Memory,
+    /// Memory and a directory shared by every process on the machine.
+    Disk,
+}
+
+impl FromStr for CacheMode {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "off" => Ok(Self::Off),
+            "memory" => Ok(Self::Memory),
+            "disk" => Ok(Self::Disk),
+            _ => Err(Error::config(format!("{CACHE_OPTION} must be off, memory or disk, got {s:?}"))),
+        }
+    }
+}
+
+/// Removes option `key` from `options` and parses it.
+fn take_option<T: FromStr<Err = Error>>(options: &mut HashMap<String, String>, key: &str) -> Result<Option<T>> {
+    options.remove(key).map(|v| v.parse()).transpose()
+}
+
+/// An object store as [`Storage::open`] builds it for a URL.
+struct Backend {
+    store: Arc<dyn ObjectStore>,
+    /// Its listing by raw key prefix, and whether a LIST of an exact name is its faster check.
+    lister: Option<(Arc<dyn PaginatedListStore>, bool)>,
+    /// The endpoint requests go to, where the store has one besides its URL.
+    endpoint: Option<String>,
+}
+
+impl Backend {
+    /// The store for `url` (`base` is its `scheme://authority`), configured by `options`.
+    fn open(url: &Url, base: &str, options: &HashMap<String, String>) -> Result<Self> {
+        let bucket = url.host_str().unwrap_or_default();
+        let plain = |store: Arc<dyn ObjectStore>| Self { store, lister: None, endpoint: None };
+        match url.scheme() {
+            "file" => Ok(plain(Arc::new(LocalFileSystem::new()))),
+            // Plain HTTPS (public buckets, Vercel Blob, CDNs): read-only, and it cannot list,
+            // so table discovery uses the warehouse's `timelake-tables.json` index.
+            "https" => Ok(plain(Arc::new(HttpBuilder::new().with_url(base).build()?))),
+            "http" => {
+                let client = object_store::ClientOptions::new().with_allow_http(true);
+                Ok(plain(Arc::new(HttpBuilder::new().with_url(base).with_client_options(client).build()?)))
+            }
+            "memory" => Ok(plain(Arc::new(InMemory::new()))),
+            "s3" | "s3a" => Self::s3(bucket, options),
+            "gs" => {
+                let b = GoogleCloudStorageBuilder::from_env().with_bucket_name(bucket);
+                let gcs =
+                    Arc::new(configured(b, options, "GCS", |b, k: GoogleConfigKey, v| b.with_config(k, v))?.build()?);
+                Ok(Self { store: gcs.clone(), lister: Some((gcs, false)), endpoint: None })
+            }
+            "az" | "abfs" | "abfss" => {
+                let b = MicrosoftAzureBuilder::from_env().with_url(url.as_str());
+                let azure =
+                    Arc::new(configured(b, options, "Azure", |b, k: AzureConfigKey, v| b.with_config(k, v))?.build()?);
+                Ok(Self { store: azure.clone(), lister: Some((azure, false)), endpoint: None })
+            }
+            other => Err(Error::config(format!("unsupported storage scheme {other:?}"))),
+        }
+    }
+
+    fn s3(bucket: &str, options: &HashMap<String, String>) -> Result<Self> {
+        let b = AmazonS3Builder::from_env()
+            .with_bucket_name(bucket)
+            // Atomic commits rely on put-if-absent (`If-None-Match: *`), supported by AWS S3 since
+            // 2024 and by most S3-compatible stores.
+            .with_conditional_put(S3ConditionalPut::ETagMatch);
+        let b = configured(b, options, "S3", |b, k: AmazonS3ConfigKey, v| b.with_config(k, v))?;
+        // The endpoint requests go to: object_store prefers the S3-specific one
+        // (`AWS_ENDPOINT_URL_S3`, which Fly.io and the Tigris CLI set) over the generic one.
+        let endpoint = b
+            .get_config_value(&AmazonS3ConfigKey::S3Endpoint)
+            .or_else(|| b.get_config_value(&AmazonS3ConfigKey::Endpoint))
+            .filter(|e| !e.is_empty());
+        let tigris = endpoint.as_ref().is_some_and(|e| ["tigris", "storage.dev"].iter().any(|t| e.contains(t)));
+        let s3 = Arc::new(b.build()?);
+        Ok(Self { store: s3.clone(), lister: Some((s3, tigris)), endpoint })
+    }
+}
+
+/// `builder` with each of `options` set as one of the `backend`'s config keys `K`.
+fn configured<B, K: FromStr>(
+    builder: B,
+    options: &HashMap<String, String>,
+    backend: &str,
+    set: impl Fn(B, K, &str) -> B,
+) -> Result<B> {
+    options.iter().try_fold(builder, |b, (k, v)| {
+        let key = K::from_str(k).map_err(|_| Error::config(format!("unknown {backend} option {k:?}")))?;
+        Ok(set(b, key, v))
+    })
+}
+
 /// What [`Storage::write_versioned`] did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum VersionedWrite {
@@ -136,7 +274,7 @@ impl Storage {
     /// of a missing key is slow). `list` needs S3, GCS or Azure.
     pub fn open(url: &Url, mut options: HashMap<String, String>) -> Result<Self> {
         let local_root = options.remove(LOCAL_ROOT_OPTION);
-        let (check, list_on_load, warm_connections) = read_options(&mut options)?;
+        let read = ReadOptions::take(&mut options)?;
         let cache = cache_config(&mut options, url.scheme())?;
         let scheme = url.scheme();
         let authority = url.host_str().unwrap_or_default();
@@ -150,81 +288,24 @@ impl Storage {
             let store = LocalFileSystem::new_with_prefix(&dir)?;
             return Self::new(Arc::new(store), base, true);
         }
-        // Stores that can list an exact name, and whether that is their faster check.
-        let mut lister: Option<(Arc<dyn PaginatedListStore>, bool)> = None;
-        let store: Arc<dyn ObjectStore> = match scheme {
-            "file" => Arc::new(LocalFileSystem::new()),
-            // Plain HTTPS (public buckets, Vercel Blob, CDNs): read-only, and it cannot list,
-            // so table discovery uses the warehouse's `timelake-tables.json` index.
-            "http" | "https" => {
-                let mut b = HttpBuilder::new().with_url(&base);
-                if scheme == "http" {
-                    b = b.with_client_options(object_store::ClientOptions::new().with_allow_http(true));
-                }
-                Arc::new(b.build()?)
-            }
-            "memory" => Arc::new(InMemory::new()),
-            "s3" | "s3a" => {
-                let mut b = AmazonS3Builder::from_env()
-                    .with_bucket_name(authority)
-                    // Atomic commits rely on put-if-absent (`If-None-Match: *`), supported by AWS S3
-                    // since 2024 and by most S3-compatible stores.
-                    .with_conditional_put(S3ConditionalPut::ETagMatch);
-                for (k, v) in &options {
-                    let key = AmazonS3ConfigKey::from_str(k)
-                        .map_err(|_| Error::config(format!("unknown S3 option {k:?}")))?;
-                    b = b.with_config(key, v);
-                }
-                // The endpoint requests go to: object_store prefers the S3-specific one
-                // (`AWS_ENDPOINT_URL_S3`, which Fly.io and the Tigris CLI set) over the generic one.
-                let endpoint = b
-                    .get_config_value(&AmazonS3ConfigKey::S3Endpoint)
-                    .or_else(|| b.get_config_value(&AmazonS3ConfigKey::Endpoint))
-                    .unwrap_or_default();
-                let tigris = ["tigris", "storage.dev"].iter().any(|t| endpoint.contains(t));
-                let s3 = Arc::new(b.build()?);
-                lister = Some((s3.clone(), tigris));
-                s3
-            }
-            "gs" => {
-                let mut b = GoogleCloudStorageBuilder::from_env().with_bucket_name(authority);
-                for (k, v) in &options {
-                    let key =
-                        GoogleConfigKey::from_str(k).map_err(|_| Error::config(format!("unknown GCS option {k:?}")))?;
-                    b = b.with_config(key, v);
-                }
-                let gcs = Arc::new(b.build()?);
-                lister = Some((gcs.clone(), false));
-                gcs
-            }
-            "az" | "abfs" | "abfss" => {
-                let mut b = MicrosoftAzureBuilder::from_env().with_url(url.as_str());
-                for (k, v) in &options {
-                    let key = AzureConfigKey::from_str(k)
-                        .map_err(|_| Error::config(format!("unknown Azure option {k:?}")))?;
-                    b = b.with_config(key, v);
-                }
-                let azure = Arc::new(b.build()?);
-                lister = Some((azure.clone(), false));
-                azure
-            }
-            other => return Err(Error::config(format!("unsupported storage scheme {other:?}"))),
-        };
+        let Backend { store, lister, endpoint } = Backend::open(url, &base, &options)?;
         let listable = !matches!(scheme, "http" | "https");
-        let (store, cached) = with_cache(store, &base, &options, cache);
+        let endpoint = endpoint.or_else(|| options.get("endpoint").cloned());
+        let (store, cached) = with_cache(store, &base, endpoint.as_deref(), cache);
         let mut storage = Self::new(store, base, listable)?;
         storage.cache = cached;
-        storage.check = match (&lister, check) {
-            (Some(_), Some(true)) | (Some((_, true)), None) => FreshnessCheck::List,
-            (None, Some(true)) => {
+        // Unset, the check is the faster one for the store.
+        storage.check = match (&lister, read.freshness_check) {
+            (Some(_), Some(FreshnessCheck::List)) | (Some((_, true)), None) => FreshnessCheck::List,
+            (None, Some(FreshnessCheck::List)) => {
                 return Err(Error::config(format!("{FRESHNESS_CHECK_OPTION}=list needs S3, GCS or Azure")));
             }
             _ => FreshnessCheck::Head,
         };
         storage.lister = lister.map(|(l, _)| Lister(l));
-        storage.list_on_load = list_on_load;
+        storage.version_lookup = read.version_lookup;
         if scheme != "file" && scheme != "memory" {
-            storage.warm_connections = warm_connections;
+            storage.warm_connections = read.warm_connections;
         }
         Ok(storage)
     }
@@ -239,8 +320,9 @@ impl Storage {
             lister: None,
             check: FreshnessCheck::Head,
             warm_connections: 0,
-            list_on_load: true,
+            version_lookup: VersionLookup::List,
             cache: None,
+            upload_buffer: UPLOAD_BUFFER,
         })
     }
 
@@ -255,16 +337,28 @@ impl Storage {
         Self::new(store, base.to_string(), true).unwrap()
     }
 
+    /// This store with files uploaded in parts of `bytes`, so tests see multipart uploads.
+    #[cfg(test)]
+    pub(crate) fn upload_buffer(mut self, bytes: usize) -> Self {
+        self.upload_buffer = bytes;
+        self
+    }
+
+    /// A buffered upload of `path`.
+    fn buf_writer(&self, path: Path) -> BufWriter {
+        BufWriter::with_capacity(self.store.clone(), path, self.upload_buffer)
+    }
+
     /// This store as `timelake_version_lookup=hint` would open it.
     #[cfg(test)]
     pub(crate) fn hint_lookup(mut self) -> Self {
-        self.list_on_load = false;
+        self.version_lookup = VersionLookup::Hint;
         self
     }
 
     /// Whether a cold table load lists the metadata files (see [`VERSION_LOOKUP_OPTION`]).
     pub(crate) fn list_on_load(&self) -> bool {
-        self.list_on_load
+        self.version_lookup == VersionLookup::List
     }
 
     /// Whether the store is object storage, not local files or memory: each request is a round trip.
@@ -339,17 +433,40 @@ impl Storage {
     /// request where the store lists by raw prefix. `None` if the store can't list, or the result
     /// doesn't fit one page.
     pub(crate) async fn list_prefix(&self, prefix: &str) -> Result<Option<Vec<String>>> {
+        self.list_prefix_pages(prefix, Some(1)).await
+    }
+
+    /// URIs of every object whose URI starts with `prefix`, however many pages that takes. An
+    /// error if the store can't list.
+    pub(crate) async fn list_prefix_all(&self, prefix: &str) -> Result<Vec<String>> {
+        self.list_prefix_pages(prefix, None)
+            .await?
+            .ok_or_else(|| Error::config(format!("{prefix}: this store can't list objects")))
+    }
+
+    /// Objects whose URI starts with `prefix`, in at most `max_pages` requests where the store
+    /// lists by raw prefix (`None` if more are needed, or the store can't list).
+    async fn list_prefix_pages(&self, prefix: &str, max_pages: Option<usize>) -> Result<Option<Vec<String>>> {
         let rest = prefix
             .strip_prefix(&self.base)
             .ok_or_else(|| Error::config(format!("{prefix} is not under {}", self.base)))?;
         let key_prefix = rest.trim_start_matches('/');
         let uri = |location: &Path| format!("{}/{location}", self.base);
         if let Some(Lister(lister)) = &self.lister {
-            let listed = lister.list_paginated(Some(key_prefix), PaginatedListOptions::default()).await?;
-            if listed.page_token.is_some() {
-                return Ok(None);
+            let (mut out, mut page_token, mut pages) = (vec![], None, 0);
+            loop {
+                if max_pages.is_some_and(|max| pages >= max) {
+                    return Ok(None);
+                }
+                let opts = PaginatedListOptions { page_token, ..Default::default() };
+                let listed = lister.list_paginated(Some(key_prefix), opts).await?;
+                out.extend(listed.result.objects.iter().map(|o| uri(&o.location)));
+                pages += 1;
+                match listed.page_token {
+                    Some(token) => page_token = Some(token),
+                    None => return Ok(Some(out)),
+                }
             }
-            return Ok(Some(listed.result.objects.iter().map(|o| uri(&o.location)).collect()));
         }
         if !self.listable {
             return Ok(None);
@@ -492,13 +609,13 @@ impl Storage {
         OutputFile::new(self.iceberg_storage(), uri.to_string())
     }
 
-    /// An output file whose upload completes in [`Uploads::send`] rather than when it is closed.
     /// A multipart upload of `uri` whose completion is queued in `uploads`, like
     /// [`Storage::deferred_output_file`], for writers that produce bytes themselves.
     pub(crate) fn deferred_writer(&self, uri: &str, uploads: &Uploads) -> Result<DeferredWriter> {
-        Ok(DeferredWriter { inner: BufWriter::new(self.store.clone(), self.path(uri)?), uploads: uploads.clone() })
+        Ok(DeferredWriter { inner: self.buf_writer(self.path(uri)?), uploads: uploads.clone() })
     }
 
+    /// An output file whose upload completes in [`Uploads::send`] rather than when it is closed.
     pub(crate) fn deferred_output_file(&self, uri: &str, uploads: &Uploads) -> OutputFile {
         let storage = IcebergStorage { inner: Some(self.clone()), uploads: Some(uploads.clone()) };
         OutputFile::new(Arc::new(storage), uri.to_string())
@@ -551,10 +668,11 @@ impl Uploads {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Sends everything queued so far, concurrently.
+    /// Sends everything queued so far, concurrently. Every upload runs to its end even when one
+    /// fails: one dropped halfway would leave its multipart upload open.
     pub(crate) async fn send(&self) -> Result<()> {
         let pending = std::mem::take(&mut *self.queue());
-        futures::stream::iter(pending)
+        let results: Vec<Result<()>> = futures::stream::iter(pending)
             .map(|p| async move {
                 match p {
                     Pending::Put { store, path, bytes } => {
@@ -562,22 +680,27 @@ impl Uploads {
                     }
                     Pending::Writer(mut w) => w.shutdown().await?,
                 }
-                Ok::<_, Error>(())
+                Ok(())
             })
             .buffer_unordered(UPLOAD_CONCURRENCY)
-            .try_collect::<()>()
-            .await
+            .collect()
+            .await;
+        results.into_iter().collect()
     }
 
-    /// Drops everything queued, aborting multipart uploads already started.
+    /// Drops everything queued, aborting multipart uploads already started, concurrently.
     pub(crate) async fn abort(&self) {
         let pending = std::mem::take(&mut *self.queue());
-        for p in pending {
-            if let Pending::Writer(mut w) = p {
+        let writers = pending.into_iter().filter_map(|p| match p {
+            Pending::Writer(w) => Some(w),
+            Pending::Put { .. } => None,
+        });
+        futures::stream::iter(writers)
+            .for_each_concurrent(UPLOAD_CONCURRENCY, |mut w| async move {
                 // An upload that can't be aborted is left to the bucket's lifecycle rules.
                 let _ = w.abort().await;
-            }
-        }
+            })
+            .await;
     }
 }
 
@@ -587,11 +710,9 @@ impl std::fmt::Debug for Uploads {
     }
 }
 
-// --- iceberg-rust adapter -----------------------------------------------------------------------
-//
-// iceberg-rust storage is pluggable (`Storage` + `StorageFactory`). Both traits require serde via
-// typetag so storages can cross process boundaries; Timelake never serializes them, so the store
-// handle is skipped and a deserialized instance is unusable by design.
+// The iceberg-rust adapter. iceberg-rust storage is pluggable (`Storage` + `StorageFactory`). Both
+// traits require serde via typetag so storages can cross process boundaries; Timelake never
+// serializes them, so the store handle is skipped and a deserialized instance is unusable by design.
 
 fn ice_err(e: impl std::error::Error + Send + Sync + 'static) -> iceberg::Error {
     iceberg::Error::new(iceberg::ErrorKind::Unexpected, "Timelake storage").with_source(e)
@@ -661,7 +782,7 @@ impl iceberg::io::Storage for IcebergStorage {
     }
 
     async fn writer(&self, path: &str) -> iceberg::Result<Box<dyn FileWrite>> {
-        let inner = Some(BufWriter::new(self.s()?.store.clone(), self.p(path)?));
+        let inner = Some(self.s()?.buf_writer(self.p(path)?));
         Ok(Box::new(ObjectWrite { inner, uploads: self.uploads.clone() }))
     }
 
@@ -755,46 +876,49 @@ impl DeferredWriter {
     pub(crate) fn close(self) {
         self.uploads.push(Pending::Writer(self.inner));
     }
+
+    /// Aborts the upload, if it started one.
+    pub(crate) async fn abort(mut self) {
+        // An upload that can't be aborted is left to the bucket's lifecycle rules.
+        let _ = self.inner.abort().await;
+    }
 }
 
-/// The read options from the storage options (removed from `options`): the freshness check
-/// (`None`: the store's default), whether a cold load lists, and connections to warm up.
-fn read_options(options: &mut HashMap<String, String>) -> Result<(Option<bool>, bool, usize)> {
-    let check = match options.remove(FRESHNESS_CHECK_OPTION).as_deref().map(str::to_ascii_lowercase).as_deref() {
-        None => None,
-        Some("head") => Some(false),
-        Some("list") => Some(true),
-        Some(other) => {
-            return Err(Error::config(format!("{FRESHNESS_CHECK_OPTION} must be head or list, got {other:?}")));
-        }
-    };
-    let list_on_load = match options.remove(VERSION_LOOKUP_OPTION).as_deref().map(str::to_ascii_lowercase).as_deref() {
-        None | Some("list") => true,
-        Some("hint") => false,
-        Some(other) => {
-            return Err(Error::config(format!("{VERSION_LOOKUP_OPTION} must be list or hint, got {other:?}")));
-        }
-    };
-    let warm_connections = match options.remove(WARM_CONNECTIONS_OPTION) {
-        Some(n) => n.trim().parse().map_err(|_| {
-            Error::config(format!("{WARM_CONNECTIONS_OPTION} must be a non-negative integer, got {n:?}"))
-        })?,
-        None => 0,
-    };
-    Ok((check, list_on_load, warm_connections))
+/// The reader's storage options.
+struct ReadOptions {
+    /// `None`: the store's faster check.
+    freshness_check: Option<FreshnessCheck>,
+    version_lookup: VersionLookup,
+    /// Connections to open ahead of a cold load.
+    warm_connections: usize,
+}
+
+impl ReadOptions {
+    /// The reader's options among `options`, which loses them.
+    fn take(options: &mut HashMap<String, String>) -> Result<Self> {
+        let warm_connections = match options.remove(WARM_CONNECTIONS_OPTION) {
+            Some(n) => n.trim().parse().map_err(|_| {
+                Error::config(format!("{WARM_CONNECTIONS_OPTION} must be a non-negative integer, got {n:?}"))
+            })?,
+            None => 0,
+        };
+        Ok(Self {
+            freshness_check: take_option(options, FRESHNESS_CHECK_OPTION)?,
+            version_lookup: take_option(options, VERSION_LOOKUP_OPTION)?.unwrap_or(VersionLookup::List),
+            warm_connections,
+        })
+    }
 }
 
 /// `store` under the block cache, if on (and the cache, for its statistics).
 fn with_cache(
     store: Arc<dyn ObjectStore>,
     base: &str,
-    options: &HashMap<String, String>,
+    endpoint: Option<&str>,
     config: Option<CacheConfig>,
 ) -> (Arc<dyn ObjectStore>, Option<Arc<CachedStore>>) {
     let Some(config) = config else { return (store, None) };
     // Two stores never share disk blocks: the scope names the endpoint as well as the bucket.
-    let endpoint =
-        ["aws_endpoint_url_s3", "aws_endpoint", "endpoint", "aws_endpoint_url"].iter().find_map(|k| options.get(*k));
     let scope = endpoint.map_or_else(|| base.to_string(), |e| format!("{base}@{e}"));
     let cache = Arc::new(CachedStore::new(store, scope, config));
     (Arc::new(Cached(cache.clone())), Some(cache))
@@ -815,14 +939,13 @@ fn cache_config(options: &mut HashMap<String, String>, scheme: &str) -> Result<O
     }
     let request = bytes(options, CACHE_REQUEST_BYTES_OPTION, DEFAULT_CACHE_REQUEST_BYTES)?;
     let dir = options.remove(CACHE_DIR_OPTION).map(PathBuf::from);
+    // On by default where each request is a round trip.
     let remote = !matches!(scheme, "file" | "memory");
-    let mode = options.remove(CACHE_OPTION).map(|m| m.trim().to_ascii_lowercase());
-    let disk = match mode.as_deref() {
-        None if remote => false,
-        None | Some("off") => return Ok(None),
-        Some("memory") => false,
-        Some("disk") => true,
-        Some(other) => return Err(Error::config(format!("{CACHE_OPTION} must be off, memory or disk, got {other:?}"))),
+    let default = if remote { CacheMode::Memory } else { CacheMode::Off };
+    let disk = match take_option(options, CACHE_OPTION)?.unwrap_or(default) {
+        CacheMode::Off => return Ok(None),
+        CacheMode::Memory => false,
+        CacheMode::Disk => true,
     };
     let disk = if disk {
         let dir = dir.or_else(default_cache_dir).ok_or_else(|| {
@@ -927,10 +1050,36 @@ mod tests {
             (VERSION_LOOKUP_OPTION.to_string(), "hint".to_string()),
         ]);
         let s = Storage::open(&Url::parse("s3://b").unwrap(), tigris_hint).unwrap();
-        assert_eq!((s.check, s.list_on_load), (FreshnessCheck::List, false));
+        assert_eq!((s.check, s.version_lookup), (FreshnessCheck::List, VersionLookup::Hint));
         let fast = Storage::open(&Url::parse("s3://b").unwrap(), HashMap::from([("aws_region".into(), "x".into())]));
         let fast = fast.unwrap();
-        assert_eq!((fast.warm_connections, fast.list_on_load), (0, true));
+        assert_eq!((fast.warm_connections, fast.version_lookup), (0, VersionLookup::List));
+        let lookup = HashMap::from([(VERSION_LOOKUP_OPTION.to_string(), "sometimes".to_string())]);
+        let err = Storage::open(&Url::parse("memory://").unwrap(), lookup).unwrap_err().to_string();
+        assert_eq!(err, "timelake_version_lookup must be list or hint, got \"sometimes\"");
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path().to_string_lossy().to_string();
+        let cache = HashMap::from([(CACHE_OPTION.to_string(), "Disk".to_string()), (CACHE_DIR_OPTION.into(), dir)]);
+        assert!(Storage::open(&Url::parse("memory://").unwrap(), cache).unwrap().cache.is_some());
+        let cache = HashMap::from([(CACHE_OPTION.to_string(), "ssd".to_string())]);
+        assert!(Storage::open(&Url::parse("memory://").unwrap(), cache).is_err());
+    }
+
+    /// The disk cache's keys name the endpoint requests go to, however it was given (here as
+    /// `endpoint_url`, which the S3 builder reads like `aws_endpoint`).
+    #[test]
+    fn the_cache_scope_names_the_endpoint() {
+        let scope = |key: &str| {
+            let options = HashMap::from([
+                (key.to_string(), "https://a.example".to_string()),
+                ("aws_region".to_string(), "auto".to_string()),
+            ]);
+            let s = Storage::open(&Url::parse("s3://b").unwrap(), options).unwrap();
+            s.cache.unwrap().scope().to_string()
+        };
+        for key in ["aws_endpoint", "endpoint_url", "aws_endpoint_url_s3"] {
+            assert_eq!(scope(key), "s3://b@https://a.example", "{key}");
+        }
     }
 
     #[tokio::test]

@@ -4,7 +4,7 @@ import { afterAll, beforeAll, expect, test } from "bun:test"
 import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
 import path from "node:path"
 
-import { Lake, TableWriter, memoryStore, type Store } from "../src/index"
+import { Lake, TableWriter, memoryStore, type MaintainReport, type Store } from "../src/index"
 import { buildFixture, type Fixture } from "./fixture"
 
 let fx: Fixture
@@ -96,6 +96,23 @@ test("rows appended from JavaScript read back in the engine and the client", asy
   expect(fx.cli("info", "iot.live")).toContain("files")
 })
 
+test("bigints beyond 2^53 are written exactly", async () => {
+  fx.cli("create", "iot.counters", "--schema", "time:timestamptz,id:long", "--time-column", "time")
+  const writer = new TableWriter(dirStore(fx.dir), fx.url, "iot.counters")
+  await writer.append([{ time: Date.parse("2026-01-01T00:00:00Z"), id: 2n ** 53n + 1n }])
+  expect(fx.sql("SELECT CAST(id AS VARCHAR) AS id FROM iot.counters")).toEqual([{ id: "9007199254740993" }])
+
+  // Without JSON.rawJSON (older runtimes), an unsafe bigint is an error, never a rounded number.
+  const rawJSON = Object.getOwnPropertyDescriptor(JSON, "rawJSON")
+  delete (JSON as { rawJSON?: unknown }).rawJSON
+  try {
+    await expect(writer.append([{ time: 0, id: -(2n ** 63n) }])).rejects.toThrow(/bigint/)
+    expect((await writer.append([{ time: 0, id: 7n }])).rows).toBe(1)
+  } finally {
+    if (rawJSON) Object.defineProperty(JSON, "rawJSON", rawJSON)
+  }
+})
+
 test("bad rows are rejected before anything is written", async () => {
   const writer = new TableWriter(dirStore(fx.dir), fx.url, "iot.readings")
   await expect(writer.append([{ time: Date.now(), tags_id: 1, nope: 1 }])).rejects.toThrow(/don't fit the table.*nope/)
@@ -123,6 +140,23 @@ test("the memory store holds a table copied into it", async () => {
   expect(store.keys().some((k) => k.includes("time_day=2026-01-03"))).toBe(true)
 })
 
+test("trailing slashes on the warehouse are trimmed, in linear time", () => {
+  expect(new TableWriter(memoryStore(), "s3://b/lake///", "iot.live").location).toBe("s3://b/lake/iot/live")
+  const many = `s3://b${"/".repeat(100_000)}x`
+  const started = performance.now()
+  expect(new TableWriter(memoryStore(), many, "iot.live").location).toBe(`${many}/iot/live`)
+  expect(new Lake(`${many}${"/".repeat(100_000)}`).url).toBe(many)
+  expect(performance.now() - started).toBeLessThan(1000)
+})
+
+test("the writer and the reader take table names as the engine does", () => {
+  expect(new TableWriter(memoryStore(), "s3://b/lake", "readings").location).toBe("s3://b/lake/default/readings")
+  for (const bad of ["iot/x.live", "iot.a/b", "a.b.c", "iot."]) {
+    expect(() => new TableWriter(memoryStore(), "s3://b/lake", bad)).toThrow("must be [namespace.]table")
+    expect(() => new Lake("https://x/lake").table(bad)).toThrow("must be [namespace.]table")
+  }
+})
+
 test("appends compact small files inline, and maintain compacts the rest", async () => {
   const schema = ["--schema", "time:timestamptz,device:int,temp:double"]
   const props = ["--prop", "timelake.compact-min-files=3", "--prop", "timelake.snapshot-retention=0s"]
@@ -138,6 +172,25 @@ test("appends compact small files inline, and maintain compacts the rest", async
   expect(rewritten).toBe(3)
   const maintained = await writer.maintain()
   expect(maintained).toMatchObject({ filesRewritten: 2, filesWritten: 1, moreToCompact: false })
+  // Every field of the interface, and no other: the type and the WebAssembly module agree.
+  const fields = {
+    partitionsCompacted: true,
+    filesRewritten: true,
+    filesWritten: true,
+    rowsRewritten: true,
+    bytesRewritten: true,
+    duplicatesRemoved: true,
+    moreToCompact: true,
+    partitionsDropped: true,
+    filesDropped: true,
+    rollupsRefreshed: true,
+    rollupRows: true,
+    snapshotsExpired: true,
+    objectsDeleted: true,
+    seconds: true,
+    version: true,
+  } satisfies Record<keyof MaintainReport, true>
+  expect(Object.keys(maintained).sort()).toEqual(Object.keys(fields).sort())
   expect(count("iot.small")).toBe(80)
   expect(fx.sql("SELECT count(*) AS n FROM iot.small WHERE temp = 3")).toEqual([{ n: 20 }])
 })

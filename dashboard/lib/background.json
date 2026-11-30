@@ -14,7 +14,7 @@
   {
     "slug": "engine",
     "title": "Embedded engine: DataFusion",
-    "updated": "2026-10-12",
+    "updated": "2026-10-20",
     "summary": "Compaction, rollup refresh, ingest rules and the reader all run queries inside Timelake's own Rust processes, so Timelake embeds a query engine: Apache DataFusion, extended with table providers, optimizer rules and functions. DuckDB stays the main external SQL path; a DuckDB extension is planned."
   },
   {
@@ -25,9 +25,9 @@
   },
   {
     "slug": "license",
-    "title": "License and open core",
-    "updated": "2026-10-12",
-    "summary": "Everything in this repository is Apache 2.0 (decided). What is open source and what could be premium (industrial historian connectors, a managed control plane, enterprise features) is a draft."
+    "title": "License",
+    "updated": "2026-11-30",
+    "summary": "Everything in this repository is Apache 2.0 (decided)."
   },
   {
     "slug": "purpose",

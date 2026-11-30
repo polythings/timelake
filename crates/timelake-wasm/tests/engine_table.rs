@@ -13,8 +13,7 @@ use std::path::PathBuf;
 
 use serde_json::{Value, json};
 use timelake_wasm::{
-    Collector, DataFile, FileReader, Head, ManifestContent, QuerySpec, TableMeta, parse_manifest, parse_manifest_list,
-    plan_files,
+    Collector, DataFile, FileReader, Head, QuerySpec, TableMeta, data_manifests, parse_manifest, plan_files,
 };
 
 const URL: &str = "http://127.0.0.1/";
@@ -31,9 +30,8 @@ fn load() -> (TableMeta, Vec<DataFile>) {
         std::str::from_utf8(&fetch(&format!("{URL}lake/iot/readings/metadata/v2.metadata.json"))).unwrap(),
     )
     .unwrap();
-    let manifests = parse_manifest_list(&fetch(meta.manifest_list.as_deref().unwrap())).unwrap();
-    assert!(manifests.iter().all(|m| m.content == ManifestContent::Data));
-    let files = manifests.iter().flat_map(|m| parse_manifest(&fetch(&m.path), &meta.schema).unwrap()).collect();
+    let manifests = data_manifests(&fetch(meta.manifest_list.as_deref().unwrap())).unwrap();
+    let files = manifests.iter().flat_map(|m| parse_manifest(m, &fetch(&m.path), &meta.schema).unwrap()).collect();
     (meta, files)
 }
 
@@ -58,11 +56,13 @@ fn query(spec: Value) -> (usize, Value) {
 #[test]
 fn parses_metadata_and_manifests() {
     let (meta, files) = load();
-    let fields: Vec<_> = meta.schema.iter().map(|f| (f.name.as_str(), f.ty.as_str(), f.required)).collect();
-    assert_eq!(fields, [("time", "timestamptz", true), ("tags_id", "int", false), ("velocity", "double", false)]);
+    let fields: Vec<_> = meta.schema.iter().map(|f| (f.name.as_str(), f.ty.to_string(), f.required)).collect();
+    let types = [("time", "timestamptz", true), ("tags_id", "int", false), ("velocity", "double", false)];
+    assert_eq!(fields, types.map(|(name, ty, required)| (name, ty.to_string(), required)));
     assert_eq!(meta.time_column.as_deref(), Some("time"));
     assert_eq!(meta.series_key, ["tags_id"]);
-    assert_eq!(meta.chunk.as_deref(), Some("day"));
+    assert_eq!(meta.chunk, Some(timelake_format::Chunk::Day));
+    assert_eq!(meta.retention, None);
     assert!(meta.last_value_index.is_some());
     assert_eq!(meta.snapshot_count, 1);
     assert_eq!(meta.current_snapshot.as_ref().map(|s| s.operation.as_str()), Some("append"));

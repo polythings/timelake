@@ -80,6 +80,108 @@ reading, so a silence before the first reading or after the last isn't counted, 
 order the same way. On the industrial benchmark, the gaps of 100 one-second tags took 77 ms over a day and 1.4 s over
 30 days, against 226 ms and 17.8 s as a `lead()` window query, with the same answers.
 
+### Stuck sensors
+
+`flatline_count(time, value, threshold)` counts the times a series kept exactly the same value for longer than
+`threshold`, and `flatline_seconds(time, value, threshold)` how long those stretches lasted in all. A stretch lasts from
+its first reading to the next reading of another value, or to its own last reading at the end of the group:
+
+```sql
+SELECT tag, flatline_count(time, value, INTERVAL '10 minutes') AS stuck,
+       flatline_seconds(time, value, INTERVAL '10 minutes') AS stuck_seconds
+FROM iot.readings WHERE time >= now() - INTERVAL '1 day'
+GROUP BY tag HAVING flatline_count(time, value, INTERVAL '10 minutes') > 0
+```
+
+Like the gap aggregates, they read each series in time order and merge partial results exactly. A day of the
+industrial benchmark's 700 analog tags: 0.13 s, against 4.4 s for the same definition written with `lag`, running sums
+and `lead`.
+
+## First, last, and the value at a time
+
+`first(time, value)` and `last(time, value)` give a group's value at its earliest and latest time.
+`value_at(time, value, at)` (alias `asof`, as in pandas) gives the value of the latest row at or before `at`, or null
+when the group has none by then:
+
+```sql
+SELECT tag, last(time, value) AS now, value_at(time, value, TIMESTAMP '2026-01-30 06:00:00') AS at_shift_start
+FROM iot.readings
+WHERE time >= TIMESTAMP '2026-01-30 00:00:00'
+GROUP BY tag
+```
+
+The time comes first, as in the other signal functions (TimescaleDB's `first` and `last` take the value first). They
+are names for `first_value(value ORDER BY time)` and `last_value(value ORDER BY time)`, the latter filtered to
+`time <= at` for `value_at`, so a rollup that stores `first` or `last` answers them too.
+
+### ASOF JOIN
+
+`ASOF JOIN` matches each left row with the right row of the same keys whose time is the nearest at or before its own.
+It takes DuckDB's form and Snowflake's:
+
+```sql
+-- DuckDB: ASOF LEFT JOIN keeps every left row, ASOF JOIN only those with a match
+SELECT p.time, p.value AS pressure, s.value AS state
+FROM iot.readings p ASOF LEFT JOIN iot.states s ON p.machine = s.machine AND p.time >= s.time
+
+-- Snowflake: every left row is kept
+SELECT p.time, p.value AS pressure, s.value AS state
+FROM iot.readings p ASOF JOIN iot.states s MATCH_CONDITION (p.time >= s.time) ON p.machine = s.machine
+```
+
+Unmatched rows that are kept get nulls. The match condition (DuckDB's one inequality in `ON`) compares a left time with
+a right time by `>=` or `>` (the latest right row at or before), or `<=` or `<` (the earliest at or after); the rest of
+`ON` is equalities. A `WHERE` on the right side's columns filters the joined rows: each left row's nearest match is
+found first. The right side is held in memory, sorted by time per key, and each left row finds its match by binary search: a day of the
+industrial benchmark's one-second readings (8.6 M rows) with their machines' states took 0.23 s, against 78 s as a
+range join.
+
+## Changes, rolling windows and statistics
+
+Window functions over the window's order, named as in pandas:
+
+| Function | Gives |
+|---|---|
+| `diff(x)` | the change from the row before |
+| `percent_change(x)` (`pct_change`) | that change as a fraction of the row before (null where it was 0) |
+| `rate(time, x)` | that change per second |
+| `rolling_mean(x, n)`, `rolling_std(x, n)` | the mean and sample standard deviation of the last `n` rows, null until they hold `n` values |
+| `zscore(x)` | how many sample standard deviations the row is from the partition's mean |
+
+```sql
+SELECT time, value, rolling_mean(value, 60) OVER w AS minute_avg, zscore(value) OVER w AS z
+FROM iot.readings WHERE tag = 'M00007.pressure' AND time >= now() - INTERVAL '1 hour'
+WINDOW w AS (ORDER BY time)
+```
+
+`rolling_mean(x, 60)` is about 4× faster than `avg(x) OVER (… ROWS BETWEEN 59 PRECEDING AND CURRENT ROW)`: it keeps
+running sums instead of reading each frame again. The aggregates `std` (`stddev`), `var`, `cov` (`covar_samp`),
+`corr`, `skewness` (`skew`) and `kurtosis` (`kurt`, the excess kurtosis) work as in pandas; the last two merge
+exactly across partitions.
+
+`quantile(x, q)` is the exact quantile, interpolated linearly between the two values around it as pandas does
+(`quantile(x, 0.5)` is the median). `approx_quantile(x, q)` estimates it from a t-digest in bounded memory, for very
+large groups.
+
+`histogram(x, low, high, bins)` counts the values in each of `bins` equal-width bins from `low` to `high`, as numpy's
+`histogram` with a range: a list of counts, the last bin including `high`.
+
+## Downsampling and bars
+
+For charts, `m4(time, value)` gives each group's first, smallest, largest and last points (a list of
+`{time, value}`), and `lttb(time, value, n)` downsamples a whole series to `n` points that keep its shape
+(Largest-Triangle-Three-Buckets). `m4` merges from rollups and is the cheaper of the two: 30 days of a 1-second tag,
+2.6 M readings, took 0.03 s as 2-hour `m4` buckets and 0.11 s as `lttb` to 500 points.
+
+`ohlc(time, price)` gives a group's open, high, low and close as a struct, as pandas' `ohlc`:
+
+```sql
+SELECT minute, bar['open'] AS open, bar['high'] AS high, bar['low'] AS low, bar['close'] AS close
+FROM (SELECT time_bucket(INTERVAL '1 minute', time) AS minute, ohlc(time, price) AS bar
+      FROM market.trades WHERE symbol = 'ABC' GROUP BY 1)
+ORDER BY minute
+```
+
 ## Gap filling
 
 `GROUP BY time_bucket(…)` gives no row for a bucket without readings. `time_buckets(width, start, end [, origin])` is

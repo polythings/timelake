@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import math
+import re
 from typing import TYPE_CHECKING
 
 import pytest
 import tomllib
 
 from timebench import BENCH, queries
+from timebench.config import BenchConfig
 from timebench.queries import (
     CLICKBENCH_COMMIT,
     DATAFUSION,
@@ -20,9 +22,9 @@ from timebench.queries import (
     clickbench_queries,
     raw_queries,
 )
-from timebench.results import append_jsonl, best_time, geomean, load_ok, order_engines, read_jsonl
-from timebench.systems import TUNINGS, systems
-from timebench.targets import Place, Target
+from timebench.results import INGESTED, MAINTAINED, append_jsonl, best_time, geomean, load_ok, order_engines, read_jsonl
+from timebench.systems import systems
+from timebench.targets import Place, Target, Tuning
 from timebench.workloads import workloads
 
 if TYPE_CHECKING:
@@ -86,22 +88,26 @@ def test_every_tsbs_query_is_fully_translated(suite: str, dialect: Dialect) -> N
 
 
 def test_tsbs_devops_has_the_15_query_types() -> None:
-    assert len(list(raw_queries("tsbs_devops"))) == 15
+    # Other readers' and tunings' versions (`-- name: q [reader]`) are versions of these, not more queries.
+    assert len([n for n, _ in raw_queries("tsbs_devops") if " [" not in n]) == 15
 
 
 def test_s3_tables_live_in_the_bench_bucket() -> None:
-    assert Place(Target("aws-s3"), "tsbs-iot-small", "timelake").root == "s3://bench/lakes/tsbs-iot-small/timelake"
+    assert (
+        Place(Target("aws-s3"), "tsbs-iot-small", "timelake", config=BenchConfig()).root
+        == "s3://bench/lakes/tsbs-iot-small/timelake"
+    )
 
 
 def test_local_target_keeps_tables_on_disk() -> None:
-    place = Place(Target("local"), "tsbs-iot-small", "lance")
+    place = Place(Target("local"), "tsbs-iot-small", "lance", config=BenchConfig())
     assert place.root.endswith("lakes/local/tsbs-iot-small/lance/lake")
     assert not place.target.s3
 
 
 def test_a_default_system_keeps_its_tables_apart_from_the_tuned_one() -> None:
-    tuned = Place(Target("aws-s3"), "iiot-small", "lance")
-    default = Place(Target("aws-s3"), "iiot-small", "lance", "default")
+    tuned = Place(Target("aws-s3"), "iiot-small", "lance", config=BenchConfig())
+    default = Place(Target("aws-s3"), "iiot-small", "lance", Tuning.DEFAULT, config=BenchConfig())
     assert tuned.root == "s3://bench/lakes/iiot-small/lance"
     assert default.root == "s3://bench/lakes/iiot-small/lance-default"
     assert default.local_dir.name == "lance-default"
@@ -109,9 +115,8 @@ def test_a_default_system_keeps_its_tables_apart_from_the_tuned_one() -> None:
 
 def test_every_system_is_tuned_and_tunings_are_known() -> None:
     for system in systems().values():
-        assert "tuned" in system.tunings
-        assert set(system.tunings) <= set(TUNINGS)
-    assert "default" in systems()["influxdb3"].tunings
+        assert Tuning.TUNED in system.tunings
+    assert Tuning.DEFAULT in systems()["influxdb3"].tunings
 
 
 def test_clickbench_queries_come_from_the_download_cache(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -125,9 +130,49 @@ def test_clickbench_queries_come_from_the_download_cache(tmp_path: Path, monkeyp
 @pytest.mark.parametrize("name", ["weekly", "iiot"])
 def test_the_weekly_profiles_name_real_workloads_systems_and_scales(name: str) -> None:
     profile = tomllib.loads((BENCH / "profiles" / f"{name}.toml").read_text())
-    assert set(profile.get("tunings", ["tuned"])) <= set(TUNINGS)
+    assert {Tuning(t) for t in profile.get("tunings", [Tuning.TUNED])}  # a tuning that doesn't exist raises
     for entry in profile["run"]:
         workload = workloads()[entry["workload"]](entry.get("scale"), **entry.get("params", {}))
         assert set(entry["systems"]) <= set(systems())
-        assert set(entry.get("checkpoints", [])) <= {"ingested", "maintained"}
+        assert set(entry.get("checkpoints", [])) <= {INGESTED, MAINTAINED}
         assert workload.dataset
+
+
+def clickhouse_edges(sql: str) -> str:
+    """``sql`` with ``lag``/``lead`` giving their type's default past a partition's edge, as ClickHouse's do."""
+
+    def default(m: re.Match[str]) -> str:
+        arg = m.group(2)
+        if arg in ("driving", "broken_down"):
+            zero = "false"
+        else:
+            zero = "0" if arg.startswith("epoch(") else "TIMESTAMPTZ '1970-01-01 00:00:00+00'"
+        return f"{m.group(1)}({arg}, 1, {zero}) OVER"
+
+    return re.sub(r"\b(lag|lead)\(((?:[^()]|\([^()]*\))*)\) OVER", default, sql)
+
+
+@pytest.mark.parametrize("query", ["avg-daily-driving-session", "breakdown-frequency"])
+def test_tsbs_iot_answers_hold_where_lag_and_lead_give_defaults_at_the_edges(query: str) -> None:
+    """ClickHouse's ``lag``/``lead`` return 0, false or 1970 instead of NULL before a series' first row or after its
+    last, so the queries must not tell edges apart by NULL (#183)."""
+    import duckdb
+
+    con = duckdb.connect()
+    con.execute("SET TimeZone = 'UTC'")
+    con.execute(
+        "CREATE TABLE tags AS SELECT * FROM (VALUES (1, 'truck_1', 'F-150'), (2, 'truck_2', 'H-2')) t(id, name, model)"
+    )
+    # Truck 1 starts driving, stops and drives again; truck 2 starts stopped. 10-minute buckets over two days.
+    con.execute(
+        """CREATE TABLE readings AS
+        SELECT tags_id, TIMESTAMPTZ '2026-01-01 00:00:00 UTC' + INTERVAL (i * 10) MINUTE AS time,
+               CASE WHEN (i // (5 + tags_id)) % 2 = tags_id - 1 THEN 30.0 ELSE 1.0 END AS velocity,
+               (i % 7 = 0) AS status, 50.0 AS fuel_state
+        FROM range(288) r(i), (VALUES (1), (2)) t(tags_id)"""
+    )
+    con.execute("CREATE TABLE diagnostics AS SELECT tags_id, time, status::INT AS status FROM readings")
+    sql = apply_dialect(dict(raw_queries("tsbs_iot"))[query], DUCKDB)
+    assert clickhouse_edges(sql) != sql
+    # The queries have no ORDER BY, as in TSBS: rows come back in any order.
+    assert sorted(con.execute(clickhouse_edges(sql)).fetchall()) == sorted(con.execute(sql).fetchall())

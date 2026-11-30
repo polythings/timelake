@@ -10,14 +10,6 @@
   --font-sans: "Geist", "Geist Fallback", ui-sans-serif, system-ui, sans-serif;
   --font-mono: "Geist Mono", "Geist Mono Fallback", ui-monospace, monospace;
   --font-heading: "Geist", "Geist Fallback", ui-sans-serif, system-ui, sans-serif;
-  --color-sidebar-ring: var(--sidebar-ring);
-  --color-sidebar-border: var(--sidebar-border);
-  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
-  --color-sidebar-accent: var(--sidebar-accent);
-  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
-  --color-sidebar-primary: var(--sidebar-primary);
-  --color-sidebar-foreground: var(--sidebar-foreground);
-  --color-sidebar: var(--sidebar);
   --color-chart-9: var(--chart-9);
   --color-chart-8: var(--chart-8);
   --color-chart-7: var(--chart-7);
@@ -54,6 +46,7 @@
 
 :root {
   /* Light: paper panels on a light gray ground; Ice (darker for contrast) is the one accent. See brand/README.md. */
+  color-scheme: light;
   --background: #F4F5F5;
   --foreground: #0D1113;
   --card: #FFFFFF;
@@ -73,28 +66,26 @@
   --input: #D9DEE0;
   --ring: #0B7FA6;
   --ascii: #C3CACD;
-  --chart-1: #0B7FA6;
+  /* Unlit squares of the dot pictures: fainter than the hairlines, so the lit squares read on white. */
+  --dot: #E3E7E9;
+  /* Saturation and lightness of the hero's one-color-per-reader hues. */
+  --reader-tone: 75% 44%;
+  /* Chart colors a step more saturated than the dark theme's, so 3px squares hold up on white. */
+  --chart-1: #0A8CBC;
   --chart-2: #9AA5AA;
-  --chart-3: #1B9E70;
-  --chart-4: #B07A00;
-  --chart-5: #C94F7C;
-  --chart-6: #5B34B0;
+  --chart-3: #12A06C;
+  --chart-4: #C08300;
+  --chart-5: #D4497F;
+  --chart-6: #6A3DCC;
   --chart-7: #3A3A3A;
-  --chart-8: #E8603C;
-  --chart-9: #4D86F0;
+  --chart-8: #E5552F;
+  --chart-9: #3B75EC;
   --radius: 0.375rem;
-  --sidebar: #FFFFFF;
-  --sidebar-foreground: #0D1113;
-  --sidebar-primary: #0B7FA6;
-  --sidebar-primary-foreground: #FFFFFF;
-  --sidebar-accent: #EEF1F2;
-  --sidebar-accent-foreground: #0D1113;
-  --sidebar-border: #D9DEE0;
-  --sidebar-ring: #0B7FA6;
 }
 
 .dark {
-  /* Dark (default): near-black instrument panels, hairline borders, Ice accent. */
+  /* Dark: near-black instrument panels, hairline borders, Ice accent. */
+  color-scheme: dark;
   --background: #0B0D0E;
   --foreground: #E6EBED;
   --card: #101315;
@@ -114,6 +105,8 @@
   --input: #2B3236;
   --ring: #67D4F0;
   --ascii: #343C40;
+  --dot: #23292C;
+  --reader-tone: 70% 62%;
   --chart-1: #67D4F0;
   --chart-2: #5C676C;
   --chart-3: #3DBF8E;
@@ -123,14 +116,6 @@
   --chart-7: #E2E2E2;
   --chart-8: #F0603E;
   --chart-9: #3F7DF0;
-  --sidebar: #0E1112;
-  --sidebar-foreground: #E6EBED;
-  --sidebar-primary: #67D4F0;
-  --sidebar-primary-foreground: #0B0D0E;
-  --sidebar-accent: #161A1C;
-  --sidebar-accent-foreground: #E6EBED;
-  --sidebar-border: #23292C;
-  --sidebar-ring: #67D4F0;
 }
 
 @layer base {
@@ -142,6 +127,18 @@
   }
   html {
     @apply font-sans;
+  }
+  /* No rubber-band scrolling past the ends with a mouse or trackpad: it drags the sticky header along. Touch screens
+     keep it, for pull-to-refresh. */
+  @media (pointer: fine) {
+    html,
+    body {
+      overscroll-behavior-y: none;
+    }
+    /* While the page scrolls (components/scroll-guard.tsx), nothing under the cursor reacts to it. */
+    html[data-scrolling] body {
+      pointer-events: none;
+    }
   }
 }
 /* House style: mono labels, hairline cell grids, dim ASCII illustrations. */
@@ -171,7 +168,7 @@
 .prose-docs pre { @apply my-4 overflow-x-auto rounded-lg border bg-muted/50 p-4 font-mono text-[13px] leading-6; }
 .prose-docs table { @apply my-4 w-full text-sm; }
 .prose-docs th { @apply border-b px-3 py-2 text-left font-medium; }
-.prose-docs td { @apply border-b px-3 py-2 align-top text-muted-foreground; overflow-wrap: anywhere; }
+.prose-docs td { @apply border-b px-3 py-2 align-top text-muted-foreground; overflow-wrap: break-word; }
 /* Below lg the article is narrow (next to a sidebar, or on a phone): wide tables scroll rather than the page. */
 @media (max-width: 1023px) {
   .prose-docs table { display: block; overflow-x: auto; }

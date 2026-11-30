@@ -3,6 +3,7 @@
 import datetime as dt
 import json
 from pathlib import Path
+from types import MappingProxyType
 from urllib.parse import urlparse
 
 import duckdb
@@ -19,7 +20,7 @@ def test_lake_location_is_a_url(lake: timelake.Lake) -> None:
 
 
 def test_lake_repr_shows_location(lake: timelake.Lake) -> None:
-    assert repr(lake) == f"Lake({lake.location!r})".replace("'", '"')
+    assert repr(lake) == f"Lake({lake.location!r})"
 
 
 def test_new_table_is_at_version_one(table: timelake.Table) -> None:
@@ -128,6 +129,16 @@ def test_append_casts_to_table_types(lake: timelake.Lake, table: timelake.Table)
     assert lake.sql("SELECT device FROM iot.readings").column("device").type == pa.int32()
 
 
+def test_append_rejects_values_that_dont_fit(table: timelake.Table) -> None:
+    too_big = readings(minutes=1, devices=1).set_column(1, "device", pa.array([2**40], pa.int64()))
+    with pytest.raises(ValueError, match="device"):
+        table.append(too_big)
+    fraction = readings(minutes=1, devices=1).set_column(1, "device", pa.array([1.5], pa.float64()))
+    with pytest.raises(ValueError, match="not exactly"):
+        table.append(fraction)
+    assert table.version == 1
+
+
 def test_append_fills_missing_nullable_column(lake: timelake.Lake, table: timelake.Table) -> None:
     table.append(readings(minutes=1, devices=1).drop_columns("value"))
     assert lake.sql("SELECT value FROM iot.readings").to_pylist() == [{"value": None}]
@@ -173,19 +184,8 @@ def test_maintain_compacts_partitions(table: timelake.Table) -> None:
 
 
 def test_maintain_report_has_documented_keys(table: timelake.Table) -> None:
-    assert set(table.maintain()) == {
-        "partitions_compacted",
-        "files_rewritten",
-        "files_written",
-        "rows_rewritten",
-        "duplicates_removed",
-        "partitions_dropped",
-        "snapshots_expired",
-        "objects_deleted",
-        "rollups_refreshed",
-        "rollup_rows",
-        "seconds",
-    }
+    assert set(table.maintain()) == set(timelake.MaintainReport.__annotations__)
+    assert "more_to_compact" in timelake.MaintainReport.__annotations__
 
 
 def as_written_by_timelake_0_2(lake: timelake.Lake, table: timelake.Table) -> timelake.Table:
@@ -248,6 +248,20 @@ def test_lake_settings_apply_to_every_session(tmp_path: Path) -> None:
     assert lake.sql("SHOW timelake.read_dedup").to_pylist() == [{"name": "timelake.read_dedup", "value": "false"}]
 
 
+def test_settings_and_properties_take_any_mapping(tmp_path: Path) -> None:
+    lake = timelake.Lake(
+        str(tmp_path / "warehouse"),
+        storage_options=MappingProxyType({}),
+        settings=MappingProxyType({"read-dedup": "false"}),
+    )
+    table = lake.create_table(
+        "iot.readings", SCHEMA, time_column="time", properties=MappingProxyType({"retention": "30d"})
+    )
+    table.set_properties(MappingProxyType({"retention": None}))
+    assert table.version == 2
+    assert lake.sql("SHOW timelake.read_dedup").to_pylist() == [{"name": "timelake.read_dedup", "value": "false"}]
+
+
 def test_version_check_interval_trades_freshness_for_requests(tmp_path: Path) -> None:
     location = str(tmp_path / "warehouse")
     table = timelake.Lake(location).create_table("iot.readings", SCHEMA, time_column="time", series_key=["device"])
@@ -276,7 +290,10 @@ def test_info_counts_rows_and_files(table: timelake.Table) -> None:
     table.append(readings())
     table.append(readings(START - dt.timedelta(days=1), minutes=10))
     info = table.info()
-    assert (info["rows"], info["files"]) == (350, 2)
+    assert (info["rows"], info["files"], info["snapshot_count"]) == (350, 2, 2)
+    assert [(p["partition"], p["rows"]) for p in info["partitions"]] == [("2026-01-01", 300), ("2025-12-31", 50)]
+    assert [s["total_records"] for s in info["snapshots"]] == [350, 300]
+    assert info["current_snapshot"] == info["snapshots"][0]["id"]
 
 
 def test_info_of_plain_table_has_no_contract(lake: timelake.Lake) -> None:
@@ -285,22 +302,12 @@ def test_info_of_plain_table_has_no_contract(lake: timelake.Lake) -> None:
 
 
 def test_info_has_documented_keys(table: timelake.Table) -> None:
-    assert set(table.info()) == {
-        "name",
-        "version",
-        "location",
-        "time_column",
-        "ingest_time_column",
-        "series_key",
-        "chunk",
-        "dedup",
-        "rows",
-        "files",
-        "bytes",
-        "snapshots",
-        "manifests",
-        "last_value_index",
-    }
+    table.append(readings())
+    info = table.info()
+    assert set(info) == timelake.TableInfo.__required_keys__
+    assert set(info["schema"][0]) == timelake.ColumnInfo.__required_keys__
+    assert set(info["partitions"][0]) == timelake.PartitionInfo.__required_keys__
+    assert set(info["snapshots"][0]) == timelake.SnapshotInfo.__required_keys__
 
 
 @pytest.mark.network  # DuckDB downloads its iceberg extension on first use

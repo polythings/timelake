@@ -3,15 +3,14 @@ number: 39
 title: Computed metrics
 area: Services
 status: planned
-updated: 2026-10-13
+updated: 2026-11-30
 versions: []
 related: [27, 37, 38]
-issues: [114]
 ---
 
 # 39. Computed metrics
 
-**Planned** · updated 2026-10-13 · milestone: [Apps and dashboards](milestones/apps.md)
+**Planned** · updated 2026-11-30 · milestone: [Apps and dashboards](milestones/apps.md)
 · related: [spec 27](0027-rollups.md), [spec 37](0037-data-to-events.md), [spec 38](0038-read-models.md)
 
 ## Summary
@@ -30,12 +29,12 @@ Let users define a Python function and the result it produces, for example a com
   ```
 - **Incremental like rollups:** on each commit, compute which output windows are affected (snapshot diff), pass the inputs as Arrow (zero-copy into Polars or pandas), and replace those windows in the output table. Late data recomputes the affected windows the same way it does for rollups.
 - **Contract for functions:** deterministic and per-window by default, so any window can be recomputed. State carried across windows is opt-in.
-- **Where it runs:** in the writer's process (Python bindings), in a scheduled `timelake maintain` run, or in a Lambda. There is still no server. A hosted version needs sandboxing.
+- **Where it runs:** in the writer's process (Python bindings), in a scheduled `timelake maintain` run, or in a Lambda. There is still no server.
 - **Composes:** computed metrics are ordinary tables, so they can feed read models (F2) and events (F3). SQL and Rust functions can follow on the same mechanism.
 
 ## Open questions and issues
 
-- [#114](https://github.com/polythings/timelake/issues/114) Question: running user Python safely in a hosted service
+None open.
 
 ## History
 

@@ -52,25 +52,29 @@ uv run timebench history --workload tsbs-iot                  # one line per run
 - **Tunings** (`--tuning`, a profile's `tunings`; D23 in spec 44): every system runs `tuned` (its docs'
   recommendations for the workload, precomputation included) and `default` (as installed). A system lists the tunings
   it has built (`tunings`); a run of another tuning leaves it out. A default system's tables live apart
-  (`<system>-default`), and a default run's file ends in `-default`.
+  (`<system>-default`), and a default run's file ends in `-default`. A tuned run first runs the statements in
+  `tunings/<workload>/<system>.sql` after creating the tables (Timelake's rollups), and reads a query's
+  `-- name: <query> [<reader> tuned]` version where it has one: the SQL the system's docs write for its
+  precomputation, checked against the reference like every answer. The reference runs in both tunings.
 - **Systems** (`timebench/systems/`), each written and read the way its docs suggest:
 
-  | System | Writes | Maintenance | Readers |
-  |---|---|---|---|
-  | `timelake` | `Table.append` per commit, inline compaction | `Table.maintain()` | `timelake` (the CLI), `duckdb` |
-  | `iceberg` | PyIceberg `append`, `day(time)` partitions | binpack rewrite (S3 Tables' default) | `duckdb` |
-  | `s3tables` | the same, through S3 Tables' REST endpoint (AWS only) | its managed compaction (waits up to 6 h) | `duckdb` |
-  | `lance` | `write_dataset(mode="append")` | `compact_files()`, `cleanup_old_versions()` | `duckdb`, `datafusion` |
-  | `parquet` | a Parquet file per commit under `day=…/` | one sorted file per day | `duckdb`, `datafusion` |
-  | `timescaledb` | `COPY` per commit into hypertables (via a staging table and `ON CONFLICT DO NOTHING` where rows repeat) | convert chunks to the columnstore | `postgres` |
-  | `clickhouse` | Arrow inserts into `MergeTree` (`ReplacingMergeTree` where rows repeat) | `OPTIMIZE TABLE … FINAL` | `clickhouse` (with `FINAL`) |
-  | `questdb` | QWP (`questdb.connect().dataframe`) into WAL tables, `DEDUP UPSERT KEYS` where rows repeat | none (waits for the WAL) | `questdb` (PGWire) |
-  | `influxdb3` | line protocol over HTTP, 4 concurrent requests | none (Core has no compaction) | `influxdb3` (SQL over HTTP) |
-  | `reference` | a local Parquet file per commit | none | `duckdb`, rows that arrived twice removed |
+  | System | Writes | Maintenance | Tuned (default leaves it out) | Readers |
+  |---|---|---|---|---|
+  | `timelake` | `Table.append` per commit, inline compaction | `Table.maintain()` | the workload's rollups, tuned queries | `timelake` (the CLI), `duckdb` |
+  | `iceberg` | PyIceberg `append`, `day(time)` partitions | binpack rewrite (S3 Tables' default) | sort order on (series key, time), compaction sorts | `duckdb` |
+  | `s3tables` | the same, through S3 Tables' REST endpoint (AWS only) | its managed compaction (waits up to 6 h) | sort order, compaction strategy `sort` | `duckdb` |
+  | `lance` | `write_dataset(mode="append")` | none | `compact_files()`, `cleanup_old_versions()`, B-tree on the series key, zone map on time | `duckdb`, `datafusion` |
+  | `parquet` | a Parquet file per commit under `day=…/` | none | one sorted file per day | `duckdb`, `datafusion` |
+  | `timescaledb` | `COPY` per commit into hypertables (via a staging table and `ON CONFLICT DO NOTHING` where rows repeat) | `ANALYZE` | (series, time) index, columnstore at maintenance, continuous aggregates | `postgres` |
+  | `clickhouse` | Arrow inserts into `MergeTree` ordered by time (`ReplacingMergeTree` by series and time where rows repeat) | none (background merges) | ordered by (series, time), monthly partitions, `OPTIMIZE … FINAL`, materialized views where rows don't repeat | `clickhouse` (with `FINAL`) |
+  | `questdb` | QWP (`questdb.connect().dataframe`) into WAL tables, `DEDUP UPSERT KEYS` where rows repeat | none (waits for the WAL) | indexed series symbol, materialized views | `questdb` (PGWire) |
+  | `influxdb3` | line protocol over HTTP, 4 concurrent requests | none (Core has no compaction) | query file limit raised, last value cache | `influxdb3` (SQL over HTTP) |
+  | `reference` | a local Parquet file per commit | none | the same | `duckdb`, rows that arrived twice removed |
 
   The database servers run in Docker at pinned versions: `infra/servers.sh up` starts them (data in
   `data/servers/`, ports 55432, 58123, 59900/58812, 58181, 58182), and `eval "$(infra/servers.sh env)"` sets the
-  variables the adapters read (`BENCH_TIMESCALEDB_DSN`, `BENCH_CLICKHOUSE_URL`, ...). Each dataset gets its own
+  variables the adapters read (`BENCH_TIMESCALEDB_DSN`, `BENCH_CLICKHOUSE_URL`, ...; all in `timebench/config.py`,
+  read once per process). A system missing a setting fails its ingest and the run goes on. Each dataset gets its own
   schema or database that runs drop; QuestDB holds one dataset at a time. `influxdb3` tuned runs with
   `--query-file-limit` raised (server `influxdb3`), default as shipped (server `influxdb3-defaults`: a query reads at
   most 432 files). With
@@ -79,7 +83,7 @@ uv run timebench history --workload tsbs-iot                  # one line per run
 - **Targets** (`--target`): `local` (tables under `data/lakes/`), or S3 through `tools/s3proxy` on `localhost:59100`:
   `s3` for a local RustFS, `aws-s3` / `aws-s3x` for real buckets (`infra/`). TimescaleDB ignores the target.
 - **Reusing tables** (`--reuse`): query the tables an earlier run left on the target, at the given checkpoints, and run
-  the concurrent dashboards if asked, without ingesting. `TIMEBENCH_TIMELAKE_OPTIONS=key=value,...` adds storage
+  the concurrent dashboards if asked, without ingesting (servers start as in a full run). `TIMEBENCH_TIMELAKE_OPTIONS=key=value,...` adds storage
   options to Timelake's readers, to compare settings on the same tables (`timelake_cache=off`), and
   `TIMEBENCH_TIMELAKE_SETTINGS=key=value,...` session settings of the CLI reader
   (`timelake.filter_pushdown=true`). The run file records both (`reader_settings`, `reader_options`). Such A/B runs go
@@ -107,10 +111,11 @@ uv run timebench history --workload tsbs-iot                  # one line per run
   timestamp of `live_table`). Recorded per system as a `live` record: query latency under writes, and how far behind
   the newest finished commit each probe was (`lag_s`).
 - `--concurrency 1,4,16`: after the last checkpoint, that many client processes per system, each keeping a reader open
-  and running the dashboard queries in turn for `--concurrency-seconds` (30): queries per second and p50/p95/p99, as
-  `concurrency` records. A query that fails counts as one error per client and is left out of that client's turns.
+  and running the dashboard queries in turn for `--concurrency-seconds` (30): queries per second (those that finished
+  within the seconds) and p50/p95/p99, as `concurrency` records. A query that fails counts as one error per client and is left out of that client's turns.
 - Cost: on AWS targets, every query, ingest and maintenance record carries `usd` (its requests at S3 list prices,
-  `timebench/cost.py`), and ingest and maintenance `storage_usd_month`. Machines aren't priced yet.
+  `timebench/cost.py`), and ingest and maintenance of systems on S3 `storage_usd_month` (not database servers or S3
+  Tables, whose storage isn't billed at S3's prices). Machines aren't priced yet.
 
 ### Results
 `results/runs/<started>-<workload>-<scale>-<target>.jsonl`, one per run: a `run` record (commit, uncommitted changes,
@@ -128,12 +133,13 @@ RUSTFS_ACCESS_KEY=benchkey RUSTFS_SECRET_KEY=benchsecret123 \
   rustfs server --address 127.0.0.1:59000 --console-address 127.0.0.1:59001 data/rustfs &
 # Linux: docker run -d --name timelake-bench-rustfs -p 59000:9000 -v timelake-bench-rustfs:/data \
 #   -e RUSTFS_ACCESS_KEY=benchkey -e RUSTFS_SECRET_KEY=benchsecret123 rustfs/rustfs:latest
-.bin/s3proxy -listen :59100 -upstream localhost:59000 -admin :59101 -ttfb 20ms &
+.bin/s3proxy -listen :59100 -listen-uncounted :59102 -upstream localhost:59000 -admin :59101 -ttfb 20ms &
 uv run timebench run tsbs-iot --scale small --target s3 --ttfb-ms 20 --mibps 50
 ```
 Create the bucket `bench` first (any S3 client against `localhost:59000`). `--ttfb-ms` is the latency the proxy adds
 before each response, `--mibps` caps each response's throughput (S3 serves one request at roughly 50–90 MiB/s;
-`0` for no cap), so request sizes and concurrency matter as they do on S3.
+`0` for no cap), so request sizes and concurrency matter as they do on S3. Both default to 0, and every S3 run sets
+both and records them, so a run never inherits the last one's.
 
 ## Real AWS S3
 From this machine (`run_aws.sh`) or from an instance in the region, including the weekly run: see
@@ -158,7 +164,9 @@ uv run python run.py --suite tsbs_iot --engine duckdb --layout sorted --tag myta
 | `clickbench` | ClickBench `hits`, 10% subset (as in `infra/remote.sh`, `data`) | 43 official queries, downloaded at a pinned commit (`queries/README.md`) |
 
 Engines: `duckdb`, `datafusion`, `polars` (Python packages), `duckdb-iceberg`, `duckdb-vortex`, and `datafusion-rs*`
-(DataFusion in Rust, `rust-reader/`). Results: `results/<suite>.<tag>.jsonl`.
+(DataFusion in Rust, `rust-reader/`). Results: `results/<suite>.<tag>.jsonl`. The proxy's addresses are defined once,
+as `PROXY` in `timebench/s3.py`: `run.py` hands them to the Rust reader as `AWS_*` variables and `--proxy-admin`, as
+`timebench` does for the `timelake` CLI.
 
 The v0 scripts (`v0/ingest.py`, `run_queries.sh`, `summarize.py`, `tsdb_cloud.py`) that produced `V0.md`, `S3.md`
 and `TIMESCALE.md` were replaced by `timebench` on 2026-10-15; recover them with

@@ -17,15 +17,18 @@ use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, AsArray, Float64Array, TimestampMicrosecondArray, UInt32Array};
 use arrow::compute::{cast, take};
-use arrow::datatypes::{DataType, Field, FieldRef, Float64Type, Schema, TimeUnit};
+use arrow::datatypes::{DataType, Field, FieldRef, Float64Type, Schema};
 use datafusion::catalog::{MemTable, TableFunctionArgs, TableFunctionImpl, TableProvider};
 use datafusion::common::{ScalarValue, exec_err, plan_err};
-use datafusion::error::Result as DfResult;
+use datafusion::error::{DataFusionError, Result as DfResult};
 use datafusion::logical_expr::function::{PartitionEvaluatorArgs, WindowUDFFieldArgs};
 use datafusion::logical_expr::simplify::SimplifyContextBuilder;
 use datafusion::logical_expr::{PartitionEvaluator, Signature, TypeSignature, Volatility, WindowUDF, WindowUDFImpl};
 use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use datafusion::prelude::Expr;
+use timelake_format::rows::UTC;
+
+use super::time;
 
 /// The most buckets `time_buckets` makes: a guard against a width typed in the wrong unit.
 const MAX_BUCKETS: i64 = 10_000_000;
@@ -60,39 +63,41 @@ impl TableFunctionImpl for TimeBuckets {
         if width <= 0 {
             return plan_err!("time_buckets needs a positive width");
         }
-        let first = origin + (start - origin).div_euclid(width) * width;
-        let count = if end > first { (end - first + width - 1) / width } else { 0 };
+        let (first, count) = buckets(width, start, end, origin).ok_or_else(|| {
+            DataFusionError::Plan("time_buckets: the buckets fall outside the timestamp range".into())
+        })?;
         if count > MAX_BUCKETS {
             return plan_err!("time_buckets would make {count} buckets, more than {MAX_BUCKETS}");
         }
         let buckets =
-            TimestampMicrosecondArray::from_iter_values((0..count).map(|i| first + i * width)).with_timezone("+00:00");
+            TimestampMicrosecondArray::from_iter_values((0..count).map(|i| first + i * width)).with_timezone(UTC);
         let schema = Arc::new(Schema::new(vec![Field::new("bucket", buckets.data_type().clone(), false)]));
         let batch = arrow::array::RecordBatch::try_new(schema.clone(), vec![Arc::new(buckets)])?;
         Ok(Arc::new(MemTable::try_new(schema, vec![vec![batch]])?))
     }
 }
 
+/// The first bucket (µs) and the number of buckets from the one holding `start` to the last one
+/// starting before `end`; `None` if they fall outside the microsecond range.
+fn buckets(width: i64, start: i64, end: i64, origin: i64) -> Option<(i64, i64)> {
+    let first = start.checked_sub(origin)?.div_euclid(width).checked_mul(width)?.checked_add(origin)?;
+    let count = if end > first { (end.checked_sub(first)? - 1) / width + 1 } else { 0 };
+    Some((first, count))
+}
+
 fn micros_of_interval(v: &ScalarValue) -> DfResult<i64> {
-    match v {
-        ScalarValue::IntervalMonthDayNano(Some(i)) if i.months == 0 => {
-            Ok(i64::from(i.days) * 86_400_000_000 + i.nanoseconds / 1_000)
-        }
-        ScalarValue::IntervalDayTime(Some(i)) => {
-            Ok(i64::from(i.days) * 86_400_000_000 + i64::from(i.milliseconds) * 1_000)
-        }
-        ScalarValue::DurationMicrosecond(Some(d)) => Ok(*d),
-        other => plan_err!("time_buckets needs a fixed width (seconds to days, not months), not {other}"),
-    }
+    let micros = match v {
+        ScalarValue::DurationMicrosecond(Some(d)) => Some(*d),
+        other => time::interval_micros(other),
+    };
+    micros.ok_or_else(|| {
+        DataFusionError::Plan(format!("time_buckets needs a fixed width in microsecond range (not months), not {v}"))
+    })
 }
 
 fn micros_of_time(v: &ScalarValue) -> DfResult<i64> {
-    Ok(match v {
-        ScalarValue::TimestampSecond(Some(t), _) => t * 1_000_000,
-        ScalarValue::TimestampMillisecond(Some(t), _) => t * 1_000,
-        ScalarValue::TimestampMicrosecond(Some(t), _) => *t,
-        ScalarValue::TimestampNanosecond(Some(t), _) => t.div_euclid(1_000),
-        other => return plan_err!("time_buckets needs timestamps, not {other}"),
+    time::timestamp_micros(v).ok_or_else(|| {
+        DataFusionError::Plan(format!("time_buckets needs timestamps in the microsecond range, not {v}"))
     })
 }
 
@@ -166,15 +171,15 @@ impl PartitionEvaluator for FillEvaluator {
     fn evaluate_all(&mut self, values: &[ArrayRef], num_rows: usize) -> DfResult<ArrayRef> {
         let Some(x) = values.first() else { return exec_err!("a fill takes a column") };
         match self.0 {
-            Fill::Forward => Ok(take(x, &fill_indices(x, (0..num_rows).collect::<Vec<_>>()), None)?),
-            Fill::Backward => Ok(take(x, &fill_indices(x, (0..num_rows).rev().collect::<Vec<_>>()), None)?),
+            Fill::Forward => Ok(take(x, &fill_indices(x, 0..num_rows), None)?),
+            Fill::Backward => Ok(take(x, &fill_indices(x, (0..num_rows).rev()), None)?),
             Fill::Interpolate => interpolate(x, values.get(1)),
         }
     }
 }
 
 /// For each row, in `order`, the index of the last row so far whose value isn't null.
-fn fill_indices(x: &ArrayRef, order: Vec<usize>) -> UInt32Array {
+fn fill_indices(x: &ArrayRef, order: impl IntoIterator<Item = usize>) -> UInt32Array {
     let mut indices = vec![None; x.len()];
     let mut last = None;
     for i in order {
@@ -193,9 +198,7 @@ fn interpolate(x: &ArrayRef, t: Option<&ArrayRef>) -> DfResult<ArrayRef> {
     let t: Vec<f64> = match t {
         Some(t) => {
             let t = match t.data_type() {
-                DataType::Timestamp(_, _) => {
-                    cast(&cast(t, &DataType::Timestamp(TimeUnit::Microsecond, None))?, &DataType::Int64)?
-                }
+                DataType::Timestamp(_, _) => time::micros_array(t)?,
                 _ => t.clone(),
             };
             let t = cast(&t, &DataType::Float64)?;
@@ -225,19 +228,12 @@ fn interpolate(x: &ArrayRef, t: Option<&ArrayRef>) -> DfResult<ArrayRef> {
 
 #[cfg(test)]
 mod tests {
-    use crate::Session;
-    use crate::testing::faulty_lake;
-
-    async fn answer(sql: &str) -> crate::Result<String> {
-        let s = Session::new(faulty_lake().0);
-        let rows = s.sql(sql).await?.collect().await?;
-        Ok(arrow::util::pretty::pretty_format_batches(&rows).unwrap().to_string())
-    }
+    use crate::testing::answer_on_empty_lake;
 
     #[tokio::test]
     async fn buckets_cover_the_range() {
         // From the bucket holding the start to the last starting before the end.
-        let got = answer(
+        let got = answer_on_empty_lake(
             "SELECT bucket FROM time_buckets(INTERVAL '6 hours', TIMESTAMP '2026-01-01 05:00:00',
                                               TIMESTAMP '2026-01-01 18:00:00')",
         )
@@ -248,7 +244,7 @@ mod tests {
         }
         assert_eq!(got.matches("2026-01-01T").count(), 3, "{got}");
         // An origin shifts the buckets; expressions are folded.
-        let got = answer(
+        let got = answer_on_empty_lake(
             "SELECT count(*) AS n, min(bucket) AS first FROM time_buckets(INTERVAL '1 day',
                  TIMESTAMP '2026-01-01 05:00:00', TIMESTAMP '2026-01-01 05:00:00' + INTERVAL '3 days',
                  TIMESTAMP '2000-01-01 06:00:00')",
@@ -257,21 +253,29 @@ mod tests {
         .unwrap();
         assert!(got.contains("| 4 | 2025-12-31T06:00:00Z |"), "{got}");
         // A day back from now: the partial hour it starts in, then 24 more (24 if now is on the hour).
-        let got = answer("SELECT count(*) AS n FROM time_buckets(INTERVAL '1 hour', now() - INTERVAL '1 day', now())")
-            .await
-            .unwrap();
+        let got = answer_on_empty_lake(
+            "SELECT count(*) AS n FROM time_buckets(INTERVAL '1 hour', now() - INTERVAL '1 day', now())",
+        )
+        .await
+        .unwrap();
         assert!(got.contains("| 25 ") || got.contains("| 24 "), "{got}");
         for bad in [
             "SELECT * FROM time_buckets(INTERVAL '1 month', TIMESTAMP '2026-01-01', TIMESTAMP '2026-03-01')",
             "SELECT * FROM time_buckets(INTERVAL '1 second', TIMESTAMP '2000-01-01', TIMESTAMP '2026-01-01')",
+            // Out of the microsecond range: an error, not an overflow.
+            "SELECT * FROM time_buckets(INTERVAL '200000000 days', TIMESTAMP '2026-01-01', TIMESTAMP '2026-01-02')",
+            "SELECT * FROM time_buckets(INTERVAL '1 day', arrow_cast(9000000000000000, 'Timestamp(Second, None)'),
+                                        arrow_cast(9000000000000001, 'Timestamp(Second, None)'))",
+            "SELECT * FROM time_buckets(INTERVAL '1 day', TIMESTAMP '2026-01-01', TIMESTAMP '2026-01-02',
+                                        arrow_cast(-9223000000000000000, 'Timestamp(Microsecond, None)'))",
         ] {
-            assert!(answer(bad).await.is_err(), "{bad}");
+            assert!(answer_on_empty_lake(bad).await.is_err(), "{bad}");
         }
     }
 
     #[tokio::test]
     async fn gaps_are_filled() {
-        let got = answer(
+        let got = answer_on_empty_lake(
             "SELECT d, t, forward_fill(x) OVER w AS ff, bfill(x) OVER w AS bf, interpolate(x) OVER w AS rows,
                     interpolate(x, t) OVER w AS by_time
              FROM (VALUES (1, 0, NULL), (1, 1, 10.0), (1, 2, NULL), (1, 5, 40.0), (1, 6, NULL),

@@ -30,15 +30,15 @@ What lives where, which technologies are used and why, and how a write and a que
 | Path | Language | What it is |
 | --- | --- | --- |
 | `crates/timelake` | Rust | The engine: storage, catalog, writer, commits, maintenance, and the SQL reader. Everything else wraps or mirrors it. |
-| `crates/timelake-format` | Rust | Shared rules with no I/O: the table contract (time column, series key, …), time-partition math, decoding Iceberg min/max values. Used by the engine and the WASM reader. |
+| `crates/timelake-format` | Rust | Shared rules with no I/O: the table contract (time column, series key, …), the settings registry and the typed values of its settings (`settings`, `value`), table names and where a table's objects live (`layout`), time-partition math, Iceberg column types and decoding their min/max values (`types`, `bounds`), a rollup's aggregates (`rollup`), the rules of commits and the plans of maintenance both writers follow, and the shared write path. Used by the engine and the WASM reader and writer. |
 | `crates/timelake-cli` | Rust | The timelake command. Parses arguments, reads CSV/Parquet, calls the engine, prints results. |
 | `crates/timelake-py` | Rust + Python | The Python package. Thin bindings over the engine (PyO3), built with maturin. |
 | `crates/timelake-wasm` | Rust | A small read-only engine for browsers and JavaScript, compiled to WebAssembly. It does no network I/O itself. |
 | `packages/timelake-client` | TypeScript | @timelake/client: fetches files over HTTPS and hands them to the WASM reader. Rows can be typed with Zod. |
-| `dashboard` | TypeScript (Next.js) | The website timelake.dev: landing page, docs, benchmark charts, and the Explorer. |
+| `dashboard` | TypeScript (Next.js) | The website timelake.dev: landing page, docs, and benchmark charts. |
 | `bench` | Python, Go, shell | Benchmarks: the `timebench` runner with its workloads and system adapters, the run history, AWS scripts, and a request-counting S3 proxy. |
 | `brand` | JavaScript | Logo and wordmark sources and the mark editor. |
-| `scripts` | shell, JavaScript | Builds the demo warehouse for the website; a static file server with Range support for testing. |
+| `scripts` | shell, JavaScript | Builds a demo warehouse to serve over HTTPS; a static file server with Range support for testing. |
 | `spikes/iceberg-write` | Markdown | Findings of an early experiment with iceberg-rust's write support (the code is in git history). |
 | `pyproject.toml` | TOML | The uv workspace: the Python package and the benchmarks share one environment (.venv). |
 | `spec/` | Markdown | The design, one numbered spec per feature with its status and releases, the milestones made of them (`spec/milestones/`), and background pages. Shown on the site at [/spec](/spec) and [/roadmap](/roadmap). |
@@ -58,9 +58,9 @@ What lives where, which technologies are used and why, and how a write and a que
 | `wasm-bindgen` | WASM bindings | Exposes the Rust reader to JavaScript |
 | `TypeScript, Zod 4` | Client package | Typed rows, validated at runtime |
 | `Bun` | JavaScript runtime and package manager | Installs, runs scripts and tests for the website and client |
-| `Next.js 16, React 19` | Website | Server-rendered pages, route handlers for the Explorer |
+| `Next.js 16, React 19` | Website | Server-rendered pages |
 | `Tailwind CSS 4, shadcn/ui (Base UI), Recharts` | Website styling, components, and charts |  |
-| `Vercel, Vercel Blob` | Website hosting; demo data | Deploys on every push to main; Blob serves the demo warehouse |
+| `Vercel` | Website hosting | Deploys on every push to main |
 | `Python + uv` | Python package and benchmarks | One uv workspace; uv.lock pins every version |
 | `DuckDB, PyIceberg, Lance, Polars` | Benchmark competitors and helpers |  |
 | `Go` | s3proxy | A small proxy that counts S3 requests and signs them for AWS |
@@ -73,23 +73,22 @@ What lives where, which technologies are used and why, and how a write and a que
 | File | What it does |
 | --- | --- |
 | `lib.rs` | The public API: `Lake`, `Table`, `Session`, options, and results, with a short example. |
-| `name.rs` | `TableName`: parses and validates `namespace.table` once, at the boundary. |
 | `storage.rs` | Opens the right object store for a URL (`s3://`, `gs://`, `az://`, `https://`, local). Read, write, `write_if_absent` (the conditional write), list, and delete; `Uploads`, a queue of files a commit sends all at once; also adapts the store to iceberg-rust's file interface. |
 | `lake.rs` | The catalog. `Lake` is a warehouse: `create_table` writes `v1.metadata.json`, `table()` finds the current version (the head and a listing of the metadata files at once, or a check for the next version of one it already has), `tables()` lists them. |
 | `table.rs` | `Table`: one version of a table (name, metadata, contract, schema) and `files()`, the live data files (from the head, or from its manifests). |
-| `head/` | The head object: `mod.rs` builds it from a table, writes it after a commit without moving it backwards, and loads a table from it; `codec.rs` holds the format-neutral `HeadDoc`, the `HeadCodec` trait and the `arrow` and `json` codecs. |
-| `footer.rs` | Parquet footers kept apart from their files: read from the store once, encoded for the head, decoded for scans. |
+| `info.rs` | `Table::info`: a version's contract, size, partitions and newest snapshots, which `timelake info` prints and Python's `Table.info()` returns. |
+| `head/` | The head object: `mod.rs` writes a table's head after a commit without moving it backwards, and loads a table from it; `codec.rs` holds the codecs a lake reads and writes heads with. The layout (header, `HeadDoc`, sections) and the `arrow` and `json` codecs are `timelake_format::head`'s, shared with the WASM reader. |
+| `footer.rs` | Parquet footers kept apart from their files, for the head: read from the store once and cached. Their encoding is shared with the WASM writer (`timelake_format::footer`). |
 | `cache.rs` | Small bounded caches for files that never change once written (manifests, manifest lists, last-value indexes) and recently loaded table versions. |
-| `schema.rs` | Fits Arrow data to a table: types Iceberg can store on create (`normalize_schema`), columns matched by name and cast on write (`align_batch`). |
-| `sort.rs` | One sorting helper: sort by key columns keeping input order on ties, and keep the last row of each group. Used for writing, dedup, and the last-value index. |
-| `write.rs` | Turns batches into Parquet: `sort_and_split` (sort by partition, series, time) and `PartitionWriter`, which writes sorted batches into files of the target size through the shared file writer (`timelake_format::file`: settings, columns encoded in parallel, and the statistics Iceberg records) and streams them out as multipart uploads. |
-| `lvi.rs` | The last-value index: the newest row per series, merged with the previous index, read and written as Parquet. |
-| `commit.rs` | The commit layer. A `SnapshotWriter` prepares manifests, the last-value index, and the manifest list, uploads them with the data files in one round, then commits the new metadata with `write_if_absent`; a lost race cleans up and retries (up to 10 times). Three kinds of change: append, replace (compaction) and delete (retention). |
+| `schema.rs` | Arrow types Iceberg can store, on create (`normalize_schema`). On write, batches are matched to the table by column name and cast by `timelake_format::rows::align_batch`. |
+| `write.rs` | Turns batches into Parquet: `PartitionWriter` writes the batches `timelake_format::rows::sort_and_split` sorted by partition, series and time (the sorting helpers are shared with the WASM writer) into files of the target size through the shared file writer (`timelake_format::file`: settings, columns encoded in parallel, and the statistics Iceberg records) and streams them out as multipart uploads. |
+| `lvi.rs` | The last-value index: the newest row per series, merged with the previous index, read through the lake's cache. Its Parquet file is `timelake_format::lvi`'s. |
+| `commit.rs` | The commit layer. A `SnapshotWriter` prepares manifests, the last-value index, and the manifest list, uploads them with the data files in one round, then commits the new metadata with `write_if_absent`; a lost race cleans up and retries (up to 10 times). Three kinds of change: append, replace (compaction) and delete (retention). The rules (summary, last-value index, which manifests to rewrite, judging the conditional write, backoff) are `timelake_format::commit`'s, which the WebAssembly writer follows too. |
 | `background.rs` | Writes a call doesn't wait for (the version hint and the head), and `flush`, which waits for them before a process exits. |
 | `append.rs` | `Table::append`, with inline maintenance afterwards. |
-| `maintain.rs` | `Table::maintain`: retention, compaction with dedup, snapshot expiry, and file cleanup. |
+| `maintain.rs` | `Table::maintain`: retention, compaction with dedup, rollup refresh, snapshot expiry, and file cleanup. What to merge, drop, expire and delete is planned by `timelake_format::maintain`, as for the WebAssembly writer; this file reads, writes and commits. |
 | `upgrade.rs` | `Table::upgrade` (format version, missing last-value index, compaction, head; each a commit, with snapshots kept for a rollback) and `Table::rollback`. |
-| `query/` | The SQL reader: `session.rs` (`Session`: parse, plan, run), `catalog.rs` (namespaces and tables for DataFusion), `provider.rs` (a table as a pruned Parquet scan or the last-value index), `dedup.rs` (dedup on read: which files may share keys, and the operator that keeps the latest write), `stats.rs` (min/max from manifests), `rewrite.rs` (latest-row queries onto the index), `route.rs` and `rollup.rs` (answering queries from rollups), `in_list.rs` (pruning with long `IN` lists), `newest.rs` (newest-first scans for `ORDER BY time DESC LIMIT`), `gapfill.rs` (`time_buckets` and the fill window functions), `m4.rs` and `signal.rs` (the `m4` aggregate, and `time_weighted_mean`, `integral`, `counter_diff`, and `counter_rate`), `shared_state.rs` (one state for several of them over the same column), `series_order.rs` (reading each series in time order for those four). |
+| `query/` | The SQL reader: `session.rs` (`Session`: parse, plan, run), `settings.rs` (session settings, and `Override`: a session's setting, else the table's), `catalog.rs` (namespaces and tables for DataFusion), `provider.rs` (a table as a pruned Parquet scan, planned by a `Scan`, or the last-value index), `dedup.rs` (dedup on read: which files may share keys, and the operator that keeps the latest write), `stats.rs` (min/max from manifests), `rewrite.rs` (latest-row queries onto the index), `route.rs` and `rollup.rs` (answering queries from rollups), `in_list.rs` (pruning with long `IN` lists), `newest.rs` (newest-first scans for `ORDER BY time DESC LIMIT`), `gapfill.rs` (`time_buckets` and the fill window functions), `m4.rs` and `signal.rs` (the `m4` aggregate, and `time_weighted_mean`, `integral`, `counter_diff`, and `counter_rate`), `shared_state.rs` (one state for several of them over the same column), `series_order.rs` (reading each series in time order for those four), `time.rs` (times as microseconds, from intervals and timestamps in other units), and `functions.rs`, `lists.rs` and `groups.rs` (what the SQL functions share: their arguments, states as lists of structs, and accumulators for one group or all). |
 | `error.rs` | `Error`: not found, already exists, invalid input, conflict, and the underlying storage, Arrow, and Parquet errors. |
 
 Tests live next to the code (`#[cfg(test)]` modules, with test storage in `testing.rs` that injects faults or latency) and in `crates/timelake/tests`: end to end on local disk (`lifecycle.rs`), concurrent commits (`commits.rs`), and SQL (`sql.rs`).
@@ -98,9 +97,9 @@ Tests live next to the code (`#[cfg(test)]` modules, with test storage in `testi
 
 `timelake append iot.readings day1.csv`, or `t.append(batch)` in Python, ends up in `Table::append` (`append.rs`):
 
-1. `sort_and_split` (`write.rs`): match columns to the table, compute each row's day, sort by day, series key, and time, and cut the batch into one piece per day.
+1. `sort_and_split` (`timelake_format::rows`): match columns to the table, compute each row's day, sort by day, series key, and time, and cut the batch into one piece per day.
 2. `write_partition` (`write.rs`): encode each day's rows as Parquet under `data/time_day=…/`, several days at a time, each row group's columns on threads of their own. Each file comes back with its path, size, row count, and min/max per column; its upload waits in an `Uploads` queue (a large file's earlier parts are already sent).
-3. `latest_per_series` (`lvi.rs`): the newest row of each series in the new data.
+3. `latest_of_sorted` (`timelake_format::rows`): the newest row of each series in the new data.
 4. `commit` (`commit.rs`): a `SnapshotWriter` prepares a manifest for the new files, the merged last-value index, and the manifest list, then uploads them and the data files at once. With more than eight manifests, the old ones are merged into one so reads stay quick.
 5. `publish` (`commit.rs`): `write_if_absent(vN+1.metadata.json)`. If the file already exists, another writer won: delete every file this attempt wrote, reload, and retry. On success, update `version-hint.text` and the head in the background (`background.rs`, `head/`).
 6. Back in `append`: if inline maintenance is on, run size-tiered compaction on the days this append touched, and expire old snapshots in batches. If that fails, the append still succeeded: the error is returned in the result, not raised.
@@ -118,7 +117,7 @@ Tests live next to the code (`#[cfg(test)]` modules, with test storage in `testi
 
 ## The CLI and the Python package
 
-- `crates/timelake-cli/src`: `main.rs` defines the commands with `clap` and prints results as a table, CSV, or JSON; `load.rs` reads CSV and Parquet and appends them in commits; `info.rs` renders `timelake info` as text or JSON; `bench.rs` is the hidden benchmark mode of `timelake sql`. `tests/cli.rs` runs the binary end to end.
+- `crates/timelake-cli/src`: `main.rs` defines the commands with `clap` and prints results as a table, CSV, or JSON; `load.rs` reads CSV and Parquet and appends them in commits; `info.rs` prints the engine's `TableInfo` as `timelake info` text; `bench.rs` is the hidden benchmark mode of `timelake sql`. `tests/cli.rs` runs the binary end to end.
 - `crates/timelake-py/src/lib.rs`: classes `Lake` and `Table`. Each method runs the engine on a shared Tokio runtime and releases Python's GIL while it waits. Data comes in through the Arrow C stream interface, so pyarrow and polars objects work directly. Errors map to `KeyError`, `FileExistsError`, `ValueError` and `timelake.ConflictError`.
 - `crates/timelake-py/python/timelake`: the Python side: `__init__.py`, the type stub `_timelake.pyi`, `_types.py` (typed result dicts), and `py.typed`. Tests are in `crates/timelake-py/tests`.
 
@@ -126,11 +125,11 @@ Tests live next to the code (`#[cfg(test)]` modules, with test storage in `testi
 
 The WASM module never makes network requests. The TypeScript client fetches bytes and hands them in, which keeps the module small and identical in every JavaScript runtime:
 
-1. The client fetches `version-hint.text` and `vN.metadata.json`; `new Table(json)` parses it (`meta.rs`).
-2. The client fetches the manifest list and manifests; the module parses them (Avro) into a list of files.
+1. The client fetches `version-hint.text` and `vN.metadata.json`; `new Table(json)` parses it (`meta.rs`, with the metadata reader of `timelake-format`).
+2. The client fetches the manifest list and manifests; the module parses them (Avro, with `timelake_format::iceberg`, as the writers read them) into a list of files.
 3. `planFiles(query)` drops files whose min/max values can't match (`prune.rs`).
 4. For each file, the client fetches the end of the file (the footer). `ParquetFile.plan` (`file.rs`) returns the byte ranges of the row groups and columns needed. The client fetches just those ranges.
-5. `Query.push` decodes and filters each file (`filter.rs`) and collects rows, time buckets (`aggregate.rs`), or the newest row per series (`latest.rs`); `finish` returns JSON rows (`output.rs`). The client validates them with Zod if a schema was given.
+5. `Query.push` decodes and filters each file a batch at a time (`filter.rs`) and collects rows (with a `limit`, only those that can still be returned), time buckets (`aggregate.rs`), or the newest row per series (`latest.rs`); `finish` returns JSON rows (`output.rs`). The client validates them with Zod if a schema was given.
 
 `spec.rs` describes the query a host sends; `error.rs` the errors it gets back. The crate has its own unit tests and a golden test on a small table written by the engine (`crates/timelake-wasm/tests`).
 
@@ -141,14 +140,11 @@ The WASM module never makes network requests. The TypeScript client fetches byte
 | Path | What |
 | --- | --- |
 | `dashboard/app/(site)` | Landing page, `/docs` (one folder per page), and `/benchmarks`. |
-| `dashboard/app/(app)/explore` | The Explorer: tables, a table's details and latest values, a series chart, a SQL console. |
-| `dashboard/app/api` | Two route handlers used by the Explorer: `/api/sql` and `/api/series`. |
-| `dashboard/lib/lake` | The Explorer's data layer, with two backends behind one interface: `wasm.ts` reads a public warehouse with `@timelake/client` (used on timelake.dev, no SQL), `cli.ts` runs the `timelake` binary (local, full SQL). `index.ts` picks one by environment variable. |
 | `dashboard/lib/benchmarks.ts` | Reads the run files in `dashboard/data/runs` (a copy of `bench/results/runs`, made by `bun run sync-results`) and computes the numbers for the charts and the history. |
 | `dashboard/lib/benchmark-catalog.ts` | Every benchmark we run, plan, or skip: status, why, links to the original, and the methodology pages' text. |
 | `dashboard/components` | Page pieces (diagrams, charts, tables); `components/ui` holds shadcn/ui components. |
 
-Vercel builds and deploys the site on every push to `main` (project root `dashboard/`). The demo data on timelake.dev is a small warehouse on Vercel Blob, built by `scripts/build-demo-warehouse.sh` and uploaded with `bun run upload-demo`.
+Vercel builds and deploys the site on every push to `main` (project root `dashboard/`).
 
 ## The benchmarks
 

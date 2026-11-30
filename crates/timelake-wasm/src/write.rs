@@ -13,14 +13,18 @@ use arrow_array::RecordBatch;
 use arrow_ipc::reader::StreamReader;
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use js_sys::{Array, Function, Promise, Reflect, Uint8Array};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use timelake_format::append::{AppendOptions, append};
 use timelake_format::error::{WriteError, WriteResult};
+use timelake_format::file::WASM_DATA_PAGE_ROWS;
 use timelake_format::host::{Host, Listed, Upload};
-use timelake_format::maintain::{MaintainOptions, MaintainReport, maintain};
+use timelake_format::maintain::{MaintainOptions, MaintainReport, MaintainSteps, maintain};
 use timelake_format::table::TableState;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::{JsFuture, future_to_promise};
+
+use crate::to_js;
 
 /// A [`Host`] over a JavaScript store object (see the TypeScript `Store` interface).
 #[derive(Clone, Debug)]
@@ -167,7 +171,7 @@ impl Host for JsHost {
     }
 
     fn data_page_rows(&self) -> usize {
-        DATA_PAGE_ROWS
+        WASM_DATA_PAGE_ROWS
     }
 
     async fn sleep(&self, ms: u64) {
@@ -186,10 +190,6 @@ impl Host for JsHost {
 
 /// The most a row group being written holds in memory before it goes out: Workers have 128 MB.
 const MAX_ROW_GROUP_BYTES: usize = 16 << 20;
-
-/// Rows per data page in files written from JavaScript, unless the table sets `data-page-rows`:
-/// compaction in a Worker holds a page per column of each file it merges.
-const DATA_PAGE_ROWS: usize = 8 * 1024;
 
 /// Rows per batch when decoding JSON rows.
 const JSON_BATCH_ROWS: usize = 8 * 1024;
@@ -219,41 +219,38 @@ struct JsMaintainOptions {
     max_bytes: Option<f64>,
 }
 
-/// What maintenance did, for JavaScript.
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-struct JsMaintainReport {
-    partitions_compacted: usize,
-    files_rewritten: usize,
-    files_written: usize,
-    rows_rewritten: u64,
-    bytes_rewritten: u64,
-    duplicates_removed: u64,
-    more_to_compact: bool,
-    partitions_dropped: usize,
-    files_dropped: usize,
-    snapshots_expired: usize,
-    objects_deleted: usize,
-    version: u64,
+/// What maintenance did, for JavaScript: the fields of `timelake_format`'s report with camelCase
+/// keys (the TypeScript `MaintainReport`), and the table version after it.
+fn maintain_report(report: &MaintainReport, version: u64) -> serde_json::Value {
+    let mut value = camel_case_keys(serde_json::to_value(report).unwrap_or_default());
+    if let serde_json::Value::Object(fields) = &mut value {
+        fields.insert("version".into(), version.into());
+    }
+    value
 }
 
-impl JsMaintainReport {
-    fn new(r: &MaintainReport, version: u64) -> Self {
-        Self {
-            partitions_compacted: r.partitions_compacted,
-            files_rewritten: r.files_rewritten,
-            files_written: r.files_written,
-            rows_rewritten: r.rows_rewritten,
-            bytes_rewritten: r.bytes_rewritten,
-            duplicates_removed: r.duplicates_removed,
-            more_to_compact: r.more_to_compact,
-            partitions_dropped: r.partitions_dropped,
-            files_dropped: r.files_dropped,
-            snapshots_expired: r.snapshots_expired,
-            objects_deleted: r.objects_deleted,
-            version,
-        }
+/// `value` with its object keys (not nested ones) from `snake_case` to `camelCase`.
+fn camel_case_keys(value: serde_json::Value) -> serde_json::Value {
+    let serde_json::Value::Object(fields) = value else { return value };
+    let camel = |key: &str| {
+        let mut parts = key.split('_');
+        let first = parts.next().unwrap_or_default().to_string();
+        parts.fold(first, |mut out, part| {
+            let mut chars = part.chars();
+            out.extend(chars.next().map(|c| c.to_ascii_uppercase()));
+            out.push_str(chars.as_str());
+            out
+        })
+    };
+    fields.into_iter().map(|(k, v)| (camel(&k), v)).collect()
+}
+
+/// A call's options from JavaScript, where `undefined` or `null` means the defaults.
+fn options_from_js<T: DeserializeOwned + Default>(options: JsValue) -> Result<T, JsValue> {
+    if options.is_undefined() || options.is_null() {
+        return Ok(T::default());
     }
+    serde_wasm_bindgen::from_value(options).map_err(|e| JsValue::from_str(&format!("bad options: {e}")))
 }
 
 #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "a byte count from JavaScript")]
@@ -271,11 +268,11 @@ struct JsAppendReport {
     version: u64,
     /// As a string: snapshot ids don't fit a JavaScript number.
     snapshot_id: String,
-    attempts: u64,
+    attempts: usize,
     duplicate: bool,
     /// Inline maintenance, if it did something; an error message if it failed (the append is
     /// committed either way).
-    maintenance: Option<JsMaintainReport>,
+    maintenance: Option<serde_json::Value>,
     maintenance_error: Option<String>,
 }
 
@@ -319,28 +316,24 @@ impl Writer {
     pub fn maintain(&self, options: JsValue) -> Promise {
         let (host, location, state) = (self.host.clone(), self.location.clone(), self.state.clone());
         future_to_promise(async move {
-            let o: JsMaintainOptions = if options.is_undefined() || options.is_null() {
-                JsMaintainOptions::default()
-            } else {
-                serde_wasm_bindgen::from_value(options).map_err(|e| JsValue::from_str(&format!("bad options: {e}")))?
+            let o: JsMaintainOptions = options_from_js(options)?;
+            let all = MaintainSteps::default();
+            let steps = MaintainSteps {
+                compact: o.compact.unwrap_or(all.compact),
+                retention: o.retention.unwrap_or(all.retention),
+                expire: o.expire.unwrap_or(all.expire),
+                ..all
             };
-            let defaults = MaintainOptions::default();
-            let opts = MaintainOptions {
-                compact: o.compact.unwrap_or(defaults.compact),
-                retention: o.retention.unwrap_or(defaults.retention),
-                expire: o.expire.unwrap_or(defaults.expire),
-                max_bytes: o.max_bytes.map(byte_count),
-                ..defaults
-            };
+            let opts = MaintainOptions { max_bytes: o.max_bytes.map(byte_count), ..steps.into() };
             // Maintenance works on the newest version.
             let table = TableState::load(&host, &location).await.map_err(|e| to_js_err(&e))?;
             let (table, report) = maintain(&host, table, &opts).await.map_err(|e| {
                 *state.borrow_mut() = None;
                 to_js_err(&e)
             })?;
-            let report = JsMaintainReport::new(&report, table.version);
-            *state.borrow_mut() = Some(table);
-            serde_wasm_bindgen::to_value(&report).map_err(Into::into)
+            let report = maintain_report(&report, table.version);
+            advance(&state, table);
+            to_js(&report)
         })
     }
 
@@ -366,11 +359,7 @@ impl Writer {
     ) -> Promise {
         let (host, location, state) = (self.host.clone(), self.location.clone(), self.state.clone());
         future_to_promise(async move {
-            let options: JsAppendOptions = if options.is_undefined() || options.is_null() {
-                JsAppendOptions::default()
-            } else {
-                serde_wasm_bindgen::from_value(options).map_err(|e| JsValue::from_str(&format!("bad options: {e}")))?
-            };
+            let options: JsAppendOptions = options_from_js(options)?;
             let table = current(&host, &location, &state).await.map_err(|e| to_js_err(&e))?;
             let batches = rows(table.schema.clone()).map_err(|e| to_js_err(&e))?;
             let opts = AppendOptions {
@@ -389,10 +378,10 @@ impl Writer {
                 }
             };
             let version = table.version;
-            *state.borrow_mut() = Some(table);
+            advance(&state, table);
             let (maintenance, maintenance_error) = match &report.maintenance {
-                Some(Ok(m)) => (Some(JsMaintainReport::new(m, version)), None),
-                Some(Err(e)) => (None, Some(e.clone())),
+                Some(Ok(m)) => (Some(maintain_report(m, version)), None),
+                Some(Err(e)) => (None, Some(e.to_string())),
                 None => (None, None),
             };
             let report = JsAppendReport {
@@ -406,8 +395,17 @@ impl Writer {
                 maintenance,
                 maintenance_error,
             };
-            serde_wasm_bindgen::to_value(&report).map_err(Into::into)
+            to_js(&report)
         })
+    }
+}
+
+/// Keeps `table` as the writer's version unless it has a newer one: calls on one writer run
+/// concurrently and can finish in any order.
+fn advance(state: &RefCell<Option<TableState>>, table: TableState) {
+    let mut cached = state.borrow_mut();
+    if cached.as_ref().is_none_or(|c| c.version <= table.version) {
+        *cached = Some(table);
     }
 }
 
@@ -460,4 +458,49 @@ fn rows_from_json(json: &str, schema: &SchemaRef) -> WriteResult<Vec<RecordBatch
 fn rows_from_ipc(ipc: &[u8]) -> WriteResult<Vec<RecordBatch>> {
     let reader = StreamReader::try_new(Cursor::new(ipc), None)?;
     reader.map(|b| b.map_err(WriteError::from)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use timelake_format::Contract;
+    use timelake_format::metadata::Metadata;
+
+    use super::*;
+
+    fn at(version: u64) -> TableState {
+        TableState {
+            location: "mem://t".into(),
+            version,
+            metadata: Metadata::parse(br#"{"format-version": 2}"#).unwrap(),
+            schema: Arc::new(Schema::empty()),
+            contract: Contract::from_properties(&HashMap::new()).unwrap(),
+            files: None,
+            last_values: None,
+            footers: BTreeMap::new(),
+        }
+    }
+
+    /// Two appends finishing out of order leave the writer on the newer version.
+    #[test]
+    fn the_writer_never_goes_back_a_version() {
+        let state = RefCell::new(None);
+        advance(&state, at(5));
+        advance(&state, at(4));
+        assert_eq!(state.borrow().as_ref().map(|t| t.version), Some(5));
+        advance(&state, at(6));
+        assert_eq!(state.borrow().as_ref().map(|t| t.version), Some(6));
+    }
+
+    /// JavaScript gets every field of the shared report, in camelCase, with the version.
+    #[test]
+    fn maintenance_reports_have_camel_case_keys() {
+        let report = MaintainReport { files_dropped: 2, more_to_compact: true, ..MaintainReport::default() };
+        let js = maintain_report(&report, 7);
+        assert_eq!((js["filesDropped"].as_u64(), js["moreToCompact"].as_bool()), (Some(2), Some(true)));
+        assert_eq!((js["version"].as_u64(), js["seconds"].as_f64()), (Some(7), Some(0.0)));
+        let fields = serde_json::to_value(&report).unwrap().as_object().unwrap().len();
+        assert_eq!(js.as_object().unwrap().len(), fields + 1);
+    }
 }

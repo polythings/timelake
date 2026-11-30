@@ -2,25 +2,23 @@
 //! (spec 20), so no separate compaction job is needed.
 
 use std::collections::{HashMap, HashSet};
-use std::time::Duration;
 
 use arrow::array::RecordBatch;
-use futures::{StreamExt, TryStreamExt};
+use futures::StreamExt;
 use iceberg::spec::DataFile;
 
 use crate::commit::{Change, CommitInfo, commit};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::maintain::{MaintainOptions, MaintainReport};
-use crate::rollup::RollupRefresh;
 use crate::storage::Uploads;
 use crate::summary;
 use crate::table::Table;
-use crate::write::{PartitionRows, row_groups, sort_and_split, write_partition, writer_properties};
+use timelake_format::rows::{PartitionRows, sort_and_split};
+
+use crate::write::{row_groups, write_partition, writer_properties};
 
 /// How many partitions an append writes at once.
 const CONCURRENT_PARTITION_WRITES: usize = 8;
-/// Inline maintenance expires snapshots in batches of about this many, not after every commit.
-const EXPIRE_BATCH: usize = 20;
 
 /// Options for [`Table::append`].
 #[derive(Clone, Debug, Default)]
@@ -62,32 +60,34 @@ impl Table {
     /// `(series_key…, time)` (the last of equal keys kept when dedup is on), and written to one file
     /// per time partition. Returns the new table version.
     pub async fn append(&self, batches: &[RecordBatch], opts: AppendOptions) -> Result<(Table, AppendResult)> {
-        let partitions = sort_and_split(self, batches)?;
+        let now = chrono::Utc::now().timestamp_micros();
+        let partitions = sort_and_split(&self.schema(), self.contract(), batches, now)?;
         let rows = partitions.iter().flat_map(|(_, b)| b).map(RecordBatch::num_rows).sum();
         let touched: HashSet<Option<i32>> = partitions.iter().map(|(p, _)| *p).collect();
         // Each partition is sorted: its last row per series is its newest (no second sort).
         let latest = timelake_format::rows::latest_of_sorted(&self.schema(), self.contract(), &partitions)?;
         let uploads = Uploads::default();
-        let files = self.write_partitions(partitions, &uploads).await?;
+        let files = match self.write_partitions(partitions, &uploads).await {
+            Ok(files) => files,
+            Err(e) => {
+                uploads.abort().await;
+                return Err(e);
+            }
+        };
         if files.is_empty() {
-            let commit = CommitInfo {
-                snapshot_id: 0,
-                version: self.version(),
-                attempts: 0,
-                duration: Duration::ZERO,
-                duplicate: false,
-            };
+            let commit = CommitInfo { version: self.version(), ..CommitInfo::default() };
             return Ok((self.clone(), AppendResult::nothing(commit)));
         }
         let (n_files, bytes) = (files.len(), files.iter().map(DataFile::file_size_in_bytes).sum());
         let paths: Vec<String> = files.iter().map(|f| f.file_path().to_string()).collect();
 
-        let mut props = opts.properties.clone();
-        if let Some(id) = &opts.batch_id {
-            props.insert(summary::BATCH_ID.into(), id.clone());
+        let mut props = opts.properties;
+        if let Some(id) = opts.batch_id {
+            props.insert(summary::BATCH_ID.into(), id);
         }
         let committed = commit(self, Change::Append { files, latest }, props, uploads).await;
-        if !matches!(&committed, Ok((_, info)) if !info.duplicate) {
+        if !matches!(&committed, Ok((_, info)) if !info.duplicate) && !matches!(committed, Err(Error::CommitUnknown(_)))
+        {
             // Nothing references the data files: a failed cleanup only wastes space, and the
             // commit's own outcome is what the caller needs to see.
             let _ = self.lake().storage().delete_many(paths).await;
@@ -101,7 +101,10 @@ impl Table {
         if !opts.maintain.unwrap_or(table.contract().auto_maintain) {
             return Ok((table, result));
         }
-        match table.maintain(table.auto_maintain_options(touched)).await {
+        let snapshot_times = table.metadata().snapshots().map(|s| s.timestamp_ms());
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let opts = MaintainOptions::inline(table.contract(), snapshot_times, touched, now_ms);
+        match table.maintain(opts).await {
             Ok((maintained, report)) => {
                 result.maintenance = (!report.is_noop()).then_some(Ok(report));
                 Ok((maintained, result))
@@ -113,7 +116,8 @@ impl Table {
         }
     }
 
-    /// Writes each partition's rows to Parquet, a few partitions at a time.
+    /// Writes each partition's rows to Parquet, a few partitions at a time. Every partition's write
+    /// runs to its end, so one that fails doesn't drop the others halfway with their uploads open.
     async fn write_partitions(&self, partitions: Vec<PartitionRows>, uploads: &Uploads) -> Result<Vec<DataFile>> {
         let props = writer_properties(self)?;
         let rows_per_group = self.contract().row_group_rows;
@@ -126,37 +130,16 @@ impl Table {
                 write_partition(self, partition, groups, &props, uploads)
             })
             .collect();
-        let files: Vec<Vec<DataFile>> =
-            futures::stream::iter(writes).buffered(CONCURRENT_PARTITION_WRITES).try_collect().await?;
-        Ok(files.into_iter().flatten().collect())
-    }
-
-    /// Cheap checks after an append: compact size tiers of the touched partitions that crossed
-    /// the threshold, apply retention, and expire snapshots in batches.
-    fn auto_maintain_options(&self, touched: HashSet<Option<i32>>) -> MaintainOptions {
-        let c = self.contract();
-        let snapshots = self.metadata().snapshots().len();
-        let oldest = self.metadata().snapshots().map(|s| s.timestamp_ms()).min().unwrap_or(i64::MAX);
-        let retention_ms = i64::try_from(c.snapshot_retention.as_millis()).unwrap_or(i64::MAX);
-        let cutoff = chrono::Utc::now().timestamp_millis().saturating_sub(retention_ms);
-        MaintainOptions {
-            compact: true,
-            retention: c.retention.is_some(),
-            expire: snapshots >= c.max_snapshots + EXPIRE_BATCH
-                || (snapshots >= c.min_snapshots + EXPIRE_BATCH && oldest < cutoff),
-            min_small_files: c.compact_min_files,
-            partitions: Some(touched),
-            tiered: true,
-            cold_after: c.compact_cold_after,
-            rollups: RollupRefresh::Due,
-        }
+        let files: Vec<Result<Vec<DataFile>>> =
+            futures::stream::iter(writes).buffered(CONCURRENT_PARTITION_WRITES).collect().await;
+        Ok(files.into_iter().collect::<Result<Vec<_>>>()?.into_iter().flatten().collect())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{Op, T0, batch, faulty_lake, opts, schema};
+    use crate::testing::{Op, T0, batch, faulty_lake, no_maintenance, opts, schema};
 
     /// A failure in inline maintenance after the append committed is reported, not returned as an
     /// error: a caller retrying the "failed" append would write the rows twice.
@@ -285,17 +268,52 @@ mod tests {
     async fn the_latest_insertion_time_wins() {
         let (lake, _store) = faulty_lake();
         let t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
-        let no_maintenance = AppendOptions { maintain: Some(false), ..AppendOptions::default() };
         // One append: the row inserted later (2) wins though it comes first.
-        let (t, r) =
-            t.append(&[with_ingest(&[(T0, 1, 2.0, 20), (T0, 1, 1.0, 10)])], no_maintenance.clone()).await.unwrap();
+        let (t, r) = t.append(&[with_ingest(&[(T0, 1, 2.0, 20), (T0, 1, 1.0, 10)])], no_maintenance()).await.unwrap();
         assert_eq!(r.rows, 1);
         // A later commit carrying an older insertion time loses.
-        let (t, _) = t.append(&[with_ingest(&[(T0, 1, 3.0, 15)])], no_maintenance).await.unwrap();
+        let (t, _) = t.append(&[with_ingest(&[(T0, 1, 3.0, 15)])], no_maintenance()).await.unwrap();
         let sql = "SELECT value FROM iot.r WHERE device = 1";
         assert_eq!(values(&lake, sql).await, [2.0]);
         t.maintain(MaintainOptions::default()).await.unwrap();
         assert_eq!(values(&lake, sql).await, [2.0]);
+    }
+
+    /// Two days of readings whose values don't compress: tens of 1 KiB parts per file.
+    fn two_days() -> RecordBatch {
+        const DAY: i64 = 86_400_000_000;
+        let rows: Vec<(i64, i32, f64)> =
+            (0..6000).map(|i: i32| (T0 + i64::from(i % 2) * DAY + i64::from(i), i % 7, f64::from(i).sin())).collect();
+        batch(&rows)
+    }
+
+    /// A failed append leaves no multipart upload open and no data file behind, whether a part of
+    /// a file fails, or starting the upload of the second partition's file.
+    #[tokio::test]
+    async fn a_failed_append_aborts_its_uploads() {
+        for op in [Op::PutPart, Op::Put] {
+            let (lake, store) = crate::testing::faulty_lake_multipart();
+            let mut o = opts();
+            // Row groups of 100 rows: a failed part shows while the file is written.
+            o.properties.insert(crate::property::ROW_GROUP_ROWS.into(), "100".into());
+            let t = lake.create_table("iot.r", &schema(), o).await.unwrap();
+            store.fail(op, "time_day=2026-01-02");
+            assert!(t.append(&[two_days()], AppendOptions::default()).await.is_err(), "{op:?}");
+            assert_eq!(store.open_uploads(), 0, "{op:?}");
+            assert!(store.paths().await.iter().all(|p| !p.contains("/data/")), "{op:?}");
+        }
+    }
+
+    /// When completing one file's upload fails, the others aren't left half done.
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_upload_leaves_the_others_complete_or_aborted() {
+        let (lake, store) = crate::testing::faulty_lake_multipart();
+        let t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+        store.set_latency(std::time::Duration::from_millis(100));
+        store.fail(Op::Complete, "time_day=2026-01-02");
+        assert!(t.append(&[two_days()], AppendOptions::default()).await.is_err());
+        assert_eq!(store.open_uploads(), 0);
+        assert!(store.paths().await.iter().all(|p| !p.contains("/data/")));
     }
 
     #[tokio::test]

@@ -13,101 +13,56 @@
 
 use std::sync::Arc;
 
-use arrow::array::{Array, ArrayRef, AsArray, Float64Array, Int64Array, ListArray, StructArray};
-use arrow::buffer::OffsetBuffer;
+use arrow::array::{Array, ArrayRef, AsArray, Float64Array, Int64Array};
 use arrow::datatypes::{
-    DataType, Field, FieldRef, Fields, Int64Type, IntervalMonthDayNano, IntervalUnit, TimeUnit,
-    TimestampMicrosecondType,
+    DataType, Field, FieldRef, Fields, Int64Type, IntervalUnit, TimeUnit, TimestampMicrosecondType,
 };
 use datafusion::common::{ScalarValue, exec_err, plan_err};
 use datafusion::error::Result as DfResult;
 use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
 use datafusion::logical_expr::utils::format_state_name;
 use datafusion::logical_expr::{Accumulator, AggregateUDF, AggregateUDFImpl, GroupsAccumulator, Signature, Volatility};
-use datafusion::physical_expr::expressions::Literal;
 use datafusion::prelude::{Expr, lit};
+use timelake_format::rollup::FunctionFamily;
 
-use super::runs::{AllGroups, Input, OneGroup, Run, RunAggregate, Runs};
+use super::functions::literal_arg;
+use super::groups::{AllGroups, OneGroup};
+use super::lists::{list_items, list_of_structs, list_type};
+use super::runs::{Input, Run, RunAggregate, Runs};
+use super::time;
 
-/// What a gap aggregate returns from a group's joined run.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum Output {
-    Count,
-    Seconds,
-    /// The state itself, as a rollup stores it.
-    State,
-}
-
-impl Output {
-    pub(crate) const ALL: [Output; 3] = [Output::Count, Output::Seconds, Output::State];
-
-    pub(crate) fn name(self) -> &'static str {
-        match self {
-            Self::Count => "gap_count",
-            Self::Seconds => "gap_seconds",
-            Self::State => "gap_state",
-        }
-    }
-
-    /// The aggregate called `name`, if it is one of these.
-    pub(crate) fn of(name: &str) -> Option<Output> {
-        Self::ALL.into_iter().find(|o| o.name() == name)
-    }
-}
+/// What a gap aggregate returns from a group's joined run: timelake-format's, as rollups name it.
+pub(crate) use timelake_format::rollup::GapFunction as Output;
 
 /// The aggregate function for `output`.
 pub(crate) fn udaf(output: Output) -> AggregateUDF {
     AggregateUDF::from(GapAggregate { output, signature: Signature::user_defined(Volatility::Immutable) })
 }
 
-/// A gap aggregate as a rollup names it, with its threshold: `gap_count:300s` (whole seconds) or
-/// `gap_count:1500us`.
-pub(crate) fn rollup_name(output: Output, threshold: i64) -> String {
-    match threshold % 1_000_000 {
-        0 => format!("{}:{}s", output.name(), threshold / 1_000_000),
-        _ => format!("{}:{threshold}us", output.name()),
-    }
-}
-
-/// The gap aggregate and threshold (µs) a rollup's function names.
-pub(crate) fn of_rollup(function: &str) -> Option<(Output, i64)> {
-    let (name, threshold) = function.split_once(':')?;
-    let output = Output::of(name)?;
-    let threshold = match threshold.strip_suffix("us") {
-        Some(us) => us.parse().ok()?,
-        None => threshold.strip_suffix('s')?.parse::<i64>().ok()?.checked_mul(1_000_000)?,
-    };
-    Some((output, threshold))
-}
-
 /// A threshold (µs) as the interval literal the aggregates take.
 pub(crate) fn threshold_literal(threshold: i64) -> Expr {
-    lit(ScalarValue::IntervalMonthDayNano(Some(IntervalMonthDayNano::new(0, 0, threshold * 1_000))))
+    lit(time::micros_interval(threshold))
 }
 
 /// The threshold (µs) of an interval literal without months, as the aggregates take it.
 pub(crate) fn threshold_of_literal(value: &ScalarValue) -> Option<i64> {
-    match value {
-        ScalarValue::IntervalMonthDayNano(Some(i)) if i.months == 0 && i.days >= 0 && i.nanoseconds >= 0 => {
-            Some(i64::from(i.days) * 86_400_000_000 + i.nanoseconds / 1_000)
-        }
-        _ => None,
-    }
+    let positive = matches!(value, ScalarValue::IntervalMonthDayNano(Some(i)) if i.days >= 0 && i.nanoseconds >= 0);
+    positive.then(|| time::interval_micros(value)).flatten()
 }
 
 /// The type of one run.
-fn run_type() -> DataType {
-    DataType::Struct(Fields::from(vec![
+fn run_fields() -> Fields {
+    Fields::from(vec![
         Field::new("first_time", DataType::Int64, false),
         Field::new("last_time", DataType::Int64, false),
         Field::new("gaps", DataType::Int64, false),
         Field::new("gap_micros", DataType::Int64, false),
-    ]))
+    ])
 }
 
 /// The state: a list of runs.
 pub(crate) fn state_type() -> DataType {
-    DataType::List(Arc::new(Field::new_list_field(run_type(), true)))
+    list_type(run_fields())
 }
 
 #[derive(Debug, PartialEq, Eq, Hash)]
@@ -119,7 +74,7 @@ struct GapAggregate {
 /// The threshold a call names (its last argument, an interval literal of days and smaller units),
 /// in microseconds.
 fn threshold_of(args: &AccumulatorArgs<'_>) -> DfResult<i64> {
-    let literal = args.exprs.get(1).and_then(|e| e.downcast_ref::<Literal>()).map(Literal::value);
+    let literal = literal_arg(args.exprs, 1);
     let Some(threshold) = literal.and_then(threshold_of_literal) else {
         return plan_err!("the threshold must be an interval literal without months, such as INTERVAL '5 minutes'");
     };
@@ -232,23 +187,11 @@ struct Gaps {
 
 /// Calls `add(row, run)` for each run in `lists`, a column of states.
 fn for_each_run(lists: &ArrayRef, mut add: impl FnMut(usize, GapRun)) -> DfResult<()> {
-    let lists = lists.as_list::<i32>();
-    let Some(runs) = lists.values().as_any().downcast_ref::<StructArray>() else {
-        return exec_err!("expected lists of runs");
-    };
+    let Some((runs, items)) = list_items(lists) else { return exec_err!("expected lists of runs") };
     let column = |i: usize| runs.column(i).as_primitive::<Int64Type>();
     let (first, last, gaps, micros) = (column(0), column(1), column(2), column(3));
-    let offsets = lists.value_offsets();
-    for row in 0..lists.len() {
-        if lists.is_null(row) {
-            continue;
-        }
-        for i in offsets[row]..offsets[row + 1] {
-            let i = usize::try_from(i).unwrap_or(usize::MAX);
-            let run =
-                GapRun { first: first.value(i), last: last.value(i), gaps: gaps.value(i), micros: micros.value(i) };
-            add(row, run);
-        }
+    for (row, i) in items {
+        add(row, GapRun { first: first.value(i), last: last.value(i), gaps: gaps.value(i), micros: micros.value(i) });
     }
     Ok(())
 }
@@ -290,11 +233,8 @@ impl RunAggregate for Gaps {
                 }
             }
         }
-        let DataType::Struct(fields) = run_type() else { unreachable!("a struct") };
         let columns = columns.map(|c| Arc::new(Int64Array::from(c)) as ArrayRef).to_vec();
-        let runs = StructArray::new(fields, columns, None);
-        let field = Arc::new(Field::new_list_field(run_type(), true));
-        Arc::new(ListArray::new(field, OffsetBuffer::from_lengths(lengths), Arc::new(runs), None))
+        Arc::new(list_of_structs(run_fields(), columns, lengths))
     }
 
     /// The state, joined, or each group's gaps.
@@ -303,7 +243,7 @@ impl RunAggregate for Gaps {
         Ok(match self.output {
             Output::Count => Arc::new(Int64Array::from_iter(joined.iter().map(|r| r.map(|r| r.gaps)))),
             Output::Seconds => {
-                Arc::new(Float64Array::from_iter(joined.iter().map(|r| r.map(|r| r.micros as f64 / 1e6))))
+                Arc::new(Float64Array::from_iter(joined.iter().map(|r| r.map(|r| time::seconds(r.micros)))))
             }
             Output::State => {
                 let runs: Vec<Runs<GapRun>> = joined.into_iter().map(|r| Runs(r.into_iter().collect())).collect();
@@ -318,6 +258,7 @@ mod tests {
     use arrow::array::TimestampMicrosecondArray;
 
     use super::*;
+    use crate::testing::answer;
 
     const THRESHOLD: i64 = 10;
 
@@ -341,17 +282,6 @@ mod tests {
         times.sort_unstable();
         let gaps: Vec<i64> = times.windows(2).map(|w| w[1] - w[0]).filter(|&d| d > THRESHOLD).collect();
         (i64::try_from(gaps.len()).unwrap(), gaps.iter().sum())
-    }
-
-    #[test]
-    fn rollup_names() {
-        let names = [(Output::Count, 300_000_000, "gap_count:300s"), (Output::Seconds, 1_500, "gap_seconds:1500us")];
-        for (output, threshold, name) in names {
-            assert_eq!(rollup_name(output, threshold), name);
-            assert_eq!(of_rollup(name), Some((output, threshold)));
-        }
-        assert_eq!(of_rollup("gap_state:300s"), Some((Output::State, 300_000_000)));
-        assert_eq!(of_rollup("gap_count"), None);
     }
 
     #[test]
@@ -409,7 +339,7 @@ mod tests {
             }
             let (gaps, micros) = reference(&times);
             assert_eq!(value(&mut merged[0]), ScalarValue::Int64(Some(gaps)), "case {case}");
-            assert_eq!(value(&mut merged[1]), ScalarValue::Float64(Some(micros as f64 / 1e6)), "case {case}");
+            assert_eq!(value(&mut merged[1]), ScalarValue::Float64(Some(time::seconds(micros))), "case {case}");
         }
     }
 
@@ -422,8 +352,7 @@ mod tests {
                                 ('b', TIMESTAMP '2026-01-01 00:00:00'), ('b', TIMESTAMP '2026-01-01 00:01:00'))
                         AS r(tag, t)
                    GROUP BY tag ORDER BY tag";
-        let rows = s.sql(sql).await.unwrap().collect().await.unwrap();
-        let got = arrow::util::pretty::pretty_format_batches(&rows).unwrap().to_string();
+        let got = answer(&s, sql).await.unwrap();
         // a stopped from 0:30 to 5:30; b's minute is not longer than the threshold.
         assert!(got.contains("| a   | 1    | 300.0 |") && got.contains("| b   | 0    | 0.0   |"), "{got}");
         let months = "SELECT gap_count(t, INTERVAL '1 month') FROM (VALUES (TIMESTAMP '2026-01-01')) AS r(t)";
@@ -432,5 +361,20 @@ mod tests {
             Err(e) => e.to_string(),
         };
         assert!(err.contains("without months"), "{err}");
+        let huge = "SELECT gap_count(t, INTERVAL '200000000 days') FROM (VALUES (TIMESTAMP '2026-01-01')) AS r(t)";
+        let err = match s.sql(huge).await {
+            Ok(df) => df.collect().await.unwrap_err().to_string(),
+            Err(e) => e.to_string(),
+        };
+        assert!(err.contains("threshold"), "{err}");
+    }
+
+    /// A threshold as a literal and back, up to the largest the microseconds hold.
+    #[test]
+    fn thresholds_round_trip() {
+        for threshold in [0, 1_500, 300_000_000, i64::MAX] {
+            let Expr::Literal(value, _) = threshold_literal(threshold) else { panic!("a literal") };
+            assert_eq!(threshold_of_literal(&value), Some(threshold));
+        }
     }
 }

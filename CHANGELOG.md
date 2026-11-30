@@ -10,6 +10,27 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Added
 
+- The website has a light theme. It follows the system's setting, and a button in the header switches between light and
+  dark.
+- `ASOF [LEFT] JOIN r ON l.key = r.key AND l.time >= r.time` (DuckDB's form) and `ASOF JOIN r MATCH_CONDITION
+  (l.time >= r.time) ON l.key = r.key` (Snowflake's): each left row with the right row nearest in time. A day of 8.6 M
+  IIoT readings matched with machine states: 0.23 s, against 78 s as a range join.
+- Aggregates `ohlc(time, price)`, a group's open, high, low and close; `lttb(time, value, n)`, a series downsampled
+  to `n` points for a chart (Largest-Triangle-Three-Buckets); and `histogram(x, low, high, bins)`, counts per bin as
+  numpy's.
+- Aggregates `quantile(x, q)`, exact with pandas' linear interpolation (DataFusion's `percentile_cont` drifts in the
+  sixth digit), and `approx_quantile(x, q)`, a name for the t-digest `approx_percentile_cont`.
+- Aggregates `flatline_count(time, value, threshold)` and `flatline_seconds(…)`: how often and how long a series kept
+  exactly the same value for longer than a threshold (a stuck sensor). A day of 700 IIoT tags: 0.13 s, against 4.4 s
+  written with window functions.
+- Window functions `diff(x)`, `percent_change(x)` (`pct_change`), `rate(time, x)`, `rolling_mean(x, n)`,
+  `rolling_std(x, n)` and `zscore(x)`, as pandas defines them; `rolling_mean` over 60 rows is about 4× faster than a
+  framed `avg`. Aggregates `skewness` (`skew`) and `kurtosis` (`kurt`), and the pandas names `std` and `cov`.
+- Aggregates `first(time, value)` and `last(time, value)`, a group's value at its earliest and latest time, and
+  `value_at(time, value, at)` (alias `asof`), the latest value at or before a time. Rollups answer `first` and `last`.
+- Rollup routing follows filters on grouping columns that come from another table, such as `tag IN (SELECT tag FROM
+  tags WHERE line = 'L0002')`: the rollup's rows are kept the same way. IIoT daily statistics for one line's tags from an
+  hourly rollup: 551 → 37 ms.
 - The design moved from one file, `SPEC.md`, to numbered specs in `spec/` (in the spirit of Rust's RFCs and Python's
   PEPs): one spec per feature with the same template, its status (done, in progress, planned, dropped), the releases
   that changed it, and its history, and an index for people and agents. Milestones made of specs (`spec/milestones/`,
@@ -43,16 +64,236 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   `time-above-limit` 396 → 327 ms. Over a week of files merging is slower (2.0 → 3.0 s), so `auto` leaves it.
 - Setting `shared-signal-state` (on by default): signal aggregates of the same column in one query compute their runs
   of readings once. All four, hourly for 1,000 tags over 30 days: 3.5 → 2.1 s.
+- TypeScript client: `table.info()` has the table's `ingestTimeColumn` and `retention` (`90d`), as the CLI and Python
+  give them.
+- `timelake create --schema` takes every Iceberg primitive type by name, such as `long`, `decimal(10,2)`,
+  `timestamptz_ns` and `uuid`, besides the SQL spellings it took (`bigint`, `text`, `bool`).
 
 ### Fixed
 
+- A table with the property `read-dedup = false` was still answered from its rollups, which count each reading once,
+  so its `GROUP BY time_bucket(…)` queries could differ from reading the table. Only a session's
+  `SET timelake.read_dedup = false` stopped routing; the table's property now does too.
+- `SET timelake.rollup_routing = true` didn't route a table whose `rollup-routing` property is off. The session's value
+  now overrides the table's, as for every other setting.
+- Snapshot expiry from the TypeScript writer retried at once and without end while other writers kept committing first.
+  It waits between attempts and gives up after 10, as commits do.
+- Snapshot expiry in the engine stopped with an error when a manifest only expired snapshots used was already gone (an
+  earlier expiry was interrupted). It skips it now, as the TypeScript writer did; a missing manifest of a snapshot it
+  keeps still stops it.
+- The TypeScript client and `TableWriter` let every manifest entry without a sequence number take its manifest's,
+  where Iceberg gives it only to files the manifest's snapshot added. Such an entry from another writer now counts as
+  the oldest data, as in the engine, so of two rows with the same key and time the newer write wins in both.
+- Two appends at once through one TypeScript `TableWriter`, or one Python `Table` from two threads, could leave the
+  handle on the older of the two versions when they finished out of order. A handle now only moves forward.
+- The TypeScript client's `latest` on a table without a last-value index could return an older write of a reading
+  rewritten at the same time: it read files newest first, and the last one read won. Files are now planned oldest data
+  first, so the newer write wins, as in the engine.
+- The TypeScript client failed to return rows or latest values from files with different columns (written before a
+  column was added, or by another writer), or with a column at a narrower type (`int` before it became `long`). Rows
+  are now matched by column name, with nulls where a file lacks a column.
+- The TypeScript client ignored a series filter or time column the table doesn't have (a typo such as `tags_Id`) and
+  returned every row; such a query is now an error naming the column. A file written before a filtered column was
+  added has no rows matching the filter, rather than all of them.
+- A time column whose name isn't a valid Avro name, such as `event-time`, gave the table a partition field
+  (`event-time_day`) that manifests can't hold: reading them without the head failed, and the TypeScript client
+  couldn't commit at all. New tables name it as Iceberg's Avro encoding does (`event_x2Dtime_day`), and the TypeScript
+  client writes any partition name, with the field id the partition spec gives it. Existing tables with such a
+  column need recreating.
+- On a table with delete files (row-level deletes another engine such as Spark or Trino wrote), the TypeScript
+  client's reads skipped them, so deleted rows came back, and its commits wrote their manifests back as data
+  manifests. Both are now an error naming the delete file.
+- Snapshot expiry removed branches and tags that another engine had made on old snapshots, and deleted the files only
+  they used. A snapshot a branch or tag points at is now never expired.
+- A `max-snapshots` or `min-snapshots` near 2^64 overflowed the check for inline snapshot expiry after an append, and
+  a `target-file-size-bytes` near 2^63 the compaction plan: a crash in debug builds, a wrong decision in release ones.
+- Data files recorded the bounds of a decimal column wider than 18 digits as 16 padded bytes; the Iceberg spec asks
+  for the fewest bytes that hold the value, as Timelake already wrote narrower decimals.
+- A `write.parquet.compression-level` that isn't a level of the codec (`high`, or a negative level for `gzip` or
+  `brotli`) was ignored, and files were written at the default level. Setting one is now an error, and writing to a
+  table that has one fails, naming the property.
+- A setting given twice in one call under its two spellings (`timelake.read-dedup` and `timelake.read_dedup`) kept
+  either value, at random. It is now an error.
+- `timelake.row-group-rows=0` was accepted and then crashed every write; `timelake.target-file-size-bytes` and
+  `timelake.data-page-rows` took 0 too. All three must now be positive.
+- The WebAssembly reader compared the row-group statistics of a decimal column, stored unscaled (1.5 as 15), with a
+  query's values, so a filter on `1.5` skipped the rows holding it. Statistics of decimals, unsigned integers and other
+  types it can't compare are no longer used to skip row groups.
+- The WebAssembly reader read the file bounds of a `timestamp_ns` column in a table's head as microseconds, so a
+  time range skipped files that held matching rows. It scales them as it does a manifest's.
+- Compaction from the TypeScript client dropped the table's last-value index: later appends didn't rebuild it, so
+  `latest` queries read every file from then on. Compaction and retention now keep it, as the engine's do.
+- Appending nanosecond timestamps to a microsecond column (or a `date64` with a time of day to a date column)
+  truncated them, so two distinct times could become one row. Converting to a coarser unit is now checked like other
+  conversions: a value it would change is an error. A supplied `_ingest_ts` that doesn't parse is an error too; it was
+  replaced with the time of the append.
 - The CLI prints a failed query's error once: DataFusion's errors repeat their cause, and each was printed again.
 - `time_weighted_mean` over a span of several files per scan partition, such as a month of daily files grouped by
   tag, failed with "runs that overlap in time": each partition now reads a stretch of time, kept to its files. Files
   that need merging are merged with the files of the time they span, not with the whole table.
+- The TypeScript client's `TableWriter` trims trailing slashes from the warehouse in linear time; the regular
+  expression it used took quadratic time on a string with many slashes.
+- The TypeScript client's `TableWriter` writes `bigint` values beyond 2^53 exactly; it rounded them to the nearest
+  float. Where `JSON.rawJSON` is missing (runtimes before ES2025), such a value is an error.
+- Settings given at creation by their short names (`--prop retention=90d`, `properties={"read-dedup": "false"}`) were
+  stored under that name and ignored. They are now read as `alter` reads them, and an unknown setting is an error.
+- `timelake info` showed a retention shorter than a day as `0d`. It shows the duration as set (`12h`), and the JSON's
+  `retention_days` is now `retention`, the same string.
+- Python: `Lake(storage_options=…, settings=…)`, `create_table(properties=…)` and `set_properties` take any mapping, as
+  the type stubs say; they raised `TypeError` for anything but a `dict`.
+- The WebAssembly module grew every vector and string by copying it into a new block: its memory-counting allocator
+  left out `realloc`, so the system allocator's growth in place went unused.
+- The WebAssembly reader (the TypeScript client) treated every time column as microseconds: on a `timestamp_ns` column,
+  or a Parquet file with millisecond times, time ranges, buckets and pruning gave wrong results without an error.
+- A failed write from the TypeScript client (or its compaction) left the multipart upload it had started open, and
+  the files it had already finished in the table's directory; S3 and R2 keep and bill such parts. It now aborts the
+  upload and deletes the files.
+- A commit whose metadata write landed but reported a failure (a retried request that got "already exists", or a
+  timeout) was taken as lost or failed, and its cleanup deleted the manifests (and for an append, the data files)
+  the committed version uses, leaving the table pointing at missing files. The writer now reads the version back: its
+  own metadata there is the commit. When that can't be told, the commit fails with "commit outcome unknown" and
+  deletes nothing. Timelake also no longer commits metadata it couldn't load itself.
+- Snapshot expiry treated a kept snapshot whose manifest list was missing as using no files, and deleted every file it
+  shared with the expired snapshots. It now reads what the kept snapshots use before changing anything, and stops with
+  an error that names the broken snapshot.
+- Benchmarks: ingest request counts and costs cover only the writes; they included the checkpoint queries and the
+  live probes, which now go through an uncounted proxy listener (`-listen-uncounted`). Ingest seconds no longer
+  include deleting the previous run's tables, and every S3 run sets and records the proxy's latency and throughput
+  cap instead of keeping the last run's.
+- Benchmarks: concurrent dashboard clients start together once all have opened their readers, so queries per second
+  counts clients that overlap. A/B reader settings apply to probes and dashboard clients too, not only the measured
+  queries.
+- Benchmarks: ClickHouse's answer to TSBS IoT `avg-daily-driving-session` is right; the query relied on `lead` giving
+  NULL at a series' edge, which ClickHouse doesn't. QuestDB commits reuse one client instead of connecting each time.
+  S3 Tables maintenance that never compacted is an error, not ok. Lance's maintenance on the local S3 target goes
+  through the counting proxy like every other system's (`BENCH_LANCE_DIRECT`, which sent it around the proxy, is gone).
+- With read deduplication off, `ORDER BY` the series key and time could return the rows of a file another engine wrote
+  unsorted in the file's order. Such files are now sorted.
+- A `column IN (…)` list of more than 20 values with `NaN` among them could skip the parts of a file holding `NaN`
+  rows. Such lists no longer prune.
+- `time_buckets`, `gap_count`, `gap_seconds` and the flatline aggregates overflowed (a panic in debug builds, wrong
+  buckets otherwise) on intervals or timestamps beyond the microsecond range, such as `INTERVAL '200000000 days'`.
+  They are now an error.
+- With `SET timelake.rollup_routing = false`, planning a query still loaded the table's rollups, a few requests each,
+  and so did every `CREATE MATERIALIZED ROLLUP`. They no longer do.
+- `CREATE EXTERNAL TABLE IF NOT EXISTS` naming an existing lake table failed instead of doing nothing, and the
+  DataFusion context's `table_exist` was false for tables until an `information_schema` query had listed the lake. It
+  now also knows the tables the process has created or read.
+- A latest-row query written `WHERE code = 1 AND rn = 1` (another column compared with 1 before `rn`) read every row
+  instead of the last-value index.
+- With `SET timelake.filter_pushdown = false`, a newest-first query (`ORDER BY time DESC LIMIT k`, or the newest `k`
+  buckets) with a filter that file statistics can't rule out returned too few rows, often none: it stopped after the
+  newest partition's unfiltered rows. Each partition's rows are now filtered before they count.
+- A failed append or compaction could leave multipart uploads open on object storage, billed until a lifecycle rule
+  removes them: the upload of the file being written, those of the other partitions' files, and uploads cut off when
+  another one failed. They are now aborted, or run to their end and deleted. (A part that fails only once the file is
+  finished can still leave its upload open: object_store gives no way to abort it.)
+- A stray file in the disk cache's directory (such as macOS's `.DS_Store`), or an object directory removed while a
+  sweep ran, stopped every sweep, so the disk cache grew past its budget. Sweeps now pass over such entries.
+- A read cut short (a `LIMIT`, a timeout) could leave the block cache's GETs half done: the cache, and the store under
+  it, then stayed in memory for good, and a later read resumed the stale request. Each fetch now runs to its end on
+  its own, and another read can't miss both the fetch and its blocks.
+- Through the block cache, a missing object was a generic error, so snapshot expiry failed instead of passing over a
+  manifest list another process had already deleted. It is `NotFound` again.
+- Changing settings, `rollback` and snapshot expiry retried without limit or pause when another writer kept publishing
+  first (or a store kept reporting the version as taken). They now back off and give up with a conflict error after 10
+  attempts, as commits do.
+- A table with `head-format = none` sent a DELETE of its head after every commit. Each process now deletes it once.
+- The disk cache keyed S3 objects by the endpoint only when it was given in a few option names, not when it came from
+  `AWS_ENDPOINT_URL`/`AWS_ENDPOINT_URL_S3` or as `endpoint_url`: two endpoints with the same bucket name could then
+  share cached blocks. The endpoint now comes from the same place as the store's own.
+- The engine (and so the CLI and Python) read the delete files of a table another engine had written row-level deletes
+  to as data, so deleted rows came back, and its commits and compaction would carry them on. Reads and writes of such
+  a table are now an error naming the delete file, as in the TypeScript client.
+- `timelake import` and `append` failed on a file whose extension isn't lower case (`data.CSV`). Any case works.
+- `timelake sql` printed nothing for an empty result with `--format csv` and `++` as a table; both now show the
+  result's columns. A statement without columns (`SET`) prints nothing.
+- The CLI's error messages could leave out a cause whose text appeared inside an earlier message. Only a cause the
+  message before it ends with (DataFusion's repeats) is left out.
+- `timelake sql --set read_dedup=false` failed: the name needed its `timelake.` prefix. A name without a prefix is now
+  a Timelake setting, as in Python.
+- `timelake info --json` gives `format_version` as a number (`2`, as the TypeScript client's `info()` does), not
+  `"V2"`, and the text output shows snapshot times in UTC, marked `Z`. `timelake maintain --help` describes
+  `--no-compact`, `--no-retention` and `--no-expire`.
+- `--chunk` and `--retention` of `timelake create` and `import` are checked when the arguments are parsed, with the
+  usage message, before any file is read.
+- Python: `repr(Lake(...))` quotes the location as Python's `repr` does (`Lake('…')`), not with Rust's double quotes.
+- TypeScript client: a table handle many commits behind reads the newest version. It moved forward at most two
+  versions per query and took that for current; it now probes forward (doubling, then halving the step) until a
+  version is missing.
+- TypeScript client: a handle behind the metadata files maintenance deleted reads the newest version. It kept
+  answering from its old version.
+- TypeScript client: public S3 and CloudFront buckets that answer `403` for a missing key work. Every query after
+  `cacheMs` failed on the check for a newer version.
+- TypeScript client: a query whose request fails frees the Parquet files it already opened.
+- TypeScript client: `lake.tables()` checks that `timelake-tables.json` is a list of names.
+- TypeScript client: `zodSource` names a table such as `status` `Status`, not `Statu`.
+- `scripts/serve-range.mjs` answers a malformed path with 400 instead of crashing, ends a response whose file can't
+  be read, serves the whole file for a suffix range longer than it (`bytes=-500` of 100 bytes), and ignores
+  `bytes=-`. The website's lab route reads suffix ranges too.
+- The website's benchmark pages show sizes in decimal units throughout: a megabyte is 1,000,000 bytes, as the labels
+  say. The per-system storage column divided by 1,024, so it showed the same bytes as about 5% fewer MB than elsewhere.
+- The website shows a time just under a second as "1.00 s" instead of "1000 ms", and likewise at the other unit
+  boundaries.
+- The website draws a system it has no color for in gray, listed after the known ones, instead of in S3 Tables' color
+  and first.
+- On the website's benchmark pages, closing a query's results on a narrow screen and then widening the window no longer
+  leaves the results pane empty, and a ranking whose values are all zero draws its bars instead of failing.
+- Resizing the website's window redraws the requests chart's dots instead of stretching them.
+- Benchmarks: maintenance request counts and costs cover only the maintenance itself; they included reading the
+  tables' state and sizes afterwards (all metadata for Iceberg, a listing for Timelake, manifests for S3 Tables).
+  Saving the state for the live probes is no longer counted as ingest either.
+- Benchmarks: ingest seconds leave out reading the workload's data from its files (the initial rows and each
+  arrival). With `--pace`, the next arrival is read while waiting for its time, and there is no wait after the last
+  one.
+- Benchmarks: a `--reuse` run starts each database server and records its versions, and skips a query at later
+  checkpoints once it timed out, as a full run does.
+- Benchmarks: `timebench report` shows only the costs the run priced; it showed S3 Standard storage prices for
+  database servers, S3 Tables and the reference.
+- Benchmarks: each TSBS IoT arrival holds the same time window of readings and diagnostics; they were paired by
+  position, so a window missing from one table shifted the rest.
+- Benchmarks: concurrent dashboards' queries per second count the queries that finished within the measured seconds,
+  not the last one each client started before the end.
+- Benchmarks: answer checks sum `Date64` columns as the Timelake CLI does, plain Parquet files are split into days
+  correctly for any timestamp unit, and QuestDB maintenance closes the connection ingest left open.
+- Benchmarks: the S3 proxy in front of a local object store counts a PUT with `Expect: 100-continue` once and adds
+  its latency once; the interim `100 Continue` response made it count the request twice.
+- Benchmarks: a system missing a setting (such as `BENCH_TIMESCALEDB_DSN` or S3 Tables' `BENCH_TABLE_BUCKET_ARN`)
+  fails its own ingest and the run goes on; it stopped the whole profile and left the run file without its end. A
+  database server is stopped even when reading its version fails.
 
 ### Changed
 
+- Maintenance in the engine merges several groups of files at once (up to 8, reading at most 24 files together, the
+  most one merge reads), instead of one partition after another. Rollup refreshes load their rollups, and queries
+  look up the rollups they may route to, at once rather than one by one.
+- Maintenance in the engine (`timelake maintain`, Python's `maintain()`, Rust) merges at most 24 files at once, as the
+  TypeScript writer does, so a merge's memory stays bounded. A partition with more files to merge is merged in parts,
+  the report's `more_to_compact` says so, and the next run finishes it (`timelake upgrade` runs until it is done). A
+  table now compacts to the same files whichever writer runs maintenance.
+- Maintenance reports have the same fields everywhere. Rust's `MaintainReport` gains `bytes_rewritten` and
+  `more_to_compact`; Python's dict gains those and `files_dropped`; the TypeScript `MaintainReport` gains
+  `rollupsRefreshed`, `rollupRows` (always 0 there: only the engine refreshes rollups) and `seconds`.
+  `partitions_compacted` counts each partition once, not each merged group. `timelake maintain` also prints the files
+  retention dropped, the megabytes compaction read, and when to run again.
+- Rust: `MaintainOptions` has a `max_bytes` field in the engine too, the bytes one compaction run reads at most, and
+  `MaintainSteps` builds options from the steps to run. `MaintainOptions`, `MaintainReport` and `RollupRefresh` are
+  `timelake_format`'s, re-exported from `timelake` as before.
+- Snapshot expiry lists only the table's metadata files (`metadata/v…`) to find old versions to delete, not the whole
+  metadata directory with every manifest.
+- Appends convert a column to the table's type only where no value is lost. A value that doesn't fit (an integer out
+  of range, text that doesn't parse, a fraction for an integer column, an integer above 2^53 for a double) is an error
+  naming the column; it used to be written as NULL or truncated without a word. Conversions that are never exact, such
+  as a boolean or a timestamp to an integer, are an error too. The architecture page lists what converts.
+- The website's Spec section opens on the first spec, with every spec in the sidebar (and in the menu on phones),
+  instead of a list page. Spec pages are wider, and table cells break long words only when they don't fit.
+- The website's roadmap is a board with a column per status and a small card per milestone; a milestone's page has no
+  sidebar. The benchmarks page lists the benchmarks in a sidebar and shows each one's query times after maintenance,
+  with the rest on its own page. The requests chart is drawn complete instead of played. The home page no longer has
+  a benchmarks section. Query cost is shown for one query (`$0.000021`) instead of for a million. The header's icons are evenly spaced, and with a
+  mouse or trackpad the page no longer bounces past its ends, which dragged the header along. Scrolling is smoother:
+  nothing reacts to the cursor while the page scrolls (hover effects, chart tooltips and legends, the hero), the
+  use-case pictures read their colors once instead of every frame, and the header is solid instead of blurred.
 - Setting `newest-first` also covers the newest buckets of a `GROUP BY time_bucket(…)` sorted by the bucket with a
   limit: older time partitions are skipped once they can't hold a row of those buckets. TSBS DevOps
   `groupby-orderby-limit`: 254 → 115 ms.
@@ -71,6 +312,64 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   all four aggregates over a signal. The state a rollup stores for `time_weighted_mean` gained fields: a rollup with
   `time_weighted_mean` created by 0.7.0 is no longer used to answer queries, and its refresh fails until it is dropped
   and created again.
+- Planning a newest-first query (`ORDER BY time DESC LIMIT k`) reads the file footers of all time partitions at once
+  instead of one partition after another: one round trip instead of one per partition, when the footers aren't in the
+  table's head.
+- TypeScript client: durations use the engine's syntax, a whole number and `s`, `m`, `h`, `d`, `w` or `y`, or spelled
+  out (`90 minutes`, `1 day`). `500ms` and fractions such as `1.5h` are now errors; pass a number of milliseconds
+  instead (`500`).
+- TypeScript client: time strings must be ISO 8601, and one without an offset (`2026-01-03T12:00:00`) is UTC, as in
+  the engine's SQL. It was local time, so the same query returned different rows in a browser and on a server.
+  Strings keep microseconds.
+- TypeScript client: `table.lastStats` counts the requests that loaded or checked the table version for the query
+  (the head, the version hint, metadata and manifests), and `bytes` is what was received, whole files included when a
+  server ignores `Range`.
+- Rust API: `timelake::align_batch` and `timelake::latest_per_series` are `timelake-format`'s and return its
+  `WriteError`, which `?` turns into a `timelake::Error`. `TableName` is `timelake-format`'s too (still re-exported),
+  so a bad table name is an `Error::Format`, not an `Error::Invalid`.
+- A table property outside its setting's values (`read-dedup-strategy`, `filter-pushdown`, `series-order`,
+  `window-series-order`, `float-encoding`), which only another engine could have written, makes opening the table an
+  error naming the property, as a bad boolean or duration already did. `series-order` used to fall back to `auto`,
+  `float-encoding` to `dictionary`, and the others failed queries.
+- Table creation and `timelake alter` (`Table.set_properties` in Python and Rust) reject an unknown
+  `write.parquet.compression-codec`, or a `write.parquet.compression-level` the codec doesn't have, instead of letting
+  the next write fail. Set by another engine, such a value still fails writes only; the error is now a `ValueError` in
+  Python, where it was a `RuntimeError`.
+- Rust API: the contract's settings with fixed values are enums in `timelake_format::value` (`ReadDedupStrategy`,
+  `AutoBool`, `SeriesOrder`, `FloatEncoding`, `CompressionCodec`), `Contract::compression` holds the checked codec and
+  level, `Contract::head_format` is `None` for no head, and `Setting::kind` is a `settings::Kind`.
+- Rust API: `timelake_format::rollup` holds a rollup's aggregates as `timelake.rollup-aggregates` stores them, each
+  function a `RollupFunction` (the stored JSON is unchanged), and the settings registry checks that property against
+  it.
+- Rust API: `Table::files` returns the live files as a shared `Arc<Vec<LiveEntry>>` instead of a copy.
+- Rust API: `RollupStatement`'s names are DataFusion `TableReference`s, parsed once, so a quoted name keeps its dots.
+- Rust API: `timelake_format::IcebergType` names a column's Iceberg type: `bounds::decode` takes one and
+  `metadata::Column::iceberg_type` is one (`Nested` for structs, lists and maps). `NewSnapshot::operation` is an
+  `Operation`, which moved to `timelake_format::metadata` (still re-exported from `commit`).
+- Rust API: `timelake_format::merge::Merge::new` takes a `MergeOptions` (inputs, `unique`, `batch_rows`) instead of
+  three positional numbers, and `iceberg::write_manifest_file` writes a manifest and returns its manifest-list entry,
+  replacing `manifest_file`.
+- Rust API: `timelake_format::FormatError` is an enum (`FormatError::Invalid` holds a message; Arrow and JSON errors
+  of the head keep their cause), and `WriteError` reports its cause through `source()`, with Avro errors as
+  `WriteError::Avro`. An append's `maintenance` error is the `WriteError` itself, not its message. Arrow errors are no
+  longer prefixed with `head:`.
+- TypeScript client: `TableWriter` takes a table name without a namespace (`readings` is `default.readings`), like the
+  reader and the engine, and both check names with the engine's rules, so `iot/readings` or `a.b.c` is an error.
+- The WebAssembly reader (TypeScript client) decodes a file a batch at a time and, for a query with a `limit`,
+  keeps only the rows that can still be in the result, so it uses memory for about `limit` rows rather than every
+  matching row. The newest 10 of 1 Mi rows: 4 MB at most instead of 55 MB, which matters in a Worker's 128 MB.
+- TypeScript client: without `cacheMs`, a table handle reuses a loaded version for the table's
+  `version-check-interval` (1 s unless the table sets it), as the engine does, instead of 5 s; `cacheMs` still
+  overrides it. `table.info()` gives the setting as `versionCheckIntervalMs`.
+- Python: `Table.info()` returns every field of `timelake info --json`, typed as `TableInfo`: the schema, retention,
+  partitions, and the newest 50 `snapshots`, newest first. `snapshots` was a count before; the count is now
+  `snapshot_count`. `timelake info --json` gains `timelake_format_version` and `current_snapshot`. The Rust API has
+  `Table::info()`.
+
+### Removed
+
+- The website's Explorer (`/explore`, with `/api/sql` and `/api/series`): the browser for tables, latest values,
+  series charts and SQL is developed in its own project.
 
 ## 0.7.0 – 2026-10-18
 

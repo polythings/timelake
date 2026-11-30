@@ -9,7 +9,9 @@
 //!    last-value index and footers in one object. Tables without a head: `new Table(metadataJson)`;
 //!    fetch `table.manifestList`, `table.addManifestList(bytes)` returns manifest paths; fetch
 //!    each, `table.addManifest(bytes)`.
-//! 2. `table.planFiles(query)` returns the data files whose bounds can match.
+//! 2. `table.planFiles(query)` returns the data files whose bounds can match, oldest data first:
+//!    push them to the query in that order, so that of two rows with the same key and time the
+//!    later write wins.
 //! 3. Per file: `table.openFile(path, size)` if the head carried its footer; otherwise fetch the
 //!    tail, `new ParquetFile(size, tail)` (call `ParquetFile.footerLength`
 //!    first if the tail might be short), `file.plan(query)` returns byte ranges, fetch them,
@@ -26,6 +28,7 @@ mod filter;
 mod head;
 mod keys;
 mod latest;
+mod layout;
 mod meta;
 mod output;
 mod prune;
@@ -33,21 +36,23 @@ mod query;
 mod spec;
 mod write;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use arrow_array::RecordBatch;
 use bytes::Bytes;
 use serde::Serialize;
+use timelake_format::iceberg::ManifestFile;
 use wasm_bindgen::prelude::*;
 
 pub use aggregate::bucket_start;
 pub use error::{Error, Result};
 pub use file::{COALESCE_GAP, FileReader, coalesce, footer_len};
 pub use head::Head;
-pub use meta::{
-    DataFile, Field, MAX_SNAPSHOTS, ManifestContent, ManifestRef, SnapshotInfo, TableMeta, parse_manifest,
-    parse_manifest_list,
+pub use layout::{
+    footer_prefetch_bytes, head_uri, hint_uri, metadata_uri, metadata_version, parse_duration_micros, parse_table_name,
+    table_location, tables_index_uri,
 };
+pub use meta::{DataFile, Field, SnapshotInfo, TableMeta, data_manifests, parse_manifest};
 pub use prune::plan_files;
 pub use query::Collector;
 pub use spec::{AggInput, AggOp, AggSpec, BucketSpec, QuerySpec};
@@ -63,15 +68,21 @@ fn parse_query(query: &JsValue) -> Result<QuerySpec> {
     serde_wasm_bindgen::from_value(query.clone()).map_err(|e| Error::invalid(format!("bad query: {e}")))
 }
 
+/// `value` as a plain JavaScript value: objects (not `Map`s) for JSON objects.
 fn to_js<T: Serialize + ?Sized>(value: &T) -> Result<JsValue, JsValue> {
     Ok(value.serialize(&serde_wasm_bindgen::Serializer::json_compatible())?)
 }
 
 /// A byte offset or size passed as a JavaScript number.
 fn byte_offset(x: f64) -> Result<u64> {
+    safe_u64(x, "byte offset")
+}
+
+/// A whole number passed as a JavaScript number; `what` names it in the error.
+fn safe_u64(x: f64, what: &str) -> Result<u64> {
     const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
     if !(0.0..=MAX_SAFE_INTEGER).contains(&x) || x.fract() != 0.0 {
-        return Err(Error::invalid(format!("not a byte offset: {x}")));
+        return Err(Error::invalid(format!("not a {what}: {x}")));
     }
     #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "a safe integer, checked above")]
     Ok(x as u64)
@@ -83,32 +94,132 @@ pub fn version() -> String {
     env!("CARGO_PKG_VERSION").into()
 }
 
-/// Counts heap bytes in use and their peak, to tell the heap's own size from the memory the
-/// allocator has grown to (which never shrinks).
-struct Counting;
-
-static HEAP: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// The most heap bytes in use at once, counted by the WebAssembly build's allocator.
 static HEAP_PEAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-#[expect(unsafe_code, reason = "a global allocator wraps the system one")]
-unsafe impl std::alloc::GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
-        use std::sync::atomic::Ordering::Relaxed;
-        let now = HEAP.fetch_add(layout.size(), Relaxed) + layout.size();
-        HEAP_PEAK.fetch_max(now, Relaxed);
-        // SAFETY: the caller's contract is passed on unchanged.
-        unsafe { std::alloc::System.alloc(layout) }
+#[cfg(any(target_arch = "wasm32", test))]
+#[global_allocator]
+static ALLOCATOR: counting::Counting = counting::Counting;
+
+/// Counts heap bytes in use and their peak, to tell the heap's own size from the memory the
+/// allocator has grown to (which never shrinks). The WebAssembly build and this crate's tests install it; native
+/// dependents keep their own allocator.
+#[cfg(any(target_arch = "wasm32", test))]
+mod counting {
+    use std::alloc::{GlobalAlloc, Layout, System};
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    use super::HEAP_PEAK;
+
+    pub(crate) struct Counting;
+
+    static HEAP: AtomicUsize = AtomicUsize::new(0);
+
+    /// What one thread allocated, for tests: they run at once, each on its own thread.
+    #[cfg(test)]
+    pub(crate) mod thread {
+        use std::cell::Cell;
+
+        thread_local! {
+            /// Bytes this thread allocated less those it freed (freeing another thread's makes it negative).
+            static IN_USE: Cell<isize> = const { Cell::new(0) };
+            static PEAK: Cell<isize> = const { Cell::new(0) };
+        }
+
+        pub(super) fn add(bytes: isize) {
+            let now = IN_USE.get() + bytes;
+            IN_USE.set(now);
+            PEAK.set(PEAK.get().max(now));
+        }
+
+        /// Runs `f` and returns its result with the most heap bytes it had in use at once, beyond what this thread
+        /// had in use before.
+        pub(crate) fn peak_of<T>(f: impl FnOnce() -> T) -> (T, usize) {
+            let (start, outer) = (IN_USE.get(), PEAK.get());
+            PEAK.set(start);
+            let out = f();
+            let peak = PEAK.get();
+            PEAK.set(outer.max(peak));
+            (out, usize::try_from(peak - start).unwrap_or(0))
+        }
     }
 
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: std::alloc::Layout) {
-        HEAP.fetch_sub(layout.size(), std::sync::atomic::Ordering::Relaxed);
-        // SAFETY: the caller's contract is passed on unchanged.
-        unsafe { std::alloc::System.dealloc(ptr, layout) }
+    #[expect(unsafe_code, reason = "a global allocator wraps the system one")]
+    unsafe impl GlobalAlloc for Counting {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            grew(layout.size());
+            // SAFETY: the caller's contract is passed on unchanged.
+            unsafe { System.alloc(layout) }
+        }
+
+        unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+            grew(layout.size());
+            // SAFETY: the caller's contract is passed on unchanged.
+            unsafe { System.alloc_zeroed(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            shrank(layout.size());
+            // SAFETY: the caller's contract is passed on unchanged.
+            unsafe { System.dealloc(ptr, layout) }
+        }
+
+        /// The system's own `realloc`, which grows a block in place when it can; the default
+        /// copies into a new block every time.
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            if new_size > layout.size() {
+                grew(new_size - layout.size());
+            } else {
+                shrank(layout.size() - new_size);
+            }
+            // SAFETY: the caller's contract is passed on unchanged.
+            unsafe { System.realloc(ptr, layout, new_size) }
+        }
+    }
+
+    /// Counts `bytes` more in use.
+    fn grew(bytes: usize) {
+        let now = HEAP.fetch_add(bytes, Relaxed) + bytes;
+        HEAP_PEAK.fetch_max(now, Relaxed);
+        #[cfg(test)]
+        thread::add(isize::try_from(bytes).unwrap_or(isize::MAX));
+    }
+
+    /// Counts `bytes` fewer in use.
+    fn shrank(bytes: usize) {
+        HEAP.fetch_sub(bytes, Relaxed);
+        #[cfg(test)]
+        thread::add(-isize::try_from(bytes).unwrap_or(isize::MAX));
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use std::alloc::{GlobalAlloc, Layout};
+
+        use super::{Counting, thread};
+
+        #[test]
+        #[expect(unsafe_code, reason = "drives the allocator directly")]
+        fn growing_in_place_counts_only_the_new_size() {
+            let (small, large) = (Layout::from_size_align(1000, 8).unwrap(), 3000);
+            // SAFETY: each block is freed once, with the layout it has.
+            let ((), peak) = thread::peak_of(|| unsafe {
+                let p = Counting.alloc(small);
+                let q = Counting.realloc(p, small, large);
+                Counting.dealloc(q, Layout::from_size_align(large, 8).unwrap());
+            });
+            assert_eq!(peak, 3000);
+            // SAFETY: as above.
+            let ((), peak) = thread::peak_of(|| unsafe {
+                let z = Counting.alloc_zeroed(small);
+                assert!(std::slice::from_raw_parts(z, 1000).iter().all(|&b| b == 0));
+                Counting.dealloc(z, small);
+            });
+            assert_eq!(peak, 1000);
+        }
     }
 }
-
-#[global_allocator]
-static ALLOCATOR: Counting = Counting;
 
 /// The most heap bytes in use at once so far.
 #[wasm_bindgen(js_name = heapPeakBytes)]
@@ -157,6 +268,8 @@ pub struct Table {
     last_values: Option<RecordBatch>,
     /// Footers the head carried, by file path.
     footers: HashMap<String, Bytes>,
+    /// The data manifests still to be added, in the order they are added.
+    manifests: VecDeque<ManifestFile>,
 }
 
 #[wasm_bindgen]
@@ -164,7 +277,14 @@ impl Table {
     #[wasm_bindgen(constructor)]
     pub fn new(metadata_json: &str) -> Result<Table, JsValue> {
         let meta = TableMeta::parse(metadata_json)?;
-        Ok(Table { meta, files: vec![], version: None, last_values: None, footers: HashMap::new() })
+        Ok(Table {
+            meta,
+            files: vec![],
+            version: None,
+            last_values: None,
+            footers: HashMap::new(),
+            manifests: VecDeque::new(),
+        })
     }
 
     /// A table from its head object (`metadata/timelake-head`). Throws for a head this reader
@@ -178,6 +298,7 @@ impl Table {
             version: Some(head.version),
             last_values: head.last_values,
             footers: head.footers,
+            manifests: VecDeque::new(),
         })
     }
 
@@ -193,7 +314,9 @@ impl Table {
     #[wasm_bindgen(js_name = queryLastValues)]
     pub fn query_last_values(&self, query: &JsValue) -> Result<Option<String>, JsValue> {
         let Some(batch) = &self.last_values else { return Ok(None) };
-        let mut collector = Collector::new(parse_query(query)?)?;
+        let spec = parse_query(query)?;
+        spec.check_columns(&self.meta.schema)?;
+        let mut collector = Collector::new(spec)?;
         collector.push_batch(batch)?;
         Ok(Some(collector.finish()?))
     }
@@ -222,17 +345,25 @@ impl Table {
         self.meta.last_value_index.clone()
     }
 
-    /// Parses the manifest list; returns the paths of the data manifests to fetch and add.
+    /// Parses the manifest list; returns the paths of the data manifests to fetch and add. Throws
+    /// for a table with delete files, which this reader doesn't apply.
     #[wasm_bindgen(js_name = addManifestList)]
-    pub fn add_manifest_list(&self, bytes: &[u8]) -> Result<Vec<String>, JsValue> {
-        let manifests = parse_manifest_list(bytes)?;
-        Ok(manifests.into_iter().filter(|m| m.content == ManifestContent::Data).map(|m| m.path).collect())
+    pub fn add_manifest_list(&mut self, bytes: &[u8]) -> Result<Vec<String>, JsValue> {
+        let manifests = data_manifests(bytes)?;
+        let paths = manifests.iter().map(|m| m.path.clone()).collect();
+        self.manifests = manifests.into();
+        Ok(paths)
     }
 
-    /// Adds the live data files of one data manifest.
+    /// Adds the live data files of one data manifest. Add them in the order `addManifestList`
+    /// returned them: entries take their sequence numbers from the manifest's.
     #[wasm_bindgen(js_name = addManifest)]
     pub fn add_manifest(&mut self, bytes: &[u8]) -> Result<(), JsValue> {
-        self.files.extend(parse_manifest(bytes, &self.meta.schema)?);
+        let manifest = self
+            .manifests
+            .pop_front()
+            .ok_or_else(|| Error::invalid("addManifest was called more often than addManifestList gave manifests"))?;
+        self.files.extend(parse_manifest(&manifest, bytes, &self.meta.schema)?);
         Ok(())
     }
 
@@ -241,10 +372,13 @@ impl Table {
         to_js(&self.files.iter().map(FileView::from).collect::<Vec<_>>())
     }
 
-    /// Data files that may contain rows matching `query`, in the same shape as `files()`.
+    /// Data files that may contain rows matching `query`, in the same shape as `files()`. Throws
+    /// for a query naming a column the table doesn't have.
     #[wasm_bindgen(js_name = planFiles)]
     pub fn plan_files(&self, query: &JsValue) -> Result<JsValue, JsValue> {
-        let files = prune::plan_files(&self.files, &parse_query(query)?);
+        let spec = parse_query(query)?;
+        spec.check_columns(&self.meta.schema)?;
+        let files = prune::plan_files(&self.files, &spec);
         to_js(&files.into_iter().map(FileView::from).collect::<Vec<_>>())
     }
 }
@@ -305,8 +439,8 @@ impl Query {
         Ok(self.collector.push(&file.reader)?)
     }
 
-    /// The result as a JSON array string.
-    pub fn finish(&self) -> Result<String, JsValue> {
+    /// The result as a JSON array string. Call it once: the rows are handed over.
+    pub fn finish(&mut self) -> Result<String, JsValue> {
         Ok(self.collector.finish()?)
     }
 }

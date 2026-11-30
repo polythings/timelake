@@ -77,7 +77,7 @@
     "title": "Millions of series",
     "status": "in-progress",
     "versions": "",
-    "updated": "2026-10-19",
+    "updated": "2026-10-20",
     "description": "Ingest, latest values and dashboards that stay flat from thousands to millions of series, measured at each size.",
     "summary": "Requirement R27 ([purpose and requirements](../purpose.md)): a typical deployment has about 20,000 devices with 5–20 metrics each (100k–400k series); the top end is millions of devices with hundreds of metrics each (hundreds of millions of series). Everything that grows with the number of series must hold up at both: the last-value index, rollups, join filters, planning. Was P10 of the performance plan.",
     "specs": [6, 24, 27],
@@ -201,6 +201,18 @@
     "description": "Timelake as a database on one machine, with the bucket as the copy. Then TSBS run with its own tools, next to published results.",
     "summary": "An experiment first: the same engine as one long-lived server on local NVMe, with the bucket as the durable copy and Postgres wire and Flight SQL protocols, measured against TimescaleDB before anything is built. It also lets TSBS run with its own loader and query runner, for numbers next to published results.",
     "specs": [43],
+    "issues": []
+  },
+  {
+    "number": 18,
+    "slug": "formats",
+    "title": "Any table format, any file format",
+    "status": "planned",
+    "versions": "",
+    "updated": "2026-10-21",
+    "description": "The engine reaches tables and data files through lakekit's boundaries, Iceberg and Parquet by default, Vortex once Iceberg lists it.",
+    "summary": "The engine stops assuming Iceberg and Parquet: tables go through lakekit's common table view, and data files through its `FileFormat` trait, shared with lakeglass. Iceberg and Parquet stay the defaults, so every engine that reads Timelake tables today still does. Vortex data files come once Iceberg's spec lists the format.",
+    "specs": [47],
     "issues": []
   }
 ]

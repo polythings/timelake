@@ -3,7 +3,7 @@ number: 28
 title: Function library
 area: SQL functions
 status: in-progress
-updated: 2026-10-19
+updated: 2026-10-20
 versions: [0.1.0, 0.7.0, unreleased]
 related: [29, 30, 31, 33]
 issues: [124, 125, 126, 127]
@@ -11,7 +11,7 @@ issues: [124, 125, 126, 127]
 
 # 28. Function library
 
-**In progress** · updated 2026-10-19 · versions 0.1.0, 0.7.0, unreleased · milestone: [Time-series SQL](milestones/time-series-sql.md)
+**In progress** · updated 2026-10-20 · versions 0.1.0, 0.7.0, unreleased · milestone: [Time-series SQL](milestones/time-series-sql.md)
 · related: [spec 29](0029-gap-filling.md), [spec 30](0030-signal-aggregates.md), [spec 31](0031-m4.md), [spec 33](0033-duckdb-extension.md)
 
 ## Summary
@@ -19,7 +19,7 @@ issues: [124, 125, 126, 127]
 Time-series SQL functions with descriptive names and pandas aliases: bucketing, gap filling, selection, statistics,
 quantiles, changes, time-weighted aggregates, downsampling, rolling windows. Functions with a design of their own have
 their own spec; the rest are listed here with their issues. Built so far: `time_bucket`, `time_buckets`, the fills,
-the signal aggregates, the gap aggregates and `m4`.
+the signal aggregates, the gap aggregates, `m4`, and `first`, `last` and `value_at`.
 
 ## Design
 
@@ -35,13 +35,13 @@ Every function has a plain, descriptive name. Where pandas uses a different name
 | States and uptime | Time in a state and uptime: `integral(time, condition)` and `time_weighted_mean(time, condition)`, a condition counting 1 while true ([spec 30](0030-signal-aggregates.md); instead of `state_duration` and `uptime`) | Built |
 | Downsampling | `m4(time, value)`, a group's first, smallest, largest and last points ([spec 31](0031-m4.md)) | Built |
 | Gaps | `gap_count(time, threshold)` and `gap_seconds(time, threshold)`: how often and how long the readings stopped for longer than a threshold ([spec 30](0030-signal-aggregates.md)) | Built |
-| Selection | `first`, `last`, `value_at`, the latest value at or before a time (`asof`); ASOF JOIN | Planned (#124) |
-| Quantiles | `quantile`, `approx_quantile` (mergeable sketch state, so it rolls up across buckets) | Planned (#125) |
-| Statistics | `mean`, `stddev` (`std`), `variance` (`var`), `skewness` (`skew`), `kurtosis` (`kurt`), `corr`, `covariance` (`cov`), `regr_slope`, `regr_intercept`, `regr_r2`, `histogram` | Planned (#126); DataFusion has most under SQL names |
-| Changes | `diff`, `percent_change` (`pct_change`), `rate` (per second) | Planned (#126) |
-| Finance | `ohlc` (open, high, low, close; volume is a `sum`) | Planned (#126) |
-| Downsampling | `lttb` | Planned (#126) |
-| Rolling and anomalies | `rolling_mean`, `rolling_std` (`rolling(…).mean()`), `zscore`, flatline (stuck sensor) detection | Planned (#126) |
+| Selection | `first(time, value)`, `last(time, value)`, `value_at(time, value, at)`, the latest value at or before a time (`asof`); ASOF JOIN | Built: names for ordered `first_value` and `last_value`; ASOF JOIN in DuckDB's form (`ASOF [LEFT] JOIN … ON keys AND l.t >= r.t`) and Snowflake's (`MATCH_CONDITION`) |
+| Quantiles | `quantile` (exact, pandas' linear interpolation), `approx_quantile` (a t-digest: mergeable sketch state, so it could roll up across buckets) | Built; a rollup storing the digest is planned (#125) |
+| Statistics | `mean`, `stddev` (`std`), `variance` (`var`), `skewness` (`skew`), `kurtosis` (`kurt`), `corr`, `covariance` (`cov`), `regr_slope`, `regr_intercept`, `regr_r2`, `histogram` | Built: DataFusion's, with the pandas names added; `skewness` and `kurtosis` from mergeable moments, as pandas defines them; `histogram(x, low, high, bins)` as numpy's |
+| Changes | `diff`, `percent_change` (`pct_change`), `rate(time, x)` (per second), window functions | Built |
+| Finance | `ohlc(time, price)` (a struct of open, high, low, close; volume is a `sum`) | Built |
+| Downsampling | `lttb(time, value, n)` | Built (keeps a group's readings; `m4` is the mergeable one) |
+| Rolling and anomalies | `rolling_mean(x, n)`, `rolling_std(x, n)` (`rolling(n).mean()`), `zscore`, flatlines: `flatline_count(time, value, threshold)`, `flatline_seconds(…)` (stuck sensors) | Built: running sums, 4× faster than a framed `avg` over 60 rows; flatlines as run aggregates, 34× faster than a window query |
 
 **Availability by engine:**
 - **Timelake reader (DataFusion):** Full library as Rust UDFs/UDAFs.
@@ -72,3 +72,14 @@ Every function has a plain, descriptive name. Where pandas uses a different name
 - 2026-10-19: `integral`, the counters, conditions, `time_buckets` and the fills; moved from SPEC.md into spec 24,
   then into this spec when the specs were regrouped one per feature.
 - 2026-10-19: `gap_count` and `gap_seconds` (spec 30).
+- 2026-10-20: `first`, `last` and `value_at` (`asof`) built (#124).
+- 2026-10-20: the pandas statistics names, `skewness` and `kurtosis`, `diff`, `percent_change`, `rate`, `rolling_mean`,
+  `rolling_std` and `zscore` (#126).
+- 2026-10-20: `flatline_count` and `flatline_seconds` (#126).
+- 2026-10-20: `quantile` and `approx_quantile` (#125).
+- 2026-10-20: `ohlc`, `lttb` and `histogram`; #126 done.
+- 2026-10-20: ASOF JOIN (Snowflake's form): a node of its own, the right side sorted per key and searched; 0.23 s
+  where a range join took 78 s (#124).
+- 2026-10-20: ASOF JOIN in DuckDB's form too; #124 done.
+- 2026-10-20: ASOF JOIN is planned before the optimizer, so a `WHERE` on the right side's columns applies after
+  each left row's match is found.

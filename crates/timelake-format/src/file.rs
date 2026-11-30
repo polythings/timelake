@@ -24,10 +24,11 @@ use parquet::file::statistics::Statistics;
 use parquet::file::writer::SerializedFileWriter;
 use parquet::schema::types::{ColumnDescriptor, ColumnPath};
 
-use crate::Contract;
+use crate::error::WriteResult;
+use crate::value::{CompressionCodec, FloatEncoding};
+use crate::{Contract, FormatError};
 
-/// ZSTD level for data files: fast to write, close to the best ratio.
-pub const ZSTD_LEVEL: i32 = 3;
+pub use crate::value::ZSTD_LEVEL;
 
 /// Rows encoded between checks of a row group's size against its byte cap.
 const BYTE_CHECK_ROWS: usize = 8 * 1024;
@@ -36,52 +37,61 @@ const BYTE_CHECK_ROWS: usize = 8 * 1024;
 #[cfg(not(target_arch = "wasm32"))]
 const PARALLEL_MIN_ROWS: usize = 8 * 1024;
 
-/// The Parquet codec named by Iceberg's `write.parquet.compression-codec` and `-level`.
+/// The Parquet codec for Iceberg's `write.parquet.compression-codec` and `-level`.
 /// Measured on TSBS IoT (repeat queries, local disk): ZSTD 3 11.5 ms and 200 MB, ZSTD 1 11.1 ms
 /// and 204 MB, LZ4 12.3 ms and 242 MB, Snappy 10.8 ms and 277 MB: decoding isn't the bottleneck,
 /// and on object storage bytes are, so ZSTD 3 is the default (`bench/results/PERFORMANCE.md`).
 /// Codecs this build lacks (WebAssembly has ZSTD and Snappy) fail when a file is written.
-pub fn compression(codec: &str, level: Option<i32>) -> Result<Compression, ParquetError> {
-    Ok(match codec {
-        "zstd" => Compression::ZSTD(ZstdLevel::try_new(level.unwrap_or(ZSTD_LEVEL))?),
-        "lz4" | "lz4_raw" => Compression::LZ4_RAW,
-        "snappy" => Compression::SNAPPY,
-        "gzip" => Compression::GZIP(GzipLevel::try_new(level.map_or(Ok(6), u32::try_from).unwrap_or(6))?),
-        "brotli" => Compression::BROTLI(BrotliLevel::try_new(level.map_or(Ok(1), u32::try_from).unwrap_or(1))?),
-        "uncompressed" | "none" => Compression::UNCOMPRESSED,
-        other => {
-            return Err(ParquetError::General(format!(
-                "write.parquet.compression-codec {other:?}: use zstd, lz4, snappy, gzip, brotli or uncompressed"
-            )));
-        }
+pub fn compression(c: crate::Compression) -> Result<Compression, ParquetError> {
+    let level = c.level().unwrap_or_default();
+    // Levels are checked against the codec's range, which starts at 0 for gzip and brotli.
+    let unsigned = || u32::try_from(level).map_err(|e| ParquetError::External(Box::new(e)));
+    Ok(match c.codec() {
+        CompressionCodec::Zstd => Compression::ZSTD(ZstdLevel::try_new(level)?),
+        CompressionCodec::Lz4 => Compression::LZ4_RAW,
+        CompressionCodec::Snappy => Compression::SNAPPY,
+        CompressionCodec::Gzip => Compression::GZIP(GzipLevel::try_new(unsigned()?)?),
+        CompressionCodec::Brotli => Compression::BROTLI(BrotliLevel::try_new(unsigned()?)?),
+        CompressionCodec::Uncompressed => Compression::UNCOMPRESSED,
     })
 }
 
 /// Rows per data page when the table doesn't set `data-page-rows`: Parquet's own default.
 pub const DATA_PAGE_ROWS: usize = 20_000;
 
+/// Rows per data page in files written from WebAssembly, unless the table sets `data-page-rows`:
+/// compaction in a Worker holds a page per column of each file it merges.
+pub const WASM_DATA_PAGE_ROWS: usize = 8 * 1024;
+
+/// What data files record as their writer (`created_by`): the engine and the WASM writer write
+/// the same bytes.
+pub fn created_by() -> String {
+    format!("timelake {}", env!("CARGO_PKG_VERSION"))
+}
+
 /// Parquet settings for a table's data files: ZSTD, page statistics and page index (for row-group
 /// and page pruning), delta encoding for the time column, dictionary encoding for everything else
 /// (floats falling back to byte-stream-split, or byte-stream-split only, by `float-encoding`), and
 /// the sort order recorded.
 /// Pages hold the table's `data-page-rows`, else `default_page_rows`.
+/// Errors when the table's compression properties are invalid.
 pub fn writer_properties(
     schema: &SchemaRef,
     contract: &Contract,
-    created_by: &str,
     default_page_rows: usize,
-) -> Result<WriterProperties, ParquetError> {
+) -> WriteResult<WriterProperties> {
+    let codec = contract.compression.clone().map_err(FormatError::from)?;
     let mut b = WriterProperties::builder()
-        .set_compression(compression(&contract.compression_codec, contract.compression_level)?)
+        .set_compression(compression(codec)?)
         .set_max_row_group_row_count(Some(contract.row_group_rows))
         .set_statistics_enabled(EnabledStatistics::Page)
         .set_data_page_row_count_limit(contract.data_page_rows.unwrap_or(default_page_rows).max(1))
-        .set_created_by(created_by.to_string());
+        .set_created_by(created_by());
     for f in schema.fields() {
         let path = ColumnPath::from(f.name().as_str());
         match f.data_type() {
             // A dictionary falls back to byte-stream-split once it outgrows its page.
-            DataType::Float32 | DataType::Float64 if contract.float_encoding == "byte-stream-split" => {
+            DataType::Float32 | DataType::Float64 if contract.float_encoding == FloatEncoding::ByteStreamSplit => {
                 b = b
                     .set_column_dictionary_enabled(path.clone(), false)
                     .set_column_encoding(path, Encoding::BYTE_STREAM_SPLIT);
@@ -99,7 +109,7 @@ pub fn writer_properties(
         .sort_columns()
         .iter()
         .map(|c| {
-            let column_idx = schema.index_of(c).map_err(|e| ParquetError::ArrowError(e.to_string()))?;
+            let column_idx = schema.index_of(c).map_err(|e| ParquetError::External(Box::new(e)))?;
             let column_idx = i32::try_from(column_idx).map_err(|_| ParquetError::General("too many columns".into()))?;
             Ok(SortingColumn { column_idx, descending: false, nulls_first: true })
         })
@@ -453,23 +463,25 @@ fn keep(bounds: &mut BTreeMap<i32, Vec<u8>>, id: i32, value: Vec<u8>, descr: &Co
 }
 
 /// A Parquet statistic's plain encoding as an Iceberg bound. They agree for booleans, ints,
-/// longs, floats, doubles, dates, times, timestamps, strings, binary, and fixed; decimals stored as
-/// INT32 or INT64 become big-endian bytes. INT96 has no Iceberg type.
+/// longs, floats, doubles, dates, times, timestamps, strings, binary, and fixed; decimals become
+/// the shortest big-endian bytes (stored as INT32 or INT64 they are little-endian, as fixed or
+/// binary padded). INT96 has no Iceberg type.
 fn bound(plain: &[u8], stats: &Statistics, descr: &ColumnDescriptor) -> Option<Vec<u8>> {
     let decimal = matches!(descr.logical_type_ref(), Some(LogicalType::Decimal { .. }));
     match (stats, decimal) {
         (Statistics::Int96(_), _) => None,
-        (Statistics::Int32(_), true) => Some(minimal_be(i128::from(i32::from_le_bytes(plain.try_into().ok()?)))),
-        (Statistics::Int64(_), true) => Some(minimal_be(i128::from(i64::from_le_bytes(plain.try_into().ok()?)))),
+        (Statistics::Int32(_), true) => Some(minimal_be(&i32::from_le_bytes(plain.try_into().ok()?).to_be_bytes())),
+        (Statistics::Int64(_), true) => Some(minimal_be(&i64::from_le_bytes(plain.try_into().ok()?).to_be_bytes())),
+        (_, true) => Some(minimal_be(plain)),
         _ => Some(plain.to_vec()),
     }
 }
 
-/// The shortest big-endian two's complement bytes of `v` (Iceberg's decimal bound encoding).
-fn minimal_be(v: i128) -> Vec<u8> {
-    let bytes = v.to_be_bytes();
+/// The shortest big-endian two's complement bytes of the value in `bytes` (Iceberg's decimal
+/// bound encoding): leading bytes that only extend the sign are dropped.
+fn minimal_be(bytes: &[u8]) -> Vec<u8> {
     let mut start = 0;
-    while start < bytes.len() - 1 {
+    while start + 1 < bytes.len() {
         let (b, next) = (bytes[start], bytes[start + 1]);
         if (b == 0 && next & 0x80 == 0) || (b == 0xff && next & 0x80 != 0) {
             start += 1;
@@ -555,7 +567,7 @@ mod tests {
             ("timelake.row-group-rows".to_string(), rows.to_string()),
         ]))
         .unwrap();
-        writer_properties(&schema(), &contract, "test", DATA_PAGE_ROWS).unwrap()
+        writer_properties(&schema(), &contract, DATA_PAGE_ROWS).unwrap()
     }
 
     fn write(parallel: bool, rows: usize) -> (Vec<u8>, FileStats) {
@@ -601,13 +613,66 @@ mod tests {
 
     #[test]
     fn decimal_bounds_are_minimal_big_endian() {
-        assert_eq!(minimal_be(0), [0]);
-        assert_eq!(minimal_be(127), [0x7f]);
-        assert_eq!(minimal_be(128), [0x00, 0x80]);
-        assert_eq!(minimal_be(-1), [0xff]);
-        assert_eq!(minimal_be(-129), [0xff, 0x7f]);
-        assert_eq!(be_value(&minimal_be(-129)), -129);
-        assert_eq!(be_value(&minimal_be(1 << 40)), 1 << 40);
+        let minimal = |v: i128| minimal_be(&v.to_be_bytes());
+        assert_eq!(minimal(0), [0]);
+        assert_eq!(minimal(127), [0x7f]);
+        assert_eq!(minimal(128), [0x00, 0x80]);
+        assert_eq!(minimal(-1), [0xff]);
+        assert_eq!(minimal(-129), [0xff, 0x7f]);
+        assert_eq!(be_value(&minimal(-129)), -129);
+        assert_eq!(be_value(&minimal(1 << 40)), 1 << 40);
+    }
+
+    /// Wide decimals, stored as fixed-length bytes, get minimal bounds too.
+    #[test]
+    fn fixed_length_decimal_bounds_are_minimal() {
+        use arrow_array::Decimal128Array;
+
+        let schema = Arc::new(Schema::new(vec![field("d", DataType::Decimal128(38, 2), 1)]));
+        let values = Decimal128Array::from(vec![-129, 5, 1 << 40]).with_precision_and_scale(38, 2).unwrap();
+        let batch = RecordBatch::try_new(schema.clone(), vec![Arc::new(values)]).unwrap();
+        let contract = Contract::from_properties(&HashMap::new()).unwrap();
+        let mut w =
+            FileWriter::new(schema.clone(), writer_properties(&schema, &contract, DATA_PAGE_ROWS).unwrap()).unwrap();
+        w.write(&batch).unwrap();
+        let (_, stats) = w.finish().unwrap();
+        assert_eq!(stats.lower_bounds[&1], [0xff, 0x7f]);
+        assert_eq!(stats.upper_bounds[&1], [0x01, 0, 0, 0, 0, 0]);
+    }
+
+    /// Every level the format accepts, and only those, is one Parquet writes.
+    #[test]
+    fn compression_levels_are_parquets() {
+        use crate::value::Choice;
+        for &codec in CompressionCodec::ALL {
+            let Some(levels) = codec.levels() else { continue };
+            for level in (levels.start() - 1)..=(levels.end() + 1) {
+                let ours = crate::Compression::new(codec, Some(level));
+                let parquet = match codec {
+                    CompressionCodec::Zstd => ZstdLevel::try_new(level).is_ok(),
+                    CompressionCodec::Gzip => u32::try_from(level).is_ok_and(|l| GzipLevel::try_new(l).is_ok()),
+                    _ => u32::try_from(level).is_ok_and(|l| BrotliLevel::try_new(l).is_ok()),
+                };
+                assert_eq!(ours.is_ok(), parquet, "{codec} {level}");
+                if let Ok(c) = ours {
+                    compression(c).unwrap();
+                }
+            }
+        }
+        assert_eq!(
+            compression(crate::Compression::default()).unwrap(),
+            Compression::ZSTD(ZstdLevel::try_new(ZSTD_LEVEL).unwrap())
+        );
+    }
+
+    /// A table whose compression properties can't be written with fails writes with why.
+    #[test]
+    fn invalid_compression_fails_writes() {
+        let schema = Arc::new(Schema::new(vec![field("v", DataType::Float64, 1)]));
+        let properties = HashMap::from([(crate::property::COMPRESSION_CODEC.to_string(), "lzo".to_string())]);
+        let contract = Contract::from_properties(&properties).unwrap();
+        let err = writer_properties(&schema, &contract, DATA_PAGE_ROWS).unwrap_err().to_string();
+        assert!(err.starts_with("write.parquet.compression-codec \"lzo\""), "{err}");
     }
 
     /// Floats get a dictionary falling back to byte-stream-split, or byte-stream-split alone.
@@ -619,7 +684,7 @@ mod tests {
             let properties: HashMap<String, String> =
                 value.map(|v| (crate::property::FLOAT_ENCODING.to_string(), v.to_string())).into_iter().collect();
             let contract = Contract::from_properties(&properties).unwrap();
-            let props = writer_properties(&schema, &contract, "test", DATA_PAGE_ROWS).unwrap();
+            let props = writer_properties(&schema, &contract, DATA_PAGE_ROWS).unwrap();
             assert_eq!(props.dictionary_enabled(&path), dictionary, "{value:?}");
             assert_eq!(props.encoding(&path), Some(Encoding::BYTE_STREAM_SPLIT), "{value:?}");
         }

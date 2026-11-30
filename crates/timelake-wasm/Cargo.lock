@@ -1119,13 +1119,13 @@ dependencies = [
  "parquet",
  "serde",
  "serde_json",
+ "thiserror",
 ]
 
 [[package]]
 name = "timelake-wasm"
 version = "0.7.0"
 dependencies = [
- "apache-avro",
  "arrow-arith",
  "arrow-array",
  "arrow-cast",

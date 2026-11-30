@@ -10,6 +10,7 @@ use apache_avro::{Codec, Reader, Schema, Writer};
 
 use crate::Chunk;
 use crate::error::{WriteError, WriteResult};
+use crate::layout::avro_name;
 
 /// Whether a manifest entry adds, keeps or removes its file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,6 +26,8 @@ pub enum Status {
 /// A data file as Iceberg records it. Bounds are Iceberg's single-value binary encoding.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DataFile {
+    /// Data, or deletes (position or equality) another engine wrote.
+    pub content: Content,
     /// Absolute URI.
     pub path: String,
     /// The time partition (`None` for unpartitioned tables).
@@ -66,6 +69,17 @@ pub struct Entry {
     pub file: Arc<DataFile>,
 }
 
+/// What a manifest or file holds: data, or row-level deletes, which Timelake doesn't write but
+/// other engines may.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Content {
+    /// Data files.
+    #[default]
+    Data = 0,
+    /// Position or equality delete files.
+    Deletes = 1,
+}
+
 /// An entry of a manifest list.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ManifestFile {
@@ -73,6 +87,8 @@ pub struct ManifestFile {
     pub path: String,
     /// Its size in bytes.
     pub length: i64,
+    /// Data or delete files.
+    pub content: Content,
     /// The partition spec its files use.
     pub partition_spec_id: i32,
     /// Sequence number of the snapshot that wrote it.
@@ -81,7 +97,7 @@ pub struct ManifestFile {
     pub min_sequence_number: i64,
     /// The snapshot that wrote it.
     pub added_snapshot_id: i64,
-    /// Files and rows by status.
+    /// Files added.
     pub added_files: i32,
     /// Files carried over.
     pub existing_files: i32,
@@ -119,20 +135,34 @@ pub struct ManifestContext<'a> {
     pub spec_fields_json: &'a str,
     /// The spec's id.
     pub spec_id: i32,
-    /// The partition field's name and transform, if the table is partitioned.
-    pub partition: Option<(&'a str, Chunk)>,
+    /// The partition field, if the table is partitioned.
+    pub partition: Option<&'a PartitionField>,
+}
+
+/// A table's time partition field.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PartitionField {
+    /// Its name in the partition spec.
+    pub name: String,
+    /// Its field id.
+    pub field_id: i32,
+    /// The time transform.
+    pub chunk: Chunk,
 }
 
 /// The Avro schema of manifest entries for a table partitioned as `partition`.
-fn manifest_schema(partition: Option<(&str, Chunk)>) -> WriteResult<Schema> {
+fn manifest_schema(partition: Option<&PartitionField>) -> WriteResult<Schema> {
     let partition_fields = match partition {
         None => String::new(),
-        Some((name, chunk)) => {
-            let ty = match chunk {
-                Chunk::Day => r#"{"type": "int", "logicalType": "date"}"#,
-                _ => r#""int""#,
+        Some(p) => {
+            let ty = match p.chunk {
+                Chunk::Day => serde_json::json!({"type": "int", "logicalType": "date"}),
+                _ => serde_json::json!("int"),
             };
-            format!(r#"{{"name": "{name}", "type": ["null", {ty}], "default": null, "field-id": 1000}}"#)
+            let field = serde_json::json!({
+                "name": avro_name(&p.name), "type": ["null", ty], "default": null, "field-id": p.field_id,
+            });
+            field.to_string()
         }
     };
     let map = |name: &str, key: i32, value: i32, ty: &str| {
@@ -176,7 +206,7 @@ fn manifest_schema(partition: Option<(&str, Chunk)>) -> WriteResult<Schema> {
         map("lower_bounds", 126, 127, "bytes"),
         map("upper_bounds", 129, 130, "bytes"),
     );
-    Schema::parse_str(&json).map_err(avro)
+    Ok(Schema::parse_str(&json)?)
 }
 
 const MANIFEST_LIST_SCHEMA: &str = r#"{"type": "record", "name": "manifest_file", "fields": [
@@ -201,10 +231,6 @@ const MANIFEST_LIST_SCHEMA: &str = r#"{"type": "record", "name": "manifest_file"
     ]}, "element-id": 508}], "default": null, "field-id": 507},
     {"name": "key_metadata", "type": ["null", "bytes"], "default": null, "field-id": 519}
 ]}"#;
-
-fn avro(e: impl std::fmt::Display) -> WriteError {
-    WriteError::Corrupt(format!("avro: {e}"))
-}
 
 fn some(v: Value) -> Value {
     Value::Union(1, Box::new(v))
@@ -241,9 +267,9 @@ fn i64_of(n: u64) -> i64 {
     i64::try_from(n).unwrap_or(i64::MAX)
 }
 
-/// Writes a manifest of `entries`, made by snapshot `snapshot_id`. Added entries leave their
-/// sequence numbers to be inherited from the manifest list (`None` in `data_sequence` means the
-/// commit's own); existing and deleted entries keep theirs.
+/// Writes a manifest of `entries` for the table `ctx` describes. Entries whose snapshot id or
+/// sequence numbers are `None` inherit them from the manifest list (the commit's own); existing
+/// and deleted entries keep theirs.
 pub fn write_manifest(ctx: &ManifestContext<'_>, entries: &[ManifestWrite]) -> WriteResult<Vec<u8>> {
     let schema = manifest_schema(ctx.partition)?;
     let mut w = Writer::with_codec(&schema, vec![], Codec::Null);
@@ -255,20 +281,20 @@ pub fn write_manifest(ctx: &ManifestContext<'_>, entries: &[ManifestWrite]) -> W
         ("format-version", "2".to_string()),
         ("content", "data".to_string()),
     ] {
-        w.add_user_metadata(k.to_string(), v).map_err(avro)?;
+        w.add_user_metadata(k.to_string(), v)?;
     }
     for e in entries {
         let f = &e.file;
         let partition = match (ctx.partition, f.partition) {
             (None, _) => vec![],
-            (Some((name, chunk)), v) => {
+            (Some(p), v) => {
                 let value =
-                    v.map_or_else(null, |v| some(if chunk == Chunk::Day { Value::Date(v) } else { Value::Int(v) }));
-                vec![(name.to_string(), value)]
+                    v.map_or_else(null, |v| some(if p.chunk == Chunk::Day { Value::Date(v) } else { Value::Int(v) }));
+                vec![(avro_name(&p.name), value)]
             }
         };
         let data_file = Value::Record(vec![
-            ("content".into(), Value::Int(0)),
+            ("content".into(), Value::Int(f.content as i32)),
             ("file_path".into(), Value::String(f.path.clone())),
             ("file_format".into(), Value::String("PARQUET".into())),
             ("partition".into(), Value::Record(partition)),
@@ -301,10 +327,9 @@ pub fn write_manifest(ctx: &ManifestContext<'_>, entries: &[ManifestWrite]) -> W
             ("sequence_number".into(), opt_long(e.sequence_number)),
             ("file_sequence_number".into(), opt_long(e.file_sequence_number)),
             ("data_file".into(), data_file),
-        ]))
-        .map_err(avro)?;
+        ]))?;
     }
-    w.into_inner().map_err(avro)
+    Ok(w.into_inner()?)
 }
 
 /// An entry to write into a manifest: `None` fields are inherited from the manifest list.
@@ -331,13 +356,12 @@ pub fn write_manifest_list(
     parent: Option<i64>,
     sequence_number: i64,
 ) -> WriteResult<Vec<u8>> {
-    let schema = Schema::parse_str(MANIFEST_LIST_SCHEMA).map_err(avro)?;
+    let schema = Schema::parse_str(MANIFEST_LIST_SCHEMA)?;
     let mut w = Writer::with_codec(&schema, vec![], Codec::Null);
-    w.add_user_metadata("snapshot-id".into(), snapshot_id.to_string()).map_err(avro)?;
-    w.add_user_metadata("parent-snapshot-id".into(), parent.map_or_else(|| "null".into(), |p| p.to_string()))
-        .map_err(avro)?;
-    w.add_user_metadata("sequence-number".into(), sequence_number.to_string()).map_err(avro)?;
-    w.add_user_metadata("format-version".into(), "2").map_err(avro)?;
+    w.add_user_metadata("snapshot-id".into(), snapshot_id.to_string())?;
+    w.add_user_metadata("parent-snapshot-id".into(), parent.map_or_else(|| "null".into(), |p| p.to_string()))?;
+    w.add_user_metadata("sequence-number".into(), sequence_number.to_string())?;
+    w.add_user_metadata("format-version".into(), "2")?;
     for m in manifests {
         let assign = |v: i64| if v == UNASSIGNED { sequence_number } else { v };
         let partitions = m.partitions.as_ref().map_or_else(null, |p| {
@@ -353,7 +377,7 @@ pub fn write_manifest_list(
             ("manifest_path".into(), Value::String(m.path.clone())),
             ("manifest_length".into(), Value::Long(m.length)),
             ("partition_spec_id".into(), Value::Int(m.partition_spec_id)),
-            ("content".into(), Value::Int(0)),
+            ("content".into(), Value::Int(m.content as i32)),
             ("sequence_number".into(), Value::Long(assign(m.sequence_number))),
             ("min_sequence_number".into(), Value::Long(assign(m.min_sequence_number))),
             ("added_snapshot_id".into(), Value::Long(m.added_snapshot_id)),
@@ -365,29 +389,28 @@ pub fn write_manifest_list(
             ("deleted_rows_count".into(), Value::Long(m.deleted_rows)),
             ("partitions".into(), partitions),
             ("key_metadata".into(), null()),
-        ]))
-        .map_err(avro)?;
+        ]))?;
     }
-    w.into_inner().map_err(avro)
+    Ok(w.into_inner()?)
 }
 
 /// A sequence number the manifest list assigns when the snapshot commits.
 pub const UNASSIGNED: i64 = -1;
 
-/// The manifest-list entry of a manifest written as `bytes` at `path` with `entries`.
-pub fn manifest_file(
+/// A manifest of `entries` for the table `ctx` describes ([`write_manifest`]), and its entry in
+/// the manifest list of snapshot `snapshot_id`, which stores it at `path`.
+pub fn write_manifest_file(
+    ctx: &ManifestContext<'_>,
     path: &str,
-    bytes: &[u8],
-    spec_id: i32,
     snapshot_id: i64,
     entries: &[ManifestWrite],
-    partitioned: bool,
-) -> ManifestFile {
+) -> WriteResult<(ManifestFile, Vec<u8>)> {
+    let bytes = write_manifest(ctx, entries)?;
     let count = |s: Status| i32::try_from(entries.iter().filter(|e| e.status == s).count()).unwrap_or(i32::MAX);
     let rows = |s: Status| i64_of(entries.iter().filter(|e| e.status == s).map(|e| e.file.record_count).sum());
     // Entries that inherit the commit's sequence number sort after every explicit one.
     let min_sequence_number = entries.iter().filter_map(|e| e.sequence_number).min().unwrap_or(UNASSIGNED);
-    let partitions = partitioned.then(|| {
+    let partitions = ctx.partition.map(|_| {
         let values: Vec<Option<i32>> = entries.iter().map(|e| e.file.partition).collect();
         PartitionSummary {
             contains_null: values.iter().any(Option::is_none),
@@ -395,10 +418,11 @@ pub fn manifest_file(
             upper: values.iter().flatten().max().copied(),
         }
     });
-    ManifestFile {
+    let file = ManifestFile {
         path: path.to_string(),
         length: i64::try_from(bytes.len()).unwrap_or(i64::MAX),
-        partition_spec_id: spec_id,
+        content: Content::Data,
+        partition_spec_id: ctx.spec_id,
         sequence_number: UNASSIGNED,
         min_sequence_number,
         added_snapshot_id: snapshot_id,
@@ -409,14 +433,13 @@ pub fn manifest_file(
         existing_rows: rows(Status::Existing),
         deleted_rows: rows(Status::Deleted),
         partitions,
-    }
+    };
+    Ok((file, bytes))
 }
 
-// --- reading ---------------------------------------------------------------------------------
-
 fn records(bytes: &[u8]) -> WriteResult<Vec<Value>> {
-    let reader = Reader::new(bytes).map_err(avro)?;
-    reader.map(|v| v.map_err(avro)).collect()
+    let reader = Reader::new(bytes)?;
+    reader.map(|v| v.map_err(WriteError::from)).collect()
 }
 
 fn field<'a>(record: &'a Value, name: &str) -> Option<&'a Value> {
@@ -460,12 +483,18 @@ pub fn read_manifest_list(bytes: &[u8]) -> WriteResult<Vec<ManifestFile>> {
                 }),
                 _ => None,
             };
+            let content = match int(field(r, "content")).unwrap_or(0) {
+                0 => Content::Data,
+                1 => Content::Deletes,
+                other => return Err(WriteError::Corrupt(format!("manifest content {other}"))),
+            };
             Ok(ManifestFile {
                 path: match field(r, "manifest_path") {
                     Some(Value::String(s)) => s.clone(),
                     _ => return Err(WriteError::Corrupt("manifest list entry without a path".into())),
                 },
                 length: required(long(field(r, "manifest_length")), "length")?,
+                content,
                 partition_spec_id: int(field(r, "partition_spec_id")).unwrap_or(0),
                 sequence_number: long(field(r, "sequence_number")).unwrap_or(0),
                 min_sequence_number: long(field(r, "min_sequence_number")).unwrap_or(0),
@@ -508,6 +537,13 @@ fn bytes_map_of(v: Option<&Value>) -> BTreeMap<i32, Vec<u8>> {
         .collect()
 }
 
+/// A manifest entry's data or file sequence number: the one it records, else, for a file the
+/// manifest's snapshot added, the manifest's (Iceberg's sequence number inheritance). Other
+/// entries must record theirs; one that doesn't sorts as the oldest data.
+pub fn inherit_sequence(status: Status, recorded: Option<i64>, manifest_sequence: i64) -> i64 {
+    recorded.unwrap_or(if status == Status::Added { manifest_sequence } else { 0 })
+}
+
 /// The entries of `manifest`, with snapshot ids and sequence numbers inherited from it filled in.
 pub fn read_manifest(manifest: &ManifestFile, bytes: &[u8]) -> WriteResult<Vec<Entry>> {
     records(bytes)?
@@ -520,6 +556,12 @@ pub fn read_manifest(manifest: &ManifestFile, bytes: &[u8]) -> WriteResult<Vec<E
                 other => return Err(WriteError::Corrupt(format!("manifest entry status {other:?}"))),
             };
             let df = required(field(r, "data_file"), "data_file")?;
+            let content = match int(field(df, "content")).unwrap_or(0) {
+                0 => Content::Data,
+                // Position and equality deletes.
+                1 | 2 => Content::Deletes,
+                other => return Err(WriteError::Corrupt(format!("data file content {other}"))),
+            };
             let partition = match field(df, "partition") {
                 Some(Value::Record(fields)) => fields.first().and_then(|(_, v)| match v {
                     Value::Union(_, inner) => int(Some(inner)),
@@ -528,6 +570,7 @@ pub fn read_manifest(manifest: &ManifestFile, bytes: &[u8]) -> WriteResult<Vec<E
                 _ => None,
             };
             let file = DataFile {
+                content,
                 path: match field(df, "file_path") {
                     Some(Value::String(s)) => s.clone(),
                     _ => return Err(WriteError::Corrupt("data file without a path".into())),
@@ -547,8 +590,7 @@ pub fn read_manifest(manifest: &ManifestFile, bytes: &[u8]) -> WriteResult<Vec<E
                 },
                 sort_order_id: int(field(df, "sort_order_id")),
             };
-            // Added entries without sequence numbers inherit the manifest's (Iceberg's rule).
-            let inherit = |v: Option<i64>| v.unwrap_or(manifest.sequence_number);
+            let inherit = |v: Option<i64>| inherit_sequence(status, v, manifest.sequence_number);
             Ok(Entry {
                 status,
                 snapshot_id: long(field(r, "snapshot_id")).unwrap_or(manifest.added_snapshot_id),
@@ -587,7 +629,7 @@ mod tests {
             schema_id: 0,
             spec_fields_json: "[]",
             spec_id: 0,
-            partition: Some(("time_day", Chunk::Day)),
+            partition: Some(&PartitionField { name: "time_day".into(), field_id: 1000, chunk: Chunk::Day }),
         };
         let entries = vec![
             ManifestWrite {
@@ -605,8 +647,7 @@ mod tests {
                 file: file("b", Some(19_999)),
             },
         ];
-        let bytes = write_manifest(&ctx, &entries).unwrap();
-        let mut mf = manifest_file("m.avro", &bytes, 0, 7, &entries, true);
+        let (mut mf, bytes) = write_manifest_file(&ctx, "m.avro", 7, &entries).unwrap();
         assert_eq!((mf.added_files, mf.existing_files, mf.added_rows), (1, 1, 10));
         assert_eq!(
             mf.partitions,
@@ -619,9 +660,27 @@ mod tests {
         mf.sequence_number = 5;
         assert_eq!(read, [mf.clone()]);
 
+        // Another engine's delete manifest stays one when the list is written again.
+        let deletes = ManifestFile { path: "d.avro".into(), content: Content::Deletes, ..mf.clone() };
+        let list = write_manifest_list(&[mf.clone(), deletes], 8, Some(7), 6).unwrap();
+        let contents: Vec<Content> = read_manifest_list(&list).unwrap().iter().map(|m| m.content).collect();
+        assert_eq!(contents, [Content::Data, Content::Deletes]);
+
         let read = read_manifest(&mf, &bytes).unwrap();
         assert_eq!((read[0].sequence_number, read[0].snapshot_id, read[0].status), (5, 7, Status::Added));
         assert_eq!((read[1].sequence_number, read[1].snapshot_id, read[1].status), (2, 3, Status::Existing));
         assert_eq!(read[0].file, entries[0].file);
+
+        // Only added entries inherit the manifest's sequence numbers; another engine's existing
+        // entry without them sorts as the oldest data, as iceberg-rust reads it.
+        let unrecorded = ManifestWrite { sequence_number: None, file_sequence_number: None, ..entries[1].clone() };
+        let read = read_manifest(&mf, &write_manifest(&ctx, &[unrecorded]).unwrap()).unwrap();
+        assert_eq!((read[0].status, read[0].sequence_number, read[0].file_sequence_number), (Status::Existing, 0, 0));
+
+        // A partition field named outside Avro's names is written under its Avro name.
+        let odd = PartitionField { name: "event-time \"day\"".into(), field_id: 1001, chunk: Chunk::Hour };
+        let ctx = ManifestContext { partition: Some(&odd), ..ctx };
+        let bytes = write_manifest(&ctx, &entries).unwrap();
+        assert_eq!(read_manifest(&mf, &bytes).unwrap()[0].file.partition, Some(20_000));
     }
 }
