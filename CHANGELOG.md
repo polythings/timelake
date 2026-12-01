@@ -71,6 +71,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Fixed
 
+- A commit from JavaScript by a writer whose clock is behind the table's last update is dated at that update, so the
+  snapshot log stays in time order; iceberg-rust refused to load such a table.
 - A table with the property `read-dedup = false` was still answered from its rollups, which count each reading once,
   so its `GROUP BY time_bucket(…)` queries could differ from reading the table. Only a session's
   `SET timelake.read_dedup = false` stopped routing; the table's property now does too.
@@ -264,6 +266,13 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Changed
 
+- The WASM reader and the writer for JavaScript runtimes read and write Iceberg manifests, manifest lists and table
+  metadata through [lakekit](https://github.com/polythings/lakekit), a separate project for table formats without I/O of
+  their own, and both writers, the engine's included, take a data file's Iceberg statistics from it. The files they
+  write are the same as before, except that a column's bounds or null count are left out when a row group doesn't give
+  them exactly (they would cover only part of the file). The writer takes the time and random numbers from
+  [loko](https://github.com/polythings/loko)'s JavaScript implementations; a host without `crypto.getRandomValues` is
+  now an error instead of falling back to `Math.random`.
 - Built on DataFusion 55.2 and Arrow and Parquet 59 (from DataFusion 54.1 and Arrow 58), and the Python package on
   PyO3 0.29. No iceberg-rust release is on Arrow 59 yet, so Iceberg's types come from
   [`polythings-iceberg`](https://github.com/polythings/iceberg-rust), iceberg 0.10.1 with only its Arrow version

@@ -28,9 +28,6 @@ pub enum WriteError {
     /// A file Timelake reads isn't what it expects (JSON metadata, a manifest's fields).
     #[error("unexpected file contents: {0}")]
     Corrupt(String),
-    /// An Avro manifest or manifest list that can't be read or written.
-    #[error("unexpected file contents: avro: {0}")]
-    Avro(#[from] apache_avro::Error),
     /// Table conventions.
     #[error(transparent)]
     Format(#[from] FormatError),
@@ -46,6 +43,30 @@ impl WriteError {
     /// An [`WriteError::Invalid`] with `msg`.
     pub fn invalid(msg: impl Into<String>) -> Self {
         Self::Invalid(msg.into())
+    }
+}
+
+/// lakekit's errors keep their meaning: a conflict stays a conflict, an unknown commit outcome stays
+/// unknown.
+impl From<lakekit_core::Error> for WriteError {
+    fn from(e: lakekit_core::Error) -> Self {
+        use lakekit_core::Error as E;
+        match e {
+            E::Invalid(m) | E::Unsupported(m) => Self::Invalid(m),
+            E::Conflict(m) => Self::Conflict(m),
+            E::CommitUnknown(m) => Self::CommitUnknown(m),
+            E::NotFound(m) => Self::NotFound(m),
+            E::Store(m) => Self::Store(m),
+            E::Corrupt(m) => Self::Corrupt(m),
+            other => Self::Store(other.to_string()),
+        }
+    }
+}
+
+/// A store's errors, as lakekit reads them.
+impl From<lakekit_core::StoreError> for WriteError {
+    fn from(e: lakekit_core::StoreError) -> Self {
+        lakekit_core::Error::from(e).into()
     }
 }
 

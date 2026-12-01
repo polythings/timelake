@@ -13,11 +13,12 @@ use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 
 use bytes::Bytes;
 use common::{DAY, T0, batch, files_under, no_maintenance, opts, rows, scalar_i64, schema, temp_lake};
+use lakekit_core::{SeededRng, StoreError};
 use timelake::storage::Storage;
 use timelake::{AppendOptions, Lake, MaintainOptions, Session};
 use timelake_format::append::{AppendOptions as SharedAppend, append};
-use timelake_format::error::{WriteError, WriteResult};
-use timelake_format::host::{Host, Listed, Upload};
+use timelake_format::error::WriteError;
+use timelake_format::store::{Clock, Listed, Random, Store, Upload, WriteLimits};
 use timelake_format::table::TableState;
 
 /// The shared writer's host over the engine's storage.
@@ -48,18 +49,20 @@ const METADATA_FAILS: usize = 3;
 /// Every metadata PUT finds another writer's version there (until healed).
 const METADATA_ALWAYS_LOSES: usize = 4;
 
+type StoreResult<T> = Result<T, StoreError>;
+
 impl Faults {
-    fn data_write(&self, uri: &str) -> WriteResult<()> {
+    fn data_write(&self, uri: &str) -> StoreResult<()> {
         let n = if uri.contains("/data/") { self.data_writes.fetch_add(1, Ordering::Relaxed) + 1 } else { 0 };
         if n > 0 && n == self.fail_data_write.load(Ordering::Relaxed) {
-            return Err(WriteError::Store(format!("injected failure writing {uri}")));
+            return Err(StoreError::Store(format!("injected failure writing {uri}")));
         }
         Ok(())
     }
 }
 
-fn err(e: &timelake::Error) -> WriteError {
-    WriteError::Store(e.to_string())
+fn err(e: &timelake::Error) -> StoreError {
+    StoreError::Store(e.to_string())
 }
 
 struct BufferedUpload<'a> {
@@ -70,12 +73,12 @@ struct BufferedUpload<'a> {
 }
 
 impl Upload for BufferedUpload<'_> {
-    fn put_part(&mut self, bytes: Vec<u8>) -> impl Future<Output = WriteResult<()>> {
+    fn put_part(&mut self, bytes: Vec<u8>) -> impl Future<Output = StoreResult<()>> {
         self.bytes.extend(bytes);
         std::future::ready(self.faults.data_write(&self.uri))
     }
 
-    async fn complete(self) -> WriteResult<()> {
+    async fn complete(self) -> StoreResult<()> {
         self.faults.open_uploads.fetch_sub(1, Ordering::Relaxed);
         self.storage.write(&self.uri, Bytes::from(self.bytes)).await.map_err(|e| err(&e))
     }
@@ -91,34 +94,34 @@ impl EngineHost {
     }
 }
 
-impl Host for &EngineHost {
+impl Store for &EngineHost {
     type Upload = BufferedUpload<'static>;
 
-    async fn get(&self, uri: &str) -> WriteResult<Option<Vec<u8>>> {
+    async fn get(&self, uri: &str) -> StoreResult<Option<Vec<u8>>> {
         Ok(self.storage.read_opt(uri).await.map_err(|e| err(&e))?.map(|b| b.to_vec()))
     }
 
-    async fn get_range(&self, uri: &str, start: u64, len: u64) -> WriteResult<Vec<u8>> {
+    async fn get_range(&self, uri: &str, start: u64, len: u64) -> StoreResult<Vec<u8>> {
         let bytes = self.storage.read(uri).await.map_err(|e| err(&e))?;
         let start = usize::try_from(start).unwrap().min(bytes.len());
         let end = start.saturating_add(usize::try_from(len).unwrap()).min(bytes.len());
         Ok(bytes[start..end].to_vec())
     }
 
-    async fn exists(&self, uri: &str) -> WriteResult<bool> {
+    async fn exists(&self, uri: &str) -> StoreResult<bool> {
         self.storage.exists(uri).await.map_err(|e| err(&e))
     }
 
-    async fn put(&self, uri: &str, bytes: Vec<u8>) -> WriteResult<()> {
+    async fn put(&self, uri: &str, bytes: Vec<u8>) -> StoreResult<()> {
         self.faults.data_write(uri)?;
         self.storage.write(uri, Bytes::from(bytes)).await.map_err(|e| err(&e))
     }
 
-    async fn put_if_absent(&self, uri: &str, bytes: Vec<u8>) -> WriteResult<bool> {
+    async fn put_if_absent(&self, uri: &str, bytes: Vec<u8>) -> StoreResult<bool> {
         let fault =
             if uri.ends_with(".metadata.json") { self.faults.metadata_put.swap(0, Ordering::Relaxed) } else { 0 };
         match fault {
-            METADATA_FAILS => return Err(WriteError::Store(format!("injected failure writing {uri}"))),
+            METADATA_FAILS => return Err(StoreError::Store(format!("injected failure writing {uri}"))),
             METADATA_ALWAYS_LOSES => {
                 self.faults.metadata_put.store(fault, Ordering::Relaxed);
                 return Ok(false);
@@ -128,19 +131,19 @@ impl Host for &EngineHost {
         let written = self.storage.write_if_absent(uri, Bytes::from(bytes)).await.map_err(|e| err(&e))?;
         match fault {
             METADATA_LANDS_THEN_LOSES => Ok(false),
-            METADATA_LANDS_THEN_FAILS => Err(WriteError::Store(format!("injected timeout writing {uri}"))),
+            METADATA_LANDS_THEN_FAILS => Err(StoreError::Store(format!("injected timeout writing {uri}"))),
             _ => Ok(written),
         }
     }
 
-    fn upload(&self, uri: &str) -> impl Future<Output = WriteResult<BufferedUpload<'static>>> {
+    fn upload(&self, uri: &str) -> impl Future<Output = StoreResult<BufferedUpload<'static>>> {
         let storage: &'static Storage = Box::leak(Box::new(self.storage.clone()));
         self.faults.open_uploads.fetch_add(1, Ordering::Relaxed);
         let faults = self.faults.clone();
         std::future::ready(Ok(BufferedUpload { storage, uri: uri.to_string(), bytes: vec![], faults }))
     }
 
-    async fn list(&self, prefix: &str) -> WriteResult<Vec<Listed>> {
+    async fn list(&self, prefix: &str) -> StoreResult<Vec<Listed>> {
         let dir = &prefix[..prefix.rfind('/').unwrap()];
         let listed = self.storage.list(dir).await.map_err(|e| err(&e))?;
         Ok(listed
@@ -150,23 +153,31 @@ impl Host for &EngineHost {
             .collect())
     }
 
-    async fn delete(&self, uris: &[String]) -> WriteResult<()> {
+    async fn delete(&self, uris: &[String]) -> StoreResult<()> {
         self.storage.delete_many(uris.to_vec()).await.map(drop).map_err(|e| err(&e))
     }
+}
 
-    fn now_ms(&self) -> i64 {
-        chrono::Utc::now().timestamp_millis()
+impl Clock for &EngineHost {
+    fn now(&self) -> std::time::SystemTime {
+        std::time::SystemTime::now()
     }
 
-    fn random(&self) -> u64 {
+    async fn sleep(&self, duration: std::time::Duration) {
+        tokio::time::sleep(duration).await;
+    }
+}
+
+impl Random for &EngineHost {
+    type Rng = SeededRng;
+
+    fn rng(&self) -> SeededRng {
         let s = self.seed.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
-        s ^ (s >> 31) ^ chrono::Utc::now().timestamp_nanos_opt().unwrap().unsigned_abs()
+        SeededRng::new(s ^ (s >> 31) ^ chrono::Utc::now().timestamp_nanos_opt().unwrap().unsigned_abs())
     }
+}
 
-    async fn sleep(&self, ms: u64) {
-        tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
-    }
-
+impl WriteLimits for &EngineHost {
     fn max_row_group_bytes(&self) -> Option<usize> {
         self.row_group_bytes
     }
@@ -570,7 +581,7 @@ async fn expiry_keeps_tagged_snapshots() {
 /// which would otherwise carry them over as data files.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_shared_writer_refuses_tables_with_delete_files() {
-    use timelake_format::iceberg::{Content, ManifestFile, read_manifest_list, write_manifest_list};
+    use timelake_format::iceberg::{ManifestContent, ManifestFile, read_manifest_list, write_manifest_list};
 
     let (dir, lake) = temp_lake();
     let t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
@@ -583,7 +594,7 @@ async fn the_shared_writer_refuses_tables_with_delete_files() {
     let mut manifests: Vec<ManifestFile> = read_manifest_list(&list).unwrap();
     let deletes = ManifestFile {
         path: format!("{}/metadata/d.avro", t.location()),
-        content: Content::Deletes,
+        content: ManifestContent::Deletes,
         ..manifests[0].clone()
     };
     manifests.push(deletes);

@@ -72,7 +72,8 @@ pub(crate) async fn write(table: &Table) -> Result<()> {
         return Ok(());
     };
     deleted.remove(&uri);
-    let files = table.files().await?.iter().map(LiveEntry::to_shared).collect::<Result<Vec<_>>>()?;
+    let chunk = table.contract().chunk;
+    let files = table.files().await?.iter().map(|e| e.to_shared(chunk)).collect::<Result<Vec<_>>>()?;
     let json = serde_json::to_string(table.metadata())?;
     let mut head = HeadBuilder::new(table.version(), codec.as_ref(), json, &files, contract.head_inline_bytes)?;
     if let Some(index) = table.last_value_index() {

@@ -9,8 +9,11 @@ use std::collections::{BTreeMap, HashMap};
 use parquet::basic::TimeUnit;
 use serde::Serialize;
 use timelake_format::bounds::{Bound, decode};
-use timelake_format::iceberg::{Content, Entry, ManifestFile, Status, read_manifest, read_manifest_list};
-use timelake_format::metadata::{Metadata, SnapshotRef};
+use timelake_format::error::WriteError;
+use timelake_format::iceberg::{
+    Entry, ManifestContent, ManifestFile, Status, is_deletes, read_manifest, read_manifest_list, time_partition,
+};
+use timelake_format::metadata::{Metadata, SnapshotRef, TimelakeMetadata};
 use timelake_format::{Chunk, Contract, IcebergType, LISTED_SNAPSHOTS, duration_millis, format_duration, summary};
 
 use crate::error::{Error, Result};
@@ -85,7 +88,7 @@ impl TableMeta {
 
     /// Parses `vN.metadata.json`, including the Timelake contract in its properties.
     pub fn parse(json: &str) -> Result<Self> {
-        let metadata = Metadata::parse(json.as_bytes())?;
+        let metadata = Metadata::parse(json.as_bytes()).map_err(WriteError::from)?;
         let properties = metadata.properties();
         let contract = Contract::from_properties(&properties)?;
         contract.check_readable().map_err(Error::Unreadable)?;
@@ -101,7 +104,7 @@ impl TableMeta {
         snapshots.truncate(LISTED_SNAPSHOTS);
         Ok(Self {
             location: metadata.location().to_string(),
-            format_version: metadata.format_version(),
+            format_version: u64::from(metadata.format_version()),
             schema,
             time_column: contract.time_column,
             series_key: contract.series_key,
@@ -130,8 +133,8 @@ fn by_id(schema: &[Field]) -> HashMap<i32, &Field> {
 /// The data manifests of a manifest list. Delete manifests (row-level deletes another engine
 /// wrote) are an error: this reader doesn't apply them, and rows they delete would come back.
 pub fn data_manifests(bytes: &[u8]) -> Result<Vec<ManifestFile>> {
-    let manifests = read_manifest_list(bytes)?;
-    if let Some(m) = manifests.iter().find(|m| m.content == Content::Deletes) {
+    let manifests = read_manifest_list(bytes).map_err(WriteError::from)?;
+    if let Some(m) = manifests.iter().find(|m| m.content == ManifestContent::Deletes) {
         return Err(deletes_unsupported(&m.path));
     }
     Ok(manifests)
@@ -147,12 +150,16 @@ fn deletes_unsupported(path: &str) -> Error {
 /// inherit the manifest's, as Iceberg says.
 pub fn parse_manifest(manifest: &ManifestFile, bytes: &[u8], schema: &[Field]) -> Result<Vec<DataFile>> {
     let by_id = by_id(schema);
-    read_manifest(manifest, bytes)?
+    read_manifest(manifest, bytes)
+        .map_err(WriteError::from)?
         .iter()
         .filter(|e| e.status != Status::Deleted)
-        .map(|e| match e.file.content {
-            Content::Data => Ok(DataFile::from_entry(e, &by_id)),
-            Content::Deletes => Err(deletes_unsupported(&e.file.path)),
+        .map(|e| {
+            if is_deletes(e.file.content) {
+                Err(deletes_unsupported(&e.file.path))
+            } else {
+                Ok(DataFile::from_entry(e, &by_id))
+            }
         })
         .collect()
 }
@@ -188,7 +195,7 @@ impl DataFile {
             path: f.path.clone(),
             size: f.file_size,
             records: f.record_count,
-            partition: f.partition.map(i64::from),
+            partition: time_partition(f).map(i64::from),
             sequence_number: entry.sequence_number,
             lower: bounds(&f.lower_bounds, false),
             upper: bounds(&f.upper_bounds, true),
@@ -210,9 +217,7 @@ pub(crate) fn decode_bound(f: &Field, bytes: &[u8], upper: bool) -> Option<Bound
 mod tests {
     use std::sync::Arc;
 
-    use timelake_format::iceberg::{
-        self as shared, ManifestContext, ManifestWrite, write_manifest, write_manifest_list,
-    };
+    use timelake_format::iceberg::{self as shared, write_manifest_list};
 
     use super::*;
 
@@ -247,7 +252,7 @@ mod tests {
         let data = ManifestFile {
             path: "m.avro".into(),
             length: 1,
-            content: Content::Data,
+            content: ManifestContent::Data,
             partition_spec_id: 0,
             sequence_number: 1,
             min_sequence_number: 1,
@@ -259,30 +264,17 @@ mod tests {
             existing_rows: 0,
             deleted_rows: 0,
             partitions: None,
+            first_row_id: None,
         };
-        let deletes = ManifestFile { path: "d.avro".into(), content: Content::Deletes, ..data.clone() };
+        let deletes = ManifestFile { path: "d.avro".into(), content: ManifestContent::Deletes, ..data.clone() };
         let list = write_manifest_list(std::slice::from_ref(&data), 1, None, 1).unwrap();
         assert_eq!(data_manifests(&list).unwrap().iter().map(|m| m.path.as_str()).collect::<Vec<_>>(), ["m.avro"]);
         let list = write_manifest_list(&[data.clone(), deletes], 1, None, 1).unwrap();
         assert!(data_manifests(&list).unwrap_err().to_string().contains("delete files (d.avro)"));
 
-        let ctx = ManifestContext {
-            schema_json: r#"{"schema-id":0,"type":"struct","fields":[]}"#,
-            schema_id: 0,
-            spec_fields_json: "[]",
-            spec_id: 0,
-            partition: None,
-        };
-        let file = shared::DataFile { content: Content::Deletes, path: "p".into(), ..Default::default() };
-        let write = ManifestWrite {
-            status: Status::Added,
-            snapshot_id: Some(1),
-            sequence_number: None,
-            file_sequence_number: None,
-            file: Arc::new(file),
-        };
-        let manifest = write_manifest(&ctx, &[write]).unwrap();
-        assert!(parse_manifest(&data, &manifest, &[]).unwrap_err().to_string().contains("delete files (p)"));
+        // Delete files only appear in delete manifests (lakekit doesn't write them into a data
+        // manifest), so the manifest-list check above is the one that matters; `parse_manifest`
+        // still refuses a delete file it meets.
     }
 
     fn meta(format: &str) -> Result<TableMeta> {

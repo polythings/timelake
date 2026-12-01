@@ -23,12 +23,12 @@ use crate::bounds::{self, Bound};
 use crate::commit::{Change, MAX_ATTEMPTS, backoff_millis, commit, put_metadata};
 use crate::error::{WriteError, WriteResult};
 use crate::footer;
-use crate::host::Host;
-use crate::iceberg::{DataFile, Entry, read_manifest, read_manifest_list};
+use crate::iceberg::{DataFile, Entry, read_manifest, read_manifest_list, time_partition};
 use crate::layout::{hint_uri, metadata_prefix, metadata_uri};
 use crate::merge::{Merge, MergeOptions, Step};
-use crate::metadata::SnapshotRef;
+use crate::metadata::{SnapshotRef, TimelakeMetadata};
 use crate::rows::{align_batch, stable_sort};
+use crate::store::Host;
 use crate::table::TableState;
 
 mod plan;
@@ -71,7 +71,7 @@ pub async fn maintain<H: Host>(
 async fn retention<H: Host>(host: &H, mut table: TableState, report: &mut MaintainReport) -> WriteResult<TableState> {
     let now_micros = host.now_ms().saturating_mul(1000);
     let files = table.live_files(host).await?.to_vec();
-    let Some(plan) = retention_plan(&table.contract, now_micros, files.iter().map(|e| e.file.partition)) else {
+    let Some(plan) = retention_plan(&table.contract, now_micros, files.iter().map(|e| time_partition(&e.file))) else {
         return Ok(table);
     };
     if plan.files.is_empty() {
@@ -175,7 +175,7 @@ fn plan_file(e: &Entry, time_id: Option<i32>) -> PlanFile<'_> {
         });
     PlanFile {
         path: &e.file.path,
-        partition: e.file.partition,
+        partition: time_partition(&e.file),
         size: e.file.file_size,
         sequence_number: e.sequence_number,
         sort_order_id: e.file.sort_order_id,
@@ -453,7 +453,7 @@ async fn expire<H: Host>(host: &H, table: TableState, report: &mut MaintainRepor
     // Built again on the newer version when another writer publishes first, as a commit is.
     for attempt in 1..=MAX_ATTEMPTS {
         if attempt > 1 {
-            host.sleep(backoff_millis(attempt, host.random())).await;
+            host.sleep_ms(backoff_millis(attempt, host.random_u64())).await;
             table = TableState::load(host, &table.location).await?;
         }
         let (expired_table, expired, kept) = match publish_expiry(host, &table).await? {

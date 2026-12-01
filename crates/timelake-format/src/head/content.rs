@@ -26,8 +26,10 @@ use arrow_schema::{DataType, Field, Schema, SchemaRef};
 
 use super::section::{COLUMNS, FILES, FOOTERS, LAST_VALUES, METADATA};
 use super::{HeadCodec, HeadDoc, Header, LAYOUT, LAYOUT_KEY, Result, encode};
-use crate::FormatError;
-use crate::iceberg::{DataFile, Entry, Status};
+use crate::iceberg::{DataFile, Entry, Status, time_partition};
+use crate::metadata::{Metadata, TimelakeMetadata};
+use crate::{Chunk, FormatError};
+use lakekit_iceberg::Datum;
 
 fn files_schema() -> SchemaRef {
     Arc::new(Schema::new(vec![
@@ -148,7 +150,7 @@ impl<'a> HeadBuilder<'a> {
 /// The order footers go into a head: files of the newest partitions first.
 pub fn footer_order(files: &[Entry]) -> Vec<&Entry> {
     let mut files: Vec<&Entry> = files.iter().collect();
-    files.sort_by_key(|e| std::cmp::Reverse((e.file.partition, e.file.path.as_str())));
+    files.sort_by_key(|e| std::cmp::Reverse((time_partition(&e.file), e.file.path.as_str())));
     files
 }
 
@@ -158,7 +160,7 @@ fn encode_files(files: &[Entry]) -> Result<RecordBatch> {
         Arc::new(StringArray::from_iter_values(df().map(|f| f.path.as_str()))),
         Arc::new(UInt64Array::from_iter_values(df().map(|f| f.file_size))),
         Arc::new(UInt64Array::from_iter_values(df().map(|f| f.record_count))),
-        Arc::new(df().map(|f| f.partition).collect::<Int32Array>()),
+        Arc::new(df().map(time_partition).collect::<Int32Array>()),
         Arc::new(df().map(|f| f.sort_order_id).collect::<Int32Array>()),
         Arc::new(ListArray::from_iter_primitive::<Int64Type, _, _>(
             df().map(|f| f.split_offsets.as_ref().map(|o| o.iter().copied().map(Some).collect::<Vec<_>>())),
@@ -249,17 +251,23 @@ impl Contents {
             }
             None => vec![],
         };
+        let metadata_json = json.value(0).to_string();
+        // The time partition's type (a day is a `date`), from the table's partition spec.
+        let chunk = Metadata::parse(metadata_json.as_bytes())
+            .ok()
+            .and_then(|m| m.partition_field().ok().flatten())
+            .map(|p| p.chunk);
         Ok(Self {
             version: header.version,
-            metadata_json: json.value(0).to_string(),
-            files: decode_files(&doc)?,
+            files: decode_files(&doc, chunk)?,
+            metadata_json,
             last_values: doc.sections.remove(LAST_VALUES),
             footers,
         })
     }
 }
 
-fn decode_files(doc: &HeadDoc) -> Result<Vec<Entry>> {
+fn decode_files(doc: &HeadDoc, chunk: Option<Chunk>) -> Result<Vec<Entry>> {
     let files = section(doc, FILES)?;
     let mut stats: Vec<DataFile> = (0..files.num_rows()).map(|_| DataFile::default()).collect();
     let columns = section(doc, COLUMNS)?;
@@ -309,7 +317,11 @@ fn decode_files(doc: &HeadDoc) -> Result<Vec<Entry>> {
             f.path = path.value(i).to_string();
             f.file_size = size.value(i);
             f.record_count = records.value(i);
-            f.partition = partition.is_valid(i).then(|| partition.value(i));
+            f.partition = match (partition.is_valid(i).then(|| partition.value(i)), chunk) {
+                (None, None) => vec![],
+                (v, Some(Chunk::Day)) => vec![v.map(Datum::Date)],
+                (v, _) => vec![v.map(Datum::Int)],
+            };
             f.sort_order_id = sort_order_id.is_valid(i).then(|| sort_order_id.value(i));
             if let Some(offsets) = split_offsets.filter(|s| s.is_valid(i)) {
                 let offsets = offsets.value(i);
@@ -356,7 +368,7 @@ mod tests {
             file_sequence_number: 4,
             file: Arc::new(DataFile {
                 path: path.into(),
-                partition,
+                partition: partition.map_or_default(|p| vec![Some(Datum::Int(p))]),
                 record_count: 10,
                 file_size: 100,
                 column_sizes: BTreeMap::from([(1, 40)]),

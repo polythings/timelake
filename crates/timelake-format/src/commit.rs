@@ -19,14 +19,15 @@ use std::time::Duration;
 use arrow_array::RecordBatch;
 
 use crate::error::{WriteError, WriteResult};
-use crate::host::{Host, uuid_v4};
 use crate::iceberg::{
-    DataFile, Entry, ManifestContext, ManifestFile, ManifestWrite, Status, write_manifest_file, write_manifest_list,
+    DataFile, Entry, ManifestContext, ManifestFile, ManifestWrite, Status, manifest_file, write_manifest,
+    write_manifest_list,
 };
 use crate::layout::{hint_uri, last_value_index_uri, manifest_list_uri, manifest_uri, metadata_uri};
 use crate::lvi;
-use crate::metadata::NewSnapshot;
+use crate::metadata::{NewSnapshot, TimelakeMetadata};
 use crate::rows::merge_latest;
+use crate::store::{Host, uuid_v4};
 use crate::summary;
 use crate::table::TableState;
 
@@ -385,7 +386,7 @@ pub async fn commit<H: Host, S: BuildHasher>(
     let mut base = base;
     for attempt in 1..=MAX_ATTEMPTS {
         if attempt > 1 {
-            host.sleep(backoff_millis(attempt, host.random())).await;
+            host.sleep_ms(backoff_millis(attempt, host.random_u64())).await;
             base = TableState::load(host, &base.location).await?;
         }
         if let Some(id) = change.batch_id(props)
@@ -436,7 +437,7 @@ async fn attempt_commit<H: Host, S: BuildHasher>(
     props: &HashMap<String, String, S>,
 ) -> WriteResult<Option<(TableState, i64)>> {
     let snapshot_id = loop {
-        let id = i64::try_from(host.random() >> 1).unwrap_or(1).max(1);
+        let id = i64::try_from(host.random_u64() >> 1).unwrap_or(1).max(1);
         if !base.metadata.has_snapshot(id) {
             break id;
         }
@@ -455,13 +456,15 @@ async fn attempt_commit<H: Host, S: BuildHasher>(
         let added = FileTotals::of(change.added().iter().map(|f| (f.record_count, f.file_size)));
         let removed = FileTotals::of(change.removed().iter().map(|e| (e.file.record_count, e.file.file_size)));
         let summary = snapshot_summary(props, &base.metadata.summary(), index.location.as_deref(), added, removed);
-        let now = host.now_ms();
+        // Snapshot and metadata logs must stay in time order, so a writer whose clock is behind the
+        // last one's dates its commit at the table's last update.
+        let now = host.now_ms().max(base.metadata.last_updated_ms());
         let snapshot = NewSnapshot {
             snapshot_id,
             sequence_number,
             timestamp_ms: now,
             manifest_list: list_uri,
-            operation: change.operation(),
+            operation: change.operation().as_str().into(),
             summary,
         };
         let previous = metadata_uri(&base.location, base.version);
@@ -521,19 +524,20 @@ async fn write_manifests<H: Host>(
 ) -> WriteResult<Vec<ManifestFile>> {
     let metadata = &base.metadata;
     let schema_json = metadata.schema_json()?.to_string();
-    let (spec_id, spec_fields) = metadata.partition_spec()?;
+    let (spec_id, spec_fields) = metadata.partition_spec_json()?;
     let spec_fields_json = spec_fields.to_string();
-    let partition = metadata.partition_field()?;
+    let partition_type = metadata.partition_type()?;
     let ctx = ManifestContext {
         schema_json: &schema_json,
         schema_id: metadata.schema_id(),
         spec_fields_json: &spec_fields_json,
         spec_id,
-        partition: partition.as_ref(),
+        partition_type: &partition_type,
     };
     let mut write = |kind: &str, entries: &[ManifestWrite]| -> WriteResult<ManifestFile> {
         let uri = manifest_uri(&base.location, uuid_v4(host), kind);
-        let (mf, bytes) = write_manifest_file(&ctx, &uri, snapshot_id, entries)?;
+        let bytes = write_manifest(&ctx, entries)?;
+        let mf = manifest_file(&uri, &bytes, spec_id, snapshot_id, entries, &partition_type);
         uploads.push((uri, bytes));
         Ok(mf)
     };

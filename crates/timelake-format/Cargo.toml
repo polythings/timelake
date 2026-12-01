@@ -14,7 +14,8 @@ categories = ["database-implementations"]
 # The head object's container and codecs (Arrow IPC and JSON), for the engine and the WASM reader.
 head = ["dep:arrow-array", "dep:arrow-ipc", "dep:arrow-json", "dep:arrow-schema", "dep:arrow-select"]
 # Writing tables without I/O of its own, shared by the engine and the WASM writer: rows, Parquet files with their
-# Iceberg statistics, manifests and metadata, appends and commits over a `Host`, and the streaming merge of compaction.
+# Iceberg statistics, manifests and metadata (through lakekit), appends and commits over a store, a clock and random
+# numbers, and the streaming merge of compaction.
 write = [
     "dep:arrow-arith",
     "dep:arrow-array",
@@ -24,7 +25,11 @@ write = [
     "dep:arrow-schema",
     "dep:arrow-select",
     "dep:parquet",
-    "dep:apache-avro",
+    "dep:lakekit-core",
+    "dep:lakekit-iceberg",
+    "dep:loko-store",
+    "dep:loko-clock",
+    "dep:loko-random",
     "dep:bytes",
     "dep:futures-util",
     "head",
@@ -33,7 +38,11 @@ write = [
 [dependencies]
 bytes = { version = "1", optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["alloc"], optional = true }
-apache-avro = { version = "0.21", default-features = false, optional = true }
+lakekit-core = { workspace = true, optional = true }
+lakekit-iceberg = { workspace = true, features = ["write", "arrow", "parquet-stats"], optional = true }
+loko-store = { workspace = true, optional = true }
+loko-clock = { workspace = true, optional = true }
+loko-random = { workspace = true, optional = true }
 chrono = { version = "0.4", default-features = false, features = ["alloc"] }
 arrow-arith = { version = "59.3", optional = true }
 arrow-array = { version = "59.3", optional = true }
