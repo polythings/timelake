@@ -118,12 +118,6 @@ impl TableState {
         Ok(self.files.as_deref().unwrap_or_default())
     }
 
-    /// The table as lakekit commits to it.
-    pub fn table(&self) -> lakekit_iceberg::Table {
-        let table = lakekit_iceberg::Table::new(self.location.clone(), self.version, self.metadata.clone());
-        lakekit_iceberg::Table { files: self.files.clone(), ..table }
-    }
-
     /// The last-value index location recorded in the current snapshot.
     pub fn last_value_index(&self) -> Option<String> {
         self.metadata.summary().get(summary::LAST_VALUE_INDEX).cloned()

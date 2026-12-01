@@ -942,7 +942,7 @@ function __wbg_get_imports() {
             return ret;
         },
         __wbindgen_generic_0000000000000001: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 1274, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 1409, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen_8ff61dac4ed3c4c3___convert__closures_____invoke___wasm_bindgen_8ff61dac4ed3c4c3___JsValue__core_6a51abefd5362b2___result__Result_____wasm_bindgen_8ff61dac4ed3c4c3___JsError___true_);
             return ret;
         },

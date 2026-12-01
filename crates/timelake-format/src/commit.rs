@@ -1,35 +1,35 @@
-//! Commits (spec 2). The protocol is defined here without I/O: what a change records in the
-//! snapshot summary, what happens to the last-value index, which manifests are carried over or
-//! rewritten, how a conditional metadata PUT is judged, and how long a writer waits between
-//! attempts. The engine (`timelake::commit`, with iceberg-rust's types) does its own I/O around it.
+//! Commits (spec 2). The protocol both writers follow is defined here once, without I/O: what a
+//! change records in the snapshot summary, what happens to the last-value index, which manifests
+//! are carried over or rewritten, how a conditional metadata PUT is judged, and how long a writer
+//! waits between attempts. The engine (`timelake::commit`, with iceberg-rust's types) and
+//! [`commit`] below (over a [`Host`]) each do their own I/O around it.
 //!
-//! [`commit`] below, for the shared write path, is lakekit's commit (`lakekit_iceberg::commit`),
-//! which follows the same protocol, with Timelake's parts as hooks: the last-value index, batch
-//! ids, and what a rollup reflects. It uploads every file of a snapshot (manifests, manifest list,
-//! last-value index) at once, then writes `vN+1.metadata.json` only if absent. When another writer
-//! got there first, it loads the table again (from the head when it is current) and tries on top of
-//! it. It writes the version hint after the commit and waits for it (the engine writes it in the
-//! background); a failure there is ignored, as readers don't rely on it.
+//! [`commit`] uploads every file of a snapshot (manifests, manifest list, last-value index) at
+//! once, then writes `vN+1.metadata.json` only if absent. When another writer got there first, it
+//! loads the table again and tries on top of it. It writes the version hint after the commit and
+//! waits for it (the engine writes it in the background); a failure there is ignored, as readers
+//! don't rely on it.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::hash::BuildHasher;
+use std::sync::Arc;
 use std::time::Duration;
 
 use arrow_array::RecordBatch;
-use lakekit_iceberg::{CommitHooks, CommitOptions, Extra, Table};
 
 use crate::error::{WriteError, WriteResult};
-use crate::iceberg::{DataFile, Entry, Status};
-use crate::layout::last_value_index_uri;
+use crate::iceberg::{
+    DataFile, Entry, ManifestContext, ManifestFile, ManifestWrite, Status, manifest_file, write_manifest,
+    write_manifest_list,
+};
+use crate::layout::{hint_uri, last_value_index_uri, manifest_list_uri, manifest_uri, metadata_uri};
 use crate::lvi;
-use crate::metadata::TimelakeMetadata;
+use crate::metadata::{NewSnapshot, TimelakeMetadata};
 use crate::rows::merge_latest;
-use crate::store::{Clock, Host, Random, Services, Store, uuid_v4};
+use crate::store::{Host, uuid_v4};
 use crate::summary;
 use crate::table::TableState;
-
-pub(crate) use lakekit_iceberg::commit::put_metadata;
 
 /// Above this many manifests, an append merges the existing ones into one, keeping scan planning
 /// to a handful of reads no matter how many commits a table has seen.
@@ -371,8 +371,7 @@ pub struct CommitInfo {
     pub duplicate: bool,
 }
 
-// The shared write path's commit: lakekit's (`lakekit_iceberg::commit`, the same protocol), with
-// Timelake's parts as hooks.
+// The shared write path's commit.
 
 /// Commits `change` on top of the newest version, retrying on conflicts. `props` go into the
 /// snapshot summary.
@@ -383,140 +382,243 @@ pub async fn commit<H: Host, S: BuildHasher>(
     props: &HashMap<String, String, S>,
 ) -> WriteResult<(TableState, CommitInfo)> {
     let started = host.now_ms();
-    let table = base.table();
-    let mut hooks = TimelakeHooks { state: base, change, props, index: NewIndex::Kept };
-    let options = CommitOptions {
-        max_attempts: u64::try_from(MAX_ATTEMPTS).unwrap_or(u64::MAX),
-        backoff_ms: BACKOFF_MILLIS,
-        merge_manifests_at: MERGE_MANIFESTS_AT,
-        write_version_hint: true,
-    };
-    let (table, info) =
-        lakekit_iceberg::commit(host.services(), table, &iceberg_change(change), props, &options, &mut hooks).await?;
-    let elapsed = u64::try_from(host.now_ms().saturating_sub(started)).unwrap_or(0);
-    let info = CommitInfo {
-        snapshot_id: info.snapshot_id,
-        version: info.version,
-        attempts: usize::try_from(info.attempts).unwrap_or(usize::MAX),
-        duration: Duration::from_millis(elapsed),
-        duplicate: info.skipped,
-    };
-    let base = hooks.state;
-    if info.duplicate {
-        return Ok((base, info));
-    }
-    let mut next = TableState::from_metadata(&table.location, table.version, table.metadata)?;
-    next.files = table.files;
-    next.last_values = match hooks.index {
-        NewIndex::Written(batch) => Some(batch),
-        NewIndex::Kept => base.last_values,
-        NewIndex::Dropped => None,
-    };
-    let live: HashSet<&str> = next.files.iter().flatten().map(|e| e.file.path.as_str()).collect();
-    next.footers = base.footers;
-    next.footers.retain(|path, _| live.contains(path.as_str()));
-    Ok((next, info))
-}
-
-/// `change` as lakekit commits it: setting the last-value index changes no files.
-fn iceberg_change(change: &Change<DataFile, Entry>) -> lakekit_iceberg::Change {
-    match change {
-        Change::Append { files, .. } => lakekit_iceberg::Change::Append { files: files.clone() },
-        Change::Replace { removed, added, sequence_numbers } => lakekit_iceberg::Change::Replace {
-            removed: removed.clone(),
-            added: added.clone(),
-            sequence_numbers: sequence_numbers.clone(),
-        },
-        Change::Delete { removed, .. } => lakekit_iceberg::Change::Delete { removed: removed.clone() },
-        Change::Index { .. } => {
-            lakekit_iceberg::Change::Replace { removed: vec![], added: vec![], sequence_numbers: vec![] }
+    let elapsed = || Duration::from_millis(u64::try_from(host.now_ms().saturating_sub(started)).unwrap_or(0));
+    let mut base = base;
+    for attempt in 1..=MAX_ATTEMPTS {
+        if attempt > 1 {
+            host.sleep_ms(backoff_millis(attempt, host.random_u64())).await;
+            base = TableState::load(host, &base.location).await?;
+        }
+        if let Some(id) = change.batch_id(props)
+            && base.metadata.history_has_batch(id)
+        {
+            let info = CommitInfo {
+                snapshot_id: base.metadata.current_snapshot_id().unwrap_or_default(),
+                version: base.version,
+                attempts: attempt,
+                duration: elapsed(),
+                duplicate: true,
+            };
+            return Ok((base, info));
+        }
+        if let Some((table, snapshot_id)) = attempt_commit(host, &mut base, change, props).await? {
+            let info = CommitInfo {
+                snapshot_id,
+                version: table.version,
+                attempts: attempt,
+                duration: elapsed(),
+                duplicate: false,
+            };
+            return Ok((table, info));
         }
     }
+    Err(WriteError::Conflict(format!("{}: gave up after {MAX_ATTEMPTS} attempts", base.location)))
 }
 
-/// What a commit did with the last-value index.
-enum NewIndex {
-    /// Recorded the base snapshot's, if it had one.
-    Kept,
-    /// Recorded none.
-    Dropped,
-    /// Wrote these rows.
-    Written(RecordBatch),
+/// Writes table metadata `bytes` at `uri` unless a version is there; `false` if another writer's
+/// is. An outcome that can't be told ([`read_back`]) is [`WriteError::CommitUnknown`].
+pub(crate) async fn put_metadata<H: Host>(host: &H, uri: &str, bytes: Vec<u8>) -> WriteResult<bool> {
+    let put = match host.put_if_absent(uri, bytes.clone()).await {
+        Ok(true) => return Ok(true),
+        put => put.err(),
+    };
+    let found = host.get(uri).await;
+    read_back(put.as_ref(), found.as_ref().map(Option::as_deref), &bytes)
+        .map_err(|e| WriteError::CommitUnknown(format!("{uri}: {e}")))
 }
 
-/// Timelake's part in a commit: the table as Timelake loads it (from the head when it is current),
-/// batch ids, the last-value index, and what a rollup reflects.
-struct TimelakeHooks<'a, P> {
-    /// The table the current attempt builds on.
-    state: TableState,
-    change: &'a Change<DataFile, Entry>,
-    props: &'a HashMap<String, String, P>,
-    /// What the current attempt does with the last-value index.
-    index: NewIndex,
-}
-
-impl<St: Store, C: Clock, R: Random, P: BuildHasher> CommitHooks<St, C, R> for TimelakeHooks<'_, P> {
-    type Error = WriteError;
-
-    async fn reload(&mut self, services: Services<'_, St, C, R>, location: &str) -> WriteResult<Table> {
-        self.state = TableState::load(services.store, location).await?;
-        Ok(self.state.table())
-    }
-
-    fn skip(&mut self, base: &Table) -> bool {
-        self.change.batch_id(self.props).is_some_and(|id| base.metadata.history_has_batch(id))
-    }
-
-    async fn extra(&mut self, services: Services<'_, St, C, R>, _: &Table, snapshot_id: i64) -> WriteResult<Extra> {
-        // A table with delete files is refused ([`TableState::manifests`]). Files known from a
-        // current head or an earlier commit were checked when they were read.
-        if self.state.files.is_none() {
-            self.state.manifests(services.store).await?;
+/// One attempt: writes the snapshot's files and publishes it. `None` if another writer committed
+/// this version first (this attempt's files are deleted). With an unknown outcome
+/// ([`put_metadata`]), nothing is deleted.
+async fn attempt_commit<H: Host, S: BuildHasher>(
+    host: &H,
+    base: &mut TableState,
+    change: &Change<DataFile, Entry>,
+    props: &HashMap<String, String, S>,
+) -> WriteResult<Option<(TableState, i64)>> {
+    let snapshot_id = loop {
+        let id = i64::try_from(host.random_u64() >> 1).unwrap_or(1).max(1);
+        if !base.metadata.has_snapshot(id) {
+            break id;
         }
-        let mut extra = Extra::default();
-        let base_summary = self.state.metadata.summary();
-        // What a rollup reflects stays recorded until a refresh records something newer.
-        for key in [summary::ROLLUP_SOURCE_SNAPSHOT, summary::ROLLUP_SOURCE_SEQUENCE] {
-            if let (false, Some(v)) = (self.props.contains_key(key), base_summary.get(key)) {
-                extra.summary.insert(key.into(), v.clone());
-            }
-        }
-        let state = &mut self.state;
-        let time_column = state.contract.time_column.clone();
-        let index = match self.change.index_action(&base_summary, time_column.is_some()) {
-            IndexAction::Keep => None,
-            IndexAction::Drop => {
-                self.index = NewIndex::Dropped;
-                return Ok(extra);
-            }
-            IndexAction::Extend(latest) => {
-                let mut parts: Vec<RecordBatch> = state.last_values(services.store).await?.into_iter().collect();
-                parts.push(latest.clone());
-                Some(merge_latest(&state.schema, &state.contract, &parts)?)
-            }
-            IndexAction::Trim(cutoff) => match (state.last_values(services.store).await?, &time_column) {
-                (Some(index), Some(time)) => Some(Some(lvi::retain_since(&index, time, cutoff)?)),
-                _ => None,
-            },
-            IndexAction::Set(latest) => Some(Some(latest.clone())),
+    };
+    let sequence_number = base.metadata.next_sequence_number();
+    let mut uploads: Vec<(String, Vec<u8>)> = vec![];
+    let result = async {
+        let manifests = write_manifests(host, base, change, snapshot_id, &mut uploads).await?;
+        let index = new_index(host, base, change, snapshot_id, &mut uploads).await?;
+        let list_uri = manifest_list_uri(&base.location, snapshot_id, uuid_v4(host));
+        let list = write_manifest_list(&manifests, snapshot_id, base.metadata.current_snapshot_id(), sequence_number)?;
+        uploads.push((list_uri.clone(), list));
+        let puts = uploads.iter().map(|(uri, bytes)| host.put(uri, bytes.clone()));
+        futures_util::future::try_join_all(puts).await?;
+
+        let added = FileTotals::of(change.added().iter().map(|f| (f.record_count, f.file_size)));
+        let removed = FileTotals::of(change.removed().iter().map(|e| (e.file.record_count, e.file.file_size)));
+        let summary = snapshot_summary(props, &base.metadata.summary(), index.location.as_deref(), added, removed);
+        // Snapshot and metadata logs must stay in time order, so a writer whose clock is behind the
+        // last one's dates its commit at the table's last update.
+        let now = host.now_ms().max(base.metadata.last_updated_ms());
+        let snapshot = NewSnapshot {
+            snapshot_id,
+            sequence_number,
+            timestamp_ms: now,
+            manifest_list: list_uri,
+            operation: change.operation().as_str().into(),
+            summary,
         };
-        match index {
-            None => {
-                self.index = NewIndex::Kept;
-                if let Some(location) = state.last_value_index() {
-                    extra.summary.insert(summary::LAST_VALUE_INDEX.into(), location);
-                }
-            }
-            Some(None) => self.index = NewIndex::Dropped,
-            Some(Some(index)) => {
-                let uri = last_value_index_uri(&state.location, snapshot_id, uuid_v4(services.random));
-                extra.files.push((uri.clone(), lvi::encode(&index)?));
-                extra.summary.insert(summary::LAST_VALUE_INDEX.into(), uri);
-                self.index = NewIndex::Written(index);
-            }
-        }
-        Ok(extra)
+        let previous = metadata_uri(&base.location, base.version);
+        let metadata = base.metadata.with_snapshot(&snapshot, &previous, now)?;
+        // Loaded first: metadata this Timelake can't load is never committed.
+        let next = TableState::from_metadata(&base.location, base.version + 1, metadata)?;
+        let uri = metadata_uri(&base.location, next.version);
+        let ours = put_metadata(host, &uri, next.metadata.to_json().into_bytes()).await?;
+        Ok::<_, WriteError>(ours.then_some((next, index)))
     }
+    .await;
+    let Ok(Some((mut table, index))) = result else {
+        if !matches!(result, Err(WriteError::CommitUnknown(_))) {
+            let written: Vec<String> = uploads.into_iter().map(|(uri, _)| uri).collect();
+            let _ = host.delete(&written).await;
+        }
+        return result.map(|_| None);
+    };
+
+    table.files = base.files.as_ref().map(|files| {
+        let removed: HashSet<&str> = change.removed().iter().map(|e| e.file.path.as_str()).collect();
+        let mut next: Vec<Entry> = change
+            .added()
+            .iter()
+            .enumerate()
+            .map(|(i, f)| Entry {
+                status: Status::Added,
+                snapshot_id,
+                sequence_number: change.data_sequence(i).unwrap_or(sequence_number),
+                file_sequence_number: sequence_number,
+                file: Arc::new(f.clone()),
+            })
+            .collect();
+        next.extend(files.iter().filter(|e| !removed.contains(e.file.path.as_str())).cloned());
+        next
+    });
+    table.last_values = match index {
+        NewIndex { written: Some(batch), .. } => Some(batch),
+        NewIndex { location: Some(_), .. } => base.last_values.clone(),
+        NewIndex { location: None, .. } => None,
+    };
+    let live: HashSet<&str> = table.files.iter().flatten().map(|e| e.file.path.as_str()).collect();
+    table.footers = base.footers.clone();
+    table.footers.retain(|path, _| live.contains(path.as_str()));
+    let _ = host.put(&hint_uri(&table.location), table.version.to_string().into_bytes()).await;
+    Ok(Some((table, snapshot_id)))
+}
+
+/// Writes a manifest of the added files, then carries the base snapshot's manifests over or
+/// rewrites them, as [`manifest_plan`] says.
+async fn write_manifests<H: Host>(
+    host: &H,
+    base: &TableState,
+    change: &Change<DataFile, Entry>,
+    snapshot_id: i64,
+    uploads: &mut Vec<(String, Vec<u8>)>,
+) -> WriteResult<Vec<ManifestFile>> {
+    let metadata = &base.metadata;
+    let schema_json = metadata.schema_json()?.to_string();
+    let (spec_id, spec_fields) = metadata.partition_spec_json()?;
+    let spec_fields_json = spec_fields.to_string();
+    let partition_type = metadata.partition_type()?;
+    let ctx = ManifestContext {
+        schema_json: &schema_json,
+        schema_id: metadata.schema_id(),
+        spec_fields_json: &spec_fields_json,
+        spec_id,
+        partition_type: &partition_type,
+    };
+    let mut write = |kind: &str, entries: &[ManifestWrite]| -> WriteResult<ManifestFile> {
+        let uri = manifest_uri(&base.location, uuid_v4(host), kind);
+        let bytes = write_manifest(&ctx, entries)?;
+        let mf = manifest_file(&uri, &bytes, spec_id, snapshot_id, entries, &partition_type);
+        uploads.push((uri, bytes));
+        Ok(mf)
+    };
+    let mut new = vec![];
+    let added = change.added();
+    if !added.is_empty() {
+        let entries: Vec<ManifestWrite> = added
+            .iter()
+            .enumerate()
+            .map(|(i, f)| ManifestWrite {
+                status: Status::Added,
+                snapshot_id: Some(snapshot_id),
+                sequence_number: change.data_sequence(i),
+                file_sequence_number: None,
+                file: Arc::new(f.clone()),
+            })
+            .collect();
+        new.push(write("added", &entries)?);
+    }
+
+    let current = base.manifests(host).await?;
+    let removed: HashSet<&str> = change.removed().iter().map(|e| e.file.path.as_str()).collect();
+    let ManifestPlan::Rewrite { merge } = manifest_plan(removed.len(), current.len(), new.len()) else {
+        new.extend(current);
+        return Ok(new);
+    };
+    let loaded = futures_util::future::try_join_all(current.iter().map(|m| TableState::manifest(host, m))).await?;
+    let rewritten = rewrite_manifests(loaded.iter().map(Vec::as_slice), &removed, merge)
+        .map_err(|e| WriteError::Conflict(format!("{}: {e}", base.location)))?;
+    let entry = |e: &Entry, status: Status, snapshot: i64| ManifestWrite {
+        status,
+        snapshot_id: Some(snapshot),
+        sequence_number: Some(e.sequence_number),
+        file_sequence_number: Some(e.file_sequence_number),
+        file: Arc::clone(&e.file),
+    };
+    if !rewritten.kept.is_empty() {
+        let kept: Vec<_> = rewritten.kept.iter().map(|e| entry(e, Status::Existing, e.snapshot_id)).collect();
+        new.push(write("merged", &kept)?);
+    }
+    if !rewritten.removed.is_empty() {
+        let deleted: Vec<_> = rewritten.removed.iter().map(|e| entry(e, Status::Deleted, snapshot_id)).collect();
+        new.push(write("deleted", &deleted)?);
+    }
+    new.extend(rewritten.carried.iter().map(|&i| current[i].clone()));
+    Ok(new)
+}
+
+/// The new snapshot's last-value index: where it is, and its rows if this commit wrote it.
+struct NewIndex {
+    location: Option<String>,
+    written: Option<RecordBatch>,
+}
+
+/// The last-value index of the new snapshot, as [`Change::index_action`] says.
+async fn new_index<H: Host>(
+    host: &H,
+    base: &mut TableState,
+    change: &Change<DataFile, Entry>,
+    snapshot_id: i64,
+    uploads: &mut Vec<(String, Vec<u8>)>,
+) -> WriteResult<NewIndex> {
+    let time_column = base.contract.time_column.clone();
+    let index = match change.index_action(&base.metadata.summary(), time_column.is_some()) {
+        IndexAction::Keep => return Ok(NewIndex { location: base.last_value_index(), written: None }),
+        IndexAction::Drop => None,
+        IndexAction::Extend(latest) => {
+            let mut parts: Vec<RecordBatch> = base.last_values(host).await?.into_iter().collect();
+            parts.push(latest.clone());
+            merge_latest(&base.schema, &base.contract, &parts)?
+        }
+        IndexAction::Trim(cutoff) => match (base.last_values(host).await?, &time_column) {
+            (Some(index), Some(time)) => Some(lvi::retain_since(&index, time, cutoff)?),
+            _ => return Ok(NewIndex { location: base.last_value_index(), written: None }),
+        },
+        IndexAction::Set(latest) => Some(latest.clone()),
+    };
+    let Some(index) = index else { return Ok(NewIndex { location: None, written: None }) };
+    let uri = last_value_index_uri(&base.location, snapshot_id, uuid_v4(host));
+    uploads.push((uri.clone(), lvi::encode(&index)?));
+    Ok(NewIndex { location: Some(uri), written: Some(index) })
 }
 
 #[cfg(test)]
@@ -543,7 +645,7 @@ mod tests {
     }
 
     fn batch() -> RecordBatch {
-        RecordBatch::new_empty(std::sync::Arc::new(arrow_schema::Schema::empty()))
+        RecordBatch::new_empty(Arc::new(arrow_schema::Schema::empty()))
     }
 
     #[test]

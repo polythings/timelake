@@ -7,8 +7,7 @@
 use std::time::Duration;
 
 pub use lakekit_core::{
-    Clock, Listed, MemoryStore, MemoryUpload, Random, Rng, SeededRandom, Services, Store, TestClock, Upload, uuid_v4,
-    uuid_v7,
+    Clock, Listed, MemoryStore, MemoryUpload, Random, Rng, SeededRandom, Store, TestClock, Upload, uuid_v4, uuid_v7,
 };
 use loko_clock::HasClock;
 use loko_random::HasRandom;
@@ -31,14 +30,6 @@ pub trait WriteLimits {
 
 /// Where the shared write path runs: a store, a clock, random numbers, and its limits.
 pub trait Host: Store + Clock + Random + WriteLimits {
-    /// The services as lakekit takes them.
-    fn services(&self) -> Services<'_, Self, Self, Self>
-    where
-        Self: Sized,
-    {
-        Services::new(self, self, self)
-    }
-
     /// A random number.
     fn random_u64(&self) -> u64 {
         self.rng().next_u64()
