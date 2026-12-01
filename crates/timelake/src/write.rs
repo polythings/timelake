@@ -154,15 +154,15 @@ fn data_file(table: &Table, uri: String, partition: Option<i32>, stats: &FileSta
         .file_format(DataFileFormat::Parquet)
         .partition(partition_struct(partition))
         .partition_spec_id(metadata.default_partition_spec().spec_id())
-        .record_count(stats.record_count)
-        .file_size_in_bytes(stats.file_size)
-        .column_sizes(counts(&stats.column_sizes))
-        .value_counts(counts(&stats.value_counts))
-        .null_value_counts(counts(&stats.null_counts))
-        .nan_value_counts(counts(&stats.nan_counts))
-        .lower_bounds(datums(&stats.lower_bounds)?)
-        .upper_bounds(datums(&stats.upper_bounds)?)
-        .split_offsets(Some(stats.split_offsets.clone()));
+        .record_count(stats.iceberg.record_count)
+        .file_size_in_bytes(stats.iceberg.file_size)
+        .column_sizes(counts(&stats.iceberg.column_sizes))
+        .value_counts(counts(&stats.iceberg.value_counts))
+        .null_value_counts(counts(&stats.iceberg.null_counts))
+        .nan_value_counts(counts(&stats.iceberg.nan_counts))
+        .lower_bounds(datums(&stats.iceberg.lower_bounds)?)
+        .upper_bounds(datums(&stats.iceberg.upper_bounds)?)
+        .split_offsets(Some(stats.iceberg.split_offsets.clone()));
     if !table.contract().sort_columns().is_empty() {
         let id = i32::try_from(metadata.default_sort_order_id())
             .map_err(|_| Error::invalid("sort order id out of range"))?;

@@ -2707,9 +2707,9 @@ dependencies = [
 
 [[package]]
 name = "lakekit-core"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5ddcfe96f287ecee1f46043e6ad70a9d6a881dc53e7dec6c989118186f419b20"
+checksum = "8d874712b61292924cf76224d2a6fb1766f6ab42e64e84c45c37f34bebc8af97"
 dependencies = [
  "loko-clock",
  "loko-random",
@@ -2720,13 +2720,15 @@ dependencies = [
 
 [[package]]
 name = "lakekit-iceberg"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b402a3745de04da5ee604bea2e6709a8c1956be7219f62eaadd05cf14d3b9d06"
+checksum = "e0f94f6f4c84e64d02bc52eae83437ce3a79dc1a14043bb32758de4f301ef399"
 dependencies = [
  "apache-avro 0.22.0",
+ "arrow-schema",
  "futures-util",
  "lakekit-core",
+ "parquet",
  "serde_json",
 ]
 

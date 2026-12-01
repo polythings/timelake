@@ -1,12 +1,11 @@
 //! Iceberg table metadata (`vN.metadata.json`) through lakekit (`lakekit_iceberg::Metadata`: read
 //! as JSON, so fields Timelake doesn't know are kept, and updated the way iceberg-rust's metadata
-//! builder updates it), and what Timelake reads from it ([`TimelakeMetadata`]): the contract,
-//! batch ids, columns, the time partition, the Arrow schema, and the snapshots expiry looks at.
+//! builder updates it; lakekit gives its schema as Arrow too), and what Timelake reads from it
+//! ([`TimelakeMetadata`]): the contract, batch ids, columns, the time partition, and the snapshots
+//! expiry looks at.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
 
-use arrow_schema::{DataType, Field, Fields, Schema, SchemaRef};
 pub use lakekit_iceberg::metadata::{Metadata, NewSnapshot};
 use serde_json::Value;
 
@@ -14,8 +13,7 @@ use crate::error::{WriteError, WriteResult};
 use crate::iceberg::PartitionField;
 use crate::{Chunk, Contract, IcebergType, summary};
 
-/// The Arrow metadata key carrying an Iceberg field id, as Parquet and iceberg-rust use it.
-pub const FIELD_ID_KEY: &str = "PARQUET:field_id";
+pub use lakekit_iceberg::arrow::FIELD_ID_KEY;
 
 fn corrupt(what: &str) -> WriteError {
     WriteError::Corrupt(format!("table metadata: {what}"))
@@ -30,9 +28,6 @@ pub trait TimelakeMetadata {
     fn history_has_batch(&self, batch_id: &str) -> bool;
     /// The current schema's top-level columns.
     fn columns(&self) -> WriteResult<Vec<Column>>;
-    /// The current schema as Arrow, fields carrying their Iceberg field ids (as iceberg-rust's
-    /// `schema_to_arrow_schema` makes it).
-    fn arrow_schema(&self) -> WriteResult<SchemaRef>;
     /// The partition field, for tables partitioned by time. A spec of more than one field is an
     /// error: Timelake partitions by time alone.
     fn partition_field(&self) -> WriteResult<Option<PartitionField>>;
@@ -73,11 +68,6 @@ impl TimelakeMetadata for Metadata {
                 })
             })
             .collect()
-    }
-
-    fn arrow_schema(&self) -> WriteResult<SchemaRef> {
-        let fields = struct_fields(self.schema_json()?)?;
-        Ok(Arc::new(Schema::new(fields)))
     }
 
     fn partition_field(&self) -> WriteResult<Option<PartitionField>> {
@@ -175,55 +165,4 @@ impl Operation {
             Self::Delete => "delete",
         }
     }
-}
-
-fn struct_fields(schema: &Value) -> WriteResult<Vec<Field>> {
-    let fields = schema.get("fields").and_then(Value::as_array).ok_or_else(|| corrupt("schema without fields"))?;
-    fields.iter().map(field).collect()
-}
-
-fn field(f: &Value) -> WriteResult<Field> {
-    let name = f.get("name").and_then(Value::as_str).ok_or_else(|| corrupt("field without a name"))?;
-    let id = f.get("id").and_then(Value::as_i64).ok_or_else(|| corrupt("field without an id"))?;
-    let required = f.get("required").and_then(Value::as_bool).unwrap_or(false);
-    let ty = data_type(f.get("type").ok_or_else(|| corrupt("field without a type"))?)?;
-    Ok(Field::new(name, ty, !required).with_metadata(HashMap::from([(FIELD_ID_KEY.into(), id.to_string())])))
-}
-
-fn data_type(t: &Value) -> WriteResult<DataType> {
-    if let Some(name) = t.as_str() {
-        return primitive(&IcebergType::named(name));
-    }
-    match t.get("type").and_then(Value::as_str) {
-        Some("struct") => Ok(DataType::Struct(Fields::from(struct_fields(t)?))),
-        Some("list") => {
-            let id = t.get("element-id").and_then(Value::as_i64).ok_or_else(|| corrupt("list without element-id"))?;
-            let required = t.get("element-required").and_then(Value::as_bool).unwrap_or(false);
-            let element = data_type(t.get("element").ok_or_else(|| corrupt("list without element"))?)?;
-            let field = Field::new("element", element, !required)
-                .with_metadata(HashMap::from([(FIELD_ID_KEY.into(), id.to_string())]));
-            Ok(DataType::List(Arc::new(field)))
-        }
-        Some("map") => {
-            let id = |k: &str| t.get(k).and_then(Value::as_i64).ok_or_else(|| corrupt("map without ids"));
-            let meta = |id: i64| HashMap::from([(FIELD_ID_KEY.to_string(), id.to_string())]);
-            let key = data_type(t.get("key").ok_or_else(|| corrupt("map without key"))?)?;
-            let value = data_type(t.get("value").ok_or_else(|| corrupt("map without value"))?)?;
-            let value_required = t.get("value-required").and_then(Value::as_bool).unwrap_or(false);
-            let entries = Field::new(
-                "key_value",
-                DataType::Struct(Fields::from(vec![
-                    Field::new("key", key, false).with_metadata(meta(id("key-id")?)),
-                    Field::new("value", value, !value_required).with_metadata(meta(id("value-id")?)),
-                ])),
-                false,
-            );
-            Ok(DataType::Map(Arc::new(entries), false))
-        }
-        _ => Err(corrupt("unknown type")),
-    }
-}
-
-fn primitive(t: &IcebergType) -> WriteResult<DataType> {
-    t.arrow_type().ok_or_else(|| corrupt(&format!("unknown type {t}")))
 }

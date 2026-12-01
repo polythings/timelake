@@ -15,10 +15,10 @@ homepage = "https://timelake.dev"
 # The published crates depend on each other by version too; scripts/release.py keeps these in step.
 timelake = { path = "crates/timelake", version = "0.7.0" }
 timelake-format = { path = "crates/timelake-format", version = "0.7.0" }
-# Iceberg manifests, manifest lists, metadata and commits without I/O of their own (github.com/polythings/lakekit),
-# shared with the WASM reader and writer. Without its Arrow and Parquet features: lakekit 0.1 is on Arrow 58.
-lakekit-core = "0.1"
-lakekit-iceberg = { version = "0.1", default-features = false }
+# Iceberg manifests, manifest lists, metadata, the Arrow schema and file statistics without I/O of their own
+# (github.com/polythings/lakekit), shared with the WASM reader and writer.
+lakekit-core = "0.1.1"
+lakekit-iceberg = { version = "0.1.1", default-features = false }
 # loko's store, clock, and random services, as lakekit uses them.
 loko-store = "0.2"
 loko-clock = "0.2"

@@ -39,7 +39,7 @@ write = [
 bytes = { version = "1", optional = true }
 futures-util = { version = "0.3", default-features = false, features = ["alloc"], optional = true }
 lakekit-core = { workspace = true, optional = true }
-lakekit-iceberg = { workspace = true, features = ["write"], optional = true }
+lakekit-iceberg = { workspace = true, features = ["write", "arrow", "parquet-stats"], optional = true }
 loko-store = { workspace = true, optional = true }
 loko-clock = { workspace = true, optional = true }
 loko-random = { workspace = true, optional = true }

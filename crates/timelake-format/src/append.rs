@@ -319,18 +319,7 @@ impl<'a, H: Host> PartitionFiles<'a, H> {
 /// The Iceberg entry of a written file.
 pub fn data_file(table: &TableState, uri: String, partition: Option<i32>, stats: &FileStats) -> DataFile {
     DataFile {
-        path: uri,
-        partition: partition_values(table.contract.chunk, partition),
-        record_count: stats.record_count,
-        file_size: stats.file_size,
-        column_sizes: stats.column_sizes.clone(),
-        value_counts: stats.value_counts.clone(),
-        null_counts: stats.null_counts.clone(),
-        nan_counts: stats.nan_counts.clone(),
-        lower_bounds: stats.lower_bounds.clone(),
-        upper_bounds: stats.upper_bounds.clone(),
-        split_offsets: Some(stats.split_offsets.clone()),
         sort_order_id: (!table.contract.sort_columns().is_empty()).then(|| table.metadata.sort_order_id()),
-        ..DataFile::default()
+        ..stats.iceberg.data_file(uri, partition_values(table.contract.chunk, partition))
     }
 }
