@@ -110,4 +110,4 @@ Iceberg reader.
 ## History
 
 - 2026-10-21: proposed, so that the engine assumes neither Iceberg nor Parquet, and the format code is shared with
-  lakeglass through lakekit.
+  frost through lakekit.

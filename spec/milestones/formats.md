@@ -14,7 +14,7 @@ specs: [47]
 ## Summary
 
 The engine stops assuming Iceberg and Parquet: tables go through lakekit's common table view, and data files through
-its `FileFormat` trait, shared with lakeglass. Iceberg and Parquet stay the defaults, so every engine that reads
+its `FileFormat` trait, shared with frost. Iceberg and Parquet stay the defaults, so every engine that reads
 Timelake tables today still does. Vortex data files come once Iceberg's spec lists the format.
 
 <!-- specs:start -->
