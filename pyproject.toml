@@ -4,7 +4,7 @@
 members = ["bench", "crates/timelake-py"]
 
 [dependency-groups]
-dev = ["ruff>=0.17.6", "ty>=0.0.108", "pytest>=9.2.0", "duckdb>=2.0.1", "polars>=2.1.0"]
+dev = ["ruff>=0.17.6", "ty>=0.0.112", "pytest>=9.2.0", "duckdb>=2.0.1", "polars>=2.2.0"]
 
 [tool.ruff]
 line-length = 120
