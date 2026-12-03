@@ -17,7 +17,7 @@ dependencies = [
     "boto3>=1.43.112",
     "clickhouse-connect>=1.10.1",
     "questdb[dataframe]>=6.1.0",
-    "botocore[crt]>=1.43.114",
+    "botocore[crt]>=1.44.12",
 ]
 
 [project.scripts]
