@@ -68,18 +68,9 @@ class Iiot(Workload):
     dashboard: ClassVar[tuple[str, ...]] = ("latest-area", "recent-machines", "trend-30d")
     live_table = "readings"
 
-    def __init__(  # noqa: PLR0913 (the workload's parameters, by name: --param days=8)
-        self,
-        scale: str | None = None,
-        *,
-        days: int = 0,
-        machines: int = 0,
-        late_percent: int = 0,
-        late_hours: int = 6,
-        late_delay: str = "uniform",
-    ) -> None:
+    def __init__(self, scale: str | None = None, *, days: int = 0, machines: int = 0, late: str = "") -> None:
         super().__init__(scale)
-        self.late = Late(late_percent, late_hours, late_delay) if late_percent else ON_TIME
+        self.late = Late.parse(late) if late else ON_TIME
         self.days = days or self.days_of.get(self.scale, 30)
         self.machines = machines or self.machines_of[self.scale]
         self.span_days = self.days
@@ -99,9 +90,7 @@ class Iiot(Workload):
     def lateness(self) -> dict[str, object]:
         """The parameters of rows that come late on their own, if any do."""
         late = self.late
-        if not late.percent:
-            return {}
-        return {"late_percent": late.percent, "late_hours": late.hours, "late_delay": late.delay}
+        return {"late": f"{late.percent}:{late.hours}:{late.delay}"} if late.percent else {}
 
     @property
     def marker(self) -> dict[str, object]:

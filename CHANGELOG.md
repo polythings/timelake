@@ -10,6 +10,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Added
 
+- Benchmarks: runs report write amplification, files per partition, and requests, uploads, and dollars per GB of rows
+  appended. The industrial workload can let a share of its rows arrive late (`--param late=20:6`).
 - Benchmarks: `timebench writers` measures many writers on one table, closed loop or paced, with batches sent twice, and
   compares every row with what was sent. One case lets a writer wait while another commits 150 times.
 - The website has a light theme. It follows the system's setting, and a button in the header switches between light and

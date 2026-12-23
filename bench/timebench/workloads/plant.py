@@ -436,6 +436,12 @@ class Late:
             msg = f"unknown delay {self.delay!r} (uniform, exponential)"
             raise ValueError(msg)
 
+    @classmethod
+    def parse(cls, text: str) -> Late:
+        """``percent:hours`` or ``percent:hours:delay``, e.g. ``20:6:exponential``."""
+        percent, hours, *delay = text.split(":")
+        return cls(int(percent), int(hours), *delay)
+
     def windows(self, rng: np.random.Generator, n: int) -> np.ndarray:
         """How many arrival windows later each of ``n`` rows comes."""
         longest = self.hours * WINDOWS_PER_HOUR
