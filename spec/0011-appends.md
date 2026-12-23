@@ -24,7 +24,8 @@ rows and commit every few seconds or megabytes; batch IDs make retries safe.
 
 ### Ingestion modes
 - **Continuous:** Records stream into `timelake-ingest` ([spec 36](0036-ingest-and-rules.md)) or the Rust/Python
-  writer. They are buffered and committed to Iceberg every *T* seconds or *S* MB (defaults: 60 s / 128 MB).
+  writer. They are buffered and committed to Iceberg every *T* seconds or *S* MB (`timelake-ingest` defaults:
+  10 s / 128 MiB).
 - **Batch / backfill:** Bulk loads of historical data go through the backfill path ([spec 15](0015-backfill.md)).
 - **Idempotency:** Each batch carries an ID that is recorded in the snapshot summary, so retried commits are no-ops
   ([spec 2](0002-commits.md)).
