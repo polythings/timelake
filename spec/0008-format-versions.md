@@ -3,15 +3,15 @@ number: 8
 title: Table format versions and upgrades
 area: Tables and storage
 status: done
-updated: 2026-10-14
+updated: 2026-12-23
 versions: [0.3.0, 0.4.0, 0.5.0]
 related: [2, 7]
-issues: [24, 25]
+issues: [25]
 ---
 
 # 8. Table format versions and upgrades
 
-**Done** · updated 2026-10-14 · versions 0.3.0, 0.4.0, 0.5.0 · milestone: [Installable, upgradable, switchable](milestones/upgrades-and-settings.md)
+**Done** · updated 2026-12-23 · versions 0.3.0, 0.4.0, 0.5.0 · milestone: [Installable, upgradable, switchable](milestones/upgrades-and-settings.md)
 · related: [spec 2](0002-commits.md), [spec 7](0007-table-head.md)
 
 ## Summary
@@ -41,7 +41,6 @@ ordinary commits that `timelake rollback` can undo.
 
 ## Open questions and issues
 
-- [#24](https://github.com/polythings/timelake/issues/24) Tests: upgrade fixtures written by each release
 - [#25](https://github.com/polythings/timelake/issues/25) CI: declare compatibility on changes to persisted formats
 
 ## History
@@ -49,3 +48,4 @@ ordinary commits that `timelake rollback` can undo.
 - 2026-10-14: format version and `timelake upgrade` (0.3.0); semantic format versions (0.4.0)
 - 2026-10-17: format 0.3.0, the insertion-time column (0.5.0)
 - 2026-10-19: moved from SPEC.md into spec 30, then into this spec when the specs were regrouped one per feature.
+- 2026-12-23: a lake written by each release since 0.1.0 is read, upgraded, and maintained in the tests (#24)
