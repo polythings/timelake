@@ -62,6 +62,8 @@ impl Ready {
 #[derive(Debug)]
 pub(crate) struct Committer {
     pub pipeline: String,
+    /// `buffer.commit_per_batch_id`.
+    pub commit_per_batch_id: bool,
     pub destination: Arc<dyn Destination>,
     pub dead_letters: Arc<DeadLetters>,
     pub counters: Arc<Counters>,
@@ -78,7 +80,8 @@ impl Committer {
         for batch in without {
             batch.settle(false);
         }
-        let (named, unnamed): (Vec<_>, Vec<_>) = with_rows.into_iter().partition(|b| b.id.is_some());
+        let (named, unnamed): (Vec<_>, Vec<_>) =
+            with_rows.into_iter().partition(|b| self.commit_per_batch_id && b.id.is_some());
         let mut groups: Vec<Group> = named.into_iter().map(|b| Group::named(&self.pipeline, b)).collect();
         if !unnamed.is_empty() {
             groups.push(Group::new(flush, unnamed));

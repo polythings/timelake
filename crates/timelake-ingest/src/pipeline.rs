@@ -69,6 +69,13 @@ impl Pipeline {
         destination: Arc<dyn Destination>,
     ) -> Result<Self> {
         config.validate()?;
+        if !config.buffer.commit_per_batch_id && !table.contract().dedup {
+            return Err(Error::config(format!(
+                "buffer.commit_per_batch_id: false needs a table with dedup on, and {} has it off: a batch sent again \
+                 would be in it twice",
+                table.name()
+            )));
+        }
         let preparer = preparer(lake, &config, table).await?;
         let dead_letters = DeadLetters::new(lake.clone(), config.dead_letter_table()?, config.name.clone());
         let counters = Arc::new(Counters::default());
@@ -76,6 +83,7 @@ impl Pipeline {
         let inputs = preparer.sources.iter().map(|s| s.name.clone()).collect();
         let committer = Committer {
             pipeline: config.name,
+            commit_per_batch_id: config.buffer.commit_per_batch_id,
             destination,
             dead_letters: Arc::new(dead_letters),
             counters: counters.clone(),

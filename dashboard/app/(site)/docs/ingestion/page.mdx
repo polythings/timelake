@@ -60,7 +60,7 @@ A payload is `Payload::Json` (one object, or an array of them), `Payload::Ndjson
 
 ## What is guaranteed
 
-**Run one process per table for now.** What follows holds while the pipeline is the only writer of its table. If another process commits to the table meanwhile, the pipeline’s next commit can be lost although the batch was acknowledged ([#256](https://github.com/polythings/timelake/issues/256)). It happens when the pipeline had nothing to write during about 100 commits by others. A second pipeline process, `timelake maintain` run elsewhere, and any other program that writes to the table all count. Maintenance that the pipeline’s own commits run is not affected.
+**Let only one process commit to a table for now.** What follows holds while the pipeline is the only one that does. If another process commits to the table meanwhile, the pipeline’s next commit can be lost although the batch was acknowledged ([#256](https://github.com/polythings/timelake/issues/256)). It happens when the pipeline had nothing to write during about 100 commits by others. Every process that commits to the table counts: a second pipeline, `timelake maintain` from a terminal or a scheduled job, a rollup refresh, and any other program that writes to it. Maintenance that the pipeline’s own commits run is not affected.
 
 - **A batch is acknowledged when `Receipt::committed` returns.** Its rows are then committed to the table, and its rejected records to the dead-letter table.
 - **An accepted batch that isn’t acknowledged is in memory only.** The sender has to keep it until it is acknowledged, and send it again if the pipeline stops first or the wait times out.
@@ -79,11 +79,23 @@ After the acknowledgement a crash of the pipeline loses nothing.
 
 ### Where the guarantee ends
 
-Ids are recorded in the table’s snapshots, so an id is forgotten when its snapshot expires: after `snapshot-retention` (1 hour), or once there are more than `max-snapshots` (100) newer ones. Each batch with an id is a commit of its own, so with the defaults a pipeline recognizes about the last 100 batches with ids. A batch sent again after that is written again.
+Ids are recorded in the table’s snapshots, so an id is forgotten when its snapshot expires: after 1 hour (`snapshot-retention`), or earlier, after about 100 later commits to the table (`max-snapshots`). Commits by any writer count, not only those of your batches: 100 commits of other batches, of maintenance, or of another program are enough to forget an id. Raise `max-snapshots` if senders can be away for longer; each snapshot adds to the table’s metadata.
 
-On a table with `dedup` on, which is the default for a table with a series key, the second copy has the same `(series key, time)` as the first and queries return one of them. On a table with `dedup` off, both copies stay. Raise `max-snapshots` if senders can be away for longer; each snapshot adds to the table’s metadata.
+A batch sent again after that is written again. What queries then return depends on the table:
 
-Batches without an id aren’t checked at all. Sent twice, they are written twice, and dedup applies in the same way.
+- With `dedup` on, the default for a table with a series key, both copies have the same `(series key, time)` and Timelake’s queries return the one that arrived last. If a correction of the row was written in between, the old value replaces it. The TypeScript client and other Iceberg readers can see both copies until compaction removes one.
+- With `dedup` off, both copies stay.
+
+Batches without an id aren’t checked at all. Sent twice, they are written twice, and the same applies.
+
+### One commit per flush
+
+`commit_per_batch_id: false` under `buffer` puts all batches of a flush into one commit and doesn’t record their ids. It takes far fewer requests when there are many small batches with ids. A batch sent again is then always written again, so it needs a table with `dedup` on, and the pipeline doesn’t open for one without. Two things differ from the default:
+
+- The sender isn’t told that a batch was a duplicate: it is acknowledged as written.
+- A batch sent again after a correction undoes the correction, however soon it is sent.
+
+A batch sent again while the first is still in the pipeline shares its outcome in both modes.
 
 ## When rows are committed
 
@@ -97,7 +109,7 @@ Buffered rows are committed when one of these limits is reached. They are set un
 
 Half of `limits.max_held_batches` waiting batches are committed too, so that the pipeline has room for the next ones.
 
-A longer `max_age` makes fewer commits and larger files, and senders wait longer for their acknowledgement. Batches without an id share one commit per flush. Batches with an id are committed one by one, at about nine requests to the store each, so give an id to batches of many records rather than to single ones.
+A longer `max_age` makes fewer commits and larger files, and senders wait longer for their acknowledgement. Batches without an id share one commit per flush. Batches with an id are committed one by one, at about nine requests to the store each, so give an id to batches of many records rather than to single ones, or turn off `commit_per_batch_id` ([above](#one-commit-per-flush)).
 
 A write that fails is tried again until it works, with waits from 0.2 to 30 seconds. Nothing is dropped meanwhile: the pipeline fills up and refuses new batches.
 

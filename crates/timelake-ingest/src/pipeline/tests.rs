@@ -155,6 +155,54 @@ async fn a_batch_sent_again_is_written_once() {
     assert_eq!((restarted.stats().duplicates, stored(&dir).await), (1, 3));
 }
 
+/// Without a commit per id a flush is one commit, and a batch sent again is written again. Queries
+/// still return each row once.
+#[tokio::test]
+async fn a_flush_can_be_one_commit_on_a_table_with_dedup() {
+    let dir = TempDir::new().unwrap();
+    let more = "buffer: {max_age: 1h, commit_per_batch_id: false}";
+    let pipeline = Pipeline::open(config(&dir, more)).await.unwrap();
+    for commits in [1, 2] {
+        let receipts = [1, 2, 3].map(|s| {
+            let batch = ndjson(&[record("a", s)]).with_id(s.to_string());
+            pipeline.push(batch).unwrap()
+        });
+        pipeline.flush().await.unwrap();
+        for receipt in receipts {
+            let done = receipt.committed().await.unwrap();
+            assert_eq!((done.rows, done.duplicate), (1, false));
+        }
+        assert_eq!(pipeline.stats().commits, commits);
+    }
+    assert_eq!((stored(&dir).await, count(&dir, "SELECT count(*) FROM iot.r").await), (6, 3));
+
+    let mut no_dedup = config(&dir, more);
+    no_dedup.outputs.table.name = "iot.other".parse().unwrap();
+    no_dedup.outputs.table.create.as_mut().unwrap().series_key = vec![];
+    let error = Pipeline::open(no_dedup).await.unwrap_err().to_string();
+    assert!(error.contains("commit_per_batch_id") && error.contains("iot.other"), "{error}");
+}
+
+/// The engine keeps the copy of a row that arrived last. So a batch sent again after its rows were
+/// corrected undoes the correction, unless its id is known.
+#[tokio::test]
+async fn a_batch_sent_again_undoes_a_correction_only_without_its_id() {
+    for (commit_per_batch_id, expected) in [(true, 2), (false, 1)] {
+        let dir = TempDir::new().unwrap();
+        let more = format!("buffer: {{max_age: 1h, commit_per_batch_id: {commit_per_batch_id}}}");
+        let pipeline = Pipeline::open(config(&dir, &more)).await.unwrap();
+        let batch = |id: &str, value: u8| {
+            let row = format!(r#"{{"time": "2026-01-01T00:00:00Z", "device": "a", "value": {value}}}"#);
+            Batch::new(Payload::Json(row.into())).with_id(id)
+        };
+        for batch in [batch("one", 1), batch("correction", 2), batch("one", 1)] {
+            pipeline.push(batch).unwrap();
+            pipeline.flush().await.unwrap();
+        }
+        assert_eq!(count(&dir, "SELECT CAST(value AS BIGINT) FROM iot.r").await, expected, "{more}");
+    }
+}
+
 /// Two processes given the same batch at the same time, each with other work in between.
 #[tokio::test(flavor = "multi_thread")]
 async fn two_processes_write_a_redelivered_batch_once() {

@@ -48,14 +48,19 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
 - **Acknowledged** means committed to the table, and rejected records to the dead-letter table. Nothing is acknowledged
   from memory. Dead letters are written before the rows, so a crash can repeat them but not lose them.
 - **Only with one writer so far:** a process that holds a table while others commit past metadata expiry can lose its
-  next append and report it as committed (#256). The fix belongs in the engine; the docs tell users to run one process
-  per table until then, and an ignored test (`a_flush_after_many_commits_by_another_writer_loses_nothing`) is to pass.
+  next append and report it as committed (#256). Maintenance and rollup refreshes by another process count too. The fix
+  belongs in the engine. Until then the docs tell users to let one process commit to a table, and the test
+  `a_flush_after_many_commits_by_another_writer_loses_nothing` is ignored as a known gap.
 - **Redelivery:** a client's batch id is recorded in the snapshot summary ([spec 2](0002-commits.md)), looked up on
   every commit attempt, and forgotten when the snapshot expires (#48). So each batch with an id is an append of its own;
   batches without one share an append under a new id, which makes the pipeline's own retries safe. A batch sent again
   while the first is still in the pipeline shares its receipt.
   Measured on local S3 with 20 ms per request (2026-12-23): 50 batches of 1,000 records in one flush took 481 requests
-  with ids and 27 without, setup included, so about nine requests per batch with an id.
+  with ids and 27 without, setup included, so about nine requests per batch with an id. An id is remembered for about
+  the last 100 commits to the table by any writer (`max-snapshots`).
+- **`commit_per_batch_id: false`** makes a flush one commit without ids, on tables with dedup only. The sender isn't told
+  of duplicates, and since the copy that arrived last wins ([spec 12](0012-late-data-and-dedup.md)), a batch sent again
+  after a correction undoes it. The default stays exact.
 - **One interface for that check** (`destination.rs`): an append of several batches answers *written*, *all known* or
   *some known*, and in the last case the flush is sent again without the known ones. When the engine takes several ids
   per commit and keeps them beyond snapshot expiry, only this file changes.

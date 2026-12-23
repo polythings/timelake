@@ -18,17 +18,21 @@
 //!
 //! This holds while one process writes to the table. **With other writers it doesn't yet:** a
 //! process that held the table while others committed can lose its next append and still report it
-//! as committed ([#256](https://github.com/polythings/timelake/issues/256)). Another pipeline
-//! process, `timelake maintain` and any other program that writes to the table all count.
+//! as committed ([#256](https://github.com/polythings/timelake/issues/256)). Every process that
+//! commits counts: another pipeline, maintenance from the command line or a scheduled job, a rollup
+//! refresh, and any other program that writes to the table.
 //!
 //! - **An acknowledged batch is not lost.** [`Receipt::committed`] returns once the batch's rows are
 //!   committed to the table and its rejected records to the dead-letter table.
 //! - **A batch that isn't acknowledged may or may not be in the table.** A crash, or
 //!   [`WaitError`], leaves that open. Send it again.
 //! - **Sending a batch again with the same id writes nothing** if its commit is in the table's
-//!   history, also after a restart. The history ends when snapshots expire (`snapshot-retention`,
-//!   1 hour by default, and `max-snapshots`): a batch sent again after that is written again. On
-//!   a table with `dedup` on, the copies have the same `(series key, time)` and read as one.
+//!   history, also after a restart. The history ends when snapshots expire: by default after
+//!   1 hour (`snapshot-retention`) or 100 later commits to the table by any writer
+//!   (`max-snapshots`), whichever comes first. A batch sent again after that is written again. On a
+//!   table with `dedup` on, the copies have the same `(series key, time)` and read as one row, the
+//!   one that arrived last. The same goes for every batch if
+//!   [`commit_per_batch_id`](config::BufferConfig::commit_per_batch_id) is off.
 //! - **A batch is visible as a whole or not at all.** Batches of one flush may be in different
 //!   commits.
 
