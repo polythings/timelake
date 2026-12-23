@@ -909,6 +909,48 @@ async fn waiting_files_are_deleted_from_a_stale_version() {
     }
 }
 
+/// Of the metadata files, expiry deletes only those older than the metadata log of the version it
+/// commits, in the engine and the shared writer, and also with a log of one entry: commits rely on
+/// the versions in the log having their files (see `pruned_metadata`).
+#[tokio::test(flavor = "multi_thread")]
+async fn expiry_keeps_every_version_in_the_metadata_log() {
+    use timelake_format::maintain::maintain;
+
+    for (shared, log_len) in [(false, 1), (false, 3), (true, 1), (true, 3)] {
+        let (dir, lake) = temp_lake();
+        let mut o = opts();
+        o.properties.insert(timelake::property::MIN_SNAPSHOTS.into(), "1".into());
+        o.properties.insert(timelake::property::MAX_SNAPSHOTS.into(), "1".into());
+        o.properties.insert("write.metadata.previous-versions-max".into(), log_len.to_string());
+        let mut t = lake.create_table("iot.r", &schema(), o).await.unwrap();
+        for i in 0..6 {
+            t = t.append(&[batch(T0 + i, 1, 1, 2, |_, _| 1.0)], no_maintenance()).await.unwrap().0;
+        }
+        timelake::flush().await;
+        let expire_only = MaintainOptions { compact: false, retention: false, ..MaintainOptions::default() };
+        let report = if shared {
+            let host = EngineHost::new(&lake);
+            let state = TableState::load(&&host, t.location()).await.unwrap();
+            maintain(&&host, state, &expire_only).await.unwrap().1
+        } else {
+            t.maintain(expire_only).await.unwrap().1
+        };
+        assert_eq!(report.snapshots_expired, 5);
+        timelake::flush().await;
+
+        let t = reopen(&dir).table("iot.r").await.unwrap();
+        let files = files_under(&dir.path().join("iot/r/metadata"));
+        let mut left: Vec<u64> = files.iter().filter_map(|p| metadata_version(&p.to_string_lossy())).collect();
+        left.sort_unstable();
+        let logged = t.metadata().metadata_log().iter().map(|m| metadata_version(&m.metadata_file).unwrap());
+        let logged: Vec<u64> = logged.collect();
+        assert_eq!(logged.len(), log_len, "shared: {shared}");
+        assert!(logged.iter().all(|v| left.contains(v)), "shared: {shared}, log: {logged:?}, left: {left:?}");
+        // The one before the log stays too, and nothing older.
+        assert_eq!(left, (logged[0] - 1..=t.version()).collect::<Vec<_>>(), "shared: {shared}");
+    }
+}
+
 /// Appends to `iot.r` until expiry has deleted the versions after the table's first append, all but
 /// its newest snapshot, and nothing the newest version uses. Returns the table as that first append
 /// left it, for the engine and the shared writer: what a writer that was idle since still has.

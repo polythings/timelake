@@ -64,10 +64,10 @@ reads. What is unused there may be in use in the table. So:
 - One case is open until #256 is fixed in the commit: a commit that first landed on such a branch is repeated with the
   same data files. An expiry of that branch could have listed them. They are safe for `expired-file-retention` after
   they were replaced there, so not with `off`.
-- Expiry keeps the newest 20 metadata files before the current version (`METADATA_VERSIONS_KEPT`), whatever
-  `write.metadata.previous-versions-max` says. A commit can rely on that to tell that it landed where one was deleted.
-- A Timelake up to 0.7.0 on the same table does none of this: its expiry can still delete files in use when its version
-  is outdated, and it keeps only `previous-versions-max` metadata files. It writes no lists.
+- Of the metadata files, expiry deletes only those older than the metadata log of the version it committed
+  (`pruned_metadata`, for both writers). Commits rely on that to tell that they landed where a version was deleted.
+- A Timelake up to 0.7.0 on the same table does none of the checks: its expiry can still delete files in use when its
+  version is outdated. It writes no lists. It prunes metadata files by the same rule.
 
 - **Inline:** after an append, `auto-maintain` runs the tasks whose thresholds are met (`compact-min-files`,
   `compact-cold-after`, `rollup-refresh-interval`, …), so small deployments need nothing else.
@@ -101,4 +101,4 @@ reads. What is unused there may be in use in the table. So:
   the WASM writer did, and lists only `metadata/v` to prune old metadata files. The WASM writer's expiry retries
   with backoff and a limit, as commits do.
 - 2026-12-23: files of expired snapshots wait for `expired-file-retention` (#13). Deletion is checked against the
-  newest version, and at least 20 previous metadata files stay (#256).
+  newest version (#256).

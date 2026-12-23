@@ -78,8 +78,7 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   they were replaced; storage holds up to an hour more of replaced files by default.
 - Expiry by a writer whose version of the table was outdated could delete files the table still uses. A run that
   expires snapshots now starts from the newest version listed, checks again what that version uses right before it
-  deletes, and reports what it kept for that reason as `objects_kept`. If it can't tell, it deletes nothing. At least
-  the 20 metadata files before the current one stay, whatever `write.metadata.previous-versions-max` says. (#256)
+  deletes, and reports what it kept for that reason as `objects_kept`. If it can't tell, it deletes nothing. (#256)
 - A commit from JavaScript by a writer whose clock is behind the table's last update is dated at that update, so the
   snapshot log stays in time order; iceberg-rust refused to load such a table.
 - A table with the property `read-dedup = false` was still answered from its rollups, which count each reading once,

@@ -475,18 +475,16 @@ impl fmt::Display for MissingObject {
     }
 }
 
-/// How many versions before the current one keep their metadata file, however short
-/// `write.metadata.previous-versions-max` makes the metadata log. Commits rely on it: a writer whose
-/// new version landed where expiry had deleted one can tell, because at least this many newer
-/// versions are still there.
-pub const METADATA_VERSIONS_KEPT: u64 = 20;
-
 /// The metadata files (of `listed`, the URIs under `layout::metadata_prefix`) that expiry deletes
-/// from a table at `version` whose metadata log has `log_len` entries: those older than the log,
-/// except the newest [`METADATA_VERSIONS_KEPT`].
+/// from a table at `version` whose metadata log has `log_len` entries: those older than the log.
+///
+/// Commits rely on this rule, in every writer (#256): the versions in a table's metadata log still
+/// have their files, so a commit can't take the place of one. One that takes the place of a deleted
+/// version is older than the log, of this version and of all after it, and the writer can tell from
+/// the newest version's log that it is on an outdated branch. Deleting a version that is in the log
+/// would break that.
 pub fn pruned_metadata(listed: impl IntoIterator<Item = String>, version: u64, log_len: usize) -> Vec<String> {
-    let previous = u64::try_from(log_len).unwrap_or(u64::MAX).saturating_add(1).max(METADATA_VERSIONS_KEPT);
-    let keep_from = version.saturating_sub(previous);
+    let keep_from = version.saturating_sub(u64::try_from(log_len).unwrap_or(u64::MAX).saturating_add(1));
     listed.into_iter().filter(|uri| metadata_version(uri).is_some_and(|v| v < keep_from)).collect()
 }
 
@@ -645,8 +643,8 @@ mod tests {
         assert_eq!(expired_snapshots(&kept, &snapshots, Some(6), &HashSet::<i64>::new(), later), Vec::<i64>::new());
     }
 
-    /// Metadata files older than the log go, but never one of the newest
-    /// [`METADATA_VERSIONS_KEPT`] before the current, however short the log.
+    /// Only versions older than the metadata log go, whatever its length: commits rely on it (see
+    /// [`pruned_metadata`]). A log of `n` entries at version `v` holds versions `v - n` to `v - 1`.
     #[test]
     fn old_metadata_files_beyond_the_log_are_pruned() {
         let pruned = |version: u64, log_len: usize| {
@@ -655,11 +653,15 @@ mod tests {
             let versions = pruned_metadata(listed, version, log_len);
             versions.iter().map(|uri| metadata_version(uri).unwrap()).collect::<Vec<_>>()
         };
-        assert_eq!(pruned(60, 30), (1..=28).collect::<Vec<_>>(), "a longer log keeps more");
-        for short in [0, 1, 2] {
-            assert_eq!(pruned(60, short), (1..60 - METADATA_VERSIONS_KEPT).collect::<Vec<_>>(), "a log of {short}");
+        assert_eq!(pruned(6, 2), [1, 2], "the log holds 4 and 5; the one before it stays too");
+        for version in 1..40 {
+            for log_len in 0..45 {
+                let gone = pruned(version, usize::try_from(log_len).unwrap());
+                let oldest_in_log = version - (version - 1).min(log_len);
+                assert!(gone.iter().all(|&v| v < oldest_in_log), "v{version}, a log of {log_len}: {gone:?}");
+                assert_eq!(gone, (1..version.saturating_sub(log_len + 1)).collect::<Vec<_>>());
+            }
         }
-        assert!(pruned(METADATA_VERSIONS_KEPT + 1, 0).is_empty());
     }
 
     #[test]
