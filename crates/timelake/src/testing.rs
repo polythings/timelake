@@ -65,7 +65,7 @@ pub(crate) struct FaultyStore {
     latency: Arc<Mutex<Duration>>,
     open_uploads: Arc<AtomicUsize>,
     deleted: Arc<Mutex<Vec<String>>>,
-    gets: Arc<AtomicUsize>,
+    read: Arc<Mutex<Vec<String>>>,
 }
 
 impl FaultyStore {
@@ -74,9 +74,18 @@ impl FaultyStore {
         self.deleted.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
+    /// The path of every read request so far, in order.
+    pub(crate) fn read(&self) -> Vec<String> {
+        self.read.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
     /// Read requests so far.
     pub(crate) fn gets(&self) -> usize {
-        self.gets.load(Ordering::SeqCst)
+        self.read.lock().unwrap_or_else(PoisonError::into_inner).len()
+    }
+
+    fn count_read(&self, path: &Path) {
+        self.read.lock().unwrap_or_else(PoisonError::into_inner).push(path.to_string());
     }
 
     /// Multipart uploads started and neither completed nor aborted.
@@ -231,14 +240,14 @@ impl ObjectStore for FaultyStore {
     }
 
     async fn get_opts(&self, location: &Path, options: GetOptions) -> object_store::Result<GetResult> {
-        self.gets.fetch_add(1, Ordering::SeqCst);
+        self.count_read(location);
         self.round_trip().await;
         self.check(Op::Get, location)?;
         self.inner.get_opts(location, options).await
     }
 
     async fn get_ranges(&self, location: &Path, ranges: &[Range<u64>]) -> object_store::Result<Vec<Bytes>> {
-        self.gets.fetch_add(1, Ordering::SeqCst);
+        self.count_read(location);
         self.round_trip().await;
         self.check(Op::Get, location)?;
         self.inner.get_ranges(location, ranges).await
@@ -348,6 +357,12 @@ pub(crate) fn faulty_lake_multipart() -> (Lake, Arc<FaultyStore>) {
 /// Another lake on the same store, with cold caches: what a new process sees.
 pub(crate) fn reopen(store: &Arc<FaultyStore>) -> Lake {
     Lake::with_storage(Storage::from_store(store.clone(), "memory://test"), "memory://test/wh")
+}
+
+/// Like [`reopen`], with `timelake_metadata_cache_bytes=<bytes>`.
+pub(crate) fn reopen_caching_metadata(store: &Arc<FaultyStore>, bytes: u64) -> Lake {
+    let storage = Storage::from_store(store.clone(), "memory://test").cache_metadata(bytes);
+    Lake::with_storage(storage, "memory://test/wh")
 }
 
 /// Like [`reopen`], with `timelake_version_lookup=hint`.

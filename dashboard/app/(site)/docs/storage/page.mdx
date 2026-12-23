@@ -36,6 +36,7 @@ Timelake’s own options work with every backend:
 | `timelake_cache_memory_bytes`, `timelake_cache_disk_bytes` | The caches' budgets. Default 268435456 (256 MiB) and 4294967296 (4 GiB). |
 | `timelake_cache_block_bytes` | The block size. Default 1048576 (1 MiB). |
 | `timelake_cache_request_bytes` | The largest GET the cache sends: longer runs of missing blocks are split into parts fetched at once. Default 1048576 (1 MiB); `0` for no limit. More, smaller requests finish sooner when each request streams at a limited rate, as on S3 (about 50–90 MiB/s), at the price of more requests. |
+| `timelake_metadata_cache_bytes` | The most memory a lake object keeps of its tables’ [metadata](#metadata-cache). Default 268435456 (256 MiB); `0` keeps none. |
 | `timelake_local_root` | Write objects under a local directory (see below). |
 
 ```bash
@@ -129,6 +130,12 @@ Nothing that can change is cached: the version hint, the head, listings, and `vN
 Measured on S3 from an EC2 instance in the same region: TSBS IoT repeat queries took 16 ms instead of 54 (geometric mean) and sent no requests, and 16 clients ran 398 queries per second instead of 288. With the disk cache, a new process's first queries took 71 ms instead of 151. See [Performance history](/docs/performance).
 
 `Lake.cache_stats()` in Python and `Storage::cache_stats()` in Rust count blocks read from memory and disk, blocks fetched, and bytes fetched. `Lake.request_stats()` and `Storage::request_stats()` count every request sent to the store, by kind. The WebAssembly reader and the TypeScript client don't use it: the browser has its own cache.
+
+## Metadata cache
+
+A lake object also keeps metadata files in memory, already parsed: manifest lists, manifests, last-value indexes, and the footers of Parquet files. Like data files they never change, so they are never checked again. All sessions of the lake object share them. They have one budget, `timelake_metadata_cache_bytes`, and the least recently used go first. The sizes are estimates of the memory each takes, and a file larger than the whole budget is used but not kept.
+
+The footers of files with many columns and many pages take the most: one of 200 columns can take several megabytes. If the tables you query need more than the budget, queries still give the same answers, but read some footers and manifests again, from the block cache or with a request each. Raise the budget for a process that queries many such tables; lower it, or set `0`, for a short-lived or small one. A running query keeps the footers of the files it reads until it ends, whatever the budget.
 
 ## Conditional writes are required
 

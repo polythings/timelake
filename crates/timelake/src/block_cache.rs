@@ -86,7 +86,7 @@ struct ObjectInfo {
 /// writer reads its own appends without requests; compaction's large outputs don't evict the rest.
 const WRITE_THROUGH_SHARE: u64 = 8;
 /// How many objects' sizes are kept in memory.
-const KNOWN_OBJECTS: usize = 1 << 16;
+const KNOWN_OBJECTS: u64 = 1 << 16;
 /// Disk blocks used again get a new modification time (their age for eviction) at most this often.
 const TOUCH_AFTER: Duration = Duration::from_secs(60);
 /// Blocks read from the disk cache at once.
@@ -101,7 +101,7 @@ pub(crate) struct CachedStore {
     scope: String,
     config: CacheConfig,
     memory: Mutex<MemoryBlocks>,
-    objects: crate::cache::BoundedCache<Path, ObjectInfo>,
+    objects: crate::cache::LruCache<Path, ObjectInfo>,
     disk: Option<DiskBlocks>,
     inflight: Mutex<HashMap<(Path, u64), Fetch>>,
     counters: Counters,
@@ -117,7 +117,7 @@ impl CachedStore {
             inner,
             scope,
             memory: Mutex::new(MemoryBlocks::new(config.memory)),
-            objects: crate::cache::BoundedCache::new(KNOWN_OBJECTS),
+            objects: crate::cache::LruCache::new(KNOWN_OBJECTS),
             disk,
             config,
             inflight: Mutex::default(),

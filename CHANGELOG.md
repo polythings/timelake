@@ -10,6 +10,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Added
 
+- Storage option `timelake_metadata_cache_bytes` (default 256 MiB; `0` keeps nothing): one memory budget for manifest
+  lists, manifests, last-value indexes, and Parquet footers, the least recently used dropped first. They were bounded by
+  count, so their memory depended on the tables. A footer is kept once: queries kept it in two forms, one of them per
+  session.
 - Counts of what a query read: data files considered and pruned, row groups read and pruned by statistics or bloom
   filters, bytes, metadata and block cache hits, and requests by kind. `timelake sql --stats`, `Lake.sql_with_stats()`
   in Python, `Session::sql_with_stats` in Rust. `Lake.request_stats()` counts every request since the lake was opened.

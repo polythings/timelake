@@ -27,6 +27,7 @@ mod rolling;
 mod rollup;
 mod route;
 mod runs;
+mod scan_files;
 mod selection;
 mod series_order;
 mod session;

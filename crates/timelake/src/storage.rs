@@ -61,6 +61,8 @@ pub struct Storage {
     cache: Option<Arc<CachedStore>>,
     /// The requests sent to the store.
     requests: Arc<RequestCounters>,
+    /// How much table metadata a lake on this store keeps in memory.
+    metadata_cache_bytes: u64,
     /// Bytes a file's upload buffers before it becomes a multipart upload.
     upload_buffer: usize,
 }
@@ -111,6 +113,12 @@ pub const CACHE_BLOCK_BYTES_OPTION: &str = "timelake_cache_block_bytes";
 /// parts fetched at once (default 1 MiB; 0: no limit).
 pub const CACHE_REQUEST_BYTES_OPTION: &str = "timelake_cache_request_bytes";
 
+/// Storage option: the most memory, in bytes, that a lake keeps of its tables' metadata files (manifest lists,
+/// manifests, last-value indexes, and Parquet footers), about as they take it; the least recently used are dropped
+/// first (default 256 MiB; 0: none are kept).
+pub const METADATA_CACHE_BYTES_OPTION: &str = "timelake_metadata_cache_bytes";
+
+const DEFAULT_METADATA_CACHE_BYTES: u64 = 256 << 20;
 const DEFAULT_CACHE_MEMORY_BYTES: u64 = 256 << 20;
 const DEFAULT_CACHE_DISK_BYTES: u64 = 4 << 30;
 const DEFAULT_CACHE_BLOCK_BYTES: u64 = 1 << 20;
@@ -184,6 +192,13 @@ impl FromStr for CacheMode {
 /// Removes option `key` from `options` and parses it.
 fn take_option<T: FromStr<Err = Error>>(options: &mut HashMap<String, String>, key: &str) -> Result<Option<T>> {
     options.remove(key).map(|v| v.parse()).transpose()
+}
+
+/// Removes option `key`, a number of bytes, from `options`.
+fn take_bytes(options: &mut HashMap<String, String>, key: &str, default: u64) -> Result<u64> {
+    options.remove(key).map_or(Ok(default), |v| {
+        v.trim().parse().map_err(|_| Error::config(format!("{key} must be a number of bytes, got {v:?}")))
+    })
 }
 
 /// An object store as [`Storage::open`] builds it for a URL.
@@ -287,6 +302,11 @@ impl Storage {
     /// HEAD request (the default) or a LIST of the exact name (the default on Tigris, where a HEAD
     /// of a missing key is slow). `list` needs S3, GCS or Azure.
     pub fn open(url: &Url, mut options: HashMap<String, String>) -> Result<Self> {
+        let metadata_cache_bytes = take_bytes(&mut options, METADATA_CACHE_BYTES_OPTION, DEFAULT_METADATA_CACHE_BYTES)?;
+        Ok(Self { metadata_cache_bytes, ..Self::open_store(url, options)? })
+    }
+
+    fn open_store(url: &Url, mut options: HashMap<String, String>) -> Result<Self> {
         let local_root = options.remove(LOCAL_ROOT_OPTION);
         let read = ReadOptions::take(&mut options)?;
         let cache = cache_config(&mut options, url.scheme())?;
@@ -338,6 +358,7 @@ impl Storage {
             version_lookup: VersionLookup::List,
             cache: None,
             requests: Arc::default(),
+            metadata_cache_bytes: DEFAULT_METADATA_CACHE_BYTES,
             upload_buffer: UPLOAD_BUFFER,
         })
     }
@@ -345,6 +366,11 @@ impl Storage {
     /// What the block cache did since the store was opened (`None` with the cache off).
     pub fn cache_stats(&self) -> Option<CacheStats> {
         self.cache.as_ref().map(|c| c.stats())
+    }
+
+    /// How much table metadata a lake on this store keeps (see [`METADATA_CACHE_BYTES_OPTION`]).
+    pub(crate) fn metadata_cache_bytes(&self) -> u64 {
+        self.metadata_cache_bytes
     }
 
     /// The requests sent to the store since it was opened, by any query, append or maintenance: retries included, and
@@ -357,6 +383,13 @@ impl Storage {
     #[cfg(test)]
     pub(crate) fn from_store(store: Arc<dyn ObjectStore>, base: &str) -> Self {
         Self::new(store, base.to_string(), true).unwrap()
+    }
+
+    /// This store as `timelake_metadata_cache_bytes=<bytes>` would open it.
+    #[cfg(test)]
+    pub(crate) fn cache_metadata(mut self, bytes: u64) -> Self {
+        self.metadata_cache_bytes = bytes;
+        self
     }
 
     /// This store with files uploaded in parts of `bytes`, so tests see multipart uploads.
@@ -989,18 +1022,13 @@ fn with_cache(
 
 /// The block cache's settings from the storage options (removed from `options`); `None` when off.
 fn cache_config(options: &mut HashMap<String, String>, scheme: &str) -> Result<Option<CacheConfig>> {
-    let bytes = |options: &mut HashMap<String, String>, key: &str, default: u64| -> Result<u64> {
-        options.remove(key).map_or(Ok(default), |v| {
-            v.trim().parse().map_err(|_| Error::config(format!("{key} must be a number of bytes, got {v:?}")))
-        })
-    };
-    let memory = bytes(options, CACHE_MEMORY_BYTES_OPTION, DEFAULT_CACHE_MEMORY_BYTES)?;
-    let disk_bytes = bytes(options, CACHE_DISK_BYTES_OPTION, DEFAULT_CACHE_DISK_BYTES)?;
-    let block = bytes(options, CACHE_BLOCK_BYTES_OPTION, DEFAULT_CACHE_BLOCK_BYTES)?;
+    let memory = take_bytes(options, CACHE_MEMORY_BYTES_OPTION, DEFAULT_CACHE_MEMORY_BYTES)?;
+    let disk_bytes = take_bytes(options, CACHE_DISK_BYTES_OPTION, DEFAULT_CACHE_DISK_BYTES)?;
+    let block = take_bytes(options, CACHE_BLOCK_BYTES_OPTION, DEFAULT_CACHE_BLOCK_BYTES)?;
     if block < MIN_CACHE_BLOCK_BYTES {
         return Err(Error::config(format!("{CACHE_BLOCK_BYTES_OPTION} must be at least {MIN_CACHE_BLOCK_BYTES}")));
     }
-    let request = bytes(options, CACHE_REQUEST_BYTES_OPTION, DEFAULT_CACHE_REQUEST_BYTES)?;
+    let request = take_bytes(options, CACHE_REQUEST_BYTES_OPTION, DEFAULT_CACHE_REQUEST_BYTES)?;
     let dir = options.remove(CACHE_DIR_OPTION).map(PathBuf::from);
     // On by default where each request is a round trip.
     let remote = !matches!(scheme, "file" | "memory");
