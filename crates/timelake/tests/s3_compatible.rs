@@ -1,6 +1,6 @@
 //! Commits on an S3-compatible server: `cargo test -p timelake --test s3_compatible -- --ignored` with
 //! `TIMELAKE_TEST_S3_ENDPOINT` (such as `http://localhost:9000`), a bucket in `TIMELAKE_TEST_S3_BUCKET`, and its keys
-//! in `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. CI runs them against RustFS.
+//! in `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`. CI runs them against `RustFS`.
 
 #![expect(clippy::unwrap_used, reason = "test code")]
 
