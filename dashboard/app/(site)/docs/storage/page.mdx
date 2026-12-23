@@ -36,7 +36,7 @@ Timelake’s own options work with every backend:
 | `timelake_cache_memory_bytes`, `timelake_cache_disk_bytes` | The caches' budgets. Default 268435456 (256 MiB) and 4294967296 (4 GiB). |
 | `timelake_cache_block_bytes` | The block size. Default 1048576 (1 MiB). |
 | `timelake_cache_request_bytes` | The largest GET the cache sends: longer runs of missing blocks are split into parts fetched at once. Default 1048576 (1 MiB); `0` for no limit. More, smaller requests finish sooner when each request streams at a limited rate, as on S3 (about 50–90 MiB/s), at the price of more requests. |
-| `timelake_conditional_write_check` | `on` tests the store's [conditional writes](#conditional-writes-are-required) when a process creates its first table, with one more PUT; `off` trusts the store. Default `on`; local disk needs no test. |
+| `timelake_conditional_write_check` | `on` tests the store's [conditional writes](#conditional-writes-are-required) with the first table that an opened lake creates; `off` trusts the store. Default `on`; the local disk needs no test. |
 | `timelake_local_root` | Write objects under a local directory (see below). |
 
 ```bash
@@ -135,12 +135,12 @@ Measured on S3 from an EC2 instance in the same region: TSBS IoT repeat queries 
 
 Commits create the next `vN.metadata.json` with put-if-absent: on S3 that is `If-None-Match: *`, which AWS S3 has supported since 2024; GCS and Azure use their own preconditions. A store that ignores the condition would let two concurrent writers both believe they committed.
 
-When a process creates its first table, Timelake writes the table's first metadata file twice. The store must refuse the second write. If it doesn't, `create` deletes the file and fails with "does not support conditional writes". `timelake_conditional_write_check=off` skips the test and saves its request.
+Before an opened lake creates its first table, Timelake writes an object of its own (`<namespace>/<id>.probe`) twice and deletes it. The store must refuse the second write. If it doesn't, `create` fails with "does not support conditional writes", and no table is created. Each lake you open tests once, however many tables it creates, with two PUTs and a DELETE; `timelake_conditional_write_check=off` skips the test. If the writer may not delete objects, the `.probe` object (one byte) stays; nothing reads it.
 
 | Store | Conditional writes |
 | --- | --- |
 | Local disk, RustFS | Tested by CI on every change, with several writers that commit at once. |
-| AWS S3 | Tested by hand with several writers (`bench/e2e`). |
+| AWS S3 | Tested by hand, with several writers. |
 | S3 Express One Zone | Tested once, for correctness only. |
 | Tigris, GCS, Azure Blob Storage, Cloudflare R2, MinIO, and others | Documented by the stores, not tested with several Timelake writers. For Tigris, see below. |
 

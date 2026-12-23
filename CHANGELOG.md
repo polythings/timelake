@@ -10,9 +10,17 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Added
 
-- Creating a table tests once per process that the object store refuses to overwrite an object when a conditional write
-  says it must not exist, and fails with "does not support conditional writes" if it doesn't: on such a store, two
-  writers could commit the same version. It costs one PUT; `timelake_conditional_write_check=off` skips it.
+- Creating a table tests that the object store refuses to overwrite an object when a conditional write says it must not
+  exist, and fails with "does not support conditional writes" if it doesn't: on such a store, two writers could commit
+  the same version. The test runs once per opened lake, on the first table it creates, and costs two PUTs and a DELETE
+  of an object of its own; `timelake_conditional_write_check=off` skips it.
+- `timelake-ingest`, a Rust library for programs that receive records ([docs](https://timelake.dev/docs/ingestion)): a
+  pipeline from one YAML file takes JSON, newline-delimited JSON or Arrow batches, changes them with SQL if asked to,
+  and commits them by age, size or row count. Batches sent again with the same id are written once while the table's
+  history has their commit; records that can't be read or don't fit go to a dead-letter table with the reason; a full
+  pipeline refuses new batches at once. Let only one process commit to a table for now, maintenance included: with
+  others, an acknowledged batch can be lost (#256). In the repository, not on crates.io yet.
+- `timelake::parse_schema` reads a schema written as `name:type,…`, as `timelake create --schema` takes it.
 - The website has a light theme. It follows the system's setting, and a button in the header switches between light and
   dark.
 - `ASOF [LEFT] JOIN r ON l.key = r.key AND l.time >= r.time` (DuckDB's form) and `ASOF JOIN r MATCH_CONDITION

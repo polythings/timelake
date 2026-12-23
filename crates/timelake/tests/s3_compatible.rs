@@ -16,6 +16,8 @@ use timelake::{AppendOptions, Error, Lake, Session};
 const WRITERS: i64 = 4;
 const APPENDS: i64 = 10;
 const DEVICES: i32 = 5;
+/// How often one append is tried. A try fails after several lost races, so many failures in a row mean a fault.
+const TRIES: usize = 20;
 
 fn env(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| panic!("set {name}"))
@@ -44,7 +46,9 @@ async fn write(lake: Lake, writer: i64) -> Vec<u64> {
     for i in 0..APPENDS {
         let rows = batch(T0 + (writer * APPENDS + i) * 60_000_000, 1, 1, DEVICES, |_, _| writer as f64);
         let options = || AppendOptions { batch_id: Some(format!("{writer}-{i}")), ..Default::default() };
+        let mut tries = 0;
         loop {
+            tries += 1;
             match table.append(std::slice::from_ref(&rows), options()).await {
                 Ok((committed, result)) => {
                     if !result.commit.duplicate {
@@ -53,11 +57,11 @@ async fn write(lake: Lake, writer: i64) -> Vec<u64> {
                     table = committed;
                     break;
                 }
-                Err(Error::Conflict(_) | Error::CommitUnknown(_)) => {
+                Err(Error::Conflict(_) | Error::CommitUnknown(_)) if tries < TRIES => {
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     table = lake.table("iot.readings").await.unwrap();
                 }
-                Err(e) => panic!("{e}"),
+                Err(e) => panic!("writer {writer}, append {i}, try {tries}: {e}"),
             }
         }
     }

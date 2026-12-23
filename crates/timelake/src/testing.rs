@@ -17,7 +17,7 @@ use futures::stream::BoxStream;
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, PutMode,
+    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreExt, PutMode,
     PutMultipartOptions, PutOptions, PutPayload, PutResult, UploadPart,
 };
 
@@ -45,6 +45,12 @@ pub(crate) enum Op {
     LandThenFail,
     /// Put-if-absent overwrites, as on a store that ignores `If-None-Match`.
     IgnoreCreate,
+    /// Put-if-absent is refused, as by a store that knows it has no conditional writes.
+    RejectCreate,
+    /// Writes to an object that exists.
+    Rewrite,
+    /// Deletes, which leave the object.
+    Delete,
     /// A part of a multipart upload.
     PutPart,
     /// Completing a multipart upload, which then stays open (as on S3).
@@ -137,9 +143,11 @@ fn check(faults: &Mutex<Vec<Fault>>, op: Op, path: &Path) -> object_store::Resul
     let path = path.to_string();
     Err(match op {
         Op::LoseCreate | Op::LandThenLose => object_store::Error::AlreadyExists { path, source: "injected".into() },
-        Op::Get | Op::Put | Op::LandThenFail | Op::IgnoreCreate | Op::PutPart | Op::Complete => {
-            object_store::Error::Generic { store: "faulty", source: format!("{op:?} {path}").into() }
-        }
+        Op::RejectCreate => object_store::Error::Generic {
+            store: "faulty",
+            source: "Server returned non-2xx status code: 501 Not Implemented: <Code>NotImplemented</Code>".into(),
+        },
+        _ => object_store::Error::Generic { store: "faulty", source: format!("{op:?} {path}").into() },
     })
 }
 
@@ -202,8 +210,12 @@ impl ObjectStore for FaultyStore {
     ) -> object_store::Result<PutResult> {
         self.round_trip().await;
         self.check(Op::Put, location)?;
+        if self.inner.head(location).await.is_ok() {
+            self.check(Op::Rewrite, location)?;
+        }
         if opts.mode == PutMode::Create {
             self.check(Op::LoseCreate, location)?;
+            self.check(Op::RejectCreate, location)?;
             let landed = [Op::LandThenLose, Op::LandThenFail].map(|op| self.check(op, location));
             if let Some(Err(e)) = landed.into_iter().find(Result::is_err) {
                 self.inner.put_opts(location, payload, opts).await?;
@@ -253,12 +265,12 @@ impl ObjectStore for FaultyStore {
         &self,
         locations: BoxStream<'static, object_store::Result<Path>>,
     ) -> BoxStream<'static, object_store::Result<Path>> {
-        let deleted = Arc::clone(&self.deleted);
+        let (deleted, faults) = (Arc::clone(&self.deleted), Arc::clone(&self.faults));
         let locations = locations
-            .inspect(move |p| {
-                if let Ok(p) = p {
-                    deleted.lock().unwrap_or_else(PoisonError::into_inner).push(p.to_string());
-                }
+            .map(move |p| {
+                let p = p?;
+                deleted.lock().unwrap_or_else(PoisonError::into_inner).push(p.to_string());
+                check(&faults, Op::Delete, &p).map(|()| p)
             })
             .boxed();
         self.inner.delete_stream(locations)

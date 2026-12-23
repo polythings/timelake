@@ -29,10 +29,13 @@ concurrent writers need nothing but the bucket.
 - **Lake:** a lake is a prefix in a bucket; `timelake-tables.json` lists its tables.
 - **Stores:** any store with conditional writes: S3, GCS, Azure, R2, Tigris, MinIO, RustFS, local disk. HTTPS for
   reading only.
-- **Testing the store:** the first table a process creates in object storage writes its first metadata file twice. If
-  the store accepts the second write, it ignores the condition: the file is deleted and the create fails, naming the
-  store. One more PUT per process that creates tables; `timelake_conditional_write_check=off` skips it. Opening a
-  table doesn't test the store, since that would cost every writer a PUT.
+- **Testing the store:** before an opened lake creates its first table in object storage, it writes an object of its
+  own (`<namespace>/<uuid>.probe`) twice and deletes it. If the store takes the second write, or answers that it has no
+  conditional writes, the create fails and names the store. The object isn't one of the table's files, and lies beside
+  the tables, not under one: a drop of the same table by another process can't delete it between the two writes, which
+  would look like a store that ignores the condition. Two PUTs and a DELETE per opened lake that creates tables;
+  `timelake_conditional_write_check=off` skips them. A test write that fails proves nothing, so it fails the create
+  too. Opening a table doesn't test the store, since that would cost every writer the requests.
 - **CI** runs writers that race on RustFS (`crates/timelake/tests/s3_compatible.rs`), as a service container on
   localhost.
 - **Later:** the REST catalog ([spec 32](0032-rest-catalog.md)) can serve the same layout, adding commit queueing,

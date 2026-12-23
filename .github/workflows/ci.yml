@@ -32,6 +32,10 @@ jobs:
         env:
           RUSTFS_ACCESS_KEY: testkey
           RUSTFS_SECRET_KEY: testsecret
+        # The job's steps start once it answers.
+        options: >-
+          --health-cmd "curl -fsS http://localhost:9000/health" --health-interval 2s --health-timeout 5s
+          --health-retries 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

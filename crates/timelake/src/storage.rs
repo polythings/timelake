@@ -58,7 +58,8 @@ pub struct Storage {
     version_lookup: VersionLookup,
     /// The block cache under `store`, if on.
     cache: Option<Arc<CachedStore>>,
-    /// Whether conditional writes need no test: one passed, or the option is `off`. Clones share it.
+    /// Whether conditional writes need no test: one passed, the option is `off`, or the files are on the local disk.
+    /// Clones share it.
     conditional_writes_trusted: Arc<AtomicBool>,
     /// Bytes a file's upload buffers before it becomes a multipart upload.
     upload_buffer: usize,
@@ -110,9 +111,10 @@ pub const CACHE_BLOCK_BYTES_OPTION: &str = "timelake_cache_block_bytes";
 /// parts fetched at once (default 1 MiB; 0: no limit).
 pub const CACHE_REQUEST_BYTES_OPTION: &str = "timelake_cache_request_bytes";
 
-/// Storage option: `on` (the default) makes the first table a [`Storage`] creates in object storage test whether the
-/// store refuses to overwrite an object that a conditional write says must be absent, with one more PUT; `off` trusts
-/// the store. Commits rest on that refusal: without it, two writers can commit the same version and one loses its rows.
+/// Storage option: `on` (the default) makes the first table created through a [`Storage`] or its clones test whether
+/// the store refuses to overwrite an object that a conditional write says must be absent: it writes an object of its
+/// own twice and deletes it. `off` trusts the store. Commits rest on that refusal: without it, two writers can commit
+/// the same version and one loses its rows.
 pub const CONDITIONAL_WRITE_CHECK_OPTION: &str = "timelake_conditional_write_check";
 
 const DEFAULT_CACHE_MEMORY_BYTES: u64 = 256 << 20;
@@ -321,7 +323,9 @@ impl Storage {
         if let Some(dir) = local_root {
             std::fs::create_dir_all(&dir)?;
             let store = LocalFileSystem::new_with_prefix(&dir)?;
-            return Self::new(Arc::new(store), base, true);
+            let storage = Self::new(Arc::new(store), base, true)?;
+            storage.trust_conditional_writes();
+            return Ok(storage);
         }
         let Backend { store, lister, endpoint } = Backend::open(url, &base, &options)?;
         let listable = !matches!(scheme, "http" | "https");
@@ -339,7 +343,9 @@ impl Storage {
         };
         storage.lister = lister.map(|(l, _)| Lister(l));
         storage.version_lookup = read.version_lookup;
-        storage.trust_conditional_writes(conditional_writes == Some(ConditionalWriteCheck::Off));
+        if conditional_writes == Some(ConditionalWriteCheck::Off) || !storage.is_remote() {
+            storage.trust_conditional_writes();
+        }
         if scheme != "file" && scheme != "memory" {
             storage.warm_connections = read.warm_connections;
         }
@@ -588,42 +594,48 @@ impl Storage {
         }
     }
 
-    /// Writes a new table's first metadata file, unless it exists (`false`). The first time, it also makes sure that
-    /// the store refuses to write it again (see [`CONDITIONAL_WRITE_CHECK_OPTION`]); a store that doesn't is an error,
-    /// and nothing is left in it.
-    pub(crate) async fn create_first_version(&self, uri: &str, bytes: Bytes) -> Result<bool> {
-        let created = match self.write_if_absent(uri, bytes.clone()).await {
-            // The S3 error code of stores that know they can't.
-            Err(Error::ObjectStore(e)) if e.to_string().contains("NotImplemented") => {
-                return Err(self.no_conditional_writes(&format!("the store answered: {e}")));
-            }
-            created => created?,
+    /// Makes sure, once for this storage and its clones, that the store refuses to overwrite an object that a
+    /// conditional write says must be absent (see [`CONDITIONAL_WRITE_CHECK_OPTION`]): writes `probe`, an object only
+    /// this call knows, twice, and deletes it. A store that takes the second write is an error, and so is a write that
+    /// fails, which proves nothing.
+    pub(crate) async fn test_conditional_writes(&self, probe: &str) -> Result<()> {
+        if self.conditional_writes_trusted.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        // The first write is refused too if it was a retry of one that landed.
+        let overwritten = match self.write_if_absent(probe, Bytes::from_static(b"1")).await {
+            Ok(true) => self.write_if_absent(probe, Bytes::from_static(b"2")).await,
+            refused_or_failed => refused_or_failed,
         };
-        if !created || !self.is_remote() || self.conditional_writes_trusted.load(Ordering::Relaxed) {
-            return Ok(created);
-        }
-        match self.write_if_absent(uri, bytes).await {
-            Ok(true) => {
-                self.delete(uri).await?;
-                Err(self.no_conditional_writes("it overwrote an object that a write with `If-None-Match: *` must not"))
-            }
+        let deleted = self.delete(probe).await;
+        let why = match overwritten {
             Ok(false) => {
-                self.trust_conditional_writes(true);
-                Ok(true)
+                // A probe that couldn't be deleted does no harm: nothing reads it.
+                self.trust_conditional_writes();
+                return Ok(());
             }
-            // The table was created; a request that failed proves nothing, and the next create asks again.
-            Err(_) => Ok(true),
-        }
+            Ok(true) => "it overwrote an object that a write with `If-None-Match: *` must not".to_string(),
+            // S3's code for a request the store doesn't support, and the client's own.
+            Err(Error::ObjectStore(e))
+                if matches!(e, object_store::Error::NotImplemented { .. })
+                    || e.to_string().contains("NotImplemented") =>
+            {
+                format!("it answered {e}")
+            }
+            Err(e) => return Err(e),
+        };
+        let leftover = deleted.err().map_or_default(|e| format!(". The test object {probe} is still there: {e}"));
+        Err(self.no_conditional_writes(&format!("{why}{leftover}")))
     }
 
-    fn trust_conditional_writes(&self, trust: bool) {
-        self.conditional_writes_trusted.store(trust, Ordering::Relaxed);
+    fn trust_conditional_writes(&self) {
+        self.conditional_writes_trusted.store(true, Ordering::Relaxed);
     }
 
     fn no_conditional_writes(&self, why: &str) -> Error {
         Error::config(format!(
             "{} does not support conditional writes, which commits need so that two writers can't both write the same \
-             table version: {why}. Use a store that does (https://timelake.dev/docs/storage#conditional-writes-are-required)",
+             table version (https://timelake.dev/docs/storage#conditional-writes-are-required): {why}",
             self.base
         ))
     }
@@ -1108,6 +1120,7 @@ mod tests {
     use super::*;
     use crate::Lake;
     use crate::testing::{FaultyStore, Op, opts, schema};
+    use std::time::Duration;
 
     /// Larger than `BufWriter`'s buffer, so the file is uploaded in parts.
     const LARGE: usize = 11 << 20;
@@ -1118,60 +1131,153 @@ mod tests {
     }
 
     /// A lake on object storage, where creating a table tests the conditional writes.
-    fn remote_lake() -> (Lake, Storage, Arc<FaultyStore>) {
-        let store = Arc::new(FaultyStore::default());
-        let storage = Storage::from_store(store.clone(), "s3://test");
-        (Lake::with_storage(storage.clone(), "s3://test/wh"), storage, store)
+    fn remote_lake(store: &Arc<FaultyStore>) -> Lake {
+        Lake::with_storage(Storage::from_store(store.clone(), "s3://test"), "s3://test/wh")
+    }
+
+    async fn create(lake: &Lake) -> Result<crate::Table> {
+        lake.create_table("iot.r", &schema(), opts()).await
+    }
+
+    /// The objects in `store` that the test of its conditional writes left.
+    async fn probes(store: &FaultyStore) -> Vec<String> {
+        store.paths().await.into_iter().filter(|p| p.contains(".probe")).collect()
     }
 
     #[tokio::test]
     async fn refuses_a_store_that_ignores_conditional_writes() {
-        let (lake, storage, store) = remote_lake();
+        let store = Arc::new(FaultyStore::default());
         store.fail(Op::IgnoreCreate, "");
-        let error = lake.create_table("iot.r", &schema(), opts()).await.unwrap_err().to_string();
+        let lake = remote_lake(&store);
+        let error = create(&lake).await.unwrap_err().to_string();
         assert!(error.starts_with("s3://test does not support conditional writes"), "{error}");
+        assert_eq!(store.paths().await, [""; 0], "nothing is left behind");
+
+        lake.storage().trust_conditional_writes(); // as `timelake_conditional_write_check=off` does
+        create(&lake).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn refuses_a_store_without_conditional_writes() {
+        let store = Arc::new(FaultyStore::default());
+        store.fail(Op::RejectCreate, "");
+        let error = create(&remote_lake(&store)).await.unwrap_err().to_string();
+        assert!(error.starts_with("s3://test does not support conditional writes"), "{error}");
+        assert!(error.contains("501 Not Implemented"), "{error}");
         assert_eq!(store.paths().await, [""; 0]);
-
-        // `timelake_conditional_write_check=off` trusts it.
-        storage.trust_conditional_writes(true);
-        lake.create_table("iot.r", &schema(), opts()).await.unwrap();
     }
 
     #[tokio::test]
-    async fn tests_conditional_writes_once_per_store() {
-        let (lake, storage, store) = remote_lake();
-        lake.create_table("iot.a", &schema(), opts()).await.unwrap();
-        assert!(storage.conditional_writes_trusted.load(Ordering::Relaxed));
-        // Had it been tested again, this store would fail now.
+    async fn names_the_test_object_it_could_not_delete() {
+        let store = Arc::new(FaultyStore::default());
         store.fail(Op::IgnoreCreate, "");
-        lake.create_table("iot.b", &schema(), opts()).await.unwrap();
-        assert_eq!(lake.tables("iot").await.unwrap().len(), 2);
+        store.fail(Op::Delete, "");
+        let lake = remote_lake(&store);
+        let error = create(&lake).await.unwrap_err().to_string();
+        assert!(error.starts_with("s3://test does not support conditional writes"), "{error}");
+        let left = store.paths().await;
+        assert_eq!(left, probes(&store).await);
+        assert!(error.contains(&format!("The test object s3://test/{} is still there", left[0])), "{error}");
     }
 
-    /// A table that exists stays as it is: only a file this call wrote is ever deleted.
+    /// Without permission to delete, the test object stays and does no harm.
     #[tokio::test]
-    async fn creating_an_existing_table_deletes_nothing() {
-        let (lake, _, store) = remote_lake();
-        lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+    async fn a_test_object_left_behind_is_not_a_table() {
+        let store = Arc::new(FaultyStore::default());
+        store.fail(Op::Delete, "");
+        let lake = remote_lake(&store);
+        create(&lake).await.unwrap();
+        assert_eq!(probes(&store).await.len(), 1);
         store.heal();
-        store.fail(Op::Get, "version-hint"); // so that `create` gets as far as the conditional write
-        let again = Lake::with_storage(Storage::from_store(store.clone(), "s3://test"), "s3://test/wh");
-        assert!(again.create_table("iot.r", &schema(), opts()).await.is_err());
-        store.heal();
-        assert_eq!(again.table("iot.r").await.unwrap().version(), 1);
-        assert_eq!(store.deleted(), [""; 0]);
+        lake.drop_table("iot.r").await.unwrap();
+        assert_eq!(probes(&store).await.len(), 1);
+        let other = remote_lake(&store);
+        assert_eq!(other.all_tables().await.unwrap(), [] as [crate::TableName; 0]);
+        create(&other).await.unwrap();
+        assert_eq!(other.all_tables().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_test_write_creates_no_table_and_is_repeated() {
+        for op in [Op::Put, Op::LandThenFail, Op::Rewrite] {
+            let store = Arc::new(FaultyStore::default());
+            store.fail(op, ".probe");
+            let lake = remote_lake(&store);
+            let error = create(&lake).await.unwrap_err().to_string();
+            assert!(!error.contains("does not support conditional writes"), "it proves nothing: {error}");
+            assert_eq!(store.paths().await, [""; 0], "{op:?}");
+            store.heal();
+            store.fail(Op::IgnoreCreate, "");
+            let error = create(&lake).await.unwrap_err().to_string();
+            assert!(error.contains("does not support conditional writes"), "{op:?}: {error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn tests_conditional_writes_once_per_storage() {
+        let store = Arc::new(FaultyStore::default());
+        let lake = remote_lake(&store);
+        create(&lake).await.unwrap();
+        assert_eq!(store.deleted().len(), 1);
+        // Had this lake or a clone tested again, the store would fail now. Another lake does test.
+        store.fail(Op::IgnoreCreate, "");
+        lake.clone().create_table("iot.b", &schema(), opts()).await.unwrap();
+        assert!(remote_lake(&store).create_table("iot.c", &schema(), opts()).await.is_err());
+    }
+
+    /// The hint can be missing: it is written after the first version, and a drop may delete it first.
+    #[tokio::test]
+    async fn creating_a_table_that_exists_without_a_hint_changes_nothing() {
+        let store = Arc::new(FaultyStore::default());
+        create(&remote_lake(&store)).await.unwrap();
+        crate::flush().await; // the head is written in the background
+        let other = remote_lake(&store);
+        other.storage().delete("s3://test/wh/iot/r/metadata/version-hint.text").await.unwrap();
+        let before = store.paths().await;
+
+        assert!(matches!(create(&other).await, Err(Error::AlreadyExists(_))));
+        assert_eq!(store.paths().await, before);
+        assert_eq!(remote_lake(&store).table("iot.r").await.unwrap().version(), 1);
+    }
+
+    /// A drop deletes everything under the table's prefix. Whenever it runs, it must not make a store that refuses
+    /// the second write look as if it had taken it.
+    #[tokio::test(start_paused = true)]
+    async fn a_drop_during_the_test_does_not_change_its_result() {
+        for step in 0..40 {
+            let store = Arc::new(FaultyStore::default());
+            let (creating, dropping) = (remote_lake(&store), remote_lake(&store));
+            store.set_latency(Duration::from_millis(100));
+            let drop = async {
+                tokio::time::sleep(Duration::from_millis(25 * step)).await;
+                dropping.drop_table("iot.r").await
+            };
+            let (created, dropped) = tokio::join!(create(&creating), drop);
+            created.unwrap_or_else(|e| panic!("drop at {} ms: {e}", 25 * step));
+            dropped.unwrap();
+            assert_eq!(probes(&store).await, [""; 0]);
+        }
     }
 
     #[test]
     fn conditional_write_check_is_on_or_off() {
-        let open = |value: &str| {
-            let options = HashMap::from([(CONDITIONAL_WRITE_CHECK_OPTION.to_string(), value.to_string())]);
-            Storage::open(&Url::parse("memory://test").unwrap(), options)
+        let trusted = |url: &str, options: &[(&str, &str)]| {
+            let options = options.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            Storage::open(&Url::parse(url).unwrap(), options)
+                .map(|s| s.conditional_writes_trusted.load(Ordering::Relaxed))
+                .map_err(|e| e.to_string())
         };
-        assert!(open("off").unwrap().conditional_writes_trusted.load(Ordering::Relaxed));
-        assert!(!open("on").unwrap().conditional_writes_trusted.load(Ordering::Relaxed));
-        let error = open("maybe").unwrap_err().to_string();
-        assert_eq!(error, "timelake_conditional_write_check must be on or off, got \"maybe\"");
+        let dir = tempfile::tempdir().unwrap();
+        let local = (LOCAL_ROOT_OPTION, dir.path().to_str().unwrap());
+        assert_eq!(trusted("s3://b", &[]), Ok(false));
+        assert_eq!(trusted("s3://b", &[(CONDITIONAL_WRITE_CHECK_OPTION, "on")]), Ok(false));
+        assert_eq!(trusted("s3://b", &[(CONDITIONAL_WRITE_CHECK_OPTION, "off")]), Ok(true));
+        // The local disk needs no test, whatever the URL says.
+        assert_eq!(trusted("file:///", &[]), Ok(true));
+        assert_eq!(trusted("s3://b", &[local]), Ok(true));
+        assert_eq!(trusted("s3://b", &[local, (CONDITIONAL_WRITE_CHECK_OPTION, "off")]), Ok(true));
+        let error = "timelake_conditional_write_check must be on or off, got \"maybe\"";
+        assert_eq!(trusted("s3://b", &[(CONDITIONAL_WRITE_CHECK_OPTION, "maybe")]), Err(error.to_string()));
     }
 
     async fn write_deferred(storage: &Storage, uri: &str, uploads: &Uploads, len: usize) {
