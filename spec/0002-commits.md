@@ -6,7 +6,7 @@ status: done
 updated: 2026-12-23
 versions: [0.1.0, 0.2.0, unreleased]
 related: [1, 3, 11]
-issues: [26, 39, 47, 48, 51]
+issues: [26, 39, 47, 48, 51, 274]
 ---
 
 # 2. Commits
@@ -104,7 +104,7 @@ file that can't be read, or has no `table-uuid`, stays, and the commit that need
 such a file references isn't deleted with it: its writer may still be running and clean up itself, and the rest is for
 the orphan cleanup ([#50](https://github.com/polythings/timelake/issues/50)). Between step 2 and the delete, another
 writer can take the number, or the table can be dropped and created again; stores have a conditional delete for that,
-which Timelake doesn't use yet.
+which Timelake doesn't use yet ([#274](https://github.com/polythings/timelake/issues/274)).
 
 A leftover *right after* the new table's newest version still hides that table from a process that loads it for the
 first time: nothing in the listing tells the two apart. So do two or more in a row, which take a writer with Timelake
@@ -142,6 +142,7 @@ commit layer on iceberg-rust's public types (D13). Details: `spikes/iceberg-writ
 - [#47](https://github.com/polythings/timelake/issues/47) Commit: carry Timelake state forward on every commit, compaction included
 - [#48](https://github.com/polythings/timelake/issues/48) Commit: batch-id idempotency ends when snapshots expire
 - [#51](https://github.com/polythings/timelake/issues/51) Lake: a dropped and recreated table can take a commit from a stale writer
+- [#274](https://github.com/polythings/timelake/issues/274) Commit: conditional deletes of metadata files, and reading back a refused create
 
 ## History
 
