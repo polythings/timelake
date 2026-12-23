@@ -82,7 +82,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - **A handle to a table that was dropped and created again** wrote the old table's metadata over the new one, which made
   it unreadable, or added its rows to the new table, depending on how many versions that had. Writing through such a
   handle is now always an error that says so, and leaves the new table as it is. After `refresh()`, or with a new
-  handle, writing works. Writing to a dropped table is a "not found" error and leaves no file behind.
+  handle, writing works. Writing to a dropped table is a "not found" error and leaves no file behind. If such a writer
+  crashes in the middle of a commit, the new table skips the metadata file it leaves, and deletes it.
+- **A commit whose metadata write was refused or failed, though it had landed,** could be taken for lost if other
+  writers committed and expired before the writer looked: its files were deleted, or its rows added twice.
 - A process that had a table open and was idle while others committed and expired kept reading its old version. It now
   finds the newest one, as it does a table that was dropped and created again.
 - `create_table` could succeed over an existing table that had lost its version hint, and its version 1 to expiry.

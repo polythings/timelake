@@ -77,7 +77,7 @@ Object stores charge per request as well as per GB. On AWS S3 Standard (us-east-
 | PUT | 2 | the version hint and the head, in the background |
 | GET | 2 | the head’s first bytes (so it never moves backwards) and the new file’s footer, in the background |
 
-So about 7 PUTs, 1 LIST, 2 GETs, and 1 HEAD: at one append per second, about $3.50 a day on S3. Each extra partition adds 1 PUT (and 1 GET for its footer); a large file is uploaded in parts. Inline maintenance adds the reads and writes of the files it compacts. With `timelake.head-format=none` a table has no head: 1 PUT and 2 GETs fewer per commit, and slower first queries.
+So about 7 PUTs, 1 LIST, 2 GETs, and 1 HEAD: at one append per second, about $3.50 a day on S3. Each extra partition adds 1 PUT (and 1 GET for its footer); a large file is uploaded in parts. Inline maintenance adds the reads and writes of the files it compacts. With `timelake.head-format=none` a table has no head: 1 PUT and 2 GETs fewer per commit, and slower first queries. The WebAssembly writer GETs `vN.metadata.json` twice instead of sending the HEAD.
 
 **Storing.** S3 Standard storage costs $0.023 per GB-month; an EBS gp3 disk, where a database keeps its data, costs $0.08. In the [TimescaleDB comparison](https://github.com/polythings/timelake/blob/main/bench/results/TIMESCALE.md) the same TSBS IoT data took 413 MB in TimescaleDB’s columnstore and 228 MB of Parquet in Timelake: about 6× less to keep in the bucket, before counting the server the database runs on.
 
@@ -86,8 +86,8 @@ So about 7 PUTs, 1 LIST, 2 GETs, and 1 HEAD: at one append per second, about $3.
 | Situation | Requests | Round trips |
 | --- | --- | --- |
 | First query on a table in this process, `timelake_version_lookup=list` (default) | 1 GET (head) + 1 LIST | 1 |
-| First query, `timelake_version_lookup=hint`, or plain HTTPS (can’t list) | 2 GETs (head, version hint) + 2 HEADs | 2 |
-| Later queries, after `version-check-interval` (1 s) | 2 HEADs (1 HEAD and 1 LIST with `timelake_freshness_check=list`) | 1, while the query is planned |
+| First query, `timelake_version_lookup=hint`, or plain HTTPS (can’t list) | 3 GETs (head, version hint, metadata file) + 1 HEAD | 2 |
+| Later queries, after `version-check-interval` (1 s) | 2 HEADs (1 HEAD and 1 LIST with `timelake_freshness_check=list`); the first time after a load from the head, 1 HEAD and 1 GET of the metadata file | 1, while the query is planned |
 | Later queries within `version-check-interval` | none | none |
 | Table without a head | + GETs of the metadata, manifest list, and manifests | + 2 |
 
@@ -98,7 +98,7 @@ Then each query reads its data: one GET per run of missing blocks, a few per fil
 **`timelake_version_lookup`: `list` or `hint`.** A first load has to learn the newest version, because the head and the version hint are written after a commit and can be behind.
 
 - `list` sends one LIST of `metadata/v…` together with the head GET. The listing names every committed version, so the head is confirmed or skipped in the same round trip. Cost: a LIST is priced like a PUT on S3, about 12 GETs.
-- `hint` GETs the version hint with the head, then sends HEADs for that version and the next. No LIST, but one more round trip: about 60 ms from a laptop to S3 (first `latest` 305 ms instead of 240).
+- `hint` GETs the version hint with the head, then the version’s metadata file, with a HEAD for the next one. No LIST, but one more round trip: about 60 ms from a laptop to S3 (first `latest` 305 ms instead of 240).
 - **Why `list` is the default:** a first load happens once per table per process, so the LIST adds a fraction of a cent per thousand processes, while the round trip it saves is on every first query. Choose `hint` when very many short-lived processes each read a table once (serverless functions polling many tables) and request cost matters more than 60 ms.
 
 **`timelake_freshness_check`: `head` or `list`.** A process that already has a table checks for a newer version on later queries.

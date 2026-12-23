@@ -271,7 +271,7 @@ impl Check {
         let Step::Read(version) = self.next else { return };
         let facts = metadata.map(Facts::read);
         self.next = match (self.reading, facts) {
-            (_, Some(None)) => self.unknown(Doubt::Unreadable(version)),
+            (_, Some(None)) => Self::unknown(Doubt::Unreadable(version)),
             (Reading::First, Some(Some(facts))) if !self.is_ours(&facts) => {
                 // They are of the table dropped before, whatever they say.
                 self.foreign.insert(version);
@@ -283,7 +283,7 @@ impl Check {
             // Deleted since it was listed: others are committing that fast.
             (Reading::Newest, None) => self.list_again(),
             (Reading::Newest, Some(Some(facts))) => self.newest(version, &facts),
-            (Reading::Base, Some(Some(facts))) if facts.is_version(&self.base) => self.unknown(Doubt::Listings),
+            (Reading::Base, Some(Some(facts))) if facts.is_version(&self.base) => Self::unknown(Doubt::Listings),
             (Reading::Base, facts) => {
                 if facts.flatten().is_some_and(|facts| !self.is_ours(&facts)) {
                     self.foreign.insert(version);
@@ -333,7 +333,7 @@ impl Check {
         if self.foreign.len() < MAX_FOREIGN {
             self.read_next(Reading::Newest, version)
         } else {
-            self.unknown(Doubt::Foreign)
+            Self::unknown(Doubt::Foreign)
         }
     }
 
@@ -359,7 +359,7 @@ impl Check {
         match self.put() {
             Some(Put::Landed) => self.done(Verdict::Committed, self.own()),
             Some(Put::Refused { .. }) | None => self.done(Verdict::Outdated, base),
-            Some(Put::Unsure) => self.unknown(Doubt::Failed),
+            Some(Put::Unsure) => Self::unknown(Doubt::Failed),
         }
     }
 
@@ -372,7 +372,7 @@ impl Check {
             Some(true) if landed => return self.done(Verdict::Committed, found),
             // A listed version was never deleted, so the one that landed is it. If it isn't, then
             // another program changed the files.
-            Some(false) if landed => return self.unknown(Doubt::Log),
+            Some(false) if landed => return Self::unknown(Doubt::Log),
             Some(false) => return self.done(Verdict::Outdated, found),
             // Two writers may have built their versions in the same millisecond.
             Some(true) | None => {}
@@ -393,7 +393,7 @@ impl Check {
             Put::Unsure if found == own && facts.last_updated_ms != new.updated_ms => {
                 self.done(Verdict::Outdated, found)
             }
-            _ => self.unknown(Doubt::Expired),
+            _ => Self::unknown(Doubt::Expired),
         }
     }
 
@@ -402,7 +402,7 @@ impl Check {
     /// listing and the version before have to agree.
     fn no_version(&mut self) -> Step {
         if self.put() == Some(Put::Unsure) {
-            return self.unknown(Doubt::Failed);
+            return Self::unknown(Doubt::Failed);
         }
         if self.gone {
             return self.read_next(Reading::Base, self.base.version);
@@ -417,17 +417,17 @@ impl Check {
     }
 
     fn list_again(&self) -> Step {
-        if self.listings < MAX_LISTINGS { Step::List } else { self.unknown(Doubt::Listings) }
+        if self.listings < MAX_LISTINGS { Step::List } else { Self::unknown(Doubt::Listings) }
     }
 
-    fn unknown(&self, doubt: Doubt) -> Step {
+    fn unknown(doubt: Doubt) -> Step {
         Step::Done(Outcome { verdict: Verdict::Unknown(doubt), newest: None, leftovers: None })
     }
 
     /// The table is there, and `live` its newest version read, or put.
     fn done(&self, verdict: Verdict, live: u64) -> Step {
         // The file in the way of the put may be missing from the listing.
-        let in_the_way = Some(self.own()).filter(|_| self.put() == Some(Put::Refused { foreign: true }));
+        let in_the_way = (self.put() == Some(Put::Refused { foreign: true })).then(|| self.own());
         let above: BTreeSet<u64> =
             self.listed.iter().copied().chain(in_the_way).filter(|&version| version > live).collect();
         let above: Vec<u64> = above.into_iter().rev().collect();
@@ -504,7 +504,7 @@ mod tests {
 
     /// The verdict on version 8 with these files there.
     fn verdict(put: Put, files: &Files) -> Verdict {
-        run(Check::new(base(), ours(), put), &[files.clone()]).0.verdict
+        run(Check::new(base(), ours(), put), std::slice::from_ref(files)).0.verdict
     }
 
     const LOST: Put = Put::Refused { foreign: false };

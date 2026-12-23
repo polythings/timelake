@@ -76,7 +76,11 @@ impl TableState {
     pub async fn load_version<S: Store>(host: &S, location: &str, version: u64) -> WriteResult<Self> {
         let uri = metadata_uri(location, version);
         let bytes = host.get(&uri).await?.ok_or_else(|| WriteError::NotFound(uri.clone()))?;
-        Self::from_metadata(location, version, Metadata::parse(&bytes)?)
+        let metadata = Metadata::parse(&bytes).map_err(|e| match e.into() {
+            WriteError::Corrupt(e) => WriteError::Corrupt(format!("{uri}: {e}")),
+            e => e,
+        })?;
+        Self::from_metadata(location, version, metadata)
     }
 
     /// Version `version` with `metadata`: an error if the shared writer can't write it.
