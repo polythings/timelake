@@ -23,7 +23,7 @@ use iceberg::spec::{
 
 use crate::TableName;
 use crate::alter::property_key;
-use crate::cache::Caches;
+use crate::cache::{Caches, MetadataCacheStats};
 use crate::contract::{Chunk, Contract, TableOptions, format_duration};
 use crate::error::{Error, Result};
 use crate::head::{self, Codecs, HeadCodec};
@@ -102,6 +102,11 @@ impl Lake {
     /// The warehouse root URI.
     pub fn location(&self) -> &str {
         &self.inner.root
+    }
+
+    /// How often this process found the table metadata it needed in memory, since the lake was opened.
+    pub fn metadata_cache_stats(&self) -> MetadataCacheStats {
+        self.inner.caches.stats()
     }
 
     pub(crate) fn caches(&self) -> &Caches {

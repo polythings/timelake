@@ -16,7 +16,7 @@ use datafusion::datasource::file_format::FileFormat;
 use datafusion::datasource::file_format::parquet::ParquetFormat;
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::memory::MemorySourceConfig;
-use datafusion::datasource::physical_plan::parquet::metadata::{CachedParquetMetaData, DFParquetMetadata};
+use datafusion::datasource::physical_plan::parquet::metadata::CachedParquetMetaData;
 use datafusion::datasource::physical_plan::{FileGroup, FileScanConfigBuilder, ParquetSource};
 use datafusion::datasource::table_schema::TableSchema;
 use datafusion::error::{DataFusionError, Result as DfResult};
@@ -42,6 +42,7 @@ use timelake_format::{ReadDedupStrategy, footer};
 use super::dedup::{DedupExec, Keep, RANK, Split, SplitBy, overlapping_groups, series_values};
 use super::in_list::{InList, SplitInLists, access_plan, long_in_lists};
 use super::newest::{Newest, NewestFirstExec};
+use super::query_stats::FileCounters;
 use super::series_order::Order;
 use super::settings::{FILTER_PUSHDOWN, IN_LIST_PRUNING, READ_DEDUP, READ_DEDUP_STRATEGY};
 use super::stats::{FileStats, file_statistics};
@@ -248,9 +249,13 @@ impl<'a> Scan<'a> {
         series_order: Option<Order>,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
         let Scan { table, projection, .. } = *self;
+        let considered = files.len();
         let (files, groups, key_filters) = self.select_files(files)?;
         // Keys never repeat across groups (different partitions or key ranges), so one scan serves all.
         let merged: Vec<LiveEntry> = groups.into_iter().flatten().collect();
+        if let Some(counters) = self.state.config().get_extension::<FileCounters>() {
+            counters.add(considered, files.len() + merged.len());
+        }
         let series_order = series_order.and_then(|order| order.for_files(files.iter().chain(&merged)));
         let reads = match series_order {
             Some(order) => Reads::in_series_order(table, files, merged, order)?,
@@ -587,39 +592,28 @@ impl<'a> Scan<'a> {
         predicate.prune(&FileStats::new(&schema, files))
     }
 
-    /// Puts each file's footer (and page index) into DataFusion's metadata cache once: from the head
-    /// when it carried the footer (P2), otherwise read from the store, concurrently. Without this,
-    /// every scan partition fetches the footer of the file range it reads, which on object storage
-    /// means dozens of redundant ranged GETs per file.
+    /// Puts each file's footer (and page index) into DataFusion's metadata cache once: from the lake's cache, which the
+    /// head fills when it carries the footer (P2), otherwise read from the store, concurrently. Without this, every
+    /// scan partition fetches the footer of the file range it reads, which on object storage means dozens of redundant
+    /// ranged GETs per file.
     async fn prefetch_footers(&self, files: &[PartitionedFile]) -> DfResult<()> {
-        let Scan { table, state, ref url, .. } = *self;
-        let store = state.runtime_env().object_store(url)?;
+        let Scan { table, state, .. } = *self;
         let cache = state.runtime_env().cache_manager.get_file_metadata_cache();
         let hint = state.table_options().parquet.global.metadata_size_hint;
-        let (base, known) = (table.lake().storage().base_url(), &table.lake().caches().footers);
-        let mut fetch = vec![];
-        for pf in files {
-            let location = &pf.object_meta.location;
-            match known.get(&format!("{base}/{location}")) {
-                Some(bytes) => {
-                    let footer = Arc::new(footer::decode(&bytes, PageIndexPolicy::Optional)?);
-                    let metadata = Arc::new(CachedParquetMetaData::new(footer));
-                    cache.put(location, CachedFileMetadataEntry::new(pf.object_meta.clone(), metadata));
-                }
-                None => fetch.push(pf),
-            }
-        }
-        let fetches = fetch.into_iter().map(|pf| {
-            let (store, cache) = (store.clone(), cache.clone());
-            async move {
-                DFParquetMetadata::new(store.as_ref(), &pf.object_meta)
-                    .with_metadata_size_hint(hint)
-                    .with_file_metadata_cache(Some(cache))
-                    .fetch_metadata()
-                    .await
-            }
+        let lake = table.lake();
+        let base = lake.storage().base_url();
+        let missing = files
+            .iter()
+            .map(|pf| &pf.object_meta)
+            .filter(|meta| !cache.get(&meta.location).is_some_and(|entry| entry.is_valid_for(meta)));
+        let footers = missing.map(|meta| async move {
+            let bytes = crate::footer::read(lake, &format!("{base}/{}", meta.location), meta.size, hint).await?;
+            Ok::<_, DataFusionError>((meta, footer::decode(&bytes, PageIndexPolicy::Optional)?))
         });
-        futures::future::try_join_all(fetches).await?;
+        for (meta, footer) in futures::future::try_join_all(footers).await? {
+            let metadata = Arc::new(CachedParquetMetaData::new(Arc::new(footer)));
+            cache.put(&meta.location, CachedFileMetadataEntry::new(meta.clone(), metadata));
+        }
         Ok(())
     }
 }

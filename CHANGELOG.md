@@ -10,6 +10,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Added
 
+- Counts of what a query read: data files considered and pruned, row groups read and pruned by statistics or bloom
+  filters, bytes, metadata and block cache hits, and requests by kind. `timelake sql --stats`, `Lake.sql_with_stats()`
+  in Python, `Session::sql_with_stats` in Rust. `Lake.request_stats()` counts every request since the lake was opened.
 - The website has a light theme. It follows the system's setting, and a button in the header switches between light and
   dark.
 - `ASOF [LEFT] JOIN r ON l.key = r.key AND l.time >= r.time` (DuckDB's form) and `ASOF JOIN r MATCH_CONDITION

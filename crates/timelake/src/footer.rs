@@ -8,14 +8,15 @@ use timelake_format::footer::{self, PREFETCH};
 use crate::error::Result;
 use crate::lake::Lake;
 
-/// The footer of the data file at `uri`, of `size` bytes, from the lake's cache or the store.
-pub(crate) async fn read(lake: &Lake, uri: &str, size: u64) -> Result<Bytes> {
+/// The footer of the data file at `uri`, of `size` bytes, from the lake's cache or the store: first the file's last
+/// `prefetch` bytes ([`PREFETCH`] unless given), then the rest of a larger footer.
+pub(crate) async fn read(lake: &Lake, uri: &str, size: u64, prefetch: Option<usize>) -> Result<Bytes> {
     if let Some(bytes) = lake.caches().footers.get(uri) {
         return Ok(bytes);
     }
     let storage = lake.storage();
     let mut reader = storage.parquet_file(uri, size)?;
-    let prefetch = usize::try_from(PREFETCH).expect("64 KiB fits a usize");
+    let prefetch = prefetch.unwrap_or(usize::try_from(PREFETCH).expect("64 KiB fits a usize"));
     let metadata = ParquetMetaDataReader::new()
         .with_page_index_policy(PageIndexPolicy::Optional)
         .with_prefetch_hint(Some(prefetch))

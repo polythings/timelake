@@ -37,6 +37,8 @@ use url::Url;
 pub use crate::block_cache::CacheStats;
 use crate::block_cache::{CacheConfig, Cached, CachedStore};
 use crate::error::{Error, Result};
+pub use crate::requests::RequestStats;
+use crate::requests::{CountingConnector, RequestCounters};
 
 /// A store rooted at one URL authority (`s3://bucket`, `file://`, ...). Paths handed to Timelake and
 /// written into Iceberg metadata are absolute URIs; [`Storage::path`] maps them to store paths.
@@ -57,6 +59,8 @@ pub struct Storage {
     version_lookup: VersionLookup,
     /// The block cache under `store`, if on.
     cache: Option<Arc<CachedStore>>,
+    /// The requests sent to the store.
+    requests: Arc<RequestCounters>,
     /// Bytes a file's upload buffers before it becomes a multipart upload.
     upload_buffer: usize,
 }
@@ -189,41 +193,47 @@ struct Backend {
     lister: Option<(Arc<dyn PaginatedListStore>, bool)>,
     /// The endpoint requests go to, where the store has one besides its URL.
     endpoint: Option<String>,
+    /// The requests the store sends (none for local files and memory).
+    requests: Arc<RequestCounters>,
 }
 
 impl Backend {
     /// The store for `url` (`base` is its `scheme://authority`), configured by `options`.
     fn open(url: &Url, base: &str, options: &HashMap<String, String>) -> Result<Self> {
         let bucket = url.host_str().unwrap_or_default();
-        let plain = |store: Arc<dyn ObjectStore>| Self { store, lister: None, endpoint: None };
+        let requests = Arc::new(RequestCounters::default());
+        let counting = CountingConnector::new(bucket, requests.clone());
+        let plain =
+            |store: Arc<dyn ObjectStore>| Self { store, lister: None, endpoint: None, requests: requests.clone() };
         match url.scheme() {
             "file" => Ok(plain(Arc::new(LocalFileSystem::new()))),
             // Plain HTTPS (public buckets, Vercel Blob, CDNs): read-only, and it cannot list,
             // so table discovery uses the warehouse's `timelake-tables.json` index.
-            "https" => Ok(plain(Arc::new(HttpBuilder::new().with_url(base).build()?))),
+            "https" => Ok(plain(Arc::new(HttpBuilder::new().with_url(base).with_http_connector(counting).build()?))),
             "http" => {
                 let client = object_store::ClientOptions::new().with_allow_http(true);
-                Ok(plain(Arc::new(HttpBuilder::new().with_url(base).with_client_options(client).build()?)))
+                let http = HttpBuilder::new().with_url(base).with_client_options(client);
+                Ok(plain(Arc::new(http.with_http_connector(counting).build()?)))
             }
             "memory" => Ok(plain(Arc::new(InMemory::new()))),
-            "s3" | "s3a" => Self::s3(bucket, options),
+            "s3" | "s3a" => Self::s3(bucket, options, requests),
             "gs" => {
                 let b = GoogleCloudStorageBuilder::from_env().with_bucket_name(bucket);
-                let gcs =
-                    Arc::new(configured(b, options, "GCS", |b, k: GoogleConfigKey, v| b.with_config(k, v))?.build()?);
-                Ok(Self { store: gcs.clone(), lister: Some((gcs, false)), endpoint: None })
+                let b = configured(b, options, "GCS", |b, k: GoogleConfigKey, v| b.with_config(k, v))?;
+                let gcs = Arc::new(b.with_http_connector(counting).build()?);
+                Ok(Self { store: gcs.clone(), lister: Some((gcs, false)), endpoint: None, requests })
             }
             "az" | "abfs" | "abfss" => {
                 let b = MicrosoftAzureBuilder::from_env().with_url(url.as_str());
-                let azure =
-                    Arc::new(configured(b, options, "Azure", |b, k: AzureConfigKey, v| b.with_config(k, v))?.build()?);
-                Ok(Self { store: azure.clone(), lister: Some((azure, false)), endpoint: None })
+                let b = configured(b, options, "Azure", |b, k: AzureConfigKey, v| b.with_config(k, v))?;
+                let azure = Arc::new(b.with_http_connector(counting).build()?);
+                Ok(Self { store: azure.clone(), lister: Some((azure, false)), endpoint: None, requests })
             }
             other => Err(Error::config(format!("unsupported storage scheme {other:?}"))),
         }
     }
 
-    fn s3(bucket: &str, options: &HashMap<String, String>) -> Result<Self> {
+    fn s3(bucket: &str, options: &HashMap<String, String>, requests: Arc<RequestCounters>) -> Result<Self> {
         let b = AmazonS3Builder::from_env()
             .with_bucket_name(bucket)
             // Atomic commits rely on put-if-absent (`If-None-Match: *`), supported by AWS S3 since
@@ -237,8 +247,8 @@ impl Backend {
             .or_else(|| b.get_config_value(&AmazonS3ConfigKey::Endpoint))
             .filter(|e| !e.is_empty());
         let tigris = endpoint.as_ref().is_some_and(|e| ["tigris", "storage.dev"].iter().any(|t| e.contains(t)));
-        let s3 = Arc::new(b.build()?);
-        Ok(Self { store: s3.clone(), lister: Some((s3, tigris)), endpoint })
+        let s3 = Arc::new(b.with_http_connector(CountingConnector::new(bucket, requests.clone())).build()?);
+        Ok(Self { store: s3.clone(), lister: Some((s3, tigris)), endpoint, requests })
     }
 }
 
@@ -292,12 +302,13 @@ impl Storage {
             let store = LocalFileSystem::new_with_prefix(&dir)?;
             return Self::new(Arc::new(store), base, true);
         }
-        let Backend { store, lister, endpoint } = Backend::open(url, &base, &options)?;
+        let Backend { store, lister, endpoint, requests } = Backend::open(url, &base, &options)?;
         let listable = !matches!(scheme, "http" | "https");
         let endpoint = endpoint.or_else(|| options.get("endpoint").cloned());
         let (store, cached) = with_cache(store, &base, endpoint.as_deref(), cache);
         let mut storage = Self::new(store, base, listable)?;
         storage.cache = cached;
+        storage.requests = requests;
         // Unset, the check is the faster one for the store.
         storage.check = match (&lister, read.freshness_check) {
             (Some(_), Some(FreshnessCheck::List)) | (Some((_, true)), None) => FreshnessCheck::List,
@@ -326,6 +337,7 @@ impl Storage {
             warm_connections: 0,
             version_lookup: VersionLookup::List,
             cache: None,
+            requests: Arc::default(),
             upload_buffer: UPLOAD_BUFFER,
         })
     }
@@ -333,6 +345,12 @@ impl Storage {
     /// What the block cache did since the store was opened (`None` with the cache off).
     pub fn cache_stats(&self) -> Option<CacheStats> {
         self.cache.as_ref().map(|c| c.stats())
+    }
+
+    /// The requests sent to the store since it was opened, by any query, append or maintenance: retries included, and
+    /// reads the block cache answered left out. All zero for local files.
+    pub fn request_stats(&self) -> RequestStats {
+        self.requests.stats()
     }
 
     /// A listable store addressed as `base` (`scheme://authority`).

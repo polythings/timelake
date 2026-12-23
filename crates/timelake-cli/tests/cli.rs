@@ -42,6 +42,14 @@ fn create_import_query_maintain() {
     let (out, _) = timelake(&warehouse, &["ls"]);
     assert_eq!(out.trim(), "iot.readings");
 
+    let day_two = "SELECT value FROM iot.readings WHERE time >= '2026-01-02T00:00:00Z'";
+    let (out, stats) = timelake(&warehouse, &["sql", "--format", "csv", "--stats", day_two]);
+    assert_eq!(out, "value\n11.0\n", "stats go to stderr");
+    assert!(stats.contains("files: 2 considered, 1 pruned"), "{stats}");
+    let (_, stats) = timelake(&warehouse, &["sql", "--format", "json", "--stats", day_two]);
+    let stats: serde_json::Value = serde_json::from_str(stats.trim()).unwrap();
+    assert_eq!(stats["scan"]["files_pruned"], 1, "{stats}");
+
     // Statements are split by the SQL parser, so a ';' inside a string literal stays put.
     let (out, _) = timelake(
         &warehouse,

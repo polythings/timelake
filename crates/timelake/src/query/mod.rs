@@ -21,6 +21,7 @@ mod newest;
 mod ohlc;
 mod provider;
 mod quantile;
+mod query_stats;
 mod rewrite;
 mod rolling;
 mod rollup;
@@ -36,6 +37,7 @@ mod statement;
 mod stats;
 pub(crate) mod time;
 
+pub use query_stats::{QueryResult, QueryStats, ScanStats};
 pub(crate) use rollup::{refresh_session, rollup_frame};
 pub use session::Session;
 pub use settings::{SessionSettings, session_key};

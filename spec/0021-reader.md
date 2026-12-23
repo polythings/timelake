@@ -3,15 +3,15 @@ number: 21
 title: Timelake reader
 area: Reading
 status: in-progress
-updated: 2026-10-20
-versions: [0.1.0]
+updated: 2026-12-23
+versions: [0.1.0, unreleased]
 related: [1, 6, 12, 22, 27, 33]
-issues: [32, 36, 56, 62]
+issues: [17, 32, 36, 56, 62]
 ---
 
 # 21. Timelake reader
 
-**In progress** · updated 2026-10-20 · versions 0.1.0 · milestone: [v0: a maintenance-free time-series table on S3](milestones/v0.md)
+**In progress** · updated 2026-12-23 · versions 0.1.0, unreleased · milestone: [v0: a maintenance-free time-series table on S3](milestones/v0.md)
 · related: [spec 1](0001-iceberg-tables.md), [spec 6](0006-last-value-index.md), [spec 12](0012-late-data-and-dedup.md), [spec 22](0022-block-cache.md), [spec 27](0027-rollups.md), [spec 33](0033-duckdb-extension.md)
 
 ## Summary
@@ -36,6 +36,12 @@ We don't try to beat DuckDB as a general engine. We win by using knowledge a gen
 | **Series-level pruning** from a series index, beyond min/max statistics (#36) | Planned |
 | **Hot-tier merge** for instant freshness ([spec 14](0014-hot-tier.md)) | Planned |
 
+**Counters:** a query counts what it read (`timelake sql --stats`, `Lake.sql_with_stats()`, `Session::sql_with_stats`):
+data files considered and pruned by the metadata's bounds, row groups read and pruned by statistics and bloom filters,
+bytes, metadata and block cache hits, and requests by kind. Files and row groups are the query's own (its physical plan's
+metrics). Caches and requests are the lake's counters, compared before and after, since a request often serves several
+queries. Requests are counted where `object_store` sends HTTP, so listings, retries and throttled answers are in.
+
 **Engine:** a DataFusion `TableProvider` per table, optimizer rules (rollup routing, latest-row rewrites, newest-first,
 series order) and the function library ([spec 28](0028-function-library.md)); why DataFusion is in
 [embedded engine](engine.md), and why the provider is ours rather than `iceberg-datafusion` in its D24. v0's reader
@@ -53,6 +59,7 @@ Results are Arrow, so Polars, pandas and DuckDB take them zero-copy.
 
 ## Open questions and issues
 
+- [#17](https://github.com/polythings/timelake/issues/17) Metrics: scan counters, table health in info, last maintenance time
 - [#32](https://github.com/polythings/timelake/issues/32) Query: read string columns as Utf8View
 - [#36](https://github.com/polythings/timelake/issues/36) Reader: a series index that covers some files, with statistics pruning for the rest
 - [#56](https://github.com/polythings/timelake/issues/56) Query: load each table once when concurrent queries need it
@@ -64,3 +71,4 @@ Results are Arrow, so Polars, pandas and DuckDB take them zero-copy.
 - 2026-10-12: built in v0
 - 2026-10-19: moved from SPEC.md into spec 17, then into this spec when the specs were regrouped one per feature.
 - 2026-10-20: links D24, the reason the table provider is Timelake's own rather than `iceberg-datafusion`.
+- 2026-12-23: scan counters (#17).

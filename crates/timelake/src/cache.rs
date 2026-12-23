@@ -10,6 +10,7 @@ use std::time::Instant;
 use arrow::array::RecordBatch;
 use bytes::Bytes;
 use iceberg::spec::ManifestFile;
+use serde::Serialize;
 
 use crate::TableName;
 use crate::table::{LiveEntry, Table};
@@ -41,6 +42,36 @@ impl Default for Caches {
     }
 }
 
+/// How often table metadata (manifest lists, manifests, last-value indexes, Parquet footers) was in memory when it
+/// was needed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct MetadataCacheStats {
+    /// Lookups that found it.
+    pub hits: u64,
+    /// Lookups that didn't, so it was read from the store.
+    pub misses: u64,
+}
+
+impl MetadataCacheStats {
+    /// What was counted since `earlier`.
+    #[must_use]
+    pub fn since(&self, earlier: &Self) -> Self {
+        Self { hits: self.hits.saturating_sub(earlier.hits), misses: self.misses.saturating_sub(earlier.misses) }
+    }
+}
+
+impl Caches {
+    pub(crate) fn stats(&self) -> MetadataCacheStats {
+        let counts = [
+            self.manifest_lists.lookups(),
+            self.manifests.lookups(),
+            self.last_value_indexes.lookups(),
+            self.footers.lookups(),
+        ];
+        MetadataCacheStats { hits: counts.iter().map(|c| c.0).sum(), misses: counts.iter().map(|c| c.1).sum() }
+    }
+}
+
 /// A map of at most `capacity` entries; inserting a new key into a full map evicts the oldest one.
 #[derive(Debug)]
 pub(crate) struct BoundedCache<K, V> {
@@ -53,11 +84,13 @@ struct State<K, V> {
     map: HashMap<K, V>,
     /// Keys in insertion order.
     order: VecDeque<K>,
+    hits: u64,
+    misses: u64,
 }
 
 impl<K: Eq + Hash + Clone, V: Clone> BoundedCache<K, V> {
     pub(crate) fn new(capacity: usize) -> Self {
-        let state = State { map: HashMap::new(), order: VecDeque::new() };
+        let state = State { map: HashMap::new(), order: VecDeque::new(), hits: 0, misses: 0 };
         Self { capacity: capacity.max(1), state: Mutex::new(state) }
     }
 
@@ -66,7 +99,20 @@ impl<K: Eq + Hash + Clone, V: Clone> BoundedCache<K, V> {
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        self.lock().map.get(key).cloned()
+        let mut state = self.lock();
+        let found = state.map.get(key).cloned();
+        if found.is_some() {
+            state.hits += 1;
+        } else {
+            state.misses += 1;
+        }
+        found
+    }
+
+    /// How many lookups found their key, and how many didn't.
+    fn lookups(&self) -> (u64, u64) {
+        let state = self.lock();
+        (state.hits, state.misses)
     }
 
     pub(crate) fn insert(&self, key: K, value: V) {
@@ -76,7 +122,7 @@ impl<K: Eq + Hash + Clone, V: Clone> BoundedCache<K, V> {
     /// Inserts unless the cached value for `key` satisfies `keep`.
     pub(crate) fn insert_unless(&self, key: K, value: V, keep: impl FnOnce(&V) -> bool) {
         let mut state = self.lock();
-        let State { map, order } = &mut *state;
+        let State { map, order, .. } = &mut *state;
         if let Some(old) = map.get_mut(&key) {
             if !keep(old) {
                 *old = value;

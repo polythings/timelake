@@ -128,7 +128,7 @@ Nothing that can change is cached: the version hint, the head, listings, and `vN
 
 Measured on S3 from an EC2 instance in the same region: TSBS IoT repeat queries took 16 ms instead of 54 (geometric mean) and sent no requests, and 16 clients ran 398 queries per second instead of 288. With the disk cache, a new process's first queries took 71 ms instead of 151. See [Performance history](/docs/performance).
 
-`Lake.cache_stats()` in Python and `Storage::cache_stats()` in Rust count blocks read from memory and disk, blocks fetched, and bytes fetched. The WebAssembly reader and the TypeScript client don't use it: the browser has its own cache.
+`Lake.cache_stats()` in Python and `Storage::cache_stats()` in Rust count blocks read from memory and disk, blocks fetched, and bytes fetched. `Lake.request_stats()` and `Storage::request_stats()` count every request sent to the store, by kind. The WebAssembly reader and the TypeScript client don't use it: the browser has its own cache.
 
 ## Conditional writes are required
 

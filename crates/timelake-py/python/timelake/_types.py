@@ -68,6 +68,46 @@ class CacheStats(TypedDict):
     bytes_fetched: int
 
 
+class RequestStats(TypedDict):
+    """Requests sent to the object store by kind, retries included, and the bytes of objects they moved."""
+
+    get: int
+    head: int
+    list: int
+    put: int
+    delete: int
+    throttled: int
+    bytes_read: int
+    bytes_written: int
+
+
+class ScanStats(TypedDict):
+    """The data files a query considered, and what it read of them."""
+
+    files: int
+    files_pruned: int
+    row_groups_pruned_statistics: int
+    row_groups_pruned_bloom_filter: int
+    row_groups_read: int
+    bytes_read: int
+
+
+class MetadataCacheStats(TypedDict):
+    """How often table metadata was in memory when a query needed it."""
+
+    hits: int
+    misses: int
+
+
+class QueryStats(TypedDict):
+    """What ``Lake.sql_with_stats()`` counted. ``block_cache`` is ``None`` with the cache off."""
+
+    scan: ScanStats
+    metadata_cache: MetadataCacheStats
+    block_cache: CacheStats | None
+    requests: RequestStats
+
+
 class UpgradeReport(TypedDict):
     """What ``Table.upgrade()`` did, or would do with ``dry_run``.
 

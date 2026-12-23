@@ -39,7 +39,7 @@ pub(crate) struct CacheConfig {
 }
 
 /// Counts of the cache's work since the lake was opened.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct CacheStats {
     /// Blocks read from memory.
     pub memory_hits: u64,
@@ -49,6 +49,19 @@ pub struct CacheStats {
     pub misses: u64,
     /// Bytes fetched from the store for the cache.
     pub bytes_fetched: u64,
+}
+
+impl CacheStats {
+    /// What was counted since `earlier`.
+    #[must_use]
+    pub fn since(&self, earlier: &Self) -> Self {
+        Self {
+            memory_hits: self.memory_hits.saturating_sub(earlier.memory_hits),
+            disk_hits: self.disk_hits.saturating_sub(earlier.disk_hits),
+            misses: self.misses.saturating_sub(earlier.misses),
+            bytes_fetched: self.bytes_fetched.saturating_sub(earlier.bytes_fetched),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
