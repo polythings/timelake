@@ -186,6 +186,8 @@ We run the public benchmarks that fit a time-series lake, so results compare wit
 
 ## Open questions and issues
 
+- [#64](https://github.com/polythings/timelake/issues/64) Bench: report write amplification and requests per GB ingested
+- [#81](https://github.com/polythings/timelake/issues/81) Bench: a mixed read workload with p50/p90/p99 and hits per cache tier
 - [#90](https://github.com/polythings/timelake/issues/90) Submit an official ClickBench entry
 - [#94](https://github.com/polythings/timelake/issues/94) Bench: time moving data out of Tiger Cloud and Snowflake
 - [#132](https://github.com/polythings/timelake/issues/132) Point queries' first run slower than on 2026-10-16 (one-truck-latest 4 → 8 ms)
