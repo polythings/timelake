@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
@@ -25,7 +26,7 @@ def test_writers_append_every_row_once(tmp_path: Path, monkeypatch: pytest.Monke
     path = writers.run(Target("local"), [CASE], BenchConfig(lakes=tmp_path / "lakes"), label="test")
     header, case = read_jsonl(path)
     assert (header["kind"], header["target"], header["label"]) == ("run", "local", "test")
-    assert case["ok"], case
+    assert case["ok"], json.dumps(case, indent=1)  # a string, so pytest shows all of it
     assert case["commits"] >= 2
     assert case["rows_expected"] == case["commits"] * CASE.rows
     assert case["redelivered"] > 0
@@ -38,7 +39,7 @@ def test_a_writer_that_waited_while_another_committed_loses_nothing(tmp_path: Pa
     """150 commits: more than the metadata files that expiry keeps (#256)."""
     place = Place(Target("local"), "idle", "timelake", config=BenchConfig(lakes=tmp_path))
     case = run_case(place, "bench.idle", replace(CASE, idle=150))
-    assert case["ok"], case
+    assert case["ok"], json.dumps(case, indent=1)  # a string, so pytest shows all of it
 
 
 @pytest.fixture
