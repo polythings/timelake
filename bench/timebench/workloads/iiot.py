@@ -45,16 +45,16 @@ class Iiot(Workload):
     name = "iiot"
     title = "Industrial IoT"
     machines_of: ClassVar[dict[str, int]] = {
-        "tiny": 10,
+        "tiny": 50,
         "small": 100,
         "standard": 1_000,
         "large": 10_000,
         "xlarge": 100_000,
     }
-    days_of: ClassVar[dict[str, int]] = {"tiny": 8, "xlarge": 7}
+    days_of: ClassVar[dict[str, int]] = {"tiny": 2, "xlarge": 7}
     """Days of data at a scale, where it isn't 30."""
     scales: ClassVar[dict[str, str]] = {
-        "tiny": "100 tags (~1 MB/h raw), 8 days: for the gate on request counts, not for times",
+        "tiny": "500 tags (~5 MB/h raw), 2 days: for the gate on request counts, not for times",
         "small": "1,000 tags (~10 MB/h raw), 30 days",
         "standard": "10,000 tags (~100 MB/h raw), 30 days",
         "large": "100,000 tags (~1 GB/h raw), 30 days",
