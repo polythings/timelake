@@ -196,6 +196,8 @@ class StageRecord(TypedDict, total=False):
     bytes: int
     data_files: int
     data_bytes: int
+    partition_files: int
+    """The most live files of one time partition: how many small files a reader of it opens."""
 
 
 class IngestRecord(TypedDict, total=False):
@@ -221,6 +223,20 @@ class IngestRecord(TypedDict, total=False):
     data_files: int
     data_bytes: int
     inline_compactions: int
+    input_bytes: int
+    """The rows appended, as Arrow buffers: the same for every system, so its requests and uploads compare per GB."""
+    uploaded_bytes: int
+    """Bytes sent to the store during the phase (through the counting proxy), metadata and compaction included."""
+    written_rows: int
+    """Rows in data files written by appends (Timelake)."""
+    written_bytes: int
+    rewritten_rows: int
+    """Rows merges read and wrote again during the phase (Timelake)."""
+    rewritten_bytes: int
+    partition_files: int
+    """The most live files of one time partition when the phase ended (Timelake)."""
+    partition_files_peak: int
+    """The same, at its highest among the samples taken every few commits."""
     compaction_after_ingest_s: dict[str, int]
     target: str
     """The storage target when it differs from ``storage`` (e.g. ``s3x``, ``aws-s3``)."""

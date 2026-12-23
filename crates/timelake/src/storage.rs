@@ -610,7 +610,7 @@ impl Storage {
         let deleted = self.delete(probe).await;
         let why = match overwritten {
             Ok(false) => {
-                // A probe that couldn't be deleted does no harm: nothing reads it.
+                // A probe that couldn't be deleted does little harm: at most, it keeps an empty namespace listed.
                 self.trust_conditional_writes();
                 return Ok(());
             }
@@ -621,6 +621,15 @@ impl Storage {
                     || e.to_string().contains("NotImplemented") =>
             {
                 format!("it answered {e}")
+            }
+            Err(Error::ObjectStore(object_store::Error::PermissionDenied { path, source })) => {
+                let namespace = probe.rsplit_once('/').map_or(probe, |(dir, _)| dir);
+                let source = format!(
+                    "the store answered: {source}. Before it creates its first table, a lake writes this object to test \
+                     the store's conditional writes: allow writes to {namespace}/, or skip the test with \
+                     {CONDITIONAL_WRITE_CHECK_OPTION}=off"
+                );
+                return Err(object_store::Error::PermissionDenied { path, source: source.into() }.into());
             }
             Err(e) => return Err(e),
         };
@@ -1139,6 +1148,16 @@ mod tests {
         lake.create_table("iot.r", &schema(), opts()).await
     }
 
+    /// A store with the table that [`create`] makes, at version 1 and without its hint.
+    async fn table_without_a_hint() -> Arc<FaultyStore> {
+        let store = Arc::new(FaultyStore::default());
+        let lake = remote_lake(&store);
+        create(&lake).await.unwrap();
+        crate::flush().await; // the head is written in the background
+        lake.storage().delete("s3://test/wh/iot/r/metadata/version-hint.text").await.unwrap();
+        store
+    }
+
     /// The objects in `store` that the test of its conditional writes left.
     async fn probes(store: &FaultyStore) -> Vec<String> {
         store.paths().await.into_iter().filter(|p| p.contains(".probe")).collect()
@@ -1167,6 +1186,23 @@ mod tests {
         assert_eq!(store.paths().await, [""; 0]);
     }
 
+    /// Credentials limited to the table's own prefix.
+    #[tokio::test]
+    async fn says_what_the_test_object_is_for_when_it_may_not_write_it() {
+        let store = Arc::new(FaultyStore::default());
+        store.fail(Op::Deny, ".probe");
+        let lake = remote_lake(&store);
+        let error = create(&lake).await.unwrap_err();
+        assert!(matches!(&error, Error::ObjectStore(object_store::Error::PermissionDenied { .. })), "{error:?}");
+        for part in ["AccessDenied", "allow writes to s3://test/wh/iot/,", "timelake_conditional_write_check=off"] {
+            assert!(error.to_string().contains(part), "{error}");
+        }
+        assert_eq!(store.paths().await, [""; 0]);
+
+        lake.storage().trust_conditional_writes(); // as `timelake_conditional_write_check=off` does
+        create(&lake).await.unwrap();
+    }
+
     #[tokio::test]
     async fn names_the_test_object_it_could_not_delete() {
         let store = Arc::new(FaultyStore::default());
@@ -1193,6 +1229,7 @@ mod tests {
         assert_eq!(probes(&store).await.len(), 1);
         let other = remote_lake(&store);
         assert_eq!(other.all_tables().await.unwrap(), [] as [crate::TableName; 0]);
+        assert_eq!(other.namespaces().await.unwrap(), ["iot"], "it keeps the namespace, though");
         create(&other).await.unwrap();
         assert_eq!(other.all_tables().await.unwrap().len(), 1);
     }
@@ -1228,16 +1265,25 @@ mod tests {
     /// The hint can be missing: it is written after the first version, and a drop may delete it first.
     #[tokio::test]
     async fn creating_a_table_that_exists_without_a_hint_changes_nothing() {
-        let store = Arc::new(FaultyStore::default());
-        create(&remote_lake(&store)).await.unwrap();
-        crate::flush().await; // the head is written in the background
-        let other = remote_lake(&store);
-        other.storage().delete("s3://test/wh/iot/r/metadata/version-hint.text").await.unwrap();
-        let before = store.paths().await;
-
+        let store = table_without_a_hint().await;
+        let (other, before) = (remote_lake(&store), store.paths().await);
         assert!(matches!(create(&other).await, Err(Error::AlreadyExists(_))));
         assert_eq!(store.paths().await, before);
         assert_eq!(remote_lake(&store).table("iot.r").await.unwrap().version(), 1);
+    }
+
+    /// Creating it anyway would overwrite its first version.
+    #[tokio::test]
+    async fn a_table_without_a_hint_survives_a_create_on_a_store_that_ignores_conditions() {
+        let store = table_without_a_hint().await;
+        let (other, before) = (remote_lake(&store), store.paths().await);
+        let first = "s3://test/wh/iot/r/metadata/v1.metadata.json";
+        let v1 = other.storage().read(first).await.unwrap();
+        store.fail(Op::IgnoreCreate, "");
+        let error = create(&other).await.unwrap_err().to_string();
+        assert!(error.starts_with("s3://test does not support conditional writes"), "{error}");
+        assert_eq!(store.paths().await, before);
+        assert_eq!(other.storage().read(first).await.unwrap(), v1);
     }
 
     /// A drop deletes everything under the table's prefix. Whenever it runs, it must not make a store that refuses

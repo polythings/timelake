@@ -44,6 +44,7 @@ class Timelake(System):
     def __init__(self, place: Place, namespace: str) -> None:
         super().__init__(place, namespace)
         self.inline_compactions = 0
+        self.written: IngestRecord = {"written_rows": 0, "written_bytes": 0, "rewritten_rows": 0, "rewritten_bytes": 0}
         self._lake: timelake.Lake | None = None
         self.tables: dict[str, timelake.Table] = {}
 
@@ -75,14 +76,31 @@ class Timelake(System):
 
     @override
     def append(self, table: str, data: pa.Table) -> None:
-        maintenance = self.tables[table].append(data).get("maintenance")
-        if maintenance and maintenance["partitions_compacted"] > 0:
-            self.inline_compactions += 1
+        done = self.tables[table].append(data)
+        self.written["written_rows"] += done["rows"]
+        self.written["written_bytes"] += done["bytes"]
+        if "maintenance" in done:
+            self.written["rewritten_rows"] += done["maintenance"]["rows_rewritten"]
+            self.written["rewritten_bytes"] += done["maintenance"]["bytes_rewritten"]
+            self.inline_compactions += done["maintenance"]["partitions_compacted"] > 0
+
+    @override
+    def partition_files(self) -> int | None:
+        return max((p["files"] for t in self.tables.values() for p in t.info()["partitions"]), default=0)
 
     @override
     def maintain(self) -> None:
+        self.maintained: IngestRecord = {"rewritten_rows": 0, "rewritten_bytes": 0}
         for name in self.lake.tables():
-            self.lake.table(name).maintain()
+            table = self.lake.table(name)
+            done = table.maintain()
+            self.maintained["rewritten_rows"] += done["rows_rewritten"]
+            self.maintained["rewritten_bytes"] += done["bytes_rewritten"]
+            self.tables[name.split(".", 1)[1]] = table
+
+    @override
+    def maintain_extras(self) -> IngestRecord:
+        return {**self.maintained, "partition_files": self.partition_files() or 0}
 
     @override
     def state(self) -> dict[str, Any]:
@@ -96,7 +114,7 @@ class Timelake(System):
 
     @override
     def ingest_extras(self) -> IngestRecord:
-        return {"inline_compactions": self.inline_compactions}
+        return {"inline_compactions": self.inline_compactions, **self.written}
 
     @override
     @classmethod

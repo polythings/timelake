@@ -25,6 +25,7 @@ jobs:
   rust:
     name: Rust (engine, CLI, Python bindings)
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     services:
       rustfs: # an S3-compatible server on localhost, for the tests of commits on S3
         image: rustfs/rustfs:1.1.0@sha256:2b7ab5b97481d4670de29826b09999ec809ad94e1825cec39642023477742620
@@ -57,7 +58,7 @@ jobs:
           TIMELAKE_TEST_S3_BUCKET: timelake-test
         run: |
           aws s3api create-bucket --endpoint-url "$TIMELAKE_TEST_S3_ENDPOINT" --bucket "$TIMELAKE_TEST_S3_BUCKET"
-          cargo test -p timelake --test s3_compatible -- --ignored
+          cargo test --workspace --test s3_compatible -- --ignored   # --workspace: what the step before built
 
   wasm:
     name: WASM reader

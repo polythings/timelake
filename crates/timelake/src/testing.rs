@@ -49,6 +49,8 @@ pub(crate) enum Op {
     RejectCreate,
     /// Writes to an object that exists.
     Rewrite,
+    /// Writes, for lack of permission.
+    Deny,
     /// Deletes, which leave the object.
     Delete,
     /// A part of a multipart upload.
@@ -147,6 +149,7 @@ fn check(faults: &Mutex<Vec<Fault>>, op: Op, path: &Path) -> object_store::Resul
             store: "faulty",
             source: "Server returned non-2xx status code: 501 Not Implemented: <Code>NotImplemented</Code>".into(),
         },
+        Op::Deny => object_store::Error::PermissionDenied { path, source: "AccessDenied".into() },
         _ => object_store::Error::Generic { store: "faulty", source: format!("{op:?} {path}").into() },
     })
 }
@@ -210,6 +213,7 @@ impl ObjectStore for FaultyStore {
     ) -> object_store::Result<PutResult> {
         self.round_trip().await;
         self.check(Op::Put, location)?;
+        self.check(Op::Deny, location)?;
         if self.inner.head(location).await.is_ok() {
             self.check(Op::Rewrite, location)?;
         }

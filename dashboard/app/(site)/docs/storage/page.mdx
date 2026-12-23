@@ -135,12 +135,16 @@ Measured on S3 from an EC2 instance in the same region: TSBS IoT repeat queries 
 
 Commits create the next `vN.metadata.json` with put-if-absent: on S3 that is `If-None-Match: *`, which AWS S3 has supported since 2024; GCS and Azure use their own preconditions. A store that ignores the condition would let two concurrent writers both believe they committed.
 
-Before an opened lake creates its first table, Timelake writes an object of its own (`<namespace>/<id>.probe`) twice and deletes it. The store must refuse the second write. If it doesn't, `create` fails with "does not support conditional writes", and no table is created. Each lake you open tests once, however many tables it creates, with two PUTs and a DELETE; `timelake_conditional_write_check=off` skips the test. If the writer may not delete objects, the `.probe` object (one byte) stays; nothing reads it.
+Before an opened lake creates its first table, Timelake writes an object of its own (`<namespace>/<id>.probe`) twice and deletes it. The store must refuse the second write. If it doesn't, `create` fails with "does not support conditional writes", and no table is created. Each lake you open tests once, however many tables it creates, with two PUTs and a DELETE; `timelake_conditional_write_check=off` skips the test.
+
+- **Permissions:** the first table created through an opened lake needs write access to the namespace's prefix, not only to the table's. With less, `create` fails; allow it, or use `off`.
+- **A test write that fails,** such as on a network error, fails the create too, since it proves nothing. The next create tests again.
+- **If the writer may not delete objects,** the `.probe` object (one byte) stays. It is never taken for a table, but it keeps a namespace without tables in `namespaces()`.
 
 | Store | Conditional writes |
 | --- | --- |
 | Local disk, RustFS | Tested by CI on every change, with several writers that commit at once. |
-| AWS S3 | Tested by hand, with several writers. |
+| AWS S3 | Used by the weekly [benchmark](/benchmarks), with one writer per table. |
 | S3 Express One Zone | Tested once, for correctness only. |
 | Tigris, GCS, Azure Blob Storage, Cloudflare R2, MinIO, and others | Documented by the stores, not tested with several Timelake writers. For Tigris, see below. |
 
