@@ -25,6 +25,13 @@ jobs:
   rust:
     name: Rust (engine, CLI, Python bindings)
     runs-on: ubuntu-latest
+    services:
+      rustfs: # an S3-compatible server on localhost, for the tests of commits on S3
+        image: rustfs/rustfs:1.1.0@sha256:2b7ab5b97481d4670de29826b09999ec809ad94e1825cec39642023477742620
+        ports: ["9000:9000"]
+        env:
+          RUSTFS_ACCESS_KEY: testkey
+          RUSTFS_SECRET_KEY: testsecret
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -37,6 +44,16 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+      - name: Commits on an S3-compatible server
+        env:
+          AWS_ACCESS_KEY_ID: testkey
+          AWS_SECRET_ACCESS_KEY: testsecret
+          AWS_DEFAULT_REGION: us-east-1
+          TIMELAKE_TEST_S3_ENDPOINT: http://localhost:9000
+          TIMELAKE_TEST_S3_BUCKET: timelake-test
+        run: |
+          aws s3api create-bucket --endpoint-url "$TIMELAKE_TEST_S3_ENDPOINT" --bucket "$TIMELAKE_TEST_S3_BUCKET"
+          cargo test -p timelake --test s3_compatible -- --ignored
 
   wasm:
     name: WASM reader

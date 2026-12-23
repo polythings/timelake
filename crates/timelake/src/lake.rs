@@ -212,7 +212,8 @@ impl Lake {
         let contract = Contract::from_properties(metadata.properties())?;
         self.check_head_format(contract.head_format.as_deref())?;
         contract.compression.map_err(timelake_format::FormatError::from)?;
-        if !storage.write_if_absent(&metadata_uri(&location, 1), Bytes::from(serde_json::to_vec(&metadata)?)).await? {
+        let first = Bytes::from(serde_json::to_vec(&metadata)?);
+        if !storage.create_first_version(&metadata_uri(&location, 1), first).await? {
             return Err(Error::AlreadyExists(name.to_string()));
         }
         storage.write(&hint_uri(&location), Bytes::from("1")).await?;

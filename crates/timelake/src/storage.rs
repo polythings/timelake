@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
@@ -57,6 +58,8 @@ pub struct Storage {
     version_lookup: VersionLookup,
     /// The block cache under `store`, if on.
     cache: Option<Arc<CachedStore>>,
+    /// Whether conditional writes need no test: one passed, or the option is `off`. Clones share it.
+    conditional_writes_trusted: Arc<AtomicBool>,
     /// Bytes a file's upload buffers before it becomes a multipart upload.
     upload_buffer: usize,
 }
@@ -107,6 +110,11 @@ pub const CACHE_BLOCK_BYTES_OPTION: &str = "timelake_cache_block_bytes";
 /// parts fetched at once (default 1 MiB; 0: no limit).
 pub const CACHE_REQUEST_BYTES_OPTION: &str = "timelake_cache_request_bytes";
 
+/// Storage option: `on` (the default) makes the first table a [`Storage`] creates in object storage test whether the
+/// store refuses to overwrite an object that a conditional write says must be absent, with one more PUT; `off` trusts
+/// the store. Commits rest on that refusal: without it, two writers can commit the same version and one loses its rows.
+pub const CONDITIONAL_WRITE_CHECK_OPTION: &str = "timelake_conditional_write_check";
+
 const DEFAULT_CACHE_MEMORY_BYTES: u64 = 256 << 20;
 const DEFAULT_CACHE_DISK_BYTES: u64 = 4 << 30;
 const DEFAULT_CACHE_BLOCK_BYTES: u64 = 1 << 20;
@@ -151,6 +159,25 @@ impl FromStr for VersionLookup {
             "list" => Ok(Self::List),
             "hint" => Ok(Self::Hint),
             _ => Err(Error::config(format!("{VERSION_LOOKUP_OPTION} must be list or hint, got {s:?}"))),
+        }
+    }
+}
+
+/// Whether creating a table tests the store's conditional writes (see [`CONDITIONAL_WRITE_CHECK_OPTION`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConditionalWriteCheck {
+    On,
+    Off,
+}
+
+impl FromStr for ConditionalWriteCheck {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "on" => Ok(Self::On),
+            "off" => Ok(Self::Off),
+            _ => Err(Error::config(format!("{CONDITIONAL_WRITE_CHECK_OPTION} must be on or off, got {s:?}"))),
         }
     }
 }
@@ -276,8 +303,12 @@ impl Storage {
     /// `timelake_freshness_check=head|list` sets how readers check for a newer table version: a
     /// HEAD request (the default) or a LIST of the exact name (the default on Tigris, where a HEAD
     /// of a missing key is slow). `list` needs S3, GCS or Azure.
+    ///
+    /// `timelake_conditional_write_check=off` skips the test of the store's conditional writes (see
+    /// [`CONDITIONAL_WRITE_CHECK_OPTION`]).
     pub fn open(url: &Url, mut options: HashMap<String, String>) -> Result<Self> {
         let local_root = options.remove(LOCAL_ROOT_OPTION);
+        let conditional_writes = take_option(&mut options, CONDITIONAL_WRITE_CHECK_OPTION)?;
         let read = ReadOptions::take(&mut options)?;
         let cache = cache_config(&mut options, url.scheme())?;
         let scheme = url.scheme();
@@ -308,6 +339,7 @@ impl Storage {
         };
         storage.lister = lister.map(|(l, _)| Lister(l));
         storage.version_lookup = read.version_lookup;
+        storage.trust_conditional_writes(conditional_writes == Some(ConditionalWriteCheck::Off));
         if scheme != "file" && scheme != "memory" {
             storage.warm_connections = read.warm_connections;
         }
@@ -326,6 +358,7 @@ impl Storage {
             warm_connections: 0,
             version_lookup: VersionLookup::List,
             cache: None,
+            conditional_writes_trusted: Arc::default(),
             upload_buffer: UPLOAD_BUFFER,
         })
     }
@@ -553,6 +586,46 @@ impl Storage {
             Err(object_store::Error::AlreadyExists { .. } | object_store::Error::Precondition { .. }) => Ok(false),
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// Writes a new table's first metadata file, unless it exists (`false`). The first time, it also makes sure that
+    /// the store refuses to write it again (see [`CONDITIONAL_WRITE_CHECK_OPTION`]); a store that doesn't is an error,
+    /// and nothing is left in it.
+    pub(crate) async fn create_first_version(&self, uri: &str, bytes: Bytes) -> Result<bool> {
+        let created = match self.write_if_absent(uri, bytes.clone()).await {
+            // The S3 error code of stores that know they can't.
+            Err(Error::ObjectStore(e)) if e.to_string().contains("NotImplemented") => {
+                return Err(self.no_conditional_writes(&format!("the store answered: {e}")));
+            }
+            created => created?,
+        };
+        if !created || !self.is_remote() || self.conditional_writes_trusted.load(Ordering::Relaxed) {
+            return Ok(created);
+        }
+        match self.write_if_absent(uri, bytes).await {
+            Ok(true) => {
+                self.delete(uri).await?;
+                Err(self.no_conditional_writes("it overwrote an object that a write with `If-None-Match: *` must not"))
+            }
+            Ok(false) => {
+                self.trust_conditional_writes(true);
+                Ok(true)
+            }
+            // The table was created; a request that failed proves nothing, and the next create asks again.
+            Err(_) => Ok(true),
+        }
+    }
+
+    fn trust_conditional_writes(&self, trust: bool) {
+        self.conditional_writes_trusted.store(trust, Ordering::Relaxed);
+    }
+
+    fn no_conditional_writes(&self, why: &str) -> Error {
+        Error::config(format!(
+            "{} does not support conditional writes, which commits need so that two writers can't both write the same \
+             table version: {why}. Use a store that does (https://timelake.dev/docs/storage#conditional-writes-are-required)",
+            self.base
+        ))
     }
 
     /// Deletes an object; a missing object is not an error.
@@ -1033,6 +1106,8 @@ pub fn warehouse_url(location: &str) -> Result<Url> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Lake;
+    use crate::testing::{FaultyStore, Op, opts, schema};
 
     /// Larger than `BufWriter`'s buffer, so the file is uploaded in parts.
     const LARGE: usize = 11 << 20;
@@ -1040,6 +1115,63 @@ mod tests {
     fn memory() -> (Storage, Arc<InMemory>) {
         let store = Arc::new(InMemory::new());
         (Storage::from_store(store.clone(), "memory://test"), store)
+    }
+
+    /// A lake on object storage, where creating a table tests the conditional writes.
+    fn remote_lake() -> (Lake, Storage, Arc<FaultyStore>) {
+        let store = Arc::new(FaultyStore::default());
+        let storage = Storage::from_store(store.clone(), "s3://test");
+        (Lake::with_storage(storage.clone(), "s3://test/wh"), storage, store)
+    }
+
+    #[tokio::test]
+    async fn refuses_a_store_that_ignores_conditional_writes() {
+        let (lake, storage, store) = remote_lake();
+        store.fail(Op::IgnoreCreate, "");
+        let error = lake.create_table("iot.r", &schema(), opts()).await.unwrap_err().to_string();
+        assert!(error.starts_with("s3://test does not support conditional writes"), "{error}");
+        assert_eq!(store.paths().await, [""; 0]);
+
+        // `timelake_conditional_write_check=off` trusts it.
+        storage.trust_conditional_writes(true);
+        lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tests_conditional_writes_once_per_store() {
+        let (lake, storage, store) = remote_lake();
+        lake.create_table("iot.a", &schema(), opts()).await.unwrap();
+        assert!(storage.conditional_writes_trusted.load(Ordering::Relaxed));
+        // Had it been tested again, this store would fail now.
+        store.fail(Op::IgnoreCreate, "");
+        lake.create_table("iot.b", &schema(), opts()).await.unwrap();
+        assert_eq!(lake.tables("iot").await.unwrap().len(), 2);
+    }
+
+    /// A table that exists stays as it is: only a file this call wrote is ever deleted.
+    #[tokio::test]
+    async fn creating_an_existing_table_deletes_nothing() {
+        let (lake, _, store) = remote_lake();
+        lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+        store.heal();
+        store.fail(Op::Get, "version-hint"); // so that `create` gets as far as the conditional write
+        let again = Lake::with_storage(Storage::from_store(store.clone(), "s3://test"), "s3://test/wh");
+        assert!(again.create_table("iot.r", &schema(), opts()).await.is_err());
+        store.heal();
+        assert_eq!(again.table("iot.r").await.unwrap().version(), 1);
+        assert_eq!(store.deleted(), [""; 0]);
+    }
+
+    #[test]
+    fn conditional_write_check_is_on_or_off() {
+        let open = |value: &str| {
+            let options = HashMap::from([(CONDITIONAL_WRITE_CHECK_OPTION.to_string(), value.to_string())]);
+            Storage::open(&Url::parse("memory://test").unwrap(), options)
+        };
+        assert!(open("off").unwrap().conditional_writes_trusted.load(Ordering::Relaxed));
+        assert!(!open("on").unwrap().conditional_writes_trusted.load(Ordering::Relaxed));
+        let error = open("maybe").unwrap_err().to_string();
+        assert_eq!(error, "timelake_conditional_write_check must be on or off, got \"maybe\"");
     }
 
     async fn write_deferred(storage: &Storage, uri: &str, uploads: &Uploads, len: usize) {

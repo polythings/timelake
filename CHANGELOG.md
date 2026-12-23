@@ -10,6 +10,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Added
 
+- Creating a table tests once per process that the object store refuses to overwrite an object when a conditional write
+  says it must not exist, and fails with "does not support conditional writes" if it doesn't: on such a store, two
+  writers could commit the same version. It costs one PUT; `timelake_conditional_write_check=off` skips it.
 - The website has a light theme. It follows the system's setting, and a button in the header switches between light and
   dark.
 - `ASOF [LEFT] JOIN r ON l.key = r.key AND l.time >= r.time` (DuckDB's form) and `ASOF JOIN r MATCH_CONDITION

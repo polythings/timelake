@@ -43,6 +43,8 @@ pub(crate) enum Op {
     LandThenLose,
     /// Put-if-absent writes the object, then fails: a timeout after the write landed.
     LandThenFail,
+    /// Put-if-absent overwrites, as on a store that ignores `If-None-Match`.
+    IgnoreCreate,
     /// A part of a multipart upload.
     PutPart,
     /// Completing a multipart upload, which then stays open (as on S3).
@@ -135,7 +137,7 @@ fn check(faults: &Mutex<Vec<Fault>>, op: Op, path: &Path) -> object_store::Resul
     let path = path.to_string();
     Err(match op {
         Op::LoseCreate | Op::LandThenLose => object_store::Error::AlreadyExists { path, source: "injected".into() },
-        Op::Get | Op::Put | Op::LandThenFail | Op::PutPart | Op::Complete => {
+        Op::Get | Op::Put | Op::LandThenFail | Op::IgnoreCreate | Op::PutPart | Op::Complete => {
             object_store::Error::Generic { store: "faulty", source: format!("{op:?} {path}").into() }
         }
     })
@@ -196,7 +198,7 @@ impl ObjectStore for FaultyStore {
         &self,
         location: &Path,
         payload: PutPayload,
-        opts: PutOptions,
+        mut opts: PutOptions,
     ) -> object_store::Result<PutResult> {
         self.round_trip().await;
         self.check(Op::Put, location)?;
@@ -206,6 +208,9 @@ impl ObjectStore for FaultyStore {
             if let Some(Err(e)) = landed.into_iter().find(Result::is_err) {
                 self.inner.put_opts(location, payload, opts).await?;
                 return Err(e);
+            }
+            if self.check(Op::IgnoreCreate, location).is_err() {
+                opts.mode = PutMode::Overwrite;
             }
         }
         self.inner.put_opts(location, payload, opts).await
