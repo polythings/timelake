@@ -3,15 +3,15 @@ number: 27
 title: Materialized rollups
 area: Reading
 status: done
-updated: 2026-10-21
+updated: 2026-12-23
 versions: [0.5.0, 0.7.0, unreleased]
 related: [12, 28, 30, 31]
-issues: [15, 108, 136]
+issues: [15, 136]
 ---
 
 # 27. Materialized rollups
 
-**Done** · updated 2026-10-21 · versions 0.5.0, 0.7.0, unreleased · milestones: [Time-series SQL](milestones/time-series-sql.md), [Millions of series](milestones/millions-of-series.md)
+**Done** · updated 2026-12-23 · versions 0.5.0, 0.7.0, unreleased · milestones: [Time-series SQL](milestones/time-series-sql.md), [Millions of series](milestones/millions-of-series.md)
 · related: [spec 12](0012-late-data-and-dedup.md), [spec 28](0028-function-library.md), [spec 30](0030-signal-aggregates.md), [spec 31](0031-m4.md)
 
 ## Summary
@@ -153,7 +153,6 @@ against 1.9 s, gaps over 30 days 0.24 s against 1.2 s. The counts come from both
 ## Open questions and issues
 
 - [#15](https://github.com/polythings/timelake/issues/15) Rollups: refresh rules (overwrite buckets, ignore compaction and retention, check lag vs retention)
-- [#108](https://github.com/polythings/timelake/issues/108) Question: where rollup definitions live, table properties or the catalog
 - [#136](https://github.com/polythings/timelake/issues/136) Rollups: what the first versions leave out
 
 ## History
@@ -165,3 +164,5 @@ against 1.9 s, gaps over 30 days 0.24 s against 1.2 s. The counts come from both
 - 2026-10-19: time ranges without a bucket, the widest rollup first, readings per row for states, gap states.
 - 2026-10-20: grouping columns filtered by another table (`IN (SELECT …)`) route too.
 - 2026-10-21: `rollup-routing` and `read-dedup` resolve as other settings do (the session's value, else the table's).
+- 2026-12-23: settled where definitions live (#108): in table properties, read and changed through the REST catalog when
+  one is used ([spec 32](0032-rest-catalog.md), D32).

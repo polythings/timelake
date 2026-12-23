@@ -3,15 +3,15 @@ number: 32
 title: REST catalog
 area: Integrations
 status: planned
-updated: 2026-10-12
-related: [3, 34, 35]
-issues: [105, 108, 129]
+updated: 2026-12-23
+related: [2, 3, 27, 34, 35]
+issues: [129]
 ---
 
 # 32. REST catalog
 
-**Planned** · updated 2026-10-12 · milestones: [Any engine can attach](milestones/any-engine.md), [Technical preview](milestones/technical-preview.md)
-· related: [spec 3](0003-object-store-catalog.md), [spec 34](0034-snowflake.md), [spec 35](0035-multitenancy.md)
+**Planned** · updated 2026-12-23 · milestones: [Any engine can attach](milestones/any-engine.md), [Technical preview](milestones/technical-preview.md)
+· related: [spec 2](0002-commits.md), [spec 3](0003-object-store-catalog.md), [spec 27](0027-rollups.md), [spec 34](0034-snowflake.md), [spec 35](0035-multitenancy.md)
 
 ## Summary
 
@@ -44,22 +44,52 @@ catalog. What a catalog we control *does* optimize is everything around those:
 - **Optional:** All Timelake features degrade gracefully on S3 Tables, Glue, Polaris, or Lakekeeper (right-hand column
   above).
 
-**Build vs. extend:** Lakekeeper is an Apache-2.0 Iceberg REST catalog written in Rust. We evaluate extending or
-forking it versus building a focused catalog on `iceberg-rust` (Q2, #105).
+**Rollup definitions** are read and changed through the catalog when it is used, and stored in the table properties of
+the rollup and its source either way ([spec 27](0027-rollups.md), D32). The bucket is the catalog's only store, so the
+properties are its registry, and a definition works for an engine that never sees the catalog. A copy the catalog
+keeps in memory for speed is a cache of them.
+
+### Build or extend
+
+The question was whether to build a focused catalog or extend an open-source one (#105). What the catalog has to be:
+stateless, with object storage as the only backend it needs, serving the tables' layout as it is, usable in-process as
+a library, and optional. The Apache-2.0 catalogs, as of December 2026:
+
+| | [Lakekeeper](https://github.com/lakekeeper/lakekeeper) 0.15 | [Polaris](https://github.com/apache/polaris) 1.9, [Nessie](https://github.com/projectnessie/nessie) 0.110, [Gravitino](https://github.com/apache/gravitino) 2.0 | Focused, on the engine |
+|---|---|---|---|
+| Language | Rust | Java | Rust |
+| Where a table's current version is kept | Postgres | A database, or another catalog behind it | The table's own `metadata/` directory |
+| Object storage as the only backend | No | No | Yes |
+| Serves tables as they are, next to writers that don't use the catalog | No: tables are registered, and later commits have to go through it | No, the same | Yes: both do the same conditional write |
+| In-process, as a library | A library in its repository, not on crates.io; it takes a store of its own kind | No (JVM) | Yes |
+| Authorization, credential vending, a UI, views, many warehouses | Yes | Most of it | No |
+
+The first two rows decide it. All of them commit by moving a pointer in their database, so a Timelake writer that
+commits to the bucket directly is invisible to them, and the two would disagree about the table's current version.
+Extending Lakekeeper means replacing that pointer: its storage interface (`CatalogStore`) has 155 required methods, of
+which about a dozen are namespaces, tables and commits, and the rest projects, warehouses, users, roles, grants, tags and
+task queues that need a database. What would be left of it for our case is the HTTP layer, and the types for that come
+with `iceberg-rust`, which the engine uses already.
+
+So `timelake-catalog` is a crate on top of the engine (D31): a commit through it takes the engine's own publishing path
+([spec 2](0002-commits.md)), and requirements and updates are `iceberg-rust`'s. It stays small on purpose. Whoever needs
+fine-grained authorization, credential vending or views today is better served by one of the catalogs above, and
+Timelake's tables can be registered there, with the reduced capabilities in the first table.
 
 ## Decisions
 
 | ID | Decision | Status |
 |---|---|---|
 | D2 | Ship our own Iceberg REST catalog, `timelake-catalog`, that is optional and scales to zero | Accepted |
+| D31 | Build `timelake-catalog` as a focused crate on the engine and `iceberg-rust`, not on an existing catalog: those keep the current version of a table in their own database, and Timelake's is the bucket | Accepted |
+| D32 | With the catalog in use, rollup definitions are read and changed through it; they are stored in table properties either way, so they stay portable | Accepted |
 
 ## Open questions and issues
 
-- [#105](https://github.com/polythings/timelake/issues/105) Question: build timelake-catalog on iceberg-rust or extend Lakekeeper
-- [#108](https://github.com/polythings/timelake/issues/108) Question: where rollup definitions live, table properties or the catalog
 - [#129](https://github.com/polythings/timelake/issues/129) timelake-catalog: an Iceberg REST catalog service
 
 ## History
 
 - 2026-10-11: catalog design (SPEC.md §5, D2)
 - 2026-10-19: moved from SPEC.md into spec 4, then into this spec when the specs were regrouped one per feature.
+- 2026-12-23: build a focused catalog (D31, #105); where rollup definitions live (D32, #108).
