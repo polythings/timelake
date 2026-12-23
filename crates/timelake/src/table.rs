@@ -9,7 +9,7 @@ use iceberg::spec::{
     DataContentType, DataFile, DataFileBuilder, DataFileFormat, Datum, ManifestContentType, ManifestFile,
     ManifestStatus, PrimitiveLiteral, SnapshotRef, TableMetadata, TableMetadataBuilder,
 };
-use timelake_format::commit::is_table;
+use timelake_format::commit::{VersionId, is_table};
 use timelake_format::iceberg as shared;
 
 use crate::TableName;
@@ -217,10 +217,20 @@ impl Table {
         &self.metadata_file
     }
 
-    /// Whether `metadata`, a metadata file, is of this table, and not of one created under its name
-    /// after it was dropped. `None` if the file can't be read.
+    /// Whether `metadata`, a metadata file, is of this table, and not of another one created under
+    /// its name. `None` if the file can't be read.
     pub(crate) fn owns(&self, metadata: &[u8]) -> Option<bool> {
         is_table(&self.metadata.uuid().to_string(), metadata)
+    }
+
+    /// This version, to tell its metadata file from others.
+    pub(crate) fn id(&self) -> VersionId {
+        VersionId {
+            version: self.version,
+            table_uuid: self.metadata.uuid().to_string(),
+            updated_ms: self.metadata.last_updated_ms(),
+            snapshot_id: self.metadata.current_snapshot_id(),
+        }
     }
 
     /// A builder of the next version's metadata: this version's, with this version's file as the

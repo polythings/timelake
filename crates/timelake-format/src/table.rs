@@ -9,6 +9,7 @@ use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use bytes::Bytes;
 
+use crate::commit::{Newest, VersionId, newest_version, same_table};
 use crate::error::{WriteError, WriteResult};
 use crate::head::content::{Contents, HeadBuilder, footer_order};
 use crate::head::{Header, MAX_HEADER, built_in};
@@ -42,14 +43,28 @@ pub struct TableState {
 }
 
 impl TableState {
+    /// This version, to tell its metadata file from others.
+    pub(crate) fn id(&self) -> VersionId {
+        VersionId {
+            version: self.version,
+            table_uuid: self.metadata.table_uuid().unwrap_or_default().to_string(),
+            updated_ms: self.metadata.last_updated_ms(),
+            snapshot_id: self.metadata.current_snapshot_id(),
+        }
+    }
+
     /// The current version of the table at `location` (its root URI, without a trailing slash).
     pub async fn load<S: Store>(host: &S, location: &str) -> WriteResult<Self> {
         let (head, prefix) = (head_uri(location), metadata_prefix(location));
         let (head, listed) = futures_util::future::join(host.get(&head), host.list(&prefix)).await;
-        let newest = listed?.iter().filter_map(|o| metadata_version(&o.uri)).max();
-        let Some(newest) = newest else { return Err(WriteError::NotFound(location.to_string())) };
+        let versions = listed?.iter().filter_map(|o| metadata_version(&o.uri)).collect();
+        let newest = match newest_version(&versions) {
+            Newest::None => return Err(WriteError::NotFound(location.to_string())),
+            Newest::Version(newest) => newest,
+            Newest::Unclear(later) => newest_like_first(host, location, &later).await?,
+        };
         if let Some(state) = head?.and_then(|bytes| decode_head(location, &bytes).ok())
-            // One ahead of the listing is of a version committed since, or of a dropped table.
+            // Another one is of a version committed since, or of a dropped table.
             && state.version == newest
         {
             return Ok(state);
@@ -165,6 +180,19 @@ impl TableState {
         }
         Ok(host.put(&uri, head.finish()?).await?)
     }
+}
+
+/// The newest of the versions `later` (newest first) that is of the same table as version 1, or 1.
+async fn newest_like_first<S: Store>(host: &S, location: &str, later: &[u64]) -> WriteResult<u64> {
+    let first = host.get(&metadata_uri(location, 1)).await?.unwrap_or_default();
+    for &version in later {
+        let file = host.get(&metadata_uri(location, version)).await?.unwrap_or_default();
+        // One that can't be read is an error when it is loaded, and not skipped.
+        if same_table(&first, &file) != Some(false) {
+            return Ok(version);
+        }
+    }
+    Ok(1)
 }
 
 fn decode_head(location: &str, bytes: &[u8]) -> WriteResult<TableState> {

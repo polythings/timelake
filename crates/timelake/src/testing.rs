@@ -3,8 +3,9 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::future::ready;
 use std::ops::Range;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -12,8 +13,8 @@ use arrow::array::{Float64Array, Int32Array, RecordBatch, TimestampMicrosecondAr
 use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use async_trait::async_trait;
 use bytes::Bytes;
-use futures::StreamExt;
 use futures::stream::BoxStream;
+use futures::{StreamExt, TryStreamExt};
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{
@@ -103,9 +104,12 @@ async fn pass(gates: &Mutex<Vec<Gate>>, op: Op, path: &str) {
     }
 }
 
+/// Which paths a listing leaves out.
+type Hidden = Box<dyn Fn(&str) -> bool + Send + Sync>;
+
 /// An in-memory store with switchable faults, gates and latency, which counts the multipart
 /// uploads left open.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub(crate) struct FaultyStore {
     inner: Arc<InMemory>,
     faults: Arc<Mutex<Vec<Fault>>>,
@@ -114,6 +118,15 @@ pub(crate) struct FaultyStore {
     open_uploads: Arc<AtomicUsize>,
     deleted: Arc<Mutex<Vec<String>>>,
     gets: Arc<AtomicUsize>,
+    /// What the next listing leaves out.
+    hidden: Arc<Mutex<Option<Hidden>>>,
+    no_e_tags: Arc<AtomicBool>,
+}
+
+impl fmt::Debug for FaultyStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FaultyStore").field("faults", &self.faults).finish_non_exhaustive()
+    }
 }
 
 impl FaultyStore {
@@ -154,6 +167,21 @@ impl FaultyStore {
         let gate = Gate { op, pattern: pattern.to_string(), arrived, release: on_release };
         self.gates.lock().unwrap_or_else(PoisonError::into_inner).push(gate);
         Held { arrived: Some(on_arrival), release }
+    }
+
+    /// Leaves the paths `hidden` says out of the next listing: with more objects than a page has,
+    /// those written while the pages are read can be missing.
+    pub(crate) fn hide_once(&self, hidden: impl Fn(&str) -> bool + Send + Sync + 'static) {
+        *self.hidden.lock().unwrap_or_else(PoisonError::into_inner) = Some(Box::new(hidden));
+    }
+
+    /// Answers without `ETag`s from now on.
+    pub(crate) fn forget_e_tags(&self) {
+        self.no_e_tags.store(true, Ordering::SeqCst);
+    }
+
+    fn e_tag(&self, e_tag: Option<String>) -> Option<String> {
+        e_tag.filter(|_| !self.no_e_tags.load(Ordering::SeqCst))
     }
 
     pub(crate) fn heal(&self) {
@@ -266,7 +294,8 @@ impl ObjectStore for FaultyStore {
                 return Err(e);
             }
         }
-        self.inner.put_opts(location, payload, opts).await
+        let put = self.inner.put_opts(location, payload, opts).await?;
+        Ok(PutResult { e_tag: self.e_tag(put.e_tag), ..put })
     }
 
     async fn put_multipart_opts(
@@ -293,7 +322,9 @@ impl ObjectStore for FaultyStore {
         self.round_trip().await;
         pass(&self.gates, Op::Get, location.as_ref()).await;
         self.check(Op::Get, location)?;
-        self.inner.get_opts(location, options).await
+        let mut found = self.inner.get_opts(location, options).await?;
+        found.meta.e_tag = self.e_tag(found.meta.e_tag);
+        Ok(found)
     }
 
     async fn get_ranges(&self, location: &Path, ranges: &[Range<u64>]) -> object_store::Result<Vec<Bytes>> {
@@ -321,13 +352,21 @@ impl ObjectStore for FaultyStore {
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
         let (inner, latency) = (Arc::clone(&self.inner), Arc::clone(&self.latency));
         let (faults, gates) = (Arc::clone(&self.faults), Arc::clone(&self.gates));
+        let (hidden, no_e_tags) = (Arc::clone(&self.hidden), Arc::clone(&self.no_e_tags));
         let prefix = prefix.cloned().unwrap_or_default();
         // Lists when the request is through, not when it is made.
         futures::stream::once(async move {
             round_trip(&latency).await;
             pass(&gates, Op::List, prefix.as_ref()).await;
             match check(&faults, Op::List, &prefix) {
-                Ok(()) => inner.list(Some(&prefix)),
+                Ok(()) => {
+                    let hidden = hidden.lock().unwrap_or_else(PoisonError::into_inner).take();
+                    let shown = move |o: &ObjectMeta| hidden.as_ref().is_none_or(|h| !h(o.location.as_ref()));
+                    let listed: Vec<_> = inner.list(Some(&prefix)).try_filter(|o| ready(shown(o))).collect().await;
+                    let no_e_tags = no_e_tags.load(Ordering::SeqCst);
+                    let e_tag = move |o: ObjectMeta| ObjectMeta { e_tag: o.e_tag.filter(|_| !no_e_tags), ..o };
+                    futures::stream::iter(listed).map_ok(e_tag).boxed()
+                }
                 Err(e) => futures::stream::once(async { Err(e) }).boxed(),
             }
         })

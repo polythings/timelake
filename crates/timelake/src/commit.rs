@@ -29,7 +29,7 @@ use futures::future::BoxFuture;
 
 pub use timelake_format::commit::CommitInfo;
 use timelake_format::commit::{
-    FileTotals, IndexAction, MAX_ATTEMPTS, ManifestEntry, ManifestPlan, backoff_millis, manifest_plan, read_back,
+    FileTotals, IndexAction, MAX_ATTEMPTS, ManifestEntry, ManifestPlan, Put, backoff_millis, manifest_plan,
     rewrite_manifests, snapshot_summary,
 };
 use timelake_format::layout::{hint_uri, manifest_list_uri, manifest_uri, metadata_uri};
@@ -41,8 +41,8 @@ use crate::{background, head, lvi, summary};
 
 mod verify;
 
-pub(crate) use verify::confirm_created;
-use verify::{BaseFile, confirm, look, replaced};
+pub(crate) use verify::{BaseFile, confirm_created, find, look};
+use verify::{Confirmed, PutResult, confirm, look_ahead, remove_leftovers};
 
 /// What a commit changes, with iceberg-rust's data files and the engine's manifest entries.
 pub(crate) type Change = timelake_format::commit::Change<DataFile, LiveEntry>;
@@ -91,7 +91,7 @@ async fn commit_with(
     for attempt in 1..=MAX_ATTEMPTS {
         if attempt > 1 {
             back_off(attempt).await;
-            base = rebase(&base, newest).await?;
+            base = rebase(&base, newest.take()).await?;
         }
         writable(&base)?;
         if is_duplicate(&base, change, props) {
@@ -142,13 +142,19 @@ pub(crate) async fn rebase(base: &Table, newest: Option<u64>) -> Result<Table> {
         Some(version) => base.lake().load_from(base.name(), version).await?,
         None => base.refresh().await?,
     };
-    if table.metadata().uuid() == base.metadata().uuid() { Ok(table) } else { Err(replaced(base)) }
+    if table.metadata().uuid() == base.metadata().uuid() {
+        return Ok(table);
+    }
+    // Or a file that a dropped table left right after the newest version hides the table.
+    let (newest, leftovers) = find(base).await?;
+    remove_leftovers(base, leftovers.as_ref()).await;
+    base.lake().load_version(base.name(), newest).await
 }
 
 /// `table`, or the newest version if expiry deleted this one's metadata file: files of it may be
 /// gone too.
 pub(crate) async fn unless_gone(table: &Table) -> Result<Table> {
-    match look(table).await? {
+    match look_ahead(table).await {
         BaseFile::There(_) => Ok(table.clone()),
         BaseFile::Gone => rebase(table, None).await,
     }
@@ -187,7 +193,7 @@ pub(crate) async fn publish_retrying<T>(
             return Ok((base, None));
         }
         // First: files `build` couldn't read may have gone with the version.
-        let BaseFile::There(e_tag) = look(&base).await? else { continue };
+        let BaseFile::There(e_tag) = look_ahead(&base).await else { continue };
         let Some((metadata, files, then)) = built? else { return Ok((base, None)) };
         match publish(&base, &e_tag, metadata, files).await? {
             Published::Committed(published) => return Ok((*published, Some(then))),
@@ -229,10 +235,9 @@ enum Published {
 /// without reading its manifests; `base_tag` is the `ETag` of `base`'s metadata file.
 ///
 /// A conditional PUT that reports failure may have landed all the same: the version is then read
-/// back and judged by [`read_back`]. One that landed may have taken the name of a deleted version:
-/// [`confirm`] tells. Until then nothing is cached, and the hint and the head stay as they are. If
-/// either can't tell, the error is [`Error::CommitUnknown`], and callers must not delete what the
-/// metadata references.
+/// back. One that landed may have taken the name of a deleted version. [`confirm`] judges both.
+/// Until then nothing is cached, and the hint and the head stay as they are. If it can't tell, the
+/// error is [`Error::CommitUnknown`], and callers must not delete what the metadata references.
 async fn publish(
     base: &Table,
     base_tag: &ETag,
@@ -244,31 +249,36 @@ async fn publish(
     let version = base.version() + 1;
     let uri = metadata_uri(base.location(), version);
     let bytes = Bytes::from(serde_json::to_vec(&metadata)?);
-    let unknown = |e: &Error| Error::CommitUnknown(format!("{} v{version}: {e}", base.name()));
     // Built first: metadata this Timelake can't load is never committed.
     let mut table =
         Table::new(base.lake().clone(), base.name().clone(), base.location().to_string(), version, metadata)?;
-    let e_tag = match storage.create(&uri, bytes.clone()).await {
-        Ok(Some(e_tag)) => e_tag,
-        put => {
+    let (put, e_tag) = match storage.create(&uri, bytes.clone()).await {
+        Ok(Some(e_tag)) => (PutResult { put: Put::Landed, failure: None }, e_tag),
+        answer => {
             let found = storage.read_tagged(&uri).await;
             let content = found.as_ref().map(|f| f.as_ref().map(|(bytes, _)| bytes.as_ref()));
-            if !read_back(put.as_ref().err(), content, &bytes).map_err(unknown)? {
-                return Ok(Published::Lost(None));
-            }
-            found.ok().flatten().map_or_default(|(_, e_tag)| e_tag)
+            let put = Put::read_back(answer.is_err(), &content, &bytes, &base.id().table_uuid);
+            let (failure, found) = match found {
+                Ok(found) => (answer.err(), found),
+                Err(e) => (answer.err().or(Some(e)), None),
+            };
+            (PutResult { put, failure }, found.map_or_default(|(_, e_tag)| e_tag))
         }
     };
     table = table.read_from(e_tag);
-    if let Some(newest) = confirm(base, base_tag, &table, &bytes).await? {
-        return Ok(Published::Lost(Some(newest)));
-    }
+    let newest = match confirm(base, base_tag, &table, &bytes, put).await? {
+        Confirmed::Committed { newest } => newest,
+        Confirmed::Lost { newest } => return Ok(Published::Lost(Some(newest))),
+    };
     if let Some(files) = files {
         table = table.with_files(files);
     }
     base.lake().remember(&table);
-    update_hint(&table);
-    head::update(&table);
+    // Where newer versions exist, their writers update both, and this one may have expired.
+    if newest == version {
+        update_hint(&table);
+        head::update(&table);
+    }
     Ok(Published::Committed(Box::new(table)))
 }
 
@@ -347,9 +357,14 @@ impl<'a> SnapshotWriter<'a> {
     }
 
     async fn commit(&self, props: &HashMap<String, String>, data: &Uploads) -> Result<Attempt> {
-        let (file, prepared) = futures::join!(look(self.base), self.prepare(props, data));
-        // First: files this attempt couldn't read may have gone with the version.
-        let BaseFile::There(e_tag) = file? else { return Ok(Attempt::Lost(None)) };
+        let (file, prepared) = futures::join!(look_ahead(self.base), self.prepare(props, data));
+        let e_tag = match file {
+            BaseFile::There(e_tag) => e_tag,
+            // Files this attempt couldn't read may have gone with the version, so that is no error.
+            // Data files that aren't there are one for every attempt.
+            BaseFile::Gone if !data.incomplete() => return Ok(Attempt::Lost(None)),
+            BaseFile::Gone => ETag::default(),
+        };
         let Prepared { metadata, manifest_list, manifests, index } = prepared?;
         let table = match publish(self.base, &e_tag, metadata, self.next_files()).await? {
             Published::Committed(table) => table,

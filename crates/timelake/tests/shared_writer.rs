@@ -9,7 +9,7 @@ pub mod common;
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
@@ -43,8 +43,12 @@ struct Faults {
     metadata_put: AtomicUsize,
     /// What others do before the next metadata PUT takes effect (once).
     before_metadata_put: Meanwhile,
+    /// What others do once the next metadata PUT has landed, before it answers (once).
+    after_metadata_put: Meanwhile,
     /// What others do before the next listing (once).
     before_listing: Meanwhile,
+    /// Whether the next listing finds no metadata files (once).
+    hide_metadata: AtomicBool,
 }
 
 /// Work of other writers that a test runs between two steps of a commit.
@@ -154,6 +158,7 @@ impl Store for &EngineHost {
             _ => {}
         }
         let written = self.storage.write_if_absent(uri, Bytes::from(bytes)).await.map_err(|e| err(&e))?;
+        self.faults.after_metadata_put.run().await;
         match fault {
             METADATA_LANDS_THEN_LOSES => Ok(false),
             METADATA_LANDS_THEN_FAILS => Err(StoreError::Store(format!("injected timeout writing {uri}"))),
@@ -172,9 +177,10 @@ impl Store for &EngineHost {
         self.faults.before_listing.run().await;
         let dir = &prefix[..prefix.rfind('/').unwrap()];
         let listed = self.storage.list(dir).await.map_err(|e| err(&e))?;
+        let hidden = self.faults.hide_metadata.swap(false, Ordering::Relaxed);
         Ok(listed
             .into_iter()
-            .filter(|o| o.uri.starts_with(prefix))
+            .filter(|o| o.uri.starts_with(prefix) && !hidden)
             .map(|o| Listed { uri: o.uri, size: o.size })
             .collect())
     }
@@ -1016,4 +1022,95 @@ async fn shared_writer_leaves_recreated_and_dropped_tables_alone() {
             files_under(dir.path()).into_iter().filter(|p| p.starts_with(dir.path().join("iot"))).collect();
         assert_eq!(left, Vec::<PathBuf>::new(), "held: {held}");
     }
+}
+
+/// The version lands, the store says it was there already or fails, and by the time the writer
+/// reads it back expiry has deleted it.
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_commit_that_expired_before_it_was_read_back() {
+    for fault in [METADATA_LANDS_THEN_LOSES, METADATA_LANDS_THEN_FAILS] {
+        for snapshots in [60, 1] {
+            let (dir, lake) = temp_lake();
+            let t = expiring_table(&lake, snapshots, 4).await;
+            let host = EngineHost::new(&lake);
+            let state = TableState::load(&&host, t.location()).await.unwrap();
+            host.faults.metadata_put.store(fault, Ordering::Relaxed);
+            host.faults.after_metadata_put.set(thirty_more(dir.path().into()));
+            let what = format!("fault {fault}, {snapshots} snapshots");
+            match shared_append(&host, &state, 4).await {
+                Ok(state) => assert!(snapshots > 1 && state.version == 6, "{what}"),
+                Err(e) => assert!(snapshots == 1 && matches!(e, WriteError::CommitUnknown(_)), "{what}: {e}"),
+            }
+            assert_eq!(values(dir.path()).await, expected((0..5).chain(100..130)), "{what}");
+        }
+    }
+}
+
+/// Drops the table, whose version 7 holds six rows, and creates it again with values 200 to 200 +
+/// `n`. The content of that version 7 is what a writer that stopped on the way would leave.
+async fn recreate_below_version_seven(dir: &Path, n: i32) -> Vec<u8> {
+    let old = dir.join("iot/r/metadata/v7.metadata.json");
+    let bytes = std::fs::read(&old).unwrap();
+    recreate(dir.into(), n).await;
+    assert!(!old.exists());
+    bytes
+}
+
+/// A version of a dropped table lands on top of the new one's while a commit stands before its
+/// check. That commit is the new table's, and versions are built on it.
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_commit_is_not_undone_by_a_version_of_a_dropped_table() {
+    let (dir, lake) = temp_lake();
+    let t = expiring_table(&lake, 30, 6).await;
+    let old = recreate_below_version_seven(dir.path(), 3).await;
+    let host = EngineHost::new(&lake);
+    let state = TableState::load(&&host, t.location()).await.unwrap();
+    assert_eq!(state.version, 4);
+    let path = dir.path().to_path_buf();
+    host.faults.before_listing.set(async move {
+        append_values(open(&path).table("iot.r").await.unwrap(), 301..302).await;
+        assert!(has_version(&path, 6));
+        std::fs::write(path.join("iot/r/metadata/v7.metadata.json"), old).unwrap();
+    });
+    assert_eq!(shared_append(&host, &state, 300).await.unwrap().version, 5);
+    assert_eq!(values(dir.path()).await, expected((200..203).chain(300..302)));
+    assert!(!has_version(dir.path(), 7));
+}
+
+/// The file of a dropped table's writer that stopped before its check doesn't hide the new table,
+/// and the new table's next commit removes it.
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_writer_ignores_and_removes_what_a_dropped_table_left() {
+    for n in [0, 1, 3, 4, 5] {
+        let (dir, lake) = temp_lake();
+        let t = expiring_table(&lake, 30, 6).await;
+        let old = recreate_below_version_seven(dir.path(), n).await;
+        let host = EngineHost::new(&lake);
+        let known = TableState::load(&&host, t.location()).await.unwrap();
+        std::fs::write(dir.path().join("iot/r/metadata/v7.metadata.json"), old).unwrap();
+        // Right below the file, only a process that has the table open can tell.
+        let mut state = if n < 5 { TableState::load(&&host, t.location()).await.unwrap() } else { known };
+        assert_eq!(state.version, u64::try_from(n).unwrap() + 1);
+        for i in 300..310 {
+            state = shared_append(&host, &state, i).await.unwrap();
+        }
+        assert_eq!(values(dir.path()).await, expected((200..200 + n).chain(300..310)), "{n} rows");
+    }
+}
+
+/// Versions committed and expired while a listing's pages are read can hide every newer one.
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_commit_with_a_listing_that_misses_the_newer_versions() {
+    let (dir, lake) = temp_lake();
+    let t = expiring_table(&lake, 60, 4).await;
+    let host = EngineHost::new(&lake);
+    let state = TableState::load(&&host, t.location()).await.unwrap();
+    let faults = host.faults.clone();
+    let path = dir.path().to_path_buf();
+    host.faults.before_listing.set(async move {
+        thirty_more(path).await;
+        faults.hide_metadata.store(true, Ordering::Relaxed);
+    });
+    assert_eq!(shared_append(&host, &state, 4).await.unwrap().version, 6);
+    assert_eq!(values(dir.path()).await, expected((0..5).chain(100..130)));
 }

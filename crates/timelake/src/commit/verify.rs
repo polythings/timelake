@@ -1,8 +1,8 @@
-//! Whether a version this process put is one of the table's: the requests around
-//! [`timelake_format::commit::NewVersion`], which has the rules.
+//! Whether a version this process put is one of the table's, and which one is the table's newest:
+//! the requests around [`timelake_format::commit::Check`], which has the rules.
 
 use bytes::Bytes;
-use timelake_format::commit::{Listing, MAX_LISTINGS, NewVersion, Verdict};
+use timelake_format::commit::{Check, Leftovers, NewVersion, Newest, Outcome, Put, Step, Verdict, newest_version};
 use timelake_format::layout::metadata_uri;
 
 use crate::error::{Error, Result};
@@ -11,15 +11,16 @@ use crate::table::Table;
 
 /// The metadata file of the version a writer builds on, as it is now.
 #[derive(Clone, Debug)]
-pub(super) enum BaseFile {
-    /// Still the table's, as far as can be told, with its `ETag`.
+pub(crate) enum BaseFile {
+    /// Still there, as far as can be told, with its `ETag`.
     There(ETag),
-    /// Expiry deleted it, so newer versions exist (or the table was dropped).
+    /// Not there, or another one is: expiry deleted it, so newer versions exist, or the table was
+    /// dropped.
     Gone,
 }
 
 /// The error of a writer whose table was dropped and created again.
-pub(super) fn replaced(base: &Table) -> Error {
+fn replaced(base: &Table) -> Error {
     Error::Conflict(format!(
         "{}: the table was dropped and created again since version {} was loaded; load it again",
         base.name(),
@@ -27,40 +28,74 @@ pub(super) fn replaced(base: &Table) -> Error {
     ))
 }
 
-/// Looks at `base`'s metadata file, before or while a writer prepares the next version. An error if
-/// it is another table's. This only saves commits that would fail: a failed request says nothing,
-/// and [`confirm`] checks again.
-pub(super) async fn look(base: &Table) -> Result<BaseFile> {
-    let (storage, uri) = (base.lake().storage(), metadata_uri(base.location(), base.version()));
-    let known = base.metadata_file();
-    if known.confirmed {
-        match storage.e_tag(&uri).await {
-            Ok(None) => return Ok(BaseFile::Gone),
-            Ok(Some(tag)) if tag.matches(&known.e_tag) => return Ok(BaseFile::There(tag)),
-            Ok(Some(_)) => {}
-            Err(_) => return Ok(BaseFile::There(known.e_tag.clone())),
-        }
-    }
-    match storage.read_tagged(&uri).await {
-        Ok(None) => Ok(BaseFile::Gone),
-        Ok(Some((bytes, tag))) => match base.owns(&bytes) {
-            Some(true) => Ok(BaseFile::There(tag)),
-            Some(false) => Err(replaced(base)),
-            None => Ok(BaseFile::There(ETag::default())),
-        },
-        Err(_) => Ok(BaseFile::There(ETag::default())),
-    }
+fn dropped(base: &Table) -> Error {
+    Error::NotFound(format!("{}: the table was dropped", base.name()))
 }
 
-/// Makes sure that `next`, whose `bytes` were just put on top of `base`, is a version of the table.
-/// `None` if it is; if it took the name of a version expiry had deleted, it is removed, and the
-/// newest version is returned: the writer lost the race to it. An error if the table was dropped or
-/// replaced (the version is removed), or if it can't be told ([`Error::CommitUnknown`]: nothing the
-/// version references may be deleted).
-pub(super) async fn confirm(base: &Table, base_tag: &ETag, next: &Table, bytes: &Bytes) -> Result<Option<u64>> {
+/// Looks at `base`'s metadata file.
+pub(crate) async fn look(base: &Table) -> Result<BaseFile> {
+    let (storage, uri) = (base.lake().storage(), metadata_uri(base.location(), base.version()));
+    let known = base.metadata_file();
+    if known.confirmed && known.e_tag.is_known() {
+        match storage.e_tag(&uri).await? {
+            None => return Ok(BaseFile::Gone),
+            Some(tag) if tag.matches(&known.e_tag) => return Ok(BaseFile::There(tag)),
+            Some(_) => {}
+        }
+    }
+    let Some((bytes, tag)) = storage.read_tagged(&uri).await? else { return Ok(BaseFile::Gone) };
+    Ok(if base.id().is(&bytes) == Some(false) { BaseFile::Gone } else { BaseFile::There(tag) })
+}
+
+/// The `ETag` of `base`'s metadata file, if this process read or wrote that file.
+fn own_tag(base: &Table) -> ETag {
+    let known = base.metadata_file();
+    if known.confirmed { known.e_tag.clone() } else { ETag::default() }
+}
+
+/// [`look`], before or while a writer prepares the next version. This only saves commits that would
+/// fail: a failed request says nothing, and [`confirm`] checks again.
+pub(super) async fn look_ahead(base: &Table) -> BaseFile {
+    look(base).await.unwrap_or_else(|_| BaseFile::There(own_tag(base)))
+}
+
+/// How the put of a new version went.
+pub(super) struct PutResult {
+    pub put: Put,
+    /// What failed, if anything did.
+    pub failure: Option<Error>,
+}
+
+/// What a new version turned out to be.
+pub(super) enum Confirmed {
+    /// A version of the table, and the newest one known by now.
+    Committed { newest: u64 },
+    /// Another writer committed one of its number: the version to go on from.
+    Lost { newest: u64 },
+}
+
+/// Judges `next`, whose `bytes` were put on top of `base` as `put` says. If it took the name of a
+/// version expiry had deleted, it is removed. An error if the table was dropped or replaced (the
+/// version is removed), or if it can't be told ([`Error::CommitUnknown`]: nothing the version
+/// references may be deleted).
+pub(super) async fn confirm(
+    base: &Table,
+    base_tag: &ETag,
+    next: &Table,
+    bytes: &Bytes,
+    put: PutResult,
+) -> Result<Confirmed> {
     let unknown = |e: String| Error::CommitUnknown(format!("{} v{}: {e}", next.name(), next.version()));
-    let (verdict, newest) = judge(base, base_tag, next).await.map_err(|e| unknown(e.to_string()))?;
-    if matches!(verdict, Verdict::Outdated | Verdict::Replaced | Verdict::Dropped) {
+    let PutResult { put, failure } = put;
+    let snapshot = next.current_snapshot().filter(|s| base.metadata().snapshot_by_id(s.snapshot_id()).is_none());
+    let new = NewVersion {
+        updated_ms: next.metadata().last_updated_ms(),
+        snapshot: snapshot.map(|s| (s.snapshot_id(), s.sequence_number())),
+    };
+    let check = Check::new(base.id(), new, put);
+    let outcome = settle(base, base_tag, check).await.map_err(|e| unknown(e.to_string()))?;
+    let verdict = outcome.verdict;
+    if put == Put::Landed && matches!(verdict, Verdict::Outdated | Verdict::Replaced | Verdict::Dropped) {
         // Beside the table, or hiding the one created in its place. Left there, it is only safe
         // where newer versions exist.
         let removed = remove_own(next, bytes).await;
@@ -68,12 +103,29 @@ pub(super) async fn confirm(base: &Table, base_tag: &ETag, next: &Table, bytes: 
             removed.map_err(|e| unknown(format!("the table was dropped, and removing this version failed: {e}")))?;
         }
     }
+    remove_leftovers(base, outcome.leftovers.as_ref()).await;
+    let newest = outcome.newest.unwrap_or_else(|| next.version());
     match verdict {
-        Verdict::Committed => Ok(None),
-        Verdict::Outdated => Ok(Some(newest)),
+        Verdict::Committed => Ok(Confirmed::Committed { newest }),
+        Verdict::Outdated => Ok(Confirmed::Lost { newest }),
         Verdict::Replaced => Err(replaced(base)),
-        Verdict::Dropped => Err(Error::NotFound(format!("{}: the table was dropped", base.name()))),
-        Verdict::Unknown => Err(unknown("can't tell whether the version is one of the table's".into())),
+        Verdict::Dropped => Err(dropped(base)),
+        Verdict::Unknown(doubt) => {
+            let failure = failure.map_or_default(|e| format!(" ({e})"));
+            Err(unknown(format!("can't tell whether the version is one of the table's: {doubt}{failure}")))
+        }
+    }
+}
+
+/// Finds the newest version of the table `base` is a version of, where another table's file hides
+/// it from a load. An error if the table was dropped, or replaced.
+pub(crate) async fn find(base: &Table) -> Result<(u64, Option<Leftovers>)> {
+    let outcome = settle(base, &own_tag(base), Check::find(base.id())).await?;
+    match (outcome.verdict, outcome.newest) {
+        (Verdict::Outdated, Some(newest)) => Ok((newest, outcome.leftovers)),
+        (Verdict::Unknown(doubt), _) => Err(Error::Conflict(format!("{}: {doubt}", base.name()))),
+        (Verdict::Dropped, _) => Err(dropped(base)),
+        _ => Err(replaced(base)),
     }
 }
 
@@ -81,65 +133,46 @@ pub(super) async fn confirm(base: &Table, base_tag: &ETag, next: &Table, bytes: 
 /// older table of its name: a table can have lost its version hint, and its version 1 to expiry.
 pub(crate) async fn confirm_created(table: &Table, bytes: &Bytes) -> Result<()> {
     let unknown = |e: String| Error::CommitUnknown(format!("{} v{}: {e}", table.name(), table.version()));
-    for _ in 0..MAX_LISTINGS {
-        let versions = table.lake().listed_versions(table.location()).await.map_err(|e| unknown(e.to_string()))?;
-        let Some(newest) = versions.into_keys().next_back().filter(|&newest| newest > table.version()) else {
-            return Ok(());
+    let found = async {
+        let versions = table.lake().listed_versions(table.location()).await?;
+        let newest = match newest_version(&versions.into_keys().collect()) {
+            Newest::None | Newest::Version(1) => return Ok(None),
+            Newest::Version(newest) => newest,
+            // One without another before it, after version 1: a table's whose older files someone
+            // deleted, or one that a dropped table left. Dropping the table again removes it.
+            Newest::Unclear(later) => later.first().copied().unwrap_or(1),
         };
-        let uri = metadata_uri(table.location(), newest);
-        let found = table.lake().storage().read_opt(&uri).await.map_err(|e| unknown(e.to_string()))?;
-        match found.map(|metadata| table.owns(&metadata)) {
-            // Another writer committed to the new table already.
-            Some(Some(true)) => return Ok(()),
-            Some(Some(false)) => {
-                // Left there, it is far behind the table's newest version, so nobody reads it.
-                let _ = remove_own(table, bytes).await;
-                return Err(Error::AlreadyExists(table.name().to_string()));
+        table.lake().storage().read(&metadata_uri(table.location(), newest)).await.map(Some)
+    };
+    match found.await.map_err(|e| unknown(e.to_string()))?.map(|metadata| table.owns(&metadata)) {
+        // Another writer committed to the new table already.
+        None | Some(Some(true)) => Ok(()),
+        Some(Some(false)) => {
+            // Left there, it is far behind the table's newest version, so nobody reads it.
+            let _ = remove_own(table, bytes).await;
+            Err(Error::AlreadyExists(table.name().to_string()))
+        }
+        Some(None) => Err(unknown("the newest version of the table can't be read".into())),
+    }
+}
+
+/// Does what `check` asks for, until it is settled. `base_tag` is the `ETag` of `base`'s metadata
+/// file when the writer looked at it.
+async fn settle(base: &Table, base_tag: &ETag, mut check: Check) -> Result<Outcome> {
+    let storage = base.lake().storage();
+    loop {
+        match check.next() {
+            Step::List => {
+                let versions = base.lake().listed_versions(base.location()).await?;
+                let unchanged = versions.get(&base.version()).is_some_and(|tag| tag.matches(base_tag));
+                check.listed(versions.into_keys(), unchanged);
             }
-            Some(None) => return Err(unknown(format!("can't read version {newest}"))),
-            // Deleted since: others are committing that fast.
-            None => {}
+            Step::Read(version) => {
+                check.read(storage.read_opt(&metadata_uri(base.location(), version)).await?.as_deref());
+            }
+            Step::Done(outcome) => return Ok(outcome),
         }
     }
-    Err(unknown("can't tell whether an older table of its name is there".into()))
-}
-
-/// What became of `next`, and the newest version listed.
-async fn judge(base: &Table, base_tag: &ETag, next: &Table) -> Result<(Verdict, u64)> {
-    let snapshot = next.current_snapshot().filter(|s| base.metadata().snapshot_by_id(s.snapshot_id()).is_none());
-    let new = NewVersion {
-        version: next.version(),
-        table_uuid: base.metadata().uuid().to_string(),
-        updated_ms: next.metadata().last_updated_ms(),
-        snapshot: snapshot.map(|s| (s.snapshot_id(), s.sequence_number())),
-    };
-    let storage = base.lake().storage();
-    for _ in 0..MAX_LISTINGS {
-        let versions = base.lake().listed_versions(base.location()).await?;
-        let newest = versions.keys().next_back().copied().unwrap_or_default();
-        let unchanged = versions.get(&base.version()).is_some_and(|tag| tag.matches(base_tag));
-        let verdict = match new.listed(versions.keys().copied(), unchanged) {
-            // A file missing from a listing is no reason to delete one: read the version before.
-            Listing::Settled(Verdict::Dropped) => dropped(base).await?,
-            Listing::Settled(verdict) => verdict,
-            Listing::Read(version) => {
-                match storage.read_opt(&metadata_uri(base.location(), version)).await?.map(|b| new.judge(version, &b)) {
-                    Some(Verdict::Dropped) => dropped(base).await?,
-                    Some(verdict) => verdict,
-                    // Deleted since: others are committing that fast.
-                    None => continue,
-                }
-            }
-        };
-        return Ok((verdict, newest));
-    }
-    Ok((Verdict::Unknown, 0))
-}
-
-/// Whether the table of `base` was dropped, once a listing says so.
-async fn dropped(base: &Table) -> Result<Verdict> {
-    let found = base.lake().storage().read_opt(&metadata_uri(base.location(), base.version())).await?;
-    Ok(Verdict::dropped(found.map(|bytes| base.owns(&bytes))))
 }
 
 /// Deletes the metadata file of `table` if it still holds the `bytes` this process put there.
@@ -151,8 +184,32 @@ async fn remove_own(table: &Table, bytes: &Bytes) -> Result<()> {
     Ok(())
 }
 
+/// Deletes the metadata files that writers of dropped tables left above the newest version of
+/// `base`'s table, as [`Leftovers`] says. One that can't be read or deleted now stays: the next
+/// commit finds it again.
+pub(super) async fn remove_leftovers(base: &Table, leftovers: Option<&Leftovers>) {
+    let Some(Leftovers { live, above }) = leftovers else { return };
+    let storage = base.lake().storage();
+    let ours = async |version| {
+        let file = storage.read_opt(&metadata_uri(base.location(), version)).await;
+        file.map(|file| file.and_then(|file| base.owns(&file)))
+    };
+    for &version in above {
+        match ours(version).await {
+            Ok(Some(false)) => {}
+            Ok(None) => continue,
+            Ok(Some(true)) | Err(_) => return,
+        }
+        if !matches!(ours(*live).await, Ok(Some(true))) {
+            return;
+        }
+        let _ = storage.delete(&metadata_uri(base.location(), version)).await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::future::Future;
     use std::ops::Range;
     use std::sync::Arc;
 
@@ -160,7 +217,9 @@ mod tests {
     use timelake_format::property;
 
     use super::*;
-    use crate::testing::{FaultyStore, Held, Op, T0, answer, batch, faulty_lake, no_maintenance, opts, reopen, schema};
+    use crate::testing::{
+        FaultyStore, Held, Op, T0, answer, batch, faulty_lake, no_maintenance, opts, reopen, reopen_hint_lookup, schema,
+    };
     use crate::{AppendOptions, Lake, MaintainOptions, Session, TableOptions};
 
     /// Metadata files expiry keeps before the newest, with the 20 log entries of a new table.
@@ -375,7 +434,7 @@ mod tests {
     /// few times, with nothing deleted.
     #[tokio::test]
     async fn the_check_lists_again_when_the_newest_version_is_gone() {
-        for times in [1, 2, 3] {
+        for times in [1, 3, 4] {
             let (lake, store) = faulty_lake();
             let t = table_with(&lake, expiring(200), 0..4).await;
             let mut listing = store.hold(Op::List, "iot/r/metadata");
@@ -388,18 +447,18 @@ mod tests {
                     let mut read = store.hold(Op::Get, &format!("/v{}.metadata.json", other.version()));
                     listing.take().into_iter().for_each(Held::release);
                     read.arrived().await;
-                    // All but the newest, as 0.7.0 leaves them with the shortest log.
+                    // Expiry keeps the version before the newest, so two more have to come.
                     let was = other.version();
-                    other = append(&other, 102 + i).await.unwrap();
+                    other = append(&append(&other, 102 + 2 * i).await.unwrap(), 103 + 2 * i).await.unwrap();
                     lake.storage().delete(&metadata_uri(t.location(), was)).await.unwrap();
                     read.release();
                 }
             });
             match appended {
-                Ok(t) => assert!(times < 3 && t.version() == 6, "{times} times"),
-                Err(e) => assert!(times == 3 && matches!(e, Error::CommitUnknown(_)), "{times} times: {e}"),
+                Ok(t) => assert!(times < 4 && t.version() == 6, "{times} times"),
+                Err(e) => assert!(times == 4 && matches!(e, Error::CommitUnknown(_)), "{times} times: {e}"),
             }
-            assert_eq!(devices(&store).await, rows((0..5).chain(100..102 + times)), "{times} times");
+            assert_eq!(devices(&store).await, rows((0..5).chain(100..102 + 2 * times)), "{times} times");
         }
     }
 
@@ -578,6 +637,338 @@ mod tests {
             assert!(matches!(t.refresh().await, Err(Error::NotFound(_))), "held: {held}");
             assert!(matches!(lake.table("iot.r").await, Err(Error::NotFound(_))), "held: {held}");
             assert_eq!(recreate(&store, 1).await.version(), 2);
+        }
+    }
+
+    /// Stops an append of row `i` (a crash, or a caller that gave up) once `until` is done.
+    async fn stopped_append(table: &Table, i: i32, until: impl Future<Output = ()>) {
+        tokio::select! {
+            appended = append(table, i) => panic!("{appended:?}"),
+            () = until => {}
+        }
+    }
+
+    /// The data file can't be uploaded while the version it goes on top of is gone too. That is an
+    /// error, not a race to try again without the file.
+    #[tokio::test]
+    async fn a_failed_upload_is_reported_when_the_version_is_gone_too() {
+        let (lake, store) = faulty_lake();
+        let t = table_with(&lake, expiring(1), 0..4).await;
+        thirty_more(&store).await;
+        store.fail(Op::Put, "/data/");
+        let appended = append(&t, 4).await;
+        store.heal();
+        assert!(appended.as_ref().is_err_and(|e| e.to_string().contains("/data/")), "{appended:?}");
+        assert_eq!(devices(&store).await, rows((0..4).chain(100..130)));
+        append(&t, 4).await.unwrap();
+        assert_eq!(devices(&store).await, rows((0..5).chain(100..130)));
+    }
+
+    /// The version lands, the store says it was there already or fails, and by the time the writer
+    /// reads it back expiry has deleted it. Another outdated writer may have taken its name.
+    #[tokio::test]
+    async fn a_commit_that_expired_before_it_was_read_back() {
+        for (op, snapshots, taken) in [
+            (Op::LandThenLose, 60, false),
+            (Op::LandThenLose, 60, true),
+            (Op::LandThenLose, 1, false),
+            (Op::LandThenLose, 1, true),
+            (Op::LandThenFail, 60, false),
+            (Op::LandThenFail, 60, true),
+            (Op::LandThenFail, 1, false),
+        ] {
+            let what = format!("{op:?}, {snapshots} snapshots, taken: {taken}");
+            let (lake, store) = faulty_lake();
+            let t = table_with(&lake, expiring(snapshots), 0..4).await;
+            crate::flush().await;
+            let other = reopen(&store).table("iot.r").await.unwrap();
+            store.fail(op, "/v6.metadata.json");
+            let mut read = store.hold(Op::Get, "/v6.metadata.json");
+            let (done, until_done) = tokio::sync::oneshot::channel();
+            let ours = async {
+                let appended = append(&t, 4).await;
+                let _ = done.send(());
+                appended
+            };
+            let (appended, ()) = tokio::join!(ours, async {
+                read.arrived().await;
+                store.heal();
+                if !taken {
+                    thirty_more(&store).await;
+                    return read.release();
+                }
+                let mut put = store.hold(Op::Put, "/v6.metadata.json");
+                let (theirs, ()) = tokio::join!(append(&other, 5), async {
+                    put.arrived().await;
+                    thirty_more(&store).await;
+                    let mut listing = store.hold(Op::List, "iot/r/metadata");
+                    put.release();
+                    listing.arrived().await;
+                    read.release();
+                    until_done.await.unwrap();
+                    listing.release();
+                });
+                assert_eq!(theirs.is_ok(), snapshots > 1, "{theirs:?}");
+            });
+            match appended {
+                Ok(t) => assert!(snapshots > 1 && t.version() == 6, "{what}"),
+                Err(e) => assert!(snapshots == 1 && matches!(e, Error::CommitUnknown(_)), "{what}: {e}"),
+            }
+            let theirs = if taken && snapshots > 1 { 5..6 } else { 0..0 };
+            assert_eq!(devices(&store).await, rows((0..5).chain(theirs).chain(100..130)), "{what}");
+        }
+    }
+
+    /// A version of a dropped table lands on top of the new one's while another writer's commit
+    /// stands before its check. That commit is the new table's, and versions are built on it.
+    #[tokio::test]
+    async fn a_version_of_a_dropped_table_does_not_undo_a_commit() {
+        let (lake, store) = faulty_lake();
+        let old = table_with(&lake, opts(), 0..5).await;
+        assert_eq!(old.version(), 6);
+        let mut old_put = store.hold(Op::Put, "/v7.metadata.json");
+        let (old_append, ()) = tokio::join!(append(&old, 5), async {
+            old_put.arrived().await;
+            let new = recreate(&store, 3).await;
+            assert_eq!(new.version(), 4);
+            let mut listing = store.hold(Op::List, "iot/r/metadata");
+            let (first, old_listing) = tokio::join!(append(&new, 300), async {
+                listing.arrived().await;
+                let second = append(&reopen(&store).table("iot.r").await.unwrap(), 301).await.unwrap();
+                assert_eq!(second.version(), 6);
+                let mut old_listing = store.hold(Op::List, "iot/r/metadata");
+                old_put.release();
+                old_listing.arrived().await;
+                assert_eq!(versions(&store).await, [1, 2, 3, 4, 5, 6, 7]);
+                listing.release();
+                old_listing
+            });
+            assert_eq!(first.unwrap().version(), 5);
+            old_listing.release();
+        });
+        assert!(matches!(old_append, Err(Error::Conflict(_))), "{old_append:?}");
+        assert_eq!(devices(&store).await, rows((200..203).chain(300..302)));
+        assert_eq!(versions(&store).await, [1, 2, 3, 4, 5, 6]);
+    }
+
+    /// A writer of a dropped table stops between putting a version and checking it, so the file
+    /// stays, above the versions of the new table. The new table is the one that is read, and its
+    /// next commit removes the file.
+    #[tokio::test]
+    async fn a_version_a_dropped_table_left_does_not_hide_the_new_one() {
+        for n in [0, 1, 3, 4, 5] {
+            let (lake, store) = faulty_lake();
+            let old = table_with(&lake, opts(), 0..5).await;
+            crate::flush().await;
+            let (mut put, mut new) = (store.hold(Op::Put, "/v7.metadata.json"), None);
+            stopped_append(&old, 5, async {
+                put.arrived().await;
+                new = Some(recreate(&store, n).await);
+                let mut listing = store.hold(Op::List, "iot/r/metadata");
+                put.release();
+                listing.arrived().await;
+            })
+            .await;
+            let mut new = new.unwrap();
+            assert!(versions(&store).await.contains(&7), "{n} rows");
+            // Right below the file, only a process that has the table open can tell.
+            if n < 5 {
+                assert_eq!(devices(&store).await, rows(200..200 + n), "{n} rows");
+                // The hint of a Timelake that doesn't check its commits.
+                lake.storage().write(&hint_uri(new.location()), Bytes::from("7")).await.unwrap();
+                for reopen in [reopen, reopen_hint_lookup] {
+                    new = reopen(&store).table("iot.r").await.unwrap();
+                    assert_eq!(new.version(), u64::try_from(n).unwrap() + 1, "{n} rows");
+                }
+            }
+            for i in 300..310 {
+                new = append(&new, i).await.unwrap();
+            }
+            assert_eq!(devices(&store).await, rows((200..200 + n).chain(300..310)), "{n} rows");
+            assert_eq!(versions(&store).await, (1..=new.version()).collect::<Vec<_>>(), "{n} rows");
+        }
+    }
+
+    /// A new table of `n` rows, and above it the version 7 of a writer of the table dropped before,
+    /// which stopped before its check.
+    async fn table_below_a_leftover(n: i32) -> (Arc<FaultyStore>, Table) {
+        let (lake, store) = faulty_lake();
+        let old = table_with(&lake, opts(), 0..5).await;
+        let (mut put, mut new) = (store.hold(Op::Put, "/v7.metadata.json"), None);
+        stopped_append(&old, 5, async {
+            put.arrived().await;
+            new = Some(recreate(&store, n).await);
+            let mut listing = store.hold(Op::List, "iot/r/metadata");
+            put.release();
+            listing.arrived().await;
+        })
+        .await;
+        (store, new.unwrap())
+    }
+
+    /// The table is dropped and created again after a commit is confirmed, and before its writer
+    /// reads the file above it. That number is a version of the newest table by then.
+    #[tokio::test]
+    async fn a_file_above_the_table_may_be_a_newer_table_s() {
+        let (store, t) = table_below_a_leftover(3).await;
+        let mut read = store.hold(Op::Get, "/v7.metadata.json");
+        let (appended, ()) = tokio::join!(append(&t, 300), async {
+            read.arrived().await;
+            let newest = recreate(&store, 8).await;
+            assert_eq!(newest.version(), 9);
+            read.release();
+        });
+        assert_eq!(appended.unwrap().version(), 5, "confirmed before the drop");
+        assert_eq!(versions(&store).await, (1..=9).collect::<Vec<_>>());
+        assert_eq!(devices(&store).await, rows(200..208));
+        assert!(matches!(append(&t, 301).await, Err(Error::Conflict(_))));
+    }
+
+    /// Timelake 0.7.0 didn't check, so its writers can leave several versions in a row. They are
+    /// removed from the last to the first: whenever a writer stops, those left are in a row still.
+    #[tokio::test]
+    async fn several_leftovers_go_from_the_last_to_the_first() {
+        let (store, t) = table_below_a_leftover(3).await;
+        let uri = |version| metadata_uri(t.location(), version);
+        let left = t.lake().storage().read(&uri(7)).await.unwrap();
+        for version in [8, 9] {
+            t.lake().storage().write(&uri(version), left.clone()).await.unwrap();
+        }
+        // The writer reads its own version before each deletion, and stops before the second.
+        let mut own = store.hold(Op::Get, "/v5.metadata.json");
+        stopped_append(&t, 300, async {
+            own.arrived().await;
+            assert_eq!(versions(&store).await, (1..=5).chain(7..=9).collect::<Vec<_>>());
+            let mut again = store.hold(Op::Get, "/v5.metadata.json");
+            own.release();
+            again.arrived().await;
+        })
+        .await;
+        assert_eq!(versions(&store).await, (1..=5).chain(7..=8).collect::<Vec<_>>());
+        store.heal();
+        let t = append(&t, 301).await.unwrap();
+        assert_eq!(versions(&store).await, (1..=6).collect::<Vec<_>>());
+        assert_eq!(t.version(), 6);
+        assert_eq!(devices(&store).await, rows((200..203).chain(300..302)));
+    }
+
+    /// The writer of a dropped table goes on after the new table removed its version, and has one of
+    /// its own under that number.
+    #[tokio::test]
+    async fn a_writer_whose_version_was_removed_leaves_the_new_table_alone() {
+        let (lake, store) = faulty_lake();
+        let old = table_with(&lake, opts(), 0..5).await;
+        let mut put = store.hold(Op::Put, "/v7.metadata.json");
+        let (appended, ()) = tokio::join!(append(&old, 5), async {
+            put.arrived().await;
+            let mut new = recreate(&store, 3).await;
+            let mut listing = store.hold(Op::List, "iot/r/metadata");
+            put.release();
+            listing.arrived().await;
+            for i in 300..304 {
+                new = append(&new, i).await.unwrap();
+            }
+            assert_eq!(new.version(), 8);
+            listing.release();
+        });
+        assert!(matches!(appended, Err(Error::Conflict(_))), "{appended:?}");
+        assert_eq!(versions(&store).await, (1..=8).collect::<Vec<_>>());
+        assert_eq!(devices(&store).await, rows((200..203).chain(300..304)));
+    }
+
+    /// A file that isn't a table's metadata is nobody's to delete. The commit that needs its number
+    /// says what is there.
+    #[tokio::test]
+    async fn an_unreadable_file_stays_and_is_reported() {
+        let (lake, store) = faulty_lake();
+        let t = table_with(&lake, opts(), 0..3).await;
+        let uri = metadata_uri(t.location(), 6);
+        lake.storage().write(&uri, Bytes::from("{}")).await.unwrap();
+        let t = append(&t, 3).await.unwrap();
+        assert_eq!(t.version(), 5);
+        let err = append(&t, 4).await.unwrap_err();
+        assert!(err.to_string().contains("v6.metadata.json"), "{err}");
+        assert_eq!(lake.storage().read(&uri).await.unwrap(), "{}");
+        lake.storage().delete(&uri).await.unwrap();
+        append(&t, 4).await.unwrap();
+        assert_eq!(devices(&store).await, rows(0..5));
+    }
+
+    /// A process that loads the table by name each time finds its newest version below a leftover
+    /// right after it, too.
+    #[tokio::test]
+    async fn a_known_table_is_not_taken_for_the_leftover_above_it() {
+        let (store, new) = table_below_a_leftover(5).await;
+        assert_eq!(new.version(), 6);
+        for loaded in [new.lake().table("iot.r").await.unwrap(), new.refresh().await.unwrap()] {
+            assert_eq!((loaded.version(), loaded.metadata().uuid()), (6, new.metadata().uuid()));
+        }
+        assert!(versions(&store).await.contains(&7), "loading deletes nothing");
+        append(&new.refresh().await.unwrap(), 300).await.unwrap();
+        assert_eq!(devices(&store).await, rows((200..205).chain(300..301)));
+    }
+
+    /// A version put by a writer that stopped before its check is a commit like any other, or,
+    /// with the name of a deleted version, a file nobody reads.
+    #[tokio::test]
+    async fn a_writer_that_stops_before_the_check() {
+        for outdated in [false, true] {
+            let (lake, store) = faulty_lake();
+            let t = table_with(&lake, expiring(30), 0..4).await;
+            crate::flush().await;
+            let mut put = store.hold(Op::Put, "/v6.metadata.json");
+            stopped_append(&t, 4, async {
+                put.arrived().await;
+                if outdated {
+                    thirty_more(&store).await;
+                }
+                let mut listing = store.hold(Op::List, "iot/r/metadata");
+                put.release();
+                listing.arrived().await;
+            })
+            .await;
+            assert!(versions(&store).await.contains(&6), "outdated: {outdated}");
+            let found = if outdated { rows((0..4).chain(100..130)) } else { rows(0..5) };
+            assert_eq!(devices(&store).await, found, "outdated: {outdated}");
+            append(&t, 300).await.unwrap();
+            assert_eq!(devices(&store).await, rows(found.into_iter().chain(300..301)), "outdated: {outdated}");
+        }
+    }
+
+    /// With more metadata files than fit a page, versions committed and expired while the pages are
+    /// read can hide every newer one. That is no reason to take the table for dropped.
+    #[tokio::test]
+    async fn a_listing_that_misses_the_newer_versions() {
+        let (lake, store) = faulty_lake();
+        let t = table_with(&lake, expiring(60), 0..4).await;
+        let mut listing = store.hold(Op::List, "iot/r/metadata");
+        let (appended, ()) = tokio::join!(append(&t, 4), async {
+            listing.arrived().await;
+            thirty_more(&store).await;
+            store.hide_once(|path| path.contains("/metadata/v"));
+            listing.release();
+        });
+        assert_eq!(appended.unwrap().version(), 6);
+        assert_eq!(devices(&store).await, rows((0..5).chain(100..130)));
+    }
+
+    /// Without `ETag`s the metadata files themselves tell which table they are of.
+    #[tokio::test]
+    async fn a_store_without_e_tags() {
+        let (lake, store) = faulty_lake();
+        store.forget_e_tags();
+        let t = table_with(&lake, expiring(30), 0..4).await;
+        thirty_more(&store).await;
+        append(&t, 4).await.unwrap();
+        assert_eq!(devices(&store).await, rows((0..5).chain(100..130)));
+
+        // As many versions as before: only the file's content is another one.
+        let held = lake.table("iot.r").await.unwrap();
+        let new = recreate(&store, i32::try_from(held.version()).unwrap() - 1).await;
+        assert_eq!(new.version(), held.version());
+        assert!(matches!(append(&held, 5).await, Err(Error::Conflict(_))));
+        for found in [held.refresh().await.unwrap(), lake.table("iot.r").await.unwrap()] {
+            assert_eq!(found.metadata().uuid(), new.metadata().uuid());
         }
     }
 

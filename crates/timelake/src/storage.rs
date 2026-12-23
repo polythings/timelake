@@ -93,9 +93,8 @@ impl ETag {
         self.0.is_some() && self == other
     }
 
-    /// Whether both are known and not the same.
-    pub(crate) fn differs(&self, other: &Self) -> bool {
-        self.0.is_some() && other.0.is_some() && self != other
+    pub(crate) fn is_known(&self) -> bool {
+        self.0.is_some()
     }
 }
 
@@ -704,7 +703,15 @@ pub struct ListedObject {
 /// round per stage (spec 2, P4). A large file's earlier parts are uploaded while it is written;
 /// only its last part waits here. Cheap to clone; clones share the queue.
 #[derive(Clone, Default)]
-pub(crate) struct Uploads(Arc<Mutex<Vec<Pending>>>);
+pub(crate) struct Uploads(Arc<Mutex<Queue>>);
+
+#[derive(Default)]
+struct Queue {
+    pending: Vec<Pending>,
+    /// Whether a file taken from the queue may be missing: from the start of a [`Uploads::send`]
+    /// until all of it succeeded. Once one failed, or was stopped halfway, that stays so.
+    incomplete: bool,
+}
 
 enum Pending {
     Put {
@@ -727,17 +734,26 @@ impl Uploads {
     }
 
     fn push(&self, pending: Pending) {
-        self.queue().push(pending);
+        self.queue().pending.push(pending);
     }
 
-    fn queue(&self) -> std::sync::MutexGuard<'_, Vec<Pending>> {
+    fn queue(&self) -> std::sync::MutexGuard<'_, Queue> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Sends everything queued so far, concurrently. Every upload runs to its end even when one
-    /// fails: one dropped halfway would leave its multipart upload open.
+    /// fails: one dropped halfway would leave its multipart upload open. After a failure, sending
+    /// again is an error too: the files that failed aren't queued any more, and nothing may refer
+    /// to them.
     pub(crate) async fn send(&self) -> Result<()> {
-        let pending = std::mem::take(&mut *self.queue());
+        let pending = {
+            let mut queue = self.queue();
+            if queue.incomplete {
+                return Err(Error::Io(std::io::Error::other("files of this commit failed to upload before")));
+            }
+            queue.incomplete = !queue.pending.is_empty();
+            std::mem::take(&mut queue.pending)
+        };
         let results: Vec<Result<()>> = futures::stream::iter(pending)
             .map(|p| async move {
                 match p {
@@ -751,12 +767,19 @@ impl Uploads {
             .buffer_unordered(UPLOAD_CONCURRENCY)
             .collect()
             .await;
-        results.into_iter().collect()
+        results.into_iter().collect::<Result<()>>()?;
+        self.queue().incomplete = false;
+        Ok(())
+    }
+
+    /// Whether files sent from this queue may be missing.
+    pub(crate) fn incomplete(&self) -> bool {
+        self.queue().incomplete
     }
 
     /// Drops everything queued, aborting multipart uploads already started, concurrently.
     pub(crate) async fn abort(&self) {
-        let pending = std::mem::take(&mut *self.queue());
+        let pending = std::mem::take(&mut self.queue().pending);
         let writers = pending.into_iter().filter_map(|p| match p {
             Pending::Writer(w) => Some(w),
             Pending::Put { .. } => None,
@@ -772,7 +795,7 @@ impl Uploads {
 
 impl std::fmt::Debug for Uploads {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Uploads({} queued)", self.queue().len())
+        write!(f, "Uploads({} queued)", self.queue().pending.len())
     }
 }
 
@@ -1106,6 +1129,38 @@ mod tests {
     }
 
     /// Deferred files, small and multipart, appear only when the queue is sent.
+    /// A file that failed to upload is gone from the queue, so sending again can't succeed.
+    #[tokio::test]
+    async fn uploads_remember_a_failure() {
+        use crate::testing::{Op, faulty_lake};
+
+        let (lake, store) = faulty_lake();
+        let uri = |name: &str| format!("{}/{name}", lake.location());
+        let uploads = Uploads::default();
+        uploads.put(lake.storage(), &uri("a"), Bytes::from("a")).unwrap();
+        uploads.send().await.unwrap();
+        uploads.send().await.unwrap();
+        assert!(!uploads.incomplete());
+
+        store.fail(Op::Put, "/b");
+        uploads.put(lake.storage(), &uri("b"), Bytes::from("b")).unwrap();
+        assert!(uploads.send().await.is_err());
+        store.heal();
+        uploads.put(lake.storage(), &uri("c"), Bytes::from("c")).unwrap();
+        assert!(uploads.send().await.is_err());
+        assert!(uploads.incomplete());
+
+        // So does one that was stopped halfway.
+        let uploads = Uploads::default();
+        uploads.put(lake.storage(), &uri("d"), Bytes::from("d")).unwrap();
+        let mut put = store.hold(Op::Put, "/d");
+        tokio::select! {
+            sent = uploads.send() => panic!("{sent:?}"),
+            () = put.arrived() => {}
+        }
+        assert!(uploads.send().await.is_err());
+    }
+
     #[tokio::test]
     async fn deferred_files_are_written_on_send() {
         let (storage, _) = memory();

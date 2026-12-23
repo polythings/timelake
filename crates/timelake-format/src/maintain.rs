@@ -495,7 +495,7 @@ async fn publish_expiry<H: Host>(host: &H, table: &TableState) -> WriteResult<Ex
         return Ok(Expiry::Nothing);
     }
     // Of an outdated version, the snapshots due and what they use are not the table's any more.
-    if !still_there(host, table).await? {
+    if !still_there(host, &table.id(), &metadata_uri(&table.location, table.version)).await {
         return Ok(Expiry::Lost);
     }
     let (expired, remaining): (Vec<_>, Vec<_>) = snapshots.into_iter().partition(|s| ids.contains(&s.id));
