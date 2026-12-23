@@ -6,7 +6,7 @@ status: in-progress
 updated: 2026-12-23
 versions: []
 related: [45, 46]
-issues: [81, 90, 94, 132, 137, 138, 139, 140, 147, 148, 149, 150, 151, 152, 153]
+issues: [64, 81, 90, 94, 132, 137, 138, 139, 140, 147, 148, 149, 150, 151, 152, 153]
 ---
 
 # 44. Benchmark harness: timebench
@@ -184,6 +184,7 @@ We run the public benchmarks that fit a time-series lake, so results compare wit
 
 ## Open questions and issues
 
+- [#64](https://github.com/polythings/timelake/issues/64) Bench: report write amplification and requests per GB ingested
 - [#81](https://github.com/polythings/timelake/issues/81) Bench: a mixed read workload with p50/p90/p99 and hits per cache tier
 - [#90](https://github.com/polythings/timelake/issues/90) Submit an official ClickBench entry
 - [#94](https://github.com/polythings/timelake/issues/94) Bench: time moving data out of Tiger Cloud and Snowflake
