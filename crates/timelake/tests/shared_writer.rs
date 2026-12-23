@@ -1175,7 +1175,7 @@ async fn shared_writer_removes_leftovers_from_the_last_to_the_first() {
     host.faults.before_get("/v5.metadata.json", async move {
         faults.before_get("/v5.metadata.json", async move {
             stop.send(()).unwrap();
-            std::future::pending().await
+            std::future::pending::<()>().await;
         });
     });
     tokio::select! {

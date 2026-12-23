@@ -232,6 +232,9 @@ impl Lake {
         self.check_head_format(contract.head_format.as_deref())?;
         contract.compression.map_err(timelake_format::FormatError::from)?;
         let bytes = Bytes::from(serde_json::to_vec(&metadata)?);
+        // Beside the tables, where neither a listing nor a drop takes it for one's file.
+        let probe = format!("{}/{}/{}.probe", self.inner.root, name.namespace(), uuid::Uuid::now_v7());
+        storage.test_conditional_writes(&probe).await?;
         let table = Table::new(self.clone(), name, location, 1, metadata)?.with_files(Arc::default());
         let created = storage.create(&metadata_uri(table.location(), 1), bytes.clone()).await?;
         let Some(e_tag) = created else { return Err(Error::AlreadyExists(table.name().to_string())) };

@@ -213,6 +213,8 @@ mod tests {
     use std::ops::Range;
     use std::sync::Arc;
 
+    use futures::FutureExt;
+    use futures::future::LocalBoxFuture;
     use timelake_format::layout::hint_uri;
     use timelake_format::property;
 
@@ -641,11 +643,14 @@ mod tests {
     }
 
     /// Stops an append of row `i` (a crash, or a caller that gave up) once `until` is done.
-    async fn stopped_append(table: &Table, i: i32, until: impl Future<Output = ()>) {
-        tokio::select! {
-            appended = append(table, i) => panic!("{appended:?}"),
-            () = until => {}
-        }
+    fn stopped_append<'a>(table: &'a Table, i: i32, until: impl Future<Output = ()> + 'a) -> LocalBoxFuture<'a, ()> {
+        let stopped = async move {
+            tokio::select! {
+                appended = append(table, i) => panic!("{appended:?}"),
+                () = until => {}
+            }
+        };
+        stopped.boxed_local()
     }
 
     /// The data file can't be uploaded while the version it goes on top of is gone too. That is an
@@ -980,10 +985,12 @@ mod tests {
         let t = table_with(&lake, opts(), 0..1).await;
         let one = || AppendOptions { batch_id: Some("b1".into()), ..no_maintenance() };
         let row = [batch(&[(T0 + 1, 1, 1.0)])];
+        // Creating the table deleted the object it tested the store with.
+        let before = store.deleted();
         store.fail(Op::List, "iot/r/metadata");
         let err = t.append(&row, one()).await.unwrap_err();
         assert!(matches!(err, Error::CommitUnknown(_)), "{err}");
-        assert_eq!(store.deleted(), Vec::<String>::new());
+        assert_eq!(store.deleted(), before);
         store.heal();
         let (_, report) = lake.table("iot.r").await.unwrap().append(&row, one()).await.unwrap();
         assert!(report.commit.duplicate);
