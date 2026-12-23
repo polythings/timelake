@@ -16,6 +16,13 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   appended. The industrial workload can let a share of its rows arrive late (`--param late=20:6`).
 - Benchmarks: `timebench writers` measures many writers on one table, closed loop or paced, with batches sent twice, and
   compares every row with what was sent. One case lets a writer wait while another commits 150 times.
+- `timelake-ingest`, a Rust library for programs that receive records ([docs](https://timelake.dev/docs/ingestion)): a
+  pipeline from one YAML file takes JSON, newline-delimited JSON or Arrow batches, changes them with SQL if asked to,
+  and commits them by age, size or row count. Batches sent again with the same id are written once while the table's
+  history has their commit; records that can't be read or don't fit go to a dead-letter table with the reason; a full
+  pipeline refuses new batches at once. Let only one process commit to a table for now, maintenance included: with
+  others, an acknowledged batch can be lost (#256). In the repository, not on crates.io yet.
+- `timelake::parse_schema` reads a schema written as `name:type,…`, as `timelake create --schema` takes it.
 - The website has a light theme. It follows the system's setting, and a button in the header switches between light and
   dark.
 - `ASOF [LEFT] JOIN r ON l.key = r.key AND l.time >= r.time` (DuckDB's form) and `ASOF JOIN r MATCH_CONDITION
@@ -272,6 +279,11 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Changed
 
+- The Python wheels no longer contain symbol names, so the installed package is about 55 MB smaller (Linux on arm64: 188 →
+  133 MB), and the backtrace of a crash has no function names; its message still says where it happened. Creating
+  tables, appending, and maintenance work without pyarrow, which is now tested and documented: with `pip install
+  --no-deps timelake arro3-core arro3-io` a function that writes takes about 162 MB and fits in a zip-deployed AWS Lambda
+  function (250 MB) (#98).
 - The WASM reader and the writer for JavaScript runtimes read and write Iceberg manifests, manifest lists and table
   metadata through [lakekit](https://github.com/polythings/lakekit), a separate project for table formats without I/O of
   their own, and both writers, the engine's included, take a data file's Iceberg statistics from it. The files they

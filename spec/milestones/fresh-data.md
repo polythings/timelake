@@ -1,15 +1,15 @@
 ---
 number: 12
 title: Seconds-fresh data and ingestion
-status: planned
-updated: 2026-10-19
+status: in-progress
+updated: 2026-12-23
 description: New rows visible within a second, before they are committed; MQTT, HTTP, and Kafka in, with rules and alerts as data arrives.
 specs: [14, 36, 37]
 ---
 
 # Seconds-fresh data and ingestion
 
-**Planned** · updated 2026-10-19
+**In progress** · updated 2026-12-23
 
 ## Summary
 
@@ -24,7 +24,7 @@ stream.
 | # | Spec | Status | Versions |
 |---:|---|---|---|
 | 14 | [Hot tier and seconds-fresh reads](../0014-hot-tier.md) | Planned | – |
-| 36 | [Ingestion and rules](../0036-ingest-and-rules.md) | Planned | – |
+| 36 | [Ingestion and rules](../0036-ingest-and-rules.md) | In progress | unreleased |
 | 37 | [Data to events](../0037-data-to-events.md) | Planned | – |
 
 <!-- specs:end -->
@@ -32,3 +32,4 @@ stream.
 ## History
 
 - 2026-10-19: milestone written when the specs were regrouped one per feature.
+- 2026-12-23: started: the ingestion library ([spec 36](../0036-ingest-and-rules.md)).

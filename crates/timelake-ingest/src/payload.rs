@@ -1,0 +1,68 @@
+//! What an input hands to the pipeline.
+
+use bytes::Bytes;
+use timelake::arrow::array::RecordBatch;
+
+/// Records as they arrived.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub enum Payload {
+    /// One JSON object, or an array of them.
+    Json(Bytes),
+    /// JSON objects, one per line.
+    Ndjson(Bytes),
+    /// An Arrow IPC stream.
+    ArrowIpc(Bytes),
+    /// Arrow batches.
+    Arrow(Vec<RecordBatch>),
+}
+
+impl Payload {
+    /// Bytes the payload holds in memory.
+    pub fn size(&self) -> usize {
+        match self {
+            Self::Json(b) | Self::Ndjson(b) | Self::ArrowIpc(b) => b.len(),
+            Self::Arrow(batches) => memory_size(batches),
+        }
+    }
+}
+
+/// Bytes `batches` hold in memory.
+pub(crate) fn memory_size(batches: &[RecordBatch]) -> usize {
+    batches.iter().map(RecordBatch::get_array_memory_size).sum()
+}
+
+/// Records sent together: they are committed and acknowledged together.
+#[derive(Clone, Debug)]
+pub struct Batch {
+    pub(crate) payload: Payload,
+    pub(crate) id: Option<String>,
+}
+
+impl Batch {
+    /// A batch without an id. Sent twice, its rows are written twice; a table with `dedup` on
+    /// (the default for time series) then keeps the later copy of each `(series key, time)`.
+    pub fn new(payload: Payload) -> Self {
+        Self { payload, id: None }
+    }
+
+    /// Names the batch, so that sending it again writes nothing if it was committed. The same id
+    /// must always mean the same records.
+    #[must_use]
+    pub fn with_id(mut self, id: impl Into<String>) -> Self {
+        self.id = Some(id.into());
+        self
+    }
+}
+
+impl From<Payload> for Batch {
+    fn from(payload: Payload) -> Self {
+        Self::new(payload)
+    }
+}
+
+impl From<RecordBatch> for Batch {
+    fn from(batch: RecordBatch) -> Self {
+        Self::new(Payload::Arrow(vec![batch]))
+    }
+}
