@@ -6,7 +6,7 @@ status: in-progress
 updated: 2026-12-23
 versions: []
 related: [45, 46]
-issues: [64, 81, 90, 94, 132, 137, 138, 139, 140, 147, 148, 149, 150, 151, 152, 153]
+issues: [64, 81, 90, 94, 132, 137, 138, 139, 147, 148, 149, 150, 151, 152, 153]
 ---
 
 # 44. Benchmark harness: timebench
@@ -128,8 +128,8 @@ QuestDB, InfluxDB).
   - **History:** every run is one file in `bench/results/runs/` with the commit, machine, versions and all measurements. The website charts it per target. Runs from before the harness (v0, Tiger Cloud) were converted.
   - `timebench run tsbs-iot --scale small` reproduces a run; `report` and `history` read them back.
 - **Many writers on one table:** `timebench writers` runs N processes that append to one Timelake table at once (closed loop or paced), with a share of batches sent twice, and compares every row with what was sent. It reports commits per second, append latency (p50, p95, maximum), commit attempts, appends that gave up, compaction's share, and requests per commit. Results in `bench/results/writers/`.
-- **Weekly regression run (decided 2026-10-15):** `bench/profiles/weekly.toml` every Monday (and `iiot.toml`, industrial IoT, every Thursday, so each fits in a day: every system on local disk, then the lake systems on S3, since 2026-10-20) on one fixed instance in us-east-2 (c8gd.2xlarge, local NVMe), started by a GitHub Actions workflow through a role limited to that instance. The instance stops itself when done; an hourly job commits finished runs, so a run may take longer than a GitHub job. Same workloads, scales and pinned competitor versions each week, so changes in the history come from Timelake. No benchmark runs in CI.
-- **Spike: a CI gate on request and byte counts.** Those counts don't depend on the machine, so they could catch regressions (an extra metadata read, a lost pruning step) on every push. **Measured (2026-10-15, `spikes/request-counts`):** across three identical runs, query request counts were exact or within one or two requests, bytes within 0.5%, and Timelake's ingest within 0.1%. A gate, Timelake only at `small` scale (3–4 minutes), could require exact counts after maintenance (identical in every run) and allow 5% and 3 requests elsewhere. Not built yet: weekly runs only, for now.
+- **Weekly regression run (decided 2026-10-15):** `bench/profiles/weekly.toml` every Monday (and `iiot.toml`, industrial IoT, every Thursday, so each fits in a day: every system on local disk, then the lake systems on S3, since 2026-10-20) on one fixed instance in us-east-2 (c8gd.2xlarge, local NVMe), started by a GitHub Actions workflow through a role limited to that instance. The instance stops itself when done; an hourly job commits finished runs, so a run may take longer than a GitHub job. Same workloads, scales and pinned competitor versions each week, so changes in the history come from Timelake. CI runs no benchmark for its times.
+- **A gate on request and byte counts in CI (2026-12-23):** those counts don't depend on the machine, so they catch an extra metadata read or a lost pruning step on every push. The job streams 10 million IIoT rows (`iiot tiny`: 100 tags, 8 days) into Timelake on a local S3 server, runs the queries at every checkpoint, and `timebench gate` compares the counts with `bench/baselines/`: exact for queries after maintenance, where every run has the same files, and 5%, 3 requests, or 4 KB elsewhere. A change that moves a count updates the baseline. Measured first with `spikes/request-counts` (2026-10-15): across three runs, query request counts were exact or within one or two requests, bytes within 0.5%, and Timelake's ingest within 0.1%.
 
 ### Phase 0 baseline (2026-10-11)
 Full results: [`bench/results/BASELINE.md`](../bench/results/BASELINE.md).
@@ -192,7 +192,6 @@ We run the public benchmarks that fit a time-series lake, so results compare wit
 - [#137](https://github.com/polythings/timelake/issues/137) Bench: the public benchmarks still to run
 - [#138](https://github.com/polythings/timelake/issues/138) Bench: Iceberg written the way an expert team would
 - [#139](https://github.com/polythings/timelake/issues/139) Bench: one published run per popular object store, and a compatibility matrix in CI
-- [#140](https://github.com/polythings/timelake/issues/140) CI: a gate on request and byte counts
 - [#147](https://github.com/polythings/timelake/issues/147) timebench: run every system default and tuned
 - [#148](https://github.com/polythings/timelake/issues/148) Site: a Default / Tuned switch on benchmark sections
 - [#149](https://github.com/polythings/timelake/issues/149) Bench: default and tuned lake systems (Timelake, Iceberg, S3 Tables, Lance, Parquet)
@@ -213,3 +212,4 @@ We run the public benchmarks that fit a time-series lake, so results compare wit
 - 2026-10-20: default and tuned lake systems (#149): tuning statements and tuned queries in the harness.
 - 2026-10-20: default and tuned database servers (#150–#153), measured on IIoT.
 - 2026-12-23: a benchmark of many writers on one table (`timebench writers`).
+- 2026-12-23: request and byte counts compared with a baseline in CI (`timebench gate`, #140).

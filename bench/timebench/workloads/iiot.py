@@ -42,8 +42,17 @@ class Iiot(Workload):
 
     name = "iiot"
     title = "Industrial IoT"
-    machines_of: ClassVar[dict[str, int]] = {"small": 100, "standard": 1_000, "large": 10_000, "xlarge": 100_000}
+    machines_of: ClassVar[dict[str, int]] = {
+        "tiny": 10,
+        "small": 100,
+        "standard": 1_000,
+        "large": 10_000,
+        "xlarge": 100_000,
+    }
+    days_of: ClassVar[dict[str, int]] = {"tiny": 8, "xlarge": 7}
+    """Days of data at a scale, where it isn't 30."""
     scales: ClassVar[dict[str, str]] = {
+        "tiny": "100 tags (~1 MB/h raw), 8 days: for the gate on request counts, not for times",
         "small": "1,000 tags (~10 MB/h raw), 30 days",
         "standard": "10,000 tags (~100 MB/h raw), 30 days",
         "large": "100,000 tags (~1 GB/h raw), 30 days",
@@ -59,7 +68,7 @@ class Iiot(Workload):
 
     def __init__(self, scale: str | None = None, *, days: int = 0, machines: int = 0) -> None:
         super().__init__(scale)
-        self.days = days or (7 if self.scale == "xlarge" else 30)
+        self.days = days or self.days_of.get(self.scale, 30)
         self.machines = machines or self.machines_of[self.scale]
         self.span_days = self.days
 

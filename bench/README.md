@@ -118,6 +118,17 @@ uv run timebench history --workload tsbs-iot                  # one line per run
   `timebench/cost.py`), and ingest and maintenance of systems on S3 `storage_usd_month` (not database servers or S3
   Tables, whose storage isn't billed at S3's prices). Machines aren't priced yet.
 
+### Request and byte counts (`gate`)
+How many requests and bytes an append, a merge, or a query takes doesn't depend on the machine, so a small run catches
+an extra metadata read or a lost pruning step. CI compares every change with `baselines/`:
+```bash
+uv run timebench run iiot --scale tiny --target s3 --systems timelake --readers timelake --runs 1
+uv run timebench gate latest             # fails if a count differs; --update makes the run the baseline
+```
+Queries after maintenance must take exactly the baseline's requests; other counts may be 5% off, or 3 requests or 4 KB
+where that is more. Fewer than that fails too: commit the new baseline with the change that explains it. The run
+file and the counts are in the CI job's log and artifact, so a baseline can be updated without running it here.
+
 ### Results
 `results/runs/<started>-<workload>-<scale>-<target>.jsonl`, one per run: a `run` record (commit, uncommitted changes,
 machine, versions, settings), `ingest` and `maintain` records per system, a `query` record per query and reader, and

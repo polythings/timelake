@@ -7,6 +7,7 @@ uv run timebench run tsbs-iot --pace 1 --live-interval 15 --concurrency 1,4,16  
 uv run timebench profile weekly                                # bench/profiles/weekly.toml
 uv run timebench writers --target s3 --writers 1,4,16 --pace 0,5   # many writers on one table
 uv run timebench report latest
+uv run timebench gate latest                                   # request and byte counts against the baseline
 uv run timebench history --workload tsbs-iot
 """
 
@@ -177,17 +178,27 @@ def cmd_writers(args: argparse.Namespace, config: BenchConfig) -> None:
         sys.exit(f"{len(failed)} cases lost, doubled, or changed rows, or failed")
 
 
+def run_file(name: str) -> Path:
+    """The file of a run by its id, or of the ``latest`` one."""
+    if name != "latest":
+        return RUNS / f"{name.removesuffix('.jsonl')}.jsonl"
+    found = sorted(RUNS.glob("*.jsonl"))
+    if not found:
+        msg = "no runs yet"
+        raise SystemExit(msg)
+    return found[-1]
+
+
 def cmd_report(args: argparse.Namespace, _: BenchConfig) -> None:
     """Prints one run as Markdown."""
-    if args.run == "latest":
-        found = sorted(RUNS.glob("*.jsonl"))
-        if not found:
-            msg = "no runs yet"
-            raise SystemExit(msg)
-        path = found[-1]
-    else:
-        path = RUNS / f"{args.run.removesuffix('.jsonl')}.jsonl"
-    print(markdown(Run(path)))
+    print(markdown(Run(run_file(args.run))))
+
+
+def cmd_gate(args: argparse.Namespace, _: BenchConfig) -> None:
+    """Compares a run's request and byte counts with the baseline (``timebench.gate``)."""
+    from timebench.gate import gate
+
+    gate(run_file(args.run), update=args.update)
 
 
 def cmd_history(args: argparse.Namespace, _: BenchConfig) -> None:
@@ -241,6 +252,24 @@ def add_writers(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -
     w.add_argument("--ttfb-ms", type=int, default=0, help="latency the proxy adds per request (local object stores)")
     w.add_argument("--label", default="", help="free text recorded with the run")
     w.set_defaults(func=cmd_writers)
+
+
+def add_results(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    """The commands that read runs: ``report``, ``gate``, and ``history``."""
+    rep = commands.add_parser("report", help="one run as Markdown")
+    rep.add_argument("run", help="a run id, or latest")
+    rep.set_defaults(func=cmd_report)
+
+    g = commands.add_parser("gate", help="a run's request and byte counts against the baseline")
+    g.add_argument("run", help="a run id, or latest")
+    g.add_argument("--update", action="store_true", help="make the run the baseline")
+    g.set_defaults(func=cmd_gate)
+
+    h = commands.add_parser("history", help="first-run geometric means of every run")
+    h.add_argument("--workload")
+    h.add_argument("--label")
+    h.add_argument("--checkpoint", default=MAINTAINED)
+    h.set_defaults(func=cmd_history)
 
 
 def main() -> None:
@@ -329,15 +358,7 @@ def main() -> None:
 
     add_writers(commands)
 
-    rep = commands.add_parser("report", help="one run as Markdown")
-    rep.add_argument("run", help="a run id, or latest")
-    rep.set_defaults(func=cmd_report)
-
-    h = commands.add_parser("history", help="first-run geometric means of every run")
-    h.add_argument("--workload")
-    h.add_argument("--label")
-    h.add_argument("--checkpoint", default=MAINTAINED)
-    h.set_defaults(func=cmd_history)
+    add_results(commands)
 
     q = commands.add_parser("queries", help="the website's query descriptions and SQL, as JSON")
     q.add_argument("--site", required=True, help="the JSON file to write, e.g. dashboard/lib/bench-queries.json")

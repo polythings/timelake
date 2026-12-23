@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, override
 
-from timebench import BENCH
 from timebench.s3 import S3Endpoint
 from timebench.systems import (
     Runner,
@@ -23,9 +22,6 @@ if TYPE_CHECKING:
     from timebench.results import IngestRecord
     from timebench.targets import Place
     from timebench.workloads import TableSpec
-
-CLI = BENCH.parent / "target" / "release" / "timelake"
-"""The CLI the ``timelake`` reader runs (``cargo build --release -p timelake-cli``)."""
 
 
 class Timelake(System):
@@ -116,7 +112,12 @@ class Timelake(System):
     def reader_command(cls, reader: str, place: Place, state: dict[str, Any], runs: int) -> list[str]:
         config = place.config
         store = {**store_options(place, S3Endpoint.object_store_options), **config.timelake_options}
-        cmd = [str(CLI), "-w", state["root"], *(x for k, v in store.items() for x in ("-o", f"{k}={v}"))]
+        cmd = [
+            str(config.timelake_cli),
+            "-w",
+            state["root"],
+            *(x for k, v in store.items() for x in ("-o", f"{k}={v}")),
+        ]
         cmd += ["sql", "--namespace", state["namespace"], "--bench-runs", str(runs)]
         cmd += [x for k, v in config.timelake_settings.items() for x in ("--set", f"{k}={v}")]
         if place.s3:
