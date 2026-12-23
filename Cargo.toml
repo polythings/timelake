@@ -15,6 +15,14 @@ homepage = "https://timelake.dev"
 # The published crates depend on each other by version too; scripts/release.py keeps these in step.
 timelake = { path = "crates/timelake", version = "0.7.0" }
 timelake-format = { path = "crates/timelake-format", version = "0.7.0" }
+# Iceberg manifests, manifest lists, metadata, the Arrow schema and file statistics without I/O of their own
+# (github.com/polythings/lakekit), shared with the WASM reader and writer.
+lakekit-core = "0.1.1"
+lakekit-iceberg = { version = "0.1.1", default-features = false }
+# loko's store, clock, and random services, as lakekit uses them.
+loko-store = "0.2"
+loko-clock = "0.2"
+loko-random = "0.2"
 # Arrow follows the newest DataFusion (spec 47, #193). No iceberg-rust release is on Arrow 59 yet, so this is our fork:
 # iceberg 0.10.1 with only its Arrow version raised (github.com/polythings/iceberg-rust), library name `iceberg`.
 iceberg = { package = "polythings-iceberg", version = "0.59.0", git = "https://github.com/polythings/iceberg-rust", rev = "f2a9c27715efeddaf92f697216c49c157a215a02" }

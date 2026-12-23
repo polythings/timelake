@@ -10,11 +10,12 @@ use crate::commit::{Change, CommitInfo, commit};
 use crate::error::{WriteError, WriteResult};
 use crate::file::{FileStats, FileWriter, writer_properties};
 use crate::footer;
-use crate::host::{Host, Upload, uuid_v7};
-use crate::iceberg::{Content, DataFile};
+use crate::iceberg::{DataFile, partition_values};
 use crate::layout::{data_file_uri, partition_dir};
 use crate::maintain::{MaintainOptions, MaintainReport, maintain};
+use crate::metadata::TimelakeMetadata;
 use crate::rows::{latest_of_sorted, sort_and_split};
+use crate::store::{Host, Upload, uuid_v7};
 use crate::summary;
 use crate::table::TableState;
 
@@ -217,7 +218,7 @@ impl<'a, H: Host> PartitionFiles<'a, H> {
             OpenFile {
                 uri: data_file_uri(
                     &partition_dir(&self.table.location, &self.table.contract, self.partition),
-                    uuid_v7(self.host),
+                    uuid_v7(self.host, self.host),
                 ),
                 writer: FileWriter::new(self.table.schema.clone(), props)?
                     .with_max_row_group_bytes(self.host.max_row_group_bytes()),
@@ -266,7 +267,7 @@ impl<'a, H: Host> PartitionFiles<'a, H> {
                 Ok(stats) => {
                     if let Err(e) = u.complete().await {
                         let _ = self.host.delete(std::slice::from_ref(&uri)).await;
-                        return Err(e);
+                        return Err(e.into());
                     }
                     stats
                 }
@@ -281,7 +282,7 @@ impl<'a, H: Host> PartitionFiles<'a, H> {
             let all = pending.len;
             if let Err(e) = self.host.put(&uri, pending.take(all)).await {
                 let _ = self.host.delete(std::slice::from_ref(&uri)).await;
-                return Err(e);
+                return Err(e.into());
             }
             stats
         };
@@ -318,18 +319,7 @@ impl<'a, H: Host> PartitionFiles<'a, H> {
 /// The Iceberg entry of a written file.
 pub fn data_file(table: &TableState, uri: String, partition: Option<i32>, stats: &FileStats) -> DataFile {
     DataFile {
-        content: Content::Data,
-        path: uri,
-        partition,
-        record_count: stats.record_count,
-        file_size: stats.file_size,
-        column_sizes: stats.column_sizes.clone(),
-        value_counts: stats.value_counts.clone(),
-        null_counts: stats.null_counts.clone(),
-        nan_counts: stats.nan_counts.clone(),
-        lower_bounds: stats.lower_bounds.clone(),
-        upper_bounds: stats.upper_bounds.clone(),
-        split_offsets: Some(stats.split_offsets.clone()),
         sort_order_id: (!table.contract.sort_columns().is_empty()).then(|| table.metadata.sort_order_id()),
+        ..stats.iceberg.data_file(uri, partition_values(table.contract.chunk, partition))
     }
 }

@@ -12,12 +12,12 @@ use bytes::Bytes;
 use crate::error::{WriteError, WriteResult};
 use crate::head::content::{Contents, HeadBuilder, footer_order};
 use crate::head::{Header, MAX_HEADER, built_in};
-use crate::host::Host;
-use crate::iceberg::{Content, Entry, ManifestFile, Status, read_manifest, read_manifest_list};
+use crate::iceberg::{Entry, ManifestContent, ManifestFile, Status, read_manifest, read_manifest_list};
 use crate::layout::{head_uri, metadata_prefix, metadata_uri, metadata_version};
 use crate::lvi;
-use crate::metadata::Metadata;
+use crate::metadata::{Metadata, TimelakeMetadata};
 use crate::rows::align_batch;
+use crate::store::Store;
 use crate::{Contract, summary};
 
 /// A table at one committed version.
@@ -43,7 +43,7 @@ pub struct TableState {
 
 impl TableState {
     /// The current version of the table at `location` (its root URI, without a trailing slash).
-    pub async fn load<H: Host>(host: &H, location: &str) -> WriteResult<Self> {
+    pub async fn load<S: Store>(host: &S, location: &str) -> WriteResult<Self> {
         let (head, prefix) = (head_uri(location), metadata_prefix(location));
         let (head, listed) = futures_util::future::join(host.get(&head), host.list(&prefix)).await;
         let newest = listed?.iter().filter_map(|o| metadata_version(&o.uri)).max();
@@ -57,7 +57,7 @@ impl TableState {
     }
 
     /// Version `version` from its metadata file (without the head).
-    pub async fn load_version<H: Host>(host: &H, location: &str, version: u64) -> WriteResult<Self> {
+    pub async fn load_version<S: Store>(host: &S, location: &str, version: u64) -> WriteResult<Self> {
         let uri = metadata_uri(location, version);
         let bytes = host.get(&uri).await?.ok_or_else(|| WriteError::NotFound(uri.clone()))?;
         Self::from_metadata(location, version, Metadata::parse(&bytes)?)
@@ -85,11 +85,11 @@ impl TableState {
     /// The current snapshot's manifests. A table with delete files (row-level deletes another
     /// engine wrote) is an error: the shared write path would carry them over as data, or
     /// compact deleted rows back in.
-    pub async fn manifests<H: Host>(&self, host: &H) -> WriteResult<Vec<ManifestFile>> {
+    pub async fn manifests<S: Store>(&self, host: &S) -> WriteResult<Vec<ManifestFile>> {
         let Some(list) = self.metadata.manifest_list() else { return Ok(vec![]) };
-        let bytes = host.get(list).await?.ok_or_else(|| WriteError::NotFound(list.to_string()))?;
+        let bytes = host.get(&list).await?.ok_or_else(|| WriteError::NotFound(list.clone()))?;
         let manifests = read_manifest_list(&bytes)?;
-        if let Some(m) = manifests.iter().find(|m| m.content == Content::Deletes) {
+        if let Some(m) = manifests.iter().find(|m| m.content == ManifestContent::Deletes) {
             return Err(WriteError::invalid(format!(
                 "{}: the table has delete files ({}), which Timelake doesn't apply; compact them away with the engine \
                  that wrote them first",
@@ -100,13 +100,13 @@ impl TableState {
     }
 
     /// The entries of `manifest`.
-    pub async fn manifest<H: Host>(host: &H, manifest: &ManifestFile) -> WriteResult<Vec<Entry>> {
+    pub async fn manifest<S: Store>(host: &S, manifest: &ManifestFile) -> WriteResult<Vec<Entry>> {
         let bytes = host.get(&manifest.path).await?.ok_or_else(|| WriteError::NotFound(manifest.path.clone()))?;
-        read_manifest(manifest, &bytes)
+        Ok(read_manifest(manifest, &bytes)?)
     }
 
     /// The live files, read from the manifests unless known.
-    pub async fn live_files<H: Host>(&mut self, host: &H) -> WriteResult<&[Entry]> {
+    pub async fn live_files<S: Store>(&mut self, host: &S) -> WriteResult<&[Entry]> {
         if self.files.is_none() {
             let mut files = vec![];
             for m in self.manifests(host).await? {
@@ -124,7 +124,7 @@ impl TableState {
     }
 
     /// The last-value index, read unless known.
-    pub async fn last_values<H: Host>(&mut self, host: &H) -> WriteResult<Option<RecordBatch>> {
+    pub async fn last_values<S: Store>(&mut self, host: &S) -> WriteResult<Option<RecordBatch>> {
         if self.last_values.is_none()
             && let Some(uri) = self.last_value_index()
         {
@@ -137,11 +137,11 @@ impl TableState {
     /// Writes the head of this version unless the stored one is as new. Two writers racing can
     /// leave the older head; readers notice it is behind the listing and skip it. (The engine
     /// replaces a head with a conditional PUT instead, so it never moves back.)
-    pub async fn write_head<H: Host>(&self, host: &H) -> WriteResult<()> {
+    pub async fn write_head<S: Store>(&self, host: &S) -> WriteResult<()> {
         let uri = head_uri(&self.location);
         let Some(codec) = self.contract.head_format.as_deref().and_then(built_in) else {
             // Turned off, or a codec the shared writer doesn't have: leave no stale head behind.
-            return host.delete(&[uri]).await;
+            return Ok(host.delete(&[uri]).await?);
         };
         if let Ok(prefix) = host.get_range(&uri, 0, MAX_HEADER).await
             && Header::parse(&prefix).is_some_and(|h| h.version >= self.version)
@@ -162,7 +162,7 @@ impl TableState {
                 break;
             }
         }
-        host.put(&uri, head.finish()?).await
+        Ok(host.put(&uri, head.finish()?).await?)
     }
 }
 

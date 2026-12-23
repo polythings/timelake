@@ -69,7 +69,8 @@ impl LiveEntry {
 
     /// The entry as `timelake_format` records it (bounds in Iceberg's single-value encoding), for
     /// the head.
-    pub(crate) fn to_shared(&self) -> Result<shared::Entry> {
+    /// `chunk` is the table's time partition.
+    pub(crate) fn to_shared(&self, chunk: Option<timelake_format::Chunk>) -> Result<shared::Entry> {
         let f = &self.data_file;
         let bytes = |m: &HashMap<i32, Datum>| -> Result<BTreeMap<i32, Vec<u8>>> {
             m.iter().map(|(id, d)| Ok((*id, d.to_bytes()?.to_vec()))).collect()
@@ -78,10 +79,11 @@ impl LiveEntry {
         let file = shared::DataFile {
             content: match f.content_type() {
                 DataContentType::Data => shared::Content::Data,
-                DataContentType::PositionDeletes | DataContentType::EqualityDeletes => shared::Content::Deletes,
+                DataContentType::PositionDeletes => shared::Content::PositionDeletes,
+                DataContentType::EqualityDeletes => shared::Content::EqualityDeletes,
             },
             path: f.file_path().to_string(),
-            partition: file_partition(f),
+            partition: shared::partition_values(chunk, file_partition(f)),
             record_count: f.record_count(),
             file_size: f.file_size_in_bytes(),
             column_sizes: counts(f.column_sizes()),
@@ -92,6 +94,7 @@ impl LiveEntry {
             upper_bounds: bytes(f.upper_bounds())?,
             split_offsets: f.split_offsets().map(<[i64]>::to_vec),
             sort_order_id: f.sort_order_id(),
+            ..shared::DataFile::default()
         };
         Ok(shared::Entry {
             status: if self.status == ManifestStatus::Added { shared::Status::Added } else { shared::Status::Existing },
@@ -121,7 +124,7 @@ impl LiveEntry {
         b.content(DataContentType::Data)
             .file_path(f.path.clone())
             .file_format(DataFileFormat::Parquet)
-            .partition(partition_struct(f.partition))
+            .partition(partition_struct(shared::time_partition(f)))
             .partition_spec_id(metadata.default_partition_spec_id())
             .record_count(f.record_count)
             .file_size_in_bytes(f.file_size)
