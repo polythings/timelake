@@ -89,6 +89,8 @@ export interface MaintainReport {
   objectsWaiting: number
   /** Files due for deletion that the newest version still uses, so they stayed: a writer with an outdated version had listed them. */
   objectsKept: number
+  /** Files no snapshot uses any more in another store than the table, where another engine added them from: left alone. */
+  objectsOutside: number
   /** Time the run took. */
   seconds: number
   /** The table version after maintenance. */

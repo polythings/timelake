@@ -99,6 +99,14 @@ pub fn expired_files_due(uri: &str) -> Option<i64> {
     name.split_once('-')?.0.parse().ok()
 }
 
+/// Whether `uri` is in the store (`scheme://authority/`) that `location` is in. Another engine can
+/// have added a file from elsewhere to the table by its path.
+pub fn in_store(location: &str, uri: &str) -> bool {
+    let authority = location.find("://").map_or(0, |i| i + 3);
+    let end = location[authority..].find('/').map_or(location.len(), |i| authority + i);
+    uri.strip_prefix(&location[..end]).is_some_and(|rest| rest.starts_with('/'))
+}
+
 /// The directory of a partition's data files: `<location>/data/<time>_<chunk>=<label>`
 /// (`time_day=2026-01-01`), or `<location>/data` for unpartitioned tables.
 pub fn partition_dir(location: &str, contract: &Contract, partition: Option<i32>) -> String {
@@ -160,6 +168,21 @@ mod tests {
         assert_eq!(manifest_list_uri(&t, 7, "u"), "s3://b/lake/iot/readings/metadata/snap-7-u.avro");
         assert_eq!(manifest_uri(&t, "u", "added"), "s3://b/lake/iot/readings/metadata/u-added-m.avro");
         assert_eq!(last_value_index_uri(&t, 7, "u"), "s3://b/lake/iot/readings/metadata/lvi-7-u.parquet");
+    }
+
+    #[test]
+    fn a_store_is_a_scheme_and_an_authority() {
+        let inside = [
+            ("s3://lake/iot/t", "s3://lake/other/x.parquet"),
+            ("s3://lake", "s3://lake/x"),
+            ("file:///tmp/wh/iot/t", "file:///elsewhere/x"),
+        ];
+        for (location, uri) in inside {
+            assert!(in_store(location, uri), "{location}, {uri}");
+        }
+        for uri in ["s3://lake-2/x", "s3://lak/x", "gs://lake/x", "s3://lake", "/lake/x", ""] {
+            assert!(!in_store("s3://lake/iot/t", uri), "{uri}");
+        }
     }
 
     #[test]

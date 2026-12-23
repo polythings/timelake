@@ -1,7 +1,7 @@
 //! Test support: an in-memory object store that fails chosen operations or adds latency, and table
 //! fixtures.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -17,11 +17,12 @@ use futures::stream::BoxStream;
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, PutMode,
+    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreExt, PutMode,
     PutMultipartOptions, PutOptions, PutPayload, PutResult, UploadPart,
 };
 
 use iceberg::spec::DataFileBuilder;
+use timelake_format::layout::metadata_version;
 use timelake_format::rows::{align_batch, sort_and_split, with_ingest_time};
 
 use crate::commit::{Change, commit};
@@ -56,11 +57,56 @@ pub(crate) struct Fault {
     pub pattern: String,
 }
 
+/// Fails a request by its number, whatever it is.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Cut {
+    /// Which one, counting from 1 after [`FaultyStore::cut`]. Deleting several objects counts as a
+    /// request each.
+    pub request: usize,
+    /// Whether it takes effect all the same: only its answer is lost.
+    pub takes_effect: bool,
+    /// Whether every request after it fails too.
+    pub stays_down: bool,
+}
+
+/// What becomes of a request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fate {
+    Works,
+    Fails,
+    LosesAnswer,
+}
+
+/// The requests so far, and which of them fail.
+#[derive(Debug, Default)]
+struct Requests {
+    made: usize,
+    cut: Option<Cut>,
+}
+
+impl Requests {
+    fn next(requests: &Mutex<Self>) -> Fate {
+        let mut requests = requests.lock().unwrap_or_else(PoisonError::into_inner);
+        requests.made += 1;
+        match requests.cut {
+            Some(cut) if requests.made == cut.request && cut.takes_effect => Fate::LosesAnswer,
+            Some(cut) if requests.made == cut.request || (cut.stays_down && requests.made > cut.request) => Fate::Fails,
+            _ => Fate::Works,
+        }
+    }
+}
+
+fn injected(what: &str) -> object_store::Error {
+    object_store::Error::Generic { store: "faulty", source: format!("cut: {what}").into() }
+}
+
 /// An in-memory store with switchable faults and latency, which counts the multipart uploads left
 /// open.
 #[derive(Debug, Default)]
 pub(crate) struct FaultyStore {
-    inner: InMemory,
+    inner: Arc<InMemory>,
+    requests: Arc<Mutex<Requests>>,
+    listings: Mutex<VecDeque<u64>>,
     faults: Arc<Mutex<Vec<Fault>>>,
     latency: Arc<Mutex<Duration>>,
     open_uploads: Arc<AtomicUsize>,
@@ -101,6 +147,26 @@ impl FaultyStore {
 
     pub(crate) fn heal(&self) {
         self.faults().clear();
+    }
+
+    /// Counts requests from here, and fails those `cut` says.
+    pub(crate) fn cut(&self, cut: Option<Cut>) {
+        *self.requests.lock().unwrap_or_else(PoisonError::into_inner) = Requests { made: 0, cut };
+    }
+
+    /// Requests since [`Self::cut`].
+    pub(crate) fn requests(&self) -> usize {
+        self.requests.lock().unwrap_or_else(PoisonError::into_inner).made
+    }
+
+    /// Answers the next listings of table versions as they were at `versions`.
+    pub(crate) fn list_as_at(&self, versions: impl IntoIterator<Item = u64>) {
+        self.listings.lock().unwrap_or_else(PoisonError::into_inner).extend(versions);
+    }
+
+    /// A store with the same objects, no faults, and nothing counted.
+    pub(crate) fn fork(&self) -> Arc<Self> {
+        Arc::new(Self { inner: Arc::new(self.inner.fork()), ..Self::default() })
     }
 
     /// Every object path in the store.
@@ -199,6 +265,14 @@ impl ObjectStore for FaultyStore {
         opts: PutOptions,
     ) -> object_store::Result<PutResult> {
         self.round_trip().await;
+        match Requests::next(&self.requests) {
+            Fate::Works => {}
+            Fate::Fails => return Err(injected(location.as_ref())),
+            Fate::LosesAnswer => {
+                self.inner.put_opts(location, payload, opts).await?;
+                return Err(injected(location.as_ref()));
+            }
+        }
         self.check(Op::Put, location)?;
         if opts.mode == PutMode::Create {
             self.check(Op::LoseCreate, location)?;
@@ -234,6 +308,9 @@ impl ObjectStore for FaultyStore {
         self.gets.fetch_add(1, Ordering::SeqCst);
         self.round_trip().await;
         self.check(Op::Get, location)?;
+        if Requests::next(&self.requests) != Fate::Works {
+            return Err(injected(location.as_ref()));
+        }
         self.inner.get_opts(location, options).await
     }
 
@@ -241,6 +318,9 @@ impl ObjectStore for FaultyStore {
         self.gets.fetch_add(1, Ordering::SeqCst);
         self.round_trip().await;
         self.check(Op::Get, location)?;
+        if Requests::next(&self.requests) != Fate::Works {
+            return Err(injected(location.as_ref()));
+        }
         self.inner.get_ranges(location, ranges).await
     }
 
@@ -248,15 +328,21 @@ impl ObjectStore for FaultyStore {
         &self,
         locations: BoxStream<'static, object_store::Result<Path>>,
     ) -> BoxStream<'static, object_store::Result<Path>> {
-        let deleted = Arc::clone(&self.deleted);
-        let locations = locations
-            .inspect(move |p| {
-                if let Ok(p) = p {
-                    deleted.lock().unwrap_or_else(PoisonError::into_inner).push(p.to_string());
+        let (deleted, requests) = (Arc::clone(&self.deleted), Arc::clone(&self.requests));
+        let inner = Arc::clone(&self.inner);
+        let delete = move |path: object_store::Result<Path>| {
+            let (deleted, requests, inner) = (Arc::clone(&deleted), Arc::clone(&requests), Arc::clone(&inner));
+            async move {
+                let path = path?;
+                deleted.lock().unwrap_or_else(PoisonError::into_inner).push(path.to_string());
+                let fate = Requests::next(&requests);
+                if fate != Fate::Fails {
+                    inner.delete(&path).await?;
                 }
-            })
-            .boxed();
-        self.inner.delete_stream(locations)
+                if fate == Fate::Works { Ok(path) } else { Err(injected(path.as_ref())) }
+            }
+        };
+        locations.then(delete).boxed()
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
@@ -266,7 +352,19 @@ impl ObjectStore for FaultyStore {
                 tokio::time::sleep(latency).await;
             }
         });
-        delay.filter_map(|()| async { None }).chain(self.inner.list(prefix)).boxed()
+        let delay = delay.filter_map(|()| async { None });
+        if Requests::next(&self.requests) != Fate::Works {
+            let failed = Err(injected("a listing"));
+            return delay.chain(futures::stream::once(async move { failed })).boxed();
+        }
+        let versions = prefix.is_some_and(|p| p.as_ref().ends_with("/metadata"));
+        let mut listings = self.listings.lock().unwrap_or_else(PoisonError::into_inner);
+        let newest = if versions { listings.pop_front() } else { None }.unwrap_or(u64::MAX);
+        let shown = move |m: &object_store::Result<ObjectMeta>| {
+            m.as_ref().map_or(None, |m| metadata_version(m.location.as_ref())).is_none_or(|v| v <= newest)
+        };
+        let listed = self.inner.list(prefix).filter(move |m| std::future::ready(shown(m)));
+        delay.chain(listed).boxed()
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {

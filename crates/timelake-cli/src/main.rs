@@ -355,11 +355,15 @@ fn maintained(r: &MaintainReport) -> String {
         0 => String::new(),
         n => format!(", kept {n} due for deletion but still in use"),
     };
+    let outside = match r.objects_outside {
+        0 => String::new(),
+        n => format!(", left {n} no longer used in another store"),
+    };
     let more = if r.more_to_compact { "; more to compact, run again" } else { "" };
     format!(
         "compacted {} partitions ({} → {} files, {} rows, {} duplicates removed, {:.1} MB read{more}), dropped {} \
          partitions ({} files), refreshed {} rollups ({} rows), expired {} snapshots, deleted {} \
-         objects{waiting}{kept} in {:.2}s",
+         objects{waiting}{kept}{outside} in {:.2}s",
         r.partitions_compacted,
         r.files_rewritten,
         r.files_written,
@@ -457,6 +461,7 @@ mod tests {
             objects_deleted: 7,
             objects_waiting: 5,
             objects_kept: 2,
+            objects_outside: 1,
             ..Default::default()
         };
         let line = maintained(&r);
@@ -464,6 +469,7 @@ mod tests {
         assert!(line.contains("dropped 0 partitions (3 files)"), "{line}");
         let deleted = "deleted 7 objects (5 more once no running query can need them), kept 2 due for deletion but";
         assert!(line.contains(deleted), "{line}");
+        assert!(line.contains("still in use, left 1 no longer used in another store in "), "{line}");
     }
 
     /// A cause the message before it ends with is left out; one that only appears inside it is kept.

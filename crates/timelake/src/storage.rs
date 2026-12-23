@@ -392,8 +392,11 @@ impl Storage {
 
     /// Store path for an absolute URI under this store.
     pub fn path(&self, uri: &str) -> Result<Path> {
-        let rest =
-            uri.strip_prefix(&self.base).ok_or_else(|| Error::config(format!("{uri} is not under {}", self.base)))?;
+        // `s3://lake-2/x` isn't in `s3://lake`.
+        let rest = uri
+            .strip_prefix(&self.base)
+            .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+            .ok_or_else(|| Error::config(format!("{uri} is not under {}", self.base)))?;
         Ok(Path::parse(rest.trim_start_matches('/'))?)
     }
 
@@ -564,19 +567,21 @@ impl Storage {
     }
 
     /// Deletes many objects, using batch deletes where the backend supports them. Returns how
-    /// many were requested; missing objects are not an error.
+    /// many were requested; missing objects are not an error. One that can't be deleted doesn't
+    /// keep the others: the first error is returned at the end.
     pub async fn delete_many(&self, uris: Vec<String>) -> Result<usize> {
         let paths = uris.iter().map(|u| self.path(u)).collect::<Result<Vec<_>>>()?;
         let n = paths.len();
         let stream = futures::stream::iter(paths.into_iter().map(Ok)).boxed();
         let mut results = self.store.delete_stream(stream);
+        let mut failed = None;
         while let Some(r) = results.next().await {
             match r {
                 Ok(_) | Err(object_store::Error::NotFound { .. }) => {}
-                Err(e) => return Err(e.into()),
+                Err(e) => failed = failed.or(Some(e)),
             }
         }
-        Ok(n)
+        failed.map_or(Ok(n), |e| Err(e.into()))
     }
 
     /// Immediate child "directories" of `uri` (a prefix ending without `/`).
@@ -1046,6 +1051,32 @@ mod tests {
         let mut w = storage.deferred_output_file(uri, uploads).writer().await.unwrap();
         w.write(Bytes::from(vec![7u8; len])).await.unwrap();
         w.close().await.unwrap();
+    }
+
+    /// A bucket whose name starts with this one's is another bucket.
+    #[test]
+    fn a_uri_in_another_bucket_has_no_path_here() {
+        let storage = Storage::from_store(Arc::new(InMemory::new()), "s3://lake");
+        assert_eq!(storage.path("s3://lake/iot/x.parquet").unwrap(), Path::from("iot/x.parquet"));
+        for uri in ["s3://lake-2/iot/x.parquet", "s3://other/x", "gs://lake/x", "file:///lake/x"] {
+            assert!(storage.path(uri).is_err(), "{uri}");
+        }
+    }
+
+    /// One object that can't be deleted doesn't keep the others.
+    #[tokio::test]
+    async fn deleting_goes_on_after_a_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = format!("file://{}", dir.path().display());
+        let storage = Storage::from_store(Arc::new(LocalFileSystem::new()), "file://");
+        for name in ["a", "directory/file", "b"] {
+            storage.write(&format!("{base}/{name}"), Bytes::from_static(b"x")).await.unwrap();
+        }
+        let uris = ["a", "directory", "b"].map(|name| format!("{base}/{name}"));
+        assert!(storage.delete_many(uris.to_vec()).await.is_err(), "a directory isn't deleted as a file");
+        for (uri, left) in uris.iter().zip([false, true, false]) {
+            assert_eq!(std::path::Path::new(uri.strip_prefix("file://").unwrap()).exists(), left, "{uri}");
+        }
     }
 
     /// Deferred files, small and multipart, appear only when the queue is sent.

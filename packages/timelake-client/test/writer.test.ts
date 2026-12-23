@@ -189,6 +189,7 @@ test("appends compact small files inline, and maintain compacts the rest", async
     objectsDeleted: true,
     objectsWaiting: true,
     objectsKept: true,
+    objectsOutside: true,
     seconds: true,
     version: true,
   } satisfies Record<keyof MaintainReport, true>

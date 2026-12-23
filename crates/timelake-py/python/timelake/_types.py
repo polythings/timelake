@@ -43,7 +43,8 @@ class MaintainReport(TypedDict):
     was merged in parts. ``objects_waiting`` counts files of expired snapshots that stay for running queries until
     ``expired-file-retention`` has passed; a later run deletes them. ``objects_kept`` counts files that were due for
     deletion but stay because the newest version uses them: a writer with an outdated version had listed them.
-    ``seconds`` is the time the run took.
+    ``objects_outside`` counts files no snapshot uses any more that are in another store than the table: they are left
+    alone. ``seconds`` is the time the run took.
     """
 
     partitions_compacted: int
@@ -61,6 +62,7 @@ class MaintainReport(TypedDict):
     objects_deleted: int
     objects_waiting: int
     objects_kept: int
+    objects_outside: int
     seconds: float
 
 

@@ -185,6 +185,9 @@ pub struct MaintainReport {
     /// Objects due for deletion that the newest version still uses, so they stayed: a writer with an
     /// outdated version of the table had taken them for unused.
     pub objects_kept: usize,
+    /// Files no snapshot uses any more that aren't in the table's store, so they stayed: another
+    /// engine had added them from elsewhere.
+    pub objects_outside: usize,
     /// Time taken.
     #[serde(rename = "seconds", serialize_with = "seconds")]
     pub duration: Duration,
@@ -202,6 +205,7 @@ impl MaintainReport {
             && self.snapshots_expired == 0
             && self.objects_deleted == 0
             && self.objects_kept == 0
+            && self.objects_outside == 0
             && self.rollups_refreshed == 0
     }
 

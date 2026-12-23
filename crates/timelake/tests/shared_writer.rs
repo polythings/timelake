@@ -9,14 +9,14 @@ pub mod common;
 
 use std::collections::VecDeque;
 use std::future::Future;
-use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use common::{DAY, T0, batch, files_under, no_maintenance, opts, rows, scalar_i64, schema, temp_lake};
 use lakekit_core::{SeededRng, StoreError};
 use timelake::storage::Storage;
-use timelake::{AppendOptions, Lake, MaintainOptions, Session};
+use timelake::{AppendOptions, Lake, MaintainOptions, MaintainReport, Session};
 use timelake_format::append::{AppendOptions as SharedAppend, append};
 use timelake_format::error::WriteError;
 use timelake_format::layout::metadata_version;
@@ -43,7 +43,20 @@ struct Faults {
     /// The next listings of table versions are answered as they were at these versions
     /// (`u64::MAX`: as it is).
     listings: Mutex<VecDeque<u64>>,
+    /// Operations so far, and the one that fails, counting from 1; 0 for none.
+    operations: AtomicUsize,
+    fail_operation: AtomicUsize,
+    /// Whether that one takes effect all the same (its answer is lost), and whether every one after
+    /// it fails too (the run is cut short).
+    takes_effect: AtomicBool,
+    stays_down: AtomicBool,
+    /// Every object read whole.
+    read: Mutex<Vec<String>>,
+    /// What other writers do right after the next version is published.
+    after_publish: Mutex<Option<Meanwhile>>,
 }
+
+type Meanwhile = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
 
 /// The metadata PUT lands, then reports "already exists" (a retry after a try that landed).
 const METADATA_LANDS_THEN_LOSES: usize = 1;
@@ -53,6 +66,8 @@ const METADATA_LANDS_THEN_FAILS: usize = 2;
 const METADATA_FAILS: usize = 3;
 /// Every metadata PUT finds another writer's version there (until healed).
 const METADATA_ALWAYS_LOSES: usize = 4;
+/// The next metadata PUT finds another writer's version there.
+const METADATA_LOSES_ONCE: usize = 5;
 
 type StoreResult<T> = Result<T, StoreError>;
 
@@ -99,11 +114,28 @@ impl EngineHost {
     }
 }
 
+impl Faults {
+    /// Carries out an operation, unless it is one that fails.
+    async fn run<T>(&self, operation: impl Future<Output = StoreResult<T>>) -> StoreResult<T> {
+        let n = self.operations.fetch_add(1, Ordering::Relaxed) + 1;
+        let fails = self.fail_operation.load(Ordering::Relaxed);
+        if fails == 0 || n < fails || (n > fails && !self.stays_down.load(Ordering::Relaxed)) {
+            return operation.await;
+        }
+        if n == fails && self.takes_effect.load(Ordering::Relaxed) {
+            operation.await?;
+        }
+        Err(StoreError::Store(format!("injected failure of operation {n}")))
+    }
+}
+
 impl Store for &EngineHost {
     type Upload = BufferedUpload<'static>;
 
     async fn get(&self, uri: &str) -> StoreResult<Option<Vec<u8>>> {
-        Ok(self.storage.read_opt(uri).await.map_err(|e| err(&e))?.map(|b| b.to_vec()))
+        self.faults.read.lock().unwrap().push(uri.to_string());
+        let read = async { Ok(self.storage.read_opt(uri).await.map_err(|e| err(&e))?.map(|b| b.to_vec())) };
+        self.faults.run(read).await
     }
 
     async fn get_range(&self, uri: &str, start: u64, len: u64) -> StoreResult<Vec<u8>> {
@@ -119,7 +151,8 @@ impl Store for &EngineHost {
 
     async fn put(&self, uri: &str, bytes: Vec<u8>) -> StoreResult<()> {
         self.faults.data_write(uri)?;
-        self.storage.write(uri, Bytes::from(bytes)).await.map_err(|e| err(&e))
+        let write = async { self.storage.write(uri, Bytes::from(bytes)).await.map_err(|e| err(&e)) };
+        self.faults.run(write).await
     }
 
     async fn put_if_absent(&self, uri: &str, bytes: Vec<u8>) -> StoreResult<bool> {
@@ -127,13 +160,19 @@ impl Store for &EngineHost {
             if uri.ends_with(".metadata.json") { self.faults.metadata_put.swap(0, Ordering::Relaxed) } else { 0 };
         match fault {
             METADATA_FAILS => return Err(StoreError::Store(format!("injected failure writing {uri}"))),
+            METADATA_LOSES_ONCE => return Ok(false),
             METADATA_ALWAYS_LOSES => {
                 self.faults.metadata_put.store(fault, Ordering::Relaxed);
                 return Ok(false);
             }
             _ => {}
         }
-        let written = self.storage.write_if_absent(uri, Bytes::from(bytes)).await.map_err(|e| err(&e))?;
+        let write = async { self.storage.write_if_absent(uri, Bytes::from(bytes)).await.map_err(|e| err(&e)) };
+        let written = self.faults.run(write).await?;
+        let meanwhile = if written { self.faults.after_publish.lock().unwrap().take() } else { None };
+        if let Some(meanwhile) = meanwhile {
+            meanwhile.await;
+        }
         match fault {
             METADATA_LANDS_THEN_LOSES => Ok(false),
             METADATA_LANDS_THEN_FAILS => Err(StoreError::Store(format!("injected timeout writing {uri}"))),
@@ -150,7 +189,8 @@ impl Store for &EngineHost {
 
     async fn list(&self, prefix: &str) -> StoreResult<Vec<Listed>> {
         let dir = &prefix[..prefix.rfind('/').unwrap()];
-        let listed = self.storage.list(dir).await.map_err(|e| err(&e))?;
+        let list = async { self.storage.list(dir).await.map_err(|e| err(&e)) };
+        let listed = self.faults.run(list).await?;
         let versions = prefix.ends_with("/metadata/v");
         let at = if versions { self.faults.listings.lock().unwrap().pop_front() } else { None };
         let newest = at.unwrap_or(u64::MAX);
@@ -162,7 +202,8 @@ impl Store for &EngineHost {
     }
 
     async fn delete(&self, uris: &[String]) -> StoreResult<()> {
-        self.storage.delete_many(uris.to_vec()).await.map(drop).map_err(|e| err(&e))
+        let delete = async { self.storage.delete_many(uris.to_vec()).await.map(drop).map_err(|e| err(&e)) };
+        self.faults.run(delete).await
     }
 }
 
@@ -522,6 +563,13 @@ async fn the_largest_counts_and_sizes_dont_overflow() {
 
 /// Tags `snapshot` as `name` the way another engine would: a new metadata version with the ref.
 fn tag(dir: &tempfile::TempDir, snapshot: i64, name: &str) {
+    edit_metadata(dir, |metadata| {
+        metadata["refs"][name] = serde_json::json!({ "snapshot-id": snapshot, "type": "tag" });
+    });
+}
+
+/// Commits the newest metadata under `dir` with a change, as another engine might.
+fn edit_metadata(dir: &tempfile::TempDir, change: impl FnOnce(&mut serde_json::Value)) {
     let mut versions: Vec<_> =
         files_under(dir.path()).into_iter().filter(|p| p.to_string_lossy().ends_with(".metadata.json")).collect();
     versions.sort_by_key(|p| {
@@ -530,7 +578,7 @@ fn tag(dir: &tempfile::TempDir, snapshot: i64, name: &str) {
     });
     let newest = versions.last().unwrap();
     let mut metadata: serde_json::Value = serde_json::from_slice(&std::fs::read(newest).unwrap()).unwrap();
-    metadata["refs"][name] = serde_json::json!({ "snapshot-id": snapshot, "type": "tag" });
+    change(&mut metadata);
     let version = metadata_version(&newest.to_string_lossy()).unwrap() + 1;
     let next = newest.with_file_name(format!("v{version}.metadata.json"));
     std::fs::write(next, serde_json::to_vec(&metadata).unwrap()).unwrap();
@@ -801,7 +849,10 @@ async fn shared_expiry_gives_up_after_max_attempts() {
     let expire_only = MaintainOptions { compact: false, retention: false, ..MaintainOptions::default() };
     let err = maintain(&&host, state, &expire_only).await.unwrap_err();
     assert!(matches!(err, WriteError::Conflict(ref m) if m.contains("gave up")), "{err}");
-    assert_eq!(files_under(dir.path()), before);
+    // Only the list of what it would have deleted is new, one for all its attempts.
+    let (lists, others): (Vec<_>, Vec<_>) =
+        files_under(dir.path()).into_iter().partition(|p| p.to_string_lossy().contains("timelake-expired-"));
+    assert_eq!((others, lists.len()), (before, 1));
 }
 
 /// Files of a snapshot that `max-snapshots` expired minutes, not hours, after its commit stay for
@@ -852,7 +903,7 @@ async fn files_of_expired_snapshots_wait_for_running_queries() {
         // Their time comes. A live file on the list (which no Timelake puts there) survives too.
         let objects = lake.storage().list(t.location()).await.unwrap();
         let list = objects.iter().find(|o| expired_files_due(&o.uri).is_some()).unwrap().uri.clone();
-        let mut waiting = ExpiredFiles::from_json(&lake.storage().read(&list).await.unwrap()).unwrap();
+        let mut waiting = ExpiredFiles::from_json(&list, &lake.storage().read(&list).await.unwrap()).unwrap();
         assert_eq!(waiting.files.len(), report.objects_waiting);
         let live: Vec<String> = t.files().await.unwrap().iter().map(|e| e.data_file.file_path().to_string()).collect();
         waiting.files.extend(live);
@@ -951,6 +1002,83 @@ async fn expiry_keeps_every_version_in_the_metadata_log() {
     }
 }
 
+/// Options of a table that keeps `max_snapshots` snapshots when expiry runs, and the files of the
+/// others for `expired_file_retention`.
+fn expiring(max_snapshots: usize, expired_file_retention: &str) -> timelake::TableOptions {
+    let mut o = opts();
+    o.properties.insert(timelake::property::MIN_SNAPSHOTS.into(), "1".into());
+    o.properties.insert(timelake::property::MAX_SNAPSHOTS.into(), max_snapshots.to_string());
+    o.properties.insert(timelake::property::EXPIRED_FILE_RETENTION.into(), expired_file_retention.into());
+    o
+}
+
+/// Runs expiry on `iot.r` as another process would, by the shared writer or the engine.
+async fn expire(dir: &tempfile::TempDir, shared: bool) -> Result<MaintainReport, String> {
+    let lake = reopen(dir);
+    let expire_only = MaintainOptions { compact: false, retention: false, ..MaintainOptions::default() };
+    let table = lake.table("iot.r").await.map_err(|e| e.to_string())?;
+    let report = if shared {
+        let host = EngineHost::new(&lake);
+        let state = TableState::load(&&host, table.location()).await.map_err(|e| e.to_string())?;
+        timelake_format::maintain::maintain(&&host, state, &expire_only).await.map_err(|e| e.to_string())?.1
+    } else {
+        table.maintain(expire_only).await.map_err(|e| e.to_string())?.1
+    };
+    timelake::flush().await;
+    Ok(report)
+}
+
+/// Lets the time of every list of expired files come.
+async fn make_lists_due(lake: &Lake, location: &str) {
+    use timelake_format::layout::{expired_files_due, expired_files_uri};
+
+    for (i, o) in lake.storage().list(location).await.unwrap().iter().enumerate() {
+        if expired_files_due(&o.uri).is_some_and(|due| due > 1000) {
+            let list = lake.storage().read(&o.uri).await.unwrap();
+            lake.storage().write(&expired_files_uri(location, 1, format!("due-{i}")), list).await.unwrap();
+            lake.storage().delete(&o.uri).await.unwrap();
+        }
+    }
+}
+
+/// Every object the current snapshot of `t` uses.
+async fn used_by(t: &timelake::Table) -> Vec<String> {
+    let mut used = vec![t.current_snapshot().unwrap().manifest_list().to_string()];
+    used.extend(t.manifests().await.unwrap().iter().map(|m| m.manifest_path.clone()));
+    used.extend(t.files().await.unwrap().iter().map(|e| e.data_file.file_path().to_string()));
+    used.extend(t.last_value_index());
+    used
+}
+
+/// The objects of `iot.r`, a table with one snapshot, that nothing uses: neither that snapshot nor a
+/// reader looking for the newest version.
+async fn leftovers(dir: &tempfile::TempDir) -> Vec<String> {
+    let lake = reopen(dir);
+    let t = lake.table("iot.r").await.unwrap();
+    assert_eq!(t.metadata().snapshots().len(), 1);
+    let used = used_by(&t).await;
+    let objects = lake.storage().list(t.location()).await.unwrap().into_iter().map(|o| o.uri);
+    let known = |uri: &String| {
+        metadata_version(uri).is_some() || uri.ends_with("/version-hint.text") || uri.ends_with("/timelake-head")
+    };
+    objects.filter(|uri| !known(uri) && !used.contains(uri)).collect()
+}
+
+/// Commits a version of `iot.r` in which the first `n` snapshots were made two hours earlier.
+fn age_snapshots(dir: &tempfile::TempDir, n: usize) {
+    edit_metadata(dir, |metadata| {
+        let log = metadata["snapshot-log"].as_array().unwrap();
+        let first: Vec<i64> = log[..n].iter().map(|entry| entry["snapshot-id"].as_i64().unwrap()).collect();
+        for list in ["snapshots", "snapshot-log"] {
+            for entry in metadata[list].as_array_mut().unwrap() {
+                if first.contains(&entry["snapshot-id"].as_i64().unwrap()) {
+                    entry["timestamp-ms"] = (entry["timestamp-ms"].as_i64().unwrap() - 2 * 3_600_000).into();
+                }
+            }
+        }
+    });
+}
+
 /// Appends to `iot.r` until expiry has deleted the versions after the table's first append, all but
 /// its newest snapshot, and nothing the newest version uses. Returns the table as that first append
 /// left it, for the engine and the shared writer: what a writer that was idle since still has.
@@ -985,7 +1113,6 @@ async fn leave_a_writer_behind(
 /// nor by a later run that works through the lists it wrote.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_outdated_writer_deletes_no_file_in_use() {
-    use timelake_format::layout::{expired_files_due, expired_files_uri};
     use timelake_format::maintain::maintain;
 
     for (shared, retention) in [(false, "off"), (false, "1h"), (true, "off"), (true, "1h")] {
@@ -1027,16 +1154,8 @@ async fn an_outdated_writer_deletes_no_file_in_use() {
         timelake::flush().await;
 
         // The time of every list comes, and another process works through them.
-        let location = table.location();
-        for (i, o) in lake.storage().list(location).await.unwrap().iter().enumerate() {
-            if expired_files_due(&o.uri).is_some() {
-                let list = lake.storage().read(&o.uri).await.unwrap();
-                lake.storage().write(&expired_files_uri(location, 1, i), list).await.unwrap();
-                lake.storage().delete(&o.uri).await.unwrap();
-            }
-        }
-        let expire_only = MaintainOptions { compact: false, retention: false, ..MaintainOptions::default() };
-        reopen(&dir).table("iot.r").await.unwrap().maintain(expire_only).await.unwrap();
+        make_lists_due(&lake, table.location()).await;
+        expire(&dir, false).await.unwrap();
         let s = Session::new(reopen(&dir));
         let count = "SELECT count(*) FROM iot.r WHERE value = 1";
         assert_eq!(scalar_i64(&s, count).await, 31, "shared: {shared}, expired-file-retention: {retention}");
@@ -1051,18 +1170,6 @@ async fn files_in_use_on_a_due_list_are_kept_and_reported() {
     use timelake_format::layout::expired_files_uri;
     use timelake_format::maintain::{ExpiredFiles, maintain};
 
-    let used_by = |t: &timelake::Table| {
-        let t = t.clone();
-        async move {
-            let manifests = t.manifests().await.unwrap();
-            let files = t.files().await.unwrap();
-            let mut used = vec![t.current_snapshot().unwrap().manifest_list().to_string()];
-            used.extend(manifests.iter().map(|m| m.manifest_path.clone()));
-            used.extend(files.iter().map(|e| e.data_file.file_path().to_string()));
-            used.extend(t.last_value_index());
-            used
-        }
-    };
     for shared in [false, true] {
         let (dir, lake) = temp_lake();
         let (outdated, state) = leave_a_writer_behind(&dir, &lake, "1h").await;
@@ -1153,8 +1260,8 @@ async fn nothing_is_deleted_when_what_is_in_use_is_unknown() {
     }
 }
 
-/// An expiry whose check fails after its commit deletes nothing, and leaves what it would have
-/// deleted on a list, which the next run works through.
+/// An expiry whose check fails after its commit deletes nothing. What it would have deleted is on a
+/// list, which a later run works through.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_expiry_that_cannot_check_leaves_its_files_to_the_next() {
     use timelake_format::maintain::maintain;
@@ -1186,10 +1293,315 @@ async fn an_expiry_that_cannot_check_leaves_its_files_to_the_next() {
 
     let t = reopen(&dir).table("iot.r").await.unwrap();
     assert_eq!(t.metadata().snapshots().len(), 1, "the expiry was committed");
+    make_lists_due(&lake, t.location()).await;
     let (_, report) = t.maintain(expire_only).await.unwrap();
     assert!(report.objects_deleted >= replaced.len() && report.objects_kept == 0, "{report:?}");
     for file in &replaced {
         assert!(!lake.storage().exists(file).await.unwrap(), "{file} is still there");
     }
     assert_eq!(scalar_i64(&Session::new(reopen(&dir)), "SELECT count(*) FROM iot.r").await, 3);
+}
+
+/// A list that can't be processed doesn't stop the others, nor the metadata files from being pruned:
+/// one that is cut off, and one with a file that can't be deleted. Files in another store are left
+/// out and counted. The run still fails, so that somebody looks at the lists that stay.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_bad_list_does_not_stop_the_others() {
+    use timelake_format::layout::expired_files_uri;
+    use timelake_format::maintain::ExpiredFiles;
+
+    for shared in [false, true] {
+        let (dir, lake) = temp_lake();
+        let mut o = expiring(1, "off");
+        o.properties.insert("write.metadata.previous-versions-max".into(), "1".into());
+        let mut t = lake.create_table("iot.r", &schema(), o).await.unwrap();
+        for i in 0..5 {
+            t = t.append(&[batch(T0 + i, 1, 1, 1, |_, _| 1.0)], no_maintenance()).await.unwrap().0;
+        }
+        timelake::flush().await;
+        let storage = lake.storage();
+        let unused = |name: &str| format!("{}/data/{name}.parquet", t.location());
+        for name in ["a", "b", "c", "directory.parquet/file"] {
+            storage.write(&unused(name), vec![0u8].into()).await.unwrap();
+        }
+        // Deleting a directory as a file is an error on every system.
+        let outside = "s3://elsewhere/data/x.parquet".to_string();
+        let lists = [vec![outside, unused("a")], vec![], vec![unused("directory"), unused("b")], vec![unused("c")]];
+        let uri = |i: usize| expired_files_uri(t.location(), 1, i);
+        for (i, files) in lists.into_iter().enumerate() {
+            let list = ExpiredFiles { delete_after_ms: 1, files }.to_json().unwrap();
+            storage
+                .write(&uri(i), if i == 1 { b"{\"delete-after-ms\":1,".to_vec() } else { list }.into())
+                .await
+                .unwrap();
+        }
+        let versions = |dir: &tempfile::TempDir| {
+            files_under(dir.path()).iter().filter(|p| p.to_string_lossy().ends_with(".metadata.json")).count()
+        };
+        let before = versions(&dir);
+
+        let error = expire(&dir, shared).await.unwrap_err();
+        assert!(error.contains(&uri(1)), "the first bad list is named, shared: {shared}, {error}");
+        for name in ["a", "b", "c"] {
+            assert!(!storage.exists(&unused(name)).await.unwrap(), "{name}, shared: {shared}");
+        }
+        let mut left = vec![];
+        for i in 0..4 {
+            left.push(storage.exists(&uri(i)).await.unwrap());
+        }
+        assert_eq!(left, [false, true, true, false], "shared: {shared}");
+        assert!(versions(&dir) < before, "old metadata files are deleted, shared: {shared}");
+
+        // Without the bad ones, the run counts what it left out.
+        for i in [1, 2] {
+            storage.delete(&uri(i)).await.unwrap();
+        }
+        let files = vec!["s3://elsewhere/data/x.parquet".into(), "s3://elsewhere/data/y.parquet".into()];
+        let list = ExpiredFiles { delete_after_ms: 1, files }.to_json().unwrap();
+        storage.write(&uri(4), list.into()).await.unwrap();
+        let report = expire(&dir, shared).await.unwrap();
+        assert_eq!((report.objects_outside, report.objects_deleted), (2, 0), "shared: {shared}, {report:?}");
+        assert!(!storage.exists(&uri(4)).await.unwrap(), "shared: {shared}");
+    }
+}
+
+/// A file another engine added from another store is counted and left alone when its snapshot
+/// expires, and is on no list.
+#[tokio::test(flavor = "multi_thread")]
+async fn files_outside_the_store_expire_with_their_snapshot() {
+    use timelake_format::append::write_files;
+    use timelake_format::commit::{Change, commit};
+
+    for (shared, retention) in [(false, "off"), (false, "1h"), (true, "off"), (true, "1h")] {
+        let (dir, lake) = temp_lake();
+        let t = lake.create_table("iot.r", &schema(), expiring(1, retention)).await.unwrap();
+        let (t, _) = t.append(&[batch(T0, 1, 1, 2, |_, _| 1.0)], no_maintenance()).await.unwrap();
+        timelake::flush().await;
+        let first = t.metadata().current_snapshot_id().unwrap();
+        let host = EngineHost::new(&lake);
+        let state = TableState::load(&&host, t.location()).await.unwrap();
+        let (day, rows) = aligned(&state, vec![batch(T0 + 1, 1, 1, 2, |_, _| 1.0)]);
+        let mut files = write_files(&&host, &state, day, &rows).await.unwrap();
+        let (mut file, _) = files.remove(0);
+        lake.storage().delete(&file.path).await.unwrap();
+        file.path = "s3://elsewhere/data/x.parquet".into();
+        let added = Change::Append { files: vec![file], latest: None };
+        commit(&&host, state, &added, &std::collections::HashMap::<String, String>::new()).await.unwrap();
+        let t = reopen(&dir).table("iot.r").await.unwrap().rollback(first).await.unwrap();
+        t.append(&[batch(T0 + 2, 1, 1, 2, |_, _| 1.0)], no_maintenance()).await.unwrap();
+        timelake::flush().await;
+
+        let report = expire(&dir, shared).await.unwrap();
+        assert_eq!((report.snapshots_expired, report.objects_outside), (2, 1), "shared: {shared}, {report:?}");
+        make_lists_due(&lake, t.location()).await;
+        let report = expire(&dir, shared).await.unwrap();
+        assert_eq!(report.objects_outside, 0, "shared: {shared}, {report:?}");
+        assert_eq!(leftovers(&dir).await, Vec::<String>::new(), "shared: {shared}, {retention}");
+        assert_eq!(scalar_i64(&Session::new(reopen(&dir)), "SELECT count(*) FROM iot.r").await, 4);
+    }
+}
+
+/// A rollback leaves snapshots behind that were current until then. Their files wait from that
+/// moment, and what the snapshot rolled back to uses stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn files_of_snapshots_a_rollback_left_wait_too() {
+    for shared in [false, true] {
+        let (dir, lake) = temp_lake();
+        let mut t = lake.create_table("iot.r", &schema(), expiring(1, "1h")).await.unwrap();
+        let mut snapshots = vec![];
+        for i in 0..3 {
+            t = t.append(&[batch(T0 + i, 1, 1, 1, |_, _| 1.0)], no_maintenance()).await.unwrap().0;
+            snapshots.push(t.metadata().current_snapshot_id().unwrap());
+        }
+        timelake::flush().await;
+        let left = t.files().await.unwrap();
+        // All of them old, but the last was current until the rollback just now.
+        age_snapshots(&dir, 3);
+        let t = reopen(&dir).table("iot.r").await.unwrap().rollback(snapshots[0]).await.unwrap();
+        let (t, _) = t.append(&[batch(T0 + 9, 1, 1, 1, |_, _| 1.0)], no_maintenance()).await.unwrap();
+        timelake::flush().await;
+        let used = used_by(&t).await;
+
+        let report = expire(&dir, shared).await.unwrap();
+        assert_eq!(report.snapshots_expired, 3, "shared: {shared}, {report:?}");
+        assert!(report.objects_waiting > 0, "shared: {shared}, {report:?}");
+        for file in left.iter().map(|e| e.data_file.file_path()) {
+            assert!(lake.storage().exists(file).await.unwrap(), "{file}, shared: {shared}");
+        }
+        make_lists_due(&lake, t.location()).await;
+        assert!(expire(&dir, shared).await.unwrap().objects_deleted > 0);
+        assert_eq!(leftovers(&dir).await, Vec::<String>::new(), "shared: {shared}");
+        for file in &used {
+            assert!(lake.storage().exists(file).await.unwrap(), "{file}, shared: {shared}");
+        }
+        assert_eq!(scalar_i64(&Session::new(reopen(&dir)), "SELECT count(*) FROM iot.r").await, 2);
+    }
+}
+
+/// Copies the files under `from` to `to`, which then has nothing else.
+fn restore(from: &std::path::Path, to: &std::path::Path) {
+    for entry in std::fs::read_dir(to).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() { std::fs::remove_dir_all(path).unwrap() } else { std::fs::remove_file(path).unwrap() }
+    }
+    for file in files_under(from) {
+        let copy = to.join(file.strip_prefix(from).unwrap());
+        std::fs::create_dir_all(copy.parent().unwrap()).unwrap();
+        std::fs::copy(&file, copy).unwrap();
+    }
+}
+
+/// An expiry can fail, or be cut short, at any operation, also when the operation took effect and
+/// only its answer was lost (an unknown commit among them). What the table uses stays, and later
+/// runs delete everything else. The files of some snapshots are due in that run, those of others
+/// wait. The engine's own test is next to its code.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shared_expiry_cut_short_anywhere_leaves_nothing_behind() {
+    let cases = [(false, false), (true, false), (false, true), (true, true)];
+    let sweeps = cases.map(|(takes_effect, stays_down)| tokio::spawn(cut_expiry_short(takes_effect, stays_down)));
+    for sweep in sweeps {
+        sweep.await.unwrap();
+    }
+}
+
+/// Runs an expiry by the shared writer again and again, each time failing the next operation.
+async fn cut_expiry_short(takes_effect: bool, stays_down: bool) {
+    use timelake_format::maintain::maintain;
+
+    let (dir, lake) = temp_lake();
+    let mut t = lake.create_table("iot.r", &schema(), expiring(1, "1h")).await.unwrap();
+    for i in 0..4 {
+        t = t.append(&[batch(T0 + i, 1, 1, 1, |_, _| 1.0)], no_maintenance()).await.unwrap().0;
+        if i == 1 {
+            t = t.maintain(MaintainOptions { expire: false, ..MaintainOptions::default() }).await.unwrap().0;
+        }
+    }
+    timelake::flush().await;
+    age_snapshots(&dir, 3);
+    let saved = tempfile::tempdir().unwrap();
+    restore(dir.path(), saved.path());
+    let expire_only = MaintainOptions { compact: false, retention: false, ..MaintainOptions::default() };
+    for n in 1.. {
+        let case = format!("operation {n}, takes effect: {takes_effect}, stays down: {stays_down}");
+        restore(saved.path(), dir.path());
+        let lake = reopen(&dir);
+        let host = EngineHost::new(&lake);
+        let state = TableState::load(&&host, t.location()).await.unwrap();
+        let used = used_by(&lake.table("iot.r").await.unwrap()).await;
+        host.faults.operations.store(0, Ordering::Relaxed);
+        host.faults.fail_operation.store(n, Ordering::Relaxed);
+        host.faults.takes_effect.store(takes_effect, Ordering::Relaxed);
+        host.faults.stays_down.store(stays_down, Ordering::Relaxed);
+        let result = maintain(&&host, state, &expire_only).await;
+        for file in &used {
+            assert!(lake.storage().exists(file).await.unwrap(), "{file}, {case}");
+        }
+        if host.faults.operations.load(Ordering::Relaxed) < n {
+            let report = result.unwrap().1;
+            assert!(report.objects_deleted > 0 && report.objects_waiting > 0, "due and waiting: {report:?}");
+            assert!(n > 15, "{n} operations");
+            break;
+        }
+        // One to commit if that failed, one for its lists.
+        for _ in 0..2 {
+            make_lists_due(&lake, t.location()).await;
+            expire(&dir, true).await.unwrap_or_else(|e| panic!("{case}: {e}"));
+        }
+        assert_eq!(leftovers(&dir).await, Vec::<String>::new(), "{case}");
+        for file in &used {
+            assert!(lake.storage().exists(file).await.unwrap(), "{file}, {case}");
+        }
+    }
+    assert_eq!(scalar_i64(&Session::new(reopen(&dir)), "SELECT count(*) FROM iot.r").await, 4);
+}
+
+/// The first listing after which a version's snapshots turn out to be gone isn't the end: another
+/// run expired them, and a newer version doesn't have them. But a run doesn't look for ever.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_check_looks_again_when_the_newest_version_moved_on() {
+    use timelake_format::layout::expired_files_uri;
+    use timelake_format::maintain::{ExpiredFiles, maintain};
+
+    for (outdated_listings, deletes) in [(vec![6], true), ((6..16).collect::<Vec<u64>>(), false)] {
+        let (dir, lake) = temp_lake();
+        let mut t = lake.create_table("iot.r", &schema(), expiring(20, "off")).await.unwrap();
+        for i in 0..17 {
+            t = t.append(&[batch(T0 + i, 1, 1, 1, |_, _| 1.0)], no_maintenance()).await.unwrap().0;
+        }
+        t.set_properties(&[(timelake::property::MAX_SNAPSHOTS, Some("1"))]).await.unwrap();
+        timelake::flush().await;
+        expire(&dir, false).await.unwrap();
+        let unused = format!("{}/data/unused.parquet", t.location());
+        lake.storage().write(&unused, vec![0u8].into()).await.unwrap();
+        let list = ExpiredFiles { delete_after_ms: 1, files: vec![unused.clone()] };
+        lake.storage().write(&expired_files_uri(t.location(), 1, "u"), list.to_json().unwrap().into()).await.unwrap();
+
+        // The run starts from version 6, which has no snapshot to expire, and finds that version and
+        // later ones again, whose snapshots are gone.
+        let host = EngineHost::new(&lake);
+        let state = TableState::load_version(&&host, t.location(), 6).await.unwrap();
+        host.faults.listings.lock().unwrap().extend([6].into_iter().chain(outdated_listings));
+        let expire_only = MaintainOptions { compact: false, retention: false, ..MaintainOptions::default() };
+        let result = maintain(&&host, state, &expire_only).await;
+        assert_eq!(result.is_ok(), deletes, "{:?}", result.err());
+        assert_eq!(lake.storage().exists(&unused).await.unwrap(), !deletes);
+        assert_eq!(scalar_i64(&Session::new(reopen(&dir)), "SELECT count(*) FROM iot.r").await, 17);
+    }
+}
+
+/// Another writer compacts and expires between a run's publishing and its check, and leaves the
+/// files it replaced on a due list. The version the run published still uses them, so they stay, and
+/// so does the list, which may be the only thing that knows them: the next run deletes both. What
+/// the run has read of the table isn't read again, neither after a lost race nor for the check.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_stays_while_the_version_just_published_uses_its_files() {
+    use timelake_format::layout::expired_files_uri;
+    use timelake_format::maintain::{ExpiredFiles, maintain};
+
+    let (dir, lake) = temp_lake();
+    let mut t = lake.create_table("iot.r", &schema(), expiring(1, "off")).await.unwrap();
+    for i in 0..4 {
+        t = t.append(&[batch(T0 + i, 1, 1, 1, |_, _| 1.0)], no_maintenance()).await.unwrap().0;
+    }
+    timelake::flush().await;
+    let replaced: Vec<String> = t.files().await.unwrap().iter().map(|e| e.data_file.file_path().to_string()).collect();
+    let list = expired_files_uri(t.location(), 1, "u");
+    let host = EngineHost::new(&lake);
+    let state = TableState::load(&&host, t.location()).await.unwrap();
+    let (other, files, uri) = (reopen(&dir), replaced.clone(), list.clone());
+    *host.faults.after_publish.lock().unwrap() = Some(Box::pin(async move {
+        let mut contents = vec![];
+        for file in &files {
+            contents.push(other.storage().read(file).await.unwrap());
+        }
+        other.table("iot.r").await.unwrap().maintain(MaintainOptions::default()).await.unwrap();
+        timelake::flush().await;
+        // As if that run had been cut short before deleting them.
+        for (file, bytes) in files.iter().zip(contents) {
+            other.storage().write(file, bytes).await.unwrap();
+        }
+        let list = ExpiredFiles { delete_after_ms: 1, files };
+        other.storage().write(&uri, list.to_json().unwrap().into()).await.unwrap();
+    }));
+    host.faults.metadata_put.store(METADATA_LOSES_ONCE, Ordering::Relaxed);
+    host.faults.read.lock().unwrap().clear();
+    let expire_only = MaintainOptions { compact: false, retention: false, ..MaintainOptions::default() };
+    let (published, report) = maintain(&&host, state, &expire_only).await.unwrap();
+    assert_eq!((report.snapshots_expired, report.objects_kept), (3, replaced.len()), "{report:?}");
+    assert!(reopen(&dir).table("iot.r").await.unwrap().version() > published.version, "the other writer committed");
+    for uri in replaced.iter().chain([&list]) {
+        assert!(lake.storage().exists(uri).await.unwrap(), "{uri}");
+    }
+    let mut read = host.faults.read.lock().unwrap().clone();
+    read.retain(|uri| uri.ends_with(".avro"));
+    let reads = read.len();
+    read.sort_unstable();
+    read.dedup();
+    assert_eq!(reads, read.len(), "a manifest list or manifest was read twice");
+
+    expire(&dir, true).await.unwrap();
+    for uri in replaced.iter().chain([&list]) {
+        assert!(!lake.storage().exists(uri).await.unwrap(), "{uri}");
+    }
+    assert_eq!(scalar_i64(&Session::new(reopen(&dir)), "SELECT count(*) FROM iot.r").await, 4);
 }

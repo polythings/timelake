@@ -76,6 +76,13 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - With many commits a minute, snapshots beyond `max-snapshots` expired within minutes and their files were deleted at
   once, so a query still running on one failed with missing files. Files now stay for `expired-file-retention` after
   they were replaced; storage holds up to an hour more of replaced files by default.
+- An expiry cut short after its commit left files nothing would ever delete. It now writes down what it is going to
+  delete before it commits, and a later run finishes the work.
+- One file that could not be deleted, such as one another engine added from another bucket, kept an expiry from deleting
+  the rest. Files elsewhere are now left alone and reported as `objects_outside`; after another failure the run goes on
+  and returns the error at the end.
+- A URI in a bucket whose name starts with the lake's (`s3://lake-2/…` for `s3://lake`) was taken for an object of the
+  lake.
 - Expiry by a writer whose version of the table was outdated could delete files the table still uses. A run that
   expires snapshots now starts from the newest version listed, checks again what that version uses right before it
   deletes, and reports what it kept for that reason as `objects_kept`. If it can't tell, it deletes nothing. (#256)
