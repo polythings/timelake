@@ -12,6 +12,7 @@ timebench lives here for now and may move to its own repository: only its Timela
 |---|---|---|
 | **`timebench`**: a workload streamed into each system, then its queries before and after each system's maintenance | `uv run timebench run …` | `results/runs/` (the history), `timebench report` |
 | **Weekly regression run** on a fixed AWS instance | `.github/workflows/bench-weekly.yml` → `infra/weekly.sh` | `results/runs/` |
+| **Many writers** on one table, every row checked | `uv run timebench writers …` | `results/writers/` |
 | **Phase 0 engine comparison**: DuckDB, DataFusion, Polars, Iceberg and Vortex over static files | `run.py` | [`results/BASELINE.md`](results/BASELINE.md), [`OBJECT_STORAGE.md`](results/OBJECT_STORAGE.md), [`VORTEX.md`](results/VORTEX.md) |
 | **Any S3-compatible store**, small and without the proxy (free tiers) | `v0/small.py` | [`results/PERFORMANCE.md`](results/PERFORMANCE.md) |
 
@@ -123,6 +124,24 @@ machine, versions, settings), `ingest` and `maintain` records per system, a `que
 an `end` record. Commit the runs worth keeping: they are the history the website charts (it reads a copy in
 `dashboard/data/runs`, refreshed by `bun dashboard/scripts/sync-results.ts`). The runs before 2026-10-15 were
 converted from the v0 scripts' result files.
+
+## Many writers on one table
+```bash
+uv run timebench writers                                        # 1, 4, 8, and 16 writers on the local disk
+uv run timebench writers --target s3 --ttfb-ms 20               # through the counting proxy (below)
+uv run timebench writers --target aws-s3 --writers 4 --pace 5   # real S3, the proxy in AWS mode (infra/)
+```
+N processes append to one Timelake table at once, as one function per shard of a stream does, each its own series:
+closed loop (`--pace 0`: the next batch as soon as the last committed) or paced (a batch every `--pace` seconds, varied
+by 30%). A fifth of the batches (`--redeliver`) are sent again under the same batch id. An append that gives up
+(`ConflictError`) is sent again, as an event source would. Each case is one line: commits per second, p50, p95, and
+maximum latency of a batch (its retries included), commit attempts, appends that gave up, redelivered batches that
+weren't recognized, rows compaction read for each row appended, and on S3 the requests by kind and bytes uploaded. Then
+every row is compared with what was sent; a case is `ok` only if each is there exactly once with its value, and the
+command fails otherwise.
+
+`TIMEBENCH_PROXY`, `TIMEBENCH_PROXY_ADMIN`, and `TIMEBENCH_S3_SETUP` (the store itself) give other addresses than
+`localhost:59100`, `localhost:59101`, and `localhost:59000`, so that runs can share a machine.
 
 ## Local S3 (RustFS + 20 ms per request)
 On macOS, run RustFS natively (the `rustfs-macos-aarch64` build from its GitHub releases): behind Docker Desktop's
