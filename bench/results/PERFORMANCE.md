@@ -22,8 +22,9 @@ by time 38 requests and 32 MB. On a local S3 server, a repeated query over a mai
 for each reference to a table opened by directory (six for two references), and none when the table is opened by its
 metadata file (five queries, medians of three interleaved runs; the laptop was too busy to compare times). The
 benchmark now opens Timelake tables by metadata file too, as a catalog would, so its DuckDB times before and after this
-date don't compare. DuckDB's `enable_http_metadata_cache` also saves the requests, but it caches the length of
-`version-hint.text` too, which is wrong once the version has one more digit (not tested).
+date don't compare. DuckDB's `enable_http_metadata_cache` isn't a way around the lookup: on the local S3 server, with
+DuckDB 1.5.6, the first query after each commit failed ("ETag on reading file … version-hint.text was initially …"), and
+the next one read the new version.
 
 ## DataFusion 55 upgrade (2026-10-21, #184)
 
