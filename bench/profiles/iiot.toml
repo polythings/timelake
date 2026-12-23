@@ -11,6 +11,26 @@ live_interval = 15          # fresh readers probe each system every 15 s while i
 concurrency = [1, 4, 16]
 concurrency_seconds = 30
 
+# Late data: 20% of the rows come up to 6 hours late (500 tags, 2 days), judged by how often
+# rows are rewritten and by requests per GB.
+[[run]]
+workload = "iiot"
+scale = "tiny"
+target = "aws-s3"
+variant = "late"
+systems = ["timelake", "iceberg"]
+params = { late = "20:6" }
+concurrency = []
+
+[[run]]
+workload = "iiot"
+scale = "tiny"
+target = "local"
+variant = "late"
+systems = ["reference", "timelake", "iceberg"]
+params = { late = "20:6" }
+concurrency = []
+
 # The lake systems where they are meant to run: their tables on S3, read from the instance (after the local run).
 [[run]]
 workload = "iiot"

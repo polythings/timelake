@@ -124,7 +124,7 @@ class FakeProxy(S3Endpoint):
     @override
     def stats(self) -> ProxyStats:
         n = sum(self.sent)
-        return {"requests": n, "bytes": 0, "kinds": {"GET": n}}
+        return {"requests": n, "bytes": 0, "uploaded": 10 * n, "kinds": {"GET": n}}
 
 
 @pytest.mark.parametrize("system", ["timelake", "iceberg", "lance", "parquet"])
@@ -151,6 +151,11 @@ def test_a_run_ingests_maintains_and_queries(system: str, config: BenchConfig) -
     assert ingest["status"] == "ok", ingest
     assert ingest["commits"] == 48
     assert ingest["rows"] == 48 * 120
+    assert ingest["input_bytes"] == ingest["rows"] * 20  # a timestamp, an integer, and a float per row
+    if system == "timelake":
+        assert ingest["written_rows"] == ingest["rows"] + 2  # the devices
+        assert ingest["rewritten_rows"] > 0
+        assert ingest["partition_files_peak"] >= ingest["partition_files"] > 0
     assert next(r for r in records if r["kind"] == "maintain")["status"] == "ok"
     queries = [r for r in records if r["kind"] == "query"]
     assert {q["checkpoint"] for q in queries} == {"ingested", "maintained"}
@@ -489,6 +494,7 @@ def test_ingest_requests_leave_out_the_checkpoint_queries(monkeypatch: pytest.Mo
     assert done["status"] == "ok", done
     assert done["requests"] == 1 + 48  # the devices, then each arrival
     assert done["kinds"] == {"GET": 49}
+    assert done["uploaded_bytes"] == 490
 
 
 def test_maintenance_requests_leave_out_reading_the_state_and_storage(

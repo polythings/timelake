@@ -419,7 +419,45 @@ def freeze_stuck(plan_: Plan, tag: np.ndarray, time: np.ndarray, value: np.ndarr
     return value
 
 
-def arrivals(plan_: Plan, rng: np.random.Generator, tag: np.ndarray, time: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+@dataclass(frozen=True)
+class Late:
+    """Rows that arrive late on their own, beside the gateways' outages."""
+
+    percent: int = 0
+    """Share of all rows, in percent."""
+    hours: int = 0
+    """The longest delay."""
+    delay: str = "uniform"
+    """How delays are spread up to ``hours``: ``uniform``, or ``exponential`` (most of them short, a quarter of
+    ``hours`` on average)."""
+
+    def __post_init__(self) -> None:
+        if self.delay not in ("uniform", "exponential"):
+            msg = f"unknown delay {self.delay!r} (uniform, exponential)"
+            raise ValueError(msg)
+
+    @classmethod
+    def parse(cls, text: str) -> Late:
+        """``percent:hours`` or ``percent:hours:delay``, e.g. ``20:6:exponential``."""
+        percent, hours, *delay = text.split(":")
+        return cls(int(percent), int(hours), *delay)
+
+    def windows(self, rng: np.random.Generator, n: int) -> np.ndarray:
+        """How many arrival windows later each of ``n`` rows comes."""
+        longest = self.hours * WINDOWS_PER_HOUR
+        if self.delay == "uniform":
+            delay = rng.integers(1, longest + 1, n)
+        else:
+            delay = np.clip(rng.exponential(longest / 4, n).astype(np.int64), 1, longest)
+        return np.where(rng.random(n) < self.percent / 100, delay, 0)
+
+
+ON_TIME = Late()
+
+
+def arrivals(
+    plan_: Plan, rng: np.random.Generator, tag: np.ndarray, time: np.ndarray, late: Late = ON_TIME
+) -> tuple[np.ndarray, np.ndarray]:
     """When each row arrives (its window), and which rows arrive twice: ``(row index, window)`` of every copy."""
     window = (time - START) // WINDOW
     gateway = tag // TAGS_PER_MACHINE // 10
@@ -436,12 +474,14 @@ def arrivals(plan_: Plan, rng: np.random.Generator, tag: np.ndarray, time: np.nd
         j = out.covering(gateway, time + RESEND_S)
         resend = (j >= 0) & ~buffered & (time < out.start[np.maximum(j, 0)])
         resend_rows, resend_window = rows[resend], (out.end[j[resend]] - START) // WINDOW
+    if late.percent and late.hours:
+        window = window + late.windows(rng, len(time))
     # At-least-once delivery: some rows come again in the next window.
     dup = rng.random(len(time)) < DUPLICATE_SHARE
     return np.concatenate([rows, resend_rows, rows[dup]]), np.concatenate([window, resend_window, window[dup] + 1])
 
 
-def generate(out: Path, machines: int, days: int, seed: int) -> dict[str, int]:
+def generate(out: Path, machines: int, days: int, seed: int, late: Late = ON_TIME) -> dict[str, int]:
     """Writes ``tags.parquet``, ``events.parquet`` and ``readings/h<hour>/*.parquet``; returns row counts."""
     plan_ = plan(machines, days, seed)
     tags = tags_table(machines)
@@ -453,7 +493,7 @@ def generate(out: Path, machines: int, days: int, seed: int) -> dict[str, int]:
         for first in range(0, machines, CHUNK):
             count = min(CHUNK, machines - first)
             tag, time, value, quality = samples(plan_, seed, day, first, count)
-            rows, window = arrivals(plan_, np.random.default_rng([seed, 4, day, first]), tag, time)
+            rows, window = arrivals(plan_, np.random.default_rng([seed, 4, day, first]), tag, time, late)
             keep = window < last_window  # rows still in a gateway's buffer at the end haven't arrived
             rows, window = rows[keep], window[keep]
             counts["rows"] += len(tag)

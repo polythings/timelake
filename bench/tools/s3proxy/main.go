@@ -5,7 +5,7 @@
 // response's throughput (S3 streams one request at roughly 50–90 MiB/s), and counts requests and response bytes.
 //
 //	s3proxy -listen :59100 -upstream localhost:59000 -admin :59101 -ttfb 20ms -mibps 50
-//	curl localhost:59101/stats            -> {"requests":N,"bytes":B,"ttfb_ms":20,"mibps":50}
+//	curl localhost:59101/stats            -> {"requests":N,"kinds":{"GET":N,...},"bytes":B,"uploaded":U,"ttfb_ms":20,...}
 //	curl -X POST 'localhost:59101/ttfb?ms=0'
 //	curl -X POST 'localhost:59101/mibps?v=0'   # 0: no cap
 //
@@ -13,11 +13,11 @@
 // counted: readers that run alongside a measured phase (probes while a system ingests) use it, so the counts stay
 // the phase's own.
 //
-// With -aws-bucket it proxies to real S3 or S3 Express One Zone instead (aws.go), and /stats also reports
-// requests by kind.
+// With -aws-bucket it proxies to real S3 or S3 Express One Zone instead (aws.go).
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"flag"
@@ -31,7 +31,8 @@ import (
 
 var (
 	requests atomic.Int64
-	bytesOut atomic.Int64
+	bytesOut atomic.Int64 // of responses
+	bytesIn  atomic.Int64 // of requests
 	ttfbMs   atomic.Int64
 	mibps    atomic.Int64
 )
@@ -99,6 +100,17 @@ func finalResponse(b []byte) bool {
 	return len(b) > 0
 }
 
+// requestKind is classify for a request that starts with b.
+func requestKind(b []byte) string {
+	r, err := http.ReadRequest(bufio.NewReader(bytes.NewReader(b)))
+	if err == nil {
+		return classify(r)
+	}
+	// The headers go on past the first read: the method is there all the same.
+	method, _, _ := bytes.Cut(b, []byte(" "))
+	return string(method)
+}
+
 func handle(client net.Conn, upstream string, counted bool) {
 	defer client.Close()
 	server, err := net.Dial("tcp", upstream)
@@ -119,6 +131,10 @@ func handle(client net.Conn, upstream string, counted bool) {
 			if n > 0 {
 				if awaiting.CompareAndSwap(false, true) && counted {
 					requests.Add(1)
+					countKind(requestKind(buf[:n]))
+				}
+				if counted {
+					bytesIn.Add(int64(n))
 				}
 				if _, werr := server.Write(buf[:n]); werr != nil {
 					break
@@ -167,8 +183,8 @@ func handle(client net.Conn, upstream string, counted bool) {
 func serveAdmin(addr string) {
 	http.HandleFunc("/stats", func(w http.ResponseWriter, _ *http.Request) {
 		json.NewEncoder(w).Encode(map[string]any{
-			"requests": requests.Load(), "bytes": bytesOut.Load(), "ttfb_ms": ttfbMs.Load(), "mibps": mibps.Load(),
-			"kinds": kindCounts(),
+			"requests": requests.Load(), "bytes": bytesOut.Load(), "uploaded": bytesIn.Load(),
+			"ttfb_ms": ttfbMs.Load(), "mibps": mibps.Load(), "kinds": kindCounts(),
 		})
 	})
 	http.HandleFunc("/ttfb", func(w http.ResponseWriter, r *http.Request) {
