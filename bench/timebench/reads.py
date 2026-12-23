@@ -243,7 +243,7 @@ def table(path: Path) -> str:
         tiers = (
             " / ".join(f"{r[k]:.0%}" for k in ("from_memory", "from_disk", "from_store")) if "from_store" in r else ""
         )
-        without = f"{r['no_requests']:.0%}" if "no_requests" in r else ""
+        without = f"{r['no_requests']:.1%}" if "no_requests" in r else ""
         lines.append(
             f"| {r['system']} | {r['process']} | {r['read']} | {r['reads']} | {r['p50_ms']} ms | {r['p90_ms']} ms | "
             f"{r['p99_ms']} ms | {r.get('requests', '')} | {r.get('kilobytes', '')} | {without} | {tiers} |"

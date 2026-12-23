@@ -181,7 +181,8 @@ One process keeps its reader open for the whole stream (`kept`), as a backend do
 run in a new process each (`fresh`), as in a function that starts for every request. Each kind of read gets p50, p90,
 and p99, and on S3 the requests and bytes per read and the share of reads that needed no request. For Timelake, the
 last column says how many of the blocks its cache was asked for came from memory, from disk, and from the store. The
-answers of the systems are compared read by read. Results go in `results/reads/`.
+answers of the systems are compared read by read: on IIoT, Iceberg's differ where a gateway sent rows twice, since
+PyIceberg's appends keep both. Results go in `results/reads/`.
 
 `TIMEBENCH_PROXY`, `TIMEBENCH_PROXY_ADMIN`, and `TIMEBENCH_S3_SETUP` (the store itself) give other addresses than
 `localhost:59100`, `localhost:59101`, and `localhost:59000`, so that runs can share a machine.
