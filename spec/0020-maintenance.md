@@ -3,15 +3,15 @@ number: 20
 title: Maintenance runs, retention and expiry
 area: Maintenance
 status: in-progress
-updated: 2026-10-20
+updated: 2026-12-23
 versions: [0.1.0, 0.3.0, 0.5.0, unreleased]
 related: [13, 19, 27]
-issues: [13, 18, 50]
+issues: [18, 50]
 ---
 
 # 20. Maintenance runs, retention and expiry
 
-**In progress** · updated 2026-10-20 · versions 0.1.0, 0.3.0, 0.5.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Tuned on real data](milestones/real-data.md), [Technical preview](milestones/technical-preview.md)
+**In progress** · updated 2026-12-23 · versions 0.1.0, 0.3.0, 0.5.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Tuned on real data](milestones/real-data.md), [Technical preview](milestones/technical-preview.md)
 · related: [spec 13](0013-wasm-writes.md), [spec 19](0019-compaction.md), [spec 27](0027-rollups.md)
 
 ## Summary
@@ -30,8 +30,44 @@ Timelake has to be scheduled. Orphan-file cleanup and sharded runs are open.
 | Rollup refresh | Incremental, from the raw table's changed buckets ([spec 27](0027-rollups.md)) | Built (0.5.0) |
 | Retention | Per-table TTL (e.g. raw 90 d, 1-min rollup 2 y, 1-h rollup forever). Drops whole partitions (metadata-only when aligned) | Built |
 | Snapshot expiry | Expires old snapshots and deletes the files only they reference, never one a branch or tag points at; `timelake.keep-snapshots-until` keeps them longer (0.3.0, for upgrades). What the kept snapshots use is read in full first: if a manifest list or manifest of one is missing, expiry stops with an error naming it and deletes nothing; one only expired snapshots used that is already gone is skipped | Built |
+| Expired files | Files only expired snapshots used are deleted `timelake.expired-file-retention` (1 h, or `off`) after the last of those snapshots stopped being the current one; see below | Built (unreleased) |
 | Orphan cleanup | Deletes files no snapshot references (#50) | Planned |
 | Manifest rewrite | Clusters manifests by time so planning stays fast as tables grow | Planned |
+
+**Expired files** (built 2026-12-23, #13). Snapshots expire by count to keep the metadata small, but a query reads the
+files of the snapshot it planned against for as long as it runs. When a snapshot stopped being current is in the
+metadata's snapshot log. Expiry deletes the files of snapshots replaced longer ago than the setting, and writes the
+rest to `metadata/timelake-expired-<ms>-<uuid>.json` (when they may go, and their URIs). The time is in the name, so an
+expiry finds the lists that are due with one LIST and no reads. Readers never look at the lists, and a Timelake that
+doesn't know them only leaves the files, so the table format version stays.
+- Counted from when the snapshot was replaced, not from the file's age: a large old file that compaction replaced a
+  second ago is what running queries read.
+- Considered: keeping the snapshots in the metadata until their files may go. At a commit a second that is 3,600
+  snapshots in every `metadata.json`, which `max-snapshots` is there to prevent.
+- A query longer than the setting, or one on an older snapshot chosen by hand, still has to be covered by raising it.
+
+**What a run may delete** (built 2026-12-23, #256). A writer can hold a version whose successors expiry has deleted. The
+version after it doesn't exist, so it takes its own for the newest, and can commit on a branch of versions nobody else
+reads. What is unused there may be in use in the table. So:
+- A run that expires snapshots starts from the newest version by a LIST of the metadata files, not from the one the
+  process remembers.
+- Right before it deletes, it lists them again. Everything a snapshot of the newest version uses stays: the current
+  one, those of branches and tags, and older ones. That goes for the files of the snapshots it expired and for those on
+  due lists, which another writer may have made. `objects_kept` counts them, and the list is deleted: when the table
+  stops using those files, an expiry of its own finds them.
+- If the newest version isn't known, or a manifest it needs can't be read, nothing is deleted and the run fails. Files
+  of snapshots it had already expired go on a list, so a later run checks them again.
+- Between the check and the delete no file comes back into use. A commit has files of the version it is built on and new
+  ones. A rollback, a branch or a tag, also from another Iceberg engine, takes a snapshot the metadata has. An engine
+  that adds files to the table by their path (Spark's `add_files`) can name one that is about to go; nothing prevents
+  that.
+- One case is open until #256 is fixed in the commit: a commit that first landed on such a branch is repeated with the
+  same data files. An expiry of that branch could have listed them. They are safe for `expired-file-retention` after
+  they were replaced there, so not with `off`.
+- Expiry keeps the newest 20 metadata files before the current version (`METADATA_VERSIONS_KEPT`), whatever
+  `write.metadata.previous-versions-max` says. A commit can rely on that to tell that it landed where one was deleted.
+- A Timelake up to 0.7.0 on the same table does none of this: its expiry can still delete files in use when its version
+  is outdated, and it keeps only `previous-versions-max` metadata files. It writes no lists.
 
 - **Inline:** after an append, `auto-maintain` runs the tasks whose thresholds are met (`compact-min-files`,
   `compact-cold-after`, `rollup-refresh-interval`, …), so small deployments need nothing else.
@@ -49,7 +85,6 @@ Timelake has to be scheduled. Orphan-file cleanup and sharded runs are open.
 
 ## Open questions and issues
 
-- [#13](https://github.com/polythings/timelake/issues/13) Maintenance: wait a minimum age before deleting files of expired snapshots
 - [#18](https://github.com/polythings/timelake/issues/18) Maintenance: --shard i/n so concurrent runs don't repeat work
 - [#50](https://github.com/polythings/timelake/issues/50) Maintenance: delete orphan files
 
@@ -65,3 +100,5 @@ Timelake has to be scheduled. Orphan-file cleanup and sharded runs are open.
 - 2026-10-20: one plan and one report for both writers; the engine skips manifests an interrupted expiry deleted, as
   the WASM writer did, and lists only `metadata/v` to prune old metadata files. The WASM writer's expiry retries
   with backoff and a limit, as commits do.
+- 2026-12-23: files of expired snapshots wait for `expired-file-retention` (#13). Deletion is checked against the
+  newest version, and at least 20 previous metadata files stay (#256).

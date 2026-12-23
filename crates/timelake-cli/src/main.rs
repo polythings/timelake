@@ -347,10 +347,19 @@ async fn maintain(lake: &Lake, tables: Vec<String>, opts: MaintainOptions) -> Re
 
 /// What a maintenance run did, in one line.
 fn maintained(r: &MaintainReport) -> String {
+    let waiting = match r.objects_waiting {
+        0 => String::new(),
+        n => format!(" ({n} more once no running query can need them)"),
+    };
+    let kept = match r.objects_kept {
+        0 => String::new(),
+        n => format!(", kept {n} due for deletion but still in use"),
+    };
     let more = if r.more_to_compact { "; more to compact, run again" } else { "" };
     format!(
         "compacted {} partitions ({} → {} files, {} rows, {} duplicates removed, {:.1} MB read{more}), dropped {} \
-         partitions ({} files), refreshed {} rollups ({} rows), expired {} snapshots, deleted {} objects in {:.2}s",
+         partitions ({} files), refreshed {} rollups ({} rows), expired {} snapshots, deleted {} \
+         objects{waiting}{kept} in {:.2}s",
         r.partitions_compacted,
         r.files_rewritten,
         r.files_written,
@@ -445,11 +454,16 @@ mod tests {
             files_dropped: 3,
             bytes_rewritten: 2_500_000,
             more_to_compact: true,
+            objects_deleted: 7,
+            objects_waiting: 5,
+            objects_kept: 2,
             ..Default::default()
         };
         let line = maintained(&r);
         assert!(line.contains("2.5 MB read; more to compact, run again)"), "{line}");
         assert!(line.contains("dropped 0 partitions (3 files)"), "{line}");
+        let deleted = "deleted 7 objects (5 more once no running query can need them), kept 2 due for deletion but";
+        assert!(line.contains(deleted), "{line}");
     }
 
     /// A cause the message before it ends with is left out; one that only appears inside it is kept.

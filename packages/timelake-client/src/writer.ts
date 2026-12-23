@@ -85,6 +85,10 @@ export interface MaintainReport {
   rollupRows: number
   snapshotsExpired: number
   objectsDeleted: number
+  /** Files of the expired snapshots kept for running queries (`expired-file-retention`): a later run deletes them. */
+  objectsWaiting: number
+  /** Files due for deletion that the newest version still uses, so they stayed: a writer with an outdated version had listed them. */
+  objectsKept: number
   /** Time the run took. */
   seconds: number
   /** The table version after maintenance. */

@@ -179,6 +179,12 @@ pub struct MaintainReport {
     pub snapshots_expired: usize,
     /// Objects deleted after expiry (data files, manifests, metadata files).
     pub objects_deleted: usize,
+    /// Objects only the expired snapshots used that stay for running queries: a later run deletes
+    /// them (`timelake.expired-file-retention`).
+    pub objects_waiting: usize,
+    /// Objects due for deletion that the newest version still uses, so they stayed: a writer with an
+    /// outdated version of the table had taken them for unused.
+    pub objects_kept: usize,
     /// Time taken.
     #[serde(rename = "seconds", serialize_with = "seconds")]
     pub duration: Duration,
@@ -195,6 +201,7 @@ impl MaintainReport {
             && self.files_dropped == 0
             && self.snapshots_expired == 0
             && self.objects_deleted == 0
+            && self.objects_kept == 0
             && self.rollups_refreshed == 0
     }
 
@@ -468,10 +475,18 @@ impl fmt::Display for MissingObject {
     }
 }
 
+/// How many versions before the current one keep their metadata file, however short
+/// `write.metadata.previous-versions-max` makes the metadata log. Commits rely on it: a writer whose
+/// new version landed where expiry had deleted one can tell, because at least this many newer
+/// versions are still there.
+pub const METADATA_VERSIONS_KEPT: u64 = 20;
+
 /// The metadata files (of `listed`, the URIs under `layout::metadata_prefix`) that expiry deletes
-/// from a table at `version` whose metadata log has `log_len` entries: those older than the log.
+/// from a table at `version` whose metadata log has `log_len` entries: those older than the log,
+/// except the newest [`METADATA_VERSIONS_KEPT`].
 pub fn pruned_metadata(listed: impl IntoIterator<Item = String>, version: u64, log_len: usize) -> Vec<String> {
-    let keep_from = version.saturating_sub(u64::try_from(log_len).unwrap_or(u64::MAX).saturating_add(1));
+    let previous = u64::try_from(log_len).unwrap_or(u64::MAX).saturating_add(1).max(METADATA_VERSIONS_KEPT);
+    let keep_from = version.saturating_sub(previous);
     listed.into_iter().filter(|uri| metadata_version(uri).is_some_and(|v| v < keep_from)).collect()
 }
 
@@ -630,11 +645,21 @@ mod tests {
         assert_eq!(expired_snapshots(&kept, &snapshots, Some(6), &HashSet::<i64>::new(), later), Vec::<i64>::new());
     }
 
+    /// Metadata files older than the log go, but never one of the newest
+    /// [`METADATA_VERSIONS_KEPT`] before the current, however short the log.
     #[test]
     fn old_metadata_files_beyond_the_log_are_pruned() {
-        let listed = (1..=6).map(|v| format!("s3://b/t/metadata/v{v}.metadata.json"));
-        let pruned = pruned_metadata(listed.chain(["s3://b/t/metadata/version-hint.text".into()]), 6, 2);
-        assert_eq!(pruned, ["s3://b/t/metadata/v1.metadata.json", "s3://b/t/metadata/v2.metadata.json"]);
+        let pruned = |version: u64, log_len: usize| {
+            let listed = (1..=version).map(|v| format!("s3://b/t/metadata/v{v}.metadata.json"));
+            let listed = listed.chain(["s3://b/t/metadata/version-hint.text".to_string()]);
+            let versions = pruned_metadata(listed, version, log_len);
+            versions.iter().map(|uri| metadata_version(uri).unwrap()).collect::<Vec<_>>()
+        };
+        assert_eq!(pruned(60, 30), (1..=28).collect::<Vec<_>>(), "a longer log keeps more");
+        for short in [0, 1, 2] {
+            assert_eq!(pruned(60, short), (1..60 - METADATA_VERSIONS_KEPT).collect::<Vec<_>>(), "a log of {short}");
+        }
+        assert!(pruned(METADATA_VERSIONS_KEPT + 1, 0).is_empty());
     }
 
     #[test]

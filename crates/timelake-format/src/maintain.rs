@@ -24,15 +24,17 @@ use crate::commit::{Change, MAX_ATTEMPTS, backoff_millis, commit, put_metadata};
 use crate::error::{WriteError, WriteResult};
 use crate::footer;
 use crate::iceberg::{DataFile, Entry, read_manifest, read_manifest_list, time_partition};
-use crate::layout::{hint_uri, metadata_prefix, metadata_uri};
+use crate::layout::{expired_files_prefix, expired_files_uri, hint_uri, metadata_prefix, metadata_uri};
 use crate::merge::{Merge, MergeOptions, Step};
 use crate::metadata::{SnapshotRef, TimelakeMetadata};
 use crate::rows::{align_batch, stable_sort};
-use crate::store::Host;
+use crate::store::{Host, uuid_v4};
 use crate::table::TableState;
 
+mod expired;
 mod plan;
 
+pub use expired::*;
 pub use plan::*;
 
 /// Rows per batch read from an input, and per batch the merge hands the writer: the WebAssembly
@@ -54,6 +56,10 @@ pub async fn maintain<H: Host>(
     let started = host.now_ms();
     let mut report = MaintainReport::default();
     let mut table = table;
+    if opts.expire {
+        // What a run deletes is decided on the newest version there is, not on the one it was given.
+        table = newest(host, table).await?.0;
+    }
     if opts.retention {
         table = retention(host, table, &mut report).await?;
     }
@@ -456,18 +462,29 @@ async fn expire<H: Host>(host: &H, table: TableState, report: &mut MaintainRepor
             host.sleep_ms(backoff_millis(attempt, host.random_u64())).await;
             table = TableState::load(host, &table.location).await?;
         }
-        let (expired_table, expired, kept) = match publish_expiry(host, &table).await? {
-            Expiry::Nothing => return Ok(table),
+        let (expired_table, expired, split, mut kept) = match publish_expiry(host, &table).await? {
+            Expiry::Nothing => {
+                let lists = waiting_lists(host, &table).await?;
+                if !lists.is_empty() {
+                    let (in_use, _) = in_use(host, &table, None).await?;
+                    delete_waiting(host, lists, &in_use, report).await?;
+                }
+                return Ok(table);
+            }
             Expiry::Lost => continue,
-            Expiry::Published { table, expired, kept } => (*table, expired, kept),
+            Expiry::Published { table, expired, split, kept } => (*table, expired, split, kept),
         };
         report.snapshots_expired += expired.len();
         let _ = host.put(&hint_uri(&expired_table.location), expired_table.version.to_string().into_bytes()).await;
-        let gone = reachable(host, &expired, Missing::Skip).await?;
+        let (due, waiting): (Vec<_>, Vec<_>) = expired.into_iter().partition(|s| split.due.contains(&s.id));
+        // What a running query may still read is listed first, so a run cut short doesn't lose it.
+        let wait: Vec<String> = reachable(host, &waiting, Missing::Skip).await?.difference(&kept).cloned().collect();
+        leave(host, &expired_table, split.delete_after_ms, &wait).await?;
+        report.objects_waiting += wait.len();
+        kept.extend(wait);
+        let gone = reachable(host, &due, Missing::Skip).await?;
         let doomed: Vec<String> = gone.difference(&kept).cloned().collect();
-        host.delete(&doomed).await?;
-        report.objects_deleted += doomed.len();
-        report.objects_deleted += prune_metadata_files(host, &expired_table).await?;
+        delete_unused(host, &expired_table, kept, doomed, report).await?;
         let _ = expired_table.write_head(host).await;
         return Ok(expired_table);
     }
@@ -480,8 +497,9 @@ enum Expiry {
     Nothing,
     /// Another writer published this version first.
     Lost,
-    /// The new version, the snapshots it expired, and every object the kept snapshots use.
-    Published { table: Box<TableState>, expired: Vec<SnapshotRef>, kept: HashSet<String> },
+    /// The new version, the snapshots it expired and when their files go, and every object the kept
+    /// snapshots use.
+    Published { table: Box<TableState>, expired: Vec<SnapshotRef>, split: ExpiredSnapshots, kept: HashSet<String> },
 }
 
 /// Publishes `table` without the snapshots due to expire ([`expired_snapshots`]).
@@ -494,6 +512,7 @@ async fn publish_expiry<H: Host>(host: &H, table: &TableState) -> WriteResult<Ex
     if ids.is_empty() {
         return Ok(Expiry::Nothing);
     }
+    let split = split_expired(&table.contract, &ids, &replaced_at(table.metadata.snapshot_log()), host.now_ms());
     let (expired, remaining): (Vec<_>, Vec<_>) = snapshots.into_iter().partition(|s| ids.contains(&s.id));
     // What the kept snapshots use, read in full before anything changes: a file left out would be
     // deleted.
@@ -509,7 +528,126 @@ async fn publish_expiry<H: Host>(host: &H, table: &TableState) -> WriteResult<Ex
     // Expiry keeps the current snapshot: its files, index and footers stay.
     let (files, last_values, footers) = (table.files.clone(), table.last_values.clone(), table.footers.clone());
     let table = Box::new(TableState { files, last_values, footers, ..next });
-    Ok(Expiry::Published { table, expired, kept })
+    Ok(Expiry::Published { table, expired, split, kept })
+}
+
+/// Deletes what no snapshot uses any more after a run committed `table`, whose snapshots use
+/// `kept`: `doomed`, the files on lists that are due, and old metadata files. What the newest
+/// version uses stays ([`in_use`]).
+async fn delete_unused<H: Host>(
+    host: &H,
+    table: &TableState,
+    kept: HashSet<String>,
+    doomed: Vec<String>,
+    report: &mut MaintainReport,
+) -> WriteResult<()> {
+    let lists = waiting_lists(host, table).await?;
+    let (in_use, metadata_files) = match in_use(host, table, Some(kept)).await {
+        Ok(found) => found,
+        Err(e) => {
+            // Nothing is deleted unchecked. A later run checks these again.
+            leave(host, table, host.now_ms(), &doomed).await?;
+            return Err(e);
+        }
+    };
+    let (doomed, used) = unused(doomed, &in_use);
+    host.delete(&doomed).await?;
+    report.objects_deleted += doomed.len();
+    report.objects_kept += used;
+    delete_waiting(host, lists, &in_use, report).await?;
+    let pruned = pruned_metadata(metadata_files, table.version, table.metadata.metadata_log_len());
+    host.delete(&pruned).await?;
+    report.objects_deleted += pruned.len();
+    Ok(())
+}
+
+/// The newest version of `table` by the metadata files listed, and those. It can be far ahead of a
+/// version whose successors expiry has deleted, which looks like the newest from the version
+/// after it (#256).
+async fn newest<H: Host>(host: &H, table: TableState) -> WriteResult<(TableState, Vec<String>)> {
+    let listed: Vec<String> = host.list(&metadata_prefix(&table.location)).await?.into_iter().map(|o| o.uri).collect();
+    let version = newest_version(&table.location, table.version, &listed)?;
+    if version == table.version {
+        return Ok((table, listed));
+    }
+    Ok((TableState::load_version(host, &table.location, version).await?, listed))
+}
+
+/// Every object the snapshots of `table` and of the newest version use, and the metadata files
+/// there are. Asked right before deleting: `table` may have been outdated when this run committed
+/// it. `known`: what the snapshots of `table` use, if the caller knows. An error if it can't be
+/// told: then nothing may be deleted.
+///
+/// A file that isn't in the answer doesn't come into use between this and its deletion:
+/// - A commit's snapshot has files of the version it is built on, which are in the answer, and
+///   files written for that commit, which no list names: they weren't in a snapshot yet. The
+///   exception is a commit repeated because it first landed on an outdated branch of versions
+///   (#256). An expiry on that branch could list its files, so they are safe only for
+///   `expired-file-retention` after they were replaced there.
+/// - A rollback, a branch or a tag takes a snapshot the metadata has, and the answer covers every
+///   one of those, not only the current. An expired snapshot isn't among them. A writer that still
+///   has it finds the next version taken, and builds its change again on one without it.
+async fn in_use<H: Host>(
+    host: &H,
+    table: &TableState,
+    mut known: Option<HashSet<String>>,
+) -> WriteResult<(HashSet<String>, Vec<String>)> {
+    let mut last = 0;
+    loop {
+        let (newest, listed) = newest(host, table.clone()).await?;
+        if newest.version == table.version
+            && let Some(known) = known.take()
+        {
+            return Ok((known, listed));
+        }
+        match reachable(host, &newest.metadata.snapshot_list(), Missing::Error).await {
+            Ok(mut used) => {
+                used.extend(known.into_iter().flatten());
+                return Ok((used, listed));
+            }
+            // Another run expired those snapshots meanwhile: a newer version doesn't have them.
+            Err(WriteError::NotFound(_)) if newest.version > last => last = newest.version,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Lists `files`, if any, for the first run after `delete_after_ms` to delete.
+async fn leave<H: Host>(host: &H, table: &TableState, delete_after_ms: i64, files: &[String]) -> WriteResult<()> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    let list = ExpiredFiles { delete_after_ms, files: files.to_vec() };
+    let uri = expired_files_uri(&table.location, delete_after_ms, uuid_v4(host));
+    Ok(host.put(&uri, list.to_json()?).await?)
+}
+
+/// The lists of files earlier expiries left for running queries ([`ExpiredFiles`]) whose time has
+/// come. Asked for before [`in_use`], so the answer is newer than every list.
+async fn waiting_lists<H: Host>(host: &H, table: &TableState) -> WriteResult<Vec<String>> {
+    let listed = host.list(&expired_files_prefix(&table.location)).await?.into_iter().map(|o| o.uri);
+    Ok(due_lists(listed, host.now_ms()))
+}
+
+/// Deletes the files on `lists` and the lists, except the files `in_use`: a writer with an outdated
+/// version can have listed some.
+async fn delete_waiting<H: Host>(
+    host: &H,
+    lists: Vec<String>,
+    in_use: &HashSet<String>,
+    report: &mut MaintainReport,
+) -> WriteResult<()> {
+    for uri in lists {
+        // Another run took it.
+        let Some(bytes) = host.get(&uri).await? else { continue };
+        let (doomed, kept) = unused(ExpiredFiles::from_json(&bytes)?.files, in_use);
+        host.delete(&doomed).await?;
+        // Last: a run cut short leaves the list for the next one.
+        host.delete(&[uri]).await?;
+        report.objects_deleted += doomed.len();
+        report.objects_kept += kept;
+    }
+    Ok(())
 }
 
 /// Every object (manifest lists, manifests, data files, last-value indexes) `snapshots` use.
@@ -545,12 +683,4 @@ async fn reachable<H: Host>(host: &H, snapshots: &[SnapshotRef], missing: Missin
         }
     }
     Ok(out)
-}
-
-/// Deletes the metadata files older than the metadata log ([`pruned_metadata`]).
-async fn prune_metadata_files<H: Host>(host: &H, table: &TableState) -> WriteResult<usize> {
-    let listed = host.list(&metadata_prefix(&table.location)).await?.into_iter().map(|o| o.uri);
-    let doomed = pruned_metadata(listed, table.version, table.metadata.metadata_log_len());
-    host.delete(&doomed).await?;
-    Ok(doomed.len())
 }

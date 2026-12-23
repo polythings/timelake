@@ -66,11 +66,20 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   of readings once. All four, hourly for 1,000 tags over 30 days: 3.5 → 2.1 s.
 - TypeScript client: `table.info()` has the table's `ingestTimeColumn` and `retention` (`90d`), as the CLI and Python
   give them.
+- Setting `expired-file-retention` (1 hour by default, `off` to delete at once): how long files stay after the last
+  snapshot using them was replaced. `maintain` reports the files that wait as `objects_waiting`.
 - `timelake create --schema` takes every Iceberg primitive type by name, such as `long`, `decimal(10,2)`,
   `timestamptz_ns` and `uuid`, besides the SQL spellings it took (`bigint`, `text`, `bool`).
 
 ### Fixed
 
+- With many commits a minute, snapshots beyond `max-snapshots` expired within minutes and their files were deleted at
+  once, so a query still running on one failed with missing files. Files now stay for `expired-file-retention` after
+  they were replaced; storage holds up to an hour more of replaced files by default.
+- Expiry by a writer whose version of the table was outdated could delete files the table still uses. A run that
+  expires snapshots now starts from the newest version listed, checks again what that version uses right before it
+  deletes, and reports what it kept for that reason as `objects_kept`. If it can't tell, it deletes nothing. At least
+  the 20 metadata files before the current one stay, whatever `write.metadata.previous-versions-max` says. (#256)
 - A commit from JavaScript by a writer whose clock is behind the table's last update is dated at that update, so the
   snapshot log stays in time order; iceberg-rust refused to load such a table.
 - A table with the property `read-dedup = false` was still answered from its rollups, which count each reading once,

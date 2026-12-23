@@ -265,6 +265,18 @@
   },
   {
     "default": {
+      "value": "1h"
+    },
+    "description": "How long files that only expired snapshots used are kept, counted from when the last of those snapshots stopped being the current one. Set it above the longest query: one that started on such a snapshot still reads its files. `off` deletes them as soon as the snapshots expire.",
+    "kind": "duration or off",
+    "levels": ["table"],
+    "name": "expired-file-retention",
+    "property": "timelake.expired-file-retention",
+    "since": "0.8.0",
+    "sql": "timelake.expired_file_retention"
+  },
+  {
+    "default": {
       "value": "arrow"
     },
     "description": "Format of the head object (`metadata/timelake-head`): `arrow`, `json`, a registered codec, or `none` for no head.",
