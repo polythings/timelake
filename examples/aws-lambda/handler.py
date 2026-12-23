@@ -31,7 +31,8 @@ Reject = dict[str, str]
 
 
 # Open the lake again in every call, don't keep it while the function is warm. A lake kept through a pause can take its
-# old version of a table for the newest one (Timelake 0.7 and older), and what it then appends is lost.
+# old version of a table for the newest one, and what it then appends is lost (Timelake 0.7 and older). This makes that
+# unlikely, not impossible: https://github.com/polythings/timelake/issues/256
 def lake() -> timelake.Lake:
     """The lake at ``TIMELAKE_WAREHOUSE``."""
     return timelake.Lake(os.environ["TIMELAKE_WAREHOUSE"])

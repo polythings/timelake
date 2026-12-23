@@ -56,10 +56,12 @@ All forms share a single config file (`inputs → processors → rules → outpu
 
 ### Today: the quick start's Lambda handler
 Until the library exists, [`examples/aws-lambda`](../examples/aws-lambda) is the Lambda form: one file that loads
-readings from Kinesis, SQS, and S3 with `Table.append` and the event's own batch id, so a batch that comes again loads
-nothing twice. What it can't read goes to `rejected/` in the lake bucket with the reason, before the rest commits, and
-never fails the batch. Its tests run offline on recorded events; `bench/e2e/kinesis.py` runs it on AWS and checks every
-row ([spec 44](0044-timebench.md)).
+readings from Kinesis, SQS, and S3 with `Table.append` and the event's own batch id, so a batch that comes again while
+its id is remembered loads nothing twice. Until [#256](https://github.com/polythings/timelake/issues/256) is fixed,
+several functions on one table can lose rows: opening the lake in every call makes that unlikely, not impossible. What
+it can't read goes to `rejected/` in the lake bucket with the reason, before the rest commits, and never fails the
+batch. Its tests run offline on recorded events; `bench/e2e/kinesis.py` runs it on AWS and checks every row ([spec
+44](0044-timebench.md)).
 
 ### Scaling
 - Horizontal.
@@ -83,4 +85,5 @@ row ([spec 44](0044-timebench.md)).
 - 2026-10-11: D11 accepted (SPEC.md §13)
 - 2026-10-19: moved from SPEC.md into its own spec.
 - 2026-10-19: was spec 35; specs regrouped one per feature, with milestones on the roadmap.
-- 2026-12-23: the quick start's Lambda handler is a tested file, checked end to end on AWS.
+- 2026-12-23: the quick start's Lambda handler is a tested file. The end-to-end run on AWS found #256: an idle
+  function's commits were lost.

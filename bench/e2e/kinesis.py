@@ -24,6 +24,7 @@ import sys
 import tempfile
 import time
 import urllib.request
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -206,17 +207,21 @@ class Cloud:
                     time.sleep(3)
 
 
-def send(cloud: Cloud, plan: Plan) -> dict[str, float]:
-    """Sends the plan at one batch a second; returns what it sent and how far it fell behind."""
+def send(cloud: Cloud, plan: Plan) -> tuple[dict[str, float], dict[str, str]]:
+    """Sends the plan at one batch a second; returns what it sent and how far it fell behind, and each key's shard."""
     kinesis = cloud.client("kinesis")
     stream = cloud.outputs["Stream"]
     sent = {"records": 0, "readings": 0, "bytes": 0, "put_units": 0, "producer_retries": 0, "behind_s": 0.0}
+    shards: dict[str, str] = {}
 
     def put(records: list[Record]) -> int:
         """Puts records, again for the ones the stream refused; returns how many it refused."""
         entries, refused = [{"Data": r.data, "PartitionKey": r.key} for r in records], 0
         while entries:
             answer = kinesis.put_records(StreamName=stream, Records=entries)["Records"]
+            for entry, a in zip(entries, answer, strict=True):
+                if "ShardId" in a:
+                    shards[str(entry["PartitionKey"])] = a["ShardId"]
             entries = [e for e, a in zip(entries, answer, strict=True) if "ErrorCode" in a]
             refused += len(entries)
             if entries:
@@ -234,7 +239,7 @@ def send(cloud: Cloud, plan: Plan) -> dict[str, float]:
             sent["bytes"] += sum(len(r.data) for r in batch)
             sent["put_units"] += sum(-(-len(r.data) // PUT_UNIT) for r in batch)
             sent["behind_s"] = max(sent["behind_s"], round(time.time() - plan.start - second, 2))
-    return sent
+    return sent, shards
 
 
 def drain(cloud: Cloud, plan: Plan, timeout: float = 600) -> bool:
@@ -267,7 +272,7 @@ def calls(cloud: Cloud, since: float) -> dict[str, Any]:
         for event in page["events"]:
             line = event["message"].strip()
             if line.startswith('{"batch"'):
-                appends.append(json.loads(line))
+                appends.append({**json.loads(line), "copy": event["logStreamName"][-6:]})
             elif line.startswith("INIT_REPORT"):  # only an init that failed, or ran into Lambda's limit of 10 s
                 inits.append(line)
             elif line.startswith("REPORT"):
@@ -295,11 +300,24 @@ def calls(cloud: Cloud, since: float) -> dict[str, Any]:
             str(n): sum(a["attempts"] == n for a in committed) for n in sorted({a["attempts"] for a in committed})
         },
         "duplicate_batches_skipped": len(appends) - len(committed),
+        "copies": by_copy(committed),
+        "versions_twice": len(committed) - len({a["version"] for a in committed}),
         "maintenance_errors": [a["maintenance_error"] for a in appends if "maintenance_error" in a][:5],
         "injected_failures": injected,
         "other_errors": len(errors),
         "first_errors": errors[:5],
     }
+
+
+def by_copy(commits: list[dict[str, Any]]) -> dict[str, dict[str, int]]:
+    """What each copy of the function says it committed, and between which table versions."""
+    copies: dict[str, dict[str, int]] = {}
+    for c in commits:
+        copy = copies.setdefault(c["copy"], {"commits": 0, "rows": 0, "first_version": c["version"]})
+        copy["commits"] += 1
+        copy["rows"] += c["rows"]
+        copy["last_version"] = c["version"]
+    return copies
 
 
 def percentiles(values: Sequence[float] | np.ndarray) -> dict[str, float]:
@@ -350,10 +368,13 @@ def settled_s3_requests(cloud: Cloud, since: float, timeout: float = 900) -> dic
     return last
 
 
-def verify(cloud: Cloud, plan: Plan) -> dict[str, Any]:
-    """Compares the table with the plan, and measures how long readings took to be appended."""
+def verify(cloud: Cloud, plan: Plan, shards: dict[str, str]) -> dict[str, Any]:
+    """Compares the table with the plan, shard by shard, and measures how long readings took to be appended."""
     columns = "device_id, time, temp, humidity"
     checked = plan.check(cloud.lake().sql(f"SELECT {columns} FROM {TABLE}"))
+    missing: Counter[str] = Counter()
+    for key, rows in checked.pop("missing_by_key").items():
+        missing[shards[key]] += rows
     lag = "CAST(to_unixtime(_ingest_ts) - to_unixtime(time) AS DOUBLE)"
     lags = cloud.lake().sql(f"SELECT {lag} AS s, to_unixtime(time) AS sent FROM {TABLE}")
     seconds = lags["s"].to_numpy()
@@ -363,6 +384,7 @@ def verify(cloud: Cloud, plan: Plan) -> dict[str, Any]:
     info = cloud.lake().table(TABLE).info()
     return {
         **checked,
+        "missing_by_shard": dict(sorted(missing.items())),
         "stored_before_dedup": stored,
         "unreadable_sent": len(plan.bad),
         "unreadable_kept": len(junk["ids"]),
@@ -401,14 +423,16 @@ def newest_release() -> str:
 def passed(check: dict[str, Any], log: dict[str, Any], *, failures: bool) -> bool:
     """Whether every reading is in the table exactly once, unchanged, and all else was kept.
 
-    With ``failures``, batches must also have come again after their commit and been skipped: a run in which none did
-    says nothing about redelivery.
+    No two copies of the function may say they made the same version of the table: the rows of one of them are lost,
+    even if a batch that came again hides it. With ``failures``, batches must also have come again after their commit
+    and been skipped: a run in which none did says nothing about redelivery.
     """
     wrong = ("missing", "more_than_once", "not_sent", "wrong_values", "batches_given_up")
     return (
         not any(check[k] for k in wrong)
         and check["unreadable_kept"] == check["unreadable_sent"]
         and not log["other_errors"]
+        and not log["versions_twice"]
         and (not failures or (log["injected_failures"] > 0 and log["duplicate_batches_skipped"] > 0))
     )
 
@@ -427,11 +451,11 @@ def run(args: argparse.Namespace) -> bool:
         cloud.deploy(**settings, ImageUri=image, FailEvery=args.fail_every)
         plan = Plan(int(time.time()) + 5, args.devices, args.minutes * 60)
         started = time.time()
-        sent = send(cloud, plan)
+        sent, shards = send(cloud, plan)
         print("sent", json.dumps(sent), flush=True)
         drained = drain(cloud, plan)
         hours = (time.time() - started) / 3600
-        check = verify(cloud, plan)
+        check = verify(cloud, plan, shards)
         time.sleep(30)  # the last calls' log lines
         log = calls(cloud, started)
         s3 = settled_s3_requests(cloud, started)

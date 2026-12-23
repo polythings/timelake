@@ -1,5 +1,5 @@
 {
-  "note": "No call failed after its commit (injected_failures 0), so this run says nothing about redelivered batches. cold_starts is wrong: four inits ran into Lambda's limit of 10 s, which the script didn't count yet.",
+  "note": "No call failed after its commit (injected_failures 0), so this run says nothing about redelivered batches. It was too short to meet #256: with 37 commits, no function copy held a version whose successor was already deleted. cold_starts is wrong: four inits ran into Lambda's limit of 10 s, which the script didn't count yet.",
   "started": "2026-12-23T19:36:18+00:00",
   "timelake": "PyPI 0.7.0",
   "commit": "1b42b375c5500940a2d9d38df2b558a512836e6c",

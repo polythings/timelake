@@ -9,7 +9,7 @@ import gzip
 import json
 import random
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pyarrow as pa
@@ -90,8 +90,11 @@ class Plan:
         self.bad.append(name)
         return Record(f"gateway-{gateway}", kinds[len(self.bad) % len(kinds)])
 
-    def check(self, table: pa.Table) -> dict[str, int]:
-        """Compares a table's ``device_id``, ``time``, ``temp``, ``humidity`` with the plan, row by row."""
+    def check(self, table: pa.Table) -> dict[str, Any]:
+        """Compares a table's ``device_id``, ``time``, ``temp``, ``humidity`` with the plan, row by row.
+
+        ``missing_by_key`` counts what is missing by the partition key it was sent under.
+        """
         device = np.array([int(d[1:]) for d in table["device_id"].to_pylist()], dtype=np.int64)
         second = table["time"].cast(pa.int64()).to_numpy() // 1_000_000 - self.start
         known = (device < self.devices) & (second >= 0) & (second < self.seconds)
@@ -99,10 +102,13 @@ class Plan:
         right = np.isclose(table["temp"].to_numpy(), temp(device, second)) & (
             table["humidity"].to_numpy() == humidity(device, second)
         )
+        missing = (times_seen == 0).reshape(self.devices, self.seconds).sum(axis=1)
+        gateways = np.add.reduceat(missing, np.arange(0, self.devices, GATEWAY_DEVICES))
         return {
             "expected": self.rows,
             "rows": table.num_rows,
-            "missing": int((times_seen == 0).sum()),
+            "missing": int(missing.sum()),
+            "missing_by_key": {f"gateway-{i * GATEWAY_DEVICES}": int(n) for i, n in enumerate(gateways) if n},
             "more_than_once": int((times_seen > 1).sum()),
             "not_sent": int((~known).sum()),
             "wrong_values": int((known & ~right).sum()),
