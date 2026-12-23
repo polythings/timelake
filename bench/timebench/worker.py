@@ -17,7 +17,7 @@ import time
 from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict
 
 from timebench.config import BenchConfig
-from timebench.systems import systems
+from timebench.systems import Cached, systems
 from timebench.targets import Place, Target, Tuning
 
 if TYPE_CHECKING:
@@ -38,8 +38,8 @@ class Job(TypedDict):
     """Repeat runs after the first run (single queries)."""
     count: NotRequired[bool]
     """Whether to count the query's requests (default: yes, where the proxy counts the system's traffic)."""
-    mode: NotRequired[Literal["client"]]
-    """A dashboard client instead of a single query."""
+    mode: NotRequired[Literal["client", "reads"]]
+    """A dashboard client, or a stream of reads (``reads.py``), instead of a single query."""
     queries: NotRequired[list[dict[str, str]]]
     """A client's queries (``name``, ``sql``)."""
     seconds: NotRequired[float]
@@ -57,6 +57,20 @@ class ClientResult(TypedDict):
     errors: list[str]
     finished: int
     """Queries that finished within the seconds (the last one may run past them)."""
+
+
+class ReadResult(TypedDict):
+    """What one read of a stream measured."""
+
+    name: str
+    seconds: float
+    """The first read's include opening the reader."""
+    rows: int
+    sums: list[float | None] | None
+    requests: NotRequired[int]
+    bytes: NotRequired[int]
+    cache: NotRequired[tuple[int, int, int]]
+    """Blocks the reader's cache had in memory, had on disk, and fetched."""
 
 
 def job_for(system: System, reader: str) -> Job:
@@ -167,11 +181,48 @@ def client(job: Job, config: BenchConfig) -> ClientResult:
     return {"setup_s": setup_s, "latencies": latencies, "errors": errors, "finished": finished}
 
 
+def reads(job: Job, queries: list[dict[str, str]], config: BenchConfig) -> list[ReadResult]:
+    """A stream of reads, one after the other through one reader."""
+    place = place_of(job, config)
+    system = systems()[job["system"]]
+    counted = system.on_s3(place.target)
+    out: list[ReadResult] = []
+    before = config.proxy.stats() if counted else None
+    start = time.perf_counter()
+    run = system.open_reader(job["reader"], place, place.load_state())
+    used = (0, 0, 0)
+    for query in queries:
+        result = run(query["sql"])
+        read: ReadResult = {
+            "name": query["name"],
+            "seconds": time.perf_counter() - start,
+            "rows": result.rows,
+            "sums": result.sums,
+        }
+        if before:
+            after = config.proxy.stats()
+            read["requests"] = after["requests"] - before["requests"]
+            read["bytes"] = after["bytes"] - before["bytes"]
+            before = after
+        if isinstance(run, Cached) and (now := run.cache_blocks()):
+            read["cache"] = (now[0] - used[0], now[1] - used[1], now[2] - used[2])
+            used = now
+        out.append(read)
+        start = time.perf_counter()
+    return out
+
+
 def main() -> None:
     """Runs one job and prints its measurements as one JSON line."""
     job: Job = json.loads(sys.argv[1])
     config = BenchConfig.from_env()
-    out = client(job, config) if job.get("mode") == "client" else single(job, sys.stdin.read(), config)
+    match job.get("mode"):
+        case "client":
+            out: object = client(job, config)
+        case "reads":
+            out = reads(job, json.load(sys.stdin), config)
+        case None:
+            out = single(job, sys.stdin.read(), config)
     print(json.dumps(out))
 
 

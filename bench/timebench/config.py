@@ -10,8 +10,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from timebench import DATA
-from timebench.s3 import PROXY, S3Endpoint
+from timebench import BENCH, DATA
+from timebench.s3 import PROXY, SETUP_PROXY, S3Endpoint
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -25,6 +25,8 @@ LAKES_ENV = "BENCH_LAKES"
 MACHINE_ENV = "BENCH_MACHINE"
 SERVERS_ENV = "BENCH_SERVERS"
 PROXY_ENV = "TIMEBENCH_PROXY"
+PROXY_ADMIN_ENV = "TIMEBENCH_PROXY_ADMIN"
+SETUP_ENV = "TIMEBENCH_S3_SETUP"
 TIMESCALEDB_ENV = "BENCH_TIMESCALEDB_DSN"
 CLICKHOUSE_ENV = "BENCH_CLICKHOUSE_URL"
 QUESTDB_HTTP_ENV = "BENCH_QUESTDB_HTTP"
@@ -34,6 +36,7 @@ INFLUXDB_DEFAULTS_ENV = "BENCH_INFLUXDB_DEFAULTS_URL"
 AWS_REGION_ENV = "AWS_REGION"
 TABLE_BUCKET_ENV = "BENCH_TABLE_BUCKET_ARN"
 S3TABLES_WAIT_ENV = "BENCH_S3TABLES_WAIT_S"
+TIMELAKE_CLI_ENV = "BENCH_TIMELAKE_CLI"
 TIMELAKE_OPTIONS_ENV = "TIMEBENCH_TIMELAKE_OPTIONS"
 TIMELAKE_SETTINGS_ENV = "TIMEBENCH_TIMELAKE_SETTINGS"
 
@@ -53,6 +56,8 @@ class BenchConfig:
     """``infra/servers.sh``: when set, each database server runs only while its system does."""
     proxy: S3Endpoint = PROXY
     """The counting proxy S3 readers and writers go through (probes use its uncounted listener)."""
+    setup: S3Endpoint = SETUP_PROXY
+    """Where emptying and listing the tables' folder goes, uncounted."""
     timescaledb_dsn: str = ""
     """A TimescaleDB server used only for benchmarks; empty: none."""
     clickhouse_url: str = "http://default:bench@localhost:58123"
@@ -69,6 +74,8 @@ class BenchConfig:
     """The S3 Tables table bucket (AWS targets)."""
     s3tables_wait_s: int = 6 * 3600
     """How long S3 Tables maintenance waits for its managed compaction."""
+    timelake_cli: Path = BENCH.parent / "target" / "release" / "timelake"
+    """The CLI the ``timelake`` reader runs (``cargo build --release -p timelake-cli``)."""
     timelake_options: Mapping[str, str] = field(default_factory=dict)
     """Extra storage options for Timelake's readers, for comparing settings such as ``timelake_cache=off``."""
     timelake_settings: Mapping[str, str] = field(default_factory=dict)
@@ -83,7 +90,10 @@ class BenchConfig:
             lakes=Path(env.get(LAKES_ENV) or default.lakes),
             machine=env.get(MACHINE_ENV, ""),
             servers=Path(env[SERVERS_ENV]) if env.get(SERVERS_ENV) else None,
-            proxy=S3Endpoint(env.get(PROXY_ENV) or default.proxy.address, admin=default.proxy.admin),
+            proxy=S3Endpoint(
+                env.get(PROXY_ENV) or default.proxy.address, admin=env.get(PROXY_ADMIN_ENV) or default.proxy.admin
+            ),
+            setup=S3Endpoint(env.get(SETUP_ENV) or default.setup.address),
             timescaledb_dsn=env.get(TIMESCALEDB_ENV, ""),
             clickhouse_url=env.get(CLICKHOUSE_ENV) or default.clickhouse_url,
             questdb_http=env.get(QUESTDB_HTTP_ENV) or default.questdb_http,
@@ -93,6 +103,7 @@ class BenchConfig:
             aws_region=env.get(AWS_REGION_ENV, ""),
             table_bucket_arn=env.get(TABLE_BUCKET_ENV, ""),
             s3tables_wait_s=int(env.get(S3TABLES_WAIT_ENV) or default.s3tables_wait_s),
+            timelake_cli=Path(env.get(TIMELAKE_CLI_ENV) or default.timelake_cli),
             timelake_options=key_values(env.get(TIMELAKE_OPTIONS_ENV, "")),
             timelake_settings=key_values(env.get(TIMELAKE_SETTINGS_ENV, "")),
         )
@@ -104,6 +115,8 @@ class BenchConfig:
             MACHINE_ENV: self.machine,
             SERVERS_ENV: str(self.servers or ""),
             PROXY_ENV: self.proxy.address,
+            PROXY_ADMIN_ENV: self.proxy.admin or "",
+            SETUP_ENV: self.setup.address,
             TIMESCALEDB_ENV: self.timescaledb_dsn,
             CLICKHOUSE_ENV: self.clickhouse_url,
             QUESTDB_HTTP_ENV: self.questdb_http,
@@ -113,6 +126,7 @@ class BenchConfig:
             AWS_REGION_ENV: self.aws_region,
             TABLE_BUCKET_ENV: self.table_bucket_arn,
             S3TABLES_WAIT_ENV: str(self.s3tables_wait_s),
+            TIMELAKE_CLI_ENV: str(self.timelake_cli),
             TIMELAKE_OPTIONS_ENV: ",".join(f"{k}={v}" for k, v in self.timelake_options.items()),
             TIMELAKE_SETTINGS_ENV: ",".join(f"{k}={v}" for k, v in self.timelake_settings.items()),
         }

@@ -12,7 +12,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, ClassVar, LiteralString, TypedDict, cast
+from typing import TYPE_CHECKING, Any, ClassVar, LiteralString, Protocol, TypedDict, cast, runtime_checkable
 
 import pyarrow as pa
 
@@ -52,6 +52,14 @@ class Result:
 
 Runner = Callable[[str], Result]
 """Runs one query, fully materializing the result."""
+
+
+@runtime_checkable
+class Cached(Protocol):
+    """A ``Runner`` that knows what its cache did."""
+
+    def cache_blocks(self) -> tuple[int, int, int] | None:
+        """Blocks it had in memory, had on disk, and fetched since it was opened; None with the cache off."""
 
 
 def arrow_result(table: pa.Table) -> Result:

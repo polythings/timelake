@@ -5,6 +5,7 @@ uv run timebench run tsbs-iot --scale small --systems timelake,iceberg
 uv run timebench run tsbs-iot --target s3 --ttfb-ms 20        # local RustFS behind tools/s3proxy
 uv run timebench run tsbs-iot --pace 1 --live-interval 15 --concurrency 1,4,16   # probes during ingest; dashboards
 uv run timebench profile weekly                                # bench/profiles/weekly.toml
+uv run timebench reads iiot --systems timelake,iceberg          # a stream of small reads, on the tables of a run
 uv run timebench report latest
 uv run timebench history --workload tsbs-iot
 """
@@ -22,12 +23,12 @@ import tomllib
 
 from timebench import BENCH, RUNS
 from timebench.config import BenchConfig, ConfigError
-from timebench.harness import REFERENCE, RunSpec, run
+from timebench.harness import REFERENCE, RunSpec, run, set_proxy
 from timebench.queries import SITE_SUITES, described_queries, site_sql
 from timebench.report import Run, history, markdown, runs
 from timebench.results import MAINTAINED
 from timebench.systems import systems
-from timebench.targets import Target, Tuning
+from timebench.targets import Place, Target, Tuning
 from timebench.workloads import Workload, workloads
 
 PROFILES = BENCH / "profiles"
@@ -155,6 +156,22 @@ def cmd_profile(args: argparse.Namespace, config: BenchConfig) -> None:
             print(f"PROFILE ENTRY FAILED {failed}: {type(e).__name__}: {e}", flush=True)
 
 
+def cmd_reads(args: argparse.Namespace, config: BenchConfig) -> None:
+    """A stream of small reads on the tables an earlier run left (``timebench.reads``)."""
+    from timebench import reads
+
+    target = Target(args.target)
+    if target.s3:
+        set_proxy(config.proxy, "ttfb", f"ms={args.ttfb_ms}")
+        set_proxy(config.proxy, "mibps", f"v={args.mibps}")
+    mix = {k: float(v) for k, _, v in (kind.partition("=") for kind in split(args.mix) or [])}
+    stream = reads.Stream(args.reads, args.fresh, mix or reads.MIX, args.zipf, args.seed)
+    workload = make_workload(args.workload, args.scale, parse_params(args.param))
+    places = [Place(target, workload.dataset, s, args.tuning, config=config) for s in args.systems.split(",")]
+    path = reads.run(workload, places, stream)
+    print(f"{path}\n\n{reads.table(path)}")
+
+
 def cmd_report(args: argparse.Namespace, _: BenchConfig) -> None:
     """Prints one run as Markdown."""
     if args.run == "latest":
@@ -201,6 +218,25 @@ def cmd_queries(args: argparse.Namespace, _: BenchConfig) -> None:
             sys.exit(f"{path} is out of date: uv run timebench queries --site {path}")
         return
     path.write_text(text)
+
+
+def add_reads(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    """The ``reads`` command's options."""
+    r = commands.add_parser("reads", help="a stream of small reads on the tables a run left")
+    r.add_argument("workload")
+    r.add_argument("--scale", help="default: the workload's default scale")
+    r.add_argument("--param", action="append", default=[], help="workload parameter key=value, as the run had them")
+    r.add_argument("--systems", default="timelake,iceberg", help="comma-separated; each with its own reader")
+    r.add_argument("--target", default="local", help="local, s3 (RustFS via the proxy), or an AWS target name")
+    r.add_argument("--tuning", type=Tuning, default=Tuning.TUNED, choices=list(Tuning), help="which tables")
+    r.add_argument("--reads", type=int, default=1000, help="reads in one process that keeps its reader open")
+    r.add_argument("--fresh", type=int, default=100, help="reads that get a new process each; 0 = none")
+    r.add_argument("--mix", help="share of each kind, e.g. latest=85,latest-all=5,hour=9,range=1 (the default)")
+    r.add_argument("--zipf", type=float, default=1.1, help="how skewed the choice of series is; 0 = all alike")
+    r.add_argument("--seed", type=int, default=1, help="of the stream; the same seed gives the same reads")
+    r.add_argument("--ttfb-ms", type=int, default=0, help="latency the proxy adds per request (local object stores)")
+    r.add_argument("--mibps", type=int, default=0, help="throughput cap per response the proxy applies, 0 for none")
+    r.set_defaults(func=cmd_reads)
 
 
 def main() -> None:
@@ -286,6 +322,8 @@ def main() -> None:
     pr.add_argument("name")
     pr.add_argument("--target", help="only the entries with this target")
     pr.set_defaults(func=cmd_profile)
+
+    add_reads(commands)
 
     rep = commands.add_parser("report", help="one run as Markdown")
     rep.add_argument("run", help="a run id, or latest")
