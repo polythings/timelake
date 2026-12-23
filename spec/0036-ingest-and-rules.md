@@ -54,6 +54,8 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
   every commit attempt, and forgotten when the snapshot expires (#48). So each batch with an id is an append of its own;
   batches without one share an append under a new id, which makes the pipeline's own retries safe. A batch sent again
   while the first is still in the pipeline shares its receipt.
+  Measured on local S3 with 20 ms per request (2026-12-23): 50 batches of 1,000 records in one flush took 481 requests
+  with ids and 27 without, setup included, so about nine requests per batch with an id.
 - **One interface for that check** (`destination.rs`): an append of several batches answers *written*, *all known* or
   *some known*, and in the last case the flush is sent again without the known ones. When the engine takes several ids
   per commit and keeps them beyond snapshot expiry, only this file changes.
