@@ -67,10 +67,11 @@ pub(crate) struct Held {
 }
 
 impl Held {
-    /// Waits until the request is at the store.
+    /// Waits until the request is at the store. Panics if it doesn't come.
     pub(crate) async fn arrived(&mut self) {
         if let Some(arrived) = self.arrived.take() {
-            arrived.await.expect("the store keeps the gate until a request comes");
+            let arrived = tokio::time::timeout(Duration::from_secs(60), arrived).await;
+            arrived.expect("the request comes").expect("the store keeps the gate until then");
         }
     }
 

@@ -203,7 +203,7 @@ class Table:
         """
 
     def refresh(self) -> None:
-        """Reloads the latest committed version."""
+        """Reloads the latest committed version; of the new table, if this one was dropped and created again."""
 
     def info(self) -> TableInfo:
         """Contract, size and layout of the current version: the fields of ``timelake info --json``."""
