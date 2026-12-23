@@ -25,9 +25,12 @@ class ProxyStats(TypedDict, total=False):
 
     requests: int
     bytes: int
+    """Of responses."""
+    uploaded: int
+    """Bytes of requests (locally with their headers)."""
     ttfb_ms: int
     kinds: dict[str, int]
-    """Requests by kind (GET, HEAD, LIST, PUT, ...); AWS mode only."""
+    """Requests by kind (GET, HEAD, LIST, PUT, ...)."""
 
 
 @dataclass(frozen=True)
@@ -126,6 +129,7 @@ class S3Endpoint:
             region=self.region,
             endpoint_override=self.url,
             scheme="http",
+            request_timeout=60,  # its default, 3 s, is too short for a busy local store
         )
 
     def stats(self) -> ProxyStats:
