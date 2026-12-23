@@ -459,12 +459,12 @@
     "slug": "0036-ingest-and-rules",
     "title": "Ingestion and rules",
     "area": "Services",
-    "status": "planned",
-    "updated": "2026-10-11",
-    "versions": [],
+    "status": "in-progress",
+    "updated": "2026-12-23",
+    "versions": ["unreleased"],
     "summary": "A library-first pipeline for ingestion with in-stream rules (thresholds, flatlines, heartbeats, anomalies), deployable embedded, on Lambda, as a container or at the edge, writing alarms to an events table and real-time sinks.",
-    "related": [14, 37, 42],
-    "issues": [109, 110],
+    "related": [2, 11, 14, 37, 42],
+    "issues": [48, 54, 109, 110, 256],
     "milestones": ["fresh-data", "technical-preview"]
   },
   {
