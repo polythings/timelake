@@ -1,6 +1,8 @@
 //! Lakes written by every release (`fixtures/upgrade/<version>`, made by `scripts/upgrade_fixture.py`): today's engine
 //! answers from them what `expect.json` says, before and after `upgrade`, and refuses a table of a newer format.
 
+#![expect(clippy::unwrap_used, reason = "test code")]
+
 pub mod common;
 
 use std::collections::HashMap;
