@@ -12,6 +12,11 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 - `timelake duckdb <table>` also prints the query that names the current metadata file, which saves DuckDB the three
   requests for the newest version that a query over the table's directory starts with.
+- Creating a table tests that the object store refuses to overwrite an object when a conditional write says it must not
+  exist, and fails with "does not support conditional writes" if it doesn't: on such a store, two writers could commit
+  the same version. The test runs once per opened lake, on the first table it creates, and costs two PUTs and a DELETE
+  of an object of its own, `<namespace>/<id>.probe`. So credentials limited to a table's own prefix can no longer create
+  it: allow writes to the namespace's prefix, or skip the test with `timelake_conditional_write_check=off`.
 - Benchmarks: runs report write amplification, files per partition, and requests, uploads, and dollars per GB of rows
   appended. The industrial workload can let a share of its rows arrive late (`--param late=20:6`).
 - `timelake-ingest`, a Rust library for programs that receive records ([docs](https://timelake.dev/docs/ingestion)): a
