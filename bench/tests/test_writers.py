@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 import pytest
@@ -10,13 +11,13 @@ import timelake
 from timebench import writers
 from timebench.config import BenchConfig
 from timebench.results import read_jsonl
-from timebench.targets import Target
-from timebench.writers import SCHEMA, Appends, Case, check
+from timebench.targets import Place, Target
+from timebench.writers import SCHEMA, Appends, Case, check, run_case
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-CASE = Case(writers=2, pace=0, seconds=0.5, rows=100, series=5, redeliver=0.5)
+CASE = Case(writers=2, pace=0, seconds=0.5, rows=100, series=5, redeliver=1)
 
 
 def test_writers_append_every_row_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -30,6 +31,13 @@ def test_writers_append_every_row_once(tmp_path: Path, monkeypatch: pytest.Monke
     assert case["redelivered"] > 0
     assert case["unrecognized"] == 0
     assert "requests" not in case
+
+
+def test_a_writer_that_waited_while_another_committed_loses_nothing(tmp_path: Path) -> None:
+    """150 commits: more than the metadata files that expiry keeps (#256)."""
+    place = Place(Target("local"), "idle", "timelake", config=BenchConfig(lakes=tmp_path))
+    case = run_case(place, "bench.idle", replace(CASE, idle=150))
+    assert case["ok"], case
 
 
 @pytest.fixture
@@ -54,11 +62,19 @@ def test_the_check_passes_a_complete_table(lake: timelake.Lake) -> None:
         "rows_missing": 0,
         "rows_twice": 0,
         "rows_wrong": 0,
+        "missing_by_writer": {},
+        "versions_twice": 0,
     }
 
 
 def test_the_check_finds_lost_doubled_and_unexpected_rows(lake: timelake.Lake) -> None:
-    assert check(lake, "bench.t", CASE, done(3, 2))["rows_missing"] == 100
+    lost = check(lake, "bench.t", CASE, done(3, 2))
+    assert (lost["rows_missing"], lost["missing_by_writer"]) == (100, {"w0": 100})
     assert check(lake, "bench.t", CASE, done(2, 1))["rows_wrong"] == 100
     lake.table("bench.t").append(CASE.batch(1, 1))
     assert check(lake, "bench.t", CASE, done(2, 2))["rows_twice"] == 100
+
+
+def test_the_check_finds_a_version_two_writers_say_they_made(lake: timelake.Lake) -> None:
+    writers_versions = [Appends(0, batches=2, versions=[2, 3]), Appends(1, batches=2, versions=[3, 4])]
+    assert check(lake, "bench.t", CASE, writers_versions)["versions_twice"] == 1

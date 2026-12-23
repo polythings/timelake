@@ -136,9 +136,16 @@ closed loop (`--pace 0`: the next batch as soon as the last committed) or paced 
 by 30%). A fifth of the batches (`--redeliver`) are sent again under the same batch id. An append that gives up
 (`ConflictError`) is sent again, as an event source would. Each case is one line: commits per second, p50, p95, and
 maximum latency of a batch (its retries included), commit attempts, appends that gave up, redelivered batches that
-weren't recognized, rows compaction read for each row appended, and on S3 the requests by kind and bytes uploaded. Then
-every row is compared with what was sent; a case is `ok` only if each is there exactly once with its value, and the
-command fails otherwise.
+weren't recognized, rows compaction read for each row appended, and on S3 the requests by kind and bytes uploaded.
+
+One more case has two writers, of which one waits after its first batch until the other has committed 150 times
+(`--idle`; 0 leaves the case out). By then, maintenance has deleted the metadata files of the version the first one
+holds. Timelake 0.7 and older lose what it appends from there on
+([#256](https://github.com/polythings/timelake/issues/256)).
+
+After each case, a new lake reads every row, which is compared with what was sent. A case is `ok` only if each row is
+there exactly once with its value (`missing_by_writer` says whose aren't), no two appends report the same table version,
+and a lake opened before the case sees the same rows. The command fails otherwise.
 
 `TIMEBENCH_PROXY`, `TIMEBENCH_PROXY_ADMIN`, and `TIMEBENCH_S3_SETUP` (the store itself) give other addresses than
 `localhost:59100`, `localhost:59101`, and `localhost:59000`, so that runs can share a machine.

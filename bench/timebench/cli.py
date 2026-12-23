@@ -169,6 +169,8 @@ def cmd_writers(args: argparse.Namespace, config: BenchConfig) -> None:
         for pace in args.pace.split(",")
         for n in args.writers.split(",")
     ]
+    if args.idle:
+        cases.append(writers.Case(2, 0, args.seconds, args.rows, args.series, args.redeliver, args.idle))
     path = writers.run(target, cases, config, args.ttfb_ms, args.label)
     print(path)
     if failed := [r for r in read_jsonl(path) if r["kind"] == "writers" and not r["ok"]]:
@@ -233,6 +235,9 @@ def add_writers(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -
     w.add_argument("--rows", type=int, default=5000, help="rows per batch")
     w.add_argument("--series", type=int, default=50, help="series per writer")
     w.add_argument("--redeliver", type=float, default=0.2, help="share of batches appended a second time")
+    w.add_argument(
+        "--idle", type=int, default=150, help="commits one of two writers waits for in one more case; 0 = no such case"
+    )
     w.add_argument("--ttfb-ms", type=int, default=0, help="latency the proxy adds per request (local object stores)")
     w.add_argument("--label", default="", help="free text recorded with the run")
     w.set_defaults(func=cmd_writers)
