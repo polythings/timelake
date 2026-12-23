@@ -159,12 +159,12 @@ def test_a_share_of_rows_arrives_late(tmp_path: Path, delay: str) -> None:
 
 
 def test_late_rows_are_a_dataset_of_their_own() -> None:
-    late = Iiot("tiny", late_percent=20)
+    late = Iiot("tiny", late="20:6")
     assert late.dataset == "iiot-tiny-late-20pct-6h-uniform"
-    assert late.params()["late_percent"] == 20
+    assert late.params()["late"] == "20:6:uniform"
     assert Iiot("tiny").dataset == "iiot-tiny"
     with pytest.raises(ValueError, match="unknown delay"):
-        Iiot("tiny", late_percent=20, late_delay="normal")
+        Iiot("tiny", late="20:6:normal")
 
 
 def test_every_tenth_gateway_is_wired() -> None:

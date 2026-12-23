@@ -127,6 +127,7 @@ QuestDB, InfluxDB).
   - **Under load (2026-10-15):** fresh readers probe each system while it ingests (query latency under writes, and whether they see every finished commit); then 1, 4 and 16 dashboard clients query at once (queries per second, p50/p95/p99). On AWS, every record carries its cost at S3 list prices; machines are not priced yet.
   - **History:** every run is one file in `bench/results/runs/` with the commit, machine, versions and all measurements. The website charts it per target. Runs from before the harness (v0, Tiger Cloud) were converted.
   - `timebench run tsbs-iot --scale small` reproduces a run; `report` and `history` read them back.
+- **What ingest costs the store (2026-12-23):** a run reports write amplification (rows written to data files, merges included, per row appended), files per partition at the peak and at the end, and requests by kind, uploads, and dollars per GB of rows appended. The IIoT workload can let a share of its rows arrive late (`late=20:6`: 20%, up to 6 hours), with even or exponential delays; the weekly run has it as the variant `late`.
 - **Many writers on one table:** `timebench writers` runs N processes that append to one Timelake table at once (closed loop or paced), with a share of batches sent twice, and compares every row with what was sent. It reports commits per second, append latency (p50, p95, maximum), commit attempts, appends that gave up, compaction's share, and requests per commit. Results in `bench/results/writers/`.
 - **Weekly regression run (decided 2026-10-15):** `bench/profiles/weekly.toml` every Monday (and `iiot.toml`, industrial IoT, every Thursday, so each fits in a day: every system on local disk, then the lake systems on S3, since 2026-10-20) on one fixed instance in us-east-2 (c8gd.2xlarge, local NVMe), started by a GitHub Actions workflow through a role limited to that instance. The instance stops itself when done; an hourly job commits finished runs, so a run may take longer than a GitHub job. Same workloads, scales and pinned competitor versions each week, so changes in the history come from Timelake. CI runs no benchmark for its times.
 - **A gate on request and byte counts in CI (2026-12-23):** those counts don't depend on the machine, so they catch an extra metadata read or a lost pruning step on every push. The job streams 12 million IIoT rows (`iiot tiny`: 500 tags, 2 days, enough for every query to find rows) into Timelake on a local S3 server, runs the queries at every checkpoint, and `timebench gate` compares the counts with `bench/baselines/`: exact for queries after maintenance, where every run has the same files, and 5%, 3 requests, or 4 KB elsewhere. A change that moves a count updates the baseline. Measured first with `spikes/request-counts` (2026-10-15): across three runs, query request counts were exact or within one or two requests, bytes within 0.5%, and Timelake's ingest within 0.1%.
@@ -184,7 +185,6 @@ We run the public benchmarks that fit a time-series lake, so results compare wit
 
 ## Open questions and issues
 
-- [#64](https://github.com/polythings/timelake/issues/64) Bench: report write amplification and requests per GB ingested
 - [#81](https://github.com/polythings/timelake/issues/81) Bench: a mixed read workload with p50/p90/p99 and hits per cache tier
 - [#90](https://github.com/polythings/timelake/issues/90) Submit an official ClickBench entry
 - [#94](https://github.com/polythings/timelake/issues/94) Bench: time moving data out of Tiger Cloud and Snowflake
@@ -213,3 +213,4 @@ We run the public benchmarks that fit a time-series lake, so results compare wit
 - 2026-10-20: default and tuned database servers (#150–#153), measured on IIoT.
 - 2026-12-23: a benchmark of many writers on one table (`timebench writers`).
 - 2026-12-23: request and byte counts compared with a baseline in CI (`timebench gate`, #140).
+- 2026-12-23: write amplification, requests per GB, files per partition, and rows that arrive late (#64).

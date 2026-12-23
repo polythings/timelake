@@ -44,12 +44,16 @@ uv run timebench history --workload tsbs-iot                  # one line per run
     memory.
   - `iiot` ([spec 45](../spec/0045-iiot-benchmark.md)): a plant's process historian from our own generator (`timebench/workloads/plant.py`), arriving
     through gateways that go offline and send some rows twice. `small` (1,000 tags, 30 days), `standard` (10,000),
-    `large` (100,000), `xlarge` (1,000,000, 7 days); `--param machines=N --param days=D` for a quick check. It
-    arrives in stages: history in bulk (an hour per commit) with checkpoints `1d` and `7d`, then the last day live (a
-    5-minute window per commit) and `ingested`. Its queries are relative to the data's present (`@AGO(15 minutes)`).
+    `large` (100,000), `xlarge` (1,000,000, 7 days), `tiny` (500, 2 days, for request counts);
+    `--param machines=N --param days=D` for other sizes. It arrives in stages: history in bulk (an hour per commit)
+    with checkpoints `1d` and `7d`, then the last day live (a 5-minute window per commit) and `ingested`. Its queries
+    are relative to the data's present (`@AGO(15 minutes)`). `--param late=20:6` lets 20% of the rows arrive up to
+    6 hours late, on top of the gateways' outages: spread evenly, or mostly by less than 1.5 hours with
+    `late=20:6:exponential`.
 - **Variants** (`--variant NAME`): a different kind of run of the same workload and target, kept apart in reports and
   on the site. The weekly `bulk` variant loads TSBS DevOps in 1-hour windows as fast as each system commits, with no
-  queries (`--checkpoints ""`), and is judged by rows per second.
+  queries (`--checkpoints ""`), and is judged by rows per second. The weekly `late` variant is IIoT with a fifth of
+  its rows up to 6 hours late.
 - **Tunings** (`--tuning`, a profile's `tunings`; D23 in spec 44): every system runs `tuned` (its docs'
   recommendations for the workload, precomputation included) and `default` (as installed). A system lists the tunings
   it has built (`tunings`); a run of another tuning leaves it out. A default system's tables live apart
@@ -114,6 +118,10 @@ uv run timebench history --workload tsbs-iot                  # one line per run
 - `--concurrency 1,4,16`: after the last checkpoint, that many client processes per system, each keeping a reader open
   and running the dashboard queries in turn for `--concurrency-seconds` (30): queries per second (those that finished
   within the seconds) and p50/p95/p99, as `concurrency` records. A query that fails counts as one error per client and is left out of that client's turns.
+- Writes: a report's "Writes" section says what ingest cost per GB of rows appended (as Arrow buffers): requests by
+  kind, GB uploaded, and dollars; for Timelake also the write amplification (rows written to data files, merges
+  included, per row appended) and the files a partition holds, at its peak and at the end. Partitions are looked at
+  every 10 commits, outside the measured time and requests.
 - Cost: on AWS targets, every query, ingest and maintenance record carries `usd` (its requests at S3 list prices,
   `timebench/cost.py`), and ingest and maintenance of systems on S3 `storage_usd_month` (not database servers or S3
   Tables, whose storage isn't billed at S3's prices). Machines aren't priced yet.

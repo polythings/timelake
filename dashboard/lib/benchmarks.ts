@@ -475,7 +475,7 @@ export function failures(run: Run): Failure[] {
 }
 
 /** How the site names run variants. */
-const VARIANTS: Record<string, string> = { bulk: "bulk load" }
+const VARIANTS: Record<string, string> = { bulk: "bulk load", late: "late data" }
 
 /** A run's tuning (D23): every system as installed (`default`) or as its docs recommend (`tuned`). */
 export const tuningOf = (run: Run) => run.header.tuning ?? "tuned"
