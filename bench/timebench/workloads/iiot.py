@@ -22,11 +22,13 @@ from timebench.workloads.plant import (
     HOUR,
     ON_TIME,
     READINGS,
+    SIGNALS,
     START,
     TAGS_PER_MACHINE,
     WINDOWS_PER_HOUR,
     Late,
     generate,
+    tag_name,
 )
 
 if TYPE_CHECKING:
@@ -66,6 +68,7 @@ class Iiot(Workload):
     suites = ("iiot",)
     dashboard_suite = "iiot"
     dashboard: ClassVar[tuple[str, ...]] = ("latest-area", "recent-machines", "trend-30d")
+    reads_suite = "iiot_reads"
     live_table = "readings"
 
     def __init__(  # noqa: PLR0913 (the workload's parameters, by name: --param days=8)
@@ -125,6 +128,10 @@ class Iiot(Workload):
         print(f"  {counts}", flush=True)
         shutil.rmtree(self.data_dir, ignore_errors=True)
         tmp.rename(self.data_dir)
+
+    @override
+    def series(self) -> list[str]:
+        return [tag_name(m, s.name) for m in range(self.machines) for s in SIGNALS]
 
     @override
     def schema(self, table: str) -> pa.Schema:

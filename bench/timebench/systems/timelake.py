@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, override
 
 from timebench.s3 import S3Endpoint
 from timebench.systems import (
+    Result,
     Runner,
     System,
     arrow_result,
@@ -22,6 +24,23 @@ if TYPE_CHECKING:
     from timebench.results import IngestRecord
     from timebench.targets import Place
     from timebench.workloads import TableSpec
+
+
+@dataclass(frozen=True)
+class LakeReader:
+    """Timelake's reader in this process."""
+
+    lake: timelake.Lake
+    namespace: str
+
+    def __call__(self, sql: str) -> Result:
+        """Runs one query."""
+        return arrow_result(self.lake.sql(sql, namespace=self.namespace))
+
+    def cache_blocks(self) -> tuple[int, int, int] | None:
+        """Blocks the cache had in memory, had on disk, and fetched."""
+        stats = self.lake.cache_stats()
+        return (stats["memory_hits"], stats["disk_hits"], stats["misses"]) if stats else None
 
 
 class Timelake(System):
@@ -122,7 +141,7 @@ class Timelake(System):
             config = place.config
             options = {**store_options(place, S3Endpoint.object_store_options), **config.timelake_options}
             lake = timelake.Lake(state["root"], storage_options=options, settings=dict(config.timelake_settings))
-            return lambda sql: arrow_result(lake.sql(sql, namespace=state["namespace"]))
+            return LakeReader(lake, state["namespace"])
         return duckdb_iceberg_runner(place, state["tables"])  # plain DuckDB over the Iceberg tables Timelake wrote
 
     @override
