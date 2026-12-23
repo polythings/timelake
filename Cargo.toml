@@ -60,7 +60,8 @@ yaml_serde = "0.10"
 debug = "line-tables-only"
 
 # What users download (wheels, CLI binaries; .github/workflows/release.yml). Without debug info: line tables alone
-# made the Linux builds 160 MB, over PyPI's 100 MB limit. Symbol names stay, so panics still name functions.
+# made the Linux builds 160 MB, over PyPI's 100 MB limit. Symbol names stay, so panics still name functions,
+# except in the wheels, which are built with `--strip`: 55 MB less, and serverless platforms limit the size.
 [profile.dist]
 inherits = "release"
 debug = false
