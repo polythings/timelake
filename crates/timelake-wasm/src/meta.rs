@@ -250,7 +250,7 @@ mod tests {
     #[test]
     fn a_current_snapshot_without_a_manifest_list_is_an_error() {
         let inline = r#"[{"snapshot-id": 7, "timestamp-ms": 1, "summary": {}, "manifests": ["s3://b/t/m.avro"]}]"#;
-        let error = TableMeta::parse(&v1_metadata(7, inline)).err().expect("not read as an empty table");
+        let error = TableMeta::parse(&v1_metadata(7, inline)).expect_err("not read as an empty table");
         assert!(error.to_string().contains("no manifest list"), "{error}");
 
         let listed = r#"[{"snapshot-id": 7, "timestamp-ms": 1, "summary": {}, "manifest-list": "s3://b/t/l.avro"}]"#;
