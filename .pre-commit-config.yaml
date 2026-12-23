@@ -63,6 +63,15 @@ repos:
         files: ^(bench/queries/|bench/timebench/(queries|cli)\.py|dashboard/lib/bench-queries\.json)
         pass_filenames: false
 
+      # What the branch's commits say: a changelog entry, and compatibility of persisted formats.
+      - id: check-changes
+        name: changelog and compatibility are declared
+        entry: uv run --no-sync python scripts/check_changes.py
+        language: system
+        always_run: true
+        pass_filenames: false
+        stages: [pre-push]
+
       # Python
       - id: ruff-format
         name: ruff format

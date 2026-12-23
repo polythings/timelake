@@ -165,6 +165,8 @@ pulled within days. Merge its pull requests once CI passes, fixing the code on t
 
 - **What gets a line:** anything a user can notice: a feature, a behaviour or API change, a bug fix, a performance gain
   big enough to mention, a change to the files a table writes. Refactors, CI and docs-only changes don't.
+- **Checked:** a pull request that changes `crates/` or `packages/` (other than tests, manifests, and READMEs) must
+  change `CHANGELOG.md` too, or have the line `Changelog: none` in a commit message.
 - **Where:** under `## Unreleased`, in `Added`, `Changed`, `Deprecated`, `Removed`, `Fixed` or `Security`, in the same
   commit as the change.
 - **How:** one line, written for someone using Timelake. Say what changed for them and, for a breaking change, what to
@@ -183,6 +185,18 @@ table writes change:
   optional section in the head that writers needn't keep;
 - **minor** before 1.0 (0.2 → 0.3) when older ones would read it wrongly or break it by writing. From 1.0, a minor bump
   is for changes only older writers must avoid, and a major bump for changes older readers must avoid.
+
+A pull request that changes the code that defines or writes these files (`crates/timelake-format/src`, and the head,
+footer, last-value index, and data file writers in `crates/timelake/src`) says so in a commit message:
+
+- `Compat: none`: the files stay the same, as in a refactor;
+- `Compat: additive`: older Timelakes still read and write the table correctly. With a new patch of `FORMAT_VERSION`,
+  or none if nothing needs to tell the tables apart;
+- `Compat: breaking`: with a new minor or major `FORMAT_VERSION`, and a line `Downgrade: …` that says what an older
+  Timelake does with such a table.
+
+`scripts/check_changes.py` checks these lines and the changelog's before a push and in CI. It takes a branch as one
+change, because it is merged as one commit: any of its commits may carry them, and the last one counts.
 
 Teach `timelake upgrade` to bring older tables to it, and add the format to the table in the
 [Upgrading](https://timelake.dev/docs/upgrading#table-format) docs.

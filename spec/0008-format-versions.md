@@ -3,15 +3,15 @@ number: 8
 title: Table format versions and upgrades
 area: Tables and storage
 status: done
-updated: 2026-10-14
+updated: 2026-12-23
 versions: [0.3.0, 0.4.0, 0.5.0]
 related: [2, 7]
-issues: [24, 25]
+issues: [24]
 ---
 
 # 8. Table format versions and upgrades
 
-**Done** · updated 2026-10-14 · versions 0.3.0, 0.4.0, 0.5.0 · milestone: [Installable, upgradable, switchable](milestones/upgrades-and-settings.md)
+**Done** · updated 2026-12-23 · versions 0.3.0, 0.4.0, 0.5.0 · milestone: [Installable, upgradable, switchable](milestones/upgrades-and-settings.md)
 · related: [spec 2](0002-commits.md), [spec 7](0007-table-head.md)
 
 ## Summary
@@ -36,16 +36,20 @@ ordinary commits that `timelake rollback` can undo.
   snapshots stay for 7 days (`--keep-snapshots`, table property `timelake.keep-snapshots-until`), and `--dry-run`
   shows the plan. **`timelake rollback <table> <snapshot>`** (`Table.rollback()`) undoes it. Upgrading doesn't add
   columns (`_ingest_ts`): a table's columns are fixed at creation until schema evolution exists.
+- **Declared in the commit:** a change to the code that defines or writes persisted files carries `Compat: none`,
+  `additive`, or `breaking` in a commit message; `breaking` needs a new minor or major format version and a
+  `Downgrade:` line. `scripts/check_changes.py` checks it before a push and on pull requests, for the branch as a whole
+  since it is squashed into one commit. An `additive` change may bump the patch version, which stays compatible.
 - **Releases** follow the same semantic-versioning rules; how they are cut and published is in
   [releases](releases.md).
 
 ## Open questions and issues
 
 - [#24](https://github.com/polythings/timelake/issues/24) Tests: upgrade fixtures written by each release
-- [#25](https://github.com/polythings/timelake/issues/25) CI: declare compatibility on changes to persisted formats
 
 ## History
 
 - 2026-10-14: format version and `timelake upgrade` (0.3.0); semantic format versions (0.4.0)
 - 2026-10-17: format 0.3.0, the insertion-time column (0.5.0)
 - 2026-10-19: moved from SPEC.md into spec 30, then into this spec when the specs were regrouped one per feature.
+- 2026-12-23: changes to persisted formats declare their compatibility, checked before a push and in CI (#25).

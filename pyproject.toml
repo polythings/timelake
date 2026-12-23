@@ -36,9 +36,12 @@ convention = "google"
 [tool.ruff.lint.mccabe]
 max-complexity = 12
 
+[tool.pytest.ini_options]
+pythonpath = ["scripts"]                              # scripts/tests import the scripts
+
 [tool.ty.environment]
 python-version = "3.14"
-extra-paths = ["bench/v0"]                            # bench/tests import the v0 scripts (as pytest does)
+extra-paths = ["bench/v0", "scripts"]                 # their tests import these scripts (as pytest does)
 
 [tool.ty.src]
 exclude = ["bench/data", "**/target", ".claude"]
