@@ -20,10 +20,12 @@ from timebench.workloads import Batch, Stage, TableSpec, Workload
 from timebench.workloads.plant import (
     DAY,
     HOUR,
+    ON_TIME,
     READINGS,
     START,
     TAGS_PER_MACHINE,
     WINDOWS_PER_HOUR,
+    Late,
     generate,
 )
 
@@ -42,8 +44,17 @@ class Iiot(Workload):
 
     name = "iiot"
     title = "Industrial IoT"
-    machines_of: ClassVar[dict[str, int]] = {"small": 100, "standard": 1_000, "large": 10_000, "xlarge": 100_000}
+    machines_of: ClassVar[dict[str, int]] = {
+        "tiny": 50,
+        "small": 100,
+        "standard": 1_000,
+        "large": 10_000,
+        "xlarge": 100_000,
+    }
+    days_of: ClassVar[dict[str, int]] = {"tiny": 2, "xlarge": 7}
+    """Days of data at a scale, where it isn't 30."""
     scales: ClassVar[dict[str, str]] = {
+        "tiny": "500 tags (~5 MB/h raw), 2 days: for the gate on request counts, not for times",
         "small": "1,000 tags (~10 MB/h raw), 30 days",
         "standard": "10,000 tags (~100 MB/h raw), 30 days",
         "large": "100,000 tags (~1 GB/h raw), 30 days",
@@ -57,20 +68,35 @@ class Iiot(Workload):
     dashboard: ClassVar[tuple[str, ...]] = ("latest-area", "recent-machines", "trend-30d")
     live_table = "readings"
 
-    def __init__(self, scale: str | None = None, *, days: int = 0, machines: int = 0) -> None:
+    def __init__(self, scale: str | None = None, *, days: int = 0, machines: int = 0, late: str = "") -> None:
         super().__init__(scale)
-        self.days = days or (7 if self.scale == "xlarge" else 30)
+        self.late = Late.parse(late) if late else ON_TIME
+        self.days = days or self.days_of.get(self.scale, 30)
         self.machines = machines or self.machines_of[self.scale]
         self.span_days = self.days
 
+    @property
+    @override
+    def dataset(self) -> str:
+        late = self.late
+        extra = f"-late-{late.percent}pct-{late.hours}h-{late.delay}" if late.percent else ""
+        return super().dataset + extra
+
     @override
     def params(self) -> dict[str, object]:
-        return {"days": self.days, "tags": self.machines * TAGS_PER_MACHINE, "seed": SEED}
+        return {"days": self.days, "tags": self.machines * TAGS_PER_MACHINE, "seed": SEED, **self.lateness}
+
+    @property
+    def lateness(self) -> dict[str, object]:
+        """The parameters of rows that come late on their own, if any do."""
+        late = self.late
+        return {"late": f"{late.percent}:{late.hours}:{late.delay}"} if late.percent else {}
 
     @property
     def marker(self) -> dict[str, object]:
         """What the data was generated with."""
-        return {"version": GENERATOR_VERSION, "seed": SEED, "days": self.days, "machines": self.machines}
+        about = {"version": GENERATOR_VERSION, "seed": SEED, "days": self.days, "machines": self.machines}
+        return {**about, **self.lateness}
 
     @override
     def prepare(self) -> None:
@@ -83,7 +109,7 @@ class Iiot(Workload):
         print(
             f"generating {self.dataset} ({self.machines} machines, {self.days} days) into {self.data_dir}", flush=True
         )
-        counts = generate(tmp, self.machines, self.days, SEED)
+        counts = generate(tmp, self.machines, self.days, SEED, self.late)
         (tmp / "generated.json").write_text(json.dumps(self.marker))
         print(f"  {counts}", flush=True)
         shutil.rmtree(self.data_dir, ignore_errors=True)

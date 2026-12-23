@@ -12,6 +12,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 - `timelake duckdb <table>` also prints the query that names the current metadata file, which saves DuckDB the three
   requests for the newest version that a query over the table's directory starts with.
+- Benchmarks: runs report write amplification, files per partition, and requests, uploads, and dollars per GB of rows
+  appended. The industrial workload can let a share of its rows arrive late (`--param late=20:6`).
 - `timelake-ingest`, a Rust library for programs that receive records ([docs](https://timelake.dev/docs/ingestion)): a
   pipeline from one YAML file takes JSON, newline-delimited JSON or Arrow batches, changes them with SQL if asked to,
   and commits them by age, size or row count. Batches sent again with the same id are written once while the table's

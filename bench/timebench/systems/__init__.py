@@ -242,6 +242,10 @@ class System(ABC):
         """
         return 0.0
 
+    def partition_files(self) -> int | None:
+        """The most live files of one time partition, for systems that can tell."""
+        return None
+
     def ingest_extras(self) -> IngestRecord:
         """System-specific fields of the ingest record."""
         return {}

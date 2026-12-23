@@ -142,3 +142,31 @@ func TestTheUncountedListenerCountsNothing(t *testing.T) {
 		t.Errorf("paid the time to first byte %d times, want 2 (the same latency as the counted listener)", got)
 	}
 }
+
+func TestRequestKinds(t *testing.T) {
+	cases := map[string]string{
+		"GET /bench/a.parquet HTTP/1.1\r\nHost: s3\r\nRange: bytes=0-9\r\n\r\n":          "GET",
+		"GET /bench?list-type=2&prefix=a HTTP/1.1\r\nHost: s3\r\n\r\n":                   "LIST",
+		"PUT /bench/a HTTP/1.1\r\nHost: s3\r\nContent-Length: 4\r\n\r\ndata":             "PUT",
+		"PUT /bench/a HTTP/1.1\r\nHost: s3\r\nX-Amz-Copy-Source: /bench/b\r\n\r\n":       "COPY",
+		"POST /bench?delete HTTP/1.1\r\nHost: s3\r\nContent-Length: 900\r\n\r\n<Delete>": "POST",
+		"HEAD /bench/a HTTP/1.1\r\nHost: s3\r\nX-Cut-":                                   "HEAD",
+	}
+	for request, want := range cases {
+		if got := requestKind([]byte(request)); got != want {
+			t.Errorf("requestKind(%q) = %q, want %q", request, got, want)
+		}
+	}
+}
+
+func TestUploadedBytesAreCounted(t *testing.T) {
+	waits(t)
+	before, puts := bytesIn.Load(), kindCounts()["PUT"]
+	put(t, through(t, upstream(t), true), 2)
+	if got := bytesIn.Load() - before; got < 2*int64(len("data")) {
+		t.Errorf("counted %d bytes uploaded", got)
+	}
+	if got := kindCounts()["PUT"] - puts; got != 2 {
+		t.Errorf("counted %d PUTs, want 2", got)
+	}
+}
