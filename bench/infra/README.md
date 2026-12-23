@@ -54,7 +54,9 @@ GitHub Actions on `main` can assume to start it, run commands on it and read its
    the commit and start the run in the background: build, then `timebench profile weekly` (Mondays: TSBS on the local
    disk and on S3) or `timebench profile iiot` (Thursdays: industrial IoT on the local disk, which takes longest).
    Each database server runs in a container (`servers.sh`) only during its own system's turn. Each target's run files
-   go to the bucket as soon as they're done, and the instance stops itself at the end (or after 24 hours).
+   go to the bucket as soon as they're done, and the instance stops itself at the end (or after 24 hours). When AWS
+   has no free machine of the type (`InsufficientInstanceCapacity`), the job asks again every 15 minutes for up to 5
+   hours (`START_RETRY_S`, `START_TRIES`).
    `weekly.sh start <commit> <profile>` runs any profile the same way.
 2. **collect** (hourly, Monday to Friday): copy the finished run files that aren't in `bench/results/runs` yet from
    the bucket and, with the website's copy, push them to the `bench/runs` branch and keep one pull request open for
