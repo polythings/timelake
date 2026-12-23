@@ -7,7 +7,7 @@ dependencies = [
     "timelake",
     "duckdb>=2.0.1",
     "datafusion>=54,<55",                      # pylance 13 (Lance's DataFusion table provider) is built for 54
-    "polars>=2.1.0",
+    "polars>=2.2.0",
     "pyarrow>=26.0.1",
     "numpy>=2",
     "pyiceberg[sql-sqlite,pyarrow,pyiceberg-core]>=0.10",
@@ -26,7 +26,7 @@ timebench = "timebench.cli:main"
 # The scripts stay plain files (python run.py, python v0/small.py, ...); the code they share is the
 # `timebench` package next to them, installed editable by `uv sync`.
 [build-system]
-requires = ["uv_build>=0.13.1,<0.14"]
+requires = ["uv_build>=0.13.10,<0.14"]
 build-backend = "uv_build"
 
 [tool.uv.build-backend]
