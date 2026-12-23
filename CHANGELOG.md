@@ -13,10 +13,11 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - `timelake-ingest`, a Rust library for programs that receive records ([docs](https://timelake.dev/docs/ingestion)): a
   pipeline from one YAML file takes JSON, newline-delimited JSON or Arrow batches, changes them with SQL if asked to,
   and commits them by age, size or row count. Batches sent again with the same id are written once while the table's
-  history has their commit; records that can't be read or don't fit go to a dead-letter table with the reason; a full
-  pipeline refuses new batches at once. Let only one process commit to a table for now, maintenance included: with
-  others, an acknowledged batch can be lost (#256). In the repository, not on crates.io yet.
-- `timelake::parse_schema` reads a schema written as `name:type,…`, as `timelake create --schema` takes it.
+  history has their commit; records that can't be read or don't fit go to a dead-letter table as they were sent, with
+  the reason; a full pipeline refuses new batches at once. Let only one process commit to a table for now, maintenance
+  included: with others, an acknowledged batch can be lost (#256). In the repository, not on crates.io yet.
+- `timelake::parse_schema` reads a schema written as `name:type,…`, as `timelake create --schema` takes it. A column
+  given twice is an error that names it.
 - The website has a light theme. It follows the system's setting, and a button in the header switches between light and
   dark.
 - `ASOF [LEFT] JOIN r ON l.key = r.key AND l.time >= r.time` (DuckDB's form) and `ASOF JOIN r MATCH_CONDITION

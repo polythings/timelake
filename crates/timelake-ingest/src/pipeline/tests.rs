@@ -6,9 +6,9 @@ use std::sync::atomic::AtomicUsize;
 
 use async_trait::async_trait;
 use tempfile::TempDir;
-use timelake::arrow::array::AsArray;
+use timelake::arrow::array::{ArrayRef, AsArray, Float64Array, StringArray, TimestampMicrosecondArray};
 use timelake::arrow::datatypes::Int64Type;
-use timelake::{MaintainOptions, Session};
+use timelake::{MaintainOptions, Session, TableOptions};
 use tokio::runtime::Runtime;
 use tokio::sync::Semaphore;
 
@@ -327,7 +327,12 @@ async fn open_faulty(dir: &TempDir, more: &str, fault: Fault) -> (Pipeline, Arc<
     (Pipeline::start(&lake, config, &table, destination.clone()).await.unwrap(), destination)
 }
 
-/// One process: it pushes a batch of a good record and a bad one, gets as far as `until` waits
+/// A batch of a good record and a bad one.
+fn delivery() -> Batch {
+    ndjson(&[record("a", 1), "bad".into()]).with_id("one")
+}
+
+/// One process: it pushes the delivery, gets as far as `until` waits
 /// for, and dies. Returns what the sender was told.
 fn crash<F: Future<Output = ()>>(
     dir: &TempDir,
@@ -337,8 +342,7 @@ fn crash<F: Future<Output = ()>>(
     let process = Runtime::new().unwrap();
     let receipt = process.block_on(async {
         let (pipeline, table) = open_faulty(dir, "", fault).await;
-        let batch = ndjson(&[record("a", 1), "bad".into()]).with_id("one");
-        let receipt = pipeline.push(batch).unwrap();
+        let receipt = pipeline.push(delivery()).unwrap();
         until(pipeline.clone(), table, receipt.clone()).await;
         // The process is about to die, not to close its pipeline.
         std::mem::forget(pipeline);
@@ -353,7 +357,7 @@ fn crash<F: Future<Output = ()>>(
 fn redeliver(dir: &TempDir) -> (bool, u64, i64) {
     Runtime::new().unwrap().block_on(async {
         let pipeline = Pipeline::open(config(dir, "")).await.unwrap();
-        let receipt = pipeline.push(ndjson(&[record("a", 1), "bad".into()]).with_id("one")).unwrap();
+        let receipt = pipeline.push(delivery()).unwrap();
         pipeline.flush().await.unwrap();
         let done = receipt.committed().await.unwrap();
         (done.duplicate, stored(dir).await, count(dir, "SELECT count(*) FROM iot.r_dead_letter").await)
@@ -381,10 +385,12 @@ fn a_crash_while_rows_are_buffered_loses_only_unacknowledged_ones() {
     let dir = TempDir::new().unwrap();
     let buffered = |pipeline: Pipeline, _, _| async move {
         // Decoded, the batch takes more memory than its text.
-        let received = pipeline.stats().held_bytes;
-        while pipeline.stats().held_bytes == received {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        let decoded = async {
+            while pipeline.stats().held_bytes == delivery().payload.size() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(LONG, decoded).await.unwrap();
     };
     assert_eq!(crash(&dir, Fault::None, buffered), Err(WaitError::Stopped));
     assert_eq!((stored_now(&dir), has_dead_letters(&dir)), (0, false));
@@ -548,6 +554,136 @@ async fn processors_join_the_lakes_tables() {
     assert_eq!(count(&dir, "SELECT count(*) FROM iot.r WHERE device = 'a' AND value = 20").await, 1);
 }
 
+/// The total of a batch, per device.
+const TOTAL: &str = "SELECT max(time) AS time, device, sum(value) AS value FROM batch GROUP BY device";
+
+/// A query sees everything a client sent together, however many Arrow batches that is, and the
+/// next one sees everything the first returned.
+#[tokio::test]
+async fn processors_see_the_whole_client_batch() {
+    let part = |second: i64| {
+        let time = TimestampMicrosecondArray::from(vec![second * 1_000_000]).with_timezone("UTC");
+        let columns: [(&str, ArrayRef); 3] = [
+            ("time", Arc::new(time)),
+            ("device", Arc::new(StringArray::from(vec!["a"]))),
+            ("value", Arc::new(Float64Array::from(vec![1.0]))),
+        ];
+        RecordBatch::try_from_iter(columns).unwrap()
+    };
+    // More rows than DataFusion returns in one Arrow batch.
+    let line = r#"{"time": "2026-01-01T00:00:00Z", "device": "a", "value": 1}"#;
+    let many = Payload::Ndjson(vec![line; 20_000].join("\n").into());
+    for (before, payload, total) in [
+        ("", Payload::Arrow(vec![part(1), part(2)]), 2),
+        ("  - sql: SELECT * FROM batch WHERE value > 0\n", many, 20_000),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let more = format!("processors:\n{before}  - sql: {TOTAL}\n");
+        let pipeline = Pipeline::open(config(&dir, &more)).await.unwrap();
+        let receipt = pipeline.push(payload).unwrap();
+        pipeline.flush().await.unwrap();
+        assert_eq!(receipt.committed().await.unwrap().rows, 1, "{more}");
+        assert_eq!(count(&dir, "SELECT CAST(value AS BIGINT) FROM iot.r").await, total, "{more}");
+    }
+}
+
+/// A total without the record that can't be read would be wrong, so there is none.
+#[tokio::test]
+async fn a_query_over_several_records_fails_as_a_whole() {
+    let dir = TempDir::new().unwrap();
+    let more = "inputs:\n  - type: push\n    name: a\n    decode: {schema: 'time:timestamptz, device:string, v:string'}\n\
+                processors:\n  - sql: SELECT max(time) AS time, device, sum(CAST(v AS DOUBLE)) AS value FROM batch \
+                GROUP BY device\n";
+    let pipeline = Pipeline::open(config(&dir, more)).await.unwrap();
+    let line = |v: &str| format!(r#"{{"time": "2026-01-01T00:00:00Z", "device": "a", "v": "{v}"}}"#);
+    // One value the query fails on, and one record that isn't JSON.
+    for bad in [line("?"), "{".into()] {
+        let lines = [line("1"), bad, line("3")];
+        let receipt = pipeline.push(ndjson(&lines)).unwrap();
+        pipeline.flush().await.unwrap();
+        let done = receipt.committed().await.unwrap();
+        assert_eq!((done.rows, done.rejected, done.rejections.len()), (0, 3, 1), "{done:?}");
+        assert_eq!(done.rejections[0].record, None);
+        let letter = format!(
+            "SELECT count(*) FROM iot.r_dead_letter WHERE record IS NULL AND records = 3 AND payload = '{}'",
+            lines.join("\n")
+        );
+        assert_eq!(count(&dir, &letter).await, 1, "{done:?}");
+    }
+}
+
+/// What can't be stored is kept as the client sent it, with its place in the batch, whichever step
+/// it failed at.
+#[tokio::test]
+async fn dead_letters_have_the_record_as_it_arrived() {
+    let bad = format!(r#"{{"time": {},  "device": "b"}}"#, i64::MAX);
+    let decode = "inputs: [{type: push, name: a, decode: {time_unit: us}}]\n";
+    for processors in ["", "processors: [{sql: 'SELECT time, upper(device) AS device, value FROM batch'}]"] {
+        let dir = TempDir::new().unwrap();
+        let pipeline = Pipeline::open(config(&dir, &format!("{decode}{processors}"))).await.unwrap();
+        let receipt = pipeline.push(ndjson(&[record("a", 1), "{".into(), bad.clone(), record("c", 2)])).unwrap();
+        pipeline.flush().await.unwrap();
+        let done = receipt.committed().await.unwrap();
+        assert_eq!((done.rows, done.rejected), (2, 2), "{processors}: {done:?}");
+        let letter = format!("SELECT count(*) FROM iot.r_dead_letter WHERE record = 2 AND payload = '{bad}'");
+        assert_eq!(count(&dir, &letter).await, 1, "{processors}: {done:?}");
+    }
+}
+
+/// With dedup, a dead-letter table would keep one of a batch's rejected records.
+#[tokio::test]
+async fn a_dead_letter_table_that_drops_records_is_refused_on_opening() {
+    let dir = TempDir::new().unwrap();
+    let schema = timelake::parse_schema(crate::dead_letter::SCHEMA).unwrap();
+    let options = TableOptions {
+        time_column: Some("received_at".into()),
+        series_key: vec!["pipeline".into(), "input".into()],
+        ..TableOptions::default()
+    };
+    lake(&dir).create_table("iot.r_dead_letter", &schema, options).await.unwrap();
+    let opened = Pipeline::open(config(&dir, "")).await.map(drop);
+    assert!(opened.as_ref().is_err_and(|e| e.to_string().contains("dedup")), "{opened:?}");
+
+    let other = timelake::parse_schema("received_at:timestamptz, reason:string").unwrap();
+    lake(&dir).create_table("iot.letters", &other, TableOptions::default()).await.unwrap();
+    let mut config = config(&dir, "");
+    config.outputs.dead_letter.table = Some("iot.letters".parse().unwrap());
+    let error = Pipeline::open(config).await.unwrap_err().to_string();
+    assert!(error.contains("iot.letters") && error.contains("pipeline"), "{error}");
+}
+
+#[tokio::test]
+async fn a_decode_schema_names_a_column_once() {
+    let dir = TempDir::new().unwrap();
+    let schema = "time:timestamptz, device:string, value:double, value:double";
+    let more = format!("inputs: [{{type: push, name: a, decode: {{schema: '{schema}'}}}}]");
+    let opened = Pipeline::open(config(&dir, &more)).await;
+    let error = opened.unwrap_err().to_string();
+    assert!(error.contains("decode.schema") && error.contains("\"value\" is given twice"), "{error}");
+}
+
+/// Every caller of `close` learns whether everything was committed, also after an earlier one gave
+/// up waiting. A pipeline that is closing says so, however full it is.
+#[tokio::test]
+async fn every_close_reports_what_was_left() {
+    let dir = TempDir::new().unwrap();
+    let limits = "buffer: {max_rows: 1, max_age: 1h}\nlimits: {max_held_batches: 1}";
+    let (pipeline, table) = open_faulty(&dir, limits, Fault::HangBefore).await;
+    pipeline.push(ndjson(&[record("a", 1)])).unwrap();
+    drop(table.reached.acquire().await.unwrap());
+    let waiting = pipeline.clone();
+    let waiting =
+        tokio::spawn(async move { waiting.input("push").unwrap().push_when_ready(ndjson(&[record("a", 3)])).await });
+    let short = Duration::from_millis(50);
+    assert!(tokio::time::timeout(short, pipeline.close(LONG)).await.is_err());
+    assert_eq!(waiting.await.unwrap().unwrap_err(), PushError::Closed);
+    assert_eq!(pipeline.push(ndjson(&[record("a", 2)])).unwrap_err(), PushError::Closed);
+    for limit in [short, LONG] {
+        let closed = pipeline.close(limit).await;
+        assert!(matches!(closed, Err(Error::Unfinished { batches: 1, .. })), "{closed:?}");
+    }
+}
+
 /// A configuration that can't work is refused when the pipeline opens, with the reason.
 #[tokio::test]
 async fn mistakes_in_the_configuration_are_found_on_opening() {
@@ -556,6 +692,10 @@ async fn mistakes_in_the_configuration_are_found_on_opening() {
     assert!(open("processors: [{sql: SELECT nope FROM batch}]").await.contains("nope"));
     assert!(open("processors: [{sql: 'DROP TABLE batch'}]").await.contains("processor 1"));
     assert!(open("processors: [{sql: SELECT value FROM batch}]").await.contains("don't fit iot.r"));
+    // One of the two would be stored, and nothing would say which.
+    let twice = "SELECT a.*, b.value FROM batch a JOIN batch b ON a.time = b.time";
+    let twice = open(&format!("processors: [{{sql: '{twice}'}}]")).await;
+    assert!(twice.contains("processor 1") && twice.contains("\"value\" is given twice"), "{twice}");
     let mut missing = config(&dir, "");
     missing.outputs.table.name = "iot.other".parse().unwrap();
     missing.outputs.table.create = None;

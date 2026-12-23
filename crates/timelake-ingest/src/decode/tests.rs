@@ -1,8 +1,10 @@
 use std::io::Write as _;
 use std::sync::Arc;
 
-use timelake::arrow::array::{Array, AsArray, Int32Array, Int64Array, StringArray};
-use timelake::arrow::datatypes::{DataType, Field, Float64Type, Int32Type, Int64Type, TimestampMicrosecondType};
+use timelake::arrow::array::{Array, AsArray, Int32Array, Int64Array, StringArray, UnionArray};
+use timelake::arrow::datatypes::{
+    DataType, Field, Float64Type, Int32Type, Int64Type, TimestampMicrosecondType, UnionFields,
+};
 use timelake::arrow::ipc::writer::StreamWriter;
 use timelake::arrow::util::pretty::pretty_format_batches;
 
@@ -192,6 +194,7 @@ fn arrow_rows_that_do_not_fit_are_rejected_alone() {
     assert!(out.rows.iter().all(|b| b.column(2).null_count() == 0));
     assert_eq!(out.rows.len(), 2, "the pieces of a batch are put together again");
     assert_eq!(out.rejected.iter().map(|r| r.record).collect::<Vec<_>>(), [Some(1), Some(3), Some(5), Some(7)]);
+    assert_eq!(out.records, [0, 2, 4, 6]);
     let letter = std::str::from_utf8(&out.rejected[0].payload).unwrap();
     assert_eq!(letter.trim_end(), format!(r#"{{"device":"b","count":{}}}"#, i64::MAX));
 }
@@ -216,4 +219,40 @@ fn a_longer_column_type_is_kept() {
     let out = d.decode(&Payload::Arrow(vec![arrow_batch()]));
     assert_eq!(out.rows[0].column(1).as_primitive::<Int64Type>().value(1), i64::MAX);
     assert_eq!(out.rejected, []);
+}
+
+/// Records found at fault later are taken from the payload again, whatever form it has.
+#[test]
+fn a_payload_gives_its_records_back() {
+    let mut ipc = StreamWriter::try_new(vec![], &arrow_batch().schema()).unwrap();
+    ipc.write(&arrow_batch()).unwrap();
+    ipc.write(&arrow_batch()).unwrap();
+    let ipc = ipc.into_inner().unwrap();
+    let (b, c) =
+        (format!(r#"{{"device":"b","count":{}}}"#, i64::MAX) + "\n", r#"{"device":"c","count":3}"#.to_string() + "\n");
+    for (payload, positions, expected) in [
+        (Payload::Json(r#"[{"x": 1}, {"x":  2 }, {"x": 3}]"#.into()), vec![0, 1], vec![r#"{"x": 1}"#, r#"{"x":  2 }"#]),
+        (Payload::Json(r#" {"x": 1} "#.into()), vec![0], vec![r#"{"x": 1}"#]),
+        // The position is the line's, also after an empty one.
+        (Payload::Ndjson("{\"x\": 1}\n\n {\"x\": 3}\r\n".into()), vec![2], vec![r#"{"x": 3}"#]),
+        (Payload::Arrow(vec![arrow_batch(), arrow_batch()]), vec![1, 6], vec![&b, &c]),
+        (Payload::ArrowIpc(ipc.into()), vec![2, 5], vec![&c, &b]),
+    ] {
+        assert_eq!(payload.records_at(&positions), expected, "{payload:?}");
+    }
+}
+
+/// A column JSON has no form for keeps its values as an Arrow IPC stream.
+#[test]
+fn rows_without_a_json_form_are_kept_as_arrow() {
+    let values = UnionArray::try_new(
+        UnionFields::try_new([0], [Field::new("int", DataType::Int32, false)]).unwrap(),
+        vec![0, 0].into(),
+        None,
+        vec![Arc::new(Int32Array::from(vec![7, 8]))],
+    );
+    let batch = RecordBatch::try_from_iter([("nope", Arc::new(values.unwrap()) as _)]).unwrap();
+    let out = decoder("{}").decode(&Payload::Arrow(vec![batch.clone()]));
+    assert_eq!((out.rejected.len(), out.rejected[0].records), (1, 2));
+    assert_eq!(read_ipc(&out.rejected[0].payload).unwrap(), [batch]);
 }

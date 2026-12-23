@@ -10,7 +10,7 @@ The library is in the repository and not on crates.io yet:
 cargo add timelake-ingest --git https://github.com/polythings/timelake
 ```
 
-It takes batches from the program it runs in. Inputs that listen on HTTP or read from MQTT, Kafka, or Kinesis, a `timelake ingest` command, and rules are [planned](/spec/36).
+It takes batches from the program it runs in. Inputs that listen on HTTP or read from MQTT, Kafka, or Kinesis, a `timelake ingest` command, and rules are [planned](/spec/0036-ingest-and-rules).
 
 ## A pipeline
 
@@ -140,7 +140,7 @@ A value is stored as it was written or not at all. `3.0` fits an `int` column an
 
 ## Processors
 
-A processor is a `SELECT` over `batch`, the rows of one batch, and its result takes their place:
+A processor is a `SELECT` over `batch`, the rows of one client batch, and its result takes their place:
 
 ```yaml
 inputs:
@@ -152,7 +152,18 @@ processors:
   - sql: SELECT ts AS time, upper(id) AS device, (temp_f - 32) / 1.8 AS value FROM batch WHERE temp_f IS NOT NULL
 ```
 
-Processors run in order, with the functions of [Timelake’s SQL](/docs/querying). They can join the lake’s tables as `timelake.<namespace>.<table>`. A query sees one batch at a time, so an aggregate covers that batch only. Rows it fails on, such as a cast that isn’t possible, become dead letters.
+Processors run in order, with the functions of [Timelake’s SQL](/docs/querying). They can join the lake’s tables as `timelake.<namespace>.<table>`. `batch` has all the rows a client sent together, in however many Arrow record batches, and none of other batches. So an aggregate covers one client batch, not a minute or a commit.
+
+### When a query fails on a value
+
+A cast that isn’t possible makes the whole query fail. What is rejected then depends on the queries:
+
+- **Only the records at fault**, if every processor makes rows of each record by itself. Such a query reads `batch` once and has only expressions, `WHERE`, `unnest`, and joins with lake tables, where an outer join keeps the rows of `batch`.
+- **The whole batch**, if a processor looks at several records together: an aggregate, a window function, `DISTINCT`, `ORDER BY`, `LIMIT`, or a query that reads `batch` twice. A total without the bad record would be wrong, and nothing in the table would say so. For the same reason a record that can’t be decoded rejects the whole batch here.
+
+The pipeline decides which it is from the query, and takes one it doesn’t recognize for the second kind. `TRY_CAST` gives a null instead of failing. To find the records at fault, the processors run again on halves of the batch, so a batch with many of them takes longer.
+
+A record is stored whole or not at all: if a processor makes several rows of it and one doesn’t fit the table, none are stored.
 
 ## Dead letters
 
@@ -162,10 +173,16 @@ Rejected records go to `<table>_dead_letter`, or to `outputs.dead_letter.table`.
 |---|---|
 | `received_at` | When the batch arrived |
 | `pipeline`, `input`, `batch_id` | Where it came from |
-| `record` | The record’s position in the batch, from 0 (its line, for newline-delimited JSON). Null after a processor |
-| `records` | How many records the row stands for: more than one if an Arrow batch had a column the table doesn’t have |
+| `record` | The record’s position in the batch, from 0 (its line, for newline-delimited JSON). Null if the row stands for a whole batch |
+| `records` | How many records the row stands for: more than one for a whole batch, or for an Arrow record batch with a column the table doesn’t have |
 | `reason` | What is wrong with it |
-| `payload`, `encoding` | The record as it arrived. `encoding` is `text`, or `base64` if it isn’t UTF-8. Arrow rows are written as JSON lines |
+| `payload`, `encoding` | The record as the client sent it, whichever step it failed at. `encoding` is `text`, or `base64` if it isn’t UTF-8 |
+
+Arrow rows are written as JSON lines, or as an Arrow IPC stream if JSON has no form for one of their types.
+
+If a whole batch is rejected, `payload` is all of it as it arrived, an Arrow IPC stream included, and `reason` names the first problem.
+
+A table that exists already is used if it has these columns and `dedup` off. The pipeline doesn’t open with another one: with `dedup` on, the table would keep one of the records that are rejected together.
 
 The acknowledgement has the first 20 reasons too.
 
