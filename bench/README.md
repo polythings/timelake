@@ -12,6 +12,7 @@ timebench lives here for now and may move to its own repository: only its Timela
 |---|---|---|
 | **`timebench`**: a workload streamed into each system, then its queries before and after each system's maintenance | `uv run timebench run …` | `results/runs/` (the history), `timebench report` |
 | **Weekly regression run** on a fixed AWS instance | `.github/workflows/bench-weekly.yml` → `infra/weekly.sh` | `results/runs/` |
+| **The Kinesis quick start on AWS**, end to end, every row checked | `e2e/kinesis.py` | `results/e2e/` |
 | **Phase 0 engine comparison**: DuckDB, DataFusion, Polars, Iceberg and Vortex over static files | `run.py` | [`results/BASELINE.md`](results/BASELINE.md), [`OBJECT_STORAGE.md`](results/OBJECT_STORAGE.md), [`VORTEX.md`](results/VORTEX.md) |
 | **Any S3-compatible store**, small and without the proxy (free tiers) | `v0/small.py` | [`results/PERFORMANCE.md`](results/PERFORMANCE.md) |
 
@@ -123,6 +124,21 @@ machine, versions, settings), `ingest` and `maintain` records per system, a `que
 an `end` record. Commit the runs worth keeping: they are the history the website charts (it reads a copy in
 `dashboard/data/runs`, refreshed by `bun dashboard/scripts/sync-results.ts`). The runs before 2026-10-15 were
 converted from the v0 scripts' result files.
+
+## The Kinesis quick start, end to end
+```bash
+uv run python bench/e2e/kinesis.py estimate                # what a run costs at most
+AWS_PROFILE=timelake AWS_REGION=us-east-2 uv run python bench/e2e/kinesis.py run --minutes 10
+```
+Deploys [`examples/aws-lambda`](../examples/aws-lambda), the handler the [quick
+start](https://timelake.dev/docs/quick-start/aws/kinesis) shows, in one CloudFormation stack (`timelake-e2e`: a bucket, a
+stream, the function, its image, log, and role), and sends it readings from synthetic devices. Some records are sent
+twice, some can't be read, and every eighth call of each copy of the function fails after its commit (`e2e/chaos.py`),
+so Lambda sends its batch again. The run passes if the table holds every reading exactly once with its value, every
+unreadable record was kept, and batches did come again. It reports how long readings took to be appended, commits,
+attempts, retries, cold starts, S3 requests, and cost at list prices, and deletes the stack (`--keep` leaves it; `down`
+deletes it later). `--wheel` tests a Timelake built from a checkout instead of the release on PyPI. It needs Docker, to
+build the image.
 
 ## Local S3 (RustFS + 20 ms per request)
 On macOS, run RustFS natively (the `rustfs-macos-aarch64` build from its GitHub releases): behind Docker Desktop's

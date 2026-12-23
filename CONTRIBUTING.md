@@ -122,6 +122,7 @@ fast lints) and on push (clippy, ty, tsc). Before you push, or before calling wo
 prek run --all-files --hook-stage pre-push                                  # every formatter, linter and type checker
 cargo test --workspace                                                      # Rust
 uv run pytest crates/timelake-py/tests && uv run pytest bench/tests         # Python
+uv run pytest examples/aws-lambda                                          # the quick start's Lambda handler
 cargo build -p timelake-cli && (cd packages/timelake-client && bun test)    # TypeScript client vs the engine
 ```
 

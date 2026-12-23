@@ -3,7 +3,7 @@ number: 36
 title: Ingestion and rules
 area: Services
 status: planned
-updated: 2026-10-11
+updated: 2026-12-23
 versions: []
 related: [14, 37, 42]
 issues: [109, 110]
@@ -11,7 +11,7 @@ issues: [109, 110]
 
 # 36. Ingestion and rules
 
-**Planned** · updated 2026-10-11 · milestones: [Seconds-fresh data and ingestion](milestones/fresh-data.md), [Technical preview](milestones/technical-preview.md)
+**Planned** · updated 2026-12-23 · milestones: [Seconds-fresh data and ingestion](milestones/fresh-data.md), [Technical preview](milestones/technical-preview.md)
 · related: [spec 14](0014-hot-tier.md), [spec 37](0037-data-to-events.md), [spec 42](0042-edge-gateway.md)
 
 ## Summary
@@ -54,6 +54,13 @@ All forms share a single config file (`inputs → processors → rules → outpu
 | Short windows (rate of change, flatline, z-score, hysteresis) | Small per-series state (last values, running stats) | Affinity via the source's partitioning (Kinesis shard / Kafka partition keyed by series), so one consumer sees a series in order. State is checkpointed with the source offset to object storage or the hot store, and restored on cold start. |
 | Absence of data (heartbeat, missing data) | "Last seen" per series | Can't be triggered by data that never arrives. A **scheduled sweep** (e.g. EventBridge every minute, or a timer in the container) checks the last-value index / hot store for overdue series. |
 
+### Today: the quick start's Lambda handler
+Until the library exists, [`examples/aws-lambda`](../examples/aws-lambda) is the Lambda form: one file that loads
+readings from Kinesis, SQS, and S3 with `Table.append` and the event's own batch id, so a batch that comes again loads
+nothing twice. What it can't read goes to `rejected/` in the lake bucket with the reason, before the rest commits, and
+never fails the batch. Its tests run offline on recorded events; `bench/e2e/kinesis.py` runs it on AWS and checks every
+row ([spec 44](0044-timebench.md)).
+
 ### Scaling
 - Horizontal.
 - Stateless stages scale freely.
@@ -76,3 +83,4 @@ All forms share a single config file (`inputs → processors → rules → outpu
 - 2026-10-11: D11 accepted (SPEC.md §13)
 - 2026-10-19: moved from SPEC.md into its own spec.
 - 2026-10-19: was spec 35; specs regrouped one per feature, with milestones on the roadmap.
+- 2026-12-23: the quick start's Lambda handler is a tested file, checked end to end on AWS.

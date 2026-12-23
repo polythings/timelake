@@ -1,3 +1,8 @@
+import handler from "@examples/aws-lambda/handler.py"
+import dockerfile from "@examples/aws-lambda/Dockerfile"
+
+import { SourceFile } from "@/components/docs/source-file"
+
 export const metadata = { title: "AWS setup" }
 
 # AWS setup
@@ -28,102 +33,9 @@ timelake create iot.readings --schema "time:timestamptz,device_id:string,temp:do
 
 ## The function code
 
-One `handler.py` has an entry point per design. Each function picks its own with `--image-config Command=handler.<name>`.
+One `handler.py` has an entry point per design. Each function picks its own with `--image-config Command=handler.<name>`. The file is [`examples/aws-lambda/handler.py`](https://github.com/polythings/timelake/blob/main/examples/aws-lambda/handler.py), with its tests next to it.
 
-```python
-"""Timelake on AWS Lambda: append from S3, Kinesis, or SQS; maintain the tables; check recent data."""
-
-import base64
-import datetime as dt
-import io
-import json
-import os
-from urllib.parse import unquote_plus
-
-import boto3
-import pyarrow as pa
-import pyarrow.csv as csv
-import pyarrow.json as pj
-import pyarrow.parquet as pq
-import timelake
-
-s3 = boto3.client("s3")
-lake = timelake.Lake(os.environ["TIMELAKE_WAREHOUSE"])
-table = lake.table(os.environ["TIMELAKE_TABLE"])
-
-
-def read_file(name, body):
-    if name.endswith(".parquet"):
-        return pq.read_table(io.BytesIO(body))
-    if name.endswith(".csv"):
-        return csv.read_csv(io.BytesIO(body))
-    return pj.read_json(io.BytesIO(body))  # newline-delimited JSON, as Firehose writes it
-
-
-def read_messages(payloads):
-    """Readings from JSON messages, each one reading or a list of readings."""
-    rows = []
-    for payload in payloads:
-        try:
-            message = json.loads(payload)
-        except ValueError:
-            print("skipped, not JSON:", payload[:200])
-            continue
-        rows.extend(message if isinstance(message, list) else [message])
-    return pa.Table.from_pylist(rows)
-
-
-def ingest_s3(event, context):
-    for record in event["Records"]:
-        bucket = record["s3"]["bucket"]["name"]
-        key = unquote_plus(record["s3"]["object"]["key"])
-        body = s3.get_object(Bucket=bucket, Key=key)["Body"].read()
-        # The object key is the batch id: a redelivered event loads nothing twice.
-        print(key, table.append(read_file(key, body), batch_id=key))
-
-
-def ingest_kinesis(event, context):
-    records = event["Records"]
-    data = read_messages(base64.b64decode(r["kinesis"]["data"]) for r in records)
-    # The shard and the sequence numbers name the batch: a retried batch loads nothing twice.
-    batch_id = f"{records[0]['eventID']}-{records[-1]['kinesis']['sequenceNumber']}"
-    if data.num_rows:
-        print(batch_id, table.append(data, batch_id=batch_id))
-
-
-def ingest_sqs(event, context):
-    # SQS regroups messages when it redelivers them, so a batch has no stable id. Deduplication
-    # keeps one row per device and time instead.
-    data = read_messages(r["body"] for r in event["Records"])
-    if data.num_rows:
-        print(len(event["Records"]), "messages", table.append(data))
-
-
-def maintain(event, context):
-    for name in lake.tables():
-        print(name, lake.table(name).maintain())
-
-
-def check(event, context):
-    """Alert on pumps running hot over the last 10 minutes and on pumps silent for 15."""
-    hot = lake.sql("""
-        SELECT device_id, avg(temp) AS avg_temp, max(temp) AS max_temp
-        FROM iot.readings
-        WHERE time > now() - INTERVAL '10 minutes'
-        GROUP BY device_id
-        HAVING avg(temp) > 80
-    """).to_pylist()
-    now = dt.datetime.now(dt.timezone.utc)
-    latest = lake.latest("iot.readings").to_pylist()
-    silent = [r["device_id"] for r in latest if now - r["time"] > dt.timedelta(minutes=15)]
-    print({"hot": hot, "silent": silent})
-    if hot or silent:
-        boto3.client("sns").publish(
-            TopicArn=os.environ["ALERT_TOPIC"],
-            Subject="Timelake check",
-            Message=json.dumps({"hot": hot, "silent": silent}, default=str, indent=2),
-        )
-```
+<SourceFile code={handler} lang="python" />
 
 Messages are JSON, one reading or a list of readings, with the table's columns:
 
@@ -131,14 +43,21 @@ Messages are JSON, one reading or a list of readings, with the table's columns:
 {"time": "2026-01-05T10:00:00Z", "device_id": "pump-1", "temp": 61.2, "humidity": 40}
 ```
 
+**What can't be loaded is kept.** A message that isn't JSON, a reading without its time or device, a value that doesn't fit its column, or a field the table doesn't have goes to `rejected/` in the lake bucket, and the rest of its batch is loaded. Each line of a file there has the reason, the source (the Kinesis sequence number, the SQS message id, or the file and line), and the input. Numbers may arrive as text (`"61.2"`) and whole numbers with a decimal point (`40.0`), since devices differ. Times must be ISO 8601 text with a zone, because a bare number could be seconds or milliseconds.
+
+Every batch with rejects also counts in the CloudWatch metric `Rejected` (namespace `Timelake`, dimension `Table`), so an alarm can watch it. To look at them:
+
+```bash
+aws s3 cp --recursive s3://$LAKE/rejected/ rejected/ && grep -rh . rejected/
+```
+
+To load them after a fix, send the corrected readings again: with deduplication, a reading that is already in the table isn't counted twice.
+
+`REQUIRED` in the file names the table's time column and series key. Change it with your table.
+
 `Dockerfile`:
 
-```dockerfile
-FROM public.ecr.aws/lambda/python:3.13-arm64
-RUN pip install --no-cache-dir timelake boto3
-COPY handler.py ${LAMBDA_TASK_ROOT}/
-CMD ["handler.ingest_s3"]
-```
+<SourceFile code={dockerfile} lang="docker" />
 
 The functions are deployed as a container image because `timelake` and `pyarrow` together are larger than the 250 MB limit for a zip upload ([#98](https://github.com/polythings/timelake/issues/98)).
 
@@ -174,7 +93,7 @@ lambda_function() {   # lambda_function <name> <entry point> [more create-functi
   aws lambda create-function --function-name $name --package-type Image --code ImageUri=${REPO}:latest \
     --image-config Command=handler.$entry --architectures arm64 --role arn:aws:iam::${ACCOUNT}:role/timelake \
     --memory-size 1024 --timeout 120 \
-    --environment "Variables={TIMELAKE_WAREHOUSE=s3://$LAKE/warehouse,TIMELAKE_TABLE=iot.readings}" "$@"
+    --environment "Variables={TIMELAKE_WAREHOUSE=s3://$LAKE/warehouse,TIMELAKE_TABLE=iot.readings,TIMELAKE_REJECTED=s3://$LAKE/rejected}" "$@"
   aws lambda wait function-active-v2 --function-name $name
 }
 ```

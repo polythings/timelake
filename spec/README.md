@@ -122,7 +122,7 @@ Milestones are done, in progress, planned, or exploring (an idea being looked in
 
 | # | Spec | Status | Versions | Updated |
 |---:|---|---|---|---|
-| 36 | [Ingestion and rules](0036-ingest-and-rules.md) | Planned | – | 2026-10-11 |
+| 36 | [Ingestion and rules](0036-ingest-and-rules.md) | Planned | – | 2026-12-23 |
 | 37 | [Data to events](0037-data-to-events.md) | Planned | – | 2026-10-13 |
 | 38 | [Static read models](0038-read-models.md) | Planned | – | 2026-10-13 |
 | 39 | [Computed metrics](0039-computed-metrics.md) | Planned | – | 2026-11-30 |
@@ -135,7 +135,7 @@ Milestones are done, in progress, planned, or exploring (an idea being looked in
 
 | # | Spec | Status | Versions | Updated |
 |---:|---|---|---|---|
-| 44 | [Benchmark harness: timebench](0044-timebench.md) | In progress | – | 2026-10-20 |
+| 44 | [Benchmark harness: timebench](0044-timebench.md) | In progress | – | 2026-12-23 |
 | 45 | [Industrial IoT benchmark](0045-iiot-benchmark.md) | In progress | – | 2026-10-20 |
 | 46 | [Agent benchmark](0046-agent-benchmark.md) | Planned | – | 2026-10-15 |
 

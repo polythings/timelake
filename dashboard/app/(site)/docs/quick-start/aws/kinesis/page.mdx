@@ -26,10 +26,10 @@ lambda_function timelake-kinesis ingest_kinesis
 aws lambda create-event-source-mapping --function-name timelake-kinesis \
   --event-source-arn arn:aws:kinesis:$AWS_REGION:${ACCOUNT}:stream/timelake-readings \
   --starting-position LATEST --batch-size 10000 --maximum-batching-window-in-seconds 30 \
-  --maximum-retry-attempts 10
+  --maximum-retry-attempts 10 --destination-config '{"OnFailure": {"Destination": "arn:aws:s3:::'$LAKE'"}}'
 ```
 
-`--maximum-batching-window-in-seconds` sets the trade-off: a longer window means fewer, larger commits and fewer requests, and data reaches queries later. A batch that still fails after 10 retries is dropped; add `--destination-config` with an SQS queue to keep it. An on-demand stream starts with 4 shards, so up to 4 functions commit at once.
+`--maximum-batching-window-in-seconds` sets the trade-off: a longer window means fewer, larger commits and fewer requests, and data reaches queries later. A batch that still fails after 10 retries, such as during a long S3 outage, isn't lost: Lambda writes it with its records to `aws/lambda/` in the lake bucket (`--destination-config`). A record that can't be read doesn't fail its batch: the function puts it in [`rejected/`](/docs/quick-start/aws/setup#the-function-code). An on-demand stream starts with 4 shards, so up to 4 functions commit at once.
 
 Try it:
 

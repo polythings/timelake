@@ -1,0 +1,93 @@
+{
+  "note": "No call failed after its commit (injected_failures 0), so this run says nothing about redelivered batches. cold_starts is wrong: four inits ran into Lambda's limit of 10 s, which the script didn't count yet.",
+  "started": "2026-12-23T19:36:18+00:00",
+  "timelake": "PyPI 0.7.0",
+  "commit": "1b42b375c5500940a2d9d38df2b558a512836e6c",
+  "settings": {
+    "Shards": 4,
+    "WindowSeconds": 5,
+    "MemorySize": 1024,
+    "devices": 1000,
+    "minutes": 2,
+    "fail_rate": 0.05
+  },
+  "passed": true,
+  "sent": {
+    "records": 6126,
+    "readings": 122100,
+    "bytes": 10806805,
+    "put_units": 6126,
+    "producer_retries": 0,
+    "behind_s": 0.4
+  },
+  "check": {
+    "expected": 120000,
+    "rows": 120000,
+    "missing": 0,
+    "more_than_once": 0,
+    "not_sent": 0,
+    "wrong_values": 0,
+    "stored_before_dedup": 120020,
+    "unreadable_sent": 21,
+    "unreadable_kept": 21,
+    "rejected_lines": 21,
+    "batches_given_up": 0,
+    "append_lag_s": {
+      "p50": 34.0,
+      "p95": 88.0,
+      "max": 95.0
+    },
+    "table": {
+      "version": 43,
+      "files": 2,
+      "bytes": 22144,
+      "manifests": 3
+    }
+  },
+  "function": {
+    "calls": 37,
+    "cold_starts": 0,
+    "billed_s": 59.2,
+    "call_ms": {
+      "p50": 146.8,
+      "p95": 12036.7,
+      "max": 14818.1
+    },
+    "init_ms": {},
+    "max_memory_mb": 361.0,
+    "commits": 37,
+    "rows_per_commit": 3266,
+    "commit_ms": {
+      "p50": 70.0,
+      "p95": 422.6,
+      "max": 787.7
+    },
+    "attempts": {
+      "1": 30,
+      "2": 6,
+      "3": 1
+    },
+    "duplicate_batches_skipped": 0,
+    "maintenance_errors": [],
+    "injected_failures": 0,
+    "other_errors": 0,
+    "first_errors": []
+  },
+  "commits_per_s": 0.24,
+  "s3_requests": {
+    "AllRequests": 546.0,
+    "GetRequests": 162.0,
+    "PutRequests": 338.0,
+    "HeadRequests": 18.0,
+    "ListRequests": 20.0,
+    "DeleteRequests": 8.0,
+    "PostRequests": 0
+  },
+  "usd": {
+    "kinesis": 0.00261,
+    "lambda": 0.0008,
+    "s3_requests": 0.00186,
+    "total": 0.00527,
+    "per_million_readings": 0.0432
+  }
+}
