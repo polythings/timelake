@@ -74,6 +74,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Fixed
 
+- A query failed on a data file of another engine that has Parquet offset indexes for only some columns, once its footer
+  came from the head or from the lake's cache. The indexes the reader drops are left out of the copy.
 - A commit from JavaScript by a writer whose clock is behind the table's last update is dated at that update, so the
   snapshot log stays in time order; iceberg-rust refused to load such a table.
 - A table with the property `read-dedup = false` was still answered from its rollups, which count each reading once,

@@ -17,6 +17,7 @@ datafusion.workspace = true
 arrow.workspace = true
 parquet.workspace = true
 object_store.workspace = true
+percent-encoding.workspace = true
 tokio.workspace = true
 futures.workspace = true
 bytes.workspace = true

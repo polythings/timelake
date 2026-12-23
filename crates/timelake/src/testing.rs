@@ -293,6 +293,17 @@ pub(crate) async fn append_without_index(table: &Table, batches: &[RecordBatch])
 /// Appends rows as another Iceberg engine might: in the given order (unsorted, keys may repeat),
 /// to one partition, without a sort order id or a last-value index.
 pub(crate) async fn append_unsorted(table: &Table, partition: Option<i32>, batch: RecordBatch) -> Table {
+    append_rewritten(table, partition, batch, Bytes::clone).await
+}
+
+/// Like [`append_unsorted`], a file of the bytes `rewrite` makes of the one Timelake would write.
+pub(crate) async fn append_rewritten(
+    table: &Table,
+    partition: Option<i32>,
+    batch: RecordBatch,
+    rewrite: fn(&Bytes) -> Bytes,
+) -> Table {
+    let storage = table.lake().storage();
     let props = writer_properties(table).unwrap();
     let uploads = Uploads::default();
     let spec_id = table.metadata().default_partition_spec().spec_id();
@@ -301,24 +312,31 @@ pub(crate) async fn append_unsorted(table: &Table, partition: Option<i32>, batch
         None => batch,
     };
     let batch = align_batch(&batch, &table.schema()).unwrap();
-    let files = write_partition(table, partition, [batch], &props, &uploads).await.unwrap().into_iter().map(|f| {
-        DataFileBuilder::default()
+    let written = write_partition(table, partition, [batch], &props, &uploads).await.unwrap();
+    uploads.send().await.unwrap();
+    let mut files = vec![];
+    for f in written {
+        let bytes = rewrite(&storage.read(f.file_path()).await.unwrap());
+        let size = bytes.len() as u64;
+        storage.write(f.file_path(), bytes).await.unwrap();
+        let file = DataFileBuilder::default()
             .content(f.content_type())
             .file_path(f.file_path().to_string())
             .file_format(f.file_format())
             .partition(f.partition().clone())
             .partition_spec_id(spec_id)
             .record_count(f.record_count())
-            .file_size_in_bytes(f.file_size_in_bytes())
+            .file_size_in_bytes(size)
             .column_sizes(f.column_sizes().clone())
             .value_counts(f.value_counts().clone())
             .null_value_counts(f.null_value_counts().clone())
             .lower_bounds(f.lower_bounds().clone())
             .upper_bounds(f.upper_bounds().clone())
             .build()
-            .unwrap()
-    });
-    commit(table, Change::Append { files: files.collect(), latest: None }, HashMap::new(), uploads).await.unwrap().0
+            .unwrap();
+        files.push(file);
+    }
+    commit(table, Change::Append { files, latest: None }, HashMap::new(), uploads).await.unwrap().0
 }
 
 /// A lake on a [`FaultyStore`].

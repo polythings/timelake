@@ -42,7 +42,9 @@ pub struct QueryStats {
     pub requests: RequestStats,
 }
 
-/// The data files a query considered and what it read of them. A query that scans a table twice counts it twice.
+/// The data files a query considered and what it read of them. A query that scans a table twice counts it twice. The
+/// `keys-first` strategy of `read-dedup-strategy` reads the files that may share keys in two passes, so it counts
+/// their row groups and bytes twice, and the files once.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 #[non_exhaustive]
 pub struct ScanStats {
@@ -50,36 +52,54 @@ pub struct ScanStats {
     pub files: u64,
     /// Files skipped by the column bounds in the table's metadata: of time, and any other filtered column.
     pub files_pruned: u64,
-    /// Row groups skipped by their footer's statistics.
+    /// Row groups skipped by their footer's statistics, of the row group or of its pages.
     pub row_groups_pruned_statistics: u64,
     /// Row groups skipped by a bloom filter.
     pub row_groups_pruned_bloom_filter: u64,
-    /// Row groups left to read. Page statistics and limits can still skip parts of them.
+    /// Row groups left to read after that. Page statistics, a limit, or a filter that a join or a sort finds while it
+    /// runs can still skip parts of them, or all of one.
     pub row_groups_read: u64,
     /// Bytes of data files read, from the block cache or the store.
     pub bytes_read: u64,
 }
 
-/// Counts the files of one query's scans while they are planned, as an extension of its session configuration.
+/// What planning a scan considers and skips; as an extension of a query's session configuration, what all its scans do.
 #[derive(Debug, Default)]
-pub(super) struct FileCounters {
+pub(super) struct PlanCounters {
     files: AtomicU64,
-    pruned: AtomicU64,
+    files_pruned: AtomicU64,
+    row_groups_pruned: AtomicU64,
 }
 
-impl FileCounters {
-    pub(super) fn add(&self, files: usize, read: usize) {
-        self.files.fetch_add(files as u64, Ordering::Relaxed);
-        self.pruned.fetch_add(files.saturating_sub(read) as u64, Ordering::Relaxed);
+impl PlanCounters {
+    pub(super) fn add_files(&self, considered: usize, read: usize) {
+        self.files.fetch_add(considered as u64, Ordering::Relaxed);
+        self.files_pruned.fetch_add(considered.saturating_sub(read) as u64, Ordering::Relaxed);
+    }
+
+    pub(super) fn add_pruned_row_groups(&self, n: usize) {
+        self.row_groups_pruned.fetch_add(n as u64, Ordering::Relaxed);
+    }
+
+    /// Adds what `scan` counted.
+    pub(super) fn add(&self, scan: &Self) {
+        for (sum, n) in [
+            (&self.files, &scan.files),
+            (&self.files_pruned, &scan.files_pruned),
+            (&self.row_groups_pruned, &scan.row_groups_pruned),
+        ] {
+            sum.fetch_add(n.load(Ordering::Relaxed), Ordering::Relaxed);
+        }
     }
 }
 
 impl ScanStats {
-    /// The counts of `files`, and those the scans of `plan` made while it ran.
-    pub(super) fn of(files: &FileCounters, plan: &Arc<dyn ExecutionPlan>) -> Self {
+    /// The counts of `planned`, and those the scans of `plan` made while it ran.
+    pub(super) fn of(planned: &PlanCounters, plan: &Arc<dyn ExecutionPlan>) -> Self {
         let mut stats = Self {
-            files: files.files.load(Ordering::Relaxed),
-            files_pruned: files.pruned.load(Ordering::Relaxed),
+            files: planned.files.load(Ordering::Relaxed),
+            files_pruned: planned.files_pruned.load(Ordering::Relaxed),
+            row_groups_pruned_statistics: planned.row_groups_pruned.load(Ordering::Relaxed),
             ..Self::default()
         };
         stats.add_plan(plan);
@@ -176,24 +196,43 @@ impl fmt::Display for QueryStats {
 
 #[cfg(test)]
 mod tests {
+    use bytes::Bytes;
+    use parquet::file::metadata::{PageIndexPolicy, ParquetMetaDataReader, ParquetMetaDataWriter};
+    use timelake_format::rows::sort_and_split;
+
     use super::*;
-    use crate::Session;
-    use crate::testing::{T0, batch, faulty_lake, no_maintenance, opts, reopen, schema};
+    use crate::testing::{
+        FaultyStore, Op, T0, answer, append_rewritten, batch, faulty_lake, no_maintenance, opts, reopen,
+        reopen_hint_lookup, schema,
+    };
+    use crate::{Session, property};
 
     const DAY: i64 = 86_400_000_000;
+
+    /// `iot.r` with three days of two devices, a file each; without a head, if not `head`.
+    async fn three_days(head: bool) -> Arc<FaultyStore> {
+        let (lake, store) = faulty_lake();
+        let mut o = opts();
+        if !head {
+            o.properties.insert(property::HEAD_FORMAT.into(), "none".into());
+        }
+        let mut table = lake.create_table("iot.r", &schema(), o).await.unwrap();
+        for day in 0..3 {
+            let rows = [(T0 + day * DAY, 1, 1.0), (T0 + day * DAY, 2, 2.0)];
+            table = table.append(&[batch(&rows)], no_maintenance()).await.unwrap().0;
+        }
+        crate::flush().await;
+        store
+    }
+
+    async fn scan(session: &Session, sql: &str) -> ScanStats {
+        session.sql_with_stats(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}")).stats.scan
+    }
 
     /// Three days, a file each: a filter on time prunes two of them, one on another column none.
     #[tokio::test]
     async fn a_query_counts_the_files_it_considers_and_prunes() {
-        let (lake, store) = faulty_lake();
-        let mut table = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
-        for day in 0..3 {
-            table = table
-                .append(&[batch(&[(T0 + day * DAY, 1, 1.0), (T0 + day * DAY, 2, 2.0)])], no_maintenance())
-                .await
-                .unwrap()
-                .0;
-        }
+        let store = three_days(false).await;
         let session = Session::new(reopen(&store));
         let day_two = format!("SELECT count(*) FROM iot.r WHERE time >= to_timestamp_micros({})", T0 + 2 * DAY);
         let first = session.sql_with_stats(&day_two).await.unwrap();
@@ -211,5 +250,125 @@ mod tests {
         // No file's bounds admit the filter.
         let none = session.sql_with_stats("SELECT * FROM iot.r WHERE value > 1e9").await.unwrap().stats.scan;
         assert_eq!((none.files - none.files_pruned, none.bytes_read), (0, 0), "{none:?}");
+    }
+
+    /// Every scan of a query counts: both sides of a join and of a union, and a subquery's.
+    #[tokio::test]
+    async fn a_query_with_several_scans_counts_each() {
+        let session = Session::new(reopen(&three_days(true).await));
+        let day_two = format!("time >= to_timestamp_micros({})", T0 + 2 * DAY);
+        for (sql, pruned) in [
+            (format!("SELECT count(*) FROM iot.r a JOIN iot.r b USING (device) WHERE a.{day_two}"), 2),
+            (
+                format!(
+                    "SELECT value FROM iot.r WHERE {day_two} UNION ALL SELECT value FROM iot.r WHERE NOT {day_two}"
+                ),
+                3,
+            ),
+            (format!("SELECT count(*) FROM iot.r WHERE value > (SELECT avg(value) FROM iot.r WHERE {day_two})"), 2),
+            (format!("SELECT count(*) FROM iot.r WHERE device IN (SELECT device FROM iot.r WHERE {day_two})"), 2),
+        ] {
+            let stats = scan(&session, &sql).await;
+            assert_eq!((stats.files, stats.files_pruned, stats.row_groups_read), (6, pruned, 6 - pruned), "{sql}");
+            assert!(stats.bytes_read > 0, "{sql}");
+        }
+    }
+
+    /// A query that finds a newer version while it is planned counts that version's files only: with a version it
+    /// loaded earlier, and with a head that lags behind.
+    #[tokio::test]
+    async fn an_outdated_version_is_not_counted() {
+        const SUM: &str = "SELECT sum(value) FROM iot.r";
+        let store = three_days(true).await;
+        let outdated = Session::new(reopen(&store));
+        outdated.sql("SET timelake.version_check_interval = '0s'").await.unwrap();
+        assert_eq!(scan(&outdated, SUM).await.files, 3);
+
+        store.fail(Op::Put, "timelake-head");
+        store.fail(Op::Put, "version-hint");
+        let table = reopen(&store).table("iot.r").await.unwrap();
+        table.append(&[batch(&[(T0 + 3 * DAY, 1, 1.0)])], no_maintenance()).await.unwrap();
+        crate::flush().await;
+        let lagging = Session::new(reopen_hint_lookup(&store));
+        for session in [outdated, lagging] {
+            let stats = scan(&session, SUM).await;
+            assert_eq!((stats.files, stats.files_pruned, stats.row_groups_read), (4, 0, 4));
+        }
+    }
+
+    /// Row groups that a long `IN` list rules out count as pruned, though the scan never sees them.
+    #[tokio::test]
+    async fn row_groups_pruned_by_a_long_list_are_counted() {
+        let (lake, _store) = faulty_lake();
+        let mut o = opts();
+        o.properties.insert(property::ROW_GROUP_ROWS.into(), "1000".into());
+        let table = lake.create_table("iot.r", &schema(), o).await.unwrap();
+        // 100 devices of 20 rows, sorted by device: 50 in each of two row groups.
+        let rows: Vec<_> = (0..100).flat_map(|d| (0..20).map(move |i| (T0 + i, d, 1.0))).collect();
+        table.append(&[batch(&rows)], no_maintenance()).await.unwrap();
+        let devices = (0..25).map(|d| d.to_string()).collect::<Vec<_>>().join(", ");
+        let sql = format!("SELECT sum(value) FROM iot.r WHERE device IN ({devices})");
+        for (pruning, expected) in [("true", (1, 1)), ("false", (0, 2))] {
+            let session = Session::new(lake.clone());
+            session.sql(&format!("SET timelake.in_list_pruning = {pruning}")).await.unwrap();
+            let stats = scan(&session, &sql).await;
+            let groups = (stats.row_groups_pruned_statistics, stats.row_groups_read);
+            assert_eq!((stats.files, groups), (1, expected), "in_list_pruning = {pruning}");
+        }
+    }
+
+    /// Footers the first session read are there for the next one of the same lake, in memory.
+    #[tokio::test]
+    async fn another_session_finds_the_footers() {
+        const SUM: &str = "SELECT sum(value) FROM iot.r";
+        let store = three_days(false).await;
+        let lake = reopen(&store);
+        let first = Session::new(lake.clone()).sql_with_stats(SUM).await.unwrap();
+        assert!(first.stats.metadata_cache.misses >= 3, "{}", first.stats);
+        let next = Session::new(lake.clone()).sql_with_stats(SUM).await.unwrap();
+        assert_eq!(next.stats.metadata_cache.misses, 0, "{}", next.stats);
+        assert!(next.stats.metadata_cache.hits >= 3, "{}", next.stats);
+
+        // A footer that can't be decoded is read from the file again.
+        let table = lake.table("iot.r").await.unwrap();
+        for file in table.files().await.unwrap().iter() {
+            lake.caches().footers.insert(file.data_file.file_path().to_string(), "not a footer".into());
+        }
+        let session = Session::new(lake.clone());
+        assert!(answer(&session, SUM).await.unwrap().contains("| 9.0 "));
+        assert_eq!(session.sql_with_stats(SUM).await.unwrap().stats.metadata_cache.misses, 0);
+    }
+
+    /// `file` with an offset index for all but its last column, as another engine may write it.
+    fn without_last_offset_index(file: &Bytes) -> Bytes {
+        let reader = ParquetMetaDataReader::new().with_page_index_policy(PageIndexPolicy::Skip);
+        let mut footer = reader.parse_and_finish(file).unwrap().into_builder();
+        let mut row_groups = footer.take_row_groups();
+        for row_group in &mut row_groups {
+            let last = row_group.columns_mut().last_mut().unwrap();
+            let builder = last.clone().into_builder().set_offset_index_offset(None).set_offset_index_length(None);
+            *last = builder.build().unwrap();
+        }
+        let mut file = file.to_vec();
+        ParquetMetaDataWriter::new(&mut file, &footer.set_row_groups(row_groups).build()).finish().unwrap();
+        file.into()
+    }
+
+    /// Such a file is read with its footer from the file, from the cache, and from the head.
+    #[tokio::test]
+    async fn files_with_a_partial_offset_index_are_read() {
+        const SUM: &str = "SELECT sum(value) FROM iot.r WHERE device = 1";
+        let (lake, store) = faulty_lake();
+        let table = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+        let rows = batch(&[(T0, 1, 1.0), (T0 + 1, 1, 2.0), (T0, 2, 4.0)]);
+        let day = sort_and_split(&table.schema(), table.contract(), std::slice::from_ref(&rows), 0).unwrap()[0].0;
+        append_rewritten(&table, day, rows, without_last_offset_index).await;
+        let writer = Session::new(lake);
+        assert!(answer(&writer, SUM).await.unwrap().contains("| 3.0 "), "from the file");
+        crate::flush().await;
+        assert!(answer(&Session::new(writer.lake().clone()), SUM).await.unwrap().contains("| 3.0 "), "from the cache");
+        let cold = Session::new(reopen(&store));
+        assert!(answer(&cold, SUM).await.unwrap().contains("| 3.0 "), "from the head");
+        assert_eq!(cold.sql_with_stats(SUM).await.unwrap().stats.metadata_cache.misses, 0, "the head had it");
     }
 }

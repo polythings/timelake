@@ -200,7 +200,7 @@ struct Backend {
 impl Backend {
     /// The store for `url` (`base` is its `scheme://authority`), configured by `options`.
     fn open(url: &Url, base: &str, options: &HashMap<String, String>) -> Result<Self> {
-        let bucket = url.host_str().unwrap_or_default();
+        let bucket = bucket_of(url);
         let requests = Arc::new(RequestCounters::default());
         let counting = CountingConnector::new(bucket, requests.clone());
         let plain =
@@ -249,6 +249,15 @@ impl Backend {
         let tigris = endpoint.as_ref().is_some_and(|e| ["tigris", "storage.dev"].iter().any(|t| e.contains(t)));
         let s3 = Arc::new(b.with_http_connector(CountingConnector::new(bucket, requests.clone())).build()?);
         Ok(Self { store: s3.clone(), lister: Some((s3, tigris)), endpoint, requests })
+    }
+}
+
+/// The bucket or container of `url`, or its host over HTTP.
+fn bucket_of(url: &Url) -> &str {
+    match (url.scheme(), url.username()) {
+        // `abfss://container@account.dfs.core.windows.net/…`
+        ("az" | "abfs" | "abfss", container) if !container.is_empty() => container,
+        _ => url.host_str().unwrap_or_default(),
     }
 }
 

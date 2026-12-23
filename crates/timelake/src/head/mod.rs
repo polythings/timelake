@@ -81,7 +81,7 @@ pub(crate) async fn write(table: &Table) -> Result<()> {
     }
     // Footers this process doesn't have yet are read from the store (by this background task).
     'footers: for chunk in footer_order(&files).chunks(FOOTER_READS) {
-        let reads = chunk.iter().map(|e| footer::read(lake, &e.file.path, e.file.file_size, None));
+        let reads = chunk.iter().map(|e| footer::encoded(lake, &e.file.path, e.file.file_size));
         for (e, bytes) in chunk.iter().zip(futures::future::try_join_all(reads).await?) {
             if !head.footer(&e.file.path, &bytes) {
                 break 'footers;
