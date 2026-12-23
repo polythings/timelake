@@ -98,7 +98,13 @@ impl TableMeta {
             .map(|c| Field { id: c.id, name: c.name, ty: c.iceberg_type, required: c.required })
             .collect();
         let all = metadata.snapshot_list();
-        let current = metadata.current_snapshot_id().and_then(|id| all.iter().find(|s| s.id == id));
+        let current = match metadata.current_snapshot_id() {
+            None => None,
+            // Iceberg v1 may list a snapshot's manifests in the metadata itself: such a table isn't empty.
+            Some(id) => Some(all.iter().find(|s| s.id == id).ok_or_else(|| {
+                WriteError::invalid(format!("snapshot {id} has no manifest list, which this reader needs"))
+            })?),
+        };
         let mut snapshots: Vec<SnapshotInfo> = all.iter().map(SnapshotInfo::from).collect();
         snapshots.sort_by_key(|s| Reverse(s.timestamp_ms));
         snapshots.truncate(LISTED_SNAPSHOTS);
@@ -229,6 +235,30 @@ mod tests {
             file_sequence_number: 1,
             file: Arc::new(file),
         }
+    }
+
+    /// Metadata of a v1 table whose current snapshot is `snapshot`.
+    fn v1_metadata(current: i64, snapshots: &str) -> String {
+        format!(
+            r#"{{"format-version": 1, "table-uuid": "9c12d441-03fe-4693-9a96-a0705ddf69c1", "location": "s3://b/t",
+                "last-updated-ms": 1, "last-column-id": 1,
+                "schema": {{"type": "struct", "fields": [{{"id": 1, "name": "x", "required": false, "type": "long"}}]}},
+                "partition-spec": [], "properties": {{}}, "current-snapshot-id": {current}, "snapshots": {snapshots}}}"#
+        )
+    }
+
+    #[test]
+    fn a_current_snapshot_without_a_manifest_list_is_an_error() {
+        let inline = r#"[{"snapshot-id": 7, "timestamp-ms": 1, "summary": {}, "manifests": ["s3://b/t/m.avro"]}]"#;
+        let error = TableMeta::parse(&v1_metadata(7, inline)).err().expect("not read as an empty table");
+        assert!(error.to_string().contains("no manifest list"), "{error}");
+
+        let listed = r#"[{"snapshot-id": 7, "timestamp-ms": 1, "summary": {}, "manifest-list": "s3://b/t/l.avro"}]"#;
+        let meta = TableMeta::parse(&v1_metadata(7, listed)).unwrap();
+        assert_eq!(meta.manifest_list.as_deref(), Some("s3://b/t/l.avro"));
+
+        let empty = TableMeta::parse(&v1_metadata(-1, "[]")).unwrap();
+        assert!(empty.current_snapshot.is_none());
     }
 
     #[test]
