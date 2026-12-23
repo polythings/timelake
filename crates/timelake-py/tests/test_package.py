@@ -97,3 +97,25 @@ table.append(pa.table({{"v": [1]}}))
 """
     subprocess.run([sys.executable, "-c", script], check=True)  # noqa: S603 (this interpreter, a fixed script)
     assert (tmp_path / "iot" / "r" / "metadata" / "version-hint.text").read_text() == "2"
+
+
+def test_writing_works_without_pyarrow(tmp_path: Path) -> None:
+    """Only results are pyarrow objects, so a function that writes can leave out pyarrow's 150 MB."""
+    script = f"""
+import sys
+sys.modules["pyarrow"] = None  # importing it fails, as if it weren't installed
+import polars as pl, timelake
+rows = pl.DataFrame({{"time": [1, 2], "v": [1.0, 2.0]}}, schema={{"time": pl.Datetime("us", "UTC"), "v": pl.Float64}})
+table = timelake.Lake({str(tmp_path)!r}).create_table("iot.r", rows, time_column="time")
+assert table.append(rows, batch_id="a")["rows"] == 2
+assert table.append(rows, batch_id="a")["duplicate"]
+table.maintain()
+try:
+    timelake.Lake({str(tmp_path)!r}).sql("SELECT 1")
+except ModuleNotFoundError as err:
+    assert err.name == "pyarrow", err
+else:
+    raise AssertionError("a result without pyarrow")
+"""
+    subprocess.run([sys.executable, "-c", script], check=True)  # noqa: S603 (this interpreter, a fixed script)
+    assert timelake.Lake(str(tmp_path)).sql("SELECT count(*) AS n FROM iot.r").to_pylist() == [{"n": 2}]
