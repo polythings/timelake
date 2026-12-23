@@ -20,10 +20,12 @@ from timebench.workloads import Batch, Stage, TableSpec, Workload
 from timebench.workloads.plant import (
     DAY,
     HOUR,
+    ON_TIME,
     READINGS,
     START,
     TAGS_PER_MACHINE,
     WINDOWS_PER_HOUR,
+    Late,
     generate,
 )
 
@@ -66,20 +68,46 @@ class Iiot(Workload):
     dashboard: ClassVar[tuple[str, ...]] = ("latest-area", "recent-machines", "trend-30d")
     live_table = "readings"
 
-    def __init__(self, scale: str | None = None, *, days: int = 0, machines: int = 0) -> None:
+    def __init__(  # noqa: PLR0913 (the workload's parameters, by name: --param days=8)
+        self,
+        scale: str | None = None,
+        *,
+        days: int = 0,
+        machines: int = 0,
+        late_percent: int = 0,
+        late_hours: int = 6,
+        late_delay: str = "uniform",
+    ) -> None:
         super().__init__(scale)
+        self.late = Late(late_percent, late_hours, late_delay) if late_percent else ON_TIME
         self.days = days or self.days_of.get(self.scale, 30)
         self.machines = machines or self.machines_of[self.scale]
         self.span_days = self.days
 
+    @property
+    @override
+    def dataset(self) -> str:
+        late = self.late
+        extra = f"-late-{late.percent}pct-{late.hours}h-{late.delay}" if late.percent else ""
+        return super().dataset + extra
+
     @override
     def params(self) -> dict[str, object]:
-        return {"days": self.days, "tags": self.machines * TAGS_PER_MACHINE, "seed": SEED}
+        return {"days": self.days, "tags": self.machines * TAGS_PER_MACHINE, "seed": SEED, **self.lateness}
+
+    @property
+    def lateness(self) -> dict[str, object]:
+        """The parameters of rows that come late on their own, if any do."""
+        late = self.late
+        if not late.percent:
+            return {}
+        return {"late_percent": late.percent, "late_hours": late.hours, "late_delay": late.delay}
 
     @property
     def marker(self) -> dict[str, object]:
         """What the data was generated with."""
-        return {"version": GENERATOR_VERSION, "seed": SEED, "days": self.days, "machines": self.machines}
+        about = {"version": GENERATOR_VERSION, "seed": SEED, "days": self.days, "machines": self.machines}
+        return {**about, **self.lateness}
 
     @override
     def prepare(self) -> None:
@@ -92,7 +120,7 @@ class Iiot(Workload):
         print(
             f"generating {self.dataset} ({self.machines} machines, {self.days} days) into {self.data_dir}", flush=True
         )
-        counts = generate(tmp, self.machines, self.days, SEED)
+        counts = generate(tmp, self.machines, self.days, SEED, self.late)
         (tmp / "generated.json").write_text(json.dumps(self.marker))
         print(f"  {counts}", flush=True)
         shutil.rmtree(self.data_dir, ignore_errors=True)
