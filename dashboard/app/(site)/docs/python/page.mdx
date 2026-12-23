@@ -62,6 +62,30 @@ The package ships type information (`py.typed` and a stub), so editors complete 
 | `timelake.ConflictError` | Another writer kept committing first and the change could not be rebased (a subclass of `RuntimeError`). |
 | `RuntimeError` | Storage and query failures. A commit whose outcome can't be told (its write may have landed) says “commit outcome unknown”: load the table again to see whether it committed. |
 
+## Without pyarrow
+
+Only results are pyarrow objects: `sql`, `latest`, and `Table.schema`. Creating a table, appending, and maintenance work without pyarrow, which takes about 150 MB. Where the size is limited, such as an AWS Lambda function deployed as a zip file (250 MB unzipped, with its layers), install Timelake without its dependencies and add a small Arrow library:
+
+```bash
+pip install --no-deps timelake arro3-core arro3-io
+```
+
+```python
+import io
+import arro3.core as arrow
+import arro3.io
+import timelake
+
+schema = arrow.Schema([
+    arrow.Field("time", arrow.DataType.timestamp("us", tz="UTC")),
+    arrow.Field("device_id", arrow.DataType.utf8()),
+    arrow.Field("temp", arrow.DataType.float64()),
+])
+lines = b'{"time": "2026-01-01T00:00:00Z", "device_id": "pump-7", "temp": 71.5}\n'
+batch = arro3.io.read_json(io.BytesIO(lines), schema)  # one JSON object per line
+timelake.Lake("s3://my-bucket/lake").table("iot.readings").append(batch, batch_id="gateway-3-000042")
+```
+
 ## Examples
 
 ### Create a table and append
