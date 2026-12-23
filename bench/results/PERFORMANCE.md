@@ -3,6 +3,28 @@
 Measurements for the steps of the performance plan ([the milestone "Fast first queries on object storage"](../../spec/milestones/fast-first-queries.md)), newest first. Each step is
 measured from a laptop (M1 Pro) over the internet, against the numbers before it.
 
+## Why plain DuckDB read Timelake tables slower than PyIceberg's (2026-12-23, #134)
+
+The benchmark gave DuckDB a Timelake table's directory and a PyIceberg table's metadata file. For a directory, DuckDB
+looks the version up again for every query and every reference to the table: `HEAD` and `GET` of `version-hint.text`,
+then `HEAD` of `vN.metadata.json`, one after another. The metadata file and the manifests are cached after the first
+query, so on repeats this is what's left. Median over the queries of two AWS runs, after maintenance:
+
+| Run | First: Timelake / Iceberg | Median difference | Repeats: median difference |
+|---|---:|---:|---:|
+| TSBS IoT, 2026-12-15 | 471 / 260 ms | 133 ms | 132 ms |
+| IIoT, 2026-12-17 | 526 / 304 ms | 160 ms | 114 ms |
+
+The difference on TSBS IoT is the same for first queries and repeats, so it comes from these requests, not from the
+data files. The files are no slower to read: on a local disk DuckDB reads Timelake's faster (median first query 44 ms,
+Iceberg's 68), and one tag's 30 days from a file of the `timelake` layout take 3 requests and 2 MB, from a file sorted
+by time 38 requests and 32 MB. On a local S3 server, a repeated query over a maintained IIoT lake sends three requests
+for each reference to a table opened by directory (six for two references), and none when the table is opened by its
+metadata file (five queries, medians of three interleaved runs; the laptop was too busy to compare times). The
+benchmark now opens Timelake tables by metadata file too, as a catalog would, so its DuckDB times before and after this
+date don't compare. DuckDB's `enable_http_metadata_cache` also saves the requests, but it caches the length of
+`version-hint.text` too, which is wrong once the version has one more digit (not tested).
+
 ## DataFusion 55 upgrade (2026-10-21, #184)
 
 DataFusion 55.2 and Arrow 59 against 54.1 and Arrow 58, TSBS IoT small, local, the reference checking every answer
