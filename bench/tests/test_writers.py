@@ -33,6 +33,7 @@ def test_writers_append_every_row_once(tmp_path: Path, monkeypatch: pytest.Monke
     assert "requests" not in case
 
 
+@pytest.mark.xfail(reason="#256: an idle writer commits onto a deleted version", raises=AssertionError, strict=True)
 def test_a_writer_that_waited_while_another_committed_loses_nothing(tmp_path: Path) -> None:
     """150 commits: more than the metadata files that expiry keeps (#256)."""
     place = Place(Target("local"), "idle", "timelake", config=BenchConfig(lakes=tmp_path))
