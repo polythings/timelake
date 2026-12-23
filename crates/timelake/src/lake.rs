@@ -212,6 +212,9 @@ impl Lake {
         let contract = Contract::from_properties(metadata.properties())?;
         self.check_head_format(contract.head_format.as_deref())?;
         contract.compression.map_err(timelake_format::FormatError::from)?;
+        // Beside the tables, where neither a listing nor a drop takes it for one's file.
+        let probe = format!("{}/{}/{}.probe", self.inner.root, name.namespace(), uuid::Uuid::now_v7());
+        storage.test_conditional_writes(&probe).await?;
         if !storage.write_if_absent(&metadata_uri(&location, 1), Bytes::from(serde_json::to_vec(&metadata)?)).await? {
             return Err(Error::AlreadyExists(name.to_string()));
         }
