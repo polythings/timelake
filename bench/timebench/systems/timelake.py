@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 
     import timelake
     from timebench.results import IngestRecord
-    from timebench.targets import Place
+    from timebench.targets import Place, TableStats
     from timebench.workloads import TableSpec
 
 
@@ -102,6 +102,12 @@ class Timelake(System):
     @override
     def partition_files(self) -> int | None:
         return max((p["files"] for t in self.tables.values() for p in t.info()["partitions"]), default=0)
+
+    @override
+    def table_stats(self) -> dict[str, TableStats]:
+        names = [name for name in self.lake.tables() if name.startswith(f"{self.namespace}.")]
+        infos = {name.split(".", 1)[1]: self.lake.table(name).info() for name in names}
+        return {name: {"files": info["files"], "rows": info["rows"]} for name, info in infos.items()}
 
     @override
     def maintain(self) -> None:

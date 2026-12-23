@@ -135,7 +135,7 @@ converted from the v0 scripts' result files.
 
 ## A stream of small reads
 ```bash
-uv run timebench run iiot --scale tiny --target s3 --systems timelake,iceberg --checkpoints ""   # the tables, once
+uv run timebench run iiot --scale tiny --target s3 --systems timelake,iceberg --checkpoints maintained   # the tables
 uv run timebench reads iiot --scale tiny --target s3 --ttfb-ms 20 --mibps 50
 ```
 Dashboards and APIs send many small reads, not a few big queries. `timebench reads` draws 1,000 (`--reads`) from a seed
@@ -147,8 +147,14 @@ most popular one in proportion to 1 / r^1.1 (`--zipf`).
 One process keeps its reader open for the whole stream (`kept`), as a backend does. The first 100 reads (`--fresh`) also
 run in a new process each (`fresh`), as in a function that starts for every request. Each kind of read gets p50, p90,
 and p99, and on S3 the requests and bytes per read and the share of reads that needed no request. For Timelake, the
-last column says how many of the blocks its cache was asked for came from memory, from disk, and from the store. The
-answers of the systems are compared read by read: on IIoT, Iceberg's differ where a gateway sent rows twice, since
+last column says how many of the blocks its cache was asked for came from memory, from disk, and from the store.
+
+Every system's tables must be in the same state: after its maintenance, or with `--state ingested` as ingest left them
+(for tables from a run with `--checkpoints ""`). That second state says more about writing than about reading: Timelake
+compacts while it appends, and a PyIceberg table keeps a file per commit and day. The results name the run that made
+the tables, their state, and each table's live files and rows.
+
+The answers of the systems are compared read by read: on IIoT, Iceberg's differ where a gateway sent rows twice, since
 PyIceberg's appends keep both. Results go in `results/reads/`.
 
 `TIMEBENCH_PROXY`, `TIMEBENCH_PROXY_ADMIN`, and `TIMEBENCH_S3_SETUP` (the store itself) give other addresses than

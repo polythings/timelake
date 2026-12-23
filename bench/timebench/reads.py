@@ -6,7 +6,8 @@ It runs in one process that keeps its reader open, as a backend does, and in a n
 that starts for each request. Reported per kind of read: latency percentiles, requests and bytes, and how much of
 what the reads needed came from the reader's cache.
 
-It reads the tables an earlier ``timebench run`` left on the target.
+It reads the tables an earlier ``timebench run`` left on the target, all of them after their systems' maintenance or
+none, and records their files and rows.
 """
 
 from __future__ import annotations
@@ -23,7 +24,7 @@ import numpy as np
 
 from timebench import BENCH, meta
 from timebench.queries import raw_queries
-from timebench.results import append_jsonl
+from timebench.results import INGESTED, MAINTAINED, append_jsonl
 from timebench.systems import systems
 from timebench.worker import command, failure, job_for
 from timebench.workloads import Query
@@ -33,7 +34,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from timebench.systems import System
-    from timebench.targets import Place, Tuning
+    from timebench.targets import Place, TableStats, Tuning
     from timebench.worker import ReadResult
     from timebench.workloads import Workload
 
@@ -95,6 +96,17 @@ class KindRecord(TypedDict):
     from_store: NotRequired[float]
     no_requests: NotRequired[float]
     """Share of reads answered without any request to the store."""
+
+
+class TablesRecord(TypedDict):
+    """The tables one system answered from, in the results file's header."""
+
+    run: str | None
+    """The run that made them (None if it didn't say)."""
+    state: str
+    """``maintained`` or ``ingested``."""
+    tables: dict[str, TableStats] | None
+    """Files and rows of each (None where the system can't tell)."""
 
 
 def suite(workload: Workload) -> dict[str, Query]:
@@ -190,17 +202,35 @@ def same(a: ReadResult, b: ReadResult) -> bool:
     return a["rows"] == b["rows"] and x.shape == y.shape and bool(np.allclose(x, y, rtol=1e-6, equal_nan=True))
 
 
-def run(workload: Workload, places: Sequence[Place], stream: Stream) -> Path:
-    """Sends the stream to the system of each place; returns the results file."""
+def tables_read(system: System, state: str) -> TablesRecord:
+    """What a system's tables are, which must be in ``state``: only then do the systems compare."""
+    try:
+        saved = system.place.load_state()
+    except FileNotFoundError:
+        msg = f"{system.name} has no tables of {system.place.dataset} on {system.place.target.name}: run them first"
+        raise SystemExit(msg) from None
+    found = MAINTAINED if saved["phase"] == MAINTAINED else INGESTED
+    if found != state:
+        msg = (
+            f"{system.name}'s tables are {found}, not {state}: run them again with `--checkpoints {state}`, "
+            f"or compare every system's with `--state {found}`"
+        )
+        raise SystemExit(msg)
+    return {"run": saved.get("run"), "state": found, "tables": system.table_stats()}
+
+
+def run(workload: Workload, places: Sequence[Place], stream: Stream, state: str = MAINTAINED) -> Path:
+    """Sends the stream to the system of each place, whose tables are all in ``state``; returns the results file."""
     target, tuning, config = places[0].target, places[0].tuning, places[0].config
+    chosen = {place.system: systems()[place.system](place, workload.namespace) for place in places}
+    tables = {name: tables_read(system, state) for name, system in chosen.items()}
     started = dt.datetime.now(dt.timezone.utc)
-    path = RESULTS / f"{started:%Y%m%dT%H%M%SZ}-{workload.dataset}-{target.name}.jsonl"
+    suffix = "" if state == MAINTAINED else f"-{state}"
+    path = RESULTS / f"{started:%Y%m%dT%H%M%SZ}-{workload.dataset}-{target.name}{suffix}.jsonl"
     versions: dict[str, str] = {}
     answers: dict[str, list[ReadResult]] = {}
     records: list[KindRecord] = []
-    for place in places:
-        name = place.system
-        system = systems()[name](place, workload.namespace)
+    for name, system in chosen.items():
         versions.update(system.versions())
         reader = system.readers[0]
         reads = statements(workload, stream, reader, tuning)
@@ -216,6 +246,8 @@ def run(workload: Workload, places: Sequence[Place], stream: Stream) -> Path:
         "params": workload.params(),
         "target": target.name,
         "tuning": tuning,
+        "state": state,
+        "tables": tables,
         "commit": meta.commit(),
         "dirty": meta.dirty(),
         "machine": meta.machine(config.machine),
@@ -231,6 +263,12 @@ def run(workload: Workload, places: Sequence[Place], stream: Stream) -> Path:
     return path
 
 
+def tables_line(system: str, record: TablesRecord) -> str:
+    """The tables a system answered from, in words."""
+    sizes = [f"{name} {t['files']:,} files, {t['rows']:,} rows" for name, t in (record["tables"] or {}).items()]
+    return f"{system}, {record['state']}: {'; '.join(sizes) or 'unknown size'} (run {record['run'] or 'unknown'})"
+
+
 def table(path: Path) -> str:
     """A results file as a Markdown table."""
     lines = [
@@ -239,6 +277,8 @@ def table(path: Path) -> str:
     ]
     end = ""
     for r in map(json.loads, path.read_text().splitlines()):
+        if r["kind"] == "run":
+            lines[:0] = [*(tables_line(name, t) for name, t in r["tables"].items()), ""]
         if r["kind"] == "end" and r["differing"]:
             end = "\nAnswers differ: " + "; ".join(r["differing"])
         if r["kind"] != "reads":

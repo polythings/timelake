@@ -94,9 +94,8 @@ def test_a_stream_reports_each_kind_of_read(tmp_path: Path, monkeypatch: pytest.
     monkeypatch.setattr(reads, "RESULTS", tmp_path / "reads")
     monkeypatch.setattr(harness, "RUNS", tmp_path / "runs")
     config, workload, names = BenchConfig(lakes=tmp_path / "lakes"), Trucks(), ["timelake", "iceberg"]
-    harness.run(
-        harness.RunSpec(config=config, workload=workload, target=Target("local"), systems=names, checkpoints=())
-    )
+    spec = harness.RunSpec(config=config, workload=workload, target=Target("local"), systems=names)
+    made_by = harness.run(spec).stem
 
     mix = {"latest": 5, "latest-all": 2, "hour": 2, "range": 1}
     places = [Place(Target("local"), workload.dataset, name, config=config) for name in names]
@@ -104,6 +103,11 @@ def test_a_stream_reports_each_kind_of_read(tmp_path: Path, monkeypatch: pytest.
 
     header, *records, end = read_jsonl(path)
     assert header["mix"] == mix
+    assert header["state"] == "maintained"
+    assert header["tables"] == {
+        name: {"run": made_by, "state": "maintained", "tables": {"readings": {"files": 1, "rows": 3 * 24 * 60}}}
+        for name in names
+    }
     assert end == {"kind": "end", "differing": []}
     for system in names:
         kept = {r["read"]: r for r in records if (r["system"], r["process"]) == (system, "kept")}
@@ -113,7 +117,32 @@ def test_a_stream_reports_each_kind_of_read(tmp_path: Path, monkeypatch: pytest.
         assert (
             next(r["reads"] for r in records if (r["system"], r["process"], r["read"]) == (system, "fresh", "all")) == 2
         )
-    assert "| timelake | kept | latest |" in reads.table(path)
+    text = reads.table(path)
+    assert text.startswith(f"timelake, maintained: readings 1 files, 4,320 rows (run {made_by})\n")
+    assert "| timelake | kept | latest |" in text
+
+
+def test_only_tables_in_the_same_state_are_compared(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(reads, "RESULTS", tmp_path / "reads")
+    monkeypatch.setattr(harness, "RUNS", tmp_path / "runs")
+    config, workload, target = BenchConfig(lakes=tmp_path / "lakes"), Trucks(), Target("local")
+    places = [Place(target, workload.dataset, name, config=config) for name in ("timelake", "iceberg")]
+    stream = reads.Stream(reads=1, fresh=0)
+    with pytest.raises(SystemExit, match="timelake has no tables of trucks-one on local"):
+        reads.run(workload, places, stream)
+
+    harness.run(harness.RunSpec(config=config, workload=workload, target=target, systems=["iceberg"], checkpoints=()))
+    harness.run(harness.RunSpec(config=config, workload=workload, target=target, systems=["timelake"]))
+    with pytest.raises(SystemExit, match="iceberg's tables are ingested, not maintained"):
+        reads.run(workload, places, stream)
+    with pytest.raises(SystemExit, match="timelake's tables are maintained, not ingested"):
+        reads.run(workload, places, stream, "ingested")
+
+    path = reads.run(workload, places[1:], stream, "ingested")
+    assert path.stem.endswith("-ingested")
+    header, *_ = read_jsonl(path)
+    assert header["tables"]["iceberg"]["state"] == "ingested"
+    assert header["tables"]["iceberg"]["tables"]["readings"]["files"] == 3  # one per commit
 
 
 def test_different_answers_are_named() -> None:

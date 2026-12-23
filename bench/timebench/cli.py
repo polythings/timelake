@@ -26,7 +26,7 @@ from timebench.config import BenchConfig, ConfigError
 from timebench.harness import REFERENCE, RunSpec, run, set_proxy
 from timebench.queries import SITE_SUITES, described_queries, site_sql
 from timebench.report import Run, history, markdown, runs
-from timebench.results import MAINTAINED
+from timebench.results import INGESTED, MAINTAINED
 from timebench.systems import systems
 from timebench.targets import Place, Target, Tuning
 from timebench.workloads import Workload, workloads
@@ -168,7 +168,7 @@ def cmd_reads(args: argparse.Namespace, config: BenchConfig) -> None:
     stream = reads.Stream(args.reads, args.fresh, mix or reads.MIX, args.zipf, args.seed)
     workload = make_workload(args.workload, args.scale, parse_params(args.param))
     places = [Place(target, workload.dataset, s, args.tuning, config=config) for s in args.systems.split(",")]
-    path = reads.run(workload, places, stream)
+    path = reads.run(workload, places, stream, args.state)
     print(f"{path}\n\n{reads.table(path)}")
 
 
@@ -229,6 +229,12 @@ def add_reads(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> 
     r.add_argument("--systems", default="timelake,iceberg", help="comma-separated; each with its own reader")
     r.add_argument("--target", default="local", help="local, s3 (RustFS via the proxy), or an AWS target name")
     r.add_argument("--tuning", type=Tuning, default=Tuning.TUNED, choices=list(Tuning), help="which tables")
+    r.add_argument(
+        "--state",
+        default=MAINTAINED,
+        choices=[MAINTAINED, INGESTED],
+        help="the state every system's tables must be in: after their maintenance, or as ingest left them",
+    )
     r.add_argument("--reads", type=int, default=1000, help="reads in one process that keeps its reader open")
     r.add_argument("--fresh", type=int, default=100, help="reads that get a new process each; 0 = none")
     r.add_argument("--mix", help="share of each kind, e.g. latest=85,latest-all=5,hour=9,range=1 (the default)")

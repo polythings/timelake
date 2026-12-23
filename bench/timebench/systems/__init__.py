@@ -30,7 +30,7 @@ if TYPE_CHECKING:
 
     from timebench.results import IngestRecord
     from timebench.s3 import S3Endpoint
-    from timebench.targets import Place, StorageStats, Target
+    from timebench.targets import Place, StorageStats, TableStats, Target
     from timebench.workloads import TableSpec
 
 UNKNOWN = "?"
@@ -237,6 +237,10 @@ class System(ABC):
     def stats(self) -> StorageStats:
         """Objects and bytes the tables take."""
         return self.place.storage_stats()
+
+    def table_stats(self) -> dict[str, TableStats] | None:
+        """Files and rows of each table's current version, for systems that can tell."""
+        return None
 
     @classmethod
     @abstractmethod
