@@ -1,0 +1,150 @@
+{
+  "release": "0.7.0",
+  "url": "http://127.0.0.1/lake",
+  "tables": {
+    "iot.readings": {
+      "rows": 432,
+      "format_version": "0.3.0",
+      "snapshots": 2
+    },
+    "iot.compacted": {
+      "rows": 120,
+      "format_version": "0.3.0",
+      "snapshots": 2
+    },
+    "iot.places": {
+      "rows": 3,
+      "format_version": "0.3.0",
+      "snapshots": 1
+    }
+  },
+  "queries": [
+    {
+      "sql": "SELECT device_id, count(*) AS n, sum(temp) AS total, min(temp) AS low, max(temp) AS high FROM iot.readings GROUP BY device_id ORDER BY device_id",
+      "rows": [
+        {
+          "device_id": "d0",
+          "n": 144,
+          "total": 3174.0,
+          "low": 20.0,
+          "high": 24.0
+        },
+        {
+          "device_id": "d1",
+          "n": 144,
+          "total": 3318.0,
+          "low": 21.0,
+          "high": 25.0
+        },
+        {
+          "device_id": "d2",
+          "n": 144,
+          "total": 3462.0,
+          "low": 22.0,
+          "high": 26.0
+        }
+      ]
+    },
+    {
+      "sql": "SELECT device_id, count(*) AS n, sum(temp) AS total, min(temp) AS low, max(temp) AS high FROM iot.compacted GROUP BY device_id ORDER BY device_id",
+      "rows": [
+        {
+          "device_id": "d0",
+          "n": 40,
+          "total": 867.0,
+          "low": 20.0,
+          "high": 23.75
+        },
+        {
+          "device_id": "d1",
+          "n": 40,
+          "total": 907.0,
+          "low": 21.0,
+          "high": 24.75
+        },
+        {
+          "device_id": "d2",
+          "n": 40,
+          "total": 947.0,
+          "low": 22.0,
+          "high": 25.75
+        }
+      ]
+    },
+    {
+      "sql": "SELECT device_id, count(*) AS n, sum(temp) AS total, min(temp) AS low, max(temp) AS high FROM iot.places GROUP BY device_id ORDER BY device_id",
+      "rows": [
+        {
+          "device_id": "d0",
+          "n": 1,
+          "total": 20.0,
+          "low": 20.0,
+          "high": 20.0
+        },
+        {
+          "device_id": "d1",
+          "n": 1,
+          "total": 21.0,
+          "low": 21.0,
+          "high": 21.0
+        },
+        {
+          "device_id": "d2",
+          "n": 1,
+          "total": 22.0,
+          "low": 22.0,
+          "high": 22.0
+        }
+      ]
+    },
+    {
+      "sql": "SELECT count(temp) AS n, sum(temp) AS total FROM iot.readings WHERE device_id = 'd1' AND time >= '2026-01-02T00:00:00Z' AND time < '2026-01-02T01:00:00Z' GROUP BY time_bucket(INTERVAL '1 hour', time)",
+      "rows": [
+        {
+          "n": 2,
+          "total": 42.75
+        }
+      ]
+    }
+  ],
+  "latest": {
+    "iot.readings": [
+      {
+        "device_id": "d0",
+        "time": 1767483000,
+        "temp": 24.0
+      },
+      {
+        "device_id": "d1",
+        "time": 1767483000,
+        "temp": 25.0
+      },
+      {
+        "device_id": "d2",
+        "time": 1767483000,
+        "temp": 26.0
+      }
+    ],
+    "iot.compacted": [
+      {
+        "device_id": "d0",
+        "time": 1767295800,
+        "temp": 21.75
+      },
+      {
+        "device_id": "d1",
+        "time": 1767295800,
+        "temp": 22.75
+      },
+      {
+        "device_id": "d2",
+        "time": 1767295800,
+        "temp": 23.75
+      }
+    ]
+  },
+  "batch": {
+    "table": "iot.readings",
+    "id": "load-2"
+  }
+}

@@ -96,7 +96,7 @@
     "title": "Table format versions and upgrades",
     "area": "Tables and storage",
     "status": "done",
-    "updated": "2026-10-14",
+    "updated": "2026-12-23",
     "versions": ["0.3.0", "0.4.0", "0.5.0"],
     "summary": "Tables record a table format version, a semantic version of its own separate from Timelake's, so a Timelake refuses tables it can't read or write correctly. `timelake upgrade` brings tables to the current format without data loss, as ordinary commits that `timelake rollback` can undo.",
     "related": [2, 7],
