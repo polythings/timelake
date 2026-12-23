@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use arrow::array::RecordBatch;
 use arrow::datatypes::SchemaRef;
 use datafusion::physical_plan::ExecutionPlan;
-use datafusion::physical_plan::metrics::MetricValue;
+use datafusion::physical_plan::metrics::{MetricValue, MetricsSet};
 use serde::Serialize;
 
 use crate::cache::MetadataCacheStats;
@@ -87,7 +87,7 @@ impl ScanStats {
     }
 
     fn add_plan(&mut self, plan: &Arc<dyn ExecutionPlan>) {
-        for metric in plan.metrics().iter().flat_map(|m| m.iter()) {
+        for metric in plan.metrics().iter().flat_map(MetricsSet::iter) {
             match metric.value() {
                 MetricValue::Count { name, count } if name == "bytes_scanned" => {
                     self.bytes_read += count.value() as u64;
