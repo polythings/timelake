@@ -10,7 +10,8 @@ use arrow::array::{Float64Array, RecordBatch, StringArray, TimestampMicrosecondA
 use arrow::util::display::array_value_to_string;
 use common::{files_under, rows};
 use serde_json::{Map, Value};
-use timelake::{AppendOptions, FORMAT_VERSION, Lake, MaintainOptions, Session, UpgradeOptions};
+use timelake::{AppendOptions, Lake, MaintainOptions, Session, UpgradeOptions};
+use timelake_format::{FORMAT_VERSION, FormatVersion};
 
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/upgrade")
@@ -128,8 +129,8 @@ async fn upgrades_what_every_release_wrote() {
     for f in releases() {
         for (name, about) in f.expect["tables"].as_object().unwrap() {
             let table = f.lake.table(name.as_str()).await.unwrap();
-            let written = about["format_version"].as_str().unwrap_or("0.1.0");
-            assert_eq!(table.contract().format_version.to_string(), written, "{} {name}", f.version);
+            let written = about["format_version"].as_str().map_or(FormatVersion::UNVERSIONED, |v| v.parse().unwrap());
+            assert_eq!(table.contract().format_version, written, "{} {name}", f.version);
             let (table, _) = table.upgrade(&UpgradeOptions::default()).await.unwrap();
             assert_eq!(table.contract().format_version, FORMAT_VERSION, "{} {name}", f.version);
         }

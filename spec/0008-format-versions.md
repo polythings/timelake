@@ -6,7 +6,7 @@ status: done
 updated: 2026-12-23
 versions: [0.3.0, 0.4.0, 0.5.0]
 related: [2, 7]
-issues: [24, 25]
+issues: [25]
 ---
 
 # 8. Table format versions and upgrades
@@ -41,7 +41,6 @@ ordinary commits that `timelake rollback` can undo.
 
 ## Open questions and issues
 
-- [#24](https://github.com/polythings/timelake/issues/24) Tests: upgrade fixtures written by each release
 - [#25](https://github.com/polythings/timelake/issues/25) CI: declare compatibility on changes to persisted formats
 
 ## History

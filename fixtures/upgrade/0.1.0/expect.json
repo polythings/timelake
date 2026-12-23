@@ -145,6 +145,6 @@
   },
   "batch": {
     "table": "iot.readings",
-    "id": "load-2"
+    "id": "load-2-0"
   }
 }

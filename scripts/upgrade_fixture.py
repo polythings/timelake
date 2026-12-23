@@ -186,7 +186,7 @@ def write(version: str, binary: Path | None) -> None:
                 "format_version": metadata["properties"].get("timelake.format-version"),
                 "snapshots": len(metadata["snapshots"]),
             }
-        expect["batch"] = {"table": "iot.readings", "id": BATCH}
+        expect["batch"] = {"table": "iot.readings", "id": f"{BATCH}-0"}  # the CLI numbers a load's commits
         for q in expect["queries"]:  # what the release itself answers: for information, some had no dedup on read
             if (own := [*map(json.loads, cli("sql", q["sql"], "--format", "json").splitlines())]) != q["rows"]:
                 print(f"{version} itself answers {own} to {q['sql']}")
