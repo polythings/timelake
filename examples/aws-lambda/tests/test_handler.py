@@ -7,6 +7,7 @@ import copy
 import gzip
 import io
 import json
+import os
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote_plus
@@ -60,8 +61,6 @@ def s3(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeS3:
     monkeypatch.setenv("TIMELAKE_WAREHOUSE", warehouse)
     monkeypatch.setenv("TIMELAKE_TABLE", "iot.readings")
     monkeypatch.setenv("TIMELAKE_REJECTED", "s3://lake/rejected")
-    handler.lake.cache_clear()
-    handler.table.cache_clear()
     fake = FakeS3()
     monkeypatch.setattr(handler, "s3", lambda: fake)
     return fake
@@ -181,6 +180,19 @@ def test_mixed_types_are_converted_without_loss(s3: FakeS3) -> None:
     errors = [r["error"] for r in s3.rejected()]
     assert [json.loads(r["body"]) for r in s3.rejected()] == bad
     assert errors[6:] == ["no time", "no device_id", "no time", "not in the table: pressure"]
+
+
+@pytest.mark.usefixtures("s3")
+def test_a_copy_that_was_idle_while_others_wrote_loses_nothing() -> None:
+    """Expiry deletes old metadata files, and Timelake 0.7 takes a table it kept from before that for the newest."""
+    handler.ingest_kinesis(kinesis(reading(0, "idle")), None)
+    others = timelake.Lake(os.environ["TIMELAKE_WAREHOUSE"]).table("iot.readings")
+    data, _ = handler.to_table([("r", reading(1, "others"))], handler.reading_schema(others))
+    for _ in range(150):
+        others.append(data)
+    handler.ingest_kinesis(kinesis(reading(2, "idle")), None)
+    readable = timelake.Lake(os.environ["TIMELAKE_WAREHOUSE"]).sql("SELECT device_id FROM iot.readings ORDER BY 1")
+    assert readable["device_id"].to_pylist() == ["idle", "idle", "others"]
 
 
 @pytest.mark.usefixtures("s3")

@@ -73,7 +73,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 - The AWS quick start's Lambda handler dropped messages that weren't JSON and fields missing from a batch's first
   message, and one value of the wrong type failed its whole batch until Lambda gave it up. It now loads what fits and
-  keeps the rest, with the reason, under `rejected/` in the lake bucket. If you deployed it, take the
+  keeps the rest, with the reason, under `rejected/` in the lake bucket. It also opens the lake again in every call: a
+  function kept warm through a pause could lose what it appended afterwards. If you deployed it, take the
   [new file](https://timelake.dev/docs/quick-start/aws/setup#the-function-code) and set `TIMELAKE_REJECTED`.
 - A commit from JavaScript by a writer whose clock is behind the table's last update is dated at that update, so the
   snapshot log stays in time order; iceberg-rust refused to load such a table.

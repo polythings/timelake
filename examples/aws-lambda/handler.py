@@ -30,14 +30,13 @@ Event = dict[str, Any]
 Reject = dict[str, str]
 
 
-# Opened by the first call and kept while the function stays warm.
-@functools.cache
+# Open the lake again in every call, don't keep it while the function is warm. A lake kept through a pause can take its
+# old version of a table for the newest one (Timelake 0.7 and older), and what it then appends is lost.
 def lake() -> timelake.Lake:
     """The lake at ``TIMELAKE_WAREHOUSE``."""
     return timelake.Lake(os.environ["TIMELAKE_WAREHOUSE"])
 
 
-@functools.cache
 def table() -> timelake.Table:
     """The table the ingest functions append to (``TIMELAKE_TABLE``)."""
     return lake().table(os.environ["TIMELAKE_TABLE"])
@@ -82,25 +81,23 @@ def ingest_sqs(event: Event, _context: object) -> None:
 
 def maintain(_event: Event, _context: object) -> None:
     """Runs maintenance on every table."""
-    for name in lake().tables():
-        print(name, lake().table(name).maintain())
+    current = lake()
+    for name in current.tables():
+        print(name, current.table(name).maintain())
 
 
 def check(_event: Event, _context: object) -> None:
     """Alerts on pumps running hot over the last 10 minutes and on pumps silent for 15."""
-    hot = (
-        lake()
-        .sql("""
+    current = lake()
+    hot = current.sql("""
         SELECT device_id, avg(temp) AS avg_temp, max(temp) AS max_temp
         FROM iot.readings
         WHERE time > now() - INTERVAL '10 minutes'
         GROUP BY device_id
         HAVING avg(temp) > 80
-    """)
-        .to_pylist()
-    )
+    """).to_pylist()
     now = dt.datetime.now(dt.timezone.utc)
-    latest = lake().latest("iot.readings").to_pylist()
+    latest = current.latest("iot.readings").to_pylist()
     silent = [r["device_id"] for r in latest if now - r["time"] > dt.timedelta(minutes=15)]
     print({"hot": hot, "silent": silent})
     if hot or silent:
@@ -113,27 +110,29 @@ def check(_event: Event, _context: object) -> None:
 
 def load_file(key: str, body: bytes, source: str) -> None:
     """Appends a Parquet or CSV file as one commit. One that doesn't fit the table is rejected as a whole."""
+    into = table()
     try:
         if key.endswith(".parquet"):
             data = pq.read_table(io.BytesIO(body))
         else:  # in the table's types: guessed ones would turn the device id "007" into 7
-            types = csv.ConvertOptions(column_types=reading_schema())
+            types = csv.ConvertOptions(column_types=reading_schema(into))
             data = csv.read_csv(io.BytesIO(body), convert_options=types)
-        report(key, table().append(data, batch_id=key))
+        report(key, into.append(data, batch_id=key))
     except (pa.ArrowException, ValueError) as e:
         keep_rejected([{"source": source, "error": str(e)}], name=key)
 
 
 def load_messages(messages: Iterable[tuple[str, bytes]], name: str, batch_id: str | None) -> None:
     """Appends the readings in ``messages`` (source, JSON) as one commit and keeps what can't be read."""
+    into = table()
     readings, rejected = read_messages(messages)
-    data, unfit = to_table(readings, reading_schema())
+    data, unfit = to_table(readings, reading_schema(into))
     rejected += unfit
     # Before the append: if this fails, the batch is retried, so nothing is lost.
     if rejected:
         keep_rejected(rejected, name)
     if data.num_rows:
-        report(name, table().append(data, batch_id=batch_id))
+        report(name, into.append(data, batch_id=batch_id))
 
 
 def read_messages(messages: Iterable[tuple[str, bytes]]) -> tuple[list[tuple[str, Any]], list[Reject]]:
@@ -161,9 +160,9 @@ def is_utf8(body: bytes) -> bool:
     return True
 
 
-def reading_schema() -> pa.Schema:
+def reading_schema(into: timelake.Table) -> pa.Schema:
     """The table's columns that readings carry: all but the insertion time, which Timelake fills in."""
-    return pa.schema([f for f in table().schema if f.name != "_ingest_ts"])
+    return pa.schema([f for f in into.schema if f.name != "_ingest_ts"])
 
 
 def to_table(readings: Sequence[tuple[str, Any]], schema: pa.Schema) -> tuple[pa.Table, list[Reject]]:
