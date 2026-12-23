@@ -55,6 +55,7 @@ pub use lake::Lake;
 pub use maintain::{MaintainOptions, MaintainReport, MaintainSteps};
 pub use query::{RollupStatement, Session, SessionSettings, Statement, session_key};
 pub use rollup::RollupRefresh;
+pub use schema::parse_schema;
 pub use table::{LiveEntry, Table};
 pub use timelake_format::contract::{Chunk, Contract, TableOptions};
 pub use timelake_format::name::{DEFAULT_NAMESPACE, TableName};
