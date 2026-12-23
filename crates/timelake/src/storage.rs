@@ -26,7 +26,9 @@ use object_store::list::{PaginatedListOptions, PaginatedListStore};
 use object_store::local::LocalFileSystem;
 use object_store::memory::InMemory;
 use object_store::path::Path;
-use object_store::{GetOptions, GetRange, ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload, UpdateVersion};
+use object_store::{
+    GetOptions, GetRange, ObjectMeta, ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload, UpdateVersion,
+};
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::arrow::async_reader::AsyncFileReader;
 use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataReader};
@@ -72,6 +74,36 @@ impl std::fmt::Debug for Lister {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Lister")
     }
+}
+
+/// An object's `ETag`, if the store gives one: the same as long as the object isn't written again.
+/// One store writes it in more than one way (Azure quotes it in a header and not in a listing, a
+/// proxy may mark it weak), so it is kept without quotes and mark. A different `ETag` is a reason
+/// to look at the object, not proof that it is another one.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ETag(Option<String>);
+
+impl ETag {
+    fn new(raw: Option<String>) -> Self {
+        Self(raw.map(|tag| tag.trim_start_matches("W/").trim_matches('"').to_string()))
+    }
+
+    /// Whether both are known and the same.
+    pub(crate) fn matches(&self, other: &Self) -> bool {
+        self.0.is_some() && self == other
+    }
+
+    /// Whether both are known and not the same.
+    pub(crate) fn differs(&self, other: &Self) -> bool {
+        self.0.is_some() && other.0.is_some() && self != other
+    }
+}
+
+/// An object in a listing.
+#[derive(Clone, Debug)]
+pub(crate) struct Listed {
+    pub uri: String,
+    pub e_tag: ETag,
 }
 
 /// Storage option mapping a warehouse URL onto a local directory (see [`Storage::open`]).
@@ -416,6 +448,27 @@ impl Storage {
         }
     }
 
+    /// Like [`Self::read_opt`], with the object's `ETag`.
+    pub(crate) async fn read_tagged(&self, uri: &str) -> Result<Option<(Bytes, ETag)>> {
+        match self.store.get(&self.path(uri)?).await {
+            Ok(r) => {
+                let tag = ETag::new(r.meta.e_tag.clone());
+                Ok(Some((r.bytes().await?, tag)))
+            }
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// An object's `ETag`, from a HEAD request; `None` if the object doesn't exist.
+    pub(crate) async fn e_tag(&self, uri: &str) -> Result<Option<ETag>> {
+        match self.store.head(&self.path(uri)?).await {
+            Ok(meta) => Ok(Some(ETag::new(meta.e_tag))),
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// Whether an object exists.
     pub async fn exists(&self, uri: &str) -> Result<bool> {
         match self.store.head(&self.path(uri)?).await {
@@ -438,16 +491,16 @@ impl Storage {
         Ok(listed.result.objects.iter().any(|o| o.location == path))
     }
 
-    /// URIs of the objects whose URI starts with `prefix` (which need not end at a `/`), in one
-    /// request where the store lists by raw prefix. `None` if the store can't list, or the result
-    /// doesn't fit one page.
-    pub(crate) async fn list_prefix(&self, prefix: &str) -> Result<Option<Vec<String>>> {
+    /// The objects whose URI starts with `prefix` (which need not end at a `/`), in one request
+    /// where the store lists by raw prefix. `None` if the store can't list, or the result doesn't
+    /// fit one page.
+    pub(crate) async fn list_prefix(&self, prefix: &str) -> Result<Option<Vec<Listed>>> {
         self.list_prefix_pages(prefix, Some(1)).await
     }
 
-    /// URIs of every object whose URI starts with `prefix`, however many pages that takes. An
-    /// error if the store can't list.
-    pub(crate) async fn list_prefix_all(&self, prefix: &str) -> Result<Vec<String>> {
+    /// Every object whose URI starts with `prefix`, however many pages that takes. An error if the
+    /// store can't list.
+    pub(crate) async fn list_prefix_all(&self, prefix: &str) -> Result<Vec<Listed>> {
         self.list_prefix_pages(prefix, None)
             .await?
             .ok_or_else(|| Error::config(format!("{prefix}: this store can't list objects")))
@@ -455,12 +508,13 @@ impl Storage {
 
     /// Objects whose URI starts with `prefix`, in at most `max_pages` requests where the store
     /// lists by raw prefix (`None` if more are needed, or the store can't list).
-    async fn list_prefix_pages(&self, prefix: &str, max_pages: Option<usize>) -> Result<Option<Vec<String>>> {
+    async fn list_prefix_pages(&self, prefix: &str, max_pages: Option<usize>) -> Result<Option<Vec<Listed>>> {
         let rest = prefix
             .strip_prefix(&self.base)
             .ok_or_else(|| Error::config(format!("{prefix} is not under {}", self.base)))?;
         let key_prefix = rest.trim_start_matches('/');
-        let uri = |location: &Path| format!("{}/{location}", self.base);
+        let listed =
+            |o: &ObjectMeta| Listed { uri: format!("{}/{}", self.base, o.location), e_tag: ETag::new(o.e_tag.clone()) };
         if let Some(Lister(lister)) = &self.lister {
             let (mut out, mut page_token, mut pages) = (vec![], None, 0);
             loop {
@@ -468,10 +522,10 @@ impl Storage {
                     return Ok(None);
                 }
                 let opts = PaginatedListOptions { page_token, ..Default::default() };
-                let listed = lister.list_paginated(Some(key_prefix), opts).await?;
-                out.extend(listed.result.objects.iter().map(|o| uri(&o.location)));
+                let page = lister.list_paginated(Some(key_prefix), opts).await?;
+                out.extend(page.result.objects.iter().map(listed));
                 pages += 1;
-                match listed.page_token {
+                match page.page_token {
                     Some(token) => page_token = Some(token),
                     None => return Ok(Some(out)),
                 }
@@ -482,10 +536,8 @@ impl Storage {
         }
         // Local stores list by directory: list the prefix's directory and filter.
         let dir = key_prefix.rsplit_once('/').map_or("", |(dir, _)| dir);
-        let listed: Vec<_> = self.store.list(Some(&Path::parse(dir)?)).try_collect().await?;
-        Ok(Some(
-            listed.iter().filter(|o| o.location.as_ref().starts_with(key_prefix)).map(|o| uri(&o.location)).collect(),
-        ))
+        let objects: Vec<_> = self.store.list(Some(&Path::parse(dir)?)).try_collect().await?;
+        Ok(Some(objects.iter().filter(|o| o.location.as_ref().starts_with(key_prefix)).map(listed).collect()))
     }
 
     /// Opens connections ahead of the requests that will follow, by sending small HEAD requests
@@ -547,10 +599,15 @@ impl Storage {
     /// Writes only if the object doesn't exist yet. Returns `false` if it already existed.
     /// This is the commit primitive of the object-store catalog.
     pub async fn write_if_absent(&self, uri: &str, bytes: Bytes) -> Result<bool> {
+        Ok(self.create(uri, bytes).await?.is_some())
+    }
+
+    /// Like [`Self::write_if_absent`], with the new object's `ETag`; `None` if one already existed.
+    pub(crate) async fn create(&self, uri: &str, bytes: Bytes) -> Result<Option<ETag>> {
         let opts = PutOptions { mode: PutMode::Create, ..Default::default() };
         match self.store.put_opts(&self.path(uri)?, PutPayload::from_bytes(bytes), opts).await {
-            Ok(_) => Ok(true),
-            Err(object_store::Error::AlreadyExists { .. } | object_store::Error::Precondition { .. }) => Ok(false),
+            Ok(put) => Ok(Some(ETag::new(put.e_tag))),
+            Err(object_store::Error::AlreadyExists { .. } | object_store::Error::Precondition { .. }) => Ok(None),
             Err(e) => Err(e.into()),
         }
     }

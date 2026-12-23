@@ -8,11 +8,14 @@
 pub mod common;
 
 use std::future::Future;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
 use common::{DAY, T0, batch, files_under, no_maintenance, opts, rows, scalar_i64, schema, temp_lake};
+use futures::FutureExt;
+use futures::future::BoxFuture;
 use lakekit_core::{SeededRng, StoreError};
 use timelake::storage::Storage;
 use timelake::{AppendOptions, Lake, MaintainOptions, Session};
@@ -38,6 +41,27 @@ struct Faults {
     open_uploads: AtomicI64,
     /// How the next metadata PUT fails (once): one of the `METADATA_*` constants.
     metadata_put: AtomicUsize,
+    /// What others do before the next metadata PUT takes effect (once).
+    before_metadata_put: Meanwhile,
+    /// What others do before the next listing (once).
+    before_listing: Meanwhile,
+}
+
+/// Work of other writers that a test runs between two steps of a commit.
+#[derive(Default)]
+struct Meanwhile(Mutex<Option<BoxFuture<'static, ()>>>);
+
+impl Meanwhile {
+    fn set(&self, work: impl Future<Output = ()> + Send + 'static) {
+        *self.0.lock().unwrap() = Some(work.boxed());
+    }
+
+    async fn run(&self) {
+        let work = self.0.lock().unwrap().take();
+        if let Some(work) = work {
+            work.await;
+        }
+    }
 }
 
 /// The metadata PUT lands, then reports "already exists" (a retry after a try that landed).
@@ -118,6 +142,7 @@ impl Store for &EngineHost {
     }
 
     async fn put_if_absent(&self, uri: &str, bytes: Vec<u8>) -> StoreResult<bool> {
+        self.faults.before_metadata_put.run().await;
         let fault =
             if uri.ends_with(".metadata.json") { self.faults.metadata_put.swap(0, Ordering::Relaxed) } else { 0 };
         match fault {
@@ -144,6 +169,7 @@ impl Store for &EngineHost {
     }
 
     async fn list(&self, prefix: &str) -> StoreResult<Vec<Listed>> {
+        self.faults.before_listing.run().await;
         let dir = &prefix[..prefix.rfind('/').unwrap()];
         let listed = self.storage.list(dir).await.map_err(|e| err(&e))?;
         Ok(listed
@@ -789,4 +815,205 @@ async fn shared_expiry_gives_up_after_max_attempts() {
     let err = maintain(&&host, state, &expire_only).await.unwrap_err();
     assert!(matches!(err, WriteError::Conflict(ref m) if m.contains("gave up")), "{err}");
     assert_eq!(files_under(dir.path()), before);
+}
+
+/// A table with `n` one-row appends (values 0 to `n` - 1, by the engine), which expires all but its
+/// newest `min_snapshots` snapshots at every maintenance.
+async fn expiring_table(lake: &Lake, min_snapshots: usize, n: i32) -> timelake::Table {
+    let mut o = opts();
+    o.properties.insert(timelake::property::SNAPSHOT_RETENTION.into(), "0s".into());
+    o.properties.insert(timelake::property::MIN_SNAPSHOTS.into(), min_snapshots.to_string());
+    let t = lake.create_table("iot.r", &schema(), o).await.unwrap();
+    append_values(t, 0..n).await
+}
+
+/// One append per value.
+async fn append_values(mut t: timelake::Table, values: std::ops::Range<i32>) -> timelake::Table {
+    for i in values {
+        t = t.append(&[value(i)], no_maintenance()).await.unwrap().0;
+    }
+    timelake::flush().await;
+    t
+}
+
+fn value(i: i32) -> arrow::array::RecordBatch {
+    batch(T0 + i64::from(i), 1, 1, 1, |_, _| f64::from(i))
+}
+
+fn open(dir: &Path) -> Lake {
+    Lake::open(dir.to_str().unwrap(), std::collections::HashMap::new()).unwrap()
+}
+
+/// What another process does while a writer stands still: appends values 100 to 129 and expires, so
+/// that versions the writer knows are deleted.
+async fn thirty_more(dir: PathBuf) {
+    let t = append_values(open(&dir).table("iot.r").await.unwrap(), 100..130).await;
+    t.maintain(expire_only()).await.unwrap();
+    timelake::flush().await;
+}
+
+/// Drops the table in another process and creates it again, with values 200 to 200 + `n`.
+async fn recreate(dir: PathBuf, n: i32) {
+    let lake = open(&dir);
+    lake.drop_table("iot.r").await.unwrap();
+    append_values(lake.create_table("iot.r", &schema(), opts()).await.unwrap(), 200..200 + n).await;
+}
+
+fn expire_only() -> MaintainOptions {
+    MaintainOptions { compact: false, retention: false, ..MaintainOptions::default() }
+}
+
+/// Appends value `i` with the shared writer.
+async fn shared_append(host: &EngineHost, state: &TableState, i: i32) -> Result<TableState, WriteError> {
+    Ok(append(&host, state.clone(), &[value(i)], &shared_no_maintenance()).await?.0)
+}
+
+/// Every value in the table, as a new process reads them. The files have no row twice.
+async fn values(dir: &Path) -> Vec<f64> {
+    let table = open(dir).table("iot.r").await.unwrap();
+    let in_files: u64 = table.files().await.unwrap().iter().map(|f| f.data_file.record_count()).sum();
+    let found = common::f64_values(&rows(&Session::new(open(dir)), "SELECT value FROM iot.r ORDER BY value").await);
+    assert_eq!(in_files, found.len() as u64);
+    found
+}
+
+fn expected(values: impl Iterator<Item = i32>) -> Vec<f64> {
+    values.map(f64::from).collect()
+}
+
+fn has_version(dir: &Path, version: u64) -> bool {
+    files_under(dir).iter().any(|p| p.ends_with(format!("metadata/v{version}.metadata.json")))
+}
+
+/// A writer that stood still until the version after its own was deleted goes on from the newest
+/// one: appends, and maintenance, which deletes nothing the table uses.
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_idle_writer_goes_on_from_the_newest_version() {
+    use timelake_format::maintain::maintain;
+
+    let (dir, lake) = temp_lake();
+    let t = expiring_table(&lake, 1, 3).await;
+    let host = EngineHost::new(&lake);
+    let idle = TableState::load(&&host, t.location()).await.unwrap();
+    thirty_more(dir.path().into()).await;
+    let newest = open(dir.path()).table("iot.r").await.unwrap().version();
+
+    let mut state = idle.clone();
+    for i in 3..6 {
+        state = shared_append(&host, &state, i).await.unwrap();
+    }
+    assert_eq!(state.version, newest + 3);
+    assert_eq!(values(dir.path()).await, expected((0..6).chain(100..130)));
+    assert!(!has_version(dir.path(), idle.version + 1));
+
+    // It compacts the three files it knows, and expires on top of that.
+    let (state, report) = maintain(&&host, idle, &MaintainOptions::default()).await.unwrap();
+    assert_eq!((state.version, report.files_rewritten), (newest + 5, 3));
+    assert_eq!(values(dir.path()).await, expected((0..6).chain(100..130)));
+}
+
+/// The version is there when the writer looks, and deleted before its PUT.
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_commit_onto_a_deleted_version_is_taken_back() {
+    use timelake_format::maintain::maintain;
+
+    // Thirty snapshots stay, the one that took the writer's sequence number among them.
+    let (dir, lake) = temp_lake();
+    let t = expiring_table(&lake, 30, 9).await;
+    let host = EngineHost::new(&lake);
+    let state = TableState::load(&&host, t.location()).await.unwrap();
+    assert_eq!(state.version, 10);
+    host.faults.before_metadata_put.set(thirty_more(dir.path().into()));
+    let newest = shared_append(&host, &state, 9).await.unwrap().version;
+    assert_eq!(values(dir.path()).await, expected((0..10).chain(100..130)));
+    assert!(newest > 40 && !has_version(dir.path(), 11), "v{newest}");
+
+    // An expiry has no snapshot of its own, and nothing tells of its version any more: the outcome
+    // is unknown, and it deletes nothing.
+    let (dir, lake) = temp_lake();
+    let t = expiring_table(&lake, 5, 9).await;
+    let host = EngineHost::new(&lake);
+    let state = TableState::load(&&host, t.location()).await.unwrap();
+    host.faults.before_metadata_put.set(thirty_more(dir.path().into()));
+    let err = maintain(&&host, state, &expire_only()).await.unwrap_err();
+    assert!(matches!(err, WriteError::CommitUnknown(_)), "{err}");
+    assert_eq!(values(dir.path()).await, expected((0..9).chain(100..130)));
+}
+
+/// A commit whose check runs only after many more commits is the table's all the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_commit_is_found_many_versions_later() {
+    let (dir, lake) = temp_lake();
+    let t = expiring_table(&lake, 60, 4).await;
+    let host = EngineHost::new(&lake);
+    let state = TableState::load(&&host, t.location()).await.unwrap();
+    host.faults.before_listing.set(thirty_more(dir.path().into()));
+    assert_eq!(shared_append(&host, &state, 4).await.unwrap().version, 6);
+    assert_eq!(values(dir.path()).await, expected((0..5).chain(100..130)));
+}
+
+/// A writer stops after putting a version nobody reads, and another one as far behind finds it.
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_outdated_writers_do_not_build_on_each_other() {
+    let (dir, lake) = temp_lake();
+    let t = expiring_table(&lake, 30, 9).await;
+    let host = EngineHost::new(&lake);
+    let state = TableState::load(&&host, t.location()).await.unwrap();
+    host.faults.before_metadata_put.set(thirty_more(dir.path().into()));
+    let (path, idle) = (dir.path().to_path_buf(), state.clone());
+    host.faults.before_listing.set(async move {
+        assert!(has_version(&path, 11));
+        // The shared writer's futures stay on one thread, so another task can't run them.
+        tokio::task::block_in_place(|| {
+            let host = EngineHost::new(&open(&path));
+            tokio::runtime::Handle::current().block_on(shared_append(&host, &idle, 10)).unwrap();
+        });
+        assert_eq!(values(&path).await, expected((0..9).chain(10..11).chain(100..130)));
+    });
+    shared_append(&host, &state, 9).await.unwrap();
+    assert_eq!(values(dir.path()).await, expected((0..11).chain(100..130)));
+    assert!(!has_version(dir.path(), 11));
+}
+
+/// Nothing of a dropped table is written to one created under its name, whatever its version, nor
+/// left where a dropped table was.
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_writer_leaves_recreated_and_dropped_tables_alone() {
+    for held in [false, true] {
+        for n in [0, 1, 4, 5, 6, 20] {
+            let (dir, lake) = temp_lake();
+            let t = expiring_table(&lake, 30, 4).await;
+            let host = EngineHost::new(&lake);
+            let state = TableState::load(&&host, t.location()).await.unwrap();
+            if held {
+                host.faults.before_metadata_put.set(recreate(dir.path().into(), n));
+            } else {
+                recreate(dir.path().into(), n).await;
+            }
+            let err = shared_append(&host, &state, 4).await.unwrap_err();
+            let what = format!("held: {held}, {n} rows: {err}");
+            assert!(matches!(&err, WriteError::Conflict(m) if m.contains("created again")), "{what}");
+            assert_eq!(values(dir.path()).await, expected(200..200 + n), "{what}");
+            let state = TableState::load(&&host, t.location()).await.unwrap();
+            assert_eq!(state.version, u64::try_from(n).unwrap() + 1, "{what}");
+            shared_append(&host, &state, 300).await.unwrap();
+        }
+
+        let (dir, lake) = temp_lake();
+        let t = expiring_table(&lake, 30, 4).await;
+        let host = EngineHost::new(&lake);
+        let state = TableState::load(&&host, t.location()).await.unwrap();
+        let path = dir.path().to_path_buf();
+        let drop = async move { open(&path).drop_table("iot.r").await.unwrap() };
+        if held {
+            host.faults.before_metadata_put.set(drop);
+        } else {
+            drop.await;
+        }
+        let err = shared_append(&host, &state, 4).await.unwrap_err();
+        assert!(matches!(err, WriteError::NotFound(_)), "held: {held}: {err}");
+        let left: Vec<_> =
+            files_under(dir.path()).into_iter().filter(|p| p.starts_with(dir.path().join("iot"))).collect();
+        assert_eq!(left, Vec::<PathBuf>::new(), "held: {held}");
+    }
 }

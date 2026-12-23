@@ -20,6 +20,7 @@ use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, PutMode,
     PutMultipartOptions, PutOptions, PutPayload, PutResult, UploadPart,
 };
+use tokio::sync::oneshot;
 
 use iceberg::spec::DataFileBuilder;
 use timelake_format::rows::{align_batch, sort_and_split, with_ingest_time};
@@ -47,6 +48,8 @@ pub(crate) enum Op {
     PutPart,
     /// Completing a multipart upload, which then stays open (as on S3).
     Complete,
+    /// Listings, by the prefix they ask for.
+    List,
 }
 
 /// Fails `op` on every path containing `pattern`.
@@ -56,12 +59,56 @@ pub(crate) struct Fault {
     pub pattern: String,
 }
 
-/// An in-memory store with switchable faults and latency, which counts the multipart uploads left
-/// open.
+/// A request that waits at the store until the test lets it through (see [`FaultyStore::hold`]).
+#[derive(Debug)]
+pub(crate) struct Held {
+    arrived: Option<oneshot::Receiver<()>>,
+    release: oneshot::Sender<()>,
+}
+
+impl Held {
+    /// Waits until the request is at the store.
+    pub(crate) async fn arrived(&mut self) {
+        if let Some(arrived) = self.arrived.take() {
+            arrived.await.expect("the store keeps the gate until a request comes");
+        }
+    }
+
+    /// Lets the request through.
+    pub(crate) fn release(self) {
+        self.release.send(()).expect("the request waits");
+    }
+}
+
+/// The store's side of a [`Held`].
+#[derive(Debug)]
+struct Gate {
+    op: Op,
+    pattern: String,
+    arrived: oneshot::Sender<()>,
+    release: oneshot::Receiver<()>,
+}
+
+/// Waits at the gate for `op` on `path`, if there is one. A gate stops one request.
+async fn pass(gates: &Mutex<Vec<Gate>>, op: Op, path: &str) {
+    let gate = {
+        let mut gates = gates.lock().unwrap_or_else(PoisonError::into_inner);
+        let found = gates.iter().position(|g| g.op == op && path.contains(&g.pattern));
+        found.map(|i| gates.remove(i))
+    };
+    if let Some(gate) = gate {
+        let _ = gate.arrived.send(());
+        let _ = gate.release.await;
+    }
+}
+
+/// An in-memory store with switchable faults, gates and latency, which counts the multipart
+/// uploads left open.
 #[derive(Debug, Default)]
 pub(crate) struct FaultyStore {
-    inner: InMemory,
+    inner: Arc<InMemory>,
     faults: Arc<Mutex<Vec<Fault>>>,
+    gates: Arc<Mutex<Vec<Gate>>>,
     latency: Arc<Mutex<Duration>>,
     open_uploads: Arc<AtomicUsize>,
     deleted: Arc<Mutex<Vec<String>>>,
@@ -97,6 +144,15 @@ impl FaultyStore {
 
     pub(crate) fn fail(&self, op: Op, pattern: &str) {
         self.faults().push(Fault { op, pattern: pattern.to_string() });
+    }
+
+    /// Holds the next `op` on a path containing `pattern` before it takes effect, so a test can
+    /// run other work in between without a clock. [`Op::Get`], [`Op::Put`] and [`Op::List`] only.
+    pub(crate) fn hold(&self, op: Op, pattern: &str) -> Held {
+        let ((arrived, on_arrival), (release, on_release)) = (oneshot::channel(), oneshot::channel());
+        let gate = Gate { op, pattern: pattern.to_string(), arrived, release: on_release };
+        self.gates.lock().unwrap_or_else(PoisonError::into_inner).push(gate);
+        Held { arrived: Some(on_arrival), release }
     }
 
     pub(crate) fn heal(&self) {
@@ -135,7 +191,7 @@ fn check(faults: &Mutex<Vec<Fault>>, op: Op, path: &Path) -> object_store::Resul
     let path = path.to_string();
     Err(match op {
         Op::LoseCreate | Op::LandThenLose => object_store::Error::AlreadyExists { path, source: "injected".into() },
-        Op::Get | Op::Put | Op::LandThenFail | Op::PutPart | Op::Complete => {
+        Op::Get | Op::Put | Op::LandThenFail | Op::PutPart | Op::Complete | Op::List => {
             object_store::Error::Generic { store: "faulty", source: format!("{op:?} {path}").into() }
         }
     })
@@ -199,6 +255,7 @@ impl ObjectStore for FaultyStore {
         opts: PutOptions,
     ) -> object_store::Result<PutResult> {
         self.round_trip().await;
+        pass(&self.gates, Op::Put, location.as_ref()).await;
         self.check(Op::Put, location)?;
         if opts.mode == PutMode::Create {
             self.check(Op::LoseCreate, location)?;
@@ -233,6 +290,7 @@ impl ObjectStore for FaultyStore {
     async fn get_opts(&self, location: &Path, options: GetOptions) -> object_store::Result<GetResult> {
         self.gets.fetch_add(1, Ordering::SeqCst);
         self.round_trip().await;
+        pass(&self.gates, Op::Get, location.as_ref()).await;
         self.check(Op::Get, location)?;
         self.inner.get_opts(location, options).await
     }
@@ -260,13 +318,20 @@ impl ObjectStore for FaultyStore {
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        let latency = *self.latency.lock().unwrap_or_else(PoisonError::into_inner);
-        let delay = futures::stream::once(async move {
-            if !latency.is_zero() {
-                tokio::time::sleep(latency).await;
+        let (inner, latency) = (Arc::clone(&self.inner), Arc::clone(&self.latency));
+        let (faults, gates) = (Arc::clone(&self.faults), Arc::clone(&self.gates));
+        let prefix = prefix.cloned().unwrap_or_default();
+        // Lists when the request is through, not when it is made.
+        futures::stream::once(async move {
+            round_trip(&latency).await;
+            pass(&gates, Op::List, prefix.as_ref()).await;
+            match check(&faults, Op::List, &prefix) {
+                Ok(()) => inner.list(Some(&prefix)),
+                Err(e) => futures::stream::once(async { Err(e) }).boxed(),
             }
-        });
-        delay.filter_map(|()| async { None }).chain(self.inner.list(prefix)).boxed()
+        })
+        .flatten()
+        .boxed()
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {

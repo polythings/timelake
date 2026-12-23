@@ -104,7 +104,7 @@ impl Table {
         let snapshot_times = table.metadata().snapshots().map(|s| s.timestamp_ms());
         let now_ms = chrono::Utc::now().timestamp_millis();
         let opts = MaintainOptions::inline(table.contract(), snapshot_times, touched, now_ms);
-        match table.maintain(opts).await {
+        match table.maintain_this(opts).await {
             Ok((maintained, report)) => {
                 result.maintenance = (!report.is_noop()).then_some(Ok(report));
                 Ok((maintained, result))

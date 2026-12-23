@@ -49,7 +49,8 @@ impl TableState {
         let newest = listed?.iter().filter_map(|o| metadata_version(&o.uri)).max();
         let Some(newest) = newest else { return Err(WriteError::NotFound(location.to_string())) };
         if let Some(state) = head?.and_then(|bytes| decode_head(location, &bytes).ok())
-            && state.version >= newest
+            // One ahead of the listing is of a version committed since, or of a dropped table.
+            && state.version == newest
         {
             return Ok(state);
         }
