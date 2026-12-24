@@ -7,7 +7,7 @@ use timelake_format::keys::KeyIds;
 use timelake_format::settings::{self, Level};
 use timelake_format::{Contract, FormatError};
 
-use crate::commit::publish_retrying;
+use crate::commit::{Next, publish_retrying};
 use crate::error::{Error, Result};
 use crate::property;
 use crate::table::{Table, column_history};
@@ -52,21 +52,18 @@ impl Table {
                 return Err(settings::not_settable(s, Level::Table).into());
             }
         }
-        let mut merged = self.metadata().properties().clone();
-        for key in &remove {
-            merged.remove(key);
-        }
-        merged.extend(set.clone());
-        let contract = Contract::from_properties(&merged)?;
-        if new_keys {
-            set.push((property::KEY_FIELD_IDS.into(), self.key_ids_after(&contract)?.to_string()));
-        }
-        self.lake().check_head_format(contract.head_format.as_deref())?;
-        let compression = [property::COMPRESSION_CODEC, property::COMPRESSION_LEVEL];
-        if set.iter().map(|(k, _)| k).chain(&remove).any(|k| compression.contains(&k.as_str())) {
-            contract.compression.map_err(FormatError::from)?;
-        }
-        write_properties(self, &set, &remove).await
+        // Checked against the version it goes on: this one may be out of date, without its newest rollup, say.
+        let published = publish_retrying(self, |base| {
+            let (mut set, remove) = (set.clone(), remove.clone());
+            Box::pin(async move {
+                let contract = check(base, &set, &remove).await?;
+                if new_keys {
+                    set.push((property::KEY_FIELD_IDS.into(), base.key_ids_after(&contract)?.to_string()));
+                }
+                with_properties(base, set, &remove)
+            })
+        });
+        Ok(published.await?.0)
     }
 
     /// The field ids of the key columns once their settings are `new`'s. The key columns are fixed
@@ -89,6 +86,36 @@ impl Table {
     }
 }
 
+/// The contract of `table` once it has the properties `set` and lost `remove`; an error if it can't.
+async fn check(table: &Table, set: &[(String, String)], remove: &[String]) -> Result<Contract> {
+    let mut merged = table.metadata().properties().clone();
+    for key in remove {
+        merged.remove(key);
+    }
+    merged.extend(set.iter().cloned());
+    let contract = Contract::from_properties(&merged)?;
+    table.lake().check_head_format(contract.head_format.as_deref())?;
+    crate::rollup::check_contract(table, &contract).await?;
+    let compression = [property::COMPRESSION_CODEC, property::COMPRESSION_LEVEL];
+    if set.iter().map(|(k, _)| k).chain(remove).any(|k| compression.contains(&k.as_str())) {
+        contract.compression.clone().map_err(FormatError::from)?;
+    }
+    Ok(contract)
+}
+
+/// The next version of `table` with the properties `set` and without `remove`, or `None` if there is nothing to do.
+pub(crate) fn with_properties(
+    table: &Table,
+    set: Vec<(String, String)>,
+    remove: &[String],
+) -> Result<Option<Next<()>>> {
+    if set.is_empty() && remove.is_empty() {
+        return Ok(None);
+    }
+    let next = table.next_metadata().set_properties(set.into_iter().collect())?.remove_properties(remove)?;
+    Ok(Some((next.build()?.metadata, table.known_files().cloned(), ())))
+}
+
 /// The property a user's key names: a Timelake setting in its canonical spelling (a bare
 /// setting name counts), or any other key as it is.
 pub(crate) fn property_key(key: &str) -> Result<String> {
@@ -104,29 +131,20 @@ pub(crate) fn property_key(key: &str) -> Result<String> {
 /// Commits new table properties without checking them (no new snapshot): for Timelake's own
 /// changes, such as `timelake upgrade` recording the format.
 pub(crate) async fn write_properties(table: &Table, set: &[(String, String)], remove: &[String]) -> Result<Table> {
-    update_properties(table, |_| (set.to_vec(), remove.to_vec())).await
+    update_properties(table, |_| Ok((set.to_vec(), remove.to_vec()))).await
 }
 
 /// Like [`write_properties`], with the change computed from the table version it applies to
-/// (again after a concurrent commit), such as adding a name to a list.
+/// (again after a concurrent commit), such as adding a name to a list. No change commits nothing.
 pub(crate) async fn update_properties(
     table: &Table,
-    change: impl Fn(&Table) -> (Vec<(String, String)>, Vec<String>),
+    change: impl Fn(&Table) -> Result<(Vec<(String, String)>, Vec<String>)>,
 ) -> Result<Table> {
-    Ok(publish_retrying(table, |base| {
-        let (set, remove) = change(base);
-        Box::pin(async move {
-            let metadata = base
-                .next_metadata()
-                .set_properties(set.into_iter().collect())?
-                .remove_properties(&remove)?
-                .build()?
-                .metadata;
-            Ok(Some((metadata, base.known_files().cloned(), ())))
-        })
-    })
-    .await?
-    .0)
+    let published = publish_retrying(table, |base| {
+        let next = change(base).and_then(|(set, remove)| with_properties(base, set, &remove));
+        Box::pin(async move { next })
+    });
+    Ok(published.await?.0)
 }
 
 #[cfg(test)]
