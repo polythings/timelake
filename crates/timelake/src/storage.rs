@@ -122,7 +122,6 @@ pub const CACHE_REQUEST_BYTES_OPTION: &str = "timelake_cache_request_bytes";
 /// first (default 256 MiB; 0: none are kept).
 pub const METADATA_CACHE_BYTES_OPTION: &str = "timelake_metadata_cache_bytes";
 
-const DEFAULT_METADATA_CACHE_BYTES: u64 = 256 << 20;
 /// Storage option: `on` (the default) makes the first table created through a [`Storage`] or its clones test whether
 /// the store refuses to overwrite an object that a conditional write says must be absent: it writes an object of its
 /// own twice and deletes it. `off` trusts the store. Commits rest on that refusal: without it, two writers can commit
@@ -134,6 +133,7 @@ const DEFAULT_CACHE_DISK_BYTES: u64 = 4 << 30;
 const DEFAULT_CACHE_BLOCK_BYTES: u64 = 1 << 20;
 const MIN_CACHE_BLOCK_BYTES: u64 = 4 << 10;
 const DEFAULT_CACHE_REQUEST_BYTES: u64 = 1 << 20;
+const DEFAULT_METADATA_CACHE_BYTES: u64 = 256 << 20;
 
 /// How [`Storage::check_exists`] asks whether an object exists. A HEAD request is the cheapest
 /// on most stores; on some (Tigris) a HEAD of a missing key is slow while a LIST of its exact

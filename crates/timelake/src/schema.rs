@@ -1,6 +1,7 @@
 //! Schemas written as text, and mapping Arrow schemas onto what a table can store, on create.
 //! Batches are fitted to a table's schema on write by `timelake_format::rows::align_batch`.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
@@ -47,14 +48,19 @@ fn normalize_type(dt: &DataType) -> Result<DataType> {
 
 /// The schema written as `name:type,…`, as `timelake create --schema` takes it: every column
 /// nullable, with an Iceberg type (`long`, `timestamptz`, `decimal(10,2)`) or one of a few SQL
-/// spellings of them (`bigint`, `text`, `bool`), in any case.
+/// spellings of them (`bigint`, `text`, `bool`), in any case. A name can be given once.
 pub fn parse_schema(s: &str) -> Result<SchemaRef> {
     let field = |f: &str| {
         let (name, ty) =
             f.trim().split_once(':').ok_or_else(|| Error::invalid(format!("expected name:type, got {f:?}")))?;
         Ok(Field::new(name.trim(), column_type(ty)?, true))
     };
-    Ok(Arc::new(Schema::new(columns(s).into_iter().map(field).collect::<Result<Vec<_>>>()?)))
+    let fields: Vec<_> = columns(s).into_iter().map(field).collect::<Result<_>>()?;
+    let mut names = HashSet::new();
+    if let Some(twice) = fields.iter().find(|f| !names.insert(f.name().as_str())) {
+        return Err(Error::invalid(format!("column {:?} is given twice", twice.name())));
+    }
+    Ok(Arc::new(Schema::new(fields)))
 }
 
 /// `s` split at the commas outside parentheses, so `decimal(10,2)` stays whole.
@@ -108,6 +114,7 @@ mod tests {
         assert!(parse_schema("time").is_err());
         assert!(parse_schema("x:decimal").is_err());
         assert!(parse_schema("x:list").is_err());
+        assert!(parse_schema("x:int, y:int, x:int").unwrap_err().to_string().contains("\"x\" is given twice"));
     }
 
     #[test]
