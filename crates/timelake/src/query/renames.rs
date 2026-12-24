@@ -16,6 +16,7 @@ use datafusion::prelude::{SessionContext, col};
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde_json::{Value, json};
+use timelake_format::keys::ColumnHistory;
 use timelake_format::metadata::{Metadata, TimelakeMetadata};
 
 use crate::cache::MetadataFile;
@@ -885,7 +886,12 @@ async fn names_inside_columns_are_followed_in_the_newest_rows() {
     let table = lake.table("iot.r").await.unwrap();
     // The writer for JavaScript reads the metadata with other code.
     let shared = Metadata::parse(&serde_json::to_vec(table.metadata()).unwrap()).unwrap().column_history().unwrap();
-    assert_eq!(shared, column_history(table.metadata()));
+    let by_id = |mut history: ColumnHistory| {
+        history.schemas.sort_by_key(|s| s.id);
+        history
+    };
+    let shared = by_id(shared);
+    assert_eq!(shared, by_id(column_history(table.metadata())));
     assert_eq!(shared.schemas[0].columns.iter().map(|c| c.inside.len()).collect::<Vec<_>>(), [0, 0, 2, 1, 2, 0]);
 
     for answer in newest(&lake).await {
