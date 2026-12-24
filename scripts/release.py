@@ -169,6 +169,8 @@ def main() -> None:
                 kind,
             )
 
+    run("uv", "run", "timebench", "orders", capture=False)  # no order of events around a commit loses or doubles a row
+
     bump(args.version)
     changelog(args.version)
     specs(args.version)

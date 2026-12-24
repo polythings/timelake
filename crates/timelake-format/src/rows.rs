@@ -17,6 +17,7 @@ use arrow_select::zip::zip;
 
 use crate::Contract;
 use crate::error::{WriteError, WriteResult};
+use crate::lvi;
 use crate::merge::{Merge, MergeOptions, Step};
 
 /// Ascending with nulls first: the order Timelake writes and declares for `(series…, time)`.
@@ -400,17 +401,18 @@ pub fn latest_per_series(
 /// Newest row per series among `parts`, each already the newest rows of something, one per series
 /// and sorted by the write order (as indexes are): merged, not sorted again, so extending an index
 /// of a million series by an append costs a pass over it. Later parts win ties, as in
-/// [`latest_per_series`].
+/// [`latest_per_series`]. Parts written before the table's `schema` changed are fitted to it.
 pub fn merge_latest(
     schema: &SchemaRef,
     contract: &Contract,
     parts: &[RecordBatch],
 ) -> WriteResult<Option<RecordBatch>> {
+    let parts = parts.iter().filter(|p| p.num_rows() > 0).map(|p| lvi::fit(p, schema));
+    let parts = parts.collect::<WriteResult<Vec<_>>>()?;
     if contract.series_key.is_empty() || contract.time_column.is_none() {
-        return latest_per_series(schema, contract, parts);
+        return latest_per_series(schema, contract, &parts);
     }
-    let parts: Vec<&RecordBatch> = parts.iter().filter(|p| p.num_rows() > 0).collect();
-    let rows: usize = parts.iter().map(|p| p.num_rows()).sum();
+    let rows: usize = parts.iter().map(RecordBatch::num_rows).sum();
     if rows == 0 {
         return Ok(None);
     }
@@ -418,7 +420,7 @@ pub fn merge_latest(
     let keys: Vec<&str> = order.iter().map(String::as_str).collect();
     let options = MergeOptions { inputs: parts.len(), unique: contract.series_key.len(), batch_rows: rows };
     let mut merge = Merge::new(schema.clone(), &keys, options)?;
-    let mut inputs: Vec<Option<RecordBatch>> = parts.into_iter().cloned().map(Some).collect();
+    let mut inputs: Vec<Option<RecordBatch>> = parts.into_iter().map(Some).collect();
     let mut out = vec![];
     loop {
         match merge.step()? {
