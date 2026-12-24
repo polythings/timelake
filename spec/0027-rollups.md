@@ -410,7 +410,6 @@ against 1.9 s, gaps over 30 days 0.24 s against 1.2 s. The counts come from both
 
 ## Open questions and issues
 
-- [#15](https://github.com/polythings/timelake/issues/15) Rollups: refresh rules (overwrite buckets, ignore compaction and retention, check lag vs retention)
 - [#108](https://github.com/polythings/timelake/issues/108) Question: where rollup definitions live, table properties or the catalog
 - [#136](https://github.com/polythings/timelake/issues/136) Rollups: what the first versions leave out
 
@@ -436,4 +435,4 @@ against 1.9 s, gaps over 30 days 0.24 s against 1.2 s. The counts come from both
   `timelake upgrade` writes it (#370).
 - 2026-12-24: rows that another program deleted or overwrote leave the rollups: routing doesn't use one until its next
   refresh, which replaces the buckets. Expiry records what the snapshots tell (#374). A refresh is one commit, so that one
-  that stops leaves nothing (#405).
+  that stops leaves nothing (#405). With that, all three rules of #15 hold.
