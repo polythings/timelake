@@ -179,6 +179,33 @@ async fn a_running_process_finds_changed_columns() {
     }
 }
 
+/// The same for a field that another program adds inside a struct, also in a list or a map.
+#[tokio::test]
+async fn a_running_process_finds_fields_added_inside_columns() {
+    fn add_z(of: &mut Value) {
+        let z = json!({"id": 50, "name": "z", "required": false, "type": "int"});
+        of["fields"].as_array_mut().unwrap().push(z);
+    }
+    let cases: [(&str, Change); 3] = [
+        ("s['z']", |f| add_z(&mut f[2]["type"])),
+        ("l[1]['z']", |f| add_z(&mut f[3]["type"]["element"])),
+        ("m['k']['z']", |f| add_z(&mut f[4]["type"]["value"])),
+    ];
+    for (field, change) in cases {
+        let (lake, store) = faulty_lake();
+        let table = lake.create_table("iot.r", &nested().schema(), opts()).await.unwrap();
+        let (table, _) = table.append(&[nested()], no_maintenance()).await.unwrap();
+        crate::flush().await;
+        let running = Session::new(reopen(&store));
+        running.sql("SET timelake.version_check_interval = '1h'").await.unwrap();
+        let query = format!("SELECT count(*) AS n, count({field}) AS z FROM iot.r");
+        assert!(running.sql(&query).await.is_err(), "{field}");
+        change_fields(&table, change).await;
+        let expected = answer(&running, "SELECT 2 AS n, 0 AS z").await.unwrap();
+        assert_eq!(answer(&running, &query).await.unwrap(), expected, "{field}");
+    }
+}
+
 /// A query with a name that no version has asks once for a newer version, and doesn't load the table again.
 #[tokio::test]
 async fn a_wrong_name_costs_one_check() {
@@ -1018,13 +1045,15 @@ async fn the_newest_rows_need_a_known_key() {
     }
 }
 
-/// The fields inside a column have ids, too. A cast of a struct goes by their names.
-#[tokio::test]
-async fn names_inside_columns_are_followed_in_the_newest_rows() {
-    let values = |v: f64| Arc::new(Float64Array::from(vec![v, v + 1.0])) as ArrayRef;
+fn two(v: f64) -> ArrayRef {
+    Arc::new(Float64Array::from(vec![v, v + 1.0]))
+}
+
+/// Two rows with a struct in `s`, and with nulls in `l` and `m`, a list of such structs and a map to them.
+fn nested() -> RecordBatch {
     let s = StructArray::from(vec![
-        (Arc::new(Field::new("low", DataType::Float64, true)), values(0.0)),
-        (Arc::new(Field::new("high", DataType::Float64, true)), values(1000.0)),
+        (Arc::new(Field::new("low", DataType::Float64, true)), two(0.0)),
+        (Arc::new(Field::new("high", DataType::Float64, true)), two(1000.0)),
     ]);
     let list = DataType::List(Arc::new(Field::new("item", s.data_type().clone(), true)));
     let entries =
@@ -1037,7 +1066,13 @@ async fn names_inside_columns_are_followed_in_the_newest_rows() {
         ("l", new_null_array(&list, 2)),
         ("m", new_null_array(&map, 2)),
     ];
-    let batch = RecordBatch::try_from_iter_with_nullable(columns.map(|(name, column)| (name, column, true))).unwrap();
+    RecordBatch::try_from_iter_with_nullable(columns.map(|(name, column)| (name, column, true))).unwrap()
+}
+
+/// The fields inside a column have ids, too. A cast of a struct goes by their names.
+#[tokio::test]
+async fn names_inside_columns_are_followed_in_the_newest_rows() {
+    let batch = nested();
     let (lake, store) = faulty_lake();
     let table = lake.create_table("iot.r", &batch.schema(), opts()).await.unwrap();
     let (table, _) = table.append(&[batch], no_maintenance()).await.unwrap();
@@ -1058,8 +1093,8 @@ async fn names_inside_columns_are_followed_in_the_newest_rows() {
 
     for answer in newest(&lake).await {
         let s = answer.column_by_name("s").unwrap().as_struct();
-        assert_eq!(s.column_by_name("high").unwrap(), &values(0.0));
-        assert_eq!(s.column_by_name("low").unwrap(), &values(1000.0));
+        assert_eq!(s.column_by_name("high").unwrap(), &two(0.0));
+        assert_eq!(s.column_by_name("low").unwrap(), &two(1000.0));
     }
 }
 
