@@ -40,7 +40,8 @@ class MaintainReport(TypedDict):
     """What a maintenance run did: the fields of the Rust ``MaintainReport``, as in the TypeScript client.
 
     ``more_to_compact`` says compaction left files a later run merges: a group of more files than one merge reads
-    was merged in parts. ``seconds`` is the time the run took.
+    was merged in parts. ``files_unmatched`` counts the files compaction left alone because it can't match their
+    columns with the table's for certain. ``seconds`` is the time the run took.
     """
 
     partitions_compacted: int
@@ -50,6 +51,7 @@ class MaintainReport(TypedDict):
     bytes_rewritten: int
     duplicates_removed: int
     more_to_compact: bool
+    files_unmatched: int
     partitions_dropped: int
     files_dropped: int
     rollups_refreshed: int

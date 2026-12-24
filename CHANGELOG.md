@@ -99,11 +99,18 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   append could take readings of two devices for duplicates and keep one, without an error. This also happened with
   0.7.0 and older. The key columns are now found by their Iceberg field ids, so appends keep every reading, under the
   new names. Reading is not solved yet: on a table whose key columns were renamed, queries that read data files stop
-  with an error, and compaction leaves the files alone
-  ([#291](https://github.com/polythings/timelake/issues/291)). If Timelake can't tell which columns are the key, for
+  with an error ([#291](https://github.com/polythings/timelake/issues/291)). If Timelake can't tell which columns are the key, for
   example because one was dropped, appends and compaction stop with an error that names the setting and says what to do.
   `timelake alter` and `Table.set_properties` can now set `series-key`, `time-column`, and `ingest-time-column`, only to
   the names that the same columns have now, or to settle which columns are meant.
+- **Values in the wrong column after compaction**, if another program had swapped the names of two columns
+  ([#291](https://github.com/polythings/timelake/issues/291)). Compaction read files by column name, so it put older
+  values of each column into the other one, without an error, and after a column was renamed or dropped it failed on
+  every older file. 0.7.0 and older do the same. Compaction, in the engine and in the writer for JavaScript, now finds
+  a file's columns by their Iceberg field ids. A file that it can't match for certain, for example one without field ids
+  in a table whose columns were swapped, stays as it is, and the files before and after it are merged on their own.
+  Files that an older version compacted after a swap stay wrong: `timelake rollback` to a snapshot from before that
+  compaction brings the old files back, without the rows written since, until that snapshot expires.
 - **Data loss with a writer that fell behind** ([#256](https://github.com/polythings/timelake/issues/256)). A writer that
   held a table's version while others committed and expiry deleted the metadata of the version after it created that
   version again, reported success, and went on beside the table: rows it reported as written were not in it, and its
@@ -348,6 +355,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   TypeScript writer does, so a merge's memory stays bounded. A partition with more files to merge is merged in parts,
   the report's `more_to_compact` says so, and the next run finishes it (`timelake upgrade` runs until it is done). A
   table now compacts to the same files whichever writer runs maintenance.
+- Maintenance reports have a new field, `files_unmatched` (`filesUnmatched` in TypeScript): the files that compaction
+  left alone because it can't match their columns with the table's. `timelake maintain` prints it when it isn't 0.
 - Maintenance reports have the same fields everywhere. Rust's `MaintainReport` gains `bytes_rewritten` and
   `more_to_compact`; Python's dict gains those and `files_dropped`; the TypeScript `MaintainReport` gains
   `rollupsRefreshed`, `rollupRows` (always 0 there: only the engine refreshes rollups) and `seconds`.

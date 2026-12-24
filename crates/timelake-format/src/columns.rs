@@ -668,6 +668,38 @@ mod tests {
         assert!(!TableColumns::new(&schema, &history, None).fit(&footer).unwrap().certain);
     }
 
+    /// A rewrite reads the columns the table has. A file whose values it can't place stays.
+    #[test]
+    fn a_rewrite_reads_the_columns_the_table_has() {
+        let columns_read = |table: &TableColumns, footer: &ParquetMetaData| {
+            let (metadata, mask) = table.for_rewrite(&Arc::new(footer.clone())).unwrap()?;
+            let names = metadata.schema().fields().iter().enumerate();
+            Some(names.filter(|(i, _)| mask.leaf_included(*i)).map(|(_, f)| f.name().clone()).collect::<Vec<_>>())
+        };
+        let (_, footer) = abc();
+        let read = |fields: &[Field]| columns_read(&table(fields), &footer);
+        assert_eq!(
+            read(&[number(1, "a"), number(2, "b"), number(3, "c")]),
+            Some(["a", "b", "c"].map(String::from).into())
+        );
+        assert_eq!(read(&[number(1, "b"), number(4, "a"), number(3, "c")]), Some(["b", "c"].map(String::from).into()));
+        assert_eq!(read(&[field(1, "a", DataType::Int64)]), Some(vec!["a".into()]));
+        assert_eq!(read(&[field(1, "a", DataType::Boolean)]), None, "no conversion");
+        assert_eq!(read(&[number(1, "a"), number(4, "d").with_nullable(false)]), None, "no value for a column");
+
+        // A cast between structs whose fields differ would go by their places.
+        let inner =
+            |fields: &[(i32, &str)]| DataType::Struct(fields.iter().map(|&(id, name)| number(id, name)).collect());
+        let written = StructArray::from(vec![
+            (Arc::new(number(11, "x")), numbers([1, 2])),
+            (Arc::new(number(12, "y")), numbers([3, 4])),
+        ]);
+        let (_, footer) = file(vec![(field(1, "s", inner(&[(11, "x"), (12, "y")])), Arc::new(written))]);
+        let read = |fields: &[(i32, &str)]| columns_read(&table(&[field(1, "s", inner(fields))]), &footer);
+        assert_eq!(read(&[(11, "y"), (12, "x")]), Some(vec!["s".into()]));
+        assert_eq!(read(&[(12, "y"), (13, "z")]), None, "one dropped, one added");
+    }
+
     #[test]
     fn other_types_keep_their_values() {
         let columns: Vec<(Field, ArrayRef)> = vec![

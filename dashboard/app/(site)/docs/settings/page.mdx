@@ -46,7 +46,7 @@ Durations are a number and a unit: `s`, `m` (minutes), `h`, `d`, `w` or `y`, or 
 
 ## Key columns that another program renamed
 
-`time-column`, `series-key`, and `ingest-time-column` hold column names. If another program renames one of these columns, Timelake finds it by its Iceberg field id, which stays the same, and appends go on under the new name. `timelake info` shows the name it has now. Data files are still read by column name, so queries that read them stop with an error on such a table, and compaction leaves its files alone ([#291](https://github.com/polythings/timelake/issues/291)).
+`time-column`, `series-key`, and `ingest-time-column` hold column names. If another program renames one of these columns, Timelake finds it by its Iceberg field id, which stays the same, and appends and compaction go on under the new name. `timelake info` shows the name it has now. Queries still find a file’s columns by name, so those that read data files stop with an error on such a table ([#291](https://github.com/polythings/timelake/issues/291)).
 
 If the table’s metadata doesn’t say which column is meant, appends and compaction stop, because Timelake could take different readings for duplicates. The error names the setting and says what to do. These are the changes to the three settings that a table takes after it was created:
 

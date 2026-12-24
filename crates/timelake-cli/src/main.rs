@@ -348,8 +348,12 @@ async fn maintain(lake: &Lake, tables: Vec<String>, opts: MaintainOptions) -> Re
 /// What a maintenance run did, in one line.
 fn maintained(r: &MaintainReport) -> String {
     let more = if r.more_to_compact { "; more to compact, run again" } else { "" };
+    let unmatched = match r.files_unmatched {
+        0 => String::new(),
+        n => format!("; left {n} files whose columns can't be matched with the table's"),
+    };
     format!(
-        "compacted {} partitions ({} → {} files, {} rows, {} duplicates removed, {:.1} MB read{more}), dropped {} \
+        "compacted {} partitions ({} → {} files, {} rows, {} duplicates removed, {:.1} MB read{more}{unmatched}), dropped {} \
          partitions ({} files), refreshed {} rollups ({} rows), expired {} snapshots, deleted {} objects in {:.2}s",
         r.partitions_compacted,
         r.files_rewritten,
@@ -452,6 +456,8 @@ mod tests {
         let line = maintained(&r);
         assert!(line.contains("2.5 MB read; more to compact, run again)"), "{line}");
         assert!(line.contains("dropped 0 partitions (3 files)"), "{line}");
+        let line = maintained(&MaintainReport { files_unmatched: 2, ..Default::default() });
+        assert!(line.contains("0.0 MB read; left 2 files whose columns can't be matched"), "{line}");
     }
 
     /// A cause the message before it ends with is left out; one that only appears inside it is kept.

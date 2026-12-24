@@ -181,6 +181,7 @@ test("appends compact small files inline, and maintain compacts the rest", async
     bytesRewritten: true,
     duplicatesRemoved: true,
     moreToCompact: true,
+    filesUnmatched: true,
     partitionsDropped: true,
     filesDropped: true,
     rollupsRefreshed: true,

@@ -1018,7 +1018,8 @@ fn two_devices(names: [&str; 4], minutes: std::ops::Range<i32>, sign: i32) -> Re
         Arc::new(a.clone()),
         Arc::new(a.unary::<_, arrow::datatypes::Int32Type>(|a| 10 * a)),
     ];
-    RecordBatch::try_from_iter(names.into_iter().zip(columns)).unwrap()
+    let columns = names.into_iter().zip(columns).zip([false, false, true, true]);
+    RecordBatch::try_from_iter_with_nullable(columns.map(|((name, c), nullable)| (name, c, nullable))).unwrap()
 }
 
 /// `iot.r` with two commits of [`two_devices`]; the second one writes a minute of the first again.
