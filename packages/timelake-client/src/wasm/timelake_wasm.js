@@ -459,6 +459,19 @@ export function hintUri(location) {
 }
 
 /**
+ * Whether `metadata`, the content of a metadata file, is the marker of a table that was dropped, and
+ * not a version of a table.
+ * @param {string} metadata
+ * @returns {boolean}
+ */
+export function isDropped(metadata) {
+    const ptr0 = passStringToWasm0(metadata, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+    const len0 = WASM_VECTOR_LEN;
+    const ret = wasm.isDropped(ptr0, len0);
+    return ret !== 0;
+}
+
+/**
  * Bytes of WebAssembly memory the module has grown to. It never shrinks, so this is the peak of
  * everything the reader and writer did so far (what counts against a Worker's memory limit, with
  * the JavaScript heap).
@@ -942,7 +955,7 @@ function __wbg_get_imports() {
             return ret;
         },
         __wbindgen_generic_0000000000000001: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 1422, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 1423, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen_8ff61dac4ed3c4c3___convert__closures_____invoke___wasm_bindgen_8ff61dac4ed3c4c3___JsValue__core_6a51abefd5362b2___result__Result_____wasm_bindgen_8ff61dac4ed3c4c3___JsError___true_);
             return ret;
         },
