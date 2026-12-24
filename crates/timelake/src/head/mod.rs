@@ -162,13 +162,21 @@ async fn is_head_of(table: &Table) -> Result<bool> {
     Ok(head.is_some_and(|head| head.same_table(table)))
 }
 
-/// Whether the stored head, of a version above `table`'s, is of a table that was dropped without a marker, and not of
-/// a commit after `table`'s. That version's metadata file tells it: it is another table's, or gone. The same holds
-/// for a `table` that was dropped itself, whose own file is gone then. The head is the next table's in that case.
+/// Whether the stored head, of a version above `table`'s, was left by a table that was dropped without a marker, and is
+/// not of a commit after `table`'s.
+///
+/// Usually that version's metadata file is this table's. If it isn't there, it can have expired: expiry deletes many
+/// versions with one request, in no order that is known, so an older one can still be there. A listing tells, since
+/// no version is newer than `table`'s if the head was left. The file of `table`'s version has to be its own, too:
+/// if the table was dropped itself, it is gone, or the next one's, and so is the head.
 async fn is_left_over(table: &Table, version: u64) -> Result<bool> {
     let owner = async |version| table.owner_of(&metadata_uri(table.location(), version)).await;
     let own = Some(Owner::Table);
-    Ok(owner(version).await? != own && owner(table.version()).await? == own)
+    if owner(version).await? == own {
+        return Ok(false);
+    }
+    let newest = table.lake().newest_listed(table.location()).await?;
+    Ok(newest == Some(table.version()) && owner(table.version()).await? == own)
 }
 
 /// Loads a table from its head, without checking for newer versions. `None` if the table has no

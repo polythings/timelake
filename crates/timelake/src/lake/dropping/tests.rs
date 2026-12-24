@@ -802,6 +802,29 @@ async fn a_dropped_table_does_not_replace_the_head_of_the_next_one() {
     }
 }
 
+/// Expiry deletes many versions with one request, in no order that is known. So the version of a head can be gone while
+/// an older one is still there. No table was dropped then, and the slow writer of the older one leaves the head.
+#[tokio::test]
+async fn a_slow_writer_keeps_a_head_whose_version_has_expired() {
+    let (lake, store) = faulty_lake();
+    let slow = table_with(&lake, opts(), 0..4).await;
+    crate::flush().await;
+    let mut newest = reopen(&store).table("iot.r").await.unwrap();
+    let mut heads = vec![];
+    for i in 4..11 {
+        newest = append(&newest, i).await.unwrap();
+        crate::flush().await;
+        heads.push((newest.version(), lake.storage().read(&head_uri(LOCATION)).await.unwrap()));
+    }
+    let (version, head) = heads.swap_remove(3);
+    assert_eq!((slow.version(), version, newest.version()), (5, 9, 12));
+    lake.storage().write(&head_uri(LOCATION), head).await.unwrap();
+    lake.storage().delete(&metadata_uri(LOCATION, version)).await.unwrap();
+
+    crate::head::write(&slow).await.unwrap();
+    assert_eq!(crate::head::stored_version(&slow).await.unwrap(), Some(version));
+}
+
 /// A table with version 6 (rows 0 to 4) and a writer that has it open is dropped without a marker, and created
 /// again with rows 200 to 200 + `n`. The writer puts its next version, and stops before the check.
 async fn below_a_leftover(o: TableOptions, n: i32) -> (Arc<FaultyStore>, Table) {

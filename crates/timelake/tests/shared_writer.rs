@@ -3644,6 +3644,29 @@ async fn shared_writer_and_a_late_head_of_a_higher_version() {
     }
 }
 
+/// Expiry deletes many versions with one request, in no order that is known. So the version of a head can be gone while
+/// an older one is still there. No table was dropped then, and the slow writer of the older one leaves the head.
+#[tokio::test]
+async fn shared_writer_keeps_a_head_whose_version_has_expired() {
+    let (dir, lake) = temp_lake();
+    let t = expiring_table(&lake, 30, 4).await;
+    timelake::flush().await;
+    let host = EngineHost::new(&lake);
+    let slow = TableState::load(&&host, t.location()).await.unwrap();
+    let metadata = dir.path().join("iot/r/metadata");
+    let newer = append_values(open(dir.path()).table("iot.r").await.unwrap(), 4..8).await;
+    timelake::flush().await;
+    let head = std::fs::read(metadata.join("timelake-head")).unwrap();
+    let newest = append_values(newer.clone(), 8..11).await;
+    timelake::flush().await;
+    assert!(slow.version < newer.version() && newer.version() < newest.version());
+    std::fs::write(metadata.join("timelake-head"), &head).unwrap();
+    std::fs::remove_file(metadata.join(format!("v{}.metadata.json", newer.version()))).unwrap();
+
+    slow.write_head(&&host).await.unwrap();
+    assert!(std::fs::read(metadata.join("timelake-head")).unwrap() == head);
+}
+
 /// Drops the table, whose version 7 holds six rows, without a marker, and creates it again with values 200 to
 /// 200 + `n`. The content of that version 7 is what a writer that stopped on the way would leave.
 async fn recreate_below_version_seven(dir: &Path, n: i32) -> Vec<u8> {
