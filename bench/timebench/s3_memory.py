@@ -275,6 +275,8 @@ class Server:
 
         class Handler(BaseHTTPRequestHandler):
             protocol_version = "HTTP/1.1"
+            wbufsize = 1 << 16  # head and body leave together: apart, the body waits for a delayed acknowledgment
+            disable_nagle_algorithm = True
 
             @override
             def log_message(self, format: str, *args: object) -> None:
