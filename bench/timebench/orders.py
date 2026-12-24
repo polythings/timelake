@@ -549,7 +549,7 @@ class Orders:
         self.holder.do("open", TABLE)
         new = {key.removeprefix(FILES) for key in self.states[f"new {commits}"].objects if key.startswith(FILES)}
         if event.startswith("left"):
-            if not self.leave(result, writer):
+            if not self.leave(result):
                 commit = self.steps(result.group.split("/")[0]).commit
                 self.require(int(result.order) < commit, "no version is left behind")
                 result.known.append(NOTICED)
@@ -569,12 +569,12 @@ class Orders:
                 want["after"] = 1
         self.go_on(result, want, past=PAST)  # past the version left behind
 
-    def leave(self, result: Result, writer: Process) -> bool:
+    def leave(self, result: Result) -> bool:
         """Lets the writer go on until it has written its version, and ends it there; returns whether it did."""
         self.gate.open(lambda _: Fate.HOLD if self.gate.committed else Fate.SERVE)
         self.gate.settle(quiet=1, until=lambda: self.gate.committed)  # or until it gives up
-        writer.kill()
         written = [r.key for r, status in self.gate.served if r.method == "PUT" and r.version and status == 200]
+        self.end_writer()
         self.require(all(key in self.bucket.objects for key in written), "the writer took its version back")
         result.notes.append("its version is left behind" if written else "it wrote no version")
         return bool(written)
@@ -596,9 +596,8 @@ class Orders:
 
     def leftover(self, commits: int) -> dict[str, int]:
         """A new table, and in it the version that a writer of the old one wrote before it ended; returns its rows."""
-        writer, want = self.replaced_at_commit(commits)
-        self.require(self.leave(Result("", ""), writer), "no version is left behind")
-        self.gate.reset()
+        _, want = self.replaced_at_commit(commits)
+        self.require(self.leave(Result("", "")), "no version is left behind")
         return want
 
     def dropper(self) -> Iterator[Result]:
@@ -644,8 +643,7 @@ class Orders:
             answers = [second.call("append", "x", 0, "batch-x")]
             result.compare(self.rows(), want, "after the second one")
             if ends:
-                first.kill()
-                self.gate.reset()
+                self.end_writer()
             else:
                 self.gate.open()
                 answers.append(first.answer())

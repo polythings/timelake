@@ -209,6 +209,8 @@ class Gate:
     def __init__(self) -> None:
         self.lock = threading.Lock()
         self.opened = threading.Event()
+        self.active = 0
+        """Requests that have come and aren't answered yet."""
         self.reset()
 
     def reset(self, rule: Rule = serve) -> None:
@@ -216,7 +218,7 @@ class Gate:
         self.opened.set()
         with self.lock:
             self.rule = rule
-            self.count = self.active = 0
+            self.count = 0
             self.served: list[tuple[Request, int]] = []
             self.met: Request | None = None
             """The first request that the rule didn't let through."""
