@@ -202,6 +202,9 @@ pub struct Contract {
     pub min_snapshots: usize,
     /// Snapshots beyond the newest `max_snapshots` are expired even if younger than the retention.
     pub max_snapshots: usize,
+    /// Files only expired snapshots used are deleted once the last of those snapshots has not been
+    /// the current one for this long (`None`: as soon as the snapshots expire).
+    pub expired_file_retention: Option<Duration>,
     /// Inline auto-maintenance merges a size tier of a partition once it has this many files.
     pub compact_min_files: usize,
     /// Inline auto-maintenance rewrites a partition whole once the table holds data newer than the
@@ -255,6 +258,7 @@ impl Contract {
     const DEFAULT_SNAPSHOT_RETENTION: Duration = Duration::from_secs(3600);
     const DEFAULT_MIN_SNAPSHOTS: usize = 5;
     const DEFAULT_MAX_SNAPSHOTS: usize = 100;
+    const DEFAULT_EXPIRED_FILE_RETENTION: Duration = Duration::from_secs(3600);
     const DEFAULT_COMPACT_MIN_FILES: usize = 8;
     const DEFAULT_COMPACT_COLD_AFTER: Duration = Duration::from_secs(3600);
     const DEFAULT_HEAD_FORMAT: &str = "arrow";
@@ -280,6 +284,8 @@ impl Contract {
             snapshot_retention: p.duration(property::SNAPSHOT_RETENTION)?.unwrap_or(Self::DEFAULT_SNAPSHOT_RETENTION),
             min_snapshots: p.number(property::MIN_SNAPSHOTS, Self::DEFAULT_MIN_SNAPSHOTS)?,
             max_snapshots: p.number(property::MAX_SNAPSHOTS, Self::DEFAULT_MAX_SNAPSHOTS)?,
+            expired_file_retention: p
+                .duration_or_off(property::EXPIRED_FILE_RETENTION, Self::DEFAULT_EXPIRED_FILE_RETENTION)?,
             compact_min_files: p.number(property::COMPACT_MIN_FILES, Self::DEFAULT_COMPACT_MIN_FILES)?,
             compact_cold_after: p.duration_or_off(property::COMPACT_COLD_AFTER, Self::DEFAULT_COMPACT_COLD_AFTER)?,
             read_dedup: p.flag(property::READ_DEDUP, p.flag(property::DEDUP, false)?)?,

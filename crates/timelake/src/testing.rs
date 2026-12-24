@@ -1,7 +1,7 @@
 //! Test support: an in-memory object store that fails chosen operations or adds latency, and table
 //! fixtures.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::future::ready;
 use std::ops::Range;
@@ -25,7 +25,7 @@ use tokio::sync::oneshot;
 
 use iceberg::spec::{DataFile, DataFileBuilder};
 use serde_json::{Value, json};
-use timelake_format::layout::metadata_uri;
+use timelake_format::layout::{metadata_uri, metadata_version};
 use timelake_format::rows::{align_batch, sort_and_split, with_ingest_time};
 
 use crate::commit::{Change, commit};
@@ -72,20 +72,77 @@ pub(crate) struct Fault {
     pub pattern: String,
 }
 
+/// Fails a request by its number, whatever it is.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Cut {
+    /// Which one, counting from 1 after [`FaultyStore::cut`]. Deleting several objects counts as a
+    /// request each.
+    pub request: usize,
+    /// Whether it takes effect all the same: only its answer is lost.
+    pub takes_effect: bool,
+    /// Whether every request after it fails too.
+    pub stays_down: bool,
+}
+
+/// What becomes of a request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fate {
+    Works,
+    Fails,
+    LosesAnswer,
+}
+
+/// The requests so far, which of them fail, and one to hold.
+#[derive(Debug, Default)]
+struct Requests {
+    made: usize,
+    cut: Option<Cut>,
+    gate: Option<(usize, Gate)>,
+}
+
+impl Requests {
+    /// Counts the request `op` on `path`, and waits at the gate if it is the one to hold.
+    async fn next(requests: &Mutex<Self>, op: Op, path: &str) -> Fate {
+        let (fate, gate) = {
+            let mut requests = requests.lock().unwrap_or_else(PoisonError::into_inner);
+            let fate = requests.count();
+            let made = requests.made;
+            (fate, requests.gate.take_if(|(n, _)| *n == made))
+        };
+        if let Some((_, gate)) = gate {
+            gate.pass(op, path).await;
+        }
+        fate
+    }
+
+    fn count(&mut self) -> Fate {
+        self.made += 1;
+        let requests = self;
+        match requests.cut {
+            Some(cut) if requests.made == cut.request && cut.takes_effect => Fate::LosesAnswer,
+            Some(cut) if requests.made == cut.request || (cut.stays_down && requests.made > cut.request) => Fate::Fails,
+            _ => Fate::Works,
+        }
+    }
+}
+
+fn injected(what: &str) -> object_store::Error {
+    object_store::Error::Generic { store: "faulty", source: format!("cut: {what}").into() }
+}
+
 /// A request that waits at the store until the test lets it through (see [`FaultyStore::hold`]).
 #[derive(Debug)]
 pub(crate) struct Held {
-    arrived: Option<oneshot::Receiver<()>>,
+    arrived: Option<oneshot::Receiver<(Op, String)>>,
     release: oneshot::Sender<()>,
 }
 
 impl Held {
-    /// Waits until the request is at the store. Panics if it doesn't come.
-    pub(crate) async fn arrived(&mut self) {
-        if let Some(arrived) = self.arrived.take() {
-            let arrived = tokio::time::timeout(Duration::from_secs(60), arrived).await;
-            arrived.expect("the request comes").expect("the store keeps the gate until then");
-        }
+    /// Waits until the request is at the store, and says which it is. Panics if it doesn't come.
+    pub(crate) async fn arrived(&mut self) -> (Op, String) {
+        let arrived = self.arrived.take().expect("asked for once");
+        let arrived = tokio::time::timeout(Duration::from_secs(60), arrived).await;
+        arrived.expect("the request comes").expect("the store keeps the gate until then")
     }
 
     /// Lets the request through.
@@ -99,8 +156,22 @@ impl Held {
 struct Gate {
     op: Op,
     pattern: String,
-    arrived: oneshot::Sender<()>,
+    arrived: oneshot::Sender<(Op, String)>,
     release: oneshot::Receiver<()>,
+}
+
+impl Gate {
+    async fn pass(self, op: Op, path: &str) {
+        let _ = self.arrived.send((op, path.to_string()));
+        let _ = self.release.await;
+    }
+}
+
+/// A gate for `op` on a path containing `pattern`, and the test's side of it.
+fn gate(op: Op, pattern: &str) -> (Held, Gate) {
+    let ((arrived, on_arrival), (release, on_release)) = (oneshot::channel(), oneshot::channel());
+    let gate = Gate { op, pattern: pattern.to_string(), arrived, release: on_release };
+    (Held { arrived: Some(on_arrival), release }, gate)
 }
 
 /// Waits at the gate for `op` on `path`, if there is one. A gate stops one request.
@@ -111,8 +182,7 @@ async fn pass(gates: &Mutex<Vec<Gate>>, op: Op, path: &str) {
         found.map(|i| gates.remove(i))
     };
     if let Some(gate) = gate {
-        let _ = gate.arrived.send(());
-        let _ = gate.release.await;
+        gate.pass(op, path).await;
     }
 }
 
@@ -124,14 +194,15 @@ type Hidden = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 #[derive(Default)]
 pub(crate) struct FaultyStore {
     inner: Arc<InMemory>,
+    requests: Arc<Mutex<Requests>>,
     faults: Arc<Mutex<Vec<Fault>>>,
     gates: Arc<Mutex<Vec<Gate>>>,
     latency: Arc<Mutex<Duration>>,
     open_uploads: Arc<AtomicUsize>,
     deleted: Arc<Mutex<Vec<String>>>,
     read: Arc<Mutex<Vec<String>>>,
-    /// What the next listings leave out, and how many of them.
-    hidden: Arc<Mutex<Option<(usize, Hidden)>>>,
+    /// What the next listings leave out, one for each.
+    hidden: Arc<Mutex<VecDeque<Hidden>>>,
     no_e_tags: Arc<AtomicBool>,
 }
 
@@ -182,18 +253,27 @@ impl FaultyStore {
     }
 
     /// Holds the next `op` on a path containing `pattern` before it takes effect, so a test can
-    /// run other work in between without a clock. [`Op::Get`], [`Op::Put`] and [`Op::List`] only.
+    /// run other work in between without a clock. [`Op::Get`], [`Op::Put`], [`Op::Delete`] and
+    /// [`Op::List`] only.
     pub(crate) fn hold(&self, op: Op, pattern: &str) -> Held {
-        let ((arrived, on_arrival), (release, on_release)) = (oneshot::channel(), oneshot::channel());
-        let gate = Gate { op, pattern: pattern.to_string(), arrived, release: on_release };
+        let (held, gate) = gate(op, pattern);
         self.gates.lock().unwrap_or_else(PoisonError::into_inner).push(gate);
-        Held { arrived: Some(on_arrival), release }
+        held
+    }
+
+    /// Holds request `n`, whatever it is, counting from 1 from here.
+    pub(crate) fn hold_request(&self, n: usize) -> Held {
+        let (held, gate) = gate(Op::Get, "");
+        let requests = Requests { gate: Some((n, gate)), ..Requests::default() };
+        *self.requests.lock().unwrap_or_else(PoisonError::into_inner) = requests;
+        held
     }
 
     /// Leaves the paths `hidden` says out of the next `listings`: with more objects than a page has,
     /// those written while the pages are read can be missing.
     pub(crate) fn hide(&self, listings: usize, hidden: impl Fn(&str) -> bool + Send + Sync + 'static) {
-        *self.hidden.lock().unwrap_or_else(PoisonError::into_inner) = Some((listings, Arc::new(hidden)));
+        let hidden: Hidden = Arc::new(hidden);
+        *self.hidden.lock().unwrap_or_else(PoisonError::into_inner) = std::iter::repeat_n(hidden, listings).collect();
     }
 
     /// Answers without `ETag`s from now on.
@@ -207,6 +287,27 @@ impl FaultyStore {
 
     pub(crate) fn heal(&self) {
         self.faults().clear();
+    }
+
+    /// Counts requests from here, and fails those `cut` says.
+    pub(crate) fn cut(&self, cut: Option<Cut>) {
+        *self.requests.lock().unwrap_or_else(PoisonError::into_inner) = Requests { cut, ..Requests::default() };
+    }
+
+    /// Requests since [`Self::cut`].
+    pub(crate) fn requests(&self) -> usize {
+        self.requests.lock().unwrap_or_else(PoisonError::into_inner).made
+    }
+
+    /// Answers the next listings of table versions as they were at `versions`.
+    pub(crate) fn list_as_at(&self, versions: impl IntoIterator<Item = u64>) {
+        let newer = |than: u64| -> Hidden { Arc::new(move |path| metadata_version(path).is_some_and(|v| v > than)) };
+        self.hidden.lock().unwrap_or_else(PoisonError::into_inner).extend(versions.into_iter().map(newer));
+    }
+
+    /// A store with the same objects, no faults, and nothing counted.
+    pub(crate) fn fork(&self) -> Arc<Self> {
+        Arc::new(Self { inner: Arc::new(self.inner.fork()), ..Self::default() })
     }
 
     /// Every object path in the store.
@@ -223,14 +324,6 @@ impl FaultyStore {
     fn check(&self, op: Op, path: &Path) -> object_store::Result<()> {
         check(&self.faults, op, path)
     }
-}
-
-/// What this listing leaves out, by [`FaultyStore::hide`].
-fn hidden_from_next(hidden: &Mutex<Option<(usize, Hidden)>>) -> Option<Hidden> {
-    let mut next = hidden.lock().unwrap_or_else(PoisonError::into_inner);
-    let (listings, hidden) = next.take()?;
-    *next = (listings > 1).then(|| (listings - 1, Arc::clone(&hidden)));
-    Some(hidden)
 }
 
 async fn round_trip(latency: &Mutex<Duration>) {
@@ -317,6 +410,14 @@ impl ObjectStore for FaultyStore {
     ) -> object_store::Result<PutResult> {
         self.round_trip().await;
         pass(&self.gates, Op::Put, location.as_ref()).await;
+        match Requests::next(&self.requests, Op::Put, location.as_ref()).await {
+            Fate::Works => {}
+            Fate::Fails => return Err(injected(location.as_ref())),
+            Fate::LosesAnswer => {
+                self.inner.put_opts(location, payload, opts).await?;
+                return Err(injected(location.as_ref()));
+            }
+        }
         self.check(Op::Put, location)?;
         self.check(Op::Deny, location)?;
         if self.inner.head(location).await.is_ok() {
@@ -362,6 +463,9 @@ impl ObjectStore for FaultyStore {
         self.round_trip().await;
         pass(&self.gates, Op::Get, location.as_ref()).await;
         self.check(Op::Get, location)?;
+        if Requests::next(&self.requests, Op::Get, location.as_ref()).await != Fate::Works {
+            return Err(injected(location.as_ref()));
+        }
         let mut found = self.inner.get_opts(location, options).await?;
         found.meta.e_tag = self.e_tag(found.meta.e_tag);
         Ok(found)
@@ -371,6 +475,9 @@ impl ObjectStore for FaultyStore {
         self.count_read(location);
         self.round_trip().await;
         self.check(Op::Get, location)?;
+        if Requests::next(&self.requests, Op::Get, location.as_ref()).await != Fate::Works {
+            return Err(injected(location.as_ref()));
+        }
         self.inner.get_ranges(location, ranges).await
     }
 
@@ -379,28 +486,42 @@ impl ObjectStore for FaultyStore {
         locations: BoxStream<'static, object_store::Result<Path>>,
     ) -> BoxStream<'static, object_store::Result<Path>> {
         let (deleted, faults) = (Arc::clone(&self.deleted), Arc::clone(&self.faults));
-        let locations = locations
-            .map(move |p| {
-                let p = p?;
-                deleted.lock().unwrap_or_else(PoisonError::into_inner).push(p.to_string());
-                check(&faults, Op::Delete, &p).map(|()| p)
-            })
-            .boxed();
-        self.inner.delete_stream(locations)
+        let (requests, inner) = (Arc::clone(&self.requests), Arc::clone(&self.inner));
+        let gates = Arc::clone(&self.gates);
+        let delete = move |path: object_store::Result<Path>| {
+            let (deleted, faults) = (Arc::clone(&deleted), Arc::clone(&faults));
+            let (requests, inner, gates) = (Arc::clone(&requests), Arc::clone(&inner), Arc::clone(&gates));
+            async move {
+                let path = path?;
+                pass(&gates, Op::Delete, path.as_ref()).await;
+                deleted.lock().unwrap_or_else(PoisonError::into_inner).push(path.to_string());
+                let fate = Requests::next(&requests, Op::Delete, path.as_ref()).await;
+                check(&faults, Op::Delete, &path)?;
+                if fate != Fate::Fails {
+                    inner.delete(&path).await?;
+                }
+                if fate == Fate::Works { Ok(path) } else { Err(injected(path.as_ref())) }
+            }
+        };
+        locations.then(delete).boxed()
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
         let (inner, latency) = (Arc::clone(&self.inner), Arc::clone(&self.latency));
         let (faults, gates) = (Arc::clone(&self.faults), Arc::clone(&self.gates));
         let (hidden, no_e_tags) = (Arc::clone(&self.hidden), Arc::clone(&self.no_e_tags));
+        let requests = Arc::clone(&self.requests);
         let prefix = prefix.cloned().unwrap_or_default();
         // Lists when the request is through, not when it is made.
         futures::stream::once(async move {
             round_trip(&latency).await;
             pass(&gates, Op::List, prefix.as_ref()).await;
+            if Requests::next(&requests, Op::List, prefix.as_ref()).await != Fate::Works {
+                return futures::stream::once(async { Err(injected("a listing")) }).boxed();
+            }
             match check(&faults, Op::List, &prefix) {
                 Ok(()) => {
-                    let hidden = hidden_from_next(&hidden);
+                    let hidden = hidden.lock().unwrap_or_else(PoisonError::into_inner).pop_front();
                     let shown = move |o: &ObjectMeta| hidden.as_ref().is_none_or(|h| !h(o.location.as_ref()));
                     let listed: Vec<_> = inner.list(Some(&prefix)).try_filter(|o| ready(shown(o))).collect().await;
                     let no_e_tags = no_e_tags.load(Ordering::SeqCst);
