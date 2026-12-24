@@ -269,16 +269,30 @@ of the same query of the table itself, by this version. The TypeScript clients o
 After each write, PyIceberg reads the files, so a row that a version loses or changes shows at that step, and the next
 steps go on from what is in the files.
 
-Two groups of tables have orders of their own:
+Three groups of orders are about more than taking turns:
 
 - **Tables that another program changes** (`changed…`): it renames a column, swaps the names of two, drops a column and
   adds one with its name, does that with a field inside a list and a map, appends, deletes, or overwrites rows with
   PyIceberg, sets another series key and sets it back, or leaves the number of rows out of a snapshot. Every answer must
   be right for the table as it is then, whichever version wrote it and whether a process had it open before. In one of
   the orders, the last release refreshes a rollup after the change, and this version drops it and creates it again.
+  PyIceberg also gives a number a wider type (in a column, a struct, a list, or a map), adds a column or a field of a
+  struct, and drops a column. Then both versions append rows with the columns from before and from after, and upgrade
+  the table without compaction.
+  Rows can go from under a rollup in many ways: a device's readings of a day or all of them, a whole day, the only
+  readings in a file, or the whole table are deleted, readings get another device, or a rollback takes the newest append
+  back. The rollup must then lose what it has of them at the next refresh, also if the snapshots in between have expired,
+  and no query of the table may count it before that. In `changed-again`, the deleted readings are sent again.
 - **Rollups that keep what the table drops** (`kept…`): partitions pass a retention, the retention is made longer,
   shorter, or removed, readings for dropped days arrive late, and both versions do maintenance in turn. The rollup must
-  keep the buckets of dropped days, and the table must not count them.
+  keep the buckets of dropped days, and the table must not count them. In `kept-changed…`, another program also deletes
+  readings, before or after a drop. The rollup must lose what was deleted of the days that the table still
+  has, and keep the buckets of dropped days.
+- **Tables that are dropped and created again** (`dropped…`) while the last release has the old one open and goes on
+  writing. If this version drops the table, everything in the next one must stay right. If 0.7.0 drops it, a late
+  writer with 0.7.0 can hide the next table or delete its metadata, and this version can't repair that. The orders check
+  what is right all the same: a process that has the new table open, until the metadata is gone, and every process once
+  the old table's metadata files are deleted by hand.
 
 The last release is the newest one with a lake in `fixtures/upgrade` that is on PyPI, so nobody has to name it:
 `scripts/release.py` adds the lake. Its Python package and TypeScript client are downloaded once, into
@@ -287,7 +301,8 @@ a release in its first days: `--release` takes the one before. What is known to 
 (`timebench/compat.py`), each with its issue, and doesn't fail the command. A change that fixes one of them takes out
 its entry and the line in `SHOWN` (`tests/test_compat.py`). If the entry is about the last release as well, it stays,
 with `release=` that version, and the line in `SHOWN` then shows the problem with that release. A full run, and the one
-in CI, fails while an entry about this version no longer shows.
+in CI, fails while an entry about this version no longer shows. An entry is called lasting if it's about damage that the
+last release does to a table, which this version can't repair: that's not an open bug.
 
 ## Local S3 (RustFS + 20 ms per request)
 On macOS, run RustFS natively (the `rustfs-macos-aarch64` build from its GitHub releases): behind Docker Desktop's
