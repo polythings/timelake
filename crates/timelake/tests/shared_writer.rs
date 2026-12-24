@@ -2095,9 +2095,9 @@ async fn an_expiry_that_loaded_a_dropped_table_leaves_its_lists() {
 }
 
 /// #293 for the shared writer: right before each operation of an expiry in turn, the table is dropped
-/// and created again, with fewer and with more versions than the old one. The new one keeps its rows.
-/// Without a marker, that isn't so if the operation is the one that deletes metadata files: nothing can call
-/// that back.
+/// and created again, with fewer and with more versions than the old one. The new one keeps its rows, and all
+/// its files. Without a marker, that isn't so if the operation is the one that deletes metadata files: nothing
+/// can call that back.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_shared_expiry_deletes_nothing_of_a_table_created_meanwhile() {
     use timelake_format::maintain::maintain;
@@ -2111,13 +2111,16 @@ async fn a_shared_expiry_deletes_nothing_of_a_table_created_meanwhile() {
             let state = TableState::load(&&host, t.location()).await.unwrap();
             host.faults.operation_names.lock().unwrap().clear();
             host.faults.operations.store(0, Ordering::Relaxed);
-            let path = dir.path().to_path_buf();
+            let (path, there) = (dir.path().to_path_buf(), Arc::<Mutex<Vec<_>>>::default());
+            let files = there.clone();
             let recreate = async move {
                 if marked {
-                    recreate(path, appends).await;
+                    recreate(path.clone(), appends).await;
                 } else {
                     recreate_without_a_marker(&path, opts(), appends).await;
                 }
+                timelake::flush().await;
+                files.lock().unwrap().extend(files_under(&path));
             };
             let recreate = recreate.boxed();
             *host.faults.before_operation.lock().unwrap() = Some((operation, recreate));
@@ -2135,7 +2138,10 @@ async fn a_shared_expiry_deletes_nothing_of_a_table_created_meanwhile() {
                 }
             }
             let expected: Vec<f64> = (200..200 + appends).map(f64::from).collect();
-            assert_eq!(values(dir.path()).await, expected, "{appends} appends, {marked}, before {name}, {result:?}");
+            let case = format!("{appends} appends, {marked}, before {name}, {result:?}");
+            assert_eq!(values(dir.path()).await, expected, "{case}");
+            let gone: Vec<_> = there.lock().unwrap().iter().filter(|file| !file.exists()).cloned().collect();
+            assert_eq!(gone, Vec::<PathBuf>::new(), "{case}");
         }
     }
 }
@@ -3896,7 +3902,9 @@ async fn shared_writer_and_a_late_head_of_the_same_version() {
     assert_ne!(opened.metadata.table_uuid().unwrap(), new.metadata().uuid().to_string());
     let first = shared_append(&host, &opened, 400).await.map(|t| t.version);
     assert!(matches!(&first, Err(WriteError::Conflict(e)) if e.contains("load it again")), "{first:?}");
+    assert!(std::fs::read(&head).unwrap() != old, "the head is one of the table that is there");
     let opened = TableState::load(&&host, t.location()).await.unwrap();
+    assert_eq!(opened.metadata.table_uuid().unwrap(), new.metadata().uuid().to_string());
     assert_eq!(shared_append(&host, &opened, 401).await.unwrap().version, 7);
     assert_eq!(values(dir.path()).await, expected((200..204).chain(300..301).chain(401..402)));
 }
