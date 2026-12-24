@@ -77,6 +77,9 @@ struct Faults {
     before_listing: Meanwhile,
     /// What the next listings leave out (URIs with this part), and how many of them.
     hidden: Mutex<Option<(usize, &'static str)>>,
+    /// The end of URIs that no GET or no DELETE gets through to.
+    unreadable: Mutex<Option<&'static str>>,
+    undeletable: Mutex<Option<&'static str>>,
     /// What others do before the next GET of a URI with this end (once).
     before_get: Mutex<Option<(&'static str, BoxFuture<'static, ()>)>>,
 }
@@ -136,6 +139,14 @@ impl Faults {
             return Err(StoreError::Store(format!("injected failure writing {uri}")));
         }
         Ok(())
+    }
+}
+
+/// An error if `uri` ends with `end`.
+fn refuse(end: &Mutex<Option<&'static str>>, uri: &str) -> StoreResult<()> {
+    match *end.lock().unwrap() {
+        Some(end) if uri.ends_with(end) => Err(StoreError::Store(format!("injected refusal of {uri}"))),
+        _ => Ok(()),
     }
 }
 
@@ -207,6 +218,7 @@ impl Store for &EngineHost {
 
     async fn get(&self, uri: &str) -> StoreResult<Option<Vec<u8>>> {
         self.faults.get(uri).await;
+        refuse(&self.faults.unreadable, uri)?;
         self.faults.read.lock().unwrap().push(uri.to_string());
         let read = async { Ok(self.storage.read_opt(uri).await.map_err(|e| err(&e))?.map(|b| b.to_vec())) };
         self.faults.run(format!("get {uri}"), read).await
@@ -298,7 +310,14 @@ impl Store for &EngineHost {
             self.faults.refused_deletes.fetch_add(1, Ordering::Relaxed);
             return Err(StoreError::Store("injected refusal to delete".into()));
         }
-        let delete = async { self.storage.delete_many(uris.to_vec()).await.map(drop).map_err(|e| err(&e)) };
+        // One after the other, as `Store.delete` asks of stores without a request for several.
+        let delete = async {
+            for uri in uris {
+                refuse(&self.faults.undeletable, uri)?;
+                self.storage.delete_many(vec![uri.clone()]).await.map_err(|e| err(&e))?;
+            }
+            Ok(())
+        };
         self.faults.run(format!("delete {uris:?}"), delete).await
     }
 }
@@ -2040,6 +2059,31 @@ async fn maintain_as_another_process(dir: &tempfile::TempDir, shared: bool, inli
     done
 }
 
+/// #313: what a metadata file that can't be read or deleted leaves behind leads up to the newest
+/// version in the shared writer too. The run reports the error, and a later one does the rest.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_metadata_file_that_cannot_go_keeps_those_above_it_from_the_shared_writer() {
+    use timelake_format::maintain::maintain;
+
+    for unreadable in [true, false] {
+        let (dir, lake) = temp_lake();
+        let t = append_values(lake.create_table("iot.r", &schema(), short_log()).await.unwrap(), 0..11).await;
+        let host = EngineHost::new(&lake);
+        let bad = if unreadable { &host.faults.unreadable } else { &host.faults.undeletable };
+        *bad.lock().unwrap() = Some("/v5.metadata.json");
+        let state = TableState::load(&&host, t.location()).await.unwrap();
+        let error = maintain(&&host, state, &expire_only()).await.unwrap_err();
+        assert!(error.to_string().contains("injected refusal"), "unreadable: {unreadable}: {error}");
+        assert_eq!(metadata_versions(dir.path()), (5..=13).collect::<Vec<_>>(), "unreadable: {unreadable}");
+        *bad.lock().unwrap() = None;
+        let t = append_values(reopen(&dir).table("iot.r").await.unwrap(), 11..12).await;
+        let state = TableState::load(&&host, t.location()).await.unwrap();
+        maintain(&&host, state, &expire_only()).await.unwrap();
+        assert_eq!(metadata_versions(dir.path()), (12..=15).collect::<Vec<_>>(), "unreadable: {unreadable}");
+        assert_eq!(scalar_i64(&Session::new(reopen(&dir)), "SELECT count(*) FROM iot.r").await, 12);
+    }
+}
+
 /// An expiry of the shared writer reads a number of other tables' files, and leaves the rest of
 /// them. They don't keep it from deleting its own.
 #[tokio::test(flavor = "multi_thread")]
@@ -2180,6 +2224,57 @@ async fn a_rollback_to_a_snapshot_on_a_list_keeps_its_files() {
         expire(&dir, !shared).await.unwrap();
         assert_eq!(leftovers(&dir).await, Vec::<String>::new(), "shared: {shared}, to {target}");
         assert_eq!(scalar_i64(&Session::new(reopen(&dir)), "SELECT count(*) FROM iot.r").await, rows + 1);
+    }
+}
+
+/// A file that can't be deleted keeps none of the others of its list, and takes few requests to find: a Worker may only
+/// send so many.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_cannot_be_deleted_keeps_none_of_its_list() {
+    use timelake_format::layout::expired_files_uri;
+    use timelake_format::maintain::maintain;
+
+    for (name, bad) in [("unused-0.", 1), ("unused-61.", 1), ("unused-99.", 1), ("7.parquet", 10)] {
+        let (_dir, lake) = temp_lake();
+        let t = lake.create_table("iot.r", &schema(), expiring(1, "1h")).await.unwrap();
+        let (t, _) = t.append(&[batch(T0, 1, 1, 1, |_, _| 1.0)], no_maintenance()).await.unwrap();
+        timelake::flush().await;
+        let files: Vec<_> = (0..100).map(|i| format!("{}/data/unused-{i}.parquet", t.location())).collect();
+        for uri in &files {
+            lake.storage().write(uri, "a".into()).await.unwrap();
+        }
+        let list = expired_files_uri(t.location(), 1, 1);
+        lake.storage().write(&list, due_list(&t, files.clone()).to_json().unwrap().into()).await.unwrap();
+        let host = EngineHost::new(&lake);
+        let is_bad = |uri: &String| uri.contains(name);
+        *host.faults.undeletable.lock().unwrap() =
+            Some(if bad == 1 { files.iter().find(|uri| is_bad(uri)).unwrap().clone().leak() } else { name });
+        let state = TableState::load(&&host, t.location()).await.unwrap();
+        let error = maintain(&&host, state, &MaintainOptions::default()).await.unwrap_err().to_string();
+        assert!(error.contains("injected refusal"), "{name}: {error}");
+        let mut left = vec![];
+        for uri in &files {
+            if lake.storage().exists(uri).await.unwrap() {
+                left.push(uri.clone());
+            }
+        }
+        let sent = host.faults.operation_names.lock().unwrap().clone();
+        let requests = sent.iter().filter(|o| o.starts_with("delete ") && o.contains("/unused-")).count();
+        if bad == 1 {
+            assert!(left.iter().all(is_bad) && left.len() == 1, "{name}: {left:?}");
+            // The whole list, and two for each of at most seven halves.
+            assert!(requests <= 1 + 2 * 7, "{name}: {requests}");
+        } else {
+            assert!(requests <= 3 * (1 + 2 * 7), "it gives up after three files: {requests}");
+        }
+        // The list stays, and with it what is left. Once the files can go, they do.
+        assert!(lake.storage().exists(&list).await.unwrap(), "{name}");
+        *host.faults.undeletable.lock().unwrap() = None;
+        let state = TableState::load(&&host, t.location()).await.unwrap();
+        maintain(&&host, state, &MaintainOptions::default()).await.unwrap();
+        for uri in files.iter().chain([&list]) {
+            assert!(!lake.storage().exists(uri).await.unwrap(), "{name}: {uri}");
+        }
     }
 }
 
