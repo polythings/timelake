@@ -3,6 +3,7 @@ use std::fmt;
 use std::sync::{Arc, OnceLock};
 
 use arrow::datatypes::SchemaRef;
+use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
 use iceberg::arrow::schema_to_arrow_schema;
 use iceberg::spec::{
@@ -392,6 +393,11 @@ impl Table {
             Some(check) => check.clone().await,
             None => Ok(false),
         }
+    }
+
+    /// Whether the check for a newer version is over and failed: it is unknown whether there is one.
+    pub(crate) fn check_failed(&self) -> bool {
+        self.version.check.clone().and_then(FutureExt::now_or_never).is_some_and(|found| found.is_err())
     }
 
     /// The lake this table belongs to.
