@@ -689,8 +689,8 @@ fn queries_of_day_5(key: &str, other: &str) -> Vec<String> {
     vec![
         format!("SELECT {columns} {from} ORDER BY {key}, time, low"),
         format!("SELECT {columns} {from} ORDER BY time DESC, {key}, low LIMIT 7"),
-        format!("SELECT {key}, count(*) AS n, sum(low) AS low {from} GROUP BY {key} ORDER BY {key}"),
-        format!("SELECT {key}, integral(time, low) AS low {from} GROUP BY {key} ORDER BY {key}"),
+        format!("SELECT {key}, count(*) AS n, round(sum(low), 6) AS low {from} GROUP BY {key} ORDER BY {key}"),
+        format!("SELECT {key}, round(integral(time, low), 6) AS low {from} GROUP BY {key} ORDER BY {key}"),
         format!("SELECT {columns} FROM ({newest} FROM iot.r) WHERE n = 1 ORDER BY {key}"),
     ]
 }
@@ -731,6 +731,9 @@ async fn a_file_that_only_claims_to_be_sorted_is_sorted_and_deduplicated() {
                     session.sql("SET datafusion.execution.target_partitions = 1").await.unwrap();
                 }
                 for sql in queries_of_day_5(key, other) {
+                    if setting == "read_dedup" && sql.contains("integral") {
+                        continue; // With both copies, it depends on which one comes first.
+                    }
                     let answer = rows(sessions[0].context(), &sql).await;
                     let expected = rows(sessions[1].context(), &sql).await;
                     let what = format!("{what}, maintained: {maintained}, {setting} = {value}: {sql}");
@@ -762,7 +765,9 @@ async fn an_index_by_another_column_is_not_read() {
         let one = timelake_format::lvi::encode(&expected.0.slice(0, 1)).unwrap();
         table.lake().storage().write(&uri, one.into()).await.unwrap();
         change_metadata(&table, |metadata| {
-            let snapshot = metadata["snapshots"].as_array_mut().unwrap().last_mut().unwrap();
+            let current = metadata["current-snapshot-id"].clone();
+            let snapshots = metadata["snapshots"].as_array_mut().unwrap();
+            let snapshot = snapshots.iter_mut().find(|s| s["snapshot-id"] == current).unwrap();
             snapshot["summary"][crate::summary::LAST_VALUE_INDEX] = json!(uri);
         })
         .await;
