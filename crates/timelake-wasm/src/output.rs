@@ -2,11 +2,13 @@
 
 use std::sync::Arc;
 
-use arrow_array::{Array, ArrayRef, RecordBatch, RecordBatchOptions, new_null_array};
+use arrow_array::cast::AsArray;
+use arrow_array::{Array, ArrayRef, MapArray, RecordBatch, RecordBatchOptions, new_null_array};
 use arrow_cast::cast;
-use arrow_json::writer::JsonArray;
+use arrow_cast::display::{ArrayFormatter, FormatOptions};
+use arrow_json::writer::{Encoder, EncoderFactory, EncoderOptions, JsonArray, NullableEncoder, make_encoder};
 use arrow_ord::sort::{SortOptions, sort_to_indices};
-use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use arrow_schema::{ArrowError, DataType, Field, FieldRef, Schema, SchemaRef};
 use arrow_select::concat::concat;
 use arrow_select::interleave::interleave_record_batch;
 
@@ -22,13 +24,67 @@ pub(crate) fn iso(micros: i64) -> String {
 /// Batches as one JSON array of objects, with nulls written out.
 pub(crate) fn to_json(batches: &[RecordBatch]) -> Result<String> {
     let mut buf = vec![];
-    let mut writer = arrow_json::WriterBuilder::new().with_explicit_nulls(true).build::<_, JsonArray>(&mut buf);
+    let options = arrow_json::WriterBuilder::new().with_explicit_nulls(true);
+    let mut writer = options.with_encoder_factory(Arc::new(KeysAsText)).build::<_, JsonArray>(&mut buf);
     for batch in batches {
         writer.write(batch)?;
     }
     writer.finish()?;
     drop(writer);
     String::from_utf8(buf).map_err(|e| Error::invalid(e.to_string()))
+}
+
+/// Writes maps whose keys aren't text as objects, too, since JSON has no other keys. Arrow's writer refuses them.
+#[derive(Debug)]
+struct KeysAsText;
+
+impl EncoderFactory for KeysAsText {
+    fn make_default_encoder<'a>(
+        &self,
+        _field: &'a FieldRef,
+        array: &'a dyn Array,
+        options: &'a EncoderOptions,
+    ) -> Result<Option<NullableEncoder<'a>>, ArrowError> {
+        let Some(map) = array.as_map_opt() else { return Ok(None) };
+        if matches!(map.key_type(), DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View) {
+            return Ok(None);
+        }
+        let object = Object {
+            map,
+            keys: ArrayFormatter::try_new(map.keys(), &FormatOptions::default())?,
+            values: make_encoder(&map.entries().fields()[1], map.values(), options)?,
+        };
+        Ok(Some(NullableEncoder::new(Box::new(object), map.nulls().cloned())))
+    }
+}
+
+/// The objects for the values of `map`.
+struct Object<'a> {
+    map: &'a MapArray,
+    keys: ArrayFormatter<'a>,
+    values: NullableEncoder<'a>,
+}
+
+impl Encoder for Object<'_> {
+    fn encode(&mut self, row: usize, out: &mut Vec<u8>) {
+        // Offsets are never negative.
+        let offset = |row: usize| usize::try_from(self.map.value_offsets()[row]).unwrap_or(0);
+        let (start, end) = (offset(row), offset(row + 1));
+        out.push(b'{');
+        for entry in start..end {
+            if entry > start {
+                out.push(b',');
+            }
+            out.extend_from_slice(serde_json::Value::from(self.keys.value(entry).to_string()).to_string().as_bytes());
+            out.push(b':');
+            if self.values.is_null(entry) {
+                out.extend_from_slice(b"null");
+            } else {
+                self.values.encode(entry, out);
+            }
+        }
+        out.push(b'}');
+    }
 }
 
 /// The wider of two types of one column in different files, as Iceberg's type promotions widen
@@ -166,13 +222,18 @@ pub(crate) fn rows_json(batches: Vec<RecordBatch>, spec: &QuerySpec) -> Result<S
 
 #[cfg(test)]
 mod tests {
+    use arrow_array::builder::{
+        ArrayBuilder, BinaryBuilder, BooleanBuilder, Float64Builder, Int32Builder, Int64Builder, ListBuilder,
+        MapBuilder, StringBuilder, StructBuilder, TimestampMicrosecondBuilder,
+    };
+    use arrow_array::{Int32Array, Int64Array, StringArray};
+    use timelake_format::rows::UTC;
+
     use super::*;
 
     /// Files with different columns, or a column at a narrower type, give one table of rows.
     #[test]
     fn rows_of_files_with_different_columns() {
-        use arrow_array::{Int32Array, Int64Array, StringArray};
-
         let old = RecordBatch::try_from_iter([("v", Arc::new(Int32Array::from(vec![1])) as ArrayRef)]).unwrap();
         let new = RecordBatch::try_from_iter([
             ("tag", Arc::new(StringArray::from(vec!["a"])) as ArrayRef),
@@ -181,6 +242,82 @@ mod tests {
         .unwrap();
         let json = rows_json(vec![old, new], &QuerySpec::default()).unwrap();
         assert_eq!(json, r#"[{"v":1,"tag":null},{"v":1099511627776,"tag":"a"}]"#);
+    }
+
+    /// `builder` with what `fill` adds.
+    fn filled<B>(mut builder: B, fill: impl FnOnce(&mut B)) -> B {
+        fill(&mut builder);
+        builder
+    }
+
+    /// A map of the two `keys` to 0 and null.
+    fn map(keys: impl ArrayBuilder) -> ArrayRef {
+        let values = filled(Int32Builder::new(), |v| v.append_slice(&[0]));
+        let mut map = MapBuilder::new(None, keys, filled(values, Int32Builder::append_null));
+        map.append(true).unwrap();
+        Arc::new(map.finish())
+    }
+
+    #[test]
+    fn map_keys_are_text() {
+        let times = TimestampMicrosecondBuilder::new().with_timezone(UTC);
+        let points =
+            StructBuilder::new(vec![Field::new("x", DataType::Int32, true)], vec![Box::new(Int32Builder::new())]);
+        let points = filled(points, |points| {
+            for x in [1, 2] {
+                points.field_builder::<Int32Builder>(0).unwrap().append_value(x);
+                points.append(true);
+            }
+        });
+        let texts = filled(StringBuilder::new(), |b| ["a", "\""].iter().for_each(|v| b.append_value(v)));
+        let bytes = filled(BinaryBuilder::new(), |b| [b"\"", b"\xff"].iter().for_each(|v| b.append_value(v)));
+        for (column, expected) in [
+            (map(texts), r#"{"a":0,"\"":null}"#),
+            (map(filled(Int32Builder::new(), |b| b.append_slice(&[-1, 10]))), r#"{"-1":0,"10":null}"#),
+            // More digits than a number has in JavaScript.
+            (
+                map(filled(Int64Builder::new(), |b| b.append_slice(&[i64::MAX, 0]))),
+                r#"{"9223372036854775807":0,"0":null}"#,
+            ),
+            (map(filled(Float64Builder::new(), |b| b.append_slice(&[0.5, f64::NAN]))), r#"{"0.5":0,"NaN":null}"#),
+            (map(filled(BooleanBuilder::new(), |b| b.append_slice(&[true, false]))), r#"{"true":0,"false":null}"#),
+            (
+                map(filled(times, |b| b.append_slice(&[0, 1_500]))),
+                r#"{"1970-01-01T00:00:00Z":0,"1970-01-01T00:00:00.001500Z":null}"#,
+            ),
+            (map(bytes), r#"{"22":0,"ff":null}"#),
+            (map(points), r#"{"{x: 1}":0,"{x: 2}":null}"#),
+        ] {
+            let batch = RecordBatch::try_from_iter([("m", column)]).unwrap();
+            assert_eq!(to_json(&[batch]).unwrap(), format!(r#"[{{"m":{expected}}}]"#));
+        }
+    }
+
+    /// Maps in a list, with maps in them, some empty or null.
+    #[test]
+    fn map_keys_inside_a_column_are_text() {
+        let inner = MapBuilder::new(None, Int32Builder::new(), Int32Builder::new());
+        let mut lists = ListBuilder::new(MapBuilder::new(None, Int32Builder::new(), inner));
+        let maps = lists.values();
+        maps.keys().append_slice(&[1, 2]);
+        maps.values().keys().append_slice(&[3, 4]);
+        maps.values().values().append_slice(&[5, 6]);
+        maps.values().append(true).unwrap();
+        maps.values().append(false).unwrap();
+        maps.append(true).unwrap();
+        lists.append(true);
+        let maps = lists.values();
+        maps.append(true).unwrap();
+        maps.append(false).unwrap();
+        maps.keys().append_value(7);
+        maps.values().append(true).unwrap();
+        maps.append(true).unwrap();
+        lists.append(true);
+        lists.append(false);
+        let batch = RecordBatch::try_from_iter([("l", Arc::new(lists.finish()) as ArrayRef)]).unwrap();
+        let expected = r#"[{"l":[{"1":{"3":5,"4":6},"2":null}]},{"l":[{},null,{"7":{}}]},{"l":null}]"#;
+        assert_eq!(to_json(std::slice::from_ref(&batch)).unwrap(), expected);
+        assert_eq!(to_json(&[batch.slice(1, 1)]).unwrap(), r#"[{"l":[{},null,{"7":{}}]}]"#);
     }
 
     #[test]

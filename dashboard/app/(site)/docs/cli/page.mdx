@@ -110,7 +110,7 @@ If another program changed the table’s columns, compaction finds them in older
 
 No rows are lost, but such a file stays small: later runs leave it alone too, and never merge files written before it with files written after it. For a few files that is fine. To have them merged, find out why they don’t match:
 
-- **The file has no field ids, and a name in it has belonged to more than one column.** Another writer can leave the ids out. If you know which columns the file has, say so in Iceberg’s name mapping, with the names in the file and the field ids in the table’s current schema, and run `timelake maintain` again. The mapping counts for every file without field ids, in Timelake and in other Iceberg readers, so it has to be right for all of them and name all of their columns.
+- **The file has no field ids, and a name in it has belonged to more than one column.** Another writer can leave the ids out. If you know which columns the file has, say so in Iceberg’s name mapping, with the names in the file and the field ids in the table’s current schema, and run `timelake maintain` again. The mapping counts for every file without field ids, in Timelake and in other Iceberg readers, so it has to be right for all of them and name all of their columns. The same goes for the fields of a struct in a column if none of them has an id, also in a file that has field ids elsewhere: see below.
 
   ```bash
   timelake alter iot.readings --set 'schema.name-mapping.default=[
@@ -120,7 +120,26 @@ No rows are lost, but such a file stays small: later runs leave it alone too, an
     {"field-id": 4, "names": ["_ingest_ts"]}
   ]'
   ```
-- **The file has no field ids, and the name mapping gives the fields inside a column (`fields`) other names than the table does.** Timelake doesn’t follow these names yet ([#349](https://github.com/polythings/timelake/issues/349)). Another program may have set the mapping.
+
+  A column with a struct inside gets its `fields`, a list of the same form. Lists and maps have a level of their own there, with the field ids that the schema has for it: the `element` of a list, and the `key` and `value` of a map. If the mapping leaves that level out, Timelake doesn’t use what it says about the fields below. A field with an empty list of names is in no file, and is null.
+
+  ```json
+  [
+    {"field-id": 5, "names": ["position"], "fields": [
+      {"field-id": 8, "names": ["x"]}, {"field-id": 9, "names": ["y"]}
+    ]},
+    {"field-id": 6, "names": ["samples"], "fields": [
+      {"field-id": 10, "names": ["element"], "fields": [
+        {"field-id": 11, "names": ["low"]}, {"field-id": 12, "names": ["high"]}
+      ]}
+    ]},
+    {"field-id": 7, "names": ["by_axis"], "fields": [
+      {"field-id": 13, "names": ["key"]},
+      {"field-id": 14, "names": ["value"], "fields": [{"field-id": 15, "names": ["peak"]}]}
+    ]}
+  ]
+  ```
+- **Only some columns of the file, or only some fields of a struct, have field ids.** The file goes by ids then, so Timelake doesn’t take a name for one, and the name mapping doesn’t count there either. Replace the file, with a program that writes an id for each column and field.
 - **A required column was added after the file was written.** Make the column optional, with the program that added it.
 - **A column with a default value for older rows was added** (`initial-default`, Iceberg v3). Timelake doesn’t fill in such values. A program that does can rewrite the file.
 - **The fields inside a struct changed.** Timelake can’t rewrite these files yet ([#288](https://github.com/polythings/timelake/issues/288)).

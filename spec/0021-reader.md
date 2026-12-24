@@ -46,11 +46,11 @@ of the scan. Whether to change NaN when writing is open (#286).
 **Columns by field id:** another engine can rename columns, swap their names, or give a new column the name of a dropped
 one. DataFusion finds columns, statistics, page indexes, and bloom filters by name, so a scan gives it each file's
 footer with the names that the table has now (`TableColumns::fit`, once per file and schema, kept in the metadata
-cache). A file without field ids has the columns its names have meant, also in the table's name mapping. If a name has
+cache). A file without field ids has the columns its names have meant, also in the table's name mapping, and a struct
+whose fields have no ids has those that the names in it have meant ([spec 4](0004-table-contract.md)). If a name has
 meant several, or the metadata has lost a schema, each of the columns it may mean is unclear in the file
-(`Fitted::unclear`), and a query that uses one stops with an error; a query that doesn't goes on. The same for a struct,
-list, or map if the mapping gives the fields inside it other names than the table does, which Timelake doesn't follow
-yet (#349). The bounds in a manifest have field ids, so they can still rule such a file out. While the key itself isn't known
+(`Fitted::unclear`), and a query that uses one stops with an error; a query that doesn't goes on. The bounds in a
+manifest have field ids, so they can still rule such a file out. While the key itself isn't known
 (`Contract::unknown_keys`), every query stops, `latest` included: going by the names could leave out readings of other
 series as duplicates, and the last-value index can lack series.
 
