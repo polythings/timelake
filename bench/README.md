@@ -12,6 +12,7 @@ timebench lives here for now and may move to its own repository: only its Timela
 |---|---|---|
 | **`timebench`**: a workload streamed into each system, then its queries before and after each system's maintenance | `uv run timebench run …` | `results/runs/` (the history), `timebench report` |
 | **Weekly regression run** on a fixed AWS instance | `.github/workflows/bench-weekly.yml` → `infra/weekly.sh` | `results/runs/` |
+| **A stream of small reads** on the tables of a run | `uv run timebench reads …` | `results/reads/` |
 | **Many writers** on one table, every row checked | `uv run timebench writers …` | `results/writers/` |
 | **Phase 0 engine comparison**: DuckDB, DataFusion, Polars, Iceberg and Vortex over static files | `run.py` | [`results/BASELINE.md`](results/BASELINE.md), [`OBJECT_STORAGE.md`](results/OBJECT_STORAGE.md), [`VORTEX.md`](results/VORTEX.md) |
 | **Orders of events around a commit**: a check, not a benchmark | `uv run timebench orders` | printed; [below](#orders-of-events-around-a-commit) |
@@ -134,8 +135,8 @@ an extra metadata read or a lost pruning step. CI compares every change with `ba
 uv run timebench run iiot --scale tiny --target s3 --systems timelake --readers timelake --runs 1
 uv run timebench gate latest             # fails if a count differs; --update makes the run the baseline
 ```
-Queries after maintenance must take exactly the baseline's requests; other counts may be 5% off, or 3 requests or 4 KB
-where that is more. Fewer than that fails too: commit the new baseline with the change that explains it. The run
+Queries must take exactly the baseline's requests; other counts may be 2% off, or 3 requests or 4 KB where that is more.
+In four CI runs of one commit, the requests of ingest differed by 0.3%. Fewer than that fails too: commit the new baseline with the change that explains it. The run
 file and the counts are in the CI job's log and artifact, so a baseline can be updated without running it here.
 
 ### Results
@@ -144,6 +145,35 @@ machine, versions, settings), `ingest` and `maintain` records per system, a `que
 an `end` record. Commit the runs worth keeping: they are the history the website charts (it reads a copy in
 `dashboard/data/runs`, refreshed by `bun dashboard/scripts/sync-results.ts`). The runs before 2026-10-15 were
 converted from the v0 scripts' result files.
+
+## A stream of small reads
+```bash
+uv run timebench run iiot --scale tiny --target s3 --systems timelake,iceberg --checkpoints maintained   # the tables
+uv run timebench reads iiot --scale tiny --target s3 --ttfb-ms 20 --mibps 50
+```
+Dashboards and APIs send many small reads, not a few big queries. `timebench reads` draws 1,000 (`--reads`) from a seed
+and sends them, one after the other, to each system that an earlier run left tables of. By default 85% ask for one
+series' latest value, 5% for every series' latest value, 9% for one series' last hour, and 1% for a long range
+(`--mix`; the queries are in `queries/<suite>_reads`). Some series are asked for far more often than others: the r-th
+most popular one in proportion to 1 / r^1.1 (`--zipf`).
+
+One process keeps its reader open for the whole stream (`kept`), as a backend does. The first 100 reads (`--fresh`) also
+run in a new process each (`fresh`), as in a function that starts for every request: their times include opening the
+reader, but not asking the catalog for an Iceberg table's current metadata file. A service would answer that; here it is
+PyIceberg, whose imports take longer than the read. Timelake finds its current version in the store, and that counts, in
+times and requests. So the comparison favours Iceberg by one lookup per reader opened.
+
+Each kind of read gets p50, p90, and p99, and on S3 the requests and bytes per read and the share of reads that needed no
+request. For Timelake, the last column says how many of the blocks its cache was asked for came from memory, from disk,
+and from the store.
+
+Every system's tables must be in the same state: after its maintenance, or with `--state ingested` as ingest left them
+(for tables from a run with `--checkpoints ""`). That second state says more about writing than about reading: Timelake
+compacts while it appends, and a PyIceberg table keeps a file per commit and day. The results name the run that made
+the tables, their state, and each table's live files and rows.
+
+The answers of the systems are compared read by read: on IIoT, Iceberg's differ where a gateway sent rows twice, since
+PyIceberg's appends keep both. Results go in `results/reads/`.
 
 ## Many writers on one table
 ```bash

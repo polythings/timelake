@@ -44,16 +44,16 @@ def baseline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 @pytest.mark.usefixtures("baseline")
 def test_small_differences_pass(tmp_path: Path) -> None:
-    gate.gate(run_file(tmp_path / "r.jsonl", ingest=1050, ingested=23, scanned=104_000), update=False)
+    gate.gate(run_file(tmp_path / "r.jsonl", ingest=1020, scanned=104_000), update=False)
 
 
 @pytest.mark.usefixtures("baseline")
 @pytest.mark.parametrize(
     ("change", "message"),
     [
-        ({"ingest": 1051}, r"ingest: requests 1,000 → 1,051 \(\+5\.1%\)"),
-        ({"ingested": 24}, "ingested/q: requests 20 → 24"),
-        ({"maintained": 6}, "maintained/q: requests 5 → 6"),  # exact after maintenance
+        ({"ingest": 1021}, r"ingest: requests 1,000 → 1,021 \(\+2\.1%\)"),
+        ({"ingested": 21}, "ingested/q: requests 20 → 21"),  # exact for queries
+        ({"maintained": 6}, "maintained/q: requests 5 → 6"),
         ({"maintained": 4}, "maintained/q: requests 5 → 4"),  # fewer: the baseline moves with it
         ({"scanned": 200_000}, "maintained/q: bytes 100,000 → 200,000"),
     ],

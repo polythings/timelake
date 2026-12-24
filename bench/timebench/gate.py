@@ -1,9 +1,8 @@
 """``timebench gate``: a run's request and byte counts against a checked-in baseline (``baselines/<run>.json``).
 
 Times depend on the machine; how many requests an append, a merge, or a query makes, and how many bytes it reads,
-don't. So a small run catches an extra metadata read or a lost pruning step on any machine. After maintenance the
-files are the same in every run, and so are the requests; before it, the order in which commits and merges finish
-moves some of them.
+don't. So a small run catches an extra metadata read or a lost pruning step on any machine. A query's requests are the
+same in every run. During ingest and maintenance, some GETs and PUTs in the background come more or less often.
 """
 
 from __future__ import annotations
@@ -13,14 +12,14 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from timebench import BENCH
-from timebench.results import MAINTAINED, read_jsonl
+from timebench.results import read_jsonl
 
 if TYPE_CHECKING:
     from pathlib import Path
 
 BASELINES = BENCH / "baselines"
-SHARE = 0.05
-"""How far a count may be from the baseline, as a share of it."""
+SHARE = 0.02
+"""How far a count may be from the baseline, as a share of it. Runs of one commit in CI differ by 0.3% at most."""
 REQUESTS = 3
 """Requests a small count may be off by, whatever share that is."""
 BYTES = 4096
@@ -81,10 +80,10 @@ def counts(path: Path) -> tuple[dict[str, Any], Counts]:
 
 
 def allowed(step: str, count: str, expected: int) -> int:
-    """How far a count may be from the baseline: not at all for the requests of queries after maintenance."""
+    """How far a count may be from the baseline: not at all for the requests of queries."""
     if "bytes" in count:
         return max(BYTES, int(expected * SHARE))
-    if step.startswith(f"{MAINTAINED}/"):
+    if "/" in step:
         return 0
     return max(REQUESTS, int(expected * SHARE))
 
