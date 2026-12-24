@@ -456,36 +456,33 @@ async fn dropped_before(
         return Ok(recorded);
     }
     let known: Vec<LiveEntry> = files.iter().filter(|f| f.sequence_number <= after).cloned().collect();
-    let unrecorded = dropped_unrecorded(raw, &known, rollup, width, kept_from).await?;
-    if unrecorded <= recorded {
+    let from = recorded.unwrap_or(-FAR);
+    let Some(end) = dropped_unrecorded(raw, &known, rollup, width, from..kept_from).await? else {
         return Ok(recorded);
-    }
-    let Some(end) = unrecorded else { return Ok(recorded) };
+    };
     let millis = end.div_euclid(1000).to_string();
     update_properties(raw, |raw| {
         let new = raw.contract().dropped_before.is_none_or(|before| before < end);
         Ok((new.then(|| (property::DROPPED_BEFORE.into(), millis.clone())).into_iter().collect(), vec![]))
     })
     .await?;
-    Ok(unrecorded)
+    Ok(Some(end))
 }
 
-/// The end of the time before `kept_from` that `raw` has dropped, judged by its files: `rollup` has buckets that no
+/// The end of the last time in `within` that `raw` has dropped, judged by what is stored: `rollup` has buckets that no
 /// partition of `known`, the raw files it reflects, could have given it.
 async fn dropped_unrecorded(
     raw: &Table,
     known: &[LiveEntry],
     rollup: &Table,
     width: i64,
-    kept_from: i64,
+    within: Range<i64>,
 ) -> Result<Option<i64>> {
     let Some(known) = partitions(raw, known) else { return Ok(None) };
-    let Some(stored) = changed(rollup, &rollup.files().await?, None, width) else { return Ok(None) };
-    let lost = |gap: &&Range<i64>| {
-        let (from, to) = (ceil(gap.start, width), floor(gap.end, width));
-        stored.iter().any(|r| r.start < to && r.end > from)
-    };
-    Ok(complement(&known, -FAR, kept_from).iter().rev().find(lost).map(|gap| gap.end))
+    let gaps = complement(&known, within.start, within.end);
+    let inside = gaps.iter().map(|gap| ceil(gap.start, width)..floor(gap.end, width)).filter(|r| !r.is_empty());
+    let last = crate::query::last_time_in(rollup, inside.collect()).await?;
+    Ok(last.and_then(|last| gaps.iter().find(|gap| gap.contains(&last)).map(|gap| gap.end)))
 }
 
 /// The rows of `files` committed after sequence number `after` that are older than `until`.

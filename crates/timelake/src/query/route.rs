@@ -7,7 +7,7 @@
 //! optimizer rules can't do I/O: [`prepare`] works it out before planning, and [`RollupRewrite`]
 //! uses it while optimizing.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
@@ -42,6 +42,7 @@ use crate::lake::Lake;
 use crate::ranges::{FAR, Ranges, ceil, complement, floor, merge, subtract};
 use crate::rollup::{Definition, Reflects, RollupFunction, changed, in_history, layout, partitions};
 use crate::table::{LiveEntry, Table};
+use crate::write::file_partition;
 
 /// The rollups that may answer queries on one version of a raw table.
 #[derive(Debug)]
@@ -150,10 +151,9 @@ async fn candidate(
     Some(Candidate { def, rollup: rollup.without_check(), clean, gone, raw_rows_per_row })
 }
 
-/// Where `raw` and `rollup` don't cover the same time, judged by the partitions they have files in: retention drops
-/// whole ones, and an earlier release kept no record of it. The buckets only the rollup has, whose raw rows are gone,
-/// and those for the raw table to answer: the rollup has dropped them, or the raw table their first partitions. `None`
-/// if it can't be told.
+/// Where `raw` and `rollup` don't cover the same time, judged by their files, since an earlier release kept no record of
+/// what retention dropped. The buckets only the rollup can have, whose raw rows are gone, and those for the raw table to
+/// answer: the rollup doesn't have them, or the raw table dropped their first partitions. `None` if it can't be told.
 fn differences(
     raw: &Table,
     files: &[LiveEntry],
@@ -161,29 +161,40 @@ fn differences(
     rollup_files: &[LiveEntry],
     width: i64,
 ) -> Option<(Ranges, Ranges)> {
-    let (raw_partitions, rollup_partitions) = (partitions(raw, files), partitions(rollup, rollup_files));
-    let covered = |t: &Table, files: &[LiveEntry], partitions: &Option<Ranges>| match partitions {
-        Some(p) => Some(p.clone()),
-        None => changed(t, files, None, width),
-    };
-    let (mut gone, mut missing) = (vec![], vec![]);
-    if let Some(kept) = &rollup_partitions {
-        // A bucket is in the partition it starts in.
-        let lacks = subtract(&covered(raw, files, &raw_partitions)?, kept).into_iter();
-        missing.extend(lacks.map(|r| ceil(r.start, width)..ceil(r.end, width)));
-    }
-    if let Some(kept) = &raw_partitions {
-        let lacks = subtract(&covered(rollup, rollup_files, &rollup_partitions)?, kept).into_iter();
-        gone.extend(lacks.map(|r| ceil(r.start, width)..floor(r.end, width)));
-        // Buckets wider than a partition: the oldest partitions go first, so one that lost rows lost its start.
-        let gaps = complement(kept, -FAR, kept.last().map_or(-FAR, |r| r.end)).into_iter();
-        let begun = gaps.map(|gap| (gap.clone(), floor(gap.end, width)));
-        let begun = begun.filter(|(gap, bucket)| (gap.start..gap.end).contains(bucket));
-        missing.extend(begun.map(|(_, bucket)| bucket..bucket.saturating_add(width)));
-    }
-    gone.retain(|r| !r.is_empty());
-    missing.retain(|r| !r.is_empty());
+    let in_raw = changed(raw, files, None, width).or_else(|| {
+        let whole = partitions(raw, files)?.into_iter().map(|p| floor(p.start, width)..ceil(p.end, width));
+        Some(merge(whole.collect()))
+    })?;
+    let in_rollup = changed(rollup, rollup_files, None, width)?;
+    let gone = subtract(&in_rollup, &in_raw);
+    let mut missing = subtract(&in_raw, &in_rollup);
+    missing.extend(cut_buckets(raw, files, width));
     Some((gone, missing))
+}
+
+/// The buckets wider than a partition that `raw`, whose live files are `files`, may have dropped the first partitions
+/// of. Retention drops the oldest, so it dropped none after one that is still there, unless rows arrived for that one
+/// later. A bucket that begins with partitions no row was ever in, on days off, isn't among them.
+fn cut_buckets(raw: &Table, files: &[LiveEntry], width: i64) -> Ranges {
+    let Some(chunk) = raw.contract().chunk else { return vec![] };
+    // The oldest file of each partition, by when it was committed.
+    let mut partitions = BTreeMap::new();
+    for f in files {
+        let Some(partition) = file_partition(&f.data_file) else { return vec![] };
+        let first = partitions.entry(partition).or_insert(f.sequence_number);
+        *first = f.sequence_number.min(*first);
+    }
+    let (mut end, mut first) = (-FAR, i64::MAX);
+    let mut cut = vec![];
+    for (partition, sequence) in partitions {
+        let (Ok(start), Ok(next)) = (chunk.start_micros(partition), chunk.end_micros(partition)) else { return vec![] };
+        let bucket = floor(start, width);
+        if (end..start).contains(&bucket) && first > sequence {
+            cut.push(bucket..bucket.saturating_add(width));
+        }
+        (end, first) = (next, first.min(sequence));
+    }
+    cut
 }
 
 /// The rows of `files`.

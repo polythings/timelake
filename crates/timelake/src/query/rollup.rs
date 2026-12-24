@@ -4,20 +4,25 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use arrow::datatypes::{DataType, TimeUnit};
+use arrow::array::AsArray;
+use arrow::compute::max;
+use arrow::datatypes::{DataType, TimeUnit, TimestampMicrosecondType};
 use datafusion::common::ScalarValue;
+use datafusion::execution::SendableRecordBatchStream;
 use datafusion::functions_aggregate::expr_fn as agg;
 use datafusion::logical_expr::expr::{AggregateFunction, Sort};
 use datafusion::logical_expr::{Aggregate as AggregateNode, Expr, LogicalPlan};
 use datafusion::prelude::{DataFrame, SessionContext, ident, lit};
 use futures::StreamExt;
 
+use super::outside::outside;
 use super::provider::{Kind, TimelakeProvider, scan_under};
 use super::session::Session;
 use super::signal::{Method, Output, udaf};
 use super::time;
 use crate::error::{Error, Result};
 use crate::lake::Lake;
+use crate::ranges::{FAR, Ranges, complement};
 use crate::rollup::{Aggregate, Definition, RollupFunction};
 use crate::table::Table;
 use timelake_format::rollup::{FunctionFamily, GapFunction};
@@ -194,18 +199,47 @@ pub(crate) fn rollup_frame(
 
 /// How many rows of `table` are older than `until` (µs since the epoch).
 pub(crate) async fn rows_older_than(table: &Table, until: i64) -> Result<u64> {
-    let Some(time) = table.contract().time_column.clone() else { return Ok(0) };
-    let DataType::Timestamp(_, tz) = table.schema().field_with_name(&time)?.data_type().clone() else { return Ok(0) };
-    // Counted here rather than by an aggregate, which could be answered from a rollup.
+    let mut rows = 0;
+    let mut times = times(table, |time, tz| time.lt(time::timestamp_literal(until, tz))).await?;
+    while let Some(batch) = times.next().await {
+        rows += u64::try_from(batch?.num_rows()).unwrap_or(u64::MAX);
+    }
+    Ok(rows)
+}
+
+/// The newest time of `table` that is in the sorted `ranges`.
+pub(crate) async fn last_time_in(table: &Table, ranges: Ranges) -> Result<Option<i64>> {
+    let (Some(first), Some(last)) = (ranges.first(), ranges.last()) else { return Ok(None) };
+    let (first, end) = (first.start, last.end);
+    let others = complement(&ranges, -FAR, FAR);
+    let inside = |time: Expr, tz: Option<Arc<str>>| {
+        let from = time.clone().gt_eq(time::timestamp_literal(first, tz.clone()));
+        let until = time.clone().lt(time::timestamp_literal(end, tz));
+        from.and(until).and(outside(time, others))
+    };
+    let mut newest = None;
+    let mut times = times(table, inside).await?;
+    while let Some(batch) = times.next().await {
+        let batch = batch?;
+        newest = newest.max(max(batch.column(0).as_primitive::<TimestampMicrosecondType>()));
+    }
+    Ok(newest)
+}
+
+/// The times of the rows of `table` that `filter` keeps: in no order, and not deduplicated. Read here, since an
+/// aggregate could be answered from a rollup.
+async fn times(
+    table: &Table,
+    filter: impl FnOnce(Expr, Option<Arc<str>>) -> Expr,
+) -> Result<SendableRecordBatchStream> {
+    let no_time = || Error::invalid(format!("{} has no time column", table.name()));
+    let time = table.contract().time_column.clone().ok_or_else(no_time)?;
+    let DataType::Timestamp(_, tz) = table.schema().field_with_name(&time)?.data_type().clone() else {
+        return Err(no_time());
+    };
     let ctx = SessionContext::new_with_config(Session::config());
     let rows = ctx.read_table(Arc::new(TimelakeProvider::data(table.clone())))?;
-    let rows = rows.select_columns(&[&time])?.filter(ident(&time).lt(time::timestamp_literal(until, tz)))?;
-    let mut rows = rows.execute_stream().await?;
-    let mut n = 0;
-    while let Some(batch) = rows.next().await {
-        n += u64::try_from(batch?.num_rows()).unwrap_or(u64::MAX);
-    }
-    Ok(n)
+    Ok(rows.select_columns(&[&time])?.filter(filter(ident(&time), tz))?.execute_stream().await?)
 }
 
 /// Output columns of a rollup query: (name, aggregate output index, whether the query named it).

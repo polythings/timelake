@@ -37,7 +37,7 @@ mod statement;
 mod stats;
 pub(crate) mod time;
 
-pub(crate) use rollup::{refresh_session, rollup_frame, rows_older_than};
+pub(crate) use rollup::{last_time_in, refresh_session, rollup_frame, rows_older_than};
 pub use session::Session;
 pub use settings::{SessionSettings, session_key};
 pub use statement::{RollupStatement, Statement};
