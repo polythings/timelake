@@ -79,12 +79,13 @@ enum Freshness {
 const LIST_CONCURRENCY: usize = 16;
 
 /// A warehouse: a root location holding namespaces and tables. Cheap to clone; clones share
-/// the storage client and caches.
+/// the storage client and caches. Both are freed with the last clone and the last [`Table`] of it.
 #[derive(Clone)]
 pub struct Lake {
     inner: Arc<LakeInner>,
 }
 
+/// Nothing in it may hold the [`Lake`]: it would never be freed.
 struct LakeInner {
     storage: Storage,
     root: String,
