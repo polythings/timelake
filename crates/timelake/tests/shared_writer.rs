@@ -2529,6 +2529,79 @@ async fn the_limit_of_a_shared_run_is_for_all_its_plans() {
     }
 }
 
+/// A table that is dropped while the shared writer's compaction plans again ends the run, and the error says so. If
+/// another table has the name by then, the run doesn't go on there. Nothing of the run stays, and it deletes nothing that
+/// is there now.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_table_dropped_while_a_shared_run_plans_again_ends_it() {
+    use timelake_format::maintain::{MaintainOptions as SharedMaintain, maintain};
+
+    for again in [false, true] {
+        let (dir, lake) = temp_lake();
+        let t = append_values(lake.create_table("iot.r", &schema(), opts()).await.unwrap(), 0..2).await;
+        timelake::flush().await;
+        let host = EngineHost::new(&lake);
+        let (path, before) = (dir.path().to_path_buf(), Arc::new(Mutex::new(vec![])));
+        host.faults.before_publish.lock().unwrap().push_back(Box::pin({
+            let path = path.clone();
+            async move {
+                let other = open(&path).table("iot.r").await.unwrap();
+                append_values(other.maintain(MaintainOptions::default()).await.unwrap().0, 10..12).await;
+                timelake::flush().await;
+            }
+        }));
+        host.faults.before_publish.lock().unwrap().push_back(Box::pin({
+            let before = Arc::clone(&before);
+            async move {
+                if again {
+                    recreate(path.clone(), 3).await;
+                } else {
+                    open(&path).drop_table("iot.r").await.unwrap();
+                }
+                timelake::flush().await;
+                *before.lock().unwrap() = files_under(&path);
+            }
+        }));
+        let state = TableState::load(&&host, t.location()).await.unwrap();
+        let error = maintain(&&host, state, &SharedMaintain::default()).await.unwrap_err().to_string();
+        timelake::flush().await;
+        assert!(error.contains("the table was dropped"), "again: {again}: {error}");
+        assert_eq!(error.contains("created again"), again, "{error}");
+        assert_eq!(files_under(dir.path()), *before.lock().unwrap(), "again: {again}: {error}");
+        if again {
+            assert_eq!(scalar_i64(&Session::new(reopen(&dir)), "SELECT count(*) FROM iot.r").await, 3);
+        }
+    }
+}
+
+/// Retention goes by the newest version's settings. If that is another table's by now, the shared writer leaves its rows
+/// alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_retention_leaves_the_next_table_alone() {
+    use timelake_format::maintain::{MaintainOptions as SharedMaintain, maintain};
+
+    let (dir, lake) = temp_lake();
+    let retaining = || {
+        let mut o = opts();
+        o.properties.insert("timelake.retention".into(), "30d".into());
+        o
+    };
+    let t = append_values(lake.create_table("iot.r", &schema(), retaining()).await.unwrap(), 0..2).await;
+    timelake::flush().await;
+    let host = EngineHost::new(&lake);
+    let state = TableState::load(&&host, t.location()).await.unwrap();
+    let other = reopen(&dir);
+    other.drop_table("iot.r").await.unwrap();
+    append_values(other.create_table("iot.r", &schema(), retaining()).await.unwrap(), 200..203).await;
+    timelake::flush().await;
+    let before = files_under(dir.path());
+    let error = maintain(&&host, state, &SharedMaintain::default()).await.unwrap_err().to_string();
+    timelake::flush().await;
+    assert!(error.contains("the table was dropped and created again"), "{error}");
+    assert_eq!(files_under(dir.path()), before);
+    assert_eq!(scalar_i64(&Session::new(reopen(&dir)), "SELECT count(*) FROM iot.r").await, 3);
+}
+
 /// Expiry of either writer records what the snapshots show of a rollback by another program.
 #[tokio::test(flavor = "multi_thread")]
 async fn both_writers_record_what_was_rolled_back() {
