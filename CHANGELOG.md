@@ -458,6 +458,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   are now merged with older ones all together or not at all (#362). `timelake rollback` to a snapshot from before the
   compaction brings the later values back, without what was appended since, while that snapshot exists (by default an
   hour).
+- Compaction with a byte limit, as the TypeScript writer runs it after appends, could rewrite the same files each time
+  and get nowhere. That needed a partition with more than 24 files, one of which another program had written unsorted
+  (#359).
 
 ### Changed
 

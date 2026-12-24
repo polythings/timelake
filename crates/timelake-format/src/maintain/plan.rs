@@ -401,7 +401,8 @@ fn cold_partitions(contract: &Contract, files: &[PlanFile<'_>], opts: &MaintainO
 }
 
 /// Splits groups larger than a merge takes into balanced parts, consecutive in commit order, and
-/// keeps the groups that fit in `max_bytes` (at least one).
+/// keeps the groups that fit in `max_bytes` (at least one). A part that would come out as it is goes:
+/// each run with a limit would begin with it again, and never get to the others.
 fn limit(
     contract: &Contract,
     sort_order_id: Option<i32>,
@@ -409,9 +410,10 @@ fn limit(
     groups: Vec<MergeGroup>,
     max_bytes: Option<u64>,
 ) -> CompactionPlan {
-    // Merging one file only sorts it.
-    let gains =
-        |part: &[usize]| part.len() > 1 || part.iter().any(|&i| is_unsorted(contract, sort_order_id, &files[i]));
+    let gains = |part: &[usize]| {
+        part.iter().any(|&i| is_unsorted(contract, sort_order_id, &files[i]))
+            || part.iter().filter(|&&i| is_small(contract, &files[i])).count() >= 2
+    };
     let mut split = false;
     let mut out: Vec<MergeGroup> = vec![];
     for g in groups {
@@ -858,6 +860,24 @@ mod tests {
         let capped = MaintainOptions { max_bytes: Some(MB), ..MaintainOptions::default() };
         let plan = compaction_plan(&c, Some(1), &files, &capped, 0);
         assert_eq!((plan.groups.len(), plan.more_to_compact), (1, true), "at least one group");
+    }
+
+    /// Large files of another engine's sort order are rewritten in parts. A part without one would come out as it is, so
+    /// each run with a limit would start with it again, and never get to the others.
+    #[test]
+    fn parts_that_gain_nothing_are_left_out() {
+        let c = contract(&[]);
+        let paths: Vec<String> = (0..30).map(|i| format!("f{i:02}")).collect();
+        let mut files: Vec<PlanFile<'_>> =
+            paths.iter().zip(1..).map(|(path, i)| PlanFile { path, ..file("", 1, 100 * MB, i) }).collect();
+        files[20].sort_order_id = None;
+        for max_bytes in [None, Some(200 * MB)] {
+            let opts = MaintainOptions { max_bytes, ..MaintainOptions::default() };
+            let plan = compaction_plan(&c, Some(1), &files, &opts, 0);
+            assert_eq!((groups(&plan), plan.more_to_compact), (vec![(15..30).collect()], true));
+        }
+        files[20].sort_order_id = Some(1);
+        assert_eq!(compaction_plan(&c, Some(1), &files, &MaintainOptions::default(), 0), CompactionPlan::default());
     }
 
     #[test]
