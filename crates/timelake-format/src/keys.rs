@@ -20,6 +20,8 @@ pub struct PastColumn {
     pub name: String,
     /// Whether it has a value in every row.
     pub required: bool,
+    /// Whether rows from before it was added have a value in it (Iceberg's `initial-default`).
+    pub has_default: bool,
 }
 
 /// One of the schemas in a table's metadata.
@@ -228,7 +230,8 @@ mod tests {
 
     /// A schema with columns by id and name; the insertion time is required.
     fn schema(id: i32, columns: &[(i32, &str)]) -> PastSchema {
-        let column = |&(id, name): &(i32, &str)| PastColumn { id, name: name.into(), required: id == 5 };
+        let column =
+            |&(id, name): &(i32, &str)| PastColumn { id, name: name.into(), required: id == 5, has_default: false };
         PastSchema { id, columns: columns.iter().map(column).collect() }
     }
 

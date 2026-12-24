@@ -1,0 +1,628 @@
+//! A data file's columns under the names its table has now. Iceberg knows a column by its field
+//! id, so in a file from before another program renamed, dropped, or swapped columns, a name can
+//! mean another column than in the table. [`TableColumns::fit`] gives the file's footer the names
+//! of today: whatever reads the file by name then reads the right columns.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
+
+use arrow_schema::{DataType, Field, FieldRef, Fields, Schema, SchemaRef};
+use bytes::Bytes;
+use parquet::arrow::{ARROW_SCHEMA_META_KEY, PARQUET_FIELD_ID_META_KEY, encode_arrow_schema, parquet_to_arrow_schema};
+use parquet::errors::ParquetError;
+use parquet::file::metadata::{
+    ColumnChunkMetaData, FileMetaData, KeyValue, PageIndexPolicy, ParquetMetaData, ParquetMetaDataBuilder,
+    ParquetMetaDataReader,
+};
+use parquet::schema::types::{SchemaDescriptor, Type, TypePtr};
+use serde_json::Value;
+
+use crate::footer;
+use crate::keys::ColumnHistory;
+
+/// Iceberg's table property with the names that files without field ids use.
+pub const NAME_MAPPING: &str = "schema.name-mapping.default";
+
+/// A table's columns, and what their names meant before.
+#[derive(Clone, Debug)]
+pub struct TableColumns {
+    schema: SchemaRef,
+    /// The field ids each name has had, in the schemas and in the name mapping.
+    ids: HashMap<String, HashSet<i32>>,
+    /// Whether the table has had one schema only.
+    unchanged: bool,
+    /// Whether the metadata has every schema the table had.
+    complete: bool,
+    /// The columns that have a value other than null in rows from before they were added.
+    defaults: HashSet<i32>,
+}
+
+/// What [`TableColumns::fit`] finds out about a file.
+#[derive(Clone, Debug)]
+pub struct Fitted {
+    /// The footer with the names the table has now; `None` if it has them already.
+    pub footer: Option<ParquetMetaData>,
+    /// Whether the file's columns are certainly the table's columns of the same names. If not, a
+    /// rewrite could put values into the wrong columns for good.
+    pub certain: bool,
+}
+
+impl Fitted {
+    fn unchanged(certain: bool) -> Self {
+        Self { footer: None, certain }
+    }
+}
+
+impl TableColumns {
+    /// The columns of `schema`, whose fields have their Iceberg field ids ([`crate::metadata::FIELD_ID_KEY`]),
+    /// in a table with `history` and, for files without field ids, `name_mapping` (the property
+    /// [`NAME_MAPPING`]).
+    pub fn new(schema: SchemaRef, history: &ColumnHistory, name_mapping: Option<&str>) -> Self {
+        let mut ids: HashMap<String, HashSet<i32>> = HashMap::new();
+        for column in history.schemas.iter().flat_map(|s| &s.columns) {
+            ids.entry(column.name.clone()).or_default().insert(column.id);
+        }
+        let mapping = name_mapping.map_or(Some(vec![]), mapped_names);
+        for (id, name) in mapping.iter().flatten() {
+            ids.entry(name.clone()).or_default().insert(*id);
+        }
+        let complete = mapping.is_some() && history.is_complete();
+        let columns = history.schemas.iter().flat_map(|s| &s.columns);
+        let defaults = columns.filter(|c| c.has_default).map(|c| c.id).collect();
+        Self { schema, ids, unchanged: history.schemas.len() == 1, complete, defaults }
+    }
+
+    /// The columns of the file with `footer` under the names the table has now:
+    /// - A column is the table's column with its field id, also inside a struct. In a file that has
+    ///   no field ids at all, it is the column that has had its name, if there was only one.
+    /// - A column that isn't in the table keeps its name unless one of the table's has it; then it
+    ///   gets a name that no column has. It stays in the footer, where columns go by position.
+    ///
+    /// A footer fitted before can be fitted again after the next change.
+    pub fn fit(&self, footer: &ParquetMetaData) -> Result<Fitted, ParquetError> {
+        let file = footer.file_metadata();
+        let nodes = file.schema().get_fields();
+        let by_id = nodes.iter().any(|n| has_ids(n));
+        let Some(ids) = self.file_ids(nodes, by_id) else { return Ok(Fitted::unchanged(false)) };
+        let certain = self.schema.fields().iter().all(|f| {
+            let id = field_id(f);
+            ids.contains(&id) || (f.is_nullable() && !id.is_some_and(|id| self.defaults.contains(&id)))
+        });
+        if names_are_current(nodes, &ids, self.schema.fields(), by_id) {
+            return Ok(Fitted::unchanged(certain));
+        }
+        let arrow = parquet_to_arrow_schema(file.schema_descr(), file.key_value_metadata())?;
+        let Some((nodes, fields)) = renamed(nodes, arrow.fields(), &ids, self.schema.fields(), by_id)? else {
+            return Ok(Fitted::unchanged(false));
+        };
+        let root = Type::group_type_builder(file.schema().name()).with_fields(nodes).build()?;
+        Ok(Fitted { footer: Some(with_schema(footer, root, &Schema::new(fields))?), certain })
+    }
+
+    /// The field id of each of a file's top-level columns; `None` if they can't be told for certain.
+    fn file_ids(&self, nodes: &[TypePtr], by_id: bool) -> Option<Vec<Option<i32>>> {
+        let ids: Vec<Option<i32>> = if by_id {
+            nodes.iter().map(|n| node_id(n)).collect()
+        } else {
+            nodes.iter().map(|n| self.only_id(n).map(Some)).collect::<Option<_>>()?
+        };
+        let mut seen = HashSet::new();
+        ids.iter().flatten().all(|id| seen.insert(*id)).then_some(ids)
+    }
+
+    /// The one field id that the name of `node`, a column without one, has ever had. What the
+    /// fields inside it were called before isn't known.
+    fn only_id(&self, node: &Type) -> Option<i32> {
+        let ids = self.ids.get(node.name()).filter(|ids| self.complete && ids.len() == 1)?;
+        ids.iter().next().copied().filter(|_| node.is_primitive() || self.unchanged)
+    }
+}
+
+/// The top-level names of a name mapping, with their field ids; `None` if it can't be read.
+fn mapped_names(json: &str) -> Option<Vec<(i32, String)>> {
+    let mapping: Value = serde_json::from_str(json).ok()?;
+    let mut out = vec![];
+    for column in mapping.as_array()? {
+        // Without a field id, a mapped name belongs to no column.
+        let Some(id) = column.get("field-id") else { continue };
+        let id = i32::try_from(id.as_i64()?).ok()?;
+        for name in column.get("names")?.as_array()? {
+            out.push((id, name.as_str()?.to_string()));
+        }
+    }
+    Some(out)
+}
+
+fn field_id(field: &Field) -> Option<i32> {
+    field.metadata().get(PARQUET_FIELD_ID_META_KEY)?.parse().ok()
+}
+
+fn node_id(node: &Type) -> Option<i32> {
+    let info = node.get_basic_info();
+    info.has_id().then(|| info.id())
+}
+
+fn has_ids(node: &Type) -> bool {
+    node_id(node).is_some() || (node.is_group() && node.get_fields().iter().any(|n| has_ids(n)))
+}
+
+/// The table's field that a file's column with `id` is.
+fn find(id: Option<i32>, fields: &Fields) -> Option<&FieldRef> {
+    fields.iter().find(|f| id.is_some() && field_id(f) == id)
+}
+
+/// Whether every node (its field id beside it in `ids`) has the name of its field in `fields`, and
+/// none has the name of a field it isn't. Looks inside structs `if nested`.
+fn names_are_current(nodes: &[TypePtr], ids: &[Option<i32>], fields: &Fields, nested: bool) -> bool {
+    nodes.iter().zip(ids).all(|(node, id)| match find(*id, fields) {
+        Some(field) => field.name() == node.name() && (!nested || nested_names_are_current(node, field.data_type())),
+        None => fields.find(node.name()).is_none(),
+    })
+}
+
+fn nested_names_are_current(node: &Type, table: &DataType) -> bool {
+    match table {
+        DataType::Struct(fields) if node.is_group() => {
+            let ids: Vec<_> = node.get_fields().iter().map(|n| node_id(n)).collect();
+            names_are_current(node.get_fields(), &ids, fields, true)
+        }
+        DataType::List(f) | DataType::LargeList(f) | DataType::Map(f, _) if holds_struct(f.data_type()) => {
+            let (inner, types) = (inside(node), entry_types(table));
+            inner.len() == types.len() && inner.iter().zip(types).all(|(n, t)| nested_names_are_current(n, t))
+        }
+        table => !holds_struct(table),
+    }
+}
+
+/// Whether there is a struct in `data_type` whose fields have names of the table.
+fn holds_struct(data_type: &DataType) -> bool {
+    match data_type {
+        DataType::Struct(_) => true,
+        DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _) => holds_struct(f.data_type()),
+        DataType::Map(_, _) => entry_types(data_type).into_iter().any(holds_struct),
+        _ => false,
+    }
+}
+
+/// The types in a list (its elements) or a map (its keys and values).
+fn entry_types(data_type: &DataType) -> Vec<&DataType> {
+    match data_type {
+        DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _) => vec![f.data_type()],
+        DataType::Map(entries, _) => match entries.data_type() {
+            DataType::Struct(fields) => fields.iter().map(|f| f.data_type()).collect(),
+            _ => vec![],
+        },
+        _ => vec![],
+    }
+}
+
+/// The element of a list, or the key and value of a map, below the repeated group in between
+/// (the three levels that Parquet's specification asks for).
+fn inside(node: &Type) -> &[TypePtr] {
+    match node.is_group().then(|| node.get_fields()) {
+        Some([repeated]) if repeated.is_group() => repeated.get_fields(),
+        _ => &[],
+    }
+}
+
+/// Columns of a file, as Parquet and as Arrow types.
+type Columns = (Vec<TypePtr>, Vec<FieldRef>);
+
+/// `nodes` and `arrow`, the same columns of a file in both type systems, under the names of
+/// `fields`; `None` if the file has them in a form that can't be matched.
+fn renamed(
+    nodes: &[TypePtr],
+    arrow: &Fields,
+    ids: &[Option<i32>],
+    fields: &Fields,
+    nested: bool,
+) -> Result<Option<Columns>, ParquetError> {
+    if nodes.len() != arrow.len() {
+        return Ok(None);
+    }
+    let (mut new_nodes, mut new_fields) = (vec![], vec![]);
+    for ((node, column), id) in nodes.iter().zip(arrow).zip(ids) {
+        let (name, inner) = match find(*id, fields) {
+            Some(field) if nested => {
+                let Some(inner) = renamed_type(node, column.data_type(), field.data_type())? else { return Ok(None) };
+                (field.name().clone(), inner)
+            }
+            Some(field) => (field.name().clone(), (Arc::clone(node), column.data_type().clone())),
+            None => (unused_name(node.name(), fields), (Arc::clone(node), column.data_type().clone())),
+        };
+        new_nodes.push(Arc::new(with_name(&inner.0, &name, *id)?));
+        new_fields.push(Arc::new(column.as_ref().clone().with_name(name).with_data_type(inner.1)));
+    }
+    Ok(Some((new_nodes, new_fields)))
+}
+
+/// A column's type, in both type systems, with the names inside it from `table`.
+fn renamed_type(
+    node: &TypePtr,
+    arrow: &DataType,
+    table: &DataType,
+) -> Result<Option<(TypePtr, DataType)>, ParquetError> {
+    if !holds_struct(table) {
+        return Ok(Some((Arc::clone(node), arrow.clone())));
+    }
+    if let (DataType::Struct(arrow), DataType::Struct(table), true) = (arrow, table, node.is_group()) {
+        let ids: Vec<_> = node.get_fields().iter().map(|n| node_id(n)).collect();
+        let Some((nodes, fields)) = renamed(node.get_fields(), arrow, &ids, table, true)? else { return Ok(None) };
+        return Ok(Some((Arc::new(with_fields(node, nodes)?), DataType::Struct(fields.into()))));
+    }
+    let (inner, from, to) = (inside(node), entry_types(arrow), entry_types(table));
+    if inner.is_empty() || inner.len() != from.len() || from.len() != to.len() {
+        return Ok(None);
+    }
+    let (mut nodes, mut types) = (vec![], vec![]);
+    for ((node, from), to) in inner.iter().zip(from).zip(to) {
+        let Some((node, data_type)) = renamed_type(node, from, to)? else { return Ok(None) };
+        nodes.push(node);
+        types.push(data_type);
+    }
+    let repeated = Arc::new(with_fields(&node.get_fields()[0], nodes)?);
+    Ok(with_entry_types(arrow, types).zip(Some(Arc::new(with_fields(node, vec![repeated])?))).map(|(t, n)| (n, t)))
+}
+
+/// A list or map type with other `types` in it.
+fn with_entry_types(data_type: &DataType, types: Vec<DataType>) -> Option<DataType> {
+    let with = |f: &FieldRef, t: DataType| Arc::new(f.as_ref().clone().with_data_type(t));
+    let mut types = types.into_iter();
+    Some(match data_type {
+        DataType::List(f) => DataType::List(with(f, types.next()?)),
+        DataType::LargeList(f) => DataType::LargeList(with(f, types.next()?)),
+        DataType::FixedSizeList(f, n) => DataType::FixedSizeList(with(f, types.next()?), *n),
+        DataType::Map(entries, sorted) => {
+            let DataType::Struct(fields) = entries.data_type() else { return None };
+            let fields: Fields = fields.iter().zip(types).map(|(f, t)| with(f, t)).collect();
+            DataType::Map(with(entries, DataType::Struct(fields)), *sorted)
+        }
+        _ => return None,
+    })
+}
+
+/// `name` for a column that none of `fields` is: changed if one of them has it.
+fn unused_name(name: &str, fields: &Fields) -> String {
+    let mut name = name.to_string();
+    while fields.find(&name).is_some() {
+        name.push_str(" (dropped)");
+    }
+    name
+}
+
+/// `node` under another name, with `id` if it is known.
+fn with_name(node: &Type, name: &str, id: Option<i32>) -> Result<Type, ParquetError> {
+    let info = node.get_basic_info();
+    match node {
+        Type::PrimitiveType { physical_type, type_length, scale, precision, .. } => {
+            Type::primitive_type_builder(name, *physical_type)
+                .with_repetition(info.repetition())
+                .with_converted_type(info.converted_type())
+                .with_logical_type(info.logical_type_ref().cloned())
+                .with_length(*type_length)
+                .with_scale(*scale)
+                .with_precision(*precision)
+                .with_id(id)
+                .build()
+        }
+        Type::GroupType { fields, .. } => group(node, name, id, fields.clone()),
+    }
+}
+
+/// The group `node` with other fields.
+fn with_fields(node: &Type, fields: Vec<TypePtr>) -> Result<Type, ParquetError> {
+    group(node, node.name(), node_id(node), fields)
+}
+
+fn group(node: &Type, name: &str, id: Option<i32>, fields: Vec<TypePtr>) -> Result<Type, ParquetError> {
+    let info = node.get_basic_info();
+    Type::group_type_builder(name)
+        .with_repetition(info.repetition())
+        .with_converted_type(info.converted_type())
+        .with_logical_type(info.logical_type_ref().cloned())
+        .with_fields(fields)
+        .with_id(id)
+        .build()
+}
+
+/// `footer` with other names for its columns: `root` for Parquet and, if the file has an Arrow
+/// schema as well, `arrow` for that. A reader refuses a file in which the two disagree.
+fn with_schema(footer: &ParquetMetaData, root: Type, arrow: &Schema) -> Result<ParquetMetaData, ParquetError> {
+    let file = footer.file_metadata();
+    let entry = |kv: &KeyValue| match kv.key.as_str() {
+        ARROW_SCHEMA_META_KEY => KeyValue::new(kv.key.clone(), encode_arrow_schema(arrow)),
+        _ => kv.clone(),
+    };
+    let file = FileMetaData::new(
+        file.version(),
+        file.num_rows(),
+        file.created_by().map(str::to_string),
+        file.key_value_metadata().map(|kv| kv.iter().map(entry).collect()),
+        Arc::new(SchemaDescriptor::new(Arc::new(root))),
+        file.column_orders().cloned(),
+    );
+    // A column chunk has its name from the schema it was read with, and nothing else sets it. So
+    // the row groups are written with the new schema and read back: columns go by position there.
+    let bare = ParquetMetaDataBuilder::new(file.clone()).set_row_groups(footer.row_groups().to_vec()).build();
+    let read = ParquetMetaDataReader::new()
+        .with_page_index_policy(PageIndexPolicy::Skip)
+        .parse_and_finish(&Bytes::from(footer::encode(&bare)?))?;
+    let groups = read.row_groups().iter().zip(footer.row_groups()).map(|(group, before)| {
+        let columns = group.columns().iter().zip(before.columns()).map(|(c, b)| with_page_encodings(c, b));
+        group.clone().into_builder().set_column_metadata(columns.collect::<Result<_, _>>()?).build()
+    });
+    Ok(ParquetMetaDataBuilder::new(file)
+        .set_row_groups(groups.collect::<Result<_, _>>()?)
+        .set_column_index(footer.column_index().cloned())
+        .set_offset_index(footer.offset_index().cloned())
+        .build())
+}
+
+/// `column` with the page encodings of `before`, the same column: the short form that readers keep
+/// them in isn't written.
+fn with_page_encodings(
+    column: &ColumnChunkMetaData,
+    before: &ColumnChunkMetaData,
+) -> Result<ColumnChunkMetaData, ParquetError> {
+    let builder = column.clone().into_builder();
+    match (before.page_encoding_stats(), before.page_encoding_stats_mask()) {
+        (Some(stats), _) => builder.set_page_encoding_stats(stats.clone()),
+        (None, Some(mask)) => builder.set_page_encoding_stats_mask(*mask),
+        (None, None) => builder,
+    }
+    .build()
+}
+
+#[cfg(test)]
+mod tests {
+    use arrow_array::builder::{Int32Builder, ListBuilder, StructBuilder};
+    use arrow_array::{ArrayRef, Float64Array, Int32Array, ListArray, RecordBatch, StringArray, StructArray};
+    use parquet::arrow::ArrowWriter;
+    use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
+    use parquet::file::properties::{EnabledStatistics, WriterProperties};
+
+    use super::*;
+    use crate::keys::{PastColumn, PastSchema};
+
+    /// A nullable field with an Iceberg field id, or none for 0.
+    fn field(id: i32, name: &str, data_type: DataType) -> Field {
+        let id = (id != 0).then(|| (PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string()));
+        Field::new(name, data_type, true).with_metadata(id.into_iter().collect())
+    }
+
+    /// A table column of numbers.
+    fn number(id: i32, name: &str) -> Field {
+        field(id, name, DataType::Int32)
+    }
+
+    fn numbers(values: [i32; 2]) -> ArrayRef {
+        Arc::new(Int32Array::from(values.to_vec()))
+    }
+
+    /// A file with these columns, and its footer.
+    fn file(columns: Vec<(Field, ArrayRef)>) -> (Bytes, ParquetMetaData) {
+        let (fields, arrays): (Vec<_>, Vec<_>) = columns.into_iter().unzip();
+        let batch = RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).unwrap();
+        let properties = WriterProperties::builder().set_statistics_enabled(EnabledStatistics::Page).build();
+        let mut writer = ArrowWriter::try_new(vec![], batch.schema(), Some(properties)).unwrap();
+        writer.write(&batch).unwrap();
+        let bytes = Bytes::from(writer.into_inner().unwrap());
+        let footer = ParquetMetaDataReader::new().with_page_index_policy(PageIndexPolicy::Required);
+        (bytes.clone(), footer.parse_and_finish(&bytes).unwrap())
+    }
+
+    /// Columns `a` to `c` with ids 1 to 3 and values of their own.
+    fn abc() -> (Bytes, ParquetMetaData) {
+        let columns = [(1, "a", [10, 11]), (2, "b", [20, 21]), (3, "c", [30, 31])];
+        file(columns.map(|(id, name, values)| (number(id, name), numbers(values))).to_vec())
+    }
+
+    /// Schemas with these columns, one after the other.
+    fn history(schemas: &[&[(i32, &str)]]) -> ColumnHistory {
+        let column =
+            |&(id, name): &(i32, &str)| PastColumn { id, name: name.into(), required: false, has_default: false };
+        let schemas = schemas.iter().zip(0..);
+        let schemas: Vec<_> =
+            schemas.map(|(s, id)| PastSchema { id, columns: s.iter().map(column).collect() }).collect();
+        ColumnHistory { current: schemas.last().unwrap().id, schemas, ..ColumnHistory::default() }
+    }
+
+    const ABC: &[(i32, &str)] = &[(1, "a"), (2, "b"), (3, "c")];
+
+    /// The table with `fields`, whose files were written with [`ABC`].
+    fn table(fields: &[Field]) -> TableColumns {
+        let now: Vec<_> = fields.iter().map(|f| (field_id(f).unwrap(), f.name().as_str())).collect();
+        TableColumns::new(Arc::new(Schema::new(fields.to_vec())), &history(&[ABC, &now]), None)
+    }
+
+    /// What a reader finds that takes the file's columns by name.
+    fn read(bytes: &Bytes, footer: &ParquetMetaData) -> RecordBatch {
+        let metadata = ArrowReaderMetadata::try_new(Arc::new(footer.clone()), ArrowReaderOptions::new()).unwrap();
+        let mut reader = ParquetRecordBatchReaderBuilder::new_with_metadata(bytes.clone(), metadata).build().unwrap();
+        reader.next().unwrap().unwrap()
+    }
+
+    /// The first value in each column of [`abc`] under the names of `table`.
+    fn first_values(table: &TableColumns) -> Vec<(String, i32)> {
+        let (bytes, footer) = abc();
+        let fitted = table.fit(&footer).unwrap();
+        assert!(fitted.certain);
+        let batch = read(&bytes, &fitted.footer.unwrap_or(footer));
+        let first = |c: &ArrayRef| c.as_any().downcast_ref::<Int32Array>().unwrap().value(0);
+        batch.schema().fields().iter().zip(batch.columns()).map(|(f, c)| (f.name().clone(), first(c))).collect()
+    }
+
+    fn named(columns: [(&str, i32); 3]) -> Vec<(String, i32)> {
+        columns.map(|(name, value)| (name.to_string(), value)).to_vec()
+    }
+
+    #[test]
+    fn columns_get_the_names_of_today() {
+        for (what, fields, expected) in [
+            ("no change", vec![number(1, "a"), number(2, "b"), number(3, "c")], [("a", 10), ("b", 20), ("c", 30)]),
+            ("order", vec![number(3, "c"), number(1, "a"), number(2, "b")], [("a", 10), ("b", 20), ("c", 30)]),
+            ("rename", vec![number(1, "x"), number(2, "b"), number(3, "c")], [("x", 10), ("b", 20), ("c", 30)]),
+            ("swap", vec![number(1, "b"), number(2, "a"), number(3, "c")], [("b", 10), ("a", 20), ("c", 30)]),
+            ("cycle", vec![number(1, "b"), number(2, "c"), number(3, "a")], [("b", 10), ("c", 20), ("a", 30)]),
+            (
+                "add",
+                vec![number(1, "a"), number(2, "b"), number(3, "c"), number(4, "d")],
+                [("a", 10), ("b", 20), ("c", 30)],
+            ),
+            ("drop", vec![number(1, "a"), number(3, "c")], [("a", 10), ("b", 20), ("c", 30)]),
+            // The old values must not come back under the new column's name.
+            (
+                "drop, add again",
+                vec![number(1, "a"), number(3, "c"), number(4, "b")],
+                [("a", 10), ("b (dropped)", 20), ("c", 30)],
+            ),
+            (
+                "rename to a dropped one's",
+                vec![number(1, "b"), number(3, "c")],
+                [("b", 10), ("b (dropped)", 20), ("c", 30)],
+            ),
+        ] {
+            assert_eq!(first_values(&table(&fields)), named(expected), "{what}");
+        }
+        // A wider type is the reader's matter: the footer keeps the file's.
+        let wide = vec![field(1, "b", DataType::Int64), number(2, "a"), number(3, "c")];
+        assert_eq!(first_values(&table(&wide)), named([("b", 10), ("a", 20), ("c", 30)]));
+    }
+
+    #[test]
+    fn a_footer_with_the_right_names_is_not_copied() {
+        let (_, footer) = abc();
+        for fields in [
+            vec![number(1, "a"), number(2, "b"), number(3, "c")],
+            vec![number(3, "c"), number(1, "a")],
+            vec![number(1, "a"), number(2, "b"), number(3, "c"), number(4, "d")],
+        ] {
+            assert!(table(&fields).fit(&footer).unwrap().footer.is_none());
+        }
+    }
+
+    /// Everything that isn't a name stays as it was, so the next change can be fitted as well.
+    #[test]
+    fn a_fitted_footer_can_be_fitted_again() {
+        let (_, footer) = abc();
+        let swapped = table(&[number(1, "b"), number(2, "a"), number(4, "c")]);
+        let fitted = swapped.fit(&footer).unwrap().footer.unwrap();
+        assert_ne!(fitted, footer);
+        for (row_group, before) in fitted.row_groups().iter().zip(footer.row_groups()) {
+            for (column, before) in row_group.columns().iter().zip(before.columns()) {
+                assert_eq!(column.statistics(), before.statistics());
+                assert_eq!(column.byte_range(), before.byte_range());
+                assert_eq!(column.offset_index_offset(), before.offset_index_offset());
+            }
+        }
+        assert_eq!(fitted.column_index(), footer.column_index());
+        assert_eq!(fitted.offset_index(), footer.offset_index());
+        assert!(swapped.fit(&fitted).unwrap().footer.is_none());
+        let back = table(&[number(1, "a"), number(2, "b"), number(3, "c")]);
+        let again = back.fit(&fitted).unwrap().footer.unwrap();
+        assert_eq!(again.file_metadata(), footer.file_metadata());
+        assert_eq!(again.row_groups(), footer.row_groups());
+        assert_eq!(again, footer);
+    }
+
+    #[test]
+    fn fields_inside_a_column_are_found_by_id_too() {
+        let inner = |names: [&str; 2]| Fields::from(vec![number(11, names[0]), number(12, names[1])]);
+        let list = |names| DataType::List(Arc::new(field(21, "element", DataType::Struct(inner(names)))));
+        let written = StructArray::new(inner(["x", "y"]), vec![numbers([1, 2]), numbers([3, 4])], None);
+        let element = field(21, "element", DataType::Struct(inner(["x", "y"])));
+        let mut items = ListBuilder::new(StructBuilder::from_fields(inner(["x", "y"]), 2)).with_field(element);
+        for values in [[1, 3], [2, 4]] {
+            for (i, value) in values.into_iter().enumerate() {
+                items.values().field_builder::<Int32Builder>(i).unwrap().append_value(value);
+            }
+            items.values().append(true);
+            items.append(true);
+        }
+        let (bytes, footer) = file(vec![
+            (field(1, "s", DataType::Struct(inner(["x", "y"]))), Arc::new(written)),
+            (field(2, "l", list(["x", "y"])), Arc::new(items.finish())),
+        ]);
+        let columns = |names| vec![field(1, "s", DataType::Struct(inner(names))), field(2, "l", list(names))];
+        assert!(table(&columns(["x", "y"])).fit(&footer).unwrap().footer.is_none());
+
+        let fitted = table(&columns(["y", "x"])).fit(&footer).unwrap();
+        assert!(fitted.certain);
+        let batch = read(&bytes, &fitted.footer.unwrap());
+        let s = batch.column(0).as_any().downcast_ref::<StructArray>().unwrap().clone();
+        let l = batch.column(1).as_any().downcast_ref::<ListArray>().unwrap().values().clone();
+        for structs in [&s, l.as_any().downcast_ref::<StructArray>().unwrap()] {
+            assert_eq!(structs.column_by_name("y").unwrap(), &numbers([1, 2]));
+            assert_eq!(structs.column_by_name("x").unwrap(), &numbers([3, 4]));
+        }
+    }
+
+    /// Another writer may leave out the field ids. A name tells the column only if it has always
+    /// been that column's.
+    #[test]
+    fn without_field_ids_only_a_name_with_one_meaning_counts() {
+        let without = |names: [&str; 2]| {
+            file(names.into_iter().zip([[10, 11], [20, 21]]).map(|(n, v)| (number(0, n), numbers(v))).collect())
+        };
+        let fit = |names, schemas: &[&[(i32, &str)]], mapping| {
+            let fields: Vec<_> = schemas.last().unwrap().iter().map(|&(id, name)| number(id, name)).collect();
+            let columns = TableColumns::new(Arc::new(Schema::new(fields)), &history(schemas), mapping);
+            let (_, footer) = without(names);
+            let fitted = columns.fit(&footer).unwrap();
+            let footer = fitted.footer.unwrap_or(footer);
+            let fields = footer.file_metadata().schema().get_fields();
+            (fields.iter().map(|f| f.name().to_string()).collect::<Vec<_>>().join(","), fitted.certain)
+        };
+        let written: &[(i32, &str)] = &[(1, "a"), (2, "b")];
+        assert_eq!(fit(["a", "b"], &[written], None), ("a,b".into(), true));
+        assert_eq!(fit(["a", "b"], &[written, &[(1, "x"), (2, "b")]], None), ("x,b".into(), true));
+        // After a swap, or with a name that was given away, the file may be from before or after.
+        assert_eq!(fit(["a", "b"], &[written, &[(1, "b"), (2, "a")]], None), ("a,b".into(), false));
+        assert_eq!(fit(["a", "b"], &[written, &[(2, "b"), (3, "a")]], None), ("a,b".into(), false));
+        assert_eq!(fit(["a", "z"], &[written], None), ("a,z".into(), false));
+        // Iceberg's name mapping gives names to files like that.
+        let mapping = r#"[{"field-id": 1, "names": ["a"]}, {"field-id": 2, "names": ["b", "z"]}]"#;
+        assert_eq!(fit(["a", "z"], &[written], Some(mapping)), ("a,b".into(), true));
+        assert_eq!(fit(["a", "b"], &[written], Some("not JSON")), ("a,b".into(), false));
+    }
+
+    /// An earlier schema that the metadata has lost may have given a name to another column.
+    #[test]
+    fn a_lost_schema_leaves_names_uncertain() {
+        let (_, footer) = file(vec![(number(0, "a"), numbers([10, 11]))]);
+        let mut history = history(&[&[(1, "a")], &[(1, "a")]]);
+        history.schemas.remove(0);
+        let columns = TableColumns::new(Arc::new(Schema::new(vec![number(1, "a")])), &history, None);
+        assert!(!columns.fit(&footer).unwrap().certain);
+        // With field ids, the names don't matter.
+        let (_, footer) = file(vec![(number(1, "a"), numbers([10, 11]))]);
+        assert!(columns.fit(&footer).unwrap().certain);
+    }
+
+    /// Rows of a file without the column would get null, which is wrong for these.
+    #[test]
+    fn a_missing_column_with_a_value_is_uncertain() {
+        let (_, footer) = abc();
+        let with = |f: Field| table(&[number(1, "a"), number(2, "b"), number(3, "c"), f]);
+        assert!(with(number(4, "d")).fit(&footer).unwrap().certain);
+        assert!(!with(number(4, "d").with_nullable(false)).fit(&footer).unwrap().certain);
+        let schema = Arc::new(Schema::new(vec![number(1, "a"), number(2, "b"), number(3, "c"), number(4, "d")]));
+        let mut history = history(&[ABC, &[(1, "a"), (2, "b"), (3, "c"), (4, "d")]]);
+        history.schemas[1].columns[3].has_default = true;
+        assert!(!TableColumns::new(schema, &history, None).fit(&footer).unwrap().certain);
+    }
+
+    #[test]
+    fn other_types_keep_their_values() {
+        let columns: Vec<(Field, ArrayRef)> = vec![
+            (field(1, "a", DataType::Float64), Arc::new(Float64Array::from(vec![1.5, 2.5]))),
+            (field(2, "b", DataType::Utf8), Arc::new(StringArray::from(vec!["x", "y"]))),
+        ];
+        let (bytes, footer) = file(columns.clone());
+        let fields = vec![field(1, "b", DataType::Float64), field(2, "a", DataType::Utf8)];
+        let fitted = table(&fields).fit(&footer).unwrap().footer.unwrap();
+        let batch = read(&bytes, &fitted);
+        assert_eq!(batch.column_by_name("b").unwrap(), &columns[0].1);
+        assert_eq!(batch.column_by_name("a").unwrap(), &columns[1].1);
+    }
+}

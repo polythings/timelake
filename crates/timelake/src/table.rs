@@ -174,7 +174,10 @@ impl LiveEntry {
 
 /// The columns of a table with `metadata`, now and in earlier schemas.
 pub(crate) fn column_history(metadata: &TableMetadata) -> ColumnHistory {
-    let column = |f: &NestedFieldRef| PastColumn { id: f.id, name: f.name.clone(), required: f.required };
+    let column = |f: &NestedFieldRef| {
+        let has_default = f.initial_default.is_some();
+        PastColumn { id: f.id, name: f.name.clone(), required: f.required, has_default }
+    };
     let schemas = metadata
         .schemas_iter()
         .map(|s| PastSchema { id: s.schema_id(), columns: s.as_struct().fields().iter().map(column).collect() });
