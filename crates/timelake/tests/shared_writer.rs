@@ -1863,6 +1863,28 @@ async fn an_expiry_deletes_metadata_files_of_its_own_table_only() {
     }
 }
 
+/// One file in the middle of the table's versions that says it is of another table stays, however
+/// little else it says and however often expiry runs, and the table's own go on both sides of it. A
+/// version that marks where a dropped table ended can count on that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_of_another_table_among_the_own_ones_stays() {
+    for shared in [false, true] {
+        let (dir, lake) = temp_lake();
+        let t = append_values(lake.create_table("iot.r", &schema(), short_log()).await.unwrap(), 1..12).await;
+        assert_eq!(t.version(), 12);
+        let marker = dir.path().join("iot/r/metadata/v5.metadata.json");
+        let content = r#"{"table-uuid":"0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"}"#;
+        std::fs::write(&marker, content).unwrap();
+        for newest in [13, 17, 21] {
+            expire(&dir, shared).await.unwrap();
+            let there: Vec<u64> = std::iter::once(5).chain(newest - 3..=newest).collect();
+            assert_eq!(metadata_versions(dir.path()), there, "shared: {shared}");
+            assert_eq!(std::fs::read_to_string(&marker).unwrap(), content, "shared: {shared}");
+            append_values(reopen(&dir).table("iot.r").await.unwrap(), 20..23).await;
+        }
+    }
+}
+
 /// Processes with Timelake 0.7.0 go on with a table that was dropped and created again, and leave
 /// versions of it below and above the new table's, with its hint and head. A process that opens the old
 /// table there (#297) and maintains it, on its own or after an append, deletes nothing of the new one.

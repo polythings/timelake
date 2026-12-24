@@ -96,7 +96,8 @@ process did that deleted those of the new table, and with 0 to 20 commits all of
   Timelake can go on from there, so files of both tables are listed, in any arrangement. So each file is read before it
   is deleted, and one with another `table-uuid` stays. The engine reads the first KiB, where most writers put it, and
   the whole file if it isn't there; the shared writer reads the whole file. The same rule keeps the new table's files
-  where a process opens the dropped one (#297) and maintains it.
+  where a process opens the dropped one (#297) and maintains it. Commits may count on it: a file that names another
+  table stays for as long as expiry runs, whatever else it says, and the own ones on both sides of it go.
 - **Many files of other tables** cost one expiry at most about 100 reads, and don't keep the table's own from being
   deleted. The files are read from the newest down, until 100 weren't the table's. Those that a run is the first to
   delete were in the table's metadata log until then, so they are its own, and are read first: the files don't pile up.
