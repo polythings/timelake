@@ -7,7 +7,8 @@ use serde_json::json;
 
 use super::columns::CREATE_AGAIN;
 use super::tests::{
-    DAY, WIDTHS, before_retention, check_answers, days, days_ago, maintain, maintain_with, stored, without_record,
+    DAY, WIDTHS, before_retention, check_answers, create_rollup, days, days_ago, maintain, maintain_with, stored,
+    without_record,
 };
 use super::*;
 use crate::testing::{FaultyStore, answer, change_metadata, no_maintenance, reopen};
@@ -236,4 +237,35 @@ async fn a_rewritten_rollup_of_a_table_that_dropped_nothing_starts_over() {
         assert_eq!(maintain(&store).await.unwrap().rollups_refreshed, 3, "{age}");
         check_answers(&store, &format!("a reading from {age} days ago")).await;
     }
+}
+
+/// Older days were loaded after newer ones, and an earlier release has compacted the raw table. Their files look like
+/// those of dropped days that late readings began again, so a rewritten rollup is out of use although nothing was
+/// dropped. It keeps its buckets, and creating it again gives all of them.
+#[tokio::test]
+async fn a_rewritten_rollup_of_older_data_that_was_loaded_later_can_be_created_again() {
+    let store = before_retention(&WIDTHS[..2], "3650d", &[1, 0], &[0]).await;
+    append(&store, &[30, 29], 1).await;
+    maintain(&store).await.unwrap();
+    let t = reopen(&store).table("iot.r").await.unwrap();
+    update_properties(&t, |_| Ok((vec![nothing_dropped()], vec![]))).await.unwrap();
+    crate::flush().await;
+    by_an_earlier_release(&store).await;
+    let want = has(&store).await;
+    for (name, _) in &WIDTHS[..2] {
+        rewrite(&store, name).await;
+    }
+    check_out_of_use(&store, &WIDTHS[..2], "older data loaded later").await;
+    assert_eq!(has(&store).await, want);
+    check_answers(&store, "older data loaded later").await;
+
+    let session = Session::new(reopen(&store));
+    for (name, width) in &WIDTHS[..2] {
+        answer(&session, &format!("DROP MATERIALIZED ROLLUP iot.{name}")).await.unwrap();
+        answer(&session, &create_rollup(name, width)).await.unwrap();
+    }
+    crate::flush().await;
+    maintain(&store).await.unwrap();
+    assert_eq!(has(&store).await, want);
+    check_answers(&store, "created again").await;
 }

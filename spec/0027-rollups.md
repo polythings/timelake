@@ -192,8 +192,9 @@ one recomputes the same buckets.
       partition is the first with a file from before those of all later ones: retention can have dropped an earlier one,
       and a late reading can have begun it again.
   - So a bucket that retention has cut in two stays as well (#409). It isn't compared with the rows that are left: a rollup
-    can lack more new rows than were dropped, or have no `count(*)`. The price is a refusal without need for a rollup
-    by week of a table that began in the middle of a week, if 0.7.0 or another program has rewritten the raw table.
+    can lack more new rows than were dropped, or have no `count(*)`. The price is a refusal without need, if 0.7.0 or
+    another program has rewritten the raw table: for a rollup by week if the table began in the middle of a week, and for
+    any rollup if older data was loaded after newer data.
   - Otherwise nothing is deleted, and the rollup is out of use until it is created again. The error and `rollup.problem`
     say why. The alternative, to compute what there is and leave the rest, is what 0.7.0 does: rows that were rolled back
     stay, and late readings replace buckets of dropped partitions, both without a word.

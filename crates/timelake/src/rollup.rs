@@ -1131,7 +1131,7 @@ mod tests {
         store
     }
 
-    fn create_rollup(name: &str, width: &str) -> String {
+    pub(super) fn create_rollup(name: &str, width: &str) -> String {
         format!(
             "CREATE MATERIALIZED ROLLUP iot.{name} AS SELECT time_bucket(INTERVAL '{width}', time) AS bucket, device,
              sum(value) AS total, count(*) AS n FROM iot.r GROUP BY 1, device"

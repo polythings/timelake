@@ -148,7 +148,9 @@ If Timelake can't tell which partitions were dropped, it deletes nothing, and th
 That can only happen if Timelake 0.7.0 or older, or another program, has done more than add rows to the raw table, because this version records what it drops. The rollup is out of use then
 
 - if there is no record yet, unless the retention shows which partitions are gone, or
-- if it has a bucket from after the recorded drop that begins before the raw table's first partition, or that the raw table has no partition for. A first partition that has only got its rows after later ones counts as missing, since a late reading can have begun it again. So a rollup by week is also out of use if the table's first week began in the middle, and nothing was ever dropped.
+- if it has a bucket from after the recorded drop that begins before the raw table's first partition, or that the raw table has no partition for. The first partitions count as missing if they only got their rows after later ones, since a late reading can have begun a dropped one again.
+
+So two rollups are out of use although nothing was dropped: one by week if the table began in the middle of a week, and any rollup if older data was loaded after newer data, as in a backfill. To create these again loses nothing.
 
 ### After another program renamed a column
 
