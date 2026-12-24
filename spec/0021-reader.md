@@ -67,7 +67,8 @@ instead (#291).
 groups and filters take the two for equal. So a scan and the dedup merge declare their order only up to the first float
 column of the key: after it, time would start again inside a group, and an aggregation over sorted input would return
 the group twice. The merge itself still goes by the whole order, also where a filter (`level = 0`) makes DataFusion take
-the column for constant (#302). Queries by series on such a key therefore sort or hash.
+the column for constant (#302). So does the sort of a file that isn't in the order of the key: without the column, the
+copies of a reading wouldn't come one after the other (#343). Queries by series on such a key therefore sort or hash.
 
 **Counters:** a query counts what it read (`timelake sql --stats`, `Lake.sql_with_stats()`, `Session::sql_with_stats`):
 data files considered, pruned by the metadata's bounds, and opened, row groups read and pruned by statistics and bloom
@@ -137,3 +138,4 @@ Structs, also in lists and maps, get the fields the table has now, a missing one
 - 2026-12-23: limits on a query's memory, time and time buckets (#14's reader half, #59).
 - 2026-12-24: scans declare their order only up to the first float column (#302); columns are found by field id, by
   queries (#291) and by the browser reader (#287), which also reads nested columns whole (#303).
+- 2026-12-24: files in no order are sorted by all of it, also past a float column (#343).

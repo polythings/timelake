@@ -314,6 +314,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   both `0.0` and `-0.0` (#302). SQL takes the two for equal, but the files are in the order of their bits, so a group's rows
   weren't next to each other as the plan assumed. Such a query on a float key now sorts or hashes its rows, which takes
   longer.
+- A query that filters such a float for zero (`level = 0`) could return several copies of a reading if a data file wasn't
+  sorted by the key, as those of other programs ([#343](https://github.com/polythings/timelake/issues/343)).
 - A query failed on a data file of another engine that has Parquet offset indexes for only some columns, once its footer
   came from the head or from the lake's cache. The indexes the reader drops are left out of the copy.
 - A lake at an Azure URL that names the container before the account

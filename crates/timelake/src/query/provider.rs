@@ -36,7 +36,9 @@ use futures::{StreamExt, TryStreamExt};
 use timelake_format::ReadDedupStrategy;
 use timelake_format::rows::ASCENDING;
 
-use super::dedup::{DedupExec, Keep, RANK, Split, SplitBy, order_of_groups, overlapping_groups, series_values};
+use super::dedup::{
+    DedupExec, InOrder, Keep, RANK, Split, SplitBy, order_of_groups, overlapping_groups, series_values,
+};
 use super::in_list::{InList, SplitInLists, access_plan, long_in_lists};
 use super::newest::{Newest, NewestFirstExec};
 use super::query_stats::PlanCounters;
@@ -821,6 +823,8 @@ impl Ranked {
         let plan: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(builder.build());
         if ordered && !self.sorted {
             let ordering = rank_ordering(&plan.schema(), &order)?;
+            let floats = order_of_groups(&plan.schema(), ordering.clone()) != ordering;
+            let plan = if floats { Arc::new(InOrder::new(plan, None)) } else { plan };
             return Ok(Arc::new(SortExec::new(ordering, plan).with_preserve_partitioning(true)));
         }
         Ok(plan)

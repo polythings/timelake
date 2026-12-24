@@ -25,11 +25,15 @@ use datafusion::logical_expr::utils::split_conjunction;
 use datafusion::logical_expr::{Expr, Operator};
 use datafusion::physical_expr::expressions::Column;
 use datafusion::physical_expr::{
-    EquivalenceProperties, LexOrdering, OrderingRequirements, PhysicalExpr, PhysicalSortExpr,
+    EquivalenceProperties, LexOrdering, OrderingRequirements, PhysicalExpr, PhysicalSortExpr, conjunction,
 };
 use datafusion::physical_plan::execution_plan::apply_expression_roots;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
-use datafusion::physical_plan::filter_pushdown::{ChildFilterDescription, FilterDescription, FilterPushdownPhase};
+use datafusion::physical_plan::filter::FilterExec;
+use datafusion::physical_plan::filter_pushdown::{
+    ChildFilterDescription, ChildPushdownResult, FilterDescription, FilterPushdownPhase, FilterPushdownPropagation,
+    PushedDown,
+};
 use datafusion::physical_plan::metrics::{BaselineMetrics, ExecutionPlanMetricsSet, MetricsSet};
 use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
@@ -167,17 +171,18 @@ pub(super) fn order_of_groups(schema: &SchemaRef, ordering: LexOrdering) -> LexO
     LexOrdering::new(ordering.iter().take(end).cloned()).unwrap_or(ordering)
 }
 
-/// Rows in the order `ordering`, whatever a filter says about them. `level = 0` keeps rows of `-0.0` and of `0.0`, and
-/// DataFusion then takes `level` for constant and leaves it out of a merge, whose inputs aren't sorted without it.
+/// Rows in the order `ordering`, or in none, whatever a filter says about them. `level = 0` keeps rows of `-0.0` and of
+/// `0.0`, and DataFusion then takes `level` for constant. It leaves it out of a merge, whose inputs aren't sorted without
+/// it, and out of a sort, whose rows then come with both zeros mixed (#343).
 #[derive(Debug)]
-struct InOrder {
+pub(super) struct InOrder {
     input: Arc<dyn ExecutionPlan>,
     properties: Arc<PlanProperties>,
 }
 
 impl InOrder {
-    fn new(input: Arc<dyn ExecutionPlan>, ordering: LexOrdering) -> Self {
-        let eq = EquivalenceProperties::new_with_orderings(input.schema(), [ordering]);
+    pub(super) fn new(input: Arc<dyn ExecutionPlan>, ordering: Option<LexOrdering>) -> Self {
+        let eq = EquivalenceProperties::new_with_orderings(input.schema(), ordering);
         let properties = PlanProperties::new(
             eq,
             input.properties().output_partitioning().clone(),
@@ -224,6 +229,46 @@ impl ExecutionPlan for InOrder {
     fn execute(&self, partition: usize, context: Arc<TaskContext>) -> DfResult<SendableRecordBatchStream> {
         self.input.execute(partition, context)
     }
+
+    fn gather_filters_for_pushdown(
+        &self,
+        _phase: FilterPushdownPhase,
+        parent_filters: Vec<Arc<dyn PhysicalExpr>>,
+        _config: &ConfigOptions,
+    ) -> DfResult<FilterDescription> {
+        FilterDescription::from_children(parent_filters, &self.children())
+    }
+
+    /// Takes every filter. A sort puts one that its input refuses in between, and would then take the column for
+    /// constant after all.
+    fn handle_child_pushdown_result(
+        &self,
+        _phase: FilterPushdownPhase,
+        result: ChildPushdownResult,
+        _config: &ConfigOptions,
+    ) -> DfResult<FilterPushdownPropagation<Arc<dyn ExecutionPlan>>> {
+        let refused = result.parent_filters.iter().filter(|f| matches!(f.all(), PushedDown::No));
+        let refused: Vec<_> = refused.map(|f| f.filter.clone()).collect();
+        let filters = vec![PushedDown::Yes; result.parent_filters.len()];
+        if refused.is_empty() {
+            return Ok(FilterPushdownPropagation { filters, updated_node: None });
+        }
+        let input = Arc::new(FilterExec::try_new(conjunction(refused), self.input.clone())?);
+        let node = Arc::new(Self { input, properties: self.properties.clone() });
+        Ok(FilterPushdownPropagation { filters, updated_node: Some(node) })
+    }
+
+    fn child_stats_requests(&self, partition: Option<usize>) -> Vec<ChildStats> {
+        vec![ChildStats::At(partition)]
+    }
+
+    fn statistics_from_inputs(
+        &self,
+        input_stats: &[Arc<Statistics>],
+        _args: &StatisticsArgs,
+    ) -> DfResult<Arc<Statistics>> {
+        Ok(input_stats[0].clone())
+    }
 }
 
 /// Keeps the newest write of each key. Its input is sorted by the key and the commit rank (each
@@ -266,7 +311,7 @@ impl DedupExec {
         let order = order_of_groups(&schema, ordering.clone());
         // Without floats in the order, a key that a filter fixes is constant: leaving it out makes the merge cheaper.
         let floats = order != ordering;
-        let sorted = if floats { Arc::new(InOrder::new(input.clone(), ordering.clone())) } else { input.clone() };
+        let sorted = if floats { Arc::new(InOrder::new(input.clone(), Some(ordering.clone()))) } else { input.clone() };
         let repartition = Arc::new(RepartitionExec::try_new(sorted, partitioning.clone())?.with_preserve_order());
         let eq = EquivalenceProperties::new_with_orderings(schema, [order]);
         let properties =
@@ -541,6 +586,66 @@ mod tests {
                 (0..t.len()).map(move |i| t.value(i).to_string())
             })
             .collect()
+    }
+
+    /// The same if the rows come from a source that takes no filters.
+    #[tokio::test]
+    async fn a_sort_keeps_a_float_that_a_refused_filter_fixes() {
+        use arrow::array::{AsArray, Float64Array};
+        use arrow::datatypes::Float64Type;
+        use datafusion::datasource::memory::MemorySourceConfig;
+        use datafusion::physical_expr::expressions::{binary, col, lit};
+        use datafusion::physical_optimizer::PhysicalOptimizerRule;
+        use datafusion::physical_optimizer::filter_pushdown::FilterPushdown;
+        use datafusion::physical_plan::{collect, sorts::sort::SortExec};
+        use timelake_format::rows::ASCENDING;
+
+        let schema: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new("value", DataType::Float64, false),
+            Field::new("time", DataType::Int32, false),
+        ]));
+        let zeros = Float64Array::from_iter_values((0..100).map(|i| if i % 2 == 0 { 0.0 } else { -0.0 }));
+        let times = Int32Array::from_iter_values((0..100).map(|i| i / 2));
+        let rows = RecordBatch::try_new(schema.clone(), vec![Arc::new(zeros), Arc::new(times)]).unwrap();
+        let source = MemorySourceConfig::try_new_exec(&[vec![rows]], schema.clone(), None).unwrap();
+        let by = ["value", "time"].map(|c| PhysicalSortExpr::new(col(c, &schema).unwrap(), ASCENDING));
+        let sort = SortExec::new(LexOrdering::new(by).unwrap(), Arc::new(InOrder::new(source, None)));
+        let zero = binary(col("value", &schema).unwrap(), Operator::Eq, lit(0.0), &schema).unwrap();
+        let plan = Arc::new(FilterExec::try_new(zero, Arc::new(sort)).unwrap());
+
+        let state = datafusion::prelude::SessionContext::new().state();
+        let plan = FilterPushdown::new().optimize(plan, state.config_options()).unwrap();
+        let sorted = collect(plan, state.task_ctx()).await.unwrap();
+        let values = sorted.iter().flat_map(|b| b.column(0).as_primitive::<Float64Type>().values().to_vec());
+        let negative: Vec<bool> = values.map(f64::is_sign_negative).collect();
+        assert_eq!(negative, [[true; 50], [false; 50]].concat());
+    }
+
+    /// Files in no order are sorted by the key. A filter that keeps both zeros of a float in it must not take it out.
+    #[tokio::test]
+    async fn copies_at_both_zeros_go_in_files_without_an_order() {
+        use crate::testing::{T0, answer, append_unsorted, batch as rows, faulty_lake, opts, schema};
+
+        let (lake, _store) = faulty_lake();
+        let mut options = opts();
+        options.series_key = vec!["value".into()];
+        let mut t = lake.create_table("iot.r", &schema(), options).await.unwrap();
+        let day = i32::try_from(T0 / crate::query::time::DAY_MICROS).unwrap();
+        for device in [1, 2] {
+            let both = |i: i64| [(T0 + i, device, 0.0), (T0 + i, device, -0.0), (T0 + i, device, 1.0)];
+            t = append_unsorted(&t, Some(day), rows(&(0..400).flat_map(both).collect::<Vec<_>>())).await;
+        }
+        let session = crate::Session::new(lake.clone());
+        for (setting, partitions) in [("merge", 1), ("merge", 4), ("keys-first", 4)] {
+            session.sql(&format!("SET timelake.read_dedup_strategy = '{setting}'")).await.unwrap();
+            session.sql(&format!("SET datafusion.execution.target_partitions = {partitions}")).await.unwrap();
+            for (filter, count) in [("", 1200), ("WHERE value = 0", 800), ("WHERE value = 0 AND device < 5", 800)] {
+                let sql = format!("SELECT count(*) AS n, sum(device) AS s FROM iot.r {filter}");
+                let expected = format!("| {count:<4} | {:<4} |", 2 * count);
+                let found = answer(&session, &sql).await.unwrap();
+                assert!(found.contains(&expected), "{setting}, {partitions}, {sql}:\n{found}");
+            }
+        }
     }
 
     /// A file another engine wrote, unsorted and repeating a key, is deduplicated on its own; a
