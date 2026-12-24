@@ -6,7 +6,7 @@ status: in-progress
 updated: 2026-12-23
 versions: [unreleased]
 related: [2, 11, 14, 37, 42]
-issues: [48, 54, 109, 110, 256]
+issues: [48, 54, 109, 110, 256, 270]
 ---
 
 # 36. Ingestion and rules
@@ -43,8 +43,14 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
 - **Steps:** queue → decode, processors (SQL over `batch`), fit to the table (four batches at a time, results in order)
   → buffer → dead letters → rows → acknowledgements. One flush commits at a time while the next buffer fills.
 - **Decoding** is per record: the JSON reader builds typed columns itself, because arrow-json fails a whole batch for
-  one bad record and stores `3.7` in an int column as 3. Rows that fail as part of a batch (Arrow, SQL, a time no
-  partition holds) are found by halving it.
+  one bad record and stores `3.7` in an int column as 3.
+- **Processors see one client batch**, all of it. When a value makes one fail, the decoded records are halved and all
+  later steps run again, until the records at fault are alone. That is only right for queries that make rows of each
+  record by itself, which the pipeline reads from the query plan. With an aggregate, a window or a `LIMIT` the whole
+  batch is rejected, also for a record that can't be decoded: a total without some records would be wrong without
+  anyone knowing.
+- **Dead letters have the record as it was sent**, whichever step it failed at. Because the halving works on the
+  client's records, a rejected row never has to be traced back through a query.
 - **Acknowledged** means committed to the table, and rejected records to the dead-letter table. Nothing is acknowledged
   from memory. Dead letters are written before the rows, so a crash can repeat them but not lose them.
 - **Only with one writer so far:** a process that holds a table while others commit past metadata expiry can lose its
@@ -110,6 +116,7 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
 - [#48](https://github.com/polythings/timelake/issues/48) Batch ids are forgotten when their snapshot expires
 - [#256](https://github.com/polythings/timelake/issues/256) An append by a writer that was idle while others committed can be lost
 - [#54](https://github.com/polythings/timelake/issues/54) Ingest: backpressure and limits; what remains belongs to the HTTP input
+- [#270](https://github.com/polythings/timelake/issues/270) Question: which defaults and settings `timelake-ingest` should have
 - [#109](https://github.com/polythings/timelake/issues/109) Question: rule engine scope, a rules DSL or YAML presets with a SQL escape hatch
 - [#110](https://github.com/polythings/timelake/issues/110) Question: rule state on Lambda, and the sweep cadence for heartbeat rules
 
@@ -119,3 +126,4 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
 - 2026-10-19: moved from SPEC.md into its own spec.
 - 2026-10-19: was spec 35; specs regrouped one per feature, with milestones on the roadmap.
 - 2026-12-23: the library: configuration, decoding, SQL processors, buffering, batch ids, dead letters, limits
+- 2026-12-23: processors see the whole client batch, and dead letters have the record as sent (review of #266)

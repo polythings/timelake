@@ -10,7 +10,6 @@
 //! (spec 14) would go between the buffer and the commit, and acknowledge batches there.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use futures::StreamExt;
 use futures::future::{BoxFuture, FutureExt};
@@ -21,30 +20,10 @@ use tokio::time::Instant;
 
 use crate::commit::{Committer, Ready, on_blocking_thread};
 use crate::config::BufferConfig;
-use crate::decode::{Decoded, Decoder, split};
-use crate::gauge::Share;
-use crate::payload::{Payload, memory_size};
-use crate::receipt::Reply;
-use crate::target::Target;
-use crate::transform::Transform;
+use crate::prepare::{Accepted, Preparer};
 
 /// Batches decoded at the same time.
 const DECODING: usize = 4;
-/// The wait before a processor that couldn't read a lake table runs again.
-const PROCESSOR_RETRY: Duration = Duration::from_secs(1);
-
-/// An accepted batch, not decoded yet.
-#[derive(Debug)]
-pub(crate) struct Accepted {
-    pub input: usize,
-    pub id: Option<String>,
-    pub payload: Payload,
-    /// When it arrived (µs since the epoch).
-    pub received_at: i64,
-    pub arrived: Instant,
-    pub share: Share,
-    pub reply: Reply,
-}
 
 #[derive(Debug)]
 pub(crate) enum Message {
@@ -57,56 +36,6 @@ pub(crate) enum Message {
 enum Step {
     Batch(Ready, Instant),
     Flush(oneshot::Sender<()>),
-}
-
-/// One input: its name and how its records are read.
-#[derive(Debug)]
-pub(crate) struct Source {
-    pub name: Arc<str>,
-    pub decoder: Decoder,
-}
-
-/// Turns accepted batches into rows of the output table.
-#[derive(Debug)]
-pub(crate) struct Preparer {
-    pub sources: Vec<Source>,
-    pub transform: Option<Transform>,
-    pub target: Target,
-}
-
-impl Preparer {
-    async fn prepare(&self, batch: Accepted) -> Ready {
-        let source = &self.sources[batch.input];
-        let Accepted { id, payload, received_at, mut share, reply, .. } = batch;
-        let mut decoded = source.decoder.decode(&payload);
-        if let Some(transform) = &self.transform {
-            decoded = loop {
-                let input = Decoded { rows: decoded.rows.clone(), rejected: decoded.rejected.clone() };
-                match transform.apply(input).await {
-                    Ok(done) => break done,
-                    Err(error) => {
-                        tracing::error!(input = %source.name, %error, "a processor can't read a table; trying again");
-                        tokio::time::sleep(PROCESSOR_RETRY).await;
-                    }
-                }
-            };
-        }
-        let mut fitted = Decoded { rows: vec![], rejected: decoded.rejected };
-        for rows in &decoded.rows {
-            split(rows, None, &|b| self.target.fit(b, received_at), &mut fitted);
-        }
-        let rejected: usize = fitted.rejected.iter().map(|r| r.payload.len()).sum();
-        share.resize(memory_size(&fitted.rows) + rejected);
-        Ready {
-            id,
-            input: source.name.clone(),
-            received_at,
-            rows: fitted.rows,
-            rejected: fitted.rejected,
-            share,
-            reply,
-        }
-    }
 }
 
 /// Decoded batches waiting for a commit.

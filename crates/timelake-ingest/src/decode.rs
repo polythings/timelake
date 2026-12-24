@@ -2,6 +2,7 @@
 //! read or doesn't fit as a [`Rejected`] with the reason.
 
 mod number;
+mod original;
 mod rows;
 
 use std::borrow::Cow;
@@ -16,32 +17,34 @@ use timelake::align_batch;
 use timelake::arrow::array::RecordBatch;
 use timelake::arrow::compute::concat_batches;
 use timelake::arrow::datatypes::{Schema, SchemaRef};
-use timelake::arrow::ipc::reader::StreamReader;
-use timelake::arrow::json::LineDelimitedWriter;
 
 use crate::config::{DecodeConfig, UnknownFields};
 use crate::error::{Error, Result};
+use crate::halves::Halves;
 use crate::payload::Payload;
+use original::{items, json_lines, lines, read_ipc};
 use rows::{Layout, Rows, Value, readable, relaxed};
 
 /// Records that didn't become rows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Rejected {
     /// The first one's position in the batch, from 0 (its line, for newline-delimited JSON).
-    /// `None` once a processor has made other rows of the records.
+    /// `None` if this is the whole batch.
     pub record: Option<usize>,
     /// How many there are: more than one if they have the same reason, such as an Arrow batch
     /// with a column the table doesn't have.
     pub records: usize,
     pub reason: String,
-    /// The records as they arrived, or as JSON lines if they came as Arrow.
+    /// The records as they arrived, or as JSON lines if they came as Arrow rows.
     pub payload: Bytes,
 }
 
-/// What came of a payload, or of a later step on its rows.
+/// What came of a payload.
 #[derive(Debug, Default)]
 pub(crate) struct Decoded {
     pub rows: Vec<RecordBatch>,
+    /// The position of each row's record in the batch.
+    pub records: Vec<usize>,
     pub rejected: Vec<Rejected>,
 }
 
@@ -57,7 +60,7 @@ impl Decoder {
     pub(crate) fn new(input: &str, config: &DecodeConfig, table: &Schema, ingest_time: Option<&str>) -> Result<Self> {
         let invalid = |key: &str, why: String| Error::config(format!("input {input:?}: decode.{key}: {why}"));
         let schema: SchemaRef = match &config.schema {
-            Some(s) => timelake::parse_schema(s)?,
+            Some(s) => timelake::parse_schema(s).map_err(|e| invalid("schema", e.to_string()))?,
             None => relaxed(table, ingest_time.unwrap_or_default()),
         };
         let mut fields: HashMap<String, usize> =
@@ -96,51 +99,37 @@ impl Decoder {
 
     pub(crate) fn decode(&self, payload: &Payload) -> Decoded {
         match payload {
-            Payload::Json(body) => self.json(body),
-            Payload::Ndjson(body) => self.ndjson(body),
+            Payload::Json(body) => match items(body) {
+                Ok(items) => self.records(body, items.into_iter().enumerate()),
+                Err(reason) => unreadable(body, reason),
+            },
+            Payload::Ndjson(body) => self.records(body, lines(body)),
             Payload::ArrowIpc(body) => match read_ipc(body) {
                 Ok(batches) => self.arrow(&batches),
-                Err(e) => {
-                    Decoded { rows: vec![], rejected: vec![whole(body, format!("not an Arrow IPC stream: {e}"))] }
-                }
+                Err(e) => unreadable(body, format!("not an Arrow IPC stream: {e}")),
             },
             Payload::Arrow(batches) => self.arrow(batches),
         }
     }
 
-    fn json(&self, body: &Bytes) -> Decoded {
-        let Ok(text) = std::str::from_utf8(body) else {
-            return Decoded { rows: vec![], rejected: vec![whole(body, "not UTF-8 text".into())] };
-        };
-        if !text.trim_start().starts_with('[') {
-            return self.records(body, std::iter::once((0, text.trim().as_bytes())));
-        }
-        match serde_json::from_str::<Vec<&RawValue>>(text) {
-            Ok(items) => self.records(body, items.iter().map(|r| r.get().as_bytes()).enumerate()),
-            Err(e) => Decoded { rows: vec![], rejected: vec![whole(body, format!("not a JSON array: {e}"))] },
-        }
-    }
-
-    fn ndjson(&self, body: &Bytes) -> Decoded {
-        let lines = body.split(|b| *b == b'\n').map(<[u8]>::trim_ascii).enumerate();
-        self.records(body, lines.filter(|(_, line)| !line.is_empty()))
-    }
-
     /// Reads the JSON records of `body`, each with its position.
     fn records<'b>(&self, body: &'b Bytes, records: impl Iterator<Item = (usize, &'b [u8])>) -> Decoded {
         let mut rows = Rows::new(&self.layout);
-        let mut rejected = vec![];
+        let (mut fitting, mut rejected) = (vec![], vec![]);
         for (record, bytes) in records {
-            if let Err(reason) = fields(bytes).and_then(|fields| rows.push(fields)) {
-                // A copy, or one bad record would keep the whole body in memory until its commit.
-                let payload = Bytes::copy_from_slice(bytes);
-                rejected.push(Rejected { record: Some(record), records: 1, reason, payload });
+            match fields(bytes).and_then(|fields| rows.push(fields)) {
+                Ok(()) => fitting.push(record),
+                Err(reason) => {
+                    // A copy, or one bad record would keep the whole body in memory until its commit.
+                    let payload = Bytes::copy_from_slice(bytes);
+                    rejected.push(Rejected { record: Some(record), records: 1, reason, payload });
+                }
             }
         }
         match rows.finish() {
-            Ok(batch) => Decoded { rows: vec![batch], rejected },
+            Ok(batch) => Decoded { rows: vec![batch], records: fitting, rejected },
             // Each record was checked, so this would be a mistake of ours; the records are kept.
-            Err(e) => Decoded { rows: vec![], rejected: vec![whole(body, format!("can't be stored: {e}"))] },
+            Err(e) => unreadable(body, format!("can't be stored: {e}")),
         }
     }
 
@@ -148,10 +137,43 @@ impl Decoder {
         let mut out = Decoded::default();
         let mut first = 0;
         for batch in batches {
-            split(batch, Some(first), &|b| self.columns(b), &mut out);
+            self.arrow_batch(batch, first, &mut out);
             first += batch.num_rows();
         }
         out
+    }
+
+    /// Adds the rows of `batch` that fit to `out`, and the others as rejected. `first` is the
+    /// position of its first row in what the client sent.
+    fn arrow_batch(&self, batch: &RecordBatch, first: usize, out: &mut Decoded) {
+        if batch.num_rows() == 0 {
+            return;
+        }
+        let mut reject = |rows: &RecordBatch, at: usize, reason| {
+            let payload = json_lines(std::slice::from_ref(rows));
+            out.rejected.push(Rejected { record: Some(at), records: rows.num_rows(), reason, payload });
+        };
+        // Without rows, what fails is the schema: every row would have the same reason.
+        if let Err(reason) = self.columns(&batch.slice(0, 0)) {
+            return reject(batch, first, reason);
+        }
+        let mut pieces = vec![];
+        let mut halves = Halves::of(batch.num_rows());
+        while let Some(range) = halves.pop() {
+            let rows = batch.slice(range.start, range.len());
+            match self.columns(&rows) {
+                Ok(fitted) => {
+                    pieces.push(fitted);
+                    out.records.extend(first + range.start..first + range.end);
+                }
+                Err(reason) => {
+                    if !halves.split(&range) {
+                        reject(&rows, first + range.start, reason);
+                    }
+                }
+            }
+        }
+        out.rows.extend(joined(pieces));
     }
 
     /// `batch` with its columns renamed, defaults added and types converted to the input's schema.
@@ -183,73 +205,23 @@ impl Decoder {
     }
 }
 
-/// Puts the rows of `batch` that `fit` accepts into `out` as it returns them, and the others as
-/// rejected with its reason. `fit` judges a whole batch, so one it refuses is halved until the rows
-/// at fault are alone. `first` is the position of the first row in the client's batch.
-pub(crate) fn split(
-    batch: &RecordBatch,
-    first: Option<usize>,
-    fit: &impl Fn(&RecordBatch) -> Result<RecordBatch, String>,
-    out: &mut Decoded,
-) {
-    if batch.num_rows() == 0 {
-        return;
-    }
-    let reject = |reason, out: &mut Decoded| {
-        out.rejected.push(Rejected { record: first, records: batch.num_rows(), reason, payload: json_lines(batch) });
-    };
-    // Without rows, what fails is the schema: every row would have the same reason.
-    if let Err(reason) = fit(&batch.slice(0, 0)) {
-        return reject(reason, out);
-    }
-    let before = out.rows.len();
-    halve(batch, first, fit, out);
-    // The pieces share the batch's buffers, and each would count as all of its memory.
-    if let [piece, _, ..] = &out.rows[before..]
-        && let Ok(whole) = concat_batches(&piece.schema(), &out.rows[before..])
-    {
-        out.rows.truncate(before);
-        out.rows.push(whole);
+/// The pieces of a batch as one again. They share its buffers, and each would count as all of its
+/// memory.
+pub(crate) fn joined(pieces: Vec<RecordBatch>) -> Vec<RecordBatch> {
+    match &pieces[..] {
+        [first, _, ..] => match concat_batches(&first.schema(), &pieces) {
+            Ok(whole) => vec![whole],
+            // Too much text for one Arrow array: as pieces they can still be stored.
+            Err(_) => pieces,
+        },
+        _ => pieces,
     }
 }
 
-fn halve(
-    batch: &RecordBatch,
-    first: Option<usize>,
-    fit: &impl Fn(&RecordBatch) -> Result<RecordBatch, String>,
-    out: &mut Decoded,
-) {
-    let rows = batch.num_rows();
-    match fit(batch) {
-        Ok(fitted) => out.rows.push(fitted),
-        Err(reason) if rows == 1 => {
-            out.rejected.push(Rejected { record: first, records: 1, reason, payload: json_lines(batch) });
-        }
-        Err(_) => {
-            let half = rows / 2;
-            halve(&batch.slice(0, half), first, fit, out);
-            halve(&batch.slice(half, rows - half), first.map(|f| f + half), fit, out);
-        }
-    }
-}
-
-/// `batch` as JSON lines, for its dead letter.
-pub(crate) fn json_lines(batch: &RecordBatch) -> Bytes {
-    let mut writer = LineDelimitedWriter::new(vec![]);
-    match writer.write(batch).and_then(|()| writer.finish()) {
-        Ok(()) => writer.into_inner().into(),
-        // A type JSON has no form for: its debug text still says what the rows were.
-        Err(_) => format!("{batch:?}").into(),
-    }
-}
-
-/// A payload none of whose records could be told apart.
-fn whole(body: &Bytes, reason: String) -> Rejected {
-    Rejected { record: None, records: 1, reason, payload: body.clone() }
-}
-
-fn read_ipc(body: &Bytes) -> Result<Vec<RecordBatch>, timelake::arrow::error::ArrowError> {
-    StreamReader::try_new(body.as_ref(), None)?.collect()
+/// What comes of a payload whose records can't be told apart.
+fn unreadable(body: &Bytes, reason: String) -> Decoded {
+    let rejected = vec![Rejected { record: None, records: 1, reason, payload: body.clone() }];
+    Decoded { rejected, ..Decoded::default() }
 }
 
 /// The fields of a JSON object, in order, each value as written.
