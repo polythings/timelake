@@ -241,7 +241,7 @@ export const READER_INFO: Record<string, string> = {
 /** Pairs whose meaning isn't just the system's and the reader's. */
 const ENGINE_NOTES: Record<string, string> = {
   "timelake+duckdb":
-    "Timelake's tables read by plain DuckDB, with no Timelake software: it sees rows that arrived twice until compaction removes them.",
+    "Timelake's tables read by plain DuckDB, with no Timelake software: it sees rows that arrived twice until compaction removes them. Runs up to 2026-12-17 opened each table by its directory, so DuckDB looked its version up again on every query. Later runs open its metadata file, as for the Iceberg systems: don't compare the times of the two.",
 }
 
 /** One or two sentences on an entry (a system, or a system and reader pair), for a hover. */

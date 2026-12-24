@@ -44,6 +44,16 @@ pub(crate) enum Op {
     LandThenLose,
     /// Put-if-absent writes the object, then fails: a timeout after the write landed.
     LandThenFail,
+    /// Put-if-absent overwrites, as on a store that ignores `If-None-Match`.
+    IgnoreCreate,
+    /// Put-if-absent is refused, as by a store that knows it has no conditional writes.
+    RejectCreate,
+    /// Writes to an object that exists.
+    Rewrite,
+    /// Writes, for lack of permission.
+    Deny,
+    /// Deletes, which leave the object.
+    Delete,
     /// A part of a multipart upload.
     PutPart,
     /// Completing a multipart upload, which then stays open (as on S3).
@@ -201,9 +211,12 @@ fn check(faults: &Mutex<Vec<Fault>>, op: Op, path: &Path) -> object_store::Resul
     let path = path.to_string();
     Err(match op {
         Op::LoseCreate | Op::LandThenLose => object_store::Error::AlreadyExists { path, source: "injected".into() },
-        Op::Get | Op::Put | Op::LandThenFail | Op::PutPart | Op::Complete => {
-            object_store::Error::Generic { store: "faulty", source: format!("{op:?} {path}").into() }
-        }
+        Op::RejectCreate => object_store::Error::Generic {
+            store: "faulty",
+            source: "Server returned non-2xx status code: 501 Not Implemented: <Code>NotImplemented</Code>".into(),
+        },
+        Op::Deny => object_store::Error::PermissionDenied { path, source: "AccessDenied".into() },
+        _ => object_store::Error::Generic { store: "faulty", source: format!("{op:?} {path}").into() },
     })
 }
 
@@ -262,7 +275,7 @@ impl ObjectStore for FaultyStore {
         &self,
         location: &Path,
         payload: PutPayload,
-        opts: PutOptions,
+        mut opts: PutOptions,
     ) -> object_store::Result<PutResult> {
         self.round_trip().await;
         match Requests::next(&self.requests) {
@@ -274,12 +287,20 @@ impl ObjectStore for FaultyStore {
             }
         }
         self.check(Op::Put, location)?;
+        self.check(Op::Deny, location)?;
+        if self.inner.head(location).await.is_ok() {
+            self.check(Op::Rewrite, location)?;
+        }
         if opts.mode == PutMode::Create {
             self.check(Op::LoseCreate, location)?;
+            self.check(Op::RejectCreate, location)?;
             let landed = [Op::LandThenLose, Op::LandThenFail].map(|op| self.check(op, location));
             if let Some(Err(e)) = landed.into_iter().find(Result::is_err) {
                 self.inner.put_opts(location, payload, opts).await?;
                 return Err(e);
+            }
+            if self.check(Op::IgnoreCreate, location).is_err() {
+                opts.mode = PutMode::Overwrite;
             }
         }
         self.inner.put_opts(location, payload, opts).await
@@ -328,14 +349,16 @@ impl ObjectStore for FaultyStore {
         &self,
         locations: BoxStream<'static, object_store::Result<Path>>,
     ) -> BoxStream<'static, object_store::Result<Path>> {
-        let (deleted, requests) = (Arc::clone(&self.deleted), Arc::clone(&self.requests));
-        let inner = Arc::clone(&self.inner);
+        let (deleted, faults) = (Arc::clone(&self.deleted), Arc::clone(&self.faults));
+        let (requests, inner) = (Arc::clone(&self.requests), Arc::clone(&self.inner));
         let delete = move |path: object_store::Result<Path>| {
-            let (deleted, requests, inner) = (Arc::clone(&deleted), Arc::clone(&requests), Arc::clone(&inner));
+            let (deleted, faults) = (Arc::clone(&deleted), Arc::clone(&faults));
+            let (requests, inner) = (Arc::clone(&requests), Arc::clone(&inner));
             async move {
                 let path = path?;
                 deleted.lock().unwrap_or_else(PoisonError::into_inner).push(path.to_string());
                 let fate = Requests::next(&requests);
+                check(&faults, Op::Delete, &path)?;
                 if fate != Fate::Fails {
                     inner.delete(&path).await?;
                 }
