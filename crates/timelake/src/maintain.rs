@@ -297,15 +297,17 @@ async fn expire(table: &Table, report: &mut MaintainReport) -> Result<Table> {
     })
     .await;
     let lists = std::mem::take(&mut *lock(&lists));
-    let (table, expired) = published?;
+    let (newest, expired) = published?;
+    let own = expired.is_some();
     let kept = expired.map(|e| {
         report.snapshots_expired += e.snapshots;
         report.objects_waiting += lists.waiting();
         report.objects_outside += e.outside;
         e.kept
     });
-    clean_up(&table, kept, lists, report).await?;
-    Ok(table)
+    clean_up(&newest, kept, lists, report).await?;
+    // With nothing to expire, the newest version is another writer's: an append would report it as its own.
+    Ok(if own { newest } else { table.clone() })
 }
 
 /// What an expiry run knows after it published a version.
@@ -906,6 +908,32 @@ mod tests {
     async fn rows_with(store: &Arc<crate::testing::FaultyStore>, value: f64) -> String {
         let sql = format!("SELECT count(*) AS rows FROM iot.r WHERE value = {value}");
         crate::testing::answer(&Session::new(reopen(store)), &sql).await.unwrap_or_else(|e| e.to_string())
+    }
+
+    /// An append whose inline expiry comes too late, since another writer's took the same snapshots,
+    /// reports the version it made itself, and not the other writer's.
+    #[tokio::test]
+    async fn an_append_reports_its_own_version_when_another_expires_first() {
+        let (lake, store) = faulty_lake();
+        let mut o = short_log();
+        o.properties.insert(crate::property::COMPACT_MIN_FILES.into(), "1000".into());
+        let mut t = lake.create_table("iot.r", &schema(), o).await.unwrap();
+        for i in 0..20 {
+            t = t.append(&[batch(&[(T0 + i, 1, 1.0)])], no_maintenance()).await.unwrap().0;
+        }
+        crate::flush().await;
+        let (one, other) = (reopen(&store).table("iot.r").await.unwrap(), reopen(&store).table("iot.r").await.unwrap());
+        let made = t.version() + 1;
+        let mut held = store.hold(Op::Put, &metadata_uri("", made + 1));
+        let append = async move { one.append(&[batch(&[(T0 + 30, 1, 1.0)])], crate::AppendOptions::default()).await };
+        let append = tokio::spawn(append);
+        held.arrived().await;
+        let (other, result) =
+            other.append(&[batch(&[(T0 + 31, 1, 1.0)])], crate::AppendOptions::default()).await.unwrap();
+        assert_eq!((result.commit.version, other.version()), (made + 1, made + 2), "an append and an expiry");
+        held.release();
+        let (one, result) = append.await.unwrap().unwrap();
+        assert_eq!((result.commit.version, one.version()), (made, made), "{result:?}");
     }
 
     /// The bytes of a list of `files` of `t` whose time has come.
