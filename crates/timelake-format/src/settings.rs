@@ -605,6 +605,16 @@ pub static SETTINGS: &[Setting] = &[
         description: "On a raw table: its rollups, comma-separated. `CREATE` and `DROP MATERIALIZED ROLLUP` keep it.",
     },
     Setting {
+        name: "rollup-complete-from",
+        kind: Kind::EpochMillis,
+        default: DefaultValue::Unset("none"),
+        levels: &[],
+        since: "0.8.0",
+        description: "On a rollup and on a table with rollups: buckets that start before this time are not computed \
+                      again and don't answer queries on the raw table. Set when the retention is lengthened or \
+                      removed, since the old one may have dropped rows of them.",
+    },
+    Setting {
         name: "rollup-source",
         kind: Kind::TableName,
         default: DefaultValue::Unset("none"),
@@ -711,6 +721,7 @@ mod tests {
             property::KEEP_SNAPSHOTS_UNTIL,
             property::FORMAT_VERSION,
             property::ROLLUPS,
+            property::ROLLUP_COMPLETE_FROM,
             property::ROLLUP_ROUTING,
             property::ROLLUP_SOURCE,
             property::ROLLUP_BUCKET,
@@ -722,7 +733,7 @@ mod tests {
         ] {
             assert_eq!(find(key).map(Setting::property).as_deref(), Some(key));
         }
-        assert_eq!(SETTINGS.len(), 35, "a new setting needs a property constant and an entry above");
+        assert_eq!(SETTINGS.len(), 36, "a new setting needs a property constant and an entry above");
     }
 
     /// A stated default is what the contract uses when the property is unset.

@@ -38,7 +38,7 @@ use super::signal::{Method, Output, state_type, udaf};
 use super::time;
 use crate::TableName;
 use crate::lake::Lake;
-use crate::rollup::{Definition, Ranges, Reflects, RollupFunction, changed, floor, in_history, layout};
+use crate::rollup::{Definition, Ranges, Reflects, RollupFunction, ceil, changed, floor, in_history, layout};
 use crate::table::{LiveEntry, Table};
 
 /// Stands for no bound: beyond any time a table holds (about ±73,000 years), with room to add a
@@ -138,11 +138,9 @@ async fn candidate(
         return None;
     }
     let dirty = changed(raw, files, reflects.sequence(), def.width)?;
-    // Retention drops whole partitions that end before now minus the retention: buckets from
-    // there on are complete in a table (and were when the rollup computed them).
+    // Buckets from where retention has dropped nothing are complete in a table (and were when the rollup computed them).
     let now = chrono::Utc::now().timestamp_micros();
-    let kept = |t: &Table| t.contract().retention_cutoff(now);
-    let from = [kept(raw), kept(&rollup)].into_iter().flatten().max();
+    let from = raw.contract().complete_from(now).max(rollup.contract().complete_from(now));
     let from = from.map_or(-FAR, |t| ceil(t, def.width));
     let clean = complement(&dirty, from, FAR);
     let rollup_files = rollup.files().await.ok()?;
@@ -160,12 +158,6 @@ fn rows(files: &[LiveEntry]) -> u64 {
 fn routable(table: &Table, options: &ConfigOptions) -> bool {
     let contract = table.contract();
     ROLLUP_ROUTING.of(options, contract) && (!contract.dedup || READ_DEDUP.of(options, contract))
-}
-
-/// The start of the first bucket at or after `t`.
-fn ceil(t: i64, width: i64) -> i64 {
-    let f = floor(t, width);
-    if f == t { f } else { f.saturating_add(width) }
 }
 
 /// `[from, to)` minus the (sorted, merged) `ranges`.

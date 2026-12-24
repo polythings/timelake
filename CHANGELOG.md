@@ -88,6 +88,17 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Fixed
 
+- Retention took a series out of the last-value index once its newest row was older than the retention, even while the
+  partition with that row stayed, so `latest` and latest-row queries missed a series that a scan found. The index now
+  loses exactly the series whose rows are dropped. In an existing table such a series is back with its next row.
+- Rollups: a reading that arrived after the raw table's retention had dropped the rest of its bucket replaced the
+  rollup's bucket, computed from every reading, with one computed from that reading alone. Such a bucket now stays.
+  Buckets already replaced can't be computed again from the raw table; `timelake rollback` on the rollup brings them
+  back while its snapshot from before that refresh exists.
+- Rollups: after the retention of a raw table was lengthened or removed, queries on it counted rows it had dropped
+  before, from the rollup's history; after that of a rollup was, they missed rows the raw table still has. The table now
+  records where buckets are complete (`timelake.rollup-complete-from`). Tables whose retention was lengthened with an
+  earlier release have no such record: `rollup-routing` off answers from the raw table alone.
 - A commit from JavaScript by a writer whose clock is behind the table's last update is dated at that update, so the
   snapshot log stays in time order; iceberg-rust refused to load such a table.
 - A table with the property `read-dedup = false` was still answered from its rollups, which count each reading once,
@@ -283,6 +294,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Changed
 
+- A retention of a raw table that is too short for one of its rollups is refused, when the rollup is created and when
+  the retention or the rollup's refresh interval changes: rows would be dropped before the rollup has them.
+- `REFRESH MATERIALIZED ROLLUP` returns `rows_skipped`, and maintenance reports `rollup_rows_skipped`: rows a rollup will
+  never have, because retention dropped them, or the rest of their bucket, first.
 - The Python wheels no longer contain symbol names, so the installed package is about 55 MB smaller (Linux on arm64: 188 →
   133 MB), and the backtrace of a crash has no function names; its message still says where it happened. Creating
   tables, appending, and maintenance work without pyarrow, which is now tested and documented: with `pip install

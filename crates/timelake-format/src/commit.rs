@@ -73,7 +73,7 @@ pub enum Change<D, E> {
     Delete {
         /// Files removed.
         removed: Vec<E>,
-        /// Retention cutoff for the last-value index.
+        /// Series whose newest row is older leave the last-value index.
         lvi_cutoff: Option<i64>,
     },
     /// Set the last-value index of a table that has none (`timelake upgrade`); data is unchanged.

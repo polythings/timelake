@@ -48,15 +48,16 @@ impl Table {
     pub async fn maintain(&self, opts: MaintainOptions) -> Result<(Table, MaintainReport)> {
         let started = Instant::now();
         let mut report = MaintainReport::default();
-        let mut table = self.clone();
+        let (mut table, mut dropped) = (self.clone(), vec![]);
         if opts.retention {
-            table = retention(&table, &mut report).await?;
+            (table, dropped) = retention(&table, &mut report).await?;
         }
         if opts.compact {
             table = compact(&table, &opts, &mut report).await?;
         }
-        let refreshed = refresh_all(&table, opts.rollups).await?;
+        let refreshed = refresh_all(&table, opts.rollups, &dropped).await?;
         (report.rollups_refreshed, report.rollup_rows) = (refreshed.rollups, refreshed.rows);
+        report.rollup_rows_skipped = refreshed.skipped;
         if opts.expire {
             table = expire(&table, &mut report).await?;
         }
@@ -65,22 +66,22 @@ impl Table {
     }
 }
 
-/// Drops whole time partitions that are entirely older than the retention period.
-async fn retention(table: &Table, report: &mut MaintainReport) -> Result<Table> {
+/// Drops whole time partitions that are entirely older than the retention period. Returns the files it dropped too.
+async fn retention(table: &Table, report: &mut MaintainReport) -> Result<(Table, Vec<LiveEntry>)> {
     let files = table.files().await?;
     let partitions = files.iter().map(|e| file_partition(&e.data_file));
     let Some(plan) = retention_plan(table.contract(), chrono::Utc::now().timestamp_micros(), partitions) else {
-        return Ok(table.clone());
+        return Ok((table.clone(), vec![]));
     };
     if plan.files.is_empty() {
-        return Ok(table.clone());
+        return Ok((table.clone(), vec![]));
     }
     let removed: Vec<LiveEntry> = plan.files.iter().map(|&i| files[i].clone()).collect();
     report.partitions_dropped += plan.partitions;
     report.files_dropped += removed.len();
-    let change = Change::Delete { removed, lvi_cutoff: Some(plan.cutoff) };
+    let change = Change::Delete { removed: removed.clone(), lvi_cutoff: Some(plan.kept_from) };
     let (table, _) = commit(table, change, HashMap::new(), Uploads::default()).await?;
-    Ok(table)
+    Ok((table, removed))
 }
 
 /// Rewrites partitions with many small (or unsorted) files into sorted files of the target size,

@@ -74,7 +74,7 @@ So a cold “latest” query takes one round trip and a cold filtered scan two (
 
 ## Last-value index
 
-On each append, the newest row of every series in the new data is merged with the previous snapshot’s index (later writes win on equal times) and written as a new Parquet file, referenced from the snapshot summary as `timelake.last-value-index`. Compaction keeps the index; retention drops series whose newest row is older than the cutoff. An index is only extended if it covers the whole table, so a table whose first rows were written by another engine has no index, and latest-row queries on it scan.
+On each append, the newest row of every series in the new data is merged with the previous snapshot’s index (later writes win on equal times) and written as a new Parquet file, referenced from the snapshot summary as `timelake.last-value-index`. Compaction keeps the index; retention takes out the series whose rows it drops, so on a table with a retention the index stays bounded however many series come and go. An index is only extended if it covers the whole table, so a table whose first rows were written by another engine has no index, and latest-row queries on it scan.
 
 ## Compaction
 

@@ -100,7 +100,7 @@ fn rollups_from_sql() {
                   FROM iot.readings GROUP BY device, day; \
                   SELECT device, peak FROM iot.daily ORDER BY device, day";
     let (out, _) = timelake(&warehouse, &["sql", "--format", "csv", create]);
-    assert_eq!(out, "rollup,rows\niot.daily,3\ndevice,peak\n1,2.5\n2,10.0\n2,11.0\n");
+    assert_eq!(out, "rollup,rows,rows_skipped\niot.daily,3,0\ndevice,peak\n1,2.5\n2,10.0\n2,11.0\n");
 
     write("2026-01-01T12:00:00Z,1,9.0\n");
     timelake(&warehouse, &["append", "iot.readings", csv_path]);

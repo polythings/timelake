@@ -61,7 +61,7 @@ Milestones are done, in progress, planned, or exploring (an idea being looked in
 | 3 | [Object-store catalog](0003-object-store-catalog.md) | Done | 0.1.0, unreleased | 2026-12-23 |
 | 4 | [Time-series table contract](0004-table-contract.md) | In progress | 0.1.0, 0.5.0 | 2026-10-18 |
 | 5 | [File layout and encodings](0005-file-layout.md) | In progress | 0.1.0, 0.6.0, 0.7.0, unreleased | 2026-10-20 |
-| 6 | [Last-value index](0006-last-value-index.md) | In progress | 0.1.0, 0.5.0, unreleased | 2026-10-19 |
+| 6 | [Last-value index](0006-last-value-index.md) | In progress | 0.1.0, 0.5.0, unreleased | 2026-12-23 |
 | 7 | [One-request table state and version checks](0007-table-head.md) | Done | 0.3.0, 0.6.0, 0.7.0, unreleased | 2026-10-21 |
 | 8 | [Table format versions and upgrades](0008-format-versions.md) | Done | 0.3.0, 0.4.0, 0.5.0 | 2026-12-23 |
 | 9 | [Settings](0009-settings.md) | Done | 0.5.0, unreleased | 2026-10-20 |
@@ -98,7 +98,7 @@ Milestones are done, in progress, planned, or exploring (an idea being looked in
 | 24 | [Pruning with long IN lists](0024-in-list-pruning.md) | Done | 0.7.0 | 2026-10-18 |
 | 25 | [Newest-first scans](0025-newest-first.md) | Done | 0.7.0, unreleased | 2026-10-19 |
 | 26 | [Scans in series order](0026-series-order.md) | Done | 0.7.0, unreleased | 2026-10-19 |
-| 27 | [Materialized rollups](0027-rollups.md) | Done | 0.5.0, 0.7.0, unreleased | 2026-10-21 |
+| 27 | [Materialized rollups](0027-rollups.md) | Done | 0.5.0, 0.7.0, unreleased | 2026-12-23 |
 
 ### SQL functions
 

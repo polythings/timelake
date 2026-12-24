@@ -21,7 +21,7 @@ use super::settings::{SessionSettings, VERSION_CHECK_INTERVAL};
 use super::statement::{self, Options, RollupStatement, Statement, only};
 use crate::error::{Error, Result};
 use crate::lake::Lake;
-use crate::rollup::{Definition, RollupRefresh};
+use crate::rollup::{Definition, Refresh, RollupRefresh};
 use crate::{Chunk, TableOptions, parse_duration, property};
 use crate::{DEFAULT_NAMESPACE, TableName};
 use timelake_format::rollup::FunctionFamily;
@@ -148,18 +148,18 @@ impl Session {
         Ok(self.ctx.execute_logical_plan(plan).await?)
     }
 
-    /// `CREATE`, `DROP` or `REFRESH MATERIALIZED ROLLUP`: one row with the rollup and the rows
-    /// it took.
+    /// `CREATE`, `DROP` or `REFRESH MATERIALIZED ROLLUP`: one row with the rollup, the rows
+    /// it took, and the rows of the raw table it will never have ([`Refresh`]).
     async fn execute_rollup(&self, statement: RollupStatement) -> Result<DataFrame> {
-        let (name, rows) = match statement {
+        let (name, Refresh { rows, skipped }) = match statement {
             RollupStatement::Create { name, query, options, if_not_exists } => {
                 let name = self.table_name(&name)?;
                 match self.lake.table(&name).await {
-                    Ok(_) if if_not_exists => (name, 0),
+                    Ok(_) if if_not_exists => (name, Refresh::default()),
                     Ok(_) => return Err(Error::AlreadyExists(name.to_string())),
                     Err(Error::NotFound(_)) => {
                         let rows = self.create_rollup(&name, &query, options).await?;
-                        (name, rows)
+                        (name, Refresh { rows, skipped: 0 })
                     }
                     Err(e) => return Err(e),
                 }
@@ -171,21 +171,26 @@ impl Session {
                     Err(Error::NotFound(_)) if if_exists => {}
                     Err(e) => return Err(e),
                 }
-                (name, 0)
+                (name, Refresh::default())
             }
             RollupStatement::Refresh { name } => {
                 let name = self.table_name(&name)?;
-                let rows = crate::rollup::refresh(&self.lake, &name, None, RollupRefresh::Always).await?;
-                (name, rows)
+                let done = crate::rollup::refresh(&self.lake, &name, None, RollupRefresh::Always).await?;
+                (name, done)
             }
         };
         let schema = Arc::new(Schema::new(vec![
             Field::new("rollup", DataType::Utf8, false),
             Field::new("rows", DataType::UInt64, false),
+            Field::new("rows_skipped", DataType::UInt64, false),
         ]));
         let batch = RecordBatch::try_new(
             schema,
-            vec![Arc::new(StringArray::from(vec![name.to_string()])), Arc::new(UInt64Array::from(vec![rows]))],
+            vec![
+                Arc::new(StringArray::from(vec![name.to_string()])),
+                Arc::new(UInt64Array::from(vec![rows])),
+                Arc::new(UInt64Array::from(vec![skipped])),
+            ],
         )?;
         Ok(self.ctx.read_batch(batch)?)
     }

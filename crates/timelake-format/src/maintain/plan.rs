@@ -175,6 +175,9 @@ pub struct MaintainReport {
     pub rollups_refreshed: usize,
     /// Rows appended to them.
     pub rollup_rows: u64,
+    /// Rows rollups will never have, counted for each rollup: retention dropped them, or the rest of their bucket,
+    /// before a refresh saw them.
+    pub rollup_rows_skipped: u64,
     /// Snapshots expired.
     pub snapshots_expired: usize,
     /// Objects deleted after expiry (data files, manifests, metadata files).
@@ -362,9 +365,10 @@ fn limit(files: &[PlanFile<'_>], groups: Vec<MergeGroup>, max_bytes: Option<u64>
 /// What retention drops.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RetentionPlan {
-    /// The retention cutoff (µs since the epoch): the last-value index drops series older than it.
-    pub cutoff: i64,
-    /// Indexes of the files to drop: those of time partitions that end at or before the cutoff.
+    /// The start of the oldest partition kept (µs since the epoch): a series whose newest row is older has no rows
+    /// left, and leaves the last-value index.
+    pub kept_from: i64,
+    /// Indexes of the files to drop: those of time partitions that end by then.
     pub files: Vec<usize>,
     /// How many partitions they make.
     pub partitions: usize,
@@ -377,8 +381,8 @@ pub fn retention_plan(
     now_micros: i64,
     partitions: impl IntoIterator<Item = Option<i32>>,
 ) -> Option<RetentionPlan> {
-    let (Some(cutoff), Some(chunk)) = (contract.retention_cutoff(now_micros), contract.chunk) else { return None };
-    let expired = |p: i32| chunk.end_micros(p).is_ok_and(|end| end <= cutoff);
+    let (Some(kept_from), Some(chunk)) = (contract.kept_from(now_micros), contract.chunk) else { return None };
+    let expired = |p: i32| chunk.end_micros(p).is_ok_and(|end| end <= kept_from);
     let (mut files, mut dropped) = (vec![], HashSet::new());
     for (i, p) in partitions.into_iter().enumerate() {
         if let Some(p) = p.filter(|&p| expired(p)) {
@@ -386,7 +390,7 @@ pub fn retention_plan(
             dropped.insert(p);
         }
     }
-    Some(RetentionPlan { cutoff, files, partitions: dropped.len() })
+    Some(RetentionPlan { kept_from, files, partitions: dropped.len() })
 }
 
 /// A snapshot, as expiry sees it.
@@ -608,9 +612,10 @@ mod tests {
     #[test]
     fn retention_drops_partitions_that_ended_before_the_cutoff() {
         let c = contract(&[(property::RETENTION, "2d")]);
-        let now = 10 * DAY;
+        // The cutoff is within day 8, which stays, with the series last seen in it.
+        let now = 10 * DAY + DAY / 2;
         let plan = retention_plan(&c, now, [Some(7), Some(8), Some(7), Some(5), None]).unwrap();
-        assert_eq!((plan.cutoff, plan.files, plan.partitions), (8 * DAY, vec![0, 2, 3], 2));
+        assert_eq!((plan.kept_from, plan.files, plan.partitions), (8 * DAY, vec![0, 2, 3], 2));
         assert_eq!(retention_plan(&contract(&[]), now, [Some(1)]), None);
     }
 

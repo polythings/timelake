@@ -83,6 +83,7 @@ export interface MaintainReport {
   /** Always 0 here: the engine refreshes rollups, the WebAssembly writer doesn't. */
   rollupsRefreshed: number
   rollupRows: number
+  rollupRowsSkipped: number
   snapshotsExpired: number
   objectsDeleted: number
   /** Time the run took. */

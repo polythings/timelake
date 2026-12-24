@@ -348,9 +348,13 @@ async fn maintain(lake: &Lake, tables: Vec<String>, opts: MaintainOptions) -> Re
 /// What a maintenance run did, in one line.
 fn maintained(r: &MaintainReport) -> String {
     let more = if r.more_to_compact { "; more to compact, run again" } else { "" };
+    let skipped = match r.rollup_rows_skipped {
+        0 => String::new(),
+        n => format!(", {n} rows not in them: dropped, or the rest of their bucket was"),
+    };
     format!(
         "compacted {} partitions ({} → {} files, {} rows, {} duplicates removed, {:.1} MB read{more}), dropped {} \
-         partitions ({} files), refreshed {} rollups ({} rows), expired {} snapshots, deleted {} objects in {:.2}s",
+         partitions ({} files), refreshed {} rollups ({} rows{skipped}), expired {} snapshots, deleted {} objects in {:.2}s",
         r.partitions_compacted,
         r.files_rewritten,
         r.files_written,

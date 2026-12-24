@@ -80,7 +80,7 @@ async fn retention<H: Host>(host: &H, mut table: TableState, report: &mut Mainta
     let removed: Vec<Entry> = plan.files.iter().map(|&i| files[i].clone()).collect();
     report.partitions_dropped += plan.partitions;
     report.files_dropped += removed.len();
-    let change = Change::Delete { removed, lvi_cutoff: Some(plan.cutoff) };
+    let change = Change::Delete { removed, lvi_cutoff: Some(plan.kept_from) };
     Ok(commit(host, table, &change, &HashMap::<String, String>::new()).await?.0)
 }
 

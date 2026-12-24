@@ -337,7 +337,7 @@ def test_rollups_from_sql(lake: timelake.Lake, table: timelake.Table) -> None:
         "SELECT device, time_bucket(INTERVAL '1 hour', time) AS hour, avg(value) AS mean, count(*) AS n "
         "FROM iot.readings GROUP BY device, hour"
     )
-    assert created.to_pylist() == [{"rollup": "iot.hourly", "rows": 4}], "2 devices × 2 hours"
+    assert created.to_pylist() == [{"rollup": "iot.hourly", "rows": 4, "rows_skipped": 0}], "2 devices × 2 hours"
     hourly = lake.sql("SELECT device, hour, mean, n FROM iot.hourly ORDER BY device, hour").to_pylist()
     expected = [(0, 30.5, 60), (0, 90.5, 60), (1, 30.5, 60), (1, 90.5, 60)]
     assert [(r["device"], r["mean"], r["n"]) for r in hourly] == expected
@@ -353,7 +353,7 @@ def test_rollups_from_sql(lake: timelake.Lake, table: timelake.Table) -> None:
 
     table.append(readings(minutes=1, devices=1, value=100.0), maintain=False)
     report = table.maintain(compact=False, expire=False)
-    assert (report["rollups_refreshed"], report["rollup_rows"]) == (1, 2)
+    assert (report["rollups_refreshed"], report["rollup_rows"], report["rollup_rows_skipped"]) == (1, 2, 0)
     assert lake.sql("DROP MATERIALIZED ROLLUP iot.hourly").num_rows == 1
     assert lake.tables() == ["iot.readings"]
 

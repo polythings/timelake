@@ -3,15 +3,15 @@ number: 6
 title: Last-value index
 area: Tables and storage
 status: in-progress
-updated: 2026-10-19
+updated: 2026-12-23
 versions: [0.1.0, 0.5.0, unreleased]
 related: [7, 12, 21]
-issues: [19, 57, 119, 120]
+issues: [57, 119, 120]
 ---
 
 # 6. Last-value index
 
-**In progress** · updated 2026-10-19 · versions 0.1.0, 0.5.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Millions of series](milestones/millions-of-series.md)
+**In progress** · updated 2026-12-23 · versions 0.1.0, 0.5.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Millions of series](milestones/millions-of-series.md)
 · related: [spec 7](0007-table-head.md), [spec 12](0012-late-data-and-dedup.md), [spec 21](0021-reader.md)
 
 ## Summary
@@ -30,6 +30,10 @@ hundreds of thousands of series; making its cost per commit independent of the s
   100,000-row append to a table of 1,000,000 series 264 → 171 ms
   ([`bench/results/PERFORMANCE.md`](../bench/results/PERFORMANCE.md), P10). Among rows with the same series, the latest
   insertion time wins, then the later commit ([spec 12](0012-late-data-and-dedup.md)).
+- **Size.** The index has one row per series that has rows in the table. When retention drops partitions, the series
+  whose newest row was in them leave the index in the same commit, so with a retention the index is bounded by the
+  series seen within it, however many come and go. Without one it grows with every series ever seen, as the table does.
+  A maximum age for the index alone is not built: `latest` would miss series that a scan finds.
 - **Reads:** the Timelake reader rewrites latest-row queries (`ROW_NUMBER() … = 1`, `ORDER BY time DESC LIMIT 1` per
   series, `timelake latest`) onto the index. v0: 12 requests instead of 1,700–3,600 on S3; with the head, a cold
   `latest` takes one round trip.
@@ -47,7 +51,6 @@ hundreds of thousands of series; making its cost per commit independent of the s
 
 ## Open questions and issues
 
-- [#19](https://github.com/polythings/timelake/issues/19) Last-value index: drop series past retention so it stays bounded
 - [#57](https://github.com/polythings/timelake/issues/57) Query: answer "list the series" from the last-value index
 - [#119](https://github.com/polythings/timelake/issues/119) Last-value index: deltas per commit instead of rewriting the whole index
 - [#120](https://github.com/polythings/timelake/issues/120) Last-value index for mostly idle series
@@ -58,3 +61,5 @@ hundreds of thousands of series; making its cost per commit independent of the s
 - 2026-10-16: insertion time decides the latest row
 - 2026-10-19: extended by merging sorted indexes; moved from SPEC.md (spec 6, spec 26) into this spec when the specs
   were regrouped one per feature.
+- 2026-12-23: retention takes out exactly the series whose rows it drops (#281, #19); before, also those whose newest
+  row was past the retention in a partition that stayed.

@@ -7,7 +7,7 @@ pub mod common;
 
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, Int32Array, RecordBatch, StringArray};
+use arrow::array::{ArrayRef, Int32Array, Int64Array, RecordBatch, StringArray};
 use common::{DAY, T0, batch, no_maintenance, opts, rows, scalar_i64, temp_lake};
 use timelake::{AppendOptions, Lake, Session, TableOptions, property};
 
@@ -396,6 +396,159 @@ async fn rollups_keep_what_the_raw_table_drops() {
     for &(sql, _) in QUERIES {
         assert_eq!(answer(&s, sql).await, answer(&unrouted, sql).await, "{sql}");
     }
+}
+
+/// A reading that arrives after retention dropped the rest of its bucket doesn't replace the bucket the rollup
+/// computed from all of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn late_rows_do_not_replace_buckets_the_raw_table_dropped() {
+    let (_dir, lake) = lake_with_rollup().await;
+    let t = lake.table("iot.r").await.unwrap().set_properties(&[("retention", Some("30d"))]).await.unwrap();
+    let (t, report) = t.maintain(timelake::MaintainOptions::default()).await.unwrap();
+    assert!(report.partitions_dropped > 0);
+    let s = Session::new(lake.clone());
+    let buckets = "SELECT bucket, device, avg_value, n FROM iot.r_1h";
+    let before = answer(&s, buckets).await;
+
+    // A bucket the table dropped, and a new one it keeps, both before retention runs again.
+    let now = chrono::Utc::now().timestamp_micros().div_euclid(HOUR) * HOUR;
+    let late = batch(T0 + 3 * HOUR, 1, MINUTE, 2, |_, _| -1.0);
+    let kept = batch(now - 2 * HOUR, 1, MINUTE, 2, |_, _| 5.0);
+    let (t, _) = t.append(&[late, kept], no_maintenance()).await.unwrap();
+    let refreshed = rows(&s, "REFRESH MATERIALIZED ROLLUP iot.r_1h").await;
+    let text = arrow::util::pretty::pretty_format_batches(&refreshed).unwrap().to_string();
+    assert!(text.contains("| iot.r_1h | 2    | 2            |"), "two rows taken, two left out: {text}");
+    let old = format!("{buckets} WHERE bucket < TIMESTAMP '2026-02-01 00:00:00'");
+    assert_eq!(answer(&s, &old).await, before);
+    assert_eq!(scalar_i64(&s, "SELECT count(*) FROM iot.r_1h").await, 194, "the two new buckets are there");
+
+    // Rows that retention drops before a refresh saw them are counted too.
+    let late = batch(T0 + 5 * HOUR, 1, MINUTE, 3, |_, _| -1.0);
+    let (t, _) = t.append(&[late], no_maintenance()).await.unwrap();
+    let (t, report) = t.maintain(timelake::MaintainOptions::default()).await.unwrap();
+    assert_eq!((report.rollup_rows, report.rollup_rows_skipped), (0, 3));
+    let (t, report) = t.maintain(timelake::MaintainOptions::default()).await.unwrap();
+    assert_eq!(report.rollup_rows_skipped, 0);
+    assert_eq!(answer(&s, &old).await, before);
+
+    // Each row is counted once, also when there is nothing else to refresh.
+    let late = batch(T0 + 5 * HOUR, 1, MINUTE, 3, |_, _| -1.0);
+    t.append(&[late], no_maintenance()).await.unwrap();
+    for skipped in [3, 0] {
+        let refreshed = rows(&s, "REFRESH MATERIALIZED ROLLUP iot.r_1h").await;
+        let text = arrow::util::pretty::pretty_format_batches(&refreshed).unwrap().to_string();
+        assert!(text.contains(&format!("| iot.r_1h | 0    | {skipped}            |")), "{text}");
+    }
+    assert_eq!(answer(&s, &old).await, before);
+}
+
+/// A longer retention doesn't bring back the rows a shorter one dropped, so buckets of those stay as they are too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_longer_retention_does_not_make_dropped_buckets_complete() {
+    let (_dir, lake) = lake_with_rollup().await;
+    let s = Session::new(lake.clone());
+    let old = "SELECT bucket, device, avg_value, n FROM iot.r_1h WHERE bucket < TIMESTAMP '2026-02-01 00:00:00'";
+    let before = answer(&s, old).await;
+    let mut t = lake.table("iot.r").await.unwrap();
+    for (hour, retention) in [Some("30d"), Some("40d"), Some("36500d"), None].into_iter().enumerate() {
+        t = t.set_properties(&[("retention", retention)]).await.unwrap();
+        let late = batch(T0 + i64::try_from(hour).unwrap() * HOUR, 1, MINUTE, 1, |_, _| -1.0);
+        t = t.append(&[late], no_maintenance()).await.unwrap().0;
+        t = t.maintain(timelake::MaintainOptions::default()).await.unwrap().0;
+        assert_eq!(answer(&s, old).await, before, "with a retention of {retention:?}");
+        // A query on the raw table finds the late rows that stayed, not the history only the rollup has.
+        let kept = i64::try_from(hour).unwrap().saturating_sub(1).max(0);
+        assert_eq!(scalar_i64(&s, "SELECT count(*) FROM iot.r").await, kept, "with a retention of {retention:?}");
+    }
+}
+
+/// Queries on the raw table don't miss the buckets that a rollup's own retention dropped before it was lengthened.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollup_that_dropped_buckets_does_not_answer_for_them() {
+    let (_dir, lake) = lake_with_rollup().await;
+    let s = Session::new(lake.clone());
+    let mut rollup = lake.table("iot.r_1h").await.unwrap();
+    for retention in [Some("30d"), None] {
+        rollup = rollup.set_properties(&[("retention", retention)]).await.unwrap();
+        rollup = rollup.maintain(timelake::MaintainOptions::default()).await.unwrap().0;
+        assert_eq!(scalar_i64(&s, "SELECT count(*) FROM iot.r_1h").await, 0);
+        assert_eq!(scalar_i64(&s, "SELECT count(*) FROM iot.r").await, 4 * 2 * 24 * 60, "retention {retention:?}");
+    }
+}
+
+/// A bucket that an earlier release replaced comes back with a rollback of the rollup, and stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollback_of_the_rollup_brings_a_replaced_bucket_back() {
+    let (_dir, lake) = lake_with_rollup().await;
+    let s = Session::new(lake.clone());
+    let buckets = "SELECT bucket, device, avg_value, n FROM iot.r_1h";
+    let before = answer(&s, buckets).await;
+    let rollup = lake.table("iot.r_1h").await.unwrap();
+    let good = rollup.metadata().current_snapshot_id().unwrap();
+
+    // What the earlier release leaves: the raw rows dropped, one late reading, and a bucket that counts it alone.
+    let t = lake.table("iot.r").await.unwrap().set_properties(&[("retention", Some("30d"))]).await.unwrap();
+    let (t, _) = t.maintain(timelake::MaintainOptions::default()).await.unwrap();
+    t.append(&[batch(T0 + 3 * HOUR, 1, MINUTE, 1, |_, _| -1.0)], no_maintenance()).await.unwrap();
+    let bucket = "SELECT * FROM iot.r_1h WHERE bucket = TIMESTAMP '2026-01-01 03:00:00' AND device = 0";
+    let stored = rows(&s, bucket).await.remove(0);
+    let mut columns = stored.columns().to_vec();
+    columns[stored.schema().index_of("n").unwrap()] = Arc::new(Int64Array::from(vec![1]));
+    let replaced = RecordBatch::try_new(stored.schema(), columns).unwrap();
+    let (rollup, _) = rollup.append(&[replaced], no_maintenance()).await.unwrap();
+    assert_ne!(answer(&s, buckets).await, before);
+
+    rollup.rollback(good).await.unwrap();
+    assert_eq!(answer(&s, buckets).await, before);
+    rows(&s, "REFRESH MATERIALIZED ROLLUP iot.r_1h").await;
+    assert_eq!(answer(&s, buckets).await, before);
+}
+
+/// Settings with which a raw table drops rows before a rollup can have them are refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retention_too_short_for_a_rollup_is_refused() {
+    let (_dir, lake) = lake_with_rollup().await;
+    let s = Session::new(lake.clone());
+    let raw = lake.table("iot.r").await.unwrap().set_properties(&[("retention", Some("12h"))]).await.unwrap();
+    let create = |name: &str, days: i32| {
+        format!(
+            "CREATE MATERIALIZED ROLLUP {name} AS SELECT device, time_bucket(INTERVAL '{days} days', time) AS bucket,
+             count(*) AS n FROM iot.r GROUP BY device, bucket"
+        )
+    };
+    // A bucket of two days loses its first day 12 hours after that ended.
+    let err = s.sql(&create("iot.r_2d", 2)).await.unwrap_err().to_string();
+    assert!(err.contains("a retention of 12h is too short for buckets of 2d refreshed every 1m"), "{err}");
+    assert!(err.contains("at least 1441m") && lake.table("iot.r_2d").await.is_err(), "{err}");
+    // One of a day is there until 12 hours after it ended.
+    rows(&s, &create("iot.r_1d", 1)).await;
+    let rollup = lake.table("iot.r_1d").await.unwrap();
+    let err = rollup.set_properties(&[("rollup-refresh-interval", Some("13h"))]).await.unwrap_err().to_string();
+    assert!(err.contains("buckets of 1d refreshed every 13h, which need at least 13h"), "{err}");
+    rollup.set_properties(&[("rollup-refresh-interval", Some("6h"))]).await.unwrap();
+    let raw = raw.refresh().await.unwrap();
+    let err = raw.set_properties(&[("retention", Some("5h"))]).await.unwrap_err().to_string();
+    assert!(err.contains("its rollup iot.r_1d") && err.contains("at least 6h"), "{err}");
+
+    // Anything goes for a rollup that is only refreshed on request, and without a rollup.
+    rollup.refresh().await.unwrap().set_properties(&[("rollup-refresh-interval", Some("off"))]).await.unwrap();
+    raw.set_properties(&[("retention", Some("5h"))]).await.unwrap();
+}
+
+/// Compaction of the raw table changes no rows, so nothing is computed again.
+#[tokio::test(flavor = "multi_thread")]
+async fn compacting_the_raw_table_refreshes_nothing() {
+    let (_dir, lake) = lake_with_rollup().await;
+    let mut t = lake.table("iot.r").await.unwrap();
+    for hour in 0..3 {
+        let b = batch(T0 + 2 * DAY + hour * HOUR, 60, MINUTE, 4, |d, i| f64::from(d) + i as f64);
+        t = t.append(&[b], no_maintenance()).await.unwrap().0;
+    }
+    rows(&Session::new(lake.clone()), "REFRESH MATERIALIZED ROLLUP iot.r_1h").await;
+    let (_, report) = t.maintain(timelake::MaintainOptions::default()).await.unwrap();
+    assert!(report.files_rewritten >= 3, "{report:?}");
+    assert_eq!((report.rollups_refreshed, report.rollup_rows), (0, 0));
+    check_answers(&lake).await;
 }
 
 /// Gaps that cross bucket boundaries, and buckets full of gaps, merge from the stored gap state

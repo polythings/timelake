@@ -34,7 +34,7 @@ impl Table {
                 None => remove.push(key),
             }
         }
-        let set = settings::check_properties(&set, Level::Table)?;
+        let mut set = settings::check_properties(&set, Level::Table)?;
         for key in &remove {
             if let Some(s) =
                 settings::find(key).filter(|s| key.starts_with(settings::PREFIX) && !s.allows(Level::Table))
@@ -50,6 +50,8 @@ impl Table {
         let contract = Contract::from_properties(&merged)?;
         self.lake().check_head_format(contract.head_format.as_deref())?;
         let compression = [property::COMPRESSION_CODEC, property::COMPRESSION_LEVEL];
+        crate::rollup::check_contract(self, &contract).await?;
+        set.extend(crate::rollup::dropped_so_far(self, &contract));
         if set.iter().map(|(k, _)| k).chain(&remove).any(|k| compression.contains(&k.as_str())) {
             contract.compression.map_err(FormatError::from)?;
         }

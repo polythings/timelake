@@ -39,7 +39,7 @@ Outputs the query doesn't name get names like `bucket`, `avg_temp`, `count`, and
 
 `WITH` sets the rollup table's options:
 
-- `retention`: keep buckets this long, e.g. `2y`. It is independent of the raw table's retention, so a rollup can keep history the raw table has dropped.
+- `retention`: keep buckets this long, e.g. `2y`. It is independent of the raw table's retention, so a rollup can keep history the raw table has dropped. A retention of the raw table that is too short for the rollup is refused, when the rollup is created and when the retention or the refresh interval changes: rows would be dropped before a refresh sees them. It has to cover the refresh interval, and, for buckets longer than a partition, the bucket without its first partition.
 - `chunk_interval`: partition size, `hour`, `day`, or `month`. Default: day for buckets under an hour, else month.
 - `refresh_interval`: how often inline maintenance refreshes it (see below). Default `1m`; `off` for never.
 - Any other setting is set on the rollup table, e.g. `min_snapshots = 3`.
@@ -101,7 +101,7 @@ aggregates where it holds 4 or more: merging a bucket's stored run costs about w
 so a 1-minute rollup of one-second readings answers daily averages faster than the readings (0.29 s against 1.9 s)
 but daily time-weighted means slower (3.6 s against 2.0 s), and an hourly rollup answers both faster.
 
-Buckets older than the raw table's retention are never read from the rollup: the raw table has no rows there, so neither does the answer. Query the rollup table to see that history.
+Buckets older than the raw table's retention are never read from the rollup: the raw table has no rows there, so neither does the answer. Query the rollup table to see that history. Making the retention longer doesn't change that for the rows already dropped.
 
 The setting `rollup-routing` turns this off for one raw table, and `SET timelake.rollup_routing = false` for a session. As with every [setting](/docs/settings), the session's value overrides the table's: `SET timelake.rollup_routing = true` routes a table that has it off. A table read without dedup (`read-dedup` off, by its property or the session's `SET timelake.read_dedup = false`) isn't routed either, since a rollup counts each reading once.
 
@@ -113,7 +113,7 @@ A refresh recomputes the buckets that the raw table's new data files cover since
 - **Maintain.** `timelake maintain` and `Table.maintain()` refresh every rollup of the table, after compaction (`--no-rollups`, `rollups=False` to skip).
 - **Now.** `REFRESH MATERIALIZED ROLLUP iot.readings_1h` brings one rollup up to date and returns the rows it took.
 
-Late data is handled the same way: a reading for last week makes its bucket count as changed until the next refresh recomputes it. A refresh that stops halfway leaves the rollup's record of what it reflects where it was, so the next one recomputes the same buckets. If the raw table is rolled back to an earlier snapshot, its rollups aren't used until the next refresh, which rebuilds them.
+Late data is handled the same way: a reading for last week makes its bucket count as changed until the next refresh recomputes it. A bucket that the raw table may have dropped rows of is not recomputed: it stays as it was computed from all of them. The reading is not added to it either, because nothing tells whether the bucket has it already. `REFRESH` returns the number of such rows as `rows_skipped`, and the maintenance report as `rollup_rows_skipped`, which also counts rows that retention dropped before any refresh saw them. A refresh that stops halfway leaves the rollup's record of what it reflects where it was, so the next one recomputes the same buckets. If the raw table is rolled back to an earlier snapshot, its rollups aren't used until the next refresh, which rebuilds them.
 
 ## First, smallest, largest and last: `m4`
 

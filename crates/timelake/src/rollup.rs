@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use arrow::array::RecordBatch;
 use arrow::datatypes::DataType;
-use timelake_format::duration_micros;
+use timelake_format::{Chunk, Contract, duration_micros};
 
 use crate::TableName;
 use crate::alter::update_properties;
@@ -147,6 +147,12 @@ pub(crate) fn floor(t: i64, width: i64) -> i64 {
     t.div_euclid(width).saturating_mul(width)
 }
 
+/// The start of the first bucket at or after `t`.
+pub(crate) fn ceil(t: i64, width: i64) -> i64 {
+    let f = floor(t, width);
+    if f == t { f } else { f.saturating_add(width) }
+}
+
 /// The buckets holding rows of the raw table's data files committed after sequence number
 /// `after` (all files for `None`), as merged bucket-aligned ranges. `None` if such a file has no
 /// time bounds, so any bucket may have changed.
@@ -188,6 +194,100 @@ fn windows(ranges: &[Range<i64>], width: i64) -> Ranges {
     out
 }
 
+/// One query per range.
+fn each(ranges: Ranges) -> Vec<Option<Range<i64>>> {
+    ranges.into_iter().map(Some).collect()
+}
+
+/// The parts of `ranges` from `start` on.
+fn starting_at(ranges: Ranges, start: i64) -> Ranges {
+    ranges.into_iter().map(|r| r.start.max(start)..r.end).filter(|r| r.start < r.end).collect()
+}
+
+/// What to record on `table`, a rollup or a table with rollups, when its contract becomes `new`: where buckets are
+/// complete, if a longer retention would make those look complete that the present one may have dropped rows of.
+pub(crate) fn dropped_so_far(table: &Table, new: &Contract) -> Option<(String, String)> {
+    let now = chrono::Utc::now().timestamp_micros();
+    let dropped = table.contract().complete_from(now)?;
+    let forgotten = new.complete_from(now).is_none_or(|from| from < dropped);
+    let concerned = !new.rollups.is_empty() || Definition::of(table).is_ok();
+    let millis = ceil(dropped, 1000).div_euclid(1000);
+    (forgotten && concerned).then(|| (property::ROLLUP_COMPLETE_FROM.into(), millis.to_string()))
+}
+
+/// The start of the first bucket that `raw` still has every row of; `None` when no retention dropped any.
+fn complete_from(raw: &Table, width: i64) -> Option<i64> {
+    let from = raw.contract().complete_from(chrono::Utc::now().timestamp_micros())?;
+    Some(ceil(from, width))
+}
+
+/// Errors if a rollup's raw table drops rows before the rollup can have them: the first rows of a bucket before its
+/// last ones arrived and a refresh ran. `interval` is the rollup's refresh interval (`None`: only refreshed on
+/// request), `contract` the raw table's.
+fn check_retention(
+    rollup: &TableName,
+    width: i64,
+    interval: Option<Duration>,
+    raw: &TableName,
+    contract: &Contract,
+) -> Result<()> {
+    let Some(retention) = contract.retention else { return Ok(()) };
+    let bucket = Duration::from_micros(width.unsigned_abs());
+    // A bucket's first rows go with the partition they are in, so they are kept until that has ended, and for the
+    // retention from then on. Partitions of a month start at days.
+    let partition = match contract.chunk {
+        Some(Chunk::Hour) => Duration::from_hours(1),
+        Some(Chunk::Day | Chunk::Month) => Duration::from_hours(24),
+        None => Duration::ZERO,
+    };
+    let divides = |a: Duration, b: Duration| !a.is_zero() && b.as_micros().is_multiple_of(a.as_micros());
+    let aligned = divides(bucket, partition) || divides(partition, bucket);
+    let after_partition = if aligned { bucket.saturating_sub(partition) } else { bucket };
+    let needed = after_partition + interval.unwrap_or_default();
+    if retention >= needed {
+        return Ok(());
+    }
+    let refreshed = interval.map_or_else(String::new, |i| format!(" refreshed every {}", format_duration(i)));
+    Err(Error::invalid(format!(
+        "{raw} would drop rows before its rollup {rollup} has them: a retention of {} is too short for buckets of \
+         {}{refreshed}, which need at least {}",
+        format_duration(retention),
+        format_duration(bucket),
+        format_duration(needed),
+    )))
+}
+
+/// Checks a table's new `contract` against its rollups, or, for a rollup, against its raw table
+/// ([`check_retention`]). A rollup or raw table that no longer exists is no obstacle.
+pub(crate) async fn check_contract(table: &Table, contract: &Contract) -> Result<()> {
+    let old = table.contract();
+    if contract.retention != old.retention {
+        for name in contract.rollups.iter().filter_map(|n| n.parse::<TableName>().ok()) {
+            let rollup = match table.lake().load(&name).await {
+                Ok(rollup) => rollup,
+                Err(Error::NotFound(_)) => continue,
+                Err(e) => return Err(e),
+            };
+            let width = Definition::of(&rollup)?.width;
+            let interval = rollup.contract().rollup_refresh_interval;
+            check_retention(&name, width, interval, table.name(), contract)?;
+        }
+    }
+    if contract.rollup_refresh_interval != old.rollup_refresh_interval
+        && let Ok(def) = Definition::of(table)
+    {
+        match table.lake().load(&def.source).await {
+            Ok(raw) => {
+                let interval = contract.rollup_refresh_interval;
+                check_retention(table.name(), def.width, interval, raw.name(), raw.contract())?;
+            }
+            Err(Error::NotFound(_)) => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 pub use timelake_format::maintain::RollupRefresh;
 
 /// What refreshing a table's rollups did.
@@ -197,10 +297,31 @@ pub(crate) struct Refreshed {
     pub rollups: usize,
     /// Rows appended to them.
     pub rows: u64,
+    /// Rows of the raw table that rollups will never have ([`Refresh::skipped`]).
+    pub skipped: u64,
 }
 
-/// Refreshes the rollups of `raw` (`mode` picks which). A rollup that no longer exists is skipped.
-pub(crate) async fn refresh_all(raw: &Table, mode: RollupRefresh) -> Result<Refreshed> {
+/// What refreshing one rollup did.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Refresh {
+    /// Rows appended to it.
+    pub rows: u64,
+    /// Rows of the raw table left out: they came after the table may have dropped the rest of their bucket.
+    pub skipped: u64,
+}
+
+/// The rows of `files` committed after sequence number `after` that lie before `until` as a whole.
+fn rows_before(raw: &Table, files: &[LiveEntry], after: Option<i64>, until: i64) -> u64 {
+    let Some(id) = raw.time_field_id() else { return 0 };
+    let before = |f: &&LiveEntry| {
+        after.is_none_or(|s| f.sequence_number > s) && matches!(f.time_bounds(id), (_, Some(hi)) if hi < until)
+    };
+    files.iter().filter(before).map(|f| f.data_file.record_count()).sum()
+}
+
+/// Refreshes the rollups of `raw` (`mode` picks which). A rollup that no longer exists is skipped. `dropped` are the
+/// files retention just dropped, to count the rows in them that a rollup doesn't have yet.
+pub(crate) async fn refresh_all(raw: &Table, mode: RollupRefresh, dropped: &[LiveEntry]) -> Result<Refreshed> {
     let mut done = Refreshed::default();
     if mode == RollupRefresh::Never {
         return Ok(done);
@@ -208,24 +329,25 @@ pub(crate) async fn refresh_all(raw: &Table, mode: RollupRefresh) -> Result<Refr
     // Narrowest buckets first: a wider rollup is then computed from an up-to-date narrower one.
     let names = raw.contract().rollups.iter().filter_map(|n| n.parse::<TableName>().ok());
     let widths = names.map(|name| async move {
-        let width = match raw.lake().table(&name).await {
-            Ok(t) => Definition::of(&t).map_or(i64::MAX, |d| d.width),
-            Err(_) => i64::MAX,
-        };
-        (width, name)
+        let Ok(t) = raw.lake().table(&name).await else { return (i64::MAX, name, 0) };
+        let after = Reflects::of(&t).and_then(Reflects::sequence);
+        let width = Definition::of(&t).map_or(i64::MAX, |d| d.width);
+        (width, name, rows_before(raw, dropped, after, i64::MAX))
     });
     let mut rollups = futures::future::join_all(widths).await;
     rollups.sort();
-    for (_, name) in rollups {
+    for (_, name, lost) in rollups {
+        done.skipped += lost;
         if mode == RollupRefresh::Due && !due(raw, &name) {
             continue;
         }
         match refresh(raw.lake(), &name, Some(raw), mode).await {
-            Ok(rows) if rows > 0 => {
-                done.rollups += 1;
+            Ok(Refresh { rows, skipped }) => {
+                done.rollups += usize::from(rows > 0);
                 done.rows += rows;
+                done.skipped += skipped;
             }
-            Ok(_) | Err(Error::NotFound(_)) => {}
+            Err(Error::NotFound(_)) => {}
             Err(e) => return Err(e),
         }
     }
@@ -253,28 +375,29 @@ fn is_due(rollup: &Table) -> bool {
 
 /// Brings rollup `name` up to date with its raw table (`raw`, when the caller has it loaded):
 /// recomputes the buckets the raw table's data files committed since the last refresh cover, and
-/// appends them. Returns the rows appended.
+/// appends them.
 pub(crate) fn refresh<'a>(
     lake: &'a Lake,
     name: &'a TableName,
     raw: Option<&'a Table>,
     mode: RollupRefresh,
-) -> Pin<Box<dyn Future<Output = Result<u64>> + Send + 'a>> {
+) -> Pin<Box<dyn Future<Output = Result<Refresh>> + Send + 'a>> {
     // Boxed: a refresh appends to the rollup, whose inline maintenance refreshes rollups.
     Box::pin(refresh_now(lake, name, raw, mode))
 }
 
-async fn refresh_now(lake: &Lake, name: &TableName, raw: Option<&Table>, mode: RollupRefresh) -> Result<u64> {
+async fn refresh_now(lake: &Lake, name: &TableName, raw: Option<&Table>, mode: RollupRefresh) -> Result<Refresh> {
     let mut rollup = lake.load(name).await?;
+    let mut done = Refresh::default();
     if mode == RollupRefresh::Due && !is_due(&rollup) {
-        return Ok(0);
+        return Ok(done);
     }
     let def = Definition::of(&rollup)?;
     let raw = match raw {
         Some(t) if *t.name() == def.source => t.clone(),
         _ => lake.load(&def.source).await?,
     };
-    let Some(snapshot) = raw.current_snapshot() else { return Ok(0) };
+    let Some(snapshot) = raw.current_snapshot() else { return Ok(done) };
     let (snapshot_id, sequence) = (snapshot.snapshot_id(), snapshot.sequence_number());
     // Raw files committed after this sequence number are new to the rollup (all for `None`).
     let mut after = Reflects::of(&rollup).and_then(Reflects::sequence);
@@ -286,17 +409,28 @@ async fn refresh_now(lake: &Lake, name: &TableName, raw: Option<&Table>, mode: R
         rollup = commit(&rollup, change, Reflects::Nothing.record(), Uploads::default()).await?.0;
         after = None;
     } else if after.is_some_and(|r| r >= sequence) {
-        return Ok(0);
+        return Ok(done);
     }
     let files = raw.files().await?;
-    // No time bounds on a changed file: recompute everything, in one query.
-    let windows: Vec<Option<Range<i64>>> = match changed(&raw, &files, after, def.width) {
-        Some(ranges) => windows(&ranges, def.width).into_iter().map(Some).collect(),
-        None => vec![None],
+    // A bucket the raw table may have dropped rows of stays as an earlier refresh computed it: computed again, from a
+    // reading that arrived late, it would lose the rest. The first refresh takes what there is.
+    let from = after.and_then(|_| complete_from(&raw, def.width));
+    done.skipped = from.map_or(0, |from| rows_before(&raw, &files, after, from));
+    let windows: Vec<Option<Range<i64>>> = match (changed(&raw, &files, after, def.width), from) {
+        (Some(ranges), Some(from)) => each(windows(&starting_at(ranges, from), def.width)),
+        (Some(ranges), None) => each(windows(&ranges, def.width)),
+        // No time bounds on a changed file: recompute everything, in one query.
+        (None, from) => vec![from.map(|from| from..i64::MAX)],
     };
     let record = Reflects::Snapshot { id: snapshot_id, sequence }.record();
+    if windows.is_empty() && done.skipped > 0 {
+        // Nothing to compute, but recorded, so that the next refresh doesn't look at these rows again.
+        let nothing = Change::Delete { removed: vec![], lvi_cutoff: None };
+        commit(&rollup, nothing, record, Uploads::default()).await?;
+        return Ok(done);
+    }
     let session = crate::query::refresh_session(lake, raw.name(), name).await?;
-    let (mut pending, mut rows): (Vec<RecordBatch>, u64) = (vec![], 0);
+    let mut pending: Vec<RecordBatch> = vec![];
     for (i, window) in windows.iter().enumerate() {
         let ranges = window.clone().map(|w| vec![w]);
         let frame = crate::query::rollup_frame(&session, &raw, &def, ranges.as_deref())?;
@@ -316,9 +450,9 @@ async fn refresh_now(lake: &Lake, name: &TableName, raw: Option<&Table>, mode: R
         let (next, result) =
             rollup.append(&std::mem::take(&mut pending), AppendOptions { properties, ..Default::default() }).await?;
         rollup = next;
-        rows += u64::try_from(result.rows).unwrap_or(u64::MAX);
+        done.rows += u64::try_from(result.rows).unwrap_or(u64::MAX);
     }
-    Ok(rows)
+    Ok(done)
 }
 
 /// Checks that `rollup` stores its states (`m4`, the signal aggregates) as `computed` gives them: a
@@ -359,10 +493,14 @@ pub(crate) async fn create(
     opts: crate::TableOptions,
 ) -> Result<u64> {
     let lake = raw.lake();
+    let mut properties = opts.properties.clone();
+    properties.retain(|key, _| key == property::ROLLUP_REFRESH_INTERVAL);
+    let interval = Contract::from_properties(&properties)?.rollup_refresh_interval;
+    check_retention(name, def.width, interval, raw.name(), raw.contract())?;
     lake.create_table_with(name, schema, opts, def.properties()?).await?;
     // Compute before registering, so appends to the raw table meanwhile don't start a second full
     // refresh; what they add counts as changed until the next refresh.
-    let rows = refresh(lake, name, Some(raw), RollupRefresh::Always).await?;
+    let rows = refresh(lake, name, Some(raw), RollupRefresh::Always).await?.rows;
     let raw = lake.load(raw.name()).await?;
     let name = name.to_string();
     update_properties(&raw, |raw| {
@@ -420,6 +558,13 @@ mod tests {
 
     /// A state's layout is its field names: Iceberg's round trip (list item names, nullability,
     /// field ids) doesn't change it, a field more or less does.
+    #[test]
+    fn ranges_start_where_the_raw_table_is_complete() {
+        assert_eq!(starting_at(vec![0..60, 120..240, 300..360], 180), [180..240, 300..360]);
+        assert_eq!(starting_at(vec![0..60, 60..90], 90), Ranges::new());
+        assert_eq!((ceil(60, 60), ceil(61, 60), ceil(-61, 60)), (60, 120, -60));
+    }
+
     #[test]
     fn state_layouts() {
         use std::collections::HashMap;

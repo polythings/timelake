@@ -131,6 +131,9 @@ pub mod property {
     pub const FORMAT_VERSION: &str = "timelake.format-version";
     /// On a raw table: its rollups, comma-separated table names (spec 27).
     pub const ROLLUPS: &str = "timelake.rollups";
+    /// On a rollup and on a table with rollups: an earlier, shorter retention may have dropped rows of buckets that
+    /// start before this time (milliseconds since the epoch).
+    pub const ROLLUP_COMPLETE_FROM: &str = "timelake.rollup-complete-from";
     /// `false` to stop the Timelake reader answering queries on this table from its rollups.
     pub const ROLLUP_ROUTING: &str = "timelake.rollup-routing";
     /// On a rollup: the raw table it summarises.

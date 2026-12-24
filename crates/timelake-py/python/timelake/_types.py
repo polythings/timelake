@@ -40,7 +40,8 @@ class MaintainReport(TypedDict):
     """What a maintenance run did: the fields of the Rust ``MaintainReport``, as in the TypeScript client.
 
     ``more_to_compact`` says compaction left files a later run merges: a group of more files than one merge reads
-    was merged in parts. ``seconds`` is the time the run took.
+    was merged in parts. ``rollup_rows_skipped`` counts rows that rollups will never have, since retention dropped
+    them or the rest of their bucket before a refresh saw them. ``seconds`` is the time the run took.
     """
 
     partitions_compacted: int
@@ -54,6 +55,7 @@ class MaintainReport(TypedDict):
     files_dropped: int
     rollups_refreshed: int
     rollup_rows: int
+    rollup_rows_skipped: int
     snapshots_expired: int
     objects_deleted: int
     seconds: float

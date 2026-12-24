@@ -99,7 +99,7 @@ class Lake:
         """Runs SQL and returns the result. Unqualified table names resolve in ``namespace``.
 
         Besides queries, it runs ``CREATE``, ``DROP`` and ``REFRESH MATERIALIZED ROLLUP``, which return one row
-        with the rollup and the rows it took.
+        with the rollup, the rows it took, and the rows of the raw table it left out.
 
         Raises:
             RuntimeError: The query failed to plan or run.

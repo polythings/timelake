@@ -375,6 +375,18 @@
     "default": {
       "unset": "none"
     },
+    "description": "On a rollup and on a table with rollups: buckets that start before this time are not computed again and don't answer queries on the raw table. Set when the retention is lengthened or removed, since the old one may have dropped rows of them.",
+    "kind": "milliseconds since the epoch",
+    "levels": [],
+    "name": "rollup-complete-from",
+    "property": "timelake.rollup-complete-from",
+    "since": "0.8.0",
+    "sql": "timelake.rollup_complete_from"
+  },
+  {
+    "default": {
+      "unset": "none"
+    },
     "description": "On a rollup: the raw table it summarises.",
     "kind": "table name",
     "levels": [],

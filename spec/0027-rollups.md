@@ -3,7 +3,7 @@ number: 27
 title: Materialized rollups
 area: Reading
 status: done
-updated: 2026-10-21
+updated: 2026-12-23
 versions: [0.5.0, 0.7.0, unreleased]
 related: [12, 28, 30, 31]
 issues: [15, 108, 136]
@@ -11,7 +11,7 @@ issues: [15, 108, 136]
 
 # 27. Materialized rollups
 
-**Done** · updated 2026-10-21 · versions 0.5.0, 0.7.0, unreleased · milestones: [Time-series SQL](milestones/time-series-sql.md), [Millions of series](milestones/millions-of-series.md)
+**Done** · updated 2026-12-23 · versions 0.5.0, 0.7.0, unreleased · milestones: [Time-series SQL](milestones/time-series-sql.md), [Millions of series](milestones/millions-of-series.md)
 · related: [spec 12](0012-late-data-and-dedup.md), [spec 28](0028-function-library.md), [spec 30](0030-signal-aggregates.md), [spec 31](0031-m4.md)
 
 ## Summary
@@ -87,6 +87,20 @@ one recomputes the same buckets.
 - `timelake maintain` and `REFRESH MATERIALIZED ROLLUP` refresh every time. Inline maintenance after an append
   refreshes a rollup once its last refresh is older than `timelake.rollup-refresh-interval` (default 1 minute, `off`
   for never), so a busy table doesn't commit to its rollups on every append.
+- **What the raw table dropped stays as it was computed.** Retention drops whole partitions, so a bucket that starts
+  before the partition holding the retention cutoff may have lost rows. A refresh leaves such buckets alone (except the
+  first, which takes what there is): computed again from a late reading, they would hold that reading only.
+  - The late reading isn't merged into the stored bucket. `min`, `max`, and `m4` would allow it, but `count`, `sum`, and
+    `avg` would count a reading twice that was sent again, and nothing tells whether the bucket has it.
+  - What is left out is counted: `rows_skipped` of `REFRESH`, `rollup_rows_skipped` of the maintenance report. That
+    includes rows that retention dropped before any refresh saw them (interval `off` and no `maintain` for as long as
+    the retention, or a table that got no rows for that long after the last one).
+  - A longer retention doesn't bring dropped rows back. When the retention of a rollup or of a table with rollups is
+    lengthened or removed, `timelake.rollup-complete-from` records where buckets are complete under the old one, for
+    refreshes and for routing.
+- **Settings that can't work are refused.** The raw table's retention has to cover the time from the end of a bucket's
+  first partition to the refresh after the bucket's end: the refresh interval, plus the bucket without that partition
+  for buckets longer than one. It is checked when the rollup is created, and when the retention or the interval changes.
 - Two refreshes at once are safe: the later commit wins each bucket, and its record names the raw snapshot those rows
   reflect, so any bucket changed after that snapshot counts as changed again.
 - If the recorded raw snapshot is no longer in the history of the raw table's current snapshot (a rollback past it),
@@ -100,8 +114,8 @@ Grouping columns may be filtered by another table (`tag IN (SELECT tag FROM tags
 DataFusion plans as a semi-join): the rollup's rows go through the same semi-join (built 2026-10-20). IIoT small,
 daily statistics for the tags of one line from an hourly rollup: 551 → 37 ms.
 The answer is exact, not a stale rollup:
-- Buckets that are inside the query's time range, unchanged since the refresh, and within both tables' retention come
-  from the rollup.
+- Buckets that are inside the query's time range, unchanged since the refresh, and complete in both tables (no
+  retention they have or had dropped rows from there on) come from the rollup.
 - Every other row (the changed buckets, the partial buckets at the edges of the time range) is aggregated from the raw
   table as usual. The two parts share no bucket, so they are combined with `UNION ALL`.
 - `timelake.rollup-routing` (table and session; default on) turns it off; the session's value overrides the table's.
@@ -165,3 +179,7 @@ against 1.9 s, gaps over 30 days 0.24 s against 1.2 s. The counts come from both
 - 2026-10-19: time ranges without a bucket, the widest rollup first, readings per row for states, gap states.
 - 2026-10-20: grouping columns filtered by another table (`IN (SELECT …)`) route too.
 - 2026-10-21: `rollup-routing` and `read-dedup` resolve as other settings do (the session's value, else the table's).
+- 2026-12-23: a refresh leaves buckets alone that a retention of the raw table may have dropped rows of (#282), also one
+  that has been lengthened since, and neither does routing use them (#283). A retention too short for a rollup is
+  refused (#15). Issue 15 asked for recomputed buckets to overwrite the old ones in one commit; they are appended
+  instead, and dedup on read keeps the newest copy.
