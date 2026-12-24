@@ -139,18 +139,23 @@ In two cases, a rollback of the raw table still costs rollups the buckets of dro
 
 So maintain the table once after the upgrade, before you change its retention or roll it back, and upgrade every program that maintains it.
 
+If the table was rolled back before that first maintenance, the buckets of all partitions past the retention stay as they are, since late readings can have begun a dropped partition again. Rows that the rollback took out stay in those buckets, too. Queries on the raw table don't use them, but one on the rollup itself shows them.
+
 ### After another program wrote to the rollup
 
 Timelake records in each version of a rollup which rows of the raw table it has. Other programs leave that out, as Spark's `rewrite_data_files` does. No query uses the rollup then, until the next refresh computes it again from the rows that the raw table has. The buckets of partitions that the raw table has dropped stay. To save that work, leave the compaction of rollups to Timelake.
 
-If Timelake can't tell which partitions were dropped, it deletes nothing, and the rollup stays out of use. `REFRESH`, `maintain`, and `timelake info` on the rollup say so. Drop it and create it again then, and copy its rows to another table first if you need the old ones.
+That needs a record of all partitions that were dropped since the rollup was created. There can be some without a record
 
-That can only happen if Timelake 0.7.0 or older, or another program, has done more than add rows to the raw table, because this version records what it drops. The rollup is out of use then
+- if Timelake 0.7.0 or older created the rollup, or
+- if such a version, or another program, did more than add rows to the raw table after that, such as a compaction.
 
-- if there is no record yet, unless the retention shows which partitions are gone, or
-- if it has a bucket from after the recorded drop that begins before the raw table's first partition, or that the raw table has no partition for. The first partitions count as missing if they only got their rows after later ones, since a late reading can have begun a dropped one again.
+Then nothing is deleted, and the rollup is out of use. `REFRESH`, `maintain`, and `timelake info` on the rollup say so. There are two ways out:
 
-So two rollups are out of use although nothing was dropped: one by week if the table began in the middle of a week, and any rollup if older data was loaded after newer data, as in a backfill. To create these again loses nothing. The same goes for a rollup of more than about a million rows whose first refresh was by 0.7.0 or older and stopped halfway: nothing tells it from one that another program wrote to.
+- Roll the rollup back to its version from before the other program, with `timelake rollback`, as long as [that snapshot](/docs/cli#rollback) hasn't expired. This loses nothing.
+- Drop it and create it again. It then has the buckets of the rows that the raw table still has. If you need the older ones, copy its rows to another table first.
+
+A rollup of more than about a million rows whose first refresh was by 0.7.0 or older and stopped halfway is out of use in the same way: nothing tells it from one that another program wrote to.
 
 ### After another program renamed a column
 

@@ -71,7 +71,7 @@ DROP MATERIALIZED ROLLUP [IF EXISTS] iot.readings_1m;
 **Storage.** A rollup is an ordinary Timelake table: time column `bucket`, series key the grouping columns, dedup on,
 no insertion-time column. Its properties hold the definition, which Timelake manages:
 `timelake.rollup-source` (the raw table), `timelake.rollup-bucket` (the width) and `timelake.rollup-aggregates`
-(JSON: output name, function, column). The raw table lists its rollups in `timelake.rollups`. Every snapshot of the
+(JSON: output name, function, column). `timelake.rollup-created-after` says since when (below). The raw table lists its rollups in `timelake.rollups`. Every snapshot of the
 rollup records in its summary the raw table snapshot it reflects: `timelake.rollup-source-snapshot` and
 `timelake.rollup-source-sequence` (that snapshot's sequence number), carried forward by the rollup's own compaction.
 No format change: older Timelake versions read a rollup as a plain table and don't refresh it.
@@ -173,7 +173,10 @@ one recomputes the same buckets.
   - Buckets from before `timelake.dropped-before` stay (#307): the raw table can't give them again. Where one file has
     buckets of both kinds, those that stay are appended again before the file goes, so a refresh that stops in between
     has lost nothing.
-  - Without that record, partitions past the retention count as dropped if late readings can have begun them again.
+  - Without that record, all partitions past the retention count as dropped, since late readings can have begun them
+    again. The age of their files doesn't tell: a table can have been empty when the late readings came, and compaction
+    or another program can have written the files of all other partitions anew. So the buckets there keep rows that the
+    rollback took out. Queries on the raw table don't use them, but one on the rollup shows them.
   - Without that record, and without a retention that tells where to look for a drop, buckets the raw table has no rows
     of are taken for rolled back, and go. That needs a table that 0.7.0 or earlier dropped partitions of, and whose
     retention was made longer or removed since. The same goes for partitions that 0.7.0 dropped after the record.
@@ -183,21 +186,20 @@ one recomputes the same buckets.
 - **A rollup that another program wrote to last** (#409) has no record of what it reflects: programs other than Timelake
   leave it out of their summaries, as Spark's `rewrite_data_files` does. A refresh starts it over, as after a rollback,
   and until then no query uses it.
-  - But a rollback is rare, and such a compaction can come every night. So it is started over only if it is known which
-    buckets the raw table can't give again:
-    - all commits to the raw table that did more than add rows were made by a version that records what it drops
-      (`timelake.by-field-id-after` is 0), or
-    - `timelake.dropped-before` is there, or the look for what 0.7.0 dropped finds it, and the rollup has no bucket after
-      it that begins before the raw table's first partition, or that the raw table has no partition for. The first
-      partition is the first with a file from before those of all later ones: retention can have dropped an earlier one,
-      and a late reading can have begun it again.
-  - So a bucket that retention has cut in two stays as well (#409). It isn't compared with the rows that are left: a rollup
-    can lack more new rows than were dropped, or have no `count(*)`. The price is a refusal without need, if 0.7.0 or
-    another program has rewritten the raw table: for a rollup by week if the table began in the middle of a week, and for
-    any rollup if older data was loaded after newer data.
-  - Otherwise nothing is deleted, and the rollup is out of use until it is created again. The error and `rollup.problem`
-    say why. The alternative, to compute what there is and leave the rest, is what 0.7.0 does: rows that were rolled back
-    stay, and late readings replace buckets of dropped partitions, both without a word.
+  - But a rollback is rare, and such a compaction can come every night. So it is started over only if
+    `timelake.dropped-before` has every drop since the rollup was created. A rollup has a property for that,
+    `timelake.rollup-created-after`: the sequence number of the raw table's snapshot when it was created. Other programs
+    keep it, as they lose only what is in summaries. If the raw table's `timelake.by-field-id-after` isn't higher, this
+    version made all commits since then that did more than add rows, and it records what it drops.
+  - Otherwise nothing is deleted, and the rollup is out of use until it is created again, or rolled back to its version
+    from before the other program. The error and `rollup.problem` say why. That goes for all rollups that 0.7.0 or older
+    created, and for all whose raw table another program has compacted since. The alternative, to compute what there is
+    and leave the rest, is what 0.7.0 does: rows that were rolled back stay, and late readings replace buckets of dropped
+    partitions, both without a word.
+  - **Rejected:** to tell from the raw table whether partitions are missing (#409). By their age, files of late readings
+    can look like all others, as above. The rollup's counts tell more, but readings of another device, or copies of the
+    same reading, can make up for those that were dropped. In a model of random orders of commits by all kinds of
+    programs, each of these rules lost buckets. The one above lost none in 30,000.
   - The first commit of a new rollup says that it reflects nothing, if there are more. So one whose first refresh stopped
     isn't taken for such a rollup.
 - **Columns that are others now** (#292). A definition names columns, and Iceberg tells them apart by field id: another
@@ -217,7 +219,8 @@ one recomputes the same buckets.
     - Every commit of a Timelake that goes by field ids carries `timelake.by-field-id-after` over to the new snapshot: the
       sequence number after which all commits did, or only added files. The first one after another kind of commit by
       another program starts it anew, with that one's number. So does the first one after an append whose predecessor has
-      expired. If the raw table's is higher than `timelake.rollup-source-sequence`, a commit that may have gone by names
+      expired, or that has none although it isn't the first: Spark's `CREATE OR REPLACE TABLE` begins the history again,
+      while the sequence numbers go on. If the raw table's is higher than `timelake.rollup-source-sequence`, a commit that may have gone by names
       came after the last refresh. A compaction by 0.7.0 of columns with swapped names swaps their values, and then a
       rollup that was right no longer has what the raw table has. So the rollup counts only if none of these columns
       ever shared a name with another one. A name that no other column had does no harm there: 0.5.0 to 0.7.0 refuse to

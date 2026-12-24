@@ -455,7 +455,7 @@ impl<'a> SnapshotWriter<'a> {
             FileTotals::of(removed.iter().map(|e| (e.data_file.record_count(), e.data_file.file_size_in_bytes())));
         let metadata = self.base.metadata();
         let by_field_id_after = self.base.by_field_id_after();
-        let current = base_summary.as_ref().map(|summary| BaseSnapshot { summary, by_field_id_after });
+        let current = BaseSnapshot { summary: base_summary.as_ref(), by_field_id_after };
         let summary = snapshot_summary(props, current, index.location.as_deref(), added, removed);
         let snapshot = Snapshot::builder()
             .with_snapshot_id(self.snapshot_id)
