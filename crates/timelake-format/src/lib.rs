@@ -170,6 +170,8 @@ pub mod property {
     pub const ROLLUP_BUCKET: &str = "timelake.rollup-bucket";
     /// On a rollup: its aggregates, as JSON (`[{"name": "avg_value", "function": "avg", "column": "value"}]`).
     pub const ROLLUP_AGGREGATES: &str = "timelake.rollup-aggregates";
+    /// On a rollup: the sequence number of the raw table's snapshot when the rollup was created, 0 if there was none.
+    pub const ROLLUP_CREATED_AFTER: &str = "timelake.rollup-created-after";
     /// On a rollup: inline maintenance of the raw table refreshes the rollup once its last refresh
     /// is this old, or `off`.
     pub const ROLLUP_REFRESH_INTERVAL: &str = "timelake.rollup-refresh-interval";

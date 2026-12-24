@@ -6,14 +6,10 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 
-use arrow::array::AsArray;
-use arrow::datatypes::{Int64Type, TimestampMicrosecondType};
-use futures::StreamExt;
 use iceberg::spec::{DataContentType, ManifestFile, ManifestStatus, SnapshotRef};
 use timelake_format::changed_rows::{ChangedRows, OldRows, Since, changed_times};
 use timelake_format::history::Commit;
 
-use super::refilled::unit;
 use super::{Definition, Reflects, RollupFunction, partition_times, partitions};
 use crate::error::{Error, Result};
 use crate::maintain::is_not_found;
@@ -115,9 +111,9 @@ pub(super) fn buckets_of(times: impl IntoIterator<Item = Range<i64>>, width: i64
     merge(times.into_iter().map(|t| floor(t.start, width)..ceil(t.end, width)).collect())
 }
 
-/// The buckets of `width` that snapshots from after commit `after` of `raw` changed rows of, by what they say
-/// themselves. Only those of another program for certain.
-pub(super) async fn told_by_snapshots(raw: &Table, after: i64, width: i64) -> Result<Ranges> {
+/// The times that snapshots from after commit `after` of `raw` changed rows of, by what they say themselves. Only
+/// those of another program for certain.
+pub(super) async fn told_by_snapshots(raw: &Table, after: i64) -> Result<Ranges> {
     let mut times = vec![];
     for (commit, rows) in past_commits(raw).take_while(|(commit, _)| commit.sequence > after) {
         let Some(snapshot) = raw.metadata().snapshot_by_id(commit.id).filter(|_| rows == OldRows::Changed) else {
@@ -125,7 +121,7 @@ pub(super) async fn told_by_snapshots(raw: &Table, after: i64, width: i64) -> Re
         };
         times.extend(times_changed_by(raw, snapshot, rows).await?.unwrap_or_default());
     }
-    Ok(buckets_of(times, width))
+    Ok(times)
 }
 
 /// The buckets of `rollup` that rows of `raw`, whose live files are `files`, were deleted from or overwritten in since
@@ -170,27 +166,29 @@ async fn miscounted(
     // What the raw table has nothing of before its first partition may have been dropped.
     let Some(from) = whole.first().map(|first| ceil(first.start, def.width)) else { return Ok(vec![]) };
     let unit_of = |partition: i32| Some(unit(&partition_times(raw, partition)?, def.width));
-    let mut rows: BTreeMap<i64, (i64, i64, i64)> = BTreeMap::new();
+    // The end of each, how many rows it has, and how many the rollup counts.
+    let mut rows: BTreeMap<i64, (i64, u64, u64)> = BTreeMap::new();
     for f in files.iter().filter(|f| f.sequence_number <= after) {
         if let Some(unit) = file_partition(&f.data_file).and_then(unit_of) {
-            let count = i64::try_from(f.data_file.record_count()).unwrap_or(i64::MAX);
-            rows.entry(unit.start).or_insert((unit.end, 0, 0)).1 += count;
+            rows.entry(unit.start).or_insert((unit.end, 0, 0)).1 += f.data_file.record_count();
         }
     }
-    let mut buckets = crate::query::rows_in(rollup, from..FAR).await?;
-    while let Some(batch) = buckets.next().await {
-        let batch = batch?;
-        let column = |name: &str| {
-            batch.column_by_name(name).ok_or_else(|| Error::invalid(format!("{} has no {name}", rollup.name())))
-        };
-        let times = column(&def.bucket)?.as_primitive::<TimestampMicrosecondType>();
-        let counts = column(&counts.name)?.as_primitive::<Int64Type>();
-        for (time, count) in times.values().iter().zip(counts.values()) {
-            if let Some(unit) = chunk.value(*time).ok().and_then(unit_of) {
-                rows.entry(unit.start).or_insert((unit.end, 0, 0)).2 += count;
-            }
+    for (bucket, counted) in crate::query::counted(rollup, &[&counts.name], FAR).await? {
+        if let Some(unit) = chunk.value(bucket).ok().and_then(unit_of) {
+            rows.entry(unit.start).or_insert((unit.end, 0, 0)).2 += counted;
         }
     }
     let other = rows.into_iter().filter(|(start, (_, there, counted))| *start >= from && there != counted);
     Ok(other.map(|(start, (end, ..))| start..end).collect())
+}
+
+/// The time in which a rollup with buckets of `width` tells about `partition`: that of the partition, or of its bucket
+/// if that is longer.
+fn unit(partition: &Range<i64>, width: i64) -> Range<i64> {
+    if width > partition.end - partition.start {
+        let start = floor(partition.start, width);
+        start..start.saturating_add(width)
+    } else {
+        partition.clone()
+    }
 }

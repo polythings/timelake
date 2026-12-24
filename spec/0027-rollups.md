@@ -72,7 +72,7 @@ DROP MATERIALIZED ROLLUP [IF EXISTS] iot.readings_1m;
 **Storage.** A rollup is an ordinary Timelake table: time column `bucket`, series key the grouping columns, dedup on,
 no insertion-time column. Its properties hold the definition, which Timelake manages:
 `timelake.rollup-source` (the raw table), `timelake.rollup-bucket` (the width) and `timelake.rollup-aggregates`
-(JSON: output name, function, column). The raw table lists its rollups in `timelake.rollups`. Every snapshot of the
+(JSON: output name, function, column). `timelake.rollup-created-after` says since when (below). The raw table lists its rollups in `timelake.rollups`. Every snapshot of the
 rollup records in its summary the raw table snapshot it reflects: `timelake.rollup-source-snapshot` and
 `timelake.rollup-source-sequence` (that snapshot's sequence number), carried forward by the rollup's own compaction.
 No format change: older Timelake versions read a rollup as a plain table and don't refresh it.
@@ -140,42 +140,48 @@ Dedup on read keeps the newest copy of each bucket, and the rollup's own compact
   - A refresh that meets a late reading before there is a record looks for partitions dropped after it, in all rollups of
     the table and before the first of them is refreshed, and records them. If the reading is older than the retention, it
     takes the reading's own partition for dropped as well when it has no older file.
-  - **Late readings begin a dropped partition again** (#370), and it looks like any other then. What gives it away are
-    the rows: a rollup counts more there than the raw table has. The first record looks at this for the oldest
-    partitions, as far as each has only files from after one of a later time. Retention drops the oldest first: if no
-    rollup has a bucket before these without a partition, and the first of them has all its rows, none was dropped, and
-    the others aren't looked at. So a table that was written in order never pays for it, one that was loaded from new to
-    old pays with one read of its first partition's buckets, and one with a record doesn't pay again. For buckets wider
-    than a partition, the rows of the whole bucket are compared. Without a `count` in the rollup, each of its rows
-    stands for one.
-  - Rows that another program deleted look the same. If a snapshot from after the rollup's last refresh is still there
-    and says so, the partition isn't taken for dropped. If none is, it is: queries on the raw table read its rows then,
-    which is right in both cases, and the bucket stays as it was. The report of the maintenance names each such
-    partition (`partitions_taken_for_dropped`), and creating the rollup again gives it buckets without the deleted rows.
+  - **Late readings begin a dropped partition again** (#370), and it looks like any other then. The age of files doesn't
+    tell, since compaction and other programs put old rows into new files. Two other things do:
+    - **The insertion times.** Retention only drops partitions that have ended, the oldest first. So one that has a row
+      from before its end was never dropped, and none after it was. The bounds in the lists of files are enough to see
+      that, and in a table that gets its readings as they are measured, it goes for the first partition already. A table
+      from before 0.5 has no insertion times, and one that history was loaded into has late ones.
+    - **The counts.** For the partitions that this leaves, the first look reads each rollup once. If it counts more rows
+      than the partition has, that one was dropped. For buckets wider than a partition, it compares the rows of the whole
+      bucket. Without a `count` in the rollup, each of its rows stands for one. Copies of a reading count once in a
+      rollup: where files can have some, and that makes the difference, the look reads the partition's times, too.
+  - If the first of these partitions has all its rows, and no missing one shows a drop, there was none: retention drops
+    the oldest first. Else, the drop reached to the newest with fewer rows than the rollup counts, those without any row
+    included. A table has its record after that, so none pays twice.
+  - Rows that another program deleted look the same in those partitions. If a snapshot from after the rollup's last
+    refresh is still there and says so, the partition isn't taken for dropped. If none is, it is: queries on the raw
+    table read its rows then, which is right in both cases, and the bucket stays as it was. The report of the
+    maintenance names each such partition (`partitions_taken_for_dropped`), and creating the rollup again gives it
+    buckets without the deleted rows.
   - `timelake upgrade` writes the record as a step of its own, before the steps that change data. If it stops halfway,
     the next run finds it done.
-  - So these cases are left, each until there is a record, while the retention has been made longer or removed. In all but
-    the last, a late reading replaces a bucket in a rollup, and for buckets narrower than a partition, queries on the raw
-    table count what the rollup still has of that partition:
-    - At least as many rows arrived late for the last partition that 0.7.0 dropped as the rollups count there. If rows
-      arrived for all partitions that it dropped, the same goes for the first of them.
-    - One append has a late reading and all rows after the gap, or compaction has merged them into its files. Nothing is
-      older than the late reading then, so the gap doesn't count. A table that was loaded in one append and had a day
-      deleted by another program looks the same, which is why equally old files don't count.
-    - The table only has rollups with buckets wider than a partition, one such bucket had no readings at all, and the drop
-      ended inside the next one.
+  - So these cases are left, each until there is a record, while the retention has been made longer or removed. In the
+    first two, a late reading replaces a bucket in a rollup, and for buckets narrower than a partition, queries on the
+    raw table count what the rollup still has of that partition:
+    - Rows arrived late for the first partition that 0.7.0 dropped, or for one from before all others, such as a reading
+      of a device with a wrong clock, and 0.7.0 refreshed the rollup with them. The rollup counts no more rows there than
+      there are. So nothing seems to be dropped, unless a partition is missing.
+    - At least as many rows arrived since the last refresh as were dropped, for the last partition that 0.7.0 dropped, or
+      for the rest of its bucket if buckets are longer. The record ends before it.
     - The other way round, readings stay out of the rollups that could take them: an outage began right after the
       dropped partitions and reached into the next bucket of a rollup wider than a partition. That bucket counts as cut, so
-      the record ends with the outage.
+      the record ends with the outage. Or a table only has rollups with buckets wider than a partition: if the drop ended
+      inside of one, the record ends with that bucket, or with the first row after it that came in time.
+  - In a model of 54,000 random histories of 0.7.0 followed by this version, with 12 readings a day and one to four late
+    ones, refreshes took readings of dropped partitions out of a rollup in 813 without this look, and in 49 with it.
   - A table gets its record with its first rollup: nothing was dropped that a rollup has. Only until a table with rollups
     from 0.7.0 or older has one are late readings that compaction merged with older rows left out of buckets past the
     retention, and counted in `rows_skipped`.
   - A bucket wider than a partition can also begin with one that no row was ever in, such as the week in which a table
-    was created. Unless an older partition is still there, that looks the same as one that was dropped. Routing and a
-    refresh for a reading older than the retention take it for dropped, but there is no record then, until the first
-    drop. Each maintenance that refreshes looks again, which takes one request for each rollup: the time bounds of its
-    files are enough. There is no record either if a file is in no partition, or if a rollup can't be read. One whose
-    definition this release doesn't know can be.
+    was created. Routing and a refresh for a reading older than the retention take it for dropped until there is a
+    record. The look compares the rows, and records that nothing was dropped.
+  - There is no record if a file is in no partition, if a rollup can't be read, or if the raw table went back from what
+    a rollup reflects and nothing else shows a drop. The next maintenance or refresh looks again then.
   - A drop by 0.7.0 or older after the record, beside a newer release, isn't noticed. A late reading for that time
     replaces the bucket.
   - For the same reason, compaction leaves partitions past the retention as they are. Merging them would be wasted work
@@ -242,7 +248,10 @@ Dedup on read keeps the newest copy of each bucket, and the rollup's own compact
   the rollup may hold rows the raw table no longer has. Routing skips it, and the next refresh replaces its buckets, in the
   same way as those of deleted rows, but of all time.
   - Buckets from before `timelake.dropped-before` stay (#307): the raw table can't give them again.
-  - Without that record, partitions past the retention count as dropped if late readings can have begun them again.
+  - Without that record, all partitions past the retention count as dropped, since late readings can have begun them
+    again. The age of their files doesn't tell: a table can have been empty when the late readings came, and compaction
+    or another program can have written the files of all other partitions anew. So the buckets there keep rows that the
+    rollback took out. Queries on the raw table don't use them, but one on the rollup shows them.
   - Without that record, and without a retention that tells where to look for a drop, buckets the raw table has no rows
     of are taken for rolled back, and go. That needs a table that 0.7.0 or earlier dropped partitions of, and whose
     retention was made longer or removed since. The same goes for partitions that 0.7.0 dropped after the record.
@@ -252,21 +261,20 @@ Dedup on read keeps the newest copy of each bucket, and the rollup's own compact
 - **A rollup that another program wrote to last** (#409) has no record of what it reflects: programs other than Timelake
   leave it out of their summaries, as Spark's `rewrite_data_files` does. A refresh starts it over, as after a rollback,
   and until then no query uses it.
-  - But a rollback is rare, and such a compaction can come every night. So it is started over only if it is known which
-    buckets the raw table can't give again:
-    - all commits to the raw table that did more than add rows were made by a version that records what it drops
-      (`timelake.by-field-id-after` is 0), or
-    - `timelake.dropped-before` is there, or the look for what 0.7.0 dropped finds it, and the rollup has no bucket after
-      it that begins before the raw table's first partition, or that the raw table has no partition for. The first
-      partition is the first with a file from before those of all later ones: retention can have dropped an earlier one,
-      and a late reading can have begun it again.
-  - So a bucket that retention has cut in two stays as well (#409). It isn't compared with the rows that are left: a rollup
-    can lack more new rows than were dropped, or have no `count(*)`. The price is a refusal without need, if 0.7.0 or
-    another program has rewritten the raw table: for a rollup by week if the table began in the middle of a week, and for
-    any rollup if older data was loaded after newer data.
-  - Otherwise nothing is deleted, and the rollup is out of use until it is created again. The error and `rollup.problem`
-    say why. The alternative, to compute what there is and leave the rest, is what 0.7.0 does: rows that were rolled back
-    stay, and late readings replace buckets of dropped partitions, both without a word.
+  - But a rollback is rare, and such a compaction can come every night. So it is started over only if
+    `timelake.dropped-before` has every drop since the rollup was created. A rollup has a property for that,
+    `timelake.rollup-created-after`: the sequence number of the raw table's snapshot when it was created. Other programs
+    keep it, as they lose only what is in summaries. If the raw table's `timelake.by-field-id-after` isn't higher, this
+    version made all commits since then that did more than add rows, and it records what it drops.
+  - Otherwise nothing is deleted, and the rollup is out of use until it is created again, or rolled back to its version
+    from before the other program. The error and `rollup.problem` say why. That goes for all rollups that 0.7.0 or older
+    created, and for all whose raw table another program has compacted since. The alternative, to compute what there is
+    and leave the rest, is what 0.7.0 does: rows that were rolled back stay, and late readings replace buckets of dropped
+    partitions, both without a word.
+  - **Rejected:** to tell from the raw table whether partitions are missing (#409). By their age, files of late readings
+    can look like all others, as above. The rollup's counts tell more, but readings of another device, or copies of the
+    same reading, can make up for those that were dropped. In a model of random orders of commits by all kinds of
+    programs, each of these rules lost buckets. The one above lost none in 30,000.
 - **Columns that are others now** (#292). A definition names columns, and Iceberg tells them apart by field id: another
   program can rename a column, or swap two names. So a refresh records the ids behind the names in the snapshot summary,
   next to `timelake.rollup-source-snapshot`, in the form of `timelake.key-field-ids` ([spec 4](0004-table-contract.md)):
@@ -284,7 +292,8 @@ Dedup on read keeps the newest copy of each bucket, and the rollup's own compact
     - Every commit of a Timelake that goes by field ids carries `timelake.by-field-id-after` over to the new snapshot: the
       sequence number after which all commits did, or only added files. The first one after another kind of commit by
       another program starts it anew, with that one's number. So does the first one after an append whose predecessor has
-      expired. If the raw table's is higher than `timelake.rollup-source-sequence`, a commit that may have gone by names
+      expired, or that has none although it isn't the first: Spark's `CREATE OR REPLACE TABLE` begins the history again,
+      while the sequence numbers go on. If the raw table's is higher than `timelake.rollup-source-sequence`, a commit that may have gone by names
       came after the last refresh. A compaction by 0.7.0 of columns with swapped names swaps their values, and then a
       rollup that was right no longer has what the raw table has. So the rollup counts only if none of these columns
       ever shared a name with another one. A name that no other column had does no harm there: 0.5.0 to 0.7.0 refuse to

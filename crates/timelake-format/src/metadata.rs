@@ -138,10 +138,11 @@ impl TimelakeMetadata for Metadata {
     fn by_field_id_after(&self) -> i64 {
         // Not `ancestors`, which reads them all: the current one tells in most cases.
         let history = std::iter::successors(self.current_snapshot(), |s| self.snapshot(s.parent_snapshot_id?));
-        by_field_id_after(history.map(|s| {
+        let past = history.map(|s| {
             let operation = s.summary.get("operation").map_or("", String::as_str);
-            PastSnapshot::new(&s.summary, operation, s.sequence_number, s.parent_snapshot_id.is_some())
-        }))
+            PastSnapshot::new(&s.summary, operation, s.sequence_number)
+        });
+        by_field_id_after(past, self.next_sequence_number() - 1)
     }
 
     fn columns(&self) -> WriteResult<Vec<Column>> {

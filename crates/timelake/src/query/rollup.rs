@@ -1,12 +1,13 @@
 //! Rollups in DataFusion terms (spec 27): a rollup's definition read from a planned `SELECT`,
 //! the query that computes its buckets, and the expressions routing matches against it.
 
+use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
 
 use arrow::array::AsArray;
 use arrow::compute::max;
-use arrow::datatypes::{DataType, TimeUnit, TimestampMicrosecondType};
+use arrow::datatypes::{DataType, Int64Type, TimeUnit, TimestampMicrosecondType};
 use datafusion::common::ScalarValue;
 use datafusion::execution::SendableRecordBatchStream;
 use datafusion::functions_aggregate::expr_fn as agg;
@@ -15,6 +16,7 @@ use datafusion::logical_expr::{Aggregate as AggregateNode, Expr, LogicalPlan};
 use datafusion::prelude::{DataFrame, SessionContext, ident, lit};
 use futures::StreamExt;
 
+use super::dedup::overlapping_groups;
 use super::outside::outside;
 use super::provider::{Kind, TimelakeProvider, scan_under};
 use super::session::Session;
@@ -24,7 +26,7 @@ use crate::error::{Error, Result};
 use crate::lake::Lake;
 use crate::ranges::{FAR, Ranges, complement};
 use crate::rollup::{Aggregate, Definition, RollupFunction};
-use crate::table::Table;
+use crate::table::{LiveEntry, Table};
 use timelake_format::rollup::{FunctionFamily, GapFunction};
 
 /// The width of `date_bin(width, <time>)` (`time_bucket` is its alias) in microseconds: a fixed
@@ -243,6 +245,60 @@ pub(crate) async fn has_time_in(table: &Table, ranges: Ranges) -> Result<bool> {
         }
     }
     Ok(false)
+}
+
+/// How many rows each bucket of `rollup` that begins before `until` was computed from, by its start: what the highest
+/// of its columns `counts` say, and one for a row without any.
+pub(crate) async fn counted(rollup: &Table, counts: &[&str], until: i64) -> Result<BTreeMap<i64, u64>> {
+    let (bucket, tz) = time_of(rollup)?;
+    let columns: Vec<_> = std::iter::once(bucket.as_str()).chain(counts.iter().copied()).collect();
+    let rows = data(rollup, true)?.filter(ident(&bucket).lt(time::timestamp_literal(until, tz)))?;
+    let mut rows = rows.select_columns(&columns)?.execute_stream().await?;
+    let mut counted = BTreeMap::new();
+    while let Some(batch) = rows.next().await {
+        let batch = batch?;
+        let times = batch.column(0).as_primitive::<TimestampMicrosecondType>().values();
+        let counts: Vec<_> = batch.columns().iter().skip(1).map(AsArray::as_primitive::<Int64Type>).collect();
+        for (row, time) in times.iter().enumerate() {
+            let most = counts.iter().map(|c| u64::try_from(c.value(row)).unwrap_or(0)).max();
+            *counted.entry(*time).or_insert(0) += most.unwrap_or(0).max(1);
+        }
+    }
+    Ok(counted)
+}
+
+/// How many readings `table` has in `range`: rows, but copies of a reading count once.
+pub(crate) async fn readings_in(table: &Table, range: Range<i64>) -> Result<u64> {
+    let (time, tz) = time_of(table)?;
+    let rows = data(table, true)?.filter(inside(ident(&time), tz, &[range]))?;
+    let (mut rows, mut readings) = (rows.select_columns(&[&time])?.execute_stream().await?, 0);
+    while let Some(batch) = rows.next().await {
+        readings += u64::try_from(batch?.num_rows()).unwrap_or(u64::MAX);
+    }
+    Ok(readings)
+}
+
+/// For each of `files`, data files of `table`, how many of its rows are sure to be readings that no other one has. Of
+/// files that can hold copies of the same readings, that is all of the largest, and none of the others. A file that
+/// isn't in the order of the key can have copies in itself.
+pub(crate) fn sure_readings(table: &Table, files: &[LiveEntry]) -> Result<Vec<u64>> {
+    let mut rows: Vec<u64> = files.iter().map(|f| f.data_file.record_count()).collect();
+    if !table.contract().dedup {
+        return Ok(rows);
+    }
+    for (rows, f) in rows.iter_mut().zip(files) {
+        *rows = if table.is_sorted(&f.data_file) { *rows } else { (*rows).min(1) };
+    }
+    let schema = table.schema();
+    let keys = table.contract().sort_columns().iter().map(|k| schema.index_of(k)).collect::<Result<Vec<_>, _>>()?;
+    for group in overlapping_groups(&schema, &keys, files) {
+        let most = group.iter().map(|&i| rows[i]).max().unwrap_or(0);
+        for &i in &group {
+            rows[i] = 0;
+        }
+        rows[group[0]] = most;
+    }
+    Ok(rows)
 }
 
 /// Whether `time` is in one of the sorted `ranges`.
