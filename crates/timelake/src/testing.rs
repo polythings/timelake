@@ -125,8 +125,10 @@ impl Requests {
     }
 }
 
+/// The error of a request that the store had no time for.
 fn injected(what: &str) -> object_store::Error {
-    object_store::Error::Generic { store: "faulty", source: format!("cut: {what}").into() }
+    let source = format!("Server returned non-2xx status code: 503 Service Unavailable: {what}").into();
+    object_store::Error::Generic { store: "faulty", source }
 }
 
 /// A request that waits at the store until the test lets it through (see [`FaultyStore::hold`]).
@@ -346,7 +348,7 @@ fn check(faults: &Mutex<Vec<Fault>>, op: Op, path: &Path) -> object_store::Resul
             source: "Server returned non-2xx status code: 501 Not Implemented: <Code>NotImplemented</Code>".into(),
         },
         Op::Deny => object_store::Error::PermissionDenied { path, source: "AccessDenied".into() },
-        _ => object_store::Error::Generic { store: "faulty", source: format!("{op:?} {path}").into() },
+        _ => injected(&format!("{op:?} {path}")),
     })
 }
 

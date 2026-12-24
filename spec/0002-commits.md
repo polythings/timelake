@@ -29,37 +29,44 @@ and optimistic retry, on iceberg-rust's public types. Iceberg v2 by default.
 writer that loses the race reloads the table, rebases its change onto the new version (reusing its data files) and
 tries again.
 
-**Sent once.** The store's client sends the conditional write once and doesn't repeat it. So "already exists" is about
-another writer's file: the race is lost, however far the table is by now. A write with no clear answer (a server error, a
-timeout, a lost connection) may have landed, or may land later. The writer then reads `vN+1.metadata.json` back:
+**Sent once.** The store's client sends the conditional write once and doesn't repeat it. Something else on the way can,
+such as a load balancer (nginx sends a PUT to the next server after an error or a timeout by default), or an SDK under a
+store of the user's own. So unless the write says that it created `vN+1.metadata.json`, the writer reads that file back:
 
 - Its own bytes: the write landed.
-- No file: it sends the write again after a wait. From the first unclear answer on, "already exists" isn't clear either,
-  and the file is read back again.
-- Another file: this proves nothing yet. The version can have landed, been built on, and been deleted by expiry before the
-  writer read it. The check below decides.
+- After "already exists" from the first request, any other file: another writer's. The race is lost, however far the
+  table is by now. It counts as lost, too, if the file is gone by then.
+- After a write with no clear answer (a server error, a timeout, a lost connection), which may have landed, or may land
+  later:
+  - No file: it sends the write again after a wait. From here on, "already exists" isn't clear either.
+  - Another file: this proves nothing yet. The version can have landed, been built on, and been deleted by expiry before
+    the writer read it. The check below decides.
+- It can't be read: the check decides.
 
 When the check can't tell either, or there is still no file after the last try, the commit fails as "commit outcome
 unknown" and deletes nothing it wrote: orphans only
 take space, while deleting files a committed version references breaks the table. Metadata the writer couldn't load itself
 is never written.
 
-- Limits: the engine sends it up to 11 times, with waits that grow from 0.1 to at most 15 seconds. It sends no more once
-  3 minutes have passed after a server error, or 30 seconds after a request without an answer. Those are the times a
-  commit could take before: the client repeated the write after server errors, with these limits, and one request without
-  an answer took up to 30 seconds, the default timeout. The shared writer, which may run where time is short, sends it up to 5
-  times and waits 1.5 seconds in all.
-- Something else between the writer and the store can repeat a request, such as a load balancer: nginx sends a PUT to the
-  next server after an error or a timeout by default. So the check looks for the commit's snapshot in the table's newest
-  version after a refused write, too. It reads that version in any case, to go on from it. One case stays open: if that
-  snapshot has expired before the check, a commit doubled this way counts as a lost race, so its rows are written twice
-  and its manifests, which later snapshots use, are deleted.
+- Limits: the engine sends it up to 11 times, with waits that grow from 0.1 to at most 15 seconds. It sends none later
+  than 3 minutes after the first one if the last answer was a server error, or 30 seconds if there was none. The client
+  repeated the write after server errors with these limits, and one request without an answer took up to 30 seconds, the
+  default timeout. The shared writer, which may run where time is short, sends it up to 5 times and waits 1.5 seconds in
+  all.
+- What stays open with a write that was doubled on the way: others have committed so much before the writer reads the
+  file back that expiry has deleted it. The check still looks for the commit's snapshot in the table's newest version,
+  which it reads in any case, to go on from it. If that has expired, too, the commit counts as a lost race: its rows are
+  written twice, and its manifests, which later snapshots use, are deleted. A change without a snapshot counts as lost
+  even if the table's log has an entry of the same millisecond: another writer's can have that, too. A rollback is then
+  made again, and takes out what others appended since.
 - Clients that repeat: `object_store` sends a conditional PUT again after any 5xx (not after a timeout). The engine has a
-  second client without that, on the same connections, which also sends the deletes of metadata files
-  ([spec 7](0007-maintenance.md)). `write_if_absent` for other objects goes through the first.
+  second client without that, on the same connections, which also sends the deletes of metadata files, those of expiry
+  ([spec 20](0020-maintenance.md)) as well as those of the check below. `write_if_absent` for other objects goes through
+  the first.
 - The shared writer's stores are the user's code (`Store.putIfAbsent`). The interface says that a conditional write must
   not be repeated, but its error reported. R2 bindings and the store in memory send each once.
-- Other errors than a missing answer, such as a missing permission, aren't sent again.
+- Other answers, such as 403 without permission, or 400 for a token that expired, aren't sent again. The client repeats
+  only 408, 429, and server errors, and so does the writer.
 - Files on a local disk and in memory: one write, no repeats.
 
 **Which metadata files are the table's.** Versions are created one after the other, and expiry always keeps the one
@@ -95,8 +102,8 @@ version listed with the table's own `table-uuid`; files of other tables are read
 | any | newer | Version M tells. Its metadata log lists N+1 with our `last-updated-ms`, or it has our snapshot: committed. It has another snapshot with our sequence number: lost. Its log lists another N+1: unknown, since someone deleted that one by hand. Neither: committed if M is at most N+2 and N+1 is listed (below), or else unknown. | The same, except that another N+1 in the log is a lost race, and one with our `last-updated-ms` isn't enough: two writers can commit in the same millisecond, so the snapshots decide. If neither tells and M is at most N+2, another N+1 is a lost race. |
 | gone, or another file | none | The table was dropped ("not found"), or dropped and created again (a conflict). A second listing and a read of version N have to agree. | The same if another table's N+1 is there. Otherwise unknown: ours may still land. |
 
-A refused write is a lost race in every row, unless M has our snapshot. The check then only finds M, or that the table is
-gone. If it can't, that isn't an unknown outcome: the writer loads the table again.
+A write that another writer's file refused is a lost race in every row, unless M has our snapshot. The check then only
+finds M, or that the table is gone. If it can't, that isn't an unknown outcome: the writer loads the table again.
 
 A lost race removes the writer's metadata file, if it is there, and tries again on M. A dropped or replaced table
 removes it too, and the commit fails: a change is never rebased onto another table.
@@ -129,7 +136,8 @@ removes it too, and the commit fails: a change is never rebased onto another tab
   `timelake-ingest`; the JavaScript writer loads the table again), so the next commit ends otherwise.
 - An idle writer whose version N hasn't been deleted yet: expiry has committed, and versions N and N+1 are still there
   until its deletes arrive, or until the next expiry if they failed or the settings keep metadata files longer than
-  snapshots. The write is refused, and M says nothing about N+1 any more. As the write was sent once, that is a lost race.
+  snapshots. The write is refused, and M says nothing about N+1 any more. As the write was sent once, and the file there
+  is another writer's, that is a lost race.
 - Considered for that writer: a client that repeats, and a comparison of times. The race is lost if the file that refused
   the write, and all that M knows of, have an older `last-updated-ms` than our version. That is unsafe with clocks that
   differ: a writer ahead of the others would take a commit that landed and expired for lost, write its rows twice, and
@@ -242,5 +250,5 @@ commit layer on iceberg-rust's public types (D13). Details: `spikes/iceberg-writ
   from a file only because it has its table's `table-uuid`, and a version missing from the listings is no commit.
   A load that fails keeps no version that it hasn't accepted.
 - 2026-12-24: the conditional write is sent once, and again only by the writer, after it has looked for its file. So a
-  refused write is a lost race, however far the table is by now, and so is a version whose files have expired. An idle
-  writer no longer ends in "commit outcome unknown" each time it tries, while expiry's deletes are under way (#317).
+  write refused by another writer's file is a lost race, however far the table is by now, and so is a version whose files
+  have expired. An idle writer no longer ends in "commit outcome unknown" each time it tries, while expiry's deletes are under way (#317).

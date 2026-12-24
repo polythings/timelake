@@ -4,7 +4,8 @@
 //! "there already" are clear answers, but only to a request that was sent once: one that failed or
 //! timed out may have been carried out all the same, and sent again it is refused by the writer's
 //! own file. So the store's client must not repeat it. The writer does that, and [`Sends`] keeps
-//! in mind that an earlier request may have landed.
+//! in mind that an earlier request may have landed. Something else on the way can still double a
+//! request, so a refusal is read back, too: only a file with other content is another writer's.
 
 use super::versions::VersionId;
 
@@ -13,10 +14,9 @@ use super::versions::VersionId;
 pub enum Put {
     /// The writer's file is there.
     Landed,
-    /// The first request found a file there, so nothing was written: another writer committed the
-    /// version first, however far the table is by now. (Something between the writer and the store,
-    /// such as a load balancer, can send a request twice too. The writer's snapshot is in the
-    /// table's newest version then.)
+    /// The first request found a file there, and that isn't the writer's: another writer committed the
+    /// version first, however far the table is by now. (Or it is gone by the time it is read back.
+    /// It was the writer's then only if something on the way sent the request twice.)
     Refused,
     /// A request had no clear answer, and the writer's file isn't there, or can't be read. It may
     /// have landed and expired since, or may still arrive. This version is there instead, if one is
@@ -36,7 +36,7 @@ pub(super) const MAX_SENDS_SHARED: usize = 5;
 const WAIT_MILLIS: (u64, u64) = (100, 15_000);
 
 /// The requests a writer sends for one version, until the outcome is clear: it sends one, takes the
-/// answer with [`Self::answered`], reads the file back if that wasn't clear, takes that with
+/// answer with [`Self::answered`], reads the file back unless it was created, takes that with
 /// [`Self::read_back`], and sends the next one after [`Self::wait_millis`].
 #[derive(Debug)]
 pub struct Sends {
@@ -62,11 +62,7 @@ impl Sends {
         self.left = self.left.saturating_sub(1);
         self.refused = created == Some(false);
         self.unclear |= created.is_none();
-        match created {
-            Some(true) => Some(Put::Landed),
-            Some(false) if !self.unclear => Some(Put::Refused),
-            _ => None,
-        }
+        (created == Some(true)).then_some(Put::Landed)
     }
 
     /// Takes what reading the file of version `version` back `found` (the object, or `None` if it is
@@ -74,16 +70,12 @@ impl Sends {
     pub fn read_back<E>(&self, found: &Result<Option<&[u8]>, E>, ours: &[u8], version: u64) -> Option<Put> {
         match found {
             Ok(Some(found)) if *found == ours => Some(Put::Landed),
+            Ok(_) if !self.unclear => Some(Put::Refused),
             Ok(Some(found)) => Some(Put::Unsure(VersionId::read(version, found))),
             // Refused by a file that is gone by now: the name was used, and may have been before.
             Ok(None) if self.left > 0 && !self.refused => None,
             Ok(None) | Err(_) => Some(Put::Unsure(None)),
         }
-    }
-
-    /// Sends no more: the next answer, or what is read back, is the last.
-    pub fn stop(&mut self) {
-        self.left = 0;
     }
 
     /// How long to wait before the next request, given a `random` number: longer each time, and not
@@ -106,9 +98,21 @@ mod tests {
     }
 
     #[test]
-    fn a_clear_answer_to_the_first_request_settles_it() {
+    fn a_version_that_was_created_has_landed() {
         assert_eq!(Sends::new(1).answered(Some(true)), Some(Put::Landed));
-        assert_eq!(Sends::new(1).answered(Some(false)), Some(Put::Refused));
+    }
+
+    /// The first request was refused. The file there is the writer's if something on the way sent that
+    /// request twice. If it can't be read, nobody knows.
+    #[test]
+    fn a_refusal_is_read_back() {
+        let mut sends = Sends::new(3);
+        assert_eq!(sends.answered(Some(false)), None);
+        assert_eq!(read_back(&sends, Some(OURS)), Some(Put::Landed));
+        for theirs in [Some(&br#"{"table-uuid": "aaaa", "last-updated-ms": 81}"#[..]), Some(b"?"), None] {
+            assert_eq!(read_back(&sends, theirs), Some(Put::Refused));
+        }
+        assert_eq!(sends.read_back(&Err("timeout"), OURS, 8), Some(Put::Unsure(None)));
     }
 
     /// After an unclear answer, "there already" can be about the writer's own file.
