@@ -304,6 +304,20 @@ impl Backend {
     }
 }
 
+/// What the URLs of all objects in the store of `url` start with.
+fn base_of(url: &Url) -> String {
+    let host = url.host_str().unwrap_or_default();
+    match (url.scheme(), url.username()) {
+        // Keep the port for HTTP origins (e.g. http://127.0.0.1:4000).
+        ("http" | "https", _) => url.origin().ascii_serialization(),
+        // `abfss://container@account.dfs.core.windows.net/…`
+        (scheme @ ("az" | "abfs" | "abfss"), container) if !container.is_empty() => {
+            format!("{scheme}://{container}@{host}")
+        }
+        (scheme, _) => format!("{scheme}://{host}"),
+    }
+}
+
 /// The bucket or container of `url`, or its host over HTTP.
 fn bucket_of(url: &Url) -> &str {
     match (url.scheme(), url.username()) {
@@ -360,13 +374,7 @@ impl Storage {
         let conditional_writes = take_option(&mut options, CONDITIONAL_WRITE_CHECK_OPTION)?;
         let read = ReadOptions::take(&mut options)?;
         let cache = cache_config(&mut options, url.scheme())?;
-        let scheme = url.scheme();
-        let authority = url.host_str().unwrap_or_default();
-        let base = match scheme {
-            // Keep the port for HTTP origins (e.g. http://127.0.0.1:4000).
-            "http" | "https" => url.origin().ascii_serialization(),
-            _ => format!("{scheme}://{authority}"),
-        };
+        let (scheme, base) = (url.scheme(), base_of(url));
         if let Some(dir) = local_root {
             std::fs::create_dir_all(&dir)?;
             let store = LocalFileSystem::new_with_prefix(&dir)?;
@@ -1193,7 +1201,7 @@ pub fn warehouse_url(location: &str) -> Result<Url> {
 mod tests {
     use super::*;
     use crate::Lake;
-    use crate::testing::{FaultyStore, Op, opts, schema};
+    use crate::testing::{FaultyStore, Op, T0, answer, batch, opts, schema};
     use std::time::Duration;
 
     /// Larger than `BufWriter`'s buffer, so the file is uploaded in parts.
@@ -1389,6 +1397,32 @@ mod tests {
         assert_eq!(trusted("s3://b", &[local, (CONDITIONAL_WRITE_CHECK_OPTION, "off")]), Ok(true));
         let error = "timelake_conditional_write_check must be on or off, got \"maybe\"";
         assert_eq!(trusted("s3://b", &[(CONDITIONAL_WRITE_CHECK_OPTION, "maybe")]), Err(error.to_string()));
+    }
+
+    /// An Azure URL can name the container before the account. Both are part of every object's URL.
+    #[tokio::test]
+    async fn a_container_can_come_before_the_account() {
+        let wh = "abfss://lake@account.dfs.core.windows.net/wh";
+        for (url, bucket, base) in [
+            (wh, "lake", "abfss://lake@account.dfs.core.windows.net"),
+            ("az://lake/wh", "lake", "az://lake"),
+            ("s3://lake/wh", "lake", "s3://lake"),
+            ("https://example.com:8080/wh", "example.com", "https://example.com:8080"),
+            ("memory:///wh", "", "memory://"),
+        ] {
+            let url = Url::parse(url).unwrap();
+            assert_eq!((bucket_of(&url), base_of(&url).as_str()), (bucket, base));
+        }
+        let azure = Storage::open(&Url::parse(wh).unwrap(), HashMap::new()).unwrap();
+        assert_eq!(azure.path(&format!("{wh}/iot/r/data/a.parquet")).unwrap().as_ref(), "wh/iot/r/data/a.parquet");
+
+        let dir = tempfile::tempdir().unwrap();
+        let local = HashMap::from([(LOCAL_ROOT_OPTION.to_string(), dir.path().to_str().unwrap().to_string())]);
+        let lake = Lake::open(wh, local).unwrap();
+        let table = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+        table.append(&[batch(&[(T0, 1, 1.0), (T0, 2, 2.0)])], crate::AppendOptions::default()).await.unwrap();
+        let answer = answer(&crate::Session::new(lake), "SELECT sum(value) FROM iot.r").await.unwrap();
+        assert!(answer.contains("| 3.0 "), "{answer}");
     }
 
     async fn write_deferred(storage: &Storage, uri: &str, uploads: &Uploads, len: usize) {

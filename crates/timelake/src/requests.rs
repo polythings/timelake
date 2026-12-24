@@ -30,7 +30,7 @@ pub struct RequestStats {
     pub delete: u64,
     /// Requests answered with 429 or 503, which ask for fewer of them. They're counted under their kind too.
     pub throttled: u64,
-    /// Bytes of objects received, as the responses declared them.
+    /// Bytes of objects received, as the responses declared them: one without a `Content-Length` adds 0.
     pub bytes_read: u64,
     /// Bytes of objects sent.
     pub bytes_written: u64,

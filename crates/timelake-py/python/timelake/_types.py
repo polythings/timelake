@@ -86,6 +86,7 @@ class ScanStats(TypedDict):
 
     files: int
     files_pruned: int
+    files_opened: int
     row_groups_pruned_statistics: int
     row_groups_pruned_bloom_filter: int
     row_groups_read: int
