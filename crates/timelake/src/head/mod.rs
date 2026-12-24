@@ -456,12 +456,12 @@ mod tests {
     }
 
     /// A new head has the footers of the one it replaces, also from a process that keeps no metadata: a commit reads the
-    /// footer of its own file, and of one more where they don't all fit.
+    /// footer of its own file, and no other, whether they all fit or not.
     #[tokio::test]
     async fn a_commit_without_a_cache_takes_the_footers_of_the_stored_head() {
         let (commits, bytes) = footers_read_by_commits(1 << 20).await;
         assert_eq!(commits, [(1, true), (1, true)]);
-        assert_eq!(footers_read_by_commits(bytes / 2).await.0, [(2, false), (2, false)]);
+        assert_eq!(footers_read_by_commits(bytes / 2).await.0, [(1, false), (1, false)]);
     }
 
     /// How many footers an append reads from data files, and whether the head has all of them after it, with 0 and 4,096

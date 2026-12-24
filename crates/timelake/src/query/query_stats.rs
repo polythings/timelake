@@ -269,23 +269,24 @@ mod tests {
         }
     }
 
-    /// A sort with a limit rules out files while it runs: here, once it has a value, those with none. They aren't counted
-    /// as opened. Which file comes first is up to the scan, so the value is once in the first day and once in the last.
+    /// A sort with a limit rules out files while it runs: here all others, once it has a null, which comes first. They
+    /// aren't counted as opened. Which file is read first is up to the scan, so the null is once in the first day and once
+    /// in the last.
     #[tokio::test]
     async fn files_ruled_out_while_a_query_runs_are_not_opened() {
         const DAYS: i64 = 8;
         let mut opened = vec![];
-        for with_value in [0, DAYS - 1] {
+        for with_null in [0, DAYS - 1] {
             let (lake, _store) = faulty_lake();
             let mut table = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
             for day in 0..DAYS {
                 let rows = batch(&[(T0 + day * DAY, 1, 1.0)]);
-                let rows = if day == with_value { rows } else { rows.project(&[0, 1]).unwrap() };
+                let rows = if day == with_null { rows.project(&[0, 1]).unwrap() } else { rows };
                 table = table.append(&[rows], no_maintenance()).await.unwrap().0;
             }
             let session = Session::new(lake);
             session.sql("SET datafusion.execution.target_partitions = 1").await.unwrap();
-            let stats = scan(&session, "SELECT * FROM iot.r ORDER BY value DESC NULLS LAST LIMIT 1").await;
+            let stats = scan(&session, "SELECT * FROM iot.r ORDER BY value DESC NULLS FIRST LIMIT 1").await;
             assert_eq!((stats.files, stats.files_pruned), (8, 0));
             opened.push(stats.files_opened);
         }
