@@ -12,9 +12,10 @@ Tables have a version of their own, the **table format**, stored as the table pr
 | --- | --- | --- |
 | 0.1.0 | Timelake 0.1, 0.2 (no property) | Iceberg tables with Timelake’s layout and last-value index |
 | 0.2.0 | Timelake 0.3, 0.4 | The head object, `metadata/timelake-head`: first queries in one round trip |
-| 0.3.0 | Timelake 0.5 and later | An insertion-time column, `_ingest_ts`, that writers fill (`timelake.ingest-time-column`) |
+| 0.3.0 | Timelake 0.5 to 0.7 | An insertion-time column, `_ingest_ts`, that writers fill (`timelake.ingest-time-column`) |
+| 0.3.1 | Timelake 0.8 and later | The Iceberg field ids of the key columns (`timelake.key-field-ids`), which stay the same when another program [renames a column](/docs/settings#key-columns-that-another-program-renamed). Timelake 0.5 to 0.7 read and write such a table, and ignore them. |
 
-Timelake 0.3.0 wrote the format as `2`; it reads as 0.2.0, so those tables need no upgrade. Upgrading a table to 0.3.0 doesn't add `_ingest_ts`: a table's columns are fixed at creation for now, so only tables created by Timelake 0.5 or later have it.
+Timelake 0.3.0 wrote the format as `2`; it reads as 0.2.0, so those tables need no upgrade. Upgrading a table doesn't add `_ingest_ts`: a table's columns are fixed at creation for now, so only tables created by Timelake 0.5 or later have it.
 
 ### What works across versions
 
@@ -42,7 +43,7 @@ report = table.upgrade()
 
 An upgrade brings a table to the current format and layout:
 
-1. Records the table format and keeps every snapshot for 7 days (`--keep-snapshots`).
+1. Records the table format and the field ids of the key columns, and keeps every snapshot for 7 days (`--keep-snapshots`).
 2. Builds the last-value index, if a time-series table has none (written by another engine).
 3. Rewrites unsorted or small files into sorted ones, as `maintain` does (`--no-compact` skips it).
 4. Writes the head object.

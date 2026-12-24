@@ -238,7 +238,7 @@ def test_upgrade_and_rollback(lake: timelake.Lake) -> None:
     version = table.info()["version"]
 
     plan = table.upgrade(dry_run=True)
-    assert plan["steps"][0] == "set table format 0.1.0 → 0.3.0"
+    assert plan["steps"][0] == "set table format 0.1.0 → 0.3.1"
     assert table.info()["version"] == version
     report = table.upgrade()
     assert report["steps"] == plan["steps"]
