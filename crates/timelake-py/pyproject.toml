@@ -29,6 +29,7 @@ cache-keys = [
     { file = "pyproject.toml" },
     { file = "../../Cargo.lock" },
     { file = "../../Cargo.toml" },
+    { file = "../../rust-toolchain.toml" },
     { file = "../*/Cargo.toml" },
     { file = "src/**/*.rs" },
     { file = "../timelake/src/**/*.rs" },

@@ -118,8 +118,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Fixed
 
-- In a checkout, `uv sync` builds the Python package again when only `Cargo.lock` or a `Cargo.toml` changed. Until now, a
-  benchmark or a test could go on with the build from before an update of dependencies.
+- In a checkout, `uv sync` builds the Python package again when only `Cargo.lock`, a `Cargo.toml`, or the version of Rust
+  changed. Until now, a benchmark or a test could go on with the build from before an update of dependencies.
 - `timelake upgrade` on a table without a last-value index, such as one that another engine has written to:
   - Rows that others appended while it read the table weren't in the index, and after a rollback it had rows that the
     table no longer has. `latest()` answered from it until the next reading of each series. The upgrade now adds the
