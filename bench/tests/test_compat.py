@@ -353,7 +353,6 @@ SHOWN = {
     282: ("history-day", "arrow", "kept", shown("release", "rollup files after maintain", ONE, OTHER)),
     51: ("day", "arrow", "dropped-behind", shown("release", "lost, files after append", None, ONE)),
     277: ("day", "arrow", "dropped-unmarked", shown("main", "hidden, check latest", OTHER, ONE)),
-    397: ("day", "arrow", "dropped-unmarked", shown("main's client", "hinted, check latest", OTHER, ONE)),
     400: ("wider", "arrow", "changed", shown("release", "changed, check latest", OTHER, ONE)),
     288: ("added-field", "arrow", "changed", compat.Problem("main", "changed, append", CANT)),
     398: ("wider-value", "arrow", "changed-held", compat.Problem("main", "changed, append:before", CANT)),
