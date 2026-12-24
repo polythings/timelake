@@ -192,17 +192,9 @@ We run the public benchmarks that fit a time-series lake, so results compare wit
 - [#81](https://github.com/polythings/timelake/issues/81) Bench: a mixed read workload with p50/p90/p99 and hits per cache tier
 - [#90](https://github.com/polythings/timelake/issues/90) Submit an official ClickBench entry
 - [#94](https://github.com/polythings/timelake/issues/94) Bench: time moving data out of Tiger Cloud and Snowflake
-- [#132](https://github.com/polythings/timelake/issues/132) Point queries' first run slower than on 2026-10-16 (one-truck-latest 4 → 8 ms)
 - [#137](https://github.com/polythings/timelake/issues/137) Bench: the public benchmarks still to run
 - [#138](https://github.com/polythings/timelake/issues/138) Bench: Iceberg written the way an expert team would
 - [#139](https://github.com/polythings/timelake/issues/139) Bench: one published run per popular object store, and a compatibility matrix in CI
-- [#147](https://github.com/polythings/timelake/issues/147) timebench: run every system default and tuned
-- [#148](https://github.com/polythings/timelake/issues/148) Site: a Default / Tuned switch on benchmark sections
-- [#149](https://github.com/polythings/timelake/issues/149) Bench: default and tuned lake systems (Timelake, Iceberg, S3 Tables, Lance, Parquet)
-- [#150](https://github.com/polythings/timelake/issues/150) Bench: default and tuned TimescaleDB, with its tuned queries
-- [#151](https://github.com/polythings/timelake/issues/151) Bench: default and tuned ClickHouse, with its tuned queries
-- [#152](https://github.com/polythings/timelake/issues/152) Bench: default and tuned QuestDB, with its tuned queries
-- [#153](https://github.com/polythings/timelake/issues/153) Bench: default and tuned InfluxDB 3 Core, with its tuned queries
 
 ## History
 
