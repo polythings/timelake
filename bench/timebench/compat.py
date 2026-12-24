@@ -547,7 +547,7 @@ def possible(kind: Kind, order: str) -> bool:
     return undone and ("alter" not in steps or bool(kind.change.settings))
 
 
-CI = ("cached", "upgraded", "changed-held", "changed-maintained", "changed-back", "kept", "kept-removed")
+CI = ("cached", "upgraded", "changed-held", "changed-refreshed", "changed-back", "kept", "kept-removed")
 """The orders that CI runs with every kind of table: enough for each entry of ``KNOWN`` about this version to show."""
 
 
@@ -828,6 +828,16 @@ KNOWN = (
         release=(0, 7, 0),
     ),
     Known(366, "a missing total counts as 0", "release", "no-total", "changed, check latest", fewer, release=(0, 7, 0)),
+    Known(305, "the other program sets the key back itself", "main", "rekeyed", "changed back, check", anything),
+    Known(
+        290,
+        "an index that 0.7.0 began too late",
+        "main",
+        "no-total",
+        "changed, check latest",
+        fewer,
+        orders="changed-refreshed",
+    ),
     Known(291, "columns go by name", "release", "", "(changed|altered)", anything, says=".", release=(0, 7, 0)),
     Known(282, "late readings replace buckets", "release", "history", "", anything, release=(0, 7, 0)),
     Known(292, "a rollup names columns", "main$", "swapped-rollup", "changed.*(days|rollup)", anything),
