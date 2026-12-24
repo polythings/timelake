@@ -16,11 +16,9 @@
 //!
 //! # What is guaranteed
 //!
-//! This holds while one process writes to the table. **With other writers it doesn't yet:** a
-//! process that held the table while others committed can lose its next append and still report it
-//! as committed ([#256](https://github.com/polythings/timelake/issues/256)). Every process that
-//! commits counts: another pipeline, maintenance from the command line or a scheduled job, a rollup
-//! refresh, and any other program that writes to the table.
+//! Other processes can commit to the table too: another pipeline, maintenance from the command line or
+//! a scheduled job, a rollup refresh. None of them may use Timelake 0.7.0 or older, which can delete
+//! what others wrote ([#256](https://github.com/polythings/timelake/issues/256)).
 //!
 //! - **An acknowledged batch is not lost.** [`Receipt::committed`] returns once the batch's rows are
 //!   committed to the table and its rejected records to the dead-letter table.

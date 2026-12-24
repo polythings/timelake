@@ -158,10 +158,25 @@ impl ColumnHistory {
         Contract { keys_renamed: renamed || now.write_order() != contract.write_order(), ..now }
     }
 
+    /// The first sort order, if it can be that of a key with `columns` columns: Timelake creates a
+    /// table sorted by its series key and time, and partitioned by that time.
+    fn first_order(&self, columns: usize) -> Option<&Vec<i32>> {
+        let first = self.sort_orders.iter().find(|ids| !ids.is_empty())?;
+        Some(first).filter(|ids| ids.len() == columns && ids.last().copied() == self.partition_time)
+    }
+
     /// The field ids of the key columns, all of them still in the table: the ones that Timelake
     /// stored, or else those that the metadata has.
     fn key_ids(&self, contract: &Contract) -> StdResult<KeyIds, String> {
         let ids = contract.key_ids.clone().map_or_else(|| self.find_key_ids(contract), Ok)?;
+        let key: Vec<i32> = ids.series_key.iter().copied().chain([ids.time_column]).collect();
+        if let Some(first) = self.first_order(key.len()).filter(|first| **first != key) {
+            return Err(format!(
+                "{} has the columns with the field ids {key:?}, but the table was created with the key {first:?}. If \
+                 another program changed this property, remove it with that program",
+                property::KEY_FIELD_IDS,
+            ));
+        }
         for setting in settings(contract, &ids) {
             let dropped = setting.ids.iter().enumerate().find(|(_, id)| self.name_now(**id).is_none());
             if let Some((i, id)) = dropped {
@@ -171,15 +186,12 @@ impl ColumnHistory {
         Ok(ids)
     }
 
-    /// Timelake creates a table sorted by its series key and time, and partitioned by that time. So
-    /// the first sort order has the field ids of the key. Without one like that, the names count, in
-    /// the oldest schema that has them, if none before it is missing.
+    /// Without stored field ids, the first sort order has them. Without one like that, the names
+    /// count, in the oldest schema that has them, if none before it is missing.
     fn find_key_ids(&self, contract: &Contract) -> StdResult<KeyIds, String> {
         let names = contract.sort_columns();
-        let first_order = self.sort_orders.iter().find(|ids| !ids.is_empty());
-        let is_key = |ids: &&Vec<i32>| ids.len() == names.len() && ids.last().copied() == self.partition_time;
         let named = || self.oldest_first().into_iter().find_map(|s| s.ids(&names)).filter(|_| self.is_complete());
-        let ids = first_order.filter(is_key).cloned().or_else(named);
+        let ids = self.first_order(names.len()).cloned().or_else(named);
         let Some((time, series_key)) = ids.as_ref().and_then(|ids| ids.split_last()) else {
             return Err(format!(
                 "can't tell which columns {} and {} mean ({}): the table's first sort order isn't that of a Timelake \
@@ -205,8 +217,8 @@ impl ColumnHistory {
         // name isn't, the name may have been another column's when the table was created.
         if !self.is_complete() && !column.required {
             return Err(format!(
-                "{key} names {name:?}, but the table's first schema is gone from its metadata, and the column with that \
-                 name can have nulls, so it may be another one. {OTHER_INGEST_TIME}"
+                "{key} names {name:?}, but the table's first schema is gone from its metadata, and the column with \
+                 that name can have nulls, so it may be another one. {OTHER_INGEST_TIME}"
             ));
         }
         Ok(column.id)
@@ -303,7 +315,7 @@ fn dropped_column(key: &str, name: Option<&String>, id: i32) -> String {
     } else {
         "Without it, Timelake can't tell the table's series and their rows apart: copy the rows into a new table"
     };
-    let name = name.map(|n| format!(" {n:?}")).unwrap_or_default();
+    let name = name.map_or_default(|n| format!(" {n:?}"));
     format!("{key} names the column{name} (field id {id}), which another program has dropped. {what_now}")
 }
 
@@ -413,9 +425,12 @@ mod tests {
         assert!(names(&h).unwrap_err().contains("timelake alter TABLE --set series-key=slot"));
         let c = h.resolve(&with_ids("device")).unwrap();
         assert_eq!((c.series_key, c.key_ids.as_ref(), c.keys_renamed), (vec!["slot".to_string()], Some(&ids), true));
-        // Whatever the sort orders are.
-        h.sort_orders = vec![vec![3, 1]];
+        // With a first sort order that isn't a key's, too, but not against one that is.
+        h.sort_orders = vec![vec![3]];
         assert_eq!(h.resolve(&with_ids("device")).unwrap().series_key, ["slot"]);
+        h.sort_orders = vec![vec![3, 1]];
+        let why = h.resolve(&with_ids("device")).unwrap_err();
+        assert!(why.contains("[2, 1], but the table was created with the key [3, 1]"), "{why}");
 
         // Another program changed or removed a setting.
         let h = history(&CREATED);
@@ -436,7 +451,7 @@ mod tests {
         let settle = |old: &Contract, key: &str, time: &str, ingest: Option<&str>| {
             let new = Contract {
                 series_key: key.split(',').filter(|s| !s.is_empty()).map(str::to_string).collect(),
-                time_column: Some(time.into()).filter(|_| !time.is_empty()),
+                time_column: (!time.is_empty()).then(|| time.into()),
                 ingest_time_column: ingest.map(str::to_string),
                 ..old.clone()
             };

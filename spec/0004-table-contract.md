@@ -64,7 +64,7 @@ and the insertion-time column are resolved once, when a table version is loaded 
 everything else uses the names the columns have now. A swap of two names would otherwise make different readings
 duplicates, and an append would lose one of them (#295).
 
-The first of these that is there decides, and nothing is inferred from the others:
+The first of these that is there decides. Stored field ids that aren't those of such a first sort order are an error:
 
 1. The property `timelake.key-field-ids`, as JSON: `{"series-key":[2],"time-column":1,"ingest-time-column":5}`. It is
    written when a table is created, by `upgrade`, and when `set_properties` changes one of the three settings.
@@ -91,8 +91,8 @@ first schema's id again, and once the one in between is removed, nothing says th
 are then read by name, until scans go by field id (#291).
 
 Timelake 0.7.0 and older go by the names. On a table whose key columns were swapped, their appends and compaction remove
-readings that aren't duplicates, also those that a newer version wrote. Nothing stops them: the table's format version
-stays the same ([spec 8](0008-format-versions.md)).
+readings that aren't duplicates, also those that a newer version wrote. Nothing stops them: a patch of the format
+version lets them read and write ([spec 8](0008-format-versions.md)).
 
 **Not done yet:** data files are read by column name (#291). Until that is solved, queries that read files of a table
 with a renamed key column stop with an error, and compaction skips the table. The browser reader still takes the names

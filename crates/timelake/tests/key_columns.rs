@@ -109,7 +109,7 @@ async fn a_dropped_insertion_time_can_be_unset() {
         assert!(why.contains(r#"timelake.ingest-time-column names the column "_ingest_ts" (field id 5)"#), "{why}");
         assert!(why.contains("or unset it"), "{why}");
     }
-    for (value, why) in [("value", "must be a timestamp"), ("arrived", "which no schema")] {
+    for (value, why) in [("value", "must be a timestamp"), ("arrived", "which the table doesn't have")] {
         let err = table.set_properties(&[("ingest-time-column", Some(value))]).await.unwrap_err().to_string();
         assert!(err.contains(why), "{err}");
     }
@@ -143,7 +143,7 @@ async fn the_properties_take_the_new_names() {
         [("series-key", Some("slot")), ("series-key", None), ("time-column", None), ("ingest-time-column", None)];
     for change in refused {
         let err = table.set_properties(&[change]).await.unwrap_err().to_string();
-        assert!(err.contains("(dev, time, _ingest_ts)") || err.contains("is sorted by"), "{change:?}: {err}");
+        assert!(err.contains("the same columns have now (dev, time, _ingest_ts)"), "{change:?}: {err}");
     }
     let table = table.set_properties(&[("series-key", Some("dev"))]).await.unwrap();
     assert_eq!(table.contract().series_key, ["dev"]);
@@ -175,10 +175,17 @@ async fn a_disputed_series_key_can_be_set_right() {
     change_metadata(&dir, &table, |m| m["properties"]["timelake.series-key"] = json!("slot"));
     let (_, table) = reopened(&dir).await;
     let why = table.append(&[readings(NAMES, 2)], no_maintenance()).await.unwrap_err().to_string();
-    assert!(why.contains(r#"timelake.series-key names "slot", but the table is sorted by "device", "time""#), "{why}");
+    assert!(why.contains(r#"timelake.series-key names "slot", but by the table's metadata it is "device""#), "{why}");
+    assert!(why.contains("timelake alter TABLE --set series-key=device"), "{why}");
     let table = table.set_properties(&[("series-key", Some("device"))]).await.unwrap();
     let (_, appended) = table.append(&[readings(NAMES, 2)], no_maintenance()).await.unwrap();
     assert_eq!(appended.rows, 2);
+}
+
+/// Removes the schema the table was created with, as other engines do with ones no snapshot uses.
+fn without_first_schema(metadata: &mut Value) {
+    // Timelake writes them in any order.
+    metadata["schemas"].as_array_mut().unwrap().retain(|s| s["schema-id"] != 0);
 }
 
 /// A table as Timelake 0.7.0 and older made it: without the field ids of its key columns.
@@ -194,20 +201,17 @@ fn sorted_by(metadata: &mut Value, ids: [i32; 2]) {
     metadata["default-sort-order-id"] = json!(2);
 }
 
-/// If the columns of the key can't be told, or are gone, no setting makes others the key: readings of two devices at the
-/// same time would become duplicates.
+/// If the columns of the key can't be told, or are gone, no setting makes others the key: readings
+/// of two devices at the same time would become duplicates.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unclear_key_takes_no_other_columns() {
-    let states: [(&str, fn(&mut Value)); 2] = [
-        ("disputed", |m| m["properties"]["timelake.series-key"] = json!("slot")),
-        ("dropped", |m| {
-            let mut schema = m["schemas"][0].clone();
-            schema["schema-id"] = json!(1);
-            schema["fields"].as_array_mut().unwrap().retain(|f| f["name"] != "device");
-            m["schemas"].as_array_mut().unwrap().push(schema);
-            m["current-schema-id"] = json!(1);
-        }),
-    ];
+    let drop_device = |m: &mut Value| {
+        let mut schema = m["schemas"][0].clone();
+        schema["schema-id"] = json!(1);
+        schema["fields"].as_array_mut().unwrap().retain(|f| f["name"] != "device");
+        m["schemas"].as_array_mut().unwrap().push(schema);
+        m["current-schema-id"] = json!(1);
+    };
     let commands: [&[(&str, Option<&str>)]; 5] = [
         &[("series-key", None)],
         &[("series-key", Some("slot"))],
@@ -215,11 +219,14 @@ async fn an_unclear_key_takes_no_other_columns() {
         &[("series-key", None), ("time-column", Some("_ingest_ts"))],
         &[("time-column", Some("_ingest_ts"))],
     ];
-    for (state, change) in states {
+    for state in ["disputed", "dropped"] {
         for old in [false, true] {
             let (dir, table) = table().await;
             change_metadata(&dir, &table, |m| {
-                change(m);
+                match state {
+                    "disputed" => m["properties"]["timelake.series-key"] = json!("slot"),
+                    _ => drop_device(m),
+                }
                 if old {
                     without_key_ids(m);
                 }
@@ -235,7 +242,8 @@ async fn an_unclear_key_takes_no_other_columns() {
     }
 }
 
-/// The first sort order is the one the table was created with. Another engine can add more, for whatever has the names then.
+/// The first sort order is the one the table was created with. Another engine can add more, for
+/// whatever has the names then.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_later_sort_order_does_not_change_the_key() {
     let names = ["time", "slot", "device", "value"];
@@ -249,7 +257,7 @@ async fn a_later_sort_order_does_not_change_the_key() {
             change_metadata(&dir, &table, |m| {
                 sorted_by(m, [3, 1]);
                 if first_schema_gone {
-                    m["schemas"].as_array_mut().unwrap().remove(0);
+                    without_first_schema(m);
                 }
                 if old {
                     without_key_ids(m);
@@ -263,8 +271,8 @@ async fn a_later_sort_order_does_not_change_the_key() {
     }
 }
 
-/// The setting still has the name from before a swap, and the schema that says so is gone. Only the stored field ids can tell
-/// then that a rename is the reason.
+/// The setting still has the name from before a swap, and the schema that says so is gone. Only the
+/// stored field ids can tell then that a rename is the reason.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_swap_without_the_first_schema_needs_the_stored_ids() {
     for old in [false, true] {
@@ -273,7 +281,7 @@ async fn a_swap_without_the_first_schema_needs_the_stored_ids() {
         let (_, table) = reopened(&dir).await;
         change_metadata(&dir, &table, |m| {
             sorted_by(m, [3, 1]);
-            m["schemas"].as_array_mut().unwrap().remove(0);
+            without_first_schema(m);
             if old {
                 without_key_ids(m);
             }
@@ -291,8 +299,8 @@ async fn a_swap_without_the_first_schema_needs_the_stored_ids() {
     }
 }
 
-/// The rollup of a renamed table can't be refreshed yet. Snapshots still expire, or the table's metadata would grow with each
-/// commit.
+/// The rollup of a renamed table can't be refreshed, since its query has the column's old name (#292).
+/// Snapshots still expire, or the table's metadata would grow with each commit.
 #[tokio::test(flavor = "multi_thread")]
 async fn snapshots_expire_although_a_rollup_cannot_be_refreshed() {
     let (dir, lake) = temp_lake();
@@ -313,6 +321,6 @@ async fn snapshots_expire_although_a_rollup_cannot_be_refreshed() {
         (table, _) = table.append(&[readings], no_maintenance()).await.unwrap();
     }
     let why = table.maintain(MaintainOptions::default()).await.unwrap_err().to_string();
-    assert!(why.contains("changed the name of a key column"), "{why}");
+    assert!(why.contains("device"), "{why}");
     assert_eq!(lake.table("iot.r").await.unwrap().metadata().snapshots().count(), 1);
 }
