@@ -30,7 +30,7 @@ use timelake_format::head::content::{Contents, HeadBuilder, footer_order};
 pub use timelake_format::head::{ArrowCodec, HeadCodec, HeadDoc, JsonCodec};
 use timelake_format::head::{Header, MAX_HEADER};
 use timelake_format::layout::head_uri;
-use timelake_format::rows::align_batch;
+use timelake_format::lvi::fit;
 
 /// Attempts to replace a head that other writers keep changing; they write newer ones anyway.
 const WRITE_ATTEMPTS: usize = 5;
@@ -120,7 +120,7 @@ fn decode(lake: &Lake, name: &TableName, location: &str, bytes: &[u8]) -> Result
     let table = Table::new(lake.clone(), name.clone(), location.to_string(), head.version, metadata)?;
     let files = head.files.iter().map(|e| LiveEntry::from_shared(e, table.metadata())).collect::<Result<Vec<_>>>()?;
     if let (Some(uri), Some(index)) = (table.last_value_index(), &head.last_values) {
-        lake.caches().last_value_indexes.insert(uri, align_batch(index, &table.schema())?);
+        lake.caches().last_value_indexes.insert(uri, fit(index, &table.schema())?);
     }
     for (path, footer) in head.footers {
         lake.caches().footers.insert(path, Bytes::from(footer));

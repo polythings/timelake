@@ -220,7 +220,8 @@ pub struct Contents {
     pub metadata_json: String,
     /// The live data files, bounds in Iceberg's single-value encoding.
     pub files: Vec<Entry>,
-    /// The last-value index, if it was inline, as the head stores it (align it to the schema).
+    /// The last-value index, if it was inline, as the head stores it: its columns may be older than the
+    /// metadata's, so take it through [`lvi::fit`](crate::lvi::fit).
     pub last_values: Option<RecordBatch>,
     /// Footers of data files, by path.
     pub footers: Vec<(String, Vec<u8>)>,
