@@ -304,13 +304,14 @@ pub fn snapshot_summary<S: BuildHasher, T: BuildHasher>(
     removed: FileTotals,
 ) -> HashMap<String, String> {
     let mut out: HashMap<String, String> = props.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    let by_field_id_after = base.as_ref().map_or(0, BaseSnapshot::by_field_id_after);
     let base_summary = base.map(|base| base.summary);
     for key in [summary::ROLLUP_SOURCE_SNAPSHOT, summary::ROLLUP_SOURCE_SEQUENCE, summary::ROLLUP_FIELD_IDS] {
         if let (false, Some(v)) = (out.contains_key(key), base_summary.and_then(|base| base.get(key))) {
             out.insert(key.into(), v.clone());
         }
     }
-    out.insert(summary::BY_FIELD_ID_AFTER.into(), base.map_or(0, |base| base.by_field_id_after()).to_string());
+    out.insert(summary::BY_FIELD_ID_AFTER.into(), by_field_id_after.to_string());
     if let Some(location) = index {
         out.insert(summary::LAST_VALUE_INDEX.into(), location.to_string());
     }
