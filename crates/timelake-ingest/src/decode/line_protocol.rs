@@ -85,9 +85,8 @@ impl At {
         match (self, c) {
             (Self::Text, '"') => Self::Value,
             (Self::Text, _) | (Self::ValueStart, '"') => Self::Text,
-            (_, ',') => Self::Name,
             (Self::Name, '=') => Self::ValueStart,
-            (Self::Name, _) => Self::Name,
+            (Self::Name, _) | (_, ',') => Self::Name,
             _ => Self::Value,
         }
     }
