@@ -145,10 +145,7 @@ impl Kind {
             Self::TableName => parses::<TableName>(s),
             Self::TableNames => list(s, parses::<TableName>, "must name a table"),
             Self::Boolean => bool::parse_setting(s).map(drop),
-            Self::Count | Self::Bytes | Self::EpochMillis => s
-                .parse::<u64>()
-                .map(drop)
-                .map_err(|_| FormatError::new(format!("must be a non-negative integer, got {s:?}"))),
+            Self::Count | Self::Bytes | Self::EpochMillis => u64::parse_setting(s).map(drop),
             Self::PositiveCount | Self::PositiveBytes => match s.parse::<u64>() {
                 Ok(n) if n > 0 => Ok(()),
                 _ => Err(FormatError::new(format!("must be a positive integer, got {s:?}"))),
@@ -487,6 +484,49 @@ pub static SETTINGS: &[Setting] = &[
                       storage by default), the key lists of a join's runtime filter.",
     },
     Setting {
+        name: "memory-limit",
+        kind: Kind::Bytes,
+        default: DefaultValue::Value("0"),
+        levels: &[Level::Session],
+        since: "0.8.0",
+        description: "The most memory the session's queries may use together for sorts, aggregations, and joins; 0 \
+                      is no limit. A query that needs more writes to temporary files (`spill-to-disk`), and fails \
+                      where it can't. Leaves out the block and metadata caches, which have limits of their own, the \
+                      batches a scan is decoding, and the rows that a window function holds. A limit under 16 MiB per \
+                      core also lowers the number of partitions a query runs in.",
+    },
+    Setting {
+        name: "spill-to-disk",
+        kind: Kind::Boolean,
+        default: DefaultValue::Value("true"),
+        levels: &[Level::Session],
+        since: "0.8.0",
+        description: "Queries at the `memory-limit` write sorts and aggregations to the system's temporary directory \
+                      (`TMPDIR`), slower than memory. With `false`, or where there is no disk, they fail instead. Has \
+                      no effect without a memory limit.",
+    },
+    Setting {
+        name: "query-timeout",
+        kind: Kind::DurationOrOff,
+        default: DefaultValue::Value("off"),
+        levels: &[Level::Session],
+        since: "0.8.0",
+        description: "A query that runs longer, its planning included, ends with an error, and its requests are \
+                      cancelled.",
+    },
+    Setting {
+        name: "max-time-buckets",
+        kind: Kind::Count,
+        default: DefaultValue::Value("0"),
+        levels: &[Level::Session],
+        since: "0.8.0",
+        description: "A query that groups by more buckets of the time column than this (`time_bucket(INTERVAL '1 \
+                      second', time)` over a year is 31 million) fails before it reads any data, and so does \
+                      `time_buckets` for more. Counted from the time range the filters and the files leave, and at \
+                      most one per row; the series in each bucket aren't counted. 0 is no cap, except that `time_buckets` \
+                      makes at most 10 million.",
+    },
+    Setting {
         name: "target-file-size-bytes",
         kind: Kind::PositiveBytes,
         default: DefaultValue::Value("268435456"),
@@ -790,10 +830,14 @@ mod tests {
             property::VERSION_CHECK_INTERVAL,
             property::DATA_PAGE_ROWS,
             property::FLOAT_ENCODING,
+            property::MEMORY_LIMIT,
+            property::SPILL_TO_DISK,
+            property::QUERY_TIMEOUT,
+            property::MAX_TIME_BUCKETS,
         ] {
             assert_eq!(find(key).map(Setting::property).as_deref(), Some(key));
         }
-        assert_eq!(SETTINGS.len(), 40, "a new setting needs a property constant and an entry above");
+        assert_eq!(SETTINGS.len(), 44, "a new setting needs a property constant and an entry above");
     }
 
     /// A stated default is what the contract uses when the property is unset.

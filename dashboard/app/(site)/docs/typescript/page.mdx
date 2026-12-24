@@ -47,7 +47,7 @@ The client asks for some objects that may not exist: the head, the version hint,
 | `new Lake(url, { fetch?, concurrency?, cacheMs?, rewriteUrl? })` | A warehouse handle. `concurrency` caps parallel requests (default 16). `cacheMs` is how long a loaded table version is reused before checking for a newer one, in ms; without it, each table's [`version-check-interval`](/docs/settings) setting decides (1 s unless the table sets it), as for the engine. `rewriteUrl` maps object URLs when a warehouse has moved. |
 | `lake.tables()` | `string[]` of `namespace.table`. |
 | `lake.table(name, schema?)` | A table handle. `name` is `namespace.table`, or `table` in the namespace `default`; both parts use `[A-Za-z0-9_-]`, as in the engine. Rows are typed and validated with the Zod schema if one is given; otherwise they are `Record<string, unknown>`. |
-| `table.latest({ series?, columns? })` | The newest row of each series, read from the last-value index in a single request. Tables without the index (written by another Iceberg writer) are scanned instead. |
+| `table.latest({ series?, columns? })` | The newest row of each series, read from the last-value index in a single request. Tables without the index (written by another Iceberg writer) are scanned instead, and so are tables in which another program gave the name of one column to another, since an older version of Timelake may have left series out of the index or put values into the wrong column. |
 | `table.range({ series?, from?, to?, columns?, limit?, order? })` | Rows in `[from, to)`, ordered by time. `columns` narrows the result type to those columns. |
 | `table.bucket({ series?, from?, to?, every, agg, by? })` | One row per bucket (and per `by` value): `bucket: Date` plus `<column>_<op>` for each aggregate (`count`, `sum`, `avg`, `min`, `max`, `first`, `last`); `"*": ["count"]` gives `count`. |
 | `table.info()` | Contract (`timeColumn`, `seriesKey`, `chunk`, `dedup`, `ingestTimeColumn`, `retention`), schema, snapshots (the newest 50 of `snapshotCount`), and live files of the current version. |
@@ -105,7 +105,7 @@ export default {
 
 1. Read the table's head object (`metadata/timelake-head`) and `version-hint.text` at the same time. The head holds the metadata, the files, and usually the last-value index and file footers, so a `latest` query needs no further request. A HEAD request for the next version runs alongside the query; if one exists, the result is dropped and the query reruns on the newest version. Tables without a head are read through the metadata, the manifest list, and the manifests. A loaded version is reused for `cacheMs`, or the table's `version-check-interval` without it. After that, HEAD requests for the loaded version and the next one check for a newer version: maintenance deletes the oldest metadata files, so a missing loaded version also means a newer one exists.
 
-   To find the newest version, the client asks for versions after the one it knows, doubling the step until a version is missing, then halving it, so a handle many commits behind needs a few requests, not one per commit. If the metadata it would start from was deleted, it starts again from the head and the version hint.
+   To find the newest version, the client asks for versions after the one it knows, doubling the step until a version is missing, then halving it, so a handle many commits behind needs a few requests, not one per commit. If the metadata it would start from was deleted, or the table was [dropped](/docs/architecture#dropping-a-table), it starts again from the head and the version hint: they name the versions of a table created again.
 2. Prune data files on their Iceberg column bounds (time range, series key).
 3. For each remaining file, take the Parquet footer from the head or fetch it, then fetch only the row groups and columns the query needs.
 4. Decode, filter, and sort or aggregate in WebAssembly, and return JSON rows (validated with Zod if given).
@@ -114,6 +114,6 @@ export default {
 
 - Writes are appends to existing tables (see [Writing](#writing)); creating tables and schema changes go through the CLI, the Python package, or the Rust library.
 - It answers time-series query shapes, not arbitrary SQL. For SQL, use the engine (CLI, Python) or plain DuckDB.
-- The WASM module is embedded as base64, about 8 MB of JavaScript (about 2 MB gzipped). That is fine on servers; in browsers, load it lazily.
+- The WASM module is embedded as base64, about 11 MB of JavaScript (about 3.3 MB gzipped). That is fine on servers; in browsers, load it lazily.
 - Pruning works at the row-group level. Tables meant for web reads should use smaller row groups (the demo uses `timelake.row-group-rows=65536`).
 - Tables with delete files (row-level deletes another engine such as Spark or Trino wrote) are refused, for reads and writes: the client doesn't apply them, and the rows they delete would come back.

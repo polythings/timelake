@@ -5,6 +5,7 @@
  * One Parquet file, read through the byte ranges the host fetches.
  */
 export class ParquetFile {
+    private constructor();
     free(): void;
     [Symbol.dispose](): void;
     /**
@@ -15,10 +16,6 @@ export class ParquetFile {
      * Bytes needed from the end of the file for the footer, given at least its last 8 bytes.
      */
     static footerLength(tail: Uint8Array): number;
-    /**
-     * `tail` must contain the whole footer (the last `footerLength` bytes or more).
-     */
-    constructor(size: number, tail: Uint8Array);
     /**
      * Selects row groups and columns for `query`; returns the byte ranges to fetch,
      * `[[start, end), …]`.
@@ -75,17 +72,20 @@ export class Table {
     info(): any;
     constructor(metadata_json: string);
     /**
-     * Opens a data file from the footer the head carried; undefined if it didn't carry one.
+     * Opens the data file or last-value index at `path`, of `size` bytes, from its `tail`: the last
+     * `ParquetFile.footerLength` bytes or more. Without a `tail`, from the footer the head carried;
+     * undefined if it didn't carry one.
      */
-    openFile(path: string, size: number): ParquetFile | undefined;
+    openFile(path: string, size: number, tail?: Uint8Array | null): ParquetFile | undefined;
     /**
      * Data files that may contain rows matching `query`, in the same shape as `files()`. Throws
-     * for a query naming a column the table doesn't have.
+     * for a query naming a column the table doesn't have, and if the key columns can't be told.
      */
     planFiles(query: any): any;
     /**
      * Runs `query` on the last-value index the head carried; returns the result as a JSON array
-     * string, or undefined when the index wasn't in the head.
+     * string, or undefined when the index wasn't in the head. Throws for a column that the table
+     * doesn't have, also if the index wasn't in the head: a filter on it would match nothing.
      */
     queryLastValues(query: any): string | undefined;
     /**
@@ -154,6 +154,12 @@ export function heapPeakBytes(): number;
 export function hintUri(location: string): string;
 
 /**
+ * Whether `metadata`, the content of a metadata file, is the marker of a table that was dropped, and
+ * not a version of a table.
+ */
+export function isDropped(metadata: string): boolean;
+
+/**
  * Bytes of WebAssembly memory the module has grown to. It never shrinks, so this is the peak of
  * everything the reader and writer did so far (what counts against a Worker's memory limit, with
  * the JavaScript heap).
@@ -208,12 +214,12 @@ export interface InitOutput {
     readonly headUri: (a: number, b: number) => [number, number];
     readonly heapPeakBytes: () => number;
     readonly hintUri: (a: number, b: number) => [number, number];
+    readonly isDropped: (a: number, b: number) => number;
     readonly memoryBytes: () => number;
     readonly metadataUri: (a: number, b: number, c: number) => [number, number, number, number];
     readonly metadataVersion: (a: number, b: number) => [number, number];
     readonly parquetfile_addRange: (a: number, b: number, c: number, d: number) => [number, number];
     readonly parquetfile_footerLength: (a: number, b: number) => [number, number, number];
-    readonly parquetfile_new: (a: number, b: number, c: number) => [number, number, number];
     readonly parquetfile_plan: (a: number, b: any) => [number, number, number];
     readonly parseDuration: (a: number, b: number) => [number, number, number];
     readonly parseTableName: (a: number, b: number) => [number, number, number];
@@ -229,7 +235,7 @@ export interface InitOutput {
     readonly table_lastValueIndex: (a: number) => [number, number];
     readonly table_manifestList: (a: number) => [number, number];
     readonly table_new: (a: number, b: number) => [number, number, number];
-    readonly table_openFile: (a: number, b: number, c: number, d: number) => [number, number, number];
+    readonly table_openFile: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number];
     readonly table_planFiles: (a: number, b: any) => [number, number, number];
     readonly table_queryLastValues: (a: number, b: any) => [number, number, number, number];
     readonly table_version: (a: number) => [number, number];
