@@ -252,8 +252,9 @@ impl Attempt {
             self.report.more_to_compact = true;
             return Ok((None, true));
         }
-        let (merged, unmatched) =
-            merge_groups(host, base.clone(), plan.groups, &mut self.partitions, &mut self.report).await?;
+        // On the heap: the futures of all callers would have its size.
+        let merge = Box::pin(merge_groups(host, base.clone(), plan.groups, &mut self.partitions, &mut self.report));
+        let (merged, unmatched) = merge.await?;
         self.report.partitions_compacted = self.partitions.len();
         let matched = unmatched.is_empty();
         self.report.files_unmatched.extend(unmatched);
