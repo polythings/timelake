@@ -24,10 +24,13 @@ use timelake::arrow::datatypes::{
 };
 use timelake::arrow::error::ArrowError;
 
-use super::line_protocol;
+use super::line_protocol::{self, Part};
 use super::number::scaled;
 use crate::config::{EpochUnit, UnknownFields};
 use crate::memory::row_width;
+
+/// The field that line protocol's measurement is.
+const MEASUREMENT: &str = "measurement";
 
 /// Longest piece of a value quoted in a reason; the dead letter has the whole record.
 const QUOTED: usize = 80;
@@ -188,15 +191,27 @@ impl Layout {
         fields.finish()
     }
 
-    /// The same for a line of line protocol. `now` (µs) is the time of a line without one.
-    pub(crate) fn line<'a>(&self, line: &'a [u8], unit: EpochUnit, now: i64) -> Result<Vec<Value<'a>>, String> {
-        let mut fields = Fields::new(self);
-        let measurement = line_protocol::fields(line, unit, now, |name, value| fields.set(&name, || Ok(value)))?;
-        // Every line has one, and few tables a column for it.
-        if self.fields.contains_key("measurement") {
-            fields.set("measurement", || Ok(Value::Text(measurement)));
+    /// The same for a line of line protocol. `now` (µs) is the time of a line without one. `None` if no
+    /// field of the line has a column: a row of its tags and time alone would replace the row that has
+    /// the values, in a table that keeps one row for each series key and time.
+    pub(crate) fn line<'a>(&self, line: &'a [u8], unit: EpochUnit, now: i64) -> Result<Option<Vec<Value<'a>>>, String> {
+        let (mut fields, mut stored) = (Fields::new(self), false);
+        let measurement = line_protocol::fields(line, unit, now, |part, name, value| {
+            stored |= part == Part::Field && self.fields.contains_key(name.as_ref());
+            fields.set(&name, || Ok(value));
+        })?;
+        // Two measurements can have the same tags, time, and field names, so leaving it out is up to
+        // `unknown_fields` too.
+        if self.unknown_fields == UnknownFields::Reject && !self.fields.contains_key(MEASUREMENT) {
+            fields.wrong.get_or_insert_with(|| {
+                format!(
+                    "the measurement {:?} has no column: the table has none named {MEASUREMENT:?}",
+                    quoted(&measurement)
+                )
+            });
         }
-        fields.finish()
+        fields.set(MEASUREMENT, || Ok(Value::Text(measurement)));
+        Ok(Some(fields.finish()?).filter(|_| stored))
     }
 
     /// Column `c`'s default in each of `rows` rows, if it has one.
@@ -316,6 +331,10 @@ impl Values {
     }
 
     fn push(&mut self, data_type: &DataType, value: &Value<'_>, unit: Option<EpochUnit>) -> Result<(), String> {
+        if matches!(value, Value::Time(..)) && !matches!(data_type, DataType::Timestamp(..)) {
+            // As a number it would lose its unit, which can be another one in the next request.
+            return Err("is a time, and the column isn't a timestamp".into());
+        }
         match self {
             Self::Bool(b) => b.append_value(boolean(value)?),
             Self::Int(b) if *data_type == DataType::Date32 => b.append_value(date(value)?),
@@ -330,7 +349,7 @@ impl Values {
             Self::Double(b) => b.append_value(float(value)?),
             Self::Decimal(b) => b.append_value(decimal(value, data_type)?),
             Self::Text(b) => b.append_value(match value {
-                Value::Text(s) | Value::Number(s) | Value::Time(s, _) => s.as_ref(),
+                Value::Text(s) | Value::Number(s) => s.as_ref(),
                 Value::Bool(v) => {
                     if *v {
                         "true"
@@ -339,7 +358,7 @@ impl Values {
                     }
                 }
                 Value::Nested(s) => s,
-                Value::Null => return Err("has no text".into()),
+                Value::Null | Value::Time(..) => return Err("has no text".into()),
             }),
             Self::Binary(b) => b.append_value(binary(value)?),
             Self::Uuid(b) => b.append_value(uuid(value)?).map_err(|e| format!("can't be stored: {e}"))?,
@@ -388,7 +407,7 @@ fn boolean(value: &Value<'_>) -> Result<bool, String> {
 /// The text of a number, or of text that holds one.
 fn number<'v>(value: &'v Value<'_>) -> Result<&'v str, String> {
     match value {
-        Value::Number(s) | Value::Text(s) | Value::Time(s, _) => Ok(s),
+        Value::Number(s) | Value::Text(s) => Ok(s),
         _ => Err("isn't a number".into()),
     }
 }

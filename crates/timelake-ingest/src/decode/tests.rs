@@ -307,27 +307,46 @@ fn line_protocol_becomes_rows() {
     let lines = "weather,device=a value=1.5,count=2i 1767225600000\nweather,device=b value=2\nweather value=high 5\n\
                  # a comment\nweather,site=x value=1 5";
     let payload = Payload::LineProtocol { lines: lines.into(), unit: EpochUnit::Millis };
-    let d = decoder("{time_unit: s}");
+    let d = decoder(&format!("{{time_unit: s, schema: '{SCHEMA}, measurement:string'}}"));
     let out = d.decode(&payload, 1_767_225_601_000_000, &mut Budget::new(LIMIT)).unwrap();
     let times = out.rows[0].column(0).as_primitive::<TimestampMicrosecondType>().values().to_vec();
     assert_eq!(times, [1_767_225_600_000_000, 1_767_225_601_000_000]);
     assert_eq!(out.rows[0].column(3).as_primitive::<Int32Type>().iter().collect::<Vec<_>>(), [Some(2), None]);
+    assert_eq!(out.rows[0].column(4).as_string::<i32>().iter().collect::<Vec<_>>(), [Some("weather"); 2]);
     assert_eq!(out.records, [0, 1]);
     let found: Vec<_> = out.rejected.iter().map(|r| (r.record.unwrap(), &r.payload[..])).collect();
     assert_eq!(found, [(2, &b"weather value=high 5"[..]), (4, &b"weather,site=x value=1 5"[..])]);
     assert!(out.rejected[1].reason.contains("\"site\" has no column"), "{:?}", out.rejected);
-    // The measurement has a column here.
-    let named = decoder("schema: 'measurement:string, value:double'");
-    let line = Payload::LineProtocol { lines: "weather value=1".into(), unit: EpochUnit::Nanos };
-    assert_eq!(rows(&decode(&named, &line)), 0, "there is no column for the time");
-    let named = decoder("schema: 'time:timestamptz, measurement:string, value:double'");
-    assert_eq!(decode(&named, &line).rows[0].column(1).as_string::<i32>().value(0), "weather");
-    // A tag of that name is one like the others: a second value, or without a column.
-    let line = Payload::LineProtocol { lines: "weather,measurement=x value=1".into(), unit: EpochUnit::Nanos };
-    for (decoder, why) in [(&named, "\"measurement\" has two values"), (&d, "\"measurement\" has no column")] {
-        let reason = &decode(decoder, &line).rejected[0].reason;
-        assert!(reason.contains(why), "{reason}");
+    for (schema, line, why) in [
+        ("measurement:string, value:double", "weather value=1", "\"time\" has no column"),
+        // A tag of that name is one like the others: a second value, or without a column.
+        ("time:timestamptz, measurement:string, value:double", "weather,measurement=x value=1", "has two values"),
+        ("time:timestamptz, value:double", "weather,measurement=x value=1", "\"measurement\" has no column"),
+        // Without a column the lines of two measurements would look the same.
+        ("time:timestamptz, value:double", "weather value=1", "the measurement \"weather\" has no column"),
+        // Its number would mean something else in a request with another precision.
+        ("time:long, measurement:string, value:double", "weather value=1 5", "column \"time\": 5 is a time"),
+        ("time:string, measurement:string, value:double", "weather value=1 5", "column \"time\": 5 is a time"),
+    ] {
+        let line = Payload::LineProtocol { lines: line.into(), unit: EpochUnit::Nanos };
+        let out = decode(&decoder(&format!("schema: '{schema}'")), &line);
+        assert!(rows(&out) == 0 && out.rejected[0].reason.contains(why), "{schema}: {:?}", out.rejected);
     }
+    let renamed = decoder("{rename: {measurement: device}}");
+    let line = Payload::LineProtocol { lines: "weather value=1".into(), unit: EpochUnit::Nanos };
+    assert_eq!(decode(&renamed, &line).rows[0].column(1).as_string::<i32>().value(0), "weather");
+}
+
+/// A row of tags and nulls would replace the one that has the values.
+#[test]
+fn a_line_without_a_field_that_has_a_column_makes_no_row() {
+    let lines = "m,device=a value=1 5\nm,device=a nope=2 5\nm,device=a,count=1 nope=2,no=3 5\nm,x=y nope=2,count=3i 5";
+    let payload = Payload::LineProtocol { lines: lines.into(), unit: EpochUnit::Nanos };
+    let out = decode(&decoder("{unknown_fields: ignore}"), &payload);
+    assert_eq!((&out.records[..], out.ignored, &out.rejected[..]), (&[0, 3][..], 2, &[][..]));
+    // It is a mistake otherwise.
+    let out = decode(&decoder("{rename: {measurement: device}}"), &payload);
+    assert_eq!((out.records.len(), out.ignored, out.rejected.len()), (0, 0, 4));
 }
 
 /// Records found at fault later are taken from the payload again, whatever form it has.

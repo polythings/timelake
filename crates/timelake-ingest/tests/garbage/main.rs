@@ -195,7 +195,7 @@ async fn garbage_is_answered_within_the_memory_limit() {
     let lake = Lake::open(&warehouse, HashMap::new()).unwrap();
     // A wide table: a short record makes a long row.
     let numbers: Vec<_> = (0..60).map(|c| format!("c{c}:double")).collect();
-    let columns = format!("time:timestamptz, device:string, value:double, {}", numbers.join(", "));
+    let columns = format!("time:timestamptz, device:string, value:double, measurement:string, {}", numbers.join(", "));
     let schema = timelake::parse_schema(&columns).unwrap();
     let properties = HashMap::from([("timelake.auto-maintain".into(), "false".into())]);
     let options = TableOptions { time_column: Some("time".into()), properties, ..TableOptions::default() };

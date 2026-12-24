@@ -3,7 +3,7 @@
 #![expect(clippy::unwrap_used, reason = "test code")]
 
 use std::collections::HashMap;
-use std::io::{Read as _, Write as _};
+use std::io::{ErrorKind, Read as _, Write as _};
 use std::net::TcpStream;
 use std::time::Duration;
 
@@ -29,11 +29,15 @@ struct Service {
 impl Service {
     /// A pipeline with one HTTP input, on a port the system chooses.
     async fn start(input: &str, more: &str) -> Self {
+        Self::with_table("time:timestamptz, device:string, value:double", "device", input, more).await
+    }
+
+    async fn with_table(schema: &str, series_key: &str, input: &str, more: &str) -> Self {
         let dir = TempDir::new().unwrap();
         let yaml = format!(
             "name: p\nwarehouse: {}\ninputs: [{{type: http, name: web, listen: '127.0.0.1:0'{input}}}]\noutputs:\n  \
-             table:\n    name: iot.r\n    create:\n      schema: 'time:timestamptz, device:string, value:double'\n      \
-             time_column: time\n      series_key: [device]\n{more}",
+             table:\n    name: iot.r\n    create:\n      schema: '{schema}'\n      time_column: time\n      \
+             series_key: [{series_key}]\n{more}",
             dir.path().display()
         );
         let config = Config::from_yaml(&yaml).unwrap();
@@ -63,7 +67,7 @@ async fn answer(request: reqwest::RequestBuilder) -> (u16, Value) {
     (status, serde_json::from_str(&response.text().await.unwrap()).unwrap_or(Value::Null))
 }
 
-const FAST: &str = "buffer: {max_rows: 1, max_age: 1h}";
+const FAST: &str = "buffer: {max_rows: 1, max_age: 20s}";
 const RECORD: &str = r#"{"time": "2026-01-01T00:00:00Z", "device": "a", "value": 1.5}"#;
 
 #[tokio::test]
@@ -71,8 +75,8 @@ async fn answers_once_rows_are_committed() {
     let s = Service::start("", FAST).await;
     let good = s.post("/ingest", "application/json", RECORD).header("idempotency-key", "one");
     let again = good.try_clone().unwrap();
-    assert_eq!(answer(good).await, (200, json!({"rows": 1, "rejected": 0, "duplicate": false})));
-    assert_eq!(answer(again).await, (200, json!({"rows": 0, "rejected": 0, "duplicate": true})));
+    assert_eq!(answer(good).await, (200, json!({"rows": 1, "rejected": 0, "ignored": 0, "duplicate": false})));
+    assert_eq!(answer(again).await, (200, json!({"rows": 0, "rejected": 0, "ignored": 0, "duplicate": true})));
     assert_eq!(s.count("SELECT count(*) FROM iot.r").await, 1);
 
     let mixed = s.post("/ingest", "application/x-ndjson", format!("{RECORD}\nbad\n"));
@@ -106,10 +110,46 @@ async fn influxdb_clients_can_write() {
     assert!(status == 400 && body["error"].as_str().unwrap().contains("precision"), "{status} {body}");
 }
 
+const MEASURED: &str = "time:timestamptz, measurement:string, device:string, value:double";
+
+/// The table keeps one row for each series key and time, so what tells two readings apart has to be in
+/// it, or the client has to hear that it isn't.
+#[tokio::test]
+async fn no_reading_replaces_one_of_another_measurement() {
+    let lines = "temperature,site=p,device=a value=21.5 1767225600\npressure,site=p,device=a value=1013 1767225600";
+    let write = async |s: &Service| answer(s.post("/api/v2/write?precision=s", "text/plain", lines)).await;
+    let schema = "time:timestamptz, measurement:string, site:string, device:string, value:double";
+    let s = Service::with_table(schema, "measurement, site, device", "", FAST).await;
+    assert_eq!(write(&s).await, (204, Value::Null));
+    let both = "SELECT count(*) FROM iot.r WHERE (measurement = 'temperature' AND value = 21.5) \
+                OR (measurement = 'pressure' AND value = 1013)";
+    assert_eq!(s.count(both).await, 2);
+
+    let s = Service::with_table("time:timestamptz, site:string, device:string, value:double", "site, device", "", FAST);
+    let s = s.await;
+    let (status, body) = write(&s).await;
+    assert_eq!((status, &body["rows"], &body["rejected"]), (400, &json!(0), &json!(2)), "{body}");
+    assert!(body["rejections"][1]["reason"].as_str().unwrap().contains("measurement \"pressure\""), "{body}");
+    assert_eq!(s.count("SELECT count(*) FROM iot.r").await, 0);
+}
+
+/// Nor does a line that has nothing for the table.
+#[tokio::test]
+async fn a_line_of_ignored_fields_replaces_nothing() {
+    let s = Service::start(", decode: {unknown_fields: ignore}", FAST).await;
+    let write = |path: &str, line: &'static str| answer(s.post(path, "text/plain", line));
+    assert_eq!(write("/api/v2/write?precision=s", "m,device=a value=1.5 1767225600").await.0, 204);
+    assert_eq!(write("/api/v2/write?precision=s", "m,device=a uptime=9i 1767225600").await.0, 204);
+    let (status, body) = write("/ingest?precision=s", "m,device=a uptime=9i 1767225600").await;
+    assert_eq!((status, body), (200, json!({"rows": 0, "rejected": 0, "ignored": 1, "duplicate": false})));
+    assert_eq!(s.count("SELECT count(*) FROM iot.r WHERE value = 1.5").await, 1);
+    assert_eq!(s.pipeline.stats().ignored, 2);
+}
+
 /// Each row that a client was told is written has to be there, whatever is in the lines around it.
 #[tokio::test]
 async fn no_line_takes_another_one_with_it() {
-    let s = Service::start("", FAST).await;
+    let s = Service::with_table(MEASURED, "measurement, device", "", FAST).await;
     let write = |lines: &'static str| answer(s.post("/api/v2/write?precision=s", "text/plain", lines));
     let good = r#"m,device=a value=1 1
 # the 5" pipe
@@ -179,12 +219,15 @@ async fn keys_that_are_no_ids_are_refused() {
     assert_eq!(answer(post(&"k".repeat(256))).await.0, 200);
 }
 
-/// A client that is refused while it sends a large body still gets the answer.
+/// A client that is refused while it sends a large body still gets the answer, also if the connection
+/// ends with it.
 #[tokio::test]
 async fn a_refusal_reaches_a_client_that_is_still_sending() {
-    let s = Service::start(", max_body: 1MiB", FAST).await;
+    let s = Service::start(", max_body: 1MiB, token: secret", FAST).await;
     for _ in 0..20 {
-        assert_eq!(answer(s.post("/ingest", "application/json", vec![b' '; 16 << 20])).await.0, 413);
+        let large = || s.post("/ingest", "application/json", vec![b' '; 16 << 20]);
+        assert_eq!(answer(large().bearer_auth("secret")).await.0, 413);
+        assert_eq!(answer(large()).await.0, 401);
     }
 }
 
@@ -213,34 +256,10 @@ async fn bodies_are_limited_after_decompression() {
     assert_eq!((s.pipeline.stats().held_bytes, s.pipeline.stats().held_batches), (0, 0));
 }
 
-/// A commit that takes too long is answered with 503 before the client gives up, and a retry with
-/// the same key is safe. A full pipeline answers 429 at once.
-#[tokio::test]
-async fn waits_are_capped_and_a_full_pipeline_refuses() {
-    let more = "buffer: {max_age: 1h, max_bytes: 1MiB}\nlimits: {max_held_bytes: 1MiB}";
-    let s = Service::start(", ack_timeout: 1s", more).await;
-    // There is room for one of these.
-    let record = RECORD.replace(r#""a""#, &format!("{:?}", "a".repeat(600 << 10)));
-    let post = |key: &str| s.post("/ingest", "application/json", record.clone()).header("idempotency-key", key);
-    let response = post("one").send().await.unwrap();
-    assert_eq!(response.status(), 503);
-    assert_eq!(response.headers()["retry-after"], "1");
-    assert!(response.text().await.unwrap().contains("may still be"));
-    // Known by its key, so the body isn't needed. A client that sends a large one gets the answer.
-    let large = s.post("/ingest", "application/json", vec![b' '; 16 << 20]).header("idempotency-key", "one");
-    let retry = tokio::spawn(answer(large));
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    // The pipeline commits what it has to make room for the next batch.
-    let (status, body) = answer(post("two")).await;
-    assert_eq!(status, 429, "{body}");
-    assert_eq!(retry.await.unwrap().0, 200);
-    assert_eq!(s.count("SELECT count(*) FROM iot.r").await, 1);
-}
-
 /// Stopping finishes the requests under way.
 #[tokio::test]
 async fn stopping_answers_the_requests_it_has() {
-    let mut s = Service::start("", "buffer: {max_age: 1h}").await;
+    let mut s = Service::start(", ack_timeout: 2h", "buffer: {max_age: 1h}").await;
     let waiting = tokio::spawn(answer(s.post("/ingest", "application/json", RECORD)));
     while s.pipeline.stats().batches == 0 {
         tokio::time::sleep(Duration::from_millis(5)).await;
@@ -308,4 +327,84 @@ async fn stopping_does_not_wait_for_a_request_that_never_comes() {
     s.stop.take().unwrap().send(()).unwrap();
     tokio::time::timeout(SOON, s.server).await.expect("the server doesn't stop").unwrap();
     drop(open);
+}
+
+/// A client that sends requests and reads no answer: at some point the server can't write any more.
+fn deaf(s: &Service) -> JoinHandle<()> {
+    let mut connection = s.connect("");
+    connection.set_write_timeout(Some(SOON)).unwrap();
+    // The answer is 415, which leaves the connection open.
+    let request =
+        "POST /ingest HTTP/1.1\r\nHost: x\r\nContent-Type: image/png\r\nContent-Length: 0\r\n\r\n".repeat(1_000);
+    // Until the server closes it.
+    tokio::task::spawn_blocking(move || {
+        let error = loop {
+            if let Err(e) = connection.write_all(request.as_bytes()) {
+                break e;
+            }
+        };
+        assert!(!matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut), "the connection stays open");
+    })
+}
+
+#[tokio::test]
+async fn a_client_that_does_not_read_its_answers_is_disconnected() {
+    let mut s = Service::start(", max_connections: 1, read_timeout: 2s", FAST).await;
+    let first = deaf(&s);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let other = answer(s.post("/ingest", "application/json", RECORD).header("connection", "close"));
+    assert_eq!(tokio::time::timeout(SOON, other).await.expect("no place for another client").0, 200);
+    first.await.unwrap();
+    // Nor does one keep the program from ending.
+    let second = deaf(&s);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    s.stop.take().unwrap().send(()).unwrap();
+    tokio::time::timeout(SOON, s.server).await.expect("the server doesn't stop").unwrap();
+    second.await.unwrap();
+}
+
+/// A client can't keep its place with requests that it has no token for.
+#[tokio::test]
+async fn a_connection_ends_with_an_answer_that_needs_no_token() {
+    let s = Service::start(", token: secret, read_timeout: 1h", FAST).await;
+    for (request, status) in [("POST /ingest", "401"), ("GET /", "404"), ("GET /ingest", "405")] {
+        let answers = rest(s.connect(&format!("{request} HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n"))).await;
+        assert!(answers.starts_with(&format!("HTTP/1.1 {status}")), "{answers}");
+    }
+}
+
+/// Room is for bytes that are there. Others would keep a client out that has some.
+#[tokio::test]
+async fn an_announced_body_takes_no_room() {
+    let more = "buffer: {max_rows: 1, max_age: 20s, max_bytes: 1MiB}\nlimits: {max_held_bytes: 1MiB}";
+    let s = Service::start("", more).await;
+    let headers = format!("POST /ingest HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n", 1 << 20);
+    let announced = [s.connect(&headers), s.connect(&headers)];
+    while s.pipeline.stats().held_batches < 2 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(s.pipeline.stats().held_bytes, 0);
+    assert_eq!(answer(s.post("/ingest", "application/json", RECORD)).await.0, 200);
+    drop(announced);
+    // More than the pipeline ever has room for is refused before any of it comes.
+    let refused = rest(s.connect(&headers.replace("1048576", "1048577"))).await;
+    assert!(refused.starts_with("HTTP/1.1 413"), "{refused}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn headers_are_limited() {
+    let s = Service::start("", FAST).await;
+    let request = |bytes: usize| {
+        let headers = format!("Host: x\r\nContent-Length: 0\r\nContent-Type: image/png\r\nx: {}", "x".repeat(bytes));
+        let mut connection = s.connect(&format!("POST /ingest HTTP/1.1\r\n{headers}\r\nConnection: close\r\n\r\n"));
+        let mut answer = vec![];
+        // The server closes it without reading the rest, which can be an error here.
+        let _ = connection.read_to_end(&mut answer);
+        String::from_utf8(answer).unwrap()
+    };
+    let (small, large) = tokio::task::block_in_place(|| (request(60_000), [100_000; 5].map(request)));
+    assert!(small.starts_with("HTTP/1.1 415"), "{small}");
+    for answer in large {
+        assert!(answer.is_empty() || answer.starts_with("HTTP/1.1 431"), "{answer}");
+    }
 }

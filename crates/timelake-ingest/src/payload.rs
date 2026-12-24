@@ -14,8 +14,8 @@ pub enum Payload {
     Json(Bytes),
     /// JSON objects, one per line.
     Ndjson(Bytes),
-    /// `InfluxDB` line protocol. The measurement goes to the column `measurement`, if there is one,
-    /// and the time to `time`; tags and fields go to the columns of their names.
+    /// `InfluxDB` line protocol. The measurement goes to the column `measurement`, and the time to
+    /// `time`; tags and fields go to the columns of their names.
     LineProtocol {
         /// The lines.
         lines: Bytes,

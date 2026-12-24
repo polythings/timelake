@@ -105,9 +105,11 @@ pub(crate) struct Preparer {
 
 /// What came of a batch's records.
 #[derive(Debug, Default)]
-struct Prepared {
-    rows: Vec<RecordBatch>,
-    rejected: Vec<Rejected>,
+pub(crate) struct Prepared {
+    pub rows: Vec<RecordBatch>,
+    pub rejected: Vec<Rejected>,
+    /// [`Decoded::ignored`].
+    pub ignored: usize,
 }
 
 impl Preparer {
@@ -166,10 +168,10 @@ impl Preparer {
         let Accepted { input, id, payload, received_at, mut share, reply, .. } = batch;
         let source = &self.sources[input];
         let read = self.read(source, &payload, received_at);
-        let Prepared { rows, rejected } = self.answer(source, id.as_deref(), &payload, read).await;
+        let prepared = self.answer(source, id.as_deref(), &payload, read).await;
         drop(payload);
-        share.resize(held(&rows) + rejected.iter().map(Rejected::size).sum::<usize>());
-        Ready::new(id, source.name.clone(), received_at, rows, rejected, share, reply)
+        share.resize(held(&prepared.rows) + prepared.rejected.iter().map(Rejected::size).sum::<usize>());
+        Ready::new(id, source.name.clone(), received_at, prepared, share, reply)
     }
 
     /// What `read` makes of `payload`. The payload is rejected as a whole if it can't be read, also
@@ -191,16 +193,17 @@ impl Preparer {
         read.unwrap_or_else(|Whole { records, reason }| {
             let whole = catch_unwind(AssertUnwindSafe(|| payload.whole(self.max_batch_bytes)));
             let payload = whole.unwrap_or_else(|panic| format!("can't be written: {}", panic_message(&*panic)).into());
-            Prepared { rows: vec![], rejected: vec![Rejected::new(None, records, &reason, payload)] }
+            Prepared { rejected: vec![Rejected::new(None, records, &reason, payload)], ..Prepared::default() }
         })
     }
 
     async fn read(&self, source: &Source, payload: &Payload, received_at: i64) -> Result<Prepared, Whole> {
         let mut budget = Budget::new(self.max_batch_bytes);
-        let Decoded { rows, records, mut rejected } = source.decoder.decode(payload, received_at, &mut budget)?;
+        let Decoded { rows, records, mut rejected, ignored } =
+            source.decoder.decode(payload, received_at, &mut budget)?;
         let count = records.len() + rejected.iter().map(|r| r.records).sum::<usize>();
         if count == 0 {
-            return Ok(Prepared::default());
+            return Ok(Prepared { ignored, ..Prepared::default() });
         }
         let whole = |reason| Whole { records: count, reason };
         let rows = if source.by_record {
@@ -218,7 +221,7 @@ impl Preparer {
         } else {
             self.steps(source, rows, received_at).await.map_err(whole)?
         };
-        Ok(Prepared { rows: compact(rows), rejected })
+        Ok(Prepared { rows: compact(rows), rejected, ignored })
     }
 
     /// The table's rows made of the decoded `rows`, and the ranges that failed with the reason,
@@ -290,7 +293,7 @@ mod tests {
 
         let payload = Payload::Ndjson("{}\n{}".into());
         let read = async { panic!("out of bounds") };
-        let Prepared { rows, rejected } = preparer.answer(&preparer.sources[0], None, &payload, read).await;
+        let Prepared { rows, rejected, .. } = preparer.answer(&preparer.sources[0], None, &payload, read).await;
         assert_eq!(rows.len(), 0);
         let [Rejected { record: None, records: 2, reason, payload }] = &rejected[..] else { panic!("{rejected:?}") };
         assert_eq!((&reason[..], &payload[..]), ("reading it panicked: out of bounds", &b"{}\n{}"[..]));

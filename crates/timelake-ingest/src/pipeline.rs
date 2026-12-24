@@ -214,17 +214,17 @@ impl Pipeline {
             return Ok(receipt);
         }
         // Before any work on the batch: refusing has to stay cheap when there is too much of it.
-        let share = self.admit(batch.payload.size())?;
+        let share = self.admit(|gauge| gauge.admit(batch.payload.size()))?;
         self.enqueue(input, batch, share)
     }
 
-    /// Room for one more batch of `bytes`.
-    fn admit(&self, bytes: usize) -> Result<Share, PushError> {
+    /// The place for one more batch that `place` finds in the gauge.
+    fn admit(&self, place: impl FnOnce(&Arc<Gauge>) -> Result<Share, PushError>) -> Result<Share, PushError> {
         // Not that it is full, which asks the sender to try again.
         if self.queue().is_none() {
             return Err(PushError::Closed);
         }
-        self.shared.gauge.admit(bytes).inspect_err(|why| self.refused(why))
+        place(&self.shared.gauge).inspect_err(|why| self.refused(why))
     }
 
     fn refused(&self, why: &PushError) {
@@ -278,10 +278,10 @@ impl Input {
         self.pipeline.accept(self.index, batch.into())
     }
 
-    /// Takes room for a batch of `bytes` that is still to be read, so that a full pipeline refuses it
-    /// first. [`Reservation::grow_to`] takes more if it turns out larger.
+    /// A place for a batch of about `bytes` that is still to be read, so that a full pipeline refuses it
+    /// first. It takes no room yet, since the bytes may never come: [`Reservation::grow_to`] does.
     pub fn reserve(&self, bytes: usize) -> Result<Reservation, PushError> {
-        Ok(Reservation { share: self.pipeline.admit(bytes)?, input: self.clone() })
+        Ok(Reservation { share: self.pipeline.admit(|gauge| gauge.expect_batch(bytes))?, input: self.clone() })
     }
 
     /// The receipt of this input's batch `id`, if it is in the pipeline now.

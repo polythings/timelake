@@ -14,33 +14,25 @@ use axum::extract::{Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
-use axum::serve::Listener;
 use axum::{Json, Router};
 use bytes::Bytes;
 use futures::StreamExt;
-use hyper::server::conn::http1;
-use hyper_util::rt::{TokioIo, TokioTimer};
-use hyper_util::server::graceful::GracefulShutdown;
-use hyper_util::service::TowerToHyperService;
 use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use tokio::net::TcpListener;
-use tokio::sync::Semaphore;
 
 use crate::config::{EpochUnit, HttpConfig, LINE_PROTOCOL_PATH};
 use crate::error::{Error, PushError, Result, WaitError};
 use crate::payload::{Batch, Payload};
 use crate::pipeline::{Input, MAX_ID, Pipeline, Reservation};
 use crate::receipt::Committed;
+use crate::server::{self, Limits};
 
 /// How long a body that nobody needs is still read, and thrown away: of a request that was refused, or
 /// whose batch is known. Closing the connection on a client that is sending can cost it the answer.
 const LINGER: Duration = Duration::from_secs(5);
 /// The largest zstd window, 8 MiB: what RFC 9659 allows in HTTP. It is memory outside the limits.
 const ZSTD_WINDOW_LOG: u32 = 23;
-/// The most bytes a connection's buffer grows to, and with it a request's headers. Memory outside the
-/// limits too, and a client needs no token to fill it.
-const READ_BUFFER: usize = 64 * 1024;
 /// Bytes decompressed between two checks of the limits.
 const DECOMPRESSED_AT_ONCE: usize = 256 * 1024;
 /// When a refused client should try again, in seconds.
@@ -51,8 +43,7 @@ const RETRY_AFTER: HeaderValue = HeaderValue::from_static("1");
 pub struct HttpServer {
     listener: TcpListener,
     routes: Router,
-    read_timeout: Duration,
-    max_connections: usize,
+    limits: Limits,
 }
 
 #[derive(Debug)]
@@ -69,14 +60,19 @@ impl HttpServer {
         let listener = TcpListener::bind(config.listen)
             .await
             .map_err(|source| Error::Listen { address: config.listen, source })?;
-        let (path, read_timeout, max_connections) = (config.path.clone(), config.read_timeout, config.max_connections);
+        let limits = Limits {
+            client_timeout: config.read_timeout,
+            max_connections: config.max_connections,
+            // The longest that a request takes: its body, the commit, and the rest of a body.
+            stop_timeout: config.read_timeout.saturating_add(config.ack_timeout).saturating_add(LINGER),
+        };
         let shared = Arc::new(Shared { input, config });
         let routes = Router::new()
-            .route(&path, post(ingest))
+            .route(&shared.config.path, post(ingest))
             // Where InfluxDB clients write.
             .route(LINE_PROTOCOL_PATH, post(write_lines))
             .with_state(shared);
-        Ok(Self { listener, routes, read_timeout, max_connections })
+        Ok(Self { listener, routes, limits })
     }
 
     /// The address it listens at: the one configured, with the port the system chose for port 0.
@@ -84,36 +80,10 @@ impl HttpServer {
         self.listener.local_addr().map_err(|e| Error::Config(format!("the listener has no address: {e}")))
     }
 
-    /// Answers requests until `stop` resolves, then finishes those it has.
+    /// Answers requests until `stop` resolves, then finishes those it has. What takes longer than any
+    /// request should, `read_timeout` and `ack_timeout` and 5 s, is given up.
     pub async fn serve(self, stop: impl Future<Output = ()> + Send) {
-        let Self { mut listener, routes, read_timeout, max_connections } = self;
-        let mut http = http1::Builder::new();
-        // axum's own server waits for headers for good, and for any number of clients.
-        http.timer(TokioTimer::new()).header_read_timeout(read_timeout).max_buf_size(READ_BUFFER);
-        let places = Arc::new(Semaphore::new(max_connections.min(Semaphore::MAX_PERMITS)));
-        let open = GracefulShutdown::new();
-        let accept = async {
-            // Without a free place, the next one waits in the system's queue.
-            while let Ok(place) = places.clone().acquire_owned().await {
-                // axum's: after an error it goes on, a second later if the process has no file handle left.
-                let (stream, _) = Listener::accept(&mut listener).await;
-                let service = TowerToHyperService::new(routes.clone());
-                let connection = open.watch(http.serve_connection(TokioIo::new(stream), service));
-                tokio::spawn(async move {
-                    if let Err(e) = connection.await {
-                        tracing::debug!("an HTTP connection ended: {e}");
-                    }
-                    drop(place);
-                });
-            }
-        };
-        tokio::select! {
-            () = accept => {}
-            () = stop => {}
-        }
-        // Whoever connects from now on is refused, and doesn't wait.
-        drop(listener);
-        open.shutdown().await;
+        server::serve(self.listener, self.routes, self.limits, stop).await;
     }
 }
 
@@ -169,6 +139,7 @@ impl Shared {
         payload: impl FnOnce(Bytes, &HeaderMap) -> Result<Payload, Refusal>,
     ) -> Result<Committed, Refusal> {
         self.authorize(headers)?;
+        // `Content-Length` is a promise, which is checked, but takes no room: the bytes do when they come.
         let length = headers.get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()?.parse().ok()).unwrap_or(0);
         self.check_size(length)?;
         let encoding = Encoding::of(headers)?;
@@ -218,16 +189,22 @@ impl Shared {
         Err(Refusal::new(StatusCode::PAYLOAD_TOO_LARGE, format!("the body has more than {limit} bytes, decompressed")))
     }
 
-    /// Reads the body, as long as it is within the limit and the pipeline has room for it. Room for
-    /// `length` bytes is taken already.
+    /// Reads the body, as long as it is within the limit and the pipeline has room for it. It may have
+    /// `length` bytes.
     async fn read(&self, stream: &mut BodyDataStream, length: usize, room: &mut Reservation) -> Result<Bytes, Refusal> {
-        let mut body = Vec::with_capacity(length);
+        let mut body = vec![];
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|e| Refusal::new(StatusCode::BAD_REQUEST, format!("reading the body: {e}")))?;
-            self.check_size(body.len() + chunk.len())?;
+            let size = body.len() + chunk.len();
+            self.check_size(size)?;
+            if size > body.capacity() {
+                // Twice as much each time, but not more than the client said will come.
+                let capacity = size.max(2 * body.capacity());
+                let capacity = if size <= length { capacity.min(length) } else { capacity };
+                room.grow_to(capacity)?;
+                body.reserve_exact(capacity - body.len());
+            }
             body.extend_from_slice(&chunk);
-            // A buffer that grows has up to twice the size of what is in it.
-            room.grow_to(body.capacity())?;
         }
         body.shrink_to_fit();
         Ok(body.into())
@@ -328,6 +305,7 @@ impl Encoding {
 struct Answer {
     rows: usize,
     rejected: usize,
+    ignored: usize,
     duplicate: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     rejections: Vec<AnsweredRejection>,
@@ -342,7 +320,13 @@ struct AnsweredRejection {
 impl From<Committed> for Answer {
     fn from(done: Committed) -> Self {
         let rejections = done.rejections.into_iter().map(|r| AnsweredRejection { record: r.record, reason: r.reason });
-        Self { rows: done.rows, rejected: done.rejected, duplicate: done.duplicate, rejections: rejections.collect() }
+        Self {
+            rows: done.rows,
+            rejected: done.rejected,
+            ignored: done.ignored,
+            duplicate: done.duplicate,
+            rejections: rejections.collect(),
+        }
     }
 }
 

@@ -68,6 +68,8 @@ pub(crate) struct Decoded {
     /// The position of each row's record in the batch.
     pub records: Vec<usize>,
     pub rejected: Vec<Rejected>,
+    /// Records left out because nothing in them has a column, as `unknown_fields: ignore` wants it.
+    pub ignored: usize,
 }
 
 /// Reads one input's records.
@@ -128,12 +130,12 @@ impl Decoder {
         match payload {
             Payload::Json(body) => {
                 let mut records = Records::new(self, budget);
-                items(body, |position, record| records.add(position, record, Layout::json)).map_err(unreadable)?;
+                items(body, |position, record| records.add(position, record, json)).map_err(unreadable)?;
                 records.finish()
             }
             Payload::Ndjson(body) => {
                 let mut records = Records::new(self, budget);
-                lines(body).for_each(|(position, record)| records.add(position, record, Layout::json));
+                lines(body).for_each(|(position, record)| records.add(position, record, json));
                 records.finish()
             }
             Payload::LineProtocol { lines, unit } => {
@@ -252,6 +254,11 @@ impl Decoder {
     }
 }
 
+/// A JSON record is a row, whatever is in it: which of its fields are values can't be told.
+fn json<'r>(layout: &Layout, record: &'r [u8]) -> Result<Option<Vec<Value<'r>>>, String> {
+    layout.json(record).map(Some)
+}
+
 /// Builds rows of records that came as text.
 struct Records<'d> {
     decoder: &'d Decoder,
@@ -272,7 +279,7 @@ impl<'d> Records<'d> {
         &mut self,
         position: usize,
         record: &'r [u8],
-        read: impl FnOnce(&Layout, &'r [u8]) -> Result<Vec<Value<'r>>, String>,
+        read: impl FnOnce(&Layout, &'r [u8]) -> Result<Option<Vec<Value<'r>>>, String>,
     ) {
         self.count += 1;
         if self.over.is_some() {
@@ -280,7 +287,10 @@ impl<'d> Records<'d> {
         }
         let layout = &self.decoder.layout;
         let mut bytes = layout.row_width();
-        let row = read(layout, record);
+        let Some(row) = read(layout, record).transpose() else {
+            self.out.ignored += 1;
+            return;
+        };
         // Counted before the row is added, which may be a text for each of its columns.
         bytes += row.as_ref().map_or(0, |row| row.iter().map(Value::text_len).sum());
         self.over = self.budget.take(bytes).err();

@@ -23,6 +23,9 @@ pub struct Committed {
     pub rejected: usize,
     /// Why the first of them were rejected (at most 20 reasons). One can be about several records.
     pub rejections: Vec<Rejection>,
+    /// Lines of line protocol left out because none of their fields has a column, with
+    /// `unknown_fields: ignore`.
+    pub ignored: usize,
     /// The batch was in the table already, so its rows were not written again.
     pub duplicate: bool,
 }

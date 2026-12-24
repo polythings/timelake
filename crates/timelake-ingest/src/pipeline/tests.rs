@@ -18,6 +18,8 @@ use crate::payload::Payload;
 use crate::receipt::Committed;
 
 mod changes;
+#[cfg(feature = "http")]
+mod http;
 mod limits;
 
 const LONG: Duration = Duration::from_secs(60);
@@ -860,7 +862,11 @@ async fn batches_without_rows_are_acknowledged() {
         let pipeline = Pipeline::open(config(&dir, more)).await.unwrap();
         for batch in batches {
             let done = commit(&pipeline, batch).await;
-            assert_eq!(done, Committed { rows: 0, rejected: 0, rejections: vec![], duplicate: false }, "{more}");
+            assert_eq!(
+                done,
+                Committed { rows: 0, rejected: 0, rejections: vec![], ignored: 0, duplicate: false },
+                "{more}"
+            );
         }
         assert_eq!((pipeline.stats().commits, pipeline.stats().held_batches), (0, 0));
     }

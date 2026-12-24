@@ -92,13 +92,21 @@ impl At {
     }
 }
 
+/// What a value is in its line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Part {
+    Tag,
+    Field,
+    Time,
+}
+
 /// Calls `each` with the tags, the fields, and the time of one line, as they are read: a line can have
 /// millions. Returns the measurement. `now` (µs) is the time of a line without one.
 pub(super) fn fields<'a>(
     line: &'a [u8],
     unit: EpochUnit,
     now: i64,
-    mut each: impl FnMut(Cow<'a, str>, Value<'a>),
+    mut each: impl FnMut(Part, Cow<'a, str>, Value<'a>),
 ) -> Result<Cow<'a, str>, String> {
     let line = std::str::from_utf8(line).map_err(|_| "not UTF-8 text")?;
     let (series, rest) = split(line, ' ', false).ok_or("not line protocol: it has no fields")?;
@@ -110,21 +118,21 @@ pub(super) fn fields<'a>(
     }
     for tag in pieces(tags, false) {
         let (key, value) = pair(tag)?;
-        each(key, Value::Text(unescape(value)));
+        each(Part::Tag, key, Value::Text(unescape(value)));
     }
     if fields.is_empty() {
         return Err("not line protocol: it has no fields".into());
     }
     for field in pieces(fields, true) {
         let (key, value) = pair(field)?;
-        each(key, typed(value).ok_or_else(|| bad_value(value))?);
+        each(Part::Field, key, typed(value).ok_or_else(|| bad_value(value))?);
     }
     let time = match time.trim() {
         "" => Value::Time(now.to_string().into(), EpochUnit::Micros),
         t if t.parse::<i64>().is_ok() => Value::Time(t.into(), unit),
         t => return Err(format!("not line protocol: bad time {:?}", quoted(t))),
     };
-    each("time".into(), time);
+    each(Part::Time, "time".into(), time);
     Ok(unescape(measurement))
 }
 
@@ -242,7 +250,8 @@ mod tests {
 
     fn read(line: &str) -> Result<Vec<(String, String)>, String> {
         let mut read = vec![];
-        let measurement = fields(line.as_bytes(), EpochUnit::Nanos, 5, |k, v| read.push((k.into(), format!("{v:?}"))))?;
+        let each = |_, k: Cow<'_, str>, v| read.push((k.into(), format!("{v:?}")));
+        let measurement = fields(line.as_bytes(), EpochUnit::Nanos, 5, each)?;
         read.push(("measurement".into(), measurement.into()));
         Ok(read)
     }

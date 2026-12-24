@@ -136,11 +136,12 @@ pub struct HttpConfig {
     #[serde(default = "default_max_body", deserialize_with = "bytes")]
     pub max_body: usize,
     /// How long a request waits for its batch to be committed (default 25 s, less than the 30 s
-    /// after which many clients give up). It should be longer than `buffer.max_age`.
+    /// after which many clients give up). It has to be longer than `buffer.max_age`.
     #[serde(default = "default_ack_timeout", deserialize_with = "duration")]
     pub ack_timeout: Duration,
-    /// How long a client may take to send the headers of a request, and then its body (default 30 s).
-    /// A connection without a request is closed after the same time.
+    /// How long a client may take to send the headers of a request, and then its body, and how long it
+    /// may read nothing of an answer (default 30 s). A connection without a request is closed after the
+    /// same time.
     #[serde(default = "default_read_timeout", deserialize_with = "duration")]
     pub read_timeout: Duration,
     /// How many connections may be open (default 512). Each takes a file handle, of which the process
@@ -252,7 +253,8 @@ pub enum UnknownFields {
     /// The record is a dead letter.
     #[default]
     Reject,
-    /// The field is left out.
+    /// The field is left out. A line of line protocol is left out as a whole if none of its fields has
+    /// a column, since a row of its tags alone could replace one that has values.
     Ignore,
 }
 
@@ -497,6 +499,13 @@ impl Config {
             }
             if let InputConfig::Http(http) = input {
                 http.validate()?;
+                if http.ack_timeout <= self.buffer.max_age {
+                    return Err(Error::config(format!(
+                        "input {:?}: ack_timeout ({:?}) must be longer than buffer.max_age ({:?}): requests would be \
+                         answered before their batch is committed, and sent again",
+                        http.name, http.ack_timeout, self.buffer.max_age
+                    )));
+                }
             }
         }
         if self.dead_letter_table()? == self.outputs.table.name {
@@ -760,10 +769,13 @@ limits: {max_held_bytes: 134217728}
             (", path: /api/v2/write", "path"),
             (", read_timeout: 0s", "read_timeout"),
             (", max_connections: 0", "max_connections"),
+            // The default of `buffer.max_age`.
+            (", ack_timeout: 10s", "ack_timeout (10s) must be longer than buffer.max_age (10s)"),
         ] {
             let error = http(more).unwrap_err().to_string();
             assert!(error.contains(named) && error.contains("web"), "{more}: {error}");
         }
+        assert!(http(", ack_timeout: 11s").is_ok());
     }
 
     #[test]
