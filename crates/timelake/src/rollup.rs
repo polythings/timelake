@@ -370,7 +370,7 @@ pub(crate) async fn create(
         if !names.contains(&name) {
             names.push(name.clone());
         }
-        (vec![(property::ROLLUPS.into(), names.join(","))], vec![])
+        Ok((vec![(property::ROLLUPS.into(), names.join(","))], vec![]))
     })
     .await?;
     Ok(rows)
@@ -387,9 +387,9 @@ pub(crate) async fn drop(lake: &Lake, name: &TableName) -> Result<()> {
                 let names: Vec<&str> =
                     raw.contract().rollups.iter().map(String::as_str).filter(|n| *n != name).collect();
                 if names.is_empty() {
-                    (vec![], vec![property::ROLLUPS.to_string()])
+                    Ok((vec![], vec![property::ROLLUPS.to_string()]))
                 } else {
-                    (vec![(property::ROLLUPS.to_string(), names.join(","))], vec![])
+                    Ok((vec![(property::ROLLUPS.to_string(), names.join(","))], vec![]))
                 }
             })
             .await?;

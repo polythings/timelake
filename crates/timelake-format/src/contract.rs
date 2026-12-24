@@ -195,7 +195,8 @@ pub struct Contract {
     pub key_sort_orders: Vec<i32>,
     /// Whether a name of a key column has also been another column's, or may have been, because the
     /// metadata lacks an earlier schema. Timelake 0.7.0 and older go by the names, so what they wrote
-    /// can be by that column. (Without such a name they can't write to the table.)
+    /// can be by that column. (Without such a name they can't write to the table.) Also true if the
+    /// settings named other columns for a while ([`KeyIds::settings_changed`]).
     pub key_names_moved: bool,
     /// The same for the name of any column, or for the fields inside one: Timelake 0.7.0 and older also take the values
     /// of the last-value index by name, and those inside a struct by name or position. True if
@@ -382,9 +383,9 @@ impl Contract {
     }
 
     /// Whether the last-value index, its file and the copy in a head, has the newest row of every series with the
-    /// values of its own columns. Timelake 0.7.0 and older go by the names. If one has moved, or if it can't be told
-    /// which columns the key is, an index they went on with can have the newest rows by another column, or values under
-    /// the name of another one, and nothing in it says so.
+    /// values of its own columns. Timelake 0.7.0 and older go by the names. If one has moved, if the key's settings
+    /// named other columns for a while, or if it can't be told which columns the key is, an index they went on with
+    /// can have the newest rows by another column, or values under the name of another one, and nothing in it says so.
     pub fn index_counts(&self) -> bool {
         self.unknown_keys.is_none() && !self.names_moved
     }

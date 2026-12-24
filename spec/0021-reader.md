@@ -60,7 +60,9 @@ queries on such a table sort each file and remove its copies, except those whose
 leave before they choose how to read them. If a name of any column has been
 another's, their last-value index can be wrong, and queries find the newest rows in the data files
 (`Contract::index_counts`, [spec 6](0006-last-value-index.md)). Both also hold if the metadata has lost a schema and
-can't tell. Not yet: the default value of an added column for older rows, which are null instead (#291).
+can't tell, and if the settings of the key named other columns until `alter` set them back
+([spec 4](0004-table-contract.md), #342). Not yet: the default value of an added column for older rows, which are null
+instead (#291).
 
 **Files that aren't sorted by the key:** a scan takes a file as sorted if the order it names is by the key, not if it is
 the table's default one, which another program can change (#305). Any other file is sorted before it is merged, always
