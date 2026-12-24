@@ -158,6 +158,11 @@ def test_the_groups_of_an_open_bug() -> None:
     assert orders.Options(("expiring/drop-5",), issue=274).chosen() == ["expiring/drop-5"]
     with pytest.raises(ValueError, match="no group for #1 "):
         orders.Options(issue=1).chosen()
+    for nothing in (orders.Options(("unread",), js=True), orders.Options(("fresh", "dropper"), js=True)):
+        with pytest.raises(ValueError, match=r"no orders with these options: (unread|dropper) "):
+            nothing.chosen()
+    with pytest.raises(ValueError, match="leave no orders for #51"):
+        orders.Options(issue=51, js=True).chosen()
 
 
 def test_an_open_bug_explains_only_what_follows_from_it() -> None:

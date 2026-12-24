@@ -258,12 +258,12 @@ uv run timebench compat --tables nan --heads arrow    # some; --list says what t
 uv run timebench compat --release 0.6.0               # beside another version than the last release
 uv run timebench compat --engine DIR                  # another build of the Python package
 ```
-An upgrade doesn't reach every process at once, so this version and the last release use the same tables for a while. The
-command lets each of the two read, append to, and maintain what the other has written, for many kinds of tables, each
-form of the table head, and several orders of who does what, such as "append, query, append again" in one process, after
-which a head carries what the query has cached. The answers must be those worked out from the rows: all rows, counts,
-filters, statistics per day, the newest rows, the latest row of each series, and the rollups. The TypeScript clients of
-both versions read the tables too.
+An upgrade doesn't reach every process at once, so this version and the last release use the same tables for a while.
+The command lets each of the two read, append to, and maintain what the other has written, for many kinds of tables,
+each form of the table head, and several orders of who does what, such as "append, query, append again" in one process,
+after which a head carries what the query has cached. The answers must be those worked out from the rows: all rows,
+counts, filters, statistics per day, the newest rows, and the latest row of each series. A rollup must give the answers
+of the same query of the table itself, by this version. The TypeScript clients of both versions read the tables too.
 
 The last release is the newest one with a lake in `fixtures/upgrade` that is on PyPI, so nobody has to name it:
 `scripts/release.py` adds the lake. Its Python package and TypeScript client are downloaded once, into

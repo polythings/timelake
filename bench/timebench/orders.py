@@ -914,8 +914,12 @@ class Options:
                 msg = f"no group for #{self.issue} (issues: {', '.join(str(bug.issue) for bug in known)})"
                 raise ValueError(msg)
             names = [name for name in names if name in shown]
-        if unknown := [g for g in self.groups if g not in names and g not in POSITIONS]:
-            msg = f"unknown groups: {', '.join(unknown)} (groups: {', '.join(names)})"
+        if not names:
+            msg = f"these options leave no orders for #{self.issue}"
+            raise ValueError(msg)
+        there = {part for name in names for part in (name, name.split("/")[0])}
+        if none := [group for group in self.groups if group not in there]:
+            msg = f"no orders with these options: {', '.join(none)} (groups: {', '.join(names)})"
             raise ValueError(msg)
         return [n for n in names if not self.groups or n in self.groups or n.split("/")[0] in self.groups]
 
