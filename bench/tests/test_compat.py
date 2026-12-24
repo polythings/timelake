@@ -401,7 +401,6 @@ SHOWN = {
     277: ("day", "arrow", "dropped-unmarked", shown("main", "hidden, check latest", OTHER, ONE)),
     400: ("wider", "arrow", "changed", shown("release", "changed, check latest", OTHER, ONE)),
     288: ("added-field", "arrow", "changed", compat.Problem("main", "changed, append", CANT)),
-    398: ("wider-value", "arrow", "changed-held", compat.Problem("main", "changed, append:before", CANT)),
     292: (
         "swapped-rollup",
         "arrow",
@@ -414,7 +413,7 @@ SHOWN = {
     366: ("no-total", "arrow", "changed", shown("release", "changed, check latest", None, ONE)),
     370: ("history-day", "arrow", "kept-late", shown("main", "check days", OTHER, ONE)),
     374: ("deleted-day", "arrow", "changed-maintained", shown("main", "changed, check days", OTHER, None)),
-    372: ("numbers", "arrow", "cached", compat.Problem("main's client", "check rows", NO_KEYS)),
+    372: ("numbers", "arrow", "cached", compat.Problem("release's client", "check rows", NO_KEYS)),
 }
 """How each known issue shows: the table, its head, and the order, and who does what wrong.
 
@@ -441,8 +440,17 @@ def test_an_error_is_only_known_by_what_it_says(cases: compat.Cases) -> None:
             for step in ("check rows", "check latest", "check high values"):
                 case.compare(who, step, {"error": "no", "ok": []}, case.kind.rows(0))
         assert not [p for p in case.result.problems if p.issue]
-    numbers.compare("main's client", "check rows", {"error": NO_KEYS}, [])
+    numbers.compare("release's client", "check rows", {"error": NO_KEYS}, [])
     assert numbers.result.problems[-1].issue == 372
+
+
+def test_the_client_has_the_keys_of_a_map_as_text() -> None:
+    kind = compat.KINDS["numbers"]
+    row = kind.rows(0)[0] | {"by_number": [(0, 1.5), (12, math.nan)]}
+    want = [compat.for_client(kind, row)]
+    assert compat.difference([row | {"by_number": {"12": None, "0": 1.5}}], want) == ""
+    assert compat.difference([row | {"by_number": {"12.0": None, "0": 1.5}}], want)
+    assert compat.difference([row], want)
 
 
 def test_the_summary_shows_a_problem_of_each_group() -> None:
