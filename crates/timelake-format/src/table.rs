@@ -16,7 +16,6 @@ use crate::iceberg::{Entry, ManifestContent, ManifestFile, Status, read_manifest
 use crate::layout::{head_uri, metadata_prefix, metadata_uri, metadata_version};
 use crate::lvi;
 use crate::metadata::{Metadata, TimelakeMetadata};
-use crate::rows::align_batch;
 use crate::store::Store;
 use crate::{Contract, summary};
 
@@ -172,7 +171,7 @@ fn decode_head(location: &str, bytes: &[u8]) -> WriteResult<TableState> {
     let mut state = TableState::from_metadata(location, head.version, metadata)?;
     state.files = Some(head.files);
     if let (Some(_), Some(index)) = (state.last_value_index(), &head.last_values) {
-        state.last_values = Some(align_batch(index, &state.schema)?);
+        state.last_values = Some(lvi::fit(index, &state.schema)?);
     }
     state.footers = head.footers.into_iter().collect();
     Ok(state)

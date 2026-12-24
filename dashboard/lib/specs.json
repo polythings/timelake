@@ -74,7 +74,7 @@
     "versions": ["0.1.0", "0.5.0", "unreleased"],
     "summary": "The latest row of every series, kept in a small Parquet file per snapshot, so \"the current state of every device\" is answered in a few requests instead of a scan. Latest-row queries are rewritten onto it automatically. It works at hundreds of thousands of series; making its cost per commit independent of the series count is open.",
     "related": [7, 12, 21],
-    "issues": [19, 57, 119, 120],
+    "issues": [19, 57, 119, 120, 288],
     "milestones": ["v0", "millions-of-series"]
   },
   {
@@ -243,7 +243,7 @@
     "versions": ["0.1.0", "0.5.0", "0.6.0", "0.7.0", "unreleased"],
     "summary": "Compaction merges small files into large ones sorted by (series…, time), removing copies of rows (the latest write wins), so tables stay fast without Glue or Spark jobs. It is a streaming k-way merge with memory of one batch per input, shared by the engine and the WebAssembly writer. Inline compaction is size-tiered; cold partitions are rewritten into one file.",
     "related": [5, 12, 13, 20],
-    "issues": [12, 49, 52, 61, 66, 68, 69, 70, 77, 135],
+    "issues": [12, 49, 52, 61, 66, 68, 69, 70, 77, 135, 291],
     "milestones": ["v0", "exact-before-compaction", "javascript-writes"]
   },
   {
@@ -269,7 +269,7 @@
     "versions": ["0.1.0"],
     "summary": "The Timelake reader (CLI, Rust, Python, and a WebAssembly reader for JavaScript) runs SQL on DataFusion over Timelake tables, and uses what a generic engine doesn't know: dedup on read, the last-value index, rollup routing, series-aware scans, time-series functions, and I/O tuned for object storage. Plain DuckDB still reads the same tables ([spec 1](0001-iceberg-tables.md)).",
     "related": [1, 6, 12, 22, 27, 33],
-    "issues": [32, 36, 56, 62],
+    "issues": [32, 36, 56, 62, 287, 291],
     "milestones": ["v0"]
   },
   {

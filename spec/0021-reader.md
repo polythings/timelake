@@ -6,7 +6,7 @@ status: in-progress
 updated: 2026-10-20
 versions: [0.1.0]
 related: [1, 6, 12, 22, 27, 33]
-issues: [32, 36, 56, 62]
+issues: [32, 36, 56, 62, 287, 291]
 ---
 
 # 21. Timelake reader
@@ -57,6 +57,8 @@ Results are Arrow, so Polars, pandas and DuckDB take them zero-copy.
 - [#36](https://github.com/polythings/timelake/issues/36) Reader: a series index that covers some files, with statistics pruning for the rest
 - [#56](https://github.com/polythings/timelake/issues/56) Query: load each table once when concurrent queries need it
 - [#62](https://github.com/polythings/timelake/issues/62) Permissions: re-apply row filters that the scan only uses for pruning
+- [#287](https://github.com/polythings/timelake/issues/287) Browser reader: find columns by field id, so values written before a rename aren't missing
+- [#291](https://github.com/polythings/timelake/issues/291) Older data files are read by column name: a rename gives nulls, and compaction after a swap writes values into the wrong columns
 
 ## History
 

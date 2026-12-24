@@ -91,7 +91,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - After another program changed the schema of a time-series table, every append to it failed with "input 0 has a
   different schema". Queries for the latest row of each series failed too if a column was added, dropped, or given a
   wider type. The last-value index still had the old columns; it is now read with the columns the table has, found by
-  their Iceberg field ids.
+  their Iceberg field ids. The copy of the index in the table head is read the same way: if two columns had swapped
+  their names, queries for the latest rows could return each one's value under the other's name.
 - A commit from JavaScript by a writer whose clock is behind the table's last update is dated at that update, so the
   snapshot log stays in time order; iceberg-rust refused to load such a table.
 - A table with the property `read-dedup = false` was still answered from its rollups, which count each reading once,

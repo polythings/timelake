@@ -7,32 +7,13 @@ pub mod common;
 use std::collections::HashMap;
 
 use arrow::array::RecordBatch;
-use common::{T0, batch, f64_values, no_maintenance, opts, rows, schema, temp_lake};
-use serde_json::{Value, json};
+use common::{Change, T0, batch, change_fields, f64_values, no_maintenance, opts, rows, schema, temp_lake};
+use serde_json::json;
 use timelake::{Lake, Session, Table};
 
 /// The latest row of each device, which a rewritten query reads from the index.
 const LATEST: &str = "SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY device ORDER BY time DESC) AS rn \
                       FROM iot.r) WHERE rn = 1 ORDER BY device";
-
-/// What another engine does to a table's columns, as they are in its metadata.
-type Change = fn(&mut Vec<Value>);
-
-/// Commits a new schema for `iot.r` made from its fields, the way another engine does.
-fn change_fields(dir: &tempfile::TempDir, table: &Table, change: Change) {
-    let file = |version: u64| dir.path().join(format!("iot/r/metadata/v{version}.metadata.json"));
-    let version = table.version();
-    let mut metadata: Value = serde_json::from_slice(&std::fs::read(file(version)).unwrap()).unwrap();
-    let mut schema = metadata["schemas"].as_array().unwrap().last().unwrap().clone();
-    let id = schema["schema-id"].as_i64().unwrap() + 1;
-    schema["schema-id"] = json!(id);
-    change(schema["fields"].as_array_mut().unwrap());
-    metadata["schemas"].as_array_mut().unwrap().push(schema);
-    metadata["current-schema-id"] = json!(id);
-    metadata["last-column-id"] = json!(100);
-    std::fs::write(file(version + 1), metadata.to_string()).unwrap();
-    std::fs::write(dir.path().join("iot/r/metadata/version-hint.text"), (version + 1).to_string()).unwrap();
-}
 
 fn one(minute: i64, value: f64) -> RecordBatch {
     batch(T0 + minute * 60_000_000, 1, 1, 2, |_, _| value)
