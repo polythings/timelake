@@ -118,8 +118,8 @@ fn rollups_from_sql() {
     let (out, _) = timelake(&warehouse, &["sql", "--format", "csv", "SELECT peak FROM iot.daily WHERE device = 1"]);
     assert_eq!(out, "peak\n9.0\n");
 
-    // A rollup that can't be refreshed keeps the rows it lacks. The line of what was done is there, and other tables get
-    // their maintenance.
+    // A rollup that can't be refreshed keeps the rows it lacks. The line of what was done is there, and other tables
+    // get their maintenance.
     timelake(&warehouse, &["append", "iot.readings", csv_path]);
     timelake(&warehouse, &["import", "iot.zz", csv_path, "--time-column", "time"]);
     timelake(&warehouse, &["alter", "iot.readings", "--set", "retention=30d"]);

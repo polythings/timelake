@@ -572,8 +572,8 @@ mod tests {
         plan.groups.iter().map(|g| g.files.clone()).collect()
     }
 
-    /// Partitions past the retention are left alone, by a full run and by one after an append, also if they are cold. The
-    /// one that the retention ends in isn't past it.
+    /// Partitions past the retention are left alone, by a full run and by one after an append, also if they are cold.
+    /// The one that the retention ends in isn't past it.
     #[test]
     fn compaction_leaves_partitions_past_the_retention() {
         let now = 100 * DAY + DAY / 2;

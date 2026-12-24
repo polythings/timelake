@@ -87,24 +87,25 @@ async fn maintain_rows(
 ) -> Result<()> {
     // Before retention, so that the rollups have the rows it drops. And before compaction, which puts rows that a
     // rollup has into one file with new ones, so that the refresh would compute the buckets of all of them again.
-    let (newest, expired) = if opts.retention { expiring(table).await? } else { (table.clone(), vec![]) };
+    let (mut newest, expired) = if opts.retention { expiring(table).await? } else { (table.clone(), vec![]) };
     let refreshed = refresh_all(&newest, opts.rollups, &expired).await;
     (report.rollups_refreshed, report.rollup_rows) = (refreshed.rollups, refreshed.rows);
     report.rollup_rows_skipped += refreshed.skipped;
     behind.failed = refreshed.failed;
-    // Before retention too: after a longer one was set, it can drop partitions older than those an earlier release did,
-    // and its record would hide those.
-    let look = opts.rollups == RollupRefresh::Always
-        || report.rollups_refreshed > 0
-        || (opts.rollups == RollupRefresh::Due && !expired.is_empty());
-    if behind.failed.is_empty()
-        && look
-        && let Ok(Some(recorded)) = begin_record(&newest).await
-    {
-        // An error is no reason to stop: the next run looks again.
-        *table = recorded;
+    if let Some(recorded) = refreshed.recorded {
+        (newest, *table) = (recorded.clone(), recorded);
     }
-    if !expired.is_empty() {
+    // Always before retention: after a longer one was set, it can drop partitions older than those an earlier release
+    // did, and its record would hide those. So retention waits if this fails. Else, the next run looks again.
+    let refreshed = opts.rollups == RollupRefresh::Always || report.rollups_refreshed > 0;
+    if !expired.is_empty() || (refreshed && behind.failed.is_empty()) {
+        match begin_record(&newest).await {
+            Ok(Some(recorded)) => *table = recorded,
+            Ok(None) => {}
+            Err(e) => behind.unlooked = Some(e).filter(|_| !expired.is_empty()),
+        }
+    }
+    if !expired.is_empty() && behind.unlooked.is_none() {
         (*table, behind.held) = retention(table, opts.rollups, report).await?;
     }
     if opts.compact {
@@ -193,21 +194,29 @@ struct HeldBack {
     partitions: Vec<String>,
 }
 
-/// The rollups that a run couldn't refresh.
+/// The rollups that a run couldn't refresh, and the partitions that stay.
 #[derive(Default)]
 struct Behind {
     /// Which, and why.
     failed: Vec<(TableName, Error)>,
     held: Option<HeldBack>,
+    /// Why nothing tells what an earlier release dropped. All partitions stay then.
+    unlooked: Option<Error>,
 }
 
 impl Behind {
     /// The error of a run on table `raw` that did what `report` says and failed with `then` after the refreshes: which
-    /// rollups weren't refreshed, why, what stays for them, and what can be done. `None` if all were.
+    /// rollups weren't refreshed, why, what stays, and what can be done. `None` if all were, and nothing stays.
     fn error(self, raw: &TableName, report: &MaintainReport, then: Option<&Error>) -> Option<Error> {
-        let Self { failed, held } = self;
-        let why: Vec<_> = failed.iter().map(|(name, e)| format!("rollup {name} was not refreshed: {e}")).collect();
-        let mut message = why.join("; ");
+        let Self { failed, held, unlooked } = self;
+        let failures = failed.iter().map(|(name, e)| format!("rollup {name} was not refreshed: {e}"));
+        let waits = unlooked.as_ref().map(|e| {
+            format!(
+                "{raw} keeps its partitions past the retention until the next run: which ones an earlier release dropped \
+                 has to be recorded first, and that failed: {e}"
+            )
+        });
+        let mut message = failures.chain(waits).collect::<Vec<_>>().join("; ");
         if let Some(HeldBack { rollup, partitions }) = held.filter(|h| failed.iter().any(|(name, _)| *name == h.rollup))
         {
             let partitions = match partitions.as_slice() {
@@ -225,7 +234,7 @@ impl Behind {
         if let Some(then) = then {
             let _ = write!(message, ". The rest of the run failed too: {then}");
         }
-        let (_, cause) = failed.into_iter().next()?;
+        let cause = failed.into_iter().map(|(_, e)| e).chain(unlooked).next()?;
         Some(Error::RollupNotRefreshed { message, report: Box::new(report.clone()), cause: Box::new(cause) })
     }
 }
