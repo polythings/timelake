@@ -218,8 +218,8 @@ pub(crate) struct Compaction {
     pub groups: Vec<(Option<i32>, Vec<LiveEntry>)>,
     /// A later run has more to merge.
     pub more_to_compact: bool,
-    /// How many files stay because their columns don't match the table's.
-    pub files_unmatched: usize,
+    /// The files that stay because their columns don't match the table's.
+    pub files_unmatched: Vec<String>,
 }
 
 /// Which files of which partitions to rewrite.
@@ -245,7 +245,7 @@ pub(crate) async fn compaction_plan(table: &Table, opts: &MaintainOptions) -> Re
             break plan;
         }
     };
-    let files_unmatched = planned.iter().filter(|f| !f.matches).count();
+    let files_unmatched = planned.iter().filter(|f| !f.matches).map(|f| f.path.to_string()).collect();
     let groups = groups.into_iter().map(|g| (g.partition, g.files.iter().map(|&i| files[i].clone()).collect()));
     Ok(Compaction { groups: groups.collect(), more_to_compact, files_unmatched })
 }

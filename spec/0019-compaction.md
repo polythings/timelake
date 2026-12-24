@@ -37,7 +37,7 @@ one file.
 - **Columns by field id (unreleased, #291):** another program may have renamed, swapped, dropped, or added columns since
   a file was written. Compaction gives the file's footer the names of today by field id (`timelake_format::columns`),
   reads the columns the table has, and leaves out dropped ones. It rewrites a file only if every value ends up in its
-  column for certain. These files stay, and the report counts them in `files_unmatched`:
+  column for certain. These files stay, and the report lists them in `files_unmatched`:
   - without field ids, in a table where a name has meant more than one column, unless Iceberg's name mapping tells;
   - without a column that isn't null in older rows (required, or with an `initial-default`);
   - with a struct whose fields differ from the table's (#288), or a type that has no conversion that keeps every value.

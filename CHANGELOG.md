@@ -372,7 +372,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   the report's `more_to_compact` says so, and the next run finishes it (`timelake upgrade` runs until it is done). A
   table now compacts to the same files whichever writer runs maintenance.
 - Maintenance reports have a new field, `files_unmatched` (`filesUnmatched` in TypeScript): the files that compaction
-  left alone because it can't match their columns with the table's. `timelake maintain` prints it when it isn't 0.
+  left alone because it can't match their columns with the table's. `timelake maintain` lists them. The
+  [docs](https://timelake.dev/docs/cli#files-that-compaction-leaves-alone) say what to do about them.
 - Maintenance reports have the same fields everywhere. Rust's `MaintainReport` gains `bytes_rewritten` and
   `more_to_compact`; Python's dict gains those and `files_dropped`; the TypeScript `MaintainReport` gains
   `rollupsRefreshed`, `rollupRows` (always 0 there: only the engine refreshes rollups) and `seconds`.

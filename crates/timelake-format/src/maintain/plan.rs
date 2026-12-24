@@ -167,9 +167,9 @@ pub struct MaintainReport {
     /// Compaction left files a later run merges: it stopped at `max_bytes`, or merged a group of
     /// more than [`MAX_MERGE_INPUTS`] files in parts.
     pub more_to_compact: bool,
-    /// Data files that compaction would have merged but left alone, because their columns can't be
-    /// matched with the table's for certain.
-    pub files_unmatched: usize,
+    /// The data files that compaction would have merged but left alone, because their columns can't
+    /// be matched with the table's for certain. Later runs leave them alone too.
+    pub files_unmatched: Vec<String>,
     /// Partitions dropped by retention.
     pub partitions_dropped: usize,
     /// Data files dropped by retention.

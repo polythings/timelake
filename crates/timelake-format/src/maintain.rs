@@ -153,13 +153,13 @@ fn time_field_id(table: &TableState) -> Option<i32> {
     field.metadata().get(crate::metadata::FIELD_ID_KEY)?.parse().ok()
 }
 
-/// Which live files to merge ([`compaction_plan`]), and how many of them stay because their columns
+/// Which live files to merge ([`compaction_plan`]), and the ones that stay because their columns
 /// don't match the table's; groups index [`TableState::live_files`].
 async fn plan_compaction<H: Host>(
     host: &H,
     table: &mut TableState,
     opts: &MaintainOptions,
-) -> WriteResult<(CompactionPlan, usize)> {
+) -> WriteResult<(CompactionPlan, Vec<String>)> {
     table.live_files(host).await?;
     let table = &*table;
     let files = table.files.as_deref().unwrap_or_default();
@@ -178,7 +178,8 @@ async fn plan_compaction<H: Host>(
         }
         new.retain(|&i| !planned[i].matches);
         if new.is_empty() {
-            return Ok((plan, planned.iter().filter(|f| !f.matches).count()));
+            let unmatched = planned.iter().filter(|f| !f.matches).map(|f| f.path.to_string()).collect();
+            return Ok((plan, unmatched));
         }
     }
 }

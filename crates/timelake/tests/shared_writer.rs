@@ -1113,7 +1113,7 @@ async fn compaction_keeps_values_in_their_columns() {
         let ids: Vec<i32> = schema.fields().iter().map(|f| f.metadata()["PARQUET:field_id"].parse().unwrap()).collect();
         let (table, report) = compacted(&dir, engine, &MaintainOptions::default()).await;
         assert_eq!((report.files_rewritten, report.files_written), (2, 1), "{what}, {engine}");
-        assert_eq!((report.duplicates_removed, report.files_unmatched), (2, 0), "{what}, {engine}");
+        assert_eq!((report.duplicates_removed, report.files_unmatched.len()), (2, 0), "{what}, {engine}");
 
         let numbers: Vec<i32> = ids.into_iter().filter(|id| ![1, 5].contains(id)).collect();
         // The later write of minute 1 wins.
@@ -1180,8 +1180,24 @@ async fn compaction_leaves_a_file_that_it_cannot_match() {
             let live = table.files().await.unwrap();
             assert_eq!((live.len(), report.more_to_compact), (files, more), "{engine}: {report:?}");
             assert!(live.iter().any(|f| f.data_file.file_path() == odd), "{engine}");
+            assert_eq!(report.files_unmatched, [odd.as_str()], "{engine}");
         }
         assert_eq!(lake.storage().read(&odd).await.unwrap(), before);
+
+        // Iceberg's name mapping says which columns the file has.
+        let names = ["time", "device", "a", "b", "_ingest_ts"].iter().zip(1..);
+        let mapping: Vec<_> = names.map(|(name, id)| json!({"field-id": id, "names": [name]})).collect();
+        let table = reopen(&dir).table("iot.r").await.unwrap();
+        let mapping = json!(mapping).to_string();
+        table.set_properties(&[("schema.name-mapping.default", Some(mapping.as_str()))]).await.unwrap();
+        let (table, report) = compacted(&dir, engine, &MaintainOptions::default()).await;
+        assert_eq!((report.files_rewritten, report.files_unmatched.len()), (3, 0), "{engine}");
+        // The odd file wrote the first two minutes again, so its values win over the second commit's.
+        let values = [(0, 1), (1, 1), (2, -1), (3, 1), (4, 1)];
+        let expected = values.iter().flat_map(|&(m, sign)| [1, 2].map(|d| (d, sign * (10 * m + d))));
+        let mut expected: Vec<_> = expected.map(|(d, a)| [d, a, 10 * a].map(|v| Some(i64::from(v))).to_vec()).collect();
+        expected.sort();
+        assert_eq!(stored(&table, &[2, 3, 4]).await, expected, "{engine}");
     }
 }
 
@@ -1193,7 +1209,7 @@ async fn compaction_merges_a_file_without_field_ids() {
         numbers_table(&lake).await;
         add_file_without_ids(&dir).await;
         let (table, report) = compacted(&dir, engine, &MaintainOptions::default()).await;
-        assert_eq!((report.files_rewritten, report.files_unmatched), (3, 0), "{engine}");
+        assert_eq!((report.files_rewritten, report.files_unmatched.len()), (3, 0), "{engine}");
         assert_eq!(stored(&table, &[2, 3]).await.len(), 6, "{engine}");
     }
 }
