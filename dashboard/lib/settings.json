@@ -205,6 +205,54 @@
   },
   {
     "default": {
+      "value": "0"
+    },
+    "description": "The most memory the session's queries may use together for sorts, aggregations, joins, and window functions; 0 is no limit. A query that needs more writes to temporary files (`spill-to-disk`), and fails where it can't. Leaves out the block and metadata caches, which have limits of their own, and the batches a scan is decoding. A limit under 16 MiB per core also lowers the number of partitions a query runs in.",
+    "kind": "bytes",
+    "levels": ["session"],
+    "name": "memory-limit",
+    "property": "timelake.memory-limit",
+    "since": "0.8.0",
+    "sql": "timelake.memory_limit"
+  },
+  {
+    "default": {
+      "value": "true"
+    },
+    "description": "Queries at the `memory-limit` write sorts and aggregations to the system's temporary directory (`TMPDIR`), slower than memory. With `false`, or where there is no disk, they fail instead. Has no effect without a memory limit.",
+    "kind": "boolean",
+    "levels": ["session"],
+    "name": "spill-to-disk",
+    "property": "timelake.spill-to-disk",
+    "since": "0.8.0",
+    "sql": "timelake.spill_to_disk"
+  },
+  {
+    "default": {
+      "value": "off"
+    },
+    "description": "A query that runs longer, its planning included, ends with an error, and its requests are cancelled.",
+    "kind": "duration or off",
+    "levels": ["session"],
+    "name": "query-timeout",
+    "property": "timelake.query-timeout",
+    "since": "0.8.0",
+    "sql": "timelake.query_timeout"
+  },
+  {
+    "default": {
+      "value": "10000000"
+    },
+    "description": "A query that groups by more buckets of the time column than this (`time_bucket(INTERVAL '1 second', time)` over a year is 31 million) fails before it reads any data, and so does `time_buckets` for more. Counted from the time range the filters and the files leave, and at most one per row; the series in each bucket aren't counted. 0 is no cap.",
+    "kind": "count",
+    "levels": ["session"],
+    "name": "max-time-buckets",
+    "property": "timelake.max-time-buckets",
+    "since": "0.8.0",
+    "sql": "timelake.max_time_buckets"
+  },
+  {
+    "default": {
       "value": "268435456"
     },
     "description": "Size at which compaction output and writes roll to a new file (256 MiB).",
