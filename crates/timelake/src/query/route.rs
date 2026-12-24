@@ -7,7 +7,7 @@
 //! optimizer rules can't do I/O: [`prepare`] works it out before planning, and [`RollupRewrite`]
 //! uses it while optimizing.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
@@ -40,7 +40,7 @@ use super::time;
 use crate::TableName;
 use crate::lake::Lake;
 use crate::ranges::{FAR, Ranges, ceil, complement, floor, merge, subtract};
-use crate::rollup::{Definition, Reflects, RollupFunction, changed, in_history, layout, partitions};
+use crate::rollup::{Definition, Reflects, RollupFunction, changed, cut_buckets, in_history, layout, partitions};
 use crate::table::{LiveEntry, Table};
 use crate::write::file_partition;
 
@@ -170,31 +170,6 @@ fn differences(
     let mut missing = subtract(&in_raw, &in_rollup);
     missing.extend(cut_buckets(raw, files, width));
     Some((gone, missing))
-}
-
-/// The buckets wider than a partition that `raw`, whose live files are `files`, may have dropped the first partitions
-/// of. Retention drops the oldest, so it dropped none after one that is still there, unless rows arrived for that one
-/// later. A bucket that begins with partitions no row was ever in, on days off, isn't among them.
-fn cut_buckets(raw: &Table, files: &[LiveEntry], width: i64) -> Ranges {
-    let Some(chunk) = raw.contract().chunk else { return vec![] };
-    // The oldest file of each partition, by when it was committed.
-    let mut partitions = BTreeMap::new();
-    for f in files {
-        let Some(partition) = file_partition(&f.data_file) else { return vec![] };
-        let first = partitions.entry(partition).or_insert(f.sequence_number);
-        *first = f.sequence_number.min(*first);
-    }
-    let (mut end, mut first) = (-FAR, i64::MAX);
-    let mut cut = vec![];
-    for (partition, sequence) in partitions {
-        let (Ok(start), Ok(next)) = (chunk.start_micros(partition), chunk.end_micros(partition)) else { return vec![] };
-        let bucket = floor(start, width);
-        if (end..start).contains(&bucket) && first > sequence {
-            cut.push(bucket..bucket.saturating_add(width));
-        }
-        (end, first) = (next, first.min(sequence));
-    }
-    cut
 }
 
 /// The rows of `files`.
