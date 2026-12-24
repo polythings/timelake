@@ -28,7 +28,7 @@ use timelake_format::rows::{align_batch, stable_sort};
 use tokio::sync::{Semaphore, mpsc};
 
 use crate::TableName;
-use crate::commit::{BaseFile, Change, Found, Next, commit, find, look, publish_retrying, rows_writable, unless_gone};
+use crate::commit::{BaseFile, Change, Next, commit, find, look, publish_retrying, rows_writable, unless_gone};
 use crate::error::{Error, Result};
 use crate::rollup::{RollupRefresh, begin_record, lacking, refresh_all, rows_rollups_lack};
 use crate::storage::{ParquetFile, Uploads};
