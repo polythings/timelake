@@ -79,8 +79,8 @@ pub struct RollupInfo {
     pub source: String,
     /// The bucket width (`1h`).
     pub bucket: String,
-    /// Why no query uses the rollup and no refresh extends it: a column that it is made from, or one of its own, isn't
-    /// the one it was.
+    /// Why no query uses the rollup: a column that it is made from, or one of its own, isn't the one it was, which no
+    /// refresh can mend, or rows of the raw table are gone since the last refresh, which the next one mends.
     pub problem: Option<String>,
 }
 

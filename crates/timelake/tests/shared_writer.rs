@@ -1699,6 +1699,67 @@ async fn files_outside_the_store_expire_with_their_snapshot() {
     }
 }
 
+/// Expiry takes the snapshots away that show what another program did to rows. Both writers write down the time of those
+/// rows, in the commit that removes the snapshots. What Timelake's retention dropped isn't a change, also if only the
+/// absence of any other sign says who did it.
+#[tokio::test(flavor = "multi_thread")]
+async fn both_writers_record_what_expired_snapshots_changed() {
+    use serde_json::{Value, json};
+
+    const RECORD: &str = "timelake.changed-rows";
+    let day = |age: i64| (chrono::Utc::now().timestamp_micros().div_euclid(DAY) - age) * DAY;
+    // Whether the snapshot and the one before it keep what Timelake writes in summaries, its operation, and whether
+    // rows changed.
+    for (own, parent, operation, changed) in [
+        (true, true, "delete", false),
+        (false, true, "delete", true),
+        (false, false, "delete", false),
+        (false, true, "overwrite", true),
+        (true, true, "overwrite", true),
+        (false, true, "replace", false),
+    ] {
+        let case = format!("{operation}, own: {own}, parent: {parent}");
+        let mut records = vec![];
+        for shared in [false, true] {
+            let (dir, lake) = temp_lake();
+            let mut options = expiring(1, "off");
+            options.chunk = Some("1d".parse().unwrap());
+            let mut t = lake.create_table("iot.r", &schema(), options).await.unwrap();
+            for age in [9, 5, 1] {
+                t = t.append(&[batch(day(age), 2, 60_000_000, 1, |_, _| 1.0)], no_maintenance()).await.unwrap().0;
+            }
+            let t = t.set_properties(&[("retention", Some("7d"))]).await.unwrap();
+            let o = MaintainOptions { compact: false, expire: false, ..MaintainOptions::default() };
+            assert_eq!(t.maintain(o).await.unwrap().1.partitions_dropped, 1);
+            timelake::flush().await;
+            edit_metadata(&dir, |metadata| {
+                let snapshots = metadata["snapshots"].as_array_mut().unwrap();
+                snapshots.sort_by_key(|s| std::cmp::Reverse(s["sequence-number"].as_i64()));
+                snapshots[0]["summary"]["operation"] = json!(operation);
+                for (snapshot, _) in snapshots.iter_mut().zip([own, parent]).filter(|(_, keep)| !keep) {
+                    snapshot["summary"].as_object_mut().unwrap().retain(|key, _| !key.starts_with("timelake."));
+                }
+            });
+            let t = reopen(&dir).table("iot.r").await.unwrap();
+            t.append(&[batch(day(1), 1, 1, 1, |_, _| 1.0)], no_maintenance()).await.unwrap();
+            timelake::flush().await;
+            let report = expire(&dir, shared).await.unwrap();
+            assert_eq!(report.snapshots_expired, 4, "{case}, shared: {shared}");
+            let t = reopen(&dir).table("iot.r").await.unwrap();
+            // The version before has the snapshots, and no record yet.
+            assert_eq!(t.metadata().snapshots().count(), 1);
+            let mut record: Value = serde_json::from_str(&t.metadata().properties()[RECORD]).unwrap();
+            assert!(record.as_object_mut().unwrap().remove("snapshot").is_some());
+            let time = json!({ "start": day(9) / 1000, "end": day(9) / 1000 + 60_001 });
+            let want = if changed { json!([{ "commit": 4, "time": time }]) } else { Value::Null };
+            assert_eq!(record["changes"], want, "{case}, shared: {shared}");
+            assert_eq!((&record["from"], &record["to"]), (&json!(0), &json!(4)), "{case}, shared: {shared}");
+            records.push(record);
+        }
+        assert_eq!(records[0], records[1], "{case}");
+    }
+}
+
 /// A rollback leaves snapshots behind that were current until then. Their files wait from that
 /// moment, and what the snapshot rolled back to uses stays.
 #[tokio::test(flavor = "multi_thread")]

@@ -38,6 +38,7 @@ use crate::cache::MetadataFile;
 use crate::error::{Error, Result};
 use crate::storage::{ETag, Uploads};
 use crate::table::{LiveEntry, Table};
+use crate::write::file_partition;
 use crate::{background, head, lvi, summary};
 
 mod put;
@@ -66,6 +67,7 @@ fn operation(change: &Change) -> Operation {
         timelake_format::commit::Operation::Append => Operation::Append,
         timelake_format::commit::Operation::Replace => Operation::Replace,
         timelake_format::commit::Operation::Delete => Operation::Delete,
+        timelake_format::commit::Operation::Overwrite => Operation::Overwrite,
     }
 }
 
@@ -97,6 +99,27 @@ pub(crate) enum Outcome {
 /// first, this is tried again only while the rows are the same, as they are after a compaction.
 pub(crate) async fn commit_index(table: &Table, latest: RecordBatch) -> Result<Outcome> {
     commit_with(table, &Change::Index { latest }, &HashMap::new(), &Uploads::default()).await
+}
+
+/// Commits `change`, which replaces files of partitions of `table`. If another writer commits first, this is tried
+/// again only while those partitions have the same files. The caller aborts the uploads in `data`.
+pub(crate) async fn commit_if_same_files(
+    table: &Table,
+    change: &Change,
+    props: &HashMap<String, String>,
+    data: &Uploads,
+) -> Result<Outcome> {
+    commit_with(table, change, props, data).await
+}
+
+/// Whether `now` has the files that `before`, an earlier version, has in the partitions of `files`.
+async fn same_files(before: &Table, now: &Table, files: &[LiveEntry]) -> Result<bool> {
+    let partitions: HashSet<_> = files.iter().map(|f| file_partition(&f.data_file)).collect();
+    let paths = |files: &[LiveEntry]| -> HashSet<String> {
+        let inside = files.iter().filter(|f| partitions.contains(&file_partition(&f.data_file)));
+        inside.map(|f| f.data_file.file_path().to_string()).collect()
+    };
+    Ok(paths(&before.files().await?) == paths(&now.files().await?))
 }
 
 /// The current snapshot and those that led to it, newest first: not the ones that a rollback left behind.
@@ -137,7 +160,12 @@ async fn commit_with(
         if attempt > 1 {
             back_off(attempt).await;
             base = rebase(&base, newest.take()).await?;
-            if matches!(change, Change::Index { .. }) && !same_rows(table, &base) {
+            let outdated = match change {
+                Change::Index { .. } => !same_rows(table, &base),
+                Change::Overwrite { removed, .. } => !same_files(table, &base, removed).await?,
+                _ => false,
+            };
+            if outdated {
                 return Ok(Outcome::Outdated(base));
             }
         }

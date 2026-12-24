@@ -33,7 +33,7 @@ impl fmt::Display for Text<'_> {
             if let Some(rollup) = &info.rollup {
                 writeln!(f, "rollup     of {}, buckets of {}", rollup.source, rollup.bucket)?;
                 if let Some(problem) = &rollup.problem {
-                    writeln!(f, "           not used or refreshed: {problem}")?;
+                    writeln!(f, "           not used: {problem}")?;
                 }
             }
         } else {

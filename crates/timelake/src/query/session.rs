@@ -1,5 +1,5 @@
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use arrow::array::{RecordBatch, StringArray, UInt64Array};
@@ -153,6 +153,8 @@ impl Session {
 
     async fn execute_sql(&self, statement: datafusion::sql::parser::Statement) -> Result<DataFrame> {
         let state = self.ctx.state();
+        let explained = matches!(&statement, datafusion::sql::parser::Statement::Explain(e) if !e.options.analyze);
+        let mut unused = vec![];
         // DataFusion resolves tables one after another; on object storage each costs several
         // round trips (version hint, metadata, manifest list, manifests). Load every table the
         // query references concurrently first, so planning finds them all in cache.
@@ -176,16 +178,38 @@ impl Session {
                 let options = state.config().options();
                 let routes = names.iter().map(|n| prepare(&self.lake, n, options, &self.routes, None));
                 futures::future::join_all(routes).await;
+                if explained {
+                    unused = self.unused_rollups(&names);
+                }
             }
         }
         let plan = state.statement_to_plan(statement).await?;
-        Ok(self.ctx.execute_logical_plan(plan).await?)
+        let frame = self.ctx.execute_logical_plan(plan).await?;
+        if unused.is_empty() {
+            return Ok(frame);
+        }
+        // An `EXPLAIN` has to be the whole plan, so it can't be joined with other rows before it runs.
+        let schema = Arc::new(frame.schema().as_arrow().clone());
+        let mut rows = frame.collect().await?;
+        let kinds = StringArray::from(vec!["unused_rollups"]);
+        rows.push(RecordBatch::try_new(
+            schema,
+            vec![Arc::new(kinds), Arc::new(StringArray::from(vec![unused.join("\n")]))],
+        )?);
+        Ok(self.ctx.read_batches(rows)?)
+    }
+
+    /// The rollups of `tables` that no query uses for now, and why, by the last [`prepare`].
+    fn unused_rollups(&self, tables: &[TableName]) -> Vec<String> {
+        let routes = self.routes.read().unwrap_or_else(PoisonError::into_inner);
+        let of = tables.iter().filter_map(|name| routes.get(name));
+        of.flat_map(|r| r.unused.iter().map(|(name, problem)| format!("{name}: {problem}"))).collect()
     }
 
     /// `CREATE`, `DROP` or `REFRESH MATERIALIZED ROLLUP`: one row with the rollup, the rows
     /// it took, and the rows of the raw table it will never have ([`Refresh`]).
     async fn execute_rollup(&self, statement: RollupStatement) -> Result<DataFrame> {
-        let (name, Refresh { rows, skipped }) = match statement {
+        let (name, Refresh { rows, skipped, .. }) = match statement {
             RollupStatement::Create { name, query, options, if_not_exists } => {
                 let name = self.table_name(&name)?;
                 match self.lake.table(&name).await {
@@ -193,7 +217,7 @@ impl Session {
                     Ok(_) => return Err(Error::AlreadyExists(name.to_string())),
                     Err(Error::NotFound(_)) => {
                         let rows = self.create_rollup(&name, &query, options).await?;
-                        (name, Refresh { rows, skipped: 0 })
+                        (name, Refresh { rows, ..Refresh::default() })
                     }
                     Err(e) => return Err(e),
                 }

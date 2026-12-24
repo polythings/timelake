@@ -26,6 +26,7 @@
 #[cfg(feature = "write")]
 pub mod append;
 pub mod bounds;
+pub mod changed_rows;
 #[cfg(feature = "write")]
 pub mod columns;
 #[cfg(feature = "write")]
@@ -148,6 +149,9 @@ pub mod property {
     /// The sequence numbers of snapshots that rollbacks took out of the table's history
     /// ([`crate::history::RolledBack`]). Set by rollbacks and expiry.
     pub const ROLLED_BACK: &str = "timelake.rolled-back";
+    /// Which commits whose snapshots have expired changed or removed rows, as JSON
+    /// ([`crate::changed_rows::ChangedRows`]). Set by expiry.
+    pub const CHANGED_ROWS: &str = "timelake.changed-rows";
     /// `false` to stop the Timelake reader answering queries on this table from its rollups.
     pub const ROLLUP_ROUTING: &str = "timelake.rollup-routing";
     /// On a rollup: the raw table it summarises.

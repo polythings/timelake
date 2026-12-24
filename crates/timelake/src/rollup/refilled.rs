@@ -6,17 +6,14 @@
 //! refresh, it tells. If not, the partition is taken for a dropped one: queries on the raw table read its rows then,
 //! and the bucket stays as it was.
 
-use std::collections::HashSet;
 use std::ops::Range;
 
 use arrow::array::AsArray;
 use arrow::datatypes::Int64Type;
 use futures::StreamExt;
-use iceberg::spec::{Operation, SnapshotRef};
-use timelake_format::settings::PREFIX;
 
-use super::{Definition, RollupFunction, oldest_files, partition_times, partitions};
-use crate::commit::history;
+use super::changed::told_by_snapshots;
+use super::{Definition, RollupFunction, oldest_files, partition_times};
 use crate::error::Result;
 use crate::ranges::{Ranges, ceil, floor};
 use crate::table::{LiveEntry, Table};
@@ -75,7 +72,12 @@ impl Refilled {
         units.dedup();
         let short = async |unit: &Range<i64>| {
             let fewer = counted(rollup, def, unit).await? > rows_in_partitions(raw, files, unit);
-            Ok::<_, crate::Error>(fewer && !deleted(raw, after, unit).await?)
+            // `false` if nothing tells of a deletion.
+            let deleted = async || {
+                let told = told_by_snapshots(raw, after, def.width).await?;
+                Ok::<_, crate::Error>(told.iter().any(|t| t.start < unit.end && unit.start < t.end))
+            };
+            Ok::<_, crate::Error>(fewer && !deleted().await?)
         };
         let Some(first) = units.first() else { return Ok(None) };
         if shown.is_none() && !short(first).await? {
@@ -91,7 +93,7 @@ impl Refilled {
 }
 
 /// The time to compare the rows of for a `partition` and buckets of `width`: the longer of the two.
-fn unit(partition: &Range<i64>, width: i64) -> Range<i64> {
+pub(super) fn unit(partition: &Range<i64>, width: i64) -> Range<i64> {
     if width <= partition.end - partition.start {
         return partition.clone();
     }
@@ -126,33 +128,4 @@ async fn counted(rollup: &Table, def: &Definition, time: &Range<i64>) -> Result<
         }
     }
     Ok(rows)
-}
-
-/// Whether a snapshot from after commit `after` of `raw` shows that another program took files of `time` out. Such a
-/// program doesn't carry on what Timelake writes into the summary of each snapshot. `false` if nothing tells.
-async fn deleted(raw: &Table, after: i64, time: &Range<i64>) -> Result<bool> {
-    let since: Vec<_> = history(raw).take_while(|s| s.sequence_number() > after).collect();
-    for snapshot in since {
-        let parent = snapshot.parent_snapshot_id().and_then(|id| raw.metadata().snapshot_by_id(id));
-        let Some(parent) = parent else { return Ok(false) };
-        // After a snapshot without Timelake's entries, those of 0.7.0 have none either, also if its retention wrote
-        // them.
-        let by_another = !by_timelake(snapshot) && by_timelake(parent);
-        if !by_another || matches!(snapshot.summary().operation, Operation::Append | Operation::Replace) {
-            continue;
-        }
-        let left = raw.files_at(snapshot).await?;
-        let left: HashSet<_> = left.iter().map(|f| f.data_file.file_path()).collect();
-        let before = raw.files_at(parent).await?;
-        let gone: Vec<_> = before.iter().filter(|f| !left.contains(f.data_file.file_path())).cloned().collect();
-        if partitions(raw, &gone).is_none_or(|p| p.iter().any(|p| p.start < time.end && time.start < p.end)) {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// Whether the summary of `snapshot` has an entry that only Timelake writes.
-fn by_timelake(snapshot: &SnapshotRef) -> bool {
-    snapshot.summary().additional_properties.keys().any(|key| key.starts_with(PREFIX))
 }

@@ -118,6 +118,12 @@ impl Table {
         }
     }
 
+    /// Writes `rows` to new data files as an append does, without a commit.
+    pub(crate) async fn write_files(&self, rows: &[RecordBatch], uploads: &Uploads) -> Result<Vec<DataFile>> {
+        let now = chrono::Utc::now().timestamp_micros();
+        self.write_partitions(sort_and_split(&self.schema(), self.contract(), rows, now)?, uploads).await
+    }
+
     /// Writes each partition's rows to Parquet, a few partitions at a time. Every partition's write
     /// runs to its end, so one that fails doesn't drop the others halfway with their uploads open.
     async fn write_partitions(&self, partitions: Vec<PartitionRows>, uploads: &Uploads) -> Result<Vec<DataFile>> {

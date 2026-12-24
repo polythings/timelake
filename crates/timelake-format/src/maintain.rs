@@ -4,7 +4,8 @@
 //! reads, so memory is a window per input and the row group being written; a cap on the bytes one
 //! run rewrites keeps a run within a request's CPU time. Rollups are left to the engine.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::ops::Range;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,12 +21,15 @@ use parquet::file::reader::{ChunkReader, Length};
 
 use crate::append::PartitionFiles;
 use crate::bounds::{self, Bound};
+use crate::changed_rows::{ChangedRows, OldRows, changed_times};
 use crate::commit::{
     Change, Found, MAX_ATTEMPTS, backoff_millis, commit, find, is_table, publish, reload, still_there,
 };
 use crate::error::{WriteError, WriteResult};
 use crate::footer;
-use crate::iceberg::{DataFile, Entry, ManifestFile, read_manifest, read_manifest_list, time_partition};
+use crate::iceberg::{
+    DataFile, Entry, ManifestFile, Status, is_deletes, read_manifest, read_manifest_list, time_partition,
+};
 use crate::layout::{expired_files_prefix, hint_uri, in_store, metadata_uri, table_location};
 use crate::merge::{Merge, MergeOptions, Step};
 use crate::metadata::{SnapshotRef, TimelakeMetadata};
@@ -33,7 +37,7 @@ use crate::name::TableName;
 use crate::rows::{align_batch, stable_sort};
 use crate::store::{Host, uuid_v4};
 use crate::table::TableState;
-use crate::{property, summary};
+use crate::{Chunk, property, summary};
 
 mod expired;
 mod plan;
@@ -344,21 +348,30 @@ async fn input_footer<H: Host>(host: &H, table: &TableState, e: &Entry) -> Write
     }
 }
 
-/// A live file as compaction planning sees it; `time_id` is the time column's field id.
-fn plan_file(e: &Entry, time_id: Option<i32>) -> PlanFile<'_> {
+/// The oldest and the newest time in a file, as its entry records them; `time_id` is the time column's field id.
+fn time_bounds(file: &DataFile, time_id: Option<i32>) -> (Option<i64>, Option<i64>) {
     // Every timestamp bound is a long in Iceberg's encoding, whatever its unit.
-    let time = |bound: Option<&Vec<u8>>| match bounds::decode(&crate::IcebergType::Timestamptz, bound?) {
+    let time = |bounds: &BTreeMap<i32, Vec<u8>>| match bounds::decode(
+        &crate::IcebergType::Timestamptz,
+        bounds.get(&time_id?)?,
+    ) {
         Some(Bound::Int(t)) => Some(t),
         _ => None,
     };
+    (time(&file.lower_bounds), time(&file.upper_bounds))
+}
+
+/// A live file as compaction planning sees it; `time_id` is the time column's field id.
+fn plan_file(e: &Entry, time_id: Option<i32>) -> PlanFile<'_> {
+    let (oldest_time, newest_time) = time_bounds(&e.file, time_id);
     PlanFile {
         path: &e.file.path,
         partition: time_partition(&e.file),
         size: e.file.file_size,
         sequence_number: e.sequence_number,
         sort_order_id: e.file.sort_order_id,
-        oldest_time: time_id.and_then(|id| time(e.file.lower_bounds.get(&id))),
-        newest_time: time_id.and_then(|id| time(e.file.upper_bounds.get(&id))),
+        oldest_time,
+        newest_time,
         matches: true,
     }
 }
@@ -644,7 +657,8 @@ async fn read_footer<H: Host>(host: &H, path: &str, size: u64) -> WriteResult<Ar
 async fn expire<H: Host>(host: &H, table: TableState, report: &mut MaintainReport) -> WriteResult<TableState> {
     let mut table = table;
     let lists = RunLists::new(&table.location, &table.id().table_uuid);
-    let mut run = ExpiryRun { lists, manifests: Manifests::default() };
+    let manifests = Manifests { times: FileTimes::of(&table), ..Manifests::default() };
+    let mut run = ExpiryRun { lists, manifests };
     // Built again on the newer version when another writer publishes first, as a commit is.
     for attempt in 1..=MAX_ATTEMPTS {
         if attempt > 1 {
@@ -730,6 +744,13 @@ async fn publish_expiry<H: Host>(host: &H, table: &TableState, run: &mut ExpiryR
     let rolled_back = table.metadata.rolled_back(&table.contract.rolled_back);
     if rolled_back != table.contract.rolled_back {
         metadata = metadata.with_property(property::ROLLED_BACK, &rolled_back.to_string())?;
+    }
+    // Or that another program changed rows.
+    let (known, history) = (table.contract.changed_rows.as_ref(), table.metadata.past_commits());
+    let ids: HashSet<i64> = ids.into_iter().collect();
+    let times = run.manifests.changed_times(table, ChangedRows::needed(known, &history, &ids));
+    if let Some(changed) = ChangedRows::updated(known, &history, &ids, &times) {
+        metadata = metadata.with_property(property::CHANGED_ROWS, &changed.to_string())?;
     }
     // Loaded first: metadata this Timelake can't load is never committed.
     let next = TableState::from_metadata(&table.location, table.version + 1, metadata)?;
@@ -962,8 +983,63 @@ async fn waiting_lists<H: Host>(host: &H, table: &TableState) -> WriteResult<Vec
 struct Manifests {
     /// The manifests of a manifest list.
     lists: HashMap<String, Vec<ManifestFile>>,
-    /// The data files of a manifest.
-    files: HashMap<String, Vec<String>>,
+    /// What a manifest has.
+    files: HashMap<String, ManifestFiles>,
+    times: FileTimes,
+}
+
+/// What a manifest says of data files.
+struct ManifestFiles {
+    /// Those it has.
+    live: Vec<String>,
+    /// The start of the oldest partition of those.
+    first: Option<i64>,
+    /// The time of the rows in each file that the manifest's own commit added or removed; `None` if it isn't known.
+    changed: Vec<Option<Range<i64>>>,
+}
+
+impl ManifestFiles {
+    /// Reads manifest `m`. Entries marked deleted only record a removal.
+    fn read(m: &ManifestFile, bytes: &[u8], times: &FileTimes) -> WriteResult<Self> {
+        let entries = read_manifest(m, bytes)?;
+        let live = || entries.iter().filter(|e| e.status != Status::Deleted);
+        let changed = entries.iter().filter(|e| e.status != Status::Existing);
+        Ok(Self {
+            live: live().map(|e| e.file.path.clone()).collect(),
+            first: live().filter_map(|e| Some(times.partition(m, &e.file)?.start)).min(),
+            changed: changed.map(|e| times.rows(m, &e.file)).collect(),
+        })
+    }
+}
+
+/// Finds out the time (µs since the epoch) that a table's files have rows of.
+#[derive(Default)]
+struct FileTimes {
+    time_id: Option<i32>,
+    chunk: Option<Chunk>,
+    /// The partition spec that `chunk` stands for.
+    spec: Option<i32>,
+}
+
+impl FileTimes {
+    fn of(table: &TableState) -> Self {
+        let spec = table.metadata.partition_spec_json().ok().map(|(id, _)| id);
+        Self { time_id: time_field_id(table), chunk: table.contract.chunk, spec }
+    }
+
+    /// The time of the partition that `file`, one of manifest `m`, is in.
+    fn partition(&self, m: &ManifestFile, file: &DataFile) -> Option<Range<i64>> {
+        let (chunk, value) = (self.chunk?, time_partition(file).filter(|_| Some(m.partition_spec_id) == self.spec)?);
+        Some(chunk.start_micros(value).ok()?..chunk.end_micros(value).ok()?)
+    }
+
+    /// The time of the rows in `file`, one of manifest `m`. A file with deletes applies to the rows of its partition.
+    fn rows(&self, m: &ManifestFile, file: &DataFile) -> Option<Range<i64>> {
+        match time_bounds(file, self.time_id) {
+            (Some(oldest), Some(newest)) if !is_deletes(file.content) => Some(oldest..newest.saturating_add(1)),
+            _ => self.partition(m, file),
+        }
+    }
 }
 
 impl Manifests {
@@ -997,17 +1073,27 @@ impl Manifests {
                         absent(s.id, &m.path)?;
                         continue;
                     };
-                    self.files.insert(m.path.clone(), live_files(m, &bytes)?);
+                    self.files.insert(m.path.clone(), ManifestFiles::read(m, &bytes, &self.times)?);
                 }
-                out.extend(self.files[&m.path].iter().cloned());
+                out.extend(self.files[&m.path].live.iter().cloned());
             }
         }
         Ok(out)
     }
-}
 
-/// The data files manifest `m` has. Entries marked deleted only record a removal.
-fn live_files(m: &ManifestFile, bytes: &[u8]) -> WriteResult<Vec<String>> {
-    let entries = read_manifest(m, bytes)?.into_iter();
-    Ok(entries.filter(|e| e.status != crate::iceberg::Status::Deleted).map(|e| e.file.path.clone()).collect())
+    /// The time of the rows that each of `snapshots` changed, by the manifests [`Self::reachable`] has read. One it
+    /// can't be told for is left out.
+    fn changed_times(&self, table: &TableState, snapshots: Vec<(i64, OldRows)>) -> HashMap<i64, Vec<Range<i64>>> {
+        let uris: HashMap<i64, String> =
+            table.metadata.snapshot_list().into_iter().map(|s| (s.id, s.manifest_list)).collect();
+        let times = |(id, rows)| {
+            let manifests = self.lists.get(uris.get(&id)?)?;
+            let of = |m: &ManifestFile| Some((m.added_snapshot_id == id, self.files.get(&m.path)?));
+            let files = manifests.iter().map(of).collect::<Option<Vec<_>>>()?;
+            let own = files.iter().filter(|(own, _)| *own).flat_map(|(_, f)| f.changed.iter().cloned());
+            let first = files.iter().filter_map(|(_, f)| f.first).min();
+            Some((id, changed_times(rows, own, first)?))
+        };
+        snapshots.into_iter().filter_map(times).collect()
+    }
 }

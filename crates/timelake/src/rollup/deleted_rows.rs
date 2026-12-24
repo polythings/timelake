@@ -1,0 +1,559 @@
+//! Tests of rollups whose raw table lost rows that another program deleted or overwrote (spec 27): queries on the raw
+//! table never use a bucket with such rows, and the next refresh gives each bucket the rows that are left.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use arrow::array::{Array, AsArray, BooleanArray};
+use arrow::datatypes::{Int32Type, TimestampMicrosecondType};
+use datafusion::assert_batches_eq;
+use iceberg::spec::{DataFileBuilder, ManifestListWriter, ManifestWriterBuilder, PartitionSpec};
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use serde_json::{Value, json};
+
+use super::tests::{
+    DAY, WIDTHS, before_retention, check_answers, completes_after_any, create_rollup, days_ago, maintain,
+    maintain_with, stored,
+};
+use super::*;
+use crate::testing::{
+    FaultyStore, Op, answer, append_without_index, batch, change_metadata, faulty_lake, no_maintenance, opts, reopen,
+    schema,
+};
+use crate::{MaintainOptions, Session, TableOptions};
+
+const HOUR: i64 = DAY / 24;
+
+/// Time, device, and value.
+type Reading = (i64, i32, f64);
+
+/// Table `iot.r` with a reading an hour of the devices 1 and 2 for each of the days `ages`, and each of [`WIDTHS`],
+/// which have them all. A file has the readings of one day and one device.
+async fn refreshed(ages: &[i64]) -> Arc<FaultyStore> {
+    let (lake, store) = faulty_lake();
+    let o = TableOptions { chunk: Some("1d".parse().unwrap()), ..opts() };
+    let mut t = lake.create_table("iot.r", &schema(), o).await.unwrap();
+    let s = Session::new(lake);
+    for (name, width) in WIDTHS {
+        answer(&s, &create_rollup(name, width)).await.unwrap();
+    }
+    for device in [1, 2] {
+        let hours = ages.iter().flat_map(|age| (0..24).map(move |hour| (days_ago(*age) + hour * HOUR, device, 1.0)));
+        t = t.append(&[batch(&hours.collect::<Vec<_>>())], no_maintenance()).await.unwrap().0;
+    }
+    crate::flush().await;
+    refresh_only(&store).await;
+    store
+}
+
+/// Refreshes the rollups. The files of `iot.r` stay as they are.
+async fn refresh_only(store: &Arc<FaultyStore>) -> MaintainReport {
+    let o = MaintainOptions { compact: false, expire: false, ..MaintainOptions::default() };
+    maintain_with(store, o).await.unwrap()
+}
+
+/// Another program takes the readings that `gone` picks out of `iot.r`, and adds `new` ones, in one commit. Files that
+/// lose some of their rows are written again, as Iceberg's libraries do it.
+async fn change_rows(store: &Arc<FaultyStore>, gone: impl Fn(i64, i32) -> bool, new: &[Reading]) {
+    let t = reopen(store).table("iot.r").await.unwrap();
+    let uploads = Uploads::default();
+    let (mut removed, mut added) = (vec![], vec![]);
+    for f in t.files().await.unwrap().iter() {
+        let bytes = t.lake().storage().read(f.data_file.file_path()).await.unwrap();
+        let mut kept = vec![];
+        let mut all = true;
+        for rows in ParquetRecordBatchReaderBuilder::try_new(bytes).unwrap().build().unwrap() {
+            let rows = rows.unwrap();
+            let times = rows.column_by_name("time").unwrap().as_primitive::<TimestampMicrosecondType>();
+            let devices = rows.column_by_name("device").unwrap().as_primitive::<Int32Type>();
+            let stays: BooleanArray =
+                times.values().iter().zip(devices.values()).map(|(t, d)| Some(!gone(*t, *d))).collect();
+            all &= stays.true_count() == stays.len();
+            kept.push(arrow::compute::filter_record_batch(&rows, &stays).unwrap());
+        }
+        if !all {
+            removed.push(f.clone());
+            kept.retain(|rows| rows.num_rows() > 0);
+            if !kept.is_empty() {
+                added.extend(t.write_files(&kept, &uploads).await.unwrap());
+            }
+        }
+    }
+    if !new.is_empty() {
+        added.extend(t.write_files(&[batch(new)], &uploads).await.unwrap());
+    }
+    assert!(!removed.is_empty());
+    let change = if added.is_empty() {
+        Change::Delete { removed, lvi_cutoff: None, dropped_before: None }
+    } else {
+        Change::Overwrite { removed, added }
+    };
+    let (t, _) = commit(&t, change, HashMap::new(), uploads).await.unwrap();
+    by_another_program(&t, |_| ()).await;
+}
+
+/// Makes the newest snapshot of `table` one that another program has committed, and changes the metadata as `also`
+/// says.
+async fn by_another_program(table: &Table, also: impl FnOnce(&mut Value)) {
+    change_metadata(table, |metadata| {
+        let current = metadata["current-snapshot-id"].clone();
+        let snapshots = metadata["snapshots"].as_array_mut().unwrap();
+        let newest = snapshots.iter_mut().find(|s| s["snapshot-id"] == current).unwrap();
+        newest["summary"].as_object_mut().unwrap().retain(|key, _| !key.starts_with("timelake."));
+        also(metadata);
+    })
+    .await;
+    crate::flush().await;
+}
+
+/// Another program expires all snapshots of `iot.r` but the current one.
+async fn expired_by_others(store: &Arc<FaultyStore>) {
+    let t = reopen(store).table("iot.r").await.unwrap();
+    change_metadata(&t, |metadata| {
+        let current = metadata["current-snapshot-id"].clone();
+        metadata["snapshots"].as_array_mut().unwrap().retain(|s| s["snapshot-id"] == current);
+    })
+    .await;
+}
+
+/// Timelake expires all snapshots of `iot.r` but the current one, and doesn't refresh the rollups.
+async fn expired_by_timelake(store: &Arc<FaultyStore>) {
+    let t = reopen(store).table("iot.r").await.unwrap();
+    t.set_properties(&[("snapshot-retention", Some("0s")), ("min-snapshots", Some("1"))]).await.unwrap();
+    crate::flush().await;
+    let o = MaintainOptions { rollups: RollupRefresh::Never, compact: false, ..MaintainOptions::default() };
+    assert!(maintain_with(store, o).await.unwrap().snapshots_expired > 0);
+    let t = reopen(store).table("iot.r").await.unwrap();
+    assert_eq!(t.metadata().snapshots().count(), 1);
+}
+
+/// Another program appends a reading of today, which no bucket had.
+async fn append_one(store: &Arc<FaultyStore>) {
+    let t = reopen(store).table("iot.r").await.unwrap();
+    append_without_index(&t, &[batch(&[(days_ago(0) + HOUR / 2, 3, 1.0)])]).await;
+    crate::flush().await;
+}
+
+/// What rollup `iot.<name>` has if it is created now.
+async fn created_now(store: &Arc<FaultyStore>, name: &str) -> String {
+    let store = store.fork();
+    let s = Session::new(reopen(&store));
+    let (_, width) = WIDTHS.iter().find(|(n, _)| *n == name).unwrap();
+    answer(&s, &format!("DROP MATERIALIZED ROLLUP iot.{name}")).await.unwrap();
+    answer(&s, &create_rollup(name, width)).await.unwrap();
+    crate::flush().await;
+    stored(&store, name).await
+}
+
+/// Each of [`WIDTHS`] has what it would have if it was created now.
+async fn check_buckets(store: &Arc<FaultyStore>, case: &str) {
+    for (name, _) in WIDTHS {
+        assert_eq!(stored(store, name).await, created_now(store, name).await, "{name}, {case}");
+    }
+}
+
+/// Why queries on `iot.r` don't use its rollups, as `EXPLAIN` has it.
+async fn unused(store: &Arc<FaultyStore>) -> Vec<String> {
+    let s = Session::new(reopen(store));
+    let sql = "EXPLAIN SELECT time_bucket(INTERVAL '1 day', time) AS b, count(*) FROM iot.r GROUP BY b";
+    let mut out = vec![];
+    for rows in s.sql(sql).await.unwrap().collect().await.unwrap() {
+        let (kinds, plans) = (rows.column(0).as_string::<i32>(), rows.column(1).as_string::<i32>());
+        let notes = kinds.iter().zip(plans).filter(|(kind, _)| *kind == Some("unused_rollups"));
+        out.extend(notes.flat_map(|(_, plan)| plan.unwrap().lines()).map(String::from));
+    }
+    out
+}
+
+/// Whether a query on `iot.r` for days reads its rows, instead of a rollup's.
+async fn reads_raw_rows(store: &Arc<FaultyStore>) -> bool {
+    let store = store.fork();
+    let s = Session::new(reopen(&store));
+    answer(&s, "SELECT time_bucket(INTERVAL '1 day', time) AS b, count(*) FROM iot.r GROUP BY b").await.unwrap();
+    store.read().iter().any(|path| path.starts_with("iot/r/data"))
+}
+
+/// What another program did: the readings it took out, and those it added.
+struct Edit {
+    what: &'static str,
+    gone: fn(i64, i32) -> bool,
+    /// The day (as an age), the hour, and the value of new readings of device 1.
+    new: &'static [(i64, i64, f64)],
+}
+
+impl Edit {
+    async fn make(&self, store: &Arc<FaultyStore>) {
+        let new: Vec<_> = self.new.iter().map(|(age, hour, v)| (days_ago(*age) + hour * HOUR, 1, *v)).collect();
+        change_rows(store, self.gone, &new).await;
+    }
+}
+
+fn of_day(time: i64, age: i64) -> bool {
+    (days_ago(age)..days_ago(age) + DAY).contains(&time)
+}
+
+const EDITS: [Edit; 7] = [
+    Edit { what: "a day of a device, which has its own file", gone: |t, d| d == 1 && of_day(t, 11), new: &[] },
+    Edit { what: "a day", gone: |t, _| of_day(t, 11), new: &[] },
+    Edit {
+        what: "the hours before and after a midnight",
+        gone: |t, d| d == 1 && (days_ago(10) - 3 * HOUR..days_ago(10) + 5 * HOUR).contains(&t),
+        new: &[],
+    },
+    Edit { what: "a new value", gone: |t, d| d == 1 && t == days_ago(11) + 5 * HOUR, new: &[(11, 5, 7.0)] },
+    Edit { what: "a later time", gone: |t, d| d == 1 && t == days_ago(11) + 5 * HOUR, new: &[(9, 3, 1.0)] },
+    Edit { what: "the newest rows", gone: |t, _| of_day(t, 0), new: &[] },
+    Edit { what: "all rows", gone: |_, _| true, new: &[] },
+];
+
+/// Rows that another program deletes or overwrites are in no answer to a query on the raw table from then on. The next
+/// refresh takes them out of the buckets, whether the snapshot is still there or Timelake has expired it.
+#[tokio::test]
+async fn buckets_lose_the_rows_that_another_program_deletes() {
+    for edit in &EDITS {
+        let mut computed = vec![];
+        for expired in [false, true] {
+            let case = format!("{}, expired: {expired}", edit.what);
+            let store = refreshed(&[12, 11, 10, 0]).await;
+            assert!(!reads_raw_rows(&store).await && unused(&store).await.is_empty(), "{case}");
+            edit.make(&store).await;
+            append_one(&store).await;
+            if expired {
+                expired_by_timelake(&store).await;
+            }
+            check_answers(&store, &case).await;
+            let why = unused(&store).await;
+            assert_eq!(why.len(), 3, "{case}: {why:?}");
+            assert!(why.iter().all(|w| w.contains("rows of iot.r were deleted or overwritten")), "{case}: {why:?}");
+            let day = reopen(&store).table("iot.r_day").await.unwrap().info().await.unwrap().rollup.unwrap();
+            assert!(day.problem.is_some_and(|p| p.contains("Its next refresh")), "{case}");
+
+            let report = refresh_only(&store).await;
+            assert_eq!((report.rollups_refreshed, report.partitions_taken_for_dropped.len()), (3, 0), "{case}");
+            computed.push(report.rollup_rows);
+            check_buckets(&store, &case).await;
+            assert_eq!(unused(&store).await, Vec::<String>::new(), "{case}");
+            assert!(!reads_raw_rows(&store).await, "{case}");
+            check_answers(&store, &case).await;
+            let day = reopen(&store).table("iot.r_day").await.unwrap();
+            assert!(day.last_value_index().is_some(), "{case}");
+            assert_eq!(refresh_only(&store).await.rollups_refreshed, 0, "{case}");
+        }
+        assert_eq!(computed[0], computed[1], "{}: expiry writes down which time it was", edit.what);
+    }
+}
+
+/// Another program expired snapshots after Timelake did, so nothing tells what they changed: all buckets are computed
+/// again. A table that had no record yet is one from an earlier release. There, the buckets that count more or fewer
+/// rows than the table has are.
+#[tokio::test]
+async fn a_gap_in_the_record_is_not_taken_for_no_change() {
+    for (recorded, edit) in EDITS.iter().flat_map(|edit| [(true, edit), (false, edit)]) {
+        let case = format!("{}, recorded: {recorded}", edit.what);
+        let store = refreshed(&[12, 11, 10, 0]).await;
+        if recorded {
+            append_one(&store).await;
+            expired_by_timelake(&store).await;
+            refresh_only(&store).await;
+        }
+        edit.make(&store).await;
+        let t = reopen(&store).table("iot.r").await.unwrap();
+        append_without_index(&t, &[batch(&[(days_ago(0) + 3 * HOUR / 2, 3, 1.0)])]).await;
+        crate::flush().await;
+        expired_by_others(&store).await;
+        if recorded {
+            check_answers(&store, &case).await;
+            assert_eq!(unused(&store).await.len(), 3, "{case}");
+        }
+        refresh_only(&store).await;
+        // Counts can't tell of a new value.
+        if recorded || edit.what != "a new value" {
+            check_buckets(&store, &case).await;
+            check_answers(&store, &case).await;
+        }
+        // The next expiry leaves no gap.
+        append_one(&store).await;
+        expired_by_timelake(&store).await;
+        assert_eq!(unused(&store).await, Vec::<String>::new(), "{case}");
+        assert_eq!(refresh_only(&store).await.partitions_taken_for_dropped, Vec::<String>::new(), "{case}");
+    }
+}
+
+/// Timelake 0.7.0 refreshes a rollup after a deletion as if there had been none. It writes no field ids, so the next
+/// refresh of this version looks at all changes that the table still tells of.
+#[tokio::test]
+async fn a_refresh_by_an_earlier_release_is_checked() {
+    for (expired, edit) in EDITS.iter().flat_map(|edit| [(false, edit), (true, edit)]) {
+        let case = format!("{}, expired: {expired}", edit.what);
+        let store = refreshed(&[12, 11, 10, 0]).await;
+        edit.make(&store).await;
+        append_one(&store).await;
+        if expired {
+            expired_by_timelake(&store).await;
+        }
+        let raw = reopen(&store).table("iot.r").await.unwrap();
+        let newest = raw.current_snapshot().unwrap();
+        for (name, _) in WIDTHS {
+            let t = reopen(&store).table(&format!("iot.{name}")).await.unwrap();
+            change_metadata(&t, |metadata| {
+                let current = metadata["current-snapshot-id"].clone();
+                let snapshots = metadata["snapshots"].as_array_mut().unwrap();
+                let summary = &mut snapshots.iter_mut().find(|s| s["snapshot-id"] == current).unwrap()["summary"];
+                summary.as_object_mut().unwrap().remove(summary::ROLLUP_FIELD_IDS).unwrap();
+                summary[summary::ROLLUP_SOURCE_SNAPSHOT] = json!(newest.snapshot_id().to_string());
+                summary[summary::ROLLUP_SOURCE_SEQUENCE] = json!(newest.sequence_number().to_string());
+            })
+            .await;
+        }
+        check_answers(&store, &case).await;
+        refresh_only(&store).await;
+        // Such a refresh would have taken the row of `append_one`, which is of today.
+        let without = |rows: String| -> Vec<String> {
+            let today = crate::Chunk::Day.label(day(0));
+            rows.lines().filter(|l| !l.contains(&today)).map(String::from).collect()
+        };
+        for (name, _) in WIDTHS.iter().take(2) {
+            assert_eq!(without(stored(&store, name).await), without(created_now(&store, name).await), "{name}, {case}");
+        }
+    }
+}
+
+/// Any request of the refresh after a deletion can fail. Until one gets through, no query on the raw table uses a
+/// rollup. The next one gives each of them its buckets.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refresh_after_a_deletion_can_stop_anywhere() {
+    let store = refreshed(&[10, 9, 0]).await;
+    change_rows(&store, |t, d| d == 1 && (days_ago(9) - 2 * HOUR..days_ago(9) + 2 * HOUR).contains(&t), &[]).await;
+    let mut want = vec![];
+    for (name, _) in WIDTHS {
+        want.push(created_now(&store, name).await);
+    }
+    let report = completes_after_any(&store, want).await;
+    assert_eq!((report.partitions_dropped, report.rollups_refreshed, report.rollup_rows_skipped), (0, 3, 0));
+}
+
+/// Rows can be deleted while a refresh runs, whether it replaces buckets already or only appends new ones. What it
+/// writes doesn't have them all, but the next one does.
+#[tokio::test]
+async fn a_deletion_during_a_refresh_is_not_missed() {
+    for before in [false, true] {
+        let store = refreshed(&[12, 11, 10, 0]).await;
+        append_one(&store).await;
+        if before {
+            change_rows(&store, |t, d| d == 2 && of_day(t, 12), &[]).await;
+        }
+        let mut refresh = store.hold(Op::Put, "iot/r_day/metadata/v");
+        let run = tokio::spawn({
+            let store = Arc::clone(&store);
+            async move { refresh_only(&store).await }
+        });
+        refresh.arrived().await;
+        change_rows(&store, |t, d| d == 1 && of_day(t, 11), &[]).await;
+        check_answers(&store, "while a refresh runs").await;
+        refresh.release();
+        run.await.unwrap();
+        check_answers(&store, "after a refresh that ran meanwhile").await;
+        refresh_only(&store).await;
+        check_buckets(&store, &format!("a deletion before: {before}")).await;
+        check_answers(&store, "after the next one").await;
+    }
+}
+
+/// Two processes replace the same buckets. The later one finds other files there, and computes them again. If the other
+/// process writes to another partition, it doesn't.
+#[tokio::test]
+async fn buckets_that_another_process_replaced_first_are_computed_again() {
+    for same in [true, false] {
+        let store = refreshed(&[12, 11, 10, 0]).await;
+        change_rows(&store, |t, d| d == 1 && of_day(t, 11), &[]).await;
+        let mut held = store.hold(Op::Put, "iot/r_hour/data");
+        let run = tokio::spawn({
+            let store = Arc::clone(&store);
+            async move { refresh_only(&store).await }
+        });
+        held.arrived().await;
+        if same {
+            refresh_only(&store).await;
+        } else {
+            let t = reopen(&store).table("iot.r_hour").await.unwrap();
+            t.set_properties(&[("keep-snapshots-until", None)]).await.unwrap();
+            crate::flush().await;
+        }
+        held.release();
+        run.await.unwrap();
+        crate::flush().await;
+        let computed_again = store.deleted().iter().any(|path| path.starts_with("iot/r_hour/data"));
+        assert_eq!(computed_again, same);
+        check_buckets(&store, &format!("the same buckets: {same}")).await;
+        check_answers(&store, "after both").await;
+    }
+}
+
+/// Retention dropped the first days of a week, and another program deletes rows of a day that is left. The bucket of
+/// the week stays: computed again, it would lose the days that were dropped. Queries on the raw table don't use it.
+#[tokio::test]
+async fn a_bucket_with_dropped_days_stays() {
+    let week = days_ago(0).div_euclid(DAY).rem_euclid(7) + 14;
+    let days: Vec<i64> = (week - 6..=week).rev().chain([0]).collect();
+    let store = before_retention(&WIDTHS, &format!("{}d", week - 3), &days, &[0]).await;
+    assert_eq!(maintain(&store).await.unwrap().partitions_dropped, 3);
+    let mut before = vec![];
+    for (name, _) in WIDTHS {
+        before.push(stored(&store, name).await);
+    }
+    change_rows(&store, |t, d| d == 1 && of_day(t, week - 4), &[]).await;
+    check_answers(&store, "a day deleted in a cut week").await;
+    maintain(&store).await.unwrap();
+    check_answers(&store, "refreshed").await;
+    let label = crate::Chunk::Day.label(day(week - 4));
+    let row_of = |l: &str| l.contains(&label) && l.split('|').nth(2).is_some_and(|device| device.trim() == "1");
+    for ((name, _), before) in WIDTHS.iter().zip(before) {
+        let want: Vec<_> = before.lines().filter(|l| *name == "r_week" || !row_of(l)).collect();
+        assert_eq!(stored(&store, name).await.lines().collect::<Vec<_>>(), want, "{name}");
+    }
+}
+
+/// Retention keeps the partitions that a rollup has to be computed again from, until a refresh has done it.
+#[tokio::test]
+async fn retention_waits_for_the_buckets_of_deleted_rows() {
+    let store = refreshed(&[12, 11, 0]).await;
+    change_rows(&store, |t, d| d == 1 && of_day(t, 12) && t < days_ago(12) + 5 * HOUR, &[]).await;
+    let mut want = vec![];
+    for (name, _) in WIDTHS {
+        want.push(created_now(&store, name).await);
+    }
+    let t = reopen(&store).table("iot.r").await.unwrap();
+    t.set_properties(&[("retention", Some("8d"))]).await.unwrap();
+    crate::flush().await;
+    store.fail(Op::Put, "iot/r_day/metadata/v");
+    match maintain(&store).await {
+        Err(Error::RollupNotRefreshed { report, .. }) => assert_eq!(report.partitions_dropped, 0),
+        other => panic!("{other:?}"),
+    }
+    store.heal();
+    assert_eq!(maintain(&store).await.unwrap().partitions_dropped, 2);
+    for ((name, _), want) in WIDTHS.iter().zip(want) {
+        assert_eq!(stored(&store, name).await, want, "{name}");
+    }
+    check_answers(&store, "after retention").await;
+}
+
+/// Another program's compaction changes no row, so the rollups stay in use.
+#[tokio::test]
+async fn compaction_by_another_program_is_no_change() {
+    let store = refreshed(&[12, 11, 10, 0]).await;
+    let o = MaintainOptions { rollups: RollupRefresh::Never, expire: false, ..MaintainOptions::default() };
+    let (t, report) = reopen(&store).table("iot.r").await.unwrap().maintain(o).await.unwrap();
+    assert_eq!(report.partitions_compacted, 4);
+    by_another_program(&t, |_| ()).await;
+    assert_eq!(unused(&store).await, Vec::<String>::new());
+    check_answers(&store, "compacted by another program").await;
+}
+
+/// A file with deletes takes rows out of other files, and the program that wrote it later compacts both. The time of the
+/// rows is that of the file's partition, or any if it is in none.
+#[tokio::test]
+async fn rows_of_a_file_with_deletes_leave_their_buckets() {
+    for partitioned in [true, false] {
+        let store = refreshed(&[12, 11, 10, 0]).await;
+        let t = reopen(&store).table("iot.r").await.unwrap();
+        let files = t.files().await.unwrap();
+        let file = files.iter().find(|f| file_partition(&f.data_file) == Some(day(11))).unwrap().clone();
+        let deleted = snapshot_with_deletes(&t, &file, partitioned).await;
+        let compaction = Change::Replace { removed: vec![file], added: vec![], sequence_numbers: vec![] };
+        let (t, _) = commit(&t, compaction, HashMap::new(), Uploads::default()).await.unwrap();
+        by_another_program(&t, |metadata| {
+            let current = metadata["current-snapshot-id"].clone();
+            let next = json!(deleted["sequence-number"].as_i64().unwrap() + 1);
+            let snapshots = metadata["snapshots"].as_array_mut().unwrap();
+            let compaction = snapshots.iter_mut().find(|s| s["snapshot-id"] == current).unwrap();
+            compaction["parent-snapshot-id"] = deleted["snapshot-id"].clone();
+            compaction["sequence-number"] = next.clone();
+            snapshots.push(deleted);
+            metadata["last-sequence-number"] = next;
+        })
+        .await;
+        let case = format!("partitioned: {partitioned}");
+        check_answers(&store, &case).await;
+        assert_eq!(unused(&store).await.len(), 3, "{case}");
+        let raw = reopen(&store).table("iot.r").await.unwrap();
+        let rollup = reopen(&store).table("iot.r_hour").await.unwrap();
+        let def = Definition::of(&rollup).unwrap();
+        let outdated = outdated_buckets(&raw, &raw.files().await.unwrap(), (&rollup, &def)).await.unwrap();
+        assert_eq!(outdated, partitioned.then(|| vec![days_ago(11)..days_ago(10)]), "{case}");
+        refresh_only(&store).await;
+        check_buckets(&store, &case).await;
+        check_answers(&store, &case).await;
+    }
+}
+
+/// The number of the partition of the day `age` days ago.
+fn day(age: i64) -> i32 {
+    i32::try_from(days_ago(age) / DAY).unwrap()
+}
+
+/// The next snapshot of `table`, as JSON, if another program adds a file with deletes for `file`.
+async fn snapshot_with_deletes(table: &Table, file: &LiveEntry, partitioned: bool) -> Value {
+    let (storage, metadata) = (table.lake().storage(), table.metadata());
+    let (id, parent) = (4711, metadata.current_snapshot().unwrap());
+    let sequence = metadata.last_sequence_number() + 1;
+    let spec = if partitioned {
+        metadata.default_partition_spec().as_ref().clone()
+    } else {
+        PartitionSpec::unpartition_spec().with_spec_id(9)
+    };
+    let mut deletes = DataFileBuilder::default();
+    deletes
+        .content(DataContentType::PositionDeletes)
+        .file_path(format!("{}/data/deletes.parquet", table.location()))
+        .file_format(file.data_file.file_format())
+        .partition(if partitioned { file.data_file.partition().clone() } else { iceberg::spec::Struct::empty() })
+        .partition_spec_id(spec.spec_id())
+        .record_count(1)
+        .file_size_in_bytes(1);
+    let uploads = Uploads::default();
+    let uri = format!("{}/metadata/deletes.avro", table.location());
+    let output = storage.deferred_output_file(&uri, &uploads);
+    let schema = metadata.current_schema().clone();
+    let mut manifest = ManifestWriterBuilder::new(output, Some(id), None, schema, spec).build_v2_deletes();
+    manifest.add_file(deletes.build().unwrap(), sequence).unwrap();
+    let manifest = manifest.write_manifest_file().await.unwrap();
+    let list = format!("{}/metadata/snap-deletes.avro", table.location());
+    let output = storage.deferred_output_file(&list, &uploads).writer().await.unwrap();
+    let mut writer = ManifestListWriter::v2(output, id, Some(parent.snapshot_id()), sequence);
+    writer.add_manifests(table.manifests().await.unwrap().iter().cloned().chain([manifest])).unwrap();
+    writer.close().await.unwrap();
+    uploads.send().await.unwrap();
+    json!({
+        "snapshot-id": id,
+        "parent-snapshot-id": parent.snapshot_id(),
+        "sequence-number": sequence,
+        "timestamp-ms": parent.timestamp_ms(),
+        "manifest-list": list,
+        "schema-id": metadata.current_schema_id(),
+        "summary": { "operation": "delete", "added-delete-files": "1" },
+    })
+}
+
+/// Two rows of `EXPLAIN` come from DataFusion. The third is only there if a rollup isn't used.
+#[tokio::test]
+async fn explain_names_the_rollups_that_are_not_used() {
+    let store = refreshed(&[1, 0]).await;
+    change_rows(&store, |t, d| d == 1 && of_day(t, 1), &[]).await;
+    let s = Session::new(reopen(&store));
+    let sql = "EXPLAIN SELECT time_bucket(INTERVAL '1 day', time) AS b, count(*) FROM iot.r GROUP BY b";
+    let rows = s.sql(sql).await.unwrap().collect().await.unwrap();
+    let last = rows.last().unwrap();
+    assert_eq!(rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 3);
+    let text = last.column(1).as_string::<i32>().value(0).lines().next().unwrap().to_string();
+    assert_eq!(
+        text,
+        "iot.r_hour: rows of iot.r were deleted or overwritten after iot.r_hour was refreshed. Its next refresh \
+         computes their buckets again"
+    );
+    // A query that no rollup could answer has no such row.
+    let rows = s.sql("EXPLAIN SELECT * FROM iot.r").await.unwrap().collect().await.unwrap();
+    assert_eq!(rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
+    let count = s.sql("SELECT count(*) AS n FROM iot.r").await.unwrap().collect().await.unwrap();
+    assert_batches_eq!(["+----+", "| n  |", "+----+", "| 72 |", "+----+"], &count);
+}

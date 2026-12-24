@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use chrono::Datelike;
 
+use crate::changed_rows::ChangedRows;
 use crate::history::RolledBack;
 use crate::keys::{ColumnHistory, KeyIds};
 use crate::value::{AutoBool, Choice, Compression, CompressionError, FloatEncoding, ReadDedupStrategy, SeriesOrder};
@@ -248,6 +249,8 @@ pub struct Contract {
     pub dropped_before: Option<i64>,
     /// What rollbacks took out of the table's history.
     pub rolled_back: RolledBack,
+    /// What commits whose snapshots have expired did to the rows the table had. `None`: nothing tells.
+    pub changed_rows: Option<ChangedRows>,
     /// The Timelake reader may answer queries on this table from its rollups.
     pub rollup_routing: bool,
     /// For a rollup: inline maintenance of its raw table refreshes it once its last refresh is this
@@ -325,6 +328,7 @@ impl Contract {
             rollups: p.list(property::ROLLUPS),
             dropped_before: p.optional_number(property::DROPPED_BEFORE)?.map(|ms: i64| ms.saturating_mul(1000)),
             rolled_back: p.get(property::ROLLED_BACK).map_or_else(|| Ok(RolledBack::default()), str::parse)?,
+            changed_rows: p.get(property::CHANGED_ROWS).map(str::parse).transpose()?,
             rollup_routing: p.flag(property::ROLLUP_ROUTING, true)?,
             rollup_refresh_interval: p
                 .duration_or_off(property::ROLLUP_REFRESH_INTERVAL, Self::DEFAULT_ROLLUP_REFRESH_INTERVAL)?,

@@ -40,9 +40,7 @@ use super::time;
 use crate::TableName;
 use crate::lake::Lake;
 use crate::ranges::{FAR, Ranges, ceil, complement, floor, merge, subtract};
-use crate::rollup::{
-    Definition, Reflects, RollupFunction, changed, cut_buckets, field_ids, in_history, layout, partitions,
-};
+use crate::rollup::{Definition, Reflects, RollupFunction, changed, cut_buckets, layout, partitions, problem};
 use crate::table::{LiveEntry, Table};
 
 /// The rollups that may answer queries on one version of a raw table.
@@ -50,6 +48,8 @@ use crate::table::{LiveEntry, Table};
 pub(super) struct Routes {
     version: u64,
     rollups: Vec<Candidate>,
+    /// The rollups that answer no query for now, and why.
+    pub(super) unused: Vec<(TableName, String)>,
 }
 
 #[derive(Debug)]
@@ -117,27 +117,33 @@ async fn routes_for(
     let candidates = names
         .filter(|n| Some(n) != except)
         .map(|rollup| async move { candidate(lake, raw, files, &rollup, interval).await });
-    let mut rollups: Vec<Candidate> = futures::future::join_all(candidates).await.into_iter().flatten().collect();
+    let (mut rollups, mut unused) = (vec![], vec![]);
+    for candidate in futures::future::join_all(candidates).await.into_iter().flatten() {
+        match candidate {
+            Ok(candidate) => rollups.push(candidate),
+            Err(problem) => unused.push(problem),
+        }
+    }
     // The widest first: fewer rows to read and merge for the queries it answers.
     rollups.sort_by_key(|c| std::cmp::Reverse(c.def.width));
-    (!rollups.is_empty()).then_some(Routes { version: raw.version(), rollups })
+    (!rollups.is_empty() || !unused.is_empty()).then_some(Routes { version: raw.version(), rollups, unused })
 }
 
 /// Rollup `name` of `raw` (whose live files are `files`) as a candidate for its queries: what it
-/// has right of this version of `raw`. `None` if it isn't a rollup of `raw` or reflects a version
-/// `raw` went back from.
+/// has right of this version of `raw`. `None` if it isn't a rollup of `raw` or has nothing yet, and an error with
+/// the [`problem`] if none of it can be used.
 async fn candidate(
     lake: &Lake,
     raw: &Table,
     files: &[LiveEntry],
     name: &TableName,
     interval: Option<Duration>,
-) -> Option<Candidate> {
+) -> Option<Result<Candidate, (TableName, String)>> {
     let rollup = lake.table_recent(name, interval, PLANNING_REUSE).await.ok()?;
-    let def = Definition::of(&rollup).ok()?;
+    let def = Definition::of(&rollup).ok().filter(|def| def.source == *raw.name())?;
     let reflects = Reflects::of(&rollup)?;
-    if def.source != *raw.name() || !in_history(raw, &rollup) || field_ids(&def, raw, &rollup).is_err() {
-        return None;
+    if let Some(problem) = problem(raw, (&rollup, &def)) {
+        return Some(Err((name.clone(), problem)));
     }
     let mut dirty = changed(raw, files, reflects.sequence(), def.width)?;
     let rollup_files = rollup.files().await.ok()?;
@@ -150,7 +156,7 @@ async fn candidate(
     let from = from.map_or(-FAR, |t| ceil(t, def.width));
     let clean = complement(&merge(dirty), from, FAR);
     let raw_rows_per_row = rows(files) / rows(&rollup_files).max(1);
-    Some(Candidate { def, rollup: rollup.without_check(), clean, gone, raw_rows_per_row })
+    Some(Ok(Candidate { def, rollup: rollup.without_check(), clean, gone, raw_rows_per_row }))
 }
 
 /// Where `raw` and `rollup` don't cover the same time, judged by their files, since an earlier release kept no record
