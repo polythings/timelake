@@ -6,7 +6,7 @@ status: in-progress
 updated: 2026-12-23
 versions: [0.1.0, unreleased]
 related: [1, 6, 12, 22, 27, 33]
-issues: [17, 32, 36, 56, 62]
+issues: [17, 32, 36, 56, 62, 285, 286]
 ---
 
 # 21. Timelake reader
@@ -36,6 +36,12 @@ We don't try to beat DuckDB as a general engine. We win by using knowledge a gen
 | **Series-level pruning** from a series index, beyond min/max statistics (#36) | Planned |
 | **Hot-tier merge** for instant freshness ([spec 14](0014-hot-tier.md)) | Planned |
 
+**NaN and bounds:** floats are compared in Arrow's total order: NaN above every number, or below them with its sign bit
+set. Bounds leave NaN out, so a float column's bounds are used only where the manifest says the file has no NaN in it
+(`nan_value_counts` of 0, which Timelake's writers always record). Otherwise both count as unknown, for skipping files and
+for telling whether two files can share a series key, and the footer a scan gets has no statistics for that column. Whether
+to change NaN when writing is open (#286).
+
 **Counters:** a query counts what it read (`timelake sql --stats`, `Lake.sql_with_stats()`, `Session::sql_with_stats`):
 data files considered, pruned by the metadata's bounds, and opened, row groups read and pruned by statistics and bloom
 filters, bytes, metadata and block cache hits, and requests by kind. Files and row groups are the query's own (its
@@ -64,6 +70,8 @@ Results are Arrow, so Polars, pandas and DuckDB take them zero-copy.
 - [#36](https://github.com/polythings/timelake/issues/36) Reader: a series index that covers some files, with statistics pruning for the rest
 - [#56](https://github.com/polythings/timelake/issues/56) Query: load each table once when concurrent queries need it
 - [#62](https://github.com/polythings/timelake/issues/62) Permissions: re-apply row filters that the scan only uses for pruning
+- [#285](https://github.com/polythings/timelake/issues/285) Skip files at run time by bounds that cover the values, not exact ones
+- [#286](https://github.com/polythings/timelake/issues/286) NaN on write: keep, clear the sign bit, or store one NaN
 
 ## History
 
@@ -71,4 +79,4 @@ Results are Arrow, so Polars, pandas and DuckDB take them zero-copy.
 - 2026-10-12: built in v0
 - 2026-10-19: moved from SPEC.md into spec 17, then into this spec when the specs were regrouped one per feature.
 - 2026-10-20: links D24, the reason the table provider is Timelake's own rather than `iceberg-datafusion`.
-- 2026-12-23: scan counters (#17).
+- 2026-12-23: scan counters (#17); bounds of float columns with NaN are unknown (#284).

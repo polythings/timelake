@@ -95,6 +95,11 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Fixed
 
+- Queries lost rows with NaN in a float column when a file, a row group, or a page was skipped by its bounds, which leave
+  NaN out: `WHERE value > 7`, `value <> 5`, `value = 'NaN'`, and sorts with a limit could miss them, depending on how the
+  data was spread over files. A file that has NaN in a column, or whose manifest doesn't count them, is no longer skipped
+  by that column. With a float series key, two copies of a row whose key is NaN are now recognised when their files' key
+  ranges don't overlap (#284).
 - A query failed on a data file of another engine that has Parquet offset indexes for only some columns, once its footer
   came from the head or from the lake's cache. The indexes the reader drops are left out of the copy.
 - A lake at an Azure URL that names the container before the account
