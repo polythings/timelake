@@ -60,7 +60,7 @@ Milestones are done, in progress, planned, or exploring (an idea being looked in
 | 2 | [Commits](0002-commits.md) | Done | 0.1.0, 0.2.0, unreleased | 2026-12-24 |
 | 3 | [Object-store catalog](0003-object-store-catalog.md) | Done | 0.1.0, unreleased | 2026-12-24 |
 | 4 | [Time-series table contract](0004-table-contract.md) | In progress | 0.1.0, 0.5.0, unreleased | 2026-12-24 |
-| 5 | [File layout and encodings](0005-file-layout.md) | In progress | 0.1.0, 0.6.0, 0.7.0, unreleased | 2026-10-20 |
+| 5 | [File layout and encodings](0005-file-layout.md) | In progress | 0.1.0, 0.6.0, 0.7.0, unreleased | 2026-12-24 |
 | 6 | [Last-value index](0006-last-value-index.md) | In progress | 0.1.0, 0.5.0, unreleased | 2026-12-24 |
 | 7 | [One-request table state and version checks](0007-table-head.md) | Done | 0.3.0, 0.6.0, 0.7.0, unreleased | 2026-12-24 |
 | 8 | [Table format versions and upgrades](0008-format-versions.md) | Done | 0.3.0, 0.4.0, 0.5.0, unreleased | 2026-12-24 |
@@ -73,7 +73,7 @@ Milestones are done, in progress, planned, or exploring (an idea being looked in
 | # | Spec | Status | Versions | Updated |
 |---:|---|---|---|---|
 | 11 | [Appends](0011-appends.md) | Done | 0.1.0, 0.5.0, 0.6.0, 0.7.0, unreleased | 2026-12-24 |
-| 12 | [Late data and dedup on read](0012-late-data-and-dedup.md) | Done | 0.5.0 | 2026-12-24 |
+| 12 | [Late data and dedup on read](0012-late-data-and-dedup.md) | Done | 0.5.0, unreleased | 2026-12-24 |
 | 13 | [Writes from WebAssembly](0013-wasm-writes.md) | Done | 0.6.0, unreleased | 2026-12-01 |
 | 14 | [Hot tier and seconds-fresh reads](0014-hot-tier.md) | Planned | – | 2026-10-12 |
 | 15 | [Backfill](0015-backfill.md) | Planned | – | 2026-10-11 |
