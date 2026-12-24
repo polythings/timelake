@@ -143,7 +143,12 @@ So maintain the table once after the upgrade, before you change its retention or
 
 Timelake records in each version of a rollup which rows of the raw table it has. Other programs leave that out, as Spark's `rewrite_data_files` does. No query uses the rollup then, until the next refresh computes it again from the rows that the raw table has. The buckets of partitions that the raw table has dropped stay. To save that work, leave the compaction of rollups to Timelake.
 
-If Timelake can't tell which partitions were dropped, it deletes nothing, and the rollup stays out of use. `REFRESH`, `maintain`, and `timelake info` on the rollup say so. Drop it and create it again then. This happens if the rollup has buckets of a time that the raw table has no partition for, and no record says why. It also happens to a table from Timelake 0.7.0 or older that has no record yet, unless its retention shows which partitions are gone.
+If Timelake can't tell which partitions were dropped, it deletes nothing, and the rollup stays out of use. `REFRESH`, `maintain`, and `timelake info` on the rollup say so. Drop it and create it again then, and copy its rows to another table first if you need the old ones.
+
+That can only happen if Timelake 0.7.0 or older, or another program, has done more than add rows to the raw table, because this version records what it drops. The rollup is out of use then
+
+- if there is no record yet, unless the retention shows which partitions are gone, or
+- if it has a bucket from after the recorded drop that begins before the raw table's first partition, or that the raw table has no partition for. A first partition that has only got its rows after later ones counts as missing, since a late reading can have begun it again. So a rollup by week is also out of use if the table's first week began in the middle, and nothing was ever dropped.
 
 ### After another program renamed a column
 

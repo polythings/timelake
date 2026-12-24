@@ -185,7 +185,7 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - Rollups: after another program wrote to a rollup, as Spark's `rewrite_data_files` does, a refresh could replace buckets
   of dropped partitions with ones of late readings, and rows that a rollback had taken out of the raw table stayed. The
   next refresh now computes such a rollup again, but for the buckets of dropped partitions. If nothing tells which
-  those are, it deletes nothing, and the rollup is out of use until it is created again.
+  those are, it deletes nothing, and the rollup is out of use until it is created again (#409).
 - Settings changed by a process with an older version of the table were checked against that version, and maintenance
   went by its retention. Both now go by the newest version.
 - A lake that had loaded a table was never freed ([#341](https://github.com/polythings/timelake/issues/341)): its cache

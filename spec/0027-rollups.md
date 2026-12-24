@@ -173,18 +173,27 @@ one recomputes the same buckets.
   - Buckets from before `timelake.dropped-before` stay (#307): the raw table can't give them again. Where one file has
     buckets of both kinds, those that stay are appended again before the file goes, so a refresh that stops in between
     has lost nothing.
+  - Without that record, partitions past the retention count as dropped if late readings can have begun them again.
   - Without that record, and without a retention that tells where to look for a drop, buckets the raw table has no rows
     of are taken for rolled back, and go. That needs a table that 0.7.0 or earlier dropped partitions of, and whose
     retention was made longer or removed since. The same goes for partitions that 0.7.0 dropped after the record.
   - `timelake.dropped-before` only moves forward, also when a rollback brings dropped partitions back: the metadata
     doesn't tell which of them an earlier drop had taken for good. The buckets of that time stay as they are, and late
     readings for it aren't added to them. They count in `rows_skipped`, and raw queries for that time read the raw table.
-- **A rollup that another program wrote to last** has no record of what it reflects: programs other than Timelake leave it
-  out of their summaries, as Spark's `rewrite_data_files` does. A refresh starts it over, as after a rollback, and until
-  then no query uses it.
+- **A rollup that another program wrote to last** (#409) has no record of what it reflects: programs other than Timelake
+  leave it out of their summaries, as Spark's `rewrite_data_files` does. A refresh starts it over, as after a rollback,
+  and until then no query uses it.
   - But a rollback is rare, and such a compaction can come every night. So it is started over only if it is known which
-    buckets the raw table can't give again: `timelake.dropped-before` is there, or the look for what 0.7.0 dropped finds
-    it, and the rollup has no bucket after it of a time that the raw table has no partition for.
+    buckets the raw table can't give again:
+    - all commits to the raw table that did more than add rows were made by a version that records what it drops
+      (`timelake.by-field-id-after` is 0), or
+    - `timelake.dropped-before` is there, or the look for what 0.7.0 dropped finds it, and the rollup has no bucket after
+      it that begins before the raw table's first partition, or that the raw table has no partition for. The first
+      partition is the first with a file from before those of all later ones: retention can have dropped an earlier one,
+      and a late reading can have begun it again.
+  - So a bucket that retention has cut in two stays as well (#409). It isn't compared with the rows that are left: a rollup
+    can lack more new rows than were dropped, or have no `count(*)`. The price is a refusal without need for a rollup
+    by week of a table that began in the middle of a week, if 0.7.0 or another program has rewritten the raw table.
   - Otherwise nothing is deleted, and the rollup is out of use until it is created again. The error and `rollup.problem`
     say why. The alternative, to compute what there is and leave the rest, is what 0.7.0 does: rows that were rolled back
     stay, and late readings replace buckets of dropped partitions, both without a word.
