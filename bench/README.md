@@ -15,6 +15,7 @@ timebench lives here for now and may move to its own repository: only its Timela
 | **A stream of small reads** on the tables of a run | `uv run timebench reads …` | `results/reads/` |
 | **Many writers** on one table, every row checked | `uv run timebench writers …` | `results/writers/` |
 | **Phase 0 engine comparison**: DuckDB, DataFusion, Polars, Iceberg and Vortex over static files | `run.py` | [`results/BASELINE.md`](results/BASELINE.md), [`OBJECT_STORAGE.md`](results/OBJECT_STORAGE.md), [`VORTEX.md`](results/VORTEX.md) |
+| **Beside the last release**, on the same tables: a check, not a benchmark | `uv run timebench compat` | printed; [below](#beside-the-last-release) |
 | **Orders of events around a commit**: a check, not a benchmark | `uv run timebench orders` | printed; [below](#orders-of-events-around-a-commit) |
 | **Any S3-compatible store**, small and without the proxy (free tiers) | `v0/small.py` | [`results/PERFORMANCE.md`](results/PERFORMANCE.md) |
 
@@ -242,6 +243,28 @@ The output lists each order with its outcome. A batch sent again after its snaps
 limit ([#48](https://github.com/polythings/timelake/issues/48)): it is named, and doesn't count as wrong. The same goes for
 the open bugs in `BUGS` (`timebench/orders.py`), each with its issue. A change that fixes one takes its entry out: the
 test of the quick set fails when an entry no longer shows.
+
+## Beside the last release
+```bash
+uv run timebench compat                               # all of them: before a release (scripts/release.py runs it)
+uv run timebench compat --quick                       # those that CI runs
+uv run timebench compat --tables nan --heads arrow    # some; --list says what they are
+uv run timebench compat --release 0.6.0               # beside another version than the last release
+uv run timebench compat --engine DIR                  # another build of the Python package
+```
+An upgrade doesn't reach every process at once, so this version and the last release use the same tables for a while. The
+command lets each of the two read, append to, and maintain what the other has written, for many kinds of tables, each
+form of the table head, and several orders of who does what, such as "append, query, append again" in one process, after
+which a head carries what the query has cached. The answers must be those worked out from the rows: all rows, counts,
+filters, statistics per day, the newest rows, the latest row of each series, and the rollups. The TypeScript clients of
+both versions read the tables too.
+
+The last release is the newest one with a lake in `fixtures/upgrade` that is on PyPI, so nobody has to name it:
+`scripts/release.py` adds the lake. Its Python package and TypeScript client are downloaded once, into
+`bench/data/releases`; the clients need Bun. A computer whose uv leaves out new packages (`exclude-newer`) can't install
+a release in its first days: `--release` takes the one before. What is known to go wrong is in `KNOWN`
+(`timebench/compat.py`), each with its issue, and doesn't fail the command. A change that fixes one of them gives its
+entry the last release that has the bug, and a full run fails while an entry about this version no longer shows.
 
 ## Local S3 (RustFS + 20 ms per request)
 On macOS, run RustFS natively (the `rustfs-macos-aarch64` build from its GitHub releases): behind Docker Desktop's
