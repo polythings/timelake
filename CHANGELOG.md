@@ -104,6 +104,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Fixed
 
+- A lake that had loaded a table was never freed ([#341](https://github.com/polythings/timelake/issues/341)): its cache
+  held the table, and the table held the lake. A process that opened a lake for each query or each event grew by the
+  data each one had read, and kept 2 to 6 connections open for each. Dropping the lake and its tables now frees both. A
+  table still works after the lake it came from is dropped.
 - Queries failed with "not found" if the warehouse's path had a space, a letter such as `ü`, or a character such as `~`,
   `%`, `#`, or `[` in it, as iCloud's folder `com~apple~CloudDocs` has (#322). Writing, `latest()`, and compaction worked.
 - After another program changed the schema of a time-series table, every append to it failed with "input 0 has a

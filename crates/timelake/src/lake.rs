@@ -288,7 +288,7 @@ impl Lake {
     /// is recorded as seen before that: a file that a dropped table left would be the one that the
     /// next load, or another task's, starts from.
     pub(crate) async fn find_newest(&self, name: &TableName) -> Result<Table> {
-        let Some((_, mut known)) = self.caches().tables.get(name) else { return self.load_cold(name).await };
+        let Some((_, mut known)) = self.known(name) else { return self.load_cold(name).await };
         let freshness = freshness(&mut known).await?;
         if freshness == Freshness::Newest {
             return Ok(known);
@@ -360,7 +360,7 @@ impl Lake {
     /// at once: the check runs while the query is planned, and the scan waits for it (and reloads
     /// if the version was outdated).
     async fn load_for_query(&self, name: &TableName) -> Result<Table> {
-        if let Some((_, table)) = self.caches().tables.get(name) {
+        if let Some((_, table)) = self.known(name) {
             return Ok(self.reuse(Self::with_freshness_check(table)));
         }
         match self.start_load(name).await? {
@@ -544,7 +544,7 @@ impl Lake {
         interval: Option<Duration>,
         at_least: Duration,
     ) -> Result<Table> {
-        match self.caches().tables.get(name) {
+        match self.known(name) {
             Some((at, table))
                 if at.elapsed() <= interval.unwrap_or(table.contract().version_check_interval).max(at_least) =>
             {
@@ -554,17 +554,22 @@ impl Lake {
         }
     }
 
+    /// The newest version of `name` this process has loaded or committed, and when.
+    pub(crate) fn known(&self, name: &TableName) -> Option<(Instant, Table)> {
+        let (at, version) = self.caches().tables.get(name)?;
+        Some((at, Table::cached(self.clone(), version)))
+    }
+
     /// Whether this process has seen a version of `name` newer than `version`.
     pub(crate) fn has_newer(&self, name: &TableName, version: u64) -> bool {
-        self.caches().tables.get(name).is_some_and(|(_, t)| t.version() > version)
+        self.caches().tables.get(name).is_some_and(|(_, t)| t.number() > version)
     }
 
     /// Records a table version as recently seen, unless a newer one of the same table (not of one
     /// dropped since) is already recorded.
     pub(crate) fn remember(&self, table: &Table) {
-        let entry = (Instant::now(), table.clone());
-        let newer = |old: &Table| old.metadata().uuid() == table.metadata().uuid() && old.version() > table.version();
-        self.caches().tables.insert_unless(table.name().clone(), entry, |(_, old)| newer(old));
+        let entry = (Instant::now(), table.without_lake());
+        self.caches().tables.insert_unless(table.name().clone(), entry, |(_, old)| old.is_newer(table));
     }
 
     /// Forgets the version of `name` this process has seen, so the next load is a cold one.
@@ -786,5 +791,89 @@ fn ascending(source_id: i32) -> SortField {
         transform: Transform::Identity,
         direction: SortDirection::Ascending,
         null_order: NullOrder::First,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Weak;
+
+    use super::*;
+    use crate::testing::{FaultyStore, T0, answer, batch, faulty_lake, opts, reopen, reopen_hint_lookup, schema};
+    use crate::{AppendOptions, Session};
+
+    const COUNT: &str = "SELECT count(*) AS n FROM iot.r";
+    const ROLLUP: &str = "CREATE MATERIALIZED ROLLUP iot.r_1h AS SELECT device, time_bucket(INTERVAL '1 hour', time) \
+                          AS bucket, count(value) AS n FROM iot.r GROUP BY device, bucket \
+                          WITH (refresh_interval = '0s')";
+    const HOURLY: &str =
+        "SELECT device, time_bucket(INTERVAL '1 hour', time) AS b, count(value) FROM iot.r GROUP BY 1, 2";
+
+    /// A lake with a table `iot.r` of one row.
+    async fn lake_with_table() -> (Lake, Arc<FaultyStore>) {
+        let (lake, store) = faulty_lake();
+        let table = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+        table.append(&[batch(&[(T0, 1, 1.0)])], AppendOptions::default()).await.unwrap();
+        (lake, store)
+    }
+
+    /// Checks that nothing holds the lake or its store, once the writes that follow a commit are done.
+    async fn assert_freed(lake: Weak<LakeInner>, store: &Arc<FaultyStore>) {
+        crate::flush().await;
+        assert_eq!(lake.strong_count(), 0, "the lake is still held");
+        assert_eq!(Arc::strong_count(store), 1, "the store is still held");
+    }
+
+    #[tokio::test]
+    async fn a_lake_is_freed_after_an_append() {
+        let (lake, store) = lake_with_table().await;
+        let inner = Arc::downgrade(&lake.inner);
+        assert!(lake.known(&"iot.r".parse().unwrap()).is_some());
+        drop(lake);
+        assert_freed(inner, &store).await;
+    }
+
+    #[tokio::test]
+    async fn a_lake_is_freed_after_a_query() {
+        let (_, store) = lake_with_table().await;
+        // Listed, and by the hint: that one checks for a newer version while the query is planned.
+        for lake in [reopen(&store), reopen_hint_lookup(&store)] {
+            let inner = Arc::downgrade(&lake.inner);
+            let session = Session::new(lake);
+            for _ in 0..2 {
+                assert!(answer(&session, COUNT).await.unwrap().contains("| 1 |"));
+            }
+            drop(session);
+            assert_freed(inner, &store).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lake_with_a_rollup_is_freed() {
+        let (lake, store) = lake_with_table().await;
+        let inner = Arc::downgrade(&lake.inner);
+        let session = Session::new(lake.clone());
+        answer(&session, ROLLUP).await.unwrap();
+        // Refreshes the rollup, too.
+        let table = lake.table("iot.r").await.unwrap();
+        table.append(&[batch(&[(T0 + 1, 1, 2.0)])], AppendOptions::default()).await.unwrap();
+        assert!(answer(&session, HOURLY).await.unwrap().contains("| 2 "));
+        assert!(lake.known(&"iot.r_1h".parse().unwrap()).is_some());
+        drop((lake, session, table));
+        assert_freed(inner, &store).await;
+    }
+
+    /// A table keeps its lake: it can be read and written after the lake it came from is dropped.
+    #[tokio::test]
+    async fn a_table_outlives_the_lake_it_came_from() {
+        let (lake, store) = lake_with_table().await;
+        let table = lake.table("iot.r").await.unwrap();
+        let inner = Arc::downgrade(&lake.inner);
+        drop(lake);
+        let (table, _) = table.append(&[batch(&[(T0 + 1, 1, 2.0)])], AppendOptions::default()).await.unwrap();
+        assert_eq!(table.refresh().await.unwrap().version(), table.version());
+        assert!(answer(&Session::new(table.lake().clone()), COUNT).await.unwrap().contains("| 2 |"));
+        drop(table);
+        assert_freed(inner, &store).await;
     }
 }
