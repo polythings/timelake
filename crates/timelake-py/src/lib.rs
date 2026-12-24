@@ -28,7 +28,7 @@ create_exception!(
     timelake,
     RollupError,
     PyRuntimeError,
-    "Maintenance could not refresh a rollup, or read one before dropping partitions, and did the rest: `report` says what."
+    "Maintenance could not refresh a rollup, or read one before dropping partitions. `report` says what it did."
 );
 
 fn runtime() -> &'static tokio::runtime::Runtime {
