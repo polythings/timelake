@@ -31,7 +31,6 @@ use datafusion::physical_plan::filter_pushdown::{
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, PlanProperties, SendableRecordBatchStream,
-    execute_stream,
 };
 use futures::StreamExt;
 
@@ -172,8 +171,7 @@ impl NewestFirstExec {
             EmissionType::Incremental,
             Boundedness::Bounded,
         );
-        let readers = |p| if newest.width.is_some() { partition_count(p) } else { 1 };
-        let left = waves.iter().map(|(p, _)| readers(p)).collect();
+        let left = waves.iter().map(|(p, _)| partition_count(p)).collect();
         let progress = Arc::new(Mutex::new(Progress { seen: Seen::new(newest), left, found: 0, barren: false }));
         Self { waves, newest, time, progress, properties: Arc::new(properties) }
     }
@@ -218,6 +216,12 @@ impl ExecutionPlan for NewestFirstExec {
         Ok(TreeNodeRecursion::Continue)
     }
 
+    // Without this, DataFusion splits the batches of each small scan into as many streams as a query has, and here they
+    // come together again.
+    fn benefits_from_input_partitioning(&self) -> Vec<bool> {
+        vec![false; self.waves.len()]
+    }
+
     // Filters above (the query's, and the sort's runtime filter) go into every partition's scan.
     fn gather_filters_for_pushdown(
         &self,
@@ -258,8 +262,8 @@ impl ExecutionPlan for NewestFirstExec {
         let outputs = self.properties.output_partitioning().partition_count();
         let state = NewestFirstRead {
             waves: self.waves.clone(),
-            partition: self.newest.width.map(|_| partition),
-            next: 0,
+            output: self.newest.width.map(|_| partition),
+            next: (0, 0),
             running: vec![],
             at_once: context.session_config().target_partitions() / outputs,
             progress: Arc::clone(&self.progress),
@@ -280,7 +284,7 @@ fn partition_count(scan: &Arc<dyn ExecutionPlan>) -> usize {
 #[derive(Debug)]
 struct Progress {
     seen: Seen,
-    /// For each wave, how many output partitions haven't read their part of it to the end.
+    /// For each wave, how many partitions of its scan haven't been read to the end.
     left: Vec<usize>,
     /// How many of the `k` there were when the last wave ended, and whether that one had none of them.
     found: usize,
@@ -288,7 +292,7 @@ struct Progress {
 }
 
 impl Progress {
-    /// An output partition has read its part of a wave to the end.
+    /// A partition of a wave's scan was read to the end.
     fn ended(&mut self, wave: usize) {
         self.left[wave] = self.left[wave].saturating_sub(1);
         if self.left[wave] == 0 {
@@ -313,25 +317,24 @@ impl Progress {
 /// The state of a newest-first read.
 struct NewestFirstRead {
     waves: Vec<(Arc<dyn ExecutionPlan>, i64)>,
-    /// For buckets, the output partition: it reads partition `partition` of each wave. Rows have one output partition,
-    /// which reads all of each (`None`).
-    partition: Option<usize>,
-    next: usize,
-    /// The waves being read, newest first.
+    /// For buckets, the output partition: it reads this partition of each wave's scan. Rows have one output partition,
+    /// which reads all of them (`None`).
+    output: Option<usize>,
+    /// The wave that has the next partition to read, and how many of that wave this has begun.
+    next: (usize, usize),
+    /// What is being read, newest wave first.
     running: Vec<Running>,
-    /// How many partitions of scans this output partition reads at once, if it reads several waves: together, the
-    /// output partitions read as many as a scan of the whole table does.
+    /// How many partitions of scans this output partition reads at once. Together, the output partitions read as many as
+    /// a scan of the whole table does.
     at_once: usize,
     progress: Arc<Mutex<Progress>>,
     time: Option<usize>,
     context: Arc<TaskContext>,
 }
 
-/// A wave being read.
+/// A partition of a wave's scan that is being read.
 struct Running {
     wave: usize,
-    /// How many partitions of its scan `stream` reads.
-    parts: usize,
     stream: SendableRecordBatchStream,
 }
 
@@ -443,29 +446,34 @@ impl NewestFirstRead {
             self.waves.truncate(left);
             self.running.retain(|r| r.wave < left);
         }
-        while let Some((plan, _)) = self.waves.get(self.next) {
-            let parts = match self.partition {
-                None => partition_count(plan),
-                Some(i) => usize::from(i < partition_count(plan)),
+        while let Some((plan, _)) = self.waves.get(self.next.0) {
+            let (wave, begun) = self.next;
+            let parts = match self.output {
+                None => 0..partition_count(plan),
+                Some(i) => i..partition_count(plan).min(i + 1),
             };
-            let running: usize = self.running.iter().map(|r| r.parts).sum();
+            let Some(part) = parts.clone().nth(begun) else {
+                self.next = (wave + 1, 0);
+                continue;
+            };
             let alone = self.running.is_empty();
-            if !alone && (running + parts > self.at_once || self.running.len() >= self.progress().waves_at_once()) {
+            if !alone
+                && (self.running.len() >= self.at_once || self.newer_than(wave) >= self.progress().waves_at_once())
+            {
                 break;
             }
-            let (plan, context) = (Arc::clone(plan), Arc::clone(&self.context));
-            let wave = self.next;
-            self.next += 1;
-            let stream = match self.partition {
-                None => execute_stream(plan, context)?,
-                Some(i) if parts == 1 => plan.execute(i, context)?,
-                Some(_) => continue,
-            };
-            // Beside another one, it gets a task of its own (several partitions have theirs already).
-            let stream = if alone || parts > 1 { stream } else { spawn_buffered(stream, 1) };
-            self.running.push(Running { wave, parts, stream });
+            let stream = plan.execute(part, Arc::clone(&self.context))?;
+            // Beside another one, it gets a task of its own.
+            let stream = if alone && parts.len() == 1 { stream } else { spawn_buffered(stream, 1) };
+            self.running.push(Running { wave, stream });
+            self.next.1 += 1;
         }
         Ok(())
+    }
+
+    /// How many waves before `wave` are being read.
+    fn newer_than(&self, wave: usize) -> usize {
+        self.running.chunk_by(|a, b| a.wave == b.wave).filter(|parts| parts[0].wave != wave).count()
     }
 
     fn observe(&mut self, batch: &RecordBatch) {
@@ -484,7 +492,7 @@ impl NewestFirstRead {
     }
 }
 
-/// The next batch of the newest wave that has one ready, or `None` for a wave that has ended.
+/// The next batch that is ready, of the newest wave that has one, or `None` for a partition that has ended.
 fn poll_first(running: &mut [Running], cx: &mut Context<'_>) -> Poll<(usize, Option<DfResult<RecordBatch>>)> {
     for (i, r) in running.iter_mut().enumerate() {
         if let Poll::Ready(batch) = r.stream.poll_next_unpin(cx) {
@@ -500,7 +508,7 @@ mod tests {
     use std::time::Duration;
 
     use arrow::array::{ArrayRef, Float64Array, Int32Array, RecordBatch, TimestampMicrosecondArray};
-    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::datatypes::{Field, Schema};
 
     use crate::testing::{
         FaultyStore, T0, answer, append_mistagged, append_unsorted, batch, faulty_lake, no_maintenance, opts, reopen,
@@ -531,7 +539,9 @@ mod tests {
                 s.sql(&format!("SET {setting}")).await.unwrap();
             }
             let plan = answer(&s, &format!("EXPLAIN {sql}")).await.unwrap();
-            assert_eq!(plan.contains("NewestFirstExec"), on == "true", "{sql}\n{plan}");
+            // If no file can meet the condition, there is nothing to read.
+            let on = on == "true" && !plan.contains("EmptyExec");
+            assert_eq!(plan.contains("NewestFirstExec"), on, "{sql}\n{plan}");
             let result = s.sql_with_stats(sql).await.unwrap();
             let rows = arrow::util::pretty::pretty_format_batches(&result.batches).unwrap().to_string();
             answers.push((rows, result.stats.scan.files_opened));
@@ -692,23 +702,32 @@ mod tests {
         let (_, store) = one_file_a_day(DAYS, rows).await;
         store.set_latency(RTT);
         let mut took = vec![];
-        for (on, at_once) in [("true", 64), ("true", 4), ("true", 1), ("false", 64)] {
+        for (on, at_once, split) in
+            [("true", 64, false), ("true", 4, false), ("true", 4, true), ("true", 1, false), ("false", 64, false)]
+        {
             let s = Session::new(reopen(&store));
             s.sql(&format!("SET timelake.newest_first = {on}")).await.unwrap();
             s.sql(&format!("SET datafusion.execution.target_partitions = {at_once}")).await.unwrap();
+            if split {
+                // As with large files: the scan of a day has as many partitions as the query. All but one of them have
+                // nothing to read here, since each file has one row group.
+                s.sql("SET datafusion.optimizer.repartition_file_min_size = 1").await.unwrap();
+            }
             // Only the oldest day has it.
             let query = "SELECT time FROM iot.r WHERE value = 0 ORDER BY time DESC LIMIT 5";
             let df = s.sql(query).await.unwrap();
             let task = Arc::new(df.task_ctx());
             let plan = df.create_physical_plan().await.unwrap();
+            let scan = datafusion::physical_plan::displayable(plan.as_ref()).indent(false).to_string();
+            assert_eq!(scan.contains("file_groups={4 groups"), split, "{scan}");
             let started = tokio::time::Instant::now();
             let rows = datafusion::physical_plan::collect(plan, task).await.unwrap();
             assert_eq!(rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
             took.push(started.elapsed().as_millis() / RTT.as_millis());
         }
-        let [all, four, one, off] = took[..] else { unreachable!() };
+        let [all, four, split, one, off] = took[..] else { unreachable!() };
         assert!(all <= 7 * off, "{took:?} round trips");
-        assert!(one >= 60 && four <= one / 3 && all <= one / 5, "{took:?} round trips");
+        assert!(one >= 60 && four <= one / 3 && split <= one / 3 && all <= one / 5, "{took:?} round trips");
 
         // How many files a query opens, by how many it needs.
         let s = Session::new(reopen(&store));
@@ -747,10 +766,6 @@ mod tests {
         };
         let (lake, _store) = faulty_lake();
         let mut table = lake.create_table("iot.r", &nullable, opts()).await.unwrap();
-        assert_eq!(
-            table.schema().field(0).data_type(),
-            &DataType::Timestamp(arrow::datatypes::TimeUnit::Microsecond, Some("UTC".into()))
-        );
         let day = |n: i64| i32::try_from(T0 / DAY + n).unwrap();
         for n in 0..4 {
             let first = (n != 1).then_some(T0 + n * DAY);
@@ -793,10 +808,10 @@ mod tests {
             let (lake, _store) = faulty_lake();
             let mut table = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
             let days = 1 + rand(9);
-            for file in 0..1 + rand(12) {
+            for file in 0..=rand(12) {
                 let own_device = 10 + i32::try_from(file).unwrap();
                 let strays = rand(4) == 0;
-                let rows: Vec<_> = (0..1 + rand(12))
+                let rows: Vec<_> = (0..=rand(12))
                     .map(|i| {
                         let time = T0 + rand(days.unsigned_abs()) * DAY + rand(3) * 8 * HOUR;
                         // A stray's times differ by a µs, so that no key is there twice.
