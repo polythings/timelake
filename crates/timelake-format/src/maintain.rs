@@ -586,7 +586,7 @@ async fn clean_up<H: Host>(
         }
     }
     if published {
-        report.objects_deleted += failed.note(prune_metadata_files(host, table, &versions).await);
+        report.objects_deleted += prune_metadata_files(host, table, &versions, &mut failed).await;
     }
     failed.into_result()
 }
@@ -630,36 +630,51 @@ impl<H: Host> Listed<'_, H> {
 /// Deletes the metadata files that [`pruned_metadata`] says, of the versions `listed`, from `table`,
 /// which this run committed. Each was read, and is the table's, and each request goes out right after
 /// a look at the version committed. A drop deletes that too, and only then can a new table take the
-/// names.
-async fn prune_metadata_files<H: Host>(host: &H, table: &TableState, listed: &BTreeSet<u64>) -> WriteResult<usize> {
+/// names. What stays leads up to the newest version: one that can't be read or deleted keeps those
+/// above it. The error is noted in `failed`. Returns how many were deleted.
+async fn prune_metadata_files<H: Host>(
+    host: &H,
+    table: &TableState,
+    listed: &BTreeSet<u64>,
+    failed: &mut FirstError<WriteError>,
+) -> usize {
     let (id, uri) = (table.id(), |version| metadata_uri(&table.location, version));
     let (id, versions) = (&id, pruned_metadata(listed, table.version, table.metadata.metadata_log_len()));
     let own = async |version| {
         let file = host.get(&uri(version)).await?;
-        Ok::<_, WriteError>(
-            file.is_some_and(|file| is_table(&id.table_uuid, &file) == Some(true)).then(|| uri(version)),
-        )
+        let own = file.is_some_and(|file| is_table(&id.table_uuid, &file) == Some(true));
+        Ok::<_, WriteError>(own.then(|| uri(version)))
     };
     let (mut pruned, mut others) = (vec![], 0);
     let mut read = stream::iter(versions.into_iter().rev().map(own)).buffered(METADATA_READS);
     while others < MAX_FOREIGN_VERSIONS
         && let Some(own) = read.next().await
     {
-        match own? {
-            Some(file) => pruned.push(file),
-            None => others += 1,
+        match own {
+            Ok(Some(file)) => pruned.push(file),
+            Ok(None) => others += 1,
+            Err(e) => {
+                failed.note::<()>(Err(e));
+                pruned.clear();
+                others += 1;
+            }
         }
     }
     pruned.reverse();
     let mut deleted = 0;
     for files in pruned.chunks(PRUNED_AT_ONCE) {
-        if host.get(&uri(table.version)).await?.is_none_or(|file| id.is(&file) != Some(true)) {
+        let done = match host.get(&uri(table.version)).await {
+            Ok(file) if file.as_ref().is_none_or(|file| id.is(file) != Some(true)) => break,
+            Ok(_) => host.delete(files).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = done {
+            failed.note::<()>(Err(e.into()));
             break;
         }
-        host.delete(files).await?;
         deleted += files.len();
     }
-    Ok(deleted)
+    deleted
 }
 
 /// The newest version of the table `table` is a version of, and every version listed. An error if

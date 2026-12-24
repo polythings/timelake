@@ -394,7 +394,7 @@ async fn clean_up(
         }
     }
     if prune {
-        report.objects_deleted += failed.note(prune_metadata_files(table, &listed).await);
+        report.objects_deleted += prune_metadata_files(table, &listed, &mut failed).await;
     }
     failed.into_result()
 }
@@ -422,34 +422,45 @@ async fn delete_listed(
 /// Deletes the metadata files that [`pruned_metadata`] says, of the versions `listed`, from `table`,
 /// which this run committed. Each was read, and is the table's, and each request goes out right after
 /// a look at the version committed. A drop deletes that too, and only then can a new table take the
-/// names.
-async fn prune_metadata_files(table: &Table, listed: &BTreeSet<u64>) -> Result<usize> {
+/// names. What stays leads up to the newest version: one that can't be read or deleted keeps those
+/// above it. The error is noted in `failed`. Returns how many were deleted.
+async fn prune_metadata_files(table: &Table, listed: &BTreeSet<u64>, failed: &mut FirstError<Error>) -> usize {
     let storage = table.lake().storage();
     let versions = pruned_metadata(listed, table.version(), table.metadata().metadata_log().len());
     let own = async |version| {
         let uri = metadata_uri(table.location(), version);
-        Ok::<_, Error>(table.owns_file(&uri).await?.then_some(uri))
+        table.owns_file(&uri).await.map(|own| own.then_some(uri))
     };
     let (mut pruned, mut others) = (vec![], 0);
     let mut read = stream::iter(versions.into_iter().rev().map(own)).buffered(METADATA_READS);
     while others < MAX_FOREIGN_VERSIONS
         && let Some(own) = read.next().await
     {
-        match own? {
-            Some(file) => pruned.push(file),
-            None => others += 1,
+        match own {
+            Ok(Some(file)) => pruned.push(file),
+            Ok(None) => others += 1,
+            Err(e) => {
+                failed.note::<()>(Err(e));
+                pruned.clear();
+                others += 1;
+            }
         }
     }
     pruned.reverse();
     let mut deleted = 0;
     for files in pruned.chunks(PRUNED_AT_ONCE.min(storage.deletes_at_once())) {
-        if matches!(look(table).await?, BaseFile::Gone) {
+        let done = match look(table).await {
+            Ok(BaseFile::Gone) => break,
+            Ok(BaseFile::There(_)) => storage.delete_once(files).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = done {
+            failed.note::<()>(Err(e));
             break;
         }
-        storage.delete_once(files).await?;
         deleted += files.len();
     }
-    Ok(deleted)
+    deleted
 }
 
 /// The newest version of the table `table` is a version of, and every version listed. An error if
@@ -854,9 +865,9 @@ mod tests {
                     assert_eq!(metadata_versions(&store).await.len(), 4);
                     break;
                 }
-                // Below the last four, one of the requests side by side may have failed (#313).
+                // Those left lead up to the newest version.
                 let there = metadata_versions(&store).await;
-                assert_eq!(there.last().unwrap() - there[there.len() - 4], 3, "{case}: {there:?}");
+                assert!(there.len() >= 4 && there.windows(2).all(|two| two[0] + 1 == two[1]), "{case}: {there:?}");
                 // One to commit if that failed, one for its lists.
                 for _ in 0..2 {
                     make_lists_due(&reopen(&store), t.location()).await;
@@ -963,7 +974,7 @@ mod tests {
     /// store that gives no `ETag`s.
     #[tokio::test]
     async fn a_drop_between_two_deletes_ends_the_pruning() {
-        for (base, at_once, e_tags) in [("s3://test", 250, true), ("s3://test", 250, false), ("gs://test", 10, true)] {
+        for (base, at_once, e_tags) in [("s3://test", 250, true), ("s3://test", 250, false), ("gs://test", 1, true)] {
             let store = Arc::new(crate::testing::FaultyStore::default());
             if !e_tags {
                 store.forget_e_tags();
@@ -997,6 +1008,30 @@ mod tests {
                 let uri = metadata_uri(new.location(), version);
                 assert!(lake.storage().exists(&uri).await.unwrap(), "{base}, v{version}, ETags: {e_tags}");
             }
+        }
+    }
+
+    /// #313: a metadata file that can't be read or deleted, whatever the reason, keeps those above
+    /// it, so what stays leads up to the newest version. Those below it go. The run reports the
+    /// error and has done everything else, and once the file can be, the rest goes too.
+    #[tokio::test]
+    async fn a_metadata_file_that_cannot_go_keeps_those_above_it() {
+        for op in [Op::Get, Op::Delete] {
+            let (lake, store) = faulty_lake();
+            table_of(&lake, 1.0, 11).await;
+            let bad = reopen(&store).table("iot.r").await.unwrap();
+            store.fail(op, "/v5.metadata.json");
+            let error = bad.maintain(expire_only()).await.unwrap_err();
+            assert!(error.to_string().contains("injected"), "{op:?}: {error}");
+            crate::flush().await;
+            assert_eq!(metadata_versions(&store).await, (5..=13).collect::<Vec<_>>(), "{op:?}");
+            assert_eq!(rows_with(&store, 1.0).await, count_of(11), "{op:?}");
+            store.heal();
+            let t = reopen(&store).table("iot.r").await.unwrap();
+            let t = t.append(&[batch(&[(T0 + 20, 1, 1.0)])], no_maintenance()).await.unwrap().0;
+            t.maintain(expire_only()).await.unwrap();
+            crate::flush().await;
+            assert_eq!(metadata_versions(&store).await, (12..=15).collect::<Vec<_>>(), "{op:?}");
         }
     }
 
