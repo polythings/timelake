@@ -4,7 +4,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow_array::builder::{Float64Builder, ListBuilder, MapBuilder, StringBuilder};
+use arrow_array::builder::{
+    Float64Builder, Int32Builder, ListBuilder, MapBuilder, StringBuilder, TimestampMicrosecondBuilder,
+};
 use arrow_array::types::Int32Type;
 use arrow_array::{
     Array, ArrayRef, BinaryArray, Date32Array, Float64Array, Int32Array, Int64Array, ListArray, RecordBatch,
@@ -179,6 +181,34 @@ fn nested_columns_are_read_whole() {
     assert_eq!(max.iter().map(|r| r["temp_max"].as_f64().unwrap()).collect::<Vec<_>>(), [20.0, 21.0, 22.0, 23.0]);
 }
 
+/// JSON has no other keys than text.
+#[test]
+fn map_keys_come_as_text() {
+    let mut numbers = MapBuilder::new(None, Int32Builder::new(), Float64Builder::new());
+    numbers.keys().append_slice(&[0, 7]);
+    // As the engine writes its times.
+    let mut times =
+        MapBuilder::new(None, TimestampMicrosecondBuilder::new().with_timezone("UTC"), Float64Builder::new());
+    times.keys().append_slice(&[T0, T0 + MINUTE]);
+    numbers.values().append_slice(&[0.5, 1.5]);
+    times.values().append_slice(&[0.5, 1.5]);
+    numbers.append(true).unwrap();
+    times.append(true).unwrap();
+    let maps: [(&str, ArrayRef, Value); 2] = [
+        ("int", Arc::new(numbers.finish()), json!({ "0": 0.5, "7": 1.5 })),
+        ("timestamptz", Arc::new(times.finish()), json!({ "2026-01-01T00:00:00Z": 0.5, "2026-01-01T00:01:00Z": 1.5 })),
+    ];
+    for (key, map, expected) in maps {
+        let ty = json!({ "type": "map", "key-id": 10, "key": key, "value-id": 11, "value": "double",
+                         "value-required": false });
+        let table = table(&[created_with("m", &ty)]);
+        let files = [one_reading(0, "m", map)];
+        assert_eq!(rows(&table, &files, &["m"]), json!([{ "m": expected }]));
+        let latest = json!({ "timeColumn": "time", "latestBy": ["device"], "columns": ["m"] });
+        assert_eq!(query(&table, &files, latest).unwrap(), json!([{ "m": expected }]));
+    }
+}
+
 /// A filter looks at the column with the name, in the rows and in the statistics of the row groups.
 #[test]
 fn a_filter_ignores_a_field_with_the_columns_name() {
@@ -216,9 +246,14 @@ fn one_struct(fields: &[(i32, &str)], minute: i64) -> StructArray {
 
 /// A file with one reading, which has `value` in the column `name` of [`created_with`].
 fn one_reading(minute: i64, name: &str, value: ArrayRef) -> Vec<u8> {
-    let one = readings([1, 2, 3, 4], OLD, minute..minute + 1).slice(0, 1);
+    one_reading_with([1, 2, 3, 4, 5], minute, name, value)
+}
+
+/// The same with these field ids for the columns.
+fn one_reading_with([time, device, a, b, id]: [i32; 5], minute: i64, name: &str, value: ArrayRef) -> Vec<u8> {
+    let one = readings([time, device, a, b], OLD, minute..minute + 1).slice(0, 1);
     let columns = one.schema_ref().fields().iter().zip(one.columns());
-    let columns = columns.map(|(f, c)| (f.as_ref().clone(), c.clone())).chain([column(5, name, value)]);
+    let columns = columns.map(|(f, c)| (f.as_ref().clone(), c.clone())).chain([column(id, name, value)]);
     file(&batch(columns.collect()))
 }
 
@@ -528,6 +563,54 @@ fn a_file_without_field_ids() {
     (keys[1]["name"], keys[2]["name"]) = ("a".into(), "device".into());
     refused(&table(&[created(), keys.clone()]), json!({ "timeColumn": "time", "latestBy": ["a"], "columns": ["b"] }));
     assert_eq!(first(&mapped(keys), "a"), json!(1), "the series key, called `a` now");
+}
+
+/// The same inside a struct, whether the columns have field ids or not.
+#[test]
+fn a_struct_without_field_ids() {
+    let with = |fields: &[(i32, &str)]| created_with("s", &struct_type(fields));
+    let created = with(&[(10, "x"), (11, "y")]);
+    let another = with(&[(10, "x"), (11, "y"), (12, "z")]);
+    let swapped = with(&[(10, "y"), (11, "x")]);
+    let inside = json!([{ "field-id": 10, "names": ["x"] }, { "field-id": 11, "names": ["y"] }]);
+    let mapping = json!([{ "field-id": 5, "names": ["s"], "fields": inside }]).to_string();
+    let mapped = metadata(&[created.clone(), swapped.clone()], &json!({ "schema.name-mapping.default": mapping }));
+    let one = StructArray::from(vec![
+        (Arc::new(field(0, "x", DataType::Int32)), ints(&[1])),
+        (Arc::new(field(0, "y", DataType::Int32)), ints(&[2])),
+    ]);
+    for ids in [[1, 2, 3, 4, 5], [0; 5]] {
+        let files = [one_reading_with(ids, 0, "s", Arc::new(one.clone()))];
+        for (what, table, expected) in [
+            ("never changed", table(std::slice::from_ref(&created)), json!({ "x": 1, "y": 2 })),
+            ("a new field", table(&[created.clone(), another.clone()]), json!({ "x": 1, "y": 2, "z": null })),
+            ("mapped", TableMeta::parse(&mapped).unwrap(), json!({ "y": 1, "x": 2 })),
+        ] {
+            assert_eq!(rows(&table, &files, &["s"]), json!([{ "s": expected }]), "{what}, {ids:?}");
+        }
+        let swapped = table(&[created.clone(), swapped.clone()]);
+        let error = query(&swapped, &files, json!({ "timeColumn": "time" })).unwrap_err().to_string();
+        assert!(error.starts_with("0.parquet") && error.contains(r#"which of its columns is "s""#), "{error}");
+        assert_eq!(rows(&swapped, &files, &["a"]), json!([{ "a": 1 }]), "{ids:?}");
+    }
+}
+
+/// The name mapping gives a field inside a struct two names. By the older one it was null.
+#[test]
+fn a_field_with_two_names_in_the_mapping() {
+    let inside = json!([{ "field-id": 10, "names": ["x", "old_x"] }, { "field-id": 11, "names": ["y"] }]);
+    let mapping = json!([{ "field-id": 5, "names": ["s"], "fields": inside }]).to_string();
+    let created = created_with("s", &struct_type(&[(10, "x"), (11, "y")]));
+    let table = metadata(&[created], &json!({ "schema.name-mapping.default": mapping }));
+    let table = TableMeta::parse(&table).unwrap();
+    let one = StructArray::from(vec![
+        (Arc::new(field(0, "old_x", DataType::Int32)), ints(&[1])),
+        (Arc::new(field(0, "y", DataType::Int32)), ints(&[2])),
+    ]);
+    for ids in [[1, 2, 3, 4, 5], [0; 5]] {
+        let files = [one_reading_with(ids, 0, "s", Arc::new(one.clone()))];
+        assert_eq!(rows(&table, &files, &["s"]), json!([{ "s": { "x": 1, "y": 2 } }]), "{ids:?}");
+    }
 }
 
 /// Field ids on some of the columns only: the others can be any column that has had their name, but none that has an id.
