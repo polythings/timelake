@@ -268,14 +268,18 @@ impl Contract {
     /// Reads the contract from Iceberg table properties, with defaults for what isn't set.
     pub fn from_properties(properties: &HashMap<String, String>) -> Result<Self> {
         let p = Properties(properties);
+        let (key_ids, unknown_keys) = match p.get(property::KEY_FIELD_IDS).map(str::parse::<KeyIds>).transpose() {
+            Ok(ids) => (ids, None),
+            Err(e) => (None, Some(e.to_string())),
+        };
         Ok(Self {
             time_column: p.get(property::TIME_COLUMN).map(str::to_string),
             series_key: p.list(property::SERIES_KEY),
             chunk: p.get(property::CHUNK).map(str::parse).transpose()?,
             dedup: p.flag(property::DEDUP, false)?,
             ingest_time_column: p.get(property::INGEST_TIME_COLUMN).map(str::to_string),
-            key_ids: p.get(property::KEY_FIELD_IDS).map(str::parse).transpose()?,
-            unknown_keys: None,
+            key_ids,
+            unknown_keys,
             keys_renamed: false,
             retention: p.duration(property::RETENTION)?,
             target_file_size: p.positive(property::TARGET_FILE_SIZE, Self::DEFAULT_TARGET_FILE_SIZE)?,
@@ -323,7 +327,8 @@ impl Contract {
     /// they have now, whatever the properties call them.
     pub fn of_table(properties: &HashMap<String, String>, history: &ColumnHistory) -> Result<Self> {
         let contract = Self::from_properties(properties)?;
-        if !contract.is_time_series() && contract.key_ids.is_none() {
+        let no_key = contract.sort_columns().is_empty() && contract.key_ids.is_none();
+        if no_key || contract.unknown_keys.is_some() {
             return Ok(contract);
         }
         Ok(history.resolve(&contract).unwrap_or_else(|why| Self { unknown_keys: Some(why), ..contract }))

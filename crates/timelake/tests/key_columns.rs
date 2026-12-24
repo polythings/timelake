@@ -12,7 +12,8 @@ use common::{
     Change, T0, change_fields, change_metadata, f64_values, no_maintenance, opts, rows, scalar_i64, temp_lake,
 };
 use serde_json::{Value, json};
-use timelake::{Lake, MaintainOptions, Session, Table, property};
+use timelake::{Lake, MaintainOptions, Session, Table, UpgradeOptions, property};
+use timelake_format::metadata::{Metadata, TimelakeMetadata};
 
 /// The columns of [`readings`] when the table is created.
 const NAMES: [&str; 4] = ["time", "device", "slot", "value"];
@@ -168,18 +169,64 @@ async fn one_property_can_change_at_a_time() {
     }
 }
 
-/// Another program set the series key to a column that the table isn't sorted by.
+/// Another program changed or removed a setting. With the key it has now, readings of two devices at
+/// the same time would become duplicates, so nothing goes on until it is set back.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_disputed_series_key_can_be_set_right() {
+async fn a_changed_key_can_be_set_right() {
+    let changes = [
+        ("series-key", Some("slot"), "device"),
+        ("series-key", Some("device,slot"), "device"),
+        ("series-key", None, "device"),
+        ("time-column", None, "time"),
+    ];
+    for (setting, changed, right) in changes {
+        for old in [false, true] {
+            let what = format!("{setting} is {changed:?}, without ids: {old}");
+            let (dir, table) = table().await;
+            change_metadata(&dir, &table, |m| {
+                let properties = m["properties"].as_object_mut().unwrap();
+                match changed {
+                    Some(names) => properties.insert(format!("timelake.{setting}"), json!(names)),
+                    None => properties.remove(&format!("timelake.{setting}")),
+                };
+                if old {
+                    without_key_ids(m);
+                }
+            });
+            let (_, table) = reopened(&dir).await;
+            let errors = [
+                table.append(&[readings(NAMES, 2)], no_maintenance()).await.unwrap_err().to_string(),
+                table.maintain(MaintainOptions::default()).await.unwrap_err().to_string(),
+                table.upgrade(&UpgradeOptions::default()).await.unwrap_err().to_string(),
+            ];
+            let command = format!("timelake alter TABLE --set {setting}={right}");
+            for why in errors {
+                assert!(why.contains(&format!("timelake.{setting} names")) && why.ends_with(&command), "{what}: {why}");
+            }
+
+            table.set_properties(&[(setting, Some(right))]).await.unwrap();
+            let (lake, table) = reopened(&dir).await;
+            let (table, _) = table.append(&[readings(NAMES, 2)], no_maintenance()).await.unwrap();
+            let (table, _) = table.maintain(MaintainOptions::default()).await.unwrap();
+            assert_eq!(table.files().await.unwrap().len(), 1, "{what}");
+            assert_eq!(scalar_i64(&Session::new(lake), "SELECT count(*) FROM iot.r").await, 6, "{what}");
+        }
+    }
+}
+
+/// Field ids that can't be read don't keep the table from opening, and Timelake finds them again.
+#[tokio::test(flavor = "multi_thread")]
+async fn unreadable_key_ids_can_be_replaced() {
     let (dir, table) = table().await;
-    change_metadata(&dir, &table, |m| m["properties"]["timelake.series-key"] = json!("slot"));
-    let (_, table) = reopened(&dir).await;
+    let stored = table.metadata().properties()[property::KEY_FIELD_IDS].clone();
+    change_metadata(&dir, &table, |m| m["properties"]["timelake.key-field-ids"] = json!("[2, 1]"));
+    let (lake, table) = reopened(&dir).await;
+    assert_eq!(scalar_i64(&Session::new(lake), "SELECT count(*) FROM iot.r").await, 4);
     let why = table.append(&[readings(NAMES, 2)], no_maintenance()).await.unwrap_err().to_string();
-    assert!(why.contains(r#"timelake.series-key names "slot", but by the table's metadata it is "device""#), "{why}");
-    assert!(why.contains("timelake alter TABLE --set series-key=device"), "{why}");
-    let table = table.set_properties(&[("series-key", Some("device"))]).await.unwrap();
-    let (_, appended) = table.append(&[readings(NAMES, 2)], no_maintenance()).await.unwrap();
-    assert_eq!(appended.rows, 2);
+    assert!(why.contains("timelake.key-field-ids can't be read") && why.contains("--set time-column=NAME"), "{why}");
+    let table = table.set_properties(&[("time-column", Some("time"))]).await.unwrap();
+    assert_eq!(table.metadata().properties()[property::KEY_FIELD_IDS], stored);
+    assert_eq!(table.append(&[readings(NAMES, 2)], no_maintenance()).await.unwrap().1.rows, 2);
 }
 
 /// Removes the schema the table was created with, as other engines do with ones no snapshot uses.
@@ -269,6 +316,28 @@ async fn a_later_sort_order_does_not_change_the_key() {
             assert_eq!(appended.rows, 2, "{what}");
         }
     }
+}
+
+/// Another engine partitions the table by something else from now on. The first partition spec still
+/// says which column the table's first sort order takes the time from.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_later_partition_spec_does_not_change_the_key() {
+    let (dir, table) = table().await;
+    change_fields(&dir, &table, |f| (f[1]["name"], f[2]["name"]) = (json!("slot"), json!("device")));
+    let (_, table) = reopened(&dir).await;
+    change_metadata(&dir, &table, |m| {
+        without_key_ids(m);
+        m["properties"]["timelake.series-key"] = json!("slot");
+        let by_slot = json!({ "source-id": 2, "field-id": 1001, "name": "slot", "transform": "identity" });
+        m["partition-specs"].as_array_mut().unwrap().push(json!({ "spec-id": 1, "fields": [by_slot] }));
+        m["default-spec-id"] = json!(1);
+        m["last-partition-id"] = json!(1001);
+    });
+    let (_, table) = reopened(&dir).await;
+    assert_eq!(table.contract().sort_columns(), ["slot", "time"]);
+    let file = dir.path().join(format!("iot/r/metadata/v{}.metadata.json", table.version()));
+    let shared = Metadata::parse(&std::fs::read(file).unwrap()).unwrap().contract().unwrap();
+    assert_eq!((shared.key_ids, shared.series_key), (table.contract().key_ids.clone(), vec!["slot".to_string()]));
 }
 
 /// The setting still has the name from before a swap, and the schema that says so is gone. Only the

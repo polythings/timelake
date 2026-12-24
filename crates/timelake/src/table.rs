@@ -197,8 +197,10 @@ pub(crate) fn column_history(metadata: &TableMetadata) -> ColumnHistory {
         .map(|s| PastSchema { id: s.schema_id(), columns: s.as_struct().fields().iter().map(column).collect() });
     let mut orders: Vec<_> = metadata.sort_orders_iter().collect();
     orders.sort_by_key(|o| o.order_id);
-    let partition = metadata.default_partition_spec().fields();
-    let time = partition.iter().find(|f| Chunk::from_transform(&f.transform.to_string()).is_some());
+    // The first one, as the first sort order: another engine may have added others.
+    let partition = metadata.partition_specs_iter().min_by_key(|s| s.spec_id());
+    let mut fields = partition.iter().flat_map(|s| s.fields());
+    let time = fields.find(|f| Chunk::from_transform(&f.transform.to_string()).is_some());
     ColumnHistory {
         schemas: schemas.collect(),
         current: metadata.current_schema_id(),

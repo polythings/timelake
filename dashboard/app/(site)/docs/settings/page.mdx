@@ -50,7 +50,7 @@ Durations are a number and a unit: `s`, `m` (minutes), `h`, `d`, `w` or `y`, or 
 
 **Timelake 0.7.0 and older must not write to such a table.** They go by the names. After two names were swapped, their appends and compaction take different readings for duplicates and remove them, without an error. Upgrade every process that writes to the table first. The settings don’t have to change for this version, and older ones get no better with it: their queries then return nulls for the renamed column in older rows, where they stopped with an error before.
 
-If a setting names another column than the field ids do, and no rename explains that, appends and compaction stop, because Timelake could take different readings for duplicates. The error names the setting and says what to do. The key stays the one that the table was created with. So these are the only changes to the three settings that a table takes:
+If a setting names another column than the field ids do, and no rename explains that, appends, compaction, and `timelake upgrade` stop, because Timelake could take different readings for duplicates. Queries still run, but on a table with `dedup` they can leave out rows until the setting is right again. The error names the setting and says what to do. The key stays the one that the table was created with. So these are the only changes to the three settings that a table takes:
 
 ```shell
 # The name that the same column has now
@@ -61,7 +61,8 @@ timelake alter iot.readings --unset ingest-time-column
 
 - **The insertion-time column was dropped.** Unset the setting, or set it to another timestamp column. Without it, the later commit wins among rows with the same series and time.
 - **The time column or a column of the series key was dropped.** There is no way to go on with the table. Copy the rows into a new one, with a program that goes by field ids.
-- **Another program changed a setting.** Set it back; the error has the command with the right names. Timelake accepts no others.
+- **Another program changed or removed a setting.** Set it back; the error has the command with the right names. Timelake accepts no others.
+- **Another engine created the table, sorted by other columns than the series key and time.** Copy the rows into a new table that Timelake creates.
 - **The metadata has neither the field ids nor the first sort order nor the first schema.** Then nothing says which columns the key is. Copy the rows into a new table.
 
 ## Filter pushdown
