@@ -150,7 +150,7 @@ That can only happen if Timelake 0.7.0 or older, or another program, has done mo
 - if there is no record yet, unless the retention shows which partitions are gone, or
 - if it has a bucket from after the recorded drop that begins before the raw table's first partition, or that the raw table has no partition for. The first partitions count as missing if they only got their rows after later ones, since a late reading can have begun a dropped one again.
 
-So two rollups are out of use although nothing was dropped: one by week if the table began in the middle of a week, and any rollup if older data was loaded after newer data, as in a backfill. To create these again loses nothing.
+So two rollups are out of use although nothing was dropped: one by week if the table began in the middle of a week, and any rollup if older data was loaded after newer data, as in a backfill. To create these again loses nothing. The same goes for a rollup of more than about a million rows whose first refresh was by 0.7.0 or older and stopped halfway: nothing tells it from one that another program wrote to.
 
 ### After another program renamed a column
 
