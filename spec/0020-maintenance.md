@@ -178,4 +178,4 @@ process did that deleted those of the new table, and with 0 to 20 commits all of
 - 2026-12-24: a metadata file that can't be read or deleted keeps those above it (#313).
 - 2026-12-24: the engine expires snapshots also when an earlier step fails (#295).
 - 2026-12-24: a run begins with the newest version, and plans a step again whose files others replaced (#337).
-- 2026-12-24: retention goes by the time bounds of the files as well as by their partitions.
+- 2026-12-24: retention goes by the time bounds of the files as well as by their partitions (#347).

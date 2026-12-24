@@ -424,7 +424,7 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   run, it goes on with what is left, and raises a conflict only after four tries (#337).
 - Retention went by the time partitions of the files alone, and could drop readings that were still within it: 0.7.0 and
   older chose the partition by the name of the time column, which another program can have given to another column. A
-  file with such readings now stays until they are past the retention too.
+  file with such readings now stays until they are past the retention too (#347).
 
 ### Changed
 
