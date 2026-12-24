@@ -615,4 +615,50 @@ mod tests {
         let file = table.files().await.unwrap()[0].data_file.file_path().to_string();
         assert!(cold.caches().metadata.peek(&file).is_some());
     }
+
+    /// The first `n` versions of a table, each as a process has it that knows of no newer one.
+    async fn versions(open: impl Fn() -> Lake, n: usize) -> Vec<Table> {
+        let mut table = open().create_table("iot.r", &schema(), opts()).await.unwrap();
+        let mut versions = vec![table.clone()];
+        for i in 1..n {
+            let lake = open();
+            table = lake.table("iot.r").await.unwrap();
+            let row = batch(&[(T0 + i64::try_from(i).unwrap(), 1, 1.0)]);
+            versions.push(table.append(&[row], no_maintenance()).await.unwrap().0);
+            crate::flush().await;
+        }
+        versions
+    }
+
+    /// Writes the heads of all `versions` at once, `rounds` times, and says how often another one than the newest was
+    /// left. No write fails.
+    async fn left_behind(versions: &[Table], rounds: usize) -> usize {
+        let newest = versions.last().unwrap();
+        let mut behind = 0;
+        for _ in 0..rounds {
+            newest.lake().storage().delete(&head_uri(newest.location())).await.unwrap();
+            let writes = versions.iter().cloned().map(|t| tokio::spawn(async move { write(&t).await }));
+            for written in futures::future::join_all(writes).await {
+                written.unwrap().unwrap();
+            }
+            behind += usize::from(stored_version(newest).await.unwrap() != Some(newest.version()));
+        }
+        behind
+    }
+
+    /// Writers of several versions write their heads at the same time, on the local disk and on an object store. The one
+    /// of the newest version stays, however often it was too late with a write.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn heads_written_at_once_leave_the_newest() {
+        let dir = tempfile::tempdir().unwrap();
+        let on_disk = || Lake::open(dir.path().to_str().unwrap(), HashMap::new()).unwrap();
+        let (_, store) = faulty_lake();
+        let (on_disk, in_store) = (versions(on_disk, 16).await, versions(|| reopen(&store), 16).await);
+        store.set_latency(Duration::from_millis(1));
+        let mut behind = vec![];
+        for n in [2, 4, 8, 16] {
+            behind.push((n, left_behind(&on_disk[..n], 200).await, left_behind(&in_store[..n], 200).await));
+        }
+        assert_eq!(behind, [(2, 0, 0), (4, 0, 0), (8, 0, 0), (16, 0, 0)], "writers, on disk, in the store");
+    }
 }
