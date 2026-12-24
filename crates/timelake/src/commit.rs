@@ -456,7 +456,7 @@ impl<'a> SnapshotWriter<'a> {
         let metadata = self.base.metadata();
         let by_field_id_after = self.base.by_field_id_after();
         let current = BaseSnapshot { summary: base_summary.as_ref(), by_field_id_after };
-        let summary = snapshot_summary(props, current, index.location.as_deref(), added, removed);
+        let summary = snapshot_summary(props, &current, index.location.as_deref(), added, removed);
         let snapshot = Snapshot::builder()
             .with_snapshot_id(self.snapshot_id)
             .with_parent_snapshot_id(metadata.current_snapshot_id())
