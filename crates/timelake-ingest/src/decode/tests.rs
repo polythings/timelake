@@ -1,29 +1,44 @@
 use std::io::Write as _;
 use std::sync::Arc;
 
-use timelake::arrow::array::{Array, ArrayRef, AsArray, Int32Array, Int64Array, StringArray, UnionArray};
+use timelake::arrow::array::{
+    Array, ArrayRef, AsArray, Int32Array, Int64Array, StringArray, UnionArray, new_null_array,
+};
+use timelake::arrow::compute::cast;
 use timelake::arrow::datatypes::{
-    DataType, Field, Float64Type, Int32Type, Int64Type, TimestampMicrosecondType, UnionFields,
+    DataType, Field, Float64Type, Int32Type, Int64Type, Schema, TimestampMicrosecondType, UnionFields,
 };
 use timelake::arrow::ipc::reader::StreamReader;
-use timelake::arrow::ipc::writer::StreamWriter;
+use timelake::arrow::ipc::writer::{IpcWriteOptions, StreamWriter};
+use timelake::arrow::ipc::{CompressionType, root_as_message};
 use timelake::arrow::util::pretty::pretty_format_batches;
 
 use super::*;
 
 const SCHEMA: &str = "time:timestamptz, device:string, value:double, count:int";
 
+/// What a payload may take in memory here.
+const LIMIT: usize = 16 << 20;
+
 fn decoder(yaml: &str) -> Decoder {
     let config: DecodeConfig = yaml_serde::from_str(yaml).unwrap();
-    Decoder::new("test", &config, &timelake::parse_schema(SCHEMA).unwrap(), None).unwrap()
+    Decoder::new("test", &config, timelake::parse_schema(SCHEMA).unwrap(), 1_000).unwrap()
+}
+
+/// What comes of a payload, also if it is rejected as a whole.
+fn decode(decoder: &Decoder, payload: &Payload) -> Decoded {
+    decoder.decode(payload, &mut Budget::new(LIMIT)).unwrap_or_else(|Whole { records, reason }| {
+        let rejected = vec![Rejected::new(None, records, &reason, payload.whole(LIMIT))];
+        Decoded { rejected, ..Decoded::default() }
+    })
 }
 
 fn json(decoder: &Decoder, text: &str) -> Decoded {
-    decoder.decode(&Payload::Json(Bytes::copy_from_slice(text.as_bytes())))
+    decode(decoder, &Payload::Json(Bytes::copy_from_slice(text.as_bytes())))
 }
 
 fn ndjson(decoder: &Decoder, text: &[u8]) -> Decoded {
-    decoder.decode(&Payload::Ndjson(Bytes::copy_from_slice(text)))
+    decode(decoder, &Payload::Ndjson(Bytes::copy_from_slice(text)))
 }
 
 /// The single record's value in `column`, or why it was rejected.
@@ -111,6 +126,55 @@ fn numbers_keep_their_value() {
     assert_eq!(one(&d, "i", "null").unwrap(), "");
 }
 
+/// A whole number that the column can't hold isn't the nearest one that it can. A fraction is
+/// stored as the nearest value, as everywhere.
+#[test]
+fn whole_numbers_are_exact() {
+    let d = decoder("schema: 'd:double, f:float'");
+    for (column, value) in [
+        ("d", "9007199254740993"),
+        ("d", "-9007199254740993"),
+        ("d", "\"9007199254740993\""),
+        ("d", "12345678901234567890"),
+        ("f", "16777217"),
+        ("f", "\"-16777217\""),
+    ] {
+        let kept = one(&d, column, value);
+        assert!(kept.as_ref().is_err_and(|e| e.contains("exactly")), "{column} {value}: {kept:?}");
+    }
+    for (column, value, expected) in [
+        ("d", "9007199254740992", "9007199254740992.0"),
+        ("d", "-9007199254740994", "-9007199254740994.0"),
+        ("d", "\"007\"", "7.0"),
+        ("d", "-0", "-0.0"),
+        ("d", "0.1", "0.1"),
+        ("d", "1e23", "1e23"),
+        ("f", "16777216", "16777216.0"),
+        ("f", "0.1", "0.1"),
+    ] {
+        assert_eq!(one(&d, column, value).as_deref(), Ok(expected), "{column} {value}");
+    }
+}
+
+/// Text that says something else than the column holds isn't cut or read in another way.
+#[test]
+fn dates_and_times_of_day_are_not_guessed() {
+    let d = decoder("schema: 'd:date, h:time'");
+    for (column, value) in [
+        ("d", "2026-01-31T10:00:00+02:00"),
+        ("d", "2026-01-31 10:00:00"),
+        ("d", "2026-01-31T00:00:00Z"),
+        ("h", "1345"),
+        ("h", "134500"),
+        ("h", "2026-01-31T13:45:00Z"),
+    ] {
+        let kept = one(&d, column, &format!("\"{value}\""));
+        assert!(kept.as_ref().is_err_and(|e| e.contains("isn't a")), "{column} {value}: {kept:?}");
+    }
+    assert_eq!(one(&d, "d", "\"20260131\"").unwrap(), "2026-01-31");
+    assert_eq!(one(&d, "h", "\"13:45\"").unwrap(), "13:45:00");
+}
+
 #[test]
 fn times_and_bytes() {
     let schema = "schema: 't:timestamptz, d:date, h:time, u:uuid, b:binary'";
@@ -144,22 +208,34 @@ fn fields_are_renamed_filled_and_ignored_as_configured() {
     assert_eq!(out.rejected[0].reason, "column \"value\" has two values in the record");
     let config = |yaml: &str| {
         let config: DecodeConfig = yaml_serde::from_str(yaml).unwrap();
-        Decoder::new("in", &config, &timelake::parse_schema(SCHEMA).unwrap(), None).unwrap_err().to_string()
+        Decoder::new("in", &config, timelake::parse_schema(SCHEMA).unwrap(), 1_000).unwrap_err().to_string()
     };
     assert!(config("{rename: {temp: valeu}}").contains("\"valeu\""));
     assert!(config("{rename: {count: value}}").contains("is a column itself"));
     assert!(config("{set: {count: many}}").contains("decode.set"));
 }
 
+/// Rows are held until their commit, so they may not keep room for rows that never came: devices
+/// often send one record at a time.
+#[test]
+fn rows_take_the_memory_they_need() {
+    let record = r#"{"time": "2026-01-01T00:00:00Z", "device": "a", "value": 1.5, "count": 3}"#;
+    let size = |records: usize| {
+        let out = ndjson(&decoder("{}"), vec![record; records].join("\n").as_bytes());
+        assert_eq!(rows(&out), records);
+        crate::memory::held(&out.rows)
+    };
+    assert!(size(1) < 2_000, "one record takes {} bytes", size(1));
+    // 8 for the time, 4 + 1 for the device, 8 for the value, 4 for the count, and a bit for nulls.
+    assert!(size(5_000) < 5_000 * 26 + 2_000, "5,000 records take {} bytes", size(5_000));
+}
+
 /// A record without a required column, and one that gives a field twice, are rejected.
 #[test]
 fn required_columns_need_a_value() {
-    let table = Schema::new(vec![
-        Field::new("device", DataType::Utf8, false),
-        Field::new("count", DataType::Int64, true),
-        Field::new("ingest_time", DataType::Int64, false),
-    ]);
-    let d = Decoder::new("test", &DecodeConfig::default(), &table, Some("ingest_time")).unwrap();
+    let table =
+        Schema::new(vec![Field::new("device", DataType::Utf8, false), Field::new("count", DataType::Int64, true)]);
+    let d = Decoder::new("test", &DecodeConfig::default(), Arc::new(table), 1_000).unwrap();
     let out = json(&d, r#"[{"count": 1}, {"device": null}, {"device": "a"}, {"device": "a", "device": "b"}]"#);
     let reasons: Vec<_> = out.rejected.iter().map(|r| r.reason.as_str()).collect();
     assert_eq!(
@@ -188,7 +264,7 @@ fn arrow_rows_that_do_not_fit_are_rejected_alone() {
     let mut ipc = StreamWriter::try_new(vec![], &arrow_batch().schema()).unwrap();
     ipc.write(&arrow_batch()).unwrap();
     ipc.write(&arrow_batch()).unwrap();
-    let out = d.decode(&Payload::ArrowIpc(ipc.into_inner().unwrap().into()));
+    let out = decode(&d, &Payload::ArrowIpc(ipc.into_inner().unwrap().into()));
     let counts: Vec<i32> =
         out.rows.iter().flat_map(|b| b.column(3).as_primitive::<Int32Type>().values().to_vec()).collect();
     assert_eq!(counts, [1, 3, 1, 3]);
@@ -205,11 +281,11 @@ fn arrow_rows_that_do_not_fit_are_rejected_alone() {
 fn arrow_batches_that_do_not_fit_are_rejected_whole() {
     let d = decoder("{}");
     let extra = RecordBatch::try_from_iter([("nope", Arc::new(Int32Array::from(vec![1, 2, 3])) as _)]).unwrap();
-    let out = d.decode(&Payload::Arrow(vec![extra, arrow_batch().slice(0, 1)]));
+    let out = decode(&d, &Payload::Arrow(vec![extra, arrow_batch().slice(0, 1)]));
     assert_eq!((out.rejected.len(), out.rejected[0].records, out.rejected[0].record), (1, 3, Some(0)));
     assert!(out.rejected[0].reason.contains("\"nope\""));
     assert_eq!(out.rows[0].column(3).as_primitive::<Int32Type>().value(0), 1);
-    let garbage = d.decode(&Payload::ArrowIpc(Bytes::from_static(b"garbage")));
+    let garbage = decode(&d, &Payload::ArrowIpc(Bytes::from_static(b"garbage")));
     assert!(garbage.rejected[0].reason.starts_with("not an Arrow IPC stream"));
     assert_eq!(garbage.rejected[0].payload.as_ref(), b"garbage");
 }
@@ -217,7 +293,7 @@ fn arrow_batches_that_do_not_fit_are_rejected_whole() {
 #[test]
 fn a_longer_column_type_is_kept() {
     let d = decoder("schema: 'device:string, count:long'");
-    let out = d.decode(&Payload::Arrow(vec![arrow_batch()]));
+    let out = decode(&d, &Payload::Arrow(vec![arrow_batch()]));
     assert_eq!(out.rows[0].column(1).as_primitive::<Int64Type>().value(1), i64::MAX);
     assert_eq!(out.rejected, []);
 }
@@ -239,8 +315,100 @@ fn a_payload_gives_its_records_back() {
         (Payload::Arrow(vec![arrow_batch(), arrow_batch()]), vec![1, 6], vec![&b, &c]),
         (Payload::ArrowIpc(ipc.into()), vec![2, 5], vec![&c, &b]),
     ] {
-        assert_eq!(payload.records_at(&positions), expected, "{payload:?}");
+        let alone: Vec<_> = positions.chunks(1).collect();
+        assert_eq!(payload.records_at(&alone, LIMIT).unwrap(), expected, "{payload:?}");
+        // Records that weren't told apart are one text, with a line for each.
+        let text = expected.iter().map(|r| r.trim_end()).collect::<Vec<_>>().join("\n");
+        let together = payload.records_at(&[&positions], LIMIT).unwrap();
+        assert_eq!(together.iter().map(|t| t.trim_ascii_end()).collect::<Vec<_>>(), [text.as_bytes()], "{payload:?}");
     }
+}
+
+/// A batch is read only as far as it fits into memory. Rows can take far more than what was sent.
+#[test]
+fn a_batch_that_takes_too_much_memory_is_rejected_whole() {
+    let wide: Vec<_> = (0..1_000).map(|c| format!("c{c}:double")).collect();
+    let wide = decoder(&format!("schema: 'device:string, {}'", wide.join(", ")));
+    let dictionary = DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8));
+    let repeated = StringArray::from(vec!["x".repeat(20_000); 1_000]);
+    let repeated = [("device", cast(&repeated, &dictionary).unwrap())];
+    let nothing = |rows| RecordBatch::try_from_iter([("device", new_null_array(&DataType::Null, rows))]).unwrap();
+    for (payload, records) in [
+        (Payload::Ndjson("{}\n".repeat(5_000).into()), 5_000),
+        (Payload::Json(format!("[{}{{}}]", "{},".repeat(4_999)).into()), 5_000),
+        (Payload::Ndjson("x\n".repeat(200_000).into()), 200_000),
+        (Payload::Arrow(vec![nothing(3), nothing(1 << 40)]), (1 << 40) + 3),
+        (Payload::Arrow(vec![RecordBatch::try_from_iter(repeated).unwrap()]), 1_000),
+    ] {
+        assert!(payload.size() < 500_000, "{} bytes", payload.size());
+        let whole = wide.decode(&payload, &mut Budget::new(LIMIT)).unwrap_err();
+        assert_eq!(whole.records, records);
+        assert!(whole.reason.contains("limits.max_held_bytes"), "{}", whole.reason);
+        // Kept as it came: written out it would take as much.
+        assert!(payload.whole(LIMIT).len() < 500_000, "{} bytes", payload.whole(LIMIT).len());
+    }
+}
+
+/// What `set` gives each row counts before it is there. A column that isn't read doesn't count, and
+/// doesn't keep the others from it, whatever its type is.
+#[test]
+fn arrow_rows_count_with_their_defaults_and_without_ignored_columns() {
+    let long = "x".repeat(20_000);
+    let d = decoder(&format!("{{set: {{device: {long}}}, unknown_fields: ignore}}"));
+    let count = ("count", Arc::new(Int32Array::from(vec![1; 1_000])) as ArrayRef);
+    let device = |text: &str| ("device", Arc::new(StringArray::from(vec![text; 1_000])) as ArrayRef);
+    let ignored = |array: ArrayRef| ("nope", array);
+    let runs = cast(&StringArray::from(vec!["y"; 1_000]), &run_ends()).unwrap();
+    let batch = |columns: Vec<(&str, ArrayRef)>| Payload::Arrow(vec![RecordBatch::try_from_iter(columns).unwrap()]);
+    let decode = |columns| d.decode(&batch(columns), &mut Budget::new(LIMIT));
+    let too_much = |whole: Whole| assert!(whole.reason.contains("limits.max_held_bytes"), "{}", whole.reason);
+    too_much(decode(vec![count.clone()]).unwrap_err());
+    too_much(decode(vec![device(&long), ignored(runs.clone())]).unwrap_err());
+    let enough =
+        [vec![count, device("a")], vec![device("a"), ignored(runs)], vec![device("a"), ignored(device(&long).1)]];
+    for columns in enough {
+        assert_eq!(rows(&decode(columns).unwrap()), 1_000);
+    }
+}
+
+/// A type that no column takes.
+fn run_ends() -> DataType {
+    let field = |name: &str, data_type, nullable| Arc::new(Field::new(name, data_type, nullable));
+    DataType::RunEndEncoded(field("run_ends", DataType::Int32, false), field("values", DataType::Utf8, true))
+}
+
+/// The search for bad rows ends. What it hasn't told apart is one dead letter with all its rows.
+#[test]
+fn rows_that_were_not_told_apart_are_rejected_together() {
+    let config: DecodeConfig = yaml_serde::from_str("{}").unwrap();
+    let d = Decoder::new("test", &config, timelake::parse_schema(SCHEMA).unwrap(), 1).unwrap();
+    // Once 4..6 and 6..8 both failed there are two bad rows, one more than are looked for.
+    let counts = Int64Array::from(vec![0, 1, 2, 3, i64::MAX, 5, 6, i64::MAX]);
+    let batch = RecordBatch::try_from_iter([("count", Arc::new(counts) as ArrayRef)]).unwrap();
+    let out = decode(&d, &Payload::Arrow(vec![batch]));
+    assert_eq!(out.records, [0, 1, 2, 3, 5]);
+    let found: Vec<_> = out.rejected.iter().map(|r| (r.record, r.records)).collect();
+    assert_eq!(found, [(Some(4), 1), (Some(6), 2)]);
+    assert!(out.rejected[1].reason.starts_with("at least one of these 2 records: "), "{:?}", out.rejected);
+    assert_eq!(out.rejected[1].payload, format!("{{\"count\":6}}\n{{\"count\":{}}}\n", i64::MAX));
+}
+
+/// The limit is for what the client sent, however many record batches that is.
+#[test]
+fn bad_rows_are_counted_over_all_record_batches() {
+    let config: DecodeConfig = yaml_serde::from_str("{}").unwrap();
+    let d = Decoder::new("test", &config, timelake::parse_schema(SCHEMA).unwrap(), 2).unwrap();
+    // One bad row in each. The third one fails as a whole, and the last one has none.
+    let batches: Vec<_> = [i64::MAX, i64::MAX, i64::MAX, 4]
+        .map(|last| {
+            let counts = Int64Array::from(vec![0, last]);
+            RecordBatch::try_from_iter([("count", Arc::new(counts) as ArrayRef)]).unwrap()
+        })
+        .into();
+    let out = decode(&d, &Payload::Arrow(batches));
+    let found: Vec<_> = out.rejected.iter().map(|r| (r.record, r.records)).collect();
+    assert_eq!(found, [(Some(1), 1), (Some(3), 1), (Some(4), 2)]);
+    assert_eq!(out.records, [0, 2, 6, 7]);
 }
 
 /// A union, for which JSON has no form.
@@ -254,9 +422,9 @@ fn union(values: Vec<i32>) -> ArrayRef {
 #[test]
 fn rows_without_a_json_form_are_kept_as_arrow() {
     let batch = RecordBatch::try_from_iter([("nope", union(vec![7, 8]))]).unwrap();
-    let out = decoder("{}").decode(&Payload::Arrow(vec![batch.clone()]));
+    let out = decode(&decoder("{}"), &Payload::Arrow(vec![batch.clone()]));
     assert_eq!((out.rejected.len(), out.rejected[0].records), (1, 2));
-    assert_eq!(read_ipc(&out.rejected[0].payload).unwrap(), [batch]);
+    assert_eq!(ipc::read(&out.rejected[0].payload, &mut Budget::new(LIMIT)).unwrap(), [batch]);
 }
 
 /// An IPC stream has one schema. Batches of a payload may have several, and under another one's
@@ -270,10 +438,86 @@ fn a_payload_kept_as_arrow_has_each_batch_with_its_own_columns() {
         batch([("device", text("b")), ("v", text("2")), ("nope", union(vec![2]))]),
         batch([("v", text("3")), ("device", text("c")), ("nope", union(vec![3]))]),
     ];
-    let whole = Payload::Arrow(batches.to_vec()).whole();
+    let whole = Payload::Arrow(batches.to_vec()).whole(LIMIT);
     let (mut rest, mut kept) = (whole.as_ref(), vec![]);
     while !rest.is_empty() {
         kept.extend(StreamReader::try_new(&mut rest, None).unwrap().map(Result::unwrap));
     }
     assert_eq!(kept, batches);
+}
+
+/// An IPC stream of rows with a dictionary, a view and compressed buffers, and where its parts are.
+fn stream(compression: Option<CompressionType>) -> Vec<u8> {
+    let text: Vec<String> = (0..500).map(|i| format!("device-{}", i % 7)).collect();
+    let text = StringArray::from(text);
+    let batch = RecordBatch::try_from_iter([
+        ("device", cast(&text, &DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8))).unwrap()),
+        ("s", cast(&text, &DataType::Utf8View).unwrap()),
+        ("count", Arc::new(Int64Array::from_iter_values(0..500)) as ArrayRef),
+    ])
+    .unwrap();
+    let options = IpcWriteOptions::default().try_with_compression(compression).unwrap();
+    let mut writer = StreamWriter::try_new_with_options(vec![], &batch.schema(), options).unwrap();
+    writer.write(&batch).unwrap();
+    writer.into_inner().unwrap()
+}
+
+/// The stream with `new` in place of the last `old` in it.
+fn patched(stream: &[u8], old: &[u8], new: &[u8]) -> Bytes {
+    let at = stream.windows(old.len()).rposition(|w| w == old).expect("the stream has it");
+    [&stream[..at], new, &stream[at + old.len()..]].concat().into()
+}
+
+/// The lengths in a stream are what its sender says. None of them may take memory, a panic or the
+/// process.
+#[test]
+fn false_lengths_in_an_arrow_stream_are_refused() {
+    let d = decoder("schema: 'device:string, s:string, count:long'");
+    for compression in [None, Some(CompressionType::LZ4_FRAME), Some(CompressionType::ZSTD)] {
+        let good = stream(compression);
+        let out = decode(&d, &Payload::ArrowIpc(good.clone().into()));
+        assert_eq!((rows(&out), out.rejected.len()), (500, 0), "{:?}", out.rejected);
+
+        let mut reader = &good[..];
+        let (mut lengths, mut offsets) = (vec![], vec![]);
+        while reader.len() > 8 {
+            let size = usize::try_from(i32::from_le_bytes(reader[4..8].try_into().unwrap())).unwrap();
+            if size == 0 {
+                break;
+            }
+            let message = root_as_message(&reader[8..8 + size]).unwrap();
+            if let Some(batch) = message.header_as_record_batch() {
+                lengths.push(message.bodyLength());
+                offsets.extend(batch.buffers().unwrap().iter().map(|b| (b.offset(), b.length())));
+            }
+            reader = &reader[8 + size + usize::try_from(message.bodyLength()).unwrap()..];
+        }
+        let body = *lengths.last().unwrap();
+        let (offset, length) = *offsets.last().unwrap();
+        let buffer = |offset: i64, length: i64| [offset.to_le_bytes(), length.to_le_bytes()].concat();
+        let mut bad = vec![];
+        for new in [i64::MAX, i64::MIN, -1, 1 << 40, body + 64] {
+            bad.push(patched(&good, &body.to_le_bytes(), &new.to_le_bytes()));
+        }
+        for new in [buffer(1 << 40, length), buffer(-64, length), buffer(offset, 1 << 40), buffer(offset, -8)] {
+            bad.push(patched(&good, &buffer(offset, length), &new));
+        }
+        if compression.is_some() {
+            // What the last column takes once it is decompressed.
+            for new in [i64::MAX, -2, 1 << 45, 3999, 4001] {
+                bad.push(patched(&good, &4000_i64.to_le_bytes(), &new.to_le_bytes()));
+            }
+        }
+        bad.push(Bytes::from_static(&[0xff, 0xff, 0xff, 0x7f]));
+        bad.push(Bytes::from_static(&[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x7f]));
+        bad.push(Bytes::from_static(&[0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0x80]));
+        for (i, body) in bad.into_iter().enumerate() {
+            let out = decode(&d, &Payload::ArrowIpc(body.clone()));
+            assert_eq!((rows(&out), out.rejected.len()), (0, 1), "{compression:?} {i}");
+            assert_eq!((out.rejected[0].record, &out.rejected[0].payload), (None, &body), "{compression:?} {i}");
+            let reason = &out.rejected[0].reason;
+            let told = reason.starts_with("not an Arrow IPC stream: ") || reason.contains("limits.max_held_bytes");
+            assert!(told, "{compression:?} {i}: {reason}");
+        }
+    }
 }
