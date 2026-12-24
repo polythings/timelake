@@ -364,7 +364,7 @@ def cmd_compat(args: argparse.Namespace, _: BenchConfig) -> None:
         kinds = {name: kind.about for name, kind in compat.KINDS.items()}
         orders = {name: "; ".join(steps) for name, steps in compat.ORDERS.items()}
         for title, names in (("Tables", kinds), ("Heads", compat.HEADS), ("Orders", orders)):
-            print(f"{title}:", *(f"  {name:14} {about}" for name, about in names.items()), sep="\n")
+            print(f"{title}:", *(f"  {name:22} {about}" for name, about in names.items()), sep="\n")
         return
     version = args.release or compat.last_release()
     options = compat.Options(

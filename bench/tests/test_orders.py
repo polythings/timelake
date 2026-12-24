@@ -10,6 +10,7 @@ from itertools import permutations
 from typing import TYPE_CHECKING
 
 import pytest
+from pyarrow import fs
 
 from timebench import orders
 from timebench.s3_memory import BUCKET, Bucket, Fate, Gate, Request, Server
@@ -85,6 +86,20 @@ def test_many_objects_are_deleted_at_once(server: Server) -> None:
     body = b"<Delete><Object><Key>a</Key></Object><Object><Key>b</Key></Object></Delete>"
     assert ask(server, "POST", "?delete", body)[0] == 200
     assert [ask(server, "HEAD", key)[0] for key in ("a", "b", "c")] == [404, 404, 200]
+
+
+def test_an_object_comes_in_parts_and_in_chunks(server: Server) -> None:
+    options = server.options()
+    files = fs.S3FileSystem(
+        endpoint_override=options["aws_endpoint"],
+        access_key=options["aws_access_key_id"],
+        secret_key=options["aws_secret_access_key"],
+        region=options["aws_region"],
+    )
+    data = bytes(range(256)) * 50_000  # more than the first part, which is at least 5 MiB, holds
+    with files.open_output_stream(f"{BUCKET}/a/day=1/file") as out:
+        out.write(data)
+    assert ask(server, "GET", "a/day=1/file")[1] == data
 
 
 def test_the_gate_decides_what_happens_to_a_request(server: Server, gate: Gate) -> None:
