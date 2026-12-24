@@ -26,8 +26,7 @@ use crate::iceberg::{
     write_manifest_list,
 };
 use crate::layout::{
-    head_uri, hint_uri, last_value_index_uri, manifest_list_uri, manifest_uri, metadata_prefix, metadata_uri,
-    metadata_version,
+    hint_uri, last_value_index_uri, manifest_list_uri, manifest_uri, metadata_prefix, metadata_uri, metadata_version,
 };
 use crate::lvi;
 use crate::metadata::{NewSnapshot, TimelakeMetadata};
@@ -485,12 +484,15 @@ pub async fn commit<H: Host, S: BuildHasher>(
 pub(crate) async fn reload<S: Store>(host: &S, base: &TableState) -> WriteResult<TableState> {
     let mut table = TableState::load(host, &base.location).await?;
     // Nothing newer, though `base` wasn't there: the head can be of a table that was dropped without a marker, and
-    // have the number of the newest version. Every load would take it again.
+    // have the number of the newest version. Every load would take it again, so it gets the head of the version that is
+    // there. If the next table was created just now and is further already, its own newer head stays.
     if table.id() == base.id()
-        && let Ok(there) = TableState::load_version(host, &base.location, base.version).await
+        && let Ok(mut there) = TableState::load_version(host, &base.location, base.version).await
         && there.id().table_uuid != base.id().table_uuid
     {
-        let _ = host.delete(&[head_uri(&base.location)]).await;
+        if there.live_files(host).await.is_ok() {
+            let _ = there.write_head(host).await;
+        }
         table = there;
     }
     let newest = table.id();
