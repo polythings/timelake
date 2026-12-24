@@ -38,9 +38,9 @@ We don't try to beat DuckDB as a general engine. We win by using knowledge a gen
 
 **NaN and bounds:** floats are compared in Arrow's total order: NaN above every number, or below them with its sign bit
 set. Bounds leave NaN out, so a float column's bounds are used only where the manifest says the file has no NaN in it
-(`nan_value_counts` of 0, which Timelake's writers always record). Otherwise both count as unknown, for skipping files and
-for telling whether two files can share a series key, and the footer a scan gets has no statistics for that column. Whether
-to change NaN when writing is open (#286).
+(`nan_value_counts` of 0; Timelake's writers record it, up to 0.7.0 only in tables without nested columns). Otherwise
+both count as unknown, for skipping files and for telling whether two files can share a series key, and the footer a
+scan gets has no statistics for that column. Whether to change NaN when writing is open (#286).
 
 **Counters:** a query counts what it read (`timelake sql --stats`, `Lake.sql_with_stats()`, `Session::sql_with_stats`):
 data files considered, pruned by the metadata's bounds, and opened, row groups read and pruned by statistics and bloom
