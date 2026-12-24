@@ -832,7 +832,9 @@ async fn latest_rows(dir: &tempfile::TempDir, location: &str) -> [(&'static str,
 /// it was written to, whatever that is called now.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_index_in_a_head_follows_the_table_schema() {
-    let changes: [(&str, Change, &[(&str, f64)]); 3] = [
+    /// Columns and their values in the latest row.
+    type Values = &'static [(&'static str, f64)];
+    let changes: [(&str, Change, Values); 3] = [
         ("drop", |fields| fields.retain(|f| f["name"] != "a"), &[("b", 2.0)]),
         ("rename", |fields| fields[2]["name"] = "c".into(), &[("c", 1.0), ("b", 2.0)]),
         (
