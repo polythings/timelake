@@ -370,7 +370,7 @@ def without_nan(value: object) -> object:
 
 def difference(got: list[Row], want: list[Row], *, ordered: bool = False) -> str:
     """What is wrong with an answer, or nothing."""
-    a, b = [canonical(r) for r in got], [canonical(r) for r in want]
+    a, b = ([{k: canonical(r[k]) for k in sorted(r)} for r in rows] for rows in (got, want))
     if not ordered:
         a, b = sorted(a, key=repr), sorted(b, key=repr)
     if a == b:
@@ -378,7 +378,8 @@ def difference(got: list[Row], want: list[Row], *, ordered: bool = False) -> str
     if len(a) != len(b):
         return f"{len(a)} rows, not {len(b)}"
     x, y = next((x, y) for x, y in zip(a, b, strict=True) if x != y)
-    return f"{x}, not {y}"
+    is_, should = ({k: v for k, v in row.items() if x.get(k) != y.get(k)} for row in (x, y))
+    return f"{is_}, not {should}"
 
 
 @dataclass
@@ -701,7 +702,7 @@ def summary(results: Sequence[Result]) -> str:
     seen: dict[tuple[str, ...], list[Result]] = defaultdict(list)
     for r in results:
         for p in r.problems:
-            what = re.sub(r"\d+", "#", p.what)[:160]
+            what = "" if p.issue else re.sub(r"\d+", "#", p.what)[:160]
             cases = seen[f"#{p.issue}" if p.issue else "WRONG", r.kind, p.who, p.step, what]
             if r not in cases:
                 cases.append(r)
