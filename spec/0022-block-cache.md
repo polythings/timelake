@@ -63,10 +63,11 @@ for a newer table version, which P6 addresses.
   rate of all requests to it halves, then grows by 5% of the throttled rate a second, and the limit is lifted at twice
   that rate. `object_store` retries each throttled request by itself, which leaves the rate of the others as it was. A
   throttled answer to a request sent before the rate was last lowered doesn't lower it again. The limit sits where
-  `object_store` sends HTTP, so it covers listings, writes and retries. Each request that waits has a time to go, one
-  after another; those for a table's metadata wait only for each other, and move the others back. Otherwise a commit,
-  which is a few such requests in a row, would wait behind every read of a large scan each time, and lose to other
-  writers.
+  `object_store` sends HTTP, so it covers listings, writes and retries. Requests that wait are let go one after another,
+  each when it's due, those for a table's metadata first. Otherwise a commit, which is a few such requests in a row,
+  would wait behind every read of a large scan each time, and lose to other writers. After 4 of them in a row, one for
+  data goes, so scans go on when there is no end to the others. A task gives out the turns: a request can be part of a
+  stream that nobody polls for a while, and must not hold up those behind it.
 - Not covered: the WASM reader and the TypeScript client (the browser has its own HTTP cache).
 
 **Measure:** the S3 query-only runs and the 16-client test on the benchmark instance, and a new CLI process running

@@ -139,12 +139,14 @@ impl RequestKind {
     }
 }
 
-/// Whether the request is for the metadata of a table: an object under `metadata/`, or a listing of some.
+/// Whether the request is for the metadata of a table: an object directly in a folder `metadata`, or a listing of some.
+/// Tables and namespaces can have that name, too.
 fn lane(request: &HttpRequest) -> Lane {
-    let uri = request.uri().to_string();
+    let uri = request.uri();
+    let prefix = uri.query().and_then(|q| q.split('&').find_map(|p| p.strip_prefix("prefix=")));
     // GCS has the slashes of a path encoded, and every store those of a listing's prefix.
-    let metadata = ["/metadata/", "%2Fmetadata%2F"].iter().any(|dir| uri.contains(dir));
-    if metadata { Lane::Metadata } else { Lane::Data }
+    let path = prefix.unwrap_or(uri.path()).replace("%2F", "/");
+    if path.rsplit('/').nth(1) == Some("metadata") { Lane::Metadata } else { Lane::Data }
 }
 
 /// Makes a store's HTTP client count its requests and keep to its rate.
@@ -250,6 +252,7 @@ pub(crate) mod tests {
     use futures::TryStreamExt;
     use object_store::aws::AmazonS3Builder;
     use object_store::azure::MicrosoftAzureBuilder;
+    use object_store::client::HttpRequestBody;
     use object_store::gcp::GoogleCloudStorageBuilder;
     use object_store::http::HttpBuilder;
     use object_store::path::Path;
@@ -430,6 +433,39 @@ pub(crate) mod tests {
     }
 
     /// Requests for objects are counted on every store, and those for credentials aren't, whatever the bucket's name.
+    /// Each store writes the path of an object and the prefix of a listing in its own way. Tables and namespaces can be
+    /// named `metadata`.
+    #[tokio::test]
+    async fn requests_for_metadata_are_known_on_every_store() {
+        let server = server_with_credentials();
+        let requests = Arc::new(Requests::default());
+        for (name, _, store) in stores(|| RequestConnector::new(server.clone(), requests.clone())) {
+            for (dir, expected) in [
+                ("iot/r/metadata", Lane::Metadata),
+                ("metadata/metadata/metadata", Lane::Metadata),
+                ("iot/r/data", Lane::Data),
+                ("metadata/r/data", Lane::Data),
+                ("iot/metadata/data", Lane::Data),
+                ("iot/metadata/data/day=2026-01-01", Lane::Data),
+            ] {
+                server.seen.lock().unwrap().clear();
+                store.get(&Path::parse(format!("{dir}/v1.json")).unwrap()).await.unwrap();
+                // The listing is S3's, so not every store can read it. A server without a listing of its own gets WebDAV's.
+                if name != "HTTPS" {
+                    let _ = store.list(Some(&Path::parse(dir).unwrap())).try_collect::<Vec<_>>().await;
+                }
+                let seen = server.seen();
+                let (_credentials, seen) = seen.split_at(seen.len() - if name == "HTTPS" { 1 } else { 2 });
+                for request in seen {
+                    let (_, uri) = request.split_once(' ').unwrap();
+                    let mut sent = HttpRequest::new(HttpRequestBody::empty());
+                    *sent.uri_mut() = uri.parse().unwrap();
+                    assert_eq!(lane(&sent), expected, "{name}: {request}");
+                }
+            }
+        }
+    }
+
     #[tokio::test]
     async fn requests_are_counted_on_every_store() {
         let (server, requests) = (server_with_credentials(), Arc::new(Requests::default()));
