@@ -65,11 +65,11 @@ impl Table {
         let started = Instant::now();
         let mut report = MaintainReport::default();
         let (mut table, mut behind) = (self.clone(), Behind::default());
-        // Boxed, or the future of every caller has its size.
+        // Boxed, or the future of every caller has their size.
         let rows = Box::pin(maintain_rows(&mut table, &opts, &mut report, &mut behind)).await;
         // Also after an error, such as a key that can't be told: the snapshots would pile up until
         // it is solved.
-        let expired = if opts.expire { expire(&table, &mut report).await } else { Ok(table) };
+        let expired = if opts.expire { Box::pin(expire(&table, &mut report)).await } else { Ok(table) };
         let done = rows.and(expired);
         report.duration = started.elapsed();
         match behind.error(self.name(), &report, done.as_ref().err()) {
