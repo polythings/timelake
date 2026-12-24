@@ -32,7 +32,9 @@ So upgrade every reader and writer of a table before you upgrade the table.
 
 Timelake 0.7 and older drop partitions without a record of how far. Later versions need it: a reading that arrives for a dropped day must not replace that day’s buckets in the rollups. The first `timelake upgrade` or `timelake maintain` with the new version finds out from the files and the rollups, and records it.
 
-**Run one of the two before you make a table’s retention longer or remove it.** After that, only the rollups can tell which days were dropped, and a few cases can’t be told: those where rollups count no more rows than arrived late for that day.
+**Run one of the two before you make a table’s retention longer or remove it.** After that, only the rollups can tell which days were dropped: they count more rows for those than the table has.
+
+If you sent all rows of a dropped day again before the upgrade, the day looks complete, and Timelake can take days that were dropped with it for complete, too. Later readings for those days then replace their buckets. Drop the table’s rollups and create them again after the upgrade.
 
 If the record includes a day that has rows, `upgrade` and `maintain` print its name. Rollups count more rows there than the table has, so the day was dropped, and its rows came later. Its buckets stay as they are, and queries on the raw table read the rows that are there. Rows that another program deleted look the same if its snapshot has expired. If that’s what happened, drop the rollup and create it again to have its buckets without them.
 
