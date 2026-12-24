@@ -460,15 +460,15 @@ fn limit(
     groups: Vec<MergeGroup>,
     max_bytes: Option<u64>,
 ) -> CompactionPlan {
-    let gains = |part: &[usize]| {
-        part.iter().any(|&i| is_unsorted(contract, &files[i]))
-            || part.iter().filter(|&&i| is_small(contract, files[i].size)).count() >= 2
-    };
+    let unsorted = |i: usize| is_unsorted(contract, &files[i]);
+    let small = |i: usize| is_small(contract, files[i].size);
+    let gains = |part: &[usize]| part.iter().any(|&i| unsorted(i)) || part.iter().filter(|&&i| small(i)).count() >= 2;
     let mut split = false;
     let mut out: Vec<MergeGroup> = vec![];
     for g in groups {
         split |= g.files.len() > MAX_MERGE_INPUTS;
-        let parts = merge_parts(files, &g.files).into_iter().filter(|part| gains(part));
+        let parts = merge_parts(files, &g.files, |i| unsorted(i) || small(i));
+        let parts = parts.into_iter().filter(|part| gains(part));
         out.extend(parts.map(|files| MergeGroup { partition: g.partition, files }));
     }
     let mut stopped = false;
@@ -490,15 +490,21 @@ fn limit(
 
 /// `group` (in commit order) in balanced parts of at most [`MAX_MERGE_INPUTS`] files, cut between
 /// commits, for the reason that [`leave_cut_commit`] gives. Of a commit with more files than a merge
-/// takes (another engine's), one part is merged; the next run goes on.
-fn merge_parts(files: &[PlanFile<'_>], group: &[usize]) -> Vec<Vec<usize>> {
+/// takes (another engine's, or what became of a large merge), one part of the files that are `worth` it is merged; the next
+/// run goes on.
+fn merge_parts(files: &[PlanFile<'_>], group: &[usize], worth: impl Fn(usize) -> bool) -> Vec<Vec<usize>> {
     if group.len() <= MAX_MERGE_INPUTS {
         return vec![group.to_vec()];
     }
     let size = group.len().div_ceil(group.len().div_ceil(MAX_MERGE_INPUTS));
     let mut parts: Vec<Vec<usize>> = vec![];
     for commit in group.chunk_by(|&a, &b| files[a].sequence_number == files[b].sequence_number) {
-        let commit = &commit[..commit.len().min(MAX_MERGE_INPUTS)];
+        if commit.len() > MAX_MERGE_INPUTS {
+            // The rest of the commit stays beside this part, so it has no older files, and the next commit begins another.
+            parts.push(commit.iter().copied().filter(|&i| worth(i)).take(MAX_MERGE_INPUTS).collect());
+            parts.push(vec![]);
+            continue;
+        }
         match parts.last_mut() {
             Some(part) if part.len() + commit.len() <= size => part.extend(commit),
             _ => parts.push(commit.to_vec()),
@@ -1012,6 +1018,23 @@ mod tests {
             f.sorted = false;
         }
         assert_eq!(compaction_plan(&c, &files, &MaintainOptions::default(), 0), CompactionPlan::default());
+    }
+
+    /// Of a commit with more files than a merge takes, those are merged that gain something, wherever they are: the first
+    /// ones can all be sorted and large, after a run that merged others, or if the target size has changed.
+    #[test]
+    fn the_last_files_of_a_large_commit_are_merged_too() {
+        let c = contract(&[]);
+        let paths: Vec<String> = (0..30).map(|i| format!("f{i:02}")).collect();
+        let large = |(path, i)| PlanFile { path, ..file("", 1, 100 * MB, if i < 2 { i } else { 2 }) };
+        let mut files: Vec<PlanFile<'_>> = paths.iter().map(String::as_str).zip(0..).map(large).collect();
+        let planned = |files: &[PlanFile<'_>]| groups(&compaction_plan(&c, files, &MaintainOptions::default(), 0));
+        files[28].sorted = false;
+        assert_eq!(planned(&files), [[28]]);
+        (files[27].size, files[29].size) = (MB, MB);
+        assert_eq!(planned(&files), [[27, 28, 29]], "none of them with an older file");
+        files[0].sorted = false;
+        assert_eq!(planned(&files), [vec![0, 1], vec![27, 28, 29]]);
     }
 
     #[test]
