@@ -9,12 +9,13 @@ use std::sync::Arc;
 
 use arrow::array::{Array, Float64Array, Int32Array, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray};
 use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+use serde_json::{Value, json};
 use timelake::datafusion::datasource::memory::MemorySourceConfig;
 use timelake::datafusion::datasource::physical_plan::{FileGroup, FileScanConfig};
 use timelake::datafusion::datasource::source::DataSourceExec;
 use timelake::datafusion::physical_plan::ExecutionPlan;
 use timelake::datafusion::physical_plan::empty::EmptyExec;
-use timelake::{AppendOptions, Lake, Session, TableOptions};
+use timelake::{AppendOptions, Lake, Session, Table, TableOptions};
 
 pub const DAY: i64 = 86_400_000_000;
 pub const T0: i64 = 1_767_225_600_000_000; // 2026-01-01T00:00:00Z
@@ -59,6 +60,25 @@ pub fn temp_lake() -> (tempfile::TempDir, Lake) {
     let dir = tempfile::tempdir().unwrap();
     let lake = Lake::open(dir.path().to_str().unwrap(), HashMap::new()).unwrap();
     (dir, lake)
+}
+
+/// What another engine does to a table's columns, as they are in its metadata.
+pub type Change = fn(&mut Vec<Value>);
+
+/// Commits a new schema for `iot.r` made from its fields, the way another engine does.
+pub fn change_fields(dir: &tempfile::TempDir, table: &Table, change: Change) {
+    let file = |version: u64| dir.path().join(format!("iot/r/metadata/v{version}.metadata.json"));
+    let version = table.version();
+    let mut metadata: Value = serde_json::from_slice(&std::fs::read(file(version)).unwrap()).unwrap();
+    let mut schema = metadata["schemas"].as_array().unwrap().last().unwrap().clone();
+    let id = schema["schema-id"].as_i64().unwrap() + 1;
+    schema["schema-id"] = json!(id);
+    change(schema["fields"].as_array_mut().unwrap());
+    metadata["schemas"].as_array_mut().unwrap().push(schema);
+    metadata["current-schema-id"] = json!(id);
+    metadata["last-column-id"] = json!(100);
+    std::fs::write(file(version + 1), metadata.to_string()).unwrap();
+    std::fs::write(dir.path().join("iot/r/metadata/version-hint.text"), (version + 1).to_string()).unwrap();
 }
 
 pub async fn rows(s: &Session, sql: &str) -> Vec<RecordBatch> {

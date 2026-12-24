@@ -122,7 +122,8 @@ pub trait HeadCodec: Send + Sync + Debug {
     /// Encodes a document.
     fn encode(&self, doc: &HeadDoc) -> Result<Vec<u8>>;
 
-    /// Decodes what [`HeadCodec::encode`] wrote.
+    /// Decodes what [`HeadCodec::encode`] wrote, with the metadata of its fields: the columns of the
+    /// last-value index are known by their Iceberg field ids.
     fn decode(&self, bytes: &[u8]) -> Result<HeadDoc>;
 }
 

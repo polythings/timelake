@@ -13,16 +13,22 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use arrow::array::{ArrayRef, AsArray, Float64Array, Int32Array, RecordBatch, StringArray, TimestampMicrosecondArray};
+use arrow::datatypes::{DataType, Float64Type, Schema};
 use bytes::Bytes;
-use common::{DAY, T0, batch, files_under, no_maintenance, opts, rows, scalar_i64, schema, temp_lake};
+use common::{
+    Change, DAY, T0, batch, change_fields, files_under, no_maintenance, opts, rows, scalar_i64, schema, temp_lake,
+};
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use lakekit_core::{SeededRng, StoreError};
 use timelake::storage::Storage;
-use timelake::{AppendOptions, Lake, MaintainOptions, MaintainReport, Session};
+use timelake::{AppendOptions, Lake, MaintainOptions, MaintainReport, Session, Table};
 use timelake_format::append::{AppendOptions as SharedAppend, append};
 use timelake_format::error::WriteError;
-use timelake_format::layout::metadata_version;
+use timelake_format::head::built_in;
+use timelake_format::head::content::{Contents, HeadBuilder};
+use timelake_format::layout::{head_uri, metadata_uri, metadata_version};
 use timelake_format::store::{Clock, Listed, Random, Store, Upload, WriteLimits};
 use timelake_format::table::TableState;
 
@@ -1285,11 +1291,16 @@ async fn files_in_use_on_a_due_list_are_kept_and_reported() {
             timelake::flush().await;
             assert_eq!(scalar_i64(&Session::new(reopen(&dir)), count).await, 31);
         }
-        // To the one this run expired it can't, not even from the version before, which has it.
+        // To an expired one it can't, not even from a version that has it: the one before the run, and
+        // the one of the writer left behind.
         let expired = current.metadata().snapshots().map(|s| s.snapshot_id()).find(|id| !kept.contains(id));
         let expired = expired.expect("the run expired a snapshot");
         let error = current.rollback(expired).await.err().map(|e| e.to_string());
         assert!(error.as_ref().is_some_and(|e| e.contains("snapshot")), "shared: {shared}, {error:?}");
+        let expired = outdated.metadata().snapshots().map(|s| s.snapshot_id()).find(|id| !kept.contains(id));
+        let error = outdated.rollback(expired.unwrap()).await.err().map(|e| e.to_string());
+        assert!(error.is_some(), "shared: {shared}");
+        assert_eq!(scalar_i64(&Session::new(reopen(&dir)), count).await, 31);
     }
 }
 
@@ -1734,6 +1745,50 @@ async fn a_shared_expiry_deletes_nothing_of_a_table_created_meanwhile() {
     }
 }
 
+/// Each request to delete metadata files goes out only while the table is there: one that was dropped
+/// and created again after the first keeps the files the second would name.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_drop_between_two_shared_deletes_ends_the_pruning() {
+    use timelake_format::maintain::maintain;
+
+    /// Writes the metadata file of version `from` as those of the versions `to`.
+    fn copy(dir: &Path, from: u64, to: std::ops::RangeInclusive<u64>) {
+        let file = |version: u64| dir.join(format!("iot/r/metadata/v{version}.metadata.json"));
+        for version in to {
+            std::fs::copy(file(from), file(version)).unwrap();
+        }
+    }
+
+    let is_prune = |name: &String| name.starts_with("delete") && name.contains(".metadata.json");
+    let mut after_first = None;
+    for drops in [false, true] {
+        let (dir, lake) = temp_lake();
+        let t = append_values(lake.create_table("iot.r", &schema(), short_log()).await.unwrap(), 0..3).await;
+        // As if it had 600 versions.
+        copy(dir.path(), 3, 5..=599);
+        copy(dir.path(), 4, 600..=600);
+        let host = EngineHost::new(&lake);
+        let state = TableState::load(&&host, t.location()).await.unwrap();
+        assert_eq!(state.version, 600);
+        host.faults.operation_names.lock().unwrap().clear();
+        host.faults.operations.store(0, Ordering::Relaxed);
+        if drops {
+            let path = dir.path().to_path_buf();
+            let work = async move {
+                recreate(path.clone(), 3).await;
+                copy(&path, 4, 251..=260);
+            };
+            *host.faults.before_operation.lock().unwrap() = Some((after_first.unwrap(), work.boxed()));
+        }
+        maintain(&&host, state, &expire_only()).await.unwrap();
+        let names = host.faults.operation_names.lock().unwrap().clone();
+        let prunes = names.iter().filter(|name| is_prune(name)).count();
+        assert_eq!(prunes, if drops { 1 } else { 3 }, "{names:?}");
+        assert_eq!((251..=260).filter(|v| has_version(dir.path(), *v)).count(), if drops { 10 } else { 0 });
+        after_first = names.iter().position(is_prune).map(|first| first + 2);
+    }
+}
+
 /// Files of two tables can be at one place: a writer of 0.7.0 goes on beside a new table with the
 /// versions of the dropped one, and a newer Timelake from there (#256). Expiry deletes those of its
 /// own table only, whether the others are next to them or not. It reads up to 16 of the others.
@@ -1910,6 +1965,107 @@ async fn a_run_stops_after_a_few_lists_it_cannot_delete() {
         tried.extend(read.into_iter().filter(|uri| timelake_format::layout::expired_files_due(uri).is_some()));
     }
     assert!(tried.len() > MAX_FAILED_LISTS, "{tried:?}");
+}
+
+/// A table with one row, `a` = 1 and `b` = 2, whose head `codec` encodes.
+async fn table_with_head(lake: &Lake, codec: &str) -> Table {
+    let schema = timelake::parse_schema("time:timestamptz, device:int, a:double, b:double").unwrap();
+    let mut options = opts();
+    options.properties.insert(timelake::property::HEAD_FORMAT.into(), codec.into());
+    let table = lake.create_table("iot.r", &schema, options).await.unwrap();
+    let time = TimestampMicrosecondArray::from(vec![T0]).with_timezone("UTC");
+    let columns: [(&str, ArrayRef); 4] = [
+        ("time", Arc::new(time)),
+        ("device", Arc::new(Int32Array::from(vec![1]))),
+        ("a", Arc::new(Float64Array::from(vec![1.0]))),
+        ("b", Arc::new(Float64Array::from(vec![2.0]))),
+    ];
+    let row = RecordBatch::try_from_iter(columns).unwrap();
+    let table = table.append(&[row], no_maintenance()).await.unwrap().0;
+    timelake::flush().await;
+    table
+}
+
+/// The latest row of `iot.r` as the engine and the shared writer read it, each from storage.
+async fn latest_rows(dir: &tempfile::TempDir, location: &str) -> [(&'static str, RecordBatch); 2] {
+    let lake = reopen(dir);
+    let sql = "SELECT * FROM iot.r WHERE device = 1 ORDER BY time DESC LIMIT 1";
+    let engine = rows(&Session::new(lake.clone()), sql).await.remove(0);
+    let host = EngineHost::new(&lake);
+    let shared = TableState::load(&&host, location).await.unwrap().last_values(&&host).await.unwrap();
+    [("engine", engine), ("shared writer", shared.unwrap())]
+}
+
+/// A Timelake up to 0.7 that commits on top of another program's schema change can write a head with
+/// the new columns in its metadata and the old ones in its index. Each value belongs to the column
+/// it was written to, whatever that is called now.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_index_in_a_head_follows_the_table_schema() {
+    /// Columns and their values in the latest row.
+    type Values = &'static [(&'static str, f64)];
+    let changes: [(&str, Change, Values); 3] = [
+        ("drop", |fields| fields.retain(|f| f["name"] != "a"), &[("b", 2.0)]),
+        ("rename", |fields| fields[2]["name"] = "c".into(), &[("c", 1.0), ("b", 2.0)]),
+        (
+            "swap",
+            |fields| {
+                fields[2]["name"] = "b".into();
+                fields[3]["name"] = "a".into();
+            },
+            &[("b", 1.0), ("a", 2.0)],
+        ),
+    ];
+    for (codec, (what, change, expected)) in ["arrow", "json"].into_iter().flat_map(|c| changes.map(|x| (c, x))) {
+        let (dir, lake) = temp_lake();
+        let table = table_with_head(&lake, codec).await;
+        let (storage, uri, version) = (lake.storage(), head_uri(table.location()), table.version() + 1);
+        let old = Contents::decode(&storage.read(&uri).await.unwrap(), built_in).unwrap();
+        change_fields(&dir, &table, change);
+        let metadata = storage.read(&metadata_uri(table.location(), version)).await.unwrap();
+        let metadata = String::from_utf8(metadata.to_vec()).unwrap();
+        let mut head = HeadBuilder::new(version, built_in(codec).unwrap(), metadata, &old.files, 1 << 20).unwrap();
+        assert!(head.last_values(&old.last_values.unwrap()).unwrap());
+        storage.write(&uri, head.finish().unwrap().into()).await.unwrap();
+        // Only the head has the index now: a reader that can't use the head fails.
+        storage.delete(&table.last_value_index().unwrap()).await.unwrap();
+
+        for (who, latest) in latest_rows(&dir, table.location()).await {
+            let value = |name: &str| latest.column_by_name(name).map(|c| c.as_primitive::<Float64Type>().value(0));
+            let found: Vec<_> = expected.iter().map(|(name, _)| (*name, value(name).unwrap())).collect();
+            assert_eq!(found, expected, "{codec}, {what}, {who}");
+            assert_eq!(value("a").is_some(), what == "swap", "{codec}, {what}, {who}");
+        }
+    }
+}
+
+/// A head is a shortcut: with one that can't be read, a table is loaded from its metadata file.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_table_with_a_broken_head_is_read_without_it() {
+    let (dir, lake) = temp_lake();
+    let table = table_with_head(&lake, "arrow").await;
+    let (storage, uri) = (lake.storage(), head_uri(table.location()));
+    let good = storage.read(&uri).await.unwrap();
+    let old = Contents::decode(&good, built_in).unwrap();
+    // An index whose column `a` is text, which is no number.
+    let index = old.last_values.unwrap();
+    let mut fields: Vec<_> = index.schema().fields().iter().map(|f| f.as_ref().clone()).collect();
+    let a = index.schema().index_of("a").unwrap();
+    fields[a] = fields[a].clone().with_data_type(DataType::Utf8);
+    let mut columns = index.columns().to_vec();
+    columns[a] = Arc::new(StringArray::from(vec!["high"]));
+    let index = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
+    let codec = built_in("arrow").unwrap();
+    let mut other = HeadBuilder::new(old.version, codec, old.metadata_json, &old.files, 1 << 20).unwrap();
+    assert!(other.last_values(&index).unwrap());
+
+    let half = good.slice(..good.len() / 2);
+    for (what, head) in [("garbage", "garbage".into()), ("half", half), ("index", other.finish().unwrap().into())] {
+        storage.write(&uri, head).await.unwrap();
+        for (who, latest) in latest_rows(&dir, table.location()).await {
+            let a = latest.column_by_name("a").unwrap().as_primitive::<Float64Type>().value(0);
+            assert_eq!(a, 1.0, "{what}, {who}");
+        }
+    }
 }
 
 /// A table with `n` one-row appends (values 0 to `n` - 1, by the engine), which expires all but its
