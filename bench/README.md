@@ -240,7 +240,7 @@ is a real one with the Python package (`timebench/orders_process.py`).
 
 With `--writer js`, the writer and a process that opens the table late are JavaScript, with `TableWriter` and `Lake` of
 the TypeScript client (`timebench/orders_process.mjs`). The others stay Python. It leaves out what that writer can't do:
-drop a table, or hold a version before it has read the table's files.
+drop a table, hold a version before it has read the table's files, or send a DELETE again.
 
 An order fails when it isn't in the situation it is about, for example when the metadata file that others should have
 deleted is still there: it would say nothing about that situation.
