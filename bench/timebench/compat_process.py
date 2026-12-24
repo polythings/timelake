@@ -23,6 +23,13 @@ TYPES = {
     "long": pa.int64(),
     "bool": pa.bool_(),
     "point": pa.struct([("x", pa.float64()), ("label", pa.string())]),
+    "int": pa.int32(),
+    "small point": pa.struct([("x", pa.float32()), ("label", pa.string())]),
+    "small point in space": pa.struct([("x", pa.float32()), ("label", pa.string()), ("z", pa.float64())]),
+    "ints": pa.list_(pa.int32()),
+    "longs": pa.list_(pa.int64()),
+    "ints by name": pa.map_(pa.string(), pa.int32()),
+    "longs by name": pa.map_(pa.string(), pa.int64()),
     "doubles": pa.list_(pa.float64()),
     "points": pa.list_(PAIR),
     "points by name": pa.map_(pa.string(), PAIR),
@@ -108,6 +115,11 @@ class Client:
         self.held.refresh()
         return dict(self.held.maintain(compact=compact))
 
+    def upgrade(self) -> None:
+        """Brings the table to this version's format, without rewriting its files."""
+        self.held.refresh()
+        self.held.upgrade(compact=False)
+
     def sql(self, query: str) -> list[Any]:
         """A query's rows."""
         return rows(self.lake.sql(query))
@@ -129,7 +141,9 @@ def main() -> None:
         name, args, options = json.loads(line)
         try:
             answer = {"ok": getattr(client, name)(*args, **options)}
-        except Exception as e:  # noqa: BLE001 (reported to the caller, which judges it)
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except BaseException as e:  # noqa: BLE001 (reported to the caller, which judges it; a panic is no Exception)
             answer = {"error": f"{type(e).__name__}: {e}"[:600]}
         print(json.dumps(answer), flush=True)
 

@@ -13,9 +13,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - `timebench compat` lets this version and the last release append to, maintain, and read the same tables in turns: many
   kinds of tables, each form of the head, and several orders of who does what. The Python package and the TypeScript
   client of both versions have to give the answers worked out from the rows. CI runs a part, the release script all.
-  Among the tables are some that another program changes in between (columns renamed, swapped, or replaced, and rows
-  appended, deleted, or overwritten by PyIceberg) and rollups that keep what a retention drops. PyIceberg reads the
-  files after each write.
+  Among the tables are some that another program changes in between (columns renamed, swapped, or replaced, rows
+  appended, deleted, or overwritten by PyIceberg, and a rollup's files written again) and rollups that keep what a
+  retention drops. PyIceberg reads the files after each write.
 - Benchmarks: results say which build of Timelake they measured, by the SHA-256 of the library and the command line, and
   by its commit if they ran on the machine of the weekly runs. Until a release, all builds have one version.
 - Benchmarks: `timebench reads` sends a stream of small reads (latest values, the last hour, now and then a long range)
@@ -44,6 +44,7 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   it: allow writes to the namespace's prefix, or skip the test with `timelake_conditional_write_check=off`.
 - `timebench orders` tries every order of events around a commit, on an S3 server in memory: other writers commit while an
   append waits at one of its requests, the process ends, an answer is lost, or the table is dropped and created again.
+  Others append while a retention drops partitions, or a rollup is refreshed after a rollback beside an older refresh.
   It fails if a row reported as written is missing or there twice, and names the open bugs that it runs into. With
   `--writer js`, the writer is JavaScript. The tests run a small set, the release script all.
 - Benchmarks: runs report write amplification, files per partition, and requests, uploads, and dollars per GB of rows
@@ -121,6 +122,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Fixed
 
+- On the local disk, the head of an older version could replace that of a newer one if a process committed twice in a
+  short time. No answer was wrong, but each load of the table read the manifests until the next commit. On object stores,
+  that could happen if more than five writers wrote their heads at the same time.
 - In a checkout, `uv sync` builds the Python package again when only `Cargo.lock`, a `Cargo.toml`, or the version of Rust
   changed. Until now, a benchmark or a test could go on with the build from before an update of dependencies.
 - Python: a query whose rows don't have the types of its result is a `RuntimeError` that names the column. pyarrow would
@@ -210,8 +214,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   Queries found the columns of a data file by name. In files written before a rename the column was null, and after two
   columns had swapped names, each had the values of the other, without an error. Filters skipped files, row groups, and
   pages by the bounds of the wrong column. Queries now go by the Iceberg field ids in the file. A file without field ids
-  is still read by name. If a name in it has meant several columns, queries that need one of these from it stop with an
-  error that names the file and says what to do. 0.7.0 and older also go by name when they write. If a name of any
+  is still read by name, and so are the fields of a struct if none of them has an id there. If a name in it
+  has meant several columns or fields, queries that need one of these from it stop with an error that names the file and
+  says what to do. 0.7.0 and older also go by name when they write. If a name of any
   column has gone to another column, their last-value index can lack series or have values in the wrong column, so
   queries find the newest rows in the data files. If it was the name of a key column, their data files can be sorted by
   the wrong column and hold copies of readings, so queries also sort each file and remove the copies. Both take longer.
@@ -262,6 +267,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   ([#368](https://github.com/polythings/timelake/issues/368)). The times are now in the table's unit, as in SQL: digits
   that it can't hold are cut off, and a time out of its range is an error. A file that lacks a column no longer stops a
   query, whatever type the column has in other files.
+- TypeScript client: `range()` and `latest()` stopped with "Only UTF8 keys supported by JSON MapArray Writer" on a map
+  whose keys aren't text ([#372](https://github.com/polythings/timelake/issues/372)). They return it as an object with
+  the keys as text, `{ "0": 1.5 }`.
 - **The TypeScript client returns a column that a file lacks as null**, where the row didn't have it before, for example
   in readings from before the column was added. In a Zod schema of your own, such a column needs `.nullable()`;
   `.optional()` alone refuses the null. `zodSource` writes `.nullable()` already.
@@ -632,7 +640,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - Appends convert a column to the table's type only where no value is lost. A value that doesn't fit (an integer out
   of range, text that doesn't parse, a fraction for an integer column, an integer above 2^53 for a double) is an error
   naming the column; it used to be written as NULL or truncated without a word. Conversions that are never exact, such
-  as a boolean or a timestamp to an integer, are an error too. The architecture page lists what converts.
+  as a boolean or a timestamp to an integer, are an error too. The same goes for values inside structs, lists of any
+  kind, and maps, and for two keys of a map that would become the same one. The architecture page lists what converts.
 - The website's Spec section opens on the first spec, with every spec in the sidebar (and in the menu on phones),
   instead of a list page. Spec pages are wider, and table cells break long words only when they don't fit.
 - The website's roadmap is a board with a column per status and a small card per milestone; a milestone's page has no

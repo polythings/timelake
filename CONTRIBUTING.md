@@ -156,9 +156,10 @@ pulled within days. Merge its pull requests once CI passes, fixing the code on t
 - **Arrow, Parquet, object_store, Avro and PyO3** follow the newest DataFusion, which fixes the Arrow version (PyO3
   follows `arrow-pyarrow`, and `pythonize` follows PyO3). `iceberg` is
   [`polythings-iceberg`](https://github.com/polythings/iceberg-rust), iceberg 0.10.1 with only its Arrow version
-  raised, until an iceberg-rust release is on DataFusion's Arrow. Dependabot only proposes their compatible updates;
-  when a DataFusion major comes out, raise the fork's Arrow (a new `polythings-iceberg`, its minor version the Arrow
-  major) and update them together.
+  raised, until an iceberg-rust release is on DataFusion's Arrow. `flatbuffers` and `zstd` stay at the versions that
+  Arrow uses, and Vortex in `bench/rust-reader` at the newest one that is built on our DataFusion. Dependabot only
+  proposes their compatible updates; when a DataFusion major comes out, raise the fork's Arrow (a new
+  `polythings-iceberg`, its minor version the Arrow major) and update them together.
 - **Held back on purpose:** Geist in `brand/` (the logo lockup is outlined from 1.3.1) and the major version of
   `@types/node` (it matches the Node.js the website runs on). The reasons are in `dependabot.yml`.
 - **Tool versions:** Rust in `rust-toolchain.toml` (and in `crates/timelake-wasm/rust-toolchain.toml`, which adds the
