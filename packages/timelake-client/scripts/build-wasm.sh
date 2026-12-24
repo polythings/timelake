@@ -38,8 +38,17 @@ if [ -z "${CC_wasm32_unknown_unknown:-}" ] && LLVM=$(brew --prefix llvm 2>/dev/n
   export AR_wasm32_unknown_unknown=${AR_wasm32_unknown_unknown:-$LLVM/bin/llvm-ar}
 fi
 
+# Panic messages name source files. With fixed names for the folders, the package has no paths of the machine it was
+# built on, and the code doesn't depend on where the repository is.
 TARGET=$ROOT/target
-(cd "$CRATE" && CARGO_TARGET_DIR="$TARGET" cargo build --release --target wasm32-unknown-unknown)
+CARGO_FOLDER=${CARGO_HOME:-$HOME/.cargo}
+REMAP="['--remap-path-prefix=$ROOT=/timelake', '--remap-path-prefix=$CARGO_FOLDER=/cargo']"
+(cd "$CRATE" && CARGO_TARGET_DIR="$TARGET" cargo build --release --target wasm32-unknown-unknown \
+  --config "target.wasm32-unknown-unknown.rustflags=$REMAP")
+if grep -aqF -e "$ROOT" -e "$CARGO_FOLDER" -e "$HOME" "$TARGET/wasm32-unknown-unknown/release/timelake_wasm.wasm"; then
+  echo "the module contains paths of this machine: is RUSTFLAGS set, which replaces the flags of this script?" >&2
+  exit 1
+fi
 rm -rf src/wasm && mkdir -p src/wasm
 wasm-bindgen --target web --out-dir src/wasm --out-name timelake_wasm "$TARGET/wasm32-unknown-unknown/release/timelake_wasm.wasm"
 # The features rustc enables for wasm32-unknown-unknown, so wasm-opt may keep and use them.
