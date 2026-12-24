@@ -424,6 +424,46 @@ ORDERS = {
         "release: open check append check",
         "main: check",
     ),
+    "dropped-held": (
+        "main: create append",
+        "release: open append check",
+        "main: drop create append append check",
+        "release: append check maintain check",
+        "main: check append check maintain check",
+        "release: open check",
+    ),
+    "dropped-behind": (
+        "main: create append",
+        "release: open append check",
+        "main: append append maintain drop create append append check",
+        "release: append check maintain",
+        "main: check append check maintain check",
+        "main: open check",
+        "release: open check append check",
+    ),
+    "dropped-unmarked": (
+        "release: create append append append append append",
+        "main: open check",
+        "release: drop",
+        "main: create append check",
+        "release: append check",
+        "main: check append check",
+        "main: open check",
+        "release: append",
+        "main: open check append",
+        "other: tidy",
+        "main: open check append check maintain check",
+        "release: open check",
+    ),
+    "dropped-expired": (
+        "release: create append append append append append",
+        "main: open check",
+        "release: drop",
+        "main: create append check",
+        "release: append expire",
+        "main: check",
+        "main: open check",
+    ),
     "changed": (
         "release: create append append append",
         "other: change",
@@ -548,6 +588,8 @@ def possible(kind: Kind, order: str) -> bool:
     steps = " ".join(ORDERS[order])
     if "cut" in steps or kind.history:
         return "cut" in steps and bool(kind.history)
+    if "expire" in steps and not EXPIRING.items() <= kind.properties.items():
+        return False
     if "change" not in steps or not kind.change:
         return "change" not in steps and not kind.change
     undone = "other: back" not in steps or not kind.change.final
@@ -779,6 +821,8 @@ DROPPED = "(check (days|lowest|rollup)|rollup files)"
 """Where rows of a day show that the table no longer has."""
 RETAINED = "kept-(late|longer|removed)"
 """The orders in which that day comes back, with a reading, before this version has maintained the table."""
+LATE = "dropped-(behind|unmarked|expired)"
+"""The orders in which 0.7.0 writes to a table that was dropped."""
 OUTDATED = r"RuntimeError: (Schema error: No field named|Error during planning: .* changed while the query was planned)"
 """What a process says that has planned a query with an older version of the table."""
 
@@ -800,10 +844,13 @@ class Known:
     """What an error says that comes from it, from the start: without it, none does."""
     release: tuple[int, ...] = ()
     """The last release that has it, once it is fixed."""
+    lasting: bool = False
+    """Whether that release damages the table, so that this version's answers are wrong too."""
 
     def explains(self, result: Result, problem: Problem, version: tuple[int, ...] | None = None) -> bool:
         """Whether this is the reason of a problem in a case beside this version."""
-        fixed = self.release and (problem.who.startswith("main") or (version or ()) > self.release)
+        mine = problem.who.startswith("main") and not self.lasting
+        fixed = self.release and (mine or (version or ()) > self.release)
         where = (
             (self.who, problem.who),
             (self.kinds, result.kind),
@@ -847,6 +894,19 @@ KNOWN = (
     ),
     Known(291, "columns go by name", "release", "", "(changed|altered)", anything, says=".", release=(0, 7, 0)),
     Known(282, "late readings replace buckets", "release", "history", "", anything, release=(0, 7, 0)),
+    Known(51, "a commit to a dropped table", "release", "", ".*, ", anything, orders=LATE, says=".", release=(0, 7, 0)),
+    Known(
+        277,
+        "a version of a dropped table hides the new one",
+        "main",
+        "",
+        "(hidden|gone), ",
+        anything,
+        orders=LATE,
+        says=".*(not found|HTTP 404)",
+        release=(0, 7, 0),
+        lasting=True,
+    ),
     Known(292, "a rollup names columns", "main$", "swapped-rollup", "changed.*(days|rollup)", anything),
     Known(369, "a running process misses new names", "main$", "", "changed", never, says=OUTDATED),
     Known(371, "a cast goes by position", "main$", "fields", "changed, check", anything),
@@ -926,7 +986,10 @@ class Case:
         self.stops = ""
         """What this version has to say instead of using the table."""
         self.phase = ""
-        """What another program has done, before the name of each step."""
+        """What another program has done, or a late writer of a dropped table, before the name of each step."""
+        self.id = ""
+        """The table's id: 0.7.0 can leave versions of a dropped table beside its own."""
+        self.dropped = self.hidden = False
 
     def run(self) -> Result:
         """Does what the order says, until a write fails."""
@@ -944,6 +1007,10 @@ class Case:
         if step in ("change", "back"):
             self.change(step)
             return True
+        if step == "tidy":
+            compat_changes.tidy(self.cases.bucket, FOLDER, self.id)
+            self.phase, self.hidden = "tidied, ", False
+            return True
         if step == "recreate" and not self.kind.rollup:
             return True
         process = self.cases.process(who)
@@ -959,6 +1026,8 @@ class Case:
         self.done(who, step, rows)
         if rows and answer["ok"]:
             self.problem(who, "maintenance after an append", answer["ok"])
+        if self.dropped:
+            self.phase = self.beside_dropped(step)
         if step not in ("open", "drop"):
             self.check_files(who, step)
         if step not in ("recreate", "drop"):
@@ -968,6 +1037,8 @@ class Case:
     def request(self, who: str, step: str) -> tuple[str, tuple[object, ...], list[Row]]:
         """The command of a step, its arguments, and the rows it appends."""
         command, _, cut = step.partition(":")
+        if command == "expire":
+            return "maintain", (False,), []
         definition = self.kind.definition(self.names)
         arguments = {
             "create": (TABLE, self.kind.columns, self.kind.create(self.head), definition),
@@ -1007,12 +1078,32 @@ class Case:
             self.refreshed = who
         elif step == "recreate":
             self.refreshed = who
+        elif step == "create":
+            versions = compat_changes.versions(self.cases.bucket, FOLDER)
+            self.id = versions[max(versions)]
         elif step == "drop":
-            self.rows, self.refreshed = [], ""
+            self.rows, self.refreshed, self.dropped = [], "", True
         elif step.startswith("cut:"):
             self.cut = step.partition(":")[2]
         elif step == "alter":
             self.stops, self.phase = "", "altered, "
+
+    def beside_dropped(self, step: str) -> str:
+        """The phase of a table under the name of a dropped one: what a late writer of that one has done to it.
+
+        Its rows are ``lost``. If its version is above the table's, the table is ``hidden`` from a process that opens
+        it, and ``gone`` once the writer has deleted the versions below its own.
+        """
+        versions = compat_changes.versions(self.cases.bucket, FOLDER)
+        own = [version for version, of in versions.items() if of == self.id]
+        if step == "drop" or all(of in ("", self.id) for of in versions.values()):
+            return self.phase
+        self.hidden = max(versions) not in own
+        if not own:
+            return "gone, "
+        if step != "open":
+            return self.phase or "lost, "
+        return "hidden, " if self.hidden else "opened again, "
 
     def failed(self, who: str, step: str, error: str) -> bool:
         """Notes that a step failed; returns whether to go on, which is so if it had to fail."""
@@ -1020,6 +1111,9 @@ class Case:
         if old and step == "maintain" and self.kind.refused and error.startswith(self.kind.refused):
             return True
         if who == "main" and self.stops and self.stops in error:
+            return True
+        if self.dropped and step == "append" and "load it again" in error:
+            self.cases.process(who).do("open", TABLE)
             return True
         if who == "main" and step == "maintain" and self.kind.change and OUT_OF_USE in error:
             self.done(who, step, [])  # everything but the refresh
@@ -1073,7 +1167,7 @@ class Case:
         """
         columns = {now: column for column, now in self.names.items()}
         try:
-            stored = compat_changes.read(self.cases.server, self.cases.bucket, FOLDER)
+            stored = compat_changes.read(self.cases.server, self.cases.bucket, FOLDER, self.id)
         except FileNotFoundError as e:
             self.problem(who, f"files after {step}", f"{type(e).__name__}: {e}")
             return
@@ -1151,7 +1245,8 @@ class Case:
 
     def problem(self, who: str, step: str, what: str, answers: tuple[list[Row], list[Row]] | None = None) -> None:
         """Notes a problem, with its issue if it is known."""
-        problem = Problem(who, self.phase + step, what[:300], answers=answers)
+        phase = "hidden, " if self.hidden and who.endswith("client") else self.phase  # it opens the table each time
+        problem = Problem(who, phase + step, what[:300], answers=answers)
         known = next((k for k in KNOWN if k.explains(self.result, problem, self.cases.version)), None)
         problem.issue, problem.answers = known.issue if known else 0, None
         self.result.problems.append(problem)
@@ -1178,7 +1273,8 @@ class Case:
     def check(self, who: str, process: Process) -> None:
         """Asks one side all questions."""
         asked = [*questions(self.kind, self.names)]
-        if self.kind.rollup and (who == "main" or self.cases.knows(self.kind)):
+        lost = self.phase in ("hidden, ", "gone, ")  # then this version doesn't have the rollup's right answers either
+        if self.kind.rollup and not lost and (who == "main" or self.cases.knows(self.kind)):
             asked.append(rollup_question(self.kind, self.names))
         if self.either:
             asked = [q for q in asked if q.whole]
@@ -1191,7 +1287,7 @@ class Case:
         columns = [*self.names.values()]
         # What a table of a rollup has that this version doesn't use any more isn't its answer.
         others = who == "main" and self.refreshed == "release" and self.kind.change
-        if self.kind.rollup and (self.refreshed or self.history) and not others:
+        if self.kind.rollup and (self.refreshed or self.history) and not others and not lost:
             names = [n for n in re.findall(r" AS (\w+)", self.kind.rollup) if n not in self.kind.states]
             if self.history:
                 want = [*self.history.buckets.values()]

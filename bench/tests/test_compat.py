@@ -37,6 +37,8 @@ def cases() -> Iterator[compat.Cases]:
         *((kind, ["changed-maintained"]) for kind in ("deleted", "corrected")),
         ("renamed", ["changed-held"]),
         ("history-week", ["kept"]),
+        ("expiring", ["dropped-held", "dropped-behind", "dropped-unmarked", "dropped-expired"]),
+        ("rollup", ["dropped-behind"]),
     ],
 )
 def test_a_version_uses_its_own_tables(cases: compat.Cases, kind: str, orders: list[str]) -> None:
@@ -107,6 +109,29 @@ def test_a_row_that_is_missing_in_the_files_is_noticed(cases: compat.Cases) -> N
     assert [p.step for p in case.result.wrong] == ["files after append", "rollup files after append"]
     case.check_files("main", "append")
     assert len(case.result.wrong) == 2, "it goes on with what the files have"
+
+
+def test_a_late_writer_of_a_dropped_table_is_noticed(cases: compat.Cases) -> None:
+    case = compat.Case(cases, "expiring", "none", "dropped-unmarked")
+    cases.bucket.restore({})
+    for step in ("create", "append", "drop", "create", "append"):
+        assert case.step("main", step)
+    assert case.phase == ""
+    own = f"{compat.FOLDER}/metadata/v{{}}.metadata.json".format
+    versions = compat_changes.versions(cases.bucket, compat.FOLDER)
+    cases.bucket.objects[own(max(versions) + 5)] = b'{"table-uuid": "of the old table"}'
+    assert case.beside_dropped("append") == "lost, "
+    assert case.beside_dropped("open") == "hidden, "
+    case.check_files("main", "append")
+    assert case.result.problems == [], "the version of the old table isn't one of this table"
+    for version, table in versions.items():
+        if table == case.id:
+            del cases.bucket.objects[own(version)]
+    assert case.beside_dropped("maintain") == "gone, "
+    case.check_files("main", "append")
+    assert [p.what for p in case.result.wrong] == [f"FileNotFoundError: no version of the table in {compat.FOLDER}"]
+    assert case.step("other", "tidy")
+    assert compat_changes.versions(cases.bucket, compat.FOLDER) == {min(versions): ""}, "the marker stays"
 
 
 def metadata(*columns: dict[str, Any]) -> dict[str, Any]:
@@ -246,6 +271,8 @@ SHOWN = {
     284: ("nan", "arrow", "cached", shown("release", "check high values", None, NAN)),
     291: ("swapped", "arrow", "changed", shown("release", "changed, check rows", ONE, OTHER)),
     282: ("history-day", "arrow", "kept", shown("release", "rollup files after maintain", ONE, OTHER)),
+    51: ("day", "arrow", "dropped-behind", shown("release", "lost, files after append", None, ONE)),
+    277: ("day", "arrow", "dropped-unmarked", shown("main", "hidden, check latest", OTHER, ONE)),
     292: ("swapped-rollup", "arrow", "changed", shown("main", "changed, check rollup table", ONE, OTHER)),
     342: ("rekeyed", "arrow", "changed-back", shown("release", "changed back, check count", OTHER, ONE)),
     305: ("rekeyed", "arrow", "changed-back", shown("main", "changed back, check count", OTHER, ONE)),
@@ -269,7 +296,7 @@ def test_a_fixed_issue_explains_nothing_in_later_versions(known: compat.Known) -
     assert next(k for k in compat.KNOWN if k.explains(result, problem, release)) is known
     assert known.explains(result, problem, after) == (not known.release)
     in_main = replace(problem, who=problem.who.replace("release", "main"))
-    assert known.explains(result, in_main, release) == (not known.release)
+    assert known.explains(result, in_main, release) == (known.lasting or not known.release)
 
 
 def test_an_error_is_only_known_by_what_it_says(cases: compat.Cases) -> None:

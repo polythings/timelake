@@ -163,11 +163,28 @@ def last_id(fields: list[Json]) -> int:
     return max(map(int, re.findall(r'"(?:id|key-id|value-id|element-id)": (\d+)', json.dumps(fields))))
 
 
-def newest(bucket: Bucket, folder: str) -> int:
-    """The newest version of the table in a folder."""
+def versions(bucket: Bucket, folder: str) -> dict[int, str]:
+    """The versions in a folder, with the id of the table each is of. The marker of a dropped table has none."""
     with bucket.lock:
-        found = [re.fullmatch(rf"{folder}/metadata/v(\d+)\.metadata\.json", key) for key in bucket.objects]
-    return max(int(match[1]) for match in found if match)
+        found = [(re.fullmatch(rf"{folder}/metadata/v(\d+)\.metadata\.json", k), v) for k, v in bucket.objects.items()]
+    return {int(match[1]): json.loads(data).get("table-uuid", "") for match, data in found if match}
+
+
+def newest(bucket: Bucket, folder: str, id_: str = "") -> int:
+    """The newest version of the table in a folder, or of the one with an id."""
+    found = [version for version, of in versions(bucket, folder).items() if id_ in ("", of)]
+    if not found:
+        msg = f"no version of the table in {folder}"
+        raise FileNotFoundError(msg)
+    return max(found)
+
+
+def tidy(bucket: Bucket, folder: str, id_: str) -> None:
+    """Deletes the metadata files of tables that were dropped, as somebody does by hand."""
+    others = [version for version, of in versions(bucket, folder).items() if of not in ("", id_)]
+    with bucket.lock:
+        for version in others:
+            del bucket.objects[f"{folder}/metadata/v{version}.metadata.json"]
 
 
 def commit(bucket: Bucket, folder: str, edit: Callable[[Json], None]) -> None:
@@ -200,9 +217,9 @@ class Folder(NoopCatalog):
             }
         )
 
-    def table(self) -> Table:
+    def table(self, id_: str = "") -> Table:
         """The newest version of the table."""
-        name = f"{self.folder}/metadata/v{newest(self.bucket, self.folder)}.metadata.json"
+        name = f"{self.folder}/metadata/v{newest(self.bucket, self.folder, id_)}.metadata.json"
         metadata = TableMetadataUtil.parse_raw(self.bucket.objects[name].decode())
         return Table(("table",), metadata, f"s3://{BUCKET}/{name}", self.io, self)
 
@@ -240,12 +257,13 @@ def delete(server: Server, bucket: Bucket, folder: str, readings: Readings) -> N
     Folder(server, bucket, folder).table().delete(readings.filter)
 
 
-def read(server: Server, bucket: Bucket, folder: str) -> list[Json]:
+def read(server: Server, bucket: Bucket, folder: str, id_: str = "") -> list[Json]:
     """All rows in a table's files as PyIceberg reads them: by field id, and also those that others replace.
 
-    Times are in seconds. ``SEQUENCE`` has the number of the commit that wrote the row's file.
+    Times are in seconds. ``SEQUENCE`` has the number of the commit that wrote the row's file. The id says which table
+    it is, if the folder also has versions of one that was dropped.
     """
-    table = Folder(server, bucket, folder).table()
+    table = Folder(server, bucket, folder).table(id_)
     snapshot = table.current_snapshot()
     if not snapshot:
         return []
