@@ -154,7 +154,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   - A process with 0.7.0 that has the old table open adds what it writes to the new one, if it held the newest version,
     or reports it as written though it is lost.
   - A table dropped by 0.7.0, by another engine, or by deleting its files has no marker. A file that a process still
-    writes for it can then hide the new table, or stop it from committing. The error names the file to delete.
+    writes for it can then hide the new table, or stop it from committing. The error names the file to delete. A late
+    head can make queries fail because of missing files, until the new table's next commit.
 - A metadata file above the newest version that can't be read is an error that names it.
 - `create_table` could say "already exists" of the table that it had just created, if the store client sent the write
   twice. It reads the file back now. If a table is there without its version hint, as after a create that crashed, it

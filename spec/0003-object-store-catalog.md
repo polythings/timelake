@@ -45,8 +45,8 @@ concurrent writers need nothing but the bucket.
   exists, as a commit does: if the marker of a newer drop is there, it tries again above that one. A put that was refused
   or failed is read back. If there is a table without a hint, as after a create that crashed, `create_table` writes the
   hint and then says "already exists".
-- **Listing tables:** each directory with a version hint counts, so `tables()` lists the versions of each, and reads
-  the newest file only if it is as small as a marker.
+- **Listing tables:** a directory with metadata files counts, unless the newest one is a marker. So `tables()` lists the
+  versions of each directory, and reads the newest file only if it is as small as a marker.
 - **Stores:** any store with conditional writes, and listings that show a file as soon as it is written: S3, GCS, Azure, R2, Tigris, MinIO, RustFS, local disk. HTTPS for
   reading only.
 - **Testing the store:** before an opened lake creates its first table in object storage, it writes an object of its
