@@ -1,7 +1,7 @@
 """Every order of events around a commit, and what becomes of the rows.
 
 A writer appends one row to a table on an S3 server in memory (``s3_memory``). One order after the other, it is held at
-its first request, its second, and so on, while something else happens (``EVENTS``): others commit, the writer ends, an
+each of its requests, while something else happens (``EVENTS``): others commit, the writer ends, an
 answer is lost, the table is dropped and created again. Then all go on, and a new lake reads the table. A row whose
 append reported success must be there once, those of others too, and nothing of a dropped table. The orders in
 ``SCENARIOS`` need more than one held request.
@@ -19,9 +19,9 @@ from collections import defaultdict
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from functools import partial
-from itertools import takewhile
+from itertools import count, takewhile
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, override
 
 from timebench import meta
 from timebench.process import CheckError, Process, python, side_by_side
@@ -33,6 +33,10 @@ if TYPE_CHECKING:
     from timebench.s3_memory import Rule
 
 TABLE = "iot.r"
+ROLLUP, ROLLUP_FILES = "iot.r_daily", "lake/iot/r_daily/"
+START = 1_767_225_600
+"""2026-01-01 00:00 UTC: the processes count the times of their rows from here, in seconds."""
+DAY = 24 * 3600
 ROOT = f"s3://{BUCKET}/lake"
 FILES = "lake/iot/r/"
 MUTABLE = ("version-hint.text", "timelake-head", "timelake-tables.json")
@@ -71,12 +75,15 @@ SCENARIOS = {
     "unclear": "the PUT that commits gets no clear answer, or arrives twice",
     "again": "a batch is sent again after many commits by others, when the table has forgotten its id",
     "takeback": "a writer deletes the version it wrote after the drop, and goes on when others have written more",
+    "retention": "a process that drops old partitions is held, while others append a reading of a new series as old",
+    "restart": "a rollup is refreshed after a rollback of its table, beside a refresh that began before the rollback",
 }
 LEAST = {"dropper": 40, "creator": 20, "cold": 4, "unclear": 4, "below": 4, "gap": 3}
 """The fewest orders that these have; the others in ``SCENARIOS`` have 2. A group that runs fewer has failed: it has
 missed what it is about."""
-NOT_JS = ("dropper", "creator", "unread")
-"""What the JavaScript writer is never in: it creates and drops no tables, and holds one only once it has appended."""
+NOT_JS = ("dropper", "creator", "unread", "restart")
+"""What the JavaScript writer is never in: it creates and drops no tables, holds one only once it has appended, and
+refreshes no rollups."""
 QUICK = (
     *(f"fresh/{e}" for e in ("many", "lose", "drop-0", "used-2")),
     *(f"behind/{e}" for e in ("one", "many", "kill", "drop", "drop-5")),
@@ -84,7 +91,8 @@ QUICK = (
     "expiring/drop-5",
     *(s for s in SCENARIOS if s != "again"),
 )
-"""The groups of the quick set, of which it takes the first request, the commit, and the last one."""
+"""The groups of the quick set, of which it takes the first request, the commit, the first delete of old metadata, and
+the last request."""
 
 MISSING = "row missing"
 TWICE = "row twice"
@@ -98,6 +106,8 @@ BLOCKED = "others can't go on"
 LEFT = "something is left of the dropped table"
 REPEATED = "the client sent the PUT again by itself"
 UNREAD = "a DELETE without a look at the file since the one before"
+TAKEN_BACK = "rows that a rollback has taken back"
+INDEX = "the last-value index has other series or times than the rows"
 BROKEN = "the check failed"
 NOTICED = "the writer noticed the drop, and left no version"
 """Not what a ``left`` order is about: it doesn't count as right, and at the commit itself it is a failure."""
@@ -153,8 +163,8 @@ class Result:
             self.wrong.append(problem)
             self.notes.append(note)
 
-    def compare(self, answer: dict[str, Any], want: dict[str, int], when: str) -> None:
-        """Compares what a lake reads with the rows that must be there."""
+    def compare(self, answer: dict[str, Any], want: dict[str, int], when: str, others: str = DROPPED) -> None:
+        """Compares what a lake reads with the rows that must be there. ``others``: what it is if there are more."""
         if "error" in answer:
             self.add(UNREADABLE, f"{when}: {answer['error'][:200]}")
             return
@@ -165,7 +175,7 @@ class Result:
         if any(got.get(name, 0) > n for name, n in want.items()):
             self.add(TWICE, note)
         if set(got) - set(want):
-            self.add(DROPPED, note)
+            self.add(others, note)
 
     def expect(self, answer: dict[str, Any], problem: str, what: str) -> bool:
         """Notes a command that failed; returns whether it worked."""
@@ -209,7 +219,17 @@ class Bug:
         )
 
 
-BUGS: tuple[Bug, ...] = ()
+BUGS: tuple[Bug, ...] = (
+    Bug("the index loses a series that others append", 290, "retention", "PUT v.*", frozenset({INDEX})),
+    Bug(
+        "a refresh keeps what another one has computed from rows of before a rollback",
+        405,
+        "restart",
+        "PUT v.*",
+        frozenset({TAKEN_BACK, INDEX}),
+        orders="the older refresh commits first",
+    ),
+)
 """Take an entry out when its bug is fixed: the test of the quick set fails until then."""
 
 
@@ -237,35 +257,106 @@ class State:
 
 
 @dataclass(frozen=True)
-class Steps:
-    """The numbers of an append's requests at which a writer is held."""
+class Step:
+    """A request at which a process is held, by what it does.
 
-    tried: list[int]
-    commit: int
-    """The one that writes the table's new version."""
-    last: int
-    """The last one. The hint and the head are written at once: the first of their requests, so that all are held."""
-    pruned: int = 0
-    """The one that deletes old metadata, if the append does that."""
+    Its number would be another one if the process made a request more before it, or sent two at once the other way
+    round, and then it would be held at something else.
+    """
+
+    kinds: tuple[str, ...]
+    """What it does (``Request.kind``): one of these."""
+    nth: int = 1
+    """Which of the requests that do so."""
+
+    @override
+    def __str__(self) -> str:
+        return " or ".join(self.kinds) + (f" {self.nth}" if self.nth > 1 else "")
 
     @staticmethod
-    def of(sent: Sequence[Request], commit: int) -> Steps:
-        """The numbers for the requests an append sends."""
+    def of(request: Request, sent: Sequence[Request], *others: str) -> Step:
+        """The step that this one of the requests ``sent`` is. ``others`` are kinds that may come in its place."""
+        kinds = tuple(dict.fromkeys((request.kind, *others)))
+        return Step(kinds, sum(r.kind in kinds and r.number <= request.number for r in sent))
+
+    def finder(self) -> Callable[[Request], bool]:
+        """A function that is given each request, and returns whether it is this one."""
+        found = count(1)
+        return lambda r: r.kind in self.kinds and next(found) == self.nth
+
+
+COMMIT = Step(("PUT v",))
+"""The first version of a table that a process writes."""
+
+
+def shared(some: Iterable[Request], sent: Sequence[Request], runs: Iterable[Sequence[Request]]) -> list[Step]:
+    """The steps that ``some`` of the requests ``sent`` are, if all these runs of the same work have them."""
+    steps, runs = [Step.of(r, sent) for r in some], list(runs)
+    return [step for step in steps if all(any(map(step.finder(), run)) for run in runs)]
+
+
+AT_ONCE = ("PUT hint", "GET head", "PUT head")
+"""What a commit does in the end, side by side."""
+
+
+@dataclass(frozen=True)
+class Steps:
+    """The requests of an append at which a writer is held."""
+
+    tried: list[Step]
+    commit: Step
+    """The one that writes the table's new version."""
+    last: Step
+    """The last one. The hint and the head are written at once: the first of their requests, so that all are held."""
+    pruned: Step | None = None
+    """The one that deletes old metadata, if each of the appends does that."""
+
+    @staticmethod
+    def of(appends: Sequence[Sequence[Request]]) -> Steps | None:
+        """The steps of these appends, given the requests of each; ``None`` if one writes no version."""
+        sent = min(appends, key=len)
+        written = [r.number for r in sent if r.kind == "PUT v"]
+        if not all(any(r.kind == "PUT v" for r in append) for append in appends):
+            return None
         reads = {r.number for r in sent if r.method == "GET" and not r.listing}
-        tried = [r.number for r in sent if len(sent) <= FEW or not {r.number - 1, r.number} <= reads]
-        at_once = list(takewhile(lambda r: str(r) in {"PUT hint", "GET head", "PUT head"}, reversed(sent)))
-        pruned = next((r.number for r in sent if r.number > commit and r.deletes(".metadata.json")), 0)
-        return Steps(tried, commit, (at_once or sent)[-1].number, pruned)
+        tried = [r for r in sent if len(sent) <= FEW or not {r.number - 1, r.number} <= reads]
+        at_once = list(takewhile(lambda r: r.kind in AT_ONCE, reversed(sent)))
+        last = Step.of(at_once[-1], sent, *AT_ONCE) if at_once else Step.of(sent[-1], sent)
+        pruned = [r for r in sent if r.number > written[0] and r.deletes(".metadata.json")]
+        pruning = next(iter(shared(pruned[:1], sent, appends)), None)
+        return Steps(shared(tried, sent, appends), COMMIT, last, pruning)
+
+    def quick(self) -> list[Step]:
+        """The ones that the quick set takes."""
+        return list(dict.fromkeys(s for s in (self.tried[0], self.commit, self.pruned, self.last) if s))
 
 
-def held_from(number: int) -> Rule:
-    """Holds a request and all that follow."""
-    return lambda r: Fate.HOLD if r.number >= number else Fate.SERVE
+def held_from(step: Step) -> Rule:
+    """Holds a request, and all that follow."""
+    is_it, held = step.finder(), False
+
+    def rule(request: Request) -> Fate:
+        nonlocal held
+        held = held or is_it(request)
+        return Fate.HOLD if held else Fate.SERVE
+
+    return rule
 
 
-def only(number: int, fate: Fate) -> Rule:
+def at_any(_request: Request) -> Fate:
+    """Holds every request."""
+    return Fate.HOLD
+
+
+def at_version(request: Request) -> Fate:
+    """Holds the PUT of a table's version."""
+    return Fate.HOLD if request.method == "PUT" and request.version else Fate.SERVE
+
+
+def only(step: Step, fate: Fate) -> Rule:
     """Does something to one request."""
-    return lambda r: fate if r.number == number else Fate.SERVE
+    is_it = step.finder()
+    return lambda r: fate if is_it(r) else Fate.SERVE
 
 
 def versions(keys: Iterable[str]) -> list[int]:
@@ -296,14 +387,19 @@ class Orders:
         self.life, self.js = life, js
         self.bugs = bugs(js=js)
         self.bucket, self.gate = Bucket(), Gate()
-        self.engine, self.gated, self.direct = engine, Server(self.bucket, self.gate), Server(self.bucket)
-        self.reader, self.holder = client(self.direct, engine), client(self.direct, others or engine)
-        self.late = js_client(self.direct) if js else client(self.direct, others or engine)
-        self.dropping = client(self.direct, others or engine) if js else self.late  # the JavaScript client can't drop
+        self.engine, self.others = engine, others or engine
+        self.gated, self.direct = Server(self.bucket, self.gate), Server(self.bucket)
+        self.reader, self.holder, self.late, self.dropping = self.clients()
         self.writers: list[Process] = []
         self.states: dict[str, State] = {}
         self.known_steps: dict[str, Steps] = {}
         self.save("fresh", None, 4)
+
+    def clients(self) -> tuple[Process, Process, Process, Process]:
+        """The processes beside the writer: one reads, one commits, one opens late, and one drops."""
+        reader, holder = client(self.direct, self.engine), client(self.direct, self.others)
+        late = js_client(self.direct) if self.js else client(self.direct, self.others)
+        return reader, holder, late, client(self.direct, self.others) if self.js else late  # JavaScript can't drop
 
     def close(self) -> None:
         """Ends the processes and the servers."""
@@ -408,6 +504,11 @@ class Orders:
         newest = max(self.versions().items())[1]
         return f'"{batch}"'.encode() in self.objects()[newest]
 
+    def snapshot(self) -> int:
+        """The id of the table's newest snapshot."""
+        newest = max(self.versions().items())[1]
+        return int(json.loads(self.objects()[newest])["current-snapshot-id"])
+
     def expiring(self) -> None:
         """Finds the commit after which old metadata is deleted, by trying."""
         self.bucket.restore(self.states["fresh"].objects)
@@ -472,13 +573,11 @@ class Orders:
     def steps(self, position: str) -> Steps:
         """The requests of an append at which a writer is held, for a position."""
         if position not in self.known_steps:
-            # Not every append makes the same number: the shortest, so that others come to each of its requests, too.
-            sent = min((self.requests(position) for _ in range(TRIES)), key=len)
-            commit = next((r.number for r in sent if r.method == "PUT" and r.version), 0)
-            self.require(commit, "an append that writes no version")
-            self.known_steps[position] = Steps.of(sent, commit)
-            pruned = self.known_steps[position].pruned
-            self.require(pruned or position != "expiring", "an append that deletes no old metadata")
+            steps = Steps.of([self.requests(position) for _ in range(TRIES)])
+            if steps is None or (position == "expiring" and not steps.pruned):
+                msg = f"an append that writes no version, or deletes no old metadata: {steps}"
+                raise CheckError(msg)
+            self.known_steps[position] = steps
         return self.known_steps[position]
 
     def rows(self) -> dict[str, Any]:
@@ -502,19 +601,19 @@ class Orders:
             want["late"] = 1
         result.compare(self.rows(), want, "in the end")
 
-    def append(self, position: str, event: str, number: int) -> Result:
+    def append(self, position: str, event: str, step: Step) -> Result:
         """One append, and an event while it is held at a request."""
-        result = Result(f"{position}/{event}", str(number))
+        result = Result(f"{position}/{event}", str(step))
         if event == "many":
             self.state("behind")
         for _ in range(TRIES):
             writer, state = self.start(position)
             fates = {"refuse": Fate.REFUSE, "lose": Fate.LOSE}
-            self.gate.reset(only(number, fates[event]) if event in fates else held_from(number))
+            self.gate.reset(only(step, fates[event]) if event in fates else held_from(step))
             writer.send("append", "w", 0, BATCH)
             if self.gate.reached.wait(PATIENCE):
                 break
-        self.require(self.gate.met and self.gate.met.number == number, f"the append never made request {number}")
+        self.require(self.gate.met and self.gate.met.kind in step.kinds, f"held at {self.gate.met}, not at {step}")
         result.request, result.committed = str(self.gate.met), self.gate.committed
         if event.startswith(("drop", "used", "left")):
             self.dropped(result, writer, event)
@@ -530,9 +629,9 @@ class Orders:
         self.gate.open()
         answer = {} if event == "kill" else writer.answer()
         self.gate.settle()
-        served = {r.number: status for r, status in self.gate.served}
-        self.require(int(result.order) in served, "the request never reached the store")
-        self.require(event != "refuse" or served[int(result.order)] == 403, "the request wasn't refused")
+        status = next((status for r, status in self.gate.served if r is self.gate.met), None)
+        self.require(status, "the request never reached the store")
+        self.require(event != "refuse" or status == 403, "the request wasn't refused")
         want["w"] = 1
         if "ok" in answer:
             result.compare(self.rows(), want, "after the append")
@@ -573,7 +672,7 @@ class Orders:
         if event.startswith("left"):
             if not self.leave(result):
                 commit = self.steps(result.group.split("/")[0]).commit
-                self.require(int(result.order) < commit, "no version is left behind")
+                self.require(result.order != str(commit), "no version is left behind")
                 result.known.append(NOTICED)
             answer: dict[str, Any] = {}
         else:
@@ -651,19 +750,40 @@ class Orders:
         self.require(self.leave(Result("", "")), "no version is left behind")
         return dict(new.rows)
 
+    def steps_of(self, command: str, position: str | None = None) -> list[Step]:
+        """The requests of a process that creates the table, or drops it in a position."""
+        runs = []
+        for _ in range(TRIES):
+            if position:
+                process, _ = self.start(position)
+            else:
+                self.end_writer()
+                self.bucket.restore({})
+                process = self.writer()
+            self.gate.reset()
+            process.do(command, TABLE)
+            self.gate.settle()
+            runs.append(sorted((r for r, _ in self.gate.served), key=lambda r: r.number))
+        sent = min(runs, key=len)
+        return shared(sent, sent, runs)
+
+    def hold(self, process: Process, command: str, step: Step) -> None:
+        """Sends a command to a process, and holds it at a request."""
+        self.gate.reset(held_from(step))
+        process.send(command, TABLE)
+        self.require(self.gate.reached.wait(PATIENCE), f"the {command} never came to {step}")
+
     def dropper(self) -> Iterator[Result]:
         """The process that drops the table is held, while others do something with it."""
         self.state("behind")  # made before an order needs it, as that changes the lake
+        steps = self.steps_of("drop", "fresh")
+        self.require({COMMIT, Step(("DELETE v",))} <= set(steps), f"a drop with no marker, or no delete: {steps}")
         for event in ("append", "create", "drop", "many"):
-            for number in range(1, 50):
-                result = Result("dropper", f"{event} at {number}")
+            for step in steps:
+                result = Result("dropper", f"{event} at {step}")
                 process, state = self.start("fresh")
                 self.holder.do("open", TABLE)
-                self.gate.reset(held_from(number))
-                process.send("drop", TABLE)
-                if not self.gate.reached.wait(2):
-                    self.require(number > 1, "the drop made no request")
-                    break
+                self.hold(process, "drop", step)
                 result.request = str(self.gate.met)
                 marked = max(self.versions()) > state.version
                 if event == "many" and marked:
@@ -704,17 +824,15 @@ class Orders:
 
     def creator(self) -> Iterator[Result]:
         """The process that creates the table is held, while others create it, append, and drop it."""
+        steps = self.steps_of("create")
+        self.require(COMMIT in steps, f"a create that writes no version: {steps}")
         for ends in (False, True):
-            for number in range(1, 50):
-                result = Result("creator", f"held at {number}" + (", and ends once it has written its version" * ends))
+            for step in steps:
+                result = Result("creator", f"held at {step}" + (", and ends once it has written its version" * ends))
                 self.end_writer()
                 self.bucket.restore({})
                 process = self.writer()
-                self.gate.reset(held_from(number))
-                process.send("create", TABLE)
-                if not self.gate.reached.wait(2):
-                    self.require(number > 1, "the create made no request")
-                    break
+                self.hold(process, "create", step)
                 result.request, result.committed = str(self.gate.met), self.gate.committed
                 if result.expect(self.late.call("open" if result.committed else "create", TABLE), STUCK, "create"):
                     self.late.do("many", "old", 0, 3)
@@ -1051,6 +1169,99 @@ class Orders:
             self.go_on(result, want, past=PAST)
             yield result
 
+    def empty(self) -> None:
+        """Deletes everything, and starts all processes again: 0.7.0 keeps what it has read of a table's old files."""
+        self.end_writer()
+        for process in (self.reader, self.holder, self.late, self.dropping):
+            process.kill()
+        self.bucket.restore({})
+        self.reader, self.holder, self.late, self.dropping = self.clients()
+
+    def held(self, rule: Rule, command: str, *args: object) -> Process:
+        """A new process that is held by a rule while it does something."""
+        process = self.writer()
+        self.gate.reset(rule)
+        process.send(command, *args)
+        self.require(self.gate.reached.wait(PATIENCE), f"it never came to the request to hold: {command}")
+        return process
+
+    def compare_index(self, result: Result, table: str, when: str) -> None:
+        """Compares the newest rows by the last-value index with those that the table's rows have."""
+        answer = self.reader.call("latest", table)
+        if result.expect(answer, UNREADABLE, when) and answer["ok"]["index"] != answer["ok"]["rows"]:
+            result.add(INDEX, f"{when}: {answer['ok']}")
+
+    def retention(self) -> Iterator[Result]:
+        """A process drops partitions past the retention. A series that is new meanwhile has a row as old."""
+        today = int(time.time()) // DAY * DAY - START
+        at_commit = [(at_version, head, newer) for head in ("arrow", "none") for newer in (False, True)]
+        for rule, head, newer in ((at_any, "arrow", False), *at_commit):
+            where = "at its commit" if rule is at_version else "before it reads the table"
+            late = "late and newer rows" if newer else "a late row"
+            result = Result("retention", f"{where} with {late} and head {head}")
+            self.empty()
+            life = {"timelake.retention": "7d", "timelake.auto-maintain": "false", "timelake.head-format": head}
+            self.holder.do("create", TABLE, **life)
+            self.holder.do("append", "old", today - 20 * DAY)
+            self.holder.do("append", "new", today)
+            process = self.held(rule, "retain", TABLE)
+            result.request = str(self.gate.met)
+            self.holder.do("append", "late", today - 19 * DAY)
+            if newer:
+                self.holder.do("append", "late", today - 3 * DAY)
+            self.gate.open()
+            result.expect(process.answer(), STUCK, "the retention")
+            self.gate.settle()
+            want = {"new": 1} | ({"late": 1} if newer else {})
+            rows = self.rows()
+            left = want.get("late", 0) + 1  # it may leave the late row to the next retention
+            result.compare(rows, want | {"late": left} if rows.get("ok", {}).get("late") == left else want, "after it")
+            self.compare_index(result, TABLE, "after it")
+            result.expect(self.late.call("retain", TABLE), BLOCKED, "another retention")
+            result.compare(self.rows(), want, "after another one")
+            self.compare_index(result, TABLE, "after another one")
+            yield result
+
+    def restart(self) -> Iterator[Result]:
+        """A process refreshes a rollup whose table was rolled back: it removes all buckets and computes them again.
+
+        A refresh that began before the rollback adds a bucket with a row that was taken back. The first one doesn't
+        know it, whether it commits after that or before.
+        """
+        for order in ("the older refresh commits first", "the older refresh commits last"):
+            result = Result("restart", order)
+            self.empty()
+            self.holder.do("create", TABLE)
+            self.holder.do("append", "first", 0)
+            self.holder.do("rollup", TABLE, ROLLUP)
+            snapshot = self.snapshot()
+            self.holder.do("append", "known to both", 60)
+            self.holder.do("recompute", ROLLUP)
+            self.holder.do("append", "known to one", 120)
+            older, gate = self.holder, self.direct.gate
+            gate.reset(lambda r: at_version(r) if r.key.startswith(ROLLUP_FILES) else Fate.SERVE)
+            older.send("recompute", ROLLUP)
+            self.require(gate.reached.wait(PATIENCE), "the older refresh wrote no version")
+            self.reader.do("open", TABLE)
+            self.reader.do("rollback", snapshot)
+            newer = self.held(at_version, "recompute", ROLLUP)
+            result.request = str(self.gate.met)
+            both = [(gate, older), (self.gate, newer)]
+            for its, process in both if order.endswith("first") else both[::-1]:
+                its.open()
+                if "error" in (answer := process.answer()):
+                    result.notes.append(answer["error"])  # it may give up: another refresh is as good
+                its.settle()
+            gate.reset()
+            want = {"first": 1}
+            result.compare(self.reader.call("daily", TABLE), want, "after both", TAKEN_BACK)
+            self.compare_index(result, ROLLUP, "after both")
+            result.expect(self.late.call("recompute", ROLLUP), BLOCKED, "another refresh")
+            result.compare(self.reader.call("daily", TABLE), want, "after another refresh", TAKEN_BACK)
+            result.compare(self.reader.call("read", ROLLUP), want, "in the rollup", TAKEN_BACK)
+            self.compare_index(result, ROLLUP, "after another refresh")
+            yield result
+
     def group(self, name: str, *, quick: bool = False, issue: int = 0) -> list[Result]:
         """All orders of a group, or the ones around its commit. ``issue``: an open bug that counts as wrong."""
         results: list[Result] = []
@@ -1062,20 +1273,21 @@ class Orders:
                     result.known.append(str(bug))
                     result.wrong.clear()
                 results.append(result)
-            least = LEAST.get(name, 2) if name in SCENARIOS else len(self.numbers(name, quick=quick))
+            least = LEAST.get(name, 2) if name in SCENARIOS else len(self.chosen(name, quick=quick))
             self.require(results and len(results) >= least, f"{len(results)} orders ran, of at least {least}")
         except CheckError as e:
             results.append(Result(name, "", wrong=[BROKEN], notes=[str(e)[:400]]))
         return results
 
-    def numbers(self, name: str, *, quick: bool) -> list[int]:
+    def chosen(self, name: str, *, quick: bool) -> list[Step]:
         """The requests at which the writer is held in the orders of ``position/event``."""
         position, event = name.split("/")
         steps = self.steps(position)
-        wanted = {1, steps.commit, steps.pruned, steps.last} if quick else set(steps.tried)
-        if event.startswith("left"):  # the drop deletes the version the writer has written
-            wanted = {number for number in wanted if number <= steps.commit}
-        return [number for number in steps.tried if number in wanted]
+        chosen = steps.quick() if quick else steps.tried
+        if event.startswith("left"):  # after the commit, the drop deletes the version the writer has written
+            until = steps.tried[: steps.tried.index(steps.commit) + 1]
+            chosen = [step for step in chosen if step in until]
+        return chosen
 
     def orders(self, name: str, *, quick: bool) -> Iterator[Result]:
         """Runs the orders of a group, one after the other."""
@@ -1083,14 +1295,14 @@ class Orders:
             scenario: Callable[[], Iterator[Result]] = getattr(self, name)
             yield from scenario()
             return
-        yield from (self.order(name, number) for number in self.numbers(name, quick=quick))
+        yield from (self.order(name, step) for step in self.chosen(name, quick=quick))
 
-    def order(self, name: str, number: int) -> Result:
+    def order(self, name: str, step: Step) -> Result:
         """One order of ``position/event``. If it can't be made, the ones after it still run."""
         try:
-            return self.append(*name.split("/"), number)
+            return self.append(*name.split("/"), step)
         except CheckError as e:
-            return Result(name, str(number), str(self.gate.met or ""), wrong=[BROKEN], notes=[str(e)[:400]])
+            return Result(name, str(step), str(self.gate.met or ""), wrong=[BROKEN], notes=[str(e)[:400]])
 
 
 @dataclass(frozen=True)
@@ -1160,7 +1372,7 @@ def table(results: Sequence[Result]) -> str:
     lines = []
     for group in groups():
         for outcome, orders in outcomes.get(group, {}).items():
-            lines.append(f"{group:20} {outcome}: {', '.join(orders)}")
+            lines.append(f"{group:20} {outcome}: {'; '.join(orders)}")
     return "\n".join(lines)
 
 

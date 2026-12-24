@@ -40,7 +40,7 @@ def cases() -> Iterator[compat.Cases]:
         *((kind, ["changed"]) for kind in ("swapped-in-key", "fields", "appended")),
         *((kind, ["changed-maintained"]) for kind in ("corrected", "deleted-expired", "rolled-back")),
         ("deleted-all", ["changed-again"]),
-        ("deleted-history-week", ["kept-changed"]),
+        *((kind, ["kept-changed"]) for kind in ("deleted-history-week", "rewritten-history-half")),
         ("renamed", ["changed-held"]),
         ("wider", ["changed-both"]),
         ("wider-value", ["changed-both"]),
@@ -273,6 +273,7 @@ def test_a_table_goes_with_the_orders_made_for_it() -> None:
         "deleted": ("changed", "changed-again"),
         "history-day": ("kept",),
         "deleted-history-day": ("kept-changed",),
+        "rewritten-history-day": ("kept-changed",),
     }
     some = (
         "cached",
@@ -353,11 +354,12 @@ def test_a_known_issue_explains_only_what_follows_from_it(
         ("main: deleted-day, arrow: changed, check days", [ONE_DAY, OTHER_DAY], [ONE_DAY], 374),
         ("main: deleted-day, arrow: changed, check days", [ONE_DAY], [ONE_DAY, OTHER_DAY], 0),
         ("main: deleted-day, arrow: changed, check days", [OTHER_DAY], [ONE_DAY], 0),
-        ("main: rekeyed, arrow: changed back, check count", [{"n": 3}], [{"n": 2}], 305),
-        ("main: rekeyed, arrow: changed back, check count", [{"n": 1}], [{"n": 2}], 0),
-        ("main: rekeyed, arrow: changed back, check days", [ONE_DAY | {"n": 3}], [ONE_DAY], 305),
-        ("main: rekeyed, arrow: changed back, check days", [ONE_DAY | {"n": 1}], [ONE_DAY], 0),
-        ("main: rekeyed, arrow: changed back, check days", [OTHER_DAY | {"n": 3}], [ONE_DAY], 0),
+        ("main: rekeyed, arrow, changed-back-merged: changed back, check count", [{"n": 3}], [{"n": 2}], 407),
+        ("main: rekeyed, arrow, changed-back-merged: changed back, check count", [{"n": 1}], [{"n": 2}], 0),
+        ("main: rekeyed, arrow, changed-back: changed back, check count", [{"n": 3}], [{"n": 2}], 0),
+        ("main: rekeyed, arrow, changed-back-merged: changed back, check days", [ONE_DAY | {"n": 3}], [ONE_DAY], 407),
+        ("main: rekeyed, arrow, changed-back-merged: changed back, check days", [ONE_DAY | {"n": 1}], [ONE_DAY], 0),
+        ("main: rekeyed, arrow, changed-back-merged: changed back, check days", [OTHER_DAY | {"n": 3}], [ONE_DAY], 0),
         ("main: swapped-rollup, arrow: changed, check rollup", [ONE_DAY | {"total": 9.0}], [ONE_DAY], 292),
         ("main: swapped-rollup, arrow: changed, check rollup", [ONE_DAY | {"n": 1}], [ONE_DAY], 0),
         ("release: wider, arrow: changed, check latest", [{"temp": 0.0}], [{"temp": 1.0}], 400),
@@ -367,7 +369,8 @@ def test_a_known_issue_goes_one_way(
     cases: compat.Cases, where: str, got: list[compat.Row], want: list[compat.Row], issue: int
 ) -> None:
     who, table, step = where.split(": ")
-    case = compat.Case(cases, *table.split(", "), "changed")
+    kind, head, *order = table.split(", ")
+    case = compat.Case(cases, kind, head, *(order or ["changed"]))
     case.compare(who, step, {"ok": got}, want)
     assert [p.issue for p in case.result.problems] == [issue]
 
@@ -377,6 +380,24 @@ def test_a_late_reading_replaces_a_bucket_and_takes_none_away(cases: compat.Case
     for got in ([ONE_DAY | {"n": 1}, OTHER_DAY], [ONE_DAY]):
         case.compare("main", "rollup files after maintain", {"ok": got}, [ONE_DAY, OTHER_DAY])
     assert [p.issue for p in case.result.problems] == [370, 0]
+
+
+@pytest.mark.parametrize("kind", ["wider", "added", "removed"])
+@pytest.mark.parametrize("who", ["release", "release's client"])
+def test_rows_that_the_release_loses_after_a_change_of_columns_are_no_known_issue(
+    cases: compat.Cases, kind: str, who: str
+) -> None:
+    case = compat.Case(cases, kind, "arrow", "changed")
+    case.compare(who, "changed, check latest", {"ok": []}, [ONE])
+    assert [p.issue for p in case.result.problems] == [0]
+
+
+def test_a_late_writer_explains_missing_files_until_they_are_deleted_by_hand(cases: compat.Cases) -> None:
+    case = compat.Case(cases, "day", "arrow", "dropped-unmarked")
+    gone, other = ({"error": f"RuntimeError: {e}"} for e in ("Object at location x.parquet not found", "Schema error"))
+    for phase, answer in (("lost, ", gone), ("lost, ", other), ("tidied, ", gone), ("tidied, ", {"ok": [OTHER]})):
+        case.compare("release", f"{phase}check count", answer, [ONE])
+    assert [p.issue for p in case.result.problems] == [51, 0, 0, 0]
 
 
 def shown(who: str, step: str, got: compat.Row | None, want: compat.Row | None) -> compat.Problem:
@@ -397,6 +418,12 @@ SHOWN = {
         "changed",
         compat.Problem("release's client", "changed, check rows", TYPES),
     ),
+    "new columns and types are left out or an error": (
+        "added",
+        "arrow",
+        "changed",
+        shown("release's client", "changed, check rows", ONE, ONE | {"level": 0.5}),
+    ),
     282: ("history-day", "arrow", "kept", shown("release", "rollup files after maintain", ONE, OTHER)),
     51: ("day", "arrow", "dropped-behind", shown("release", "lost, files after append", None, ONE)),
     277: ("day", "arrow", "dropped-unmarked", shown("main", "hidden, check latest", OTHER, ONE)),
@@ -409,13 +436,20 @@ SHOWN = {
         shown("main", "changed, check rollup table", ONE_DAY, ONE_DAY | {"total": 9.0}),
     ),
     342: ("rekeyed", "arrow", "changed-back", shown("release", "changed back, check count", OTHER, ONE)),
-    305: ("rekeyed", "arrow", "changed-back", shown("main", "changed back, check count", OTHER, ONE)),
+    406: ("rekeyed", "arrow", "changed-back", shown("main", "changed back, check latest", OTHER, ONE)),
+    407: ("rekeyed", "arrow", "changed-back-merged", shown("main", "changed back, check count", OTHER, ONE)),
     290: ("no-total", "arrow", "changed-refreshed", shown("main", "changed, check latest", None, ONE)),
     366: ("no-total", "arrow", "changed", shown("release", "changed, check latest", None, ONE)),
     369: ("renamed", "arrow", "changed-held", compat.Problem("main", "changed, check rows", MISSING)),
     370: ("history-day", "arrow", "kept-late", shown("main", "check days", OTHER, ONE)),
     374: ("deleted-day", "arrow", "changed-maintained", shown("main", "changed, check days", OTHER, None)),
     372: ("numbers", "arrow", "cached", compat.Problem("release's client", "check rows", NO_KEYS)),
+    409: (
+        "rewritten-history-week",
+        "arrow",
+        "kept-changed",
+        shown("main", "changed, rollup files after maintain", ONE_DAY, ONE_DAY | {"n": 4}),
+    ),
 }
 """How each known issue shows: the table, its head, and the order, and who does what wrong.
 

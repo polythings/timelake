@@ -63,8 +63,11 @@ impl Table {
             (property::TARGET_FILE_SIZE, &TARGET.to_string()),
         ];
         let props: HashMap<_, _> = props.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect();
-        let contract = Contract::from_properties(&props).unwrap();
-        Self { random: Random(seed), contract, files: vec![], commits: 0, writes: 0, last: BTreeMap::new() }
+        let mut random = Random(seed);
+        let mut contract = Contract::from_properties(&props).unwrap();
+        // Without a sort order by the key, no file can be told to be sorted.
+        contract.key_sort_orders = if random.one_in(4) { vec![] } else { vec![1] };
+        Self { random, contract, files: vec![], commits: 0, writes: 0, last: BTreeMap::new() }
     }
 
     /// Adds a file. Its name is random, as real ones are: it says nothing about which of two files is newer.
@@ -110,12 +113,12 @@ impl Table {
             partition: Some(0),
             size: f.size,
             sequence_number: f.sequence_number,
-            sort_order_id: f.sorted.then_some(1),
+            sorted: f.sorted && !self.contract.key_sort_orders.is_empty(),
             oldest_time: None,
             newest_time: None,
             matches: f.matches,
         });
-        let plan = compaction_plan(&self.contract, Some(1), &files.collect::<Vec<_>>(), opts, 0);
+        let plan = compaction_plan(&self.contract, &files.collect::<Vec<_>>(), opts, 0);
         assert!(!plan.groups.is_empty() || !plan.more_to_compact);
         plan.groups.iter().map(|g| g.files.iter().map(|&i| self.files[i].clone()).collect()).collect()
     }
