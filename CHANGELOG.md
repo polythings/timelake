@@ -120,8 +120,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   pages by the bounds of the wrong column. Queries now go by the Iceberg field ids in the file. A file without field ids is
   still read by name, except where that could mix up the readings of two series: then the query stops with an error that
   names the file.
-- A data file sorted by another column than the table's key, in a sort order that another program had given the table, was
-  taken as sorted by the key: rows could come back twice, or older ones in place of newer ones.
+- `column IN (…)` with more than 20 values lost rows if a data file had its columns in another order than the table, as
+  files of another engine can, and files from before a column in front of this one was dropped: row groups and pages were
+  skipped by the bounds of the column at that position (#304).
 - **Data loss with a writer that fell behind** ([#256](https://github.com/polythings/timelake/issues/256)). A writer that
   held a table's version while others committed and expiry deleted the metadata of the version after it created that
   version again, reported success, and went on beside the table: rows it reported as written were not in it, and its

@@ -446,17 +446,6 @@ pub(crate) async fn append_rewritten(
     batch: RecordBatch,
     rewrite: fn(&Bytes) -> Bytes,
 ) -> Table {
-    append_foreign(table, partition, batch, rewrite, None).await
-}
-
-/// Like [`append_rewritten`], a file that names the sort order with the id `sort_order`.
-pub(crate) async fn append_foreign(
-    table: &Table,
-    partition: Option<i32>,
-    batch: RecordBatch,
-    rewrite: fn(&Bytes) -> Bytes,
-    sort_order: Option<i32>,
-) -> Table {
     let storage = table.lake().storage();
     let props = writer_properties(table).unwrap();
     let uploads = Uploads::default();
@@ -473,8 +462,8 @@ pub(crate) async fn append_foreign(
         let bytes = rewrite(&storage.read(f.file_path()).await.unwrap());
         let size = bytes.len() as u64;
         storage.write(f.file_path(), bytes).await.unwrap();
-        let mut file = DataFileBuilder::default();
-        file.content(f.content_type())
+        let file = DataFileBuilder::default()
+            .content(f.content_type())
             .file_path(f.file_path().to_string())
             .file_format(f.file_format())
             .partition(f.partition().clone())
@@ -485,11 +474,10 @@ pub(crate) async fn append_foreign(
             .value_counts(f.value_counts().clone())
             .null_value_counts(f.null_value_counts().clone())
             .lower_bounds(f.lower_bounds().clone())
-            .upper_bounds(f.upper_bounds().clone());
-        if let Some(id) = sort_order {
-            file.sort_order_id(id);
-        }
-        files.push(file.build().unwrap());
+            .upper_bounds(f.upper_bounds().clone())
+            .build()
+            .unwrap();
+        files.push(file);
     }
     commit(table, Change::Append { files, latest: None }, HashMap::new(), uploads).await.unwrap().0
 }

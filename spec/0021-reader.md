@@ -43,6 +43,13 @@ both count as unknown, for skipping files and for telling whether two files can 
 gets has no statistics for that column. A head still carries the file's own footer: what a scan must not trust is a rule
 of the scan. Whether to change NaN when writing is open (#286).
 
+**Columns by field id:** another engine can rename columns, swap their names, or give a new column the name of a dropped
+one. DataFusion finds columns, statistics, page indexes, and bloom filters by name, so a scan gives it each file's footer
+with the names that the table has now (`TableColumns::fit`, once per file and schema, kept in the metadata cache). A file
+without field ids has the columns its names have meant, also in the table's name mapping. If a name has meant two, the
+column that has it now counts, except for a key column: then the query stops, since readings of two series could be mixed
+up. Not yet: the default value of an added column for older rows, which are null instead (#291).
+
 **Counters:** a query counts what it read (`timelake sql --stats`, `Lake.sql_with_stats()`, `Session::sql_with_stats`):
 data files considered, pruned by the metadata's bounds, and opened, row groups read and pruned by statistics and bloom
 filters, bytes, metadata and block cache hits, and requests by kind. Files and row groups are the query's own (its
@@ -82,4 +89,4 @@ Results are Arrow, so Polars, pandas and DuckDB take them zero-copy.
 - 2026-10-12: built in v0
 - 2026-10-19: moved from SPEC.md into spec 17, then into this spec when the specs were regrouped one per feature.
 - 2026-10-20: links D24, the reason the table provider is Timelake's own rather than `iceberg-datafusion`.
-- 2026-12-23: scan counters (#17); bounds of float columns with NaN are unknown (#284).
+- 2026-12-23: scan counters (#17); bounds of float columns with NaN are unknown (#284); columns are found by field id (#291).

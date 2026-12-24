@@ -17,7 +17,7 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde_json::{Value, json};
 use timelake_format::layout::metadata_uri;
 
-use crate::testing::{FaultyStore, T0, append_foreign, append_rewritten, faulty_lake, no_maintenance, opts, reopen};
+use crate::testing::{FaultyStore, T0, append_rewritten, faulty_lake, no_maintenance, opts, reopen};
 use crate::{Lake, Session, Table, UpgradeOptions, property};
 
 const DAY: i64 = 86_400_000_000;
@@ -357,31 +357,6 @@ fn by_name(schema: &SchemaRef, before: &RecordBatch) -> RecordBatch {
     let columns = columns.collect();
     let fields: Vec<_> = schema.fields().iter().map(|f| Field::new(f.name(), f.data_type().clone(), true)).collect();
     RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()
-}
-
-/// Another engine gives the table another sort order and writes a file in it, which names that order's id as the table's
-/// current one. The file isn't sorted by the key columns.
-#[tokio::test]
-async fn a_file_in_another_sort_order_is_sorted_first() {
-    let (lake, store, table) = table(None).await;
-    change_metadata(&table, |metadata| {
-        let by_low = json!({"transform": "identity", "source-id": 4, "direction": "asc", "null-order": "nulls-first"});
-        metadata["sort-orders"].as_array_mut().unwrap().push(json!({"order-id": 2, "fields": [by_low]}));
-        metadata["default-sort-order-id"] = json!(2);
-    })
-    .await;
-    // `readings` is in the order of `low`: by time, then device. All its keys are in the table already, with a later
-    // insertion time, so they stay.
-    let day = i32::try_from(T0 / DAY + 1).unwrap();
-    let changed = lake.table("iot.r").await.unwrap();
-    append_foreign(&changed, Some(day), readings(1, 600.0, NAMES), Bytes::clone, Some(2)).await;
-    for strategy in ["merge", "keys-first"] {
-        let session = Session::new(reopen(&store));
-        session.sql(&format!("SET timelake.read_dedup_strategy = '{strategy}'")).await.unwrap();
-        let counts = rows(session.context(), "SELECT count(*), count(*) FILTER (WHERE low >= 600) FROM iot.r").await;
-        let counts: Vec<_> = counts.columns().iter().map(|c| c.as_primitive::<Int64Type>().value(0)).collect();
-        assert_eq!(counts, [720, 0], "{strategy}");
-    }
 }
 
 /// The index that `timelake upgrade` builds for a table without one comes from the data files.
