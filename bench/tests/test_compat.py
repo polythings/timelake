@@ -301,6 +301,7 @@ SHOWN: list[tuple[int, str, str, str, compat.Problem]] = [
     (282, "history-day", "arrow", "kept", shown("release", "rollup files after maintain", ONE, OTHER)),
     (51, "day", "arrow", "dropped-behind", shown("release", "lost, files after append", None, ONE)),
     (277, "day", "arrow", "dropped-unmarked", shown("main", "hidden, check latest", OTHER, ONE)),
+    (397, "day", "arrow", "dropped-unmarked", shown("main's client", "hinted, check latest", OTHER, ONE)),
     (292, "swapped-rollup", "arrow", "changed", shown("main", "changed, check rollup table", ONE, OTHER)),
     (342, "rekeyed", "arrow", "changed-back", shown("release", "changed back, check count", OTHER, ONE)),
     (305, "rekeyed", "arrow", "changed-back", shown("main", "changed back, check count", OTHER, ONE)),

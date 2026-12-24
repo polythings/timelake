@@ -62,6 +62,8 @@ build_timebench() {
   export CARGO_PROFILE_RELEASE_DEBUG=false  # smaller, faster links on small instances
   uv sync  # Python (.python-version), the engines, and timelake built from crates/timelake-py
   (cd .. && cargo build --release -p timelake-cli)
+  # The results name the commit of both builds (timebench/meta.py).
+  (cd .. && git rev-parse HEAD | tee target/release/COMMIT > crates/timelake-py/python/timelake/COMMIT)
   (cd tools/s3proxy && go build -o ../../.bin/s3proxy .)
   GOBIN=$PWD/.bin go install github.com/timescale/tsbs/cmd/tsbs_generate_data@v0.0.0-20260527045238-8323e59c7402  # pinned: the data must not change
 }
