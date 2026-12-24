@@ -847,7 +847,6 @@ KNOWN = (
     ),
     Known(291, "columns go by name", "release", "", "(changed|altered)", anything, says=".", release=(0, 7, 0)),
     Known(282, "late readings replace buckets", "release", "history", "", anything, release=(0, 7, 0)),
-    Known(292, "a rollup names columns", "main$", "swapped-rollup", "changed.*(days|rollup)", anything),
     Known(369, "a running process misses new names", "main$", "", "changed", never, says=OUTDATED),
     Known(372, "a map's keys as JSON", ".*client", "numbers", CLIENT, never, says=".*Only UTF8 keys"),
     Known(370, "a late reading for a dropped day", "main$", "history", DROPPED, anything, orders=RETAINED),

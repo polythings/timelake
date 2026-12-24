@@ -246,7 +246,6 @@ SHOWN = {
     284: ("nan", "arrow", "cached", shown("release", "check high values", None, NAN)),
     291: ("swapped", "arrow", "changed", shown("release", "changed, check rows", ONE, OTHER)),
     282: ("history-day", "arrow", "kept", shown("release", "rollup files after maintain", ONE, OTHER)),
-    292: ("swapped-rollup", "arrow", "changed", shown("main", "changed, check rollup table", ONE, OTHER)),
     342: ("rekeyed", "arrow", "changed-back", shown("release", "changed back, check count", OTHER, ONE)),
     305: ("rekeyed", "arrow", "changed-back", shown("main", "changed back, check count", OTHER, ONE)),
     290: ("no-total", "arrow", "changed-refreshed", shown("main", "changed, check latest", None, ONE)),
