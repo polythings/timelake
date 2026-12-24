@@ -27,6 +27,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   the same version. The test runs once per opened lake, on the first table it creates, and costs two PUTs and a DELETE
   of an object of its own, `<namespace>/<id>.probe`. So credentials limited to a table's own prefix can no longer create
   it: allow writes to the namespace's prefix, or skip the test with `timelake_conditional_write_check=off`.
+- `timebench orders` tries every order of events around a commit, on an S3 server in memory: other writers commit while an
+  append waits at one of its requests, the process ends, an answer is lost, or the table is dropped and created again.
+  It fails if a row reported as written is missing or there twice, and names the open bugs that it runs into. The tests
+  run a small set, the release script all.
 - Benchmarks: runs report write amplification, files per partition, and requests, uploads, and dollars per GB of rows
   appended. The industrial workload can let a share of its rows arrive late (`--param late=20:6`).
 - `timelake-ingest`, a Rust library for programs that receive records ([docs](https://timelake.dev/docs/ingestion)): a
