@@ -914,7 +914,9 @@ mod tests {
         assert_eq!(compaction_plan(&c, &files, &MaintainOptions::default(), 0), CompactionPlan::default());
         // Without a sort order by the key, a merged file can't be told to be sorted either.
         let c = Contract { key_sort_orders: vec![], ..c };
-        files.iter_mut().for_each(|f| f.sorted = false);
+        for f in &mut files {
+            f.sorted = false;
+        }
         assert_eq!(compaction_plan(&c, &files, &MaintainOptions::default(), 0), CompactionPlan::default());
     }
 

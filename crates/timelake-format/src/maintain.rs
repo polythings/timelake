@@ -18,7 +18,6 @@ use parquet::errors::ParquetError;
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader};
 use parquet::file::reader::{ChunkReader, Length};
 
-use crate::Contract;
 use crate::append::PartitionFiles;
 use crate::bounds::{self, Bound};
 use crate::commit::{
