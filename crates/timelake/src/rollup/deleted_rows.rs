@@ -7,7 +7,7 @@ use std::sync::Arc;
 use arrow::array::{Array, AsArray, BooleanArray};
 use arrow::datatypes::{Int32Type, TimestampMicrosecondType};
 use datafusion::assert_batches_eq;
-use iceberg::spec::{DataFileBuilder, ManifestListWriter, ManifestWriterBuilder, PartitionSpec};
+use iceberg::spec::{DataContentType, DataFileBuilder, ManifestListWriter, ManifestWriterBuilder, PartitionSpec};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde_json::{Value, json};
 
@@ -20,7 +20,7 @@ use crate::testing::{
     FaultyStore, Op, answer, append_without_index, batch, change_metadata, faulty_lake, no_maintenance, opts, reopen,
     schema,
 };
-use crate::{MaintainOptions, Session, TableOptions};
+use crate::{MaintainOptions, MaintainReport, Session, TableOptions};
 
 const HOUR: i64 = DAY / 24;
 
@@ -436,6 +436,39 @@ async fn retention_waits_for_the_buckets_of_deleted_rows() {
         assert_eq!(stored(&store, name).await, want, "{name}");
     }
     check_answers(&store, "after retention").await;
+}
+
+/// A change can concern a time between two readings of one file, for which the rollup has no file, since its own
+/// retention dropped it. So there is nothing to replace and nothing to append. The refresh is recorded all the same.
+#[tokio::test]
+async fn a_refresh_with_nothing_to_write_is_recorded() {
+    let store = refreshed(&[70, 0]).await;
+    change_rows(&store, |t, _| of_day(t, 70) && t % (3 * HOUR) != 0, &[]).await;
+    refresh_only(&store).await;
+    let t = reopen(&store).table("iot.r_hour").await.unwrap();
+    let t = t.set_properties(&[("retention", Some("7d"))]).await.unwrap();
+    let o = MaintainOptions { compact: false, expire: false, ..MaintainOptions::default() };
+    assert_eq!(t.maintain(o).await.unwrap().1.partitions_dropped, 1);
+    crate::flush().await;
+    // A commit without new rows, and a record that says one before it took the reading of 07:00.
+    let o = MaintainOptions { rollups: RollupRefresh::Never, expire: false, ..MaintainOptions::default() };
+    let (t, _) = reopen(&store).table("iot.r").await.unwrap().maintain(o).await.unwrap();
+    by_another_program(&t, |metadata| {
+        let id = metadata["current-snapshot-id"].clone();
+        let sequence = metadata["last-sequence-number"].clone();
+        let time = (days_ago(70) + 7 * HOUR) / 1000;
+        let changes = json!([{ "commit": sequence, "time": { "start": time, "end": time + 1 } }]);
+        let record = json!({ "from": 0, "to": sequence, "snapshot": id, "changes": changes });
+        metadata["properties"][property::CHANGED_ROWS] = json!(record.to_string());
+        metadata["snapshots"].as_array_mut().unwrap().retain(|s| s["snapshot-id"] == id);
+    })
+    .await;
+    assert_eq!(unused(&store).await.len(), 3);
+    let before = stored(&store, "r_hour").await;
+    refresh_only(&store).await;
+    assert_eq!(unused(&store).await, Vec::<String>::new());
+    assert_eq!(stored(&store, "r_hour").await, before);
+    assert_eq!(refresh_only(&store).await.rollups_refreshed, 0);
 }
 
 /// Another program's compaction changes no row, so the rollups stay in use.

@@ -669,12 +669,8 @@ async fn refresh_now(lake: &Lake, name: &TableName, raw: Option<&Table>, mode: R
     let mut record = Reflects::Snapshot { id: snapshot_id, sequence }.record();
     record.insert(summary::ROLLUP_FIELD_IDS.into(), ids.to_string());
     let to_record = done.skipped > 0 || reflected.is_some() && (unsaid || any || !outdated.is_empty());
-    if !windows.is_empty() {
+    if !windows.is_empty() || to_record {
         done.rows += work.append(replaced.rollup, &windows, [until_done, record]).await?;
-    } else if to_record {
-        // Nothing to compute, but recorded, so that the next refresh doesn't look at these rows again.
-        let nothing = Change::Delete { removed: vec![], lvi_cutoff: None, dropped_before: None };
-        commit(&replaced.rollup, nothing, record, Uploads::default()).await?;
     }
     Ok(done)
 }
@@ -752,7 +748,7 @@ impl Work<'_> {
         windows: &[Option<Range<i64>>],
         [until_done, record]: [HashMap<String, String>; 2],
     ) -> Result<u64> {
-        let (mut pending, mut rows) = (Vec::<RecordBatch>::new(), 0);
+        let (mut pending, mut rows, mut recorded) = (Vec::<RecordBatch>::new(), 0, false);
         for (i, window) in windows.iter().enumerate() {
             let ranges = window.clone().map(|w| vec![w]);
             pending.extend(self.compute(&rollup, ranges.as_deref(), i == 0).await?);
@@ -770,6 +766,12 @@ impl Work<'_> {
                 .await?;
             rollup = next;
             rows += u64::try_from(result.rows).unwrap_or(u64::MAX);
+            recorded = last;
+        }
+        if !recorded {
+            // There was nothing left to append. Recorded all the same, so that the next refresh doesn't look at it again.
+            let nothing = Change::Delete { removed: vec![], lvi_cutoff: None, dropped_before: None };
+            commit(&rollup, nothing, record, Uploads::default()).await?;
         }
         Ok(rows)
     }
