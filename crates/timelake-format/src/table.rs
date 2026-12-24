@@ -71,8 +71,8 @@ impl TableState {
         if table.id().table_uuid == head.id().table_uuid {
             return Ok(table);
         }
-        match find(host, &head).await? {
-            Found::There(newest, _) => Self::load_version(host, location, newest.version).await,
+        match find(host, &head, false).await? {
+            Found::There { newest, .. } => Self::load_version(host, location, newest.version).await,
             Found::Gone(_) => Ok(table),
         }
     }
@@ -94,7 +94,8 @@ impl TableState {
             return Err(WriteError::invalid("only Iceberg format version 2 tables can be written"));
         }
         let contract = metadata.contract()?;
-        contract.check_writable().map_err(|e| WriteError::invalid(format!("{location}: {e}")))?;
+        let writable = contract.check_writable().and_then(|()| contract.check_keys());
+        writable.map_err(|e| WriteError::invalid(format!("{location}: {e}")))?;
         Ok(Self {
             location: location.to_string(),
             version,

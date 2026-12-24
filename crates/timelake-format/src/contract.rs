@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use chrono::Datelike;
 
+use crate::keys::{ColumnHistory, KeyIds};
 use crate::value::{AutoBool, Choice, Compression, CompressionError, FloatEncoding, ReadDedupStrategy, SeriesOrder};
 use crate::{FORMAT_VERSION, FormatError, FormatVersion, Result, property};
 
@@ -182,6 +183,14 @@ pub struct Contract {
     pub dedup: bool,
     /// The column holding each row's insertion time, if the table has one.
     pub ingest_time_column: Option<String>,
+    /// The field ids of the key columns above. From [`Contract::of_table`], also for a table that
+    /// doesn't store them.
+    pub key_ids: Option<KeyIds>,
+    /// Why Timelake can't tell which columns the key columns above are ([`Contract::check_keys`]);
+    /// they have the names in the properties then.
+    pub unknown_keys: Option<String>,
+    /// A key column had another name in an earlier schema, or its name was another column's.
+    pub keys_renamed: bool,
     /// Partitions entirely older than this are dropped by maintenance.
     pub retention: Option<Duration>,
     /// Compaction writes files of about this size.
@@ -196,6 +205,9 @@ pub struct Contract {
     pub min_snapshots: usize,
     /// Snapshots beyond the newest `max_snapshots` are expired even if younger than the retention.
     pub max_snapshots: usize,
+    /// Files only expired snapshots used are deleted once the last of those snapshots has not been
+    /// the current one for this long (`None`: as soon as the snapshots expire).
+    pub expired_file_retention: Option<Duration>,
     /// Inline auto-maintenance merges a size tier of a partition once it has this many files.
     pub compact_min_files: usize,
     /// Inline auto-maintenance rewrites a partition whole once the table holds data newer than the
@@ -249,6 +261,7 @@ impl Contract {
     const DEFAULT_SNAPSHOT_RETENTION: Duration = Duration::from_secs(3600);
     const DEFAULT_MIN_SNAPSHOTS: usize = 5;
     const DEFAULT_MAX_SNAPSHOTS: usize = 100;
+    const DEFAULT_EXPIRED_FILE_RETENTION: Duration = Duration::from_secs(3600);
     const DEFAULT_COMPACT_MIN_FILES: usize = 8;
     const DEFAULT_COMPACT_COLD_AFTER: Duration = Duration::from_secs(3600);
     const DEFAULT_HEAD_FORMAT: &str = "arrow";
@@ -259,12 +272,19 @@ impl Contract {
     /// Reads the contract from Iceberg table properties, with defaults for what isn't set.
     pub fn from_properties(properties: &HashMap<String, String>) -> Result<Self> {
         let p = Properties(properties);
+        let (key_ids, unknown_keys) = match p.get(property::KEY_FIELD_IDS).map(str::parse::<KeyIds>).transpose() {
+            Ok(ids) => (ids, None),
+            Err(e) => (None, Some(e.to_string())),
+        };
         Ok(Self {
             time_column: p.get(property::TIME_COLUMN).map(str::to_string),
             series_key: p.list(property::SERIES_KEY),
             chunk: p.get(property::CHUNK).map(str::parse).transpose()?,
             dedup: p.flag(property::DEDUP, false)?,
             ingest_time_column: p.get(property::INGEST_TIME_COLUMN).map(str::to_string),
+            key_ids,
+            unknown_keys,
+            keys_renamed: false,
             retention: p.duration(property::RETENTION)?,
             target_file_size: p.positive(property::TARGET_FILE_SIZE, Self::DEFAULT_TARGET_FILE_SIZE)?,
             row_group_rows: p.positive(property::ROW_GROUP_ROWS, Self::DEFAULT_ROW_GROUP_ROWS)?,
@@ -272,6 +292,8 @@ impl Contract {
             snapshot_retention: p.duration(property::SNAPSHOT_RETENTION)?.unwrap_or(Self::DEFAULT_SNAPSHOT_RETENTION),
             min_snapshots: p.number(property::MIN_SNAPSHOTS, Self::DEFAULT_MIN_SNAPSHOTS)?,
             max_snapshots: p.number(property::MAX_SNAPSHOTS, Self::DEFAULT_MAX_SNAPSHOTS)?,
+            expired_file_retention: p
+                .duration_or_off(property::EXPIRED_FILE_RETENTION, Self::DEFAULT_EXPIRED_FILE_RETENTION)?,
             compact_min_files: p.number(property::COMPACT_MIN_FILES, Self::DEFAULT_COMPACT_MIN_FILES)?,
             compact_cold_after: p.duration_or_off(property::COMPACT_COLD_AFTER, Self::DEFAULT_COMPACT_COLD_AFTER)?,
             read_dedup: p.flag(property::READ_DEDUP, p.flag(property::DEDUP, false)?)?,
@@ -305,6 +327,23 @@ impl Contract {
             float_encoding: p.choice(property::FLOAT_ENCODING, FloatEncoding::Dictionary)?,
             compression: Compression::parse(p.get(property::COMPRESSION_CODEC), p.get(property::COMPRESSION_LEVEL)),
         })
+    }
+
+    /// The contract in the `properties` of a table with `history`: its key columns under the names
+    /// they have now, whatever the properties call them.
+    pub fn of_table(properties: &HashMap<String, String>, history: &ColumnHistory) -> Result<Self> {
+        let contract = Self::from_properties(properties)?;
+        let no_key = contract.sort_columns().is_empty() && contract.key_ids.is_none();
+        if no_key || contract.unknown_keys.is_some() {
+            return Ok(contract);
+        }
+        Ok(history.resolve(&contract).unwrap_or_else(|why| Self { unknown_keys: Some(why), ..contract }))
+    }
+
+    /// Errors when Timelake can't tell which columns the key columns are, so must not write rows:
+    /// it could take readings of two series for duplicates. The error says what to do.
+    pub fn check_keys(&self) -> Result<()> {
+        self.unknown_keys.as_ref().map_or(Ok(()), |why| Err(FormatError::new(why.clone())))
     }
 
     /// Errors when this Timelake can't read the table correctly: its format is newer than

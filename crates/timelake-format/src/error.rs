@@ -7,7 +7,9 @@ use crate::FormatError;
 
 /// What to do about a commit whose outcome can't be told.
 pub const RETRY_UNKNOWN: &str = "Repeat an append with the same batch id; without one, look for its rows first. \
-                                 Repeat any other change as it is";
+                                 Repeat maintenance or a change of settings as it is. \
+                                 Before repeating a rollback, look at the current snapshot: if it went through, a \
+                                 second one takes out what others appended since";
 
 /// An error writing a table without the engine.
 #[derive(Debug, thiserror::Error)]
@@ -21,8 +23,8 @@ pub enum WriteError {
     Conflict(String),
     /// A commit whose outcome can't be told: its metadata may be in the table. Nothing it wrote
     /// was deleted. An append can be tried again with the same batch id, which is found as long as
-    /// its snapshot is kept; without one, the rows may then be there twice. Any other change can
-    /// just be made again.
+    /// its snapshot is kept; without one, the rows may then be there twice. Maintenance and changes
+    /// of settings can just be made again.
     #[error("commit outcome unknown: {0}. {retry}", retry = RETRY_UNKNOWN)]
     CommitUnknown(String),
     /// An object the table needs is missing.

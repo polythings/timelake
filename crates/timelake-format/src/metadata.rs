@@ -11,6 +11,7 @@ use serde_json::Value;
 
 use crate::error::{WriteError, WriteResult};
 use crate::iceberg::PartitionField;
+use crate::keys::{ColumnHistory, PastColumn, PastSchema};
 use crate::{Chunk, Contract, IcebergType, summary};
 
 pub use lakekit_iceberg::arrow::FIELD_ID_KEY;
@@ -19,10 +20,26 @@ fn corrupt(what: &str) -> WriteError {
     WriteError::Corrupt(format!("table metadata: {what}"))
 }
 
+fn id(value: &Value, key: &str) -> Option<i32> {
+    value.get(key)?.as_i64()?.try_into().ok()
+}
+
+fn past_schema(schema: &Value) -> WriteResult<PastSchema> {
+    let column = |f: &Value| {
+        let required = f.get("required").and_then(Value::as_bool).unwrap_or(false);
+        Some(PastColumn { id: id(f, "id")?, name: f.get("name")?.as_str()?.to_string(), required })
+    };
+    let columns = schema.get("fields").and_then(Value::as_array);
+    let columns = columns.and_then(|fields| fields.iter().map(column).collect()).ok_or_else(|| corrupt("a schema"))?;
+    Ok(PastSchema { id: id(schema, "schema-id").unwrap_or(0), columns })
+}
+
 /// What Timelake reads from table metadata, besides what lakekit reads.
 pub trait TimelakeMetadata {
-    /// The Timelake contract in the properties.
+    /// The Timelake contract in the properties, with the names the key columns have now.
     fn contract(&self) -> WriteResult<Contract>;
+    /// The columns, now and in earlier schemas.
+    fn column_history(&self) -> WriteResult<ColumnHistory>;
     /// Whether the current snapshot or one of its ancestors committed batch `batch_id`
     /// (`timelake.batch-id`).
     fn history_has_batch(&self, batch_id: &str) -> bool;
@@ -35,11 +52,41 @@ pub trait TimelakeMetadata {
     fn snapshot_list(&self) -> Vec<SnapshotRef>;
     /// The snapshots a branch or tag points at (`main` among them).
     fn referenced_snapshots(&self) -> HashSet<i64>;
+    /// Which snapshot became the current one when (ms since the epoch), oldest first.
+    fn snapshot_log(&self) -> Vec<(i64, i64)>;
 }
 
 impl TimelakeMetadata for Metadata {
     fn contract(&self) -> WriteResult<Contract> {
-        Ok(Contract::from_properties(&self.properties())?)
+        Ok(Contract::of_table(&self.properties(), &self.column_history()?)?)
+    }
+
+    fn column_history(&self) -> WriteResult<ColumnHistory> {
+        let current = past_schema(self.schema_json()?)?;
+        let list = |key: &str| self.as_json().get(key).and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+        let mut schemas = list("schemas").iter().map(past_schema).collect::<WriteResult<Vec<_>>>()?;
+        if schemas.is_empty() {
+            // Format v1 may have the current schema only.
+            schemas.push(current.clone());
+        }
+        let mut orders: Vec<&Value> = list("sort-orders").iter().collect();
+        orders.sort_by_key(|o| o.get("order-id").and_then(Value::as_i64));
+        let sources = |o: &Value| o.get("fields")?.as_array()?.iter().map(|f| id(f, "source-id")).collect();
+        // The first partition spec, as the first sort order: another engine may have added others.
+        let first = list("partition-specs").iter().min_by_key(|s| s.get("spec-id").and_then(Value::as_i64));
+        let partition = match first {
+            Some(spec) => spec.get("fields"),
+            // Format v1 may have the current one only.
+            None => Some(self.partition_spec_json()?.1),
+        };
+        let by_time = |f: &&Value| f.get("transform").and_then(Value::as_str).and_then(Chunk::from_transform).is_some();
+        let time = partition.and_then(Value::as_array).and_then(|fields| fields.iter().find(by_time));
+        Ok(ColumnHistory {
+            schemas,
+            current: current.id,
+            sort_orders: orders.into_iter().filter_map(sources).collect(),
+            partition_time: time.and_then(|f| id(f, "source-id")),
+        })
     }
 
     fn history_has_batch(&self, batch_id: &str) -> bool {
@@ -114,6 +161,12 @@ impl TimelakeMetadata for Metadata {
     fn referenced_snapshots(&self) -> HashSet<i64> {
         let Some(Value::Object(refs)) = self.as_json().get("refs") else { return HashSet::new() };
         refs.values().filter_map(|r| r.get("snapshot-id")?.as_i64()).collect()
+    }
+
+    fn snapshot_log(&self) -> Vec<(i64, i64)> {
+        let log = self.as_json().get("snapshot-log").and_then(Value::as_array);
+        let entry = |e: &Value| Some((e.get("snapshot-id")?.as_i64()?, e.get("timestamp-ms")?.as_i64()?));
+        log.map_or_default(|log| log.iter().filter_map(entry).collect())
     }
 }
 

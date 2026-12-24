@@ -18,6 +18,7 @@
 use std::fmt;
 use std::str::FromStr;
 
+use crate::keys::KeyIds;
 use crate::name::TableName;
 use crate::value::{
     AutoBool, Choice, Compression, CompressionError, FloatEncoding, ReadDedupStrategy, SeriesOrder, SettingValue,
@@ -118,6 +119,8 @@ pub enum Kind {
     Version,
     /// A rollup's aggregates, as JSON ([`crate::rollup::Aggregate`]).
     RollupAggregates,
+    /// The field ids of the key columns, as JSON ([`KeyIds`]).
+    KeyIds,
 }
 
 impl Kind {
@@ -148,6 +151,7 @@ impl Kind {
             Self::DurationOrOff => parse_duration_or_off(s).map(drop),
             Self::OneOf { check, .. } => check(s),
             Self::Version => parses::<FormatVersion>(s),
+            Self::KeyIds => parses::<KeyIds>(s),
         }
     }
 }
@@ -168,7 +172,7 @@ impl fmt::Display for Kind {
             Self::OneOf { names, .. } => return f.write_str(&names()),
             Self::HeadFormat => "codec name or none",
             Self::Version => "semantic version",
-            Self::RollupAggregates => "JSON",
+            Self::RollupAggregates | Self::KeyIds => "JSON",
         })
     }
 }
@@ -515,6 +519,18 @@ pub static SETTINGS: &[Setting] = &[
         description: "Snapshots kept at most: older ones expire even if younger than `snapshot-retention`.",
     },
     Setting {
+        name: "expired-file-retention",
+        kind: Kind::DurationOrOff,
+        default: DefaultValue::Value("1h"),
+        levels: &[Level::Table],
+        since: "0.8.0",
+        description: "How long files that only expired snapshots used are kept, counted from when the last of those \
+                      snapshots stopped being the current one. Set it above the longest query: one that started on \
+                      such a snapshot still reads its files. Files that have to wait stay for at least 10 minutes. \
+                      Measured with the writers' clocks, which must roughly agree. `off` deletes files as soon as \
+                      their snapshots expire.",
+    },
+    Setting {
         name: "head-format",
         kind: Kind::HeadFormat,
         default: DefaultValue::Value("arrow"),
@@ -629,6 +645,15 @@ pub static SETTINGS: &[Setting] = &[
         description: "On a rollup: its aggregates, each an output column, a function, and the column it reads.",
     },
     Setting {
+        name: "key-field-ids",
+        kind: Kind::KeyIds,
+        default: DefaultValue::Derived("taken from the table's first sort order if absent"),
+        levels: &[],
+        since: "0.8.0",
+        description: "The Iceberg field ids of the series key, the time column, and the insertion-time column. They stay \
+                      the same when another program renames a column.",
+    },
+    Setting {
         name: "format-version",
         kind: Kind::Version,
         default: DefaultValue::Derived("the current format for new tables; 0.1.0 if absent"),
@@ -695,6 +720,7 @@ mod tests {
             property::SNAPSHOT_RETENTION,
             property::MIN_SNAPSHOTS,
             property::MAX_SNAPSHOTS,
+            property::EXPIRED_FILE_RETENTION,
             property::COMPACT_MIN_FILES,
             property::COMPACT_COLD_AFTER,
             property::INGEST_TIME_COLUMN,
@@ -710,6 +736,7 @@ mod tests {
             property::HEAD_INLINE_BYTES,
             property::KEEP_SNAPSHOTS_UNTIL,
             property::FORMAT_VERSION,
+            property::KEY_FIELD_IDS,
             property::ROLLUPS,
             property::ROLLUP_ROUTING,
             property::ROLLUP_SOURCE,
@@ -722,7 +749,7 @@ mod tests {
         ] {
             assert_eq!(find(key).map(Setting::property).as_deref(), Some(key));
         }
-        assert_eq!(SETTINGS.len(), 35, "a new setting needs a property constant and an entry above");
+        assert_eq!(SETTINGS.len(), 37, "a new setting needs a property constant and an entry above");
     }
 
     /// A stated default is what the contract uses when the property is unset.

@@ -11,7 +11,7 @@
 //! for it (the engine writes it in the background); a failure there is ignored, as readers don't
 //! rely on it.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::hash::BuildHasher;
 use std::sync::Arc;
@@ -38,7 +38,7 @@ mod verify;
 mod versions;
 
 pub use verify::{Check, Doubt, NewVersion, Outcome, Put, Step, Verdict};
-pub use versions::{Newest, VersionId, is_table, newest_version, same_table};
+pub use versions::{Newest, VersionId, is_table, newest_version, same_table, table_uuid_in};
 
 /// Above this many manifests, an append merges the existing ones into one, keeping scan planning
 /// to a handful of reads no matter how many commits a table has seen.
@@ -416,8 +416,8 @@ pub(crate) async fn reload<H: Host>(host: &H, base: &TableState) -> WriteResult<
             return Ok(table);
         }
         // The table is hidden by a file that a dropped one left, or it isn't there any more.
-        let (there, outcome) = match find(host, base).await? {
-            Found::There(there, outcome) => (there, outcome),
+        let (there, outcome) = match find(host, base, true).await? {
+            Found::There { newest, outcome, .. } => (newest, outcome),
             Found::Gone(e) => return Err(e),
         };
         remove_leftovers(host, base, &outcome).await;
@@ -434,17 +434,25 @@ fn gave_up(base: &TableState) -> WriteError {
 /// What [`find`] found.
 pub(crate) enum Found {
     /// The table's newest version, and the files above it.
-    There(VersionId, Outcome),
+    There {
+        newest: VersionId,
+        outcome: Outcome,
+        /// Every version listed.
+        listed: BTreeSet<u64>,
+    },
     /// The table was dropped, or replaced, as this error says.
     Gone(WriteError),
 }
 
 /// Finds the newest version of the table `base` is a version of, where a file that a writer of a
-/// dropped table left hides it from a load. An error if it can't be told.
-pub(crate) async fn find<S: Store>(host: &S, base: &TableState) -> WriteResult<Found> {
-    let outcome = settle(host, base, Check::find(base.id())).await?;
+/// dropped table left hides it from a load. An error if it can't be told. `known`: the writer had
+/// `base` as a version of the table. One from a head may be of a dropped table even if its file is
+/// there: a writer with Timelake 0.7.0 goes on with such a table, and writes both.
+pub(crate) async fn find<S: Store>(host: &S, base: &TableState, known: bool) -> WriteResult<Found> {
+    let mut check = Check::find(base.id());
+    let outcome = settle(host, base, known, &mut check).await?;
     match (outcome.verdict, outcome.newest.clone()) {
-        (Verdict::Outdated, Some(newest)) => Ok(Found::There(newest, outcome)),
+        (Verdict::Outdated, Some(newest)) => Ok(Found::There { newest, outcome, listed: check.into_listed() }),
         (Verdict::Unknown(doubt), _) => {
             let what = "can't tell which version is the table's newest";
             Err(WriteError::Conflict(format!("{}: {what}: {doubt}", base.location)))
@@ -513,8 +521,8 @@ pub(crate) async fn publish<H: Host>(host: &H, base: &TableState, next: &TableSt
     let snapshot = next.metadata.current_snapshot_id().filter(|id| !base.metadata.has_snapshot(*id));
     let new = NewVersion { id: next.id(), snapshot: snapshot.map(|id| (id, base.metadata.next_sequence_number())) };
     let landed = put == Put::Landed;
-    let check = Check::new(base.id(), new, put);
-    let outcome = settle(host, base, check).await.map_err(|e| unknown(e.to_string()))?;
+    let mut check = Check::new(base.id(), new, put);
+    let outcome = settle(host, base, true, &mut check).await.map_err(|e| unknown(e.to_string()))?;
     let verdict = outcome.verdict;
     if landed && matches!(verdict, Verdict::Outdated | Verdict::Replaced | Verdict::Dropped) {
         // Beside the table, or hiding the one created in its place. Left there, it is only safe
@@ -538,15 +546,15 @@ pub(crate) async fn publish<H: Host>(host: &H, base: &TableState, next: &TableSt
 }
 
 /// Does what `check` asks for, until it is settled.
-async fn settle<S: Store>(host: &S, base: &TableState, mut check: Check) -> WriteResult<Outcome> {
+async fn settle<S: Store>(host: &S, base: &TableState, known: bool, check: &mut Check) -> WriteResult<Outcome> {
     let (prefix, id) = (metadata_prefix(&base.location), base.id());
     let base_uri = metadata_uri(&base.location, base.version);
     loop {
         match check.next() {
             Step::List => {
                 let (listed, before) = futures_util::future::join(host.list(&prefix), host.get(&base_uri)).await;
-                let unchanged = before.is_ok_and(|file| file.is_some_and(|file| id.is(&file) == Some(true)));
-                check.listed(listed?.into_iter().filter_map(|o| metadata_version(&o.uri)), unchanged);
+                let there = before.is_ok_and(|file| file.is_some_and(|file| id.is(&file) == Some(true)));
+                check.listed(listed?.into_iter().filter_map(|o| metadata_version(&o.uri)), known && there);
             }
             Step::Read(version) => {
                 check.read(host.get(&metadata_uri(&base.location, version)).await?.as_deref());

@@ -82,6 +82,8 @@ class Lake:
         Raises:
             FileExistsError: The table already exists.
             ValueError: The name, schema, chunk, retention or a property value is invalid.
+            RuntimeError: "commit outcome unknown": the table may have been created or not. Create it again:
+                ``FileExistsError`` means that it is there.
         """
 
     def table(self, name: str) -> Table:
@@ -210,7 +212,9 @@ class Table:
         """Changes table settings, such as ``{"read_dedup": "false"}``; ``None`` returns one to its default.
 
         Settings are named with or without the ``timelake.`` prefix, with dashes or underscores. Keys outside it
-        are Iceberg properties. The change is one commit of new metadata, with no new snapshot.
+        are Iceberg properties. The change is one commit of new metadata, with no new snapshot. ``time_column``,
+        ``series_key``, and ``ingest_time_column`` only take the names that the same columns have now, after another
+        program renamed them.
 
         Raises:
             ValueError: An unknown setting, a bad value, or one that is fixed when the table is created.
@@ -223,6 +227,10 @@ class Table:
 
         Raises:
             KeyError: The table has no snapshot with this id.
+            ConflictError: A concurrent commit could not be rebased.
+            RuntimeError: "commit outcome unknown": the rollback may have gone through or not. ``refresh()``, and look
+                at ``current_snapshot`` in ``info()`` before rolling back again: a second rollback also takes out what
+                others appended after the first one.
         """
 
     def refresh(self) -> None:

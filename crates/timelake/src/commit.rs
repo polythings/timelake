@@ -94,7 +94,7 @@ async fn commit_with(
             back_off(attempt).await;
             base = rebase(&base, newest.take()).await?;
         }
-        writable(&base)?;
+        rows_writable(&base)?;
         if is_duplicate(&base, change, props) {
             let snapshot_id = base.metadata().current_snapshot_id().unwrap_or_default();
             let info = CommitInfo {
@@ -142,10 +142,11 @@ pub(crate) async fn rebase(base: &Table, mut newest: Option<VersionId>) -> Resul
     let (lake, name) = (base.lake(), base.name());
     let mut table = match &newest {
         Some(newest) => lake.load_from(name, newest.version).await?,
-        None => base.refresh().await?,
+        None => lake.find_newest(name).await?,
     };
     for _ in 0..MAX_ATTEMPTS {
         if is_next(base, &table, newest.as_ref()).await? {
+            lake.remember(&table);
             return Ok(table);
         }
         if table.same_table(base) {
@@ -154,7 +155,7 @@ pub(crate) async fn rebase(base: &Table, mut newest: Option<VersionId>) -> Resul
         }
         // The table is hidden by a file that a dropped one left, or it isn't there any more.
         let (there, outcome) = match find(base).await? {
-            Found::There(there, outcome) => (there, outcome),
+            Found::There { newest, outcome, .. } => (newest, outcome),
             Found::Gone(e) => return Err(e),
         };
         remove_leftovers(base, &outcome).await;
@@ -220,6 +221,13 @@ pub(crate) async fn publish_retrying<T>(
 /// the newer format relies on.
 pub(crate) fn writable(table: &Table) -> Result<()> {
     table.contract().check_writable().map_err(|e| Error::invalid(format!("{}: {e}", table.name())))
+}
+
+/// Refuses to write rows, or to rewrite them, if [`writable`] does, or if Timelake can't tell which
+/// columns make two rows duplicates. The table's properties can still change: the way out.
+pub(crate) fn rows_writable(table: &Table) -> Result<()> {
+    writable(table)?;
+    table.contract().check_keys().map_err(|e| Error::invalid(format!("{}: {e}", table.name())))
 }
 
 /// Idempotency: an append whose batch id is already in the table's history (the current snapshot
