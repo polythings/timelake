@@ -1601,7 +1601,7 @@ async fn copies_in_two_partitions_are_found_once_the_name_of_the_time_moved() {
     let names = ["received", "device", "slot", "low", "high", "small", "time"];
     let written = RecordBatch::try_from_iter(names.into_iter().zip(columns)).unwrap();
     let day_5 = i32::try_from(T0 / DAY + 5).unwrap();
-    let table = append_mistagged(&reopen(&store).table("iot.r").await.unwrap(), Some(day_5), written).await;
+    let table = append_mistagged(&reopen(&store).table("iot.r").await.unwrap(), Some(day_5), written, "device").await;
     assert_eq!(table.contract().time_column.as_deref(), Some("received"));
 
     let days =
