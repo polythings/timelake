@@ -19,9 +19,9 @@ use timelake_format::commit::MAX_ATTEMPTS;
 use timelake_format::error::WriteResult;
 use timelake_format::layout::{expired_files_prefix, metadata_uri};
 use timelake_format::maintain::{
-    CompactionPlan, ExpiredFiles, FirstError, InUse, MAX_FAILED_LISTS, MAX_MERGE_INPUTS, MAX_PLANS, METADATA_READS,
-    Missing, PRUNED_AT_ONCE, PieceFile, PieceStep, Pieces, PlanFile, Pruning, RetentionPlan, RunLists, SnapshotTime,
-    compaction_plan as plan, due_lists, expired_snapshots, replaced_at, retention_plan, split_expired,
+    CompactionPlan, ExpiredFiles, FirstError, Footers, InUse, MAX_FAILED_LISTS, MAX_MERGE_INPUTS, MAX_PLANS,
+    METADATA_READS, Missing, PRUNED_AT_ONCE, PieceFile, PieceStep, Pieces, PlanFile, Pruning, RetentionPlan, RunLists,
+    SnapshotTime, compaction_plan as plan, due_lists, expired_snapshots, replaced_at, retention_plan, split_expired,
 };
 pub use timelake_format::maintain::{MaintainOptions, MaintainReport, MaintainSteps};
 use timelake_format::merge::{Merge, MergeOptions, Step};
@@ -598,10 +598,12 @@ pub(crate) async fn compaction_plan(table: &Table, opts: &MaintainOptions, read_
         })
         .collect();
     let now = chrono::Utc::now().timestamp_micros();
-    let mut checked = HashSet::new();
+    let mut footers = Footers::default();
+    let unlimited = MaintainOptions { max_bytes: None, ..opts.clone() };
     let CompactionPlan { groups, more_to_compact } = loop {
+        let all = || plan(table.contract(), &planned, &unlimited, now);
         let plan = plan(table.contract(), &planned, opts, now);
-        let new = if read_footers { plan.unchecked(&mut checked) } else { vec![] };
+        let new = if read_footers { footers.to_read(&plan, all) } else { vec![] };
         let mut changed = false;
         // The futures are created up front so the returned future stays `Send`.
         let checks: Vec<_> = new.iter().map(|&i| open(table, &columns, &files[i].data_file)).collect();

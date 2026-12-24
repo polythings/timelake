@@ -318,9 +318,32 @@ pub struct CompactionPlan {
 }
 
 impl CompactionPlan {
-    /// The planned files that aren't in `checked` yet, which then has them.
-    pub fn unchecked(&self, checked: &mut HashSet<usize>) -> Vec<usize> {
-        self.groups.iter().flat_map(|g| &g.files).copied().filter(|&i| checked.insert(i)).collect()
+    fn files(&self) -> impl Iterator<Item = usize> {
+        self.groups.iter().flat_map(|g| &g.files).copied()
+    }
+}
+
+/// Which footers a plan needs. They can show that a file is in the order of the key, or that its columns don't match,
+/// and then the next plan has others.
+#[derive(Debug, Default)]
+pub struct Footers {
+    read: HashSet<usize>,
+    rounds: u32,
+}
+
+impl Footers {
+    /// The files whose footers to read before `plan` can be trusted: none if they all were. `all` makes the plan without
+    /// a limit. A run with one ([`MaintainOptions::max_bytes`]) reads those of its plan first, then of 2 groups, 4, 8, and
+    /// so on. Otherwise, a table with a sorted file in each of many partitions would be planned anew, and wait for a
+    /// footer, for each of them.
+    pub fn to_read(&mut self, plan: &CompactionPlan, all: impl FnOnce() -> CompactionPlan) -> Vec<usize> {
+        if plan.files().all(|i| self.read.contains(&i)) {
+            return vec![];
+        }
+        let mut ahead = if self.rounds == 0 { CompactionPlan::default() } else { all() };
+        ahead.groups.truncate(1_usize.checked_shl(self.rounds).unwrap_or(usize::MAX));
+        self.rounds += 1;
+        plan.files().chain(ahead.files()).filter(|&i| self.read.insert(i)).collect()
     }
 }
 
@@ -1018,6 +1041,32 @@ mod tests {
             f.sorted = false;
         }
         assert_eq!(compaction_plan(&c, &files, &MaintainOptions::default(), 0), CompactionPlan::default());
+    }
+
+    /// A run with a limit reads the footers of many files that turn out to be in order in a few rounds, and not many more
+    /// than it needs if the files have to be merged.
+    #[test]
+    fn a_run_with_a_limit_reads_footers_ahead() {
+        let c = contract(&[]);
+        let limited = MaintainOptions { max_bytes: Some(MB), ..MaintainOptions::default() };
+        let paths: Vec<String> = (0..1000).map(|i| format!("f{i:03}")).collect();
+        for (sorted_until, rounds, read) in [(1000, 11, 1000), (100, 8, 128), (0, 1, 1)] {
+            let of = |(path, i)| PlanFile { path, sorted: false, ..file("", i, MB, i64::from(i)) };
+            let mut files: Vec<PlanFile<'_>> = paths.iter().map(String::as_str).zip(0..).map(of).collect();
+            let mut footers = Footers::default();
+            let mut asked = vec![];
+            let plan = loop {
+                let plan = compaction_plan(&c, &files, &limited, 0);
+                let new = footers.to_read(&plan, || compaction_plan(&c, &files, &MaintainOptions::default(), 0));
+                if new.is_empty() {
+                    break plan;
+                }
+                asked.push(new.len());
+                new.iter().filter(|&&i| i < sorted_until).for_each(|&i| files[i].sorted = true);
+            };
+            assert_eq!(groups(&plan), if sorted_until < 1000 { vec![vec![sorted_until]] } else { vec![] });
+            assert!(asked.len() <= rounds && asked.iter().sum::<usize>() <= read, "{sorted_until}: {asked:?}");
+        }
     }
 
     /// Of a commit with more files than a merge takes, those are merged that gain something, wherever they are: the first

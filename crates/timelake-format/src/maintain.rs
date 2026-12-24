@@ -375,10 +375,12 @@ async fn plan_compaction<H: Host>(
         .map(|e| PlanFile { sorted: opts.takes_for_sorted(contract, e.file.sort_order_id), ..plan_file(e, time_id) })
         .collect();
     let now_micros = host.now_ms().saturating_mul(1000);
-    let mut checked = HashSet::new();
+    let mut footers = Footers::default();
+    let unlimited = MaintainOptions { max_bytes: None, ..opts.clone() };
     loop {
         let plan = compaction_plan(contract, &planned, opts, now_micros);
-        let new = if read_footers { plan.unchecked(&mut checked) } else { vec![] };
+        let all = || compaction_plan(contract, &planned, &unlimited, now_micros);
+        let new = if read_footers { footers.to_read(&plan, all) } else { vec![] };
         let mut changed = false;
         for part in new.chunks(FOOTERS_AT_ONCE) {
             let read = part.iter().map(|&i| async move { input_footer(host, table, &files[i]).await });
