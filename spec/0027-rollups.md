@@ -120,8 +120,11 @@ one recomputes the same buckets.
     where partitions were dropped, or, if each bucket still has its partition, a time before all others. So nothing has to
     look again. It does so before retention drops anything, also if the run refreshes no rollup: after a longer retention
     was set, the oldest partition can be one from before those that are gone, and its record alone would hide them. If a
-    rollup can't be read then, the partitions stay until the next run, and the run ends with an error that says so. The
-    TypeScript writer doesn't look. Its drops begin no record on a table with rollups, and the next engine run finds them.
+    rollup can't be read then, the partitions stay until the next run, and the run ends with an error that says so.
+  - The look goes by the newest version, whichever one the run began with: an older one doesn't show what was dropped
+    since. If a partition goes before the record is committed, the run looks again, up to four times.
+  - The TypeScript writer doesn't look. Its drops begin no record on a table with rollups, and the next engine run finds
+    them.
   - The record ends where the rollups' rows do, not where the next partition begins: after the partition of the newest
     bucket that has none, or after that bucket if it is wider. What follows may be an outage, and its readings may still
     come. A drop ended after the start of each rollup's newest such bucket, and not after the end of one that had all rows,
