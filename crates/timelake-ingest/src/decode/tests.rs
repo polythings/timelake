@@ -2,14 +2,15 @@ use std::io::Write as _;
 use std::sync::Arc;
 
 use timelake::arrow::array::{
-    Array, ArrayRef, AsArray, Int32Array, Int64Array, StringArray, UnionArray, new_null_array,
+    Array, ArrayRef, AsArray, DictionaryArray, Int32Array, Int64Array, StringArray, StructArray, UnionArray,
+    new_null_array,
 };
 use timelake::arrow::compute::cast;
 use timelake::arrow::datatypes::{
     DataType, Field, Float64Type, Int32Type, Int64Type, Schema, TimestampMicrosecondType, UnionFields,
 };
 use timelake::arrow::ipc::reader::StreamReader;
-use timelake::arrow::ipc::writer::{IpcWriteOptions, StreamWriter};
+use timelake::arrow::ipc::writer::{DictionaryHandling, IpcWriteOptions, StreamWriter};
 use timelake::arrow::ipc::{CompressionType, root_as_message};
 use timelake::arrow::util::pretty::pretty_format_batches;
 
@@ -460,6 +461,37 @@ fn stream(compression: Option<CompressionType>) -> Vec<u8> {
     let mut writer = StreamWriter::try_new_with_options(vec![], &batch.schema(), options).unwrap();
     writer.write(&batch).unwrap();
     writer.into_inner().unwrap()
+}
+
+/// A stream of a dictionary that grows: each batch has one more value, and sends only that.
+fn growing(value: impl Fn(Vec<String>) -> ArrayRef) -> Vec<u8> {
+    let options = IpcWriteOptions::default().with_dictionary_handling(DictionaryHandling::Delta);
+    let batch = |last: i32| {
+        let values = value((0..=last).map(|i| format!("device-{i}")).collect());
+        let device = DictionaryArray::new(Int32Array::from(vec![0, last]), values);
+        RecordBatch::try_from_iter([("device", Arc::new(device) as ArrayRef)]).unwrap()
+    };
+    let mut writer = StreamWriter::try_new_with_options(vec![], &batch(0).schema(), options).unwrap();
+    (0..3).for_each(|last| writer.write(&batch(last)).unwrap());
+    writer.into_inner().unwrap()
+}
+
+/// Each batch keeps the dictionary as it was, so all of them count.
+#[test]
+fn a_growing_dictionary_is_read_and_counted() {
+    let d = decoder("schema: 'device:string'");
+    let texts = |values: Vec<String>| Arc::new(StringArray::from(values)) as ArrayRef;
+    let out = decode(&d, &Payload::ArrowIpc(growing(texts).into()));
+    let devices = out.rows.iter().flat_map(|b| b.column(0).as_string::<i32>().iter().flatten());
+    assert_eq!(devices.collect::<Vec<_>>(), ["device-0", "device-0", "device-0", "device-1", "device-0", "device-2"]);
+
+    let stream = growing(|values| texts([vec!["x".repeat(1_000_000)], values].concat()));
+    assert!(ipc::read(&stream, &mut Budget::new(3_001_000)).is_ok());
+    assert!(ipc::read(&stream, &mut Budget::new(3_000_000)).unwrap_err().contains("limits.max_held_bytes"));
+
+    let structs = |values| Arc::new(StructArray::try_from(vec![("name", texts(values))]).unwrap()) as ArrayRef;
+    let out = decode(&d, &Payload::ArrowIpc(growing(structs).into()));
+    assert!(out.rejected[0].reason.contains("send the whole dictionary again"), "{:?}", out.rejected);
 }
 
 /// The stream with `new` in place of the last `old` in it.
