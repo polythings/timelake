@@ -322,6 +322,12 @@ fn line_protocol_becomes_rows() {
     assert_eq!(rows(&decode(&named, &line)), 0, "there is no column for the time");
     let named = decoder("schema: 'time:timestamptz, measurement:string, value:double'");
     assert_eq!(decode(&named, &line).rows[0].column(1).as_string::<i32>().value(0), "weather");
+    // A tag of that name is one like the others: a second value, or without a column.
+    let line = Payload::LineProtocol { lines: "weather,measurement=x value=1".into(), unit: EpochUnit::Nanos };
+    for (decoder, why) in [(&named, "\"measurement\" has two values"), (&d, "\"measurement\" has no column")] {
+        let reason = &decode(decoder, &line).rejected[0].reason;
+        assert!(reason.contains(why), "{reason}");
+    }
 }
 
 /// Records found at fault later are taken from the payload again, whatever form it has.

@@ -139,6 +139,14 @@ pub struct HttpConfig {
     /// after which many clients give up). It should be longer than `buffer.max_age`.
     #[serde(default = "default_ack_timeout", deserialize_with = "duration")]
     pub ack_timeout: Duration,
+    /// How long a client may take to send the headers of a request, and then its body (default 30 s).
+    /// A connection without a request is closed after the same time.
+    #[serde(default = "default_read_timeout", deserialize_with = "duration")]
+    pub read_timeout: Duration,
+    /// How many connections may be open (default 512). Each takes a file handle, of which the process
+    /// needs some for its storage. Further ones wait until one is closed.
+    #[serde(default = "default_max_connections")]
+    pub max_connections: usize,
     /// How its records are read.
     #[serde(default)]
     pub decode: DecodeConfig,
@@ -160,6 +168,14 @@ fn default_ack_timeout() -> Duration {
     Duration::from_secs(25)
 }
 
+fn default_read_timeout() -> Duration {
+    Duration::from_secs(30)
+}
+
+fn default_max_connections() -> usize {
+    512
+}
+
 impl HttpConfig {
     fn validate(&self) -> Result<()> {
         let invalid = |why: &str| Err(Error::config(format!("input {:?}: {why}", self.name)));
@@ -174,6 +190,12 @@ impl HttpConfig {
         }
         if self.path == LINE_PROTOCOL_PATH {
             return invalid("path: line protocol is written there");
+        }
+        if self.read_timeout.is_zero() {
+            return invalid("read_timeout: must be at least 1s");
+        }
+        if self.max_connections == 0 {
+            return invalid("max_connections: must be at least 1");
         }
         Ok(())
     }
@@ -736,6 +758,8 @@ limits: {max_held_bytes: 134217728}
             (", token: ''", "token"),
             (", path: ingest", "path"),
             (", path: /api/v2/write", "path"),
+            (", read_timeout: 0s", "read_timeout"),
+            (", max_connections: 0", "max_connections"),
         ] {
             let error = http(more).unwrap_err().to_string();
             assert!(error.contains(named) && error.contains("web"), "{more}: {error}");

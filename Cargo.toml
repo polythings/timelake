@@ -54,6 +54,8 @@ tempfile = "3"
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
 base64 = "0.22"
 flate2 = "1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["http1", "server-graceful", "service", "tokio"] }
 subtle = "2"
 zstd = "0.14"
 tracing = "0.1"

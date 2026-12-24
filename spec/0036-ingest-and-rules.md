@@ -108,7 +108,9 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
 - **HTTP** (`http.rs`, feature `http`): a request costs its token check first, then room in the pipeline, its body,
   decompression, and decoding, each only if the one before passed (#54). It is answered after the commit, or with 503
   before the client's own timeout; an `Idempotency-Key` makes the retry safe. It listens on localhost unless told
-  otherwise, and beyond that needs a token or `allow_anonymous`.
+  otherwise, and beyond that needs a token or `allow_anonymous`. Connections have a limit in number, and in how long
+  they may take for a request: a gateway that lost its network would otherwise keep one open for good, and each takes a
+  file handle that the pipeline may need for its storage.
 - **The place for the hot tier** ([spec 14](0014-hot-tier.md)) is between the buffer and the commit: a write-ahead log
   there would acknowledge batches earlier.
 

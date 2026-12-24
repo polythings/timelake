@@ -139,7 +139,7 @@ use timelake_ingest::{HttpServer, config::InputConfig};
 let InputConfig::Http(http) = config.inputs[0].clone() else { unreachable!() };
 let pipeline = Pipeline::open(config).await?;
 let server = HttpServer::bind(&pipeline, http).await?;
-server.serve(shutdown_signal()).await?;
+server.serve(shutdown_signal()).await;
 ```
 
 ```bash
@@ -161,6 +161,8 @@ curl http://127.0.0.1:8080/ingest --data-binary @readings.ndjson \
 | `allow_anonymous` | false | Listen on such an address without a token, for example behind a proxy that checks requests |
 | `max_body` | 32 MiB | The largest body, after decompression |
 | `ack_timeout` | 25 s | How long a request waits for the commit. Keep it above `buffer.max_age`, and below the client’s own timeout |
+| `read_timeout` | 30 s | How long a client may take to send the headers of a request, and then its body. A connection without a request is closed after the same time |
+| `max_connections` | 512 | How many connections may be open. Further ones wait until one is closed. Each takes a file handle, so a higher number may need a higher `ulimit -n` |
 
 There is no TLS: put a proxy in front of an input that is reached over a network you don’t trust, or the token can be read on the way.
 
@@ -170,7 +172,7 @@ The content type says how the body is read: `application/json`, `application/x-n
 |---|---|---|
 | 200 | Committed. Rejected records are counted, and the first 20 reasons listed | No |
 | 422 | Every record was rejected; they are in the dead-letter table | No |
-| 400, 401, 403, 408, 415 | The request can’t be read, isn’t allowed, or took over 30 s to arrive | After correcting it |
+| 400, 401, 403, 408, 415 | The request can’t be read, isn’t allowed, or took longer than `read_timeout` | After correcting it |
 | 413 | The body is over `max_body` or `limits.max_held_bytes` | In smaller parts |
 | 429 | The pipeline is full. Nothing was kept | Yes, later |
 | 503 | Not committed within `ack_timeout`, or the pipeline is stopping. The batch may still be committed | Yes, with the same key |
@@ -181,9 +183,11 @@ Without a `token`, requests from web pages (those with an `Origin` header) are r
 
 ### InfluxDB line protocol
 
-Clients that write to InfluxDB, such as Telegraf, can write to an HTTP input at `/api/v2/write`. It takes `?precision=ns` (the default), `us`, `ms`, or `s`, and `Authorization: Token …`; `org` and `bucket` are ignored. It answers 204, or 400 if any line was rejected.
+Clients that write to InfluxDB, such as Telegraf, can write to an HTTP input at `/api/v2/write`. It takes `?precision=ns` (the default), `us`, `ms`, or `s`, and `Authorization: Token …`; `org` and `bucket` are ignored. It answers 204, or 400 if any line was rejected. The other lines are written then, and the answer lists the first 20 reasons.
 
 Each tag and field goes to the column of its name, and the time to the column `time` (`rename` changes that). The measurement goes to the column `measurement` if the table has one, and is left out otherwise. A line without a time gets the time it arrived.
+
+A line is rejected if it has two values for a column, such as a tag and a field of the same name, or a tag called `time`. A text can have newlines in it, so one without its end quote takes the lines after it with it, and they are rejected as one.
 
 **Set the client’s timeout above `buffer.max_age`.** An answer comes after the commit, 10 s later by default, and Telegraf gives up after 5 s unless its `timeout` says otherwise. It then sends the lines again. These clients give no batch id, so the lines are also written again, and only a table with `dedup` on returns them once ([above](#where-the-guarantee-ends)).
 

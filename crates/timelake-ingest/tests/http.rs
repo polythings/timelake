@@ -3,7 +3,8 @@
 #![expect(clippy::unwrap_used, reason = "test code")]
 
 use std::collections::HashMap;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
+use std::net::TcpStream;
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -22,7 +23,7 @@ struct Service {
     url: String,
     client: reqwest::Client,
     stop: Option<oneshot::Sender<()>>,
-    server: JoinHandle<std::io::Result<()>>,
+    server: JoinHandle<()>,
 }
 
 impl Service {
@@ -98,6 +99,41 @@ async fn influxdb_clients_can_write() {
     assert_eq!(s.count(sql).await, 2);
     assert_eq!(answer(write("weather value=", "secret")).await.0, 400);
     assert_eq!(answer(write(lines, "guess")).await.0, 401);
+    // The token comes first, and hours are a unit of older versions only.
+    let hours = || s.post("/api/v2/write?precision=h", "text/plain", lines);
+    assert_eq!(answer(hours()).await.0, 401);
+    let (status, body) = answer(hours().bearer_auth("secret")).await;
+    assert!(status == 400 && body["error"].as_str().unwrap().contains("precision"), "{status} {body}");
+}
+
+/// Each row that a client was told is written has to be there, whatever is in the lines around it.
+#[tokio::test]
+async fn no_line_takes_another_one_with_it() {
+    let s = Service::start("", FAST).await;
+    let write = |lines: &'static str| answer(s.post("/api/v2/write?precision=s", "text/plain", lines));
+    let good = r#"m,device=a value=1 1
+# the 5" pipe
+m,device=b value=1 1
+  # from C:\data\
+ m,device=5" value=1 1
+#
+m,device=c value=1 1"#;
+    assert_eq!(write(good).await, (204, Value::Null));
+    assert_eq!(s.count("SELECT count(*) FROM iot.r").await, 4);
+
+    // Which of two values is meant, nobody can say, so the client hears of the line.
+    for (line, why) in [
+        ("m,device=a device=\"b\",value=1 1\nm,device=d value=1 1", "\"device\" has two values"),
+        ("m,device=a,time=5 value=1 1\nm,device=e value=1 1", "\"time\" has two values"),
+    ] {
+        let (status, body) = write(line).await;
+        assert_eq!((status, &body["rows"], &body["rejected"]), (400, &json!(1), &json!(1)), "{body}");
+        let rejection = &body["rejections"][0];
+        assert!(rejection["record"] == 0 && rejection["reason"].as_str().unwrap().contains(why), "{body}");
+    }
+    let (status, body) = write("m device=\"f,value=1 1\nm,device=g value=1 1").await;
+    let reason = body["rejections"][0]["reason"].as_str().unwrap();
+    assert!(status == 400 && body["rows"] == 0 && reason.contains("quote"), "{body}");
 }
 
 /// A request without the token is refused before anything is spent on it.
@@ -212,5 +248,64 @@ async fn stopping_answers_the_requests_it_has() {
     s.stop.take().unwrap().send(()).unwrap();
     s.pipeline.close(Duration::from_secs(60)).await.unwrap();
     assert_eq!(waiting.await.unwrap().0, 200);
-    s.server.await.unwrap().unwrap();
+    s.server.await.unwrap();
+}
+
+/// Far longer than what is waited for takes.
+const SOON: Duration = Duration::from_secs(20);
+
+impl Service {
+    /// A connection on which `start` was sent.
+    fn connect(&self, start: &str) -> TcpStream {
+        let mut connection = TcpStream::connect(self.url.strip_prefix("http://").unwrap()).unwrap();
+        connection.set_read_timeout(Some(SOON)).unwrap();
+        connection.write_all(start.as_bytes()).unwrap();
+        connection
+    }
+}
+
+/// What comes on a connection until the server closes it.
+async fn rest(mut connection: TcpStream) -> String {
+    let read = move || {
+        let mut text = String::new();
+        connection.read_to_string(&mut text).map(|_| text)
+    };
+    tokio::task::spawn_blocking(read).await.unwrap().expect("the connection stays open")
+}
+
+/// A gateway that lost its network leaves such connections, and anyone can open them without a token.
+#[tokio::test]
+async fn a_connection_that_sends_no_request_is_closed() {
+    let s = Service::start(", token: secret, read_timeout: 1s", FAST).await;
+    let half = "POST /ingest HTTP/1.1\r\nHost: x\r\nAuthor";
+    let (nothing, half) = tokio::join!(rest(s.connect("")), rest(s.connect(half)));
+    assert!(!nothing.contains("200") && !half.contains("200"), "{nothing}{half}");
+    // The body has a limit of its own.
+    let headers = "POST /ingest HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer secret\r\nContent-Length: 9\r\n\r\n{";
+    let late = rest(s.connect(headers)).await;
+    assert!(late.starts_with("HTTP/1.1 408"), "{late}");
+    assert_eq!((s.pipeline.stats().batches, s.pipeline.stats().held_batches), (0, 0));
+}
+
+#[tokio::test]
+async fn a_connection_too_many_waits_for_another_to_end() {
+    let s = Service::start(", max_connections: 1, read_timeout: 1h", FAST).await;
+    let first = s.connect("POST /ingest HTTP/1.1\r\n");
+    let waiting = tokio::spawn(answer(s.post("/ingest", "application/json", RECORD)));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!waiting.is_finished() && s.pipeline.stats().batches == 0);
+    drop(first);
+    assert_eq!(tokio::time::timeout(SOON, waiting).await.unwrap().unwrap().0, 200);
+}
+
+/// Neither keeps the program from ending.
+#[tokio::test]
+async fn stopping_does_not_wait_for_a_request_that_never_comes() {
+    let mut s = Service::start(", read_timeout: 1s", FAST).await;
+    let open = [s.connect(""), s.connect("POST /ingest HTTP/1.1\r\n")];
+    // They are accepted in turn, so both are by the time this one is answered.
+    assert_eq!(answer(s.post("/ingest", "application/json", RECORD)).await.0, 200);
+    s.stop.take().unwrap().send(()).unwrap();
+    tokio::time::timeout(SOON, s.server).await.expect("the server doesn't stop").unwrap();
+    drop(open);
 }

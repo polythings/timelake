@@ -15,7 +15,7 @@ publish = false
 [features]
 default = ["http"]
 # The HTTP input.
-http = ["dep:axum", "dep:flate2", "dep:subtle", "dep:zstd"]
+http = ["dep:axum", "dep:flate2", "dep:hyper", "dep:hyper-util", "dep:subtle", "dep:zstd"]
 
 [dependencies]
 timelake.workspace = true
@@ -29,6 +29,8 @@ chrono.workspace = true
 flate2 = { workspace = true, optional = true }
 flatbuffers.workspace = true
 futures.workspace = true
+hyper = { workspace = true, optional = true }
+hyper-util = { workspace = true, optional = true }
 lz4_flex.workspace = true
 rand.workspace = true
 serde.workspace = true

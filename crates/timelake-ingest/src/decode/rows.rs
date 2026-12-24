@@ -24,7 +24,7 @@ use timelake::arrow::datatypes::{
 };
 use timelake::arrow::error::ArrowError;
 
-use super::line_protocol::{self, MEASUREMENT};
+use super::line_protocol;
 use super::number::scaled;
 use crate::config::{EpochUnit, UnknownFields};
 use crate::memory::row_width;
@@ -191,12 +191,11 @@ impl Layout {
     /// The same for a line of line protocol. `now` (µs) is the time of a line without one.
     pub(crate) fn line<'a>(&self, line: &'a [u8], unit: EpochUnit, now: i64) -> Result<Vec<Value<'a>>, String> {
         let mut fields = Fields::new(self);
-        line_protocol::fields(line, unit, now, |name, value| {
-            // Every line has a measurement, and few tables a column for it.
-            if name != MEASUREMENT || self.fields.contains_key(MEASUREMENT) {
-                fields.set(&name, || Ok(value));
-            }
-        })?;
+        let measurement = line_protocol::fields(line, unit, now, |name, value| fields.set(&name, || Ok(value)))?;
+        // Every line has one, and few tables a column for it.
+        if self.fields.contains_key("measurement") {
+            fields.set("measurement", || Ok(Value::Text(measurement)));
+        }
         fields.finish()
     }
 

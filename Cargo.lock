@@ -4543,6 +4543,8 @@ dependencies = [
  "flatbuffers",
  "flate2",
  "futures",
+ "hyper",
+ "hyper-util",
  "lz4_flex",
  "peak_alloc",
  "rand 0.10.5",

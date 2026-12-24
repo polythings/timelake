@@ -9,61 +9,79 @@ use std::borrow::Cow;
 use super::rows::{Value, quoted};
 use crate::config::EpochUnit;
 
-/// The field that holds the measurement.
-pub(super) const MEASUREMENT: &str = "measurement";
-
 /// The lines of `body` with their numbers, without empty ones and comments. A line ends at a
-/// newline outside a quoted field value.
+/// newline outside a quoted field value, a comment at any.
 pub(super) fn lines(body: &[u8]) -> impl Iterator<Item = (usize, &[u8])> {
-    let (mut at, mut number) = (0, 0);
+    let (mut rest, mut number) = (body, 0);
+    let newlines = |text: &[u8]| text.iter().filter(|b| **b == b'\n').count();
     std::iter::from_fn(move || {
-        while at < body.len() {
-            let (start, first) = (at, number);
-            let end = line_end(&body[start..]).map_or(body.len(), |n| start + n);
-            number += body[start..end].split(|b| *b == b'\n').count();
-            at = end + 1;
-            let line = body[start..end].trim_ascii();
-            if !line.is_empty() && !line.starts_with(b"#") {
-                return Some((first, line));
+        loop {
+            // Also the newline of the line before.
+            let blank = rest.len() - rest.trim_ascii_start().len();
+            number += newlines(&rest[..blank]);
+            rest = &rest[blank..];
+            let end = match rest.first()? {
+                b'#' => newline(rest),
+                _ => line_end(rest),
+            };
+            let (first, line) = (number, &rest[..end]);
+            number += newlines(line);
+            rest = &rest[end..];
+            if !line.starts_with(b"#") {
+                return Some((first, line.trim_ascii_end()));
             }
         }
-        None
     })
 }
 
-/// Where the first line of `rest` ends. Quotes only mean something in the fields, after the first
-/// space that isn't escaped; a tag may hold one as it is.
-fn line_end(rest: &[u8]) -> Option<usize> {
-    let (mut escaped, mut quoted, mut in_fields) = (false, false, false);
-    for (i, b) in rest.iter().enumerate() {
-        match b {
-            _ if escaped => escaped = false,
-            b'\\' => escaped = true,
-            b'"' if in_fields => quoted = !quoted,
-            b' ' => in_fields = true,
-            b'\n' if !quoted => return Some(i),
-            _ => {}
-        }
-    }
-    None
+/// Where the first newline of `text` is, or its end.
+fn newline(text: &[u8]) -> usize {
+    text.iter().position(|b| *b == b'\n').unwrap_or(text.len())
 }
 
-/// Calls `each` with the fields of one line, as they are read: a line can have millions. `now` (µs)
-/// is the time of a line without one.
+/// Where the first line of `rest` ends. Only a text among the fields can have a newline. Quotes mean
+/// nothing before the fields: a tag may hold one as it is.
+fn line_end(rest: &[u8]) -> usize {
+    let first = newline(rest);
+    let mut escaped = false;
+    let space = rest[..first].iter().position(|b| {
+        let ends = *b == b' ' && !escaped;
+        escaped = *b == b'\\' && !escaped;
+        ends
+    });
+    let Some(fields) = space else { return first };
+    let (mut escaped, mut quoted, mut begun) = (false, false, false);
+    for (i, b) in rest.iter().enumerate().skip(fields) {
+        match b {
+            b'\n' if !quoted => return i,
+            _ if escaped => escaped = false,
+            b'\\' => escaped = true,
+            b'"' => quoted = !quoted,
+            // The time follows, if anything.
+            b' ' if begun && !quoted => return i + newline(&rest[i..]),
+            _ => {}
+        }
+        begun |= !matches!(b, b' ' | b'\t');
+    }
+    rest.len()
+}
+
+/// Calls `each` with the tags, the fields, and the time of one line, as they are read: a line can have
+/// millions. Returns the measurement. `now` (µs) is the time of a line without one.
 pub(super) fn fields<'a>(
     line: &'a [u8],
     unit: EpochUnit,
     now: i64,
     mut each: impl FnMut(Cow<'a, str>, Value<'a>),
-) -> Result<(), String> {
+) -> Result<Cow<'a, str>, String> {
     let line = std::str::from_utf8(line).map_err(|_| "not UTF-8 text")?;
     let (series, rest) = split(line, ' ', false).ok_or("not line protocol: it has no fields")?;
-    let (fields, time) = split(rest.trim_start(), ' ', true).unwrap_or((rest.trim_start(), ""));
+    let rest = rest.trim_start_matches([' ', '\t']);
+    let (fields, time) = split(rest, ' ', true).unwrap_or((rest, ""));
     let (measurement, tags) = split(series, ',', false).unwrap_or((series, ""));
     if measurement.is_empty() {
         return Err("not line protocol: it has no measurement".into());
     }
-    each(MEASUREMENT.into(), Value::Text(unescape(measurement)));
     for tag in pieces(tags, false) {
         let (key, value) = pair(tag)?;
         each(key, Value::Text(unescape(value)));
@@ -73,7 +91,7 @@ pub(super) fn fields<'a>(
     }
     for field in pieces(fields, true) {
         let (key, value) = pair(field)?;
-        each(key, typed(value).ok_or_else(|| format!("not line protocol: bad field value {:?}", quoted(value)))?);
+        each(key, typed(value).ok_or_else(|| bad_value(value))?);
     }
     let time = match time.trim() {
         "" => Value::Time(now.to_string().into(), EpochUnit::Micros),
@@ -81,7 +99,16 @@ pub(super) fn fields<'a>(
         t => return Err(format!("not line protocol: bad time {:?}", quoted(t))),
     };
     each("time".into(), time);
-    Ok(())
+    Ok(unescape(measurement))
+}
+
+fn bad_value(value: &str) -> String {
+    let why = format!("not line protocol: bad field value {:?}", quoted(value));
+    if !value.contains('"') {
+        return why;
+    }
+    // Such a text can have taken all lines after it.
+    format!("{why}: the quote at the end of a text is missing, or one inside has no backslash")
 }
 
 /// `text` at the first `separator` that isn't escaped, nor in quotes if `quotes` mean something.
@@ -180,11 +207,16 @@ fn without_escapes(text: &str, escapes: impl Fn(char) -> bool) -> String {
 
 #[cfg(test)]
 mod tests {
+    use rand::rngs::StdRng;
+    use rand::seq::IndexedRandom;
+    use rand::{RngExt, SeedableRng};
+
     use super::*;
 
     fn read(line: &str) -> Result<Vec<(String, String)>, String> {
         let mut read = vec![];
-        fields(line.as_bytes(), EpochUnit::Nanos, 5, |k, v| read.push((k.into_owned(), format!("{v:?}"))))?;
+        let measurement = fields(line.as_bytes(), EpochUnit::Nanos, 5, |k, v| read.push((k.into(), format!("{v:?}"))))?;
+        read.push(("measurement".into(), measurement.into()));
         Ok(read)
     }
 
@@ -192,7 +224,6 @@ mod tests {
     fn reads_tags_fields_and_time() {
         let line = r#"my\ room,site=a\,b,k\=ey=c\x t=1.5,n=3i,u=4u,ok=t,s="say \"a, b=c\" \\ d" 1767225600000000001"#;
         let expected = [
-            ("measurement", r#"Text("my room")"#),
             ("site", r#"Text("a,b")"#),
             ("k=ey", r#"Text("c\\x")"#),
             ("t", r#"Number("1.5")"#),
@@ -201,9 +232,10 @@ mod tests {
             ("ok", "Bool(true)"),
             ("s", r#"Text("say \"a, b=c\" \\ d")"#),
             ("time", r#"Time("1767225600000000001", Nanos)"#),
+            ("measurement", "my room"),
         ];
         assert_eq!(read(line).unwrap(), expected.map(|(k, v)| (k.to_string(), v.to_string())));
-        assert_eq!(read("m v=1").unwrap()[2].1, r#"Time("5", Micros)"#);
+        assert_eq!(read("m v=1").unwrap()[1].1, r#"Time("5", Micros)"#);
     }
 
     #[test]
@@ -216,7 +248,8 @@ mod tests {
             ("m v=abc", "bad field value"),
             ("m v=1.5i", "bad field value"),
             ("m v=NaN", "bad field value"),
-            ("m v=\"a\"b\"", "bad field value"),
+            ("m v=\"a\"b\"", "one inside has no backslash"),
+            ("m v=\"a\nm v=1", "the quote at the end of a text is missing"),
             ("m v=1 soon", "bad time"),
         ] {
             let error = read(line).unwrap_err();
@@ -224,10 +257,99 @@ mod tests {
         }
     }
 
+    fn found(body: &str) -> Vec<(usize, &str)> {
+        lines(body.as_bytes()).map(|(n, line)| (n, std::str::from_utf8(line).unwrap())).collect()
+    }
+
     #[test]
     fn lines_end_outside_quotes() {
-        let body = b"m v=1\n\n# comment\nm s=\"a\nb\",t=\"x\" 1\nm,tag=5\" v=2\r\nm v=3";
-        let found: Vec<_> = lines(body).map(|(n, l)| (n, std::str::from_utf8(l).unwrap())).collect();
-        assert_eq!(found, [(0, "m v=1"), (3, "m s=\"a\nb\",t=\"x\" 1"), (5, "m,tag=5\" v=2"), (6, "m v=3")]);
+        let body = "m v=1\n\n# comment\nm s=\"a\nb\",t=\"x\" 1\nm,tag=5\" v=2\r\nm v=3";
+        assert_eq!(found(body), [(0, "m v=1"), (3, "m s=\"a\nb\",t=\"x\" 1"), (5, "m,tag=5\" v=2"), (6, "m v=3")]);
+    }
+
+    /// What a line has in it may be wrong, but the next one is still a line.
+    #[test]
+    fn a_line_does_not_take_the_next_one_with_it() {
+        for first in [
+            "# the 5\" pipe",
+            "  # a \"b c",
+            "# from C:\\data\\",
+            "\t#",
+            " m,size=5\" v=1",
+            "m,dir=C:\\data\\",
+            "m v=1,dir=C:\\",
+            "m v=1 5\"",
+            "m  v=1 \"",
+            "\"",
+            "m",
+            "\\",
+        ] {
+            let body = format!("{first}\nm v=2\r\n m v=3 \n");
+            let mut expected = vec![(0, first.trim()), (1, "m v=2"), (2, "m v=3")];
+            expected.retain(|(_, line)| !line.starts_with('#'));
+            assert_eq!(found(&body), expected);
+        }
+        // This can't be told from a text with newlines in it.
+        assert_eq!(found("m s=\"abc\nm v=2"), [(0, "m s=\"abc\nm v=2")]);
+    }
+
+    /// A name, or the value of a tag, and how it is written. No backslash is before a character that it
+    /// would escape, since nothing tells the two apart.
+    fn name(rng: &mut StdRng) -> (String, String) {
+        let mut text = String::from("a");
+        for _ in 0..rng.random_range(0..6) {
+            text.push_str(["\"", "\\n", "\\\\t", ",", "=", " ", "#", "é", "b"].choose(rng).unwrap());
+        }
+        let written = text.replace(',', "\\,").replace('=', "\\=").replace(' ', "\\ ");
+        (text, written)
+    }
+
+    /// A text of a field, and how it is written.
+    fn text(rng: &mut StdRng) -> (String, String) {
+        let parts = ["\"", "\\", ",", "=", " ", "#", "\n", "\nm v=1", "\r\n# ", "é"];
+        let text: String = (0..rng.random_range(0..8)).map(|_| *parts.choose(rng).unwrap()).collect();
+        let written = format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""));
+        (text, written)
+    }
+
+    /// Whatever is in the lines and between them, each comes out once, and with what was put in.
+    #[test]
+    fn every_line_comes_back() {
+        let mut rng = StdRng::seed_from_u64(54);
+        let blanks = ["", " ", "\t", "\r", "# 5\" pipe", " # C:\\", "#\"\\\"", "# m v=1"];
+        for _ in 0..3_000 {
+            let (mut body, mut expected, mut number) = (String::new(), vec![], 0);
+            for _ in 0..rng.random_range(1..8) {
+                if rng.random_bool(0.4) {
+                    body.push_str(blanks.choose(&mut rng).unwrap());
+                } else {
+                    let (measurement, mut line) = name(&mut rng);
+                    let mut pairs = vec![];
+                    for i in 0..rng.random_range(0..3) {
+                        let ((key, written_key), (value, written)) = (name(&mut rng), name(&mut rng));
+                        line += &format!(",{i}{written_key}={written}");
+                        pairs.push((format!("{i}{key}"), format!("{:?}", Value::Text(value.into()))));
+                    }
+                    line += [" ", "  "].choose(&mut rng).unwrap();
+                    for i in 0..rng.random_range(1..3) {
+                        // A quote in the name of a field would begin a text.
+                        let ((value, written), comma) = (text(&mut rng), if i == 0 { "" } else { "," });
+                        line += &format!("{comma}f{i}={written}");
+                        pairs.push((format!("f{i}"), format!("{:?}", Value::Text(value.into()))));
+                    }
+                    line += " 7";
+                    pairs.push(("time".into(), format!("{:?}", Value::Time("7".into(), EpochUnit::Nanos))));
+                    pairs.push(("measurement".into(), measurement));
+                    body.push_str(["", " "].choose(&mut rng).unwrap());
+                    body.push_str(&line);
+                    expected.push((number, line, pairs));
+                }
+                body.push_str(["\n", "\r\n", " \n"].choose(&mut rng).unwrap());
+                number = body.matches('\n').count();
+            }
+            let found: Vec<_> =
+                found(&body).into_iter().map(|(n, line)| (n, line.to_string(), read(line).unwrap())).collect();
+            assert_eq!(found, expected, "{body}");
+        }
     }
 }
