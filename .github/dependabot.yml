@@ -24,6 +24,8 @@ updates:
     schedule: { interval: weekly }
     cooldown: { default-days: 7 }
     groups:
+      # The benchmark's reader pins both of its Vortex crates to one version, so they only move together.
+      vortex: { patterns: ["vortex*"] }
       cargo: { update-types: [minor, patch] }
     ignore:
       # DataFusion fixes the Arrow, Parquet and object_store versions; PyO3 (through arrow-pyarrow, with pythonize)
@@ -36,6 +38,12 @@ updates:
       - { dependency-name: "apache-avro", update-types: [version-update:semver-major, version-update:semver-minor] }
       - { dependency-name: "pyo3", update-types: [version-update:semver-major, version-update:semver-minor] }
       - { dependency-name: "pythonize", update-types: [version-update:semver-major, version-update:semver-minor] }
+      # Until Arrow moves (#193): arrow-ipc 59 is built on flatbuffers 25 and zstd 0.13. Timelake's code for flatbuffers
+      # doesn't compile with another version, and another zstd would be a second one in every binary.
+      - { dependency-name: "flatbuffers", update-types: [version-update:semver-major] }
+      - { dependency-name: "zstd", update-types: [version-update:semver-major, version-update:semver-minor] }
+      # Until DataFusion 56 (#193): Vortex is built on it since 0.94, and the benchmark's reader is on 55.
+      - { dependency-name: "vortex*", versions: [">=0.94"] }
 
   # The WASM crate's toolchain is the root one plus its target: one pull request updates both.
   - package-ecosystem: rust-toolchain
