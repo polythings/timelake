@@ -53,6 +53,8 @@ SELECT device_id, bucket, avg_temp FROM iot.readings_1h
 WHERE bucket >= now() - INTERVAL '7 days'
 ```
 
+How soon such a query sees a refresh by another process depends on the rollup table's own `version_check_interval` (1 s by default), not on the raw table's. Set it in `WITH`, for example `WITH (version_check_interval = '0s')` to look for a newer version at every query. Queries of the raw table that are answered from the rollup are right all the same: what the rollup's version doesn't cover comes from the raw rows.
+
 Or query the raw table. The reader answers from the rollup when:
 
 - the query groups by `time_bucket` of the rollup's width or a multiple of it (daily from an hourly rollup), and by

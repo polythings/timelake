@@ -54,7 +54,7 @@
     "dashboard/components/ui/**",
     "dashboard/next-env.d.ts",
     "brand/explorations/**",
-    "bench/**",
+    "bench/workers/**",
     "crates/**",
     ".claude/**"
   ]

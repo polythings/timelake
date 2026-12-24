@@ -62,7 +62,7 @@ Milestones are done, in progress, planned, or exploring (an idea being looked in
 | 4 | [Time-series table contract](0004-table-contract.md) | In progress | 0.1.0, 0.5.0, unreleased | 2026-12-24 |
 | 5 | [File layout and encodings](0005-file-layout.md) | In progress | 0.1.0, 0.6.0, 0.7.0, unreleased | 2026-10-20 |
 | 6 | [Last-value index](0006-last-value-index.md) | In progress | 0.1.0, 0.5.0, unreleased | 2026-12-23 |
-| 7 | [One-request table state and version checks](0007-table-head.md) | Done | 0.3.0, 0.6.0, 0.7.0, unreleased | 2026-12-23 |
+| 7 | [One-request table state and version checks](0007-table-head.md) | Done | 0.3.0, 0.6.0, 0.7.0, unreleased | 2026-12-24 |
 | 8 | [Table format versions and upgrades](0008-format-versions.md) | Done | 0.3.0, 0.4.0, 0.5.0, unreleased | 2026-12-24 |
 | 9 | [Settings](0009-settings.md) | Done | 0.5.0, unreleased | 2026-10-20 |
 | 10 | [Supplemental timestamps](0010-supplemental-timestamps.md) | Planned | – | 2026-10-16 |
@@ -135,7 +135,7 @@ Milestones are done, in progress, planned, or exploring (an idea being looked in
 
 | # | Spec | Status | Versions | Updated |
 |---:|---|---|---|---|
-| 44 | [Benchmark harness: timebench](0044-timebench.md) | In progress | – | 2026-12-23 |
+| 44 | [Benchmark harness: timebench](0044-timebench.md) | In progress | – | 2026-12-24 |
 | 45 | [Industrial IoT benchmark](0045-iiot-benchmark.md) | In progress | – | 2026-10-20 |
 | 46 | [Agent benchmark](0046-agent-benchmark.md) | Planned | – | 2026-10-15 |
 

@@ -146,10 +146,11 @@ class _AppendResult(TypedDict):
 class AppendResult(_AppendResult, total=False):
     """Statistics of one append.
 
-    ``maintenance`` is present when inline maintenance ran; ``maintenance_error`` when it failed after the append
-    committed (the data is in the table; run ``Table.maintain()`` later instead of retrying the append). Both are there
-    when only the refresh of a rollup failed: ``maintenance`` says what the rest of the run did. A skipped
-    duplicate batch reports 0 rows, files and bytes with ``duplicate`` set.
+    ``version`` is the table's version after the append and its inline maintenance. ``maintenance`` is present when
+    that ran; ``maintenance_error`` when it failed after the append committed (the data is in the table; run
+    ``Table.maintain()`` later instead of retrying the append). Both are there when only the refresh of a rollup
+    failed: ``maintenance`` says what the rest of the run did. A skipped duplicate batch reports 0 rows, files and
+    bytes with ``duplicate`` set.
     """
 
     maintenance: MaintainReport
