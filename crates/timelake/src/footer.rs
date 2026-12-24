@@ -17,11 +17,16 @@ use crate::lake::Lake;
 /// The footer of the data file at `uri`, of `size` bytes, from the lake's cache or the store: first the file's last
 /// `prefetch` bytes ([`PREFETCH`] unless given), then the rest of a larger footer.
 pub(crate) async fn read(lake: &Lake, uri: &str, size: u64, prefetch: Option<usize>) -> Result<Arc<ParquetMetaData>> {
-    let metadata = match lake.caches().metadata.get(uri) {
+    let decoded = match lake.caches().metadata.get(uri) {
         Some(MetadataFile::Footer(metadata)) => return Ok(metadata),
-        Some(MetadataFile::EncodedFooter(bytes)) => Arc::new(footer::decode(&bytes, PageIndexPolicy::Optional)?),
-        _ => Arc::new(fetch(lake, uri, size, prefetch).await?),
+        // One that can't be decoded is still in the file.
+        Some(MetadataFile::EncodedFooter(bytes)) => footer::decode(&bytes, PageIndexPolicy::Optional).ok(),
+        _ => None,
     };
+    let metadata = Arc::new(match decoded {
+        Some(metadata) => metadata,
+        None => fetch(lake, uri, size, prefetch).await?,
+    });
     lake.caches().metadata.insert(uri.to_string(), MetadataFile::Footer(metadata.clone()));
     Ok(metadata)
 }

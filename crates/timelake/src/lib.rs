@@ -60,6 +60,7 @@ pub use query::{
     QueryResult, QueryStats, RollupStatement, ScanStats, Session, SessionSettings, Statement, session_key,
 };
 pub use rollup::RollupRefresh;
+pub use schema::parse_schema;
 pub use table::{LiveEntry, Table};
 pub use timelake_format::contract::{Chunk, Contract, TableOptions};
 pub use timelake_format::name::{DEFAULT_NAMESPACE, TableName};

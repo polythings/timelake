@@ -1,0 +1,117 @@
+//! Acknowledgements: what became of a batch, and the batches still on their way.
+
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use futures::FutureExt;
+use futures::future::{BoxFuture, Shared};
+use tokio::sync::oneshot;
+
+use crate::error::WaitError;
+
+/// A batch that is settled: its rows were committed to the table and its other records to the
+/// dead-letter table. The [crate's documentation](crate#what-is-guaranteed) says when that is
+/// enough to forget the batch, and when it isn't yet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Committed {
+    /// Rows written. Rows with the same `(series key, time)` count each, though a table with
+    /// `dedup` on keeps one.
+    pub rows: usize,
+    /// Records in the dead-letter table.
+    pub rejected: usize,
+    /// Why the first of them were rejected (at most 20).
+    pub rejections: Vec<Rejection>,
+    /// The batch was in the table already, so its rows were not written again.
+    pub duplicate: bool,
+}
+
+/// Why a record isn't in the table.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rejection {
+    /// The record's position in the batch, from 0 (its line, for newline-delimited JSON), if it
+    /// could be told.
+    pub record: Option<usize>,
+    /// What is wrong with it.
+    pub reason: String,
+}
+
+/// `None` if the pipeline stopped before the batch was settled.
+type Outcome = Shared<BoxFuture<'static, Option<Arc<Committed>>>>;
+
+/// An accepted batch. It is only in memory until [`Receipt::committed`] says otherwise.
+#[derive(Clone, Debug)]
+pub struct Receipt {
+    outcome: Outcome,
+}
+
+impl Receipt {
+    /// Waits until the batch is settled.
+    pub async fn committed(&self) -> Result<Committed, WaitError> {
+        self.outcome.clone().await.map(|c| c.as_ref().clone()).ok_or(WaitError::Stopped)
+    }
+
+    /// Waits at most `limit`. After [`WaitError::TimedOut`] the pipeline still has the batch.
+    pub async fn committed_within(&self, limit: Duration) -> Result<Committed, WaitError> {
+        tokio::time::timeout(limit, self.committed()).await.unwrap_or(Err(WaitError::TimedOut(limit)))
+    }
+}
+
+/// Batches with an id that are in the pipeline: one sent again meanwhile shares the first one's
+/// outcome instead of being decoded and buffered twice.
+#[derive(Debug, Default)]
+pub(crate) struct InFlight {
+    outcomes: Mutex<HashMap<String, Outcome>>,
+}
+
+impl InFlight {
+    /// The receipt of the batch `id` that is in the pipeline, if there is one.
+    pub(crate) fn receipt(&self, id: &str) -> Option<Receipt> {
+        self.lock().get(id).map(|outcome| Receipt { outcome: outcome.clone() })
+    }
+
+    /// A receipt for a new batch, and the pipeline's end of it. Errs with the receipt of the batch
+    /// with the same id if one got in first: an id is never in the pipeline twice.
+    pub(crate) fn enter(self: &Arc<Self>, id: Option<&str>) -> Result<(Receipt, Reply), Receipt> {
+        let (sender, receiver) = oneshot::channel();
+        let outcome = receiver.map(Result::ok).boxed().shared();
+        if let Some(id) = id {
+            match self.lock().entry(id.to_string()) {
+                Entry::Occupied(first) => return Err(Receipt { outcome: first.get().clone() }),
+                Entry::Vacant(free) => drop(free.insert(outcome.clone())),
+            }
+        }
+        Ok((Receipt { outcome }, Reply { sender: Some(sender), id: id.map(str::to_string), in_flight: self.clone() }))
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, Outcome>> {
+        self.outcomes.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Settles a batch. Dropped without [`Reply::send`], its receipts say the pipeline stopped, and the
+/// id is free to be sent again.
+#[derive(Debug)]
+pub(crate) struct Reply {
+    sender: Option<oneshot::Sender<Arc<Committed>>>,
+    id: Option<String>,
+    in_flight: Arc<InFlight>,
+}
+
+impl Reply {
+    pub(crate) fn send(mut self, committed: Committed) {
+        if let Some(sender) = self.sender.take() {
+            // The sender may have stopped waiting.
+            let _ = sender.send(Arc::new(committed));
+        }
+    }
+}
+
+impl Drop for Reply {
+    fn drop(&mut self) {
+        if let Some(id) = &self.id {
+            self.in_flight.lock().remove(id);
+        }
+    }
+}

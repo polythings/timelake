@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
 
-use arrow::datatypes::{DataType, Field, SchemaRef};
+use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use async_trait::async_trait;
 use datafusion::catalog::{Session as DfSession, TableProvider};
 use datafusion::common::config::TableParquetOptions;
@@ -37,9 +37,9 @@ use timelake_format::ReadDedupStrategy;
 use timelake_format::rows::ASCENDING;
 
 use super::dedup::{DedupExec, Keep, RANK, Split, SplitBy, overlapping_groups, series_values};
-use super::in_list::{InList, SplitInLists, long_in_lists};
+use super::in_list::{InList, SplitInLists, access_plan, long_in_lists};
 use super::newest::{Newest, NewestFirstExec};
-use super::query_stats::FileCounters;
+use super::query_stats::PlanCounters;
 use super::scan_files::ScanFiles;
 use super::series_order::Order;
 use super::settings::{FILTER_PUSHDOWN, IN_LIST_PRUNING, READ_DEDUP, READ_DEDUP_STRATEGY};
@@ -134,7 +134,7 @@ impl TimelakeProvider {
     }
 
     /// Plans the scan of `table`, the version this provider was planned with or a newer one with
-    /// the same schema.
+    /// the same schema, and counts what that considers and skips.
     async fn scan_version(
         &self,
         table: &Table,
@@ -142,13 +142,14 @@ impl TimelakeProvider {
         projection: Option<&Vec<usize>>,
         filters: &[Expr],
         limit: Option<usize>,
-    ) -> DfResult<Arc<dyn ExecutionPlan>> {
+    ) -> DfResult<(Arc<dyn ExecutionPlan>, PlanCounters)> {
         let scan = Scan::new(table, state, projection, filters)?;
-        match self.kind {
-            Kind::Latest => scan_latest(table, projection).await,
-            Kind::Data => scan.data(&table.files().await?, limit, self.series_order).await,
-            Kind::Newest(newest) => scan.newest(newest).await,
-        }
+        let plan = match self.kind {
+            Kind::Latest => scan_latest(table, projection).await?,
+            Kind::Data => scan.data(&table.files().await?, limit, self.series_order).await?,
+            Kind::Newest(newest) => scan.newest(newest).await?,
+        };
+        Ok((plan, scan.counters))
     }
 }
 
@@ -171,6 +172,8 @@ struct Scan<'a> {
     url: ObjectStoreUrl,
     /// Opens the files read, their footers in hand.
     opened: Arc<ScanFiles>,
+    /// What planning it considered and skipped.
+    counters: PlanCounters,
 }
 
 /// How [`Scan::files`] spreads files over partitions.
@@ -239,7 +242,7 @@ impl<'a> Scan<'a> {
     ) -> DfResult<Self> {
         let url = ObjectStoreUrl::parse(table.lake().storage().url())?;
         let opened = Arc::new(ScanFiles::new(state.runtime_env().object_store(&url)?));
-        Ok(Self { table, state, projection, filters, url, opened })
+        Ok(Self { table, state, projection, filters, url, opened, counters: PlanCounters::default() })
     }
 
     /// A scan of `files`, data files of `table`; with `series_order`, for a signal aggregate.
@@ -254,9 +257,7 @@ impl<'a> Scan<'a> {
         let (files, groups, key_filters) = self.select_files(files)?;
         // Keys never repeat across groups (different partitions or key ranges), so one scan serves all.
         let merged: Vec<LiveEntry> = groups.into_iter().flatten().collect();
-        if let Some(counters) = self.state.config().get_extension::<FileCounters>() {
-            counters.add(considered, files.len() + merged.len());
-        }
+        self.counters.add_files(considered, files.len() + merged.len());
         let series_order = series_order.and_then(|order| order.for_files(files.iter().chain(&merged)));
         let reads = match series_order {
             Some(order) => Reads::in_series_order(table, files, merged, order)?,
@@ -480,7 +481,7 @@ impl<'a> Scan<'a> {
                 Spread::InTime => usize::try_from(before / per_group).unwrap_or(usize::MAX).min(n - 1),
                 Spread::BySize => i % n,
             };
-            groups[group].push(self.opened.with_access_plan(&schema, &lists, pf));
+            groups[group].push(self.with_access_plan(&schema, &lists, pf));
             before += size(f);
         }
         groups.retain(|g| !g.is_empty());
@@ -592,6 +593,21 @@ impl<'a> Scan<'a> {
             .with_file_schema(schema.clone())
             .try_build(state.create_physical_expr(predicate, &df_schema)?)?;
         predicate.prune(&FileStats::new(&schema, files))
+    }
+
+    /// `file` with the row groups and pages `lists` leave to read as its access plan, from its footer.
+    fn with_access_plan(&self, schema: &Schema, lists: &[InList], file: PartitionedFile) -> PartitionedFile {
+        if lists.is_empty() {
+            return file;
+        }
+        let footer = self.opened.footer(&file.object_meta.location);
+        match footer.and_then(|footer| access_plan(&footer, schema, lists)) {
+            Some(plan) => {
+                self.counters.add_pruned_row_groups(plan.inner().iter().filter(|access| !access.should_scan()).count());
+                file.with_extension(plan)
+            }
+            None => file,
+        }
     }
 }
 
@@ -732,7 +748,7 @@ impl Ranked {
         filters: &[Expr],
         ordered: bool,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
-        let Scan { table, state, ref opened, .. } = *scan;
+        let Scan { table, state, .. } = *scan;
         let schema = table.schema();
         // A Timelake file has each key once, so sorted by the key it is also sorted by the key and
         // the insertion time; with the rank (constant per file) that is the merge order.
@@ -751,7 +767,7 @@ impl Ranked {
         let groups = self
             .groups
             .iter()
-            .map(|g| FileGroup::new(g.iter().map(|pf| opened.with_access_plan(&schema, &lists, pf.clone())).collect()));
+            .map(|g| FileGroup::new(g.iter().map(|pf| scan.with_access_plan(&schema, &lists, pf.clone())).collect()));
         // The filters remove rows, not only prune row groups: merging fewer rows saves more than
         // filtering them costs (a join's runtime filters on the key included). It's also required:
         // DataFusion takes a column a predicate fixes (`device = 4`) as constant and leaves it out
@@ -814,17 +830,22 @@ impl TableProvider for TimelakeProvider {
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
         // A version loaded from the head is checked for a newer one while it is planned; an
         // outdated plan is replaced by one of the current version.
-        let (stale, plan) =
+        let (stale, planned) =
             tokio::join!(self.table.is_stale(), self.scan_version(&self.table, state, projection, filters, limit));
-        if !stale.map_err(|e| DataFusionError::External(Box::new(e)))? {
-            return plan;
+        let (plan, counters) = if stale.map_err(|e| DataFusionError::External(Box::new(e)))? {
+            let current = self.table.lake().load(self.table.name()).await?;
+            if current.schema() != self.table.schema() {
+                let name = self.table.name();
+                return Err(DataFusionError::Plan(format!("{name} changed while the query was planned; run it again")));
+            }
+            self.scan_version(&current, state, projection, filters, limit).await?
+        } else {
+            planned?
+        };
+        if let Some(query) = state.config().get_extension::<PlanCounters>() {
+            query.add(&counters);
         }
-        let current = self.table.lake().load(self.table.name()).await?;
-        if current.schema() != self.table.schema() {
-            let name = self.table.name();
-            return Err(DataFusionError::Plan(format!("{name} changed while the query was planned; run it again")));
-        }
-        self.scan_version(&current, state, projection, filters, limit).await
+        Ok(plan)
     }
 
     fn supports_filters_pushdown(&self, filters: &[&Expr]) -> DfResult<Vec<TableProviderFilterPushDown>> {

@@ -9,6 +9,7 @@ use object_store::ClientOptions;
 use object_store::client::{
     HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse, HttpService, ReqwestConnector,
 };
+use percent_encoding::percent_decode_str;
 use serde::Serialize;
 
 use crate::rate_limit::{RateLimit, RequestRate};
@@ -130,10 +131,11 @@ impl RequestKind {
         match request.method().as_str() {
             "HEAD" => Self::Head,
             "DELETE" => Self::Delete,
-            // S3 and GCS list with `list-type`, Azure with `comp=list`.
+            // S3 and GCS list with `list-type`, Azure with `comp=list`, and HTTP servers with WebDAV's method.
+            "PROPFIND" => Self::List,
             "GET" if has("list-type") || query.split('&').any(|p| p == "comp=list") => Self::List,
             "GET" => Self::Get,
-            // S3 deletes many objects with one `POST ?delete`, Azure and GCS with a batch.
+            // S3 deletes many objects with one `POST ?delete`, Azure with a batch.
             "POST" if has("delete") || query.split('&').any(|p| p == "comp=batch") => Self::Delete,
             _ => Self::Put,
         }
@@ -144,7 +146,8 @@ impl RequestKind {
 #[derive(Debug)]
 pub(crate) struct RequestConnector<C = ReqwestConnector> {
     inner: C,
-    /// The bucket or container (for HTTPS, the host): requests naming neither fetch credentials and aren't counted.
+    /// The bucket or container (for HTTPS, the host): requests that don't name it fetch credentials, and aren't
+    /// counted.
     bucket: String,
     requests: Arc<Requests>,
 }
@@ -173,10 +176,16 @@ struct Counted {
 }
 
 impl Counted {
-    /// Whether `request` is for the bucket, named in the host or the path.
+    /// Whether `request` is for the bucket: the start of the host names it, or a segment of the path does, which GCS
+    /// requests percent-encode down to a hyphen. S3 Express One Zone's `GET ?session` names it to get credentials.
     fn counts(&self, request: &HttpRequest) -> bool {
         let uri = request.uri();
-        uri.host().is_some_and(|h| h.contains(&self.bucket)) || uri.path().split('/').any(|p| p == self.bucket)
+        if uri.query() == Some("session") {
+            return false;
+        }
+        let host = uri.host().and_then(|host| host.strip_prefix(self.bucket.as_str()));
+        host.is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+            || uri.path().split('/').any(|segment| percent_decode_str(segment).eq(self.bucket.bytes()))
     }
 }
 
@@ -214,10 +223,15 @@ pub(crate) mod tests {
 
     use futures::TryStreamExt;
     use object_store::aws::AmazonS3Builder;
+    use object_store::azure::MicrosoftAzureBuilder;
+    use object_store::gcp::GoogleCloudStorageBuilder;
+    use object_store::http::HttpBuilder;
     use object_store::path::Path;
     use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 
     use super::*;
+
+    const LISTING: &str = "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>";
 
     type Answer = dyn Fn(&HttpRequest) -> HttpResponse + Send + Sync;
 
@@ -267,7 +281,6 @@ pub(crate) mod tests {
     /// Every kind of request on S3, a throttled one and its retry included.
     #[tokio::test]
     async fn requests_are_counted_by_kind() {
-        const LISTING: &str = "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>";
         let throttle = std::sync::atomic::AtomicBool::new(true);
         let server = FakeServer::new(move |r| match RequestKind::of(r) {
             RequestKind::Get if throttle.swap(false, Ordering::Relaxed) => respond(503, "SlowDown"),
@@ -298,5 +311,87 @@ pub(crate) mod tests {
         assert_eq!(expected.total(), 6);
         assert!(requests.limit.is_lowered(), "the throttled request lowers the rate");
         assert_eq!(requests.stats().since(&expected), RequestStats::default());
+    }
+
+    /// A server that gives any credential provider a token, and any object as `12345`.
+    fn server_with_credentials() -> FakeServer {
+        const TOKEN: &str = r#"{"access_token": "t", "token_type": "Bearer", "expires_in": 3600,
+            "expires_on": "4102444800", "AccessKeyId": "k", "SecretAccessKey": "s", "Token": "t",
+            "Expiration": "2100-01-01T00:00:00Z"}"#;
+        FakeServer::new(|r| match r.uri().path() {
+            "/latest/api/token" => respond(200, "session"),
+            "/latest/meta-data/iam/security-credentials/" => respond(200, "role"),
+            path if path.ends_with("/token") || path.ends_with("/role") => respond(200, TOKEN),
+            _ if RequestKind::of(r) == RequestKind::List => respond(200, LISTING),
+            _ => respond(200, "12345"),
+        })
+    }
+
+    /// Requests for objects are counted on every store, with names of the characters they percent-encode; those for
+    /// credentials aren't.
+    #[tokio::test]
+    async fn requests_are_counted_on_every_store() {
+        let gcs_user = tempfile::NamedTempFile::new().unwrap();
+        let secret = r#"{"type": "authorized_user", "client_id": "c", "client_secret": "s", "refresh_token": "r"}"#;
+        std::fs::write(gcs_user.path(), secret).unwrap();
+        let (server, requests) = (server_with_credentials(), Arc::new(Requests::default()));
+        let connector = |bucket: &str| RequestConnector {
+            inner: server.clone(),
+            bucket: bucket.into(),
+            requests: requests.clone(),
+        };
+        let s3 = AmazonS3Builder::new().with_bucket_name("my-bucket").with_region("us-east-2");
+        let gcs = GoogleCloudStorageBuilder::new()
+            .with_bucket_name("my-bucket_1")
+            .with_application_credentials(gcs_user.path().to_str().unwrap());
+        let azure = MicrosoftAzureBuilder::new().with_account("account").with_container_name("my-container");
+        let http = HttpBuilder::new().with_url("https://my-host.example.com");
+        let stores: [(&str, usize, Box<dyn ObjectStore>); 5] = [
+            ("S3", 3, Box::new(s3.clone().with_http_connector(connector("my-bucket")).build().unwrap())),
+            (
+                "S3 by path",
+                3,
+                Box::new(
+                    s3.with_endpoint("https://localhost:9000")
+                        .with_http_connector(connector("my-bucket"))
+                        .build()
+                        .unwrap(),
+                ),
+            ),
+            ("GCS", 1, Box::new(gcs.with_http_connector(connector("my-bucket_1")).build().unwrap())),
+            ("Azure", 1, Box::new(azure.with_http_connector(connector("my-container")).build().unwrap())),
+            ("HTTPS", 0, Box::new(http.with_http_connector(connector("my-host.example.com")).build().unwrap())),
+        ];
+        for (name, credentials, store) in stores {
+            let before = requests.stats();
+            server.seen.lock().unwrap().clear();
+            assert_eq!(
+                store.get(&Path::from("a/b c.parquet")).await.unwrap().bytes().await.unwrap(),
+                "12345",
+                "{name}"
+            );
+            // The listing is S3's, so not every store can read it.
+            let _ = store.list(None).try_collect::<Vec<_>>().await;
+            let counted = requests.stats().since(&before);
+            assert_eq!(counted, RequestStats { get: 1, list: 1, bytes_read: 5, ..RequestStats::default() }, "{name}");
+            let seen = server.seen.lock().unwrap();
+            assert_eq!(seen.len(), 2 + credentials, "{name}: {seen:?}");
+        }
+    }
+
+    /// A bucket whose name is part of another host's isn't mistaken for it.
+    #[test]
+    fn a_bucket_is_named_whole() {
+        let counts = |bucket: &str, uri: &str| {
+            let inner = FakeServer::new(|_| respond(200, "")).connect(&ClientOptions::new()).unwrap();
+            let mut request = HttpRequest::new(bytes::Bytes::new().into());
+            *request.uri_mut() = uri.parse().unwrap();
+            Counted { inner, bucket: bucket.into(), requests: Arc::default() }.counts(&request)
+        };
+        assert!(counts("aws", "https://aws.s3.us-east-2.amazonaws.com/a"));
+        assert!(!counts("aws", "https://sts.us-east-2.amazonaws.com/?Action=AssumeRoleWithWebIdentity"));
+        assert!(counts("log", "http://127.0.0.1:10000/account/log/a"));
+        assert!(!counts("log", "https://login.microsoftonline.com/tenant/oauth2/v2.0/token"));
+        assert!(!counts("log", "https://log.s3express-use2-az1.us-east-2.amazonaws.com/?session"));
     }
 }

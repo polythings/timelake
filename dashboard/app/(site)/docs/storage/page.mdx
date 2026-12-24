@@ -38,6 +38,7 @@ Timelake’s own options work with every backend:
 | `timelake_cache_block_bytes` | The block size. Default 1048576 (1 MiB). |
 | `timelake_cache_request_bytes` | The largest GET the cache sends: longer runs of missing blocks are split into parts fetched at once. Default 1048576 (1 MiB); `0` for no limit. More, smaller requests finish sooner when each request streams at a limited rate, as on S3 (about 50–90 MiB/s), at the price of more requests. |
 | `timelake_metadata_cache_bytes` | The most memory a lake object keeps of its tables’ [metadata](#metadata-cache). Default 268435456 (256 MiB); `0` keeps none. |
+| `timelake_conditional_write_check` | `on` tests the store's [conditional writes](#conditional-writes-are-required) with the first table that an opened lake creates; `off` trusts the store. Default `on`; the local disk needs no test. |
 | `timelake_local_root` | Write objects under a local directory (see below). |
 
 ```bash
@@ -145,11 +146,26 @@ Measured on S3 from an EC2 instance in the same region: TSBS IoT repeat queries 
 
 A lake object also keeps metadata files in memory, already parsed: manifest lists, manifests, last-value indexes, and the footers of Parquet files. Like data files they never change, so they are never checked again. All sessions of the lake object share them. They have one budget, `timelake_metadata_cache_bytes`, and the least recently used go first. The sizes are estimates of the memory each takes, and a file larger than the whole budget is used but not kept.
 
-The footers of files with many columns and many pages take the most: one of 200 columns can take several megabytes. If the tables you query need more than the budget, queries still give the same answers, but read some footers and manifests again, from the block cache or with a request each. Raise the budget for a process that queries many such tables; lower it, or set `0`, for a short-lived or small one. A running query keeps the footers of the files it reads until it ends, whatever the budget.
+The footers of files with many columns take the most: in a table of 300 measurement columns, each took about 0.4 MB, and more row groups and pages per file add to that. If the tables you query need more than the budget, queries still give the same answers, but read some footers and manifests again, from the block cache or with a request each. Raise the budget for a process that queries many such tables; lower it, or set `0`, for a short-lived or small one. A running query keeps the footers of the files it reads until it ends, whatever the budget.
 
 ## Conditional writes are required
 
-Commits create the next `vN.metadata.json` with put-if-absent: on S3 that is `If-None-Match: *`, which AWS S3 has supported since 2024; GCS and Azure use their own preconditions. A store that ignores the condition would let two concurrent writers both believe they committed. Timelake has been tested on local disk, RustFS, AWS S3, and S3 Express One Zone (correctness only). With an S3-compatible store you haven’t tested, check that a second put-if-absent of the same key fails (add `--endpoint-url` for the store):
+Commits create the next `vN.metadata.json` with put-if-absent: on S3 that is `If-None-Match: *`, which AWS S3 has supported since 2024; GCS and Azure use their own preconditions. A store that ignores the condition would let two concurrent writers both believe they committed.
+
+Before an opened lake creates its first table, Timelake writes an object of its own (`<namespace>/<id>.probe`) twice and deletes it. The store must refuse the second write. If it doesn't, `create` fails with "does not support conditional writes", and no table is created. Each lake you open tests once, however many tables it creates, with two PUTs and a DELETE; `timelake_conditional_write_check=off` skips the test.
+
+- **Permissions:** the first table created through an opened lake needs write access to the namespace's prefix, not only to the table's. With less, `create` fails; allow it, or use `off`.
+- **A test write that fails,** such as on a network error, fails the create too, since it proves nothing. The next create tests again.
+- **If the writer may not delete objects,** the `.probe` object (one byte) stays. It is never taken for a table, but it keeps a namespace without tables in `namespaces()`.
+
+| Store | Conditional writes |
+| --- | --- |
+| Local disk, RustFS | Tested by CI on every change, with several writers that commit at once. |
+| AWS S3 | Used by the weekly [benchmark](/benchmarks), with one writer per table. |
+| S3 Express One Zone | Tested once, for correctness only. |
+| Tigris, GCS, Azure Blob Storage, Cloudflare R2, MinIO, and others | Documented by the stores, not tested with several Timelake writers. For Tigris, see below. |
+
+A table created elsewhere isn't tested when it is opened. To test a store by hand, check that a second put-if-absent of the same key fails (add `--endpoint-url` for the store):
 
 ```bash
 echo probe > probe.txt
@@ -157,8 +173,6 @@ aws s3api put-object --bucket my-bucket --key probe.txt --body probe.txt --if-no
 aws s3api put-object --bucket my-bucket --key probe.txt --body probe.txt --if-none-match '*'   # must fail: PreconditionFailed
 aws s3api delete-object --bucket my-bucket --key probe.txt
 ```
-
-Creating the same table twice is not a test: `create` sees the first table before it tries the conditional write.
 
 A probe from one place doesn't show what writers in different regions see. Tigris checks a conditional write against the latest state in one region only on its default `global` and dual-region buckets ([Tigris docs](https://www.tigrisdata.com/docs/objects/conditionals)), so writers in two regions could both commit the same version. Create a Tigris lake bucket as single-region or multi-region, or keep every writer in one region.
 

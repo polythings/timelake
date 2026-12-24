@@ -53,8 +53,8 @@ for a newer table version, which P6 addresses.
   per run in the benchmark output).
 - Table metadata (manifest lists, manifests, last-value indexes, footers) is kept parsed in one cache per lake, bounded
   by the estimated memory of what it holds (`timelake_metadata_cache_bytes`, default 256 MiB, `0` for none), the least
-  recently used dropped first. Budgets by count, as before, let the memory depend on the tables: a footer of 200
-  columns with page indexes is a thousand times one of 3.
+  recently used dropped first. Budgets by count, as before, let the memory depend on the tables: a footer of 300
+  measurement columns takes about 0.4 MB, more with more row groups and pages, so 8,192 of them would take 3 GB.
 - A footer is in that cache once: encoded, as a head carries it, until a scan needs it, and decoded from then on. All
   sessions share it; DataFusion's own cache of footers (one per session) isn't used for a lake's files. A scan holds the
   footers of its files while it runs, so it reads each at most once with any budget.

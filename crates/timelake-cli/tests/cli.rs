@@ -80,6 +80,13 @@ fn create_import_query_maintain() {
     let (out, _) = timelake(&warehouse, &["info", "iot.readings"]);
     assert!(out.contains("data       4 rows in 2 files"), "{out}");
 
+    // The metadata file it names for DuckDB is the current one.
+    let (out, _) = timelake(&warehouse, &["duckdb", "iot.readings"]);
+    let named = out.split('\'').find_map(|s| s.strip_suffix(".metadata.json")).unwrap();
+    let version = named.rsplit("/v").next().unwrap();
+    let hint = std::fs::read_to_string(warehouse.join("iot/readings/metadata/version-hint.text")).unwrap();
+    assert_eq!(version, hint.trim(), "{out}");
+
     let (out, _) = timelake(&warehouse, &["drop", "iot.readings"]);
     assert_eq!(out.trim(), "dropped iot.readings");
 }
