@@ -380,9 +380,12 @@ async fn an_announced_body_takes_no_room() {
     let s = Service::start("", more).await;
     let headers = format!("POST /ingest HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n", 1 << 20);
     let announced = [s.connect(&headers), s.connect(&headers)];
-    while s.pipeline.stats().held_batches < 2 {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    let both = async {
+        while s.pipeline.stats().held_batches < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(SOON, both).await.expect("the second is refused for the room of the first");
     assert_eq!(s.pipeline.stats().held_bytes, 0);
     assert_eq!(answer(s.post("/ingest", "application/json", RECORD)).await.0, 200);
     drop(announced);

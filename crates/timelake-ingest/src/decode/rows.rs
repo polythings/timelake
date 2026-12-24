@@ -211,7 +211,8 @@ impl Layout {
             });
         }
         fields.set(MEASUREMENT, || Ok(Value::Text(measurement)));
-        Ok(Some(fields.finish()?).filter(|_| stored))
+        let row = fields.finish()?;
+        Ok(stored.then_some(row))
     }
 
     /// Column `c`'s default in each of `rows` rows, if it has one.

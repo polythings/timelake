@@ -183,7 +183,7 @@ mod tests {
         let (held, closed) = tokio::sync::oneshot::channel::<()>();
         connections.spawn(async move {
             let _held = held;
-            std::future::pending().await
+            std::future::pending::<()>().await;
         });
         let finished = finish(std::future::pending(), connections, Duration::from_millis(50));
         tokio::time::timeout(SOON, finished).await.expect("it waits for good");
