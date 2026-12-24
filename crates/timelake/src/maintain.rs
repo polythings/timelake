@@ -967,6 +967,11 @@ mod tests {
             let expiry = tokio::spawn(async move { old.maintain(expire_only()).await.map(|(_, report)| report) });
             held.arrived().await;
             let lake = open();
+            // The oldest go first: a process on an old version finds the way to the newest.
+            for version in at_once + 1..=600 {
+                let uri = metadata_uri(&format!("{base}/wh/iot/r"), version);
+                assert!(lake.storage().exists(&uri).await.unwrap(), "{base}, v{version}");
+            }
             lake.drop_table("iot.r").await.unwrap();
             let new = table_of(&lake, 2.0, 3).await;
             let next = at_once + 1..=at_once + 10;
@@ -1019,7 +1024,7 @@ mod tests {
             assert!((251..398).all(|v| read.contains(&v)), "{read:?}");
             assert_eq!(read.iter().filter(|&&v| v == 390).count(), 2, "its start, then all of it");
             let others = read.iter().filter(|&&v| v <= 250).count();
-            assert!(others < 2 * (MAX_FOREIGN_VERSIONS + METADATA_READS), "{others} files of the other table");
+            assert!((100..=MAX_FOREIGN_VERSIONS + METADATA_READS).contains(&others), "{others} of the other table");
         }
     }
 

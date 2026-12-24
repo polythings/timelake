@@ -1792,6 +1792,9 @@ async fn a_drop_between_two_shared_deletes_ends_the_pruning() {
         assert_eq!(prunes, if drops { 1 } else { 3 }, "{names:?}");
         assert_eq!((251..=260).filter(|v| has_version(dir.path(), *v)).count(), if drops { 10 } else { 0 });
         after_first = names.iter().position(is_prune).map(|first| first + 2);
+        // The oldest go first: a process on an old version finds the way to the newest.
+        let first = names.iter().find(|name| is_prune(name)).unwrap();
+        assert!(first.contains("/v1.metadata.json") && !first.contains("/v251.metadata.json"), "{first}");
     }
 }
 
