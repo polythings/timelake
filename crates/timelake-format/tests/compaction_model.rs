@@ -51,7 +51,8 @@ struct Table {
     files: Vec<File>,
     commits: i64,
     writes: u64,
-    last: BTreeMap<u64, u64>,
+    /// The writes of each key in the last commit that has it: several if another engine wrote it to several files.
+    last: BTreeMap<u64, Vec<u64>>,
 }
 
 impl Table {
@@ -77,16 +78,23 @@ impl Table {
         self.files.last_mut().unwrap()
     }
 
-    /// One commit of 1 to 39 files, no two of them with the same key. Timelake's files have the target size, but for the
-    /// last one. Those of other engines have any, and can be unsorted or have columns that don't match the table's.
+    /// One commit of 1 to 39 files. Timelake's have the target size, but for the last one, and no two of them have the same
+    /// key. Those of other engines have any size, can share keys, and can be unsorted or have columns that don't match the
+    /// table's.
     fn append(&mut self, other_engine: bool) {
         let files = if self.random.one_in(4) { 1 + self.random.index(39) } else { 1 };
         let mut rows = vec![BTreeMap::new(); files];
         for key in 0..KEYS {
             if self.random.one_in(2) {
-                self.writes += 1;
-                rows[self.random.index(files as u64)].insert(key, self.writes);
-                self.last.insert(key, self.writes);
+                let copies = if other_engine { 1 + self.random.below(2) } else { 1 };
+                self.last.remove(&key);
+                for _ in 0..copies {
+                    self.writes += 1;
+                    if let Some(same_file) = rows[self.random.index(files as u64)].insert(key, self.writes) {
+                        self.last.get_mut(&key).unwrap().retain(|write| *write != same_file);
+                    }
+                    self.last.entry(key).or_default().push(self.writes);
+                }
             }
         }
         self.commits += 1;
@@ -159,20 +167,26 @@ impl Table {
         true
     }
 
-    /// Reads give the last write of each key, and no two files of one commit have the same key: nothing would tell
-    /// which of the two is newer.
+    /// Reads give a write of the last commit that has the key: the files with its highest sequence number have no other.
+    /// If there are several of them, their names decide. Which one that is isn't defined, and can change
+    /// with each merge (spec 12).
     fn check(&self) {
-        let mut files: Vec<_> = self.files.iter().collect();
-        files.sort_by_key(|f| (f.sequence_number, &f.path));
-        let mut read = BTreeMap::new();
-        for f in files {
+        let mut newest = BTreeMap::<u64, (i64, Vec<u64>)>::new();
+        for f in &self.files {
             for (key, write) in &f.rows {
-                let older = read.insert(*key, (f.sequence_number, *write));
-                assert!(older.is_none_or(|(commit, _)| commit < f.sequence_number), "key {key} twice in one commit");
+                let (commit, writes) = newest.entry(*key).or_default();
+                if f.sequence_number > *commit {
+                    (*commit, *writes) = (f.sequence_number, vec![]);
+                }
+                if f.sequence_number == *commit {
+                    writes.push(*write);
+                }
             }
         }
-        let read: BTreeMap<_, _> = read.into_iter().map(|(key, (_, write))| (key, write)).collect();
-        assert_eq!(read, self.last);
+        assert!(newest.keys().eq(self.last.keys()));
+        for (key, (_, writes)) in newest {
+            assert!(writes.iter().all(|w| self.last[&key].contains(w)), "key {key}: {writes:?}, {:?}", self.last[&key]);
+        }
     }
 
     /// Full maintenance until nothing is left to do. Then no two small files next to each other are left, unless the

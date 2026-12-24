@@ -36,6 +36,11 @@ Late data is normal: it lands in its time partition and each commit records the 
 - Tables created with a time column get a `_ingest_ts` column (timestamp with time zone, µs, not null) unless created with `ingest_time = false` (`--no-ingest-time`). The table records it in `timelake.ingest-time-column`.
 - The writer sets it once per append, to the time the append started, for every row. An input that already has the column (an import keeping the original arrival times) keeps its values.
 - The latest write is the highest `(_ingest_ts, commit order)`; tables without the column use commit order alone. Writers with skewed clocks can therefore order copies by their clocks rather than by commit; commit order breaks ties.
+- **No order is defined among the rows of one commit by another engine** that have the same key and the same insertion
+  time (or none) in several files. All have the commit's sequence number, and Iceberg has nothing else that
+  tells which one is newer. Today the file's name decides. A merge of some of the files gives a new name, so the row that
+  queries return can change. Exactly one of them is left in the end. No two files of one Timelake commit have the same
+  key.
 - Other engines can dedup with it: `QUALIFY row_number() OVER (PARTITION BY <series…>, <time> ORDER BY _ingest_ts DESC) = 1`. Arrival delay (`_ingest_ts - time`) measures store-and-forward lateness per row.
 - It costs little storage (one value per append, run-length encoded). Adding it needs table format 0.3.0: older Timelakes can't open such tables. Existing tables can't gain the column until schema evolution exists.
 
