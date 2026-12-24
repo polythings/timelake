@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 
 use arrow::datatypes::DataType;
+use timelake_format::keys::KeyIds;
 use timelake_format::settings::{self, Level};
 use timelake_format::{Contract, FormatError};
 
@@ -11,7 +12,7 @@ use crate::error::{Error, Result};
 use crate::property;
 use crate::table::{Table, column_history};
 
-/// The settings that name the table's key columns ([`Table::check_key_change`]).
+/// The settings that name the table's key columns ([`Table::key_ids_after`]).
 const KEY_COLUMNS: [&str; 3] = [property::TIME_COLUMN, property::SERIES_KEY, property::INGEST_TIME_COLUMN];
 
 impl Table {
@@ -58,7 +59,7 @@ impl Table {
         merged.extend(set.clone());
         let contract = Contract::from_properties(&merged)?;
         if new_keys {
-            self.check_key_change(&merged)?;
+            set.push((property::KEY_FIELD_IDS.into(), self.key_ids_after(&contract)?.to_string()));
         }
         self.lake().check_head_format(contract.head_format.as_deref())?;
         let compression = [property::COMPRESSION_CODEC, property::COMPRESSION_LEVEL];
@@ -68,29 +69,22 @@ impl Table {
         write_properties(self, &set, &remove).await
     }
 
-    /// The key columns are fixed when the table is created: its files are sorted by them, and what
-    /// counts as a duplicate depends on them. But another program can rename or drop one. So their
-    /// settings can change to other names of the same columns, and, if Timelake can't tell which
-    /// columns are meant ([`Contract::check_keys`]), to what settles that.
-    fn check_key_change(&self, new: &HashMap<String, String>) -> Result<()> {
-        let history = column_history(self.metadata());
+    /// The field ids of the key columns once their settings are `new`'s. The key columns are fixed
+    /// when the table is created: its files are sorted by them, and what counts as a duplicate
+    /// depends on them. But another program can rename or drop one, and the settings can follow
+    /// ([`ColumnHistory::settle`](timelake_format::keys::ColumnHistory::settle)).
+    fn key_ids_after(&self, new: &Contract) -> Result<KeyIds> {
         let old = Contract::from_properties(self.metadata().properties())?;
-        if !history.allows_change(&old, &Contract::from_properties(new)?)? {
-            let names = self.contract().write_order().join(", ");
-            return Err(Error::invalid(format!(
-                "the key columns are fixed when the table is created: {} can only be set to the names that the same \
-                 columns have now ({names})",
-                KEY_COLUMNS.join(", ")
-            )));
-        }
-        let timestamp = |name: &String| {
+        let ids = column_history(self.metadata()).settle(&old, new)?;
+        let timestamp = |name: &&String| {
             self.schema().field_with_name(name).is_ok_and(|f| matches!(f.data_type(), DataType::Timestamp(..)))
         };
-        match Contract::of_table(new, &history)?.ingest_time_column.iter().find(|name| !timestamp(name)) {
+        let changed = new.ingest_time_column.iter().filter(|_| new.ingest_time_column != old.ingest_time_column);
+        match changed.into_iter().find(|name| !timestamp(name)) {
             Some(name) => {
                 Err(Error::invalid(format!("{} must be a timestamp: {name:?}", property::INGEST_TIME_COLUMN)))
             }
-            None => Ok(()),
+            None => Ok(ids),
         }
     }
 }

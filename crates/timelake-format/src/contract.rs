@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use chrono::Datelike;
 
-use crate::keys::ColumnHistory;
+use crate::keys::{ColumnHistory, KeyIds};
 use crate::value::{AutoBool, Choice, Compression, CompressionError, FloatEncoding, ReadDedupStrategy, SeriesOrder};
 use crate::{FORMAT_VERSION, FormatError, FormatVersion, Result, property};
 
@@ -183,6 +183,9 @@ pub struct Contract {
     pub dedup: bool,
     /// The column holding each row's insertion time, if the table has one.
     pub ingest_time_column: Option<String>,
+    /// The field ids of the key columns above. From [`Contract::of_table`], also for a table that
+    /// doesn't store them.
+    pub key_ids: Option<KeyIds>,
     /// Why Timelake can't tell which columns the key columns above are ([`Contract::check_keys`]);
     /// they have the names in the properties then.
     pub unknown_keys: Option<String>,
@@ -271,6 +274,7 @@ impl Contract {
             chunk: p.get(property::CHUNK).map(str::parse).transpose()?,
             dedup: p.flag(property::DEDUP, false)?,
             ingest_time_column: p.get(property::INGEST_TIME_COLUMN).map(str::to_string),
+            key_ids: p.get(property::KEY_FIELD_IDS).map(str::parse).transpose()?,
             unknown_keys: None,
             keys_renamed: false,
             retention: p.duration(property::RETENTION)?,
@@ -318,17 +322,11 @@ impl Contract {
     /// The contract in the `properties` of a table with `history`: its key columns under the names
     /// they have now, whatever the properties call them.
     pub fn of_table(properties: &HashMap<String, String>, history: &ColumnHistory) -> Result<Self> {
-        let mut contract = Self::from_properties(properties)?;
-        match history.key_names(&contract) {
-            Ok(names) => {
-                contract.series_key = names.series_key;
-                contract.time_column = names.time_column;
-                contract.ingest_time_column = names.ingest_time_column;
-                contract.keys_renamed = names.changed;
-            }
-            Err(why) => contract.unknown_keys = Some(why),
+        let contract = Self::from_properties(properties)?;
+        if !contract.is_time_series() && contract.key_ids.is_none() {
+            return Ok(contract);
         }
-        Ok(contract)
+        Ok(history.resolve(&contract).unwrap_or_else(|why| Self { unknown_keys: Some(why), ..contract }))
     }
 
     /// Errors when Timelake can't tell which columns the key columns are, so must not write rows:
