@@ -1289,7 +1289,8 @@ mod tests {
         assert_eq!(maintain_with(&store, no_refresh()).await.unwrap().partitions_dropped, 1);
         let t = reopen(&store).table("iot.r").await.unwrap();
         assert_eq!(t.contract().dropped_before, Some(days_ago(27)));
-        // A late reading for a day that the earlier release dropped.
+        // A late reading for a day that the earlier release dropped. Today's come before it, to compare the rest.
+        assert_eq!(maintain(&store).await.unwrap().rollup_rows_skipped, 0);
         let before = stored(&store, "r_hour").await;
         t.append(&[days(&[29], 7, &[1])], no_maintenance()).await.unwrap();
         crate::flush().await;
@@ -1401,9 +1402,13 @@ mod tests {
             answer(&Session::new(lake.clone()), &format!("REFRESH MATERIALIZED ROLLUP iot.{name}")).await.unwrap();
         }
         crate::flush().await;
+        let nothing = Some(floor(-FAR, 1000));
+        let t = reopen(&store).table("iot.r").await.unwrap();
+        assert_eq!(t.contract().dropped_before, nothing, "a refresh on request looks as well");
+        without_record(&store).await;
         assert!(begin_record(&old).await.unwrap().is_none());
         let recorded = begin_record(&old.refresh().await.unwrap()).await.unwrap().unwrap();
-        assert_eq!(recorded.contract().dropped_before, Some(floor(-FAR, 1000)));
+        assert_eq!(recorded.contract().dropped_before, nothing);
     }
 
     /// A record that can't be written doesn't stop maintenance, and the next run writes it. That one returns the
