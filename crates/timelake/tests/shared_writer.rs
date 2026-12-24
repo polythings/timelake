@@ -2642,13 +2642,14 @@ async fn a_run_that_finds_such_a_file_reads_no_more_than_it_may() {
         let (dir, lake) = temp_lake();
         let schema = two_devices(names, 0..1, 1).schema();
         let mut table = lake.create_table("iot.r", &schema, opts()).await.unwrap();
+        let mut odd = String::new();
         // The file stands between two others in the first day, the next has two, and the last four.
         for minute in [0, 1, 1441, 1442, 2881, 2882, 2883, 2884] {
             let rows = two_devices(names, minute..minute + 1, 1);
             table = table.append(&[rows], no_maintenance()).await.unwrap().0;
             timelake::flush().await;
             if minute == 0 {
-                add_file(&dir, with_another_column).await;
+                odd = add_file(&dir, with_another_column).await;
                 table = table.refresh().await.unwrap();
             }
         }
@@ -2661,8 +2662,30 @@ async fn a_run_that_finds_such_a_file_reads_no_more_than_it_may() {
             let (_, report) = compacted(&dir, engine, &opts).await;
             assert_eq!((report.files_rewritten, report.more_to_compact), (merged, more), "{engine}: {report:?}");
             assert!(report.bytes_rewritten <= max_bytes, "{engine}: {} of {max_bytes}", report.bytes_rewritten);
+            assert_eq!(report.files_unmatched, [odd.as_str()], "{engine}: {report:?}");
         }
     }
+}
+
+/// An upgrade has nothing to merge around such a file, however often it runs.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upgrade_does_not_plan_to_merge_a_file_that_does_not_match() {
+    let (dir, lake) = temp_lake();
+    let names = ["time", "device", "a", "b"];
+    let table = lake.create_table("iot.r", &two_devices(names, 0..1, 1).schema(), opts()).await.unwrap();
+    table.append(&[two_devices(names, 0..1, 1)], no_maintenance()).await.unwrap();
+    timelake::flush().await;
+    add_file(&dir, with_another_column).await;
+    let table = table.refresh().await.unwrap();
+    let mut table = table.append(&[two_devices(names, 1..2, 1)], no_maintenance()).await.unwrap().0;
+    timelake::flush().await;
+    // The writer of the file left no last-value index.
+    for steps in [vec![UpgradeStep::BuildLastValueIndex, UpgradeStep::WriteHead], vec![], vec![]] {
+        let (upgraded, report) = table.upgrade(&UpgradeOptions::default()).await.unwrap();
+        assert_eq!(report.steps, steps);
+        table = upgraded;
+    }
+    assert_eq!(table.files().await.unwrap().len(), 3);
 }
 
 /// After a swap, Timelake 0.7.0 sorted by the column that has the key's name now, and still said

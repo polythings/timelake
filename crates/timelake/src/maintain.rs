@@ -115,9 +115,11 @@ async fn compact(table: &Table, opts: &MaintainOptions, report: &mut MaintainRep
     loop {
         let plan = compaction_plan(&table, opts, read_footers).await?;
         (report.more_to_compact, report.files_unmatched) = (plan.more_to_compact, plan.files_unmatched);
-        let (merged, matched) = merge_groups(&table, plan.groups, &mut partitions, report).await?;
+        let (merged, unmatched) = merge_groups(&table, plan.groups, &mut partitions, report).await?;
         table = merged;
         report.partitions_compacted = partitions.len();
+        let matched = unmatched.is_empty();
+        report.files_unmatched.extend(unmatched);
         if matched || read_footers {
             return Ok(table);
         }
@@ -130,23 +132,23 @@ async fn compact(table: &Table, opts: &MaintainOptions, report: &mut MaintainRep
     }
 }
 
-/// Merges the files of each group and commits the result, and whether that was all of them: a group
-/// with a file whose columns can't be matched with the table's stays as it is.
+/// Merges the files of each group and commits the result. Also returns the paths of files whose
+/// columns can't be matched with the table's: their groups stay as they are.
 async fn merge_groups(
     table: &Table,
     groups: Vec<(Option<i32>, Vec<LiveEntry>)>,
     partitions: &mut HashSet<Option<i32>>,
     report: &mut MaintainReport,
-) -> Result<(Table, bool)> {
+) -> Result<(Table, Vec<String>)> {
     let uploads = Uploads::default();
     let results = rewrite_groups(table, &groups, &uploads).await?;
     let (mut removed, mut added, mut sequence_numbers) = (vec![], vec![], vec![]);
-    let (mut outcome, mut matched) = (Ok(()), true);
+    let (mut outcome, mut unmatched) = (Ok(()), vec![]);
     for ((partition, files), result) in groups.into_iter().zip(results) {
         let rewritten = match result {
-            Ok(Some(rewritten)) => rewritten,
-            Ok(None) => {
-                matched = false;
+            Ok(Rewrite::Done(rewritten)) => rewritten,
+            Ok(Rewrite::Unmatched(paths)) => {
+                unmatched.extend(paths);
                 continue;
             }
             Err(e) => {
@@ -165,7 +167,7 @@ async fn merge_groups(
         removed.extend(files);
     }
     if outcome.is_ok() && removed.is_empty() {
-        return Ok((table.clone(), matched));
+        return Ok((table.clone(), unmatched));
     }
     report.files_written += added.len();
     let paths: Vec<String> = added.iter().map(|f| f.file_path().to_string()).collect();
@@ -180,7 +182,7 @@ async fn merge_groups(
         // Unreferenced: a failed cleanup only wastes space, and the original error matters more.
         let _ = table.lake().storage().delete_many(paths).await;
     }
-    Ok((committed?.0, matched))
+    Ok((committed?.0, unmatched))
 }
 
 /// Rewrites each group of files of a partition, uploads queued in `uploads`. Groups are rewritten
@@ -191,7 +193,7 @@ async fn rewrite_groups(
     table: &Table,
     groups: &[(Option<i32>, Vec<LiveEntry>)],
     uploads: &Uploads,
-) -> Result<Vec<Result<Option<Rewritten>>>> {
+) -> Result<Vec<Result<Rewrite>>> {
     let props = writer_properties(table)?;
     let inputs = Semaphore::new(MAX_MERGE_INPUTS);
     // The futures are created up front so the returned future stays `Send`.
@@ -211,13 +213,8 @@ async fn rewrite_groups(
 
 /// Merges the rows of `files` (oldest commit first), files of one partition, into sorted,
 /// deduplicated new files that `writer` writes, as streams (spec 19): memory is a few batches per
-/// file and the row group being written, however large the partition. `None`, with nothing written,
-/// if the columns of a file can't be matched with the table's.
-async fn rewrite_partition(
-    table: &Table,
-    files: &[LiveEntry],
-    mut writer: PartitionWriter<'_>,
-) -> Result<Option<Rewritten>> {
+/// file and the row group being written, however large the partition.
+async fn rewrite_partition(table: &Table, files: &[LiveEntry], mut writer: PartitionWriter<'_>) -> Result<Rewrite> {
     let contract = table.contract();
     let order = contract.write_order();
     let unique = if contract.dedup { contract.sort_columns().len() } else { 0 };
@@ -229,10 +226,14 @@ async fn rewrite_partition(
     // The futures are created up front so the returned future stays `Send`.
     let opened: Vec<_> = files.iter().map(|e| open(table, &columns, &e.data_file)).collect();
     let opened = futures::future::try_join_all(opened).await?;
-    let Some(opened) = opened.into_iter().collect::<Option<Vec<_>>>() else { return Ok(None) };
+    let unmatched = files.iter().zip(&opened).filter(|(_, opened)| opened.is_none());
+    let unmatched: Vec<_> = unmatched.map(|(e, _)| e.data_file.file_path().to_string()).collect();
+    if !unmatched.is_empty() {
+        return Ok(Rewrite::Unmatched(unmatched));
+    }
     let mut inputs: Vec<_> = files
         .iter()
-        .zip(opened)
+        .zip(opened.into_iter().flatten())
         .map(|(e, opened)| {
             let sorted = e.data_file.sort_order_id() == sort_order_id && sorted_by_key;
             let sort = (!sorted && !order.is_empty()).then(|| order.clone());
@@ -260,7 +261,14 @@ async fn rewrite_partition(
         return Err(e);
     }
     let (rows_in, rows_out, _) = merge.stats();
-    Ok(Some(Rewritten { files: writer.finish().await?, rows_in, rows_out }))
+    Ok(Rewrite::Done(Rewritten { files: writer.finish().await?, rows_in, rows_out }))
+}
+
+/// What became of a group of files.
+enum Rewrite {
+    Done(Rewritten),
+    /// Nothing was written: the columns of these files can't be matched with the table's.
+    Unmatched(Vec<String>),
 }
 
 /// What rewriting a group of files wrote, and the rows it merged.

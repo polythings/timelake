@@ -39,6 +39,8 @@ one file.
   reads the columns the table has, and leaves out dropped ones. It rewrites a file only if every value ends up in its
   column for certain. These files stay, and the report lists them in `files_unmatched`:
   - without field ids, in a table where a name has meant more than one column, unless Iceberg's name mapping tells;
+  - without field ids, with a struct, if the table's columns have changed, or if the name mapping gives the fields inside
+    other names than the table (#349);
   - with field ids on some columns only, if a column without one has a name that a column of the table has or had;
   - without a column that isn't null in older rows (required, or with an `initial-default`);
   - with a struct whose fields differ from the table's (#288), or a type that has no conversion that keeps every value.
@@ -46,7 +48,8 @@ one file.
   Nothing is merged across a file that stays, so the commit order of copies holds: the files before and after it are
   merged on their own. In a table whose columns never changed, no footer is read for this while planning. If a group
   there turns out to hold such a file, the other groups are merged, and the rest is planned again with the footers, or
-  by the next run if this one has a limit of bytes and has used some.
+  by the next run if this one has a limit of bytes and has used some. `timelake upgrade` always plans with the
+  footers, so a group that stays is no step of it.
 
   **Not detected:** a column that was renamed and renamed back, or added, dropped, and added again, after which the
   schema in between was removed. Iceberg's Java library uses that schema's id again, so the history looks complete. A
