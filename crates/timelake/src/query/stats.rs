@@ -143,7 +143,7 @@ mod tests {
         Array, AsArray, Float32Array, Float64Array, Int32Array, RecordBatch, StructArray, TimestampMicrosecondArray,
     };
     use arrow::compute::concat_batches;
-    use arrow::datatypes::{Field, Schema};
+    use arrow::datatypes::{Field, Float64Type, Int64Type, Schema};
     use datafusion::prelude::SessionContext;
 
     use crate::testing::{T0, append_rewritten, faulty_lake, no_maintenance, opts, reopen};
@@ -176,7 +176,7 @@ mod tests {
     /// The values of a file each: without NaN, with some, and with nothing else, of both signs; and of three pages.
     fn values() -> Vec<Vec<Option<f64>>> {
         let (nan, negative) = (f64::NAN, f64::NAN.copysign(-1.0));
-        let files: [&[f64]; 12] = [
+        let files: [&[f64]; 16] = [
             &[1.0, 2.0, 3.0],
             &[9.0, 10.0],
             &[5.0, 5.0],
@@ -189,6 +189,10 @@ mod tests {
             &[negative],
             &[nan, negative],
             &[1.0, 9.0, nan, negative],
+            &[-0.0],
+            &[0.0],
+            &[-0.0, 1.0],
+            &[-1.0, 0.0],
         ];
         let mut files: Vec<Vec<Option<f64>>> = files.iter().map(|f| f.iter().copied().map(Some).collect()).collect();
         files.extend([vec![None], vec![None, Some(nan)]]);
@@ -224,7 +228,7 @@ mod tests {
 
     /// Queries of a float column `$c` of table `$t` that could skip files, row groups, or pages by their bounds.
     fn queries() -> Vec<String> {
-        let nan = "'NaN'::double";
+        let (nan, minus_zero) = ("'NaN'::double", "'-0'::double");
         let long_list = (0..30).map(|i| format!("{}", 5 + i * 10)).collect::<Vec<_>>().join(", ");
         let mut filters = vec![
             "NOT $c <= 7".into(),
@@ -238,8 +242,10 @@ mod tests {
             format!("$c IN (5, {nan})"),
             format!("$c IN ({long_list})"),
             format!("$c IN ({long_list}, {nan})"),
+            format!("$c IN ({long_list}, 0)"),
+            format!("$c IN ({long_list}, {minus_zero})"),
         ];
-        for value in ["5", "7", nan] {
+        for value in ["5", "7", "0", minus_zero, nan] {
             filters.extend([">", ">=", "<", "<=", "=", "<>"].map(|op| format!("$c {op} {value}")));
         }
         let mut queries: Vec<String> =
@@ -247,9 +253,12 @@ mod tests {
         for order in ["", "NULLS FIRST", "NULLS LAST", "DESC", "DESC NULLS LAST"] {
             queries.extend([1, 5, 50].map(|k| format!("SELECT $c FROM $t ORDER BY $c {order} LIMIT {k}")));
         }
-        queries.push("SELECT min($c), max($c), count(DISTINCT $c) FROM $t".into());
-        for value in ["9", nan] {
-            queries.push(format!("SELECT count(*) FROM $t JOIN (VALUES ({value}::double)) AS v(x) ON $c = x"));
+        // DataFusion skips by the least or greatest value so far only if nothing else is asked for.
+        let extremes = ["min($c)", "max($c)", "min($c), max($c)", "min($c), max($c), count(DISTINCT $c)"];
+        queries.extend(extremes.map(|values| format!("SELECT {values} FROM $t")));
+        for values in ["(9)", "('NaN')", "('NaN'), ('2')", "('-NaN'), ('2')", "(0)", "('-0'), ('5')"] {
+            let build = format!("(SELECT x::double AS x FROM (VALUES {values}) AS v(x)) AS v");
+            queries.push(format!("SELECT time, $c FROM $t JOIN {build} ON $c = x ORDER BY time"));
         }
         queries
     }
@@ -290,6 +299,50 @@ mod tests {
         }
     }
 
+    /// What the documentation says of zeros and NaN ("NaN" on the page about querying).
+    #[tokio::test]
+    async fn zeros_and_nan_compare_as_documented() {
+        let (lake, _store) = faulty_lake();
+        let mut table = lake.create_table("iot.r", readings(&[]).schema().as_ref(), opts()).await.unwrap();
+        let values = ["-0", "0", "1", "NaN", "-NaN"].map(|v| Some(v.parse::<f64>().unwrap()));
+        table = table
+            .append(&[readings(&(0..).zip(values).map(|(i, v)| (T0 + i, v)).collect::<Vec<_>>())], no_maintenance())
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(table.files().await.unwrap().len(), 1);
+        let session = Session::new(lake);
+        for (filter, expected) in [
+            ("value = 0", "-0 0"),
+            ("value = '-0'::double", "-0 0"),
+            ("value < 0", "-NaN"),
+            ("value > '-0'::double", "1 NaN"),
+            ("value IN (0, 2, 3)", "-0 0"),
+            ("value IN (0, 2, 3, 4)", "0"),
+            ("value > 7", "NaN"),
+            ("value = 'NaN'", "NaN"),
+            ("isnan(value)", "-NaN NaN"),
+        ] {
+            let answer =
+                rows(session.context(), &format!("SELECT value FROM iot.r WHERE {filter} ORDER BY value")).await;
+            let answer = answer.columns().first().map_or(vec![], |c| c.as_primitive::<Float64Type>().values().to_vec());
+            assert_eq!(answer.iter().map(|v| named(*v)).collect::<Vec<_>>().join(" "), expected, "{filter}");
+        }
+        for (query, expected) in [
+            ("SELECT count(DISTINCT value) FROM iot.r", 4),
+            ("SELECT count(*) FROM (SELECT value FROM iot.r GROUP BY value)", 4),
+            ("SELECT count(*) FROM iot.r a JOIN iot.r b ON a.value = b.value", 7),
+        ] {
+            let count = rows(session.context(), query).await;
+            assert_eq!(count.column(0).as_primitive::<Int64Type>().value(0), expected, "{query}");
+        }
+    }
+
+    /// A value with its sign, that of NaN included.
+    fn named(value: f64) -> String {
+        format!("{}{}", if value.is_sign_negative() { "-" } else { "" }, value.abs())
+    }
+
     /// Up to 0.7.0, Timelake's files of a table with a nested column have no NaN counts, whether they hold NaN or not.
     /// They are read until compaction writes the counts, and files written now are skipped by theirs.
     #[tokio::test]
@@ -320,7 +373,7 @@ mod tests {
         let session = Session::new(lake);
         let above = async || {
             let result = session.sql_with_stats("SELECT count(*) FROM iot.r WHERE value > 7").await.unwrap();
-            let count = result.batches[0].column(0).as_primitive::<arrow::datatypes::Int64Type>().value(0);
+            let count = result.batches[0].column(0).as_primitive::<Int64Type>().value(0);
             (count, result.stats.scan.files, result.stats.scan.files_pruned)
         };
         assert_eq!(above().await, (2, 4, 1), "only the new file without NaN is skipped");
@@ -345,7 +398,7 @@ mod tests {
             table = table.append(&[rows], no_maintenance()).await.unwrap().0;
         }
         let count = rows(Session::new(lake).context(), "SELECT count(*) FROM iot.r").await;
-        assert_eq!(count.column(0).as_primitive::<arrow::datatypes::Int64Type>().values(), &[3]);
+        assert_eq!(count.column(0).as_primitive::<Int64Type>().values(), &[3]);
     }
 
     #[test]

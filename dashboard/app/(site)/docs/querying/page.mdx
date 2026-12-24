@@ -210,12 +210,12 @@ DataFusion's `last_value(x) IGNORE NULLS` over the rows so far, 14 times faster 
 
 ## NaN
 
-Floating-point values are compared by their bits' total order, as in Arrow and in Iceberg's own sort order:
+NaN is ordered by its bits, as in Arrow and in Iceberg's own sort order:
 
 - NaN is above every number, so `value > 7` returns it, `ORDER BY value DESC` puts it first (after nulls), and `max(value)` is NaN if there is one. Leave it out with `NOT isnan(value)`. This is PostgreSQL's order too.
 - A NaN with its sign bit set, which `0.0 / 0.0` gives on x86, is **below** every number: `value < 7` returns it, and `min(value)` finds it. PostgreSQL treats it like any other NaN.
 - `value = 'NaN'` finds only NaN with the same bits as `'NaN'::double`, and `GROUP BY` and `DISTINCT` keep NaN with different bits apart. `isnan(value)` finds them all.
-- `-0.0` is below `0.0`, not equal to it.
+- `-0.0` equals `0.0` in `=`, `<`, and the other comparisons, in joins, and in `GROUP BY` and `DISTINCT`. Their bits count in `ORDER BY`, which puts `-0.0` before `0.0`, and in an `IN` list of more than three values: `value IN (0, 2, 3, 4)` doesn't find `-0.0`.
 
 ## What the reader accelerates
 
