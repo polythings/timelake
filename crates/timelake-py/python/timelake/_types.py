@@ -40,8 +40,13 @@ class MaintainReport(TypedDict):
     """What a maintenance run did: the fields of the Rust ``MaintainReport``, as in the TypeScript client.
 
     ``more_to_compact`` says compaction left files a later run merges: a group of more files than one merge reads
-    was merged in parts. ``files_unmatched`` has the files compaction left alone because it can't match
-    their columns with the table's for certain. ``seconds`` is the time the run took.
+    was merged in parts. ``files_unmatched`` has the files compaction left alone because it can't match their columns
+    with the table's for certain. ``objects_waiting`` counts files of expired snapshots that stay for running queries
+    until ``expired-file-retention`` has passed; a later run deletes them. ``objects_kept`` counts files that were due
+    for deletion but stay because the newest version uses them: listed by an expiry that was cut short or gave up
+    before it published, or by a writer with an outdated version.
+    ``objects_outside`` counts files no snapshot uses any more that are in another store than the table: they are left
+    alone. ``seconds`` is the time the run took.
     """
 
     partitions_compacted: int
@@ -58,6 +63,9 @@ class MaintainReport(TypedDict):
     rollup_rows: int
     snapshots_expired: int
     objects_deleted: int
+    objects_waiting: int
+    objects_kept: int
+    objects_outside: int
     seconds: float
 
 

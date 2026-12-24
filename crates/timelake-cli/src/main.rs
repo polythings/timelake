@@ -368,6 +368,18 @@ const LISTED_FILES: usize = 20;
 
 /// What a maintenance run did, in one line.
 fn maintained(r: &MaintainReport) -> String {
+    let waiting = match r.objects_waiting {
+        0 => String::new(),
+        n => format!(" ({n} more once no running query can need them)"),
+    };
+    let kept = match r.objects_kept {
+        0 => String::new(),
+        n => format!(", kept {n} due for deletion but still in use"),
+    };
+    let outside = match r.objects_outside {
+        0 => String::new(),
+        n => format!(", left {n} no longer used in another store"),
+    };
     let more = if r.more_to_compact { "; more to compact, run again" } else { "" };
     let unmatched = match r.files_unmatched.len() {
         0 => String::new(),
@@ -375,7 +387,8 @@ fn maintained(r: &MaintainReport) -> String {
     };
     format!(
         "compacted {} partitions ({} → {} files, {} rows, {} duplicates removed, {:.1} MB read{more}{unmatched}), dropped {} \
-         partitions ({} files), refreshed {} rollups ({} rows), expired {} snapshots, deleted {} objects in {:.2}s",
+         partitions ({} files), refreshed {} rollups ({} rows), expired {} snapshots, deleted {} \
+         objects{waiting}{kept}{outside} in {:.2}s",
         r.partitions_compacted,
         r.files_rewritten,
         r.files_written,
@@ -475,11 +488,18 @@ mod tests {
             files_dropped: 3,
             bytes_rewritten: 2_500_000,
             more_to_compact: true,
+            objects_deleted: 7,
+            objects_waiting: 5,
+            objects_kept: 2,
+            objects_outside: 1,
             ..Default::default()
         };
         let line = maintained(&r);
         assert!(line.contains("2.5 MB read; more to compact, run again)"), "{line}");
         assert!(line.contains("dropped 0 partitions (3 files)"), "{line}");
+        let deleted = "deleted 7 objects (5 more once no running query can need them), kept 2 due for deletion but";
+        assert!(line.contains(deleted), "{line}");
+        assert!(line.contains("still in use, left 1 no longer used in another store in "), "{line}");
         let line = maintained(&MaintainReport { files_unmatched: vec!["a".into(), "b".into()], ..Default::default() });
         assert!(line.contains("0.0 MB read; left 2 files whose columns can't be matched"), "{line}");
     }

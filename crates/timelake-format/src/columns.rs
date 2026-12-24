@@ -122,7 +122,9 @@ impl TableColumns {
 
     /// The columns of the file with `footer` under the names the table has now:
     /// - A column is the table's column with its field id, also inside a struct. In a file that has
-    ///   no field ids at all, it is the column that has had its name, if there was only one.
+    ///   no field ids at all, it is the column that has had its name, if there was only one. In one
+    ///   where others have ids, it counts as none of the table's for Iceberg, and as the one with its
+    ///   name for whoever reads by name: that isn't certain, and the file keeps its names.
     /// - A column that isn't in the table keeps its name unless one of the table's has it; then it
     ///   gets a name that no column has. It stays in the footer, where columns go by position.
     ///
@@ -177,7 +179,8 @@ impl TableColumns {
     /// The field id of each of a file's top-level columns; `None` if they can't be told for certain.
     fn file_ids(&self, nodes: &[TypePtr], by_id: bool) -> Option<Vec<Option<i32>>> {
         let ids: Vec<Option<i32>> = if by_id {
-            nodes.iter().map(|n| node_id(n)).collect()
+            let known = |n: &TypePtr| node_id(n).is_some() || !self.fields.by_name.contains_key(n.name());
+            nodes.iter().map(|n| known(n).then(|| node_id(n))).collect::<Option<_>>()?
         } else {
             // What the fields inside a column were called before isn't known.
             let known = |n: &&TypePtr| n.is_primitive() || self.unchanged;
@@ -655,6 +658,18 @@ mod tests {
         // A name without a field id is no column of the table.
         let none = r#"[{"names": ["a"]}, {"field-id": 2, "names": ["b"]}]"#;
         assert_eq!(fit(["a", "b"], &[written], Some(none)), ("a (dropped),b".into(), true));
+    }
+
+    /// Field ids on some of the columns only. No writer is known to leave a file like that.
+    #[test]
+    fn a_column_without_an_id_beside_others_is_uncertain() {
+        let some = |last: &str| file(vec![(number(1, "a"), numbers([10, 11])), (number(0, last), numbers([20, 21]))]).1;
+        for now in [vec![number(1, "a"), number(2, "b")], vec![number(1, "x"), number(2, "b")]] {
+            let fitted = table(&now).fit(&some("b")).unwrap();
+            assert!(!fitted.certain && fitted.footer.is_none(), "{now:?}");
+            // A name that none of the table's columns has: not a column of the table.
+            assert!(table(&now).fit(&some("z")).unwrap().certain, "{now:?}");
+        }
     }
 
     /// An earlier schema that the metadata has lost may have given a name to another column.

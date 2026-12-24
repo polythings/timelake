@@ -3,14 +3,13 @@
 //! metadata files go, and what an expiry must not lose. The engine (`timelake::maintain`) and the
 //! shared writer ([`super::maintain`]) read files and commit around these.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::hash::BuildHasher;
 use std::time::Duration;
 
 use serde::{Serialize, Serializer};
 
-use crate::layout::metadata_version;
 use crate::{Contract, duration_micros};
 
 /// Files smaller than this fraction of the target size count as small (worth compacting).
@@ -182,6 +181,16 @@ pub struct MaintainReport {
     pub snapshots_expired: usize,
     /// Objects deleted after expiry (data files, manifests, metadata files).
     pub objects_deleted: usize,
+    /// Objects only the expired snapshots used that stay for running queries: a later run deletes
+    /// them (`timelake.expired-file-retention`).
+    pub objects_waiting: usize,
+    /// Objects due for deletion that the newest version still uses, so they stayed: listed by an
+    /// expiry that was cut short or gave up before it published, or by a writer with an outdated
+    /// version of the table.
+    pub objects_kept: usize,
+    /// Files no snapshot uses any more that aren't in the table's store, so they stayed: another
+    /// engine had added them from elsewhere.
+    pub objects_outside: usize,
     /// Time taken.
     #[serde(rename = "seconds", serialize_with = "seconds")]
     pub duration: Duration,
@@ -198,6 +207,8 @@ impl MaintainReport {
             && self.files_dropped == 0
             && self.snapshots_expired == 0
             && self.objects_deleted == 0
+            && self.objects_kept == 0
+            && self.objects_outside == 0
             && self.rollups_refreshed == 0
     }
 
@@ -484,12 +495,37 @@ impl fmt::Display for MissingObject {
     }
 }
 
-/// The metadata files (of `listed`, the URIs under `layout::metadata_prefix`) that expiry deletes
-/// from a table at `version` whose metadata log has `log_len` entries: those older than the log.
-pub fn pruned_metadata(listed: impl IntoIterator<Item = String>, version: u64, log_len: usize) -> Vec<String> {
+/// The versions, of those `listed`, whose metadata files expiry deletes from a table at `version`
+/// whose metadata log has `log_len` entries: those older than the log, oldest first.
+///
+/// Commits rely on this rule, in every writer (#256): the versions in a table's metadata log still
+/// have their files, and so has the one before the newest, so a commit can't take the place of one.
+/// One that takes the place of a deleted version is older than the log, of this version and of all
+/// after it, and the writer can tell from the newest version's log that it is on an outdated branch.
+/// Deleting a version that is in the log would break that.
+///
+/// The names say nothing about whose the files are: a table created under the name of one that was
+/// dropped counts from 1 again (#293), and writers of both can go on side by side. So a writer reads
+/// each file before it deletes it, and leaves those of other tables. It does so:
+/// - Newest first, until [`MAX_FOREIGN_VERSIONS`] weren't its table's. The newest ones were in the
+///   table's log until now, so they are its own, and are deleted however many others are below.
+/// - Deleting the oldest first, so that those left still lead up to the newest version. A process
+///   that sits on an old one goes from each to the next.
+pub fn pruned_metadata(listed: &BTreeSet<u64>, version: u64, log_len: usize) -> Vec<u64> {
     let keep_from = version.saturating_sub(u64::try_from(log_len).unwrap_or(u64::MAX).saturating_add(1));
-    listed.into_iter().filter(|uri| metadata_version(uri).is_some_and(|v| v < keep_from)).collect()
+    listed.range(..keep_from).copied().collect()
 }
+
+/// How many metadata files of other tables one expiry reads. They stay, so the next one reads them
+/// again.
+pub const MAX_FOREIGN_VERSIONS: usize = 100;
+
+/// How many metadata files a writer reads at a time, to see whose they are.
+pub const METADATA_READS: usize = 32;
+
+/// How many metadata files a writer deletes with one request. Before each it looks whether the
+/// version it committed is still there: if not, the names may be another table's by now.
+pub const PRUNED_AT_ONCE: usize = 250;
 
 #[cfg(test)]
 mod tests {
@@ -669,11 +705,22 @@ mod tests {
         assert_eq!(expired_snapshots(&kept, &snapshots, Some(6), &HashSet::<i64>::new(), later), Vec::<i64>::new());
     }
 
+    /// Only versions older than the metadata log go, whatever its length: commits rely on it (see
+    /// [`pruned_metadata`]). A log of `n` entries at version `v` holds versions `v - n` to `v - 1`.
     #[test]
     fn old_metadata_files_beyond_the_log_are_pruned() {
-        let listed = (1..=6).map(|v| format!("s3://b/t/metadata/v{v}.metadata.json"));
-        let pruned = pruned_metadata(listed.chain(["s3://b/t/metadata/version-hint.text".into()]), 6, 2);
-        assert_eq!(pruned, ["s3://b/t/metadata/v1.metadata.json", "s3://b/t/metadata/v2.metadata.json"]);
+        let pruned = |version: u64, log_len: usize| pruned_metadata(&(1..=version).collect(), version, log_len);
+        assert_eq!(pruned(6, 2), [1, 2], "the log holds 4 and 5; the one before it stays too");
+        for version in 1..40 {
+            for log_len in 0..45 {
+                let gone = pruned(version, usize::try_from(log_len).unwrap());
+                let oldest_in_log = version - (version - 1).min(log_len);
+                assert!(gone.iter().all(|&v| v < oldest_in_log), "v{version}, a log of {log_len}: {gone:?}");
+                assert_eq!(gone, (1..version.saturating_sub(log_len + 1)).collect::<Vec<_>>());
+            }
+        }
+        let listed = BTreeSet::from([1, 2, 5, 7, 8, 9, 10, 11, 12]);
+        assert_eq!(pruned_metadata(&listed, 12, 1), [1, 2, 5, 7, 8, 9]);
     }
 
     #[test]

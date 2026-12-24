@@ -53,6 +53,8 @@ pub trait TimelakeMetadata {
     fn snapshot_list(&self) -> Vec<SnapshotRef>;
     /// The snapshots a branch or tag points at (`main` among them).
     fn referenced_snapshots(&self) -> HashSet<i64>;
+    /// Which snapshot became the current one when (ms since the epoch), oldest first.
+    fn snapshot_log(&self) -> Vec<(i64, i64)>;
 }
 
 impl TimelakeMetadata for Metadata {
@@ -71,9 +73,15 @@ impl TimelakeMetadata for Metadata {
         let mut orders: Vec<&Value> = list("sort-orders").iter().collect();
         orders.sort_by_key(|o| o.get("order-id").and_then(Value::as_i64));
         let sources = |o: &Value| o.get("fields")?.as_array()?.iter().map(|f| id(f, "source-id")).collect();
-        let (_, partition) = self.partition_spec_json()?;
+        // The first partition spec, as the first sort order: another engine may have added others.
+        let first = list("partition-specs").iter().min_by_key(|s| s.get("spec-id").and_then(Value::as_i64));
+        let partition = match first {
+            Some(spec) => spec.get("fields"),
+            // Format v1 may have the current one only.
+            None => Some(self.partition_spec_json()?.1),
+        };
         let by_time = |f: &&Value| f.get("transform").and_then(Value::as_str).and_then(Chunk::from_transform).is_some();
-        let time = partition.as_array().and_then(|fields| fields.iter().find(by_time));
+        let time = partition.and_then(Value::as_array).and_then(|fields| fields.iter().find(by_time));
         Ok(ColumnHistory {
             schemas,
             current: current.id,
@@ -154,6 +162,12 @@ impl TimelakeMetadata for Metadata {
     fn referenced_snapshots(&self) -> HashSet<i64> {
         let Some(Value::Object(refs)) = self.as_json().get("refs") else { return HashSet::new() };
         refs.values().filter_map(|r| r.get("snapshot-id")?.as_i64()).collect()
+    }
+
+    fn snapshot_log(&self) -> Vec<(i64, i64)> {
+        let log = self.as_json().get("snapshot-log").and_then(Value::as_array);
+        let entry = |e: &Value| Some((e.get("snapshot-id")?.as_i64()?, e.get("timestamp-ms")?.as_i64()?));
+        log.map_or_default(|log| log.iter().filter_map(entry).collect())
     }
 }
 

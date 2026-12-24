@@ -10,6 +10,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Added
 
+- Benchmarks: `timebench reads` sends a stream of small reads (latest values, the last hour, now and then a long range)
+  to tables a run left, and reports p50, p90, and p99, requests, and the share served by each tier of the cache.
 - Benchmarks: `timebench writers` measures many writers on one table, closed loop or paced, with batches sent twice, and
   compares every row with what was sent. One case lets a writer wait while another commits 150 times.
 - Storage option `timelake_metadata_cache_bytes` (default 256 MiB; `0` keeps nothing): one memory budget for manifest
@@ -36,8 +38,7 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   pipeline from one YAML file takes JSON, newline-delimited JSON or Arrow batches, changes them with SQL if asked to,
   and commits them by age, size or row count. Batches sent again with the same id are written once while the table's
   history has their commit; records that can't be read or don't fit go to a dead-letter table as they were sent, with
-  the reason; a full pipeline refuses new batches at once. Let only one process commit to a table for now, maintenance
-  included: with others, an acknowledged batch can be lost (#256). In the repository, not on crates.io yet.
+  the reason; a full pipeline refuses new batches at once. In the repository, not on crates.io yet.
 - `timelake::parse_schema` reads a schema written as `name:type,…`, as `timelake create --schema` takes it. A column
   given twice is an error that names it.
 - The website has a light theme. It follows the system's setting, and a button in the header switches between light and
@@ -96,6 +97,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   of readings once. All four, hourly for 1,000 tags over 30 days: 3.5 → 2.1 s.
 - TypeScript client: `table.info()` has the table's `ingestTimeColumn` and `retention` (`90d`), as the CLI and Python
   give them.
+- Setting `expired-file-retention` (1 hour by default, `off` to delete at once): how long files stay after the last
+  snapshot using them was replaced. `maintain` reports the files that wait as `objects_waiting`.
 - `timelake create --schema` takes every Iceberg primitive type by name, such as `long`, `decimal(10,2)`,
   `timestamptz_ns` and `uuid`, besides the SQL spellings it took (`bigint`, `text`, `bool`).
 
@@ -109,17 +112,18 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - **Data loss after another program swapped the names of two columns**
   ([#295](https://github.com/polythings/timelake/issues/295)). Timelake found the time column, the series key, and the
   insertion-time column by the names in the table's properties. If one of these names had gone to another column, an
-  append could take readings of two devices for duplicates and keep one, without an error. This also happened with
-  0.7.0 and older. The key columns are now found by their Iceberg field ids, so appends keep every reading, under the
-  new names. New and upgraded tables store these ids (`timelake.key-field-ids`, table format 0.3.1, which 0.5 to 0.7
-  read and write too); for others they come from the table's first sort order. Reading is not solved yet: on a table
-  whose key columns were renamed, queries that read data files stop with an error
-  ([#291](https://github.com/polythings/timelake/issues/291)). If a key column was dropped, or a setting names
-  another column than the table was created with, appends and compaction stop with an error that says what to do.
-  `timelake alter` and `Table.set_properties` can now set `series-key`, `time-column`, and `ingest-time-column`, only to
-  the names that the same columns have now. **Upgrade every process that writes
-  to a table whose key columns were renamed**: compaction by 0.7.0 or older removes readings that aren't duplicates
-  there, also those that a newer version wrote.
+  append could take readings of two devices for duplicates and keep one, without an error. This also happened with 0.7.0
+  and older. The key columns are now found by their Iceberg field ids, so appends keep every reading, under the new
+  names. New and upgraded tables store these ids (`timelake.key-field-ids`, table format 0.3.1, which 0.5 to 0.7 read
+  and write too); for others they come from the table's first sort order. Reading is not solved yet: on a table whose
+  key columns were renamed, queries that read data files stop with an error
+  ([#291](https://github.com/polythings/timelake/issues/291)). If a key column was dropped, or another program removed
+  `series-key` or `time-column` or made them name other columns than the table was created with, appends, compaction,
+  and `timelake upgrade` stop with an error that says what to do. Compaction removed other devices' readings of the same
+  time before if `series-key` was missing. `timelake alter` and `Table.set_properties` can now set `series-key`,
+  `time-column`, and `ingest-time-column`, only to the names that the same columns have now. **Upgrade every process
+  that writes to a table whose key columns were renamed**: compaction by 0.7.0 or older removes readings that aren't
+  duplicates there, also those that a newer version wrote.
 - **Values in the wrong column after compaction**, if another program had swapped the names of two columns
   ([#291](https://github.com/polythings/timelake/issues/291)). Compaction read files by column name, so it put older
   values of each column into the other one, without an error, and after a column was renamed or dropped it failed on
@@ -128,8 +132,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   in a table whose columns were swapped, stays as it is, and the files before and after it are merged on their own.
   Files that an older version compacted after a swap stay wrong: `timelake rollback` to a snapshot from before that
   compaction brings the old files back, without the rows written since, until that snapshot expires.
-- `timelake maintain` expires snapshots and deletes unused files also when a rollup can't be refreshed. It reported the
-  error first, so such a table kept every snapshot.
+- `timelake maintain` expires snapshots and deletes unused files also when a step before that fails, such as refreshing a
+  rollup. It returned the error first, so such a table kept every snapshot.
 - **Data loss with a writer that fell behind** ([#256](https://github.com/polythings/timelake/issues/256)). A writer that
   held a table's version while others committed and expiry deleted the metadata of the version after it created that
   version again, reported success, and went on beside the table: rows it reported as written were not in it, and its
@@ -142,16 +146,39 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   it unreadable, or added its rows to the new table, depending on how many versions that had. Writing through such a
   handle is now always an error that says so, and leaves the new table as it is. After `refresh()`, or with a new
   handle, writing works. Writing to a dropped table is a "not found" error and leaves no file behind. If such a writer
-  crashes in the middle of a commit, the new table skips the metadata file it leaves, and deletes it. A metadata file
-  above the newest version that can't be read is an error that names it.
+  crashes in the middle of a commit, the new table skips the metadata file it leaves, and deletes it. Some processes
+  still take such files for the table, and lose what they append to it: those that open the table when the head is the
+  old table's (0.7.0 writes one with each commit), wherever the file is above the new table's versions; when two or more
+  of them come in a row, as 0.7.0 leaves them; and when there is no head, and the file comes right after the new table's
+  newest version ([#51](https://github.com/polythings/timelake/issues/51)). A metadata file above the newest version
+  that can't be read is an error that names it.
 - **A commit whose metadata write was refused or failed, though it had landed,** could be taken for lost if other
   writers committed and expired before the writer looked: its files were deleted, or its rows added twice.
 - The error "commit outcome unknown", its documentation, and that of batch ids say what to do: repeat an append with the
   same batch id. The id is known only as long as the snapshot of the first append is kept, which the documentation left
-  out in places.
+  out in places. Before repeating a rollback, look whether the first one went through: a second rollback takes out what
+  others appended after the first.
 - A process that had a table open and was idle while others committed and expired kept reading its old version. It now
   finds the newest one, as it does a table that was dropped and created again.
 - `create_table` could succeed over an existing table that had lost its version hint, and its version 1 to expiry.
+- With many commits a minute, snapshots beyond `max-snapshots` expired within minutes and their files were deleted at
+  once, so a query still running on one failed with missing files. Files now stay for `expired-file-retention` after
+  they were replaced; storage holds up to an hour more of replaced files by default.
+- An expiry cut short after its commit left files nothing would ever delete. It now writes down what it is going to
+  delete before it commits, and a later run finishes the work.
+- One file that could not be deleted, such as one another engine added from another bucket, kept an expiry from deleting
+  the rest. Files elsewhere are now left alone and reported as `objects_outside`; after another failure the run goes on
+  and returns the error at the end.
+- A URI in a bucket whose name starts with the lake's (`s3://lake-2/…` for `s3://lake`) was taken for an object of the
+  lake.
+- Expiry by a writer whose version of the table was outdated could delete files the table still uses. It now checks what
+  the newest version uses right before it deletes, and reports what it kept for that reason as `objects_kept`. If it
+  can't tell, it deletes nothing. ([#256](https://github.com/polythings/timelake/issues/256))
+- **A table created right after a drop could lose all its metadata.** An expiry that was still running when another
+  process dropped the table and created it again deleted old metadata files by their number, and those of the new table
+  have the same ones, so every process then got "table not found". Expiry now makes sure that the files are its own
+  table's, and that the table is still there, before it deletes any.
+  ([#293](https://github.com/polythings/timelake/issues/293))
 - Queries lost rows with NaN in a float column when a file, a row group, or a page was skipped by its bounds, which leave
   NaN out: `WHERE value > 7`, `value <> 5`, `value = 'NaN'`, and sorts with a limit could miss them, depending on how the
   data was spread over files. A file that has NaN in a column, or whose manifest doesn't count them, is no longer skipped
