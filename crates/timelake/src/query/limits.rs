@@ -32,8 +32,6 @@ use super::settings::session;
 use crate::error::{Error, Result};
 use crate::property;
 
-/// The default of `max-time-buckets`: a query for more is likely to have its width in the wrong unit.
-const MAX_TIME_BUCKETS: u64 = 10_000_000;
 /// With a memory limit, a query runs in at most one partition per this much of it: every partition of a sort or an
 /// aggregation needs some memory before it can spill.
 const PARTITION_MEMORY: usize = 16 << 20;
@@ -250,7 +248,7 @@ impl ExecutionPlan for LimitedExec {
 
 /// The setting `max-time-buckets`; `None`: no cap.
 pub(super) fn max_time_buckets(options: &ConfigOptions) -> Option<u64> {
-    Some(session(options, property::MAX_TIME_BUCKETS).unwrap_or(MAX_TIME_BUCKETS)).filter(|&n| n > 0)
+    session(options, property::MAX_TIME_BUCKETS).filter(|&n| n > 0)
 }
 
 /// Errors if `plan` groups a table's rows by more time buckets than the setting `max-time-buckets` allows. The idea of
@@ -272,7 +270,7 @@ pub(super) async fn check_time_buckets(plan: &LogicalPlan, options: &ConfigOptio
         if n > max {
             return Err(Error::LimitExceeded(format!(
                 "the query groups {} into up to {n} time buckets of {:?}, more than timelake.max_time_buckets, {max}. \
-                 Use wider buckets or a shorter time range, or raise the setting (0: no cap)",
+                 Use wider buckets or a shorter time range, or raise the setting (0, the default: no cap)",
                 b.provider.table().name(),
                 Duration::from_micros(b.width.unsigned_abs())
             )));
@@ -340,8 +338,6 @@ impl Bucketed {
 
 #[cfg(test)]
 mod tests {
-    use timelake_format::settings::{DefaultValue, find};
-
     use super::*;
     use crate::testing::{T0, answer, batch, faulty_lake, no_maintenance, opts, reopen, schema};
     use crate::{Session, TableOptions};
@@ -359,13 +355,6 @@ mod tests {
             Err(Error::LimitExceeded(m)) => m,
             other => panic!("not stopped by a limit: {other:?}"),
         }
-    }
-
-    #[test]
-    fn the_registry_states_the_default_cap() {
-        let setting = find(property::MAX_TIME_BUCKETS).unwrap();
-        assert_eq!(setting.default.to_string(), MAX_TIME_BUCKETS.to_string());
-        assert!(matches!(setting.default, DefaultValue::Value(_)));
     }
 
     /// Two million groups don't fit 24 MiB: the query spills, or says what stopped it. Without a limit it answers the
@@ -441,7 +430,17 @@ mod tests {
         let made =
             "SELECT count(*) FROM time_buckets(INTERVAL '1 day', TIMESTAMP '2026-01-01', TIMESTAMP '2026-01-09')";
         assert!(limit_of(answer(&session, made).await).contains("8 buckets"));
+        // Off by default, except for `time_buckets`, whose rows come from nothing.
         let uncapped = session_with(session, &[("max_time_buckets", "0")]).await;
         assert!(answer(&uncapped, &filtered).await.is_ok());
+        let year = |width: &str| {
+            format!(
+                "SELECT count(*) FROM time_buckets(INTERVAL '{width}', TIMESTAMP '2026-01-01', TIMESTAMP '2027-01-01')"
+            )
+        };
+        assert!(limit_of(answer(&uncapped, &year("1 second")).await).contains("31536000 buckets, more than 10000000"));
+        assert!(answer(&uncapped, &year("1 minute")).await.unwrap().contains("525600"));
+        let raised = session_with(uncapped, &[("max_time_buckets", "32000000")]).await;
+        assert!(answer(&raised, &year("1 second")).await.unwrap().contains("31536000"));
     }
 }

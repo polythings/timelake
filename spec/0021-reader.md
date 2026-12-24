@@ -55,10 +55,11 @@ queries. Requests are counted where `object_store` sends HTTP, so listings, retr
   gets at most one partition per 16 MiB of the limit, since each needs a sort buffer before it can spill.
 - `query-timeout` (default off) counts loading tables, planning and running. At the deadline the plan's root stops
   polling its input and drops it, which cancels requests and tasks.
-- `max-time-buckets` (default 10 million, one-second buckets over 115 days) is checked on the optimized plan: the range
-  of the time filters and of the files they leave, divided by the bucket width, and at most the files' rows. Counting
-  what can exist rather than what was asked for keeps sparse tables and open-ended filters working. The series per
-  bucket aren't counted; the memory limit covers them. Rollup refreshes have no cap.
+- `max-time-buckets` (default none) is checked on the optimized plan: the range of the time filters and of the files they
+  leave, divided by the bucket width, and at most the files' rows. Counting what can exist rather than what was asked for
+  keeps sparse tables and open-ended filters working. The series per bucket aren't counted; the memory limit covers them.
+  The count is an upper bound: for a filter on one of many series, the rows of all count. So a default would refuse
+  queries that return few rows. Rollup refreshes have no cap.
 
 **Engine:** a DataFusion `TableProvider` per table, optimizer rules (rollup routing, latest-row rewrites, newest-first,
 series order) and the function library ([spec 28](0028-function-library.md)); why DataFusion is in

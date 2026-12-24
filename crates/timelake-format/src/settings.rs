@@ -503,13 +503,14 @@ pub static SETTINGS: &[Setting] = &[
     Setting {
         name: "max-time-buckets",
         kind: Kind::Count,
-        default: DefaultValue::Value("10000000"),
+        default: DefaultValue::Value("0"),
         levels: &[Level::Session],
         since: "0.8.0",
         description: "A query that groups by more buckets of the time column than this (`time_bucket(INTERVAL '1 \
                       second', time)` over a year is 31 million) fails before it reads any data, and so does \
                       `time_buckets` for more. Counted from the time range the filters and the files leave, and at \
-                      most one per row; the series in each bucket aren't counted. 0 is no cap.",
+                      most one per row; the series in each bucket aren't counted. 0 is no cap, except that `time_buckets` \
+                      makes at most 10 million.",
     },
     Setting {
         name: "target-file-size-bytes",

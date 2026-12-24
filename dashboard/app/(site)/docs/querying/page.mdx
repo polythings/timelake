@@ -328,14 +328,14 @@ Files, row groups, and data read are the query's own. The caches and the store a
 
 ## Limits
 
-Settings of a session bound what its queries may use. A query past a limit ends with an error that names the setting; it never returns part of its answer.
+Settings of a session bound what its queries may use. None is on by default. A query past a limit ends with an error that names the setting; it never returns part of its answer.
 
 | Setting | Default | What it limits |
 | --- | --- | --- |
 | `memory-limit` | no limit | The memory that the session’s queries use together for sorts, aggregations, joins, and window functions, in bytes. |
 | `spill-to-disk` | `true` | Whether a query at the memory limit writes to temporary files or fails. |
 | `query-timeout` | `off` | How long a query may run, loading its tables and planning included. |
-| `max-time-buckets` | `10000000` | How many time buckets a query may group by, or `time_buckets` may make. |
+| `max-time-buckets` | no limit | How many time buckets a query may group by, or `time_buckets` may make (10 million if this isn’t set). |
 
 ```sql
 SET timelake.memory_limit = 1073741824;  -- 1 GiB
@@ -346,7 +346,7 @@ On the CLI they are `--set memory-limit=1073741824`; in Python `Lake(…, settin
 
 - **`memory-limit`** is off because the right number depends on what else the process does. Set it where running out of memory ends the process: on a serverless function, or in a service with other work. It doesn’t count the [block cache](/docs/storage#block-cache) and the [metadata cache](/docs/storage#metadata-cache), which have budgets of their own (256 MiB each by default), the batches a scan is decoding, or the result. Each partition of a query needs some memory before it can spill, so a query runs in at most one partition per 16 MiB of the limit: a low limit makes queries slower as well as smaller.
 - **`spill-to-disk`** uses the system’s temporary directory (`TMPDIR`). Sorts and aggregations can spill; some joins can’t, and fail at the limit.
-- **`max-time-buckets`** is checked before any data is read. `time_bucket(INTERVAL '1 second', time)` over a year is 31 million groups for each series, usually a width in the wrong unit. The count comes from the query’s time filter and the time its files span, and is at most their number of rows. The default lets through one-second buckets over 115 days.
+- **`max-time-buckets`** is checked before any data is read. `time_bucket(INTERVAL '1 second', time)` over a year is 31 million groups for each series, usually a width in the wrong unit. The count comes from the query’s time filter and the time its files span, and is at most their number of rows. So the count can be far above the buckets that a query returns, for example with a filter on one series of many. That is why it is off by default. With 10,000,000, one-second buckets over 115 days still pass.
 
 ## Joins with plain tables
 

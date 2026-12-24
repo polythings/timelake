@@ -32,6 +32,10 @@ use super::limits::max_time_buckets;
 use super::time;
 use crate::error::Error;
 
+/// The most buckets that `time_buckets` makes without the setting `max-time-buckets`: a guard against a width typed in the
+/// wrong unit.
+const MAX_BUCKETS: u64 = 10_000_000;
+
 /// `time_buckets(width, start, end [, origin])`: one row per bucket, column `bucket`, from the
 /// bucket holding `start` (aligned like `time_bucket`, to the Unix epoch or `origin`) to the last
 /// one starting before `end`.
@@ -65,10 +69,12 @@ impl TableFunctionImpl for TimeBuckets {
         let (first, count) = buckets(width, start, end, origin).ok_or_else(|| {
             DataFusionError::Plan("time_buckets: the buckets fall outside the timestamp range".into())
         })?;
-        if let Some(max) = max_time_buckets(session.config_options())
-            && count.unsigned_abs() > max
-        {
-            let msg = format!("time_buckets would make {count} buckets, more than timelake.max_time_buckets, {max}");
+        let max = max_time_buckets(session.config_options()).unwrap_or(MAX_BUCKETS);
+        if count.unsigned_abs() > max {
+            let msg = format!(
+                "time_buckets would make {count} buckets, more than {max}. Use wider buckets or a shorter time range, or \
+                 raise the setting timelake.max_time_buckets"
+            );
             return Err(Error::LimitExceeded(msg).into());
         }
         let buckets =

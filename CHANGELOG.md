@@ -12,9 +12,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 - Benchmarks: `timebench reads` sends a stream of small reads (latest values, the last hour, now and then a long range)
   to tables a run left, and reports p50, p90, and p99, requests, and the share served by each tier of the cache.
-- Limits for queries, as session settings: `memory-limit` with `spill-to-disk` (a query that needs more memory uses
-  temporary files, or fails with an error instead of taking the process down), `query-timeout`, and `max-time-buckets`
-  (a query for more than 10 million time buckets fails before it reads data). `Error::LimitExceeded` in Rust.
+- Limits for queries, as session settings, all off by default: `memory-limit` with `spill-to-disk` (a query that needs
+  more memory uses temporary files, or fails with an error instead of taking the process down), `query-timeout`, and
+  `max-time-buckets` (a query for more time buckets fails before it reads data). `Error::LimitExceeded` in Rust.
 - Benchmarks: `timebench writers` measures many writers on one table, closed loop or paced, with batches sent twice, and
   compares every row with what was sent. One case lets a writer wait while another commits 150 times.
 - Storage option `timelake_metadata_cache_bytes` (default 256 MiB; `0` keeps nothing): one memory budget for manifest
