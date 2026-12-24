@@ -2,6 +2,7 @@
 //! client: one definition for the engine, the WASM reader and writer, and the client.
 
 use serde::Serialize;
+use timelake_format::commit::Dropped;
 use timelake_format::name::TableName;
 use timelake_format::{duration_micros, footer, layout, parse_duration};
 use wasm_bindgen::prelude::*;
@@ -67,6 +68,13 @@ pub fn metadata_version(uri: &str) -> Option<f64> {
     layout::metadata_version(uri).map(|v| v as f64)
 }
 
+/// Whether `metadata`, the content of a metadata file, is the marker of a table that was dropped, and
+/// not a version of a table.
+#[wasm_bindgen(js_name = isDropped)]
+pub fn is_dropped(metadata: &str) -> bool {
+    Dropped::read(metadata.as_bytes()).is_some()
+}
+
 /// Microseconds of a duration such as `10m`, `1h` or `3 hours`, as table settings take them.
 #[wasm_bindgen(js_name = parseDuration)]
 pub fn parse_duration_micros(duration: &str) -> Result<f64, JsValue> {
@@ -110,5 +118,7 @@ mod tests {
         assert!(table_name("a.b.c").is_err());
         assert_eq!(metadata_version("s3://b/t/metadata/v7.metadata.json"), Some(7.0));
         assert_eq!(metadata_version("s3://b/t/metadata/timelake-head"), None);
+        assert!(is_dropped(&Dropped::new(None, 0).to_json()));
+        assert!(!is_dropped(r#"{"format-version": 2, "table-uuid": "aaaa"}"#));
     }
 }

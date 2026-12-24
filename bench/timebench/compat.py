@@ -417,6 +417,13 @@ ORDERS = {
         "release: open check append maintain check",
         "main: open check",
     ),
+    "dropped": (
+        "main: create append append drop create append append check",
+        "release: open check append check maintain check",
+        "main: open check append drop create append check",
+        "release: open check append check",
+        "main: check",
+    ),
     "changed": (
         "release: create append append append",
         "other: change",
@@ -952,9 +959,9 @@ class Case:
         self.done(who, step, rows)
         if rows and answer["ok"]:
             self.problem(who, "maintenance after an append", answer["ok"])
-        if step != "open":
+        if step not in ("open", "drop"):
             self.check_files(who, step)
-        if step != "recreate":
+        if step not in ("recreate", "drop"):
             self.check_deleted(who, step, before)
         return True
 
@@ -966,6 +973,7 @@ class Case:
             "create": (TABLE, self.kind.columns, self.kind.create(self.head), definition),
             "open": (TABLE,),
             "maintain": (self.kind.compacted,),
+            "drop": (),
             "recreate": (ROLLUP, definition),
         }
         if command in arguments:
@@ -999,6 +1007,8 @@ class Case:
             self.refreshed = who
         elif step == "recreate":
             self.refreshed = who
+        elif step == "drop":
+            self.rows, self.refreshed = [], ""
         elif step.startswith("cut:"):
             self.cut = step.partition(":")[2]
         elif step == "alter":

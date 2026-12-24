@@ -29,8 +29,10 @@ def cases() -> Iterator[compat.Cases]:
 @pytest.mark.parametrize(
     ("kind", "orders"),
     [
-        *((kind, ["cached", "held"]) for kind in ("day", "duplicates", "nested", "retention", "automatic")),
-        ("rollup-states", ["cached", "held"]),
+        *(
+            (kind, ["cached", "held", "dropped"])
+            for kind in ("day", "duplicates", "nested", "retention", "automatic", "rollup-states")
+        ),
         *((kind, ["changed"]) for kind in ("swapped-in-key", "fields", "appended")),
         *((kind, ["changed-maintained"]) for kind in ("deleted", "corrected")),
         ("renamed", ["changed-held"]),
