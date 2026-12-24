@@ -144,6 +144,9 @@ impl TimelakeProvider {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DfResult<(Arc<dyn ExecutionPlan>, PlanCounters)> {
+        if self.kind != Kind::Latest {
+            files_readable(table)?;
+        }
         let scan = Scan::new(table, state, projection, filters)?;
         let plan = match self.kind {
             Kind::Latest => scan_latest(table, projection).await?,
@@ -152,6 +155,21 @@ impl TimelakeProvider {
         };
         Ok((plan, scan.counters))
     }
+}
+
+/// Refuses to read the table's files if rows would get the wrong keys, or none.
+fn files_readable(table: &Table) -> DfResult<()> {
+    let contract = table.contract();
+    let why = match &contract.unknown_keys {
+        Some(why) if contract.sort_columns().iter().any(|c| table.schema().index_of(c).is_err()) => why,
+        _ if contract.keys_renamed => {
+            "another program has changed the name of a key column, and Timelake finds the columns of a data file by \
+             name, so it can't read this table's files. No setting helps, nor does changing the name back, since rows \
+             may have been written meanwhile. A program that goes by field ids can read the table (#291)"
+        }
+        _ => return Ok(()),
+    };
+    Err(DataFusionError::Plan(format!("{}: {why}", table.name())))
 }
 
 async fn scan_latest(table: &Table, projection: Option<&Vec<usize>>) -> DfResult<Arc<dyn ExecutionPlan>> {
