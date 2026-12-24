@@ -5,7 +5,7 @@ edition = "2024"
 license = "Apache-2.0"
 publish = false
 
-# Separate workspace: Vortex is pinned exactly (=0.88) with the DataFusion it needs, apart from Timelake's dependencies.
+# Separate workspace: Vortex is pinned exactly, with the DataFusion it needs, apart from Timelake's dependencies.
 [workspace]
 
 [dependencies]
