@@ -3,15 +3,15 @@ number: 1
 title: Iceberg tables
 area: Tables and storage
 status: done
-updated: 2026-10-13
-versions: [0.1.0]
+updated: 2026-12-23
+versions: [0.1.0, unreleased]
 related: [2, 3, 4, 21]
 issues: [104, 134]
 ---
 
 # 1. Iceberg tables
 
-**Done** · updated 2026-10-13 · versions 0.1.0 · milestone: [v0: a maintenance-free time-series table on S3](milestones/v0.md)
+**Done** · updated 2026-12-23 · versions 0.1.0, unreleased · milestone: [v0: a maintenance-free time-series table on S3](milestones/v0.md)
 · related: [spec 2](0002-commits.md), [spec 3](0003-object-store-catalog.md), [spec 4](0004-table-contract.md), [spec 21](0021-reader.md)
 
 ## Summary
@@ -44,6 +44,8 @@ GROUP BY 1 ORDER BY 1;
 ```
 This path sees committed data only, and does not get hot-tier merge, dedup on read or the full function library: those
 come with the Timelake reader ([spec 21](0021-reader.md)) or the DuckDB extension ([spec 33](0033-duckdb-extension.md)).
+For a table's directory, DuckDB looks up the newest version for every query, in three requests one after another; for a
+version's metadata file it doesn't. `timelake duckdb` prints both.
 v0 checked that plain DuckDB reads every Timelake table with identical results
 ([the milestone "v0"](milestones/v0.md)).
 
@@ -81,3 +83,5 @@ replacement for it. The table head ([spec 7](0007-table-head.md)) is such a laye
 - 2026-10-11: format choice and extension points (SPEC.md §5)
 - 2026-10-19: moved from SPEC.md into spec 3, then into this spec when the specs were regrouped one per feature
   (with the plain DuckDB path from spec 17).
+- 2026-12-23: why DuckDB read Timelake tables slower than PyIceberg's on S3 (#134), `timelake duckdb` prints the
+  metadata file.

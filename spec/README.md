@@ -56,7 +56,7 @@ Milestones are done, in progress, planned, or exploring (an idea being looked in
 
 | # | Spec | Status | Versions | Updated |
 |---:|---|---|---|---|
-| 1 | [Iceberg tables](0001-iceberg-tables.md) | Done | 0.1.0 | 2026-10-13 |
+| 1 | [Iceberg tables](0001-iceberg-tables.md) | Done | 0.1.0, unreleased | 2026-12-23 |
 | 2 | [Commits](0002-commits.md) | Done | 0.1.0, 0.2.0, unreleased | 2026-10-20 |
 | 3 | [Object-store catalog](0003-object-store-catalog.md) | Done | 0.1.0, unreleased | 2026-12-23 |
 | 4 | [Time-series table contract](0004-table-contract.md) | In progress | 0.1.0, 0.5.0 | 2026-10-18 |

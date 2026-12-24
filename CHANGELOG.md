@@ -10,6 +10,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Added
 
+- `timelake duckdb <table>` also prints the query that names the current metadata file, which saves DuckDB the three
+  requests for the newest version that a query over the table's directory starts with.
 - Creating a table tests that the object store refuses to overwrite an object when a conditional write says it must not
   exist, and fails with "does not support conditional writes" if it doesn't: on such a store, two writers could commit
   the same version. The test runs once per opened lake, on the first table it creates, and costs two PUTs and a DELETE
