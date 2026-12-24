@@ -1,0 +1,338 @@
+//! Rollups beside retention (spec 27): whatever retention dropped, and whatever arrived or was set since, a query on the
+//! raw table gives what its rows give, and a rollup keeps every bucket it computed from all of its rows.
+
+#![expect(clippy::unwrap_used, reason = "test code")]
+
+pub mod common;
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use arrow::array::AsArray;
+use arrow::datatypes::{Float64Type, Int32Type, Int64Type, TimestampMicrosecondType};
+use common::{DAY, batch, files_under, no_maintenance, opts, rows, scalar_i64, temp_lake};
+use lakekit_core::{Rng, SeededRng};
+use timelake::{Lake, MaintainOptions, MaintainReport, Session, Table, property};
+
+const HOUR: i64 = DAY / 24;
+const MINUTE: i64 = HOUR / 60;
+
+/// The start of today, in microseconds.
+fn today() -> i64 {
+    chrono::Utc::now().timestamp_micros().div_euclid(DAY) * DAY
+}
+
+fn open(dir: &Path) -> Lake {
+    Lake::open(dir.to_str().unwrap(), std::collections::HashMap::new()).unwrap()
+}
+
+/// `iot.r` as another process finds it.
+async fn raw(dir: &Path) -> Table {
+    open(dir).table("iot.r").await.unwrap()
+}
+
+/// `iot.r` with time partitions of a `chunk`, and a rollup of its count and sum for each of `widths` (`1h`, `7d`).
+async fn lake_with_rollups(chunk: &str, widths: &[&str]) -> tempfile::TempDir {
+    let (dir, lake) = temp_lake();
+    let mut o = opts();
+    o.chunk = Some(chunk.parse().unwrap());
+    lake.create_table("iot.r", &common::schema(), o).await.unwrap();
+    let s = Session::new(lake);
+    for width in widths {
+        let bucket = format!("time_bucket(INTERVAL '{}', time)", interval(width));
+        let sql = format!(
+            "CREATE MATERIALIZED ROLLUP iot.r_{width} AS
+             SELECT device, {bucket} AS bucket, sum(value) AS total, count(*) AS n FROM iot.r GROUP BY device, bucket"
+        );
+        rows(&s, &sql).await;
+    }
+    dir
+}
+
+fn interval(width: &str) -> String {
+    width.replace('h', " hours").replace('d', " days")
+}
+
+/// Sum and count by the start of a bucket and the device.
+type Buckets = BTreeMap<(i64, i32), (f64, i64)>;
+
+/// The rows of a query for a bucket, a device, a sum, and a count.
+async fn buckets(s: &Session, sql: &str) -> Buckets {
+    let mut out = Buckets::new();
+    for b in rows(s, sql).await {
+        let (at, n) = (b.column(0).as_primitive::<TimestampMicrosecondType>(), b.column(3).as_primitive::<Int64Type>());
+        let (device, total) = (b.column(1).as_primitive::<Int32Type>(), b.column(2).as_primitive::<Float64Type>());
+        for i in 0..b.num_rows() {
+            let twice = out.insert((at.value(i), device.value(i)), (total.value(i), n.value(i)));
+            assert_eq!(twice, None, "one row for each bucket and device: {sql}");
+        }
+    }
+    out
+}
+
+/// What the raw rows of `iot.r` give for buckets of `width`, read by `s`.
+async fn of_raw(s: &Session, width: &str) -> Buckets {
+    let bucket = format!("time_bucket(INTERVAL '{}', time)", interval(width));
+    buckets(s, &format!("SELECT {bucket}, device, sum(value), count(*) FROM iot.r GROUP BY 1, 2")).await
+}
+
+/// What rollup `iot.r_<width>` has stored.
+async fn stored(dir: &Path, width: &str) -> Buckets {
+    buckets(&Session::new(open(dir)), &format!("SELECT bucket, device, total, n FROM iot.r_{width}")).await
+}
+
+/// A session that reads the raw rows, never a rollup.
+async fn unrouted(dir: &Path) -> Session {
+    let s = Session::new(open(dir));
+    s.sql("SET timelake.rollup_routing = false").await.unwrap();
+    s
+}
+
+/// Queries on the raw table give what its rows give.
+async fn check_answers(dir: &Path, case: &str) {
+    let (routed, unrouted) = (Session::new(open(dir)), unrouted(dir).await);
+    for width in ["1h", "1d", "7d", "30d"] {
+        let (got, want) = (of_raw(&routed, width).await, of_raw(&unrouted, width).await);
+        assert_eq!(got, want, "buckets of {width}, {case}");
+    }
+    let from = (today() - 25 * DAY + 90 * MINUTE).div_euclid(1_000_000);
+    for filter in [String::new(), format!("WHERE time >= to_timestamp({from})")] {
+        let sql = format!(
+            "SELECT to_timestamp_micros(0) AS t, device, sum(value), count(*) FROM iot.r {filter} GROUP BY device"
+        );
+        assert_eq!(buckets(&routed, &sql).await, buckets(&unrouted, &sql).await, "{sql}, {case}");
+    }
+}
+
+/// Takes what 0.7.0 and older don't write out of the newest metadata: up to where retention dropped.
+fn without_record(dir: &Path) {
+    let version = |p: &Path| p.file_name()?.to_str()?.strip_prefix('v')?.strip_suffix(".metadata.json")?.parse().ok();
+    let folder = dir.join("iot/r/metadata");
+    let newest = files_under(&folder).into_iter().max_by_key(|p| version(p).unwrap_or(0u64)).unwrap();
+    let mut metadata: serde_json::Value = serde_json::from_slice(&std::fs::read(&newest).unwrap()).unwrap();
+    let removed = metadata["properties"].as_object_mut().unwrap().remove(property::DROPPED_BEFORE);
+    assert!(removed.is_some(), "retention dropped something");
+    std::fs::write(&newest, serde_json::to_vec(&metadata).unwrap()).unwrap();
+    let _ = std::fs::remove_file(folder.join("timelake-head"));
+}
+
+/// Appends `n` readings a minute apart from `start`, of two devices.
+async fn append(dir: &Path, start: i64, n: i64, value: f64) -> Table {
+    raw(dir).await.append(&[batch(start, n, MINUTE, 2, |_, _| value)], no_maintenance()).await.unwrap().0
+}
+
+async fn set_retention(t: &Table, retention: Option<&str>) -> Table {
+    t.set_properties(&[("retention", retention)]).await.unwrap()
+}
+
+async fn maintain(dir: &Path) -> MaintainReport {
+    let result = raw(dir).await.maintain(MaintainOptions::default()).await.unwrap().1;
+    timelake::flush().await;
+    result
+}
+
+async fn refresh(dir: &Path, width: &str) {
+    rows(&Session::new(open(dir)), &format!("REFRESH MATERIALIZED ROLLUP iot.r_{width}")).await;
+}
+
+/// Settings go on the newest version, whatever version the caller has: what retention dropped stays known, and so does
+/// what a rollup needs.
+#[tokio::test(flavor = "multi_thread")]
+async fn settings_from_an_outdated_version_forget_nothing() {
+    for longer in [Some("3650d"), None] {
+        let dir = lake_with_rollups("day", &[]).await;
+        let dir = dir.path();
+        // From before the rollups were created, without a retention.
+        let first = append(dir, today() - 60 * DAY, 3 * 24 * 60, 1.0).await;
+        let s = Session::new(open(dir));
+        let create = "CREATE MATERIALIZED ROLLUP iot.r_1h AS SELECT device, time_bucket(INTERVAL '1 hour', time) AS
+                      bucket, sum(value) AS total, count(*) AS n FROM iot.r GROUP BY device, bucket";
+        rows(&s, create).await;
+        let old = append(dir, today() - 2 * DAY, 60, 2.0).await;
+        maintain(dir).await;
+        set_retention(&old, Some("30d")).await;
+        assert_eq!(maintain(dir).await.partitions_dropped, 3);
+        let before = stored(dir, "1h").await;
+        for handle in [&first, &old] {
+            let t = set_retention(handle, longer).await;
+            assert_eq!(t.contract().dropped_before, Some(today() - 57 * DAY), "a retention of {longer:?}");
+            check_answers(dir, &format!("a retention of {longer:?}")).await;
+        }
+        // A late reading of a dropped bucket: the rollup keeps what it has.
+        append(dir, today() - 60 * DAY, 1, 9.0).await;
+        maintain(dir).await;
+        assert_eq!(stored(dir, "1h").await, before, "a retention of {longer:?}");
+        check_answers(dir, &format!("a late reading, a retention of {longer:?}")).await;
+
+        // The first handle doesn't know the rollup whose buckets a retention of a day would cut.
+        let create = "CREATE MATERIALIZED ROLLUP iot.r_3d AS SELECT time_bucket(INTERVAL '3 days', time) AS bucket,
+                      count(*) AS n FROM iot.r GROUP BY bucket";
+        rows(&s, create).await;
+        let refused = first.set_properties(&[("retention", Some("1d"))]).await.map(|_| ()).unwrap_err().to_string();
+        assert!(refused.contains("too short") && refused.contains("iot.r_3d"), "{refused}");
+    }
+}
+
+/// Maintenance from a version with a shorter retention goes by the newest one.
+#[tokio::test(flavor = "multi_thread")]
+async fn maintenance_from_an_outdated_version_drops_by_the_newest_retention() {
+    let dir = lake_with_rollups("day", &["1h"]).await;
+    let t = append(dir.path(), today() - 60 * DAY, 24 * 60, 1.0).await;
+    let short = set_retention(&t, Some("30d")).await;
+    set_retention(&short, Some("90d")).await;
+    let (_, report) = short.maintain(MaintainOptions::default()).await.unwrap();
+    assert_eq!(report.partitions_dropped, 0, "{report:?}");
+    assert_eq!(scalar_i64(&unrouted(dir.path()).await, "SELECT count(*) FROM iot.r").await, 2 * 24 * 60);
+}
+
+/// Rows older than the retention that are still there are computed, however late the refresh comes, and so are rows
+/// that a shorter retention would have dropped, but didn't.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_retention_has_not_dropped_is_computed() {
+    let dir = lake_with_rollups("day", &["1h", "1d"]).await;
+    let dir = dir.path();
+    let refreshed = async |width: &str| {
+        refresh(dir, width).await;
+        assert_eq!(stored(dir, width).await, of_raw(&unrouted(dir).await, width).await, "{width}");
+    };
+    let t = append(dir, today() - 60 * DAY, 24 * 60, 1.0).await;
+    set_retention(&t, Some("30d")).await;
+    refreshed("1h").await;
+    append(dir, today() - 60 * DAY, 60, 3.0).await;
+    refreshed("1h").await;
+    let t = set_retention(&raw(dir).await, Some("3d")).await;
+    set_retention(&t, Some("90d")).await;
+    append(dir, today() - 58 * DAY, 60, 4.0).await;
+    refreshed("1h").await;
+    refreshed("1d").await;
+
+    // Maintenance computes them before it drops them.
+    append(dir, today() - 59 * DAY, 60, 5.0).await;
+    let want = of_raw(&unrouted(dir).await, "1h").await;
+    set_retention(&raw(dir).await, Some("30d")).await;
+    let report = maintain(dir).await;
+    assert_eq!((report.partitions_dropped, report.rollup_rows_skipped), (3, 0), "{report:?}");
+    assert_eq!(stored(dir, "1h").await, want);
+    check_answers(dir, "all dropped").await;
+}
+
+/// Rows that come back for time that retention dropped answer queries on the raw table. The rollup keeps the buckets it
+/// has, and doesn't take new ones there, also when the retention is gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn rows_that_come_back_are_left_to_the_raw_table() {
+    let dir = lake_with_rollups("day", &["1h", "1d"]).await;
+    let dir = dir.path();
+    let t = append(dir, today() - 60 * DAY, 24 * 60, 1.0).await;
+    set_retention(&t, Some("30d")).await;
+    maintain(dir).await;
+    let before = stored(dir, "1h").await;
+    assert_eq!(before.len(), 48);
+    let t = set_retention(&raw(dir).await, None).await;
+    assert_eq!(t.files().await.unwrap().len(), 0);
+    append(dir, today() - 60 * DAY, 30, 7.0).await;
+    append(dir, today() - 62 * DAY, 24 * 60, 8.0).await;
+    let report = maintain(dir).await;
+    assert_eq!(report.rollup_rows_skipped, 2 * 2 * (30 + 24 * 60), "for both rollups: {report:?}");
+    assert_eq!(stored(dir, "1h").await, before);
+    assert_eq!(scalar_i64(&unrouted(dir).await, "SELECT count(*) FROM iot.r").await, 2 * (30 + 24 * 60));
+    check_answers(dir, "backfilled").await;
+}
+
+/// Tables that an earlier release dropped rows of, which kept no record of it: queries are right at once, with one late
+/// row in the dropped time as well, and a refresh doesn't replace a bucket.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_an_earlier_release_dropped_is_found_in_the_files() {
+    for (late, chunk) in [(None, "day"), (Some(64), "day"), (Some(57), "day"), (None, "month")] {
+        let dir = lake_with_rollups(chunk, &["1h", "1d", "7d"]).await;
+        let dir = dir.path();
+        append(dir, today() - 100 * DAY, 60 * 24 * 60, 1.0).await;
+        let t = append(dir, today() - 2 * DAY, 60, 2.0).await;
+        set_retention(&t, Some("50d")).await;
+        assert!(maintain(dir).await.partitions_dropped > 0);
+        without_record(dir);
+        let t = set_retention(&raw(dir).await, Some("3650d")).await;
+        assert_eq!(t.contract().dropped_before, None);
+        let before = stored(dir, "1h").await;
+        let case = format!("chunks of a {chunk}, late: {late:?}");
+        check_answers(dir, &case).await;
+        if let Some(day) = late {
+            append(dir, today() - day * DAY + 5 * HOUR, 1, 9.0).await;
+            check_answers(dir, &case).await;
+            set_retention(&raw(dir).await, Some("50d")).await;
+            maintain(dir).await;
+            check_answers(dir, &case).await;
+            assert_eq!(stored(dir, "1h").await, before, "{case}");
+        }
+    }
+}
+
+/// Appends, late rows, backfills, retentions that come and go, and maintenance by processes with old versions, in any
+/// order.
+#[tokio::test(flavor = "multi_thread")]
+async fn rollups_and_retention_agree_in_any_order() {
+    let runs = (0..8u64).map(|seed| tokio::spawn(any_order(seed)));
+    for run in futures::future::join_all(runs).await {
+        run.unwrap();
+    }
+}
+
+async fn any_order(seed: u64) {
+    let mut rng = SeededRng::new(seed);
+    let mut pick = move |n: u64| usize::try_from(rng.next_u64() % n).unwrap();
+    let chunk = ["day", "day", "month"][pick(3)];
+    let widths = ["1h", "1d", "7d"];
+    let dir = lake_with_rollups(chunk, &widths).await;
+    let dir = dir.path();
+    let mut old = raw(dir).await;
+    let mut want: BTreeMap<&str, Buckets> = widths.iter().map(|w| (*w, Buckets::new())).collect();
+    let mut case = format!("seed {seed}, chunks of a {chunk}");
+    for _ in 0..12 {
+        let step = pick(10);
+        let value = f64::from(u8::try_from(pick(100)).unwrap());
+        let hours_ago = |hours: usize| today() - i64::try_from(hours).unwrap() * HOUR;
+        let what = match step {
+            0..=1 => {
+                append(dir, hours_ago(pick(72)), 90, value).await;
+                "\nnew rows".to_string()
+            }
+            2..=4 => {
+                let (hours, n) = (pick(90 * 24), [1, 90, 3 * 24 * 60][pick(3)]);
+                append(dir, hours_ago(hours), n, value).await;
+                format!("\n{n} minutes of rows from {hours} hours ago")
+            }
+            5..=6 => {
+                let retention = [None, Some("8d"), Some("30d"), Some("60d")][pick(4)];
+                let handle = if pick(2) == 0 { old.clone() } else { raw(dir).await };
+                set_retention(&handle, retention).await;
+                format!("\nretention {retention:?} on v{}", handle.version())
+            }
+            _ => {
+                let current = raw(dir).await;
+                let from = current.contract().dropped_before.unwrap_or(i64::MIN);
+                let s = unrouted(dir).await;
+                for width in widths {
+                    // Computed before retention runs, but for buckets that lost rows earlier.
+                    let computed = of_raw(&s, width).await.into_iter().filter(|((bucket, _), _)| *bucket >= from);
+                    want.get_mut(width).unwrap().extend(computed);
+                }
+                let handle = if pick(3) == 0 { old.clone() } else { current };
+                let (_, report) = handle.maintain(MaintainOptions::default()).await.unwrap();
+                timelake::flush().await;
+                for width in widths {
+                    refresh(dir, width).await;
+                }
+                format!("\nmaintenance of v{} dropped {}", handle.version(), report.partitions_dropped)
+            }
+        };
+        case.push_str(&what);
+        if pick(3) == 0 {
+            old = raw(dir).await;
+        }
+        check_answers(dir, &case).await;
+        if step >= 7 {
+            for width in widths {
+                assert_eq!(stored(dir, width).await, want[width], "the rollup of {width}, {case}");
+            }
+        }
+    }
+}

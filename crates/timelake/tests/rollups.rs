@@ -449,7 +449,9 @@ async fn a_longer_retention_does_not_make_dropped_buckets_complete() {
     let s = Session::new(lake.clone());
     let old = "SELECT bucket, device, avg_value, n FROM iot.r_1h WHERE bucket < TIMESTAMP '2026-02-01 00:00:00'";
     let before = answer(&s, old).await;
-    let mut t = lake.table("iot.r").await.unwrap();
+    let t = lake.table("iot.r").await.unwrap().set_properties(&[("retention", Some("30d"))]).await.unwrap();
+    let (mut t, report) = t.maintain(timelake::MaintainOptions::default()).await.unwrap();
+    assert!(report.partitions_dropped > 0);
     for (hour, retention) in [Some("30d"), Some("40d"), Some("36500d"), None].into_iter().enumerate() {
         t = t.set_properties(&[("retention", retention)]).await.unwrap();
         let late = batch(T0 + i64::try_from(hour).unwrap() * HOUR, 1, MINUTE, 1, |_, _| -1.0);
