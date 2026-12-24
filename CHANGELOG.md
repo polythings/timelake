@@ -109,6 +109,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Fixed
 
+- If the look for a newer version of a table failed, for example with expired credentials, every query of the table in
+  that process returned the same error until `version-check-interval` was over, without asking the store again
+  ([#351](https://github.com/polythings/timelake/issues/351)). With the default of a second it hardly showed. Now only
+  the query that the look was for has the error, and the next one looks again. The TypeScript client had this too.
 - Retention took a series out of the last-value index once its newest row was older than the retention, even while the
   partition with that row stayed, so `latest` and latest-row queries missed a series that a scan found. The index now
   loses exactly the series whose rows are dropped. In an existing table such a series is back with its next row.
