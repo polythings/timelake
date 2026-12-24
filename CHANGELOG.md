@@ -452,6 +452,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - Retention went by the time partitions of the files alone, and could drop readings that were still within it: 0.7.0 and
   older chose the partition by the name of the time column, which another program can have given to another column. A
   file with such readings now stays until they are past the retention too (#347).
+- Compaction could bring back earlier values of readings that were written twice, if it merged some of a commit's files
+  in a partition with older files and left the others. That needs a table without the insertion time, or rows another
+  engine wrote. A commit's files are now merged with older ones all together or not at all (#362).
 
 ### Changed
 

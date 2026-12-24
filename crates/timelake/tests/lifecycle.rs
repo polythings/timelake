@@ -255,6 +255,35 @@ async fn dimension_tables_and_schema_alignment() {
     assert_eq!(names, ["iot.r", "iot.tags"]);
 }
 
+/// The newest commit has many files, and one that isn't merged with the older commits has the later rows (#362). Without
+/// the insertion time, only the files' order tells which row is the later one.
+#[tokio::test(flavor = "multi_thread")]
+async fn compaction_in_parts_keeps_the_later_rows_of_a_commit_of_many_files() {
+    let (_dir, lake) = temp_lake();
+    let mut o = TableOptions { ingest_time: Some(false), ..opts() };
+    for (setting, value) in [(property::TARGET_FILE_SIZE, "1"), (property::ROW_GROUP_ROWS, "10")] {
+        o.properties.insert(setting.into(), value.into());
+    }
+    let mut t = lake.create_table("iot.r", &schema(), o).await.unwrap();
+    for i in 0..12 {
+        let earlier = batch(T0 + 130, 10, 1, 1, |_, _| f64::from(i));
+        t = t.append(&[earlier], no_maintenance()).await.unwrap().0;
+    }
+    t = t.append(&[batch(T0, 140, 1, 1, |_, _| 100.0)], no_maintenance()).await.unwrap().0;
+    assert_eq!(t.files().await.unwrap().len(), 12 + 14, "a file for each ten rows");
+
+    // The files were large when they were written, and are small now.
+    t = t.set_properties(&[("target-file-size-bytes", None)]).await.unwrap();
+    let first = MaintainOptions { max_bytes: Some(1), ..MaintainOptions::default() };
+    for (opts, files) in [(first, 1 + 14), (MaintainOptions::default(), 1)] {
+        t = t.maintain(opts).await.unwrap().0;
+        let s = Session::new(lake.clone());
+        assert_eq!(scalar_i64(&s, "SELECT count(*) FROM iot.r WHERE value < 100").await, 0, "an earlier row came back");
+        assert_eq!(scalar_i64(&s, "SELECT count(*) FROM iot.r").await, 140);
+        assert_eq!(t.files().await.unwrap().len(), files);
+    }
+}
+
 /// Expiry deletes nothing when a snapshot it keeps can't be read: that snapshot's files would
 /// count as unused, and the table could no longer be repaired.
 #[tokio::test(flavor = "multi_thread")]

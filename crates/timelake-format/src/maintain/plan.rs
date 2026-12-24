@@ -306,12 +306,13 @@ pub fn compaction_plan(
             by_partition.entry(f.partition).or_default().push(i);
         }
     }
-    let mut groups = vec![];
-    for (partition, mut run) in by_partition {
-        run.sort_by(|&a, &b| (files[a].sequence_number, files[a].path).cmp(&(files[b].sequence_number, files[b].path)));
+    let mut groups: Vec<MergeGroup> = vec![];
+    for (partition, mut in_order) in by_partition {
+        in_order.sort_by_key(|&i| (files[i].sequence_number, files[i].path));
+        let before = groups.len();
         let tiered = opts.tiered && !cold.contains(&partition);
         let min_files = if cold.contains(&partition) { 2 } else { opts.min_small_files.max(2) };
-        for run in run.split(|&i| !files[i].matches) {
+        for run in in_order.split(|&i| !files[i].matches) {
             let picked = if tiered {
                 size_tiers(contract, files, run, min_files)
             } else {
@@ -319,8 +320,31 @@ pub fn compaction_plan(
             };
             groups.extend(picked.into_iter().map(|files| MergeGroup { partition, files }));
         }
+        for group in &mut groups[before..] {
+            leave_cut_commit(files, &in_order, &mut group.files);
+        }
     }
-    limit(files, groups, opts.max_bytes)
+    limit(contract, sort_order_id, files, groups, opts.max_bytes)
+}
+
+/// Takes the files of the newest commit out of `group` if it has older files too, but not all files
+/// of that commit in the partition (`in_order`: its files in commit order). The merged file takes
+/// the place of the newest file in it. If a file of the same commit is left beside it, nothing tells
+/// which of the two has the later write of a key: the merged file may have an older one.
+fn leave_cut_commit(files: &[PlanFile<'_>], in_order: &[usize], group: &mut Vec<usize>) {
+    let commit = |i: &usize| files[*i].sequence_number;
+    while let (Some(oldest), Some(newest)) = (group.first().map(commit), group.last().map(commit)) {
+        let of_newest = |run: &[usize]| run.iter().filter(|i| commit(i) == newest).count();
+        if oldest == newest || of_newest(group) == of_newest(in_order) {
+            return;
+        }
+        group.retain(|i| commit(i) != newest);
+    }
+}
+
+/// Whether a file isn't in the table's sort order.
+fn is_unsorted(contract: &Contract, sort_order_id: Option<i32>, f: &PlanFile<'_>) -> bool {
+    !contract.sort_columns().is_empty() && f.sort_order_id != sort_order_id
 }
 
 /// Whether a file is small enough to be worth compacting.
@@ -351,7 +375,7 @@ fn whole_or_small_runs(
 ) -> Vec<Vec<usize>> {
     let small = |i: &usize| is_small(contract, &files[*i]);
     let n_small = run.iter().filter(|i| small(i)).count();
-    let unsorted = !contract.sort_columns().is_empty() && run.iter().any(|&i| files[i].sort_order_id != sort_order_id);
+    let unsorted = run.iter().any(|&i| is_unsorted(contract, sort_order_id, &files[i]));
     if n_small < min_files && !(unsorted && min_files <= 2) {
         return vec![];
     }
@@ -376,14 +400,22 @@ fn cold_partitions(contract: &Contract, files: &[PlanFile<'_>], opts: &MaintainO
 
 /// Splits groups larger than a merge takes into balanced parts, consecutive in commit order, and
 /// keeps the groups that fit in `max_bytes` (at least one).
-fn limit(files: &[PlanFile<'_>], groups: Vec<MergeGroup>, max_bytes: Option<u64>) -> CompactionPlan {
+fn limit(
+    contract: &Contract,
+    sort_order_id: Option<i32>,
+    files: &[PlanFile<'_>],
+    groups: Vec<MergeGroup>,
+    max_bytes: Option<u64>,
+) -> CompactionPlan {
+    // Merging one file only sorts it.
+    let gains =
+        |part: &[usize]| part.len() > 1 || part.iter().any(|&i| is_unsorted(contract, sort_order_id, &files[i]));
     let mut split = false;
     let mut out: Vec<MergeGroup> = vec![];
     for g in groups {
-        let parts = g.files.len().div_ceil(MAX_MERGE_INPUTS);
-        split |= parts > 1;
-        let size = g.files.len().div_ceil(parts.max(1)).max(1);
-        out.extend(g.files.chunks(size).map(|c| MergeGroup { partition: g.partition, files: c.to_vec() }));
+        split |= g.files.len() > MAX_MERGE_INPUTS;
+        let parts = merge_parts(files, &g.files).into_iter().filter(|part| gains(part));
+        out.extend(parts.map(|files| MergeGroup { partition: g.partition, files }));
     }
     let mut stopped = false;
     if let Some(max) = max_bytes {
@@ -399,7 +431,26 @@ fn limit(files: &[PlanFile<'_>], groups: Vec<MergeGroup>, max_bytes: Option<u64>
         stopped = keep < out.len();
         out.truncate(keep);
     }
-    CompactionPlan { groups: out, more_to_compact: split || stopped }
+    CompactionPlan { more_to_compact: !out.is_empty() && (split || stopped), groups: out }
+}
+
+/// `group` (in commit order) in balanced parts of at most [`MAX_MERGE_INPUTS`] files, cut between
+/// commits, for the reason that [`leave_cut_commit`] gives. Of a commit with more files than a merge
+/// takes (another engine's), one part is merged; the next run goes on.
+fn merge_parts(files: &[PlanFile<'_>], group: &[usize]) -> Vec<Vec<usize>> {
+    if group.len() <= MAX_MERGE_INPUTS {
+        return vec![group.to_vec()];
+    }
+    let size = group.len().div_ceil(group.len().div_ceil(MAX_MERGE_INPUTS));
+    let mut parts: Vec<Vec<usize>> = vec![];
+    for commit in group.chunk_by(|&a, &b| files[a].sequence_number == files[b].sequence_number) {
+        let commit = &commit[..commit.len().min(MAX_MERGE_INPUTS)];
+        match parts.last_mut() {
+            Some(part) if part.len() + commit.len() <= size => part.extend(commit),
+            _ => parts.push(commit.to_vec()),
+        }
+    }
+    parts
 }
 
 /// What retention drops: nothing, by default.
@@ -702,6 +753,51 @@ mod tests {
         assert_eq!(groups(&compaction_plan(&c, Some(1), &files, &opts, 0)), [vec![0, 1]]);
         opts.cold_after = None;
         assert_eq!(compaction_plan(&c, Some(1), &files, &opts, 0).groups, []);
+    }
+
+    /// The merged file takes the place of the newest one in it: a file of the same commit that stays beside it can have
+    /// newer rows of the older files' keys.
+    #[test]
+    fn older_files_are_merged_with_all_files_of_a_commit_or_none() {
+        let c = contract(&[]);
+        let paths: Vec<String> = (0..26).map(|i| format!("f{i:02}")).collect();
+        let commits = |of: &dyn Fn(usize) -> i64, size: &dyn Fn(usize) -> u64, n: usize| -> Vec<PlanFile<'_>> {
+            (0..n).map(|i| PlanFile { path: &paths[i], ..file("", 1, size(i), of(i)) }).collect()
+        };
+        let small = |_| MB;
+        let tiered = |min_small_files| MaintainOptions { tiered: true, min_small_files, ..MaintainOptions::default() };
+        let full = MaintainOptions::default();
+        let planned = |files: &[PlanFile<'_>], opts: &MaintainOptions| {
+            let plan = compaction_plan(&c, Some(1), files, opts, 0);
+            (groups(&plan), plan.more_to_compact)
+        };
+
+        // The last commit has two files, the second of them in another size tier, or too large to be merged.
+        for last in [80 * MB, 20 * MB] {
+            let files = commits(&|i| [1, 2, 3, 3][i], &|i| if i == 3 { last } else { MB }, 4);
+            assert_eq!(planned(&files, &tiered(2)), (vec![vec![0, 1]], false));
+        }
+        // It has one that can't be matched with the table's columns.
+        let mut files = commits(&|i| [1, 2, 3, 3, 3, 4][i], &small, 6);
+        files[3].matches = false;
+        for opts in [&tiered(2), &full] {
+            assert_eq!(
+                planned(&files, opts),
+                (vec![vec![0, 1], vec![4, 5]], false),
+                "a newer commit can take the rest"
+            );
+        }
+        files[1].sequence_number = 3;
+        assert_eq!(planned(&files, &full), (vec![vec![4, 5]], false), "one file is left");
+
+        // More files than a merge takes: 12 commits of one file and one of 14, or a commit of all of them.
+        let files = commits(&|i| i64::try_from(i.min(12)).unwrap(), &small, 26);
+        assert_eq!(planned(&files, &full), (vec![(0..12).collect(), (12..26).collect()], true));
+        let files = commits(&|_| 1, &small, 26);
+        assert_eq!(planned(&files, &full), (vec![(0..24).collect()], true));
+        // A part of one file isn't written again.
+        let files = commits(&|i| i64::from(i > 0), &small, 25);
+        assert_eq!(planned(&files, &full), (vec![(1..25).collect()], true));
     }
 
     #[test]
