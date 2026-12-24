@@ -292,6 +292,8 @@ def run_header(spec: RunSpec, started: dt.datetime) -> RunRecord:
         header["pace_s"] = spec.pace
     if spec.variant:
         header["variant"] = spec.variant
+    if "timelake" in spec.systems:
+        header["builds"] = meta.builds(config.timelake_cli)
     # What an A/B arm changed: the reader's session settings and storage options, if set.
     if config.timelake_settings:
         header["reader_settings"] = dict(config.timelake_settings)
