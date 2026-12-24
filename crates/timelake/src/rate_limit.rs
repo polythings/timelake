@@ -521,14 +521,13 @@ mod tests {
             || tokio::runtime::Builder::new_current_thread().enable_time().start_paused(true).build().unwrap();
         let limit = Arc::new(RateLimit::new(RequestRate::Capped(1.0)));
         let first = runtime();
-        let waits = first.block_on(async {
+        let mut waits = Box::pin({
+            let limit = limit.clone();
+            async move { limit.acquire(Lane::Data).await }
+        });
+        first.block_on(async {
             limit.acquire(Lane::Data).await;
-            let mut waits = Box::pin({
-                let limit = limit.clone();
-                async move { limit.acquire(Lane::Data).await }
-            });
             assert!(futures::poll!(&mut waits).is_pending());
-            waits
         });
         drop(first);
         runtime().block_on(async {
