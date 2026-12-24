@@ -4,21 +4,22 @@
 //! sets `timelake.keep-snapshots-until` so none of them expires for a while ([`DEFAULT_KEEP_SNAPSHOTS`] unless told
 //! otherwise). Within that time, [`Table::rollback`] returns the table to the snapshot it had before the upgrade.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
-use arrow::compute::concat_batches;
-use iceberg::spec::{MAIN_BRANCH, SnapshotReference, SnapshotRetention};
-use timelake_format::rows::align_batch;
+use arrow::array::RecordBatch;
+use iceberg::spec::{MAIN_BRANCH, Operation, SnapshotReference, SnapshotRetention};
+use timelake_format::commit::MAX_ATTEMPTS;
+use timelake_format::rows::{align_batch, latest_per_series, merge_latest};
 use timelake_format::{FORMAT_VERSION, FormatVersion, duration_millis};
 
 use crate::alter::write_properties;
-use crate::commit::{Change, commit, publish_retrying, rows_writable};
+use crate::commit::{Outcome, back_off, commit_index, gave_up, operations_since, publish_retrying, rows_writable};
 use crate::error::{Error, Result};
 use crate::maintain::{MaintainOptions, compaction_plan};
 use crate::rollup::RollupRefresh;
-use crate::storage::Uploads;
 use crate::table::Table;
 use crate::{Session, head, property, summary};
 
@@ -202,22 +203,64 @@ async fn plan(table: &Table, opts: &UpgradeOptions) -> Result<Vec<UpgradeStep>> 
     Ok(steps)
 }
 
-/// Builds the newest row per series from the data and commits it as the last-value index.
+/// Builds the last-value index from the data and commits it. Rows that others append meanwhile are read as well, and
+/// everything once more if others took rows out.
 async fn build_index(table: &Table) -> Result<Table> {
+    let mut table = table.clone();
+    let mut latest = newest_rows(&table).await?;
+    for attempt in 1..=MAX_ATTEMPTS {
+        let newer = match commit_index(&table, latest.clone()).await? {
+            Outcome::Committed(table, _) => return Ok(table),
+            Outcome::Outdated(newer) => newer,
+        };
+        latest = match appended_since(&table, &newer).await? {
+            Some(appended) => {
+                let parts = [latest, newest_rows(&appended).await?];
+                merge_latest(&newer.schema(), newer.contract(), &parts)?.unwrap_or(parts[0].clone())
+            }
+            None => newest_rows(&newer).await?,
+        };
+        table = newer;
+        back_off(attempt).await;
+    }
+    Err(gave_up(table.name()))
+}
+
+/// The newest row of every series among the files of `table`, sorted as an index is. Of a row that was written twice it
+/// takes the later write, as appends and compaction do, also if queries on the table see both.
+async fn newest_rows(table: &Table) -> Result<RecordBatch> {
+    let Some(time_column) = &table.contract().time_column else {
+        return Err(Error::invalid(format!("{} has no time column", table.name())));
+    };
     let session = Session::new(table.lake().clone());
-    let batches = session.latest(table.name().clone()).await?.collect().await?;
+    let rows = session.newest_rows(table.clone().deduplicated(), time_column)?.collect().await?;
     let schema = table.schema();
-    let aligned = batches.iter().map(|b| align_batch(b, &schema)).collect::<Result<Vec<_>, _>>()?;
-    let latest = concat_batches(&schema, &aligned)?;
-    Ok(commit(table, Change::Index { latest }, HashMap::new(), Uploads::default()).await?.0)
+    let rows = rows.iter().map(|b| align_batch(b, &schema)).collect::<Result<Vec<_>, _>>()?;
+    Ok(latest_per_series(&schema, table.contract(), &rows)?.unwrap_or_else(|| RecordBatch::new_empty(schema)))
+}
+
+/// `newer` with only the files that can have rows that `table` doesn't have. `None` if rows may be missing in it.
+async fn appended_since(table: &Table, newer: &Table) -> Result<Option<Table>> {
+    let only_added = |o: &Operation| matches!(o, Operation::Append | Operation::Replace);
+    if !operations_since(table, newer).is_some_and(|since| since.iter().all(only_added)) {
+        return Ok(None);
+    }
+    let known = table.current_snapshot().map_or(0, |s| s.sequence_number());
+    let files = newer.files().await?.iter().filter(|f| f.sequence_number > known).cloned().collect();
+    Ok(Some(newer.clone().with_files(Arc::new(files))))
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
 
+    use arrow::array::AsArray;
+    use arrow::datatypes::{Float64Type, Int32Type};
+
     use super::*;
-    use crate::testing::{T0, append_without_index, batch, faulty_lake, no_maintenance, opts};
+    use crate::testing::{
+        FaultyStore, Op, T0, append_inserted_at, append_without_index, batch, faulty_lake, no_maintenance, opts, reopen,
+    };
     use crate::{AppendOptions, MaintainOptions};
 
     fn rows(t: &Table) -> u64 {
@@ -227,9 +270,17 @@ mod tests {
     /// A table as an older Timelake or another engine leaves it: format 0.1.0, no last-value index,
     /// no head, small files.
     async fn old_table() -> (crate::Lake, Table) {
-        let (lake, _store) = faulty_lake();
-        let mut o = opts();
-        o.properties = HashMap::from([(property::HEAD_FORMAT.into(), timelake_format::NO_HEAD.into())]);
+        let (lake, _, table) = old_table_on().await;
+        (lake, table)
+    }
+
+    async fn old_table_on() -> (crate::Lake, Arc<FaultyStore>, Table) {
+        old_table_with(opts()).await
+    }
+
+    async fn old_table_with(mut o: crate::TableOptions) -> (crate::Lake, Arc<FaultyStore>, Table) {
+        let (lake, store) = faulty_lake();
+        o.properties.insert(property::HEAD_FORMAT.into(), timelake_format::NO_HEAD.into());
         let t = lake.create_table("iot.r", &crate::testing::schema(), o).await.unwrap();
         let unversioned = [(property::FORMAT_VERSION.into(), FormatVersion::UNVERSIONED.to_string())];
         let t = write_properties(&t, &unversioned, &[]).await.unwrap();
@@ -240,7 +291,7 @@ mod tests {
         let t = write_properties(&t, &props, &[]).await.unwrap();
         crate::flush().await;
         lake.storage().delete(&timelake_format::layout::head_uri(t.location())).await.unwrap();
-        (lake, t)
+        (lake, store, t)
     }
 
     #[tokio::test]
@@ -278,6 +329,134 @@ mod tests {
         let (again, _) = back.upgrade(&UpgradeOptions::default()).await.unwrap();
         let (_, nothing) = again.upgrade(&UpgradeOptions::default()).await.unwrap();
         assert!(nothing.steps.is_empty(), "{:?}", nothing.steps);
+    }
+
+    /// The newest value of every device, from the last-value index, as a new process finds it.
+    async fn latest(store: &Arc<FaultyStore>) -> Vec<(i32, f64)> {
+        crate::flush().await;
+        assert!(reopen(store).table("iot.r").await.unwrap().last_value_index().is_some());
+        let rows = Session::new(reopen(store)).latest("iot.r").await.unwrap().collect().await.unwrap();
+        let mut latest: Vec<(i32, f64)> = vec![];
+        for rows in rows {
+            let (devices, values) =
+                (rows["device"].as_primitive::<Int32Type>(), rows["value"].as_primitive::<Float64Type>());
+            latest.extend(devices.values().iter().copied().zip(values.values().iter().copied()));
+        }
+        latest.sort_by_key(|row| row.0);
+        latest
+    }
+
+    /// What another process does to the table while the index is built.
+    #[derive(Clone, Copy, Debug)]
+    enum Meanwhile {
+        /// Newer rows of one device, and the first ones of another.
+        Append,
+        Compact,
+        AppendAndCompact,
+        /// Back to the first of the table's two snapshots.
+        Rollback,
+        /// Other rows on top of the first snapshot.
+        RollbackAndAppend,
+        /// A row of today, and the partition with all the others is past the retention.
+        Drop,
+    }
+
+    impl Meanwhile {
+        async fn make(self, store: &Arc<FaultyStore>, i: i32) {
+            let mut t = reopen(store).table("iot.r").await.unwrap();
+            if matches!(self, Self::Rollback | Self::RollbackAndAppend) {
+                let first = t.metadata().snapshots().min_by_key(|s| s.sequence_number()).unwrap().snapshot_id();
+                t = t.rollback(first).await.unwrap();
+            }
+            if matches!(self, Self::Append | Self::AppendAndCompact | Self::RollbackAndAppend) {
+                let time = T0 + 9 + i64::from(i);
+                let rows = [batch(&[(time, 1, 9.0 + f64::from(i)), (time, 3 + i, 9.0)])];
+                t = t.append(&rows, no_maintenance()).await.unwrap().0;
+            }
+            if matches!(self, Self::Compact | Self::AppendAndCompact) {
+                compact(t).await.unwrap();
+            } else if matches!(self, Self::Drop) {
+                let today = [batch(&[(chrono::Utc::now().timestamp_micros(), 3 + i, 9.0)])];
+                let t = t.append(&today, no_maintenance()).await.unwrap().0;
+                let t = t.set_properties(&[("retention", Some("7d"))]).await.unwrap();
+                let report = t.maintain(MaintainOptions::default()).await.unwrap().1;
+                assert_eq!(report.partitions_dropped, 1);
+            }
+            crate::flush().await;
+        }
+    }
+
+    /// #308: other processes change the table between the reading of its rows and the commit of the index, once or
+    /// twice. The index has the newest rows of the version that it is committed on.
+    #[tokio::test]
+    async fn the_index_has_what_changed_while_it_was_built() {
+        use Meanwhile::{Append, AppendAndCompact, Compact, Drop, Rollback, RollbackAndAppend};
+        for (meanwhile, expected) in [
+            (vec![Append], vec![(1, 9.0), (2, 2.0), (3, 9.0)]),
+            (vec![Append, Append], vec![(1, 10.0), (2, 2.0), (3, 9.0), (4, 9.0)]),
+            (vec![Compact], vec![(1, 3.0), (2, 2.0)]),
+            (vec![AppendAndCompact], vec![(1, 9.0), (2, 2.0), (3, 9.0)]),
+            (vec![Rollback], vec![(1, 1.0), (2, 2.0)]),
+            (vec![RollbackAndAppend], vec![(1, 9.0), (2, 2.0), (3, 9.0)]),
+            (vec![Drop], vec![(3, 9.0)]),
+            (vec![Append, Rollback], vec![(1, 1.0), (2, 2.0)]),
+        ] {
+            let (_, store, t) = old_table_on().await;
+            let options = UpgradeOptions { compact: false, ..Default::default() };
+            let mut held = store.hold(Op::Put, &format!("/v{}.metadata.json", t.version() + 2));
+            let (upgraded, ()) = tokio::join!(t.upgrade(&options), async {
+                for (i, other) in meanwhile.iter().enumerate() {
+                    held.arrived().await;
+                    other.make(&store, i32::try_from(i).unwrap()).await;
+                    let next = reopen(&store).table("iot.r").await.unwrap().version() + 1;
+                    let next = store.hold(Op::Put, &format!("/v{next}.metadata.json"));
+                    std::mem::replace(&mut held, next).release();
+                }
+                held.release();
+            });
+            upgraded.unwrap();
+            assert_eq!(latest(&store).await, expected, "{meanwhile:?}");
+        }
+    }
+
+    /// Of a row that was written twice, the index has the later insertion, and without an insertion time the later
+    /// commit, also in a table whose queries see both. Here the later insertion is committed first.
+    #[tokio::test]
+    async fn the_index_has_the_later_write_of_a_row() {
+        for (dedup, read_dedup) in [(true, true), (true, false), (false, true)] {
+            for ingest_time in [true, false] {
+                let properties = HashMap::from([(property::READ_DEDUP.into(), read_dedup.to_string())]);
+                let o = opts();
+                let o = crate::TableOptions { dedup: Some(dedup), ingest_time: Some(ingest_time), properties, ..o };
+                let (_, store, mut t) = old_table_with(o).await;
+                for (value, inserted) in [(1.0, 2), (2.0, 1)] {
+                    let rows: Vec<_> = (100..300).map(|d| (T0 + 5, d, value)).collect();
+                    t = append_inserted_at(&t, &[batch(&rows)], inserted).await;
+                }
+                t.upgrade(&UpgradeOptions { compact: false, ..Default::default() }).await.unwrap();
+                let later = if ingest_time { 1.0 } else { 2.0 };
+                let expected: Vec<_> = [(1, 3.0), (2, 2.0)].into_iter().chain((100..300).map(|d| (d, later))).collect();
+                let case = format!("dedup: {dedup}, on read: {read_dedup}, insertion time: {ingest_time}");
+                assert_eq!(latest(&store).await, expected, "{case}");
+            }
+        }
+    }
+
+    /// The index that an upgrade builds is extended by the next appends like any other: each series is in it once,
+    /// with its newest row.
+    #[tokio::test]
+    async fn appends_extend_an_index_that_an_upgrade_built() {
+        let (_, store, t) = old_table_on().await;
+        let devices = 100..1000;
+        let rows: Vec<_> = devices.clone().map(|d| (T0 + 5, d, 0.0)).collect();
+        let t = append_without_index(&t, &[batch(&rows)]).await;
+        let (mut t, _) = t.upgrade(&UpgradeOptions::default()).await.unwrap();
+        for round in 1..=3 {
+            let rows: Vec<_> = devices.clone().map(|d| (T0 + 5 + i64::from(round), d, f64::from(round))).collect();
+            t = t.append(&[batch(&rows)], no_maintenance()).await.unwrap().0;
+            let expected = [(1, 3.0), (2, 2.0)].into_iter().chain(devices.clone().map(|d| (d, f64::from(round))));
+            assert_eq!(latest(&store).await, expected.collect::<Vec<_>>(), "round {round}");
+        }
     }
 
     /// After a rollback, a batch from the abandoned snapshots is no longer a duplicate.
