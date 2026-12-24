@@ -21,11 +21,12 @@ from pyiceberg.io.pyarrow import ArrowScan, PyArrowFileIO
 from pyiceberg.table import CommitTableResponse, Table
 from pyiceberg.table.metadata import TableMetadataUtil
 from pyiceberg.table.update import update_table_metadata
+from pyiceberg.types import DoubleType, LongType
 
 from timebench.s3_memory import BUCKET
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Mapping
+    from collections.abc import Callable, Iterable, Iterator, Mapping
 
     from pyiceberg.table.update import TableRequirement, TableUpdate
 
@@ -57,6 +58,64 @@ class Readings:
         return f"time >= '{start}' and time < '{end}'{device}"
 
 
+WIDER = {"long": (LongType(), 2**40), "double": (DoubleType(), 0.1)}
+"""Iceberg's types that a number's type can become, each with what makes a number one that only the wider type holds."""
+
+
+@dataclass(frozen=True)
+class Columns:
+    """What PyIceberg changes of a table's columns: each is a column, or a value in one, as ``point.x``."""
+
+    wider: tuple[str, str] = ("", "")
+    """A number that gets a wider type, and that type."""
+    added: str = ""
+    """A new ``double``."""
+    dropped: str = ""
+
+    def edit(self, table: Table) -> None:
+        """Makes the change, as a commit."""
+        with table.update_schema() as update:
+            path, type_ = self.wider
+            if path:
+                update.update_column(path, WIDER[type_][0])
+            if self.added:
+                update.add_column(tuple(self.added.split(".")), DoubleType())
+            if self.dropped:
+                update.delete_column(self.dropped)
+
+    def left(self, columns: Iterable[str]) -> list[str]:
+        """The table's columns after the change, given those before it."""
+        new = [self.added] if self.added and "." not in self.added else []
+        return [column for column in columns if column != self.dropped] + new
+
+    def before(self, row: Json) -> Json:
+        """A row that was written without the change, as the table has it now."""
+        return self.with_added({column: value for column, value in row.items() if column != self.dropped}, None)
+
+    def after(self, row: Json) -> Json:
+        """The row that is written instead: with a value in what is new, and a number that needs its wider type."""
+        path, type_ = self.wider
+        wide = path.partition(".")[0]
+        row = {column: larger(v, WIDER[type_][1]) if column == wide else v for column, v in self.before(row).items()}
+        return self.with_added(row, 0.5)
+
+    def with_added(self, row: Json, value: float | None) -> Json:
+        """A row with a value in what is new."""
+        column, _, name = self.added.partition(".")
+        if not column:
+            return row
+        return row | {column: row[column] | {name: value} if name else value}
+
+
+def larger(value: object, more: float) -> object:
+    """A value with more in each of its numbers. A map is a list of its entries."""
+    if isinstance(value, (list, tuple)):
+        return [larger(v, more) for v in value]
+    if isinstance(value, dict):
+        return {k: larger(v, more) for k, v in value.items()}
+    return value + more if isinstance(value, (int, float)) else value
+
+
 @dataclass(frozen=True)
 class Change:
     """What another program changes, and can change back."""
@@ -68,13 +127,21 @@ class Change:
     inside: tuple[str, str] | None = None
     """A field that it drops in every struct, also in lists and maps, and the one it adds there."""
     types: Mapping[str, str] = field(default_factory=dict)
-    """The new types of such columns, as ``compat_process.TYPES`` names them."""
+    """The new types of columns that it changes, as ``compat_process.TYPES`` names them, by the old ones."""
+    columns: Columns | None = None
+    """What it changes of the columns with PyIceberg."""
     appends: bool = False
     """Whether it appends rows before that."""
     deletes: Readings | None = None
     """What it deletes with PyIceberg."""
     corrects: Readings | None = None
-    """Readings whose temperature it overwrites with another one, also with PyIceberg."""
+    """Readings that it overwrites, also with PyIceberg: with another temperature, or as those of another device."""
+    device: str = ""
+    """That device."""
+    expires: bool = False
+    """Whether it then appends a reading, and expires all snapshots but that one."""
+    rolls_back: bool = False
+    """Whether it sets the table back to the snapshot before the newest append."""
     settings: Mapping[str, tuple[str, str]] = field(default_factory=dict)
     """Table properties, each with the value from before and the new one."""
     forgotten: tuple[str, ...] = ()
@@ -94,18 +161,34 @@ class Change:
         return not self.names and not self.settings
 
     @property
+    def in_rows(self) -> bool:
+        """Whether it changes what rows the table has."""
+        return bool(self.appends or self.deletes or self.corrects or self.rolls_back)
+
+    def corrected(self, row: Json) -> Json:
+        """The reading that it writes in place of one."""
+        return row | ({"device": self.device} if self.device else {"temp": row["temp"] + 100})
+
+    @property
     def in_metadata(self) -> bool:
         """Whether it changes the table's metadata, and not only its rows."""
         return bool(self.names or self.replaced or self.inside or self.settings or self.forgotten)
 
     def before(self, row: Json) -> Json:
         """A row from before the change as the table has it now: without the values of what was dropped."""
-        row = row | dict.fromkeys(self.replaced)
+        row = self.columns.before(row) if self.columns else row | dict.fromkeys(self.replaced)
         return {k: renamed(v, *self.inside, keep=False) for k, v in row.items()} if self.inside else row
 
     def after(self, row: Json) -> Json:
         """A row that is written after the change."""
+        if self.columns:
+            return self.columns.after(row)
         return {k: renamed(v, *self.inside, keep=True) for k, v in row.items()} if self.inside else row
+
+    def left(self, columns: Mapping[str, str]) -> dict[str, str]:
+        """The columns after the change and their types, by the names they had first, given those before it."""
+        types = {column: self.types.get(type_, type_) for column, type_ in columns.items()}
+        return {c: types.get(c, "double") for c in self.columns.left(types)} if self.columns else types
 
     def edit(self, metadata: Json) -> None:
         """Makes the change in a table's metadata."""
@@ -163,11 +246,28 @@ def last_id(fields: list[Json]) -> int:
     return max(map(int, re.findall(r'"(?:id|key-id|value-id|element-id)": (\d+)', json.dumps(fields))))
 
 
-def newest(bucket: Bucket, folder: str) -> int:
-    """The newest version of the table in a folder."""
+def versions(bucket: Bucket, folder: str) -> dict[int, str]:
+    """The versions in a folder, with the id of the table each is of. The marker of a dropped table has none."""
     with bucket.lock:
-        found = [re.fullmatch(rf"{folder}/metadata/v(\d+)\.metadata\.json", key) for key in bucket.objects]
-    return max(int(match[1]) for match in found if match)
+        found = [(re.fullmatch(rf"{folder}/metadata/v(\d+)\.metadata\.json", k), v) for k, v in bucket.objects.items()]
+    return {int(match[1]): json.loads(data).get("table-uuid", "") for match, data in found if match}
+
+
+def newest(bucket: Bucket, folder: str, id_: str = "") -> int:
+    """The newest version of the table in a folder, or of the one with an id."""
+    found = [version for version, of in versions(bucket, folder).items() if id_ in ("", of)]
+    if not found:
+        msg = f"no version of the table in {folder}"
+        raise FileNotFoundError(msg)
+    return max(found)
+
+
+def tidy(bucket: Bucket, folder: str, id_: str) -> None:
+    """Deletes the metadata files of tables that were dropped, as somebody does by hand."""
+    others = [version for version, of in versions(bucket, folder).items() if of not in ("", id_)]
+    with bucket.lock:
+        for version in others:
+            del bucket.objects[f"{folder}/metadata/v{version}.metadata.json"]
 
 
 def commit(bucket: Bucket, folder: str, edit: Callable[[Json], None]) -> None:
@@ -200,9 +300,9 @@ class Folder(NoopCatalog):
             }
         )
 
-    def table(self) -> Table:
+    def table(self, id_: str = "") -> Table:
         """The newest version of the table."""
-        name = f"{self.folder}/metadata/v{newest(self.bucket, self.folder)}.metadata.json"
+        name = f"{self.folder}/metadata/v{newest(self.bucket, self.folder, id_)}.metadata.json"
         metadata = TableMetadataUtil.parse_raw(self.bucket.objects[name].decode())
         return Table(("table",), metadata, f"s3://{BUCKET}/{name}", self.io, self)
 
@@ -235,17 +335,40 @@ def append(server: Server, bucket: Bucket, folder: str, rows: list[Json], instea
         table.append(new)
 
 
+def change_columns(server: Server, bucket: Bucket, folder: str, columns: Columns) -> None:
+    """Changes the columns with PyIceberg."""
+    columns.edit(Folder(server, bucket, folder).table())
+
+
 def delete(server: Server, bucket: Bucket, folder: str, readings: Readings) -> None:
     """Deletes readings with PyIceberg, which writes files without them, or drops a file that has no others."""
     Folder(server, bucket, folder).table().delete(readings.filter)
 
 
-def read(server: Server, bucket: Bucket, folder: str) -> list[Json]:
+def expire(server: Server, bucket: Bucket, folder: str) -> None:
+    """Expires all snapshots but the newest with PyIceberg, which leaves their files."""
+    table = Folder(server, bucket, folder).table()
+    old = [s.snapshot_id for s in table.snapshots() if s.snapshot_id != table.metadata.current_snapshot_id]
+    table.maintenance.expire_snapshots().by_ids(old).commit()
+
+
+def snapshot(server: Server, bucket: Bucket, folder: str) -> int:
+    """The id of the newest snapshot."""
+    return Folder(server, bucket, folder).table().metadata.current_snapshot_id or 0
+
+
+def roll_back(server: Server, bucket: Bucket, folder: str, to: int) -> None:
+    """Sets the table back to a snapshot with PyIceberg."""
+    Folder(server, bucket, folder).table().manage_snapshots().rollback_to_snapshot(to).commit()
+
+
+def read(server: Server, bucket: Bucket, folder: str, id_: str = "") -> list[Json]:
     """All rows in a table's files as PyIceberg reads them: by field id, and also those that others replace.
 
-    Times are in seconds. ``SEQUENCE`` has the number of the commit that wrote the row's file.
+    Times are in seconds. ``SEQUENCE`` has the number of the commit that wrote the row's file. The id says which table
+    it is, if the folder also has versions of one that was dropped.
     """
-    table = Folder(server, bucket, folder).table()
+    table = Folder(server, bucket, folder).table(id_)
     snapshot = table.current_snapshot()
     if not snapshot:
         return []
