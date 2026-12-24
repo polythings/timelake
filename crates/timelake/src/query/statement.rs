@@ -1,8 +1,14 @@
 //! SQL text split into statements: DataFusion's, and Timelake's own about rollups
 //! (`CREATE`, `DROP` and `REFRESH MATERIALIZED ROLLUP`, spec 27).
 
+use std::collections::HashMap;
+use std::ops::ControlFlow;
+use std::sync::Arc;
+
 use datafusion::common::TableReference;
-use datafusion::sql::parser::DFParserBuilder;
+use datafusion::logical_expr::AggregateUDF;
+use datafusion::sql::parser::{DFParserBuilder, Statement as DfStatement};
+use datafusion::sql::sqlparser::ast::{Distinct, Expr, GroupByExpr, Select, Visit, Visitor};
 use datafusion::sql::sqlparser::dialect::Dialect;
 use datafusion::sql::sqlparser::tokenizer::{Location, Token, TokenWithSpan, Tokenizer};
 
@@ -12,7 +18,7 @@ use crate::error::{Error, Result};
 #[derive(Clone, Debug)]
 pub enum Statement {
     /// A statement DataFusion plans: queries, `SET`, `SHOW`, `EXPLAIN` and the rest.
-    Sql(Box<datafusion::sql::parser::Statement>),
+    Sql(Box<DfStatement>),
     /// A statement about a rollup.
     Rollup(RollupStatement),
 }
@@ -46,6 +52,36 @@ pub enum RollupStatement {
         /// The rollup table's name.
         name: TableReference,
     },
+}
+
+/// Whether `statement` groups or aggregates rows, given the aggregate functions there are. Only such a query can be
+/// answered from a rollup. `true` when in doubt.
+pub(super) fn aggregates(statement: &DfStatement, functions: &HashMap<String, Arc<AggregateUDF>>) -> bool {
+    match statement {
+        DfStatement::Statement(s) => s.visit(&mut FindAggregate(functions)).is_break(),
+        DfStatement::Explain(e) => aggregates(&e.statement, functions),
+        _ => true,
+    }
+}
+
+/// Stops at the first aggregate.
+struct FindAggregate<'a>(&'a HashMap<String, Arc<AggregateUDF>>);
+
+impl Visitor for FindAggregate<'_> {
+    type Break = ();
+
+    fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<()> {
+        let grouped = !matches!(&select.group_by, GroupByExpr::Expressions(by, _) if by.is_empty());
+        let distinct = matches!(select.distinct, Some(Distinct::Distinct | Distinct::On(_)));
+        if grouped || distinct { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+    }
+
+    fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
+        let Expr::Function(f) = e else { return ControlFlow::Continue(()) };
+        let name = f.name.0.last().and_then(|part| part.as_ident()).map(|i| i.value.to_ascii_lowercase());
+        let aggregate = name.is_none_or(|n| self.0.contains_key(&n));
+        if aggregate { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }
+    }
 }
 
 /// The one item of `items`, if there is exactly one.
