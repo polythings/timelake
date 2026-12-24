@@ -3568,7 +3568,7 @@ fn third_device(i: i32) -> Vec<Option<i64>> {
 
 /// The rows of a batch whose columns are all `BIGINT`.
 fn numbers(batch: &RecordBatch) -> Vec<Vec<Option<i64>>> {
-    let columns: Vec<_> = batch.columns().iter().map(|c| c.as_primitive::<Int64Type>()).collect();
+    let columns: Vec<_> = batch.columns().iter().map(AsArray::as_primitive::<Int64Type>).collect();
     let value = |row: usize| columns.iter().map(move |c| c.is_valid(row).then(|| c.value(row))).collect();
     (0..batch.num_rows()).map(value).collect()
 }

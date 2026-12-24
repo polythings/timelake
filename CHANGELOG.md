@@ -306,7 +306,6 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   needs more on its own stays, and the report names it in `files_unsorted` (`filesUnsorted`).
 - A table can have columns with the names that queries use for helper columns of their own, such as `__timelake_rank`.
   Such queries failed, or sorted by the table's column.
-- `timelake-format` builds without the feature `write` again.
 - With `timelake.read_dedup_strategy = 'keys-first'`, queries left out readings that a data file holds more than once,
   every copy of them. Files that Timelake wrote don't, but those of another engine can. The strategy now tells copies
   apart by their row in the file, and files that aren't sorted by the key are read with `merge`.

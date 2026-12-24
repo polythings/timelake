@@ -380,12 +380,13 @@ pub fn compaction_plan(
         let before = groups.len();
         let tiered = opts.tiered && !cold.contains(&partition);
         let min_files = if cold.contains(&partition) { 2 } else { opts.min_small_files.max(2) };
+        let sorts = |run: &[usize]| !tiered && min_files <= 2 && run.iter().any(|&i| is_unsorted(contract, &files[i]));
         // Of a key in a file that stays, one before it has an older row, and one after it a newer one.
         for run in in_order.split(|i| !files[*i].matches || expired.contains(i)) {
             let picked = if tiered {
                 size_tiers(contract, files, run, min_files)
             } else {
-                whole_or_small_runs(contract, files, run, min_files)
+                whole_or_small_runs(contract, files, run, min_files, sorts(run))
             };
             groups.extend(picked.into_iter().map(|files| MergeGroup { partition, files }));
         }
@@ -393,10 +394,12 @@ pub fn compaction_plan(
         for group in &mut groups[before..] {
             let all = group.files.clone();
             leave_cut_commit(files, &in_order, &mut group.files);
-            // No other group takes them: the next run would form the same ones. Those of one commit can be merged.
+            // No other group takes them: the next run would form the same ones. Those of one commit can be merged, and an
+            // unsorted one can be sorted on its own.
             let commits =
                 all[group.files.len()..].chunk_by(|&a, &b| files[a].sequence_number == files[b].sequence_number);
-            left.extend(commits.filter(|c| c.len() >= min_files).map(|c| MergeGroup { partition, files: c.to_vec() }));
+            let commits = commits.filter(|c| c.len() >= min_files || sorts(c));
+            left.extend(commits.map(|c| MergeGroup { partition, files: c.to_vec() }));
         }
         groups.extend(left);
     }
@@ -441,20 +444,21 @@ fn size_tiers(contract: &Contract, files: &[PlanFile<'_>], run: &[usize], min_fi
         .collect()
 }
 
-/// Full mode: the whole partition when it holds an unsorted file or at most
+/// Full mode: the whole partition when it holds an unsorted file (it `sorts`) or at most
 /// [`REWRITE_WHOLE_PARTITION_TARGETS`] target sizes, else its runs of small files.
 fn whole_or_small_runs(
     contract: &Contract,
     files: &[PlanFile<'_>],
     run: &[usize],
     min_files: usize,
+    sorts: bool,
 ) -> Vec<Vec<usize>> {
     let small = |i: &usize| is_small(contract, files[*i].size);
     let n_small = run.iter().filter(|i| small(i)).count();
-    let unsorted = run.iter().any(|&i| is_unsorted(contract, &files[i]));
-    if n_small < min_files && !(unsorted && min_files <= 2) {
+    if n_small < min_files && !sorts {
         return vec![];
     }
+    let unsorted = run.iter().any(|&i| is_unsorted(contract, &files[i]));
     let total = run.iter().fold(0u64, |t, &i| t.saturating_add(files[i].size));
     if total <= REWRITE_WHOLE_PARTITION_TARGETS.saturating_mul(contract.target_file_size) || unsorted {
         return vec![run.to_vec()];
@@ -513,8 +517,8 @@ fn limit(
 
 /// `group` (in commit order) in balanced parts of at most [`MAX_MERGE_INPUTS`] files, cut between
 /// commits, for the reason that [`leave_cut_commit`] gives. Of a commit with more files than a merge
-/// takes (another engine's, or what became of a large merge), one part of the files that are `worth` it is merged; the next
-/// run goes on.
+/// takes (another engine's, or what became of a large merge), one part of the files that are `worth` it is merged; the
+/// next run goes on.
 fn merge_parts(files: &[PlanFile<'_>], group: &[usize], worth: impl Fn(usize) -> bool) -> Vec<Vec<usize>> {
     if group.len() <= MAX_MERGE_INPUTS {
         return vec![group.to_vec()];
@@ -1041,6 +1045,23 @@ mod tests {
             f.sorted = false;
         }
         assert_eq!(compaction_plan(&c, &files, &MaintainOptions::default(), 0), CompactionPlan::default());
+    }
+
+    /// The newest commit has a file that stays, since its columns don't match, and an unsorted one. Older files can't be
+    /// merged with that one, but it can be sorted on its own.
+    #[test]
+    fn an_unsorted_file_beside_one_that_stays_is_sorted() {
+        let c = contract(&[]);
+        let whole = |path, commit| file(path, 1, 200 * MB, commit);
+        let unsorted = PlanFile { sorted: false, ..file("c", 1, MB, 2) };
+        let unmatched = PlanFile { matches: false, ..file("d", 1, MB, 2) };
+        let files = [whole("a", 1), whole("b", 1), unsorted, unmatched, whole("e", 3)];
+        assert_eq!(groups(&compaction_plan(&c, &files, &MaintainOptions::default(), 0)), [vec![2]]);
+        // Not if a run is to wait for more small files, nor beside an append.
+        for (min_small_files, tiered) in [(3, false), (2, true)] {
+            let opts = MaintainOptions { min_small_files, tiered, ..MaintainOptions::default() };
+            assert_eq!(compaction_plan(&c, &files, &opts, 0), CompactionPlan::default());
+        }
     }
 
     /// A run with a limit reads the footers of many files that turn out to be in order in a few rounds, and not many more

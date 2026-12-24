@@ -990,7 +990,8 @@ mod tests {
             let rows = batch(readings);
             let device = rows.column(1).clone();
             // These count down, so that sorting by them gives other rows.
-            let down: ArrayRef = Arc::new(Int64Array::from_iter_values((0..readings.len()).rev().map(|n| n as i64)));
+            let down: ArrayRef =
+                Arc::new(Int64Array::from_iter_values((0..i64::try_from(readings.len()).unwrap()).rev()));
             let columns = [("time", rows.column(0).clone()), ("value", rows.column(2).clone())];
             let keys = [a, b, c].map(|name| (name, device.clone()));
             RecordBatch::try_from_iter(columns.into_iter().chain(keys).chain(rest.map(|name| (name, down.clone()))))
