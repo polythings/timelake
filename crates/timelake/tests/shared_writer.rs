@@ -3506,7 +3506,7 @@ async fn shared_writer_removes_leftovers_from_the_last_to_the_first() {
 async fn shared_versions_of_a_dropped_table_beside_those_of_the_new_one() {
     for (below, above) in [(false, true), (true, false), (true, true)] {
         for pointers in [false, true] {
-            shared_beside(below, above, pointers).await;
+            Box::pin(shared_beside(below, above, pointers)).await;
         }
     }
 }
