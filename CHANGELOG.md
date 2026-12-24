@@ -131,7 +131,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
     table no longer has. `latest()` answered from it until the next reading of each series. The upgrade now adds the
     rows that came meanwhile, or reads the table again (#308).
   - The index wasn't sorted, so the next append could leave a series in it twice, and `latest()` gave an old reading
-    beside the new one. An index that an earlier version built stays like this for now (#361).
+    beside the new one. An index that an earlier version built is put right by the next append, whichever writer
+    makes it (#361).
   - With `read-dedup` or `dedup` off, a reading that was written twice could be in the index with its earlier value,
     which `latest()` gave until the next reading of that series. The index now has the later write (#308).
 - If the look for a newer version of a table failed, for example with expired credentials, every query of the table in
@@ -311,9 +312,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
     or reports it as written though it is lost.
   - A table dropped by 0.7.0, by another engine, or by deleting its files has no marker. A file that a process still
     writes for it can then hide the new table, or stop it from committing. The error names the file to delete. A late
-    head can make queries fail because of missing files, until the new table's next commit. And the snapshot expiry of
-    a process with 0.7.0 that has the old table open can delete all metadata files of the new one: stop such processes
-    before you create the table again.
+    head can make queries fail because of missing files, or readers that don't list the files read the old table, until
+    the new table's next commit (#397). And the snapshot expiry of a process with 0.7.0 that has the old table open can
+    delete all metadata files of the new one: stop such processes before you create the table again.
 - A metadata file above the newest version that can't be read is an error that names it.
 - `create_table` could say "already exists" of the table that it had just created, if the store client sent the write
   twice. It reads the file back now. If a table is there without its version hint, as after a create that crashed, it
