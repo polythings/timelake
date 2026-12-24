@@ -446,6 +446,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Changed
 
+- The first query of a table on object storage takes 2 requests fewer if it has no aggregates: it no longer looks for the
+  table's rollups.
 - A retention of a raw table that is too short for one of its rollups is refused, when the rollup is created and when
   the retention or the rollup's refresh interval changes: rows would be dropped before the rollup has them.
 - Compaction no longer rewrites partitions past the retention.
