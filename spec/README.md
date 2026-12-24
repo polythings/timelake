@@ -57,7 +57,7 @@ Milestones are done, in progress, planned, or exploring (an idea being looked in
 | # | Spec | Status | Versions | Updated |
 |---:|---|---|---|---|
 | 1 | [Iceberg tables](0001-iceberg-tables.md) | Done | 0.1.0, unreleased | 2026-12-23 |
-| 2 | [Commits](0002-commits.md) | Done | 0.1.0, 0.2.0, unreleased | 2026-12-23 |
+| 2 | [Commits](0002-commits.md) | Done | 0.1.0, 0.2.0, unreleased | 2026-12-24 |
 | 3 | [Object-store catalog](0003-object-store-catalog.md) | Done | 0.1.0, unreleased | 2026-12-23 |
 | 4 | [Time-series table contract](0004-table-contract.md) | In progress | 0.1.0, 0.5.0, unreleased | 2026-12-24 |
 | 5 | [File layout and encodings](0005-file-layout.md) | In progress | 0.1.0, 0.6.0, 0.7.0, unreleased | 2026-10-20 |
@@ -73,7 +73,7 @@ Milestones are done, in progress, planned, or exploring (an idea being looked in
 | # | Spec | Status | Versions | Updated |
 |---:|---|---|---|---|
 | 11 | [Appends](0011-appends.md) | Done | 0.1.0, 0.5.0, 0.6.0, 0.7.0, unreleased | 2026-10-20 |
-| 12 | [Late data and dedup on read](0012-late-data-and-dedup.md) | Done | 0.5.0 | 2026-10-16 |
+| 12 | [Late data and dedup on read](0012-late-data-and-dedup.md) | Done | 0.5.0 | 2026-12-24 |
 | 13 | [Writes from WebAssembly](0013-wasm-writes.md) | Done | 0.6.0, unreleased | 2026-12-01 |
 | 14 | [Hot tier and seconds-fresh reads](0014-hot-tier.md) | Planned | – | 2026-10-12 |
 | 15 | [Backfill](0015-backfill.md) | Planned | – | 2026-10-11 |
@@ -85,7 +85,7 @@ Milestones are done, in progress, planned, or exploring (an idea being looked in
 
 | # | Spec | Status | Versions | Updated |
 |---:|---|---|---|---|
-| 19 | [Compaction](0019-compaction.md) | Done | 0.1.0, 0.5.0, 0.6.0, 0.7.0, unreleased | 2026-10-20 |
+| 19 | [Compaction](0019-compaction.md) | Done | 0.1.0, 0.5.0, 0.6.0, 0.7.0, unreleased | 2026-12-24 |
 | 20 | [Maintenance runs, retention and expiry](0020-maintenance.md) | In progress | 0.1.0, 0.3.0, 0.5.0, unreleased | 2026-12-24 |
 
 ### Reading
@@ -98,7 +98,7 @@ Milestones are done, in progress, planned, or exploring (an idea being looked in
 | 24 | [Pruning with long IN lists](0024-in-list-pruning.md) | Done | 0.7.0 | 2026-10-18 |
 | 25 | [Newest-first scans](0025-newest-first.md) | Done | 0.7.0, unreleased | 2026-10-19 |
 | 26 | [Scans in series order](0026-series-order.md) | Done | 0.7.0, unreleased | 2026-10-19 |
-| 27 | [Materialized rollups](0027-rollups.md) | Done | 0.5.0, 0.7.0, unreleased | 2026-10-21 |
+| 27 | [Materialized rollups](0027-rollups.md) | Done | 0.5.0, 0.7.0, unreleased | 2026-12-23 |
 
 ### SQL functions
 

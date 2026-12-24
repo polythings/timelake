@@ -43,6 +43,24 @@ both count as unknown, for skipping files and for telling whether two files can 
 gets has no statistics for that column. A head still carries the file's own footer: what a scan must not trust is a rule
 of the scan. Whether to change NaN when writing is open (#286).
 
+**Columns by field id:** another engine can rename columns, swap their names, or give a new column the name of a dropped
+one. DataFusion finds columns, statistics, page indexes, and bloom filters by name, so a scan gives it each file's
+footer with the names that the table has now (`TableColumns::fit`, once per file and schema, kept in the metadata
+cache). A file without field ids has the columns its names have meant, also in the table's name mapping. If a name has
+meant several, or the metadata has lost a schema, each of the columns it may mean is unclear in the file
+(`Fitted::unclear`), and a query that uses one stops with an error; a query that doesn't goes on. The same for a struct,
+list, or map if the mapping gives the fields inside it other names than the table does, which Timelake doesn't follow
+yet (#349). The bounds in a manifest have field ids, so they can still rule such a file out. While the key itself isn't known
+(`Contract::unknown_keys`), every query stops, `latest` included: going by the names could leave out readings of other
+series as duplicates, and the last-value index can lack series.
+
+Timelake 0.7.0 and older go by the names. If a name of a key column, now or before, has also been another column's,
+their files can be in the order of that one and hold copies of a reading, though they name the table's sort order. So
+queries on such a table sort each file and remove its copies (`Contract::is_sorted`). If a name of any column has been
+another's, their last-value index can be wrong, and queries find the newest rows in the data files
+(`Contract::index_counts`, [spec 6](0006-last-value-index.md)). Both also hold if the metadata has lost a schema and
+can't tell. Not yet: the default value of an added column for older rows, which are null instead (#291).
+
 **Two zeros in the key:** files and merges are in the order of a float's bits, `-0.0` before `0.0`, while DataFusion's
 groups and filters take the two for equal. So a scan and the dedup merge declare their order only up to the first float
 column of the key: after it, time would start again inside a group, and an aggregation over sorted input would return
@@ -107,4 +125,4 @@ Results are Arrow, so Polars, pandas and DuckDB take them zero-copy.
 - 2026-10-20: links D24, the reason the table provider is Timelake's own rather than `iceberg-datafusion`.
 - 2026-12-23: scan counters (#17); bounds of float columns with NaN are unknown (#284).
 - 2026-12-23: limits on a query's memory, time and time buckets (#14's reader half, #59).
-- 2026-12-24: scans declare their order only up to the first float column (#302).
+- 2026-12-24: scans declare their order only up to the first float column (#302); columns are found by field id (#291).

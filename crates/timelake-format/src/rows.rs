@@ -10,7 +10,7 @@ use arrow_array::{Array, ArrayRef, Int32Array, RecordBatch, TimestampMicrosecond
 use arrow_cast::{CastOptions, cast, cast_with_options};
 use arrow_ord::partition::partition;
 use arrow_ord::sort::{SortColumn, lexsort_to_indices};
-use arrow_schema::{DataType, Field, Schema, SchemaRef, SortOptions, TimeUnit};
+use arrow_schema::{DataType, Field, FieldRef, Schema, SchemaRef, SortOptions, TimeUnit};
 use arrow_select::concat::concat_batches;
 use arrow_select::take::take_record_batch;
 use arrow_select::zip::zip;
@@ -101,6 +101,33 @@ fn conversion(from: &DataType, to: &DataType) -> Option<Conversion> {
         (Binary | LargeBinary | BinaryView, Binary | LargeBinary | BinaryView) => Conversion::Checked,
         _ => return None,
     })
+}
+
+/// Whether a file's column of type `from` can be rewritten as the table's type `to`: there is a
+/// conversion, and the fields inside structs have the same names in the same places. A cast takes
+/// them by place where the names differ, which would put values into the wrong field for good.
+pub(crate) fn rewritable(from: &DataType, to: &DataType) -> bool {
+    same_names(from, to) && (from == to || conversion(from, to).is_some())
+}
+
+fn same_names(from: &DataType, to: &DataType) -> bool {
+    use DataType::{FixedSizeList, LargeList, List, Map, Struct};
+    match (from, to) {
+        (Struct(a), Struct(b)) => {
+            let same =
+                |(x, y): (&FieldRef, &FieldRef)| x.name() == y.name() && same_names(x.data_type(), y.data_type());
+            a.len() == b.len() && a.iter().zip(b).all(same)
+        }
+        (List(a) | LargeList(a) | FixedSizeList(a, _), List(b) | LargeList(b) | FixedSizeList(b, _)) => {
+            same_names(a.data_type(), b.data_type())
+        }
+        // What the key and the value are called differs between writers; which is which doesn't.
+        (Map(a, _), Map(b, _)) => match (a.data_type(), b.data_type()) {
+            (Struct(a), Struct(b)) => a.iter().zip(b).all(|(x, y)| same_names(x.data_type(), y.data_type())),
+            _ => false,
+        },
+        _ => true,
+    }
 }
 
 /// Nanoseconds in one unit of a date or timestamp type.

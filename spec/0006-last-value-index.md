@@ -5,14 +5,14 @@ area: Tables and storage
 status: in-progress
 updated: 2026-12-23
 versions: [0.1.0, 0.5.0, unreleased]
-related: [7, 12, 21]
-issues: [19, 57, 119, 120, 288]
+related: [7, 12, 19, 21]
+issues: [57, 119, 120, 288, 290]
 ---
 
 # 6. Last-value index
 
 **In progress** · updated 2026-12-23 · versions 0.1.0, 0.5.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Millions of series](milestones/millions-of-series.md)
-· related: [spec 7](0007-table-head.md), [spec 12](0012-late-data-and-dedup.md), [spec 21](0021-reader.md)
+· related: [spec 7](0007-table-head.md), [spec 12](0012-late-data-and-dedup.md), [spec 19](0019-compaction.md), [spec 21](0021-reader.md)
 
 ## Summary
 
@@ -30,10 +30,26 @@ hundreds of thousands of series; making its cost per commit independent of the s
   100,000-row append to a table of 1,000,000 series 264 → 171 ms
   ([`bench/results/PERFORMANCE.md`](../bench/results/PERFORMANCE.md), P10). Among rows with the same series, the latest
   insertion time wins, then the later commit ([spec 12](0012-late-data-and-dedup.md)).
+- **Size.** The index has one row per series that has rows in the table. When retention drops partitions, the series
+  whose newest row was in them leave the index in the same commit, so with a retention the index is bounded by the
+  series seen within it, however many come and go. Without one it grows with every series ever seen, as the table does.
+  A maximum age for the index alone is not built: `latest` would miss series that a scan finds.
 - **Schema changes:** an index has the columns the table had when it was written. Reading and extending it fits it to
   the table's schema by Iceberg field id: a renamed column keeps its values, a dropped one is left out, and a new one
   is null. The same goes for the index in a head, whose metadata can be newer than its index: a Timelake up to 0.7 that
   commits on top of a schema change can write such heads. Only top-level columns are fitted (#288).
+- **An index with another column's values (#291):** Timelake 0.7.0 and older take the columns of the last index by
+  name. Once a name has gone to another column, they go on with values under the wrong one for series that send
+  nothing. If it was a name of the key, the index has the newest rows by that column, and lacks series. A cast between
+  structs goes by name or position, so fields inside a column move the same way. Even without an append, such a
+  version can write the wrong values into a head, beside an index file that is still right. Nothing in either says so.
+  So latest-row queries read the data files if any name has belonged to two columns, if the fields inside a column
+  have changed in more than added or dropped ones, or if the metadata has lost a schema (`Contract::index_counts`). If
+  it can't be told which columns the key is, `latest` stops with the same error as other queries. `timelake duckdb`
+  names the index only if it counts. One history can't be seen: names are swapped, 0.7.0 appends, the names are
+  swapped back (for which Iceberg's Java library uses the first schema again), and a cleanup removes the schema in
+  between. Nothing in the metadata says then that it existed, so the wrong index counts ([spec 19](0019-compaction.md)
+  has the like for compaction). A mark that says that an index is by this key and these columns comes with #57.
 - **Reads:** the Timelake reader rewrites latest-row queries (`ROW_NUMBER() … = 1`, `ORDER BY time DESC LIMIT 1` per
   series, `timelake latest`) onto the index. v0: 12 requests instead of 1,700–3,600 on S3; with the head, a cold
   `latest` takes one round trip.
@@ -51,11 +67,11 @@ hundreds of thousands of series; making its cost per commit independent of the s
 
 ## Open questions and issues
 
-- [#19](https://github.com/polythings/timelake/issues/19) Last-value index: drop series past retention so it stays bounded
 - [#57](https://github.com/polythings/timelake/issues/57) Query: answer "list the series" from the last-value index
 - [#119](https://github.com/polythings/timelake/issues/119) Last-value index: deltas per commit instead of rewriting the whole index
 - [#120](https://github.com/polythings/timelake/issues/120) Last-value index for mostly idle series
 - [#288](https://github.com/polythings/timelake/issues/288) Last-value index: fit fields added inside a struct column by another engine
+- [#290](https://github.com/polythings/timelake/issues/290) Last-value index: rebuild it in tables that lost series to retention
 
 ## History
 
@@ -64,3 +80,5 @@ hundreds of thousands of series; making its cost per commit independent of the s
 - 2026-10-19: extended by merging sorted indexes; moved from SPEC.md (spec 6, spec 26) into this spec when the specs
   were regrouped one per feature.
 - 2026-12-23: read and extended after another program changed the table's schema
+- 2026-12-23: retention takes out exactly the series whose rows it drops (#281, #19); before, also those whose newest
+  row was past the retention in a partition that stayed.

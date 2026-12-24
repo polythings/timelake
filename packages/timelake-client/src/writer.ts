@@ -37,13 +37,21 @@ export interface Store {
   get(key: string): Promise<Uint8Array | null>
   getRange(key: string, start: number, length: number): Promise<Uint8Array>
   put(key: string, body: Uint8Array): Promise<void>
-  /** Writes only if no object has the key; false if one had. */
+  /**
+   * Writes only if no object has the key; false if one had. Don't send a request again that failed or timed out, but
+   * throw: the store may have carried it out, and would refuse the second one because of what the first one wrote. If
+   * others commit before the writer looks, it could then take its own commit for another's. The writer looks for the
+   * object after an error, and tries again if there is none. `fetch` in Bun repeats a PUT by itself if the server
+   * closes a connection that was used before; with `keepalive: false` it doesn't.
+   */
   putIfAbsent(key: string, body: Uint8Array): Promise<boolean>
   list(prefix: string): Promise<StoredObject[]>
   /**
    * Deletes objects; a missing one is no error. Don't send a request again that failed or timed out: the store may have
    * carried it out, and another writer may have put a new object at the key since. A later maintenance run deletes what
-   * is left.
+   * is left. If each object takes a request of its own, send them one after the other in the order given, and stop at
+   * the first that fails: metadata files come oldest first, and those that stay have to lead up to the newest version.
+   * If a call for data files fails, maintenance sends them again in halves, until it has the ones that can't go.
    */
   delete(keys: string[]): Promise<void>
   exists?(key: string): Promise<boolean>
@@ -83,11 +91,16 @@ export interface MaintainReport {
   duplicatesRemoved: number
   /** Compaction left files a later run merges: it stopped at `maxBytes`, or merged a large group in parts. */
   moreToCompact: boolean
+  /** Files compaction left alone, because it can't match their columns with the table's for certain. */
+  filesUnmatched: string[]
   partitionsDropped: number
   filesDropped: number
   /** Always 0 here: the engine refreshes rollups, the WebAssembly writer doesn't. */
   rollupsRefreshed: number
+  /** Always 0 here, as `rollupsRefreshed`. */
   rollupRows: number
+  /** Rows that retention dropped and that rollups don't have, counted for each rollup. */
+  rollupRowsSkipped: number
   snapshotsExpired: number
   objectsDeleted: number
   /** Files of the expired snapshots kept for running queries (`expired-file-retention`): a later run deletes them. */

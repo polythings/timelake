@@ -1,7 +1,7 @@
 //! A Timelake table as a DataFusion table: pruned Parquet scans, or the last-value index.
 
 use std::any::Any;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
@@ -144,9 +144,7 @@ impl TimelakeProvider {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DfResult<(Arc<dyn ExecutionPlan>, PlanCounters)> {
-        if self.kind != Kind::Latest {
-            files_readable(table)?;
-        }
+        keys_known(table)?;
         let scan = Scan::new(table, state, projection, filters)?;
         let plan = match self.kind {
             Kind::Latest => scan_latest(table, projection).await?,
@@ -157,23 +155,17 @@ impl TimelakeProvider {
     }
 }
 
-/// Refuses to read the table's files if rows would get the wrong keys, or none.
-fn files_readable(table: &Table) -> DfResult<()> {
-    let contract = table.contract();
-    let why = match &contract.unknown_keys {
-        Some(why) if contract.sort_columns().iter().any(|c| table.schema().index_of(c).is_err()) => why,
-        _ if contract.keys_renamed => {
-            "another program has changed the name of a key column, and Timelake finds the columns of a data file by \
-             name, so it can't read this table's files. No setting helps, nor does changing the name back, since rows \
-             may have been written meanwhile. A program that goes by field ids can read the table (#291)"
-        }
-        _ => return Ok(()),
-    };
-    Err(DataFusionError::Plan(format!("{}: {why}", table.name())))
+/// Refuses to read the table if it can't be told which columns are its key: readings of two series could count as copies
+/// of one, also when the columns named exist, and Timelake 0.7.0 may have left series out of the last-value index.
+pub(super) fn keys_known(table: &Table) -> DfResult<()> {
+    table.contract().check_keys().map_err(|why| DataFusionError::Plan(format!("{}: {why}", table.name())))
 }
 
 async fn scan_latest(table: &Table, projection: Option<&Vec<usize>>) -> DfResult<Arc<dyn ExecutionPlan>> {
-    let uri = table.last_value_index().ok_or_else(|| DataFusionError::Plan("no last-value index".into()))?;
+    let uri = table.index_by_series().ok_or_else(|| {
+        // The query was planned with an earlier version.
+        DataFusionError::Plan(format!("another program changed {}: run the query again", table.name()))
+    })?;
     let batch = crate::lvi::read(table, &uri).await?;
     Ok(MemorySourceConfig::try_new_exec(&[vec![batch]], table.schema(), projection.cloned())?)
 }
@@ -260,7 +252,8 @@ impl<'a> Scan<'a> {
         filters: &'a [Expr],
     ) -> DfResult<Self> {
         let url = ObjectStoreUrl::parse(table.lake().storage().url())?;
-        let opened = Arc::new(ScanFiles::new(state.runtime_env().object_store(&url)?));
+        let used = used_columns(table, state, projection, filters);
+        let opened = Arc::new(ScanFiles::new(state.runtime_env().object_store(&url)?, used));
         Ok(Self { table, state, projection, filters, url, opened, counters: PlanCounters::default() })
     }
 
@@ -283,7 +276,7 @@ impl<'a> Scan<'a> {
             None => Reads { plain: files, deduplicated: merged, ..Reads::default() },
         };
         let prefetch = self.state.table_options().parquet.global.metadata_size_hint;
-        self.opened.read_footers(table.lake(), reads.all(), prefetch).await?;
+        self.opened.read_footers(table, reads.all(), prefetch).await?;
         let mut plans = self.plans(reads, limit, series_order.is_some(), &key_filters)?;
         match plans.len() {
             0 => {
@@ -319,8 +312,10 @@ impl<'a> Scan<'a> {
             plans.push(self.in_series_order(reads.in_series_order)?);
         }
         if !reads.deduplicated.is_empty() {
-            // Keys-first doesn't read each series in order.
-            let strategy = if in_series_order {
+            // Keys-first doesn't read each series in order. It also tells copies of a reading apart by their file, and a
+            // file that isn't sorted by the key can hold several.
+            let sorted = reads.deduplicated.iter().all(|f| self.table.is_sorted(&f.data_file));
+            let strategy = if in_series_order || !sorted {
                 ReadDedupStrategy::Merge
             } else {
                 READ_DEDUP_STRATEGY.of(self.state.config().options(), self.table.contract())
@@ -384,10 +379,8 @@ impl<'a> Scan<'a> {
     /// filter on another column would have pruned.
     fn select_files(&self, files: &[LiveEntry]) -> DfResult<Selection> {
         let Scan { table, state, filters, .. } = *self;
-        let contract = table.contract();
-        let keys = contract.sort_columns();
-        let read_dedup = contract.dedup && READ_DEDUP.of(state.config().options(), contract);
-        if !read_dedup || keys.is_empty() {
+        let keys = table.contract().sort_columns();
+        if !deduplicates(table, state) || keys.is_empty() {
             let keep = self.prune(files, filters)?;
             return Ok((kept(files, &keep), vec![], vec![]));
         }
@@ -403,9 +396,8 @@ impl<'a> Scan<'a> {
             grouped[i] = true;
         }
         // A file another engine wrote may be unsorted and repeat keys within itself.
-        let sort_order = table_sort_order(table);
-        let unsorted = (0..files.len()).filter(|&i| !grouped[i] && files[i].data_file.sort_order_id() != sort_order);
-        let unsorted: Vec<usize> = unsorted.collect();
+        let unsorted: Vec<usize> =
+            (0..files.len()).filter(|&i| !grouped[i] && !table.is_sorted(&files[i].data_file)).collect();
         for &i in &unsorted {
             grouped[i] = true;
             overlapping.push(vec![i]);
@@ -431,7 +423,7 @@ impl<'a> Scan<'a> {
         let n_groups = files.len().min(target);
         let total_rows: u64 = files.iter().map(|f| f.data_file.record_count()).sum();
         // Another engine's files may be unsorted.
-        let sorted = files.iter().all(|f| f.data_file.sort_order_id() == table_sort_order(table));
+        let sorted = files.iter().all(|f| table.is_sorted(&f.data_file));
         let groups = self.file_groups(files, n_groups, spread)?;
         let one_file_per_group = groups.iter().all(|g| g.len() == 1);
 
@@ -623,6 +615,33 @@ impl<'a> Scan<'a> {
     }
 }
 
+/// Whether a scan of `table` leaves out older copies of a reading.
+fn deduplicates(table: &Table, state: &dyn DfSession) -> bool {
+    let contract = table.contract();
+    contract.dedup && READ_DEDUP.of(state.config().options(), contract)
+}
+
+/// The names of the columns that a scan reads: those requested, those in its filters, and those that tell copies of a
+/// reading apart.
+fn used_columns(
+    table: &Table,
+    state: &dyn DfSession,
+    projection: Option<&Vec<usize>>,
+    filters: &[Expr],
+) -> HashSet<String> {
+    let schema = table.schema();
+    let requested = |i: &usize| schema.field(*i).name().clone();
+    let mut used: HashSet<String> = match projection {
+        Some(columns) => columns.iter().map(requested).collect(),
+        None => schema.fields().iter().map(|f| f.name().clone()).collect(),
+    };
+    used.extend(filters.iter().flat_map(|e| e.column_refs()).map(|c| c.name.clone()));
+    if deduplicates(table, state) {
+        used.extend(table.contract().write_order());
+    }
+    used
+}
+
 /// `file` for a scan, under its path in the store. (`PartitionedFile::new` takes the path as text and encodes it, a second
 /// time then: a space would become `%2520`.)
 fn scanned(storage: &Storage, file: &LiveEntry) -> DfResult<PartitionedFile> {
@@ -642,8 +661,7 @@ const CONCURRENT_PARTITION_SCANS: usize = 16;
 /// Which of `files` could give a series' rows out of time order: they overlap another on the series
 /// and time, or aren't sorted.
 fn out_of_order(table: &Table, files: &[LiveEntry]) -> DfResult<Vec<bool>> {
-    let sort_order = table_sort_order(table);
-    let mut merge: Vec<bool> = files.iter().map(|f| f.data_file.sort_order_id() != sort_order).collect();
+    let mut merge: Vec<bool> = files.iter().map(|f| !table.is_sorted(&f.data_file)).collect();
     let schema = table.schema();
     let keys = table.contract().sort_columns();
     let key_indices = keys.iter().map(|k| schema.index_of(k)).collect::<Result<Vec<_>, _>>()?;
@@ -745,7 +763,7 @@ impl Ranked {
         files.sort_by(|a, b| {
             (a.sequence_number, a.data_file.file_path()).cmp(&(b.sequence_number, b.data_file.file_path()))
         });
-        let sorted = files.iter().all(|f| f.data_file.sort_order_id() == table_sort_order(table));
+        let sorted = files.iter().all(|f| table.is_sorted(&f.data_file));
         let (mut groups, mut rows) = (vec![], 0u64);
         for (rank, f) in files.iter().enumerate() {
             rows += f.data_file.record_count();
@@ -807,11 +825,6 @@ impl Ranked {
         }
         Ok(plan)
     }
-}
-
-/// The table's sort order id, as data files written by Timelake carry it.
-fn table_sort_order(table: &Table) -> Option<i32> {
-    i32::try_from(table.metadata().default_sort_order_id()).ok()
 }
 
 /// Ascending order by `columns` of `schema` (`None` if `columns` is empty).

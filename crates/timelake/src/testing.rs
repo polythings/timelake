@@ -24,7 +24,8 @@ use object_store::{
 use tokio::sync::oneshot;
 
 use iceberg::spec::DataFileBuilder;
-use timelake_format::layout::metadata_version;
+use serde_json::{Value, json};
+use timelake_format::layout::{metadata_uri, metadata_version};
 use timelake_format::rows::{align_batch, sort_and_split, with_ingest_time};
 
 use crate::commit::{Change, commit};
@@ -39,11 +40,11 @@ pub(crate) enum Op {
     Get,
     /// Writes of any kind.
     Put,
-    /// Put-if-absent reports "already exists", as if another writer won the commit race.
+    /// Another writer commits the version first: the one before it, a millisecond later.
     LoseCreate,
-    /// Put-if-absent writes the object, then reports "already exists": a retry after a first try
-    /// that landed but returned an error.
-    LandThenLose,
+    /// Put-if-absent reaches the store twice, as something on the way, such as a load balancer, sent it
+    /// again. The answer is that to the second request.
+    SendTwice,
     /// Put-if-absent writes the object, then fails: a timeout after the write landed.
     LandThenFail,
     /// Put-if-absent overwrites, as on a store that ignores `If-None-Match`.
@@ -125,8 +126,10 @@ impl Requests {
     }
 }
 
+/// The error of a request that the store had no time for.
 fn injected(what: &str) -> object_store::Error {
-    object_store::Error::Generic { store: "faulty", source: format!("cut: {what}").into() }
+    let source = format!("Server returned non-2xx status code: 503 Service Unavailable: {what}").into();
+    object_store::Error::Generic { store: "faulty", source }
 }
 
 /// A request that waits at the store until the test lets it through (see [`FaultyStore::hold`]).
@@ -323,6 +326,16 @@ impl FaultyStore {
     fn check(&self, op: Op, path: &Path) -> object_store::Result<()> {
         check(&self.faults, op, path)
     }
+
+    /// The metadata file at `path` as another writer commits it that changes nothing.
+    async fn others_version(&self, path: &Path) -> object_store::Result<Vec<u8>> {
+        let version = metadata_version(path.as_ref()).unwrap();
+        let before = path.as_ref().replace(&format!("/v{version}."), &format!("/v{}.", version - 1));
+        let before = self.inner.get(&before.into()).await?.bytes().await?;
+        let mut metadata: serde_json::Value = serde_json::from_slice(&before).unwrap();
+        metadata["last-updated-ms"] = (metadata["last-updated-ms"].as_i64().unwrap() + 1).into();
+        Ok(serde_json::to_vec(&metadata).unwrap())
+    }
 }
 
 async fn round_trip(latency: &Mutex<Duration>) {
@@ -340,13 +353,13 @@ fn check(faults: &Mutex<Vec<Fault>>, op: Op, path: &Path) -> object_store::Resul
     }
     let path = path.to_string();
     Err(match op {
-        Op::LoseCreate | Op::LandThenLose => object_store::Error::AlreadyExists { path, source: "injected".into() },
+        Op::LoseCreate => object_store::Error::AlreadyExists { path, source: "injected".into() },
         Op::RejectCreate => object_store::Error::Generic {
             store: "faulty",
             source: "Server returned non-2xx status code: 501 Not Implemented: <Code>NotImplemented</Code>".into(),
         },
         Op::Deny => object_store::Error::PermissionDenied { path, source: "AccessDenied".into() },
-        _ => object_store::Error::Generic { store: "faulty", source: format!("{op:?} {path}").into() },
+        _ => injected(&format!("{op:?} {path}")),
     })
 }
 
@@ -423,12 +436,17 @@ impl ObjectStore for FaultyStore {
             self.check(Op::Rewrite, location)?;
         }
         if opts.mode == PutMode::Create {
-            self.check(Op::LoseCreate, location)?;
+            if let Err(lost) = self.check(Op::LoseCreate, location) {
+                self.inner.put_opts(location, self.others_version(location).await?.into(), opts).await?;
+                return Err(lost);
+            }
             self.check(Op::RejectCreate, location)?;
-            let landed = [Op::LandThenLose, Op::LandThenFail].map(|op| self.check(op, location));
-            if let Some(Err(e)) = landed.into_iter().find(Result::is_err) {
+            if let Err(e) = self.check(Op::LandThenFail, location) {
                 self.inner.put_opts(location, payload, opts).await?;
                 return Err(e);
+            }
+            if self.check(Op::SendTwice, location).is_err() {
+                self.inner.put_opts(location, payload.clone(), opts.clone()).await?;
             }
             if self.check(Op::IgnoreCreate, location).is_err() {
                 opts.mode = PutMode::Overwrite;
@@ -568,6 +586,33 @@ pub(crate) async fn append_rewritten(
     batch: RecordBatch,
     rewrite: fn(&Bytes) -> Bytes,
 ) -> Table {
+    append_as(table, partition, batch, rewrite, |_, _| ()).await
+}
+
+/// Like [`append_unsorted`], and the file says that it has the table's sort order, as one of 0.7.0 does that went by a
+/// name that had moved to another column.
+pub(crate) async fn append_mistagged(table: &Table, partition: Option<i32>, batch: RecordBatch) -> Table {
+    append_as(table, partition, batch, Bytes::clone, |file, table| {
+        file.sort_order_id(table.sort_order_id().unwrap());
+    })
+    .await
+}
+
+/// Like [`append_unsorted`], and the manifest doesn't say how many values are NaN, as those of other engines may not.
+pub(crate) async fn append_without_nan_counts(table: &Table, partition: Option<i32>, batch: RecordBatch) -> Table {
+    append_as(table, partition, batch, Bytes::clone, |file, _| {
+        file.nan_value_counts(HashMap::new());
+    })
+    .await
+}
+
+async fn append_as(
+    table: &Table,
+    partition: Option<i32>,
+    batch: RecordBatch,
+    rewrite: fn(&Bytes) -> Bytes,
+    change: fn(&mut DataFileBuilder, &Table),
+) -> Table {
     let storage = table.lake().storage();
     let props = writer_properties(table).unwrap();
     let uploads = Uploads::default();
@@ -584,8 +629,8 @@ pub(crate) async fn append_rewritten(
         let bytes = rewrite(&storage.read(f.file_path()).await.unwrap());
         let size = bytes.len() as u64;
         storage.write(f.file_path(), bytes).await.unwrap();
-        let file = DataFileBuilder::default()
-            .content(f.content_type())
+        let mut file = DataFileBuilder::default();
+        file.content(f.content_type())
             .file_path(f.file_path().to_string())
             .file_format(f.file_format())
             .partition(f.partition().clone())
@@ -595,13 +640,36 @@ pub(crate) async fn append_rewritten(
             .column_sizes(f.column_sizes().clone())
             .value_counts(f.value_counts().clone())
             .null_value_counts(f.null_value_counts().clone())
+            .nan_value_counts(f.nan_value_counts().clone())
             .lower_bounds(f.lower_bounds().clone())
-            .upper_bounds(f.upper_bounds().clone())
-            .build()
-            .unwrap();
-        files.push(file);
+            .upper_bounds(f.upper_bounds().clone());
+        change(&mut file, table);
+        files.push(file.build().unwrap());
     }
     commit(table, Change::Append { files, latest: None }, HashMap::new(), uploads).await.unwrap().0
+}
+
+/// Commits metadata made from that of `table`, its newest version, as another engine does.
+pub(crate) async fn change_metadata(table: &Table, change: impl FnOnce(&mut Value)) {
+    let storage = table.lake().storage();
+    let uri = |version| metadata_uri(table.location(), version);
+    let mut metadata: Value = serde_json::from_slice(&storage.read(&uri(table.version())).await.unwrap()).unwrap();
+    change(&mut metadata);
+    storage.write(&uri(table.version() + 1), metadata.to_string().into()).await.unwrap();
+}
+
+/// Commits a schema made from the fields of `table`.
+pub(crate) async fn change_fields(table: &Table, change: impl FnOnce(&mut Vec<Value>)) {
+    change_metadata(table, |metadata| {
+        let mut schema = metadata["schemas"].as_array().unwrap().last().unwrap().clone();
+        let id = schema["schema-id"].as_i64().unwrap() + 1;
+        schema["schema-id"] = json!(id);
+        change(schema["fields"].as_array_mut().unwrap());
+        metadata["schemas"].as_array_mut().unwrap().push(schema);
+        metadata["current-schema-id"] = json!(id);
+        metadata["last-column-id"] = json!(100);
+    })
+    .await;
 }
 
 /// A lake on a [`FaultyStore`].
@@ -631,6 +699,11 @@ pub(crate) fn faulty_lake_multipart() -> (Lake, Arc<FaultyStore>) {
 /// Another lake on the same store, with cold caches: what a new process sees.
 pub(crate) fn reopen(store: &Arc<FaultyStore>) -> Lake {
     Lake::with_storage(Storage::from_store(store.clone(), "memory://test"), "memory://test/wh")
+}
+
+/// Like [`reopen`], across a network: a put of a version that has no clear answer is sent again.
+pub(crate) fn reopen_remote(store: &Arc<FaultyStore>) -> Lake {
+    Lake::with_storage(Storage::from_store(store.clone(), "memory://test").into_remote(), "memory://test/wh")
 }
 
 /// Like [`reopen`], with `timelake_metadata_cache_bytes=<bytes>`.

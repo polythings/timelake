@@ -2,7 +2,8 @@
 
 A case is a kind of table (``KINDS``), what its head holds (``HEADS``), and who does what in which order (``ORDERS``).
 At every ``check``, one of the two answers questions about the table, and the answers must be those worked out here from
-the rows. The TypeScript client of the same version answers some of them too.
+the rows, or for rollups those of the same query of the table itself. The TypeScript client of the same version answers
+some of them too.
 
 This is a check from outside, with the package as it is installed or another build of it (``--engine``), and the release
 from PyPI and npm. Without a release, the installed package stands in for it, which only tests the check itself.
@@ -19,7 +20,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from collections import defaultdict
+from collections import Counter, defaultdict
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from functools import partial
@@ -364,17 +365,15 @@ def canonical(value: object) -> object:
     return value
 
 
-NESTED = {"point", "doubles"}
-"""The types of columns that hold structs or lists."""
+def without_nan(row: Row) -> Row:
+    """A row as the TypeScript client gives it: JSON has no NaN."""
 
+    def value(v: object) -> object:
+        if isinstance(v, dict):
+            return without_nan(v)
+        return None if isinstance(v, float) and math.isnan(v) else v
 
-def without_nan(value: object) -> object:
-    """A value as the TypeScript client gives it: JSON has no NaN."""
-    if isinstance(value, float) and math.isnan(value):
-        return None
-    if isinstance(value, dict):
-        return {k: without_nan(v) for k, v in value.items()}
-    return value
+    return {k: value(v) for k, v in row.items()}
 
 
 def difference(got: list[Row], want: list[Row], *, ordered: bool = False) -> str:
@@ -400,6 +399,8 @@ class Problem:
     what: str
     issue: int = 0
     """The open issue it is known by."""
+    answers: tuple[list[Row], list[Row]] | None = field(default=None, repr=False)
+    """The wrong answer and the right one, if there is an answer."""
 
 
 @dataclass
@@ -421,6 +422,28 @@ class Result:
         return [p for p in self.problems if not p.issue]
 
 
+def without_nested(rows: Iterable[Row]) -> list[Row]:
+    """The rows without their structs and lists."""
+    return [{k: v for k, v in row.items() if not isinstance(v, (dict, list))} for row in rows]
+
+
+def nested_left_out(got: list[Row], want: list[Row]) -> bool:
+    """Whether only the columns with structs and lists are missing."""
+    return not difference(got, without_nested(want))
+
+
+def nan_is_null(got: list[Row], want: list[Row]) -> bool:
+    """Whether the only difference is null where the right answer has NaN."""
+    return not difference([without_nan(r) for r in got], [without_nan(r) for r in want])
+
+
+def nan_rows_lost(got: list[Row], want: list[Row]) -> bool:
+    """Whether the only difference is that rows with NaN are missing."""
+    rows, right = (Counter(repr(canonical(r)) for r in some) for some in (got, want))
+    with_nan = {repr(canonical(r)) for r in want if without_nan(r) != r}
+    return not rows - right and (right - rows).keys() <= with_nan
+
+
 @dataclass(frozen=True)
 class Known:
     """Something known to go wrong. Patterns match from the start."""
@@ -430,28 +453,28 @@ class Known:
     who: str
     kinds: str
     steps: str
-    what: str = ""
+    follows: Callable[[list[Row], list[Row]], bool]
+    """Whether an answer comes from it, given the right one. An error never does."""
+    heads: str = ""
     release: tuple[int, ...] = ()
     """The last release that has it, once it is fixed."""
 
     def explains(self, result: Result, problem: Problem, version: tuple[int, ...] | None = None) -> bool:
         """Whether this is the reason of a problem in a case beside this version."""
         fixed = self.release and (problem.who.startswith("main") or (version or ()) > self.release)
-        return not fixed and all(
-            re.match(pattern, text)
-            for pattern, text in (
-                (self.who, problem.who),
-                (self.kinds, result.kind),
-                (self.steps, problem.step),
-                (self.what, problem.what),
-            )
+        where = ((self.who, problem.who), (self.kinds, result.kind), (self.steps, problem.step))
+        return (
+            not fixed
+            and all(re.match(pattern, text) for pattern, text in (*where, (self.heads, result.head)))
+            and problem.answers is not None
+            and self.follows(*problem.answers)
         )
 
 
 KNOWN = (
-    Known(303, "the TypeScript client has no nested columns", ".*client", "nested", "nested columns", r"\{\}, not "),
-    Known(306, "a JSON head has null for NaN", "(main|release)$", "nan|nested", "check latest", r".*[ (]'None'"),
-    Known(284, "queries lose rows with NaN", "release", "nan|nested", "check high values", release=(0, 7, 0)),
+    Known(303, "the client has no nested columns", ".*client", "nested", "check (rows|latest)", nested_left_out),
+    Known(306, "a JSON head has no NaN", "release$", "nan|nested", "check latest", nan_is_null, "json", (0, 7, 0)),
+    Known(284, "queries lose NaN", "release$", "nan|nested", "check high values", nan_rows_lost, release=(0, 7, 0)),
 )
 """A fix gives its entry the last release that has the bug: until then, a full run fails if nothing shows it."""
 
@@ -585,19 +608,20 @@ class Case:
         both = {self.kind.key(r): r for r in self.rows} | {self.kind.key(r): r for r in rows}
         self.rows = list(both.values())
 
-    def problem(self, who: str, step: str, what: str) -> None:
+    def problem(self, who: str, step: str, what: str, answers: tuple[list[Row], list[Row]] | None = None) -> None:
         """Notes a problem, with its issue if it is known."""
-        problem = Problem(who, step, what[:300])
+        problem = Problem(who, step, what[:300], answers=answers)
         known = next((k for k in KNOWN if k.explains(self.result, problem, self.cases.version)), None)
-        problem.issue = known.issue if known else 0
+        problem.issue, problem.answers = known.issue if known else 0, None
         self.result.problems.append(problem)
 
     def compare(self, who: str, step: str, answer: Row, want: list[Row], *, ordered: bool = False) -> None:
         """Compares an answer with the right one."""
         self.result.checks += 1
-        wrong = answer.get("error") or difference(answer["ok"], want, ordered=ordered)
-        if wrong:
-            self.problem(who, step, wrong)
+        if "error" in answer:
+            self.problem(who, step, answer["error"])
+        elif wrong := difference(answer["ok"], want, ordered=ordered):
+            self.problem(who, step, wrong, (answer["ok"], want))
 
     def check(self, who: str, process: Process) -> None:
         """Asks one side all questions."""
@@ -625,28 +649,15 @@ class Case:
     def check_client(self, who: str, columns: list[str]) -> None:
         """Asks the TypeScript client, whose ``range`` also returns the rows that others replace until compaction."""
         client = self.cases.processes[who]
-        want, written = (
-            [{k: without_nan(v) for k, v in r.items()} for r in rows] for rows in (self.rows, self.written)
-        )
+        want, written = ([without_nan(r) for r in rows] for rows in (self.rows, self.written))
         answer = self.times(client.call("range", TABLE, columns))
-        if self.kind.dedup and "error" not in answer:
-            old = {repr(canonical(r)) for r in self.flat(written)} - {repr(canonical(r)) for r in self.flat(want)}
-            answer["ok"] = [r for r in answer["ok"] if repr(canonical(self.flat([r])[0])) not in old]
-        self.compare_nested(who, "check rows", answer, want)
+        if self.kind.dedup:
+            old, new = ({repr(canonical(r)) for r in without_nested(rows)} for rows in (written, want))
+            answer["ok"] = [r for r in answer["ok"] if repr(canonical(without_nested([r])[0])) not in old - new]
+        self.compare(who, "check rows", answer, want)
         if self.kind.series:
             answer = self.times(client.call("latest", TABLE, columns))
-            self.compare_nested(who, "check latest", answer, newest(self.kind, want))
-
-    def compare_nested(self, who: str, step: str, answer: Row, want: list[Row]) -> None:
-        """Compares an answer without its structs and lists, and then with them, if there are any."""
-        flat = answer | {"ok": self.flat(answer["ok"])}
-        self.compare(who, step, flat, self.flat(want))
-        if NESTED & {*self.kind.columns.values()} and "error" not in answer:
-            self.compare(who, f"nested columns, {step}", answer, want)
-
-    def flat(self, rows: Iterable[Row]) -> list[Row]:
-        """The rows without structs and lists."""
-        return [{k: v for k, v in r.items() if self.kind.columns.get(k) not in NESTED} for r in rows]
+            self.compare(who, "check latest", answer, newest(self.kind, want))
 
     def times(self, answer: Row) -> Row:
         """The TypeScript client's answer with its times in seconds."""
@@ -747,16 +758,16 @@ def run(options: Options) -> Iterator[tuple[str, list[Result]]]:
 
 def summary(results: Sequence[Result]) -> str:
     """Each problem once, with the cases that have it."""
-    seen: dict[tuple[str, ...], list[Result]] = defaultdict(list)
+    seen: dict[tuple[str, ...], tuple[str, list[Result]]] = {}
     for r in results:
         for p in r.problems:
             what = "" if p.issue else re.sub(r"\d+", "#", p.what)[:160]
-            cases = seen[f"#{p.issue}" if p.issue else "WRONG", r.kind, p.who, p.step, what]
+            key = (f"#{p.issue}" if p.issue else "WRONG", r.kind, p.who, p.step, what)
+            _, cases = seen.setdefault(key, (p.what, []))
             if r not in cases:
                 cases.append(r)
     lines = []
-    for (issue, kind, who, step, _), cases in sorted(seen.items(), key=lambda item: item[0]):
-        first = next(p.what for p in cases[0].problems if (p.who, p.step) == (who, step))
+    for (issue, kind, who, step, _), (first, cases) in sorted(seen.items(), key=lambda item: item[0]):
         where = ", ".join(sorted({f"{r.order}/{r.head}" for r in cases}))
         lines.append(f"{issue} {kind}, {who} {step}: {first}\n    {len(cases)} cases: {where[:200]}")
     return "\n".join(lines)
@@ -784,4 +795,4 @@ def main(options: Options, out: Path | None = None) -> bool:
     fixed = gone(results) if options.complete else []
     for k in fixed:
         print(f"#{k.issue} ({k.about}) no longer shows: if it is fixed, KNOWN needs the last release that has it")
-    return not wrong and not fixed
+    return bool(results) and not wrong and not fixed

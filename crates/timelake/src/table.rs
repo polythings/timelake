@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use arrow::datatypes::SchemaRef;
 use futures::future::{BoxFuture, Shared};
@@ -8,7 +8,9 @@ use iceberg::arrow::schema_to_arrow_schema;
 use iceberg::spec::{
     DataContentType, DataFile, DataFileBuilder, DataFileFormat, Datum, ManifestContentType, ManifestFile,
     ManifestStatus, NestedFieldRef, PrimitiveLiteral, PrimitiveType, SnapshotRef, TableMetadata, TableMetadataBuilder,
+    Type,
 };
+use timelake_format::columns::{NAME_MAPPING, TableColumns};
 use timelake_format::commit::{VersionId, is_table, table_uuid_in};
 use timelake_format::iceberg as shared;
 use timelake_format::keys::{ColumnHistory, PastColumn, PastSchema};
@@ -16,6 +18,7 @@ use timelake_format::keys::{ColumnHistory, PastColumn, PastSchema};
 use crate::TableName;
 use crate::contract::{Chunk, Contract};
 use crate::error::{Error, Result};
+use crate::footer::FileColumns;
 use crate::lake::Lake;
 use crate::storage::ETag;
 use crate::summary;
@@ -28,18 +31,40 @@ use crate::write::{file_partition, partition_struct};
 #[derive(Clone)]
 pub struct Table {
     lake: Lake,
+    version: TableVersion,
+}
+
+/// A [`Table`] without its lake, as the lake's cache keeps it: with a `Lake` in it, the lake would
+/// hold itself, and its memory and connections would never be freed.
+#[derive(Clone, Debug)]
+pub(crate) struct TableVersion {
     name: TableName,
     location: String,
-    version: u64,
+    number: u64,
     metadata: Arc<TableMetadata>,
     contract: Contract,
     schema: SchemaRef,
     /// The live files, when known without reading manifests (from the head, or derived by a commit).
     files: Option<Arc<Vec<LiveEntry>>>,
-    /// For a version loaded from the head for a query: whether a newer version exists.
+    /// For a version loaded from the head for a query: whether a newer version exists. A spawned task
+    /// finds out. It has the lake until it is done, whether or not anybody waits for it.
     check: Option<FreshnessCheck>,
     /// The version's metadata file.
     metadata_file: MetadataFile,
+    /// How the columns are found in data files, once one is read.
+    file_columns: Arc<OnceLock<FileColumns>>,
+}
+
+impl TableVersion {
+    /// Whether this is a later version of the same table as `other`, and not of one dropped since.
+    pub(crate) fn is_newer(&self, other: &Table) -> bool {
+        self.metadata.uuid() == other.metadata().uuid() && self.number > other.version()
+    }
+
+    /// The version's number.
+    pub(crate) fn number(&self) -> u64 {
+        self.number
+    }
 }
 
 /// What this process knows of a version's metadata file, to tell later whether it is still there.
@@ -189,12 +214,29 @@ impl LiveEntry {
     }
 }
 
+fn past_column(f: &NestedFieldRef) -> PastColumn {
+    let inside = match f.field_type.as_ref() {
+        Type::Primitive(_) => vec![],
+        Type::Struct(s) => s.fields().iter().map(past_column).collect(),
+        Type::List(l) => vec![past_column(&l.element_field)],
+        Type::Map(m) => vec![past_column(&m.key_field), past_column(&m.value_field)],
+    };
+    PastColumn {
+        id: f.id,
+        name: f.name.clone(),
+        required: f.required,
+        has_default: f.initial_default.is_some(),
+        inside,
+    }
+}
+
 /// The columns of a table with `metadata`, now and in earlier schemas.
 pub(crate) fn column_history(metadata: &TableMetadata) -> ColumnHistory {
-    let column = |f: &NestedFieldRef| PastColumn { id: f.id, name: f.name.clone(), required: f.required };
-    let schemas = metadata
+    let mut schemas: Vec<_> = metadata
         .schemas_iter()
-        .map(|s| PastSchema { id: s.schema_id(), columns: s.as_struct().fields().iter().map(column).collect() });
+        .map(|s| PastSchema { id: s.schema_id(), columns: s.as_struct().fields().iter().map(past_column).collect() })
+        .collect();
+    schemas.sort_by_key(|s| s.id);
     let mut orders: Vec<_> = metadata.sort_orders_iter().collect();
     orders.sort_by_key(|o| o.order_id);
     // The first one, as the first sort order: another engine may have added others.
@@ -202,7 +244,7 @@ pub(crate) fn column_history(metadata: &TableMetadata) -> ColumnHistory {
     let mut fields = partition.iter().flat_map(|s| s.fields());
     let time = fields.find(|f| Chunk::from_transform(&f.transform.to_string()).is_some());
     ColumnHistory {
-        schemas: schemas.collect(),
+        schemas,
         current: metadata.current_schema_id(),
         sort_orders: orders.iter().map(|o| o.fields.iter().map(|f| f.source_id).collect()).collect(),
         partition_time: time.map(|f| f.source_id),
@@ -220,45 +262,61 @@ impl Table {
         let contract = Contract::of_table(metadata.properties(), &column_history(&metadata))?;
         contract.check_readable().map_err(|e| Error::invalid(format!("{name}: {e}")))?;
         let schema = Arc::new(schema_to_arrow_schema(metadata.current_schema())?);
-        Ok(Self {
-            lake,
+        let version = TableVersion {
             name,
             location,
-            version,
+            number: version,
             metadata: Arc::new(metadata),
             contract,
             schema,
             files: None,
             check: None,
             metadata_file: MetadataFile::default(),
-        })
+            file_columns: Arc::default(),
+        };
+        Ok(Self { lake, version })
+    }
+
+    /// `version` as a table of `lake`, whose cache kept it.
+    pub(crate) fn cached(lake: Lake, version: TableVersion) -> Self {
+        Self { lake, version }
+    }
+
+    /// This version without its lake, for the lake's cache.
+    pub(crate) fn without_lake(&self) -> TableVersion {
+        self.version.clone()
     }
 
     pub(crate) fn with_files(mut self, files: Arc<Vec<LiveEntry>>) -> Self {
-        self.files = Some(files);
+        self.version.files = Some(files);
         self
     }
 
     /// This version, read from or written to its metadata file with this `ETag`.
     pub(crate) fn read_from(mut self, e_tag: ETag) -> Self {
-        self.metadata_file = MetadataFile { e_tag, confirmed: true };
+        self.version.metadata_file = MetadataFile { e_tag, confirmed: true };
         self
     }
 
     /// This version, read from the head while its metadata file was listed with this `ETag`.
     pub(crate) fn listed_as(mut self, e_tag: ETag) -> Self {
-        self.metadata_file = MetadataFile { e_tag, confirmed: false };
+        self.version.metadata_file = MetadataFile { e_tag, confirmed: false };
         self
     }
 
     pub(crate) fn metadata_file(&self) -> &MetadataFile {
-        &self.metadata_file
+        &self.version.metadata_file
+    }
+
+    /// The table's columns as they are found in its data files.
+    pub(crate) fn file_columns(&self) -> &FileColumns {
+        self.version.file_columns.get_or_init(|| FileColumns::of(self))
     }
 
     /// Whether `metadata`, a metadata file, is of this table, and not of another one created under
     /// its name. `None` if the file can't be read.
     pub(crate) fn owns(&self, metadata: &[u8]) -> Option<bool> {
-        is_table(&self.metadata.uuid().to_string(), metadata)
+        is_table(&self.version.metadata.uuid().to_string(), metadata)
     }
 
     /// Whether `uri` is a metadata file of this table. The first bytes say it in the files most writers write, and
@@ -270,7 +328,7 @@ impl Table {
             Ok(None) => return Ok(false),
             Ok(Some((start, _))) => {
                 if let Some(uuid) = table_uuid_in(&start) {
-                    return Ok(uuid.eq_ignore_ascii_case(&self.metadata.uuid().to_string()));
+                    return Ok(uuid.eq_ignore_ascii_case(&self.version.metadata.uuid().to_string()));
                 }
             }
             // An empty file has no first bytes. Other failures come again.
@@ -281,14 +339,14 @@ impl Table {
 
     /// Whether `other` is a version of the same table, and not of another one under its name.
     pub(crate) fn same_table(&self, other: &Self) -> bool {
-        self.metadata.uuid() == other.metadata.uuid()
+        self.version.metadata.uuid() == other.version.metadata.uuid()
     }
 
     /// This version, to tell its metadata file from others.
     pub(crate) fn id(&self) -> VersionId {
-        let metadata = &self.metadata;
+        let metadata = &self.version.metadata;
         let uuid = metadata.uuid().to_string();
-        VersionId::new(self.version, &uuid, metadata.last_updated_ms(), metadata.current_snapshot_id())
+        VersionId::new(self.version.number, &uuid, metadata.last_updated_ms(), metadata.current_snapshot_id())
     }
 
     /// A builder of the next version's metadata: this version's, with this version's file as the
@@ -300,23 +358,23 @@ impl Table {
 
     /// The live files if they are known without reading manifests.
     pub(crate) fn known_files(&self) -> Option<&Arc<Vec<LiveEntry>>> {
-        self.files.as_ref()
+        self.version.files.as_ref()
     }
 
     pub(crate) fn with_check(mut self, check: FreshnessCheck) -> Self {
-        self.check = Some(check);
+        self.version.check = Some(check);
         self
     }
 
     /// This version without its pending check for a newer one, so a scan reads exactly it.
     pub(crate) fn without_check(mut self) -> Self {
-        self.check = None;
+        self.version.check = None;
         self
     }
 
     /// Whether a newer version existed when this one was loaded from the head without checking.
     pub(crate) async fn is_stale(&self) -> Result<bool, Arc<Error>> {
-        match &self.check {
+        match &self.version.check {
             Some(check) => check.clone().await,
             None => Ok(false),
         }
@@ -329,48 +387,64 @@ impl Table {
 
     /// The table's name.
     pub fn name(&self) -> &TableName {
-        &self.name
+        &self.version.name
     }
 
     /// The table's root URI (`<warehouse>/<namespace>/<table>`).
     pub fn location(&self) -> &str {
-        &self.location
+        &self.version.location
     }
 
     /// The metadata version (`v<N>.metadata.json`) this handle reads.
     pub fn version(&self) -> u64 {
-        self.version
+        self.version.number
     }
 
     /// The Iceberg metadata of this version.
     pub fn metadata(&self) -> &TableMetadata {
-        &self.metadata
+        &self.version.metadata
     }
 
     /// The Timelake contract (time column, series key, layout and maintenance policy).
     pub fn contract(&self) -> &Contract {
-        &self.contract
+        &self.version.contract
     }
 
     /// The field id of the time column, if the table has one.
     pub(crate) fn time_field_id(&self) -> Option<i32> {
-        let time = self.contract.time_column.as_ref()?;
-        Some(self.metadata.current_schema().field_by_name(time)?.id)
+        let time = self.version.contract.time_column.as_ref()?;
+        Some(self.version.metadata.current_schema().field_by_name(time)?.id)
     }
 
     /// Arrow schema of the table (fields carry Iceberg field ids as `PARQUET:field_id` metadata).
     pub fn schema(&self) -> SchemaRef {
-        self.schema.clone()
+        self.version.schema.clone()
+    }
+
+    /// The columns, to find them in data files whatever they were called when a file was written.
+    pub(crate) fn columns(&self) -> TableColumns {
+        let mapping = self.metadata().properties().get(NAME_MAPPING);
+        TableColumns::new(&self.version.schema, &column_history(self.metadata()), mapping.map(String::as_str))
     }
 
     /// Loads the latest committed version.
     pub async fn refresh(&self) -> Result<Table> {
-        self.lake.load(&self.name).await
+        self.lake.load(&self.version.name).await
+    }
+
+    /// This table's newest version, to go on from after [`Error::CommitUnknown`](crate::Error::CommitUnknown):
+    /// this version may be far behind, and the next commit on it could end the same way. This version if the
+    /// newest can't be loaded, or if the table was dropped, whether or not there is another one with its name.
+    pub async fn caught_up(&self) -> Self {
+        match self.refresh().await {
+            Ok(newest) if newest.same_table(self) && newest.version() > self.version() => newest,
+            _ => self.clone(),
+        }
     }
 
     /// The current snapshot, if anything was ever committed.
     pub fn current_snapshot(&self) -> Option<&SnapshotRef> {
-        self.metadata.current_snapshot()
+        self.version.metadata.current_snapshot()
     }
 
     /// A value from the current snapshot's summary.
@@ -383,12 +457,28 @@ impl Table {
         self.summary_value(summary::LAST_VALUE_INDEX).map(str::to_string)
     }
 
+    /// The last-value index if it can be relied on ([`Contract::index_counts`](timelake_format::Contract::index_counts)).
+    pub(crate) fn index_by_series(&self) -> Option<String> {
+        self.last_value_index().filter(|_| self.contract().index_counts())
+    }
+
+    /// The id of the table's sort order, as data files written by Timelake carry it.
+    pub(crate) fn sort_order_id(&self) -> Option<i32> {
+        i32::try_from(self.metadata().default_sort_order_id()).ok()
+    }
+
+    /// Whether the rows of `file` are in the order of the key, each key once.
+    pub(crate) fn is_sorted(&self, file: &DataFile) -> bool {
+        self.contract().is_sorted(file.sort_order_id(), self.sort_order_id())
+    }
+
     /// Manifests of the current snapshot. A table with delete files (row-level deletes another
     /// engine wrote) is an error: Timelake doesn't apply them, so it would read the deleted rows
     /// back, and carry the delete files over as data when it writes.
     pub async fn manifests(&self) -> Result<Arc<Vec<ManifestFile>>> {
         let Some(snapshot) = self.current_snapshot() else { return Ok(Arc::default()) };
-        let manifests = self.lake.manifest_list(snapshot.manifest_list(), self.metadata.format_version()).await?;
+        let manifests =
+            self.lake.manifest_list(snapshot.manifest_list(), self.version.metadata.format_version()).await?;
         match manifests.iter().find(|m| m.content != ManifestContentType::Data) {
             Some(m) => Err(self.has_deletes(&m.manifest_path)),
             None => Ok(manifests),
@@ -398,7 +488,7 @@ impl Table {
     /// All live data files of the current snapshot (an error with delete files, as [`Self::manifests`]).
     /// Shared with the table version that knows them, not copied.
     pub async fn files(&self) -> Result<Arc<Vec<LiveEntry>>> {
-        if let Some(files) = &self.files {
+        if let Some(files) = &self.version.files {
             return Ok(Arc::clone(files));
         }
         let manifests = self.manifests().await?;
@@ -415,13 +505,13 @@ impl Table {
         Error::invalid(format!(
             "{}: the table has delete files ({path}), which Timelake doesn't apply; compact them away with the \
              engine that wrote them first",
-            self.name
+            self.version.name
         ))
     }
 }
 
 impl fmt::Debug for Table {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Table").field("name", &self.name).field("version", &self.version).finish_non_exhaustive()
+        f.debug_struct("Table").field("name", self.name()).field("version", &self.version()).finish_non_exhaustive()
     }
 }

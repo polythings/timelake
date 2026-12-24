@@ -21,7 +21,6 @@ use iceberg::spec::TableMetadata;
 pub(crate) use self::codec::Codecs;
 use crate::TableName;
 use crate::background;
-use crate::cache::MetadataFile;
 use crate::error::Result;
 use crate::lake::Lake;
 use crate::storage::{Storage, VersionedWrite};
@@ -33,7 +32,6 @@ pub use timelake_format::head::{ArrowCodec, HeadCodec, HeadDoc, JsonCodec};
 use timelake_format::head::{Header, MAX_HEADER};
 use timelake_format::iceberg::Entry;
 use timelake_format::layout::head_uri;
-use timelake_format::lvi::fit;
 
 /// Attempts to replace a head that other writers keep changing; they write newer ones anyway.
 const WRITE_ATTEMPTS: usize = 5;
@@ -157,7 +155,7 @@ fn decode(lake: &Lake, name: &TableName, location: &str, bytes: &[u8]) -> Result
     let table = Table::new(lake.clone(), name.clone(), location.to_string(), head.version, metadata)?;
     let files = head.files.iter().map(|e| LiveEntry::from_shared(e, table.metadata())).collect::<Result<Vec<_>>>()?;
     if let (Some(uri), Some(index)) = (table.last_value_index(), &head.last_values) {
-        lake.caches().metadata.insert(uri, MetadataFile::LastValues(fit(index, &table.schema())?));
+        lvi::keep(lake, uri, index.clone());
     }
     for (path, encoded) in head.footers {
         footer::keep_encoded(lake, path, encoded.into());
@@ -169,7 +167,9 @@ fn decode(lake: &Lake, name: &TableName, location: &str, bytes: &[u8]) -> Result
 mod tests {
     use std::time::Duration;
 
-    use arrow::array::{Int64Array, RecordBatch};
+    use arrow::array::{AsArray, Int64Array, RecordBatch};
+    use arrow::datatypes::Float64Type;
+    use datafusion::prelude::col;
     use timelake_format::head::encode;
 
     use super::*;
@@ -388,6 +388,29 @@ mod tests {
         assert_eq!(Header::parse(&storage.read(uri).await.unwrap()).unwrap().version, 5);
         write_if_newer(storage, uri, 6, head(6)).await.unwrap();
         assert_eq!(Header::parse(&storage.read(uri).await.unwrap()).unwrap().version, 6);
+    }
+
+    /// JSON has no NaN. If a head gave null for it, the next commit would write the null into its last-value index.
+    #[tokio::test]
+    async fn the_latest_value_stays_nan_with_any_head() {
+        for format in ["arrow", "json", "none"] {
+            let (lake, store) = faulty_lake();
+            let options = with_properties(&[(property::HEAD_FORMAT, format)]);
+            let mut table = lake.create_table("iot.r", &schema(), options).await.unwrap();
+            for (device, value) in [(1, f64::NAN), (2, 2.0), (3, f64::INFINITY)] {
+                table.append(&[batch(&[(T0, device, value)])], no_maintenance()).await.unwrap();
+                crate::flush().await;
+                table = reopen(&store).table("iot.r").await.unwrap();
+            }
+            let latest = Session::new(table.lake().clone()).latest("iot.r").await.unwrap();
+            let latest = latest.sort_by(vec![col("device")]).unwrap().collect().await.unwrap();
+            let values: Vec<_> = latest
+                .iter()
+                .flat_map(|rows| rows.column_by_name("value").unwrap().as_primitive::<Float64Type>())
+                .map(|v| v.map(|v| v.to_string()))
+                .collect();
+            assert_eq!(values, ["NaN", "2", "inf"].map(|v| Some(v.to_string())), "{format}");
+        }
     }
 
     #[tokio::test]
