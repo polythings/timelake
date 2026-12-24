@@ -109,6 +109,12 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Fixed
 
+- `timelake upgrade` on a table without a last-value index, such as one that another engine has written to:
+  - Rows that others appended while it read the table weren't in the index, and after a rollback it had rows that the
+    table no longer has. `latest()` answered from it until the next reading of each series. The upgrade now adds the
+    rows that came meanwhile, or reads the table again (#308).
+  - The index wasn't sorted, so the next append could leave a series in it twice, and `latest()` gave an old reading
+    beside the new one. An index that an earlier version built stays like this for now (#361).
 - A lake that had loaded a table was never freed ([#341](https://github.com/polythings/timelake/issues/341)): its cache
   held the table, and the table held the lake. A process that opened a lake for each query or each event grew by the
   data each one had read, and kept 2 to 6 connections open for each. Dropping the lake and its tables now frees both. A
