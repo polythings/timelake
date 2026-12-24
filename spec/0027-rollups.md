@@ -3,7 +3,7 @@ number: 27
 title: Materialized rollups
 area: Reading
 status: done
-updated: 2026-10-21
+updated: 2026-12-23
 versions: [0.5.0, 0.7.0, unreleased]
 related: [12, 28, 30, 31]
 issues: [15, 108, 136]
@@ -11,7 +11,7 @@ issues: [15, 108, 136]
 
 # 27. Materialized rollups
 
-**Done** · updated 2026-10-21 · versions 0.5.0, 0.7.0, unreleased · milestones: [Time-series SQL](milestones/time-series-sql.md), [Millions of series](milestones/millions-of-series.md)
+**Done** · updated 2026-12-23 · versions 0.5.0, 0.7.0, unreleased · milestones: [Time-series SQL](milestones/time-series-sql.md), [Millions of series](milestones/millions-of-series.md)
 · related: [spec 12](0012-late-data-and-dedup.md), [spec 28](0028-function-library.md), [spec 30](0030-signal-aggregates.md), [spec 31](0031-m4.md)
 
 ## Summary
@@ -87,6 +87,83 @@ one recomputes the same buckets.
 - `timelake maintain` and `REFRESH MATERIALIZED ROLLUP` refresh every time. Inline maintenance after an append
   refreshes a rollup once its last refresh is older than `timelake.rollup-refresh-interval` (default 1 minute, `off`
   for never), so a busy table doesn't commit to its rollups on every append.
+- **What the raw table dropped stays as it was computed.** Retention drops whole partitions, and the commit that does
+  records in `timelake.dropped-before` up to where. The time only moves forward. A bucket that starts before it may have
+  lost rows, and a refresh leaves it alone (except the first refresh, which takes what there is): computed again from a
+  late reading, it would hold that reading only.
+  - The late reading isn't merged into the stored bucket. `min`, `max`, and `m4` would allow it, but `count`, `sum`, and
+    `avg` would count a reading twice that was sent again, and nothing tells whether the bucket has it.
+  - What is left out is counted: `rows_skipped` of `REFRESH`, `rollup_rows_skipped` of the maintenance report, which
+    also has the rows that retention dropped before any refresh saw them. The count goes by the files. If compaction has
+    merged such rows with rows the rollup has, those count too, and the number is too high.
+  - The time doesn't depend on the retention the table has now, so one that was short for a while without dropping
+    anything changes nothing, and rows older than the retention are computed for as long as they are there.
+  - Rows written again for that time, a backfill, answer queries on the raw table, but no rollup takes them, also when
+    the retention was removed since. To have them in a rollup, create it again; it then lacks what the raw table no
+    longer has.
+- **Maintenance refreshes before it drops.** A rollup that lacks rows of a partition that is about to go is refreshed even
+  if it isn't due yet, unless it is only refreshed on request.
+  - After the refresh, retention keeps the partitions from the first bucket on that one of those rollups still lacks rows
+    of and can take, because its refresh failed or the rows came meanwhile. All later partitions stay too: a series can
+    have its newest row in one of them, and the last-value index holds only that.
+  - A rollup that fails for good keeps the raw table growing. The alternative, to drop the rows after some time, would
+    lose data without being asked. The error names the partitions, the rollup, and the two ways out: create the rollup
+    again, or `--no-rollups`.
+  - A rollup that fails stops neither the refresh of the others nor compaction and expiry.
+  - A listed name that is another table by now, no rollup or one of another table, is left alone.
+  - The TypeScript writer drops partitions, but doesn't refresh; it counts the rows that rollups lack.
+- **Partitions dropped without a record.** 0.7.0 and older keep none. The files tell it: a rollup has buckets of a time
+  that the raw table has no partition for. Retention drops the oldest partitions, so this counts only if all files before
+  that time were committed later than some file after it. A day that another program deleted between others is no sign of
+  a retention. Routing sees it in the lists of files, which it has read anyway.
+  - The first maintenance that refreshes a rollup, or that is about to drop partitions, writes down what it finds: up to
+    where partitions were dropped, or, if each bucket still has its partition, a time before all others. So nothing has to
+    look again. It does so before retention drops anything, also if the run refreshes no rollup: after a longer retention
+    was set, the oldest partition can be one from before those that are gone, and its record alone would hide them. If a
+    rollup can't be read then, the partitions stay until the next run, and the run ends with an error that says so.
+  - The look goes by the newest version, whichever one the run began with: an older one doesn't show what was dropped
+    since. If a partition goes before the record is committed, the run looks again, up to four times.
+  - The TypeScript writer doesn't look. Its drops begin no record on a table with rollups, and the next engine run finds
+    them.
+  - The record ends where the rollups' rows do, not where the next partition begins: after the partition of the newest
+    bucket that has none, or after that bucket if it is wider. What follows may be an outage, and its readings may still
+    come. A drop ended after the start of each rollup's newest such bucket, and not after the end of one that had all rows,
+    so of the ends the record is the earliest one after the latest start. A bucket that the next partition cuts has rows
+    from after the gap too. It counts if the bucket before it was dropped as well: retention goes from the oldest on.
+  - A refresh that meets a late reading before there is a record looks for partitions dropped after it, in all rollups of
+    the table and before the first of them is refreshed, and records them. If the reading is older than the retention, it
+    takes the reading's own partition for dropped as well when it has no older file. It can't do that for newer readings:
+    compaction puts a late reading and older rows into one file, and nothing tells them apart.
+  - So these cases are left, each until there is a record, while the retention has been made longer or removed. In all but
+    the last, a late reading replaces a bucket in a rollup, and for buckets narrower than a partition, queries on the raw
+    table count what the rollup still has of that partition:
+    - A refresh takes a late reading for the last partition that 0.7.0 dropped, or for the bucket that its drop cut.
+    - One append has a late reading and all rows after the gap, or compaction has merged them into its files. Nothing is
+      older than the late reading then, so the gap doesn't count. A table that was loaded in one append and had a day
+      deleted by another program looks the same, which is why equally old files don't count.
+    - The table only has rollups with buckets wider than a partition, one such bucket had no readings at all, and the drop
+      ended inside the next one.
+    - The other way round, readings stay out of the rollups that could take them: an outage began right after the
+      dropped partitions and reached into the next bucket of a rollup wider than a partition. That bucket counts as cut, so
+      the record ends with the outage.
+  - A table gets its record with its first rollup: nothing was dropped that a rollup has. Only until a table with rollups
+    from 0.7.0 or older has one are late readings that compaction merged with older rows left out of buckets past the
+    retention, and counted in `rows_skipped`.
+  - A bucket wider than a partition can also begin with one that no row was ever in, such as the week in which a table
+    was created. Unless an older partition is still there, that looks the same as one that was dropped. Routing and a
+    refresh for a reading older than the retention take it for dropped, but there is no record then, until the first
+    drop. Each maintenance that refreshes looks again, which takes one request for each rollup: the time bounds of its
+    files are enough. There is no record either if a file is in no partition, or if a rollup can't be read. One whose
+    definition this release doesn't know can be.
+  - A drop by 0.7.0 or older after the record, beside a newer release, isn't noticed. A late reading for that time
+    replaces the bucket.
+  - For the same reason, compaction leaves partitions past the retention as they are. Merging them would be wasted work
+    anyway. One that stays for a rollup keeps its small files until the rollup has their rows.
+- **Settings that can't work are refused.** The raw table's retention has to cover the time from the end of a bucket's
+  first partition to the refresh after the bucket's end: the refresh interval, plus the bucket without that partition
+  for buckets longer than one. If neither divides the other, as with 7-hour buckets and day partitions, it has to cover
+  the whole bucket and the refresh interval. It is checked when the rollup is created, and when the retention or the
+  interval changes.
 - Two refreshes at once are safe: the later commit wins each bucket, and its record names the raw snapshot those rows
   reflect, so any bucket changed after that snapshot counts as changed again.
 - If the recorded raw snapshot is no longer in the history of the raw table's current snapshot (a rollback past it),
@@ -100,8 +177,9 @@ Grouping columns may be filtered by another table (`tag IN (SELECT tag FROM tags
 DataFusion plans as a semi-join): the rollup's rows go through the same semi-join (built 2026-10-20). IIoT small,
 daily statistics for the tags of one line from an hourly rollup: 551 → 37 ms.
 The answer is exact, not a stale rollup:
-- Buckets that are inside the query's time range, unchanged since the refresh, and within both tables' retention come
-  from the rollup.
+- Buckets that are inside the query's time range, unchanged since the refresh, and complete in both tables come from the
+  rollup. Where the raw table has no partition any more, the rollup's history is filtered out of the answer; where the
+  rollup has none, or has lost the raw table the start of a bucket wider than a partition, the raw table answers.
 - Every other row (the changed buckets, the partial buckets at the edges of the time range) is aggregated from the raw
   table as usual. The two parts share no bucket, so they are combined with `UNION ALL`.
 - `timelake.rollup-routing` (table and session; default on) turns it off; the session's value overrides the table's.
@@ -150,6 +228,12 @@ against 1.9 s, gaps over 30 days 0.24 s against 1.2 s. The counts come from both
 (`gap_count:300s`), which answers both at that threshold. Default output names now replace `:` with `_`
 (`integral_linear_value`, `gap_count_300s`).
 
+## Decisions
+
+| ID | Decision | Status |
+|---|---|---|
+| D33 | A reading for a bucket that the raw table's retention has dropped rows of is **left out and counted**, not merged into the stored bucket: `count`, `sum`, and `avg` could count it twice, and a stored bucket never gets worse. | Accepted |
+
 ## Open questions and issues
 
 - [#15](https://github.com/polythings/timelake/issues/15) Rollups: refresh rules (overwrite buckets, ignore compaction and retention, check lag vs retention)
@@ -165,3 +249,8 @@ against 1.9 s, gaps over 30 days 0.24 s against 1.2 s. The counts come from both
 - 2026-10-19: time ranges without a bucket, the widest rollup first, readings per row for states, gap states.
 - 2026-10-20: grouping columns filtered by another table (`IN (SELECT …)`) route too.
 - 2026-10-21: `rollup-routing` and `read-dedup` resolve as other settings do (the session's value, else the table's).
+- 2026-12-23: the commit in which retention drops partitions records up to where, and a refresh leaves the buckets before
+  that alone (#282); leaving late readings out is decision D33. Routing takes from the lists of files which rows are gone
+  (#283), whatever dropped them. Maintenance refreshes rollups before retention. A retention too short for a rollup is
+  refused (#15). Issue 15 asked for recomputed buckets to overwrite the old ones in one commit; they are appended
+  instead, and dedup on read keeps the newest copy.

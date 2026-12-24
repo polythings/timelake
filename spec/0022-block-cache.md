@@ -6,7 +6,7 @@ status: done
 updated: 2026-12-23
 versions: [0.5.0, 0.7.0, unreleased]
 related: [7, 21, 23]
-issues: [42, 71, 84, 85, 88, 278]
+issues: [42, 71, 85, 88, 278]
 ---
 
 # 22. Block cache
@@ -51,6 +51,8 @@ for a newer table version, which P6 addresses.
 - `timelake_cache = off | memory | disk`: memory by default for object stores and HTTPS, off for local disk.
 - Hits, misses and bytes fetched are counted per lake (`Storage::cache_stats`, `Lake.cache_stats()` in Python, and
   per run in the benchmark output).
+- The blocks are the read-ahead: a sorted file has a series' neighbouring times in the same block, so a read isn't
+  widened further (#84, measured: no request for the hours before and the machine's other tags).
 - Table metadata (manifest lists, manifests, last-value indexes, footers) is kept parsed in one cache per lake, bounded
   by the estimated memory of what it holds (`timelake_metadata_cache_bytes`, default 256 MiB, `0` for none), the least
   recently used dropped first. Budgets by count, as before, let the memory depend on the tables: a footer of 300
@@ -68,7 +70,6 @@ for a newer table version, which P6 addresses.
 
 - [#42](https://github.com/polythings/timelake/issues/42) Storage: lower the request rate when S3 throttles
 - [#71](https://github.com/polythings/timelake/issues/71) Storage: hedge slow GETs
-- [#84](https://github.com/polythings/timelake/issues/84) Cache: on a cold miss, also fetch the series' neighbouring pages (read-ahead)
 - [#85](https://github.com/polythings/timelake/issues/85) Spike: keep cached data compressed (Parquet bytes, Arrow or Vortex)
 - [#88](https://github.com/polythings/timelake/issues/88) Spike: an optional read-through cache shared by readers in one region
 - [#278](https://github.com/polythings/timelake/issues/278) Metadata cache: count loaded table versions in the budget
@@ -79,4 +80,5 @@ for a newer table version, which P6 addresses.
 - 2026-10-18: concurrent run fetches and 1 MiB requests
 - 2026-10-19: moved from SPEC.md into its own spec.
 - 2026-10-19: was spec 19; specs regrouped one per feature, with milestones on the roadmap.
+- 2026-12-23: read-ahead (#84) measured and dropped.
 - 2026-12-23: metadata caches bounded by bytes, one copy of each footer (#43).

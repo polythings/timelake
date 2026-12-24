@@ -26,12 +26,14 @@ use crate::commit::{
 use crate::error::{WriteError, WriteResult};
 use crate::footer;
 use crate::iceberg::{DataFile, Entry, ManifestFile, read_manifest, read_manifest_list, time_partition};
-use crate::layout::{expired_files_prefix, hint_uri, in_store, metadata_uri};
+use crate::layout::{expired_files_prefix, hint_uri, in_store, metadata_uri, table_location};
 use crate::merge::{Merge, MergeOptions, Step};
 use crate::metadata::{SnapshotRef, TimelakeMetadata};
+use crate::name::TableName;
 use crate::rows::{align_batch, stable_sort};
 use crate::store::{Host, uuid_v4};
 use crate::table::TableState;
+use crate::{property, summary};
 
 mod expired;
 mod plan;
@@ -50,8 +52,10 @@ const WINDOW_BYTES: u64 = 128 << 10;
 /// How many footers planning reads at once.
 const FOOTERS_AT_ONCE: usize = 16;
 
-/// Runs maintenance: retention, then compaction, then snapshot expiry (not rollups: `opts.rollups`
-/// is the engine's). Returns the new version.
+/// Runs maintenance: retention, then compaction, then snapshot expiry. Returns the new version.
+///
+/// Rollups aren't refreshed (`opts.rollups` is the engine's). What they lack of the partitions that retention drops is
+/// lost to them, and counted in [`MaintainReport::rollup_rows_skipped`].
 pub async fn maintain<H: Host>(
     host: &H,
     table: TableState,
@@ -75,19 +79,54 @@ pub async fn maintain<H: Host>(
 
 /// Drops whole time partitions entirely older than the retention period.
 async fn retention<H: Host>(host: &H, mut table: TableState, report: &mut MaintainReport) -> WriteResult<TableState> {
-    let now_micros = host.now_ms().saturating_mul(1000);
-    let files = table.live_files(host).await?.to_vec();
-    let Some(plan) = retention_plan(&table.contract, now_micros, files.iter().map(|e| time_partition(&e.file))) else {
-        return Ok(table);
-    };
-    if plan.files.is_empty() {
+    if past_retention(host, &mut table).await?.1.is_empty() {
         return Ok(table);
     }
-    let removed: Vec<Entry> = plan.files.iter().map(|&i| files[i].clone()).collect();
+    // By the newest version's retention: `table` may be from before a longer one was set.
+    let mut newest = TableState::load(host, &table.location).await?;
+    let (plan, removed) = past_retention(host, &mut newest).await?;
+    if removed.is_empty() {
+        // Not the newest version: this run committed nothing on it.
+        return Ok(table);
+    }
     report.partitions_dropped += plan.partitions;
     report.files_dropped += removed.len();
-    let change = Change::Delete { removed, lvi_cutoff: Some(plan.cutoff) };
-    Ok(commit(host, table, &change, &HashMap::<String, String>::new()).await?.0)
+    let RetentionPlan { kept_from, dropped_before, .. } = plan;
+    let change = Change::Delete { removed, lvi_cutoff: Some(kept_from), dropped_before };
+    table = commit(host, newest, &change, &HashMap::<String, String>::new()).await?.0;
+    report.rollup_rows_skipped += rows_rollups_lack(host, &table, change.removed()).await;
+    Ok(table)
+}
+
+/// What the retention of `table` drops now, and those files.
+async fn past_retention<H: Host>(host: &H, table: &mut TableState) -> WriteResult<(RetentionPlan, Vec<Entry>)> {
+    let now_micros = host.now_ms().saturating_mul(1000);
+    let files = table.live_files(host).await?.to_vec();
+    let plan = retention_plan(&table.contract, now_micros, None, files.iter().map(|e| time_partition(&e.file)));
+    let plan = plan.unwrap_or_default();
+    let removed = plan.files.iter().map(|&i| files[i].clone()).collect();
+    Ok((plan, removed))
+}
+
+/// The rows of `dropped` that the rollups of `table` don't have, counted for each: this writer doesn't refresh them,
+/// and the engine finds the rows gone. A rollup that can't be read isn't counted, and neither is a table that isn't one
+/// of this table's rollups any more.
+async fn rows_rollups_lack<H: Host>(host: &H, table: &TableState, dropped: &[Entry]) -> u64 {
+    let warehouse = table.location.rsplitn(3, '/').nth(2).unwrap_or_default();
+    let mut rows = 0u64;
+    for name in table.contract.rollups.iter().filter_map(|n| n.parse::<TableName>().ok()) {
+        let Ok(rollup) = TableState::load(host, &table_location(warehouse, &name)).await else { continue };
+        let source =
+            rollup.metadata.properties().get(property::ROLLUP_SOURCE).and_then(|s| s.parse::<TableName>().ok());
+        if source.is_none_or(|source| table_location(warehouse, &source) != table.location) {
+            continue;
+        }
+        let summary = rollup.metadata.summary();
+        let reflected = summary.get(summary::ROLLUP_SOURCE_SEQUENCE).and_then(|s| s.parse::<i64>().ok()).unwrap_or(-1);
+        let lacking = dropped.iter().filter(|e| e.sequence_number > reflected);
+        rows = lacking.fold(rows, |n, e| n.saturating_add(e.file.record_count));
+    }
+    rows
 }
 
 /// Rewrites groups of small (or unsorted) files into sorted files of the target size, removing
@@ -203,9 +242,10 @@ async fn plan_compaction<H: Host>(
     let files = table.files.as_deref().unwrap_or_default();
     let (time_id, columns) = (time_field_id(table), table.columns()?);
     let mut planned: Vec<PlanFile<'_>> = files.iter().map(|e| plan_file(e, time_id)).collect();
+    let now_micros = host.now_ms().saturating_mul(1000);
     let mut checked = HashSet::new();
     loop {
-        let plan = compaction_plan(&table.contract, Some(table.metadata.sort_order_id()), &planned, opts);
+        let plan = compaction_plan(&table.contract, Some(table.metadata.sort_order_id()), &planned, opts, now_micros);
         let mut new = if read_footers { plan.unchecked(&mut checked) } else { vec![] };
         for part in new.chunks(FOOTERS_AT_ONCE) {
             let read = part.iter().map(|&i| async move { input_footer(host, table, &files[i]).await });

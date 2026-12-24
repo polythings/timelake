@@ -22,7 +22,7 @@ use super::settings::{SessionSettings, VERSION_CHECK_INTERVAL};
 use super::statement::{self, Options, RollupStatement, Statement, only};
 use crate::error::{Error, Result};
 use crate::lake::Lake;
-use crate::rollup::{Definition, RollupRefresh};
+use crate::rollup::{Definition, Refresh, RollupRefresh};
 use crate::{Chunk, TableOptions, parse_duration, property};
 use crate::{DEFAULT_NAMESPACE, TableName};
 use timelake_format::rollup::FunctionFamily;
@@ -171,25 +171,29 @@ impl Session {
             let interval = self.version_check_interval();
             self.catalog.set_interval(interval);
             futures::future::join_all(names.iter().map(|n| self.prefetch(n, interval))).await;
-            let options = state.config().options();
-            futures::future::join_all(names.iter().map(|n| prepare(&self.lake, n, options, &self.routes, None))).await;
+            // Finding a table's rollups takes another round trip.
+            if statement::aggregates(&statement, state.aggregate_functions()) {
+                let options = state.config().options();
+                let routes = names.iter().map(|n| prepare(&self.lake, n, options, &self.routes, None));
+                futures::future::join_all(routes).await;
+            }
         }
         let plan = state.statement_to_plan(statement).await?;
         Ok(self.ctx.execute_logical_plan(plan).await?)
     }
 
-    /// `CREATE`, `DROP` or `REFRESH MATERIALIZED ROLLUP`: one row with the rollup and the rows
-    /// it took.
+    /// `CREATE`, `DROP` or `REFRESH MATERIALIZED ROLLUP`: one row with the rollup, the rows
+    /// it took, and the rows of the raw table it will never have ([`Refresh`]).
     async fn execute_rollup(&self, statement: RollupStatement) -> Result<DataFrame> {
-        let (name, rows) = match statement {
+        let (name, Refresh { rows, skipped }) = match statement {
             RollupStatement::Create { name, query, options, if_not_exists } => {
                 let name = self.table_name(&name)?;
                 match self.lake.table(&name).await {
-                    Ok(_) if if_not_exists => (name, 0),
+                    Ok(_) if if_not_exists => (name, Refresh::default()),
                     Ok(_) => return Err(Error::AlreadyExists(name.to_string())),
                     Err(Error::NotFound(_)) => {
                         let rows = self.create_rollup(&name, &query, options).await?;
-                        (name, rows)
+                        (name, Refresh { rows, skipped: 0 })
                     }
                     Err(e) => return Err(e),
                 }
@@ -201,21 +205,26 @@ impl Session {
                     Err(Error::NotFound(_)) if if_exists => {}
                     Err(e) => return Err(e),
                 }
-                (name, 0)
+                (name, Refresh::default())
             }
             RollupStatement::Refresh { name } => {
                 let name = self.table_name(&name)?;
-                let rows = crate::rollup::refresh(&self.lake, &name, None, RollupRefresh::Always).await?;
-                (name, rows)
+                let done = crate::rollup::refresh(&self.lake, &name, None, RollupRefresh::Always).await?;
+                (name, done)
             }
         };
         let schema = Arc::new(Schema::new(vec![
             Field::new("rollup", DataType::Utf8, false),
             Field::new("rows", DataType::UInt64, false),
+            Field::new("rows_skipped", DataType::UInt64, false),
         ]));
         let batch = RecordBatch::try_new(
             schema,
-            vec![Arc::new(StringArray::from(vec![name.to_string()])), Arc::new(UInt64Array::from(vec![rows]))],
+            vec![
+                Arc::new(StringArray::from(vec![name.to_string()])),
+                Arc::new(UInt64Array::from(vec![rows])),
+                Arc::new(UInt64Array::from(vec![skipped])),
+            ],
         )?;
         Ok(self.ctx.read_batch(batch)?)
     }
@@ -470,9 +479,9 @@ mod tests {
         assert_eq!(values.values(), &[2.0, 4.0]);
     }
 
-    /// With rollup routing off, a query doesn't look up the table's rollups.
+    /// A query looks up the table's rollups only if one could answer it: with rollup routing on, and if it aggregates.
     #[tokio::test]
-    async fn no_routes_are_prepared_with_routing_off() {
+    async fn rollups_are_looked_up_for_queries_they_could_answer() {
         let (lake, _store) = faulty_lake();
         let t = lake.create_table("iot.r", &crate::testing::schema(), crate::testing::opts()).await.unwrap();
         t.append(&[crate::testing::batch(&[(T0, 1, 1.0)])], crate::AppendOptions::default()).await.unwrap();
@@ -486,8 +495,20 @@ mod tests {
         s.sql(query).await.unwrap().collect().await.unwrap();
         assert!(!prepared());
         s.sql("SET timelake.rollup_routing = true").await.unwrap();
-        s.sql(query).await.unwrap().collect().await.unwrap();
-        assert!(prepared());
+        for (query, looked_up) in [
+            ("SELECT * FROM iot.r WHERE device = 1", false),
+            ("SELECT time_bucket(INTERVAL '1 hour', time), abs(value) FROM iot.r ORDER BY 1", false),
+            ("SELECT max(value) FROM iot.r", true),
+            ("SELECT DISTINCT device FROM iot.r", true),
+            ("SELECT * FROM (SELECT device FROM iot.r GROUP BY device) WHERE device > 0", true),
+            ("SELECT 1 UNION ALL SELECT COUNT(value) FROM iot.r", true),
+            ("EXPLAIN SELECT avg(value) FROM iot.r", true),
+            (query, true),
+        ] {
+            s.routes.write().unwrap().clear();
+            s.sql(query).await.unwrap().collect().await.unwrap();
+            assert_eq!(prepared(), looked_up, "{query}");
+        }
     }
 
     /// Scans are split into byte ranges from 10 MiB on, unless the caller chose otherwise.
