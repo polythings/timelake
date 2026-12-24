@@ -147,6 +147,8 @@ An expiry that listed the files, or was about to, when another process did that 
   - Whether files are missing decides that, not the kind of error: they can also be gone from the store while the step
     reads them. If all are still in the table, the error is another one and stays. If the list of the files is gone too,
     a newer version of the table decides it.
+  - If the table was dropped meanwhile, the run ends with an error that says so. It never goes on in another table that has
+    the name by then ([spec 3](0003-object-store-catalog.md)), and deletes nothing of it.
 - **Rows of another time than their partition.** 0.7.0 chose a row's partition by the name of the time column. If another
   program had given that name to another column, such as the time of arrival, the partition says nothing about the time
   that the table goes by. So retention drops a file only if its partition is past it, and the upper bound of its time

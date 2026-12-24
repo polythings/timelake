@@ -136,7 +136,7 @@ async fn expiring(table: &Table) -> Result<(Table, Vec<LiveEntry>)> {
     if past_retention(table, None).await?.1.is_empty() {
         return Ok((table.clone(), vec![]));
     }
-    let newest = table.refresh().await?;
+    let newest = rebase(table, None).await?;
     let expired = past_retention(&newest, None).await?.1;
     Ok((newest, expired))
 }
@@ -150,7 +150,7 @@ async fn retention(
     report: &mut MaintainReport,
 ) -> Result<(Table, Option<HeldBack>)> {
     // The refresh can have taken a while: the retention can have changed, and rows can have arrived.
-    let (mut newest, mut plans) = (table.refresh().await?, 1);
+    let (mut newest, mut plans) = (rebase(table, None).await?, 1);
     loop {
         let (_, expired) = past_retention(&newest, None).await?;
         let lacking = if expired.is_empty() { None } else { lacking(&newest, mode, &expired).await };
@@ -176,12 +176,17 @@ async fn retention(
 
 /// The newest version of `table`, to plan a step again that failed with `error`, because another process has removed
 /// some of its `files` from the table since. The error itself if that isn't why, or if it was plan [`MAX_PLANS`].
-/// `files` is `None` if the list of them can't be read any more: then there has to be a newer version.
+/// `files` is `None` if the list of them can't be read any more: then there has to be a newer version. If the table was
+/// dropped, the error says that instead, whether or not there is another one with its name.
 async fn after_lost_race(table: &Table, files: Option<&[LiveEntry]>, plan: usize, error: Error) -> Result<Table> {
     if plan >= MAX_PLANS || matches!(error, Error::CommitUnknown(_)) {
         return Err(error);
     }
-    let Ok(newest) = rebase(table, None).await else { return Err(error) };
+    let newest = match rebase(table, None).await {
+        Ok(newest) => newest,
+        Err(dropped @ (Error::NotFound(_) | Error::Conflict(_))) => return Err(dropped),
+        Err(_) => return Err(error),
+    };
     let Ok(live) = newest.files().await else { return Err(error) };
     let live: HashSet<&str> = live.iter().map(|f| f.data_file.file_path()).collect();
     let lost = files.map_or(newest.version() > table.version(), |files| {
