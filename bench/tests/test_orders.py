@@ -10,6 +10,7 @@ from itertools import permutations
 from typing import TYPE_CHECKING
 
 import pytest
+from pyarrow import fs
 
 from timebench import orders
 from timebench.s3_memory import BUCKET, Bucket, Fate, Gate, Request, Server
@@ -87,6 +88,20 @@ def test_many_objects_are_deleted_at_once(server: Server) -> None:
     assert [ask(server, "HEAD", key)[0] for key in ("a", "b", "c")] == [404, 404, 200]
 
 
+def test_an_object_comes_in_parts_and_in_chunks(server: Server) -> None:
+    options = server.options()
+    files = fs.S3FileSystem(
+        endpoint_override=options["aws_endpoint"],
+        access_key=options["aws_access_key_id"],
+        secret_key=options["aws_secret_access_key"],
+        region=options["aws_region"],
+    )
+    data = bytes(range(256)) * 50_000  # more than the first part, which is at least 5 MiB, holds
+    with files.open_output_stream(f"{BUCKET}/a/day=1/file") as out:
+        out.write(data)
+    assert ask(server, "GET", "a/day=1/file")[1] == data
+
+
 def test_the_gate_decides_what_happens_to_a_request(server: Server, gate: Gate) -> None:
     fates = {1: Fate.REFUSE, 2: Fate.BUSY, 3: Fate.LOSE}
     gate.reset(lambda r: fates.get(r.number, Fate.SERVE))
@@ -161,24 +176,40 @@ def test_every_group_of_the_quick_set_exists() -> None:
     assert orders.Options(("behind",), quick=True).chosen() == [g for g in orders.QUICK if g.startswith("behind/")]
 
 
-def test_the_groups_of_an_open_bug() -> None:
-    assert orders.Options(issue=51).chosen() == ["dropper"]
-    assert orders.Options(("expiring/drop-5",), issue=274).chosen() == ["expiring/drop-5"]
+@pytest.mark.parametrize(("ran", "enough"), [(0, False), (2, False), (3, True)])
+def test_a_group_with_too_few_orders_fails(monkeypatch: pytest.MonkeyPatch, *, ran: int, enough: bool) -> None:
+    monkeypatch.setattr(orders.Orders, "gap", lambda _: iter([orders.Result("gap", str(n)) for n in range(ran)]))
+    check = orders.Orders.__new__(orders.Orders)  # without the server and the processes
+    check.bugs = []
+    wrong = [r for r in check.group("gap") if r.wrong]
+    assert ([(r.wrong, r.notes) for r in wrong] == []) == enough, wrong
+
+
+BUG = orders.Bug("a bug for the tests", 2, "expiring/drop-.*|gap", ".*", frozenset({orders.DELETED}))
+
+
+def test_the_groups_of_an_open_bug(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(orders, "BUGS", (BUG,))
+    assert orders.Options(issue=2).chosen() == ["expiring/drop-0", "expiring/drop-5", "expiring/drop-20", "gap"]
+    assert orders.Options(("expiring/drop-5",), issue=2).chosen() == ["expiring/drop-5"]
     with pytest.raises(ValueError, match="no group for #1 "):
         orders.Options(issue=1).chosen()
     for nothing in (orders.Options(("unread",), js=True), orders.Options(("fresh", "dropper"), js=True)):
         with pytest.raises(ValueError, match=r"no orders with these options: (unread|dropper) "):
             nothing.chosen()
-    with pytest.raises(ValueError, match="leave no orders for #51"):
-        orders.Options(issue=51, js=True).chosen()
+    dropping = orders.Bug(
+        "a bug that the JavaScript writer can't meet", 3, "dropper", ".*", frozenset({orders.DELETED})
+    )
+    monkeypatch.setattr(orders, "BUGS", (dropping,))
+    with pytest.raises(ValueError, match="leave no orders for #3"):
+        orders.Options(issue=3, js=True).chosen()
 
 
 def test_an_open_bug_explains_only_what_follows_from_it() -> None:
-    bug = next(b for b in orders.BUGS if "expiring" in b.groups)
     result = orders.Result("expiring/drop-5", "299", "POST (many)", wrong=[orders.DELETED, orders.UNREADABLE])
-    assert bug.explains(result)
+    assert BUG.explains(result)
     result.add(orders.MISSING, "a row that the bug doesn't take")
-    assert not bug.explains(result)
+    assert not BUG.explains(result)
 
 
 @pytest.mark.parametrize(

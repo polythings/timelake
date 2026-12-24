@@ -228,7 +228,7 @@ and `versions` don't: the builds were unpacked beside the installed package. Run
 uv run timebench orders                               # all of them: before a release (scripts/release.py runs it)
 uv run timebench orders --quick                       # the set in bench/tests, with tables that expire metadata sooner
 uv run timebench orders behind fresh/lose             # some groups; --list says what they are
-uv run timebench orders --issue 277                   # the orders that show an open bug: they fail until it is fixed
+uv run timebench orders --issue N                     # the orders that show an open bug: they fail until it is fixed
 uv run timebench orders --engine DIR --others OLD     # another build of the Python package, beside an older release
 uv run timebench orders --writer js                   # the JavaScript writer instead of the Python package; needs Bun
 ```
@@ -237,12 +237,15 @@ happens around the append. The table is on an S3 server in memory (`timebench/s3
 one of its requests while something else happens: other processes commit, enough of them for the metadata file of the
 writer's version to be deleted, the writer ends, an answer is lost, or the table is dropped and created again. One order
 after the other does that at the writer's first request, its second, and so on. In the end others commit, and a new
-process reads the table. A few groups are about what a dropped table's writer has left beside the new one. Every process
-is a real one with the Python package (`timebench/orders_process.py`).
+process reads the table. A few groups are about what a dropped table's writer has left beside the new one. Two are about
+maintenance: `retention` holds a process that drops old partitions while others append a reading of a new series as old,
+and `restart` refreshes a rollup after a rollback of its table, beside a refresh that began before the rollback. These
+also compare the last-value index with the rows. Every process is a real one with the Python package
+(`timebench/orders_process.py`).
 
 With `--writer js`, the writer and a process that opens the table late are JavaScript, with `TableWriter` and `Lake` of
 the TypeScript client (`timebench/orders_process.mjs`). The others stay Python. It leaves out what that writer can't do:
-drop a table, hold a version before it has read the table's files, or send a DELETE again.
+drop a table, hold a version before it has read the table's files, send a DELETE again, or refresh a rollup.
 
 An order fails when it isn't in the situation it is about, for example when the metadata file that others should have
 deleted is still there: it would say nothing about that situation.
@@ -266,13 +269,44 @@ each form of the table head, and several orders of who does what, such as "appen
 after which a head carries what the query has cached. The answers must be those worked out from the rows: all rows,
 counts, filters, statistics per day, the newest rows, and the latest row of each series. A rollup must give the answers
 of the same query of the table itself, by this version. The TypeScript clients of both versions read the tables too.
+After each write, PyIceberg reads the files, so a row that a version loses or changes shows at that step, and the next
+steps go on from what is in the files.
+
+Three groups of orders are about more than taking turns:
+
+- **Tables that another program changes** (`changed…`): it renames a column, swaps the names of two, drops a column and
+  adds one with its name, does that with a field inside a list and a map, appends, deletes, or overwrites rows with
+  PyIceberg, sets another series key and sets it back, or leaves the number of rows out of a snapshot. Every answer must
+  be right for the table as it is then, whichever version wrote it and whether a process had it open before. In one of
+  the orders, the last release refreshes a rollup after the change, and this version drops it and creates it again.
+  PyIceberg also gives a number a wider type (in a column, a struct, a list, or a map), adds a column or a field of a
+  struct, and drops a column. Then both versions append rows with the columns from before and from after, and upgrade
+  the table without compaction.
+  Rows can go from under a rollup in many ways: a device's readings of a day or all of them, a whole day, the only
+  readings in a file, or the whole table are deleted, readings get another device, or a rollback takes the newest append
+  back. The rollup must then lose what it has of them at the next refresh, also if the snapshots in between have expired,
+  and no query of the table may count it before that. In `changed-again`, the deleted readings are sent again.
+- **Rollups that keep what the table drops** (`kept…`): partitions pass a retention, the retention is made longer,
+  shorter, or removed, readings for dropped days arrive late, and both versions do maintenance in turn. The rollup must
+  keep the buckets of dropped days, and the table must not count them. In `kept-changed…`, another program also deletes
+  readings, before or after a drop. The rollup must lose what was deleted of the days that the table still
+  has, and keep the buckets of dropped days. Or it writes the rollup's own rows into new files, as its compaction
+  would. No bucket may change by that, although its snapshot doesn't say what the rollup was computed from.
+- **Tables that are dropped and created again** (`dropped…`) while the last release has the old one open and goes on
+  writing. If this version drops the table, everything in the next one must stay right. If 0.7.0 drops it, a late
+  writer with 0.7.0 can hide the next table or delete its metadata, and this version can't repair that. The orders check
+  what is right all the same: a process that has the new table open, until the metadata is gone, and every process once
+  the old table's metadata files are deleted by hand.
 
 The last release is the newest one with a lake in `fixtures/upgrade` that is on PyPI, so nobody has to name it:
 `scripts/release.py` adds the lake. Its Python package and TypeScript client are downloaded once, into
 `bench/data/releases`; the clients need Bun. A computer whose uv leaves out new packages (`exclude-newer`) can't install
 a release in its first days: `--release` takes the one before. What is known to go wrong is in `KNOWN`
-(`timebench/compat.py`), each with its issue, and doesn't fail the command. A change that fixes one of them gives its
-entry the last release that has the bug, and a full run fails while an entry about this version no longer shows.
+(`timebench/compat.py`), each with its issue, and doesn't fail the command. A change that fixes one of them takes out
+its entry and the line in `SHOWN` (`tests/test_compat.py`). If the entry is about the last release as well, it stays,
+with `release=` that version, and the line in `SHOWN` then shows the problem with that release. A full run, and the one
+in CI, fails while an entry about this version no longer shows. An entry is called lasting if it's about damage that the
+last release does to a table, which this version can't repair: that's not an open bug.
 
 ## Local S3 (RustFS + 20 ms per request)
 On macOS, run RustFS natively (the `rustfs-macos-aarch64` build from its GitHub releases): behind Docker Desktop's

@@ -12,16 +12,20 @@ use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
 use parquet::arrow::{
     ARROW_SCHEMA_META_KEY, PARQUET_FIELD_ID_META_KEY, ProjectionMask, encode_arrow_schema, parquet_to_arrow_schema,
 };
+use parquet::basic::{ConvertedType, LogicalType, Repetition};
 use parquet::errors::ParquetError;
 use parquet::file::metadata::{
     ColumnChunkMetaData, FileMetaData, KeyValue, PageIndexPolicy, ParquetMetaData, ParquetMetaDataBuilder,
     ParquetMetaDataReader, ParquetMetaDataWriter,
 };
 use parquet::schema::types::{SchemaDescriptor, Type, TypePtr};
-use serde_json::Value;
 
 use crate::keys::ColumnHistory;
 use crate::rows::rewritable;
+
+mod named;
+
+use named::{Named, Naming};
 
 /// Iceberg's table property with the names that files without field ids use.
 pub const NAME_MAPPING: &str = "schema.name-mapping.default";
@@ -34,6 +38,8 @@ pub struct TableColumns {
     names: HashMap<String, Vec<Option<i32>>>,
     /// Whether a name that isn't in `names` is no column of the table. If not, it can be any of them.
     names_known: bool,
+    /// The same for the fields inside each column, by its field id.
+    inside: HashMap<i32, Vec<Named>>,
     /// Whether every file has the table's columns under their names: it has had one schema only.
     unchanged: bool,
     /// The columns that rows have a value in even if their file lacks the column.
@@ -61,10 +67,10 @@ impl FieldIndex {
     }
 
     /// Whether every node (its field id beside it in `ids`) has the name of its field, and none has
-    /// the name of a field it isn't. Looks inside structs `if nested`.
-    fn names_are_current(&self, nodes: &[TypePtr], ids: &[Option<i32>], nested: bool) -> bool {
+    /// the name of a field it isn't.
+    fn names_are_current(&self, nodes: &[TypePtr], ids: &[Option<i32>]) -> bool {
         nodes.iter().zip(ids).all(|(node, id)| match self.find(*id) {
-            Some(f) => f.name() == node.name() && (!nested || nested_names_are_current(node, f.data_type())),
+            Some(f) => f.name() == node.name() && nested_names_are_current(node, f.data_type()),
             None => !self.by_name.contains_key(node.name()),
         })
     }
@@ -96,11 +102,11 @@ pub struct Fitted {
 /// The error for a query that needs `column` from `file`, where it is [unclear](Fitted::unclear).
 pub fn unclear_column(file: &str, column: &str) -> String {
     format!(
-        "{file} doesn't tell which of its columns is {column:?}: it lacks Iceberg field ids, and a name in it has \
-         meant other columns of the table, or an earlier schema is gone from the table's metadata, or the table property \
-         {NAME_MAPPING} (Iceberg's name mapping) gives the fields inside the column other names than the table does. If \
-         the file has no field ids at all, that property can say which columns its names are, except for the fields \
-         inside a column (issue #349). Otherwise, or if it is the reason itself, replace the file"
+        "{file} doesn't tell which of its columns is {column:?}, or which fields it has inside: it lacks Iceberg field \
+         ids there, and a name in it has meant several fields of the table, an earlier schema is gone from the table's \
+         metadata, or the table property {NAME_MAPPING} (Iceberg's name mapping) can't be read or leaves out a level. \
+         If none of the file's columns has an id, or none of the fields of a struct in this one, the name mapping can \
+         say what the names mean. Otherwise, replace the file"
     )
 }
 
@@ -138,16 +144,12 @@ impl TableColumns {
     /// in a table with `history` and, for files without field ids, `name_mapping` (the property
     /// [`NAME_MAPPING`]).
     pub fn new(schema: &Schema, history: &ColumnHistory, name_mapping: Option<&str>) -> Self {
-        let past = history.schemas.iter().flat_map(|s| &s.columns).map(|c| (c.name.clone(), Some(c.id)));
-        let mapping = name_mapping.map_or(Some(Mapping::default()), |json| Mapping::parse(json, schema.fields()));
+        let mapping = name_mapping.map_or(Some(vec![]), Named::from_mapping);
         let names_known = mapping.is_some() && history.is_complete();
-        let mapping = mapping.unwrap_or_default();
-        let mut names = if names_known { meanings(past) } else { HashMap::new() };
+        let past: Vec<_> = history.schemas.iter().filter(|_| names_known).flat_map(|s| &s.columns).collect();
         // Iceberg lets the mapping decide, also where a name has had several meanings.
-        names.extend(meanings(mapping.names));
-        for name in mapping.others_inside {
-            names.entry(name).or_default().push(None); // A second meaning, so the column is unclear.
-        }
+        let named = Named::with_mapping(Named::past(&past), &mapping.unwrap_or_default());
+        let names = meanings(named.iter().flat_map(|c| c.names.iter().map(|name| (name.clone(), c.id))));
         let columns = history.schemas.iter().flat_map(|s| &s.columns);
         let defaults: HashSet<i32> = columns.filter(|c| c.has_default).map(|c| c.id).collect();
         let never_null = |f: &&FieldRef| !f.is_nullable() || field_id(f).is_some_and(|id| defaults.contains(&id));
@@ -155,6 +157,7 @@ impl TableColumns {
             fields: FieldIndex::new(schema.fields()),
             names,
             names_known,
+            inside: named.into_iter().filter_map(|c| Some((c.id?, c.inside))).collect(),
             unchanged: names_known && history.schemas.len() == 1,
             never_null: schema.fields().iter().filter(never_null).map(|f| field_id(f)).collect(),
         }
@@ -164,24 +167,26 @@ impl TableColumns {
     /// - A column is the table's column with its field id, also inside a struct. In a file that has
     ///   no field ids at all, it is the column that has had its name, if there was only one. In one
     ///   where others have ids, it counts as none of the table's for Iceberg, and as the one with its
-    ///   name for whoever reads by name: that isn't certain.
+    ///   name for whoever reads by name: that isn't certain. The same goes for the fields of each
+    ///   struct inside a column, whatever has ids around it.
     /// - A column that isn't in the table keeps its name unless one of the table's has it; then it
     ///   gets a name that no column has. It stays in the footer, where columns go by position.
     ///
-    /// A footer fitted before can be fitted again after the next change.
+    /// Fit the file's own footer after each change, not one fitted before: in that, a field that the
+    /// table didn't have then has an id that says so.
     pub fn fit(&self, footer: &ParquetMetaData) -> Result<Fitted, ParquetError> {
         let file = footer.file_metadata();
         let nodes = file.schema().get_fields();
         let by_id = nodes.iter().any(|n| has_ids(n));
         let mut matched = self.matched(nodes, by_id);
-        let footer = if self.fields.names_are_current(nodes, &matched.ids, by_id) {
+        let nodes: Vec<_> =
+            nodes.iter().zip(&matched.ids).map(|(node, id)| self.with_ids(node, *id)).collect::<Result<_, _>>()?;
+        let footer = if self.fields.names_are_current(&nodes, &matched.ids) {
             None
         } else {
             let arrow = parquet_to_arrow_schema(file.schema_descr(), file.key_value_metadata())?;
-            if by_id {
-                self.match_inside(nodes, arrow.fields(), &mut matched)?;
-            }
-            let Some((nodes, fields)) = renamed(nodes, arrow.fields(), &matched.ids, &self.fields, by_id)? else {
+            self.match_inside(&nodes, arrow.fields(), &mut matched)?;
+            let Some((nodes, fields)) = renamed(&nodes, arrow.fields(), &matched.ids, &self.fields)? else {
                 let unclear = self.fields.by_name.keys().cloned().collect();
                 return Ok(Fitted { footer: None, certain: false, unclear });
             };
@@ -255,12 +260,21 @@ impl TableColumns {
     fn meaning(&self, node: &Type, by_id: bool) -> Meaning {
         match (node_id(node), self.names.get(node.name()).map(Vec::as_slice)) {
             (Some(id), _) if by_id => Meaning::One(Some(id)),
-            // What the fields inside a column were called before isn't known.
-            (_, Some(&[id])) if !by_id && (node.is_primitive() || self.unchanged) => Meaning::One(id),
+            (_, Some(&[id])) if !by_id => Meaning::One(id),
             (_, Some(ids)) => Meaning::Of(ids.iter().flatten().copied().collect()),
             (_, None) if !self.names_known => Meaning::Any,
             (_, None) if by_id => Meaning::One(None),
             (_, None) => Meaning::Of(vec![]),
+        }
+    }
+
+    /// `node`, the column with `id` if that is known, with ids for the fields inside it that have
+    /// none and whose names tell them.
+    fn with_ids(&self, node: &TypePtr, id: Option<i32>) -> Result<TypePtr, ParquetError> {
+        let named = id.and_then(|id| self.inside.get(&id)).zip(self.fields.find(id));
+        match named {
+            Some((names, field)) => Naming { names_known: self.names_known }.with_ids(node, field.data_type(), names),
+            None => Ok(Arc::clone(node)),
         }
     }
 
@@ -290,68 +304,6 @@ fn meanings(names: impl IntoIterator<Item = (String, Option<i32>)>) -> HashMap<S
     meanings
 }
 
-/// What a table's name mapping says about its columns.
-#[derive(Default)]
-struct Mapping {
-    /// The names, with their field ids.
-    names: Vec<(String, Option<i32>)>,
-    /// The names of columns with fields inside that the mapping calls something else than the table.
-    others_inside: HashSet<String>,
-}
-
-impl Mapping {
-    /// `None` if it can't be read.
-    fn parse(json: &str, columns: &Fields) -> Option<Self> {
-        let mapping: Value = serde_json::from_str(json).ok()?;
-        let mut out = Self::default();
-        for column in mapping.as_array()? {
-            // Without a field id, the names belong to no column.
-            let id = column.get("field-id").map(|id| i32::try_from(id.as_i64()?).ok());
-            let id = id.map_or(Some(None), |id| id.map(Some))?;
-            let ours = columns.iter().find(|f| id.is_some() && field_id(f) == id);
-            let same_inside = ours.is_none_or(|f| same_names_inside(column, f.data_type()));
-            for name in column.get("names")?.as_array()? {
-                let name = name.as_str()?.to_string();
-                if !same_inside {
-                    out.others_inside.insert(name.clone());
-                }
-                out.names.push((name, id));
-            }
-        }
-        Some(out)
-    }
-}
-
-/// Whether `entry`, a name mapping's entry for a column with `data_type`, says nothing about the
-/// fields inside, or gives each the name that it has in the table, at every depth.
-fn same_names_inside(entry: &Value, data_type: &DataType) -> bool {
-    let entries = match entry.get("fields") {
-        None | Some(Value::Null) => return true,
-        Some(Value::Array(entries)) => entries,
-        Some(_) => return false,
-    };
-    let names = |entry: &Value, name: &str| {
-        entry.get("names").and_then(Value::as_array).is_some_and(|names| names.iter().any(|n| n == name))
-    };
-    let same = |field: &FieldRef| {
-        let mut named = entries.iter().filter(|e| names(e, field.name()));
-        let (Some(entry), None) = (named.next(), named.next()) else { return false };
-        let id = entry.get("field-id").and_then(Value::as_i64);
-        id.is_some() && id == field_id(field).map(i64::from) && same_names_inside(entry, field.data_type())
-    };
-    entries.is_empty() || fields_inside(data_type).iter().all(same)
-}
-
-/// The fields of a struct, the element of a list, or the key and value of a map.
-fn fields_inside(data_type: &DataType) -> &[FieldRef] {
-    match data_type {
-        DataType::Struct(fields) => fields,
-        DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _) => std::slice::from_ref(f),
-        DataType::Map(entries, _) => fields_inside(entries.data_type()),
-        _ => &[],
-    }
-}
-
 fn field_id(field: &Field) -> Option<i32> {
     field.metadata().get(PARQUET_FIELD_ID_META_KEY)?.parse().ok()
 }
@@ -365,14 +317,14 @@ fn has_ids(node: &Type) -> bool {
     node_id(node).is_some() || (node.is_group() && node.get_fields().iter().any(|n| has_ids(n)))
 }
 
-fn nested_names_are_current(node: &Type, table: &DataType) -> bool {
+fn nested_names_are_current(node: &TypePtr, table: &DataType) -> bool {
     match table {
         DataType::Struct(fields) if node.is_group() => {
             let ids: Vec<_> = node.get_fields().iter().map(|n| node_id(n)).collect();
-            !ids.contains(&None) && FieldIndex::new(fields).names_are_current(node.get_fields(), &ids, true)
+            !ids.contains(&None) && FieldIndex::new(fields).names_are_current(node.get_fields(), &ids)
         }
         DataType::List(f) | DataType::LargeList(f) | DataType::Map(f, _) if holds_struct(f.data_type()) => {
-            let (inner, types) = (inside(node), entry_types(table));
+            let (inner, types) = (inside(node, table), entry_types(table));
             inner.len() == types.len() && inner.iter().zip(types).all(|(n, t)| nested_names_are_current(n, t))
         }
         table => !holds_struct(table),
@@ -389,20 +341,72 @@ fn holds_struct(data_type: &DataType) -> bool {
     }
 }
 
-/// The types in a list (its elements) or a map (its keys and values).
-fn entry_types(data_type: &DataType) -> Vec<&DataType> {
+/// The fields in a list (its element) or a map (its key and value).
+fn entries(data_type: &DataType) -> &[FieldRef] {
     match data_type {
-        DataType::Struct(_) => vec![],
-        _ => fields_inside(data_type).iter().map(|f| f.data_type()).collect(),
+        DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _) => std::slice::from_ref(f),
+        DataType::Map(entries, _) => match entries.data_type() {
+            DataType::Struct(fields) => fields,
+            _ => &[],
+        },
+        _ => &[],
     }
 }
 
-/// The element of a list, or the key and value of a map, below the repeated group in between
-/// (the three levels that Parquet's specification asks for).
-fn inside(node: &Type) -> &[TypePtr] {
-    match node.is_group().then(|| node.get_fields()) {
-        Some([repeated]) if repeated.is_group() => repeated.get_fields(),
-        _ => &[],
+fn entry_types(data_type: &DataType) -> Vec<&DataType> {
+    entries(data_type).iter().map(|f| f.data_type()).collect()
+}
+
+/// Where a file has the element of a list, or the key and value of a map.
+enum Entries {
+    /// In the repeated group inside the list or map: the three levels that Parquet's specification asks for.
+    InRepeated,
+    /// The repeated group is the element, as older writers have it.
+    Repeated,
+    /// The list has no group of its own. It is a repeated field, and the field is the element.
+    Itself,
+}
+
+impl Entries {
+    /// Those of `node`, by the rules that Arrow's reader has for the older forms; `None` if there can't be a struct in
+    /// it. `table` tells a map from a list.
+    fn of(node: &Type, table: &DataType) -> Option<Self> {
+        let is_map = matches!(table, DataType::Map(..));
+        if !is_map && node.is_group() && is_repeated(node) && !is_list(node) {
+            return Some(Self::Itself);
+        }
+        let [repeated] = node.is_group().then(|| node.get_fields())? else { return None };
+        if !repeated.is_group() {
+            return None;
+        }
+        let is_element = match repeated.get_fields() {
+            [one] => {
+                let is_named_so = repeated.name() == "array" || repeated.name() == format!("{}_tuple", node.name());
+                is_named_so && !is_list(repeated) && !is_repeated(one)
+            }
+            _ => true,
+        };
+        Some(if is_element && !is_map { Self::Repeated } else { Self::InRepeated })
+    }
+}
+
+fn is_repeated(node: &Type) -> bool {
+    let info = node.get_basic_info();
+    info.has_repetition() && info.repetition() == Repetition::REPEATED
+}
+
+fn is_list(node: &Type) -> bool {
+    let info = node.get_basic_info();
+    info.logical_type_ref().map_or(info.converted_type() == ConvertedType::LIST, |t| *t == LogicalType::List)
+}
+
+/// The element of a list, or the key and value of a map, which the column is in `table`.
+fn inside<'a>(node: &'a TypePtr, table: &DataType) -> &'a [TypePtr] {
+    match Entries::of(node, table) {
+        Some(Entries::InRepeated) => node.get_fields()[0].get_fields(),
+        Some(Entries::Repeated) => node.get_fields(),
+        Some(Entries::Itself) => std::slice::from_ref(node),
+        None => &[],
     }
 }
 
@@ -416,7 +420,6 @@ fn renamed(
     arrow: &Fields,
     ids: &[Option<i32>],
     fields: &FieldIndex,
-    nested: bool,
 ) -> Result<Option<Columns>, ParquetError> {
     if nodes.len() != arrow.len() {
         return Ok(None);
@@ -424,11 +427,10 @@ fn renamed(
     let (mut new_nodes, mut new_fields) = (vec![], vec![]);
     for ((node, column), id) in nodes.iter().zip(arrow).zip(ids) {
         let (name, inner) = match fields.find(*id) {
-            Some(field) if nested => {
+            Some(field) => {
                 let Some(inner) = renamed_type(node, column.data_type(), field.data_type())? else { return Ok(None) };
                 (field.name().clone(), inner)
             }
-            Some(field) => (field.name().clone(), (Arc::clone(node), column.data_type().clone())),
             None => (fields.unused_name(node.name()), (Arc::clone(node), column.data_type().clone())),
         };
         new_nodes.push(Arc::new(with_name(&inner.0, &name, *id)?));
@@ -449,14 +451,15 @@ fn renamed_type(
     if let (DataType::Struct(arrow), DataType::Struct(table), true) = (arrow, table, node.is_group()) {
         let (inner, table) = (node.get_fields(), FieldIndex::new(table));
         let ids: Vec<_> = inner.iter().map(|n| node_id(n)).collect();
-        // A field without an id can be any of the table's.
-        if ids.contains(&None) {
+        // A field without an id can be any of the table's, and of two with the same one, either can be it.
+        let mut found = HashSet::new();
+        if ids.iter().any(|id| id.is_none() || (table.find(*id).is_some() && !found.insert(*id))) {
             return Ok(None);
         }
-        let Some((nodes, fields)) = renamed(inner, arrow, &ids, &table, true)? else { return Ok(None) };
+        let Some((nodes, fields)) = renamed(inner, arrow, &ids, &table)? else { return Ok(None) };
         return Ok(Some((Arc::new(with_fields(node, nodes)?), DataType::Struct(fields.into()))));
     }
-    let (inner, from, to) = (inside(node), entry_types(arrow), entry_types(table));
+    let (inner, from, to) = (inside(node, table), entry_types(arrow), entry_types(table));
     if inner.is_empty() || inner.len() != from.len() || from.len() != to.len() {
         return Ok(None);
     }
@@ -466,8 +469,7 @@ fn renamed_type(
         nodes.push(node);
         types.push(data_type);
     }
-    let repeated = Arc::new(with_fields(&node.get_fields()[0], nodes)?);
-    Ok(with_entry_types(arrow, types).zip(Some(Arc::new(with_fields(node, vec![repeated])?))).map(|(t, n)| (n, t)))
+    Ok(Some(Arc::new(with_entries(node, table, nodes)?)).zip(with_entry_types(arrow, types)))
 }
 
 /// A list or map type with other `types` in it.
@@ -509,6 +511,22 @@ fn with_name(node: &Type, name: &str, id: Option<i32>) -> Result<Type, ParquetEr
 /// The group `node` with other fields.
 fn with_fields(node: &Type, fields: Vec<TypePtr>) -> Result<Type, ParquetError> {
     group(node, node.name(), node_id(node), fields)
+}
+
+/// The list or map `node`, which has its entries where [`inside`] finds them, with others.
+fn with_entries(node: &Type, table: &DataType, mut entries: Vec<TypePtr>) -> Result<Type, ParquetError> {
+    match (Entries::of(node, table), entries.as_mut_slice()) {
+        (Some(Entries::Itself), [element]) => Ok(element.as_ref().clone()),
+        (Some(Entries::Repeated), [element]) => {
+            // The other name that makes a group the element has the list's name in it, which can change.
+            let element = with_name(element, "array", node_id(element))?;
+            with_fields(node, vec![Arc::new(element)])
+        }
+        _ => {
+            let repeated = with_fields(&node.get_fields()[0], entries)?;
+            with_fields(node, vec![Arc::new(repeated)])
+        }
+    }
 }
 
 fn group(node: &Type, name: &str, id: Option<i32>, fields: Vec<TypePtr>) -> Result<Type, ParquetError> {
@@ -584,7 +602,9 @@ mod tests {
     use parquet::arrow::ArrowWriter;
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     use parquet::file::properties::{EnabledStatistics, WriterProperties};
-    use serde_json::json;
+    use parquet::file::writer::SerializedFileWriter;
+    use parquet::schema::parser::parse_message_type;
+    use serde_json::{Value, json};
 
     use super::*;
     use crate::keys::{PastColumn, PastSchema};
@@ -637,12 +657,28 @@ mod tests {
         ColumnHistory { current: schemas.last().unwrap().id, schemas, ..ColumnHistory::default() }
     }
 
-    const ABC: &[(i32, &str)] = &[(1, "a"), (2, "b"), (3, "c")];
+    const ABC: [(i32, &str); 3] = [(1, "a"), (2, "b"), (3, "c")];
 
     /// The table with `fields`, whose files were written with [`ABC`].
     fn table(fields: &[Field]) -> TableColumns {
-        let now: Vec<_> = fields.iter().map(|f| (field_id(f).unwrap(), f.name().as_str())).collect();
-        TableColumns::new(&Schema::new(fields.to_vec()), &history(&[ABC, &now]), None)
+        changed(&[&ABC.map(|(id, name)| number(id, name)), fields], None)
+    }
+
+    /// A table that has had these schemas, the last one of them now.
+    fn changed(schemas: &[&[Field]], mapping: Option<&str>) -> TableColumns {
+        fn past(field: &Field) -> PastColumn {
+            let inside = match field.data_type() {
+                DataType::Struct(fields) => fields,
+                other => entries(other),
+            };
+            let inside = inside.iter().map(|f| past(f)).collect();
+            let (id, name) = (field_id(field).unwrap(), field.name().clone());
+            PastColumn { id, name, required: !field.is_nullable(), has_default: false, inside }
+        }
+        let schema = |(fields, id): (&&[Field], i32)| PastSchema { id, columns: fields.iter().map(past).collect() };
+        let past: Vec<_> = schemas.iter().zip(0..).map(schema).collect();
+        let history = ColumnHistory { current: past.last().unwrap().id, schemas: past, ..ColumnHistory::default() };
+        TableColumns::new(&Schema::new(schemas.last().unwrap().to_vec()), &history, mapping)
     }
 
     /// What a reader finds that takes the file's columns by name.
@@ -812,6 +848,9 @@ mod tests {
         // A name without a field id is no column of the table.
         let none = r#"[{"names": ["a"]}, {"field-id": 2, "names": ["b"]}]"#;
         assert_eq!(fit(["a", "b"], &[written], Some(none)), ("a (dropped),b".into(), None));
+        // One that the mapping lists without a name is in no file.
+        let nowhere = r#"[{"field-id": 2, "names": []}]"#;
+        assert_eq!(fit(["a", "b"], &[written], Some(nowhere)), unclear("a,b (dropped)", ""));
         // Two columns of the file that are the same one of the table.
         assert_eq!(fit(["a", "x"], &[written, &[(1, "x"), (2, "b")]], None), unclear("a,x (dropped)", "x"));
     }
@@ -838,10 +877,9 @@ mod tests {
         assert_eq!(fit_names(&["z", "c"], &table(Some(mapping))), (names("z,d"), false, names("b,a")));
     }
 
-    /// A name mapping can also name the fields inside a column. If it gives them other names than the
-    /// table does, a rewrite by the table's names would put values into the wrong fields.
+    /// A name mapping can also name the fields inside a column, by other names than the table's.
     #[test]
-    fn a_mapping_with_other_names_inside_a_column_makes_it_unclear() {
+    fn a_mapping_names_the_fields_inside_a_column() {
         let inner = |ids: [i32; 2]| Fields::from(vec![number(ids[0], "x"), number(ids[1], "y")]);
         let list = |ids: [i32; 3]| {
             DataType::List(Arc::new(field(ids[0], "element", DataType::Struct(inner([ids[1], ids[2]])))))
@@ -857,8 +895,8 @@ mod tests {
             field(2, "l", list([20, 21, 22])),
             field(3, "m", map([30, 31, 32, 33])),
         ];
-        let history = history(&[&[(1, "s"), (2, "l"), (3, "m")]]);
-        let read = |s: &str, mapping: Option<&Value>| {
+        // What the fields are, which columns can't be told, and whether the file can be written again.
+        let fit = |s: &str, mapping: Option<&Value>| {
             let nothing = |name, data_type: DataType| {
                 (field(0, name, data_type.clone()), arrow_array::new_null_array(&data_type, 2))
             };
@@ -867,17 +905,17 @@ mod tests {
                 nothing("l", list([0, 0, 0])),
                 nothing("m", map([0, 0, 0, 0])),
             ]);
-            let mapping = mapping.map(ToString::to_string);
-            let table = TableColumns::new(&Schema::new(columns.to_vec()), &history, mapping.as_deref());
-            let fitted = table.fit(&file.1).unwrap();
-            let footer = fitted.footer.as_ref().unwrap_or(&file.1);
-            let names = footer.file_metadata().schema().get_fields().iter().map(|f| f.name().to_string()).collect();
-            let certain = table.for_rewrite(&Arc::new(file.1.clone())).unwrap().is_some();
-            assert_eq!(certain, fitted.certain);
-            (certain, fitted.unclear, names)
+            let table = changed(&[&columns], mapping.map(ToString::to_string).as_deref());
+            let footer = Arc::new(file.1);
+            let rewritten = table.for_rewrite(&footer).unwrap().is_some();
+            let fitted = table.fit(&footer).unwrap();
+            let footer = fitted.footer.as_ref().unwrap_or(&footer);
+            let fields: Vec<_> = footer.file_metadata().schema_descr().columns().iter().map(|c| c.name()).collect();
+            (fields.join(" "), fitted.unclear.join(" "), rewritten)
         };
-        let certain = |s: &str, mapping: Option<&Value>| read(s, mapping).0;
-        assert!(certain("s", None));
+        let is = |fields: &str, unclear: &str, rewritten| (fields.to_string(), unclear.to_string(), rewritten);
+        let as_in_the_table = is("x y x y key x y", "", true);
+        assert_eq!(fit("s", None), as_in_the_table);
 
         let fields = |x: i32, y: i32| json!([{"field-id": x, "names": ["x"]}, {"field-id": y, "names": ["y"]}]);
         let mapping = |s: Value, element: Value, value: Value| {
@@ -892,26 +930,55 @@ mod tests {
         };
         let same = mapping(fields(11, 12), fields(21, 22), fields(32, 33));
         // A program that sets a mapping when it adds files names every field.
-        assert!(certain("s", Some(&same)) && certain("old_s", Some(&same)));
-        // One that says nothing about them.
+        assert_eq!(
+            (fit("s", Some(&same)), fit("old_s", Some(&same))),
+            (as_in_the_table.clone(), as_in_the_table.clone())
+        );
+        // Where a mapping says nothing about them, the table's schemas do.
         let columns_only = json!([
-            {"field-id": 1, "names": ["s"]}, {"field-id": 2, "names": ["l"]}, {"field-id": 3, "names": ["m"], "fields": []},
+            {"field-id": 1, "names": ["s"]}, {"field-id": 2, "names": ["l"], "fields": null}, {"field-id": 3, "names": ["m"], "fields": []},
         ]);
-        assert!(certain("s", Some(&columns_only)));
+        assert_eq!(fit("s", Some(&columns_only)), as_in_the_table);
         let missing = json!([{"field-id": 11, "names": ["x"]}]);
         let twice = json!([{"field-id": 11, "names": ["x"]}, {"field-id": 12, "names": ["x", "y"]}]);
-        for (what, unclear, other) in [
-            ("swapped in a struct", "s", mapping(fields(12, 11), fields(21, 22), fields(32, 33))),
-            ("swapped in a list", "l", mapping(fields(11, 12), fields(22, 21), fields(32, 33))),
-            ("swapped in a map", "m", mapping(fields(11, 12), fields(21, 22), fields(33, 32))),
-            ("a field without a name", "s", mapping(missing, fields(21, 22), fields(32, 33))),
-            ("a name for two fields", "s", mapping(twice, fields(21, 22), fields(32, 33))),
+        let nowhere = json!([{"field-id": 12, "names": []}]);
+        let with = |column: usize, inside: Value| {
+            let mut mapping = same.clone();
+            mapping[column]["fields"] = inside;
+            mapping
+        };
+        let no_id = json!([{"names": ["element"], "fields": fields(22, 21)}]);
+        for (what, other, expected) in [
+            ("a field that is in no file", with(0, nowhere), is("x y (dropped) x y key x y", "", false)),
+            // Its names would have to be a level further down.
+            ("a list without its element", with(1, fields(22, 21)), is("x y x y key x y", "l", false)),
+            ("a list whose element has no id", with(1, no_id), is("x y x y key x y", "l", false)),
+            ("a map without key and value", with(2, fields(33, 32)), is("x y x y key x y", "m", false)),
+            (
+                "swapped in a struct",
+                mapping(fields(12, 11), fields(21, 22), fields(32, 33)),
+                is("y x x y key x y", "", false),
+            ),
+            (
+                "swapped in a list",
+                mapping(fields(11, 12), fields(22, 21), fields(32, 33)),
+                is("x y y x key x y", "", false),
+            ),
+            (
+                "swapped in a map",
+                mapping(fields(11, 12), fields(21, 22), fields(33, 32)),
+                is("x y x y key y x", "", false),
+            ),
+            ("a field without a name", mapping(missing, fields(21, 22), fields(32, 33)), as_in_the_table),
+            (
+                "a name for two fields",
+                mapping(twice, fields(21, 22), fields(32, 33)),
+                is("x y x y key x y", "s", false),
+            ),
         ] {
-            // The other two columns are read under their names.
-            let names = ["s", "l", "m"].map(|n| if n == unclear { format!("{n} (dropped)") } else { n.to_string() });
-            let expected = (false, vec![unclear.to_string()], names.to_vec());
-            assert_eq!(read("s", Some(&other)), expected, "{what}");
-            assert!(!certain("old_s", Some(&other)), "{what}");
+            for s in ["s", "old_s"] {
+                assert_eq!(fit(s, Some(&other)), expected, "{what}");
+            }
         }
     }
 
@@ -950,18 +1017,237 @@ mod tests {
 
     /// The same inside a struct: the struct can't be told, the columns beside it can.
     #[test]
-    fn a_field_without_an_id_makes_its_struct_unclear() {
+    fn a_field_without_an_id_beside_others_makes_its_struct_unclear() {
         let inner = |ids: [i32; 2]| Fields::from(vec![number(ids[0], "x"), number(ids[1], "y")]);
-        for ids in [[11, 0], [0, 0]] {
-            let written = StructArray::new(inner(ids), vec![numbers([1, 2]), numbers([3, 4])], None);
-            let s = field(1, "s", DataType::Struct(inner(ids)));
-            let (_, footer) = file(vec![(s, Arc::new(written)), (number(2, "a"), numbers([5, 6]))]);
-            let s = field(1, "s", DataType::Struct(inner([11, 12])));
-            let fitted = table(&[s, number(2, "b")]).fit(&footer).unwrap();
-            assert!(!fitted.certain && fitted.unclear == ["s"], "{ids:?}");
-            let fields = fitted.footer.unwrap();
-            let fields = fields.file_metadata().schema().get_fields();
-            assert_eq!(fields.iter().map(|f| f.name()).collect::<Vec<_>>(), ["s (dropped)", "b"]);
+        let written = StructArray::new(inner([11, 0]), vec![numbers([1, 2]), numbers([3, 4])], None);
+        let s = field(1, "s", DataType::Struct(inner([11, 0])));
+        let (_, footer) = file(vec![(s, Arc::new(written)), (number(2, "a"), numbers([5, 6]))]);
+        let s = field(1, "s", DataType::Struct(inner([11, 12])));
+        let fitted = table(&[s, number(2, "b")]).fit(&footer).unwrap();
+        assert!(!fitted.certain && fitted.unclear == ["s"]);
+        let fields = fitted.footer.unwrap();
+        let fields = fields.file_metadata().schema().get_fields();
+        assert_eq!(fields.iter().map(|f| f.name()).collect::<Vec<_>>(), ["s (dropped)", "b"]);
+    }
+
+    /// Each struct goes by the ids of its own fields, or by their names if none of them has one.
+    #[test]
+    fn a_struct_without_ids_goes_by_names_whatever_is_around_it() {
+        fn structs(id: i32, name: &str, inner: Vec<Field>) -> Field {
+            field(id, name, DataType::Struct(inner.into()))
+        }
+        let columns = |ids: [i32; 7], x: &str| {
+            let in_struct = structs(ids[1], "t", vec![number(ids[2], x), number(ids[3], "y")]);
+            let element = structs(ids[5], "element", vec![number(ids[6], x)]);
+            [structs(ids[0], "s", vec![in_struct]), field(ids[4], "l", DataType::List(Arc::new(element)))]
+        };
+        let ids = [1, 11, 12, 13, 2, 21, 22];
+        let (before, now) = (columns(ids, "x"), columns(ids, "z"));
+        let fit = |ids: [i32; 7], mapping: Option<&str>| {
+            let written = columns(ids, "x").map(|f| (f.clone(), arrow_array::new_null_array(f.data_type(), 2)));
+            let fitted = changed(&[&before, &now], mapping).fit(&file(written.to_vec()).1).unwrap();
+            assert_eq!(fitted.certain, fitted.unclear.is_empty());
+            let footer = fitted.footer.unwrap();
+            let names: Vec<_> = footer.file_metadata().schema_descr().columns().iter().map(|c| c.name()).collect();
+            (names.join(" "), fitted.unclear.join(" "))
+        };
+        let is = |names: &str, unclear: &str| (names.to_string(), unclear.to_string());
+        // Those of the columns, and of `t` or the element, but none below.
+        assert_eq!(fit([1, 11, 0, 0, 2, 21, 0], None), is("z y z", ""));
+        // None for `t` and the element.
+        assert_eq!(fit([1, 0, 12, 13, 2, 0, 22], None), is("z y z", ""));
+        // On some of the fields of `t`. A mapping doesn't help, and one without the element's level does no harm here.
+        let mapping = r#"[
+            {"field-id": 1, "names": ["s"], "fields": [
+                {"field-id": 11, "names": ["t"], "fields": [
+                    {"field-id": 12, "names": ["x"]}, {"field-id": 13, "names": ["y"]}
+                ]}
+            ]},
+            {"field-id": 2, "names": ["l"], "fields": [{"field-id": 22, "names": ["x"]}]}
+        ]"#;
+        for mapping in [None, Some(mapping)] {
+            assert_eq!(fit([1, 11, 0, 13, 2, 21, 22], mapping), is("x y z", "s"));
+        }
+    }
+
+    /// The forms that lists had before Parquet's specification asked for three levels, and that writers still leave:
+    /// the repeated group is the element, or there is no group around it.
+    #[test]
+    fn a_list_in_an_older_form_has_its_fields() {
+        // Two rows with one element each, whose fields have the values 1 and 2, and 3 and 4.
+        let written = |list: &str| {
+            let root = parse_message_type(&format!("message m {{ {list} }}")).unwrap();
+            let mut writer = SerializedFileWriter::new(vec![], Arc::new(root), Arc::default()).unwrap();
+            let mut group = writer.next_row_group().unwrap();
+            let mut values = [[1, 2], [3, 4]].iter();
+            while let Some(mut column) = group.next_column().unwrap() {
+                let numbers = column.typed::<parquet::data_type::Int32Type>();
+                let defined = numbers.get_descriptor().max_def_level();
+                numbers.write_batch(values.next().unwrap(), Some(&[defined; 2]), Some(&[0, 0])).unwrap();
+                column.close().unwrap();
+            }
+            group.close().unwrap();
+            let bytes = Bytes::from(writer.into_inner().unwrap());
+            (bytes.clone(), ParquetMetaDataReader::new().parse_and_finish(&bytes).unwrap())
+        };
+        let lists = |name: &str, fields: &[&str], depth: i32| {
+            let inner = fields.iter().zip(100..).map(|(name, id)| number(id, name)).collect();
+            let list = |t, id| DataType::List(Arc::new(field(id, "element", t)));
+            field(1, name, (10..10 + depth).fold(DataType::Struct(inner), list))
+        };
+        let xy = "optional int32 x; optional int32 y;";
+        for (form, fields, depth) in [
+            (format!("optional group l (LIST) {{ repeated group array {{ {xy} }} }}"), 2, 1),
+            (format!("required group l (LIST) {{ repeated group element {{ {xy} }} }}"), 2, 1),
+            (format!("repeated group l {{ {xy} }}"), 2, 1),
+            ("optional group l (LIST) { repeated group array { optional int32 x; } }".into(), 1, 1),
+            ("optional group l (LIST) { repeated group l_tuple { optional int32 x; } }".into(), 1, 1),
+            // The usual form.
+            ("optional group l (LIST) { repeated group list { optional group x { optional int32 x; } } }".into(), 1, 1),
+            (
+                format!(
+                    "optional group l (LIST) {{ repeated group array (LIST) {{ repeated group array {{ {xy} }} }} }}"
+                ),
+                2,
+                2,
+            ),
+        ] {
+            let (bytes, footer) = written(&form);
+            let then = lists("l", &["x", "y"][..fields], depth);
+            for (now, names) in [
+                (then.clone(), ["x", "y"]),
+                (lists("l", &["z", "y"][..fields], depth), ["z", "y"]),
+                (lists("k", &["z", "y"][..fields], depth), ["z", "y"]),
+            ] {
+                let name = now.name().clone();
+                let schemas: [&[Field]; 2] = [std::slice::from_ref(&then), &[now]];
+                let schemas = if name == "l" && names == ["x", "y"] { &schemas[..1] } else { &schemas[..] };
+                let fitted = changed(schemas, None).fit(&footer).unwrap();
+                assert!(fitted.certain && fitted.unclear.is_empty(), "{form} as {name}, {names:?}");
+                let mut column = read(&bytes, &fitted.footer.unwrap_or_else(|| footer.clone()))[name.as_str()].clone();
+                while let Some(list) = column.as_any().downcast_ref::<ListArray>() {
+                    column = Arc::clone(list.values());
+                }
+                let element = column.as_any().downcast_ref::<StructArray>().unwrap();
+                assert_eq!(element.column_names(), names[..fields], "{form}");
+                let values = [numbers([1, 2]), numbers([3, 4])];
+                assert_eq!(element.columns(), &values[..fields], "{form}");
+            }
+        }
+    }
+
+    /// The names inside a column count as those of columns do: if each has meant one field only, or
+    /// the name mapping says which. It makes no difference whether the columns have ids.
+    #[test]
+    fn names_inside_a_column_tell_its_fields() {
+        fn structs(id: i32, name: &str, inner: &[(i32, &str)]) -> Field {
+            field(id, name, DataType::Struct(inner.iter().map(|&(id, name)| number(id, name)).collect()))
+        }
+        let schemas = |then: &[(i32, &str)], now: &[(i32, &str)]| {
+            [vec![structs(1, "s", then), number(2, "a")], vec![structs(1, "s", now), number(2, "b")]]
+        };
+        let xy: &[(i32, &str)] = &[(11, "x"), (12, "y")];
+        // `None` if the column can't be told.
+        let mapped = |inner: &str| format!(r#"[{{"field-id": 1, "names": ["s"], "fields": [{inner}]}}]"#);
+        let swapped = r#"{"field-id": 11, "names": ["y"]}, {"field-id": 12, "names": ["x"]}"#;
+        for (what, then, now, mapping, expected) in [
+            ("a change elsewhere", xy, xy, None, Some(["x", "y"])),
+            ("another order", xy, &[(12, "y"), (11, "x")], None, Some(["x", "y"])),
+            ("a new field", xy, &[(11, "x"), (12, "y"), (13, "z")], None, Some(["x", "y"])),
+            ("a dropped field", xy, &[(12, "y")], None, Some(["x", "y"])),
+            ("a new name", xy, &[(11, "x"), (12, "z")], None, Some(["x", "z"])),
+            // The file may be from before or after.
+            ("dropped and added again", xy, &[(11, "x"), (13, "y")], None, None),
+            ("swapped names", xy, &[(11, "y"), (12, "x")], None, None),
+            ("swapped names, mapped", xy, &[(11, "y"), (12, "x")], Some(mapped(swapped)), Some(["x", "y"])),
+            ("mapped to nothing", xy, xy, Some(mapped(r#"{"names": ["y"]}"#)), Some(["x", "y (dropped)"])),
+            ("a mapping of the columns only", xy, xy, Some(mapped("")), Some(["x", "y"])),
+            ("a mapping that can't be read", xy, xy, Some(mapped("1")), None),
+        ] {
+            let [then, now] = schemas(then, now);
+            let table = changed(&[&then, &now], mapping.as_deref());
+            for ids in [[1, 2], [0, 0]] {
+                let written = structs(ids[0], "s", &[(0, "x"), (0, "y")]);
+                let DataType::Struct(fields) = written.data_type().clone() else { unreachable!() };
+                let s = StructArray::new(fields, vec![numbers([1, 2]), numbers([3, 4])], None);
+                let (bytes, footer) = file(vec![(written, Arc::new(s)), (number(ids[1], "a"), numbers([5, 6]))]);
+                let fitted = table.fit(&footer).unwrap();
+                let told = !fitted.unclear.contains(&"s".to_string());
+                assert_eq!(told, fitted.certain, "{what}, {ids:?}");
+                let batch = read(&bytes, &fitted.footer.unwrap_or(footer));
+                let s = batch.column(0).as_any().downcast_ref::<StructArray>().unwrap();
+                assert_eq!(told.then(|| s.column_names()), expected.map(|names| names.to_vec()), "{what}, {ids:?}");
+                assert_eq!(s.column(1), &numbers([3, 4]));
+            }
+        }
+    }
+
+    /// A name mapping can give a field several names, as it can a column.
+    #[test]
+    fn every_name_that_the_mapping_gives_a_field_finds_it() {
+        let with = |ids: [i32; 3], names: [&str; 2]| {
+            field(ids[0], "s", DataType::Struct(vec![number(ids[1], names[0]), number(ids[2], names[1])].into()))
+        };
+        let mapping = r#"[{"field-id": 1, "names": ["s"], "fields": [{"field-id": 11, "names": ["x", "old_x"]}]}]"#;
+        let table = changed(&[&[with([1, 11, 12], ["x", "y"])]], Some(mapping));
+        for id in [1, 0] {
+            for (names, expected) in [
+                (["x", "y"], Some(["x", "y"])),
+                (["old_x", "y"], Some(["x", "y"])),
+                (["y", "old_x"], Some(["y", "x"])),
+                // Either can be the field.
+                (["x", "old_x"], None),
+            ] {
+                let written = with([id, 0, 0], names);
+                let nulls = arrow_array::new_null_array(written.data_type(), 2);
+                let footer = file(vec![(written, nulls)]).1;
+                let fitted = table.fit(&footer).unwrap();
+                assert_eq!((fitted.certain, fitted.unclear.is_empty()), (expected.is_some(), expected.is_some()));
+                if let Some(expected) = expected {
+                    let footer = fitted.footer.unwrap_or(footer);
+                    let columns = footer.file_metadata().schema_descr().columns();
+                    assert_eq!(columns.iter().map(|c| c.name()).collect::<Vec<_>>(), expected, "{names:?}, {id}");
+                }
+            }
+        }
+    }
+
+    /// A struct in a list, and one in the values of a map, whose own names differ between writers.
+    #[test]
+    fn names_inside_lists_and_maps_tell_their_fields() {
+        let inner = |id: i32, name: &str| Fields::from(vec![number(id, name)]);
+        let columns = |ids: [i32; 7], names: [&str; 4]| {
+            let offsets = ListArray::from_iter_primitive::<Int32Type, _, _>([Some([Some(0)]), Some([Some(0)])]);
+            let structs = |id, values| StructArray::new(inner(id, names[0]), vec![numbers(values)], None);
+            let (in_list, in_map) = (structs(ids[2], [1, 2]), structs(ids[6], [3, 4]));
+            let element = Arc::new(field(ids[1], names[1], in_list.data_type().clone()));
+            let list = ListArray::new(element, offsets.offsets().clone(), Arc::new(in_list), None);
+            let key = number(ids[4], names[2]).with_nullable(false);
+            let fields = Fields::from(vec![key, field(ids[5], names[3], in_map.data_type().clone())]);
+            let entries = StructArray::new(fields, vec![numbers([7, 8]), Arc::new(in_map)], None);
+            let entry = Arc::new(field(0, "entries", entries.data_type().clone()).with_nullable(false));
+            let map = MapArray::new(entry, offsets.offsets().clone(), entries, None, false);
+            let columns: [(i32, &str, ArrayRef); 2] = [(ids[0], "l", Arc::new(list)), (ids[3], "m", Arc::new(map))];
+            columns.map(|(id, name, c)| (field(id, name, c.data_type().clone()), c)).to_vec()
+        };
+        let schema = |name| {
+            let columns = columns([1, 11, 12, 2, 21, 22, 23], [name, "element", "key", "value"]);
+            columns.into_iter().map(|(field, _)| field).collect::<Vec<_>>()
+        };
+        let table = changed(&[&schema("x"), &schema("z")], None);
+        for names in [["x", "element", "key", "value"], ["x", "item", "keys", "values"]] {
+            for ids in [[1, 0, 0, 2, 0, 0, 0], [0; 7]] {
+                let (bytes, footer) = file(columns(ids, names));
+                let fitted = table.fit(&footer).unwrap();
+                assert!(fitted.certain && fitted.unclear.is_empty(), "{names:?}, {ids:?}");
+                let batch = read(&bytes, &fitted.footer.unwrap());
+                let list = batch["l"].as_any().downcast_ref::<ListArray>().unwrap().values().clone();
+                let map = batch["m"].as_any().downcast_ref::<MapArray>().unwrap().values().clone();
+                for (structs, values) in [(list, [1, 2]), (map, [3, 4])] {
+                    let structs = structs.as_any().downcast_ref::<StructArray>().unwrap();
+                    assert_eq!(structs.column_by_name("z").unwrap(), &numbers(values), "{names:?}, {ids:?}");
+                }
+            }
         }
     }
 
@@ -1001,18 +1287,6 @@ mod tests {
             assert_eq!(&batch[field.name().as_str()], &column);
         }
         assert_eq!(&batch["b"], &numbers([7, 8]));
-
-        // As from DuckDB's `COPY` with `FIELD_IDS` that name the columns only.
-        let (bytes, footer) = written([0; 4]);
-        let fitted = table(&now).fit(&footer).unwrap();
-        assert!(!fitted.certain);
-        assert_eq!(fitted.unclear, ["l", "s"]);
-        let batch = read(&bytes, &fitted.footer.unwrap());
-        assert_eq!((&batch["m"], &batch["b"]), (&nested([0; 4])[1].1, &numbers([7, 8])));
-        // Nothing has to be told while the table has the columns it was created with.
-        let created =
-            TableColumns::new(&Schema::new(now), &history(&[&[(1, "l"), (2, "m"), (3, "s"), (5, "b")]]), None);
-        assert!(created.never_changed());
     }
 
     /// A struct in the file where the table has a list: the column can't be told, the others can.
@@ -1056,7 +1330,7 @@ mod tests {
         assert!(with(number(4, "d")).fit(&footer).unwrap().certain);
         assert!(!with(number(4, "d").with_nullable(false)).fit(&footer).unwrap().certain);
         let schema = Schema::new(vec![number(1, "a"), number(2, "b"), number(3, "c"), number(4, "d")]);
-        let mut history = history(&[ABC, &[(1, "a"), (2, "b"), (3, "c"), (4, "d")]]);
+        let mut history = history(&[&ABC, &[(1, "a"), (2, "b"), (3, "c"), (4, "d")]]);
         history.schemas[1].columns[3].has_default = true;
         assert!(!TableColumns::new(&schema, &history, None).fit(&footer).unwrap().certain);
     }

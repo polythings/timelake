@@ -15,6 +15,7 @@ use timelake_format::columns::{NAME_MAPPING, TableColumns};
 use timelake_format::commit::{ManifestCounts, VersionId, count_rows, is_table, rows_uncounted, table_uuid_in};
 use timelake_format::iceberg as shared;
 use timelake_format::keys::{ColumnHistory, PastColumn, PastSchema};
+use timelake_format::maintain::Owner;
 
 use crate::TableName;
 use crate::contract::{Chunk, Contract};
@@ -328,22 +329,23 @@ impl Table {
         is_table(&self.version.metadata.uuid().to_string(), metadata)
     }
 
-    /// Whether `uri` is a metadata file of this table. The first bytes say it in the files most writers write, and
-    /// the whole file in others.
-    pub(crate) async fn owns_file(&self, uri: &str) -> Result<bool> {
+    /// Whose the metadata file `uri` is, or `None` if it is gone. The first bytes say it in the files most
+    /// writers write, and the whole file in others.
+    pub(crate) async fn owner_of(&self, uri: &str) -> Result<Option<Owner>> {
         const START: u64 = 1024;
-        let storage = self.lake.storage();
+        let (storage, table_uuid) = (self.lake.storage(), self.version.metadata.uuid().to_string());
         match storage.read_prefix_versioned(uri, START).await {
-            Ok(None) => return Ok(false),
+            Ok(None) => return Ok(None),
             Ok(Some((start, _))) => {
                 if let Some(uuid) = table_uuid_in(&start) {
-                    return Ok(uuid.eq_ignore_ascii_case(&self.version.metadata.uuid().to_string()));
+                    let own = uuid.eq_ignore_ascii_case(&table_uuid);
+                    return Ok(Some(if own { Owner::Table } else { Owner::Other }));
                 }
             }
             // An empty file has no first bytes. Other failures come again.
             Err(_) => {}
         }
-        Ok(storage.read_opt(uri).await?.is_some_and(|file| self.owns(&file) == Some(true)))
+        Ok(storage.read_opt(uri).await?.map(|file| Owner::of(&table_uuid, &file)))
     }
 
     /// Whether `other` is a version of the same table, and not of another one under its name.

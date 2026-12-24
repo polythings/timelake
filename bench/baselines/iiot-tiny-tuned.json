@@ -1,6 +1,6 @@
 {
-  "run": "20261224T123250Z-iiot-tiny-s3",
-  "commit": "395316d15206d222fc542bb0c164e48df4ec0382",
+  "run": "20261224T175747Z-iiot-tiny-s3",
+  "commit": "efb798005a6f312756fabd16be2b30b04b234f3c",
   "params": {
     "days": 2,
     "tags": 500,
@@ -10,82 +10,82 @@
   "counts": {
     "ingested/latest-area": {
       "requests": 5,
-      "bytes": 101335,
+      "bytes": 101271,
       "repeated requests": 0
     },
     "ingested/recent-machines": {
       "requests": 3,
-      "bytes": 513252,
+      "bytes": 513250,
       "repeated requests": 0
     },
     "ingested/trend-30d": {
       "requests": 25,
-      "bytes": 14174821,
+      "bytes": 14174818,
       "repeated requests": 0
     },
     "ingested/alarm-window": {
       "requests": 7,
-      "bytes": 972724,
+      "bytes": 972661,
       "repeated requests": 0
     },
     "ingested/shift-report": {
       "requests": 15,
-      "bytes": 5408230,
+      "bytes": 5408160,
       "repeated requests": 0
     },
     "ingested/daily-stats": {
       "requests": 31,
-      "bytes": 17282269,
+      "bytes": 17282200,
       "repeated requests": 0
     },
     "ingested/time-above-limit": {
       "requests": 29,
-      "bytes": 13753530,
+      "bytes": 13753495,
       "repeated requests": 0
     },
     "ingested/time-weighted-avg": {
       "requests": 17,
-      "bytes": 5561841,
+      "bytes": 5561787,
       "repeated requests": 0
     },
     "ingested/uptime": {
       "requests": 29,
-      "bytes": 15241139,
+      "bytes": 15241072,
       "repeated requests": 0
     },
     "ingested/energy": {
       "requests": 29,
-      "bytes": 13753530,
+      "bytes": 13753495,
       "repeated requests": 0
     },
     "ingested/gaps": {
       "requests": 26,
-      "bytes": 13736303,
+      "bytes": 13736332,
       "repeated requests": 0
     },
     "ingest": {
-      "requests": 4790,
-      "GET requests": 706,
-      "HEAD requests": 1023,
-      "LIST requests": 405,
+      "requests": 4792,
+      "GET requests": 704,
+      "HEAD requests": 1014,
+      "LIST requests": 414,
       "POST requests": 16,
-      "PUT requests": 2640,
+      "PUT requests": 2645,
       "objects": 1565,
-      "stored bytes": 90504491
+      "stored bytes": 90506521
     },
     "maintain": {
-      "requests": 92,
-      "GET requests": 31,
+      "requests": 98,
+      "GET requests": 34,
       "HEAD requests": 21,
-      "LIST requests": 10,
+      "LIST requests": 13,
       "POST requests": 3,
       "PUT requests": 27,
       "objects": 1568,
-      "stored bytes": 103791432
+      "stored bytes": 103792743
     },
     "maintained/latest-area": {
       "requests": 5,
-      "bytes": 92222,
+      "bytes": 92158,
       "repeated requests": 0
     },
     "maintained/recent-machines": {
@@ -100,37 +100,37 @@
     },
     "maintained/alarm-window": {
       "requests": 7,
-      "bytes": 2190404,
+      "bytes": 2190340,
       "repeated requests": 0
     },
     "maintained/shift-report": {
       "requests": 12,
-      "bytes": 5281594,
+      "bytes": 5281530,
       "repeated requests": 0
     },
     "maintained/daily-stats": {
       "requests": 8,
-      "bytes": 1085229,
+      "bytes": 1085165,
       "repeated requests": 0
     },
     "maintained/time-above-limit": {
       "requests": 19,
-      "bytes": 12597966,
+      "bytes": 12598172,
       "repeated requests": 0
     },
     "maintained/time-weighted-avg": {
       "requests": 8,
-      "bytes": 1085229,
+      "bytes": 1085165,
       "repeated requests": 0
     },
     "maintained/uptime": {
       "requests": 13,
-      "bytes": 6432690,
+      "bytes": 6432626,
       "repeated requests": 0
     },
     "maintained/energy": {
       "requests": 8,
-      "bytes": 1085229,
+      "bytes": 1085165,
       "repeated requests": 0
     },
     "maintained/gaps": {

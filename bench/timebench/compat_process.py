@@ -14,6 +14,7 @@ import pyarrow as pa
 
 import timelake
 
+PAIR, CHANGED = (pa.struct([("x", pa.float64()), (other, pa.float64())]) for other in "yz")
 TYPES = {
     "time": pa.timestamp("us", tz="UTC"),
     "string": pa.string(),
@@ -22,7 +23,19 @@ TYPES = {
     "long": pa.int64(),
     "bool": pa.bool_(),
     "point": pa.struct([("x", pa.float64()), ("label", pa.string())]),
+    "int": pa.int32(),
+    "small point": pa.struct([("x", pa.float32()), ("label", pa.string())]),
+    "small point in space": pa.struct([("x", pa.float32()), ("label", pa.string()), ("z", pa.float64())]),
+    "ints": pa.list_(pa.int32()),
+    "longs": pa.list_(pa.int64()),
+    "ints by name": pa.map_(pa.string(), pa.int32()),
+    "longs by name": pa.map_(pa.string(), pa.int64()),
     "doubles": pa.list_(pa.float64()),
+    "points": pa.list_(PAIR),
+    "points by name": pa.map_(pa.string(), PAIR),
+    "changed points": pa.list_(CHANGED),
+    "changed points by name": pa.map_(pa.string(), CHANGED),
+    "numbers": pa.map_(pa.int32(), pa.float64()),
 }
 """The column types that ``compat.py`` names."""
 
@@ -72,18 +85,40 @@ class Client:
         if rollup:
             self.lake.sql(rollup)
 
+    def recreate(self, rollup: str, definition: str) -> None:
+        """Drops a rollup and creates it again."""
+        self.lake.drop_table(rollup)
+        self.lake.sql(definition)
+
+    def drop(self) -> None:
+        """Drops every table, a rollup before the table it is of."""
+        for table in reversed(self.lake.tables()):
+            self.lake.drop_table(table)
+
     def append(self, rows: list[dict[str, Any]], columns: dict[str, str]) -> str | None:
         """Appends rows; returns why the maintenance after it failed, if it did."""
         schema = pa.schema([(name, TYPES[kind]) for name, kind in columns.items()])
         times = [name for name, kind in columns.items() if kind == "time"]
+        maps = [f.name for f in schema if pa.types.is_map(f.type)]
         for row in rows:
             row.update({name: dt.datetime.fromtimestamp(row[name], dt.timezone.utc) for name in times})
+            row.update({name: [tuple(entry) for entry in row[name]] for name in maps})
         return self.held.append(pa.Table.from_pylist(rows, schema=schema)).get("maintenance_error")
 
-    def maintain(self) -> dict[str, Any]:
+    def set(self, properties: dict[str, str | None]) -> None:
+        """Changes settings of the table; null removes one."""
+        self.held.refresh()
+        self.held.set_properties(properties)
+
+    def maintain(self, compact: bool) -> dict[str, Any]:
         """Compacts, applies retention, refreshes rollups, and expires snapshots."""
         self.held.refresh()
-        return dict(self.held.maintain())
+        return dict(self.held.maintain(compact=compact))
+
+    def upgrade(self) -> None:
+        """Brings the table to this version's format, without rewriting its files."""
+        self.held.refresh()
+        self.held.upgrade(compact=False)
 
     def sql(self, query: str) -> list[Any]:
         """A query's rows."""
@@ -106,7 +141,9 @@ def main() -> None:
         name, args, options = json.loads(line)
         try:
             answer = {"ok": getattr(client, name)(*args, **options)}
-        except Exception as e:  # noqa: BLE001 (reported to the caller, which judges it)
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except BaseException as e:  # noqa: BLE001 (reported to the caller, which judges it; a panic is no Exception)
             answer = {"error": f"{type(e).__name__}: {e}"[:600]}
         print(json.dumps(answer), flush=True)
 

@@ -60,6 +60,8 @@ The client asks for some objects that may not exist: the head, the version hint,
 
 Times are `Date` objects, epoch milliseconds, or ISO 8601 strings (`2026-01-03T12:00:00Z`, `2026-01-03 12:00`, `2026-01-03`). A string without an offset is UTC, as in the engine's SQL, so a query returns the same rows in a browser and on a server in another time zone. Strings keep microseconds (`12:00:00.123456`). Other date formats are an error.
 
+In a row, a struct is an object, a list is an array, and a map is an object whose keys are text: a column of the type `map<int, double>` gives `{ "0": 1.5 }`.
+
 Durations use the engine's syntax: a whole number and a unit, `s`, `m`, `h`, `d`, `w` or `y` (365 days), such as `30s`, `10m` or `1h`, or spelled out (`90 minutes`, `1 day`). A number is milliseconds, which is how to write a bucket shorter than a second. Buckets are aligned to the Unix epoch unless `origin` is given.
 
 ## Writing
@@ -105,7 +107,7 @@ export default {
 
 1. Read the table's head object (`metadata/timelake-head`) and `version-hint.text` at the same time. The head holds the metadata, the files, and usually the last-value index and file footers, so a `latest` query needs no further request. A HEAD request for the next version runs alongside the query; if one exists, the result is dropped and the query reruns on the newest version. Tables without a head are read through the metadata, the manifest list, and the manifests. A loaded version is reused for `cacheMs`, or the table's `version-check-interval` without it. After that, HEAD requests for the loaded version and the next one check for a newer version: maintenance deletes the oldest metadata files, so a missing loaded version also means a newer one exists.
 
-   To find the newest version, the client asks for versions after the one it knows, doubling the step until a version is missing, then halving it, so a handle many commits behind needs a few requests, not one per commit. If the metadata it would start from was deleted, it starts again from the head and the version hint.
+   To find the newest version, the client asks for versions after the one it knows, doubling the step until a version is missing, then halving it, so a handle many commits behind needs a few requests, not one per commit. If the metadata it would start from was deleted, or the table was [dropped](/docs/architecture#dropping-a-table), it starts again from the head and the version hint: they name the versions of a table created again.
 2. Prune data files on their Iceberg column bounds (time range, series key).
 3. For each remaining file, take the Parquet footer from the head or fetch it, then fetch only the row groups and columns the query needs.
 4. Decode, filter, and sort or aggregate in WebAssembly, and return JSON rows (validated with Zod if given).

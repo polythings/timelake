@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use serde::{Serialize, Serializer};
 
+use crate::commit::{Dropped, is_table};
 use crate::{Contract, duration_micros};
 
 /// Files smaller than this fraction of the target size count as small (worth compacting).
@@ -26,6 +27,9 @@ const REWRITE_WHOLE_PARTITION_TARGETS: u64 = 2;
 /// memory (a row group per input in the engine, a window of pages in WebAssembly, where 24 inputs
 /// kept a Worker within 128 MB). A larger group is merged in parts, which later runs merge again.
 pub const MAX_MERGE_INPUTS: usize = 24;
+/// How often a run plans retention or compaction, if other processes replace files it works on each time. Every plan of
+/// a compaction costs a rewrite; a run after that one starts with fewer files.
+pub const MAX_PLANS: usize = 4;
 /// Inline maintenance expires snapshots in batches of about this many, not after every commit.
 const EXPIRE_BATCH: usize = 20;
 
@@ -66,7 +70,8 @@ pub struct MaintainOptions {
     /// stops arriving there, and one sorted, duplicate-free file reads fastest.
     pub cold_after: Option<Duration>,
     /// Stop compacting once the files this run read reach this many bytes (at least one group is
-    /// compacted); the next run continues.
+    /// compacted); the next run continues. Merges that were lost to another process count too, and after one of them the
+    /// run only merges what still fits.
     pub max_bytes: Option<u64>,
     /// Which of the table's rollups to bring up to date, after compaction.
     pub rollups: RollupRefresh,
@@ -159,7 +164,7 @@ pub struct MaintainReport {
     pub files_written: usize,
     /// Rows read by compaction.
     pub rows_rewritten: u64,
-    /// Bytes of the files compaction read.
+    /// Bytes of the files compaction read, also for merges that were lost to another process.
     pub bytes_rewritten: u64,
     /// Duplicate `(series, time)` rows compaction removed.
     pub duplicates_removed: u64,
@@ -239,6 +244,8 @@ pub struct PlanFile<'a> {
     pub sequence_number: i64,
     /// The table sort order it follows.
     pub sort_order_id: Option<i32>,
+    /// The lower bound of its time column (µs since the epoch), if recorded.
+    pub oldest_time: Option<i64>,
     /// The upper bound of its time column (µs since the epoch), if recorded.
     pub newest_time: Option<i64>,
     /// Whether its columns match the table's ([`crate::columns::TableColumns::for_rewrite`]). A
@@ -282,9 +289,10 @@ impl CompactionPlan {
 /// rewritten whole, and a larger one has its runs of small files merged. A file whose columns don't
 /// match the table's splits its partition: the files before and after it are looked at on their own.
 ///
-/// Partitions past the retention at `now_micros` are left as they are. They are about to be dropped,
-/// or stay for a rollup that lacks rows of them: the files show which, as long as those rows aren't
-/// merged with older ones.
+/// Files past the retention at `now_micros` are left as they are. They are about to be dropped, or
+/// stay for a rollup that lacks rows of them: the files show which, as long as those rows aren't
+/// merged with older ones. A partition can have such files beside others with later rows: as with
+/// files that don't match, nothing is merged across them.
 pub fn compaction_plan(
     contract: &Contract,
     sort_order_id: Option<i32>,
@@ -293,20 +301,22 @@ pub fn compaction_plan(
     now_micros: i64,
 ) -> CompactionPlan {
     let cold = cold_partitions(contract, files, opts);
-    let expired = retention_plan(contract, now_micros, None, files.iter().map(|f| f.partition));
+    let expired = retention_plan(contract, now_micros, None, files);
     let expired: HashSet<usize> = expired.unwrap_or_default().files.into_iter().collect();
     let mut by_partition: BTreeMap<Option<i32>, Vec<usize>> = BTreeMap::new();
-    for (i, f) in files.iter().enumerate().filter(|(i, _)| !expired.contains(i)) {
+    for (i, f) in files.iter().enumerate() {
         if opts.partitions.as_ref().is_none_or(|ps| ps.contains(&f.partition)) || cold.contains(&f.partition) {
             by_partition.entry(f.partition).or_default().push(i);
         }
     }
-    let mut groups = vec![];
-    for (partition, mut run) in by_partition {
-        run.sort_by(|&a, &b| (files[a].sequence_number, files[a].path).cmp(&(files[b].sequence_number, files[b].path)));
+    let mut groups: Vec<MergeGroup> = vec![];
+    for (partition, mut in_order) in by_partition {
+        in_order.sort_by_key(|&i| (files[i].sequence_number, files[i].path));
+        let before = groups.len();
         let tiered = opts.tiered && !cold.contains(&partition);
         let min_files = if cold.contains(&partition) { 2 } else { opts.min_small_files.max(2) };
-        for run in run.split(|&i| !files[i].matches) {
+        // Of a key in a file that stays, one before it has an older row, and one after it a newer one.
+        for run in in_order.split(|i| !files[*i].matches || expired.contains(i)) {
             let picked = if tiered {
                 size_tiers(contract, files, run, min_files)
             } else {
@@ -314,8 +324,38 @@ pub fn compaction_plan(
             };
             groups.extend(picked.into_iter().map(|files| MergeGroup { partition, files }));
         }
+        let mut left = vec![];
+        for group in &mut groups[before..] {
+            let all = group.files.clone();
+            leave_cut_commit(files, &in_order, &mut group.files);
+            // No other group takes them: the next run would form the same ones. Those of one commit can be merged.
+            let commits =
+                all[group.files.len()..].chunk_by(|&a, &b| files[a].sequence_number == files[b].sequence_number);
+            left.extend(commits.filter(|c| c.len() >= min_files).map(|c| MergeGroup { partition, files: c.to_vec() }));
+        }
+        groups.extend(left);
     }
-    limit(files, groups, opts.max_bytes)
+    limit(contract, sort_order_id, files, groups, opts.max_bytes)
+}
+
+/// Takes the files of the newest commit out of `group` if it has older files too, but not all files
+/// of that commit in the partition (`in_order`: its files in commit order). The merged file takes
+/// the place of the newest file in it. If a file of the same commit is left beside it, nothing tells
+/// which of the two has the later write of a key: the merged file may have an older one.
+fn leave_cut_commit(files: &[PlanFile<'_>], in_order: &[usize], group: &mut Vec<usize>) {
+    let commit = |i: &usize| files[*i].sequence_number;
+    while let (Some(oldest), Some(newest)) = (group.first().map(commit), group.last().map(commit)) {
+        let of_newest = |run: &[usize]| run.iter().filter(|i| commit(i) == newest).count();
+        if oldest == newest || of_newest(group) == of_newest(in_order) {
+            return;
+        }
+        group.retain(|i| commit(i) != newest);
+    }
+}
+
+/// Whether a file isn't in the table's sort order.
+fn is_unsorted(contract: &Contract, sort_order_id: Option<i32>, f: &PlanFile<'_>) -> bool {
+    !contract.sort_columns().is_empty() && f.sort_order_id != sort_order_id
 }
 
 /// Whether a file is small enough to be worth compacting.
@@ -346,7 +386,7 @@ fn whole_or_small_runs(
 ) -> Vec<Vec<usize>> {
     let small = |i: &usize| is_small(contract, &files[*i]);
     let n_small = run.iter().filter(|i| small(i)).count();
-    let unsorted = !contract.sort_columns().is_empty() && run.iter().any(|&i| files[i].sort_order_id != sort_order_id);
+    let unsorted = run.iter().any(|&i| is_unsorted(contract, sort_order_id, &files[i]));
     if n_small < min_files && !(unsorted && min_files <= 2) {
         return vec![];
     }
@@ -370,15 +410,25 @@ fn cold_partitions(contract: &Contract, files: &[PlanFile<'_>], opts: &MaintainO
 }
 
 /// Splits groups larger than a merge takes into balanced parts, consecutive in commit order, and
-/// keeps the groups that fit in `max_bytes` (at least one).
-fn limit(files: &[PlanFile<'_>], groups: Vec<MergeGroup>, max_bytes: Option<u64>) -> CompactionPlan {
+/// keeps the groups that fit in `max_bytes` (at least one). A part that would come out as it is goes:
+/// each run with a limit would begin with it again, and never get to the others.
+fn limit(
+    contract: &Contract,
+    sort_order_id: Option<i32>,
+    files: &[PlanFile<'_>],
+    groups: Vec<MergeGroup>,
+    max_bytes: Option<u64>,
+) -> CompactionPlan {
+    let gains = |part: &[usize]| {
+        part.iter().any(|&i| is_unsorted(contract, sort_order_id, &files[i]))
+            || part.iter().filter(|&&i| is_small(contract, &files[i])).count() >= 2
+    };
     let mut split = false;
     let mut out: Vec<MergeGroup> = vec![];
     for g in groups {
-        let parts = g.files.len().div_ceil(MAX_MERGE_INPUTS);
-        split |= parts > 1;
-        let size = g.files.len().div_ceil(parts.max(1)).max(1);
-        out.extend(g.files.chunks(size).map(|c| MergeGroup { partition: g.partition, files: c.to_vec() }));
+        split |= g.files.len() > MAX_MERGE_INPUTS;
+        let parts = merge_parts(files, &g.files).into_iter().filter(|part| gains(part));
+        out.extend(parts.map(|files| MergeGroup { partition: g.partition, files }));
     }
     let mut stopped = false;
     if let Some(max) = max_bytes {
@@ -394,45 +444,74 @@ fn limit(files: &[PlanFile<'_>], groups: Vec<MergeGroup>, max_bytes: Option<u64>
         stopped = keep < out.len();
         out.truncate(keep);
     }
-    CompactionPlan { groups: out, more_to_compact: split || stopped }
+    CompactionPlan { more_to_compact: !out.is_empty() && (split || stopped), groups: out }
+}
+
+/// `group` (in commit order) in balanced parts of at most [`MAX_MERGE_INPUTS`] files, cut between
+/// commits, for the reason that [`leave_cut_commit`] gives. Of a commit with more files than a merge
+/// takes (another engine's), one part is merged; the next run goes on.
+fn merge_parts(files: &[PlanFile<'_>], group: &[usize]) -> Vec<Vec<usize>> {
+    if group.len() <= MAX_MERGE_INPUTS {
+        return vec![group.to_vec()];
+    }
+    let size = group.len().div_ceil(group.len().div_ceil(MAX_MERGE_INPUTS));
+    let mut parts: Vec<Vec<usize>> = vec![];
+    for commit in group.chunk_by(|&a, &b| files[a].sequence_number == files[b].sequence_number) {
+        let commit = &commit[..commit.len().min(MAX_MERGE_INPUTS)];
+        match parts.last_mut() {
+            Some(part) if part.len() + commit.len() <= size => part.extend(commit),
+            _ => parts.push(commit.to_vec()),
+        }
+    }
+    parts
 }
 
 /// What retention drops: nothing, by default.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RetentionPlan {
-    /// The start of the oldest partition kept (µs since the epoch): a series whose newest row is older has no rows
-    /// left, and leaves the last-value index.
+    /// No row older than this stays (µs since the epoch): the start of the oldest partition kept, or the oldest row of
+    /// a file that stays though its partition is older. A series whose newest row is older leaves the last-value index.
     pub kept_from: i64,
-    /// The end of the newest partition dropped (µs since the epoch), for [`Change::Delete`](crate::commit::Change);
-    /// `None` if there is nothing to drop.
+    /// Up to where rows were dropped (µs since the epoch), as the end of a partition, for
+    /// [`Change::Delete`](crate::commit::Change); `None` if there is nothing to drop.
     pub dropped_before: Option<i64>,
-    /// Indexes of the files to drop: those of time partitions that end by `kept_from`.
+    /// Indexes of the files to drop: those whose partition ended by the start of the oldest one kept, and that have no
+    /// row from later. One that doesn't record its times goes by its partition.
     pub files: Vec<usize>,
-    /// How many partitions they make.
+    /// How many partitions go with them: those that no other file is in.
     pub partitions: usize,
 }
 
-/// What retention drops at `now_micros` of files in `partitions` (each file's), or `None` if the
-/// table keeps its data (no retention, or no time partitions). The partition that `keep_from` is in
-/// stays, and so do all later ones: a series whose newest row is dropped must not have older ones left.
+/// What retention drops at `now_micros` of `files`, or `None` if the table keeps its data (no
+/// retention, or no time partitions). The partition that `keep_from` is in stays, and so do all
+/// later ones: a series whose newest row is dropped must not have older ones left. (A file with rows
+/// of a later time than its partition can have some. The index then keeps the newest row, though it
+/// is dropped: better than to miss the series.)
 pub fn retention_plan(
     contract: &Contract,
     now_micros: i64,
     keep_from: Option<i64>,
-    partitions: impl IntoIterator<Item = Option<i32>>,
+    files: &[PlanFile<'_>],
 ) -> Option<RetentionPlan> {
     let (Some(kept_from), Some(chunk)) = (contract.kept_from(now_micros), contract.chunk) else { return None };
-    let kept_from = keep_from.map_or(kept_from, |t| {
-        kept_from.min(chunk.value(t).and_then(|partition| chunk.start_micros(partition)).unwrap_or(t))
-    });
-    let (mut files, mut dropped) = (vec![], BTreeSet::new());
-    for (i, p) in partitions.into_iter().enumerate() {
-        if let Some(end) = p.and_then(|p| chunk.end_micros(p).ok()).filter(|&end| end <= kept_from) {
-            files.push(i);
-            dropped.insert(end);
-        }
-    }
-    Some(RetentionPlan { kept_from, dropped_before: dropped.last().copied(), files, partitions: dropped.len() })
+    let start = |t: i64| chunk.value(t).and_then(|partition| chunk.start_micros(partition));
+    let kept_from = keep_from.map_or(kept_from, |t| kept_from.min(start(t).unwrap_or(t)));
+    // A partition can hold rows of another time: 0.7.0 went by the name of the time column, which another program can
+    // have given to another column.
+    let end = |f: &PlanFile<'_>| f.partition.and_then(|p| chunk.end_micros(p).ok());
+    let expired = |f: &PlanFile<'_>| {
+        end(f).is_some_and(|end| end <= kept_from) && f.newest_time.is_none_or(|newest| newest < kept_from)
+    };
+    let (dropped, kept): (Vec<_>, Vec<_>) = (0..files.len()).partition(|&i| expired(&files[i]));
+    // Rows can also be from after their partition: up to the end of the one they belong in.
+    let last = |f: &PlanFile<'_>| f.newest_time.and_then(|t| chunk.end_micros(chunk.value(t).ok()?).ok()).max(end(f));
+    let partitions = |of: &[usize]| of.iter().map(|&i| files[i].partition).collect::<BTreeSet<_>>();
+    Some(RetentionPlan {
+        kept_from: kept.iter().filter_map(|&i| files[i].oldest_time).fold(kept_from, i64::min),
+        dropped_before: dropped.iter().filter_map(|&i| last(&files[i])).max(),
+        partitions: partitions(&dropped).difference(&partitions(&kept)).count(),
+        files: dropped,
+    })
 }
 
 /// A snapshot, as expiry sees it.
@@ -514,8 +593,30 @@ impl fmt::Display for MissingObject {
     }
 }
 
-/// The versions, of those `listed`, whose metadata files expiry deletes from a table at `version`
-/// whose metadata log has `log_len` entries: those older than the log, oldest first.
+/// Whose a metadata file is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Owner {
+    /// The table's.
+    Table,
+    /// Another table's, or it can't be read.
+    Other,
+    /// It is the marker of a table dropped before ([`Dropped`]).
+    Marker,
+}
+
+impl Owner {
+    /// Whose `metadata`, the content of a metadata file, is, for the table with `table_uuid`.
+    pub fn of(table_uuid: &str, metadata: &[u8]) -> Self {
+        match is_table(table_uuid, metadata) {
+            Some(true) => Self::Table,
+            _ if Dropped::read(metadata).is_some() => Self::Marker,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// Which metadata files expiry deletes: of the versions older than the table's metadata log, those that are
+/// the table's, and those that are dead.
 ///
 /// Commits rely on this rule, in every writer (#256): the versions in a table's metadata log still
 /// have their files, and so has the one before the newest, so a commit can't take the place of one.
@@ -523,16 +624,65 @@ impl fmt::Display for MissingObject {
 /// after it, and the writer can tell from the newest version's log that it is on an outdated branch.
 /// Deleting a version that is in the log would break that.
 ///
-/// The names say nothing about whose the files are: a table created under the name of one that was
-/// dropped counts from 1 again (#293), and writers of both can go on side by side. So a writer reads
-/// each file before it deletes it, and leaves those of other tables. It does so:
+/// The numbers say nothing about whose the files are where a table was dropped without a marker, as by
+/// Timelake 0.7.0: the next one under its name counts from 1 again (#293), and writers of both can go on
+/// side by side. So a writer reads each file before it deletes it, and leaves those of other tables. It
+/// does so:
 /// - Newest first, until [`MAX_FOREIGN_VERSIONS`] weren't its table's. The newest ones were in the
 ///   table's log until now, so they are its own, and are deleted however many others are below.
+/// - Down to a marker ([`Dropped`]). It stays: it says that the numbers up to its own are used up. The files
+///   below it are of no table that is there, whoever wrote them and whenever, so all of them can go.
 /// - Deleting the oldest first, so that those left still lead up to the newest version. A process
-///   that sits on an old one goes from each to the next.
-pub fn pruned_metadata(listed: &BTreeSet<u64>, version: u64, log_len: usize) -> Vec<u64> {
-    let keep_from = version.saturating_sub(u64::try_from(log_len).unwrap_or(u64::MAX).saturating_add(1));
-    listed.range(..keep_from).copied().collect()
+///   that sits on an old one goes from each to the next. So a file that can't be read keeps those above it.
+#[derive(Clone, Debug)]
+pub struct Pruning {
+    /// The versions older than the log whose files weren't read yet, the newest last.
+    left: Vec<u64>,
+    /// Those to delete, the newest first.
+    pruned: Vec<u64>,
+    /// How many files read weren't the table's.
+    others: usize,
+}
+
+impl Pruning {
+    /// For a table at `version` whose metadata log has `log_len` entries, with the versions `listed`.
+    pub fn new(listed: &BTreeSet<u64>, version: u64, log_len: usize) -> Self {
+        let keep_from = version.saturating_sub(u64::try_from(log_len).unwrap_or(u64::MAX).saturating_add(1));
+        Self { left: listed.range(..keep_from).copied().collect(), pruned: vec![], others: 0 }
+    }
+
+    /// The versions whose files to read, in this order.
+    pub fn to_read(&self) -> impl Iterator<Item = u64> + use<> {
+        self.left.clone().into_iter().rev()
+    }
+
+    /// Takes whose the next file read is, `None` if it is gone. Returns whether to read on.
+    pub fn read(&mut self, owner: Option<Owner>) -> bool {
+        let Some(version) = self.left.pop() else { return false };
+        match owner {
+            Some(Owner::Table) => self.pruned.push(version),
+            Some(Owner::Marker) => self.pruned.extend(std::mem::take(&mut self.left).into_iter().rev()),
+            Some(Owner::Other) | None => self.others += 1,
+        }
+        self.reads_on()
+    }
+
+    /// The next file couldn't be read. Returns whether to read on.
+    pub fn failed(&mut self) -> bool {
+        self.left.pop();
+        self.pruned.clear();
+        self.others += 1;
+        self.reads_on()
+    }
+
+    fn reads_on(&self) -> bool {
+        !self.left.is_empty() && self.others < MAX_FOREIGN_VERSIONS
+    }
+
+    /// The versions whose metadata files to delete, in this order.
+    pub fn finish(self) -> Vec<u64> {
+        self.pruned.into_iter().rev().collect()
+    }
 }
 
 /// How many metadata files of other tables one expiry reads. They stay, so the next one reads them
@@ -577,6 +727,7 @@ mod tests {
             size,
             sequence_number,
             sort_order_id: Some(1),
+            oldest_time: Chunk::Day.start_micros(partition).ok(),
             newest_time: Chunk::Day.start_micros(partition).ok(),
             matches: true,
         }
@@ -631,6 +782,22 @@ mod tests {
         let mut unsorted = files;
         unsorted[4].sort_order_id = None;
         assert_eq!(groups(&compaction_plan(&c, Some(1), &unsorted, &opts, 0)), [vec![0, 1, 2, 3, 4, 5]]);
+    }
+
+    /// A partition can have files past the retention beside others with later rows. While they wait for a rollup, the
+    /// others aren't merged across them.
+    #[test]
+    fn nothing_is_merged_across_a_file_past_the_retention() {
+        let c = contract(&[(property::RETENTION, "30d")]);
+        let now = 100 * DAY + DAY / 2;
+        let mut files = [1, 2, 3, 4, 5].map(|sequence_number| file("f", 60, MB, sequence_number));
+        for later in [0, 1, 3, 4] {
+            files[later].newest_time = Some(80 * DAY);
+        }
+        let tiered = MaintainOptions { tiered: true, ..MaintainOptions::default() };
+        for opts in [MaintainOptions::default(), tiered] {
+            assert_eq!(groups(&compaction_plan(&c, Some(1), &files, &opts, now)), [vec![0, 1], vec![3, 4]]);
+        }
     }
 
     /// A key the file holds may have been written before or after it.
@@ -688,6 +855,65 @@ mod tests {
         assert_eq!(compaction_plan(&c, Some(1), &files, &opts, 0).groups, []);
     }
 
+    /// The merged file takes the place of the newest one in it: a file of the same commit that stays beside it can have
+    /// newer rows of the older files' keys.
+    #[test]
+    fn older_files_are_merged_with_all_files_of_a_commit_or_none() {
+        let c = contract(&[]);
+        let paths: Vec<String> = (0..26).map(|i| format!("f{i:02}")).collect();
+        let commits = |of: &dyn Fn(usize) -> i64, size: &dyn Fn(usize) -> u64, n: usize| -> Vec<PlanFile<'_>> {
+            (0..n).map(|i| PlanFile { path: &paths[i], ..file("", 1, size(i), of(i)) }).collect()
+        };
+        let small = |_| MB;
+        let tiered = |min_small_files| MaintainOptions { tiered: true, min_small_files, ..MaintainOptions::default() };
+        let full = MaintainOptions::default();
+        let planned = |files: &[PlanFile<'_>], opts: &MaintainOptions| {
+            let plan = compaction_plan(&c, Some(1), files, opts, 0);
+            (groups(&plan), plan.more_to_compact)
+        };
+
+        // The last commit has two files, the second of them in another size tier, or too large to be merged.
+        for last in [80 * MB, 20 * MB] {
+            let files = commits(&|i| [1, 2, 3, 3][i], &|i| if i == 3 { last } else { MB }, 4);
+            assert_eq!(planned(&files, &tiered(2)), (vec![vec![0, 1]], false));
+        }
+        // It has one that can't be matched with the table's columns.
+        let mut files = commits(&|i| [1, 2, 3, 3, 3, 4][i], &small, 6);
+        files[3].matches = false;
+        for opts in [&tiered(2), &full] {
+            assert_eq!(
+                planned(&files, opts),
+                (vec![vec![0, 1], vec![4, 5]], false),
+                "a newer commit can take the rest"
+            );
+        }
+        files[1].sequence_number = 3;
+        assert_eq!(
+            planned(&files, &full),
+            (vec![vec![4, 5], vec![1, 2]], false),
+            "one file is left, and those of the commit are merged with each other"
+        );
+
+        // It has one that is past the retention and waits for a rollup, while the others have later rows.
+        let (now, day) = (100 * DAY + DAY / 2, contract(&[(property::RETENTION, "30d")]));
+        let mut files = commits(&|i| [1, 2, 3, 3][i], &small, 4);
+        for later in [0, 1, 2] {
+            files[later].newest_time = Some(80 * DAY);
+        }
+        for opts in [&tiered(2), &full] {
+            assert_eq!(groups(&compaction_plan(&day, Some(1), &files, opts, now)), [vec![0, 1]]);
+        }
+
+        // More files than a merge takes: 12 commits of one file and one of 14, or a commit of all of them.
+        let files = commits(&|i| i64::try_from(i.min(12)).unwrap(), &small, 26);
+        assert_eq!(planned(&files, &full), (vec![(0..12).collect(), (12..26).collect()], true));
+        let files = commits(&|_| 1, &small, 26);
+        assert_eq!(planned(&files, &full), (vec![(0..24).collect()], true));
+        // A part of one file isn't written again.
+        let files = commits(&|i| i64::from(i > 0), &small, 25);
+        assert_eq!(planned(&files, &full), (vec![(1..25).collect()], true));
+    }
+
     #[test]
     fn large_groups_are_merged_in_parts_and_runs_stop_at_max_bytes() {
         let c = contract(&[]);
@@ -701,6 +927,7 @@ mod tests {
                 size: MB,
                 sequence_number: i,
                 sort_order_id: Some(1),
+                oldest_time: None,
                 newest_time: None,
                 matches: true,
             })
@@ -719,17 +946,60 @@ mod tests {
         assert_eq!((plan.groups.len(), plan.more_to_compact), (1, true), "at least one group");
     }
 
+    /// Large files of another engine's sort order are rewritten in parts. A part without one would come out as it is, so
+    /// each run with a limit would start with it again, and never get to the others.
+    #[test]
+    fn parts_that_gain_nothing_are_left_out() {
+        let c = contract(&[]);
+        let paths: Vec<String> = (0..30).map(|i| format!("f{i:02}")).collect();
+        let mut files: Vec<PlanFile<'_>> =
+            paths.iter().zip(1..).map(|(path, i)| PlanFile { path, ..file("", 1, 100 * MB, i) }).collect();
+        files[20].sort_order_id = None;
+        for max_bytes in [None, Some(200 * MB)] {
+            let opts = MaintainOptions { max_bytes, ..MaintainOptions::default() };
+            let plan = compaction_plan(&c, Some(1), &files, &opts, 0);
+            assert_eq!((groups(&plan), plan.more_to_compact), (vec![(15..30).collect()], true));
+        }
+        files[20].sort_order_id = Some(1);
+        assert_eq!(compaction_plan(&c, Some(1), &files, &MaintainOptions::default(), 0), CompactionPlan::default());
+    }
+
     #[test]
     fn retention_drops_partitions_that_ended_before_the_cutoff() {
         let c = contract(&[(property::RETENTION, "2d")]);
         // The cutoff is within day 8, which stays, with the series last seen in it.
         let now = 10 * DAY + DAY / 2;
-        let plan = retention_plan(&c, now, None, [Some(6), Some(8), Some(6), Some(5), None]).unwrap();
-        assert_eq!((plan.kept_from, plan.files, plan.partitions), (8 * DAY, vec![0, 2, 3], 2));
+        let mut files = [6, 8, 6, 5, 5].map(|day| file("f", day, MB, 1));
+        files[4].partition = None;
+        let plan = retention_plan(&c, now, None, &files).unwrap();
+        assert_eq!((plan.kept_from, plan.files, plan.partitions), (5 * DAY, vec![0, 2, 3], 2));
+        files[4].oldest_time = None;
+        assert_eq!(retention_plan(&c, now, None, &files).unwrap().kept_from, 8 * DAY);
         // Nothing was in day 7, so a row for it that arrives later finds a bucket that lost none.
         assert_eq!(plan.dropped_before, Some(7 * DAY));
-        assert_eq!(retention_plan(&c, now, None, [Some(8)]).unwrap().dropped_before, None);
-        assert_eq!(retention_plan(&contract(&[]), now, None, [Some(1)]), None);
+        assert_eq!(retention_plan(&c, now, None, &files[1..2]).unwrap().dropped_before, None);
+        assert_eq!(retention_plan(&contract(&[]), now, None, &files), None);
+    }
+
+    /// A file whose rows are from another time than its partition goes when both are past the retention.
+    #[test]
+    fn retention_keeps_files_with_rows_from_after_the_cutoff() {
+        let c = contract(&[(property::RETENTION, "2d")]);
+        let now = 10 * DAY + DAY / 2;
+        let of = |day, oldest, newest| PlanFile { oldest_time: oldest, newest_time: newest, ..file("f", day, MB, 1) };
+        for (files, kept_from, dropped, dropped_before, partitions, case) in [
+            (vec![of(3, Some(8 * DAY), Some(9 * DAY))], 8 * DAY, vec![], None, 0, "recent rows"),
+            (vec![of(3, Some(4 * DAY), Some(8 * DAY))], 4 * DAY, vec![], None, 0, "old rows and a recent one"),
+            (vec![of(3, Some(4 * DAY), Some(8 * DAY - 1))], 8 * DAY, vec![0], Some(8 * DAY), 1, "rows after their day"),
+            (vec![of(3, Some(DAY), Some(DAY))], 8 * DAY, vec![0], Some(4 * DAY), 1, "rows before their day"),
+            (vec![of(3, None, None)], 8 * DAY, vec![0], Some(4 * DAY), 1, "no times recorded"),
+            (vec![of(9, Some(DAY), Some(DAY))], DAY, vec![], None, 0, "old rows in a recent day"),
+            (vec![file("f", 3, MB, 1), of(3, None, Some(9 * DAY))], 8 * DAY, vec![0], Some(4 * DAY), 0, "one of two"),
+        ] {
+            let plan = retention_plan(&c, now, None, &files).unwrap();
+            assert_eq!((plan.kept_from, plan.files), (kept_from, dropped), "{case}");
+            assert_eq!((plan.dropped_before, plan.partitions), (dropped_before, partitions), "{case}");
+        }
     }
 
     /// Partitions from `keep_from` on stay, whole, and what the plan says of the time before is about the others.
@@ -737,7 +1007,8 @@ mod tests {
     fn retention_keeps_what_it_is_told_to() {
         let c = contract(&[(property::RETENTION, "2d")]);
         let now = 10 * DAY + DAY / 2;
-        let plan = |keep_from| retention_plan(&c, now, Some(keep_from), [Some(4), Some(5), Some(6), Some(8)]).unwrap();
+        let files = [4, 5, 6, 8].map(|day| file("f", day, MB, 1));
+        let plan = |keep_from| retention_plan(&c, now, Some(keep_from), &files).unwrap();
         for keep_from in [6 * DAY, 6 * DAY + 1, 7 * DAY - 1] {
             let plan = plan(keep_from);
             assert_eq!((plan.kept_from, plan.dropped_before), (6 * DAY, Some(6 * DAY)), "{keep_from}");
@@ -764,10 +1035,12 @@ mod tests {
     }
 
     /// Only versions older than the metadata log go, whatever its length: commits rely on it (see
-    /// [`pruned_metadata`]). A log of `n` entries at version `v` holds versions `v - n` to `v - 1`.
+    /// [`Pruning`]). A log of `n` entries at version `v` holds versions `v - n` to `v - 1`.
     #[test]
     fn old_metadata_files_beyond_the_log_are_pruned() {
-        let pruned = |version: u64, log_len: usize| pruned_metadata(&(1..=version).collect(), version, log_len);
+        let pruned = |version: u64, log_len: usize| {
+            pruned(Pruning::new(&(1..=version).collect(), version, log_len), |_| Some(Owner::Table))
+        };
         assert_eq!(pruned(6, 2), [1, 2], "the log holds 4 and 5; the one before it stays too");
         for version in 1..40 {
             for log_len in 0..45 {
@@ -778,7 +1051,67 @@ mod tests {
             }
         }
         let listed = BTreeSet::from([1, 2, 5, 7, 8, 9, 10, 11, 12]);
-        assert_eq!(pruned_metadata(&listed, 12, 1), [1, 2, 5, 7, 8, 9]);
+        assert_eq!(Pruning::new(&listed, 12, 1).to_read().collect::<Vec<_>>(), [9, 8, 7, 5, 2, 1]);
+    }
+
+    /// What is deleted if `owner` says whose the file of each version is.
+    fn pruned(mut pruning: Pruning, owner: impl Fn(u64) -> Option<Owner>) -> Vec<u64> {
+        for version in pruning.to_read() {
+            if !pruning.read(owner(version)) {
+                break;
+            }
+        }
+        pruning.finish()
+    }
+
+    /// Below the marker of a dropped table, the numbers are dead. The marker says so, and stays.
+    #[test]
+    fn metadata_files_are_pruned_by_whose_they_are() {
+        let pruning = Pruning::new(&(1..=30).collect(), 30, 2);
+        let of = |v| match v {
+            20 => Some(Owner::Marker),
+            21.. => Some(Owner::Table),
+            _ => Some(Owner::Other),
+        };
+        let expected: Vec<u64> = (1..=19).chain(21..=26).collect();
+        assert_eq!(pruned(pruning.clone(), of), expected);
+        // An older marker goes.
+        assert_eq!(pruned(pruning.clone(), |v| if v == 10 { Some(Owner::Marker) } else { of(v) }), expected);
+        // Without one, what isn't the table's stays, or is gone already.
+        assert_eq!(pruned(pruning.clone(), |v| (v < 26).then_some(Owner::Table)), (1..=25).collect::<Vec<_>>());
+        assert_eq!(pruned(pruning, |v| of(v).filter(|&owner| owner != Owner::Marker)), (21..=26).collect::<Vec<_>>());
+        // After a limit, the rest waits for the next expiry.
+        let pruning = Pruning::new(&(1..=500).collect(), 500, 0);
+        let few = pruned(pruning, |v| Some(if (100..=450).contains(&v) { Owner::Other } else { Owner::Table }));
+        assert_eq!(few, (451..=498).collect::<Vec<_>>());
+    }
+
+    /// A file that can't be read keeps those above it, and those below go: also the ones below a marker.
+    #[test]
+    fn a_metadata_file_that_cannot_be_read_keeps_those_above_it() {
+        let pruned = |failing: u64| {
+            let mut pruning = Pruning::new(&(1..=30).collect(), 30, 2);
+            for version in pruning.to_read() {
+                let owner = if version == 20 { Owner::Marker } else { Owner::Table };
+                if !if version == failing { pruning.failed() } else { pruning.read(Some(owner)) } {
+                    break;
+                }
+            }
+            pruning.finish()
+        };
+        assert_eq!(pruned(24), (1..=19).chain(21..=23).collect::<Vec<_>>());
+        assert_eq!(pruned(21), (1..=19).collect::<Vec<_>>());
+        // Those below the marker aren't read.
+        assert_eq!(pruned(5), (1..=19).chain(21..=26).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_metadata_file_says_whose_it_is() {
+        let table = br#"{"table-uuid": "aaaa"}"#;
+        assert_eq!(Owner::of("AAAA", table), Owner::Table);
+        assert_eq!(Owner::of("bbbb", table), Owner::Other);
+        assert_eq!(Owner::of("aaaa", b"?"), Owner::Other);
+        assert_eq!(Owner::of("aaaa", Dropped::new(Some("aaaa".into()), 1).to_json().as_bytes()), Owner::Marker);
     }
 
     #[test]

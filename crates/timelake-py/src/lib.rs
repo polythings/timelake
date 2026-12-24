@@ -13,7 +13,7 @@ use pyo3::exceptions::{PyFileExistsError, PyKeyError, PyRuntimeError, PyValueErr
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyMapping};
 use timelake::arrow::array::{RecordBatch, RecordBatchIterator, RecordBatchReader};
-use timelake::arrow::datatypes::{Schema, SchemaRef};
+use timelake::arrow::datatypes::{DataType, FieldRef, Fields, Schema, SchemaRef};
 use timelake::arrow::error::ArrowError;
 use timelake::datafusion::prelude::{DataFrame, SessionConfig};
 use timelake::{AppendOptions, Chunk, Error, MaintainSteps, Session, TableOptions, UpgradeOptions};
@@ -118,10 +118,59 @@ fn collect(py: Python<'_>, query: impl Future<Output = timelake::Result<DataFram
     into_table(py, schema, batches)
 }
 
+/// The batches as a `pyarrow.Table`. pyarrow reads their memory as the types of `schema` without a check of its own.
 fn into_table(py: Python<'_>, schema: SchemaRef, batches: Vec<RecordBatch>) -> PyResult<Py<PyAny>> {
+    batches.iter().try_for_each(|batch| check_types(&schema, batch)).map_err(PyRuntimeError::new_err)?;
     let reader: Box<dyn RecordBatchReader + Send> =
         Box::new(RecordBatchIterator::new(batches.into_iter().map(Ok), schema));
     Ok(reader.into_pyarrow(py)?.call_method0("read_all")?.unbind())
+}
+
+/// Errs unless `batch` has the columns of `schema`, by their types. Their names may differ.
+fn check_types(schema: &Schema, batch: &RecordBatch) -> Result<(), String> {
+    let (expected, given) = (schema.fields(), batch.schema_ref().fields());
+    if expected.len() != given.len() {
+        let names = |fields: &Fields| fields.iter().map(|field| field.name().as_str()).collect::<Vec<_>>().join(", ");
+        return Err(format!("the result has the columns {} instead of {}", names(given), names(expected)));
+    }
+    for (field, column) in expected.iter().zip(batch.columns()) {
+        let (expected, given) = (field.data_type(), column.data_type());
+        if !reads_as(given, expected) {
+            return Err(format!("column {:?} of the result is {given} instead of {expected}", field.name()));
+        }
+    }
+    Ok(())
+}
+
+/// Whether the memory of values of type `given` can be read as `expected`, with the same meaning. What lists and maps
+/// call their elements, keys, and values differs between writers, and whether a value may be null changes nothing.
+fn reads_as(given: &DataType, expected: &DataType) -> bool {
+    use DataType::{Decimal32, Decimal64, Decimal128, Decimal256, Dictionary};
+    use DataType::{FixedSizeList, LargeList, LargeListView, List, ListView, Map, Struct, Timestamp};
+    let same = |(given, expected): (&FieldRef, &FieldRef)| reads_as(given.data_type(), expected.data_type());
+    match (given, expected) {
+        (List(a), List(b))
+        | (LargeList(a), LargeList(b))
+        | (ListView(a), ListView(b))
+        | (LargeListView(a), LargeListView(b)) => same((a, b)),
+        (FixedSizeList(a, length), FixedSizeList(b, expected)) => length == expected && same((a, b)),
+        (Struct(a), Struct(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.name() == b.name() && same((a, b)))
+        }
+        (Map(a, _), Map(b, _)) => match (a.data_type(), b.data_type()) {
+            (Struct(a), Struct(b)) => a.len() == b.len() && a.iter().zip(b).all(same),
+            _ => false,
+        },
+        (Dictionary(keys, a), Dictionary(other, b)) => keys == other && reads_as(a, b),
+        // An instant is the same in every time zone, and UTC has several names.
+        (Timestamp(a, zone), Timestamp(b, other)) => a == b && zone.is_some() == other.is_some(),
+        // The precision is only a limit, the scale changes the number.
+        (Decimal32(_, a), Decimal32(_, b))
+        | (Decimal64(_, a), Decimal64(_, b))
+        | (Decimal128(_, a), Decimal128(_, b))
+        | (Decimal256(_, a), Decimal256(_, b)) => a == b,
+        _ => given == expected,
+    }
 }
 
 /// A warehouse of Timelake tables on any object store or local disk.
@@ -215,14 +264,15 @@ impl Lake {
         Ok(Table::new(table))
     }
 
-    /// Names of all tables as "namespace.table".
+    /// Names of all tables as "namespace.table", without dropped ones.
     fn tables(&self, py: Python<'_>) -> PyResult<Vec<String>> {
         let lake = self.inner.clone();
         let names = run(py, async move { lake.all_tables().await })?;
         Ok(names.iter().map(ToString::to_string).collect())
     }
 
-    /// Deletes a table and its files.
+    /// Deletes a table and its files. A marker and the version hint stay, for processes that still write to it.
+    /// If a drop was cut short, dropping the table again deletes the rest.
     fn drop_table(&self, py: Python<'_>, name: String) -> PyResult<()> {
         let lake = self.inner.clone();
         run(py, async move { lake.drop_table(&name).await })
@@ -537,6 +587,77 @@ fn timelake_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
 #[cfg(test)]
 mod tests {
+    use timelake::arrow::array::new_null_array;
+    use timelake::arrow::datatypes::Field;
+    use timelake::arrow::datatypes::TimeUnit::{Microsecond, Nanosecond};
+
+    use super::*;
+
+    fn list(element: &str, of: DataType) -> DataType {
+        DataType::List(Arc::new(Field::new(element, of, true)))
+    }
+
+    fn structure(fields: &[(&str, DataType)]) -> DataType {
+        DataType::Struct(fields.iter().map(|(name, of)| Field::new(*name, of.clone(), true)).collect())
+    }
+
+    fn map(names: [&str; 3], value: DataType) -> DataType {
+        let fields = [Field::new(names[1], DataType::Utf8, false), Field::new(names[2], value, true)];
+        DataType::Map(Arc::new(Field::new(names[0], DataType::Struct(fields.into_iter().collect()), false)), false)
+    }
+
+    /// pyarrow would read the memory of these batches as what the schema says.
+    #[test]
+    fn a_batch_that_is_not_what_the_schema_says_is_an_error() {
+        use DataType::{Decimal128, Decimal256, Float32, Float64, Int32, Int64};
+        let time = |unit, zone: Option<&str>| DataType::Timestamp(unit, zone.map(Into::into));
+        let (utc, zero) = (time(Microsecond, Some("UTC")), time(Microsecond, Some("+00:00")));
+        let schema = |fields: &[(&str, DataType)]| {
+            Schema::new(fields.iter().map(|(name, of)| Field::new(*name, of.clone(), true)).collect::<Vec<_>>())
+        };
+        let check = |given: &[(&str, DataType)], expected: &[(&str, DataType)]| {
+            let columns = given.iter().map(|(_, of)| new_null_array(of, 2)).collect();
+            check_types(&schema(expected), &RecordBatch::try_new(Arc::new(schema(given)), columns).unwrap())
+        };
+        for (given, expected) in [
+            (Int32, Int64),
+            (Float32, Float64),
+            (list("item", Int32), list("item", Int64)),
+            (structure(&[("x", Int32)]), structure(&[("x", Int64)])),
+            (structure(&[("x", Int32), ("y", Int32)]), structure(&[("y", Int32), ("x", Int32)])),
+            (structure(&[("x", Int32)]), structure(&[("x", Int32), ("y", Int32)])),
+            (map(["entries", "keys", "values"], Int32), map(["entries", "keys", "values"], Int64)),
+            (list("item", structure(&[("x", Int32)])), list("item", structure(&[("x", Int64)]))),
+            (utc.clone(), time(Microsecond, None)),
+            (time(Microsecond, None), utc.clone()),
+            (utc.clone(), time(Nanosecond, Some("UTC"))),
+            (Decimal128(9, 2), Decimal128(9, 3)),
+            (Decimal128(9, 2), Decimal256(9, 2)),
+            (list("item", utc.clone()), list("item", time(Microsecond, None))),
+            (structure(&[("x", Decimal128(9, 2))]), structure(&[("x", Decimal128(9, 3))])),
+        ] {
+            let error = check(&[("a", Int32), ("b", given.clone())], &[("a", Int32), ("b", expected.clone())]);
+            assert_eq!(error.unwrap_err(), format!("column \"b\" of the result is {given} instead of {expected}"));
+        }
+        let error = check(&[("a", Int32), ("b", Int32)], &[("b", Int32)]).unwrap_err();
+        assert_eq!(error, "the result has the columns a, b instead of b");
+
+        for (given, expected) in [
+            (Int32, Int32),
+            (list("item", Int32), list("element", Int32)),
+            (map(["entries", "keys", "values"], Int32), map(["key_value", "key", "value"], Int32)),
+            (list("item", structure(&[("x", Int32)])), list("element", structure(&[("x", Int32)]))),
+            (utc.clone(), zero.clone()),
+            (Decimal128(9, 2), Decimal128(38, 2)),
+            (list("item", utc.clone()), list("item", zero.clone())),
+            (structure(&[("x", utc), ("y", Decimal128(9, 2))]), structure(&[("x", zero), ("y", Decimal128(38, 2))])),
+        ] {
+            assert_eq!(check(&[("count(*)", given)], &[("n", expected)]), Ok(()));
+        }
+        let required = DataType::List(Arc::new(Field::new("item", Int32, false)));
+        assert_eq!(check(&[("a", required)], &[("a", list("item", Int32))]), Ok(()));
+    }
+
     /// The stub's default for `Table.upgrade(keep_snapshots=…)` is the engine's. Python signatures need a literal, so
     /// the module repeats it; `tests/test_package.py` checks the module against the stub.
     #[test]

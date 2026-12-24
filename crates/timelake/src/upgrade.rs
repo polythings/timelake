@@ -19,7 +19,7 @@ use crate::alter::update_properties;
 use crate::commit::{Outcome, back_off, commit_index, gave_up, operations_since, publish_retrying, rows_writable};
 use crate::error::{Error, Result};
 use crate::maintain::{MaintainOptions, compaction_plan};
-use crate::rollup::RollupRefresh;
+use crate::rollup::{RollupRefresh, rolled_back};
 use crate::table::Table;
 use crate::{Session, head, property, summary};
 
@@ -153,7 +153,8 @@ impl Table {
                     return Err(Error::NotFound(format!("{}: snapshot {snapshot_id}", base.name())));
                 }
                 let reference = SnapshotReference::new(snapshot_id, SnapshotRetention::branch(None, None, None));
-                let metadata = base.next_metadata().set_ref(MAIN_BRANCH, reference)?.build()?.metadata;
+                let next = base.next_metadata().set_ref(MAIN_BRANCH, reference)?;
+                let metadata = next.set_properties(rolled_back(base, Some(snapshot_id)))?.build()?.metadata;
                 Ok(Some((metadata, None, ())))
             })
         })
@@ -228,7 +229,7 @@ async fn build_index(table: &Table) -> Result<Table> {
         table = newer;
         back_off(attempt).await;
     }
-    Err(gave_up(&table))
+    Err(gave_up(table.name()))
 }
 
 /// The newest row of every series among the files of `table`, sorted as an index is. Of a row that was written twice it
@@ -463,6 +464,26 @@ mod tests {
             let expected = [(1, 3.0), (2, 2.0)].into_iter().chain(devices.clone().map(|d| (d, f64::from(round))));
             assert_eq!(latest(&store).await, expected.collect::<Vec<_>>(), "round {round}");
         }
+    }
+
+    /// Up to 0.7.0 an upgrade built an index that wasn't sorted, and an append to it could leave a series in it twice.
+    /// The next append puts it right.
+    #[tokio::test]
+    async fn an_append_repairs_an_index_that_an_old_upgrade_built() {
+        let (lake, store) = faulty_lake();
+        let t = lake.create_table("iot.r", &crate::testing::schema(), opts()).await.unwrap();
+        let rows = [(T0 + 5, 4, 4.0), (T0 + 1, 3, 0.0), (T0 + 2, 2, 2.0), (T0 + 5, 3, 3.0), (T0 + 3, 1, 3.0)];
+        let (t, _) = t.append(&[batch(&rows)], no_maintenance()).await.unwrap();
+        crate::flush().await;
+        let index = timelake_format::rows::with_ingest_time(&batch(&rows), "_ingest_ts", T0).unwrap();
+        let index = timelake_format::lvi::encode(&index).unwrap();
+        lake.storage().write(&t.last_value_index().unwrap(), index.into()).await.unwrap();
+        lake.storage().delete(&timelake_format::layout::head_uri(t.location())).await.unwrap();
+        let before = [(1, 3.0), (2, 2.0), (3, 0.0), (3, 3.0), (4, 4.0)];
+        assert_eq!(latest(&store).await, before);
+        let t = reopen(&store).table("iot.r").await.unwrap();
+        t.append(&[batch(&[(T0 + 6, 2, 5.0)])], no_maintenance()).await.unwrap();
+        assert_eq!(latest(&store).await, [(1, 3.0), (2, 5.0), (3, 3.0), (4, 4.0)]);
     }
 
     /// After a rollback, a batch from the abandoned snapshots is no longer a duplicate.
