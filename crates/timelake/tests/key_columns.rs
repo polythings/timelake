@@ -318,8 +318,11 @@ async fn a_later_sort_order_does_not_change_the_key() {
             // By name, the two devices of an older file would be one: they are in the same slot.
             let (_, report) = table.maintain(MaintainOptions::default()).await.unwrap();
             assert_eq!((report.files_rewritten, report.duplicates_removed), (3, 0), "{what}");
-            let devices = "SELECT count(DISTINCT slot) * 100 + count(*) FROM iot.r";
-            assert_eq!(scalar_i64(&Session::new(lake), devices).await, 206, "{what}");
+            // Where the metadata shows the swap, queries stop (#291).
+            if first_schema_gone {
+                let devices = "SELECT count(DISTINCT slot) * 100 + count(*) FROM iot.r";
+                assert_eq!(scalar_i64(&Session::new(lake), devices).await, 206, "{what}");
+            }
         }
     }
 }

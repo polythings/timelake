@@ -78,7 +78,8 @@ async fn maintain_rows(table: &mut Table, opts: &MaintainOptions, report: &mut M
         *table = retention(table, report).await?;
     }
     if opts.compact {
-        *table = compact(table, opts, report).await?;
+        // Boxed, or the future of every caller has its size.
+        *table = Box::pin(compact(table, opts, report)).await?;
     }
     let refreshed = refresh_all(table, opts.rollups).await?;
     (report.rollups_refreshed, report.rollup_rows) = (refreshed.rollups, refreshed.rows);

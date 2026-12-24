@@ -29,7 +29,7 @@ use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde_json::json;
 use timelake::storage::Storage;
-use timelake::{AppendOptions, Lake, MaintainOptions, MaintainReport, Session, Table};
+use timelake::{AppendOptions, Lake, MaintainOptions, MaintainReport, Session, Table, UpgradeOptions, UpgradeStep};
 use timelake_format::append::{AppendOptions as SharedAppend, append};
 use timelake_format::error::WriteError;
 use timelake_format::head::built_in;
@@ -2527,6 +2527,10 @@ async fn compaction_leaves_a_file_that_it_cannot_match() {
             assert_eq!(report.files_unmatched, [odd.as_str()], "{engine}");
         }
         assert_eq!(lake.storage().read(&odd).await.unwrap(), before);
+        // An upgrade has nothing to merge either.
+        let dry_run = UpgradeOptions { dry_run: true, ..UpgradeOptions::default() };
+        let (_, upgrade) = reopen(&dir).table("iot.r").await.unwrap().upgrade(&dry_run).await.unwrap();
+        assert!(!upgrade.steps.iter().any(|s| matches!(s, UpgradeStep::Compact { .. })), "{:?}", upgrade.steps);
 
         // Iceberg's name mapping says which columns the file has.
         let names = ["time", "device", "a", "b", "_ingest_ts"].iter().zip(1..);
