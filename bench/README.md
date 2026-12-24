@@ -155,10 +155,13 @@ uv run timebench run iiot --scale tiny --target s3 --systems timelake,iceberg --
 uv run timebench reads iiot --scale tiny --target s3 --ttfb-ms 20 --mibps 50
 ```
 Dashboards and APIs send many small reads, not a few big queries. `timebench reads` draws 1,000 (`--reads`) from a seed
-and sends them, one after the other, to each system that an earlier run left tables of. By default 85% ask for one
-series' latest value, 5% for every series' latest value, 9% for one series' last hour, and 1% for a long range
-(`--mix`; the queries are in `queries/<suite>_reads`). Some series are asked for far more often than others: the r-th
-most popular one in proportion to 1 / r^1.1 (`--zipf`).
+and sends them, one after the other, to each system that an earlier run left tables of. By default 84% ask for one
+series' latest value, 1% for a machine's last 10 alarms, 5% for every series' latest value, 9% for one series' last
+hour, and 1% for a long range (`--mix`; the queries are in `queries/<suite>_reads`). Some series are asked for far more
+often than others: the r-th most popular one in proportion to 1 / r^1.1 (`--zipf`).
+
+To compare with results from before the alarms were added, use `--mix latest=85,latest-all=5,hour=9,range=1`. The
+reads of the other three kinds are the same with both mixes.
 
 One process keeps its reader open for the whole stream (`kept`), as a backend does. The first 100 reads (`--fresh`) also
 run in a new process each (`fresh`), as in a function that starts for every request: their times include opening the

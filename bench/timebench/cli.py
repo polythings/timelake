@@ -276,7 +276,9 @@ def add_reads(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> 
     )
     r.add_argument("--reads", type=int, default=1000, help="reads in one process that keeps its reader open")
     r.add_argument("--fresh", type=int, default=100, help="reads that get a new process each; 0 = none")
-    r.add_argument("--mix", help="share of each kind, e.g. latest=85,latest-all=5,hour=9,range=1 (the default)")
+    r.add_argument(
+        "--mix", help="share of each kind, e.g. latest=84,alarms=1,latest-all=5,hour=9,range=1 (the default)"
+    )
     r.add_argument("--zipf", type=float, default=1.1, help="how skewed the choice of series is; 0 = all alike")
     r.add_argument("--seed", type=int, default=1, help="of the stream; the same seed gives the same reads")
     r.add_argument("--ttfb-ms", type=int, default=0, help="latency the proxy adds per request (local object stores)")

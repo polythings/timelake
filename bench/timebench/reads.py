@@ -39,11 +39,16 @@ if TYPE_CHECKING:
     from timebench.workloads import Workload
 
 RESULTS = BENCH / "results" / "reads"
-MIX: Mapping[str, float] = {"latest": 85, "latest-all": 5, "hour": 9, "range": 1}
-"""Share of each kind of read, in percent."""
+MIX: Mapping[str, float] = {"latest": 84, "alarms": 1, "latest-all": 5, "hour": 9, "range": 1}
+"""Share of each kind of read, in percent.
+
+``alarms`` came later. It took its share from ``latest`` and stands beside it, so all other reads of a stream are the
+ones that they were before."""
 ZIPF = 1.1
 """How skewed the choice of series is: the r-th most popular one is asked for in proportion to 1 / r**ZIPF."""
 SERIES = "@SERIES"
+MACHINE = "@MACHINE"
+"""What the series is of: its name up to the first dot."""
 TIMEOUT_S = 1800
 
 
@@ -124,7 +129,10 @@ def statements(workload: Workload, stream: Stream, reader: str, tuning: Tuning) 
         msg = f"unknown kinds of read {sorted(unknown)} (kinds: {', '.join(queries)})"
         raise SystemExit(msg)
     sql = {kind: queries[kind].sql_for(reader, tuning, now) for kind in stream.mix}
-    return [{"name": kind, "sql": sql[kind].replace(SERIES, s)} for kind, s in stream.draw(workload.series())]
+    return [
+        {"name": kind, "sql": sql[kind].replace(SERIES, s).replace(MACHINE, s.partition(".")[0])}
+        for kind, s in stream.draw(workload.series())
+    ]
 
 
 def ask(system: System, reader: str, reads: list[dict[str, str]]) -> list[ReadResult]:

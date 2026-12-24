@@ -409,7 +409,7 @@ SHOWN = {
     303: ("nested", "arrow", "cached", shown("release's client", "check rows", {"device": "d1"}, POINT)),
     306: ("nan", "json", "cached", shown("release", "check latest", {"temp": None}, NAN)),
     284: ("nan", "arrow", "cached", shown("release", "check high values", None, NAN)),
-    416: ("silent", "arrow", "cached", shown("release", "check newest alarms", None, ONE)),
+    416: ("silent", "arrow", "cached", shown("release", "check newest of state alarm", None, ONE)),
     291: ("swapped", "arrow", "changed", shown("release", "changed, check rows", ONE, OTHER)),
     "a type goes by its name": (
         "appended",

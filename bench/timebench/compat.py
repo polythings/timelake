@@ -156,11 +156,11 @@ def one_device_later(part: int) -> list[Row]:
 
 
 def silent(part: int) -> list[Row]:
-    """A day in each part. Only the first one has alarms and readings of one of the devices.
+    """A day in each part. Only the first one has two alarms, of one device, and readings of another device.
 
     In the files of the other days, both lie between the smallest and the largest value.
     """
-    rows = readings(3 * part, state=lambda s, _: "alarm" if s in (1, 2) else ("active", "on")[s % 2])
+    rows = readings(3 * part, state=lambda s, i: "alarm" if s in (1, 2) and i == 0 else ("active", "on")[s % 2])
     return [row for row in rows if part == 0 or row["device"] != "d1"]
 
 
@@ -847,23 +847,19 @@ def of_all(rows: Iterable[Row], statistics: Callable[[list[float]], Row]) -> lis
     return [{column: value for column, value in day.items() if column != "device"} for day in days]
 
 
-def newest_rows(kind: Kind, name: Mapping[str, str]) -> Iterator[Question]:
-    """Questions for the newest rows, all or those that meet a condition, of a table with dedup."""
+def newest_with(name: Mapping[str, str], column: str, value: str, limit: int) -> Question:
+    """The newest rows with a value, which at most one row has at any time.
 
-    def ask(about: str, where: str, limit: int, meets: Callable[[Row], bool]) -> Question:
-        time_, device = name[kind.time or ""], name["device"]
-        return Question(
-            about,
-            f"SELECT {', '.join(name.values())} FROM {TABLE} {where} ORDER BY {time_} DESC, {device} LIMIT {limit}",
-            lambda rows: sorted(filter(meets, rows), key=lambda r: (-r[kind.time or ""], r["device"]))[:limit],
-            ordered=True,
-            whole=True,
-        )
-
-    yield ask("newest", "", 4, lambda _: True)
-    if "state" in kind.columns:
-        yield ask("newest of a silent device", f"WHERE {name['device']} = 'd1'", 4, lambda r: r["device"] == "d1")
-        yield ask("newest alarms", f"WHERE {name['state']} = 'alarm'", 10, lambda r: r["state"] == "alarm")
+    The query sorts by nothing but the time: only then are the newest partitions read first.
+    """
+    return Question(
+        f"newest of {column} {value}",
+        f"SELECT {', '.join(name.values())} FROM {TABLE} WHERE {name[column]} = '{value}' "
+        f"ORDER BY {name['time']} DESC LIMIT {limit}",
+        lambda rows: sorted((r for r in rows if r[column] == value), key=lambda r: -r["time"])[:limit],
+        ordered=True,
+        whole=True,
+    )
 
 
 def questions(kind: Kind, names: Mapping[str, str]) -> Iterator[Question]:
@@ -896,7 +892,16 @@ def questions(kind: Kind, names: Mapping[str, str]) -> Iterator[Question]:
         lambda rows: [r for r in rows if r["device"] == "d0" and first <= r[at] < last],
     )
     if kind.dedup:
-        yield from newest_rows(kind, name)
+        yield Question(
+            "newest",
+            f"SELECT {columns} FROM {TABLE} ORDER BY {time_} DESC, {device} LIMIT 4",
+            lambda rows: sorted(rows, key=lambda r: (-r[at], r["device"]))[:4],
+            ordered=True,
+            whole=True,
+        )
+    if "state" in kind.columns:
+        yield newest_with(name, "device", "d1", 4)
+        yield newest_with(name, "state", "alarm", 10)
     days = f"SELECT time_bucket(INTERVAL '1 day', {time_}) AS day, {device}"
     if at == "time":
         yield Question(
@@ -1152,7 +1157,7 @@ KNOWN = (
         "rows count as the newest ones before they meet the condition",
         "release$",
         "silent",
-        "check newest (of|alarms)",
+        "check newest of",
         fewer,
         release=(0, 7, 0),
     ),
