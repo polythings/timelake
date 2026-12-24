@@ -264,7 +264,8 @@ def write(job: Job, number: int, results: Queue[Appends]) -> None:
 def run_case(place: Place, table: str, case: Case) -> CaseRecord:
     """Runs one case on a new table and checks the table."""
     lake = open_lake(place)
-    lake.create_table(table, SCHEMA, time_column="time", series_key=["device_id"], dedup=True)
+    # Without dedup: a table with it leaves out rows written twice, and the check wouldn't find them.
+    lake.create_table(table, SCHEMA, time_column="time", series_key=["device_id"], dedup=False)
     count = f"SELECT count(*) AS n FROM {table}"
     lake.sql(count)  # from here on, this lake has a version of the table loaded, like a dashboard left open
     context = mp.get_context("spawn")  # each writer opens its own connections and caches, as a function does

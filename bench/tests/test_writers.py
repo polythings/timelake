@@ -13,7 +13,7 @@ from timebench import writers
 from timebench.config import BenchConfig
 from timebench.results import read_jsonl
 from timebench.targets import Place, Target
-from timebench.writers import SCHEMA, Appends, Case, check, run_case
+from timebench.writers import SCHEMA, Appends, Case, check, open_lake, run_case
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -32,6 +32,15 @@ def test_writers_append_every_row_once(tmp_path: Path, monkeypatch: pytest.Monke
     assert case["redelivered"] > 0
     assert case["unrecognized"] == 0
     assert "requests" not in case
+
+
+def test_a_batch_written_twice_shows_in_the_table_of_a_case(tmp_path: Path) -> None:
+    """The table must not hide it, as one that drops duplicates when it is read does."""
+    place = Place(Target("local"), "twice", "timelake", config=BenchConfig(lakes=tmp_path))
+    run_case(place, "bench.t", CASE)
+    lake = open_lake(place)
+    lake.table("bench.t").append(CASE.batch(0, 0))
+    assert check(lake, "bench.t", CASE, done(1, 1))["rows_twice"] == 100
 
 
 @pytest.mark.xfail(reason="#256: an idle writer commits onto a deleted version", raises=AssertionError, strict=True)
