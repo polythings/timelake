@@ -239,7 +239,7 @@
     "title": "Compaction",
     "area": "Maintenance",
     "status": "done",
-    "updated": "2026-10-20",
+    "updated": "2026-12-23",
     "versions": ["0.1.0", "0.5.0", "0.6.0", "0.7.0", "unreleased"],
     "summary": "Compaction merges small files into large ones sorted by (series…, time), removing copies of rows (the latest write wins), so tables stay fast without Glue or Spark jobs. It is a streaming k-way merge with memory of one batch per input, shared by the engine and the WebAssembly writer. Inline compaction is size-tiered; cold partitions are rewritten into one file.",
     "related": [5, 12, 13, 20],
@@ -282,7 +282,7 @@
     "versions": ["0.5.0", "0.7.0", "unreleased"],
     "summary": "A caching layer under every read: immutable objects (data files, manifests, index files) in 1 MiB blocks, in memory and optionally on local disk shared by processes, with a read's missing blocks fetched together in GETs of at most 1 MiB. Repeat queries on S3 run at local speed.",
     "related": [7, 21, 23],
-    "issues": [42, 71, 84, 85, 88, 278],
+    "issues": [42, 71, 85, 88, 278],
     "milestones": ["fast-first-queries"]
   },
   {

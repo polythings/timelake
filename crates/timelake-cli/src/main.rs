@@ -356,9 +356,15 @@ async fn maintain(lake: &Lake, tables: Vec<String>, opts: MaintainOptions) -> Re
     for (name, label) in targets(lake, tables).await? {
         let (t, r) = lake.table(name).await?.maintain(opts.clone()).await?;
         println!("{label}: {} → v{}", maintained(&r), t.version());
+        for file in r.files_unmatched.iter().take(LISTED_FILES) {
+            println!("  left {file}");
+        }
     }
     Ok(())
 }
+
+/// How many of the files that compaction left alone are printed.
+const LISTED_FILES: usize = 20;
 
 /// What a maintenance run did, in one line.
 fn maintained(r: &MaintainReport) -> String {
@@ -375,8 +381,12 @@ fn maintained(r: &MaintainReport) -> String {
         n => format!(", left {n} no longer used in another store"),
     };
     let more = if r.more_to_compact { "; more to compact, run again" } else { "" };
+    let unmatched = match r.files_unmatched.len() {
+        0 => String::new(),
+        n => format!("; left {n} files whose columns can't be matched with the table's"),
+    };
     format!(
-        "compacted {} partitions ({} → {} files, {} rows, {} duplicates removed, {:.1} MB read{more}), dropped {} \
+        "compacted {} partitions ({} → {} files, {} rows, {} duplicates removed, {:.1} MB read{more}{unmatched}), dropped {} \
          partitions ({} files), refreshed {} rollups ({} rows), expired {} snapshots, deleted {} \
          objects{waiting}{kept}{outside} in {:.2}s",
         r.partitions_compacted,
@@ -490,6 +500,8 @@ mod tests {
         let deleted = "deleted 7 objects (5 more once no running query can need them), kept 2 due for deletion but";
         assert!(line.contains(deleted), "{line}");
         assert!(line.contains("still in use, left 1 no longer used in another store in "), "{line}");
+        let line = maintained(&MaintainReport { files_unmatched: vec!["a".into(), "b".into()], ..Default::default() });
+        assert!(line.contains("0.0 MB read; left 2 files whose columns can't be matched"), "{line}");
     }
 
     /// A cause the message before it ends with is left out; one that only appears inside it is kept.

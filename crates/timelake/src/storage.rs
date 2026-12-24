@@ -897,13 +897,13 @@ impl Storage {
         }
     }
 
-    /// How many objects [`Self::delete_once`] deletes at a time: with one request, or, where each object takes a
-    /// request of its own, with as many side by side.
+    /// How many objects one request of [`Self::delete_once`] deletes. Given more where each object takes a request of
+    /// its own, it sends several side by side.
     pub(crate) fn deletes_at_once(&self) -> usize {
         match self.url.scheme() {
             "s3" | "s3a" => 1000,
             "az" | "abfs" | "abfss" => 256,
-            _ => 10,
+            _ => 1,
         }
     }
 
@@ -1632,7 +1632,7 @@ mod tests {
     /// writer has put there since.
     #[tokio::test(start_paused = true)]
     async fn a_delete_of_a_name_that_comes_again_is_sent_once() {
-        for ((url, options), at_once) in stores().into_iter().zip([1000, 10, 256]) {
+        for ((url, options), at_once) in stores().into_iter().zip([1000, 1, 256]) {
             let server = FakeServer::new(|_| respond(503, "SlowDown"));
             let storage = Storage::open_store(&Url::parse(url).unwrap(), options, server).unwrap();
             assert_eq!(storage.deletes_at_once(), at_once, "{url}");
