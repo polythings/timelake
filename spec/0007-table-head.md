@@ -3,7 +3,7 @@ number: 7
 title: One-request table state and version checks
 area: Tables and storage
 status: done
-updated: 2026-10-21
+updated: 2026-12-23
 versions: [0.3.0, 0.6.0, 0.7.0, unreleased]
 related: [2, 21, 22]
 issues: [133]
@@ -11,7 +11,7 @@ issues: [133]
 
 # 7. One-request table state and version checks
 
-**Done** · updated 2026-10-21 · versions 0.3.0, 0.6.0, 0.7.0, unreleased · milestone: [Fast first queries on object storage](milestones/fast-first-queries.md)
+**Done** · updated 2026-12-23 · versions 0.3.0, 0.6.0, 0.7.0, unreleased · milestone: [Fast first queries on object storage](milestones/fast-first-queries.md)
 · related: [spec 2](0002-commits.md), [spec 21](0021-reader.md), [spec 22](0022-block-cache.md)
 
 ## Summary
@@ -33,7 +33,7 @@ Each commit also writes a head object with the table's metadata, live files, the
 **Decided:**
 1. **Validate the head on every load.** Results are always as current as before; trusting the head stays P6's opt-in staleness bound. How (refined while building P2):
    - **Cold load** (the process has no version of the table): on stores that list by prefix (S3, GCS, Azure, local disk), LIST `metadata/v` together with the head GET. The listing names the newest version, so a current head is confirmed in the same round trip and an outdated one is skipped for the metadata chain. Without this, the check for `vN+1` was a second round trip on the critical path, and once footers came from the head (P2) nothing overlapped it. A LIST costs like a PUT on S3 ($0.005 per 1,000), once per table per process.
-   - **Warm load** (the process has version N): check whether `vN+1.metadata.json` exists, with no head download. Queries start the check and the scan awaits it; a stale version makes the scan reload the table and plan the newest one. `Lake::table()` and writers wait for it.
+   - **Warm load** (the process has version N): check whether `vN+1.metadata.json` exists and `vN.metadata.json` is unchanged (expiry deletes both in time), at once and with no head download. Queries start the check and the scan awaits it; a stale version makes the scan reload the table and plan the newest one. `Lake::table()` and writers wait for it.
    - **Plain HTTPS** (no listing): GET the version hint with the head, then the deferred check.
 2. **How to check for `vN+1`, per store:** a HEAD request by default; a LIST of the exact name (one key, `max-keys=1`) on Tigris, where a HEAD of a missing key takes 285 ms and the LIST 40 ms. Storage option `timelake_freshness_check=head|list` overrides it; `list` needs S3, GCS or Azure. The metadata chain uses the same check.
 3. **One inline budget** for optional sections, `timelake.head-inline-bytes`, default 1 MiB: the last-value index first, then (P2) footers. The files and metadata are always in the head.
@@ -75,3 +75,5 @@ single-digit-millisecond checks.
 - 2026-10-19: moved from SPEC.md into its own spec.
 - 2026-10-19: was spec 18; specs regrouped one per feature, with milestones on the roadmap.
 - 2026-10-21: the TypeScript client reuses a version for the table's `version-check-interval` unless given `cacheMs`.
+- 2026-12-23: the engine's check for a newer version also checks that the version it has is still there, and a head
+  counts only if its version is the newest one listed (#256).

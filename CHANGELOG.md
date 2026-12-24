@@ -88,6 +88,28 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Fixed
 
+- **Data loss with a writer that fell behind** ([#256](https://github.com/polythings/timelake/issues/256)). A writer that
+  held a table's version while others committed and expiry deleted the metadata of the version after it created that
+  version again, reported success, and went on beside the table: rows it reported as written were not in it, and its
+  maintenance deleted files the table uses. Every commit, from Rust, Python, the CLI, and JavaScript, is now checked
+  against the metadata files listed after its write, before it is reported or anything is deleted; a writer that fell
+  behind retries on the newest version. A commit takes one more HEAD, LIST, and round trip. **Upgrade every process that
+  writes a table:** Timelake 0.7.0 and older don't check, and can still do this to a table that newer versions write
+  too.
+- **A handle to a table that was dropped and created again** wrote the old table's metadata over the new one, which made
+  it unreadable, or added its rows to the new table, depending on how many versions that had. Writing through such a
+  handle is now always an error that says so, and leaves the new table as it is. After `refresh()`, or with a new
+  handle, writing works. Writing to a dropped table is a "not found" error and leaves no file behind. If such a writer
+  crashes in the middle of a commit, the new table skips the metadata file it leaves, and deletes it. A metadata file
+  above the newest version that can't be read is an error that names it.
+- **A commit whose metadata write was refused or failed, though it had landed,** could be taken for lost if other
+  writers committed and expired before the writer looked: its files were deleted, or its rows added twice.
+- The error "commit outcome unknown", its documentation, and that of batch ids say what to do: repeat an append with the
+  same batch id. The id is known only as long as the snapshot of the first append is kept, which the documentation left
+  out in places.
+- A process that had a table open and was idle while others committed and expired kept reading its old version. It now
+  finds the newest one, as it does a table that was dropped and created again.
+- `create_table` could succeed over an existing table that had lost its version hint, and its version 1 to expiry.
 - A commit from JavaScript by a writer whose clock is behind the table's last update is dated at that update, so the
   snapshot log stays in time order; iceberg-rust refused to load such a table.
 - A table with the property `read-dedup = false` was still answered from its rollups, which count each reading once,
