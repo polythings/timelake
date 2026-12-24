@@ -27,7 +27,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from timebench import BENCH, DATA
+from timebench import BENCH, DATA, meta
 from timebench.process import Process, python, side_by_side
 from timebench.s3_memory import BUCKET, Bucket, Gate, Server
 
@@ -793,6 +793,9 @@ def gone(results: Iterable[Result]) -> list[Known]:
 def main(options: Options, out: Path | None = None) -> bool:
     """Runs the cases and prints them; returns whether nothing was wrong that has no issue."""
     began, results = time.monotonic(), []
+    print(f"main {meta.build(meta.library(options.engine))}")
+    if options.release:
+        print(f"release {options.version} {meta.build(meta.library(options.release / 'python'))}")
     for kind, done in run(options):
         results += done
         wrong = sum(bool(r.wrong) for r in done)
