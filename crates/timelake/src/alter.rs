@@ -104,7 +104,11 @@ async fn check(table: &Table, set: &[(String, String)], remove: &[String]) -> Re
 }
 
 /// The next version of `table` with the properties `set` and without `remove`, or `None` if there is nothing to do.
-fn with_properties(table: &Table, set: Vec<(String, String)>, remove: &[String]) -> Result<Option<Next<()>>> {
+pub(crate) fn with_properties(
+    table: &Table,
+    set: Vec<(String, String)>,
+    remove: &[String],
+) -> Result<Option<Next<()>>> {
     if set.is_empty() && remove.is_empty() {
         return Ok(None);
     }

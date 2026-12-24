@@ -17,9 +17,9 @@ use arrow::datatypes::DataType;
 use timelake_format::{Chunk, Contract, duration_micros};
 
 use crate::TableName;
-use crate::alter::update_properties;
+use crate::alter::{update_properties, with_properties};
 use crate::append::AppendOptions;
-use crate::commit::{Change, commit};
+use crate::commit::{Change, commit, publish_retrying, rebase};
 use crate::error::{Error, Result};
 use crate::lake::Lake;
 use crate::ranges::{FAR, Ranges, ceil, complement, floor, merge};
@@ -632,15 +632,32 @@ async fn last_dropped(
     Ok(Some(start..end))
 }
 
-/// Records that retention dropped the partitions of `raw` before `end`, unless a record says more by now; `-FAR` if it
-/// dropped none.
+/// Records that retention dropped the partitions of `raw` before `end` (`-FAR` if it dropped none), unless a record says
+/// more by now. Others can have committed since: if a partition of `raw` is gone, `end` doesn't tell all, and nothing is
+/// recorded. Returns the newest version.
 async fn record_dropped(raw: &Table, end: i64) -> Result<Table> {
     let millis = end.div_euclid(1000).to_string();
-    update_properties(raw, |raw| {
-        let new = raw.contract().dropped_before.is_none_or(|before| before < end);
-        Ok((new.then(|| (property::DROPPED_BEFORE.into(), millis.clone())).into_iter().collect(), vec![]))
-    })
-    .await
+    let published = publish_retrying(raw, |base| {
+        let (raw, millis) = (raw.clone(), millis.clone());
+        Box::pin(async move {
+            let new = base.contract().dropped_before.is_none_or(|before| before < end);
+            if !new || !has_partitions_of(base, &raw).await? {
+                return Ok(None);
+            }
+            with_properties(base, vec![(property::DROPPED_BEFORE.into(), millis)], &[])
+        })
+    });
+    Ok(published.await?.0)
+}
+
+/// Whether `newer`, a later version of `raw`, still has a file of each partition from before `raw` was committed. One
+/// that has only newer files may have been dropped and begun again.
+async fn has_partitions_of(newer: &Table, raw: &Table) -> Result<bool> {
+    let Some(snapshot) = raw.current_snapshot().filter(|_| newer.version() != raw.version()) else { return Ok(true) };
+    let files = newer.files().await?;
+    let old = files.iter().filter(|f| f.sequence_number <= snapshot.sequence_number());
+    let there: HashSet<_> = old.map(|f| file_partition(&f.data_file)).collect();
+    Ok(raw.files().await?.iter().all(|f| there.contains(&file_partition(&f.data_file))))
 }
 
 /// The record of a table whose retention has dropped nothing that a rollup has.
@@ -648,19 +665,32 @@ fn nothing_dropped() -> (String, String) {
     (property::DROPPED_BEFORE.into(), (-FAR).div_euclid(1000).to_string())
 }
 
+/// How often a first record is looked for while others drop partitions, or merge them with new rows.
+const MAX_LOOKS: usize = 4;
+
 /// Gives a `raw` table with rollups from an earlier release its first record, if its files show how far that release
-/// dropped partitions, or that it dropped none. Then no refresh has to look for it. Returns the new version, or `None`
-/// if there is no new record: also if a rollup can't be read.
+/// dropped partitions, or that it dropped none. Then no refresh has to look for it. That goes by the newest version:
+/// `raw` doesn't show what was dropped after it. Returns the version with the record, or `None` if there is no new one:
+/// also if a rollup can't be read.
 pub(crate) async fn begin_record(raw: &Table) -> Result<Option<Table>> {
     let contract = raw.contract();
     if contract.dropped_before.is_some() || contract.rollups.is_empty() {
         return Ok(None);
     }
-    match dropped_unrecorded(raw).await? {
-        Dropped::Until(end) => record_dropped(raw, end).await.map(Some),
-        Dropped::Nothing => record_dropped(raw, -FAR).await.map(Some),
-        Dropped::Unclear => Ok(None),
+    let (mut raw, mut looks) = (rebase(raw, None).await?, 0);
+    while raw.contract().dropped_before.is_none() {
+        if looks == MAX_LOOKS {
+            return Err(Error::Conflict(format!("{}: other writers replaced files of it each time", raw.name())));
+        }
+        looks += 1;
+        let end = match dropped_unrecorded(&raw).await? {
+            Dropped::Until(end) => end,
+            Dropped::Nothing => -FAR,
+            Dropped::Unclear => return Ok(None),
+        };
+        raw = record_dropped(&raw, end).await?;
     }
+    Ok(Some(raw))
 }
 
 /// What an earlier release has dropped of the rows that a table's rollups have.
@@ -1388,9 +1418,9 @@ mod tests {
         }
     }
 
-    /// A version older than what a rollup reflects says nothing: what the rollup has beyond it came later.
+    /// The rollups can have rows that arrived after an outdated version. That is no drop: a record goes by the newest.
     #[tokio::test]
-    async fn an_outdated_version_begins_no_record() {
+    async fn an_outdated_version_takes_no_new_rows_for_dropped_ones() {
         let store = before_retention(&WIDTHS[..2], "3650d", &[3, 0], &[0]).await;
         maintain(&store).await.unwrap();
         without_record(&store).await;
@@ -1405,10 +1435,43 @@ mod tests {
         let nothing = Some(floor(-FAR, 1000));
         let t = reopen(&store).table("iot.r").await.unwrap();
         assert_eq!(t.contract().dropped_before, nothing, "a refresh on request looks as well");
+        // An earlier release refreshes without a record.
         without_record(&store).await;
-        assert!(begin_record(&old).await.unwrap().is_none());
-        let recorded = begin_record(&old.refresh().await.unwrap()).await.unwrap().unwrap();
+        let recorded = begin_record(&old).await.unwrap().unwrap();
         assert_eq!(recorded.contract().dropped_before, nothing);
+    }
+
+    /// What an earlier release dropped after an outdated version is in the first record, without a refresh in between.
+    /// Also what it drops while this one looks, or writes the record.
+    #[tokio::test]
+    async fn a_first_record_has_what_was_dropped_after_an_outdated_version() {
+        let before = before_retention(&WIDTHS[..2], "20d", &[30, 29, 28, 2, 0], &[0]).await;
+        without_record(&before).await;
+        let (looks, writes) = ((Op::Get, "iot/r_hour/metadata/"), (Op::Put, "iot/r/metadata/v"));
+        let mut records = vec![];
+        for held in [None, Some(looks), Some(writes)] {
+            let store = before.fork();
+            let old = reopen(&store).table("iot.r").await.unwrap();
+            let mut look = None;
+            if let Some((op, path)) = held {
+                let (mut gate, old) = (store.hold(op, path), old.clone());
+                let run = tokio::spawn(async move { begin_record(&old).await });
+                gate.arrived().await;
+                look = Some((gate, run));
+            }
+            // The earlier release.
+            assert_eq!(maintain(&store).await.unwrap().partitions_dropped, 3);
+            without_record(&store).await;
+            let recorded = match look {
+                Some((gate, run)) => {
+                    gate.release();
+                    run.await.unwrap()
+                }
+                None => begin_record(&old).await,
+            };
+            records.push(recorded.unwrap().and_then(|t| t.contract().dropped_before));
+        }
+        assert_eq!(records, [Some(days_ago(27)); 3], "before the look, during it, and as it is recorded");
     }
 
     /// A record that can't be written doesn't stop maintenance, and the next run writes it. That one returns the
