@@ -1,0 +1,176 @@
+export const metadata = { title: "Ingestion" }
+
+# Ingestion
+
+`timelake-ingest` is a Rust library for programs that receive records and want them in a table. A pipeline decodes batches of JSON or Arrow, fits them to the table’s schema, buffers them, and commits them every few seconds or megabytes. Records that can’t be read or don’t fit are kept in a dead-letter table with the reason.
+
+The library is in the repository and not on crates.io yet:
+
+```bash
+cargo add timelake-ingest --git https://github.com/polythings/timelake
+```
+
+It takes batches from the program it runs in. Inputs that listen on HTTP or read from MQTT, Kafka, or Kinesis, a `timelake ingest` command, and rules are [planned](/spec/36).
+
+## A pipeline
+
+One YAML file describes a pipeline:
+
+```yaml
+name: plant-1
+warehouse: s3://my-bucket/lake
+storage:
+  aws_region: ${AWS_REGION:-us-east-1}
+inputs:
+  - type: push
+    name: gateways
+    decode:
+      rename: { temp: value }
+      set: { site: plant-1 }
+outputs:
+  table:
+    name: iot.readings
+    create:
+      schema: "time:timestamptz, site:string, device:string, value:double"
+      time_column: time
+      series_key: [site, device]
+buffer:
+  max_age: 10s
+```
+
+```rust
+use std::time::Duration;
+use timelake_ingest::{Batch, Config, Payload, Pipeline};
+
+let pipeline = Pipeline::open(Config::read("pipeline.yaml")?).await?;
+
+let lines = r#"{"time": "2026-01-01T00:00:00Z", "device": "a", "temp": 21.5}
+{"time": "2026-01-01T00:00:01Z", "device": "a", "temp": 21.6}"#;
+let batch = Batch::new(Payload::Ndjson(lines.into())).with_id("gateway-3-000042");
+let receipt = pipeline.push(batch)?;       // accepted: in memory only
+let done = receipt.committed().await?;     // the rows are in the table
+println!("{} rows, {} rejected", done.rows, done.rejected);
+
+pipeline.close(Duration::from_secs(30)).await?;
+```
+
+A payload is `Payload::Json` (one object, or an array of them), `Payload::Ndjson` (one object per line), `Payload::ArrowIpc` (an Arrow IPC stream) or `Payload::Arrow` (record batches).
+
+`push` doesn’t wait. `push_when_ready` on an input waits while the pipeline is full, for sources that can be read more slowly. `flush` commits what was accepted so far without waiting for the buffer. `stats` returns counts and the failure being retried, if there is one.
+
+## What is guaranteed
+
+**Let only one process commit to a table for now.** What follows holds while the pipeline is the only one that does. If another process commits to the table meanwhile, the pipeline’s next commit can be lost although the batch was acknowledged ([#256](https://github.com/polythings/timelake/issues/256)). It happens when the pipeline had nothing to write during about 100 commits by others. Every process that commits to the table counts: a second pipeline, `timelake maintain` from a terminal or a scheduled job, a rollup refresh, and any other program that writes to it. Maintenance that the pipeline’s own commits run is not affected.
+
+- **A batch is acknowledged when `Receipt::committed` returns.** Its rows are then committed to the table, and its rejected records to the dead-letter table.
+- **An accepted batch that isn’t acknowledged is in memory only.** The sender has to keep it until it is acknowledged, and send it again if the pipeline stops first or the wait times out.
+- **A batch sent again with the same id is not written again** while the commit that wrote it is in the table’s history, also after the pipeline was restarted. The id has to name the same records each time.
+- **A batch’s rows become visible together.** Batches of one flush can be in different commits.
+
+What a crash leaves behind depends on when it happens. In each case the sender has no acknowledgement and sends the batch again:
+
+| The process dies | In the table | After the batch is sent again |
+|---|---|---|
+| after accepting the batch, or while its rows are buffered | nothing | its rows once |
+| after writing the dead letters, before the rows | the batch’s dead letters | its rows once, its dead letters twice |
+| after committing the rows, before acknowledging | rows and dead letters | its rows once, its dead letters twice |
+
+After the acknowledgement a crash of the pipeline loses nothing.
+
+### Where the guarantee ends
+
+Ids are recorded in the table’s snapshots, so an id is forgotten when its snapshot expires: after 1 hour (`snapshot-retention`), or earlier, after about 100 later commits to the table (`max-snapshots`). Commits by any writer count, not only those of your batches: 100 commits of other batches, of maintenance, or of another program are enough to forget an id. Raise `max-snapshots` if senders can be away for longer; each snapshot adds to the table’s metadata.
+
+A batch sent again after that is written again. What queries then return depends on the table:
+
+- With `dedup` on, the default for a table with a series key, both copies have the same `(series key, time)` and Timelake’s queries return the one that arrived last. If a correction of the row was written in between, the old value replaces it. The TypeScript client and other Iceberg readers can see both copies until compaction removes one.
+- With `dedup` off, both copies stay.
+
+Batches without an id aren’t checked at all. Sent twice, they are written twice, and the same applies.
+
+### One commit per flush
+
+`commit_per_batch_id: false` under `buffer` puts all batches of a flush into one commit and doesn’t record their ids. It takes far fewer requests when there are many small batches with ids. A batch sent again is then always written again, so it needs a table with `dedup` on, and the pipeline doesn’t open for one without. Two things differ from the default:
+
+- The sender isn’t told that a batch was a duplicate: it is acknowledged as written.
+- A batch sent again after a correction undoes the correction, however soon it is sent.
+
+A batch sent again while the first is still in the pipeline shares its outcome in both modes.
+
+## When rows are committed
+
+Buffered rows are committed when one of these limits is reached. They are set under `buffer`:
+
+| Setting | Default | Commits when |
+|---|---|---|
+| `max_age` | 10 s | the oldest buffered batch is this old |
+| `max_bytes` | 128 MiB | the buffered rows and rejected records take this much memory |
+| `max_rows` | 1,000,000 | there are this many buffered rows |
+
+Half of `limits.max_held_batches` waiting batches are committed too, so that the pipeline has room for the next ones.
+
+A longer `max_age` makes fewer commits and larger files, and senders wait longer for their acknowledgement. Batches without an id share one commit per flush. Batches with an id are committed one by one, at about nine requests to the store each, so give an id to batches of many records rather than to single ones, or turn off `commit_per_batch_id` ([above](#one-commit-per-flush)).
+
+A write that fails is tried again until it works, with waits from 0.2 to 30 seconds. Nothing is dropped meanwhile: the pipeline fills up and refuses new batches.
+
+## Limits
+
+`push` refuses a batch at once if the pipeline already holds too much, before doing any work on it. Nothing of a refused batch is kept, so it can be sent again. The limits are set under `limits`:
+
+| Setting | Default | |
+|---|---|---|
+| `max_held_bytes` | 256 MiB | Bytes accepted and not committed: as received until a batch is decoded, as rows in memory after |
+| `max_held_batches` | 10,000 | Batches accepted and not committed |
+
+`PushError::Full` means try later. `PushError::TooLarge` means the batch alone is over the limit. Rows can take more memory than the text they came from, so the pipeline can hold more than `max_held_bytes` after decoding. It then refuses new batches until it is below the limit again.
+
+## Decoding
+
+By default records have the table’s columns. `decode` changes how an input reads them:
+
+| Setting | |
+|---|---|
+| `schema` | The columns records are read as, `name:type,…`, if they aren’t the table’s: for processors that compute the table’s columns |
+| `rename` | `field: column` for fields named differently in the records |
+| `set` | `column: value` for columns a record doesn’t have |
+| `unknown_fields` | `reject` (default) or `ignore` fields without a column |
+| `time_unit` | `s`, `ms`, `us` or `ns`: the unit of times given as numbers. Without it they are rejected |
+
+A value is stored as it was written or not at all. `3.0` fits an `int` column and `3.7` doesn’t; `1.005` doesn’t fit a `decimal(6,2)`. Text is read as a number, a time (RFC 3339, UTC unless it says otherwise), a date, a UUID, or base64 bytes, as the column needs. Objects and arrays fit only string columns, as their JSON text. Times are stored in microseconds, and finer digits are cut off.
+
+## Processors
+
+A processor is a `SELECT` over `batch`, the rows of one batch, and its result takes their place:
+
+```yaml
+inputs:
+  - type: push
+    name: gateways
+    decode:
+      schema: "ts:timestamptz, id:string, temp_f:double"
+processors:
+  - sql: SELECT ts AS time, upper(id) AS device, (temp_f - 32) / 1.8 AS value FROM batch WHERE temp_f IS NOT NULL
+```
+
+Processors run in order, with the functions of [Timelake’s SQL](/docs/querying). They can join the lake’s tables as `timelake.<namespace>.<table>`. A query sees one batch at a time, so an aggregate covers that batch only. Rows it fails on, such as a cast that isn’t possible, become dead letters.
+
+## Dead letters
+
+Rejected records go to `<table>_dead_letter`, or to `outputs.dead_letter.table`. The table is created with the first one:
+
+| Column | |
+|---|---|
+| `received_at` | When the batch arrived |
+| `pipeline`, `input`, `batch_id` | Where it came from |
+| `record` | The record’s position in the batch, from 0 (its line, for newline-delimited JSON). Null after a processor |
+| `records` | How many records the row stands for: more than one if an Arrow batch had a column the table doesn’t have |
+| `reason` | What is wrong with it |
+| `payload`, `encoding` | The record as it arrived. `encoding` is `text`, or `base64` if it isn’t UTF-8. Arrow rows are written as JSON lines |
+
+The acknowledgement has the first 20 reasons too.
+
+## The configuration file
+
+`name`, `outputs.table.name` and `warehouse` are required. Unknown keys are errors. `${NAME}` in a value is replaced by that environment variable, `${NAME:-text}` by `text` if it isn’t set, and `$$` by a single `$`. The table has to exist unless `outputs.table.create` says how to create it (`schema`, `time_column`, `series_key`, `chunk`, `retention`, `properties`, as in [`timelake create`](/docs/cli)).
+
+The file is checked when the pipeline opens: columns that don’t exist, a processor that can’t run, or rows that wouldn’t fit the table are errors then.

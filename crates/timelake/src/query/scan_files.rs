@@ -7,7 +7,6 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use arrow::datatypes::Schema;
 use bytes::Bytes;
 use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::ParquetFileReaderFactory;
@@ -23,7 +22,6 @@ use parquet::arrow::async_reader::AsyncFileReader;
 use parquet::errors::Result as ParquetResult;
 use parquet::file::metadata::ParquetMetaData;
 
-use super::in_list::{InList, access_plan};
 use crate::error::{Error, Result};
 use crate::footer;
 use crate::lake::Lake;
@@ -61,16 +59,9 @@ impl ScanFiles {
         Ok(())
     }
 
-    /// `file` with the row groups and pages `lists` leave to read as its access plan.
-    pub(super) fn with_access_plan(&self, schema: &Schema, lists: &[InList], file: PartitionedFile) -> PartitionedFile {
-        if lists.is_empty() {
-            return file;
-        }
-        let footer = self.footers().get(&file.object_meta.location).cloned();
-        match footer.and_then(|footer| access_plan(&footer, schema, lists)) {
-            Some(plan) => file.with_extension(plan),
-            None => file,
-        }
+    /// The footer of the file at `path`, once [`Self::read_footers`] has read it.
+    pub(super) fn footer(&self, path: &Path) -> Option<Arc<ParquetMetaData>> {
+        self.footers().get(path).cloned()
     }
 
     fn footers(&self) -> MutexGuard<'_, HashMap<Path, Arc<ParquetMetaData>>> {
@@ -86,7 +77,7 @@ impl ParquetFileReaderFactory for ScanFiles {
         prefetch: Option<usize>,
         metrics: &ExecutionPlanMetricsSet,
     ) -> DfResult<Box<dyn AsyncFileReader + Send>> {
-        let footer = self.footers().get(&file.object_meta.location).cloned();
+        let footer = self.footer(&file.object_meta.location);
         let file = self.files.create_reader(partition, file, prefetch, metrics)?;
         Ok(match footer {
             Some(footer) => Box::new(OpenFile { file, footer }),

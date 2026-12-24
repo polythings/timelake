@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, override
 
 import pyarrow as pa
@@ -35,7 +36,6 @@ from timebench.workloads.tsbs import stream_windows, windows
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Iterator
-    from pathlib import Path
 
     from timebench.worker import Job
 
@@ -124,7 +124,7 @@ class FakeProxy(S3Endpoint):
     @override
     def stats(self) -> ProxyStats:
         n = sum(self.sent)
-        return {"requests": n, "bytes": 0, "kinds": {"GET": n}}
+        return {"requests": n, "bytes": 0, "uploaded": 10 * n, "kinds": {"GET": n}}
 
 
 @pytest.mark.parametrize("system", ["timelake", "iceberg", "lance", "parquet"])
@@ -151,6 +151,11 @@ def test_a_run_ingests_maintains_and_queries(system: str, config: BenchConfig) -
     assert ingest["status"] == "ok", ingest
     assert ingest["commits"] == 48
     assert ingest["rows"] == 48 * 120
+    assert ingest["input_bytes"] == ingest["rows"] * 20  # a timestamp, an integer, and a float per row
+    if system == "timelake":
+        assert ingest["written_rows"] == ingest["rows"] + 2  # the devices
+        assert ingest["rewritten_rows"] > 0
+        assert ingest["partition_files_peak"] >= ingest["partition_files"] > 0
     assert next(r for r in records if r["kind"] == "maintain")["status"] == "ok"
     queries = [r for r in records if r["kind"] == "query"]
     assert {q["checkpoint"] for q in queries} == {"ingested", "maintained"}
@@ -489,6 +494,7 @@ def test_ingest_requests_leave_out_the_checkpoint_queries(monkeypatch: pytest.Mo
     assert done["status"] == "ok", done
     assert done["requests"] == 1 + 48  # the devices, then each arrival
     assert done["kinds"] == {"GET": 49}
+    assert done["uploaded_bytes"] == 490
 
 
 def test_maintenance_requests_leave_out_reading_the_state_and_storage(
@@ -748,6 +754,21 @@ def test_timelake_reader_settings_reach_the_python_reader(config: BenchConfig) -
     assert Timelake.open_reader("timelake", place, place.load_state())(count).value == 120
     ab = dataclasses.replace(place, config=dataclasses.replace(config, timelake_settings={"read_dedup": "false"}))
     assert Timelake.open_reader("timelake", ab, place.load_state())(count).value == 240
+
+
+def test_duckdb_opens_the_current_metadata_file(config: BenchConfig) -> None:
+    """Every Iceberg table is opened by its metadata file, so no system pays for finding it on every query."""
+    from timebench.systems.timelake import Timelake
+
+    place = Place(Target("local"), "tiny", "timelake", config=config)
+    place.clear()
+    system = Timelake(place, "tiny")
+    system.create(TableSpec("readings", "time", ("device",), dedup=True), SCHEMA)
+    created = Timelake.metadata_files(place, system.state())["readings"]
+    system.append("readings", next(Tiny().stream())[0][1])
+    appended = Timelake.metadata_files(place, system.state())["readings"]
+    assert created != appended
+    assert all(Path(f.removeprefix("file://")).is_file() for f in (created, appended))
 
 
 def test_a_misconfigured_system_is_a_failed_result_and_the_run_goes_on(config: BenchConfig) -> None:

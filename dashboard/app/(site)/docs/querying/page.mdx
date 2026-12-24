@@ -304,13 +304,16 @@ requests: 3 (2 GET, 0 HEAD, 1 LIST, 0 PUT, 0 DELETE), 0 throttled, 13095 bytes r
 | Count | Meaning |
 | --- | --- |
 | files | Live data files of the tables scanned, and those skipped by the column bounds in the table's metadata (of time, and any other filtered column). |
-| row groups | Parts of the remaining files that were read, and those skipped by the statistics or bloom filters in the files' footers. |
+| row groups | Parts of the remaining files left to read, and those skipped by the statistics or bloom filters in the files’ footers. Page statistics, a limit, or a filter that a join or a sort finds while it runs can still skip parts of those left to read, or all of one. |
 | data read | Bytes of data files read, from the block cache or the store. |
 | metadata cache | Lookups of manifests, last-value indexes, and Parquet footers in the process's memory. |
 | block cache | Blocks read from memory and disk, and fetched. See [Block cache](/docs/storage#block-cache). |
 | requests | HTTP requests sent to the object store, retries included. Throttled ones were answered with 429 or 503. Zero for local files. |
 
 Files, row groups, and data read are the query's own. The caches and the store are shared by everything that uses the lake object, so the other counts include what queries running at the same time did. A query answered from the last-value index alone reads no data files.
+
+- A query that scans a table twice counts its files twice. With [`read-dedup-strategy`](/docs/settings) `keys-first`, files that may share keys are read in two passes: their row groups and bytes count twice, the files once.
+- `CREATE MATERIALIZED ROLLUP` and `REFRESH MATERIALIZED ROLLUP` count requests and cache lookups, but not the files and rows they read.
 
 ## Limits
 
@@ -352,6 +355,12 @@ INSTALL iceberg; LOAD iceberg;
 SELECT * FROM iceberg_scan('s3://my-bucket/lake/iot/readings');
 -- the last-value index is plain Parquet; timelake duckdb <table> prints its current location
 SELECT * FROM read_parquet('s3://my-bucket/lake/iot/readings/metadata/lvi-….parquet');
+```
+
+Given a table's directory, DuckDB looks up the newest version for every query and every reference to the table: three small requests on object storage, one after another. To save them, name a version's metadata file, for example in a view. The query then reads that version, even after newer commits, until maintenance expires its snapshot and deletes its files. `timelake duckdb <table>` prints the current one:
+
+```sql
+SELECT * FROM iceberg_scan('s3://my-bucket/lake/iot/readings/metadata/v1042.metadata.json');
 ```
 
 Duplicates written since the last compaction are visible to DuckDB until compaction removes them. The Timelake reader skips them: it merges the files that may hold the same `(series, time)` and keeps the latest write. In DuckDB, the insertion time picks the same rows:
