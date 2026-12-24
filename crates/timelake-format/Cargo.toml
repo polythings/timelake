@@ -68,12 +68,12 @@ thiserror = "2"
 
 # For src/head/compress.rs, until Arrow 60 (#193): what arrow-ipc uses.
 [target.'cfg(target_pointer_width = "32")'.dependencies]
-flatbuffers = { version = "25", default-features = false, optional = true }
+flatbuffers = { version = "26", default-features = false, optional = true }
 zstd = { version = "0.13", default-features = false, optional = true }
 
 [dev-dependencies]
 bytes = "1"
-flatbuffers = { version = "25", default-features = false }
+flatbuffers = { version = "26", default-features = false }
 futures-executor = "0.3"
 zstd = { version = "0.13", default-features = false }
 

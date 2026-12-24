@@ -57,7 +57,7 @@ tracing = "0.1"
 yaml_serde = "0.10"
 serde_path_to_error = "0.1"
 # What arrow-ipc reads streams with, to check a stream from outside before it does.
-flatbuffers = "25.2.10"
+flatbuffers = "26.12.11"
 lz4_flex = { version = "0.14", default-features = false, features = ["std", "frame"] }
 # Tests only: how much memory something takes.
 peak_alloc = "0.3"
