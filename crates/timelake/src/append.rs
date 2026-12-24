@@ -23,7 +23,8 @@ const CONCURRENT_PARTITION_WRITES: usize = 8;
 /// Options for [`Table::append`].
 #[derive(Clone, Debug, Default)]
 pub struct AppendOptions {
-    /// Idempotency key: appending the same batch id twice commits once.
+    /// Idempotency key: appending the same batch id twice commits once, as long as the snapshot of the
+    /// first append is kept.
     pub batch_id: Option<String>,
     /// Override the table's `timelake.auto-maintain`.
     pub maintain: Option<bool>,

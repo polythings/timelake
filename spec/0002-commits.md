@@ -39,9 +39,24 @@ Metadata the writer couldn't load itself is never written.
 
 **Which metadata files are the table's.** Versions are created one after the other, and expiry always keeps the one
 before the newest. So the newest version is the newest listed file that comes right after another one (or version 1). A
-file without the one before it was left by a writer that stopped between writing it and checking it, and loads and
-checks skip it. If no file comes right after another, someone deleted files by hand: the newest file is the newest
-version, or, with version 1 there, the newest one with version 1's `table-uuid`.
+file without the one before it was left by a writer that stopped between writing it and checking it. Below the newest
+version it can be this table's, as expiry frees names there, and nobody reads it. Above it, it is another table's, or
+someone deleted the version before it by hand. So loads and checks read such a file: with the table's `table-uuid` it is
+the newest version, with another one they skip it, and if it can't be read, that is an error. If no file comes right after
+another, someone deleted files by hand, and the newest file is the newest version.
+
+Nor is a file with the table's `table-uuid` always the table's: a writer of a table that was dropped, and created again
+since, may have put it right after the new one's newest version. Whoever goes on from a version it doesn't know makes
+sure:
+
+- A check takes a version for the table's if version N is still there, unchanged. Without it, the version before has to
+  have the same `table-uuid`; if that one is missing too (deleted by hand), the check reads on downwards until two in a
+  row have it, or version 1 does.
+- A writer that loads the table again after a lost race, or after its version was deleted, takes a version of its table if
+  it is exactly the one the check found, or if the version before it, read after it, is the table's too.
+- A load by name compares the `table-uuid` with the head's, or with that of the version the process knows. If they
+  differ, it looks for the newest version of that table, and takes the file it found only if that table is gone. If it
+  can't tell, the load fails.
 
 **Confirmed after the write.** `vN+1.metadata.json` is also absent where it was deleted: expiry deletes the oldest
 metadata files, and dropping a table deletes all of them. So a conditional write that succeeds is a commit only if
@@ -51,8 +66,8 @@ version listed with the table's own `table-uuid`; files of other tables are read
 
 | Version N | M | The write landed | It was refused, or failed |
 |---|---|---|---|
-| there, unchanged | at most N+2 | Committed: deleting N+1 takes an expiry at N+3 or later (below). | Refused: the writer lost the race. Failed: unknown, unless version N+1 is there and tells. |
-| any | newer | Version M tells. Its metadata log lists N+1 with our `last-updated-ms`, or it has our snapshot: committed. It has another snapshot with our sequence number: lost. Its log lists another N+1: unknown, since that can't be. Neither: unknown. | The same, except that another N+1 in the log is a lost race, and one with our `last-updated-ms` isn't enough: two writers can commit in the same millisecond, so the snapshots decide. |
+| there, unchanged | none after N+1 | N+1 is listed: committed. It isn't: list again, and after four listings unknown. | Refused: the writer lost the race. Failed: unknown, unless version N+1 is there and tells. |
+| any | newer | Version M tells. Its metadata log lists N+1 with our `last-updated-ms`, or it has our snapshot: committed. It has another snapshot with our sequence number: lost. Its log lists another N+1: unknown, since someone deleted that one by hand. Neither: committed if M is at most N+2 and N+1 is listed (below), or else unknown. | The same, except that another N+1 in the log is a lost race, and one with our `last-updated-ms` isn't enough: two writers can commit in the same millisecond, so the snapshots decide. |
 | gone, or another file | none | The table was dropped ("not found"), or dropped and created again (a conflict). A second listing and a read of version N have to agree. | The same if refused. Failed: unknown, it may still land. |
 
 A lost race removes the writer's metadata file, if it is there, and tries again on M. A dropped or replaced table
@@ -61,13 +76,15 @@ removes it too, and the commit fails: a change is never rebased onto another tab
 - Why the metadata log proves it: expiry at version V, whose log has l entries, deletes only versions below V - (l+1).
   A log grows by at most one entry per version, so an entry in M's log that is older than V was in V's log too, and V
   didn't delete it. If M's log lists N+1, that name was never deleted, and the write that found it free is the commit.
-  Even with an empty log, deleting N+1 takes a version of at least N+3, so up to M = N+2 nothing needs to be read. This
-  holds for every Timelake version that expires the table, and for any metadata log setting, changed in between or not.
+  Even with an empty log, deleting N+1 takes a version of at least N+3. This holds for every Timelake version that
+  expires the table, and for any metadata log setting, changed in between or not.
 - The log alone doesn't show that a table was created again, so version N must also still be in the listing with the
   `ETag` the writer knows, or M must have the table's `table-uuid`. A newer file of another table is no proof that the
   writer's table is gone: a writer of a table dropped earlier may have left it there a moment ago.
 - A version can be deleted between the listing and reading it, if others commit that fast. The writer then lists again,
-  four times in all, and after that the outcome is unknown. So is one with more than 100 files of other tables.
+  four times in all, and after that the outcome is unknown. So is one with more than 100 files of other tables. A search
+  for the newest version alone, before a retry or for a load, ends at two files in a row of the same other table: nothing
+  is deleted on the strength of that.
 - Version N is compared by `ETag`. A different or missing one leads to a read, and a comparison of `table-uuid`,
   `last-updated-ms`, and current snapshot; it is never by itself a reason to delete anything. Nor is a file missing
   from the listing: with more files than fit one request, a listing isn't one moment.
@@ -97,23 +114,29 @@ it, until the new table gets to its number. So a writer whose version is confirm
 deletes the files above its table's newest version, from the last to the first, each only after it has
 
 1. read the file, and found another `table-uuid` in it, and then
-2. read its own table's newest version, and found that still there.
+2. read its own table's newest version, and found that very version still there.
 
 In this order: the table was there after the file was read, so the file can't be a version of a table created since. A
-file that can't be read, or has no `table-uuid`, stays, and the commit that needs its number fails and names it. What
+file that can't be read, or has no `table-uuid`, stays, and loads and commits fail and name it. What
 such a file references isn't deleted with it: its writer may still be running and clean up itself, and the rest is for
 the orphan cleanup ([#50](https://github.com/polythings/timelake/issues/50)). Between step 2 and the delete, another
-writer can take the number, or the table can be dropped and created again; stores have a conditional delete for that,
-which Timelake doesn't use yet ([#274](https://github.com/polythings/timelake/issues/274)).
+writer can take the number, or the table can be dropped and created again. The store client also sends a DELETE again
+that the store answered with an error, by when another writer can have deleted the file and committed its own version
+under that name. Making the delete conditional is
+[#274](https://github.com/polythings/timelake/issues/274).
 
-A leftover *right after* the new table's newest version still hides that table from a process that loads it for the
-first time: nothing in the listing tells the two apart. So do two or more in a row, which take a writer with Timelake
+A leftover *right after* the new table's newest version looks like its next version in a listing. The head tells the two
+apart. Without a head, or with one that a writer of the old table wrote after the drop, the leftover still hides the new
+table from a process that loads it for the first time. So do two or more in a row, which take a writer with Timelake
 0.7.0 or older, which doesn't check, or more than one crash. Both end with the next commit by a process that has the
 table open, or by deleting the files by hand. The first takes a table that grew to exactly the old one's version within
 one request of a writer that then crashed.
 
-**Idempotency.** Each batch carries an ID that is recorded in the snapshot summary, so a retried commit is a no-op and
-an append of a batch already committed reports 0 rows.
+**Idempotency.** A batch can carry an ID that is recorded in the snapshot summary. An append whose ID is in the history
+of the current snapshot is a no-op and reports 0 rows. The ID is known as long as that snapshot is kept: by default for
+an hour, and at most 100 commits. So after an unknown outcome, a retry with the same ID leaves the rows in the table once
+unless the first commit landed and its snapshot has expired by then
+([#48](https://github.com/polythings/timelake/issues/48)).
 
 ### Two-step commit (P4, built 2026-10-13)
 
@@ -157,4 +180,5 @@ commit layer on iceberg-rust's public types (D13). Details: `spikes/iceberg-writ
   it, as the engine does.
 - 2026-12-23: a commit is confirmed by a listing after the write, so that a writer that held a version until its
   successor was expired, or its table was dropped, can't go on beside the table (#256). The newest version is the newest
-  file that comes right after another, and writers remove what writers of dropped tables left above it.
+  file that comes right after another, and writers remove what writers of dropped tables left above it. No writer goes on
+  from a file only because it has its table's `table-uuid`, and a version missing from the listings is no commit.

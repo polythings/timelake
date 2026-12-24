@@ -152,12 +152,14 @@ class Table:
             data: A pyarrow RecordBatch, Table or RecordBatchReader, a polars DataFrame, or anything with
                 ``__arrow_c_stream__``.
             batch_id: Idempotency key: a batch id that was already committed is skipped and reported with
-                ``duplicate=True``.
+                ``duplicate=True``, as long as the snapshot of that commit is kept.
             maintain: Overrides the table's auto-maintenance setting for this append.
 
         Raises:
             ValueError: The data doesn't fit the table schema.
             ConflictError: A concurrent commit could not be rebased.
+            RuntimeError: "commit outcome unknown": the rows may be in the table or not. Append them again with the
+                same batch id.
         """
 
     def maintain(
@@ -167,6 +169,7 @@ class Table:
 
         Raises:
             ConflictError: A concurrent commit could not be rebased.
+            RuntimeError: "commit outcome unknown": the change may be in the table or not. Make it again.
         """
 
     def upgrade(self, dry_run: bool = False, compact: bool = True, keep_snapshots: str = "7d") -> UpgradeReport:
@@ -182,6 +185,7 @@ class Table:
 
         Raises:
             ConflictError: A concurrent commit could not be rebased.
+            RuntimeError: "commit outcome unknown": the change may be in the table or not. Make it again.
         """
 
     def set_properties(self, properties: Mapping[str, str | None]) -> None:
@@ -193,6 +197,7 @@ class Table:
         Raises:
             ValueError: An unknown setting, a bad value, or one that is fixed when the table is created.
             ConflictError: A concurrent commit could not be rebased.
+            RuntimeError: "commit outcome unknown": the change may be in the table or not. Make it again.
         """
 
     def rollback(self, snapshot_id: int) -> None:
