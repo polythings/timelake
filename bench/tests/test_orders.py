@@ -109,7 +109,7 @@ def test_the_gate_can_hide_an_answer_or_repeat_a_request(server: Server, gate: G
 
 
 def test_a_held_request_reaches_the_store_when_the_gate_opens(server: Server, gate: Gate) -> None:
-    gate.reset(orders.held_from(1))
+    gate.reset(orders.held_from(orders.Step(("PUT a",))))
     writer = threading.Thread(target=ask, args=(server, "PUT", "a", b"x"))
     writer.start()
     assert gate.reached.wait(5)
@@ -120,8 +120,8 @@ def test_a_held_request_reaches_the_store_when_the_gate_opens(server: Server, ga
 
 
 def test_an_open_gate_can_hold_what_comes_next(server: Server, gate: Gate) -> None:
-    gate.reset(orders.held_from(1))
-    gate.open(orders.held_from(2))
+    gate.reset(orders.held_from(orders.Step(("PUT a",))))
+    gate.open(orders.held_from(orders.Step(("PUT b",))))
     assert ask(server, "PUT", "a", b"x")[0] == 200
     writer = threading.Thread(target=ask, args=(server, "PUT", "b", b"x"))
     writer.start()

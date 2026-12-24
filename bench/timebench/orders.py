@@ -265,6 +265,16 @@ class Step:
         return lambda r: r.kind in self.kinds and next(found) == self.nth
 
 
+COMMIT = Step(("PUT v",))
+"""The first version of a table that a process writes."""
+
+
+def shared(some: Iterable[Request], sent: Sequence[Request], runs: Iterable[Sequence[Request]]) -> list[Step]:
+    """The steps that ``some`` of the requests ``sent`` are, if all these runs of the same work have them."""
+    steps, runs = [Step.of(r, sent) for r in some], list(runs)
+    return [step for step in steps if all(any(map(step.finder(), run)) for run in runs)]
+
+
 AT_ONCE = ("PUT hint", "GET head", "PUT head")
 """What a commit does in the end, side by side."""
 
@@ -283,32 +293,25 @@ class Steps:
 
     @staticmethod
     def of(appends: Sequence[Sequence[Request]]) -> Steps | None:
-        """The steps that all of these appends have, given the requests of each; ``None`` if one writes no version."""
+        """The steps of these appends, given the requests of each; ``None`` if one writes no version."""
         sent = min(appends, key=len)
         written = [r.number for r in sent if r.kind == "PUT v"]
         if not written:
             return None
         reads = {r.number for r in sent if r.method == "GET" and not r.listing}
-        tried = [Step.of(r, sent) for r in sent if len(sent) <= FEW or not {r.number - 1, r.number} <= reads]
+        tried = [r for r in sent if len(sent) <= FEW or not {r.number - 1, r.number} <= reads]
         at_once = list(takewhile(lambda r: r.kind in AT_ONCE, reversed(sent)))
         last = Step.of(at_once[-1], sent, *AT_ONCE) if at_once else Step.of(sent[-1], sent)
         pruned = next((r for r in sent if r.number > written[0] and r.deletes(".metadata.json")), None)
-        return Steps(
-            [step for step in tried if all(any(map(step.finder(), each)) for each in appends)],
-            Step(("PUT v",)),
-            last,
-            Step.of(pruned, sent) if pruned else None,
-        )
+        return Steps(shared(tried, sent, appends), COMMIT, last, Step.of(pruned, sent) if pruned else None)
 
     def quick(self) -> list[Step]:
         """The ones that the quick set takes."""
         return list(dict.fromkeys(s for s in (self.tried[0], self.commit, self.pruned, self.last) if s))
 
 
-def held_from(step: Step | int) -> Rule:
-    """Holds a request, given as what it does or as its number, and all that follow."""
-    if isinstance(step, int):
-        return lambda r: Fate.HOLD if r.number >= step else Fate.SERVE
+def held_from(step: Step) -> Rule:
+    """Holds a request, and all that follow."""
     is_it, held = step.finder(), False
 
     def rule(request: Request) -> Fate:
@@ -706,22 +709,41 @@ class Orders:
         self.require(self.leave(Result("", "")), "no version is left behind")
         return dict(new.rows)
 
+    def steps_of(self, command: str, position: str | None = None) -> list[Step]:
+        """The requests of a process that creates the table, or drops it in a position."""
+        runs = []
+        for _ in range(TRIES):
+            if position:
+                process, _ = self.start(position)
+            else:
+                self.end_writer()
+                self.bucket.restore({})
+                process = self.writer()
+            self.gate.reset()
+            process.do(command, TABLE)
+            self.gate.settle()
+            runs.append(sorted((r for r, _ in self.gate.served), key=lambda r: r.number))
+        sent = min(runs, key=len)
+        return shared(sent, sent, runs)
+
+    def hold(self, process: Process, command: str, step: Step) -> None:
+        """Sends a command to a process, and holds it at a request."""
+        self.gate.reset(held_from(step))
+        process.send(command, TABLE)
+        self.require(self.gate.reached.wait(PATIENCE), f"the {command} never came to {step}")
+
     def dropper(self) -> Iterator[Result]:
         """The process that drops the table is held, while others do something with it."""
         self.state("behind")  # made before an order needs it, as that changes the lake
+        steps = self.steps_of("drop", "fresh")
+        self.require({COMMIT, Step(("DELETE v",))} <= set(steps), f"a drop with no marker, or no delete: {steps}")
         for event in ("append", "create", "drop", "many"):
-            held = set()
-            for number in range(1, 50):
-                result = Result("dropper", f"{event} at {number}")
+            for step in steps:
+                result = Result("dropper", f"{event} at {step}")
                 process, state = self.start("fresh")
                 self.holder.do("open", TABLE)
-                self.gate.reset(held_from(number))
-                process.send("drop", TABLE)
-                if not self.gate.reached.wait(2):
-                    self.require({"PUT v", "DELETE v"} <= held, f"the drop wrote no marker, or deleted nothing: {held}")
-                    break
+                self.hold(process, "drop", step)
                 result.request = str(self.gate.met)
-                held.add(self.gate.met.kind if self.gate.met else "")
                 marked = max(self.versions()) > state.version
                 if event == "many" and marked:
                     break  # others can't commit any more
@@ -761,19 +783,15 @@ class Orders:
 
     def creator(self) -> Iterator[Result]:
         """The process that creates the table is held, while others create it, append, and drop it."""
+        steps = self.steps_of("create")
+        self.require(COMMIT in steps, f"a create that writes no version: {steps}")
         for ends in (False, True):
-            held = set()
-            for number in range(1, 50):
-                result = Result("creator", f"held at {number}" + (", and ends once it has written its version" * ends))
+            for step in steps:
+                result = Result("creator", f"held at {step}" + (", and ends once it has written its version" * ends))
                 self.end_writer()
                 self.bucket.restore({})
                 process = self.writer()
-                self.gate.reset(held_from(number))
-                process.send("create", TABLE)
-                if not self.gate.reached.wait(2):
-                    self.require("PUT v" in held, f"the create wrote no version: {held}")
-                    break
-                held.add(self.gate.met.kind if self.gate.met else "")
+                self.hold(process, "create", step)
                 result.request, result.committed = str(self.gate.met), self.gate.committed
                 if result.expect(self.late.call("open" if result.committed else "create", TABLE), STUCK, "create"):
                     self.late.do("many", "old", 0, 3)
@@ -1220,7 +1238,7 @@ def table(results: Sequence[Result]) -> str:
     lines = []
     for group in groups():
         for outcome, orders in outcomes.get(group, {}).items():
-            lines.append(f"{group:20} {outcome}: {', '.join(orders)}")
+            lines.append(f"{group:20} {outcome}: {'; '.join(orders)}")
     return "\n".join(lines)
 
 
