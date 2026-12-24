@@ -168,6 +168,15 @@ test("a check for a newer version that failed isn't one", async () => {
   }
   const t = new Lake(fx.url, { fetch: flaky, cacheMs: 3_600_000 }).table("iot.readings")
   await expect(t.latest()).rejects.toThrow("500")
+  // A caller that asks again at once has a check of its own, not the error of the one before.
+  for (let asked = 2; asked <= 4; asked++) {
+    try {
+      await t.info()
+    } catch {
+      // Its own check failed.
+    }
+    expect(checks).toBe(asked)
+  }
   failing = false
   checks = 0
   // The next query checks again, and those after it don't within cacheMs.

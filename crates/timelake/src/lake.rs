@@ -542,7 +542,8 @@ impl Lake {
     /// session's value), and at least within `at_least`. Query planning passes a short `at_least`
     /// after its first lookup, so one query checks each table once. A reused version may still
     /// be checked for freshness (see `Lake::load_for_query`). A check that failed is one only for
-    /// `at_least`: the query it was started for returns the error, and the next one checks again.
+    /// `at_least`: the query it was started for returns the error, or checks again itself if its
+    /// planning takes longer. The next one checks again.
     pub(crate) async fn table_recent(
         &self,
         name: &TableName,

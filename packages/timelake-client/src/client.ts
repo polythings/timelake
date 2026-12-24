@@ -399,14 +399,14 @@ export class TableHandle<T = Row> {
   private keep(loaded: Promise<Loaded>): Promise<Loaded> {
     this.loadedAt = Date.now()
     this.checkIntervalMs = undefined
-    loaded
-      .then((l) => {
-        if (this.loaded === loaded) this.checkIntervalMs = l.info.versionCheckIntervalMs
-        return l.stale
-      })
-      .catch(() => {
-        if (this.loaded === loaded) this.loaded = null
-      })
+    const drop = () => {
+      if (this.loaded === loaded) this.loaded = null
+    }
+    // First in line on both promises: dropped before a caller has the error and can ask again.
+    loaded.then((l) => {
+      if (this.loaded === loaded) this.checkIntervalMs = l.info.versionCheckIntervalMs
+      l.stale.catch(drop)
+    }, drop)
     this.loaded = loaded
     return loaded
   }
