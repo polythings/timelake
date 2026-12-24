@@ -12,7 +12,8 @@ use bytes::Bytes;
 
 use crate::columns::{NAME_MAPPING, TableColumns};
 use crate::commit::{
-    Dropped, ManifestCounts, Newest, VersionId, count_rows, dropped, newest_version, rows_uncounted, same_table,
+    Dropped, ManifestCounts, Newest, VersionId, count_rows, dropped, is_table, newest_version, rows_uncounted,
+    same_table, table_uuid_in,
 };
 use crate::error::{WriteError, WriteResult};
 use crate::head::content::{Contents, HeadBuilder, footer_order};
@@ -58,14 +59,9 @@ impl TableState {
 
     /// The current version of the table at `location` (its root URI, without a trailing slash).
     pub async fn load<S: Store>(host: &S, location: &str) -> WriteResult<Self> {
-        let (head, prefix) = (head_uri(location), metadata_prefix(location));
-        let (head, listed) = futures_util::future::join(host.get(&head), host.list(&prefix)).await;
-        let versions = listed?.iter().filter_map(|o| metadata_version(&o.uri)).collect();
-        let newest = match newest_version(&versions) {
-            Newest::None => return Err(WriteError::NotFound(location.to_string())),
-            Newest::Version(newest) => newest,
-            Newest::Unclear { sure, above } => newest_like(host, location, sure, &above).await?,
-        };
+        let head = head_uri(location);
+        let (head, newest) = futures_util::future::join(host.get(&head), newest_listed(host, location)).await;
+        let newest = newest?.ok_or_else(|| WriteError::NotFound(location.to_string()))?;
         let Some(head) = head?.and_then(|bytes| decode_head(location, &bytes).ok()) else {
             return Self::load_version(host, location, newest).await;
         };
@@ -177,7 +173,9 @@ impl TableState {
 
     /// Writes the head of this version unless the stored one is as new. Two writers racing can
     /// leave the older head; readers notice it is behind the listing and skip it. (The engine
-    /// replaces a head with a conditional PUT instead, so it never moves back.)
+    /// replaces a head with a conditional PUT instead, so it never moves back.) One of a dropped
+    /// table is replaced whatever its version is. A writer that hasn't read the table's files
+    /// deletes a head that it would replace: readers then go by the metadata files.
     pub async fn write_head<S: Store>(&self, host: &S) -> WriteResult<()> {
         let uri = head_uri(&self.location);
         let Some(codec) = self.contract.head_format.as_deref().and_then(built_in) else {
@@ -185,19 +183,24 @@ impl TableState {
             return Ok(host.delete(&[uri]).await?);
         };
         let stored = host.get_range(&uri, 0, MAX_HEADER).await.ok();
-        let keep = match stored.and_then(|prefix| Header::parse(&prefix).map(|h| h.version)).cmp(&Some(self.version)) {
-            Ordering::Less => false,
-            // It can be another table's, which was dropped without a marker (spec 3).
-            Ordering::Equal => {
-                let head = host.get(&uri).await?.and_then(|bytes| decode_head(&self.location, &bytes).ok());
-                head.is_some_and(|head| head.id().table_uuid == self.id().table_uuid)
-            }
-            Ordering::Greater => true,
+        let keep = match stored.as_ref().and_then(|prefix| Header::parse(prefix).map(|h| h.version)) {
+            Some(version) => match version.cmp(&self.version) {
+                Ordering::Less => false,
+                // It can be another table's, which was dropped without a marker (spec 3).
+                Ordering::Equal => {
+                    let head = host.get(&uri).await?.and_then(|bytes| decode_head(&self.location, &bytes).ok());
+                    head.is_some_and(|head| head.id().table_uuid == self.id().table_uuid)
+                }
+                Ordering::Greater => !self.is_below_a_left_over(host, version).await?,
+            },
+            None => false,
         };
         if keep {
             return Ok(());
         }
-        let Some(files) = &self.files else { return Ok(()) };
+        let Some(files) = &self.files else {
+            return if stored.is_some() { Ok(host.delete(&[uri]).await?) } else { Ok(()) };
+        };
         let budget = self.contract.head_inline_bytes;
         let mut head = HeadBuilder::new(self.version, codec, self.metadata.to_json(), files, budget)?;
         if let Some(index) = &self.last_values {
@@ -213,6 +216,45 @@ impl TableState {
         }
         Ok(host.put(&uri, head.finish()?).await?)
     }
+
+    /// Whether the stored head, of `version` above this one, was left by a table that was dropped without a marker, and
+    /// is not of a commit after this one.
+    ///
+    /// Usually that version's metadata file is this table's. If it isn't there, it can have expired: expiry deletes
+    /// many versions with one request, in no order that is known, so an older one can still be there. A listing tells,
+    /// since no version is newer than this one if the head was left. The file of this version has to be the table's
+    /// own, too: if the table was dropped itself, it is gone, or the next one's, and so is the head.
+    async fn is_below_a_left_over<S: Store>(&self, host: &S, version: u64) -> WriteResult<bool> {
+        if self.has_version(host, version).await? {
+            return Ok(false);
+        }
+        let newest = newest_listed(host, &self.location).await?;
+        Ok(newest == Some(self.version) && self.has_version(host, self.version).await?)
+    }
+
+    /// Whether the metadata file of `version` is there, and this table's. Its first bytes say it in the files most
+    /// writers write, and the whole file in others.
+    async fn has_version<S: Store>(&self, host: &S, version: u64) -> WriteResult<bool> {
+        const START: u64 = 1024;
+        let (uri, table_uuid) = (metadata_uri(&self.location, version), self.id().table_uuid);
+        // For a missing file this read is an error, and the other one isn't.
+        if let Ok(start) = host.get_range(&uri, 0, START).await
+            && let Some(uuid) = table_uuid_in(&start)
+        {
+            return Ok(uuid.eq_ignore_ascii_case(&table_uuid));
+        }
+        Ok(host.get(&uri).await?.is_some_and(|file| is_table(&table_uuid, &file) == Some(true)))
+    }
+}
+
+/// The newest version of the table at `location`, by a listing.
+async fn newest_listed<S: Store>(host: &S, location: &str) -> WriteResult<Option<u64>> {
+    let listed = host.list(&metadata_prefix(location)).await?;
+    Ok(match newest_version(&listed.iter().filter_map(|o| metadata_version(&o.uri)).collect()) {
+        Newest::None => None,
+        Newest::Version(newest) => Some(newest),
+        Newest::Unclear { sure, above } => Some(newest_like(host, location, sure, &above).await?),
+    })
 }
 
 /// The newest of the versions `above` (newest first) that is of the same table as version `sure`, or
