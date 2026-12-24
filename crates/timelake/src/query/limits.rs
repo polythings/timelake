@@ -6,7 +6,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNode, TreeNodeRecursion};
 use datafusion::config::ConfigOptions;
 use datafusion::error::{DataFusionError, Result as DfResult};
 use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
@@ -16,6 +16,7 @@ use datafusion::execution::{SessionStateBuilder, TaskContext};
 use datafusion::logical_expr::utils::split_conjunction;
 use datafusion::logical_expr::{Aggregate, LogicalPlan};
 use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_plan::coop::CooperativeExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, SendableRecordBatchStream,
@@ -139,7 +140,8 @@ impl QueryLimits {
         let deadline = left.map(|left| Instant::now() + left);
         let input = match (deadline, self.timeout) {
             (Some(deadline), Some(timeout)) => {
-                tokio::time::timeout_at(deadline, plan).await.unwrap_or_else(|_| Err(timed_out(timeout).into()))?
+                let plan = tokio::time::timeout_at(deadline, plan).await;
+                with_yielding_joins(plan.unwrap_or_else(|_| Err(timed_out(timeout).into()))?)?
             }
             _ => plan.await?,
         };
@@ -160,6 +162,16 @@ impl QueryLimits {
         ))
         .into()
     }
+}
+
+/// `plan` with joins that let other tasks run, and the deadline be seen, between the batches they return. DataFusion's
+/// operators do that when they read a batch, and a join can return millions of batches for one it reads.
+fn with_yielding_joins(plan: Arc<dyn ExecutionPlan>) -> DfResult<Arc<dyn ExecutionPlan>> {
+    plan.transform_up(|node| {
+        let joins = node.children().len() > 1;
+        Ok(if joins { Transformed::yes(Arc::new(CooperativeExec::new(node))) } else { Transformed::no(node) })
+    })
+    .data()
 }
 
 /// The root of a limited query's plan: ends the query at its deadline, and explains its errors.
