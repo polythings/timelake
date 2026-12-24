@@ -27,6 +27,7 @@ use crate::testing::{
     FaultyStore, Op, T0, append_mistagged, append_rewritten, change_fields, change_metadata, faulty_lake,
     no_maintenance, opts, reopen,
 };
+use crate::write::file_partition;
 use crate::{Lake, MaintainOptions, Session, Table, UpgradeOptions, property};
 
 const DAY: i64 = 86_400_000_000;
@@ -914,7 +915,7 @@ async fn compaction_goes_by_the_order_of_files_after_a_plain_rename() {
         change_fields(&table, change).await;
         let table = reopen(&store).table("iot.r").await.unwrap();
         let (first, _, claims) = sorted_by_another(key, other);
-        let mut table = append_mistagged(&table, Some(day), claims).await;
+        let mut table = append_mistagged(&table, Some(day), claims, other).await;
         for _ in 0..3 {
             (table, _) = table.append(std::slice::from_ref(&first), no_maintenance()).await.unwrap();
         }
