@@ -838,6 +838,19 @@ def of_all(rows: Iterable[Row], statistics: Callable[[list[float]], Row]) -> lis
     return [{column: value for column, value in day.items() if column != "device"} for day in days]
 
 
+def newest_rows(kind: Kind, name: Mapping[str, str], limit: int) -> Question:
+    """The newest rows, those of the same time by the rest of their key."""
+    at = kind.time or ""
+    return Question(
+        "newest",
+        f"SELECT {', '.join(name.values())} FROM {TABLE} "
+        f"ORDER BY {', '.join([f'{name[at]} DESC', *(name[column] for column in kind.series)])} LIMIT {limit}",
+        lambda rows: sorted(rows, key=lambda r: (-r[at], *(r[column] for column in kind.series)))[:limit],
+        ordered=True,
+        whole=True,
+    )
+
+
 def questions(kind: Kind, names: Mapping[str, str]) -> Iterator[Question]:
     """What to ask about a table of this kind, whose columns have these names now."""
     name = {column: f'"{now}"' for column, now in names.items()}
@@ -868,13 +881,7 @@ def questions(kind: Kind, names: Mapping[str, str]) -> Iterator[Question]:
         lambda rows: [r for r in rows if r["device"] == "d0" and first <= r[at] < last],
     )
     if kind.dedup:
-        yield Question(
-            "newest",
-            f"SELECT {columns} FROM {TABLE} ORDER BY {time_} DESC, {device} LIMIT 4",
-            lambda rows: sorted(rows, key=lambda r: (-r[at], r["device"]))[:4],
-            ordered=True,
-            whole=True,
-        )
+        yield newest_rows(kind, name, 4)
     days = f"SELECT time_bucket(INTERVAL '1 day', {time_}) AS day, {device}"
     if at == "time":
         yield Question(

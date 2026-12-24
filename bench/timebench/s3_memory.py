@@ -65,31 +65,47 @@ class Request:
         found = re.search(r"/metadata/v(\d+)\.metadata\.json$", self.key)
         return int(found[1]) if found else None
 
+    @property
+    def deleted(self) -> list[str]:
+        """The objects it deletes: one, or as many as a POST lists."""
+        if self.method == "POST":
+            return [unescape(key) for key in re.findall(r"<Key>(.*?)</Key>", self.body.decode())]
+        return [self.key] if self.method == "DELETE" else []
+
     def deletes(self, name: str) -> bool:
         """Whether it deletes the object of this name, alone or with others."""
-        return (self.method == "DELETE" and self.key.endswith(name)) or (
-            self.method == "POST" and name.encode() in self.body
-        )
+        return any(key.endswith(name) for key in self.deleted)
+
+    @property
+    def kind(self) -> str:
+        """What it does, and with which files of a table: the same in every run, unlike its number and the names."""
+        if self.deleted:
+            return f"DELETE {', '.join(sorted({file_kind(key) for key in self.deleted}))}"
+        if self.listing:
+            return f"LIST {self.key.rstrip('/').rsplit('/', 1)[-1]}"
+        return f"{self.method} {file_kind(self.key)}"
 
     @override
     def __str__(self) -> str:
-        name = self.key.rsplit("/", 1)[-1]
-        if self.listing:
-            return f"LIST {name or self.key.rstrip('/').rsplit('/', 1)[-1]}"
-        if self.version:
-            return f"{self.method} v{self.version}"
-        return (
-            f"{self.method} {next((kind for found, kind in KINDS.items() if re.search(found, name)), name or '(many)')}"
-        )
+        return f"{self.method} v{self.version}" if self.version else self.kind
+
+
+def file_kind(key: str) -> str:
+    """What a file is, by its name."""
+    name = key.rsplit("/", 1)[-1]
+    return next((kind for found, kind in KINDS.items() if re.search(found, name)), name)
 
 
 KINDS = {
+    r"^v\d+\.metadata\.json$": "v",
     r"^lvi.*\.parquet$": "index",
     r"\.parquet$": "data",
     r"^snap-": "manifest list",
     r"-m\d*\.avro$": "manifest",
     r"^version-hint": "hint",
     r"^timelake-head$": "head",
+    r"^timelake-expired-": "expired files",
+    r"\.probe$": "probe",
 }
 """What a table's files are, by name."""
 
@@ -135,10 +151,9 @@ class Bucket:
             if "uploads" in query or "uploadId" in query:
                 return self.upload(request, query)
             if request.method == "POST":
-                keys = [unescape(k) for k in re.findall(r"<Key>(.*?)</Key>", request.body.decode())]
-                for key in keys:
+                for key in request.deleted:
                     self.objects.pop(key, None)
-                gone = "".join(f"<Deleted><Key>{escape(k)}</Key></Deleted>" for k in keys)
+                gone = "".join(f"<Deleted><Key>{escape(k)}</Key></Deleted>" for k in request.deleted)
                 return Answer(200, f"<DeleteResult>{gone}</DeleteResult>".encode())
             if request.method == "DELETE":
                 self.objects.pop(request.key, None)

@@ -431,6 +431,9 @@ fn configured<B, K: FromStr>(
     })
 }
 
+/// Held by [`Storage::compare_and_write`]: the lakes of a process can be open on the same files.
+static COMPARING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// What [`Storage::write_versioned`] did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum VersionedWrite {
@@ -761,8 +764,9 @@ impl Storage {
         }
     }
 
-    /// Writes an object only if it is still at `version` (`None`: still absent). Stores without
-    /// conditional updates (local disk) overwrite, and so do those without `ETag`s.
+    /// Writes an object only if it is still at `version` (`None`: still absent). On stores without
+    /// conditional updates (local disk), that holds for the writes of this process. Stores without
+    /// `ETag`s overwrite.
     pub(crate) async fn write_versioned(
         &self,
         uri: &str,
@@ -770,10 +774,10 @@ impl Storage {
         version: Option<UpdateVersion>,
     ) -> Result<VersionedWrite> {
         let path = self.path(uri)?;
-        let mode = match version {
+        let mode = match &version {
             None => PutMode::Create,
             Some(UpdateVersion { e_tag: None, version: None }) => PutMode::Overwrite,
-            Some(version) => PutMode::Update(version),
+            Some(version) => PutMode::Update(version.clone()),
         };
         let opts = PutOptions { mode, ..Default::default() };
         match self.store.put_opts(&path, PutPayload::from_bytes(bytes.clone()), opts).await {
@@ -781,12 +785,30 @@ impl Storage {
             Err(object_store::Error::AlreadyExists { .. } | object_store::Error::Precondition { .. }) => {
                 Ok(VersionedWrite::Changed)
             }
-            Err(object_store::Error::NotImplemented { .. }) => {
-                self.store.put(&path, PutPayload::from_bytes(bytes)).await?;
-                Ok(VersionedWrite::Written)
-            }
+            Err(object_store::Error::NotImplemented { .. }) => self.compare_and_write(&path, bytes, version).await,
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// Looks at an object's version, and writes it if that is `expected`, on a store that can't do both with one request.
+    /// No other such write of this process comes in between. One of another process can, and is overwritten then.
+    async fn compare_and_write(
+        &self,
+        path: &Path,
+        bytes: Bytes,
+        expected: Option<UpdateVersion>,
+    ) -> Result<VersionedWrite> {
+        let _one_at_a_time = COMPARING.lock().await;
+        let there = match self.store.head(path).await {
+            Ok(meta) => Some(UpdateVersion { e_tag: meta.e_tag, version: meta.version }),
+            Err(object_store::Error::NotFound { .. }) => None,
+            Err(e) => return Err(e.into()),
+        };
+        if there != expected {
+            return Ok(VersionedWrite::Changed);
+        }
+        self.store.put(path, PutPayload::from_bytes(bytes)).await?;
+        Ok(VersionedWrite::Written)
     }
 
     /// Writes (or overwrites) an object.
