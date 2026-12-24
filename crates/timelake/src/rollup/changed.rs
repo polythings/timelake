@@ -35,11 +35,12 @@ fn past_commits(table: &Table) -> impl Iterator<Item = (Commit, OldRows)> {
 
 /// What happened to the rows of `raw` that `rollup` was computed from.
 pub(crate) fn since_refresh(raw: &Table, rollup: &Table) -> Since {
-    let Some(Reflects::Snapshot { sequence, .. }) = Reflects::of(rollup) else { return Since::default() };
+    let Some(Reflects::Snapshot { id, sequence }) = Reflects::of(rollup) else { return Since::default() };
     // Timelake 0.7.0 and older write no field ids, and refresh a rollup as if all rows were still there. So whatever
     // happened before such a refresh counts, too.
     let checked = rollup.summary_value(summary::ROLLUP_FIELD_IDS).is_some();
-    Since::commit(if checked { sequence } else { 0 }, past_commits(raw), raw.contract().changed_rows.as_ref())
+    let after = if checked { (Some(id), sequence) } else { (None, 0) };
+    Since::commit(after, past_commits(raw), raw.contract().changed_rows.as_ref())
 }
 
 /// The first record of what other programs do to the rows of `table`, unless it has one. Without it, their expiry would

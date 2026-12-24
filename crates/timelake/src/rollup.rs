@@ -897,7 +897,7 @@ pub(crate) async fn begin_record(raw: &Table) -> Result<Option<FirstRecord>> {
 }
 
 /// A raw table that has just got its first record of what retention dropped.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct FirstRecord {
     /// Its version with the record.
     pub table: Table,

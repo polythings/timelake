@@ -192,10 +192,9 @@ impl<D, E> Change<D, E> {
                 let rows = base_summary.get(summary::TOTAL_RECORDS).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
                 if has_index || rows == 0 { IndexAction::Extend(latest) } else { IndexAction::Drop }
             }
-            Self::Append { latest: None, .. } => IndexAction::Drop,
+            Self::Append { latest: None, .. } | Self::Overwrite { .. } => IndexAction::Drop,
             Self::Delete { lvi_cutoff: Some(cutoff), .. } if has_index && time_column => IndexAction::Trim(*cutoff),
             Self::Delete { removed, lvi_cutoff: None, .. } if !removed.is_empty() => IndexAction::Drop,
-            Self::Overwrite { .. } => IndexAction::Drop,
             Self::Replace { .. } | Self::Delete { .. } => IndexAction::Keep,
             Self::Index { latest } => IndexAction::Set(latest),
         }

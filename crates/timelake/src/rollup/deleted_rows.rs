@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow::array::{Array, AsArray, BooleanArray};
+use arrow::array::{AsArray, BooleanArray};
 use arrow::datatypes::{Int32Type, TimestampMicrosecondType};
 use datafusion::assert_batches_eq;
 use iceberg::spec::{DataContentType, DataFileBuilder, ManifestListWriter, ManifestWriterBuilder, PartitionSpec};
@@ -649,7 +649,7 @@ async fn snapshot_with_deletes(table: &Table, file: &LiveEntry, partitioned: boo
     let uri = format!("{}/metadata/deletes.avro", table.location());
     let output = storage.deferred_output_file(&uri, &uploads);
     let schema = metadata.current_schema().clone();
-    let mut manifest = ManifestWriterBuilder::new(output, Some(id), None, schema, spec).build_v2_deletes();
+    let mut manifest = ManifestWriterBuilder::new(output, Some(id), schema, spec).build_v2_deletes();
     manifest.add_file(deletes.build().unwrap(), sequence).unwrap();
     let manifest = manifest.write_manifest_file().await.unwrap();
     let list = format!("{}/metadata/snap-deletes.avro", table.location());

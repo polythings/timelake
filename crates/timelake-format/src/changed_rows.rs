@@ -74,7 +74,9 @@ pub fn changed_times(
     }
     if rows == OldRows::Removed {
         let first = first.unwrap_or(i64::MAX);
-        times.iter_mut().for_each(|t| t.start = t.start.max(first));
+        for t in &mut times {
+            t.start = t.start.max(first);
+        }
         times.retain(|t| !t.is_empty());
     }
     Some(times)
@@ -192,10 +194,10 @@ pub struct Since {
 }
 
 impl Since {
-    /// What happened after the commit with number `sequence`, one of the `history` (newest first, up to where a parent
-    /// is missing), by the record `known`.
+    /// What happened after the commit with snapshot `id` and number `sequence`, by the `history` (newest first, up to
+    /// where a parent is missing) and the record `known`.
     pub fn commit(
-        sequence: i64,
+        (id, sequence): (Option<i64>, i64),
         history: impl IntoIterator<Item = (Commit, OldRows)>,
         known: Option<&ChangedRows>,
     ) -> Self {
@@ -209,8 +211,8 @@ impl Since {
             }
             oldest = Some((commit, rows));
         }
-        // The first commit of all, or none, is no gap.
-        let Some(oldest) = oldest.filter(|(c, _)| c.parent.is_some()) else { return since };
+        // The first commit of all, the next one after `id`, or none, is no gap.
+        let Some(oldest) = oldest.filter(|(c, _)| c.parent.is_some() && c.parent != id) else { return since };
         match known {
             None => since.unrecorded = true,
             Some(known) if !known.reaches(&[oldest]) => since.expired.push(None),
@@ -265,17 +267,19 @@ mod tests {
     fn expire(known: Option<&ChangedRows>, history: &[(Commit, OldRows)], expired: i64) -> Option<ChangedRows> {
         let expired: HashSet<i64> = history.iter().map(|(c, _)| c.id).filter(|id| *id <= expired).collect();
         let needed = ChangedRows::needed(known, history, &expired);
-        let times: HashMap<_, _> =
-            needed.into_iter().map(|(id, _)| (id, vec![id * DAY * 1000..(id + 1) * DAY * 1000])).collect();
+        let times: HashMap<_, _> = needed
+            .into_iter()
+            .map(|(id, _)| (id, std::iter::once(id * DAY * 1000..(id + 1) * DAY * 1000).collect()))
+            .collect();
         ChangedRows::updated(known, history, &expired, &times)
     }
 
     fn since(n: i64, history: &[(Commit, OldRows)], known: Option<&ChangedRows>) -> Since {
-        Since::commit(n, history.iter().copied(), known)
+        Since::commit((Some(n), n), history.iter().copied(), known)
     }
 
-    fn day(n: i64) -> Option<Range<i64>> {
-        Some(n * DAY..(n + 1) * DAY)
+    fn day(n: i64) -> Range<i64> {
+        n * DAY..(n + 1) * DAY
     }
 
     #[test]
@@ -313,14 +317,14 @@ mod tests {
         assert_eq!(of(OldRows::Changed, None), Some(vec![10..31, 40..45]));
         assert_eq!(of(OldRows::Kept, Some(20)), Some(vec![]));
         assert_eq!(of(OldRows::Removed, Some(20)), Some(vec![20..31, 40..45]));
-        assert_eq!(of(OldRows::Removed, Some(40)), Some(vec![40..45]));
+        assert_eq!(of(OldRows::Removed, Some(40)), Some(std::iter::once(40..45).collect()));
         assert_eq!(of(OldRows::Removed, Some(45)), Some(vec![]));
         assert_eq!(of(OldRows::Removed, None), Some(vec![]));
         assert_eq!(changed_times(OldRows::Changed, [Some(10..31), None], None), None);
         // Nothing says which files it was.
         assert_eq!(changed_times(OldRows::Changed, [], None), None);
         assert_eq!(whole_millis(&[1_500..2_001, 4_000..5_000]), Some(1..5));
-        assert_eq!(whole_millis(&[-1..1_001]), Some(-1..2));
+        assert_eq!(whole_millis(&[-1..500, 600..1_001]), Some(-1..2));
     }
 
     #[test]
@@ -329,7 +333,7 @@ mod tests {
         assert_eq!(expire(None, &all, 0), None);
         let first = expire(None, &all, 4).unwrap();
         assert_eq!((first.from, first.to, first.snapshot), (0, 4, 4));
-        assert_eq!(first.changes, [Change { commit: 3, time: day(3) }]);
+        assert_eq!(first.changes, [Change { commit: 3, time: Some(day(3)) }]);
 
         // The snapshots that are left tell of 6 and 9.
         let left = commits(10, 5, &[6, 9]);
@@ -337,14 +341,14 @@ mod tests {
         assert_eq!(since(9, &left, Some(&first)), Since::default());
         assert_eq!(since(6, &left, Some(&first)).snapshots, seen(&[9]));
         let older = since(2, &left, Some(&first));
-        assert_eq!((older.snapshots, older.expired, older.unrecorded), (seen(&[9, 6]), vec![day(3)], false));
+        assert_eq!((older.snapshots, older.expired, older.unrecorded), (seen(&[9, 6]), vec![Some(day(3))], false));
         assert_eq!(since(3, &left, Some(&first)).expired, []);
 
         let second = expire(Some(&first), &left, 9).unwrap();
         assert_eq!((second.from, second.to), (0, 9));
         let now = commits(10, 10, &[]);
-        assert_eq!(since(2, &now, Some(&second)).expired, [day(3), day(6), day(9)]);
-        assert_eq!(since(6, &now, Some(&second)).expired, [day(9)]);
+        assert_eq!(since(2, &now, Some(&second)).expired, [Some(day(3)), Some(day(6)), Some(day(9))]);
+        assert_eq!(since(6, &now, Some(&second)).expired, [Some(day(9))]);
         assert!(!since(9, &now, Some(&second)).changed());
     }
 
@@ -362,7 +366,7 @@ mod tests {
         let now = commits(12, 10, &[]);
         assert_eq!(since(7, &now, Some(&next)), Since::default());
         assert_eq!(since(6, &now, Some(&next)).expired, [None]);
-        assert_eq!(since(1, &now, Some(&next)).expired, [day(2), None]);
+        assert_eq!(since(1, &now, Some(&next)).expired, [Some(day(2)), None]);
     }
 
     #[test]
@@ -377,7 +381,7 @@ mod tests {
         let now = commits(12, 11, &[]);
         assert!(!since(7, &now, Some(&known)).unrecorded);
         let older = since(6, &now, Some(&known));
-        assert_eq!((older.expired, older.unrecorded), (vec![day(9)], true));
+        assert_eq!((older.expired, older.unrecorded), (vec![Some(day(9))], true));
     }
 
     /// A record from before anything expired: whatever another program expires then is a gap.
@@ -419,7 +423,7 @@ mod tests {
         assert_eq!(known.changes[0], Change { commit: 5, time: Some(DAY..6 * DAY) });
         let now = commits(21, 21, &[]);
         assert_eq!(since(2, &now, Some(&known)).expired[0], Some(DAY..6 * DAY));
-        assert_eq!(since(5, &now, Some(&known)).expired[0], day(6));
+        assert_eq!(since(5, &now, Some(&known)).expired[0], Some(day(6)));
         // One of an unknown time makes the time of both unknown.
         let mut some = known.clone();
         some.changes[0].time = None;
