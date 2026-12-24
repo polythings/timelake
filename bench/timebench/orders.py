@@ -309,21 +309,22 @@ class Steps:
     last: Step
     """The last one. The hint and the head are written at once: the first of their requests, so that all are held."""
     pruned: Step | None = None
-    """The one that deletes old metadata, if the append does that."""
+    """The one that deletes old metadata, if each of the appends does that."""
 
     @staticmethod
     def of(appends: Sequence[Sequence[Request]]) -> Steps | None:
         """The steps of these appends, given the requests of each; ``None`` if one writes no version."""
         sent = min(appends, key=len)
         written = [r.number for r in sent if r.kind == "PUT v"]
-        if not written:
+        if not all(any(r.kind == "PUT v" for r in append) for append in appends):
             return None
         reads = {r.number for r in sent if r.method == "GET" and not r.listing}
         tried = [r for r in sent if len(sent) <= FEW or not {r.number - 1, r.number} <= reads]
         at_once = list(takewhile(lambda r: r.kind in AT_ONCE, reversed(sent)))
         last = Step.of(at_once[-1], sent, *AT_ONCE) if at_once else Step.of(sent[-1], sent)
-        pruned = next((r for r in sent if r.number > written[0] and r.deletes(".metadata.json")), None)
-        return Steps(shared(tried, sent, appends), COMMIT, last, Step.of(pruned, sent) if pruned else None)
+        pruned = [r for r in sent if r.number > written[0] and r.deletes(".metadata.json")]
+        pruning = next(iter(shared(pruned[:1], sent, appends)), None)
+        return Steps(shared(tried, sent, appends), COMMIT, last, pruning)
 
     def quick(self) -> list[Step]:
         """The ones that the quick set takes."""

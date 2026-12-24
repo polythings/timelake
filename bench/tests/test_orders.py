@@ -194,6 +194,12 @@ def test_the_last_request_holds_the_hint_and_the_head() -> None:
     assert steps
     assert steps.last.nth == 2, "the first one of the head is before the commit"
     assert orders.Steps.of([requests(READ, HINT)]) is None
+    # Each of the appends has to do it, not only the one with the fewest requests.
+    assert orders.Steps.of([requests(VERSION), requests(READ, HINT)]) is None
+    pruning = requests(VERSION, f"DELETE {METADATA}/v1.metadata.json")
+    steps = orders.Steps.of([pruning, requests(READ, READ, VERSION)])
+    assert steps
+    assert steps.pruned is None
 
 
 def test_a_writer_is_held_only_where_every_append_comes() -> None:
