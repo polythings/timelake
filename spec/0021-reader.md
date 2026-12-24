@@ -43,6 +43,12 @@ both count as unknown, for skipping files and for telling whether two files can 
 gets has no statistics for that column. A head still carries the file's own footer: what a scan must not trust is a rule
 of the scan. Whether to change NaN when writing is open (#286).
 
+**Two zeros in the key:** files and merges are in the order of a float's bits, `-0.0` before `0.0`, while DataFusion's
+groups and filters take the two for equal. So a scan and the dedup merge declare their order only up to the first float
+column of the key: after it, time would start again inside a group, and an aggregation over sorted input would return
+the group twice. The merge itself still goes by the whole order, also where a filter (`level = 0`) makes DataFusion take
+the column for constant (#302). Queries by series on such a key therefore sort or hash.
+
 **Counters:** a query counts what it read (`timelake sql --stats`, `Lake.sql_with_stats()`, `Session::sql_with_stats`):
 data files considered, pruned by the metadata's bounds, and opened, row groups read and pruned by statistics and bloom
 filters, bytes, metadata and block cache hits, and requests by kind. Files and row groups are the query's own (its
@@ -96,3 +102,4 @@ Results are Arrow, so Polars, pandas and DuckDB take them zero-copy.
 - 2026-10-20: links D24, the reason the table provider is Timelake's own rather than `iceberg-datafusion`.
 - 2026-12-23: scan counters (#17); bounds of float columns with NaN are unknown (#284).
 - 2026-12-23: limits on a query's memory, time and time buckets (#14's reader half, #59).
+- 2026-12-24: scans declare their order only up to the first float column (#302).
