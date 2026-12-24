@@ -1083,8 +1083,8 @@ mod tests {
         assert_eq!((plan.groups.len(), plan.more_to_compact), (1, true), "at least one group");
     }
 
-    /// Large files of another engine's sort order are rewritten in parts. A part without one would come out as it is, so
-    /// each run with a limit would start with it again, and never get to the others.
+    /// Large files of another engine's sort order are rewritten in parts, which begin with one of them. A part without one
+    /// would come out as it is, so each run with a limit would start with it again, and never get to the others.
     #[test]
     fn parts_that_gain_nothing_are_left_out() {
         let c = contract(&[]);
@@ -1095,7 +1095,7 @@ mod tests {
         for max_bytes in [None, Some(200 * MB)] {
             let opts = MaintainOptions { max_bytes, ..MaintainOptions::default() };
             let plan = compaction_plan(&c, &files, &opts, 0);
-            assert_eq!((groups(&plan), plan.more_to_compact), (vec![(15..30).collect()], true));
+            assert_eq!((groups(&plan), plan.more_to_compact), (vec![(20..30).collect()], true));
         }
         files[20].sorted = true;
         assert_eq!(compaction_plan(&c, &files, &MaintainOptions::default(), 0), CompactionPlan::default());

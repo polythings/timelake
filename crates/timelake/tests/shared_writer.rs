@@ -3428,6 +3428,24 @@ async fn a_merge_that_finds_too_much_to_sort_leaves_some() {
     }
 }
 
+/// A single file is sorted however large it is, also in a merge with files that are in order.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_above_the_limit_is_sorted_beside_others() {
+    for engine in [true, false] {
+        let (dir, lake) = temp_lake();
+        let table = numbers_table(&lake).await;
+        add_file(&dir, newer_first).await;
+        let table = table.refresh().await.unwrap();
+        let sizes: Vec<_> = table.files().await.unwrap().iter().map(|f| f.data_file.file_size_in_bytes()).collect();
+        let target = (sizes.iter().max().unwrap() / 2).to_string();
+        table.set_properties(&[("target-file-size-bytes", Some(target.as_str()))]).await.unwrap();
+        let (table, report) = compacted(&dir, engine, &MaintainOptions::default()).await;
+        assert_eq!((report.files_rewritten, report.more_to_compact), (3, false), "engine: {engine}, {sizes:?}");
+        assert_eq!(stored_in_order(&table, &[2, 1, 3]).await, with_newer_copies(), "engine: {engine}");
+        assert_eq!(compacted(&dir, engine, &MaintainOptions::default()).await.1.files_rewritten, 0, "engine: {engine}");
+    }
+}
+
 /// A head is a shortcut: with one that can't be read, a table is loaded from its metadata file.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_table_with_a_broken_head_is_read_without_it() {
