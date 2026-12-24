@@ -139,13 +139,15 @@ impl PruningStatistics for FileStats {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow::array::{AsArray, Float32Array, Float64Array, Int32Array, RecordBatch, TimestampMicrosecondArray};
+    use arrow::array::{
+        Array, AsArray, Float32Array, Float64Array, Int32Array, RecordBatch, StructArray, TimestampMicrosecondArray,
+    };
     use arrow::compute::concat_batches;
     use arrow::datatypes::{Field, Schema};
     use datafusion::prelude::SessionContext;
 
     use crate::testing::{T0, append_rewritten, faulty_lake, no_maintenance, opts, reopen};
-    use crate::{Lake, Session, property};
+    use crate::{Lake, MaintainOptions, Session, TableOptions, property};
 
     const DAY: i64 = 86_400_000_000;
     /// Rows of a data page in the tables with NaN.
@@ -286,6 +288,49 @@ mod tests {
                 assert_eq!(answer.columns(), expected.columns(), "{case}");
             }
         }
+    }
+
+    /// Up to 0.7.0, Timelake's files of a table with a nested column have no NaN counts, whether they hold NaN or not.
+    /// They are read until compaction writes the counts, and files written now are skipped by theirs.
+    #[tokio::test]
+    async fn old_files_beside_a_nested_column_are_read() {
+        let state = |rows: usize| {
+            let sum = Arc::new(Field::new("sum", DataType::Float64, true));
+            StructArray::from(vec![(sum, Arc::new(Float64Array::from(vec![0.0; rows])) as ArrayRef)])
+        };
+        let with_state = |values: &[f64]| {
+            let rows: Vec<_> = (0..).zip(values).map(|(i, v)| (T0 + i, Some(*v))).collect();
+            let columns = readings(&rows);
+            let mut fields = columns.schema().fields().to_vec();
+            fields.insert(1, Arc::new(Field::new("state", state(0).data_type().clone(), true)));
+            let mut arrays = columns.columns().to_vec();
+            arrays.insert(1, Arc::new(state(values.len())));
+            RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays).unwrap()
+        };
+        let (lake, _store) = faulty_lake();
+        let options = TableOptions { series_key: vec![], ..opts() };
+        let mut table = lake.create_table("iot.r", with_state(&[]).schema().as_ref(), options).await.unwrap();
+        let day = i32::try_from(T0 / DAY).unwrap();
+        for values in [[1.0, f64::NAN], [2.0, 3.0]] {
+            table = append_rewritten(&table, Some(day), with_state(&values), bytes::Bytes::clone).await;
+        }
+        for values in [[4.0, f64::NAN], [5.0, 6.0]] {
+            table = table.append(&[with_state(&values)], no_maintenance()).await.unwrap().0;
+        }
+        let session = Session::new(lake);
+        let above = async || {
+            let result = session.sql_with_stats("SELECT count(*) FROM iot.r WHERE value > 7").await.unwrap();
+            let count = result.batches[0].column(0).as_primitive::<arrow::datatypes::Int64Type>().value(0);
+            (count, result.stats.scan.files, result.stats.scan.files_pruned)
+        };
+        assert_eq!(above().await, (2, 4, 1), "only the new file without NaN is skipped");
+
+        let (table, _) = table.maintain(MaintainOptions::default()).await.unwrap();
+        let value = table.metadata().current_schema().field_id_by_name("value").unwrap();
+        let files = table.files().await.unwrap();
+        let counts: Vec<_> = files.iter().map(|f| f.data_file.nan_value_counts().get(&value).copied()).collect();
+        assert_eq!(counts, [Some(2)]);
+        assert_eq!(above().await, (2, 1, 0));
     }
 
     /// Files whose bounds on a float series key don't overlap can still hold the same key, if it is NaN.
