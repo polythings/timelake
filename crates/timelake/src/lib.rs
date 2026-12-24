@@ -37,6 +37,7 @@ mod lake;
 mod lvi;
 mod maintain;
 mod query;
+mod ranges;
 mod rollup;
 mod schema;
 pub mod storage;

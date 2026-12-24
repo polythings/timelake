@@ -312,7 +312,14 @@ impl<'a> SnapshotWriter<'a> {
             .with_summary(Summary { operation: operation(self.change), additional_properties: summary })
             .with_schema_id(metadata.current_schema_id())
             .build();
-        let new_metadata = self.base.next_metadata().set_branch_snapshot(snapshot, "main")?.build()?.metadata;
+        let property = self.change.property(self.base.contract()).into_iter().collect();
+        let new_metadata = self
+            .base
+            .next_metadata()
+            .set_branch_snapshot(snapshot, "main")?
+            .set_properties(property)?
+            .build()?
+            .metadata;
         let files = self.next_files();
         let Some(table) = publish(self.base, new_metadata, files).await? else { return Ok(Attempt::Lost) };
 

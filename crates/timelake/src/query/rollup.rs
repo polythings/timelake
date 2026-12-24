@@ -191,6 +191,22 @@ pub(crate) fn rollup_frame(
     Ok(df.aggregate(group, aggregates)?)
 }
 
+/// How many rows of `table` are older than `until` (µs since the epoch).
+pub(crate) async fn rows_older_than(table: &Table, until: i64) -> Result<u64> {
+    let Some(time) = table.contract().time_column.clone() else { return Ok(0) };
+    let DataType::Timestamp(_, tz) = table.schema().field_with_name(&time)?.data_type().clone() else { return Ok(0) };
+    // Counted here rather than by an aggregate, which could be answered from a rollup.
+    let ctx = SessionContext::new_with_config(Session::config());
+    let rows = ctx.read_table(Arc::new(TimelakeProvider::data(table.clone())))?;
+    let rows = rows.select_columns(&[&time])?.filter(ident(&time).lt(time::timestamp_literal(until, tz)))?;
+    let mut rows = rows.execute_stream().await?;
+    let mut n = 0;
+    while let Some(batch) = rows.next().await {
+        n += u64::try_from(batch?.num_rows()).unwrap_or(u64::MAX);
+    }
+    Ok(n)
+}
+
 /// Output columns of a rollup query: (name, aggregate output index, whether the query named it).
 type Outputs = Vec<(String, usize, bool)>;
 

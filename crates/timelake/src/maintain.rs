@@ -13,8 +13,8 @@ use iceberg::spec::{DataFile, ManifestStatus, SnapshotRef, TableMetadata};
 use parquet::arrow::ParquetRecordBatchStreamBuilder;
 use timelake_format::layout::metadata_prefix;
 use timelake_format::maintain::{
-    CompactionPlan, MAX_MERGE_INPUTS, Missing, PlanFile, SnapshotTime, compaction_plan as plan, expired_snapshots,
-    pruned_metadata, retention_plan,
+    CompactionPlan, MAX_MERGE_INPUTS, Missing, PlanFile, RetentionPlan, SnapshotTime, compaction_plan as plan,
+    expired_snapshots, pruned_metadata, retention_plan,
 };
 pub use timelake_format::maintain::{MaintainOptions, MaintainReport, MaintainSteps};
 use timelake_format::merge::{Merge, MergeOptions, Step};
@@ -23,7 +23,7 @@ use tokio::sync::{Semaphore, mpsc};
 
 use crate::commit::{Change, commit, publish_retrying};
 use crate::error::{Error, Result};
-use crate::rollup::refresh_all;
+use crate::rollup::{refresh_all, rows_rollups_lack};
 use crate::storage::Uploads;
 use crate::summary;
 use crate::table::{LiveEntry, Table};
@@ -43,45 +43,64 @@ const CONCURRENT_REWRITES: usize = 4;
 const CONCURRENT_METADATA_READS: usize = 16;
 
 impl Table {
-    /// Runs maintenance: retention, then compaction, then refreshing rollups, then snapshot expiry
+    /// Runs maintenance: refreshing rollups, then retention, then compaction, then snapshot expiry
     /// and file cleanup. Returns the new table version.
     pub async fn maintain(&self, opts: MaintainOptions) -> Result<(Table, MaintainReport)> {
         let started = Instant::now();
         let mut report = MaintainReport::default();
-        let (mut table, mut dropped) = (self.clone(), vec![]);
-        if opts.retention {
-            (table, dropped) = retention(&table, &mut report).await?;
+        let (mut table, mut expired) = (self.clone(), vec![]);
+        if opts.retention && !expired_files(&table).await?.1.is_empty() {
+            // By the newest version's retention: `self` may be from before a longer one was set.
+            table = table.refresh().await?;
+            expired = expired_files(&table).await?.1;
+        }
+        // Before retention, so that the rollups have the rows it drops. When that fails, the rows stay for another
+        // run; the rest of this one goes on.
+        let refreshed = refresh_all(&table, opts.rollups, &expired).await;
+        if !expired.is_empty() && refreshed.is_ok() {
+            table = retention(&table, &expired, &mut report).await?;
         }
         if opts.compact {
             table = compact(&table, &opts, &mut report).await?;
         }
-        let refreshed = refresh_all(&table, opts.rollups, &dropped).await?;
-        (report.rollups_refreshed, report.rollup_rows) = (refreshed.rollups, refreshed.rows);
-        report.rollup_rows_skipped = refreshed.skipped;
         if opts.expire {
             table = expire(&table, &mut report).await?;
         }
+        let refreshed = refreshed?;
+        (report.rollups_refreshed, report.rollup_rows) = (refreshed.rollups, refreshed.rows);
+        report.rollup_rows_skipped += refreshed.skipped;
         report.duration = started.elapsed();
         Ok((table, report))
     }
 }
 
-/// Drops whole time partitions that are entirely older than the retention period. Returns the files it dropped too.
-async fn retention(table: &Table, report: &mut MaintainReport) -> Result<(Table, Vec<LiveEntry>)> {
+/// What the retention of `table` drops now, and those files.
+async fn expired_files(table: &Table) -> Result<(RetentionPlan, Vec<LiveEntry>)> {
     let files = table.files().await?;
     let partitions = files.iter().map(|e| file_partition(&e.data_file));
-    let Some(plan) = retention_plan(table.contract(), chrono::Utc::now().timestamp_micros(), partitions) else {
-        return Ok((table.clone(), vec![]));
-    };
-    if plan.files.is_empty() {
-        return Ok((table.clone(), vec![]));
+    let plan = retention_plan(table.contract(), chrono::Utc::now().timestamp_micros(), partitions).unwrap_or_default();
+    let expired = plan.files.iter().map(|&i| files[i].clone()).collect();
+    Ok((plan, expired))
+}
+
+/// Drops the time partitions that are entirely older than the retention period: of their files the `expected` ones,
+/// which the rollups were refreshed from. One that arrived since stays for the next run.
+async fn retention(table: &Table, expected: &[LiveEntry], report: &mut MaintainReport) -> Result<Table> {
+    // The refresh can have taken a while, and the retention can have changed.
+    let table = table.refresh().await?;
+    let (plan, mut removed) = expired_files(&table).await?;
+    let expected: HashSet<&str> = expected.iter().map(|e| e.data_file.file_path()).collect();
+    removed.retain(|e| expected.contains(e.data_file.file_path()));
+    if removed.is_empty() {
+        return Ok(table);
     }
-    let removed: Vec<LiveEntry> = plan.files.iter().map(|&i| files[i].clone()).collect();
-    report.partitions_dropped += plan.partitions;
+    report.partitions_dropped += removed.iter().map(|e| file_partition(&e.data_file)).collect::<HashSet<_>>().len();
     report.files_dropped += removed.len();
-    let change = Change::Delete { removed: removed.clone(), lvi_cutoff: Some(plan.kept_from) };
-    let (table, _) = commit(table, change, HashMap::new(), Uploads::default()).await?;
-    Ok((table, removed))
+    let RetentionPlan { kept_from, dropped_before, .. } = plan;
+    let change = Change::Delete { removed: removed.clone(), lvi_cutoff: Some(kept_from), dropped_before };
+    let (table, _) = commit(&table, change, HashMap::new(), Uploads::default()).await?;
+    report.rollup_rows_skipped += rows_rollups_lack(&table, &removed).await;
+    Ok(table)
 }
 
 /// Rewrites partitions with many small (or unsorted) files into sorted files of the target size,

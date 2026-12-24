@@ -38,7 +38,8 @@ use super::signal::{Method, Output, state_type, udaf};
 use super::time;
 use crate::TableName;
 use crate::lake::Lake;
-use crate::rollup::{Definition, Ranges, Reflects, RollupFunction, ceil, changed, floor, in_history, layout};
+use crate::ranges::{FAR, Ranges, ceil, complement, contains, floor, merge, subtract};
+use crate::rollup::{Definition, Reflects, RollupFunction, changed, fits, in_history, layout};
 use crate::table::{LiveEntry, Table};
 
 /// The rollups that may answer queries on one version of a raw table.
@@ -56,6 +57,8 @@ struct Candidate {
     /// The buckets this version of the rollup has right: unchanged in the raw table since its
     /// refresh, and within both tables' retention. Bucket-aligned, half-open.
     clean: Ranges,
+    /// Buckets it has whose rows are gone from the raw table, as far as the files tell: not part of any answer.
+    gone: Ranges,
     /// How many raw rows each rollup row stands for, on average.
     raw_rows_per_row: u64,
 }
@@ -133,15 +136,39 @@ async fn candidate(
     if def.source != *raw.name() || !in_history(raw, &rollup) {
         return None;
     }
-    let dirty = changed(raw, files, reflects.sequence(), def.width)?;
+    let mut dirty = changed(raw, files, reflects.sequence(), def.width)?;
+    let rollup_files = rollup.files().await.ok()?;
+    let (gone, missing) = differences(raw, files, &rollup, &rollup_files, def.width);
+    dirty.extend(missing);
     // Buckets from where retention has dropped nothing are complete in a table (and were when the rollup computed them).
     let now = chrono::Utc::now().timestamp_micros();
     let from = raw.contract().complete_from(now).max(rollup.contract().complete_from(now));
     let from = from.map_or(-FAR, |t| ceil(t, def.width));
-    let clean = complement(&dirty, from, FAR);
-    let rollup_files = rollup.files().await.ok()?;
+    let clean = complement(&merge(dirty), from, FAR);
     let raw_rows_per_row = rows(files) / rows(&rollup_files).max(1);
-    Some(Candidate { def, rollup: rollup.without_check(), clean, raw_rows_per_row })
+    Some(Candidate { def, rollup: rollup.without_check(), clean, gone, raw_rows_per_row })
+}
+
+/// Where the files of `raw` and `rollup` don't cover the same buckets, since retention dropped some of either table's
+/// (an earlier release kept no record of what it dropped): the buckets only the rollup has, whose raw rows are gone, and
+/// those for the raw table to answer, since the rollup hasn't got them.
+fn differences(
+    raw: &Table,
+    files: &[LiveEntry],
+    rollup: &Table,
+    rollup_files: &[LiveEntry],
+    width: i64,
+) -> (Ranges, Ranges) {
+    let buckets = |t: &Table, files: &[LiveEntry]| changed(t, files, None, width);
+    let (Some(raw_has), Some(rollup_has)) = (buckets(raw, files), buckets(rollup, rollup_files)) else {
+        return (vec![], vec![]);
+    };
+    let (gone, mut missing) = (subtract(&rollup_has, &raw_has), subtract(&raw_has, &rollup_has));
+    if !fits(width, raw.contract().chunk) {
+        // The first bucket after those can have lost the rows of its first partitions.
+        missing.extend(gone.iter().map(|r| r.end..r.end.saturating_add(width)));
+    }
+    (gone, missing)
 }
 
 /// The rows of `files`.
