@@ -29,7 +29,7 @@ Timelake has to be scheduled. Orphan-file cleanup and sharded runs are open.
 | Compaction | [spec 19](0019-compaction.md) | Built |
 | Rollup refresh | Incremental, from the raw table's changed buckets ([spec 27](0027-rollups.md)) | Built (0.5.0) |
 | Retention | Per-table TTL (e.g. raw 90 d, 1-min rollup 2 y, 1-h rollup forever). Drops whole partitions (metadata-only when aligned) | Built |
-| Snapshot expiry | Expires old snapshots and deletes the files only they reference, never one a branch or tag points at; `timelake.keep-snapshots-until` keeps them longer (0.3.0, for upgrades). What the kept snapshots use is read in full first: if a manifest list or manifest of one is missing, expiry stops with an error naming it and deletes nothing; one only expired snapshots used that is already gone is skipped | Built |
+| Snapshot expiry | Expires old snapshots and deletes the files only they reference, never one a branch or tag points at; `timelake.keep-snapshots-until` keeps them longer (0.3.0, for upgrades). What the kept snapshots use is read in full first: if a manifest list or manifest of one is missing, expiry stops with an error naming it and deletes nothing; one only expired snapshots used that is already gone is skipped. In the engine it also runs after an earlier step failed, for example because a table's [key can't be told](0004-table-contract.md#key-columns-another-program-renamed) (unreleased) | Built |
 | Expired files | Files only expired snapshots used are deleted `timelake.expired-file-retention` (1 h, or `off`) after the last of those snapshots stopped being the current one; see below | Built (unreleased) |
 | Orphan cleanup | Deletes files no snapshot references (#50) | Planned |
 | Manifest rewrite | Clusters manifests by time so planning stays fast as tables grow | Planned |
@@ -159,3 +159,4 @@ process did that deleted those of the new table, and with 0 to 20 commits all of
 - 2026-12-23: files of expired snapshots wait for `expired-file-retention` (#13). Deletion is checked against the
   newest version (#256). Old metadata files are deleted only while the table is there, and only its own (#293).
 - 2026-12-24: a metadata file that can't be read or deleted keeps those above it (#313).
+- 2026-12-24: the engine expires snapshots also when an earlier step fails (#295).
