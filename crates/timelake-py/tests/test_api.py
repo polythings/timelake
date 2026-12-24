@@ -151,6 +151,30 @@ def test_refresh_sees_other_writers(lake: timelake.Lake, table: timelake.Table) 
     assert table.version == other.version
 
 
+@pytest.mark.parametrize("appends", [0, 3, 8])
+def test_refresh_follows_a_recreated_table(lake: timelake.Lake, table: timelake.Table, appends: int) -> None:
+    """A handle doesn't write into a table created in the place of its own until it is refreshed.
+
+    The new table has fewer versions than the handle's, as many, or more.
+    """
+    for minute in range(3):
+        table.append(readings(START + dt.timedelta(minutes=minute), minutes=1, devices=1))
+    other = timelake.Lake(lake.location)
+    other.drop_table(table.name)
+    new = other.create_table(table.name, SCHEMA, time_column="time", series_key=["device"])
+    for minute in range(appends):
+        new.append(readings(START + dt.timedelta(hours=1, minutes=minute), minutes=1, devices=1))
+
+    with pytest.raises(timelake.ConflictError, match="dropped and created again"):
+        table.append(readings(minutes=1, devices=1))
+    table.refresh()
+    assert table.version == new.version
+    table.append(readings(START + dt.timedelta(hours=2), minutes=1, devices=1))
+    new.refresh()
+    assert new.version == table.version
+    assert lake.sql("SELECT count(*) AS n FROM iot.readings").to_pylist() == [{"n": appends + 1}]
+
+
 def test_sql_resolves_unqualified_names_in_namespace(lake: timelake.Lake, table: timelake.Table) -> None:
     table.append(readings())
     assert lake.sql("SELECT count(*) AS n FROM readings", namespace="iot").to_pylist() == [{"n": 300}]
@@ -356,6 +380,19 @@ def test_rollups_from_sql(lake: timelake.Lake, table: timelake.Table) -> None:
     assert (report["rollups_refreshed"], report["rollup_rows"]) == (1, 2)
     assert lake.sql("DROP MATERIALIZED ROLLUP iot.hourly").num_rows == 1
     assert lake.tables() == ["iot.readings"]
+
+
+def test_sql_with_stats(table: timelake.Table) -> None:
+    table.append(readings())
+    lake = timelake.Lake(table.location.rsplit("/iot/", 1)[0])
+    query = "SELECT sum(value) AS s FROM iot.readings"
+    result, stats = lake.sql_with_stats(query)
+    assert result.to_pylist() == lake.sql(query).to_pylist()
+    counts = ("files", "files_pruned", "files_opened", "row_groups_read")
+    assert [stats["scan"][count] for count in counts] == [1, 0, 1, 1]
+    assert stats["scan"]["bytes_read"] > 0
+    assert stats["block_cache"] is None, "off on local disk"
+    assert set(stats["requests"].values()) == set(lake.request_stats().values()) == {0}, "local files need none"
 
 
 def test_cache_stats(tmp_path: Path, table: timelake.Table) -> None:

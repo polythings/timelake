@@ -13,7 +13,7 @@ use pyo3::exceptions::{PyFileExistsError, PyKeyError, PyRuntimeError, PyValueErr
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyMapping};
 use timelake::arrow::array::{RecordBatch, RecordBatchIterator, RecordBatchReader};
-use timelake::arrow::datatypes::Schema;
+use timelake::arrow::datatypes::{Schema, SchemaRef};
 use timelake::arrow::error::ArrowError;
 use timelake::datafusion::prelude::{DataFrame, SessionConfig};
 use timelake::{AppendOptions, Chunk, Error, MaintainSteps, Session, TableOptions, UpgradeOptions};
@@ -97,6 +97,10 @@ fn collect(py: Python<'_>, query: impl Future<Output = timelake::Result<DataFram
         let schema = Arc::new(df.schema().as_arrow().clone());
         Ok((schema, df.collect().await?))
     })?;
+    into_table(py, schema, batches)
+}
+
+fn into_table(py: Python<'_>, schema: SchemaRef, batches: Vec<RecordBatch>) -> PyResult<Py<PyAny>> {
     let reader: Box<dyn RecordBatchReader + Send> =
         Box::new(RecordBatchIterator::new(batches.into_iter().map(Ok), schema));
     Ok(reader.into_pyarrow(py)?.call_method0("read_all")?.unbind())
@@ -213,6 +217,25 @@ impl Lake {
         collect(py, async move { session.sql(&query).await })
     }
 
+    /// Runs SQL like `sql`, and returns the pyarrow Table with what the query read.
+    #[pyo3(signature = (query, namespace="default"))]
+    fn sql_with_stats<'py>(
+        &self,
+        py: Python<'py>,
+        query: String,
+        namespace: &str,
+    ) -> PyResult<(Py<PyAny>, Bound<'py, PyAny>)> {
+        let session = self.session(namespace);
+        let result = run(py, async move { session.sql_with_stats(&query).await })?;
+        let table = into_table(py, result.schema, result.batches)?;
+        Ok((table, pythonize::pythonize(py, &result.stats)?))
+    }
+
+    /// The requests sent to the object store since the lake was opened, by kind.
+    fn request_stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        Ok(pythonize::pythonize(py, &self.inner.storage().request_stats())?)
+    }
+
     /// What the block cache did since the lake was opened, or None with the cache off.
     fn cache_stats(&self) -> Option<CacheSummary> {
         self.inner.storage().cache_stats().map(|s| CacheSummary {
@@ -252,11 +275,20 @@ impl Table {
         lock(&self.inner).clone()
     }
 
-    /// Advances the handle to `table`, unless it is already on a newer version: calls on one
-    /// handle from several threads can finish in any order.
+    /// Advances the handle to `table`, a version the handle's table committed.
     fn set(&self, table: timelake::Table) {
+        self.advance(&table.clone(), table);
+    }
+
+    /// Advances the handle to `table`, which a call that began on `from` got. Calls on one handle
+    /// from several threads can finish in any order, so a handle on a newer version stays there.
+    /// So does one that went on to another table, created in the place of a dropped one: versions
+    /// of the two don't compare.
+    fn advance(&self, from: &timelake::Table, table: timelake::Table) {
+        let same = |a: &timelake::Table, b: &timelake::Table| a.metadata().uuid() == b.metadata().uuid();
         let mut inner = lock(&self.inner);
-        if inner.version() <= table.version() {
+        let ahead = if same(&inner, &table) { inner.version() <= table.version() } else { same(&inner, from) };
+        if ahead {
             *inner = table;
         }
     }
@@ -379,11 +411,13 @@ impl Table {
         Ok(())
     }
 
-    /// Reloads the latest committed version.
+    /// Reloads the latest committed version; of the new table, if this one was dropped and created
+    /// again.
     fn refresh(&self, py: Python<'_>) -> PyResult<()> {
-        let table = self.get();
+        let from = self.get();
+        let table = from.clone();
         let table = run(py, async move { table.refresh().await })?;
-        self.set(table);
+        self.advance(&from, table);
         Ok(())
     }
 

@@ -13,7 +13,9 @@ timebench lives here for now and may move to its own repository: only its Timela
 | **`timebench`**: a workload streamed into each system, then its queries before and after each system's maintenance | `uv run timebench run …` | `results/runs/` (the history), `timebench report` |
 | **Weekly regression run** on a fixed AWS instance | `.github/workflows/bench-weekly.yml` → `infra/weekly.sh` | `results/runs/` |
 | **A stream of small reads** on the tables of a run | `uv run timebench reads …` | `results/reads/` |
+| **Many writers** on one table, every row checked | `uv run timebench writers …` | `results/writers/` |
 | **Phase 0 engine comparison**: DuckDB, DataFusion, Polars, Iceberg and Vortex over static files | `run.py` | [`results/BASELINE.md`](results/BASELINE.md), [`OBJECT_STORAGE.md`](results/OBJECT_STORAGE.md), [`VORTEX.md`](results/VORTEX.md) |
+| **Orders of events around a commit**: a check, not a benchmark | `uv run timebench orders` | printed; [below](#orders-of-events-around-a-commit) |
 | **Any S3-compatible store**, small and without the proxy (free tiers) | `v0/small.py` | [`results/PERFORMANCE.md`](results/PERFORMANCE.md) |
 
 ## Setup
@@ -149,9 +151,10 @@ run in a new process each (`fresh`), as in a function that starts for every requ
 reader, but not asking the catalog for an Iceberg table's current metadata file. A service would answer that; here it is
 PyIceberg, whose imports take longer than the read. Timelake finds its current version in the store, and that counts, in
 times and requests. So the comparison favours Iceberg by one lookup per reader opened.
-Each kind of read gets p50, p90,
-and p99, and on S3 the requests and bytes per read and the share of reads that needed no request. For Timelake, the
-last column says how many of the blocks its cache was asked for came from memory, from disk, and from the store.
+
+Each kind of read gets p50, p90, and p99, and on S3 the requests and bytes per read and the share of reads that needed no
+request. For Timelake, the last column says how many of the blocks its cache was asked for came from memory, from disk,
+and from the store.
 
 Every system's tables must be in the same state: after its maintenance, or with `--state ingested` as ingest left them
 (for tables from a run with `--checkpoints ""`). That second state says more about writing than about reading: Timelake
@@ -161,8 +164,53 @@ the tables, their state, and each table's live files and rows.
 The answers of the systems are compared read by read: on IIoT, Iceberg's differ where a gateway sent rows twice, since
 PyIceberg's appends keep both. Results go in `results/reads/`.
 
+## Many writers on one table
+```bash
+uv run timebench writers                                        # 1, 4, 8, and 16 writers on the local disk
+uv run timebench writers --target s3 --ttfb-ms 20               # through the counting proxy (below)
+uv run timebench writers --target aws-s3 --writers 4 --pace 5   # real S3, the proxy in AWS mode (infra/)
+```
+N processes append to one Timelake table at once, as one function per shard of a stream does, each its own series:
+closed loop (`--pace 0`: the next batch as soon as the last committed) or paced (a batch every `--pace` seconds, varied
+by 30%). A fifth of the batches (`--redeliver`) are sent again under the same batch id. An append that gives up
+(`ConflictError`) is sent again, as an event source would. Each case is one line: commits per second, p50, p95, and
+maximum latency of a batch (its retries included), commit attempts, appends that gave up, redelivered batches that
+weren't recognized, rows compaction read for each row appended, and on S3 the requests by kind and bytes uploaded.
+
+One more case has two writers, of which one waits after its first batch until the other has committed 150 times
+(`--idle`; 0 leaves the case out). By then, maintenance has deleted the metadata files of the version the first one
+holds. Timelake 0.7 and older lose what it appends from there on
+([#256](https://github.com/polythings/timelake/issues/256)).
+
+After each case, a new lake reads every row, which is compared with what was sent. A case is `ok` only if each row is
+there exactly once with its value (`missing_by_writer` says whose aren't), no two appends report the same table version,
+and a lake opened before the case sees the same rows. The command fails otherwise.
+
 `TIMEBENCH_PROXY`, `TIMEBENCH_PROXY_ADMIN`, and `TIMEBENCH_S3_SETUP` (the store itself) give other addresses than
 `localhost:59100`, `localhost:59101`, and `localhost:59000`, so that runs can share a machine.
+
+## Orders of events around a commit
+```bash
+uv run timebench orders                               # all of them: before a release (scripts/release.py runs it)
+uv run timebench orders --quick                       # the set in bench/tests, with tables that expire metadata sooner
+uv run timebench orders behind fresh/lose             # some groups; --list says what they are
+uv run timebench orders --issue 277                   # the orders that show an open bug: they fail until it is fixed
+uv run timebench orders --engine DIR --others OLD     # another build of the Python package, beside an older release
+```
+Nothing here is timed: the command checks that no row whose append reported success is missing or there twice, whatever
+happens around the append. The table is on an S3 server in memory (`timebench/s3_memory.py`), which holds a writer back at
+one of its requests while something else happens: other processes commit, enough of them for the metadata file of the
+writer's version to be deleted, the writer ends, an answer is lost, or the table is dropped and created again. One order
+after the other does that at the writer's first request, its second, and so on. In the end others commit, and a new
+process reads the table. A few groups are about what a dropped table's writer has left beside the new one. Every process is a real one with the Python package (`timebench/orders_process.py`).
+
+An order fails when it isn't in the situation it is about, for example when the metadata file that others should have
+deleted is still there: it would say nothing about that situation.
+
+The output lists each order with its outcome. A batch sent again after its snapshot has expired is written twice, a known
+limit ([#48](https://github.com/polythings/timelake/issues/48)): it is named, and doesn't count as wrong. The same goes for
+the open bugs in `BUGS` (`timebench/orders.py`), each with its issue. A change that fixes one takes its entry out: the
+test of the quick set fails when an entry no longer shows.
 
 ## Local S3 (RustFS + 20 ms per request)
 On macOS, run RustFS natively (the `rustfs-macos-aarch64` build from its GitHub releases): behind Docker Desktop's
