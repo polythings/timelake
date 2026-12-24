@@ -36,14 +36,14 @@ fn load() -> (TableMeta, Vec<DataFile>) {
 
 /// Runs a query over the planned files the way the client does: footer, plan, ranges, decode.
 fn query(spec: Value) -> (usize, Value) {
-    let (_, files) = load();
+    let (meta, files) = load();
     let spec: QuerySpec = serde_json::from_value(spec).unwrap();
     let planned = plan_files(&files, &spec);
     let mut collector = Collector::new(spec.clone()).unwrap();
     for f in &planned {
         let bytes = fetch(&f.path);
-        let mut reader = FileReader::new(f.size, &bytes).unwrap();
-        for r in reader.plan(&spec) {
+        let mut reader = FileReader::new(&meta, &f.path, f.size, &bytes).unwrap();
+        for r in reader.plan(&spec).unwrap() {
             let range = usize::try_from(r.start).unwrap()..usize::try_from(r.end).unwrap();
             reader.add_range(r.start, bytes[range].to_vec());
         }
@@ -123,8 +123,8 @@ fn scans_for_the_latest_rows_like_the_index() {
     let bytes = fetch(meta.last_value_index.as_deref().unwrap());
     let spec: QuerySpec =
         serde_json::from_value(json!({ "timeColumn": "time", "columns": ["tags_id", "velocity"] })).unwrap();
-    let mut reader = FileReader::new(bytes.len() as u64, &bytes).unwrap();
-    reader.plan(&spec);
+    let mut reader = FileReader::new(&meta, "index", bytes.len() as u64, &bytes).unwrap();
+    reader.plan(&spec).unwrap();
     reader.add_range(0, bytes);
     let mut collector = Collector::new(spec).unwrap();
     collector.push(&reader).unwrap();
@@ -153,7 +153,7 @@ fn head_matches_the_metadata() {
 
     // Reading a file from its footer in the head gives what reading its tail gives.
     let read = |mut reader: FileReader, bytes: &[u8]| {
-        for r in reader.plan(&spec) {
+        for r in reader.plan(&spec).unwrap() {
             let range = usize::try_from(r.start).unwrap()..usize::try_from(r.end).unwrap();
             reader.add_range(r.start, bytes[range].to_vec());
         }
@@ -164,7 +164,7 @@ fn head_matches_the_metadata() {
     for f in &files {
         let bytes = fetch(&f.path);
         let footer = head.footers.get(&f.path).unwrap();
-        let from_footer = FileReader::from_footer(f.size, footer).unwrap();
-        assert_eq!(read(from_footer, &bytes), read(FileReader::new(f.size, &bytes).unwrap(), &bytes));
+        let from_footer = FileReader::from_footer(&head.meta, &f.path, f.size, footer).unwrap();
+        assert_eq!(read(from_footer, &bytes), read(FileReader::new(&meta, &f.path, f.size, &bytes).unwrap(), &bytes));
     }
 }

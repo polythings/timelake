@@ -112,8 +112,11 @@ impl<'a> HeadBuilder<'a> {
         })
     }
 
-    /// Adds the last-value index if it fits the budget; whether it did.
+    /// Adds the last-value index if it fits the budget and the codec keeps its values; whether it did.
     pub fn last_values(&mut self, index: &RecordBatch) -> Result<bool> {
+        if !self.codec.keeps(index)? {
+            return Ok(false);
+        }
         self.doc.sections.insert(LAST_VALUES.into(), index.clone());
         let with_index = encode(self.version, self.codec, &self.doc)?;
         let cost = with_index.len().saturating_sub(self.bytes.len()) as u64;
@@ -358,6 +361,8 @@ fn column<'a, T: Array + 'static>(batch: &'a RecordBatch, name: &str) -> Result<
 mod tests {
     use std::collections::BTreeMap;
 
+    use arrow_array::Float64Array;
+
     use super::*;
     use crate::head::{JsonCodec, built_in};
 
@@ -399,6 +404,18 @@ mod tests {
             assert_eq!(read.files, files);
             assert_eq!(read.last_values, Some(index.clone()));
             assert_eq!(read.footers, [("a".to_string(), b"footer".to_vec())]);
+        }
+    }
+
+    /// JSON has no NaN. A head without the index is right: readers take it from its file.
+    #[test]
+    fn an_index_that_the_codec_would_change_stays_out() {
+        let values = Float64Array::from(vec![1.0, f64::NAN]);
+        let index = RecordBatch::try_from_iter([("v", Arc::new(values) as ArrayRef)]).unwrap();
+        for (codec, expected) in [(built_in("arrow").unwrap(), Some(&index)), (&JsonCodec, None)] {
+            let mut head = HeadBuilder::new(5, codec, "{}".into(), &[], 1 << 20).unwrap();
+            assert_eq!(head.last_values(&index).unwrap(), expected.is_some());
+            assert_eq!(Contents::decode(&head.finish().unwrap(), built_in).unwrap().last_values.as_ref(), expected);
         }
     }
 

@@ -127,6 +127,7 @@ export interface TableInfo {
   retention: string | null
   properties: Record<string, string>
   currentSnapshot: SnapshotInfo | null
+  /** The object with the newest row of each series, if the table has one that can be relied on. */
   lastValueIndex: string | null
   snapshotCount: number
   /** Newest first, at most 50. */
@@ -251,10 +252,10 @@ class Requests {
 }
 
 /** Runs a query over one Parquet file held in memory (the last-value index). */
-function queryWholeFile(bytes: Uint8Array, spec: object): unknown[] {
+function queryWholeFile(table: WasmTable, path: string, bytes: Uint8Array, spec: object): unknown[] {
   const query = new Query(spec)
   try {
-    const file = new ParquetFile(bytes.length, bytes)
+    const file = table.openFile(path, bytes.length, bytes) as ParquetFile
     try {
       file.plan(spec)
       file.addRange(0, bytes)
@@ -615,7 +616,7 @@ export class TableHandle<T = Row> {
             let tail = await requests.bytes(path, [Math.max(0, size - prefetch), size])
             const footer = ParquetFile.footerLength(tail)
             if (footer > tail.length) tail = await requests.bytes(path, [size - footer, size])
-            file = new ParquetFile(size, tail)
+            file = wasm.openFile(path, size, tail) as ParquetFile
           }
           opened[i] = file
           const ranges = file.plan(spec) as [number, number][]
@@ -672,7 +673,7 @@ export class TableHandle<T = Row> {
       // The index came with the head, or it is one small file.
       const inline = wasm.queryLastValues(spec)
       if (inline !== undefined) return JSON.parse(inline) as unknown[]
-      return queryWholeFile(await requests.bytes(index), spec)
+      return queryWholeFile(wasm, index, await requests.bytes(index), spec)
     })
     return this.validate(rows, opts.columns)
   }
@@ -737,6 +738,8 @@ function zodType(icebergType: string): string {
       return "z.number()"
     case "boolean":
       return "z.boolean()"
+    case "nested":
+      return "z.unknown()"
     default:
       return "z.string()"
   }

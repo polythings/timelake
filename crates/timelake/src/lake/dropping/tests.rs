@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::Bytes;
 use timelake_format::commit::Dropped;
@@ -416,6 +417,77 @@ async fn versions_are_deleted_from_the_oldest_on() {
     lake.drop_table("iot.r").await.unwrap();
     let deleted: Vec<_> = store.deleted().iter().filter_map(|path| metadata_version(path)).collect();
     assert_eq!(deleted, (1..=12).collect::<Vec<_>>());
+}
+
+/// Ten versions are deleted side by side, and one of them can't be. The others of its group go, and none of the next
+/// group. The table is dropped all the same, and dropping it again deletes the rest.
+#[tokio::test]
+async fn one_of_the_versions_deleted_side_by_side_stays() {
+    let (lake, store) = faulty_lake();
+    let old = table_with(&lake, opts(), 0..11).await;
+    let open = reopen(&store).table("iot.r").await.unwrap();
+    crate::flush().await;
+    store.fail(Op::Delete, "/v5.metadata.json");
+    let dropped = lake.drop_table("iot.r").await;
+    assert!(dropped.is_err(), "{dropped:?}");
+    assert_eq!(versions(&store).await, [5, 11, 12, 13]);
+    nothing_there(&store).await;
+    assert!(matches!(open.refresh().await, Err(Error::NotFound(_))));
+    assert!(matches!(append(&old, 50).await, Err(Error::NotFound(_))));
+
+    // Nothing of the old table is in the next one's way, and nothing of it comes back with that.
+    let between = store.fork();
+    let new = table_with(&reopen(&between), opts(), 200..202).await;
+    assert_eq!(new.version(), 16);
+    crate::flush().await;
+    there(&between, &new, "beside the version that is left").await;
+    assert_eq!(devices(&between).await, rows(200..202));
+
+    store.heal();
+    reopen(&store).drop_table("iot.r").await.unwrap();
+    assert_eq!(files(&store).await, ["metadata/v13.metadata.json", "metadata/version-hint.text"]);
+}
+
+/// The request for one of ten versions hangs, while the other nine are deleted. The next group waits for it. A process
+/// that has the version before the gap open can't commit on it, and the next table, created meanwhile, keeps all it has.
+#[tokio::test]
+async fn one_of_the_versions_deleted_side_by_side_hangs() {
+    let (lake, store) = faulty_lake();
+    let mut table = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+    let mut open = None;
+    for i in 0..11 {
+        table = append(&table, i).await.unwrap();
+        if table.version() == 5 {
+            open = Some(reopen(&store).table("iot.r").await.unwrap());
+        }
+    }
+    crate::flush().await;
+    let (open, dropping) = (open.unwrap(), reopen(&store));
+    let mut held = store.hold(Op::Delete, "/v5.metadata.json");
+    let (dropped, new) = tokio::join!(dropping.drop_table("iot.r"), async {
+        held.arrived().await;
+        let others = async {
+            while versions(&store).await.len() > 4 {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(60), others).await.expect("the others are deleted");
+        assert_eq!(versions(&store).await, [5, 11, 12, 13]);
+        nothing_there(&store).await;
+        // Version 5 is there, and 6 isn't: it looks like the newest one from here.
+        assert_eq!(open.refresh().await.unwrap().version(), 5);
+        assert!(matches!(append(&open, 50).await, Err(Error::NotFound(_))));
+        assert_eq!(versions(&store).await, [5, 11, 12, 13]);
+        let new = table_with(&reopen(&store), opts(), 200..202).await;
+        crate::flush().await;
+        held.release();
+        new
+    });
+    dropped.unwrap();
+    assert_eq!(new.version(), 16);
+    there(&store, &new, "created while the drop hung").await;
+    assert_eq!(devices(&store).await, rows(200..202));
+    assert!(matches!(append(&open, 51).await, Err(Error::Conflict(_) | Error::NotFound(_))));
 }
 
 /// A create that began before there was a table puts version 1 after it was created by another process,

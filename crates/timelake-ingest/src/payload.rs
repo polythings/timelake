@@ -3,6 +3,8 @@
 use bytes::Bytes;
 use timelake::arrow::array::RecordBatch;
 
+use crate::memory::{compact, compacted};
+
 /// Records as they arrived.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
@@ -18,18 +20,23 @@ pub enum Payload {
 }
 
 impl Payload {
-    /// Bytes the payload holds in memory.
+    /// Bytes the records take in memory while they wait: the body, or what Arrow batches hold. A few
+    /// rows of a large batch would hold all of it, so they are copied once they are accepted, and
+    /// take what the copy does.
     pub fn size(&self) -> usize {
         match self {
             Self::Json(b) | Self::Ndjson(b) | Self::ArrowIpc(b) => b.len(),
-            Self::Arrow(batches) => memory_size(batches),
+            Self::Arrow(batches) => compacted(batches),
         }
     }
-}
 
-/// Bytes `batches` hold in memory.
-pub(crate) fn memory_size(batches: &[RecordBatch]) -> usize {
-    batches.iter().map(RecordBatch::get_array_memory_size).sum()
+    /// The payload in the memory that its [size](Self::size) says.
+    pub(crate) fn compact(self) -> Self {
+        match self {
+            Self::Arrow(batches) => Self::Arrow(compact(batches)),
+            text => text,
+        }
+    }
 }
 
 /// Records sent together: they are committed and acknowledged together.
@@ -46,8 +53,10 @@ impl Batch {
         Self { payload, id: None }
     }
 
-    /// Names the batch, so that sending it again writes nothing if it was committed. The same id
-    /// must always mean the same records.
+    /// Names the batch, so that sending it again writes nothing if it was committed. An id has 1 to
+    /// 256 bytes, and is the input's own: another input can use the same one for another batch.
+    /// Whatever is in the batch, only its id is compared, so the same one must always mean the same
+    /// records.
     #[must_use]
     pub fn with_id(mut self, id: impl Into<String>) -> Self {
         self.id = Some(id.into());

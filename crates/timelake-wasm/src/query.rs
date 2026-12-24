@@ -126,6 +126,7 @@ mod tests {
 
     use super::*;
     use crate::counting::thread::peak_of;
+    use crate::meta::TableMeta;
 
     /// Rows of `(time, value)`, with times in UTC microseconds.
     fn batch(rows: impl IntoIterator<Item = (i64, f64)>) -> RecordBatch {
@@ -172,8 +173,13 @@ mod tests {
             writer.write(&batch((start..rows.min(start + (1 << 16))).map(|t| (t, t as f64)))).unwrap();
         }
         writer.close().unwrap();
-        let mut file = FileReader::new(bytes.len() as u64, &bytes).unwrap();
-        file.plan(&spec(true, None, false));
+        let table = r#"{"format-version": 2, "location": "s3://b/t", "schemas": [{"schema-id": 0, "fields": [
+            {"id": 1, "name": "time", "type": "timestamptz", "required": true},
+            {"id": 2, "name": "value", "type": "double", "required": false}]}],
+            "partition-specs": [{"spec-id": 0, "fields": []}]}"#;
+        let mut file =
+            FileReader::new(&TableMeta::parse(table).unwrap(), "f.parquet", bytes.len() as u64, &bytes).unwrap();
+        file.plan(&spec(true, None, false)).unwrap();
         file.add_range(0, bytes);
         file
     }
