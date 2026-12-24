@@ -8,6 +8,7 @@ use parquet::file::metadata::{
     ColumnChunkMetaData, PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader, ParquetMetaDataWriter,
     RowGroupMetaData,
 };
+use parquet::file::page_index::column_index::ColumnIndexMetaData;
 
 /// Bytes read from the end of a data file first: holds the whole footer of typical files.
 pub const PREFETCH: u64 = 64 << 10;
@@ -22,27 +23,42 @@ pub fn encode(metadata: &ParquetMetaData) -> Result<Vec<u8>, ParquetError> {
     Ok(buf)
 }
 
-/// `metadata` without the places of page indexes it doesn't hold, if it names any. The reader drops all offset indexes
-/// of a file that has them for only some columns, but still says where they were, which is outside an encoded footer.
+/// `metadata` without the places of page indexes it doesn't hold, if it names any: they are places in the data file, which
+/// a reader of the encoded footer would look for in the footer. The reader drops all offset indexes of a file that has them
+/// for only some columns, and a scan may have taken a column's index out, but the column chunks still say where they were.
 fn without_lost_indexes(metadata: &ParquetMetaData) -> Result<Option<ParquetMetaData>, ParquetError> {
-    let (no_offsets, no_bounds) = (metadata.offset_index().is_none(), metadata.column_index().is_none());
-    let lost = |c: &ColumnChunkMetaData| {
-        no_offsets && c.offset_index_offset().is_some() || no_bounds && c.column_index_offset().is_some()
+    let lost_offsets = |group: usize, column: usize, chunk: &ColumnChunkMetaData| {
+        let index = metadata.offset_index().and_then(|groups| groups.get(group)?.get(column));
+        chunk.offset_index_offset().is_some() && index.is_none()
     };
-    if !metadata.row_groups().iter().flat_map(RowGroupMetaData::columns).any(lost) {
+    let lost_bounds = |group: usize, column: usize, chunk: &ColumnChunkMetaData| {
+        let index = metadata.column_index().and_then(|groups| groups.get(group)?.get(column));
+        chunk.column_index_offset().is_some() && index.is_none_or(|index| matches!(index, ColumnIndexMetaData::NONE))
+    };
+    let mut lost = vec![];
+    for (g, group) in metadata.row_groups().iter().enumerate() {
+        for (c, chunk) in group.columns().iter().enumerate() {
+            let (offsets, bounds) = (lost_offsets(g, c, chunk), lost_bounds(g, c, chunk));
+            if offsets || bounds {
+                lost.push((g, c, offsets, bounds));
+            }
+        }
+    }
+    if lost.is_empty() {
         return Ok(None);
     }
     let mut builder = metadata.clone().into_builder();
     let mut row_groups = builder.take_row_groups();
-    for column in row_groups.iter_mut().flat_map(RowGroupMetaData::columns_mut) {
-        let mut stripped = column.clone().into_builder();
-        if no_offsets {
+    for (group, column, offsets, bounds) in lost {
+        let chunk = &mut row_groups[group].columns_mut()[column];
+        let mut stripped = chunk.clone().into_builder();
+        if offsets {
             stripped = stripped.set_offset_index_offset(None).set_offset_index_length(None);
         }
-        if no_bounds {
+        if bounds {
             stripped = stripped.set_column_index_offset(None).set_column_index_length(None);
         }
-        *column = stripped.build()?;
+        *chunk = stripped.build()?;
     }
     Ok(Some(builder.set_row_groups(row_groups).build()))
 }
@@ -118,5 +134,33 @@ mod tests {
         assert_eq!(decoded.file_metadata().num_rows(), 3);
         assert!(decoded.offset_index().is_none());
         assert!(decoded.row_group(0).column(0).offset_index_offset().is_none());
+    }
+
+    /// Footers with the column index of some columns only, or of none.
+    #[test]
+    fn a_missing_column_index_is_left_out() {
+        let column = || Arc::new(Int64Array::from(vec![1, 2, 3])) as _;
+        let batch = RecordBatch::try_from_iter([("x", column()), ("y", column()), ("z", column())]).unwrap();
+        let mut file = vec![];
+        let mut w = ArrowWriter::try_new(&mut file, batch.schema(), None).unwrap();
+        w.write(&batch).unwrap();
+        w.close().unwrap();
+        let file = Bytes::from(file);
+        for missing in [vec![1], vec![0, 2], vec![0, 1, 2]] {
+            let reader = ParquetMetaDataReader::new().with_page_index_policy(PageIndexPolicy::Optional);
+            let mut footer = reader.parse_and_finish(&file).unwrap().into_builder();
+            let mut index = footer.take_column_index().unwrap();
+            for &column in &missing {
+                index[0][column] = ColumnIndexMetaData::NONE;
+            }
+            let footer = footer.set_column_index(Some(index)).build();
+            let decoded = decode(&encode(&footer).unwrap().into(), PageIndexPolicy::Optional).unwrap();
+            assert!(decoded.offset_index().is_some(), "{missing:?}");
+            for column in 0..3 {
+                let index = decoded.column_index().map(|groups| &groups[0][column]);
+                let has_index = index.is_some_and(|index| !matches!(index, ColumnIndexMetaData::NONE));
+                assert_eq!(has_index, !missing.contains(&column), "{missing:?}, column {column}");
+            }
+        }
     }
 }

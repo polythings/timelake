@@ -11,10 +11,10 @@ use std::time::Instant;
 use arrow::array::{Array, RecordBatch};
 use bytes::Bytes;
 use iceberg::spec::{DataFile, ManifestFile};
-use parquet::file::metadata::ParquetMetaData;
 use serde::Serialize;
 
 use crate::TableName;
+use crate::footer::DecodedFooter;
 use crate::table::{LiveEntry, Table};
 
 /// The caches of one [`Lake`](crate::Lake).
@@ -68,7 +68,7 @@ pub(crate) enum MetadataFile {
     /// A data file's footer as heads carry it (see `footer.rs`), which takes a fraction of a decoded one's memory.
     EncodedFooter(Bytes),
     /// A data file's footer as scans read it. Kept in place of the encoded one, not beside it.
-    Footer(Arc<ParquetMetaData>),
+    Footer(DecodedFooter),
 }
 
 /// What a manifest list's entry takes besides its path and partition bounds, in bytes.
@@ -87,7 +87,7 @@ impl MetadataFile {
             Self::Manifest(entries) => entries.iter().map(|e| data_file_bytes(&e.data_file)).sum(),
             Self::LastValues(rows) => rows.columns().iter().map(|c| column_bytes(c)).sum(),
             Self::EncodedFooter(bytes) => bytes.len(),
-            Self::Footer(metadata) => metadata.memory_size(),
+            Self::Footer(footer) => footer.weight(),
         };
         bytes as u64
     }
