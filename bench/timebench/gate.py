@@ -12,7 +12,7 @@ import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from timebench import BENCH, meta
+from timebench import BENCH
 from timebench.results import MAINTAINED, read_jsonl
 
 if TYPE_CHECKING:
@@ -112,7 +112,7 @@ def gate(path: Path, *, update: bool) -> None:
     file = baseline_path(header)
     if update:
         file.parent.mkdir(exist_ok=True)
-        about = {"commit": meta.commit(), "params": header["params"], "counts": got}
+        about = {"run": header["id"], "commit": header["commit"], "params": header["params"], "counts": got}
         file.write_text(json.dumps(about, indent=2) + "\n")
         print(f"wrote {file}")
         return

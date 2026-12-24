@@ -257,6 +257,50 @@ async fn averages_merge_from_average_and_count() {
     assert_eq!(answer(&s, sql).await, answer(&unrouted, sql).await);
 }
 
+/// With a float series key, the last-value index and rollups find the series whose key is NaN, of either sign.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_nan_series_key_is_found_in_the_index_and_in_rollups() {
+    let (_dir, lake) = temp_lake();
+    let options = TableOptions { series_key: vec!["value".into()], ..opts() };
+    let mut table = lake.create_table("iot.r", &common::schema(), options).await.unwrap();
+    for (day, keys) in (0..).zip([[1.0, f64::NAN], [5.0, -f64::NAN], [2.0, 3.0]]) {
+        let rows = batch(T0 + day * DAY, 24, HOUR, 2, |device, _| keys[usize::try_from(device).unwrap()]);
+        table = table.append(&[rows], AppendOptions::default()).await.unwrap().0;
+    }
+    assert!(table.last_value_index().is_some());
+    let s = Session::new(lake);
+    rows(
+        &s,
+        "CREATE MATERIALIZED ROLLUP iot.r_1h AS SELECT value, time_bucket(INTERVAL '1 hour', time) AS bucket,
+         count(*) AS n FROM iot.r GROUP BY value, bucket WITH (refresh_interval = 'off')",
+    )
+    .await;
+    let nan = "'NaN'::double";
+    let filters = [
+        (format!("value = {nan}"), 1),
+        (format!("value IN (2, {nan})"), 2),
+        ("value > 3".into(), 2),
+        ("value < 2".into(), 2),
+        ("value >= 1".into(), 5),
+        ("isnan(value)".into(), 2),
+    ];
+    for (filter, series) in filters {
+        let latest = format!(
+            "SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY value ORDER BY time DESC) AS n FROM iot.r)
+             WHERE n = 1 AND {filter}"
+        );
+        let daily = format!(
+            "SELECT value, time_bucket(INTERVAL '1 day', time) AS day, count(*) AS n FROM iot.r WHERE {filter}
+             GROUP BY 1, 2"
+        );
+        assert!(reads_rollup(&s, &daily).await, "{daily}");
+        for sql in [latest, daily] {
+            let found: usize = rows(&s, &sql).await.iter().map(RecordBatch::num_rows).sum();
+            assert_eq!(found, series, "{sql}");
+        }
+    }
+}
+
 /// A daily rollup next to an hourly one is computed from the hourly rollup where that is up to
 /// date, and holds what computing it from the raw rows gives: at creation and after a refresh.
 #[tokio::test(flavor = "multi_thread")]

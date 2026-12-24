@@ -123,6 +123,8 @@ jobs:
           go-version-file: bench/tools/s3proxy/go.mod
       - run: rustup toolchain install   # from rust-toolchain.toml
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true # a count that differs isn't a reason to compile everything again
       - run: cargo build -p timelake-cli
       - run: uv sync --locked
       - name: The counting proxy

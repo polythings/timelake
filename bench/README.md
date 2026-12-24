@@ -183,7 +183,7 @@ happens around the append. The table is on an S3 server in memory (`timebench/s3
 one of its requests while something else happens: other processes commit, enough of them for the metadata file of the
 writer's version to be deleted, the writer ends, an answer is lost, or the table is dropped and created again. One order
 after the other does that at the writer's first request, its second, and so on. In the end others commit, and a new
-process reads the table. Every process is a real one with the Python package (`timebench/orders_process.py`).
+process reads the table. A few groups are about what a dropped table's writer has left beside the new one. Every process is a real one with the Python package (`timebench/orders_process.py`).
 
 An order fails when it isn't in the situation it is about, for example when the metadata file that others should have
 deleted is still there: it would say nothing about that situation.
