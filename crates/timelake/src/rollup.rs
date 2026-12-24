@@ -957,7 +957,7 @@ async fn dropped_unrecorded(raw: &Table) -> Result<Dropped> {
         }
     }
     let shown = drop_ended(&dropped);
-    if let Some(rows) = Rows::of(raw, &files)? {
+    if let Some(rows) = Rows::of(raw, &files) {
         for (rollup, def, after) in &current {
             dropped.extend(rows.dropped((rollup, def), *after, shown).await?);
         }
@@ -1099,8 +1099,8 @@ mod tests {
 
     use super::*;
     use crate::testing::{
-        Cut, FaultyStore, Op, answer, append_without_index, batch, change_metadata, faulty_lake, no_maintenance, opts,
-        reopen, schema,
+        Cut, FaultyStore, Op, answer, append_by_sort_order, append_without_index, batch, change_metadata, faulty_lake,
+        no_maintenance, opts, reopen, schema,
     };
     use crate::{MaintainOptions, MaintainReport, Session, TableOptions, UpgradeOptions, UpgradeStep};
 
@@ -1834,21 +1834,29 @@ mod tests {
     /// a day that has copies isn't short of rows. Either can only be told by reading the day.
     #[tokio::test]
     async fn copies_of_readings_count_once_in_the_look_for_dropped_days() {
-        // Day 13 was dropped, and a late reading for it came four times.
-        let store = before_retention(&WIDTHS[..2], "12d", &[13, 12, 11, 0], &[0]).await;
-        assert_eq!(maintain(&store).await.unwrap().partitions_dropped, 1);
-        without_record(&store).await;
-        let want = stored(&store, "r_day").await;
-        let mut t = reopen(&store).table("iot.r").await.unwrap();
-        t = t.set_properties(&[("retention", None)]).await.unwrap();
-        for _ in 0..4 {
-            t = t.append(&[days(&[13], 7, &[1])], no_maintenance()).await.unwrap().0;
+        // Day 13 was dropped, and a late reading for it came four times: in four appends, or in one file of another
+        // engine that names the table's sort order.
+        for in_one_file in [false, true] {
+            let case = format!("a late reading sent four times, in one file: {in_one_file}");
+            let store = before_retention(&WIDTHS[..2], "12d", &[13, 12, 11, 0], &[0]).await;
+            assert_eq!(maintain(&store).await.unwrap().partitions_dropped, 1);
+            without_record(&store).await;
+            let want = stored(&store, "r_day").await;
+            let mut t = reopen(&store).table("iot.r").await.unwrap();
+            t = t.set_properties(&[("retention", None)]).await.unwrap();
+            if in_one_file {
+                append_by_sort_order(&t, Some(day_number(13)), days(&[13; 4], 7, &[1])).await;
+            } else {
+                for _ in 0..4 {
+                    t = t.append(&[days(&[13], 7, &[1])], no_maintenance()).await.unwrap().0;
+                }
+            }
+            crate::flush().await;
+            let day = vec![crate::Chunk::Day.label(day_number(13))];
+            assert_eq!(maintain(&store).await.unwrap().partitions_taken_for_dropped, day, "{case}");
+            assert_eq!(stored(&store, "r_day").await, want, "{case}");
+            check_answers(&store, &case).await;
         }
-        crate::flush().await;
-        let day = vec![crate::Chunk::Day.label(day_number(13))];
-        assert_eq!(maintain(&store).await.unwrap().partitions_taken_for_dropped, day);
-        assert_eq!(stored(&store, "r_day").await, want);
-        check_answers(&store, "a late reading sent four times").await;
 
         // Nothing was dropped. One of the two readings of day 13 came again, with a new one.
         let store = before_retention(&WIDTHS[..2], "3650d", &[13, 12, 0], &[0]).await;

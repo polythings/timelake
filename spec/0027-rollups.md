@@ -142,7 +142,7 @@ one recomputes the same buckets.
     - **The counts.** For the partitions that this leaves, the first look reads each rollup once. If it counts more rows
       than the partition has, that one was dropped. For buckets wider than a partition, it compares the rows of the whole
       bucket. Without a `count` in the rollup, each of its rows stands for one. Copies of a reading count once in a
-      rollup: where files can have some, and that makes the difference, the look reads the partition's times, too.
+      rollup: where files can have some, by their bounds and footers, and that makes the difference, the look reads the partition's times, too.
   - If the first of these partitions has all its rows, and no missing one shows a drop, there was none: retention drops
     the oldest first. Else, the drop reached to the newest with fewer rows than the rollup counts, those without any row
     included. A table has its record after that, so none pays twice.

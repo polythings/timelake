@@ -23,6 +23,7 @@ use super::session::Session;
 use super::signal::{Method, Output, udaf};
 use super::time;
 use crate::error::{Error, Result};
+use crate::footer;
 use crate::lake::Lake;
 use crate::ranges::{FAR, Ranges, complement};
 use crate::rollup::{Aggregate, Definition, RollupFunction};
@@ -278,19 +279,27 @@ pub(crate) async fn readings_in(table: &Table, range: Range<i64>) -> Result<u64>
     Ok(readings)
 }
 
-/// For each of `files`, data files of `table`, how many of its rows are sure to be readings that no other one has. Of
-/// files that can hold copies of the same readings, that is all of the largest, and none of the others. A file that
-/// isn't in the order of the key can have copies in itself.
-pub(crate) fn sure_readings(table: &Table, files: &[LiveEntry]) -> Result<Vec<u64>> {
+/// How many readings `files`, data files of `table`, have for sure. Of files that can hold copies of the same readings,
+/// that is as many as the largest has. A file that can hold copies in itself, as its footer shows, has one for sure.
+pub(crate) async fn sure_readings(table: &Table, files: &[LiveEntry]) -> Result<u64> {
+    let contract = table.contract();
     let mut rows: Vec<u64> = files.iter().map(|f| f.data_file.record_count()).collect();
-    if !table.contract().dedup {
-        return Ok(rows);
+    if !contract.dedup {
+        return Ok(rows.iter().sum());
     }
-    for (rows, f) in rows.iter_mut().zip(files) {
-        *rows = if table.is_sorted(&f.data_file) { *rows } else { (*rows).min(1) };
+    let footers = files.iter().map(|f| async move {
+        let named = contract.names_key_order(f.data_file.sort_order_id());
+        if named { footer::read(table, f, None).await.map(Some) } else { Ok(None) }
+    });
+    let footers = futures::future::try_join_all(footers).await?;
+    for ((rows, f), footer) in rows.iter_mut().zip(files).zip(footers) {
+        let order = f.data_file.sort_order_id();
+        if !footer.is_some_and(|footer| contract.in_key_order_once(order, footer.metadata())) {
+            *rows = (*rows).min(1);
+        }
     }
     let schema = table.schema();
-    let keys = table.contract().sort_columns().iter().map(|k| schema.index_of(k)).collect::<Result<Vec<_>, _>>()?;
+    let keys = contract.sort_columns().iter().map(|k| schema.index_of(k)).collect::<Result<Vec<_>, _>>()?;
     for group in overlapping_groups(&schema, &keys, files) {
         let most = group.iter().map(|&i| rows[i]).max().unwrap_or(0);
         for &i in &group {
@@ -298,7 +307,7 @@ pub(crate) fn sure_readings(table: &Table, files: &[LiveEntry]) -> Result<Vec<u6
         }
         rows[group[0]] = most;
     }
-    Ok(rows)
+    Ok(rows.iter().sum())
 }
 
 /// Whether `time` is in one of the sorted `ranges`.
