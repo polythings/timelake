@@ -9,6 +9,7 @@ pub mod common;
 
 use std::collections::VecDeque;
 use std::future::Future;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -1455,13 +1456,17 @@ fn restore(from: &std::path::Path, to: &std::path::Path) {
 /// only its answer was lost (an unknown commit among them). What the table uses stays, and later
 /// runs delete everything else. The files of some snapshots are due in that run, those of others
 /// wait. The engine's own test is next to its code.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_shared_expiry_cut_short_anywhere_leaves_nothing_behind() {
-    let cases = [(false, false), (true, false), (false, true), (true, true)];
-    let sweeps = cases.map(|(takes_effect, stays_down)| tokio::spawn(cut_expiry_short(takes_effect, stays_down)));
-    for sweep in sweeps {
-        sweep.await.unwrap();
-    }
+#[test]
+fn a_shared_expiry_cut_short_anywhere_leaves_nothing_behind() {
+    // Each on a thread of its own: compaction's futures aren't `Send`.
+    std::thread::scope(|scope| {
+        for (takes_effect, stays_down) in [(false, false), (true, false), (false, true), (true, true)] {
+            scope.spawn(move || {
+                let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build();
+                runtime.unwrap().block_on(cut_expiry_short(takes_effect, stays_down));
+            });
+        }
+    });
 }
 
 /// Runs an expiry by the shared writer again and again, each time failing the next operation.
@@ -1593,7 +1598,7 @@ async fn a_list_stays_while_the_version_just_published_uses_its_files() {
         assert!(lake.storage().exists(uri).await.unwrap(), "{uri}");
     }
     let mut read = host.faults.read.lock().unwrap().clone();
-    read.retain(|uri| uri.ends_with(".avro"));
+    read.retain(|uri| Path::new(uri).extension().is_some_and(|e| e == "avro"));
     let reads = read.len();
     read.sort_unstable();
     read.dedup();

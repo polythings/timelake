@@ -528,7 +528,7 @@ async fn publish_expiry<H: Host>(host: &H, table: &TableState, run: &mut ExpiryR
     };
     let waiting = ours(&run.manifests.reachable(host, &waiting, Missing::Skip).await? - &kept);
     let due = ours(&(&run.manifests.reachable(host, &due, Missing::Skip).await? - &kept) - &waiting);
-    let unique = || uuid_v4(host).to_string();
+    let unique = || uuid_v4(host);
     for (uri, bytes) in run.lists.add(&table.location, [due, waiting], split.delete_after_ms, now_ms, unique)? {
         host.put(&uri, bytes).await?;
     }
