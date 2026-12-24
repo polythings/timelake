@@ -324,10 +324,10 @@ mod tests {
         // Filter pushdown reads the filter column, then the others.
         let pushdown = [(property::FILTER_PUSHDOWN, "true")];
         assert_eq!(cold_round_trips_with(&pushdown, scan, reopen, async |_| {}).await, 3);
-        // A head that doesn't name its metadata file's `ETag`: the file is read beside the data.
+        // A head that doesn't name its metadata file's `ETag`: the file is read before the data.
         let plain = recreated::without_identity;
         assert_eq!(cold_round_trips_with(&[], None, reopen, plain).await, 2);
-        assert_eq!(cold_round_trips_with(&[], scan, reopen, plain).await, 2);
+        assert_eq!(cold_round_trips_with(&[], scan, reopen, plain).await, 3);
     }
 
     /// A head that is behind (its write failed, and so did the version hint's) is noticed, and

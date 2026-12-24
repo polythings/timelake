@@ -7,7 +7,7 @@ import path from "node:path"
 import { z } from "zod"
 
 import { Lake, readerVersion, zodSource, type AggOp, type Fetch } from "../src/index"
-import { ParquetFile, WasmTable } from "../src/wasm/timelake_wasm.js"
+import { ParquetFile, Table as WasmTable } from "../src/wasm/timelake_wasm.js"
 import { buildFixture, POINTS, SERIES, START, type Fixture } from "./fixture"
 
 let fx: Fixture

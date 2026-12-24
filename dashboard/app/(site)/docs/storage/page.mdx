@@ -87,7 +87,7 @@ So about 7 PUTs, 1 LIST, 2 GETs, and 1 HEAD: at one append per second, about $3.
 | Situation | Requests | Round trips |
 | --- | --- | --- |
 | First query on a table in this process, `timelake_version_lookup=list` (default) | 1 GET (head) + 1 LIST | 1 |
-| The same, with a head that doesn’t name the `ETag` of its metadata file (written by Timelake 0.7.0 or the JavaScript writer), or in a copy of the table | + 1 GET (metadata file) + 1 HEAD | + 1, while the query reads data |
+| The same, with a head that doesn’t name the `ETag` of its metadata file (written by Timelake 0.7.0 or the JavaScript writer), or in a copy of the table | + 1 GET (metadata file) + 1 HEAD | + 1, while the query is planned |
 | The same, until the next commit, where a dropped table left a metadata file above the versions of this one | + 2 GETs; + 4 GETs, 1 HEAD, and 1 LIST if it comes right after the newest version | + 2 to 5 |
 | First query, `timelake_version_lookup=hint`, or plain HTTPS (can’t list) | 2 GETs (head, version hint) + 2 HEADs; 1 GET instead of a HEAD if the head doesn’t name the `ETag` | 2 |
 | Later queries, after `version-check-interval` (1 s) | 2 HEADs (1 HEAD and 1 LIST with `timelake_freshness_check=list`) | 1, while the query is planned |
