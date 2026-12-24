@@ -155,7 +155,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   by that column. With a float series key, two copies of a row whose key is NaN are now recognised when their files' key
   ranges don't overlap (#284).
 - Timelake's writers counted no NaN in tables with a struct, list, or map column, among them the rollups that keep
-  aggregate states. They now do. In files written before, no float column skips anything until they are compacted (#284).
+  aggregate states. They now do. In files that 0.7.0 and older wrote to such tables, no float column skips anything, so
+  filters on one read more: on S3, a filter that had left one of 30 files to read went from 266 to 441 ms the first time,
+  and from 8 to 21 ms after that. This ends for a file when compaction writes it again, which it does with small files,
+  not with those that have reached their size (#284).
 - A query failed on a data file of another engine that has Parquet offset indexes for only some columns, once its footer
   came from the head or from the lake's cache. The indexes the reader drops are left out of the copy.
 - A lake at an Azure URL that names the container before the account
