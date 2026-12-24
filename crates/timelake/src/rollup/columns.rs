@@ -7,9 +7,9 @@
 //! - Their refresh takes the values of the wrong column into the rollup, or none. It loses the ids, which are in the
 //!   summary of the rollup's snapshots for that reason. A rollup without them counts only if no column ever had another
 //!   name.
-//! - Their compaction gives each of two columns that have swapped names the values of the other one in the raw table. (It
-//!   refuses a file with a name that the table doesn't have.) The raw table's snapshots say since when all commits went
-//!   by field ids. If that isn't since the last refresh, the rollup counts only if no column ever shared a name.
+//! - Their compaction gives each of two columns that have swapped names the values of the other one in the raw table.
+//!   (It refuses a file with a name that the table doesn't have.) The raw table's snapshots say since when all commits
+//!   went by field ids. If that isn't since the last refresh, the rollup counts only if no column ever shared a name.
 
 use timelake_format::keys::{ColumnHistory, OtherColumn};
 use timelake_format::rollup::{Aggregate, DefinitionIds, RollupFieldIds};
