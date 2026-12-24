@@ -482,7 +482,7 @@ mod tests {
             o.properties.insert(property::EXPIRED_FILE_RETENTION.into(), retention.into());
             let t = table_with(&lake, o, 0..9).await;
             let mut put = store.hold(Op::Put, "/v11.metadata.json");
-            let (appended, files) = tokio::join!(append(&t, 9), async {
+            let (appended, (files, theirs)) = tokio::join!(append(&t, 9), async {
                 put.arrived().await;
                 let keep = |n| [("min-snapshots", Some(n))];
                 // Enough that the snapshots version 11 keeps are still there.
@@ -492,23 +492,23 @@ mod tests {
                 put.release();
                 listing.arrived().await;
 
-                // On it, compaction finds that the files are no longer the table's. Expiry goes on from the
-                // newest version if it finds files gone, and else can't tell what became of its version.
-                // Neither deletes any of its files.
+                // On it, compaction finds that the files are no longer the table's, and merges those of the newest
+                // version. Expiry goes on from the newest version if it finds files gone, and else can't tell what
+                // became of its version. Neither deletes the file that only version 11 has.
                 let stray = reopen(&store).load_from(t.name(), 11).await.unwrap();
                 assert_eq!((stray.version(), stray.metadata().snapshots().count()), (11, 10));
                 let compact = MaintainOptions { expire: false, ..MaintainOptions::default() };
-                let compacted = stray.maintain(compact).await.map(|_| ());
-                assert!(matches!(compacted, Err(Error::Conflict(_))), "{compacted:?}");
+                let (compacted, report) = stray.maintain_this(compact).await.unwrap();
+                assert!(compacted.version() > theirs.version() && report.files_rewritten > 0, "{report:?}");
                 let only = MaintainOptions { compact: false, retention: false, ..MaintainOptions::default() };
-                match (stray.maintain(only).await, retention) {
+                match (stray.maintain_this(only).await, retention) {
                     (Ok((expired, _)), "off") => assert!(expired.version() >= theirs.version(), "{expired:?}"),
                     (expired, _) => assert!(matches!(expired, Err(Error::CommitUnknown(_))), "{retention}"),
                 }
 
                 expire(&theirs.set_properties(&keep(snapshots_left)).await.unwrap()).await;
                 listing.release();
-                stray.files().await.unwrap()
+                (stray.files().await.unwrap(), theirs.files().await.unwrap())
             });
             // With the snapshots that could tell expired, this outcome is unknown too.
             let expected = match appended {
@@ -519,13 +519,17 @@ mod tests {
                 }
             };
             assert_eq!(devices(&store).await, expected);
-            assert_eq!(files.len(), 10);
-            for file in files.iter() {
-                assert!(
-                    lake.storage().exists(file.data_file.file_path()).await.unwrap(),
-                    "{snapshots_left} left, {retention}"
-                );
+            // Those that both versions have were merged on the newest one, and go when their snapshots do.
+            let path = |f: &crate::table::LiveEntry| f.data_file.file_path().to_string();
+            let (theirs, mut only_there) = (theirs.iter().map(path).collect::<Vec<_>>(), 0);
+            for file in files.iter().map(path) {
+                let merged = theirs.contains(&file);
+                only_there += usize::from(!merged);
+                let there = lake.storage().exists(&file).await.unwrap();
+                let may_go = merged && (snapshots_left, retention) == ("1", "off");
+                assert!(there || may_go, "{snapshots_left} left, {retention}: {file}");
             }
+            assert_eq!((files.len(), only_there), (10, 1));
         }
     }
 
