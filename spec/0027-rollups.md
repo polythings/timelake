@@ -118,16 +118,31 @@ one recomputes the same buckets.
   a retention. Routing sees it in the lists of files, which it has read anyway.
   - The first maintenance that refreshes a rollup, or that is about to drop partitions, writes down what it finds: up to
     where partitions were dropped, or, if each bucket still has its partition, a time before all others. So nothing has to
-    look again. It does so before retention drops anything: after a longer retention was set, the oldest partition can be
-    one from before those that are gone, and its record alone would hide them.
-  - A refresh that meets a late reading before there is a record looks for partitions dropped after it, and records them
-    before it leaves anything out. If the reading is older than the retention, it takes the reading's own partition for
-    dropped as well when it has no older file. It can't do that for newer readings: compaction puts a late reading and
-    older rows into one file, and nothing tells them apart.
-  - So one case is left: a late reading for the last partition that 0.7.0 dropped, or for the bucket that its drop cut,
-    which a refresh takes before there is a record, while the retention has been made longer or removed. It replaces the
-    bucket in the rollup, and for buckets narrower than a partition, queries on the raw table count what the rollup still
-    has of that partition.
+    look again. It does so before retention drops anything, also if the run refreshes no rollup: after a longer retention
+    was set, the oldest partition can be one from before those that are gone, and its record alone would hide them. If a
+    rollup can't be read then, the partitions stay until the next run, and the run ends with an error that says so. The
+    TypeScript writer doesn't look. Its drops begin no record on a table with rollups, and the next engine run finds them.
+  - The record ends where the rollups' rows do, not where the next partition begins: after the partition of the newest
+    bucket that has none, or after that bucket if it is wider. What follows may be an outage, and its readings may still
+    come. A drop ended after the start of each rollup's newest such bucket, and not after the end of one that had all rows,
+    so of the ends the record is the earliest one after the latest start. A bucket that the next partition cuts has rows
+    from after the gap too. It counts if the bucket before it was dropped as well: retention goes from the oldest on.
+  - A refresh that meets a late reading before there is a record looks for partitions dropped after it, in all rollups of
+    the table and before the first of them is refreshed, and records them. If the reading is older than the retention, it
+    takes the reading's own partition for dropped as well when it has no older file. It can't do that for newer readings:
+    compaction puts a late reading and older rows into one file, and nothing tells them apart.
+  - So these cases are left, each until there is a record, while the retention has been made longer or removed. In all but
+    the last, a late reading replaces a bucket in a rollup, and for buckets narrower than a partition, queries on the raw
+    table count what the rollup still has of that partition:
+    - A refresh takes a late reading for the last partition that 0.7.0 dropped, or for the bucket that its drop cut.
+    - One append has a late reading and all rows after the gap, or compaction has merged them into its files. Nothing is
+      older than the late reading then, so the gap doesn't count. A table that was loaded in one append and had a day
+      deleted by another program looks the same, which is why equally old files don't count.
+    - The table only has rollups with buckets wider than a partition, one such bucket had no readings at all, and the drop
+      ended inside the next one.
+    - The other way round, readings stay out of the rollups that could take them: an outage began right after the
+      dropped partitions and reached into the next bucket of a rollup wider than a partition. That bucket counts as cut, so
+      the record ends with the outage.
   - A table gets its record with its first rollup: nothing was dropped that a rollup has. Only until a table with rollups
     from 0.7.0 or older has one are late readings that compaction merged with older rows left out of buckets past the
     retention, and counted in `rows_skipped`.
@@ -135,7 +150,8 @@ one recomputes the same buckets.
     was created. Unless an older partition is still there, that looks the same as one that was dropped. Routing and a
     refresh for a reading older than the retention take it for dropped, but there is no record then, until the first
     drop. Each maintenance that refreshes looks again, which takes one request for each rollup: the time bounds of its
-    files are enough. There is no record either if a file is in no partition, or if a rollup can't be read.
+    files are enough. There is no record either if a file is in no partition, or if a rollup can't be read. One whose
+    definition this release doesn't know can be.
   - A drop by 0.7.0 or older after the record, beside a newer release, isn't noticed. A late reading for that time
     replaces the bucket.
   - For the same reason, compaction leaves partitions past the retention as they are. Merging them would be wasted work

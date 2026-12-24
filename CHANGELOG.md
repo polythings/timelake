@@ -117,9 +117,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   the commit that drops partitions records up to where (`timelake.dropped-before`). Buckets already replaced can't be
   computed again from the raw table. Only `timelake rollback` on the rollup brings them back, while its snapshot from
   before that refresh exists (by default an hour). For partitions that 0.7.0 or earlier dropped, the first maintenance
-  that refreshes a rollup finds out up to where, and records it. It can't if the table only has rollups with buckets
-  wider than a partition, and the drop ended inside a bucket: if the retention was made longer or removed, a late
-  reading still replaces that one.
+  that refreshes a rollup or drops partitions finds out up to where, and records it. It can't always if the table only
+  has rollups with buckets wider than a partition, and the drop ended inside a bucket: if the retention was made longer
+  or removed, a late reading can still replace that one.
 - Rollups: after the retention of a raw table was lengthened or removed, queries on it counted rows it had dropped
   before, from the rollup's history; after that of a rollup was, they missed rows the raw table still has. Queries now
   see from the tables' files which rows are gone, also in tables from earlier releases. One case is left: if 0.7.0 or
@@ -140,6 +140,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   back (`timelake.rolled-back`), so such a rollup isn't used until its next refresh, which computes it again.
 - Settings changed by a process with an older version of the table were checked against that version, and maintenance
   went by its retention. Both now go by the newest version.
+- A lake that had loaded a table was never freed ([#341](https://github.com/polythings/timelake/issues/341)): its cache
+  held the table, and the table held the lake. A process that opened a lake for each query or each event grew by the
+  data each one had read, and kept 2 to 6 connections open for each. Dropping the lake and its tables now frees both. A
+  table still works after the lake it came from is dropped.
 - Queries failed with "not found" if the warehouse's path had a space, a letter such as `ü`, or a character such as `~`,
   `%`, `#`, or `[` in it, as iCloud's folder `com~apple~CloudDocs` has (#322). Writing, `latest()`, and compaction worked.
 - The WebAssembly module in the TypeScript package contained folder names of the machine it was built on, as the places

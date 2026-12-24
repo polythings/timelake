@@ -141,7 +141,8 @@ async fn candidate(
     let rollup_files = rollup.files().await.ok()?;
     let (gone, missing) = differences(raw, files, &rollup, &rollup_files, def.width)?;
     dirty.extend(missing);
-    // Buckets from where retention has dropped nothing are complete in a table (and were when the rollup computed them).
+    // Buckets from where retention has dropped nothing are complete in a table (and were when the rollup computed
+    // them).
     let now = chrono::Utc::now().timestamp_micros();
     let from = raw.contract().complete_from(now).max(rollup.contract().complete_from(now));
     let from = from.map_or(-FAR, |t| ceil(t, def.width));
@@ -150,9 +151,10 @@ async fn candidate(
     Some(Candidate { def, rollup: rollup.without_check(), clean, gone, raw_rows_per_row })
 }
 
-/// Where `raw` and `rollup` don't cover the same time, judged by their files, since an earlier release kept no record of
-/// what retention dropped. The buckets only the rollup can have, whose raw rows are gone, and those for the raw table to
-/// answer: the rollup doesn't have them, or the raw table dropped their first partitions. `None` if it can't be told.
+/// Where `raw` and `rollup` don't cover the same time, judged by their files, since an earlier release kept no record
+/// of what retention dropped. The buckets only the rollup can have, whose raw rows are gone, and those for the raw
+/// table to answer: the rollup doesn't have them, or the raw table dropped their first partitions. `None` if it can't
+/// be told.
 fn differences(
     raw: &Table,
     files: &[LiveEntry],

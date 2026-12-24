@@ -1,9 +1,8 @@
 //! Bringing a table to the current format (`timelake upgrade`) and undoing it (`rollback`).
 //!
-//! Every step is an ordinary commit, so nothing is lost: the previous snapshots stay readable,
-//! and the upgrade first sets `timelake.keep-snapshots-until` so none of them expires for a while
-//! ([`DEFAULT_KEEP_SNAPSHOTS`] unless told otherwise). Within that time, [`Table::rollback`] returns the table to the snapshot it
-//! had before the upgrade.
+//! Every step is an ordinary commit, so nothing is lost: the previous snapshots stay readable, and the upgrade first
+//! sets `timelake.keep-snapshots-until` so none of them expires for a while ([`DEFAULT_KEEP_SNAPSHOTS`] unless told
+//! otherwise). Within that time, [`Table::rollback`] returns the table to the snapshot it had before the upgrade.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
