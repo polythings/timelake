@@ -776,12 +776,12 @@ mod tests {
             let device = i32::try_from(n).unwrap();
             table = append_unsorted(&table, Some(day(n)), rows([first, Some(T0 + n * DAY + HOUR)], device)).await;
         }
-        for (nulls, first) in [("", "|                      | 1 "), ("NULLS LAST", "| 2026-01-04T01:00:00Z | 3 ")] {
+        for (nulls, first) in [("", "||1|"), ("NULLS LAST", "|2026-01-04T01:00:00Z|3|")] {
             for order in [format!("time DESC {nulls}"), format!("time DESC {nulls}, device")] {
                 let sql = format!("SELECT time, device FROM iot.r ORDER BY {order} LIMIT 1");
                 let [on, off] = with_and_without(&table, &[], &sql).await;
                 assert_eq!(on.0, off.0, "{sql}");
-                assert!(on.0.contains(first), "{sql}\n{}", on.0);
+                assert!(on.0.replace(' ', "").contains(first), "{sql}\n{}", on.0);
             }
         }
     }
