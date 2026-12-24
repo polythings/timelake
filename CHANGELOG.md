@@ -124,7 +124,6 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   with the `report`). `timelake maintain` goes on with the other tables, and `timelake upgrade` no longer refreshes
   rollups. A listed name that is no rollup of the table any more is left alone. `DROP MATERIALIZED ROLLUP` now also
   drops a rollup from a newer release that this one can't refresh.
-- Compaction no longer rewrites partitions past the retention.
 - Settings changed by a process with an older version of the table were checked against that version, and maintenance
   went by its retention. Both now go by the newest version.
 - Queries failed with "not found" if the warehouse's path had a space, a letter such as `ü`, or a character such as `~`,
@@ -409,6 +408,7 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 - A retention of a raw table that is too short for one of its rollups is refused, when the rollup is created and when
   the retention or the rollup's refresh interval changes: rows would be dropped before the rollup has them.
+- Compaction no longer rewrites partitions past the retention.
 - `REFRESH MATERIALIZED ROLLUP` returns `rows_skipped`, and maintenance reports `rollup_rows_skipped`: rows a rollup will
   never have, because retention dropped them, or the rest of their bucket, first.
 - The Python wheels no longer contain symbol names, so the installed package is about 55 MB smaller (Linux on arm64: 188 →
