@@ -904,7 +904,7 @@ mod tests {
     use timelake_format::maintain::MAX_FOREIGN_VERSIONS;
     use timelake_format::rows::sort_and_split;
 
-    use crate::testing::commits::drop_without_a_marker;
+    use crate::testing::commits::{devices, drop_without_a_marker, recreate_with};
     use crate::testing::{Cut, FaultyStore, Op, T0, batch, faulty_lake, no_maintenance, opts, reopen, schema};
     use crate::{Lake, Session};
 
@@ -1156,6 +1156,62 @@ mod tests {
         let t = small_files(&lake.create_table("iot.r", &schema(), opts()).await.unwrap(), 0, 2).await;
         let error = lose(&store, &t, compact_only(), MAX_PLANS).await.unwrap_err();
         assert!(matches!(&error, Error::Conflict(m) if m.contains("no longer in the table")), "{error}");
+    }
+
+    /// A table that is dropped while a run plans again ends the run, and the error says so. If another table has the name
+    /// by then, the run doesn't go on there. Nothing of the run stays, and it deletes nothing that is there now.
+    #[tokio::test]
+    async fn a_table_dropped_while_a_run_plans_again_ends_it() {
+        for (again, op) in [(false, Op::Get), (false, Op::Put), (true, Op::Get), (true, Op::Put)] {
+            let (lake, store) = faulty_lake();
+            let t = small_files(&lake.create_table("iot.r", &schema(), opts()).await.unwrap(), 0, 2).await;
+            let mut first = store.hold(Op::Put, "/data/");
+            let run = tokio::spawn(async move { t.maintain_this(MaintainOptions::default()).await });
+            first.arrived().await;
+            let other = reopen(&store).table("iot.r").await.unwrap();
+            small_files(&other.maintain(compact_only()).await.unwrap().0, 10, 2).await;
+            crate::flush().await;
+            // It plans again, and reads the files that are there now, or has read them and writes.
+            let mut second = store.hold(op, "/data/");
+            first.release();
+            second.arrived().await;
+            if again {
+                recreate_with(&store, opts(), 3).await;
+            } else {
+                reopen(&store).drop_table("iot.r").await.unwrap();
+            }
+            crate::flush().await;
+            let before = store.paths().await;
+            second.release();
+            let error = run.await.unwrap().unwrap_err().to_string();
+            crate::flush().await;
+            let case = format!("again: {again}, at {op:?}: {error}");
+            assert!(error.contains("the table was dropped"), "{case}");
+            assert_eq!(error.contains("created again"), again, "{case}");
+            assert_eq!(store.paths().await, before, "{case}");
+            if again {
+                assert_eq!(devices(&store).await, [200, 201, 202], "{case}");
+            }
+        }
+    }
+
+    /// Retention goes by the newest version's settings. If that is another table's by now, it leaves its rows alone.
+    #[tokio::test]
+    async fn retention_leaves_the_next_table_alone() {
+        let (lake, store) = faulty_lake();
+        let retaining = || {
+            let mut o = opts();
+            o.properties.insert(crate::property::RETENTION.into(), "30d".into());
+            o
+        };
+        let t = small_files(&lake.create_table("iot.r", &schema(), retaining()).await.unwrap(), 0, 2).await;
+        recreate_with(&store, retaining(), 3).await;
+        let before = store.paths().await;
+        let error = t.maintain_this(MaintainOptions::default()).await.unwrap_err().to_string();
+        crate::flush().await;
+        assert!(error.contains("the table was dropped and created again"), "{error}");
+        assert_eq!(store.paths().await, before);
+        assert_eq!(devices(&store).await, [200, 201, 202]);
     }
 
     /// What a run read for plans that it lost counts for its limit, so it ends there and leaves the rest to the next one.
