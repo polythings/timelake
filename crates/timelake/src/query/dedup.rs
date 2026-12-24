@@ -391,8 +391,13 @@ impl ExecutionPlan for DedupExec {
         input_stats: &[Arc<Statistics>],
         _args: &StatisticsArgs,
     ) -> DfResult<Arc<Statistics>> {
-        // Fewer rows than the input: the counts are an upper bound.
-        Ok(Arc::new(Statistics::clone(&input_stats[0]).to_inexact()))
+        Ok(Arc::new(match self.keep {
+            // Nobody knows how many older copies there are. With the input's counts, an upper bound that is normally far
+            // too high, DataFusion would turn the join of keys-first around and hold the rows of the scan in memory.
+            Keep::Older => Statistics::new_unknown(&self.schema()),
+            // Fewer rows than the input: the counts are an upper bound.
+            Keep::Latest | Keep::All => Statistics::clone(&input_stats[0]).to_inexact(),
+        }))
     }
 }
 
@@ -626,6 +631,39 @@ mod tests {
         }
         assert_eq!(tables[0].0[0].1.len(), 23);
         assert_eq!(tables[0], tables[1]);
+    }
+
+    /// Strategy keys-first keeps the list of older copies in memory while it reads the rows, never the rows, however few
+    /// columns the query needs.
+    #[tokio::test]
+    async fn keys_first_holds_only_the_older_copies() {
+        use crate::Session;
+        use crate::testing::{T0, batch as rows, faulty_lake, no_maintenance, opts, schema};
+
+        fn held(plan: &Arc<dyn ExecutionPlan>) -> usize {
+            let here = plan.metrics().and_then(|m| m.sum_by_name("build_input_rows")).map_or(0, |v| v.as_usize());
+            here + plan.children().into_iter().map(held).sum::<usize>()
+        }
+
+        let (lake, _store) = faulty_lake();
+        let mut t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+        let readings =
+            |times: std::ops::Range<i64>, value: f64| rows(&times.map(|i| (T0 + i, 1, value)).collect::<Vec<_>>());
+        for batch in [readings(0..1000, 1.0), readings(500..510, 2.0)] {
+            (t, _) = t.append(&[batch], no_maintenance()).await.unwrap();
+        }
+        let session = Session::new(lake);
+        session.sql("SET timelake.read_dedup_strategy = 'keys-first'").await.unwrap();
+        for (sql, answer) in [
+            ("SELECT value FROM iot.r", 1000),
+            ("SELECT value FROM iot.r WHERE value > 1", 10),
+            ("SELECT * FROM iot.r", 1000),
+        ] {
+            let plan = session.sql(sql).await.unwrap().create_physical_plan().await.unwrap();
+            let batches = datafusion::physical_plan::collect(plan.clone(), session.context().task_ctx()).await.unwrap();
+            assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), answer, "{sql}");
+            assert_eq!(held(&plan), 10, "{sql}");
+        }
     }
 
     /// The first column of the answer to `sql`.
