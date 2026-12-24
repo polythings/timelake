@@ -873,7 +873,7 @@ mod tests {
         let (lake, _store) = faulty_lake();
         let t = expiring(&lake, "1h", 3).await;
         let changed = [(crate::property::SERIES_KEY.to_string(), "value".to_string())];
-        let mut t = crate::alter::write_properties(&t, &changed, &[]).await.unwrap();
+        let mut t = crate::testing::write_properties(&t, &changed, &[]).await.unwrap();
         for waiting in [true, false] {
             let why = t.maintain(MaintainOptions::default()).await.unwrap_err().to_string();
             assert!(why.contains("timelake.series-key names \"value\""), "{why}");
@@ -884,7 +884,7 @@ mod tests {
             make_lists_due(&lake, t.location()).await;
         }
         let back = [(crate::property::SERIES_KEY.to_string(), "device".to_string())];
-        crate::alter::write_properties(&t, &back, &[]).await.unwrap();
+        crate::testing::write_properties(&t, &back, &[]).await.unwrap();
         let rows = "SELECT count(*) AS rows FROM iot.r";
         let rows = crate::testing::answer(&Session::new(lake), rows).await.unwrap();
         assert!(rows.contains("| 3 "), "{rows}");
