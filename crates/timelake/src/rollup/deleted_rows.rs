@@ -8,6 +8,7 @@ use arrow::array::{Array, AsArray, BooleanArray};
 use arrow::datatypes::{Int32Type, TimestampMicrosecondType};
 use datafusion::assert_batches_eq;
 use iceberg::spec::{DataContentType, DataFileBuilder, ManifestListWriter, ManifestWriterBuilder, PartitionSpec};
+use lakekit_core::{Rng, SeededRng};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde_json::{Value, json};
 
@@ -483,8 +484,8 @@ async fn compaction_by_another_program_is_no_change() {
     check_answers(&store, "compacted by another program").await;
 }
 
-/// A file with deletes takes rows out of other files, and the program that wrote it later compacts both. The time of the
-/// rows is that of the file's partition, or any if it is in none.
+/// A file with deletes takes rows out of other files, and the program that wrote it later compacts both. The time of
+/// the rows is that of the file's partition, or any if it is in none.
 #[tokio::test]
 async fn rows_of_a_file_with_deletes_leave_their_buckets() {
     for partitioned in [true, false] {
@@ -518,6 +519,103 @@ async fn rows_of_a_file_with_deletes_leave_their_buckets() {
         check_buckets(&store, &case).await;
         check_answers(&store, &case).await;
     }
+}
+
+/// Timelake and another program take turns, in any order: they add, delete, and overwrite readings, merge files, and
+/// expire snapshots. No answer ever comes from a bucket with rows that are gone, and a refresh always leaves the
+/// buckets that the table's rows give.
+#[tokio::test(flavor = "multi_thread")]
+async fn rollups_and_deletes_agree_in_any_order() {
+    let runs = (0..12).map(|seed| tokio::spawn(any_order(seed)));
+    for run in futures::future::join_all(runs).await {
+        run.unwrap();
+    }
+}
+
+async fn any_order(seed: u64) {
+    let mut rng = SeededRng::new(seed);
+    let mut pick = move |n: usize| usize::try_from(rng.next_u64()).unwrap() % n;
+    let store = refreshed(&[9, 8, 6, 0]).await;
+    // From here on, there is a record.
+    append_one(&store).await;
+    expired_by_timelake(&store).await;
+    let mut case = format!("seed {seed}");
+    for _ in 0..12 {
+        let step = pick(10);
+        case = format!("{case}\n{step}: {}", random_step(&store, step, &mut pick).await);
+        check_answers(&store, &case).await;
+        if step < 7 {
+            continue;
+        }
+        refresh_only(&store).await;
+        check_answers(&store, &case).await;
+        assert_eq!(unused(&store).await, Vec::<String>::new(), "{case}");
+        // If nothing tells what happened, the time before the first partition counts as dropped.
+        let from = reopen(&store).table("iot.r").await.unwrap().contract().dropped_before.unwrap_or(-FAR);
+        let rest = if from <= 0 { String::new() } else { crate::Chunk::Day.label(i32::try_from(from / DAY).unwrap()) };
+        for (name, _) in WIDTHS {
+            let of_rest = |rows: String| -> Vec<String> {
+                let rows = rows.lines().filter(|l| l.starts_with("| 2") && l[2..] >= *rest);
+                rows.map(String::from).collect()
+            };
+            assert_eq!(of_rest(stored(&store, name).await), of_rest(created_now(&store, name).await), "{name}, {case}");
+        }
+    }
+}
+
+/// One step of [`any_order`], and what it was.
+async fn random_step(store: &Arc<FaultyStore>, step: usize, pick: &mut impl FnMut(usize) -> usize) -> String {
+    let raw = reopen(store).table("iot.r").await.unwrap();
+    // Up to 30 hours of readings of a device.
+    let [first, hours] = [pick(240), 1 + pick(30)].map(|n| i64::try_from(n).unwrap() * HOUR);
+    let (time, device) = (days_ago(9) + first, if pick(2) == 0 { 1 } else { 2 });
+    let rows: Vec<Reading> = (0..hours / HOUR).map(|hour| (time + hour * HOUR, device, 3.0)).collect();
+    match step {
+        0 => {
+            raw.append(&[batch(&rows)], no_maintenance()).await.unwrap();
+            crate::flush().await;
+            format!("{} new rows of {device} from {time}", rows.len())
+        }
+        1 => {
+            append_without_index(&raw, &[batch(&rows)]).await;
+            crate::flush().await;
+            format!("{} new rows of {device} from {time}, by another program", rows.len())
+        }
+        2..=4 => {
+            let there = Session::new(reopen(store)).sql("SELECT time, device FROM iot.r").await.unwrap();
+            let there: Vec<_> = there.collect().await.unwrap().iter().flat_map(readings).collect();
+            let Some((first, device)) = there.get(pick(there.len().max(1))) else {
+                return "no row is left".into();
+            };
+            let (end, both) = (first + [1, 5 * HOUR, DAY, 3 * DAY][pick(4)], pick(2) == 0);
+            let new = if step == 4 { rows } else { vec![] };
+            let gone = |t: i64, d: i32| (*first..end).contains(&t) && (both || d == *device);
+            change_rows(store, gone, &new).await;
+            format!("deleted {first}..{end} of {device}, of both: {both}, and added {new:?}")
+        }
+        5 | 7 => {
+            let o = MaintainOptions { rollups: RollupRefresh::Never, retention: false, ..MaintainOptions::default() };
+            let kept = if pick(2) == 0 { "1" } else { "3" };
+            raw.set_properties(&[("min-snapshots", Some(kept))]).await.unwrap();
+            crate::flush().await;
+            let report = maintain_with(store, o).await.unwrap();
+            format!(
+                "{} partitions compacted, {} snapshots expired",
+                report.partitions_compacted, report.snapshots_expired
+            )
+        }
+        6 => {
+            expired_by_others(store).await;
+            "all snapshots expired by another program".into()
+        }
+        _ => "nothing".into(),
+    }
+}
+
+/// The times and devices of `rows`.
+fn readings(rows: &RecordBatch) -> Vec<(i64, i32)> {
+    let times = rows.column(0).as_primitive::<TimestampMicrosecondType>();
+    times.values().iter().copied().zip(rows.column(1).as_primitive::<Int32Type>().values().iter().copied()).collect()
 }
 
 /// The number of the partition of the day `age` days ago.
