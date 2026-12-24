@@ -444,8 +444,8 @@ async fn shared_compaction_leaves_partitions_past_the_retention() {
     let today = chrono::Utc::now().timestamp_micros().div_euclid(DAY) * DAY;
     let host = EngineHost::new(&lake);
     let mut state = TableState::load(&&host, t.location()).await.unwrap();
-    for (i, age) in [60, 60, 2, 2].into_iter().enumerate() {
-        let rows = batch(today - age * DAY + i as i64, 1, 1, 2, |_, _| 1.0);
+    for (i, age) in (0..).zip([60, 60, 2, 2]) {
+        let rows = batch(today - age * DAY + i, 1, 1, 2, |_, _| 1.0);
         state = append(&&host, state, &[rows], &shared_no_maintenance()).await.unwrap().0;
     }
     for (retention, rewritten) in [("30d", 2), ("30d", 0), ("90d", 2)] {

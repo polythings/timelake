@@ -1111,15 +1111,18 @@ mod tests {
             without_record(&store).await;
             let t = reopen(&store).table("iot.r").await.unwrap();
             t.set_properties(&[("retention", Some("3650d"))]).await.unwrap();
+            // Its compaction reads it too.
+            let rollup = reopen(&store).table(&format!("iot.{}", rollups[0].0)).await.unwrap();
+            rollup.set_properties(&[("compact-min-files", Some("100"))]).await.unwrap();
             for run in 1..=3 {
                 let t = reopen(&store).table("iot.r").await.unwrap();
                 t.append(&[days(&[0], 10 + run, &[1, 2])], no_maintenance()).await.unwrap();
                 crate::flush().await;
                 let before = store.read().len();
                 assert_eq!(maintain(&store).await.unwrap().rollups_refreshed, 1);
-                let read =
-                    store.read()[before..].iter().filter(|p| p.contains("iot/r_") && p.contains("/data/")).count();
-                assert_eq!(read > 0, finds && run == 1, "{read} reads of the rollup's data, run {run}, {rollups:?}");
+                let mut read = store.read().split_off(before);
+                read.retain(|p| p.contains("iot/r_") && p.contains("/data/"));
+                assert_eq!(!read.is_empty(), finds && run == 1, "run {run} of {rollups:?} read {read:?}");
             }
             let t = reopen(&store).table("iot.r").await.unwrap();
             assert_eq!(t.contract().dropped_before, finds.then(|| days_ago(week - 3)));
@@ -1153,7 +1156,7 @@ mod tests {
 
     /// Rows written from new to old, as in a backfill, leave the older files behind the newer ones, as late readings after
     /// a drop would. A day that never had any isn't taken for a dropped one: the rollups have no bucket there. If a week
-    /// begins with it, nothing tells, so there is no record.
+    /// begins with it, nothing tells, so there is no record. The first day of the table begins a week too.
     #[tokio::test]
     async fn a_day_without_readings_in_a_backfill_is_not_taken_for_a_dropped_one() {
         // The day that a week begins with.
@@ -1164,7 +1167,7 @@ mod tests {
             (&WIDTHS[..], week, None),
         ] {
             let store = before_retention(rollups, "3650d", &[0], &[0]).await;
-            for age in (1..week + 3).filter(|age| *age != off) {
+            for age in (1..=week + 7).filter(|age| *age != off) {
                 let t = reopen(&store).table("iot.r").await.unwrap();
                 t.append(&[days(&[age], 0, &[1])], no_maintenance()).await.unwrap();
                 crate::flush().await;
