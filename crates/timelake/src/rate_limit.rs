@@ -42,7 +42,7 @@ impl FromStr for RequestRate {
     }
 }
 
-/// The lowest rate throttling leads to, in requests a second.
+/// The lowest rate throttling leads to, in requests a second, unless the cap is lower.
 const MIN_RATE: f64 = 5.0;
 /// What throttling multiplies the rate by.
 const DECREASE: f64 = 0.5;
@@ -166,8 +166,9 @@ impl RateLimit {
         }
         let going = state.going_at(now);
         let rate = state.rate.map_or(going, |r| r.min(going));
-        state.throttled_at = rate.max(MIN_RATE);
-        state.rate = Some((rate * DECREASE).max(MIN_RATE));
+        let lowest = if let RequestRate::Capped(cap) = self.mode { cap.min(MIN_RATE) } else { MIN_RATE };
+        state.throttled_at = rate.max(lowest);
+        state.rate = Some((rate * DECREASE).max(lowest));
         (state.lowered, state.changed) = (Some(now), now);
         state.next = state.next.max(now);
     }
@@ -452,6 +453,19 @@ mod tests {
             seconds[second][usize::from(lane == Lane::Data)] += 1;
         }
         seconds
+    }
+
+    /// A cap below the lowest rate holds too while the store throttles.
+    #[tokio::test(start_paused = true)]
+    async fn throttling_never_raises_a_low_cap() {
+        let limit = RateLimit::new(RequestRate::Capped(2.0));
+        let start = Instant::now();
+        for _ in 0..20 {
+            let sent = limit.acquire(Lane::Data).await;
+            limit.throttled(sent);
+        }
+        let took = start.elapsed().as_secs_f64();
+        assert!((9.0..10.0).contains(&took), "{took}");
     }
 
     /// The lanes share one rate: what goes first in one takes the turn of the other. In every second, also in the first.
