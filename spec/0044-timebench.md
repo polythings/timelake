@@ -3,16 +3,16 @@ number: 44
 title: Benchmark harness: timebench
 area: Benchmarks
 status: in-progress
-updated: 2026-12-23
+updated: 2026-12-24
 versions: []
-related: [45, 46]
+related: [8, 45, 46]
 issues: [64, 81, 90, 94, 132, 137, 138, 139, 140, 147, 148, 149, 150, 151, 152, 153, 300]
 ---
 
 # 44. Benchmark harness: timebench
 
-**In progress** · updated 2026-12-23 · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Benchmarks against every alternative](milestones/benchmarks.md)
-· related: [spec 45](0045-iiot-benchmark.md), [spec 46](0046-agent-benchmark.md)
+**In progress** · updated 2026-12-24 · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Benchmarks against every alternative](milestones/benchmarks.md)
+· related: [spec 8](0008-format-versions.md), [spec 45](0045-iiot-benchmark.md), [spec 46](0046-agent-benchmark.md)
 
 ## Summary
 
@@ -130,6 +130,7 @@ QuestDB, InfluxDB).
 - **Many writers on one table:** `timebench writers` runs N processes that append to one Timelake table at once (closed loop or paced), with a share of batches sent twice, and compares every row with what was sent. It reports commits per second, append latency (p50, p95, maximum), commit attempts, appends that gave up, compaction's share, and requests per commit. Results in `bench/results/writers/`.
 - **What ingest costs the store (2026-12-23):** a run reports write amplification (rows written to data files, merges included, per row appended), files per partition at the peak and at the end, and requests by kind, uploads, and dollars per GB of rows appended. The IIoT workload can let a share of its rows arrive late (`late=20:6`: 20%, up to 6 hours), with even or exponential delays; the weekly run has it as the variant `late`.
 - **Orders of events around a commit (2026-12-23):** a check from outside rather than a benchmark: `timebench orders` holds a writer back at each of its requests in turn, on an S3 server in memory, while others commit, the process ends, an answer is lost, or the table is dropped and created again, and then counts the rows. An order that isn't in the situation it is about fails. It found that a late write of the head, or an expiry, by a writer of a dropped table makes the new one unreadable ([#277](https://github.com/polythings/timelake/issues/277), [#293](https://github.com/polythings/timelake/issues/293)). Open bugs are listed in the check with their issue; whoever fixes one takes it out. `bench/tests` runs a small set, with tables that expire metadata sooner; all of them run before a release.
+- **Beside the last release (2026-12-24):** `timebench compat` lets this version and the last release, from PyPI and npm, use the same tables in turns ([spec 8](0008-format-versions.md)).
 - **Weekly regression run (decided 2026-10-15):** `bench/profiles/weekly.toml` every Monday (and `iiot.toml`, industrial IoT, every Thursday, so each fits in a day: every system on local disk, then the lake systems on S3, since 2026-10-20) on one fixed instance in us-east-2 (c8gd.2xlarge, local NVMe), started by a GitHub Actions workflow through a role limited to that instance. The instance stops itself when done; an hourly job commits finished runs, so a run may take longer than a GitHub job. When AWS has no capacity for the instance, the start asks again every 15 minutes for up to 5 hours. Same workloads, scales and pinned competitor versions each week, so changes in the history come from Timelake. No benchmark runs in CI.
 - **Spike: a CI gate on request and byte counts.** Those counts don't depend on the machine, so they could catch regressions (an extra metadata read, a lost pruning step) on every push. **Measured (2026-10-15, `spikes/request-counts`):** across three identical runs, query request counts were exact or within one or two requests, bytes within 0.5%, and Timelake's ingest within 0.1%. A gate, Timelake only at `small` scale (3–4 minutes), could require exact counts after maintenance (identical in every run) and allow 5% and 3 requests elsewhere. Not built yet: weekly runs only, for now.
 
@@ -218,3 +219,4 @@ We run the public benchmarks that fit a time-series lake, so results compare wit
 - 2026-12-23: the weekly start waits for capacity: on 2026-12-21 AWS had none and the week had no run.
 - 2026-12-23: write amplification, requests per GB, files per partition, and rows that arrive late (#64).
 - 2026-12-23: every order of events around a commit (`timebench orders`).
+- 2026-12-24: this version and the last release on the same tables (`timebench compat`, #25).

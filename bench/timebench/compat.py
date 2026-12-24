@@ -251,6 +251,11 @@ ORDERS = {
 """Who does what. ``open`` is a new process; without it, a process goes on with the table and the caches it has."""
 
 
+def in_ci(kind: str, head: str, order: str) -> bool:
+    """Whether CI runs a case: every kind of table, and all heads and orders with the kind that has most to encode."""
+    return kind == "nested" or (head == "arrow" and order in ("cached", "upgraded"))
+
+
 @dataclass(frozen=True)
 class Question:
     """Something to ask about a table, and its answer."""
@@ -468,10 +473,11 @@ class Cases:
             process = self.processes[who] = python(script, args, self.engines[who])
         return process
 
-    def kind(self, name: str, heads: Sequence[str], orders: Sequence[str]) -> list[Result]:
-        """All cases of a kind of table."""
+    def kind(self, name: str, heads: Sequence[str], orders: Sequence[str], *, quick: bool = False) -> list[Result]:
+        """All cases of a kind of table, or those that CI runs."""
         orders = [o for o in orders if self.knows(KINDS[name]) or not ORDERS[o][0].startswith("release")]
-        return [Case(self, name, head, order).run() for order in orders for head in heads]
+        chosen = [(head, order) for order in orders for head in heads if not quick or in_ci(name, head, order)]
+        return [Case(self, name, head, order).run() for head, order in chosen]
 
     def knows(self, kind: Kind) -> bool:
         """Whether the release can create such a table."""
@@ -657,6 +663,8 @@ class Options:
     kinds: tuple[str, ...] = tuple(KINDS)
     heads: tuple[str, ...] = tuple(HEADS)
     orders: tuple[str, ...] = tuple(ORDERS)
+    quick: bool = False
+    """Only the cases that CI runs."""
     jobs: int = 4
     """Kinds side by side, each with a store and processes of its own."""
     engine: Path | None = None
@@ -669,7 +677,8 @@ class Options:
     @property
     def complete(self) -> bool:
         """Whether these are all cases."""
-        return len(self.kinds) == len(KINDS) and len(self.heads) == len(HEADS) and len(self.orders) == len(ORDERS)
+        chosen = ((self.kinds, KINDS), (self.heads, HEADS), (self.orders, ORDERS))
+        return not self.quick and all(len(some) == len(every) for some, every in chosen)
 
 
 @contextmanager
@@ -677,7 +686,7 @@ def started(options: Options) -> Generator[Callable[[str], list[Result]]]:
     """The store and the processes, and the function that runs the cases of a kind with them."""
     cases = Cases(options.engine, options.release, options.version)
     try:
-        yield partial(cases.kind, heads=options.heads, orders=options.orders)
+        yield partial(cases.kind, heads=options.heads, orders=options.orders, quick=options.quick)
     finally:
         cases.close()
 

@@ -10,6 +10,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Added
 
+- `timebench compat` lets this version and the last release append to, maintain, and read the same tables in turns: many
+  kinds of tables, each form of the head, and several orders of who does what. The Python package and the TypeScript
+  client of both versions have to give the answers worked out from the rows. CI runs a part, the release script all.
 - Benchmarks: `timebench writers` measures many writers on one table, closed loop or paced, with batches sent twice, and
   compares every row with what was sent. One case lets a writer wait while another commits 150 times.
 - Storage option `timelake_metadata_cache_bytes` (default 256 MiB; `0` keeps nothing): one memory budget for manifest

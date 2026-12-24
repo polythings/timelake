@@ -306,6 +306,7 @@ def cmd_compat(args: argparse.Namespace, _: BenchConfig) -> None:
         tuple(args.tables),
         tuple(args.heads),
         tuple(args.orders),
+        args.quick,
         args.jobs,
         args.engine,
         compat.install(version),
@@ -320,6 +321,7 @@ def add_compat(commands: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     c = commands.add_parser("compat", help="this Timelake and the last release on the same tables")
     c.add_argument("--tables", type=some_of(compat.KINDS), default=[*compat.KINDS], help="which, comma-separated")
     c.add_argument("--list", action="store_true", help="what the tables, heads and orders are")
+    c.add_argument("--quick", action="store_true", help="only the cases that CI runs")
     c.add_argument(
         "--heads", type=some_of(compat.HEADS), default=[*compat.HEADS], help="what the head holds, comma-separated"
     )
