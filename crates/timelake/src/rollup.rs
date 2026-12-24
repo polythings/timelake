@@ -568,8 +568,13 @@ async fn refresh_now(lake: &Lake, name: &TableName, raw: Option<&Table>, mode: R
         after = None;
         buckets = changed(&raw, &files, None, def.width);
     }
-    if reflected.is_some() && after.is_none() && rollup.last_value_index().is_none() {
-        // Starting over took it, also in an earlier run that stopped after that.
+    if reflected.is_some()
+        && after.is_none()
+        && rollup.last_value_index().is_none()
+        && !rollup.files().await?.is_empty()
+    {
+        // Starting over took it, also in an earlier run that stopped after that. In an empty rollup, the next append
+        // begins it.
         rollup = build_index(&rollup).await?;
     }
     let windows: Vec<Option<Range<i64>>> = match (buckets, from) {
@@ -626,14 +631,14 @@ async fn compute(
 
 /// Takes the buckets from `from` on (all of them for `None`) out of `rollup`, and records that it reflects nothing yet:
 /// routing reads the raw table until the rollup is computed again. The buckets before that stay, since the raw table
-/// has dropped rows of them. The last-value index goes, unless no bucket is left.
+/// has dropped rows of them. The last-value index goes: buckets that another process adds meanwhile stay too, and it
+/// wouldn't have them.
 async fn start_over(rollup: &Table, from: Option<i64>) -> Result<Table> {
     let from = from.unwrap_or(-FAR);
     let id = rollup.time_field_id();
     let bounds = |f: &LiveEntry| id.map_or((None, None), |id| f.time_bounds(id));
     let files = rollup.files().await?;
     let removed: Vec<_> = files.iter().filter(|f| bounds(f).1.is_none_or(|last| last >= from)).cloned().collect();
-    let nothing_left = removed.len() == files.len();
     let first = removed.iter().map(|f| bounds(f).0.unwrap_or(-FAR)).min().filter(|first| *first < from);
     let mut rollup = rollup.clone();
     if let Some(first) = first {
@@ -652,8 +657,7 @@ async fn start_over(rollup: &Table, from: Option<i64>) -> Result<Table> {
         }
         rollup = write_again(&rollup, &pending).await?;
     }
-    let lvi_cutoff = (nothing_left && first.is_none()).then_some(i64::MAX);
-    let change = Change::Delete { removed, lvi_cutoff, dropped_before: None };
+    let change = Change::Delete { removed, lvi_cutoff: None, dropped_before: None };
     Ok(commit(&rollup, change, Reflects::Nothing.record(), Uploads::default()).await?.0)
 }
 
@@ -942,10 +946,11 @@ pub(crate) async fn drop(lake: &Lake, name: &TableName) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::sync::Arc;
 
     use arrow::array::AsArray;
-    use arrow::datatypes::Int64Type;
+    use arrow::datatypes::{Int32Type, Int64Type};
     use futures::StreamExt;
 
     use super::*;
@@ -1066,6 +1071,41 @@ mod tests {
         t.rollback(snapshot).await.unwrap();
         crate::flush().await;
         (store, want)
+    }
+
+    /// Another process adds buckets to a rollup while it starts over. Its last-value index has every series that has a
+    /// bucket then.
+    #[tokio::test]
+    async fn buckets_added_while_a_rollup_starts_over_are_in_its_index() {
+        let store = before_retention(&WIDTHS[..1], "3650d", &[2, 1], &[0]).await;
+        let t = reopen(&store).table("iot.r").await.unwrap();
+        let snapshot = t.metadata().snapshots().map(|s| (s.sequence_number(), s.snapshot_id())).min().unwrap().1;
+        maintain_with(&store, MaintainOptions { expire: false, ..MaintainOptions::default() }).await.unwrap();
+        reopen(&store).table("iot.r").await.unwrap().rollback(snapshot).await.unwrap();
+        crate::flush().await;
+
+        let mut delete = store.hold(Op::Put, "iot/r_hour/metadata/v");
+        let run = tokio::spawn({
+            let store = Arc::clone(&store);
+            async move { maintain(&store).await }
+        });
+        delete.arrived().await;
+        let s = Session::new(reopen(&store));
+        let others = "SELECT bucket, arrow_cast(device + 10, 'Int32') AS device, total, n FROM iot.r_hour";
+        let others = s.sql(others).await.unwrap().collect().await.unwrap();
+        s.lake().table("iot.r_hour").await.unwrap().append(&others, no_maintenance()).await.unwrap();
+        crate::flush().await;
+        delete.release();
+        run.await.unwrap().unwrap();
+
+        let s = Session::new(reopen(&store));
+        assert!(s.lake().table("iot.r_hour").await.unwrap().last_value_index().is_some());
+        let devices = |rows: &RecordBatch| -> BTreeSet<i32> {
+            rows.column_by_name("device").unwrap().as_primitive::<Int32Type>().values().iter().copied().collect()
+        };
+        let stored = s.sql("SELECT device FROM iot.r_hour").await.unwrap().collect().await.unwrap();
+        let stored: BTreeSet<i32> = stored.iter().flat_map(devices).collect();
+        assert_eq!(devices(&s.latest("iot.r_hour").await.unwrap()), stored);
     }
 
     /// Queries on `iot.r` give what its rows give.
