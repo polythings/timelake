@@ -130,7 +130,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   columns had swapped names, each had the values of the other, without an error. Filters skipped files, row groups, and
   pages by the bounds of the wrong column. Queries now go by the Iceberg field ids in the file. A file without field ids
   is still read by name. If a name in it has meant several columns, queries that need one of these from it stop with an
-  error that names the file and says what to do.
+  error that names the file and says what to do. If the name of a key column has gone to another column, 0.7.0 and older
+  have sorted by that one, left copies of readings in a file, and left series out of the last-value index. On such a
+  table, queries sort each file, remove the copies, and find the newest rows in the data files, which takes longer.
 - **Values in the wrong column after compaction**, if another program had swapped the names of two columns
   ([#291](https://github.com/polythings/timelake/issues/291)). Compaction read files by column name, so it put older
   values of each column into the other one, without an error, and after a column was renamed or dropped it failed on

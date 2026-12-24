@@ -44,14 +44,20 @@ gets has no statistics for that column. A head still carries the file's own foot
 of the scan. Whether to change NaN when writing is open (#286).
 
 **Columns by field id:** another engine can rename columns, swap their names, or give a new column the name of a dropped
-one. DataFusion finds columns, statistics, page indexes, and bloom filters by name, so a scan gives it each file's footer
-with the names that the table has now (`TableColumns::fit`, once per file and schema, kept in the metadata cache). A file
-without field ids has the columns its names have meant, also in the table's name mapping. If a name has meant several, or
-the metadata has lost a schema, each of the columns it may mean is unclear in the file (`Fitted::unclear`), and a query
-that uses one stops with an error; a query that doesn't goes on. The bounds in a manifest have field ids, so they can
-still rule such a file out. While the key itself isn't known (`Contract::unknown_keys`), every query of the data stops:
-going by the names could leave out readings of other series as duplicates. Not yet: the default value of an added column
-for older rows, which are null instead (#291).
+one. DataFusion finds columns, statistics, page indexes, and bloom filters by name, so a scan gives it each file's
+footer with the names that the table has now (`TableColumns::fit`, once per file and schema, kept in the metadata
+cache). A file without field ids has the columns its names have meant, also in the table's name mapping. If a name has
+meant several, or the metadata has lost a schema, each of the columns it may mean is unclear in the file
+(`Fitted::unclear`), and a query that uses one stops with an error; a query that doesn't goes on. The bounds in a
+manifest have field ids, so they can still rule such a file out. While the key itself isn't known
+(`Contract::unknown_keys`), every query of the data stops: going by the names could leave out readings of other series
+as duplicates.
+
+Timelake 0.7.0 and older go by the names. If a name of a key column, now or before, has also been another column's,
+their files can be in the order of that one and hold copies of a reading, though they name the table's sort order, and
+their last-value index can lack series. So queries on such a table sort each file and remove its copies, and find the
+newest rows in the data files (`Contract::is_sorted`, `Table::index_by_series`). The same holds if the metadata has lost
+a schema and can't tell. Not yet: the default value of an added column for older rows, which are null instead (#291).
 
 **Two zeros in the key:** files and merges are in the order of a float's bits, `-0.0` before `0.0`, while DataFusion's
 groups and filters take the two for equal. So a scan and the dedup merge declare their order only up to the first float

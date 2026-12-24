@@ -34,6 +34,10 @@ hundreds of thousands of series; making its cost per commit independent of the s
   the table's schema by Iceberg field id: a renamed column keeps its values, a dropped one is left out, and a new one
   is null. The same goes for the index in a head, whose metadata can be newer than its index: a Timelake up to 0.7 that
   commits on top of a schema change can write such heads. Only top-level columns are fitted (#288).
+- **An index by another column (#291):** Timelake 0.7.0 and older find the key by name. If a name of a key column, now or
+  before, has also been another column's, they go on with an index that has the newest rows by that column, and lacks
+  series. Nothing in the index says so, so for such a table, and for one whose metadata has lost a schema, latest-row
+  queries read the data files (`Table::index_by_series`). A mark that says by which key an index was made comes with #57.
 - **Reads:** the Timelake reader rewrites latest-row queries (`ROW_NUMBER() … = 1`, `ORDER BY time DESC LIMIT 1` per
   series, `timelake latest`) onto the index. v0: 12 requests instead of 1,700–3,600 on S3; with the head, a cold
   `latest` takes one round trip.

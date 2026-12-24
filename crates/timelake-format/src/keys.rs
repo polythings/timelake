@@ -426,11 +426,17 @@ mod tests {
         assert_eq!(names(&history(&renamed)).unwrap(), found("dev", "ts", "inserted", false));
         let swapped = [(1, "arrived"), (2, "slot"), (3, "device"), (4, "time"), (5, "_ingest_ts")];
         assert_eq!(names(&history(&swapped)).unwrap(), found("slot", "arrived", "_ingest_ts", true));
+        let time = [(1, "at"), (2, "device"), (3, "slot"), (4, "time"), (5, "_ingest_ts")];
+        assert_eq!(names(&history(&time)).unwrap(), found("device", "at", "_ingest_ts", true));
         let ingest = [(1, "time"), (2, "device"), (3, "slot"), (4, "_ingest_ts"), (5, "arrived")];
         assert_eq!(names(&history(&ingest)).unwrap(), found("device", "time", "arrived", true));
-        // The old name belongs to a new column.
+        // The old name belongs to a new column, now or for a while.
         let again = [(1, "time"), (2, "dev"), (5, "_ingest_ts"), (6, "device")];
         assert_eq!(names(&history(&again)).unwrap(), found("dev", "time", "_ingest_ts", true));
+        let dropped = [(1, "time"), (2, "dev"), (5, "_ingest_ts")];
+        let schemas = vec![schema(0, &CREATED), schema(1, &again), schema(2, &dropped)];
+        let later = ColumnHistory { schemas, current: 2, ..history(&dropped) };
+        assert_eq!(names(&later).unwrap(), found("dev", "time", "_ingest_ts", true));
     }
 
     const SWAPPED: [(i32, &str); 4] = [(1, "time"), (2, "slot"), (3, "device"), (5, "_ingest_ts")];
