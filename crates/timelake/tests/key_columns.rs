@@ -418,7 +418,7 @@ async fn compaction_after_a_rename_leaves_what_stays_for_a_rollup() {
     rows(&Session::new(lake.clone()), create).await;
     change_fields(&dir, &lake.table("iot.r").await.unwrap(), |f| {
         f[1]["name"] = json!("dev");
-        f.truncate(3);
+        f.retain(|f| f["name"] != "value");
     });
 
     let (lake, mut table) = reopened(&dir).await;
