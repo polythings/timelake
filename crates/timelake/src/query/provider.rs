@@ -33,6 +33,7 @@ use datafusion::physical_plan::projection::ProjectionExec;
 use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::union::UnionExec;
 use futures::{StreamExt, TryStreamExt};
+use iceberg::spec::{NullOrder, SortDirection, SortField, SortOrderRef, Transform};
 use timelake_format::ReadDedupStrategy;
 use timelake_format::rows::ASCENDING;
 
@@ -144,7 +145,7 @@ impl TimelakeProvider {
         limit: Option<usize>,
     ) -> DfResult<(Arc<dyn ExecutionPlan>, PlanCounters)> {
         if self.kind != Kind::Latest {
-            files_readable(table)?;
+            keys_known(table)?;
         }
         let scan = Scan::new(table, state, projection, filters)?;
         let plan = match self.kind {
@@ -156,19 +157,15 @@ impl TimelakeProvider {
     }
 }
 
-/// Refuses to read the table's files if rows would get the wrong keys, or none.
-fn files_readable(table: &Table) -> DfResult<()> {
+/// Refuses to read the table's files if it can't be told which columns are its keys, and it lacks the ones named.
+fn keys_known(table: &Table) -> DfResult<()> {
     let contract = table.contract();
-    let why = match &contract.unknown_keys {
-        Some(why) if contract.sort_columns().iter().any(|c| table.schema().index_of(c).is_err()) => why,
-        _ if contract.keys_renamed => {
-            "another program has changed the name of a key column, and Timelake finds the columns of a data file by \
-             name, so it can't read this table's files. No setting helps, nor does changing the name back, since rows \
-             may have been written meanwhile. A program that goes by field ids can read the table (#291)"
+    match &contract.unknown_keys {
+        Some(why) if contract.sort_columns().iter().any(|c| table.schema().index_of(c).is_err()) => {
+            Err(DataFusionError::Plan(format!("{}: {why}", table.name())))
         }
-        _ => return Ok(()),
-    };
-    Err(DataFusionError::Plan(format!("{}: {why}", table.name())))
+        _ => Ok(()),
+    }
 }
 
 async fn scan_latest(table: &Table, projection: Option<&Vec<usize>>) -> DfResult<Arc<dyn ExecutionPlan>> {
@@ -282,7 +279,7 @@ impl<'a> Scan<'a> {
             None => Reads { plain: files, deduplicated: merged, ..Reads::default() },
         };
         let prefetch = self.state.table_options().parquet.global.metadata_size_hint;
-        self.opened.read_footers(table.lake(), reads.all(), prefetch).await?;
+        self.opened.read_footers(table, reads.all(), prefetch).await?;
         let mut plans = self.plans(reads, limit, series_order.is_some(), &key_filters)?;
         match plans.len() {
             0 => {
@@ -402,9 +399,8 @@ impl<'a> Scan<'a> {
             grouped[i] = true;
         }
         // A file another engine wrote may be unsorted and repeat keys within itself.
-        let sort_order = table_sort_order(table);
-        let unsorted = (0..files.len()).filter(|&i| !grouped[i] && files[i].data_file.sort_order_id() != sort_order);
-        let unsorted: Vec<usize> = unsorted.collect();
+        let in_order = in_key_order(table);
+        let unsorted: Vec<usize> = (0..files.len()).filter(|&i| !grouped[i] && !in_order(&files[i])).collect();
         for &i in &unsorted {
             grouped[i] = true;
             overlapping.push(vec![i]);
@@ -430,7 +426,7 @@ impl<'a> Scan<'a> {
         let n_groups = files.len().min(target);
         let total_rows: u64 = files.iter().map(|f| f.data_file.record_count()).sum();
         // Another engine's files may be unsorted.
-        let sorted = files.iter().all(|f| f.data_file.sort_order_id() == table_sort_order(table));
+        let sorted = files.iter().all(in_key_order(table));
         let groups = self.file_groups(files, n_groups, spread)?;
         let one_file_per_group = groups.iter().all(|g| g.len() == 1);
 
@@ -635,8 +631,8 @@ const CONCURRENT_PARTITION_SCANS: usize = 16;
 /// Which of `files` could give a series' rows out of time order: they overlap another on the series
 /// and time, or aren't sorted.
 fn out_of_order(table: &Table, files: &[LiveEntry]) -> DfResult<Vec<bool>> {
-    let sort_order = table_sort_order(table);
-    let mut merge: Vec<bool> = files.iter().map(|f| f.data_file.sort_order_id() != sort_order).collect();
+    let in_order = in_key_order(table);
+    let mut merge: Vec<bool> = files.iter().map(|f| !in_order(f)).collect();
     let schema = table.schema();
     let keys = table.contract().sort_columns();
     let key_indices = keys.iter().map(|k| schema.index_of(k)).collect::<Result<Vec<_>, _>>()?;
@@ -738,7 +734,7 @@ impl Ranked {
         files.sort_by(|a, b| {
             (a.sequence_number, a.data_file.file_path()).cmp(&(b.sequence_number, b.data_file.file_path()))
         });
-        let sorted = files.iter().all(|f| f.data_file.sort_order_id() == table_sort_order(table));
+        let sorted = files.iter().all(in_key_order(table));
         let (mut groups, mut rows) = (vec![], 0u64);
         for (rank, f) in files.iter().enumerate() {
             rows += f.data_file.record_count();
@@ -804,9 +800,21 @@ impl Ranked {
     }
 }
 
-/// The table's sort order id, as data files written by Timelake carry it.
-fn table_sort_order(table: &Table) -> Option<i32> {
-    i32::try_from(table.metadata().default_sort_order_id()).ok()
+/// Tells of a data file of `table` whether its rows are in the order of the key columns: whether the sort order it names,
+/// which has the columns' field ids, is theirs. Another engine can give the table another sort order.
+fn in_key_order(table: &Table) -> impl Fn(&LiveEntry) -> bool {
+    let (metadata, keys) = (table.metadata(), table.field_ids(&table.contract().sort_columns()));
+    let is_ascending = |f: &SortField| {
+        f.transform == Transform::Identity
+            && f.direction == SortDirection::Ascending
+            && f.null_order == NullOrder::First
+    };
+    let by_keys = |order: &&SortOrderRef| {
+        order.fields.iter().all(is_ascending)
+            && keys.as_ref().is_some_and(|keys| order.fields.iter().map(|f| f.source_id).eq(keys.iter().copied()))
+    };
+    let orders: Vec<i64> = metadata.sort_orders_iter().filter(by_keys).map(|order| order.order_id).collect();
+    move |file| file.data_file.sort_order_id().is_some_and(|id| orders.contains(&i64::from(id)))
 }
 
 /// Ascending order by `columns` of `schema` (`None` if `columns` is empty).

@@ -24,8 +24,7 @@ use parquet::file::metadata::ParquetMetaData;
 
 use crate::error::{Error, Result};
 use crate::footer;
-use crate::lake::Lake;
-use crate::table::LiveEntry;
+use crate::table::{LiveEntry, Table};
 
 /// The metric of a scan's plan that counts the files it opened, each once: the partitions that share a file each open
 /// it, as does a second pass over the files. Files that a filter found while the scan runs rules out aren't opened.
@@ -45,18 +44,18 @@ impl ScanFiles {
         Self { files: DefaultParquetFileReaderFactory::new(store), footers: Mutex::default(), opened: Arc::default() }
     }
 
-    /// Gets the footers of `files`, data files of `lake`, all at once: before planning, which prunes with them, and
+    /// Gets the footers of `files`, data files of `table`, all at once: before planning, which prunes with them, and
     /// before the scan's partitions, which would each read the footers of the files they share. `prefetch` is how
     /// many bytes of a file's end are read first.
     pub(super) async fn read_footers(
         &self,
-        lake: &Lake,
+        table: &Table,
         files: impl Iterator<Item = &LiveEntry>,
         prefetch: Option<usize>,
     ) -> Result<()> {
         let reads = files.map(|file| async move {
-            let path = lake.storage().path(file.data_file.file_path())?;
-            Ok::<_, Error>((path, footer::read(lake, file, prefetch).await?))
+            let path = table.lake().storage().path(file.data_file.file_path())?;
+            Ok::<_, Error>((path, footer::read(table, file, prefetch).await?))
         });
         let read = futures::future::try_join_all(reads).await?;
         self.footers().extend(read);

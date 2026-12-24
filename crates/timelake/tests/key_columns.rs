@@ -7,7 +7,8 @@ pub mod common;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, Float64Array, Int32Array, RecordBatch, TimestampMicrosecondArray};
+use arrow::array::{ArrayRef, AsArray, Float64Array, Int32Array, RecordBatch, TimestampMicrosecondArray};
+use arrow::datatypes::Int64Type;
 use common::{
     Change, T0, change_fields, change_metadata, f64_values, no_maintenance, opts, rows, scalar_i64, temp_lake,
 };
@@ -89,9 +90,12 @@ async fn appends_go_on_after_a_key_column_was_renamed() {
         );
         assert_eq!(f64_values(&rows(&Session::new(lake.clone()), &latest).await), [3.0, 3.5], "{what}");
 
-        // Files are read by column name, so queries stop and compaction leaves them (#291).
-        let why = query_error(&lake).await;
-        assert!(why.contains("changed the name of a key column"), "{what}: {why}");
+        // Files from before the change have the names of today in queries, and compaction leaves them (#291).
+        let readings =
+            format!("SELECT count(*), count(DISTINCT {}), count(DISTINCT {}) FROM iot.r", names[1], names[0]);
+        let counts = rows(&Session::new(lake.clone()), &readings).await;
+        let counts: Vec<_> = counts[0].columns().iter().map(|c| c.as_primitive::<Int64Type>().value(0)).collect();
+        assert_eq!(counts, [8, 2, 4], "{what}");
         let (after, report) = table.maintain(MaintainOptions::default()).await.unwrap();
         assert_eq!((report.files_rewritten, after.files().await.unwrap().len()), (0, 4), "{what}");
     }

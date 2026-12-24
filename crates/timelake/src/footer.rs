@@ -4,7 +4,11 @@
 //! A footer comes encoded from a head, and stays so in the cache until a scan needs it: a decoded footer takes several
 //! times the memory, and most of a head's footers aren't read by a query. The decoded one then takes its place. What a scan
 //! must not trust in a file is left out of it, but not of what a head carries: that is always the file's own footer.
+//!
+//! The decoded one also has the names that the table's columns have now ([`FileColumns`]). Scans find columns, statistics,
+//! page indexes, and bloom filters by name, so all of them are the right column's.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -13,31 +17,87 @@ use parquet::errors::Result as ParquetResult;
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader, RowGroupMetaData};
 use parquet::file::page_index::column_index::ColumnIndexMetaData;
 use parquet::file::statistics::Statistics;
+use timelake_format::columns::{NAME_MAPPING, TableColumns};
 use timelake_format::footer::{self, PREFETCH};
 
 use crate::cache::MetadataFile;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::lake::Lake;
-use crate::table::LiveEntry;
+use crate::table::{LiveEntry, Table, column_history};
+
+/// A table's columns as scans find them in its data files: by field id, as Iceberg does. Another program can rename columns,
+/// swap their names, or give a new column the name of a dropped one. In the files from before, a name then means another
+/// column than in the table.
+#[derive(Debug)]
+pub(crate) struct FileColumns {
+    columns: TableColumns,
+    /// The key columns with their field ids, if one of them had another name before, or another column had one of theirs.
+    renamed_keys: Vec<(String, i32)>,
+    /// The same for versions of the table that find the same columns.
+    id: u64,
+}
+
+impl FileColumns {
+    pub(crate) fn of(table: &Table) -> Self {
+        let metadata = table.metadata();
+        let history = column_history(metadata);
+        let name_mapping = metadata.properties().get(NAME_MAPPING).map(String::as_str);
+        let keys = if table.contract().keys_renamed { table.contract().write_order() } else { vec![] };
+        let ids = table.field_ids(&keys).unwrap_or_default();
+        let renamed_keys: Vec<_> = keys.into_iter().zip(ids).collect();
+        let mut id = DefaultHasher::new();
+        (metadata.current_schema_id(), history.schemas.len(), name_mapping, &renamed_keys).hash(&mut id);
+        Self { columns: TableColumns::new(&table.schema(), &history, name_mapping), renamed_keys, id: id.finish() }
+    }
+
+    /// `metadata`, the footer of the file at `uri`, with the names the table's columns have now; `None` if it has them.
+    ///
+    /// Some files don't tell which columns theirs are, such as one without field ids in which a name has meant two columns.
+    /// Their columns count as the ones that have their names, except where that could mix up the readings of two series.
+    fn fit(&self, uri: &str, metadata: &ParquetMetaData) -> Result<Option<ParquetMetaData>> {
+        let fitted = self.columns.fit(metadata)?;
+        if !fitted.certain && !self.has_keys(fitted.footer.as_ref().unwrap_or(metadata)) {
+            return Err(Error::invalid(format!(
+                "{uri} doesn't tell which of its columns are the table's key columns: another program has changed the \
+                 name of one, and the file has no Iceberg field ids. Replace the file, with a program that writes them"
+            )));
+        }
+        Ok(fitted.footer)
+    }
+
+    /// Whether the key columns, if one was renamed, are in the file with `metadata` under their names of today.
+    fn has_keys(&self, metadata: &ParquetMetaData) -> bool {
+        let columns = metadata.file_metadata().schema().get_fields();
+        self.renamed_keys.iter().all(|(name, id)| {
+            let mut ids = columns.iter().map(|c| c.get_basic_info()).filter(|c| c.name() == name);
+            ids.any(|c| c.has_id() && c.id() == *id)
+        })
+    }
+}
 
 /// A data file's footer as scans read it.
 #[derive(Clone, Debug)]
 pub(crate) struct DecodedFooter {
-    /// Without the bounds that a scan must not prune with ([`without_bounds`]).
+    /// With the names of the table's columns, and without the bounds that a scan must not prune with ([`without_bounds`]).
     metadata: Arc<ParquetMetaData>,
-    /// The file's own footer as a head carries it, if bounds were left out: other readers go by the head.
+    /// The [`FileColumns::id`] of the names.
+    columns: u64,
+    /// The file's own footer as a head carries it, if it differs: other readers go by the head.
     own: Option<Bytes>,
 }
 
 impl DecodedFooter {
-    /// `metadata`, the footer of the data file `file`, which a head carries as `encoded`, for scans.
-    fn new(metadata: ParquetMetaData, encoded: Option<Bytes>, file: &LiveEntry) -> Result<Self> {
-        let columns = unsafe_columns(&metadata, |id| file.has_no_nan(id));
-        if columns.is_empty() {
-            return Ok(Self { metadata: Arc::new(metadata), own: None });
+    /// `metadata`, the footer of `file`, for scans of a table with `columns`. `own` is the file's own one as a head carries
+    /// it, if that is at hand; it must be if `metadata` differs from it.
+    fn new(metadata: ParquetMetaData, own: Option<Bytes>, file: &LiveEntry, columns: &FileColumns) -> Result<Self> {
+        let fitted = columns.fit(file.data_file.file_path(), &metadata)?;
+        let unsafe_columns = unsafe_columns(fitted.as_ref().unwrap_or(&metadata), |id| file.has_no_nan(id));
+        if fitted.is_none() && unsafe_columns.is_empty() {
+            return Ok(Self { metadata: Arc::new(metadata), columns: columns.id, own: None });
         }
-        let own = encoded.map_or_else(|| encode(&metadata), Ok)?;
-        Ok(Self { metadata: Arc::new(without_bounds(metadata, &columns)?), own: Some(own) })
+        let own = own.map_or_else(|| encode(&metadata), Ok)?;
+        let metadata = without_bounds(fitted.unwrap_or(metadata), &unsafe_columns)?;
+        Ok(Self { metadata: Arc::new(metadata), columns: columns.id, own: Some(own) })
     }
 
     /// As a head carries it.
@@ -51,22 +111,25 @@ impl DecodedFooter {
     }
 }
 
-/// The footer of the data file `file` as a scan may prune with it, from the lake's cache or the store: first the file's
+/// The footer of `file`, a data file of `table`, as a scan may use it, from the lake's cache or the store: first the file's
 /// last `prefetch` bytes ([`PREFETCH`] unless given), then the rest of a larger footer.
-pub(crate) async fn read(lake: &Lake, file: &LiveEntry, prefetch: Option<usize>) -> Result<Arc<ParquetMetaData>> {
+pub(crate) async fn read(table: &Table, file: &LiveEntry, prefetch: Option<usize>) -> Result<Arc<ParquetMetaData>> {
+    let (cache, columns) = (&table.lake().caches().metadata, table.file_columns());
     let (uri, size) = (file.data_file.file_path(), file.data_file.file_size_in_bytes());
-    let encoded = match lake.caches().metadata.get(uri) {
-        Some(MetadataFile::Footer(footer)) => return Ok(footer.metadata),
+    let encoded = match cache.get(uri) {
+        Some(MetadataFile::Footer(footer)) if footer.columns == columns.id => return Ok(footer.metadata),
+        // Read for a version of the table with other names.
+        Some(MetadataFile::Footer(footer)) => Some(footer.encoded()?),
         Some(MetadataFile::EncodedFooter(bytes)) => Some(bytes),
         _ => None,
     };
     // One that can't be decoded is still in the file.
     let decoded = encoded.and_then(|bytes| Some((footer::decode(&bytes, PageIndexPolicy::Optional).ok()?, bytes)));
     let footer = match decoded {
-        Some((metadata, bytes)) => DecodedFooter::new(metadata, Some(bytes), file)?,
-        None => DecodedFooter::new(fetch(lake, uri, size, prefetch).await?, None, file)?,
+        Some((metadata, bytes)) => DecodedFooter::new(metadata, Some(bytes), file, columns)?,
+        None => DecodedFooter::new(fetch(table.lake(), uri, size, prefetch).await?, None, file, columns)?,
     };
-    lake.caches().metadata.insert(uri.to_string(), MetadataFile::Footer(footer.clone()));
+    cache.insert(uri.to_string(), MetadataFile::Footer(footer.clone()));
     Ok(footer.metadata)
 }
 

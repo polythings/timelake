@@ -109,12 +109,19 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   insertion-time column by the names in the table's properties. If one of these names had gone to another column, an
   append could take readings of two devices for duplicates and keep one, without an error. This also happened with
   0.7.0 and older. The key columns are now found by their Iceberg field ids, so appends keep every reading, under the
-  new names. Reading is not solved yet: on a table whose key columns were renamed, queries that read data files stop
-  with an error, and compaction leaves the files alone
+  new names. On a table whose key columns were renamed, compaction leaves the files alone for now
   ([#291](https://github.com/polythings/timelake/issues/291)). If Timelake can't tell which columns are the key, for
   example because one was dropped, appends and compaction stop with an error that names the setting and says what to do.
   `timelake alter` and `Table.set_properties` can now set `series-key`, `time-column`, and `ingest-time-column`, only to
   the names that the same columns have now, or to settle which columns are meant.
+- **Wrong values after another program renamed columns** ([#291](https://github.com/polythings/timelake/issues/291)).
+  Queries found the columns of a data file by name. In files written before a rename the column was null, and after two
+  columns had swapped names, each had the values of the other, without an error. Filters skipped files, row groups, and
+  pages by the bounds of the wrong column. Queries now go by the Iceberg field ids in the file. A file without field ids is
+  still read by name, except where that could mix up the readings of two series: then the query stops with an error that
+  names the file.
+- A data file sorted by another column than the table's key, in a sort order that another program had given the table, was
+  taken as sorted by the key: rows could come back twice, or older ones in place of newer ones.
 - **Data loss with a writer that fell behind** ([#256](https://github.com/polythings/timelake/issues/256)). A writer that
   held a table's version while others committed and expiry deleted the metadata of the version after it created that
   version again, reported success, and went on beside the table: rows it reported as written were not in it, and its

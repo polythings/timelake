@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use arrow::datatypes::SchemaRef;
 use futures::future::{BoxFuture, Shared};
@@ -16,6 +16,7 @@ use timelake_format::keys::{ColumnHistory, PastColumn, PastSchema};
 use crate::TableName;
 use crate::contract::{Chunk, Contract};
 use crate::error::{Error, Result};
+use crate::footer::FileColumns;
 use crate::lake::Lake;
 use crate::storage::ETag;
 use crate::summary;
@@ -40,6 +41,8 @@ pub struct Table {
     check: Option<FreshnessCheck>,
     /// The version's metadata file.
     metadata_file: MetadataFile,
+    /// How the columns are found in data files, once one is read.
+    file_columns: Arc<OnceLock<FileColumns>>,
 }
 
 /// What this process knows of a version's metadata file, to tell later whether it is still there.
@@ -232,6 +235,7 @@ impl Table {
             files: None,
             check: None,
             metadata_file: MetadataFile::default(),
+            file_columns: Arc::default(),
         })
     }
 
@@ -254,6 +258,11 @@ impl Table {
 
     pub(crate) fn metadata_file(&self) -> &MetadataFile {
         &self.metadata_file
+    }
+
+    /// The table's columns as they are found in its data files.
+    pub(crate) fn file_columns(&self) -> &FileColumns {
+        self.file_columns.get_or_init(|| FileColumns::of(self))
     }
 
     /// Whether `metadata`, a metadata file, is of this table, and not of another one created under
@@ -333,6 +342,12 @@ impl Table {
     /// The Timelake contract (time column, series key, layout and maintenance policy).
     pub fn contract(&self) -> &Contract {
         &self.contract
+    }
+
+    /// The field ids of the columns with `names`, if the table has all of them.
+    pub(crate) fn field_ids(&self, names: &[String]) -> Option<Vec<i32>> {
+        let schema = self.metadata.current_schema();
+        names.iter().map(|name| Some(schema.field_by_name(name)?.id)).collect()
     }
 
     /// The field id of the time column, if the table has one.
