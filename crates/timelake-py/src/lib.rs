@@ -24,6 +24,12 @@ create_exception!(
     PyRuntimeError,
     "Another writer committed first and the operation could not be rebased onto its commit."
 );
+create_exception!(
+    timelake,
+    RollupError,
+    PyRuntimeError,
+    "Maintenance could not refresh a rollup, or read one before dropping partitions. `report` says what it did."
+);
 
 fn runtime() -> &'static tokio::runtime::Runtime {
     static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
@@ -43,10 +49,22 @@ fn to_py_err(err: Error) -> PyErr {
         Error::NotFound(msg) => PyKeyError::new_err(msg),
         Error::AlreadyExists(msg) => PyFileExistsError::new_err(msg),
         Error::Conflict(msg) => ConflictError::new_err(msg),
+        Error::RollupNotRefreshed { message, .. } => RollupError::new_err(message),
         Error::Invalid(msg) | Error::Config(msg) => PyValueError::new_err(msg),
         Error::Format(err) => PyValueError::new_err(err.to_string()),
         Error::Arrow(err) => arrow_err(err),
         err => PyRuntimeError::new_err(err.to_string()),
+    }
+}
+
+/// The exception for maintenance that failed: with what it did as `report`, if only a rollup wasn't refreshed.
+fn maintain_err(py: Python<'_>, err: Error) -> PyErr {
+    let Error::RollupNotRefreshed { report, .. } = &err else { return to_py_err(err) };
+    let report = report_dict(py, report);
+    let raised = to_py_err(err);
+    match report.and_then(|report| raised.value(py).setattr("report", report)) {
+        Ok(()) => raised,
+        Err(failed) => failed,
     }
 }
 
@@ -276,9 +294,23 @@ impl Table {
         lock(&self.inner).clone()
     }
 
-    /// Runs a call that commits, and advances the handle to the version it made. If the outcome is
-    /// unknown, the handle goes on from the table's newest version.
+    /// [`Table::try_commit`], with the call's own error raised as [`to_py_err`] has it.
     fn commit<T, F>(&self, py: Python<'_>, call: impl FnOnce(timelake::Table) -> F + Send) -> PyResult<T>
+    where
+        T: Send,
+        F: Future<Output = timelake::Result<(timelake::Table, T)>> + Send,
+    {
+        self.try_commit(py, call)?.map_err(to_py_err)
+    }
+
+    /// Runs a call that commits, and advances the handle to the version it made. If the outcome is
+    /// unknown, or maintenance did all but a rollup's refresh, the error has no version: the handle
+    /// goes on from the table's newest one.
+    fn try_commit<T, F>(
+        &self,
+        py: Python<'_>,
+        call: impl FnOnce(timelake::Table) -> F + Send,
+    ) -> PyResult<timelake::Result<T>>
     where
         T: Send,
         F: Future<Output = timelake::Result<(timelake::Table, T)>> + Send,
@@ -287,12 +319,14 @@ impl Table {
         let (table, done) = run(py, async move {
             Ok(match call(from.clone()).await {
                 Ok((table, done)) => (table, Ok(done)),
-                Err(err @ Error::CommitUnknown(_)) => (from.caught_up().await, Err(err)),
+                Err(err @ (Error::CommitUnknown(_) | Error::RollupNotRefreshed { .. })) => {
+                    (from.caught_up().await, Err(err))
+                }
                 Err(err) => (from, Err(err)),
             })
         })?;
         self.advance(&table.clone(), table);
-        done.map_err(to_py_err)
+        Ok(done)
     }
 
     /// Advances the handle to `table`, which a call that began on `from` got. Calls on one handle
@@ -363,10 +397,15 @@ impl Table {
         };
         let dict = summary.into_pyobject(py)?;
         // `maintenance` is only present when inline maintenance ran. A failed one doesn't undo the committed append:
-        // report it instead of raising.
+        // report it instead of raising, with what it did if only a rollup failed.
         match &result.maintenance {
             Some(Ok(report)) => dict.set_item("maintenance", report_dict(py, report)?)?,
-            Some(Err(err)) => dict.set_item("maintenance_error", err.to_string())?,
+            Some(Err(err)) => {
+                dict.set_item("maintenance_error", err.to_string())?;
+                if let Error::RollupNotRefreshed { report, .. } = err {
+                    dict.set_item("maintenance", report_dict(py, report)?)?;
+                }
+            }
             None => {}
         }
         Ok(dict)
@@ -385,7 +424,8 @@ impl Table {
         rollups: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
         let options = MaintainSteps { compact, retention, rollups, expire }.into();
-        let report = self.commit(py, |table| async move { table.maintain(options).await })?;
+        let done = self.try_commit(py, |table| async move { table.maintain(options).await })?;
+        let report = done.map_err(|err| maintain_err(py, err))?;
         report_dict(py, &report)
     }
 
@@ -489,6 +529,7 @@ fn timelake_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Lake>()?;
     m.add_class::<Table>()?;
     m.add("ConflictError", m.py().get_type::<ConflictError>())?;
+    m.add("RollupError", m.py().get_type::<RollupError>())?;
     let flush = wrap_pyfunction!(flush_background_writes, m)?;
     m.py().import("atexit")?.call_method1("register", (flush,))?;
     Ok(())
