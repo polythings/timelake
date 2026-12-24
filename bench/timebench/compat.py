@@ -849,11 +849,14 @@ KNOWN = (
     Known(282, "late readings replace buckets", "release", "history", "", anything, release=(0, 7, 0)),
     Known(292, "a rollup names columns", "main$", "swapped-rollup", "changed.*(days|rollup)", anything),
     Known(369, "a running process misses new names", "main$", "", "changed", never, says=OUTDATED),
-    Known(371, "a cast goes by position", "main$", "fields", "changed, check", anything),
     Known(372, "a map's keys as JSON", ".*client", "numbers", CLIENT, never, says=".*Only UTF8 keys"),
     Known(370, "a late reading for a dropped day", "main$", "history", DROPPED, anything, orders=RETAINED),
 )
-"""A fix gives its entry the last release that has the bug: until then, a full run fails if nothing shows it."""
+"""What is known to go wrong.
+
+A fix takes out its entry, or gives it the last release that has the bug if the entry is also about that one.
+Until then, a full run and the one in CI fail, since nothing shows the problem of this version any more.
+"""
 
 
 class Cases:
@@ -1362,5 +1365,5 @@ def main(options: Options, out: Path | None = None) -> bool:
     print(f"\n{summary(results)}\n\n{ran}")
     fixed = gone(results) if options.complete else []
     for k in fixed:
-        print(f"#{k.issue} ({k.about}) no longer shows: if it is fixed, KNOWN needs the last release that has it")
+        print(f"#{k.issue} ({k.about}) no longer shows: if it is fixed, take it out of KNOWN, or give it a release")
     return bool(results) and not wrong and not fixed
