@@ -129,7 +129,7 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   and older. The key columns are now found by their Iceberg field ids, so appends keep every reading, under the new
   names. New and upgraded tables store these ids (`timelake.key-field-ids`, table format 0.3.1, which 0.5 to 0.7 read
   and write too); for others they come from the table's first sort order. Reading is not solved yet: on a table whose
-  key columns were renamed, queries that read data files stop with an error, and compaction leaves the files alone
+  key columns were renamed, queries that read data files stop with an error
   ([#291](https://github.com/polythings/timelake/issues/291)). If a key column was dropped, or another program removed
   `series-key` or `time-column` or made them name other columns than the table was created with, appends, compaction,
   and `timelake upgrade` stop with an error that says what to do. Compaction removed other devices' readings of the same
@@ -137,6 +137,15 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   `time-column`, and `ingest-time-column`, only to the names that the same columns have now. **Upgrade every process
   that writes to a table whose key columns were renamed**: compaction by 0.7.0 or older removes readings that aren't
   duplicates there, also those that a newer version wrote.
+- **Values in the wrong column after compaction**, if another program had swapped the names of two columns, or dropped a
+  column and added another with its name ([#291](https://github.com/polythings/timelake/issues/291)). Compaction read
+  files by column name, so it put older values into the column that has the name now, without an error, and after a
+  column was renamed or dropped it failed on every older file. Compaction, in the engine and in the writer for
+  JavaScript, now finds a file's columns by their Iceberg field ids. A file that it can't match for certain, for example
+  one without field ids in a table whose columns were swapped, stays as it is, and the files before and after it are
+  merged on their own. **Upgrade every process that writes to such a table**: 0.7.0 and older go on putting values into
+  the wrong column. Files that they compacted after the change stay wrong: `timelake rollback` to a snapshot from before
+  that compaction brings the old files back, without the rows written since, until that snapshot expires.
 - `timelake maintain` expires snapshots and deletes unused files also when a step before that fails, such as refreshing a
   rollup. It returned the error first, so such a table kept every snapshot.
 - **Data loss with a writer that fell behind** ([#256](https://github.com/polythings/timelake/issues/256)). A writer that
@@ -158,15 +167,21 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   its versions ([#274](https://github.com/polythings/timelake/issues/274)). `drop_table` now leaves a marker as the
   table's last version, and the version hint: two small files. The next table goes on from the marker's number instead
   of starting at version 1 again, so nothing of the old table is ever above it. A drop that was cut short is finished
-  by the next one, also if another process has created the table again: that one stays as it is. **If you write to a
-  table from several processes, upgrade all of them before you drop it.** With Timelake 0.7.0 beside newer versions:
+  by the next one. As before, `drop_table` drops the table that has the name when it is called: if another process has
+  created a new one since, repeating the drop deletes that one. The errors say so. **If you write to a table from
+  several processes, or read the lake from them, upgrade all of them before you drop it.** With Timelake 0.7.0 beside
+  newer versions:
+  - `SHOW TABLES` and queries on `information_schema` fail in 0.7.0 for the whole lake as long as there is a name whose
+    table a newer version dropped, and its `tables()` lists that name.
   - `create_table` by 0.7.0 fails with "already exists" for a table that a newer version dropped. Create the table with
     the newer version, or delete the directory of the dropped one by hand first, once no process uses it.
   - A process with 0.7.0 that has the old table open adds what it writes to the new one, if it held the newest version,
     or reports it as written though it is lost.
   - A table dropped by 0.7.0, by another engine, or by deleting its files has no marker. A file that a process still
     writes for it can then hide the new table, or stop it from committing. The error names the file to delete. A late
-    head can make queries fail because of missing files, until the new table's next commit.
+    head can make queries fail because of missing files, until the new table's next commit. And the snapshot expiry of
+    a process with 0.7.0 that has the old table open can delete all metadata files of the new one: stop such processes
+    before you create the table again.
 - A metadata file above the newest version that can't be read is an error that names it.
 - `create_table` could say "already exists" of the table that it had just created, if the store client sent the write
   twice. It reads the file back now. If a table is there without its version hint, as after a create that crashed, it
@@ -204,6 +219,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   have the same ones, so every process then got "table not found". Expiry now makes sure that the files are its own
   table's, and that the table is still there, before it deletes any.
   ([#293](https://github.com/polythings/timelake/issues/293))
+- On GCS and local disk, an expiry in which one of several deletions failed could leave a gap in the table's versions.
+  A process that still had the version before the gap open then went on reading old data until the next expiry. The
+  versions that stay now have no gap there.
+  ([#313](https://github.com/polythings/timelake/issues/313))
 - Queries lost rows with NaN in a float column when a file, a row group, or a page was skipped by its bounds, which leave
   NaN out: `WHERE value > 7`, `value <> 5`, `value = 'NaN'`, and sorts with a limit could miss them, depending on how the
   data was spread over files. A file that has NaN in a column, or whose manifest doesn't count them, is no longer skipped
@@ -419,6 +438,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Changed
 
+- The first query of a table on object storage takes 2 requests fewer if it has no aggregates: it no longer looks for the
+  table's rollups.
 - The Python wheels no longer contain symbol names, so the installed package is about 55 MB smaller (Linux on arm64: 188 →
   133 MB), and the backtrace of a crash has no function names; its message still says where it happened. Creating
   tables, appending, and maintenance work without pyarrow, which is now tested and documented: with `pip install
@@ -446,6 +467,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   TypeScript writer does, so a merge's memory stays bounded. A partition with more files to merge is merged in parts,
   the report's `more_to_compact` says so, and the next run finishes it (`timelake upgrade` runs until it is done). A
   table now compacts to the same files whichever writer runs maintenance.
+- Maintenance reports have a new field, `files_unmatched` (`filesUnmatched` in TypeScript): the files that compaction
+  left alone because it can't match their columns with the table's. `timelake maintain` lists them. The
+  [docs](https://timelake.dev/docs/cli#files-that-compaction-leaves-alone) say what to do about them.
 - Maintenance reports have the same fields everywhere. Rust's `MaintainReport` gains `bytes_rewritten` and
   `more_to_compact`; Python's dict gains those and `files_dropped`; the TypeScript `MaintainReport` gains
   `rollupsRefreshed`, `rollupRows` (always 0 there: only the engine refreshes rollups) and `seconds`.

@@ -104,6 +104,32 @@ timelake maintain iot.readings --no-expire
 
 Each table gets a line saying what each step did: partitions and files compacted, rows, duplicates removed and megabytes read, partitions and files dropped, rollups refreshed, snapshots expired, objects deleted, files that wait for `expired-file-retention` before a later run deletes them, and files that were due for deletion but kept because the newest version uses them (listed by an expiry that was cut short or gave up before it published, or by a writer with an outdated version). One merge reads at most 24 files; when a partition needed more, the line ends its compaction part with "more to compact, run again".
 
+### Files that compaction leaves alone
+
+If another program changed the table’s columns, compaction finds them in older files by their Iceberg field ids. If it can’t tell for certain which column of the table a value belongs to, the file stays as it is. The line then says "left 2 files whose columns can’t be matched with the table’s", and the files are listed below it, up to 20 of them. Python’s `maintain()` returns their paths in `files_unmatched`, the TypeScript writer in `filesUnmatched`.
+
+No rows are lost, but such a file stays small: later runs leave it alone too, and never merge files written before it with files written after it. For a few files that is fine. To have them merged, find out why they don’t match:
+
+- **The file has no field ids, and a name in it has belonged to more than one column.** Another writer can leave the ids out. If you know which columns the file has, say so in Iceberg’s name mapping, with the names in the file and the field ids in the table’s current schema, and run `timelake maintain` again. The mapping counts for every file without field ids, in Timelake and in other Iceberg readers, so it has to be right for all of them and name all of their columns.
+
+  ```bash
+  timelake alter iot.readings --set 'schema.name-mapping.default=[
+    {"field-id": 1, "names": ["time"]},
+    {"field-id": 2, "names": ["device"]},
+    {"field-id": 3, "names": ["temp"]},
+    {"field-id": 4, "names": ["_ingest_ts"]}
+  ]'
+  ```
+- **The file has no field ids, and the name mapping gives the fields inside a column (`fields`) other names than the table does.** Timelake doesn’t follow these names yet ([#349](https://github.com/polythings/timelake/issues/349)). Another program may have set the mapping.
+- **A required column was added after the file was written.** Make the column optional, with the program that added it.
+- **A column with a default value for older rows was added** (`initial-default`, Iceberg v3). Timelake doesn’t fill in such values. A program that does can rewrite the file.
+- **The fields inside a struct changed.** Timelake can’t rewrite these files yet ([#288](https://github.com/polythings/timelake/issues/288)).
+
+**Some of these tables take more memory to compact.** Usually compaction reads about one row group of each file at a time. It reads every file it merges whole, up to 24 at once, and sorts it again in two cases:
+
+- The time column, the insertion-time column, or a column of the series key has been renamed. Timelake 0.7.0 and older sort by the old names, and nothing in a file says which version wrote it.
+- The table’s metadata has lost an older schema, so that it doesn’t show whether a name has changed. Some programs remove schemas that no snapshot uses any more.
+
 ## upgrade
 
 Bring tables to the current format: record the format version, build a missing last-value index, rewrite unsorted or small files, write the head. Every step is a commit, and no snapshot expires for `--keep-snapshots`, so `rollback` undoes it. All tables if none are given. See [Upgrading](/docs/upgrading).
@@ -171,4 +197,4 @@ Rewrite `timelake-tables.json` in the warehouse root, the list of tables that re
 
 ## drop
 
-Delete a table and its files. This cannot be undone. [A marker and the version hint stay](/docs/architecture#dropping-a-table), two small files, so that a process that still writes to the table notices. If a drop was cut short, run it again to delete the rest.
+Delete a table and its files. This cannot be undone. [A marker and the version hint stay](/docs/architecture#dropping-a-table), two small files, so that a process that still writes to the table notices. If a drop was cut short, run it again to delete the rest, unless another process has created a table under the name since: the second drop would delete that one.

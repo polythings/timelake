@@ -104,9 +104,12 @@ class Lake:
         notices the drop, and the next table created under the name goes on from the marker's version number.
         If a drop was cut short, dropping the table again deletes the rest.
 
+        It drops the table that has the name now. Before you repeat a drop that failed, make sure that no other
+        process has created a new table under the name since: it would be dropped, with its rows.
+
         Raises:
             ConflictError: The table changed all the time while it was being dropped; it is still there.
-            RuntimeError: "commit outcome unknown": the table may have been dropped or not. Drop it again.
+            RuntimeError: "commit outcome unknown": the table may have been dropped or not.
         """
 
     def sql(self, query: str, namespace: str = "default") -> pa.Table:

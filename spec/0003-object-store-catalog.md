@@ -34,13 +34,20 @@ concurrent writers need nothing but the bucket.
   ([spec 2](0002-commits.md)). In this order:
   1. Put the marker with put-if-absent. If a commit has taken the number, start again from the newest version. If another
      drop has, go on with step 3: a drop of a name that is dropped already finishes the work of one that was cut short.
+     Only the name counts, not which table an earlier call was about: if there is a new one by then, that is dropped.
   2. List the versions. If one of the same table is above the marker, the number was free because expiry had deleted
      that version: remove the marker and start again, bound to the `table-uuid` seen first, for at most ten rounds. If
      a table of another `table-uuid` is there, the first one was dropped by someone else, and this one stays.
+     The `table-uuid` is known for one call only.
   3. List the files to delete, then the versions, and stop if one is above the marker. In this order: a file of the next
-     table is there only after that table's first version, so with none above, no such file is among those listed.
+     table is there only after that table's first version, so with none above, no such file is among those listed. The
+     head is the exception, as it has the same name for every table: a drop can delete the one that the next table has
+     just written. That costs its readers requests until its next commit.
   4. Write the hint, then delete the versions, the oldest first, and then the other files. A process that has version K
-     open takes it for the newest one if K is there and K+1 isn't. The last hundred are therefore deleted one by one.
+     open takes it for the newest one if K is there and K+1 isn't. They go in groups, in order: 1,000 with one request
+     on S3, 256 on Azure, and 10 side by side elsewhere. If the drop is killed while a group goes, such a process can
+     read the old table until someone drops it again. Its commits fail. With one version after the other, a drop
+     took 36 requests with 21 metadata files and 115 with 101, most of them in sequence. It takes 15 now with either.
 - **Creating a table** puts version 1, or the one after the marker, and lists the versions before it says that the table
   exists, as a commit does: if the marker of a newer drop is there, it tries again above that one. A put that was refused
   or failed is read back. If there is a table without a hint, as after a create that crashed, `create_table` writes the
@@ -72,7 +79,10 @@ concurrent writers need nothing but the bucket.
 
 ## Open questions and issues
 
-None open.
+- [#352](https://github.com/polythings/timelake/issues/352): `drop_table` deletes files that aren't Timelake's in a
+  directory without a table.
+- [#353](https://github.com/polythings/timelake/issues/353): every dropped name costs two requests in each `tables()`,
+  `create_table`, and `drop_table`.
 
 ## History
 

@@ -156,9 +156,6 @@ pub(crate) struct Listed {
     pub e_tag: ETag,
 }
 
-/// How many objects [`Storage::delete_in_order`] deletes one by one.
-const ONE_BY_ONE: usize = 100;
-
 /// Storage option mapping a warehouse URL onto a local directory (see [`Storage::open`]).
 pub const LOCAL_ROOT_OPTION: &str = "timelake_local_root";
 
@@ -894,13 +891,13 @@ impl Storage {
         }
     }
 
-    /// How many objects [`Self::delete_once`] deletes at a time: with one request, or, where each object takes a
-    /// request of its own, with as many side by side.
+    /// How many objects one request of [`Self::delete_once`] deletes. Given more where each object takes a request of
+    /// its own, it sends several side by side.
     pub(crate) fn deletes_at_once(&self) -> usize {
         match self.url.scheme() {
             "s3" | "s3a" => 1000,
             "az" | "abfs" | "abfss" => 256,
-            _ => 10,
+            _ => 1,
         }
     }
 
@@ -918,13 +915,11 @@ impl Storage {
         failed.map_or(Ok(()), |e| Err(e.into()))
     }
 
-    /// Deletes objects one after the other, so that the first ones are gone if it stops halfway. Of
-    /// many, only the last [`ONE_BY_ONE`]: the ones before go as in [`Self::delete_many`].
-    pub(crate) async fn delete_in_order(&self, mut uris: Vec<String>) -> Result<()> {
-        let last = uris.split_off(uris.len().saturating_sub(ONE_BY_ONE));
-        self.delete_many(uris).await?;
-        for uri in last {
-            self.delete(&uri).await?;
+    /// Deletes objects from the first to the last, in groups: none is deleted before all of an earlier group are
+    /// gone. A group is as many as one request takes, or ten requests side by side.
+    pub(crate) async fn delete_in_order(&self, uris: &[String]) -> Result<()> {
+        for group in uris.chunks(self.deletes_at_once().max(10)) {
+            self.delete_many(group.to_vec()).await?;
         }
         Ok(())
     }
@@ -1634,7 +1629,7 @@ mod tests {
     /// writer has put there since.
     #[tokio::test(start_paused = true)]
     async fn a_delete_of_a_name_that_comes_again_is_sent_once() {
-        for ((url, options), at_once) in stores().into_iter().zip([1000, 10, 256]) {
+        for ((url, options), at_once) in stores().into_iter().zip([1000, 1, 256]) {
             let server = FakeServer::new(|_| respond(503, "SlowDown"));
             let storage = Storage::open_store(&Url::parse(url).unwrap(), options, server).unwrap();
             assert_eq!(storage.deletes_at_once(), at_once, "{url}");

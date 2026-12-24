@@ -175,6 +175,9 @@ export interface QueryStats {
 
 const DEFAULT_CONCURRENCY = 16
 
+/** The size limit of the marker of a dropped table (`Dropped::MAX_BYTES` in `timelake-format`): metadata is longer. */
+const MAX_MARKER_BYTES = 512
+
 const optionalMicros = (t: TimeInput | undefined) => (t === undefined ? undefined : timeMicros(t))
 
 const emptyStats = (): QueryStats => ({ requests: 0, bytes: 0, files: 0, ms: 0 })
@@ -493,7 +496,7 @@ export class TableHandle<T = Row> {
     }
     if (!response) return undefined
     const metadata = new TextDecoder().decode(await requests.read(response))
-    if (isDropped(metadata)) return this.fetchVersion(requests, version)
+    if (metadata.length <= MAX_MARKER_BYTES && isDropped(metadata)) return this.fetchVersion(requests, version)
     const wasm = new WasmTable(metadata)
     let manifests: string[] = []
     try {

@@ -513,6 +513,7 @@ mod tests {
             files: None,
             last_values: None,
             footers: BTreeMap::new(),
+            confirmed: true,
         }
     }
 

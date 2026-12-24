@@ -66,7 +66,7 @@ So a commit waits for three round trips to the store: the uploads, the condition
 
 The next table created under the name goes on from the marker: its first version is N+2. So a version number is never used twice under a name, and whatever a process still writes for the old table (a version, the hint, or the head) has a lower number than everything of the new one. A commit to the old table fails.
 
-Several processes may drop a table at the same time, and create the next one while others still drop the old one: a drop deletes nothing of a table that isn’t the one it began with. If a drop is cut short, the table is there with everything it has, or it is dropped, and a second `drop_table` deletes the rest of the files. Dropping the next table leaves a new marker, and deletes the old one.
+Several processes may drop a table at the same time, and create the next one while others still drop the old one: a call of `drop_table` deletes nothing of a table that isn’t the one it began with, except the head if the next table has just written it. If a drop is cut short, the table is there with everything it has, or it is dropped, and a second `drop_table` deletes the rest of the files. The second call goes by the name alone, though: if there is a new table by then, it drops that one. Dropping the next table leaves a new marker, and deletes the old one.
 
 This holds if every process that writes to the table, or drops it, has a Timelake that knows markers. What happens otherwise is under [Limitations](/docs/limitations).
 

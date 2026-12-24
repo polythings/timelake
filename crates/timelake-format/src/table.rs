@@ -10,6 +10,7 @@ use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use bytes::Bytes;
 
+use crate::columns::{NAME_MAPPING, TableColumns};
 use crate::commit::{Dropped, Newest, VersionId, dropped, newest_version, same_table};
 use crate::error::{WriteError, WriteResult};
 use crate::head::content::{Contents, HeadBuilder, footer_order};
@@ -42,7 +43,7 @@ pub struct TableState {
     pub footers: BTreeMap<String, Vec<u8>>,
     /// Whether the version was read from its metadata file or written to it, and not only read from
     /// the head.
-    pub(crate) confirmed: bool,
+    pub confirmed: bool,
 }
 
 impl TableState {
@@ -101,6 +102,12 @@ impl TableState {
             footers: BTreeMap::new(),
             confirmed: true,
         })
+    }
+
+    /// The columns, to find them in data files whatever they were called when a file was written.
+    pub fn columns(&self) -> WriteResult<TableColumns> {
+        let mapping = self.metadata.properties().remove(NAME_MAPPING);
+        Ok(TableColumns::new(&self.schema, &self.metadata.column_history()?, mapping.as_deref()))
     }
 
     /// The current snapshot's manifests. A table with delete files (row-level deletes another
