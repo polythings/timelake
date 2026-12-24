@@ -52,7 +52,7 @@ if TYPE_CHECKING:
     import pyarrow as pa
 
     from timebench.config import BenchConfig
-    from timebench.s3 import ProxyStats
+    from timebench.s3 import ProxyStats, S3Endpoint
     from timebench.targets import StorageStats, Target
     from timebench.workloads import Batch, Query, Stage, Workload
 
@@ -784,13 +784,13 @@ def concurrency_line(r: ConcurrencyRecord) -> str:
 def configure_proxy(spec: RunSpec) -> None:
     """Sets the counting proxy's latency and throughput cap for an S3 run: every one, since it keeps the last run's."""
     if spec.target.s3:
-        set_proxy(spec, "ttfb", f"ms={spec.ttfb_ms}")
-        set_proxy(spec, "mibps", f"v={spec.mibps}")
+        set_proxy(spec.config.proxy, "ttfb", f"ms={spec.ttfb_ms}")
+        set_proxy(spec.config.proxy, "mibps", f"v={spec.mibps}")
 
 
-def set_proxy(spec: RunSpec, setting: str, query: str) -> None:
+def set_proxy(proxy: S3Endpoint, setting: str, query: str) -> None:
     """Sets the counting proxy's ``ttfb`` (``ms=20``) or ``mibps`` (``v=50``)."""
-    with urllib.request.urlopen(f"http://{spec.config.proxy.admin}/{setting}?{query}", data=b"", timeout=5):  # a POST
+    with urllib.request.urlopen(f"http://{proxy.admin}/{setting}?{query}", data=b"", timeout=5):  # a POST
         pass
 
 

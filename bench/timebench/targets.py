@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, TypedDict
 
-from timebench.s3 import BUCKET, SETUP_PROXY
+from timebench.s3 import BUCKET
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -107,7 +107,7 @@ class Place:
         import pyarrow.fs as pafs
 
         if self.target.s3:
-            fs, base = SETUP_PROXY.pyarrow_fs(), f"{BUCKET}/{self.prefix}"
+            fs, base = self.config.setup.pyarrow_fs(), f"{BUCKET}/{self.prefix}"
         else:
             fs, base = pafs.LocalFileSystem(), self.root
         infos = fs.get_file_info(pafs.FileSelector(base, recursive=True, allow_not_found=True))
@@ -127,4 +127,4 @@ class Place:
         shutil.rmtree(self.local_dir, ignore_errors=True)
         (self.local_dir / "lake").mkdir(parents=True)
         if self.target.s3:
-            SETUP_PROXY.pyarrow_fs().delete_dir_contents(f"{BUCKET}/{self.prefix}", missing_dir_ok=True)
+            self.config.setup.pyarrow_fs().delete_dir_contents(f"{BUCKET}/{self.prefix}", missing_dir_ok=True)
