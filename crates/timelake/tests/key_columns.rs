@@ -12,7 +12,7 @@ use common::{
     Change, T0, change_fields, change_metadata, f64_values, no_maintenance, opts, rows, scalar_i64, temp_lake,
 };
 use serde_json::{Value, json};
-use timelake::{Lake, MaintainOptions, Session, Table, UpgradeOptions, property};
+use timelake::{Error, Lake, MaintainOptions, Session, Table, UpgradeOptions, property};
 use timelake_format::metadata::{Metadata, TimelakeMetadata};
 
 /// The columns of [`readings`] when the table is created.
@@ -401,4 +401,35 @@ async fn snapshots_expire_although_a_rollup_cannot_be_refreshed() {
     let why = table.maintain(MaintainOptions::default()).await.unwrap_err().to_string();
     assert!(why.contains("device"), "{why}");
     assert_eq!(lake.table("iot.r").await.unwrap().metadata().snapshots().count(), 1);
+}
+
+/// After a rename, queries stop, so a rollup can't be refreshed, but compaction goes on. It leaves
+/// the partition that stays past the retention for the rows the rollup lacks.
+#[tokio::test(flavor = "multi_thread")]
+async fn compaction_after_a_rename_leaves_what_stays_for_a_rollup() {
+    let (dir, lake) = temp_lake();
+    let mut options = opts();
+    options.properties.insert(property::RETENTION.into(), "30d".into());
+    let table = lake.create_table("iot.r", &readings(NAMES, 0).schema(), options).await.unwrap();
+    table.append(&[readings(NAMES, 0)], no_maintenance()).await.unwrap();
+    let create = "CREATE MATERIALIZED ROLLUP iot.r_1h AS \
+                  SELECT device, time_bucket(INTERVAL '1 hour', time) AS bucket, max(value) FROM iot.r \
+                  GROUP BY device, bucket WITH (refresh_interval = 'off')";
+    rows(&Session::new(lake.clone()), create).await;
+    change_fields(&dir, &lake.table("iot.r").await.unwrap(), |f| f[1]["name"] = json!("dev"));
+
+    let (lake, mut table) = reopened(&dir).await;
+    let minutes_a_day = 24 * 60;
+    let days = (chrono::Utc::now().timestamp_micros() - T0) / 60_000_000 / minutes_a_day;
+    let today = i32::try_from(days * minutes_a_day).unwrap();
+    for minute in [1, 2, 3, today, today + 1] {
+        let readings = readings(["time", "dev", "slot", "value"], minute);
+        (table, _) = table.append(&[readings], no_maintenance()).await.unwrap();
+    }
+    let Err(Error::RollupNotRefreshed { report, .. }) = table.maintain(MaintainOptions::default()).await else {
+        panic!("the rollup can't be refreshed");
+    };
+    assert_eq!((report.partitions_dropped, report.files_rewritten, report.files_written), (0, 2, 1), "{report:?}");
+    // The four files of the old day, and today's one.
+    assert_eq!(lake.table("iot.r").await.unwrap().files().await.unwrap().len(), 5);
 }

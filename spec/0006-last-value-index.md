@@ -6,7 +6,7 @@ status: in-progress
 updated: 2026-12-24
 versions: [0.1.0, 0.5.0, unreleased]
 related: [7, 12, 21]
-issues: [19, 57, 119, 120, 288, 361]
+issues: [57, 119, 120, 288, 290, 361]
 ---
 
 # 6. Last-value index
@@ -37,6 +37,10 @@ hundreds of thousands of series; making its cost per commit independent of the s
   the appends after it could leave a series in it twice. So the merge looks whether an index is sorted, with the keys
   it has encoded anyway. If not, the index and the new rows are sorted together, and the newest row of each series is
   kept (#361). Until that append, `latest` can still give a series twice.
+- **Size.** The index has one row per series that has rows in the table. When retention drops partitions, the series
+  whose newest row was in them leave the index in the same commit, so with a retention the index is bounded by the
+  series seen within it, however many come and go. Without one it grows with every series ever seen, as the table does.
+  A maximum age for the index alone is not built: `latest` would miss series that a scan finds.
 - **Schema changes:** an index has the columns the table had when it was written. Reading and extending it fits it to
   the table's schema by Iceberg field id: a renamed column keeps its values, a dropped one is left out, and a new one
   is null. The same goes for the index in a head, whose metadata can be newer than its index: a Timelake up to 0.7 that
@@ -58,11 +62,11 @@ hundreds of thousands of series; making its cost per commit independent of the s
 
 ## Open questions and issues
 
-- [#19](https://github.com/polythings/timelake/issues/19) Last-value index: drop series past retention so it stays bounded
 - [#57](https://github.com/polythings/timelake/issues/57) Query: answer "list the series" from the last-value index
 - [#119](https://github.com/polythings/timelake/issues/119) Last-value index: deltas per commit instead of rewriting the whole index
 - [#120](https://github.com/polythings/timelake/issues/120) Last-value index for mostly idle series
 - [#288](https://github.com/polythings/timelake/issues/288) Last-value index: fit fields added inside a struct column by another engine
+- [#290](https://github.com/polythings/timelake/issues/290) Last-value index: rebuild it in tables that lost series to retention
 - [#361](https://github.com/polythings/timelake/issues/361) An index that timelake upgrade built isn't sorted, so latest gives a series twice after an append
 
 ## History
@@ -72,5 +76,7 @@ hundreds of thousands of series; making its cost per commit independent of the s
 - 2026-10-19: extended by merging sorted indexes; moved from SPEC.md (spec 6, spec 26) into this spec when the specs
   were regrouped one per feature.
 - 2026-12-23: read and extended after another program changed the table's schema
+- 2026-12-23: retention takes out exactly the series whose rows it drops (#281, #19); before, also those whose newest
+  row was past the retention in a partition that stayed.
 - 2026-12-24: an upgrade's index has the rows that others append while it is built (#308), and is sorted. One that isn't
   is put right by the next append (#361).

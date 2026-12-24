@@ -116,6 +116,34 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   - The index wasn't sorted, so the next append could leave a series in it twice, and `latest()` gave an old reading
     beside the new one. An index that an earlier version built is put right by the next append, whichever writer
     makes it (#361).
+- Retention took a series out of the last-value index once its newest row was older than the retention, even while the
+  partition with that row stayed, so `latest` and latest-row queries missed a series that a scan found. The index now
+  loses exactly the series whose rows are dropped. In an existing table such a series is back with its next row.
+- Rollups: a reading that arrived after the raw table's retention had dropped the rest of its bucket replaced the
+  rollup's bucket, computed from every reading, with one computed from that reading alone. Such a bucket now stays, and
+  the commit that drops partitions records up to where (`timelake.dropped-before`). Buckets already replaced can't be
+  computed again from the raw table. Only `timelake rollback` on the rollup brings them back, while its snapshot from
+  before that refresh exists (by default an hour). For partitions that 0.7.0 or earlier dropped, the first maintenance
+  that refreshes a rollup or drops partitions finds out up to where, and records it. It can't always if the table only
+  has rollups with buckets wider than a partition, and the drop ended inside a bucket: if the retention was made longer
+  or removed, a late reading can still replace that one.
+- Rollups: after the retention of a raw table was lengthened or removed, queries on it counted rows it had dropped
+  before, from the rollup's history; after that of a rollup was, they missed rows the raw table still has. Queries now
+  see from the tables' files which rows are gone, also in tables from earlier releases. One case is left: if 0.7.0 or
+  earlier dropped partitions, the retention was made longer or removed, and a late reading for the last of these
+  partitions reached a rollup before the first maintenance with this version, queries still count what the rollup has of
+  that partition. Create the rollup again then.
+- Maintenance dropped partitions before it refreshed the rollups, so rows that no refresh had seen yet were missing from
+  the rollups for good. It now refreshes first. If a rollup can't be refreshed, the partitions whose rows it lacks stay,
+  and the raw table grows until a refresh works; the error says which, and what to do.
+- One rollup that couldn't be refreshed kept a table's other rollups from being refreshed, and lost the report of what
+  the run did. Maintenance now goes on, and reports both (`Error::RollupNotRefreshed`, `timelake.RollupError` in Python
+  with the `report`). After this error, a Python `Table` goes on from what the run committed; it stayed on the version
+  from before the run. `timelake maintain` goes on with the other tables, and `timelake upgrade` no longer refreshes
+  rollups. A listed name that is no rollup of the table any more is left alone. `DROP MATERIALIZED ROLLUP` now also
+  drops a rollup from a newer release that this one can't refresh.
+- Settings changed by a process with an older version of the table were checked against that version, and maintenance
+  went by its retention. Both now go by the newest version.
 - A lake that had loaded a table was never freed ([#341](https://github.com/polythings/timelake/issues/341)): its cache
   held the table, and the table held the lake. A process that opened a lake for each query or each event grew by the
   data each one had read, and kept 2 to 6 connections open for each. Dropping the lake and its tables now frees both. A
@@ -427,6 +455,11 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 - The first query of a table on object storage takes 2 requests fewer if it has no aggregates: it no longer looks for the
   table's rollups.
+- A retention of a raw table that is too short for one of its rollups is refused, when the rollup is created and when
+  the retention or the rollup's refresh interval changes: rows would be dropped before the rollup has them.
+- Compaction no longer rewrites partitions past the retention.
+- `REFRESH MATERIALIZED ROLLUP` returns `rows_skipped`, and maintenance reports `rollup_rows_skipped`: rows a rollup will
+  never have, because retention dropped them, or the rest of their bucket, first.
 - The Python wheels no longer contain symbol names, so the installed package is about 55 MB smaller (Linux on arm64: 188 →
   133 MB), and the backtrace of a crash has no function names; its message still says where it happened. Creating
   tables, appending, and maintenance work without pyarrow, which is now tested and documented: with `pip install
@@ -497,7 +530,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - **Breaking:** setting `time-weighted-mean` is now `series-order` (SQL `timelake.series_order`), since it applies to
   all four aggregates over a signal. The state a rollup stores for `time_weighted_mean` gained fields: a rollup with
   `time_weighted_mean` created by 0.7.0 is no longer used to answer queries, and its refresh fails until it is dropped
-  and created again.
+  and created again. Until then, a raw table with a retention keeps the partitions whose rows the rollup lacks, and
+  grows. `timelake maintain --no-rollups` drops them, and the rollup never has those rows.
 - Planning a newest-first query (`ORDER BY time DESC LIMIT k`) reads the file footers of all time partitions at once
   instead of one partition after another: one round trip instead of one per partition, when the footers aren't in the
   table's head.

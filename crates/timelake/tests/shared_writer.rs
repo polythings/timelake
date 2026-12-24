@@ -482,6 +482,31 @@ async fn shared_maintenance_compacts_and_expires() {
     assert_eq!(scalar_i64(&Session::new(reopen(&dir)), "SELECT count(*) FROM iot.r").await, 185);
 }
 
+/// The shared writer's compaction leaves partitions past the retention as they are, until a longer one is set.
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_compaction_leaves_partitions_past_the_retention() {
+    use timelake_format::maintain::{MaintainOptions as SharedMaintain, maintain};
+
+    let (dir, lake) = temp_lake();
+    let t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+    let today = chrono::Utc::now().timestamp_micros().div_euclid(DAY) * DAY;
+    let host = EngineHost::new(&lake);
+    let mut state = TableState::load(&&host, t.location()).await.unwrap();
+    for (i, age) in (0..).zip([60, 60, 2, 2]) {
+        let rows = batch(today - age * DAY + i, 1, 1, 2, |_, _| 1.0);
+        state = append(&&host, state, &[rows], &shared_no_maintenance()).await.unwrap().0;
+    }
+    for (retention, rewritten) in [("30d", 2), ("30d", 0), ("90d", 2)] {
+        let t = reopen(&dir).table("iot.r").await.unwrap();
+        t.set_properties(&[("retention", Some(retention))]).await.unwrap();
+        timelake::flush().await;
+        let state = TableState::load(&&host, t.location()).await.unwrap();
+        let options = SharedMaintain { retention: false, expire: false, ..SharedMaintain::default() };
+        let (_, report) = maintain(&&host, state, &options).await.unwrap();
+        assert_eq!((report.files_rewritten, report.more_to_compact), (rewritten, false), "{retention}: {report:?}");
+    }
+}
+
 /// Compaction reads its inputs a window of pages at a time: on a table without dedup (where a row
 /// read twice would show), files large enough for many windows merge to exactly their rows.
 #[tokio::test(flavor = "multi_thread")]
@@ -2144,6 +2169,75 @@ async fn many_files_of_another_table_do_not_stop_the_shared_pruning() {
     assert!((251..398).all(read), "{names:?}");
     let others = (1..=250).filter(|v| read(*v)).count();
     assert!((MAX_FOREIGN_VERSIONS..=MAX_FOREIGN_VERSIONS + METADATA_READS).contains(&others), "{others}");
+}
+
+/// The shared writer refreshes no rollups. It reports how many of the rows that retention drops they never had, once.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_shared_retention_counts_what_rollups_lack() {
+    use timelake_format::maintain::maintain;
+
+    let (dir, lake) = temp_lake();
+    let t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+    let (t, _) = t.append(&[batch(T0, 60, 1, 2, |_, _| 1.0)], no_maintenance()).await.unwrap();
+    let s = Session::new(lake.clone());
+    for width in ["hour", "day"] {
+        let sql = format!(
+            "CREATE MATERIALIZED ROLLUP iot.r_{width} AS SELECT device, time_bucket(INTERVAL '1 {width}', time) AS bucket,
+             count(*) AS n FROM iot.r GROUP BY device, bucket WITH (refresh_interval = 'off')"
+        );
+        rows(&s, &sql).await;
+    }
+    let (t, _) = t.append(&[batch(T0 + 100, 3, 1, 1, |_, _| 2.0)], no_maintenance()).await.unwrap();
+    s.sql("REFRESH MATERIALIZED ROLLUP iot.r_hour").await.unwrap().collect().await.unwrap();
+    // No rollup has these, and that of a day lacks the three before as well.
+    let (t, _) = t.append(&[batch(T0 + 200, 5, 1, 1, |_, _| 3.0)], no_maintenance()).await.unwrap();
+    t.set_properties(&[("retention", Some("30d"))]).await.unwrap();
+    timelake::flush().await;
+    let host = EngineHost::new(&lake);
+    for lacking in [5 + 3 + 5, 0] {
+        let state = TableState::load(&&host, t.location()).await.unwrap();
+        let (_, report) = maintain(&&host, state, &MaintainOptions::default()).await.unwrap();
+        assert_eq!(report.rollup_rows_skipped, lacking, "{report:?}");
+        // The engine finds up to where rows are gone, and has rollups keep their buckets from before.
+        let dropped = lake.table("iot.r").await.unwrap().refresh().await.unwrap().contract().dropped_before;
+        assert_eq!(dropped, Some(T0.div_euclid(DAY) * DAY + DAY));
+    }
+    assert_eq!(scalar_i64(&Session::new(reopen(&dir)), "SELECT count(*) FROM iot.r").await, 0);
+}
+
+/// On a table with rollups from an earlier release, which can have dropped partitions without a record, a drop by the
+/// shared writer begins none: that would hide the others. The engine's next run finds both.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_shared_retention_leaves_the_first_record_to_the_engine() {
+    use timelake_format::maintain::maintain;
+
+    let (dir, lake) = temp_lake();
+    let today = chrono::Utc::now().timestamp_micros().div_euclid(DAY) * DAY;
+    let dropped_before = async || reopen(&dir).table("iot.r").await.unwrap().contract().dropped_before;
+    let t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+    let sql = "CREATE MATERIALIZED ROLLUP iot.r_hour AS SELECT device, time_bucket(INTERVAL '1 hour', time) AS bucket,
+               count(*) AS n FROM iot.r GROUP BY device, bucket";
+    rows(&Session::new(lake), sql).await;
+    let t = t.append(&[batch(today - 60 * DAY, 60, DAY, 2, |_, _| 1.0)], no_maintenance()).await.unwrap().0;
+    let t = t.set_properties(&[("retention", Some("57d"))]).await.unwrap();
+    let (t, report) = t.maintain(MaintainOptions::default()).await.unwrap();
+    assert_eq!((report.partitions_dropped, dropped_before().await), (3, Some(today - 57 * DAY)));
+    timelake::flush().await;
+    change_metadata(&dir, &t, |metadata| {
+        metadata["properties"].as_object_mut().unwrap().remove(timelake::property::DROPPED_BEFORE);
+    });
+    let _ = std::fs::remove_file(dir.path().join("iot/r/metadata/timelake-head"));
+    let t = reopen(&dir).table("iot.r").await.unwrap();
+    let t = t.set_properties(&[("retention", Some("90d"))]).await.unwrap();
+    let old = batch(today - 100 * DAY, 1, 1, 1, |_, _| 2.0);
+    let t = t.append(&[old], no_maintenance()).await.unwrap().0;
+    timelake::flush().await;
+    let host = EngineHost::new(&reopen(&dir));
+    let state = TableState::load(&&host, t.location()).await.unwrap();
+    let (_, report) = maintain(&&host, state, &MaintainOptions::default()).await.unwrap();
+    assert_eq!((report.partitions_dropped, dropped_before().await), (1, None));
+    reopen(&dir).table("iot.r").await.unwrap().maintain(MaintainOptions::default()).await.unwrap();
+    assert_eq!(dropped_before().await, Some(today - 57 * DAY));
 }
 
 /// Of two expiries that find the same snapshots, one publishes. The other leaves nothing: its lists
