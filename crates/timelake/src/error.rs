@@ -27,8 +27,10 @@ pub enum Error {
     Conflict(String),
     /// A commit whose outcome can't be told: its metadata may be in the table. Nothing it wrote
     /// was deleted. An append can be tried again with the same batch id, which is found as long as
-    /// its snapshot is kept; without one, the rows may then be there twice. Any other change can
-    /// just be made again.
+    /// its snapshot is kept; without one, the rows may then be there twice. Maintenance and changes
+    /// of settings can just be made again. A rollback made again takes out what others appended since
+    /// the first one, if that went through, so look at the current snapshot before. A table created
+    /// again is [`Error::AlreadyExists`] if the first call went through.
     #[error("commit outcome unknown: {0}. {retry}", retry = RETRY_UNKNOWN)]
     CommitUnknown(String),
     /// A query reached one of its session's limits: `memory-limit`, `query-timeout` or `max-time-buckets`.

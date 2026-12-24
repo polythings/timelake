@@ -142,10 +142,11 @@ pub(crate) async fn rebase(base: &Table, mut newest: Option<VersionId>) -> Resul
     let (lake, name) = (base.lake(), base.name());
     let mut table = match &newest {
         Some(newest) => lake.load_from(name, newest.version).await?,
-        None => base.refresh().await?,
+        None => lake.find_newest(name).await?,
     };
     for _ in 0..MAX_ATTEMPTS {
         if is_next(base, &table, newest.as_ref()).await? {
+            lake.remember(&table);
             return Ok(table);
         }
         if table.same_table(base) {
