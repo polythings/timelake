@@ -22,6 +22,7 @@ use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
 use datafusion::prelude::{Expr, lit};
 use timelake_format::rollup::FunctionFamily;
 
+use super::provider::unused_name;
 use super::rollup::unalias;
 use super::settings::session;
 use super::signal::{Method, Output, of_state_udf, udaf};
@@ -100,7 +101,11 @@ fn share(node: LogicalPlan) -> DfResult<Transformed<LogicalPlan>> {
         if *method == Method::Linear {
             args.push(lit("linear"));
         }
-        aggr_expr.push(udaf(Output::State).call(args).alias(format!("__timelake_signal_state_{k}")));
+        aggr_expr.push(
+            udaf(Output::State)
+                .call(args)
+                .alias(unused_name(a.schema.as_arrow(), &format!("__timelake_signal_state_{k}"))),
+        );
     }
     let inner = Aggregate::try_new(a.input.clone(), a.group_expr.clone(), aggr_expr)?;
     let groups = a.group_expr.len();

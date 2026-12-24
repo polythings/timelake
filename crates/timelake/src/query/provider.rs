@@ -38,7 +38,7 @@ use parquet::file::metadata::ParquetMetaData;
 use timelake_format::rows::ASCENDING;
 use timelake_format::{Contract, ReadDedupStrategy};
 
-use super::dedup::{DedupExec, Keep, RANK, Split, SplitBy, order_of_groups, overlapping_groups, series_values};
+use super::dedup::{DedupExec, Keep, Split, SplitBy, order_of_groups, overlapping_groups, series_values};
 use super::in_list::{InList, SplitInLists, access_plan, long_in_lists};
 use super::nested::with_nested_casts;
 use super::newest::{Newest, NewestFirstExec};
@@ -377,11 +377,12 @@ impl<'a> Scan<'a> {
         let schema = table.schema();
         let order = table.contract().write_order();
         let (requested, read) = read_columns(&schema, projection, &order)?;
-        let plan = Ranked::new(self, files)?.scan(self, read, filters, true)?;
+        let ranked = Ranked::new(self, files)?;
+        let plan = ranked.scan(self, read, filters, true)?;
         let read_schema = plan.schema();
         let keys = table.contract().sort_columns();
         let key_positions = keys.iter().map(|k| read_schema.index_of(k)).collect::<Result<Vec<_>, _>>()?;
-        let ordering = rank_ordering(&read_schema, &order)?;
+        let ordering = ranked.ordering(&read_schema, &order)?;
         // Without a series key the whole table is one series: one slice.
         let slices = if table.contract().series_key.is_empty() { 1 } else { state.config().target_partitions() };
         // The dedup operator's split and merge, keeping every row: declared, so the optimizer keeps
@@ -547,7 +548,7 @@ impl<'a> Scan<'a> {
         let plan = ranked.scan(self, read, key_filters, true)?;
         let read_schema = plan.schema();
         let key_positions = keys.iter().map(|k| read_schema.index_of(k)).collect::<Result<Vec<_>, _>>()?;
-        let ordering = rank_ordering(&read_schema, &order)?;
+        let ordering = ranked.ordering(&read_schema, &order)?;
         let slices = state.config().target_partitions();
         let series = &keys[..keys.len().saturating_sub(usize::from(table.contract().time_column.is_some()))];
         let by =
@@ -571,7 +572,7 @@ impl<'a> Scan<'a> {
             order.iter().map(|k| schema.index_of(k)).chain([Ok(rank), Ok(row)]).collect::<Result<_, _>>()?;
         let pass1 = ranked.scan(self, key_read, key_filters, true)?;
         let pass1_schema = pass1.schema();
-        let ordering = rank_ordering(&pass1_schema, &order)?;
+        let ordering = ranked.ordering(&pass1_schema, &order)?;
         let key_positions: Vec<usize> = (0..keys.len()).collect();
         let slices = state.config().target_partitions();
         let older: Arc<dyn ExecutionPlan> = Arc::new(DedupExec::try_new(
@@ -586,7 +587,7 @@ impl<'a> Scan<'a> {
         read.push(row);
         let pass2 = ranked.scan(self, read, filters, false)?;
         let pass2_schema = pass2.schema();
-        let on = [RANK, ROW].into_iter().map(|c| {
+        let on = [&ranked.rank, &ranked.row].into_iter().map(|c| {
             let left = Arc::new(Column::new(c, pass1_schema.index_of(c)?)) as Arc<dyn PhysicalExpr>;
             let right = Arc::new(Column::new(c, pass2_schema.index_of(c)?)) as Arc<dyn PhysicalExpr>;
             Ok((left, right))
@@ -760,14 +761,14 @@ fn project(plan: Arc<dyn ExecutionPlan>, n: usize) -> DfResult<Arc<dyn Execution
     Ok(Arc::new(ProjectionExec::try_new(output, plan)?))
 }
 
-/// `(series…, time, insertion time, rank)` ascending (`order` is the write order), over `schema`.
-fn rank_ordering(schema: &SchemaRef, order: &[String]) -> DfResult<LexOrdering> {
-    let ranked: Vec<String> = order.iter().cloned().chain([RANK.to_string()]).collect();
-    key_ordering(schema, &ranked)?.ok_or_else(|| DataFusionError::Internal("dedup scan without a key".into()))
+/// `name`, or a longer one if `schema` has a column of that name: for the columns that a plan adds to a table's.
+pub(super) fn unused_name(schema: &Schema, name: &str) -> String {
+    let mut name = name.to_string();
+    while schema.index_of(&name).is_ok() {
+        name.push('_');
+    }
+    name
 }
-
-/// The column with a row's number in its file, which the Parquet reader counts.
-const ROW: &str = "__timelake_row";
 
 /// Files that may share keys, older commits first, each its own scan group with its commit rank
 /// as a constant column (the last of equal keys is then the newest write).
@@ -776,6 +777,10 @@ struct Ranked {
     rows: u64,
     /// Whether every file is in the order of the key.
     sorted: bool,
+    /// The name of the column with the commit rank of a row's file (dropped before output).
+    rank: String,
+    /// The name of the column with a row's number in its file, which the Parquet reader counts.
+    row: String,
 }
 
 impl Ranked {
@@ -793,10 +798,18 @@ impl Ranked {
             let pf = scanned(storage, f)?.with_partition_values(vec![ScalarValue::UInt32(Some(rank))]);
             groups.push(FileGroup::new(vec![pf]));
         }
-        Ok(Self { groups, rows, sorted })
+        let schema = scan.table.schema();
+        let [rank, row] = ["__timelake_rank", "__timelake_row"].map(|name| unused_name(&schema, name));
+        Ok(Self { groups, rows, sorted, rank, row })
     }
 
-    /// A Parquet scan of the files reading `read` (table column indices, then the [`RANK`], then the [`ROW`]), whose rows
+    /// `(series…, time, insertion time, rank)` ascending (`order` is the write order), over `schema`.
+    fn ordering(&self, schema: &SchemaRef, order: &[String]) -> DfResult<LexOrdering> {
+        let ranked: Vec<String> = order.iter().chain([&self.rank]).cloned().collect();
+        key_ordering(schema, &ranked)?.ok_or_else(|| DataFusionError::Internal("dedup scan without a key".into()))
+    }
+
+    /// A Parquet scan of the files reading `read` (table column indices, then the `rank`, then the `row`), whose rows
     /// `filters` remove (and prune row groups and pages); `ordered`: each file's rows come sorted by `(series…, time,
     /// rank)`, sorting them if the files aren't. A file can then hold a key more than once: its copies stay in the
     /// file's order, so the last one counts, as in compaction.
@@ -812,7 +825,7 @@ impl Ranked {
         // A Timelake file has each key once, so sorted by the key it is also sorted by the key and
         // the insertion time; with the rank (constant per file) that is the merge order.
         let order = table.contract().write_order();
-        let rank_field = Arc::new(Field::new(RANK, DataType::UInt32, false));
+        let rank_field = Arc::new(Field::new(&self.rank, DataType::UInt32, false));
         let sort = ordered && !self.sorted;
         let row = schema.fields().len() + 1;
         if sort {
@@ -820,7 +833,7 @@ impl Ranked {
         }
         let mut columns = TableSchema::builder(schema.clone()).with_table_partition_cols(vec![rank_field]);
         if read.contains(&row) {
-            let number = Field::new(ROW, DataType::Int64, false).with_extension_type(RowNumber);
+            let number = Field::new(&self.row, DataType::Int64, false).with_extension_type(RowNumber);
             columns = columns.with_virtual_columns(vec![Arc::new(number)]);
         }
         let table_schema = columns.build();
@@ -849,15 +862,15 @@ impl Ranked {
             .with_statistics(stats)
             .with_projection_indices(Some(read))?;
         if ordered && self.sorted {
-            builder = builder.with_output_ordering(vec![rank_ordering(&with_rank, &order)?]);
+            builder = builder.with_output_ordering(vec![self.ordering(&with_rank, &order)?]);
         }
         let plan: Arc<dyn ExecutionPlan> = DataSourceExec::from_data_source(builder.build());
         if !sort {
             return Ok(plan);
         }
         let read_schema = plan.schema();
-        let mut ordering = rank_ordering(&read_schema, &order)?;
-        ordering.push(PhysicalSortExpr::new(Arc::new(Column::new_with_schema(ROW, &read_schema)?), ASCENDING));
+        let mut ordering = self.ordering(&read_schema, &order)?;
+        ordering.push(PhysicalSortExpr::new(Arc::new(Column::new_with_schema(&self.row, &read_schema)?), ASCENDING));
         let sorted = Arc::new(SortExec::new(ordering, plan).with_preserve_partitioning(true));
         project(sorted, read_schema.fields().len() - 1)
     }
@@ -933,12 +946,17 @@ impl TableProvider for TimelakeProvider {
 
 #[cfg(test)]
 mod tests {
-    use arrow::array::{AsArray, RecordBatch};
+    use std::sync::Arc;
+
+    use arrow::array::{ArrayRef, AsArray, Int64Array, RecordBatch};
     use arrow::datatypes::Float64Type;
-    use datafusion::prelude::SessionConfig;
+    use datafusion::prelude::{SessionConfig, ident};
     use timelake_format::rows::sort_and_split;
 
-    use crate::testing::{T0, append_unsorted, batch, faulty_lake, opts, schema};
+    use crate::testing::{
+        T0, answer, append_by_sort_order, append_unsorted, batch, faulty_lake, no_maintenance, opts, schema,
+    };
+    use crate::{Session, TableOptions};
 
     fn values(out: &[RecordBatch]) -> Vec<f64> {
         out.iter().flat_map(|b| b.column(0).as_primitive::<Float64Type>().values().to_vec()).collect()
@@ -962,5 +980,79 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(values(&out), [1.0, 2.0, 3.0]);
+    }
+
+    /// The answers of a table whose key and other columns have these `names`: from the files, whose copies are removed by
+    /// each strategy, from a rollup, and the newest rows.
+    async fn answers_with_names(names: [&str; 7]) -> Vec<String> {
+        let [a, b, c, rest @ ..] = names;
+        let rows = |readings: &[(i64, i32, f64)]| {
+            let rows = batch(readings);
+            let device = rows.column(1).clone();
+            // These count down, so that sorting by them gives other rows.
+            let down: ArrayRef = Arc::new(Int64Array::from_iter_values((0..readings.len()).rev().map(|n| n as i64)));
+            let columns = [("time", rows.column(0).clone()), ("value", rows.column(2).clone())];
+            let keys = [a, b, c].map(|name| (name, device.clone()));
+            RecordBatch::try_from_iter(columns.into_iter().chain(keys).chain(rest.map(|name| (name, down.clone()))))
+                .unwrap()
+        };
+        let hour = 3_600_000_000;
+        let first: Vec<_> = (0..12).map(|i| (T0 + i64::from(i) * hour / 4, i % 2, f64::from(i))).collect();
+        let first = rows(&first);
+        let options = TableOptions { series_key: [a, b, c].map(String::from).to_vec(), ..opts() };
+        let table = faulty_lake().0.create_table("iot.r", &first.schema(), options).await.unwrap();
+        let (table, _) = table.append(&[first], no_maintenance()).await.unwrap();
+        // Both copies of a reading in one file, the later one last.
+        let twice = rows(&[(T0 + 1, 0, 50.0), (T0 + 1, 0, 60.0), (T0 + 4 * hour, 1, 70.0), (T0 + 4 * hour, 1, 80.0)]);
+        let day = sort_and_split(&table.schema(), table.contract(), std::slice::from_ref(&twice), 0).unwrap()[0].0;
+        let table = append_by_sort_order(&table, day, twice).await;
+
+        let session = Session::new(table.lake().clone());
+        let rollup = format!(
+            "CREATE MATERIALIZED ROLLUP iot.r_1h AS
+             SELECT {a}, {b}, {c}, time_bucket(INTERVAL '1 hour', time) AS bucket, max(value) AS top,
+                    time_weighted_mean(time, value) AS mean
+             FROM iot.r GROUP BY {a}, {b}, {c}, bucket WITH (refresh_interval = 'off')"
+        );
+        session.sql(&rollup).await.unwrap().collect().await.unwrap();
+        let columns: Vec<String> = names.iter().enumerate().map(|(i, name)| format!("{name} AS c{i}")).collect();
+        let all = format!("SELECT time, value, {} FROM iot.r ORDER BY 1, 3", columns.join(", "));
+        let grouped = format!(
+            "SELECT {}, max(value) AS top, integral(time, value) AS area, counter_diff(time, value) AS grew
+             FROM iot.r GROUP BY {a}, {b}, {c} ORDER BY 1",
+            columns[..3].join(", ")
+        );
+        assert!(answer(&session, &format!("EXPLAIN {grouped}")).await.unwrap().contains("r_1h"));
+        let mut answers = vec![];
+        for routed in [true, false] {
+            session.sql(&format!("SET timelake.rollup_routing = {routed}")).await.unwrap();
+            for strategy in ["merge", "keys-first"] {
+                session.sql(&format!("SET timelake.read_dedup_strategy = '{strategy}'")).await.unwrap();
+                answers.push(answer(&session, &all).await.unwrap());
+                answers.push(answer(&session, &grouped).await.unwrap());
+            }
+        }
+        let newest = session.newest_rows(table, "time").unwrap();
+        let newest = newest.select([ident(a).alias("c0"), ident("value")]).unwrap();
+        let newest = newest.sort_by(vec![ident("c0")]).unwrap().collect().await.unwrap();
+        answers.push(arrow::util::pretty::pretty_format_batches(&newest).unwrap().to_string());
+        answers
+    }
+
+    /// Plans add columns to those of the table. A table that has columns of the same names gives the same answers.
+    #[tokio::test]
+    async fn a_table_can_have_the_names_of_a_plans_own_columns() {
+        let plain = answers_with_names(["a", "b", "c", "d", "e", "f", "g"]).await;
+        assert!(plain[0].contains("60.0") && !plain[0].contains("50.0") && !plain[0].contains("70.0"), "{}", plain[0]);
+        let same = answers_with_names([
+            "__part0",
+            "__bucket",
+            "__timelake_signal_state_0",
+            "__timelake_rank",
+            "__timelake_row",
+            "__timelake_row_",
+            "__timelake_row_number",
+        ]);
+        assert_eq!(same.await, plain);
     }
 }

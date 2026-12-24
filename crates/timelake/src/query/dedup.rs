@@ -43,9 +43,6 @@ use super::stats::field_id;
 use crate::table::LiveEntry;
 use crate::write::file_partition;
 
-/// The column that carries each file's commit rank in a deduplicated scan (dropped before output).
-pub(super) const RANK: &str = "__timelake_rank";
-
 /// Groups of two or more `files` (indices) that may hold rows with the same key: files of one
 /// partition whose bounds overlap on every key column. A file in no group shares no key.
 ///
