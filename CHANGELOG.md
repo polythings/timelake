@@ -111,6 +111,23 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   wider type. The last-value index still had the old columns; it is now read with the columns the table has, found by
   their Iceberg field ids. The copy of the index in the table head is read the same way: if two columns had swapped
   their names, queries for the latest rows could return each one's value under the other's name.
+- **Data loss after another program swapped the names of two columns**
+  ([#295](https://github.com/polythings/timelake/issues/295)). Timelake found the time column, the series key, and the
+  insertion-time column by the names in the table's properties. If one of these names had gone to another column, an
+  append could take readings of two devices for duplicates and keep one, without an error. This also happened with 0.7.0
+  and older. The key columns are now found by their Iceberg field ids, so appends keep every reading, under the new
+  names. New and upgraded tables store these ids (`timelake.key-field-ids`, table format 0.3.1, which 0.5 to 0.7 read
+  and write too); for others they come from the table's first sort order. Reading is not solved yet: on a table whose
+  key columns were renamed, queries that read data files stop with an error, and compaction leaves the files alone
+  ([#291](https://github.com/polythings/timelake/issues/291)). If a key column was dropped, or another program removed
+  `series-key` or `time-column` or made them name other columns than the table was created with, appends, compaction,
+  and `timelake upgrade` stop with an error that says what to do. Compaction removed other devices' readings of the same
+  time before if `series-key` was missing. `timelake alter` and `Table.set_properties` can now set `series-key`,
+  `time-column`, and `ingest-time-column`, only to the names that the same columns have now. **Upgrade every process
+  that writes to a table whose key columns were renamed**: compaction by 0.7.0 or older removes readings that aren't
+  duplicates there, also those that a newer version wrote.
+- `timelake maintain` expires snapshots and deletes unused files also when a step before that fails, such as refreshing a
+  rollup. It returned the error first, so such a table kept every snapshot.
 - **Data loss with a writer that fell behind** ([#256](https://github.com/polythings/timelake/issues/256)). A writer that
   held a table's version while others committed and expiry deleted the metadata of the version after it created that
   version again, reported success, and went on beside the table: rows it reported as written were not in it, and its

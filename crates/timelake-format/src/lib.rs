@@ -39,6 +39,7 @@ pub mod footer;
 pub mod head;
 #[cfg(feature = "write")]
 pub mod iceberg;
+pub mod keys;
 pub mod layout;
 #[cfg(feature = "write")]
 pub mod lvi;
@@ -130,6 +131,9 @@ pub mod property {
     /// No snapshot expires before this time (milliseconds since the epoch). Set by `timelake upgrade`
     /// so the table can be rolled back to its state before the upgrade.
     pub const KEEP_SNAPSHOTS_UNTIL: &str = "timelake.keep-snapshots-until";
+    /// The Iceberg field ids of the time column, the series key, and the insertion-time column, as
+    /// JSON ([`crate::keys::KeyIds`]): another program can rename a column, but its field id stays.
+    pub const KEY_FIELD_IDS: &str = "timelake.key-field-ids";
     /// The table format version (see [`crate::FORMAT_VERSION`]); absent means 0.1.0.
     pub const FORMAT_VERSION: &str = "timelake.format-version";
     /// On a raw table: its rollups, comma-separated table names (spec 27).
@@ -204,7 +208,8 @@ pub mod summary {
 /// - 0.1.0: tables written by Timelake 0.1 and 0.2 (no property).
 /// - 0.2.0: the head object (`metadata/timelake-head`), from Timelake 0.3 (which wrote it as `2`).
 /// - 0.3.0: an insertion-time column (`timelake.ingest-time-column`) that writers fill.
-pub const FORMAT_VERSION: FormatVersion = FormatVersion::new(0, 3, 0);
+/// - 0.3.1: the field ids of the key columns (`timelake.key-field-ids`), from Timelake 0.8.
+pub const FORMAT_VERSION: FormatVersion = FormatVersion::new(0, 3, 1);
 
 /// The name of the insertion-time column of new time-series tables.
 pub const INGEST_TIME_COLUMN: &str = "_ingest_ts";
