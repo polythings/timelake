@@ -1,6 +1,6 @@
 {
-  "run": "20261224T065557Z-iiot-tiny-s3",
-  "commit": "a1b7ddb4b67997d1cc44eff9651cdaa429e58f1b",
+  "run": "20261224T123250Z-iiot-tiny-s3",
+  "commit": "395316d15206d222fc542bb0c164e48df4ec0382",
   "params": {
     "days": 2,
     "tags": 500,
@@ -9,133 +9,133 @@
   },
   "counts": {
     "ingested/latest-area": {
-      "requests": 7,
-      "bytes": 145227,
+      "requests": 5,
+      "bytes": 101335,
       "repeated requests": 0
     },
     "ingested/recent-machines": {
-      "requests": 5,
-      "bytes": 557205,
+      "requests": 3,
+      "bytes": 513252,
       "repeated requests": 0
     },
     "ingested/trend-30d": {
       "requests": 25,
-      "bytes": 14174750,
+      "bytes": 14174821,
       "repeated requests": 0
     },
     "ingested/alarm-window": {
-      "requests": 9,
-      "bytes": 1016616,
+      "requests": 7,
+      "bytes": 972724,
       "repeated requests": 0
     },
     "ingested/shift-report": {
       "requests": 15,
-      "bytes": 5408095,
+      "bytes": 5408230,
       "repeated requests": 0
     },
     "ingested/daily-stats": {
       "requests": 31,
-      "bytes": 17282133,
+      "bytes": 17282269,
       "repeated requests": 0
     },
     "ingested/time-above-limit": {
       "requests": 29,
-      "bytes": 13753395,
+      "bytes": 13753530,
       "repeated requests": 0
     },
     "ingested/time-weighted-avg": {
       "requests": 17,
-      "bytes": 5561709,
+      "bytes": 5561841,
       "repeated requests": 0
     },
     "ingested/uptime": {
       "requests": 29,
-      "bytes": 15241004,
+      "bytes": 15241139,
       "repeated requests": 0
     },
     "ingested/energy": {
       "requests": 29,
-      "bytes": 13753395,
+      "bytes": 13753530,
       "repeated requests": 0
     },
     "ingested/gaps": {
       "requests": 26,
-      "bytes": 13736232,
+      "bytes": 13736303,
       "repeated requests": 0
     },
     "ingest": {
-      "requests": 4785,
-      "GET requests": 695,
+      "requests": 4790,
+      "GET requests": 706,
       "HEAD requests": 1023,
       "LIST requests": 405,
       "POST requests": 16,
-      "PUT requests": 2646,
+      "PUT requests": 2640,
       "objects": 1565,
-      "stored bytes": 90500965
+      "stored bytes": 90504491
     },
     "maintain": {
-      "requests": 103,
-      "GET requests": 42,
+      "requests": 92,
+      "GET requests": 31,
       "HEAD requests": 21,
       "LIST requests": 10,
       "POST requests": 3,
       "PUT requests": 27,
       "objects": 1568,
-      "stored bytes": 103788893
+      "stored bytes": 103791432
     },
     "maintained/latest-area": {
-      "requests": 7,
-      "bytes": 137900,
+      "requests": 5,
+      "bytes": 92222,
       "repeated requests": 0
     },
     "maintained/recent-machines": {
-      "requests": 5,
-      "bytes": 1169822,
+      "requests": 3,
+      "bytes": 1124080,
       "repeated requests": 0
     },
     "maintained/trend-30d": {
       "requests": 8,
-      "bytes": 4317089,
+      "bytes": 4317281,
       "repeated requests": 0
     },
     "maintained/alarm-window": {
-      "requests": 9,
-      "bytes": 2236082,
+      "requests": 7,
+      "bytes": 2190404,
       "repeated requests": 0
     },
     "maintained/shift-report": {
       "requests": 12,
-      "bytes": 5281346,
+      "bytes": 5281594,
       "repeated requests": 0
     },
     "maintained/daily-stats": {
       "requests": 8,
-      "bytes": 1084981,
+      "bytes": 1085229,
       "repeated requests": 0
     },
     "maintained/time-above-limit": {
       "requests": 19,
-      "bytes": 12597816,
+      "bytes": 12597966,
       "repeated requests": 0
     },
     "maintained/time-weighted-avg": {
       "requests": 8,
-      "bytes": 1084981,
+      "bytes": 1085229,
       "repeated requests": 0
     },
     "maintained/uptime": {
       "requests": 13,
-      "bytes": 6432434,
+      "bytes": 6432690,
       "repeated requests": 0
     },
     "maintained/energy": {
       "requests": 8,
-      "bytes": 1084981,
+      "bytes": 1085229,
       "repeated requests": 0
     },
     "maintained/gaps": {
       "requests": 5,
-      "bytes": 1067818,
+      "bytes": 1068002,
       "repeated requests": 0
     }
   }

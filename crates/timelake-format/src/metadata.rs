@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 
 pub use lakekit_iceberg::metadata::{Metadata, NewSnapshot};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::error::{WriteError, WriteResult};
 use crate::iceberg::PartitionField;
@@ -25,13 +25,35 @@ fn id(value: &Value, key: &str) -> Option<i32> {
 }
 
 fn past_schema(schema: &Value) -> WriteResult<PastSchema> {
+    let columns = past_columns(schema).ok_or_else(|| corrupt("a schema"))?;
+    Ok(PastSchema { id: id(schema, "schema-id").unwrap_or(0), columns })
+}
+
+/// The fields of a schema or of a struct.
+fn past_columns(of: &Value) -> Option<Vec<PastColumn>> {
     let column = |f: &Value| {
         let required = f.get("required").and_then(Value::as_bool).unwrap_or(false);
-        Some(PastColumn { id: id(f, "id")?, name: f.get("name")?.as_str()?.to_string(), required })
+        let has_default = f.get("initial-default").is_some_and(|v| !v.is_null());
+        let (name, inside) = (f.get("name")?.as_str()?.to_string(), fields_inside(f.get("type")?)?);
+        Some(PastColumn { id: id(f, "id")?, name, required, has_default, inside })
     };
-    let columns = schema.get("fields").and_then(Value::as_array);
-    let columns = columns.and_then(|fields| fields.iter().map(column).collect()).ok_or_else(|| corrupt("a schema"))?;
-    Ok(PastSchema { id: id(schema, "schema-id").unwrap_or(0), columns })
+    of.get("fields")?.as_array()?.iter().map(column).collect()
+}
+
+/// The fields inside a column of an Iceberg type, with Iceberg's names for those of lists and maps.
+fn fields_inside(iceberg_type: &Value) -> Option<Vec<PastColumn>> {
+    let part = |name: &str| {
+        let required = iceberg_type.get(format!("{name}-required")).and_then(Value::as_bool).unwrap_or(name == "key");
+        let inside = fields_inside(iceberg_type.get(name)?)?;
+        let id = id(iceberg_type, &format!("{name}-id"))?;
+        Some(PastColumn { id, name: name.into(), required, has_default: false, inside })
+    };
+    match iceberg_type.get("type").and_then(Value::as_str) {
+        Some("struct") => past_columns(iceberg_type),
+        Some("list") => Some(vec![part("element")?]),
+        Some("map") => Some(vec![part("key")?, part("value")?]),
+        _ => Some(vec![]),
+    }
 }
 
 /// What Timelake reads from table metadata, besides what lakekit reads.
@@ -52,6 +74,8 @@ pub trait TimelakeMetadata {
     fn snapshot_list(&self) -> Vec<SnapshotRef>;
     /// The snapshots a branch or tag points at (`main` among them).
     fn referenced_snapshots(&self) -> HashSet<i64>;
+    /// This metadata with table property `key` set to `value`.
+    fn with_property(&self, key: &str, value: &str) -> WriteResult<Metadata>;
     /// Which snapshot became the current one when (ms since the epoch), oldest first.
     fn snapshot_log(&self) -> Vec<(i64, i64)>;
 }
@@ -161,6 +185,15 @@ impl TimelakeMetadata for Metadata {
     fn referenced_snapshots(&self) -> HashSet<i64> {
         let Some(Value::Object(refs)) = self.as_json().get("refs") else { return HashSet::new() };
         refs.values().filter_map(|r| r.get("snapshot-id")?.as_i64()).collect()
+    }
+
+    fn with_property(&self, key: &str, value: &str) -> WriteResult<Metadata> {
+        let mut json = self.as_json().clone();
+        let object = json.as_object_mut().ok_or_else(|| corrupt("not an object"))?;
+        let properties = object.entry("properties").or_insert_with(|| Value::Object(Map::new()));
+        let properties = properties.as_object_mut().ok_or_else(|| corrupt("properties"))?;
+        properties.insert(key.into(), value.into());
+        Ok(Metadata::from_json(json)?)
     }
 
     fn snapshot_log(&self) -> Vec<(i64, i64)> {

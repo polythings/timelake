@@ -37,6 +37,8 @@ mod lake;
 mod lvi;
 mod maintain;
 mod query;
+mod ranges;
+mod rate_limit;
 mod requests;
 mod rollup;
 mod schema;

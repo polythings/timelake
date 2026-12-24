@@ -3,6 +3,80 @@
 Measurements for the steps of the performance plan ([the milestone "Fast first queries on object storage"](../../spec/milestones/fast-first-queries.md)), newest first. Each step is
 measured from a laptop (M1 Pro) over the internet, against the numbers before it.
 
+## A store that throttles (2026-12-24, #42)
+
+`timelake_request_rate` `off` against `adaptive`, on a laptop: RustFS behind a proxy that adds 20 ms and answers 503 to
+requests above a rate. 96 cold queries from 32 threads at once, over 30 files of 20,000 rows, in turns; medians of 3
+rounds. Every answer was compared with the one without the proxy, and none was wrong. Not measured on S3 yet.
+
+| Requests a second the store takes | Setting | Failed queries | Requests answered | Throttled | Time, all queries |
+|---|---|---:|---:|---:|---:|
+| **A lake for each query**, so 32 limits at a time | | | | | |
+| 120 | `off` | 79 of 96 | 2,596 | 16,049 | 22.4 s |
+| 120 | `adaptive` | 0 | 3,077 | 2,199 | 28.5 s |
+| 40 | `off` | 95 of 96 | 1,340 | 19,553 | 33.9 s |
+| 40 | `adaptive` | 36 of 96 | 2,972 | 8,092 | 77.4 s |
+| **One lake for all of them**, without caches | | | | | |
+| 120 | `off` | 88 of 96 | 2,035 | 17,928 | 17.3 s |
+| 120 | `adaptive` | 0 | 5,959 | 1,543 (2 rounds) | 66.9 s |
+| 40 | `off` | 92 of 96 | 955 | 21,344 | 24.7 s |
+| 40 | `adaptive` | 0 | 6,024 | 77 | 189.9 s |
+
+- Without the limit, `object_store` gives a request up after its retries, and the query with it. The times of `off` are
+  those of queries that mostly failed.
+- Lakes don't know of each other's limits. With 32 of them on a store that takes 40 requests a second, each would have to
+  go down to about one, and the lowest rate is 5.
+- One lake with the limit sent 32 requests a second to the store that takes 40, and 89 to the one that takes 120.
+- 20 queries of one lake, one after another, opened 30 connections for 1,276 requests.
+## Looking for rollups only when one could answer (2026-12-24)
+
+Before a query, Timelake looked for rollups of each table in it, which takes a listing and reads of their metadata. Only a
+query that groups or aggregates can be answered from one. The industrial benchmark (IIoT tiny, local S3, the job "Request
+and byte counts"), first query of a process, requests and bytes read:
+
+| Query | State | Before | After |
+|---|---|---:|---:|
+| `latest-area` | ingested | 7 / 145,227 | 5 / 101,399 |
+| `recent-machines` | ingested | 5 / 557,205 | 3 / 513,313 |
+| `alarm-window` | ingested | 9 / 1,016,616 | 7 / 972,789 |
+| `latest-area` | maintained | 7 / 137,900 | 5 / 92,222 |
+| `recent-machines` | maintained | 5 / 1,169,822 | 3 / 1,124,080 |
+| `alarm-window` | maintained | 9 / 2,236,082 | 7 / 2,190,404 |
+
+The other queries aggregate, and take the same requests as before. Repeated queries took none before either. Not yet
+measured: the time this saves on S3.
+
+## Read-ahead: nothing to add (2026-12-23, #84)
+
+Panning through one tag's history in the industrial benchmark (IIoT small, maintained, local S3), one process, requests
+per query:
+
+| Query | Requests |
+|---|---:|
+| One tag, the newest hour | 7 |
+| The hour before, and the one before that | 0 |
+| Another tag of the same machine | 0 |
+| A tag of the next machine | 1 |
+| The same tag, the day before (another file) | 4, in parallel |
+
+The block cache already reads ahead: a block is 1 MiB of a file sorted by series and time, so it holds the series'
+neighbouring times and its neighbouring series. Widening reads past the block would only add bytes. Not built.
+
+## Skipping partial aggregation earlier: no gain (2026-12-23, #34)
+
+DataFusion gives up on a partial aggregation that doesn't reduce its rows once a partition has seen 100,000 rows
+(`skip_partial_aggregation_probe_rows_threshold`). With the 32 or more partitions Timelake uses on object storage, a
+partition may never see that many. Plain DataFusion 54.1 on local files of the industrial benchmark, 32 partitions, average per tag and
+second, threshold of 100,000 against 8,192 rows, interleaved, best and median of 9 runs:
+
+| Range | Groups | 100,000 rows | 8,192 rows |
+|---|---:|---:|---:|
+| 1 hour | 0.5 M | 157 / 168 ms | 153 / 181 ms |
+| 4 hours | 2.1 M | 373 / 435 ms | 356 / 440 ms |
+| 12 hours | 6.2 M | 922 / 1,197 ms | 914 / 1,253 ms |
+
+No difference beyond noise (the laptop was busy with other builds), so the default stays.
+
 ## Why plain DuckDB read Timelake tables slower than PyIceberg's (2026-12-23, #134)
 
 The benchmark gave DuckDB a Timelake table's directory and a PyIceberg table's metadata file. For a directory, DuckDB

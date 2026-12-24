@@ -9,6 +9,7 @@ use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use bytes::Bytes;
 
+use crate::columns::{NAME_MAPPING, TableColumns};
 use crate::commit::{Found, Newest, VersionId, find, newest_version, same_table};
 use crate::error::{WriteError, WriteResult};
 use crate::head::content::{Contents, HeadBuilder, footer_order};
@@ -108,6 +109,12 @@ impl TableState {
         })
     }
 
+    /// The columns, to find them in data files whatever they were called when a file was written.
+    pub fn columns(&self) -> WriteResult<TableColumns> {
+        let mapping = self.metadata.properties().remove(NAME_MAPPING);
+        Ok(TableColumns::new(&self.schema, &self.metadata.column_history()?, mapping.as_deref()))
+    }
+
     /// The current snapshot's manifests. A table with delete files (row-level deletes another
     /// engine wrote) is an error: the shared write path would carry them over as data, or
     /// compact deleted rows back in.
@@ -155,7 +162,7 @@ impl TableState {
             && let Some(uri) = self.last_value_index()
         {
             let bytes = host.get(&uri).await?.ok_or_else(|| WriteError::NotFound(uri.clone()))?;
-            self.last_values = Some(lvi::decode(Bytes::from(bytes), &self.schema)?);
+            self.last_values = Some(lvi::fit(&lvi::decode(Bytes::from(bytes))?, &self.schema)?);
         }
         Ok(self.last_values.clone())
     }

@@ -15,14 +15,15 @@ use serde::Serialize;
 
 use crate::TableName;
 use crate::footer::DecodedFooter;
-use crate::table::{LiveEntry, Table};
+use crate::table::{LiveEntry, TableVersion};
 
 /// The caches of one [`Lake`](crate::Lake).
 #[derive(Debug)]
 pub(crate) struct Caches {
     pub(crate) metadata: MetadataCache,
-    /// Table versions this process loaded or committed, with when (see `Lake::table_recent`).
-    pub(crate) tables: LruCache<TableName, (Instant, Table)>,
+    /// Table versions this process loaded or committed, with when (see `Lake::known`). Nothing in
+    /// a lake's caches may hold the lake.
+    pub(crate) tables: LruCache<TableName, (Instant, TableVersion)>,
     /// Heads (by URI) this process deleted and hasn't written since: not deleted again.
     pub(crate) deleted_heads: LruCache<String, ()>,
 }
@@ -64,7 +65,10 @@ impl MetadataCacheStats {
 pub(crate) enum MetadataFile {
     ManifestList(Arc<Vec<ManifestFile>>),
     Manifest(Arc<Vec<LiveEntry>>),
+    /// A last-value index with the columns that its file has.
     LastValues(RecordBatch),
+    /// A last-value index as a head carries it: with the columns of the head's version of the table.
+    HeadLastValues(RecordBatch),
     /// A data file's footer as heads carry it (see `footer.rs`), which takes a fraction of a decoded one's memory.
     EncodedFooter(Bytes),
     /// A data file's footer as scans read it. Kept in place of the encoded one, not beside it.
@@ -85,7 +89,7 @@ impl MetadataFile {
         let bytes = match self {
             Self::ManifestList(files) => files.iter().map(manifest_file_bytes).sum(),
             Self::Manifest(entries) => entries.iter().map(|e| data_file_bytes(&e.data_file)).sum(),
-            Self::LastValues(rows) => rows.columns().iter().map(|c| column_bytes(c)).sum(),
+            Self::LastValues(rows) | Self::HeadLastValues(rows) => rows.columns().iter().map(|c| column_bytes(c)).sum(),
             Self::EncodedFooter(bytes) => bytes.len(),
             Self::Footer(footer) => footer.weight(),
         };

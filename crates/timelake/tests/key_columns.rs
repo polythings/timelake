@@ -7,12 +7,13 @@ pub mod common;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow::array::{ArrayRef, Float64Array, Int32Array, RecordBatch, TimestampMicrosecondArray};
+use arrow::array::{ArrayRef, AsArray, Float64Array, Int32Array, RecordBatch, TimestampMicrosecondArray};
+use arrow::datatypes::Int64Type;
 use common::{
     Change, T0, change_fields, change_metadata, f64_values, no_maintenance, opts, rows, scalar_i64, temp_lake,
 };
 use serde_json::{Value, json};
-use timelake::{Lake, MaintainOptions, Session, Table, UpgradeOptions, property};
+use timelake::{Error, Lake, MaintainOptions, Session, Table, UpgradeOptions, property};
 use timelake_format::metadata::{Metadata, TimelakeMetadata};
 
 /// The columns of [`readings`] when the table is created.
@@ -90,11 +91,14 @@ async fn appends_go_on_after_a_key_column_was_renamed() {
         );
         assert_eq!(f64_values(&rows(&Session::new(lake.clone()), &latest).await), [3.0, 3.5], "{what}");
 
-        // Files are read by column name, so queries stop and compaction leaves them (#291).
-        let why = query_error(&lake).await;
-        assert!(why.contains("changed the name of a key column"), "{what}: {why}");
-        let (after, report) = table.maintain(MaintainOptions::default()).await.unwrap();
-        assert_eq!((report.files_rewritten, after.files().await.unwrap().len()), (0, 4), "{what}");
+        // Files from before the change have the names of today, in queries and in compaction.
+        let readings =
+            format!("SELECT count(*), count(DISTINCT {}), count(DISTINCT {}) FROM iot.r", names[1], names[0]);
+        let counts = rows(&Session::new(lake.clone()), &readings).await;
+        let counts: Vec<_> = counts[0].columns().iter().map(|c| c.as_primitive::<Int64Type>().value(0)).collect();
+        assert_eq!(counts, [8, 2, 4], "{what}");
+        let (_, report) = table.maintain(MaintainOptions::default()).await.unwrap();
+        assert_eq!((report.files_rewritten, report.duplicates_removed), (4, 0), "{what}");
     }
 }
 
@@ -221,9 +225,11 @@ async fn unreadable_key_ids_can_be_replaced() {
     let stored = table.metadata().properties()[property::KEY_FIELD_IDS].clone();
     change_metadata(&dir, &table, |m| m["properties"]["timelake.key-field-ids"] = json!("[2, 1]"));
     let (lake, table) = reopened(&dir).await;
-    assert_eq!(scalar_i64(&Session::new(lake), "SELECT count(*) FROM iot.r").await, 4);
-    let why = table.append(&[readings(NAMES, 2)], no_maintenance()).await.unwrap_err().to_string();
-    assert!(why.contains("timelake.key-field-ids can't be read") && why.contains("--set time-column=NAME"), "{why}");
+    let append = table.append(&[readings(NAMES, 2)], no_maintenance()).await.unwrap_err().to_string();
+    for why in [append, query_error(&lake).await] {
+        assert!(why.contains("timelake.key-field-ids can't be read"), "{why}");
+        assert!(why.contains("--set time-column=NAME"), "{why}");
+    }
     let table = table.set_properties(&[("time-column", Some("time"))]).await.unwrap();
     assert_eq!(table.metadata().properties()[property::KEY_FIELD_IDS], stored);
     assert_eq!(table.append(&[readings(NAMES, 2)], no_maintenance()).await.unwrap().1.rows, 2);
@@ -310,10 +316,16 @@ async fn a_later_sort_order_does_not_change_the_key() {
                     without_key_ids(m);
                 }
             });
-            let (_, table) = reopened(&dir).await;
+            let (lake, table) = reopened(&dir).await;
             assert_eq!(table.contract().sort_columns(), ["slot", "time"], "{what}");
-            let (_, appended) = table.append(&[readings(names, 2)], no_maintenance()).await.unwrap();
+            let (table, appended) = table.append(&[readings(names, 2)], no_maintenance()).await.unwrap();
             assert_eq!(appended.rows, 2, "{what}");
+
+            // By name, the two devices of an older file would be one: they are in the same slot.
+            let (_, report) = table.maintain(MaintainOptions::default()).await.unwrap();
+            assert_eq!((report.files_rewritten, report.duplicates_removed), (3, 0), "{what}");
+            let devices = "SELECT count(DISTINCT slot) * 100 + count(*) FROM iot.r";
+            assert_eq!(scalar_i64(&Session::new(lake), devices).await, 206, "{what}");
         }
     }
 }
@@ -392,4 +404,67 @@ async fn snapshots_expire_although_a_rollup_cannot_be_refreshed() {
     let why = table.maintain(MaintainOptions::default()).await.unwrap_err().to_string();
     assert!(why.contains("device"), "{why}");
     assert_eq!(lake.table("iot.r").await.unwrap().metadata().snapshots().count(), 1);
+}
+
+/// Under a key that may be the wrong one, the readings of two devices would count as copies of one, and the last-value
+/// index would answer for the wrong series. So a query is refused as an append is, whether or not the columns exist.
+#[tokio::test]
+async fn a_query_is_refused_while_the_key_isnt_known() {
+    const QUERIES: [&str; 3] = [
+        "SELECT count(*) FROM iot.r",
+        "SELECT value FROM (SELECT *, row_number() OVER (PARTITION BY slot ORDER BY time DESC) AS n FROM iot.r) WHERE n = 1",
+        "SELECT value FROM iot.r WHERE slot = 7 ORDER BY time DESC LIMIT 1",
+    ];
+    for why in ["timelake.series-key", "timelake.ingest-time-column"] {
+        let (dir, table) = table().await;
+        // The same readings again, in a file that overlaps the first.
+        let (table, _) = table.append(&[readings(NAMES, 0)], no_maintenance()).await.unwrap();
+        if why == "timelake.series-key" {
+            change_metadata(&dir, &table, |m| m["properties"][why] = json!("slot"));
+        } else {
+            change_fields(&dir, &table, |f| f.retain(|f| f["name"] != "_ingest_ts"));
+        }
+        let (lake, _) = reopened(&dir).await;
+        let session = Session::new(lake);
+        for sql in QUERIES {
+            let answer = async { session.sql(sql).await?.collect().await.map_err(timelake::Error::from) };
+            let error = answer.await.expect_err(sql).to_string();
+            assert!(error.contains(why), "{sql}: {error}");
+        }
+    }
+}
+
+/// Compaction goes on after a rename, also if a rollup can't be refreshed, here because its value
+/// column was dropped. It leaves the partition that stays past the retention for the rows the rollup
+/// lacks.
+#[tokio::test(flavor = "multi_thread")]
+async fn compaction_after_a_rename_leaves_what_stays_for_a_rollup() {
+    let (dir, lake) = temp_lake();
+    let mut options = opts();
+    options.properties.insert(property::RETENTION.into(), "30d".into());
+    let table = lake.create_table("iot.r", &readings(NAMES, 0).schema(), options).await.unwrap();
+    table.append(&[readings(NAMES, 0)], no_maintenance()).await.unwrap();
+    let create = "CREATE MATERIALIZED ROLLUP iot.r_1h AS \
+                  SELECT device, time_bucket(INTERVAL '1 hour', time) AS bucket, max(value) FROM iot.r \
+                  GROUP BY device, bucket WITH (refresh_interval = 'off')";
+    rows(&Session::new(lake.clone()), create).await;
+    change_fields(&dir, &lake.table("iot.r").await.unwrap(), |f| {
+        f[1]["name"] = json!("dev");
+        f.retain(|f| f["name"] != "value");
+    });
+
+    let (lake, mut table) = reopened(&dir).await;
+    let minutes_a_day = 24 * 60;
+    let days = (chrono::Utc::now().timestamp_micros() - T0) / 60_000_000 / minutes_a_day;
+    let today = i32::try_from(days * minutes_a_day).unwrap();
+    for minute in [1, 2, 3, today, today + 1] {
+        let readings = readings(["time", "dev", "slot", "value"], minute).project(&[0, 1, 2]).unwrap();
+        (table, _) = table.append(&[readings], no_maintenance()).await.unwrap();
+    }
+    let Err(Error::RollupNotRefreshed { report, .. }) = table.maintain(MaintainOptions::default()).await else {
+        panic!("the rollup can't be refreshed");
+    };
+    assert_eq!((report.partitions_dropped, report.files_rewritten, report.files_written), (0, 2, 1), "{report:?}");
+    // The four files of the old day, and today's one.
+    assert_eq!(lake.table("iot.r").await.unwrap().files().await.unwrap().len(), 5);
 }
