@@ -7,23 +7,35 @@
 //! summary (`timelake.last-value-index`), and plain Parquet, so `DuckDB` can read it too.
 
 use arrow::array::RecordBatch;
+use timelake_format::lvi::{decode, fit, has_columns};
 
 use crate::cache::MetadataFile;
 use crate::error::Result;
+use crate::lake::Lake;
 use crate::table::Table;
 
-/// Reads an index (from the lake's cache when possible), with the columns `table` has. The cache keeps the columns that
-/// the index was written with: versions of the table with other ones share it.
+/// Reads an index (from the lake's cache when possible), with the columns `table` has. Versions of the table with other
+/// columns can share the index. So the cache keeps those of its file, or of the head it came with, which may lack some.
 pub(crate) async fn read(table: &Table, uri: &str) -> Result<RecordBatch> {
-    let cache = &table.lake().caches().metadata;
-    let batch = if let Some(MetadataFile::LastValues(batch)) = cache.get(uri) {
-        batch
-    } else {
-        let batch = timelake_format::lvi::decode(table.lake().storage().read(uri).await?)?;
-        cache.insert(uri.to_string(), MetadataFile::LastValues(batch.clone()));
-        batch
+    let (cache, schema) = (&table.lake().caches().metadata, table.schema());
+    let rows = match cache.get(uri) {
+        Some(MetadataFile::LastValues(rows)) => rows,
+        Some(MetadataFile::HeadLastValues(rows)) if has_columns(&rows, &schema) => rows,
+        _ => {
+            let rows = decode(table.lake().storage().read(uri).await?)?;
+            cache.insert(uri.to_string(), MetadataFile::LastValues(rows.clone()));
+            rows
+        }
     };
-    Ok(timelake_format::lvi::fit(&batch, &table.schema())?)
+    Ok(fit(&rows, &schema)?)
+}
+
+/// Caches the index at `uri` as a head carries it, unless its file's own columns are there.
+pub(crate) fn keep(lake: &Lake, uri: String, rows: RecordBatch) {
+    let cache = &lake.caches().metadata;
+    if !matches!(cache.peek(&uri), Some(MetadataFile::LastValues(_))) {
+        cache.insert(uri, MetadataFile::HeadLastValues(rows));
+    }
 }
 
 /// A fresh location for the index of a new snapshot.

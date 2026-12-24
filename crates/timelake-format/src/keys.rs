@@ -47,7 +47,7 @@ impl PastSchema {
 /// What a table's metadata says about its columns, now and before.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ColumnHistory {
-    /// Every schema the metadata still has.
+    /// Every schema the metadata still has, by id.
     pub schemas: Vec<PastSchema>,
     /// The id of the current one.
     pub current: i32,

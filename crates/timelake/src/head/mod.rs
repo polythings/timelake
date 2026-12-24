@@ -21,7 +21,6 @@ use iceberg::spec::TableMetadata;
 pub(crate) use self::codec::Codecs;
 use crate::TableName;
 use crate::background;
-use crate::cache::MetadataFile;
 use crate::error::Result;
 use crate::lake::Lake;
 use crate::storage::{Storage, VersionedWrite};
@@ -156,7 +155,7 @@ fn decode(lake: &Lake, name: &TableName, location: &str, bytes: &[u8]) -> Result
     let table = Table::new(lake.clone(), name.clone(), location.to_string(), head.version, metadata)?;
     let files = head.files.iter().map(|e| LiveEntry::from_shared(e, table.metadata())).collect::<Result<Vec<_>>>()?;
     if let (Some(uri), Some(index)) = (table.last_value_index(), &head.last_values) {
-        lake.caches().metadata.insert(uri, MetadataFile::LastValues(index.clone()));
+        lvi::keep(lake, uri, index.clone());
     }
     for (path, encoded) in head.footers {
         footer::keep_encoded(lake, path, encoded.into());

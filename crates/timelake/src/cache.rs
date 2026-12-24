@@ -64,7 +64,10 @@ impl MetadataCacheStats {
 pub(crate) enum MetadataFile {
     ManifestList(Arc<Vec<ManifestFile>>),
     Manifest(Arc<Vec<LiveEntry>>),
+    /// A last-value index with the columns that its file has.
     LastValues(RecordBatch),
+    /// A last-value index as a head carries it: with the columns of the head's version of the table.
+    HeadLastValues(RecordBatch),
     /// A data file's footer as heads carry it (see `footer.rs`), which takes a fraction of a decoded one's memory.
     EncodedFooter(Bytes),
     /// A data file's footer as scans read it. Kept in place of the encoded one, not beside it.
@@ -85,7 +88,7 @@ impl MetadataFile {
         let bytes = match self {
             Self::ManifestList(files) => files.iter().map(manifest_file_bytes).sum(),
             Self::Manifest(entries) => entries.iter().map(|e| data_file_bytes(&e.data_file)).sum(),
-            Self::LastValues(rows) => rows.columns().iter().map(|c| column_bytes(c)).sum(),
+            Self::LastValues(rows) | Self::HeadLastValues(rows) => rows.columns().iter().map(|c| column_bytes(c)).sum(),
             Self::EncodedFooter(bytes) => bytes.len(),
             Self::Footer(footer) => footer.weight(),
         };

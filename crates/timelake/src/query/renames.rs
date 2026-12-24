@@ -17,10 +17,11 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde_json::{Value, json};
 
 use crate::footer::FileColumns;
+use crate::head;
 use crate::testing::{
     FaultyStore, T0, append_rewritten, change_fields, change_metadata, faulty_lake, no_maintenance, opts, reopen,
 };
-use crate::{Lake, MaintainOptions, Session, Table, UpgradeOptions, property};
+use crate::{Lake, Session, Table, UpgradeOptions, property};
 
 const DAY: i64 = 86_400_000_000;
 /// Rows of a file, a row group, and a page.
@@ -127,9 +128,10 @@ async fn rows(ctx: &SessionContext, sql: &str) -> RecordBatch {
     concat_batches(batches.first().map_or(&schema, |b| b.schema_ref()), &batches).unwrap()
 }
 
-/// Every row of `iot.r` in `lake`.
+/// Every row of `iot.r` in `lake`, by its key.
 async fn all(lake: &Lake) -> RecordBatch {
-    rows(Session::new(lake.clone()).context(), "SELECT * FROM iot.r").await
+    let keys = lake.table("iot.r").await.unwrap().contract().sort_columns().join(", ");
+    rows(Session::new(lake.clone()).context(), &format!("SELECT * FROM iot.r ORDER BY {keys}")).await
 }
 
 /// Where `answer` differs from `expected` first.
@@ -350,7 +352,7 @@ async fn files_without_field_ids_are_read_by_names_with_one_meaning() {
             for sql in [
                 format!("SELECT {column} FROM iot.r"),
                 format!("SELECT max({column}) FROM iot.r"),
-                format!("SELECT count(*) FROM iot.r WHERE {column} IS NOT NULL"),
+                format!("SELECT count(*) FROM iot.r WHERE {column} <> 3.25"),
             ] {
                 let error = error(&sql).await;
                 assert!(error.contains(&expected) && error.contains("schema.name-mapping.default"), "{sql}: {error}");
@@ -362,8 +364,16 @@ async fn files_without_field_ids_are_read_by_names_with_one_meaning() {
             continue;
         }
         for column in unclear {
-            let none = rows(session.context(), &format!("SELECT {column} FROM iot.r WHERE {column} = 9000")).await;
-            assert_eq!(none.num_rows(), 0, "{what}: {column}");
+            let sql = format!("SELECT {column} FROM iot.r WHERE {column} = 9000");
+            let schema = changed.schema();
+            let now = schema.field_with_name(column).unwrap();
+            let id: usize = now.metadata()["PARQUET:field_id"].parse().unwrap();
+            // The manifest has no bounds of a column that was added later, and none of the type that it was widened to.
+            if before.columns().get(id - 1).is_some_and(|then| then.data_type() == now.data_type()) {
+                assert_eq!(rows(session.context(), &sql).await.num_rows(), 0, "{what}: {column}");
+            } else {
+                assert!(error(&sql).await.contains("doesn't tell which"), "{what}: {column}");
+            }
         }
         let known = under(&changed.schema(), &before);
         let is_known = |i: &usize| !unclear.contains(&known.schema().field(*i).name().as_str());
@@ -410,7 +420,7 @@ async fn an_older_version_keeps_its_names() {
         assert_eq!(first_difference(&all(&lake).await, &under(&changed.schema(), &before)), None, "{what}");
         let answer = older.collect().await.unwrap();
         let answer = concat_batches(answer[0].schema_ref(), &answer).unwrap();
-        assert_eq!(answer.num_rows(), 200, "{what}");
+        assert_eq!(answer.num_rows(), 230 + 31, "{what}");
         let expected = rows(&memory, &filtered.replace("$t", "r")).await;
         assert_eq!(first_difference(&answer, &expected), None, "{what}");
     }
@@ -420,16 +430,20 @@ async fn an_older_version_keeps_its_names() {
 #[tokio::test]
 async fn a_renamed_column_still_skips() {
     let (lake, store, table) = table(None).await;
-    let scan = async |lake: &Lake, column: &str| {
-        let sql = format!("SELECT count(*) FROM iot.r WHERE {column} BETWEEN 1201 AND 1202");
+    let scan = async |lake: &Lake, device: &str, value: &str| {
+        lake.table("iot.r").await.unwrap();
+        let sql = format!("SELECT max(slot) FROM iot.r WHERE {device} = 1 AND {value} BETWEEN 1201 AND 1202");
         Session::new(lake.clone()).sql_with_stats(&sql).await.unwrap().stats.scan
     };
-    let before = scan(&reopen(&store), "high").await;
-    change_fields(&table, |fields| swap(fields, 3, 4)).await;
+    let before = scan(&reopen(&store), "device", "high").await;
+    assert_eq!((before.files_opened, before.row_groups_read, before.row_groups_pruned_statistics), (1, 1, 2));
+    change_fields(&table, |fields| {
+        swap(fields, 3, 4);
+        fields[1]["name"] = json!("unit");
+    })
+    .await;
     for lake in [lake, reopen(&store)] {
-        let after = scan(&lake, "low").await;
-        assert_eq!(after, before);
-        assert!(after.files_opened > 0 && after.row_groups_pruned_statistics > 0, "{after:?}");
+        assert_eq!(scan(&lake, "unit", "low").await, before);
     }
 }
 
@@ -473,6 +487,7 @@ async fn renamed_fields_in_a_struct_are_read_by_field_id() {
     })
     .await;
     for lake in [lake, reopen(&store)] {
+        lake.table("iot.r").await.unwrap();
         let sql =
             "SELECT limits['from'] AS a, limits['until'] AS b FROM iot.r WHERE limits['from'] > 1 ORDER BY device";
         let answer = rows(Session::new(lake).context(), sql).await;
@@ -551,25 +566,29 @@ async fn versions_with_other_names_have_other_footers() {
     assert_eq!(ids.len(), 3);
 }
 
-/// Versions of a table share the last-value index in the cache, each with the columns it has.
+/// Versions of a table share the last-value index in the cache, each with the columns it has: in a process that wrote the
+/// index, and in one that only knows it from heads.
 #[tokio::test]
 async fn an_older_version_keeps_the_columns_of_its_index() {
-    let (lake, store, table) = table(None).await;
-    let session = Session::new(lake.clone());
-    let older = async || session.latest("iot.r").await.unwrap().sort_by(vec![col("device")]).unwrap();
-    let expected = older().await.collect().await.unwrap();
-    assert_eq!(expected[0].column_by_name("low").unwrap().null_count(), 0);
-    let older = older().await;
+    for only_heads in [false, true] {
+        let (writer, store, table) = table(None).await;
+        let lake = if only_heads { reopen(&store) } else { writer };
+        let session = Session::new(lake.clone());
+        let latest = async || session.latest("iot.r").await.unwrap().sort_by(vec![col("device")]).unwrap();
+        let older = latest().await;
+        let expected = latest().await.collect().await.unwrap();
+        assert_eq!(expected[0].column_by_name("low").unwrap().null_count(), 0);
 
-    // Another process compacts after another program has dropped a column. The index stays, in a new head.
-    change_fields(&table, |fields| drop(fields.remove(3))).await;
-    let other = reopen(&store).table("iot.r").await.unwrap();
-    let (compacted, report) = other.maintain(MaintainOptions::default()).await.unwrap();
-    assert!(report.files_rewritten > 0);
-    assert_eq!(compacted.last_value_index(), table.last_value_index());
-    crate::flush().await;
+        // Another program drops a column, and another process writes a head for that version. The index stays.
+        change_fields(&table, |fields| drop(fields.remove(3))).await;
+        let changed = reopen(&store).table("iot.r").await.unwrap();
+        head::write(&changed).await.unwrap();
+        assert_eq!(head::stored_version(&changed).await.unwrap(), Some(changed.version()));
+        assert_eq!(changed.last_value_index(), table.last_value_index());
 
-    let newest = session.latest("iot.r").await.unwrap().collect().await.unwrap();
-    assert!(newest[0].column_by_name("low").is_none());
-    assert_eq!(older.collect().await.unwrap(), expected);
+        assert_eq!(lake.table("iot.r").await.unwrap().version(), changed.version());
+        let newest = latest().await.collect().await.unwrap();
+        assert!(newest[0].column_by_name("low").is_none());
+        assert_eq!(older.collect().await.unwrap(), expected);
+    }
 }

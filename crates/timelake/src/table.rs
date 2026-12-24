@@ -198,15 +198,17 @@ pub(crate) fn column_history(metadata: &TableMetadata) -> ColumnHistory {
         let has_default = f.initial_default.is_some();
         PastColumn { id: f.id, name: f.name.clone(), required: f.required, has_default }
     };
-    let schemas = metadata
+    let mut schemas: Vec<_> = metadata
         .schemas_iter()
-        .map(|s| PastSchema { id: s.schema_id(), columns: s.as_struct().fields().iter().map(column).collect() });
+        .map(|s| PastSchema { id: s.schema_id(), columns: s.as_struct().fields().iter().map(column).collect() })
+        .collect();
+    schemas.sort_by_key(|s| s.id);
     let mut orders: Vec<_> = metadata.sort_orders_iter().collect();
     orders.sort_by_key(|o| o.order_id);
     let partition = metadata.default_partition_spec().fields();
     let time = partition.iter().find(|f| Chunk::from_transform(&f.transform.to_string()).is_some());
     ColumnHistory {
-        schemas: schemas.collect(),
+        schemas,
         current: metadata.current_schema_id(),
         sort_orders: orders.iter().map(|o| o.fields.iter().map(|f| f.source_id).collect()).collect(),
         partition_time: time.map(|f| f.source_id),
@@ -342,12 +344,6 @@ impl Table {
     /// The Timelake contract (time column, series key, layout and maintenance policy).
     pub fn contract(&self) -> &Contract {
         &self.contract
-    }
-
-    /// The field ids of the columns with `names`, if the table has all of them.
-    pub(crate) fn field_ids(&self, names: &[String]) -> Option<Vec<i32>> {
-        let schema = self.metadata.current_schema();
-        names.iter().map(|name| Some(schema.field_by_name(name)?.id)).collect()
     }
 
     /// The field id of the time column, if the table has one.

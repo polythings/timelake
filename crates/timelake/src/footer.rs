@@ -262,10 +262,9 @@ mod tests {
                 answer(&session, &above(value)).await.unwrap();
             }
             let last = readings(T0 + 20, nested);
-            let names =
-                last.schema().fields().iter().map(|f| if f.name() == "value" { value } else { f.name() }.to_string());
-            let last =
-                RecordBatch::try_from_iter(names.collect::<Vec<_>>().into_iter().zip(last.columns().to_vec())).unwrap();
+            let mut fields = last.schema().fields().to_vec();
+            fields[2] = Arc::new(fields[2].as_ref().clone().with_name(value));
+            let last = RecordBatch::try_new(Arc::new(Schema::new(fields)), last.columns().to_vec()).unwrap();
             table = table.append(&[last], no_maintenance()).await.unwrap().0;
             answer(&session, &above(value)).await.unwrap();
             crate::flush().await;
