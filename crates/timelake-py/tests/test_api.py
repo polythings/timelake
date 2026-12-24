@@ -441,6 +441,56 @@ def test_a_rollup_that_cannot_be_refreshed(lake: timelake.Lake, table: timelake.
     assert done["maintenance"]["partitions_dropped"] == 0
 
 
+def test_a_rollup_that_cannot_be_refreshed_after_an_unknown_outcome(tmp_path: Path) -> None:
+    """The handle goes on from the newest version after both errors, and the second one keeps its report."""
+    lake = timelake.Lake(str(tmp_path))
+    settings = {
+        "timelake.max-snapshots": "3",
+        "timelake.min-snapshots": "1",
+        "write.metadata.previous-versions-max": "4",
+    }
+    lake.create_table("iot.readings", SCHEMA, time_column="time", properties=settings)
+    lake.sql(
+        "CREATE MATERIALIZED ROLLUP iot.hourly AS SELECT time_bucket(INTERVAL '1 hour', time) AS hour, count(*) AS n "
+        "FROM iot.readings GROUP BY hour"
+    )
+    table = timelake.Lake(str(tmp_path)).table("iot.readings")
+    start = tmp_path / f"iot/readings/metadata/v{table.version}.metadata.json"
+    metadata = start.read_bytes()
+    other = timelake.Lake(str(tmp_path)).table("iot.readings")
+    for minute in range(12):
+        other.append(readings(START + dt.timedelta(minutes=minute), minutes=1, devices=1))
+    other.maintain()
+    assert not start.exists()
+    start.write_bytes(metadata)  # as if the delete hadn't arrived yet
+
+    batch = readings(START + dt.timedelta(hours=1), minutes=1, devices=1)
+    with pytest.raises(RuntimeError, match="commit outcome unknown"):
+        table.append(batch, batch_id="one", maintain=False)
+    assert table.version == other.version
+    table.append(batch, batch_id="one", maintain=False)
+    appended = table.version
+
+    rollup = tmp_path / "iot/hourly/metadata"
+    current = rollup / f"v{timelake.Lake(str(tmp_path)).table('iot.hourly').version}.metadata.json"
+    text = current.read_text()
+    changed = text.replace(r"\"function\":\"count", r"\"function\":\"later")
+    assert changed != text
+    current.write_text(changed)
+    (rollup / "timelake-head").unlink()
+    with pytest.raises(timelake.RollupError, match=r"iot\.hourly was not refreshed") as raised:
+        table.maintain()
+    report = raised.value.report
+    assert (report["partitions_compacted"], report["rollups_refreshed"]) == (1, 0)
+    newest = timelake.Lake(str(tmp_path)).table("iot.readings").version
+    assert appended < table.version == newest
+
+    later = readings(START + dt.timedelta(hours=2), minutes=1, devices=1)
+    assert table.append(later, maintain=False)["version"] > newest
+    settled = timelake.Lake(str(tmp_path), settings={"rollup_routing": "false"})
+    assert settled.sql("SELECT count(*) AS n FROM iot.readings").to_pylist() == [{"n": 14}]
+
+
 def test_a_rollup_that_is_behind_answers_like_the_raw_table(lake: timelake.Lake, table: timelake.Table) -> None:
     """The reader looks for a newer rollup once an hour, and another lake, as in another process, refreshes it."""
     table.set_properties({"version_check_interval": "0s"})

@@ -201,7 +201,7 @@ class Table:
 
         Raises:
             ConflictError: A concurrent commit could not be rebased.
-            RollupError: A rollup could not be refreshed. The rest is done.
+            RollupError: A rollup could not be refreshed. The rest is done, and this handle is at the newest version.
             RuntimeError: "commit outcome unknown": the change may be in the table or not. Make it again.
         """
 

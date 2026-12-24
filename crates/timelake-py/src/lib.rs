@@ -304,7 +304,8 @@ impl Table {
     }
 
     /// Runs a call that commits, and advances the handle to the version it made. If the outcome is
-    /// unknown, the handle goes on from the table's newest version.
+    /// unknown, or maintenance did all but a rollup's refresh, the error has no version: the handle
+    /// goes on from the table's newest one.
     fn try_commit<T, F>(
         &self,
         py: Python<'_>,
@@ -318,7 +319,9 @@ impl Table {
         let (table, done) = run(py, async move {
             Ok(match call(from.clone()).await {
                 Ok((table, done)) => (table, Ok(done)),
-                Err(err @ Error::CommitUnknown(_)) => (from.caught_up().await, Err(err)),
+                Err(err @ (Error::CommitUnknown(_) | Error::RollupNotRefreshed { .. })) => {
+                    (from.caught_up().await, Err(err))
+                }
                 Err(err) => (from, Err(err)),
             })
         })?;
