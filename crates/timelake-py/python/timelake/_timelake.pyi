@@ -222,7 +222,9 @@ class Table:
         """Changes table settings, such as ``{"read_dedup": "false"}``; ``None`` returns one to its default.
 
         Settings are named with or without the ``timelake.`` prefix, with dashes or underscores. Keys outside it
-        are Iceberg properties. The change is one commit of new metadata, with no new snapshot.
+        are Iceberg properties. The change is one commit of new metadata, with no new snapshot. ``time_column``,
+        ``series_key``, and ``ingest_time_column`` only take the names that the same columns have now, after another
+        program renamed them.
 
         Raises:
             ValueError: An unknown setting, a bad value, or one that is fixed when the table is created.

@@ -18,6 +18,7 @@
 use std::fmt;
 use std::str::FromStr;
 
+use crate::keys::KeyIds;
 use crate::name::TableName;
 use crate::value::{
     AutoBool, Choice, Compression, CompressionError, FloatEncoding, ReadDedupStrategy, SeriesOrder, SettingValue,
@@ -118,6 +119,8 @@ pub enum Kind {
     Version,
     /// A rollup's aggregates, as JSON ([`crate::rollup::Aggregate`]).
     RollupAggregates,
+    /// The field ids of the key columns, as JSON ([`KeyIds`]).
+    KeyIds,
 }
 
 impl Kind {
@@ -148,6 +151,7 @@ impl Kind {
             Self::DurationOrOff => parse_duration_or_off(s).map(drop),
             Self::OneOf { check, .. } => check(s),
             Self::Version => parses::<FormatVersion>(s),
+            Self::KeyIds => parses::<KeyIds>(s),
         }
     }
 }
@@ -168,7 +172,7 @@ impl fmt::Display for Kind {
             Self::OneOf { names, .. } => return f.write_str(&names()),
             Self::HeadFormat => "codec name or none",
             Self::Version => "semantic version",
-            Self::RollupAggregates => "JSON",
+            Self::RollupAggregates | Self::KeyIds => "JSON",
         })
     }
 }
@@ -651,6 +655,15 @@ pub static SETTINGS: &[Setting] = &[
         description: "On a rollup: its aggregates, each an output column, a function, and the column it reads.",
     },
     Setting {
+        name: "key-field-ids",
+        kind: Kind::KeyIds,
+        default: DefaultValue::Derived("taken from the table's first sort order if absent"),
+        levels: &[],
+        since: "0.8.0",
+        description: "The Iceberg field ids of the series key, the time column, and the insertion-time column. They stay \
+                      the same when another program renames a column.",
+    },
+    Setting {
         name: "format-version",
         kind: Kind::Version,
         default: DefaultValue::Derived("the current format for new tables; 0.1.0 if absent"),
@@ -733,6 +746,7 @@ mod tests {
             property::HEAD_INLINE_BYTES,
             property::KEEP_SNAPSHOTS_UNTIL,
             property::FORMAT_VERSION,
+            property::KEY_FIELD_IDS,
             property::ROLLUPS,
             property::DROPPED_BEFORE,
             property::ROLLUP_ROUTING,

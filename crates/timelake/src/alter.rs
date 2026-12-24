@@ -2,20 +2,26 @@
 
 use std::collections::HashMap;
 
+use arrow::datatypes::DataType;
+use timelake_format::keys::KeyIds;
 use timelake_format::settings::{self, Level};
 use timelake_format::{Contract, FormatError};
 
 use crate::commit::{Next, publish_retrying};
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::property;
-use crate::table::Table;
+use crate::table::{Table, column_history};
+
+/// The settings that name the table's key columns ([`Table::key_ids_after`]).
+const KEY_COLUMNS: [&str; 3] = [property::TIME_COLUMN, property::SERIES_KEY, property::INGEST_TIME_COLUMN];
 
 impl Table {
     /// Sets table properties, or removes them with `None` (back to the default), in one commit of
     /// new metadata (no new snapshot). Timelake settings may be named in any spelling, with or
     /// without the `timelake.` prefix (`read-dedup`, `timelake.read_dedup`); only those the registry
-    /// allows at the table level can change ([`settings::SETTINGS`]). Keys with a dot outside the
-    /// `timelake.` prefix are Iceberg properties and pass through.
+    /// allows at the table level can change ([`settings::SETTINGS`]). The time column, the series
+    /// key, and the insertion-time column can be given the names that another program gave them.
+    /// Keys with a dot outside the `timelake.` prefix are Iceberg properties and pass through.
     ///
     /// ```no_run
     /// # async fn demo(table: timelake::Table) -> timelake::Result<()> {
@@ -34,8 +40,12 @@ impl Table {
                 None => remove.push(key),
             }
         }
-        let set = settings::check_properties(&set, Level::Table)?;
-        for key in &remove {
+        let is_key = |key: &String| KEY_COLUMNS.contains(&key.as_str());
+        let (keys, set): (HashMap<_, _>, HashMap<_, _>) = set.into_iter().partition(|(key, _)| is_key(key));
+        let new_keys = !keys.is_empty() || remove.iter().any(is_key);
+        let mut set = settings::check_properties(&set, Level::Table)?;
+        set.extend(settings::check_properties(&keys, Level::Create)?);
+        for key in remove.iter().filter(|key| !is_key(key)) {
             if let Some(s) =
                 settings::find(key).filter(|s| key.starts_with(settings::PREFIX) && !s.allows(Level::Table))
             {
@@ -44,18 +54,40 @@ impl Table {
         }
         // Checked against the version it goes on: this one may be out of date, without its newest rollup, say.
         let published = publish_retrying(self, |base| {
-            let (set, remove) = (set.clone(), remove.clone());
+            let (mut set, remove) = (set.clone(), remove.clone());
             Box::pin(async move {
-                check(base, &set, &remove).await?;
+                let contract = check(base, &set, &remove).await?;
+                if new_keys {
+                    set.push((property::KEY_FIELD_IDS.into(), base.key_ids_after(&contract)?.to_string()));
+                }
                 with_properties(base, set, &remove)
             })
         });
         Ok(published.await?.0)
     }
+
+    /// The field ids of the key columns once their settings are `new`'s. The key columns are fixed
+    /// when the table is created: its files are sorted by them, and what counts as a duplicate
+    /// depends on them. But another program can rename or drop one, and the settings can follow
+    /// ([`ColumnHistory::settle`](timelake_format::keys::ColumnHistory::settle)).
+    fn key_ids_after(&self, new: &Contract) -> Result<KeyIds> {
+        let old = Contract::from_properties(self.metadata().properties())?;
+        let ids = column_history(self.metadata()).settle(&old, new)?;
+        let timestamp = |name: &&String| {
+            self.schema().field_with_name(name).is_ok_and(|f| matches!(f.data_type(), DataType::Timestamp(..)))
+        };
+        let changed = new.ingest_time_column.iter().filter(|_| new.ingest_time_column != old.ingest_time_column);
+        match changed.into_iter().find(|name| !timestamp(name)) {
+            Some(name) => {
+                Err(Error::invalid(format!("{} must be a timestamp: {name:?}", property::INGEST_TIME_COLUMN)))
+            }
+            None => Ok(ids),
+        }
+    }
 }
 
-/// Whether `table` can have the properties `set` and lose `remove`.
-async fn check(table: &Table, set: &[(String, String)], remove: &[String]) -> Result<()> {
+/// The contract of `table` once it has the properties `set` and lost `remove`; an error if it can't.
+async fn check(table: &Table, set: &[(String, String)], remove: &[String]) -> Result<Contract> {
     let mut merged = table.metadata().properties().clone();
     for key in remove {
         merged.remove(key);
@@ -66,9 +98,9 @@ async fn check(table: &Table, set: &[(String, String)], remove: &[String]) -> Re
     crate::rollup::check_contract(table, &contract).await?;
     let compression = [property::COMPRESSION_CODEC, property::COMPRESSION_LEVEL];
     if set.iter().map(|(k, _)| k).chain(remove).any(|k| compression.contains(&k.as_str())) {
-        contract.compression.map_err(FormatError::from)?;
+        contract.compression.clone().map_err(FormatError::from)?;
     }
-    Ok(())
+    Ok(contract)
 }
 
 /// The next version of `table` with the properties `set` and without `remove`, or `None` if there is nothing to do.

@@ -24,7 +24,8 @@ use timelake_format::merge::{Merge, MergeOptions, Step};
 use timelake_format::rows::{align_batch, stable_sort};
 use tokio::sync::{Semaphore, mpsc};
 
-use crate::commit::{BaseFile, Change, Found, Next, commit, find, look, publish_retrying, unless_gone};
+use crate::TableName;
+use crate::commit::{BaseFile, Change, Found, Next, commit, find, look, publish_retrying, rows_writable, unless_gone};
 use crate::error::{Error, Result};
 use crate::rollup::{RollupRefresh, lacking, refresh_all, rows_rollups_lack};
 use crate::storage::Uploads;
@@ -60,27 +61,43 @@ impl Table {
     pub(crate) async fn maintain_this(&self, opts: MaintainOptions) -> Result<(Table, MaintainReport)> {
         let started = Instant::now();
         let mut report = MaintainReport::default();
-        // Before retention, so that the rollups have the rows it drops.
-        let (newest, expired) = if opts.retention { expiring(self).await? } else { (self.clone(), vec![]) };
-        let refreshed = refresh_all(&newest, opts.rollups, &expired).await;
-        let (mut table, mut held) = (self.clone(), None);
-        if !expired.is_empty() {
-            (table, held) = retention(self, opts.rollups, &mut report).await?;
-        }
-        if opts.compact {
-            table = compact(&table, &opts, &mut report).await?;
-        }
-        if opts.expire {
-            table = expire(&table, &mut report).await?;
-        }
-        (report.rollups_refreshed, report.rollup_rows) = (refreshed.rollups, refreshed.rows);
-        report.rollup_rows_skipped += refreshed.skipped;
+        let (mut table, mut behind) = (self.clone(), Behind::default());
+        let rows = maintain_rows(&mut table, &opts, &mut report, &mut behind).await;
+        // Also after an error, such as a key that can't be told: the snapshots would pile up until
+        // it is solved.
+        let expired = if opts.expire { expire(&table, &mut report).await } else { Ok(table) };
+        let done = rows.and(expired);
         report.duration = started.elapsed();
-        match not_refreshed(&table, refreshed.failed, held.as_ref(), &report) {
+        match behind.error(self.name(), &report, done.as_ref().err()) {
             Some(error) => Err(error),
-            None => Ok((table, report)),
+            None => Ok((done?, report)),
         }
     }
+}
+
+/// The steps that change rows: refreshing rollups, then retention, then compaction. `table` is the
+/// newest version they made, also after an error. A rollup that can't be refreshed doesn't stop the
+/// others: it is in `behind`.
+async fn maintain_rows(
+    table: &mut Table,
+    opts: &MaintainOptions,
+    report: &mut MaintainReport,
+    behind: &mut Behind,
+) -> Result<()> {
+    // Before retention, so that the rollups have the rows it drops. And before compaction, which puts rows that a
+    // rollup has into one file with new ones, so that the refresh would compute the buckets of all of them again.
+    let (newest, expired) = if opts.retention { expiring(table).await? } else { (table.clone(), vec![]) };
+    let refreshed = refresh_all(&newest, opts.rollups, &expired).await;
+    (report.rollups_refreshed, report.rollup_rows) = (refreshed.rollups, refreshed.rows);
+    report.rollup_rows_skipped += refreshed.skipped;
+    behind.failed = refreshed.failed;
+    if !expired.is_empty() {
+        (*table, behind.held) = retention(table, opts.rollups, report).await?;
+    }
+    if opts.compact {
+        *table = compact(table, opts, report).await?;
+    }
+    Ok(())
 }
 
 /// What the retention of `table` drops now, up to `keep_from`, and those files.
@@ -102,13 +119,6 @@ async fn expiring(table: &Table) -> Result<(Table, Vec<LiveEntry>)> {
     let newest = table.refresh().await?;
     let expired = past_retention(&newest, None).await?.1;
     Ok((newest, expired))
-}
-
-/// Partitions past the retention that stay, for a rollup that lacks rows of them.
-struct HeldBack {
-    rollup: TableName,
-    /// Their names, oldest first.
-    partitions: Vec<String>,
 }
 
 /// Drops the time partitions that are entirely older than the retention period. If a rollup that maintenance refreshes
@@ -144,36 +154,59 @@ fn labels(table: &Table, expired: &[LiveEntry], removed: &[LiveEntry]) -> Vec<St
     of(expired).difference(&of(removed)).map(label).collect()
 }
 
-/// The error for a run that couldn't refresh rollups of `raw`: which, why, what it keeps for them, and what can be done.
-fn not_refreshed(
-    raw: &Table,
+/// Partitions past the retention that stay, for a rollup that lacks rows of them.
+struct HeldBack {
+    rollup: TableName,
+    /// Their names, oldest first.
+    partitions: Vec<String>,
+}
+
+/// The rollups that a run couldn't refresh.
+#[derive(Default)]
+struct Behind {
+    /// Which, and why.
     failed: Vec<(TableName, Error)>,
-    held: Option<&HeldBack>,
-    report: &MaintainReport,
-) -> Option<Error> {
-    let raw = raw.name();
-    let failures: Vec<_> = failed.iter().map(|(name, e)| format!("rollup {name} was not refreshed: {e}")).collect();
-    let mut message = failures.join("; ");
-    if let Some(HeldBack { rollup, partitions }) = held.filter(|h| failed.iter().any(|(name, _)| *name == h.rollup)) {
-        let range = match partitions.as_slice() {
-            [first, .., last] => format!("{} partitions past its retention ({first} to {last})", partitions.len()),
-            [one] => format!("partition {one} past its retention"),
-            [] => "partitions past its retention".to_string(),
-        };
-        let _ = write!(
-            message,
-            ". {raw} keeps {range}, and more as time goes on, since {rollup} lacks rows of them. If no refresh works, \
-             drop the rollup and create it again, which computes it from the rows {raw} still has, or run `timelake \
-             maintain --no-rollups`, which drops the partitions, and the rollup never has those rows"
-        );
+    held: Option<HeldBack>,
+}
+
+impl Behind {
+    /// The error of a run on table `raw` that did what `report` says and failed with `then` after the refreshes: which
+    /// rollups weren't refreshed, why, what stays for them, and what can be done. `None` if all were.
+    fn error(self, raw: &TableName, report: &MaintainReport, then: Option<&Error>) -> Option<Error> {
+        let Self { failed, held } = self;
+        let why: Vec<_> = failed.iter().map(|(name, e)| format!("rollup {name} was not refreshed: {e}")).collect();
+        let mut message = why.join("; ");
+        if let Some(HeldBack { rollup, partitions }) = held.filter(|h| failed.iter().any(|(name, _)| *name == h.rollup))
+        {
+            let partitions = match partitions.as_slice() {
+                [first, .., last] => format!("{} partitions past its retention ({first} to {last})", partitions.len()),
+                [one] => format!("partition {one} past its retention"),
+                [] => "all partitions past its retention".to_string(),
+            };
+            let _ = write!(
+                message,
+                ". {raw} keeps {partitions}, and more as time goes on, since {rollup} lacks rows of them. If no refresh \
+                 works, drop the rollup and create it again, which computes it from the rows {raw} still has, or run \
+                 `timelake maintain --no-rollups`, which drops the partitions, and the rollup never has those rows"
+            );
+        }
+        if let Some(then) = then {
+            let _ = write!(message, ". The rest of the run failed too: {then}");
+        }
+        let (_, cause) = failed.into_iter().next()?;
+        Some(Error::RollupNotRefreshed { message, report: Box::new(report.clone()), cause: Box::new(cause) })
     }
-    let (_, cause) = failed.into_iter().next()?;
-    Some(Error::RollupNotRefreshed { message, report: Box::new(report.clone()), cause: Box::new(cause) })
 }
 
 /// Rewrites partitions with many small (or unsorted) files into sorted files of the target size,
 /// removing duplicate `(series_key, time)` rows (latest write wins) when dedup is on.
 async fn compact(table: &Table, opts: &MaintainOptions, report: &mut MaintainReport) -> Result<Table> {
+    rows_writable(table)?;
+    if table.contract().keys_renamed {
+        // Files are read by column name: rows from before would get the wrong keys, and be taken
+        // for duplicates (#291).
+        return Ok(table.clone());
+    }
     let plan = compaction_plan(table, opts).await?;
     report.more_to_compact = plan.more_to_compact;
     if plan.groups.is_empty() {
@@ -848,6 +881,28 @@ mod tests {
         }
         crate::flush().await;
         t
+    }
+
+    /// Without knowing which rows are duplicates, nothing is rewritten. Snapshots still expire, and
+    /// the files on the lists of earlier runs go.
+    #[tokio::test]
+    async fn snapshots_expire_although_the_key_is_unknown() {
+        let (lake, _store) = faulty_lake();
+        let t = expiring(&lake, "1h", 3).await;
+        let changed = [(crate::property::SERIES_KEY.to_string(), "value".to_string())];
+        let mut t = crate::alter::write_properties(&t, &changed, &[]).await.unwrap();
+        for waiting in [true, false] {
+            let why = t.maintain(MaintainOptions::default()).await.unwrap_err().to_string();
+            assert!(why.contains("timelake.series-key names \"value\""), "{why}");
+            t = lake.table("iot.r").await.unwrap();
+            assert_eq!(t.metadata().snapshots().count(), 1);
+            assert_eq!(!leftovers(&lake).await.is_empty(), waiting);
+            assert_eq!(t.files().await.unwrap().len(), 3, "nothing is compacted");
+            make_lists_due(&lake, t.location()).await;
+        }
+        let rows = "SELECT count(*) AS rows FROM iot.r";
+        let rows = crate::testing::answer(&Session::new(lake), rows).await.unwrap();
+        assert!(rows.contains("| 3 "), "{rows}");
     }
 
     /// Lets the time of every list of expired files come.

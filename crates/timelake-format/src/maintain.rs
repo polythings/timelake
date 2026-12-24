@@ -136,6 +136,11 @@ async fn compact<H: Host>(
     opts: &MaintainOptions,
     report: &mut MaintainReport,
 ) -> WriteResult<TableState> {
+    if table.contract.keys_renamed {
+        // Files are read by column name: rows from before would get the wrong keys, and be taken
+        // for duplicates (#291).
+        return Ok(table);
+    }
     let plan = plan_compaction(host, &mut table, opts).await?;
     report.more_to_compact = plan.more_to_compact;
     if plan.groups.is_empty() {
