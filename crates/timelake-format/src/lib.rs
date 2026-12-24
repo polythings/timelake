@@ -156,6 +156,9 @@ pub mod property {
     pub const ROLLUP_BUCKET: &str = "timelake.rollup-bucket";
     /// On a rollup: its aggregates, as JSON (`[{"name": "avg_value", "function": "avg", "column": "value"}]`).
     pub const ROLLUP_AGGREGATES: &str = "timelake.rollup-aggregates";
+    /// On a rollup: the Iceberg field ids of the columns that its definition names, in the raw table
+    /// and in the rollup, as JSON ([`crate::rollup::RollupFieldIds`]).
+    pub const ROLLUP_FIELD_IDS: &str = "timelake.rollup-field-ids";
     /// On a rollup: inline maintenance of the raw table refreshes the rollup once its last refresh
     /// is this old, or `off`.
     pub const ROLLUP_REFRESH_INTERVAL: &str = "timelake.rollup-refresh-interval";

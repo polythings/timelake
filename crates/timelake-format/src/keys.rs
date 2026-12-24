@@ -98,6 +98,19 @@ pub struct ColumnHistory {
     pub partition_time: Option<i32>,
 }
 
+/// Why a column that was stored by its name isn't the one with that name now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OtherColumn {
+    /// It was renamed to this.
+    Renamed(String),
+    /// It was dropped, and another column has its name.
+    Replaced,
+    /// No column has the name.
+    Missing,
+    /// Its field id wasn't stored, and a schema that could tell is gone from the metadata.
+    Unknown,
+}
+
 /// A property that names key columns, the names, and the field ids of the columns it means.
 #[derive(Clone)]
 struct Setting<'a> {
@@ -133,6 +146,29 @@ impl ColumnHistory {
 
     fn name_now(&self, id: i32) -> Option<&String> {
         self.current()?.columns.iter().find(|c| c.id == id).map(|c| &c.name)
+    }
+
+    /// The field id of the column that has `name` now.
+    pub fn id_now(&self, name: &str) -> Option<i32> {
+        self.current()?.named(name).map(|c| c.id)
+    }
+
+    /// The field id of a column that was stored by its `name`, if it still has that name. `id` is the
+    /// one it had then. Without it, the column with the name is the same one if no other had it in
+    /// any schema.
+    pub fn same_column(&self, name: &str, id: Option<i32>) -> StdResult<i32, OtherColumn> {
+        let now = self.id_now(name);
+        let others = || self.schemas.iter().filter_map(|s| s.named(name)).map(|c| c.id).filter(|id| Some(*id) != now);
+        match (id.or_else(|| others().min()), now) {
+            (Some(id), Some(now)) if id == now => Ok(id),
+            (Some(id), now) => Err(match (self.name_now(id), now) {
+                (Some(renamed), _) => OtherColumn::Renamed(renamed.clone()),
+                (None, Some(_)) => OtherColumn::Replaced,
+                (None, None) => OtherColumn::Missing,
+            }),
+            (None, None) => Err(OtherColumn::Missing),
+            (None, Some(now)) => self.is_complete().then_some(now).ok_or(OtherColumn::Unknown),
+        }
     }
 
     /// Whether a column in one of the schemas is `like` this.
@@ -525,6 +561,27 @@ mod tests {
                 assert!(index_may_be_wrong(&[from_ref(&created), &[of(&later)]]), "{what}");
             }
         }
+    }
+
+    /// A column that a rollup, for one, has stored by its name: with the field id if `id` is set.
+    #[test]
+    fn a_stored_name_is_followed_to_its_column() {
+        let same = |later: &[(i32, &str)], id| history(later).same_column("slot", id);
+        for id in [Some(3), None] {
+            assert_eq!(same(&CREATED, id), Ok(3));
+            assert_eq!(same(&SWAPPED, id), Err(OtherColumn::Renamed("device".into())));
+            assert_eq!(same(&[(1, "time")], id), Err(OtherColumn::Missing));
+            assert_eq!(same(&[(1, "time"), (6, "slot")], id), Err(OtherColumn::Replaced));
+        }
+        // A name that only came later, and one that came back to its column.
+        let h = history(&[(1, "time"), (6, "place")]);
+        assert_eq!((h.same_column("place", None), h.id_now("place"), h.id_now("slot")), (Ok(6), Some(6), None));
+        // Without the first schema, only an id tells.
+        let mut h = history(&CREATED);
+        h.schemas.remove(1);
+        assert_eq!(h.same_column("slot", None), Err(OtherColumn::Unknown));
+        assert_eq!(h.same_column("slot", Some(3)), Ok(3));
+        assert_eq!(h.same_column("slot", Some(2)), Err(OtherColumn::Renamed("device".into())));
     }
 
     const SWAPPED: [(i32, &str); 4] = [(1, "time"), (2, "slot"), (3, "device"), (5, "_ingest_ts")];

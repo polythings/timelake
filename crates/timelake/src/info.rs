@@ -63,10 +63,25 @@ pub struct TableInfo {
     pub current_snapshot: Option<i64>,
     /// The last-value index of the current snapshot.
     pub last_value_index: Option<String>,
+    /// What this table is a rollup of, if it is one.
+    pub rollup: Option<RollupInfo>,
     /// Time partitions, newest first.
     pub partitions: Vec<PartitionInfo>,
     /// The newest [`LISTED_SNAPSHOTS`] snapshots, newest first.
     pub snapshots: Vec<SnapshotInfo>,
+}
+
+/// What a table is a rollup of.
+#[derive(Clone, Debug, Serialize)]
+#[non_exhaustive]
+pub struct RollupInfo {
+    /// The raw table.
+    pub source: String,
+    /// The bucket width (`1h`).
+    pub bucket: String,
+    /// Why no query uses the rollup and no refresh extends it: a column that it is made from, or one of its own, isn't
+    /// the one it was.
+    pub problem: Option<String>,
 }
 
 /// A top-level column.
@@ -121,9 +136,10 @@ pub struct SnapshotInfo {
 }
 
 impl Table {
-    /// This version's contract, size and layout. Reads the manifests unless this version already knows its files.
+    /// This version's contract, size and layout. Reads the manifests unless this version already knows its files, and for
+    /// a rollup the raw table's metadata.
     pub async fn info(&self) -> Result<TableInfo> {
-        let (files, manifests) = futures::try_join!(self.files(), self.manifests())?;
+        let (files, manifests, rollup) = futures::try_join!(self.files(), self.manifests(), crate::rollup::info(self))?;
         let contract = self.contract();
         let mut partitions: BTreeMap<Option<i32>, PartitionInfo> = BTreeMap::new();
         for f in files.iter() {
@@ -171,6 +187,7 @@ impl Table {
             last_commit_ms: self.current_snapshot().map(|s| s.timestamp_ms()),
             current_snapshot: metadata.current_snapshot_id(),
             last_value_index: self.last_value_index(),
+            rollup,
             partitions: partitions.into_values().rev().collect(),
             snapshots: snapshots.iter().take(LISTED_SNAPSHOTS).map(|s| SnapshotInfo::from(s.as_ref())).collect(),
         })

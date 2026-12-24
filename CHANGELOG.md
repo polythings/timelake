@@ -155,6 +155,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   back (`timelake.rolled-back`), so such a rollup isn't used until its next refresh, which computes it again.
 - Rollups: after `timelake rollback` on a raw table, the next refresh computed its rollups again from scratch and deleted
   the buckets of partitions that the raw table's retention had dropped. Those buckets now stay (#307).
+- Rollups: after another program renamed or swapped columns that a rollup names, queries got the values of the wrong
+  column from it, and a refresh mixed two columns in one. Such a rollup is no longer used. `REFRESH` and `maintain` fail
+  with the column's name until the rollup is created again, and `timelake info` on it shows the reason (#292).
 - Settings changed by a process with an older version of the table were checked against that version, and maintenance
   went by its retention. Both now go by the newest version.
 - A lake that had loaded a table was never freed ([#341](https://github.com/polythings/timelake/issues/341)): its cache

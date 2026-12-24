@@ -9,7 +9,45 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{FormatError, Result};
+use crate::{FormatError, Result, property};
+
+/// The field ids of the columns that a rollup's definition names, as `timelake.rollup-field-ids`
+/// stores them: `{"source":{"series-key":[2],"time-column":1,"aggregates":[4,null]},"rollup":…}`.
+/// Another program can rename a column, or give its name to another one; the id stays.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RollupFieldIds {
+    /// Of the raw table's columns.
+    pub source: DefinitionIds,
+    /// Of the rollup's own.
+    pub rollup: DefinitionIds,
+}
+
+/// The field ids of one table's columns in a rollup's definition.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub struct DefinitionIds {
+    /// The grouping columns.
+    pub series_key: Vec<i32>,
+    /// The time column, or the one with the buckets.
+    pub time_column: i32,
+    /// For each aggregate, the column it reads (`None` for `count(*)`), or the one that stores it.
+    pub aggregates: Vec<Option<i32>>,
+}
+
+impl fmt::Display for RollupFieldIds {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&serde_json::to_string(self).map_err(|_| fmt::Error)?)
+    }
+}
+
+impl FromStr for RollupFieldIds {
+    type Err = FormatError;
+
+    fn from_str(s: &str) -> Result<Self> {
+        serde_json::from_str(s)
+            .map_err(|e| FormatError::new(format!("{} has no field ids: {e}", property::ROLLUP_FIELD_IDS)))
+    }
+}
 
 /// A family of SQL functions, one per variant: what each returns of the same work.
 pub trait FunctionFamily: Copy + 'static {

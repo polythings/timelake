@@ -21,6 +21,7 @@ use std::str::FromStr;
 use crate::history::RolledBack;
 use crate::keys::KeyIds;
 use crate::name::TableName;
+use crate::rollup::RollupFieldIds;
 use crate::value::{
     AutoBool, Choice, Compression, CompressionError, FloatEncoding, ReadDedupStrategy, SeriesOrder, SettingValue,
     describe,
@@ -120,6 +121,8 @@ pub enum Kind {
     Version,
     /// A rollup's aggregates, as JSON ([`crate::rollup::Aggregate`]).
     RollupAggregates,
+    /// The field ids behind a rollup's definition, as JSON ([`RollupFieldIds`]).
+    RollupFieldIds,
     /// The field ids of the key columns, as JSON ([`KeyIds`]).
     KeyIds,
     /// Ranges of sequence numbers ([`RolledBack`]).
@@ -138,6 +141,7 @@ impl Kind {
         match self {
             Self::Column | Self::HeadFormat => non_empty(s),
             Self::RollupAggregates => crate::rollup::parse_aggregates(s).map(drop),
+            Self::RollupFieldIds => parses::<RollupFieldIds>(s),
             Self::Columns => list(s, non_empty, "must name a column"),
             Self::TableName => parses::<TableName>(s),
             Self::TableNames => list(s, parses::<TableName>, "must name a table"),
@@ -176,7 +180,7 @@ impl fmt::Display for Kind {
             Self::OneOf { names, .. } => return f.write_str(&names()),
             Self::HeadFormat => "codec name or none",
             Self::Version => "semantic version",
-            Self::RollupAggregates | Self::KeyIds => "JSON",
+            Self::RollupAggregates | Self::KeyIds | Self::RollupFieldIds => "JSON",
             Self::SequenceRanges => "ranges",
         })
     }
@@ -672,6 +676,15 @@ pub static SETTINGS: &[Setting] = &[
         description: "On a rollup: its aggregates, each an output column, a function, and the column it reads.",
     },
     Setting {
+        name: "rollup-field-ids",
+        kind: Kind::RollupFieldIds,
+        default: DefaultValue::Derived("the columns with those names, set by the next refresh"),
+        levels: &[],
+        since: "0.8.0",
+        description: "On a rollup: the Iceberg field ids of the columns that its definition names, in the raw table \
+                      and in the rollup. A rollup whose columns have other ids now isn't used or refreshed.",
+    },
+    Setting {
         name: "key-field-ids",
         kind: Kind::KeyIds,
         default: DefaultValue::Derived("taken from the table's first sort order if absent"),
@@ -771,6 +784,7 @@ mod tests {
             property::ROLLUP_SOURCE,
             property::ROLLUP_BUCKET,
             property::ROLLUP_AGGREGATES,
+            property::ROLLUP_FIELD_IDS,
             property::ROLLUP_REFRESH_INTERVAL,
             property::VERSION_CHECK_INTERVAL,
             property::DATA_PAGE_ROWS,
@@ -778,7 +792,7 @@ mod tests {
         ] {
             assert_eq!(find(key).map(Setting::property).as_deref(), Some(key));
         }
-        assert_eq!(SETTINGS.len(), 39, "a new setting needs a property constant and an entry above");
+        assert_eq!(SETTINGS.len(), 40, "a new setting needs a property constant and an entry above");
     }
 
     /// A stated default is what the contract uses when the property is unset.

@@ -192,6 +192,18 @@ class SnapshotInfo(TypedDict):
     total_records: int
 
 
+class RollupInfo(TypedDict):
+    """What a table is a rollup of: the raw table, and the bucket width such as ``"1h"``.
+
+    ``problem`` says why no query uses the rollup and no refresh extends it: another program renamed or replaced a
+    column it is made from, or one of its own.
+    """
+
+    source: str
+    bucket: str
+    problem: str | None
+
+
 class TableInfo(TypedDict):
     """Contract, size and layout of a table version, as ``timelake info --json`` gives them.
 
@@ -220,5 +232,6 @@ class TableInfo(TypedDict):
     last_commit_ms: int | None
     current_snapshot: str | None
     last_value_index: str | None
+    rollup: RollupInfo | None
     partitions: list[PartitionInfo]
     snapshots: list[SnapshotInfo]

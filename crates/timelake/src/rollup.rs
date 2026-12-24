@@ -6,6 +6,8 @@
 //! snapshot it reflects. A refresh recomputes the buckets covered by raw data files committed since
 //! then and appends them; dedup on read keeps the newest copy of each bucket.
 
+mod columns;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::ops::Range;
@@ -23,6 +25,7 @@ use crate::alter::{update_properties, with_properties};
 use crate::append::AppendOptions;
 use crate::commit::{Change, commit, publish_retrying, rebase};
 use crate::error::{Error, Result};
+use crate::info::RollupInfo;
 use crate::lake::Lake;
 use crate::ranges::{FAR, Ranges, ceil, complement, floor, merge};
 use crate::storage::Uploads;
@@ -30,6 +33,8 @@ use crate::table::{LiveEntry, Table};
 use crate::upgrade::build_index;
 use crate::write::file_partition;
 use crate::{format_duration, parse_duration, property, summary};
+
+pub(crate) use columns::field_ids;
 
 /// Rows a refresh appends per commit, at most about.
 const ROWS_PER_COMMIT: usize = 1 << 20;
@@ -87,6 +92,18 @@ impl Definition {
             (property::ROLLUP_AGGREGATES.into(), timelake_format::rollup::aggregates_json(&self.aggregates)?),
         ]))
     }
+}
+
+/// What `table` is a rollup of; `None` if it isn't one.
+pub(crate) async fn info(table: &Table) -> Result<Option<RollupInfo>> {
+    let Ok(def) = Definition::of(table) else { return Ok(None) };
+    let problem = match table.lake().load(&def.source).await {
+        Ok(raw) => field_ids(&def, &raw, table).err().map(|e| e.to_string()),
+        Err(e @ Error::NotFound(_)) => Some(e.to_string()),
+        Err(e) => return Err(e),
+    };
+    let width = Duration::from_micros(u64::try_from(def.width).unwrap_or_default());
+    Ok(Some(RollupInfo { source: def.source.to_string(), bucket: format_duration(width), problem }))
 }
 
 /// What of its raw table a refreshed rollup reflects, as its snapshot summary records it.
@@ -545,6 +562,7 @@ async fn refresh_now(lake: &Lake, name: &TableName, raw: Option<&Table>, mode: R
         let recorded = if unsure(&raw, &rollup, def.width).await? { begin_record(&raw).await? } else { None };
         recorded.unwrap_or(raw)
     };
+    rollup = columns::store(&def, &raw, rollup).await?;
     let Some(snapshot) = raw.current_snapshot() else { return Ok(done) };
     let (snapshot_id, sequence) = (snapshot.snapshot_id(), snapshot.sequence_number());
     let reflected = Reflects::of(&rollup);
