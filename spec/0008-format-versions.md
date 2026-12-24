@@ -3,15 +3,15 @@ number: 8
 title: Table format versions and upgrades
 area: Tables and storage
 status: done
-updated: 2026-12-23
-versions: [0.3.0, 0.4.0, 0.5.0]
+updated: 2026-12-24
+versions: [0.3.0, 0.4.0, 0.5.0, unreleased]
 related: [2, 7]
 issues: [25]
 ---
 
 # 8. Table format versions and upgrades
 
-**Done** · updated 2026-12-23 · versions 0.3.0, 0.4.0, 0.5.0 · milestone: [Installable, upgradable, switchable](milestones/upgrades-and-settings.md)
+**Done** · updated 2026-12-24 · versions 0.3.0, 0.4.0, 0.5.0, unreleased · milestone: [Installable, upgradable, switchable](milestones/upgrades-and-settings.md)
 · related: [spec 2](0002-commits.md), [spec 7](0007-table-head.md)
 
 ## Summary
@@ -29,7 +29,8 @@ ordinary commits that `timelake rollback` can undo.
   Timelake 0.3.0 reads as `0.N.0`; tables without the property are 0.1.0. Decided 2026-10-14, after 0.3.0 had
   shipped integers. Refusing to read is the simple rule for now; reading a newer format as plain Iceberg (ignoring
   the head and index) is the alternative if refusals get in the way.
-- **History:** format 0.2.0 (Timelake 0.3.0/0.4.0: the head), 0.3.0 (Timelake 0.5.0: the insertion-time column).
+- **History:** format 0.2.0 (Timelake 0.3.0/0.4.0: the head), 0.3.0 (Timelake 0.5.0: the insertion-time column), 0.3.1
+  (unreleased: the field ids of the key columns, [spec 4](0004-table-contract.md)).
   The format version is managed by Timelake (create, upgrade) and can't be set by hand.
 - **`timelake upgrade`** (`Table.upgrade()` in Python and Rust) records the format version, builds a missing
   last-value index, rewrites unsorted or small files and writes the head. Each step is an ordinary commit, older
@@ -48,4 +49,5 @@ ordinary commits that `timelake rollback` can undo.
 - 2026-10-14: format version and `timelake upgrade` (0.3.0); semantic format versions (0.4.0)
 - 2026-10-17: format 0.3.0, the insertion-time column (0.5.0)
 - 2026-10-19: moved from SPEC.md into spec 30, then into this spec when the specs were regrouped one per feature.
+- 2026-12-24: format 0.3.1, `timelake.key-field-ids` (#295)
 - 2026-12-23: a lake written by each release since 0.1.0 is read, upgraded, and maintained in the tests (#24)

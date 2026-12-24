@@ -63,11 +63,13 @@ impl Table {
         if opts.compact {
             table = compact(&table, &opts, &mut report).await?;
         }
-        let refreshed = refresh_all(&table, opts.rollups).await?;
-        (report.rollups_refreshed, report.rollup_rows) = (refreshed.rollups, refreshed.rows);
+        let refreshed = refresh_all(&table, opts.rollups).await;
+        // Also if a rollup can't be refreshed: the snapshots would pile up meanwhile.
         if opts.expire {
             table = expire(&table, &mut report).await?;
         }
+        let refreshed = refreshed?;
+        (report.rollups_refreshed, report.rollup_rows) = (refreshed.rollups, refreshed.rows);
         report.duration = started.elapsed();
         Ok((table, report))
     }
