@@ -60,6 +60,11 @@ def readings(part: int) -> list[Row]:
     return [reading(n, 3 + part, f"d{i}", 50.0 + part + i) for n in (-15, -2) for i in range(3)]
 
 
+def from_the_halved_week(part: int) -> list[Row]:
+    """The same without the days before the week that the medium retention halves: it drops nothing else."""
+    return [row for row in readings(part) if row["time"] >= day(MEDIUM) // WEEK * WEEK]
+
+
 def late(part: int) -> list[Row]:
     """A reading of one device on the last day that the medium retention drops."""
     return [reading(-33, 2 + part, "d0", 90.0 + part)]

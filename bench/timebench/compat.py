@@ -243,6 +243,29 @@ class Kind:
         return (row[self.time or ""], *(row[column] for column in self.series))
 
 
+WIDTHS = {"hour": ("1 hour", HOUR), "day": ("1 day", DAY), "week": ("7 days", 7 * DAY)}
+"""The buckets of rollups that keep the history."""
+
+
+def with_history(
+    width: str,
+    does: str,
+    change: Callable[[int], Change] | None,
+    rows: Callable[[int], list[Row]] = compat_retention.readings,
+) -> Kind:
+    """A table with a retention, and a rollup that keeps what it drops."""
+    bucket, seconds = WIDTHS[width]
+    return Kind(
+        f"a retention, and a rollup by {width} that keeps the history{does}",
+        rows,
+        options={"retention": compat_retention.retention("long")},
+        rollup="count(temp) AS n, sum(temp) AS total, min(temp) AS low, max(temp) AS high",
+        bucket=bucket,
+        history=seconds,
+        change=change(seconds) if change else None,
+    )
+
+
 KINDS = {
     "day": Kind("partitions of a day, the default"),
     "hour": Kind("partitions of an hour", options={"chunk": "hour"}),
@@ -448,22 +471,20 @@ KINDS = {
         change=Change({"temp": "level", "level": "temp"}),
     ),
     **{
-        f"{also}history-{name}": Kind(
-            f"a retention, and a rollup by {name} that keeps the history{does}",
-            compat_retention.readings,
-            options={"retention": compat_retention.retention("long")},
-            rollup="count(temp) AS n, sum(temp) AS total, min(temp) AS low, max(temp) AS high",
-            bucket=bucket,
-            history=width,
-            change=change(width),
-        )
+        f"{also}history-{name}": with_history(name, does, change)
         for also, does, change in (
-            ("", "", lambda _: None),
+            ("", "", None),
             ("deleted-", "; another program deletes rows", lambda w: Change(deletes=compat_retention.deleted(w))),
             ("rewritten-", "; another program rewrites its files", lambda _: Change(rewrites_rollup=True)),
         )
-        for name, bucket, width in (("hour", "1 hour", HOUR), ("day", "1 day", DAY), ("week", "7 days", 7 * DAY))
+        for name in WIDTHS
     },
+    "rewritten-history-half": with_history(
+        "week",
+        "; another program rewrites its files, and only the oldest bucket has lost rows",
+        lambda _: Change(rewrites_rollup=True),
+        compat_retention.from_the_halved_week,
+    ),
     "no-total": Kind(
         "another program's snapshot doesn't say how many rows there are",
         one_device_later,
@@ -1037,6 +1058,10 @@ ONLY_ROWS = "appended|deleted|corrected|rolled|rewritten"
 """The kinds of tables in which another program changes no column: only its files are written in another way."""
 EVOLVED = "wider|added|removed"
 """The kinds of tables whose columns PyIceberg changes."""
+NO_KEYS = "Only UTF8 keys"
+"""What the TypeScript client says of a map whose keys aren't text."""
+GONE = "not found|HTTP 404|no version of the table"
+"""What an error says about a file that was deleted."""
 REFUSED = "(ValueError|RuntimeError: External error: invalid): column .* can't be written to the table's"
 """What this version says if it can't convert a column."""
 OUTDATED = r"RuntimeError: (Schema error: No field named|Error during planning: .* changed while the query was planned)"
@@ -1146,9 +1171,19 @@ KNOWN = (
         291,
         "columns go by name",
         "release",
-        f"(?!{ONLY_ROWS})",
+        f"(?!{ONLY_ROWS}|{EVOLVED})",
         "(changed|altered)",
         anything,
+        says=".",
+        release=(0, 7, 0),
+    ),
+    Known(
+        291,
+        "new columns and types are left out or an error",
+        "release",
+        EVOLVED,
+        "changed",
+        as_many,
         says=".",
         release=(0, 7, 0),
     ),
@@ -1162,7 +1197,17 @@ KNOWN = (
         says=".*different data types",
         release=(0, 7, 0),
     ),
-    Known(51, "a commit to a dropped table", "release", "", ".*, ", anything, orders=LATE, says=".", release=(0, 7, 0)),
+    Known(
+        51,
+        "a commit to a dropped table",
+        "release",
+        "",
+        "(?!tidied).*, ",  # once the dropped table's metadata is deleted by hand, everything is right
+        anything,
+        orders=LATE,
+        says=f".*({GONE}|{NO_KEYS})",
+        release=(0, 7, 0),
+    ),
     Known(
         277,
         "a version of a dropped table hides the new one",
@@ -1171,7 +1216,7 @@ KNOWN = (
         "(hidden|gone), ",
         anything,
         orders=LATE,
-        says=".*(not found|HTTP 404)",
+        says=f".*({GONE})",
         release=(0, 7, 0),
         lasting=True,
     ),
@@ -1180,7 +1225,7 @@ KNOWN = (
         409,
         "a rewritten rollup loses what the table dropped",
         "main$",
-        "rewritten-history-week",
+        "rewritten-history-(week|half)",
         "changed, rollup files after maintain",
         as_many,
     ),
@@ -1192,7 +1237,7 @@ KNOWN = (
         "numbers",
         f"(hidden, |hinted, )?{CLIENT}",
         never,
-        says=".*Only UTF8 keys",
+        says=f".*{NO_KEYS}",
     ),
     Known(370, "a late reading for a dropped day", "main$", "history", DROPPED, as_many, orders=RETAINED),
 )
