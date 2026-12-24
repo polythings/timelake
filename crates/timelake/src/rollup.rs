@@ -588,7 +588,11 @@ pub(crate) async fn drop(lake: &Lake, name: &TableName) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
+    use crate::testing::{Cut, FaultyStore, answer, batch, faulty_lake, no_maintenance, opts, reopen, schema};
+    use crate::{MaintainOptions, Session, TableOptions};
 
     #[test]
     fn ranges_merge_and_split_into_windows() {
@@ -604,8 +608,83 @@ mod tests {
         assert_eq!(floor(-1, 60), -60);
     }
 
-    /// A state's layout is its field names: Iceberg's round trip (list item names, nullability,
-    /// field ids) doesn't change it, a field more or less does.
+    /// Table `iot.r` with rollups by the hour and the day, which lack rows that its retention is about to drop.
+    async fn before_retention() -> Arc<FaultyStore> {
+        let day = MIN_WINDOW_MICROS;
+        let today = floor(chrono::Utc::now().timestamp_micros(), day);
+        let rows = |ages: &[i64], minute: i64| {
+            let at = |age: &i64| today - age * day + minute * 60_000_000;
+            batch(&ages.iter().flat_map(|age| [(at(age), 1, 1.0), (at(age), 2, 2.0)]).collect::<Vec<_>>())
+        };
+        let (lake, store) = faulty_lake();
+        let o = TableOptions { chunk: Some("1d".parse().unwrap()), ..opts() };
+        let t = lake.create_table("iot.r", &schema(), o).await.unwrap();
+        let s = Session::new(lake);
+        for (name, width) in [("r_hour", "1 hour"), ("r_day", "1 day")] {
+            let sql = format!(
+                "CREATE MATERIALIZED ROLLUP iot.{name} AS SELECT time_bucket(INTERVAL '{width}', time) AS bucket, device,
+                 sum(value) AS total, count(*) AS n FROM iot.r GROUP BY 1, device"
+            );
+            answer(&s, &sql).await.unwrap();
+        }
+        let t = t.append(&[rows(&[6, 5, 0], 0)], no_maintenance()).await.unwrap().0;
+        t.maintain(MaintainOptions::default()).await.unwrap();
+        // The rollups don't have these: a row for a bucket they have, and for one they don't.
+        let t = t.refresh().await.unwrap().append(&[rows(&[6, 4, 0], 1)], no_maintenance()).await.unwrap().0;
+        t.set_properties(&[("retention", Some("3d"))]).await.unwrap();
+        crate::flush().await;
+        store
+    }
+
+    /// Queries on `iot.r` give what its rows give.
+    async fn check_answers(store: &Arc<FaultyStore>, case: &str) {
+        let (routed, unrouted) = (Session::new(reopen(store)), Session::new(reopen(store)));
+        unrouted.sql("SET timelake.rollup_routing = false").await.unwrap();
+        for width in ["1 hour", "1 day", "2 days"] {
+            let sql = format!(
+                "SELECT time_bucket(INTERVAL '{width}', time) AS b, device, sum(value), count(*) FROM iot.r
+                 GROUP BY b, device ORDER BY b, device"
+            );
+            assert_eq!(answer(&routed, &sql).await.unwrap(), answer(&unrouted, &sql).await.unwrap(), "{width}, {case}");
+        }
+    }
+
+    /// Maintenance that stops at any of its requests, whether that one takes effect or not, costs a rollup no row that
+    /// retention drops: the next run completes it. Queries on the raw table give what its rows give at all times.
+    #[tokio::test]
+    async fn a_run_that_stops_on_the_way_costs_rollups_no_rows() {
+        let healthy = before_retention().await;
+        let stored = async |store: &Arc<FaultyStore>, name: &str| {
+            let sql = format!("SELECT bucket, device, total, n FROM iot.{name} ORDER BY 1, 2");
+            answer(&Session::new(reopen(store)), &sql).await.unwrap()
+        };
+        let maintain = async |store: &Arc<FaultyStore>| {
+            let t = reopen(store).table("iot.r").await?;
+            let done = t.maintain(MaintainOptions::default()).await;
+            crate::flush().await;
+            done.map(|(_, report)| report)
+        };
+
+        let whole = healthy.fork();
+        whole.cut(None);
+        let report = maintain(&whole).await.unwrap();
+        assert_eq!((report.partitions_dropped, report.rollups_refreshed, report.rollup_rows_skipped), (3, 2, 0));
+        let requests = whole.requests();
+        let want = [stored(&whole, "r_hour").await, stored(&whole, "r_day").await];
+        assert_eq!(want.each_ref().map(|t| t.lines().count() - 4), [8, 8], "{want:?}");
+        for (request, takes_effect) in (1..=requests).flat_map(|n| [(n, false), (n, true)]) {
+            let case = format!("request {request} of {requests}, which takes effect: {takes_effect}");
+            let store = healthy.fork();
+            store.cut(Some(Cut { request, takes_effect, stays_down: true }));
+            let _ = maintain(&store).await;
+            store.cut(None);
+            check_answers(&store, &format!("stopped at {case}")).await;
+            maintain(&store).await.unwrap();
+            check_answers(&store, &format!("completed after a stop at {case}")).await;
+            assert_eq!([stored(&store, "r_hour").await, stored(&store, "r_day").await], want, "{case}");
+        }
+    }
+
     #[test]
     fn ranges_start_where_the_raw_table_is_complete() {
         assert_eq!(starting_at(vec![0..60, 120..240, 300..360], 180), [180..240, 300..360]);
@@ -613,12 +692,12 @@ mod tests {
         assert_eq!((ceil(60, 60), ceil(61, 60), ceil(-61, 60)), (60, 120, -60));
     }
 
+    /// A state's layout is its field names: Iceberg's round trip (list item names, nullability,
+    /// field ids) doesn't change it, a field more or less does.
     #[test]
     fn state_layouts() {
-        use std::collections::HashMap;
-        use std::sync::Arc;
-
         use arrow::datatypes::Field;
+
         let list = |item: &str, names: &[&str], nullable: bool| {
             let fields: Vec<Field> = names
                 .iter()
