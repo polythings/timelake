@@ -139,7 +139,9 @@ removes it too, and the commit fails: a change is never rebased onto another tab
 - Version N is compared by `ETag`. A different or missing one leads to a read, and a comparison of `table-uuid`,
   `last-updated-ms`, and current snapshot; it is never by itself a reason to delete anything. Nor is a file missing
   from the listing: with more files than fit one request, a listing isn't one moment.
-- A metadata file is removed only after reading it back and finding the writer's own bytes.
+- A metadata file is removed only after reading it back and finding the writer's own bytes. The DELETE is sent once:
+  repeated, it could arrive when another writer has used the number, where a drop left no marker. After an error the
+  writer reads the file again, and if it is gone, the DELETE has worked.
 - The attempt's other files: a commit keeps them all. A lost race deletes its manifests, manifest list and last-value
   index, and the next attempt uses the data files again, unless one of them failed to upload: that is an error for this
   attempt and every later one. A dropped or replaced table: all of them are deleted, data files included; if the
