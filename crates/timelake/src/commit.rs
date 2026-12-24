@@ -22,7 +22,7 @@ use arrow::array::RecordBatch;
 use bytes::Bytes;
 use iceberg::spec::{
     DataFile, ManifestFile, ManifestListWriter, ManifestStatus, ManifestWriter, ManifestWriterBuilder, Operation,
-    Snapshot, Summary, TableMetadata, UNASSIGNED_SEQUENCE_NUMBER,
+    Snapshot, SnapshotRef, Summary, TableMetadata, UNASSIGNED_SEQUENCE_NUMBER,
 };
 
 use futures::future::BoxFuture;
@@ -80,7 +80,49 @@ pub(crate) async fn commit(
 ) -> Result<(Table, CommitInfo)> {
     let result = commit_with(table, &change, &props, &data).await;
     data.abort().await;
-    result
+    match result? {
+        Outcome::Committed(table, info) => Ok((table, info)),
+        Outcome::Outdated(newest) => Err(Error::Conflict(format!("{}: its rows have changed", newest.name()))),
+    }
+}
+
+/// How a commit ended.
+pub(crate) enum Outcome {
+    Committed(Table, CommitInfo),
+    /// Not at all: this is the newest version, with other rows than the one that the change was made for.
+    Outdated(Table),
+}
+
+/// Commits `latest`, the newest row of every series in `table`, as its last-value index. If another writer commits
+/// first, this is tried again only while the rows are the same, as they are after a compaction.
+pub(crate) async fn commit_index(table: &Table, latest: RecordBatch) -> Result<Outcome> {
+    commit_with(table, &Change::Index { latest }, &HashMap::new(), &Uploads::default()).await
+}
+
+/// The current snapshot and those that led to it, newest first: not the ones that a rollback left behind.
+fn history(table: &Table) -> impl Iterator<Item = &SnapshotRef> {
+    let metadata = table.metadata();
+    std::iter::successors(metadata.current_snapshot(), |s| {
+        s.parent_snapshot_id().and_then(|parent| metadata.snapshot_by_id(parent))
+    })
+}
+
+/// The operations that led from `before` to `now`, a newer version. `None` if they can't be told, or if the table went
+/// back to a snapshot before that one.
+pub(crate) fn operations_since(before: &Table, now: &Table) -> Option<Vec<Operation>> {
+    let mut since = vec![];
+    for snapshot in history(now) {
+        if Some(snapshot.snapshot_id()) == before.metadata().current_snapshot_id() {
+            return Some(since);
+        }
+        since.push(snapshot.summary().operation.clone());
+    }
+    None
+}
+
+/// Whether `now` has the rows of `before`, an earlier version.
+fn same_rows(before: &Table, now: &Table) -> bool {
+    operations_since(before, now).is_some_and(|since| since.iter().all(|o| *o == Operation::Replace))
 }
 
 async fn commit_with(
@@ -88,13 +130,16 @@ async fn commit_with(
     change: &Change,
     props: &HashMap<String, String>,
     data: &Uploads,
-) -> Result<(Table, CommitInfo)> {
+) -> Result<Outcome> {
     let started = Instant::now();
     let (mut base, mut newest) = (table.clone(), None);
     for attempt in 1..=MAX_ATTEMPTS {
         if attempt > 1 {
             back_off(attempt).await;
             base = rebase(&base, newest.take()).await?;
+            if matches!(change, Change::Index { .. }) && !same_rows(table, &base) {
+                return Ok(Outcome::Outdated(base));
+            }
         }
         rows_writable(&base)?;
         if is_duplicate(&base, change, props) {
@@ -106,7 +151,7 @@ async fn commit_with(
                 duration: started.elapsed(),
                 duplicate: true,
             };
-            return Ok((base, info));
+            return Ok(Outcome::Committed(base, info));
         }
         let writer = SnapshotWriter::new(&base, change);
         match writer.commit(props, data).await {
@@ -119,7 +164,7 @@ async fn commit_with(
                     duration: started.elapsed(),
                     duplicate: false,
                 };
-                return Ok((table, info));
+                return Ok(Outcome::Committed(table, info));
             }
             // Another writer committed first: rebase onto it.
             Ok(Attempt::Lost(found)) => {
@@ -177,11 +222,11 @@ pub(crate) async fn unless_gone(table: &Table) -> Result<Table> {
 }
 
 /// Waits before attempt `attempt` (from 2), as [`backoff_millis`] says.
-async fn back_off(attempt: usize) {
+pub(crate) async fn back_off(attempt: usize) {
     tokio::time::sleep(Duration::from_millis(backoff_millis(attempt, rand::random()))).await;
 }
 
-fn gave_up(table: &Table) -> Error {
+pub(crate) fn gave_up(table: &Table) -> Error {
     Error::Conflict(format!("{}: gave up after {MAX_ATTEMPTS} attempts", table.name()))
 }
 
@@ -243,15 +288,9 @@ pub(crate) fn rows_writable(table: &Table) -> Result<()> {
 /// and its ancestors, so not snapshots a rollback left behind) is a no-op.
 fn is_duplicate(base: &Table, change: &Change, props: &HashMap<String, String>) -> bool {
     let Some(id) = change.batch_id(props) else { return false };
-    let metadata = base.metadata();
-    let mut snapshot = metadata.current_snapshot();
-    while let Some(s) = snapshot {
-        if s.summary().additional_properties.get(summary::BATCH_ID).map(String::as_str) == Some(id) {
-            return true;
-        }
-        snapshot = s.parent_snapshot_id().and_then(|p| metadata.snapshot_by_id(p));
-    }
-    false
+    let ids =
+        |s: &SnapshotRef| s.summary().additional_properties.get(summary::BATCH_ID).is_some_and(|known| known == id);
+    history(base).any(ids)
 }
 
 /// How publishing a version went.
