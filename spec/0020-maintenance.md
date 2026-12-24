@@ -50,7 +50,9 @@ never look at the lists, and a Timelake that doesn't know them only leaves the f
 - A list whose version was never published can end the wait of a file early: after a rollback to a snapshot on it, and a
   later expiry of that snapshot, the file goes when the first list is due, not the second.
 - Each list is worked through on its own. One that can't be read, or has a file that can't be deleted, stays; the run
-  goes on with the others and the metadata files, and returns the first error at the end. After three such lists it
+  goes on with the others and the metadata files, and returns the first error at the end. A file that can't be deleted
+  keeps none of the others of its list: the shared writer sends a request that failed again in halves, so that it takes
+  about 15 for one bad file in 100, and a Worker's limit on requests isn't reached. After three such files, or lists, it
   leaves the rest, or a writer that may not delete would try more of them with every expiry. Each run starts at a random
   list, so a few bad ones don't block the others.
 - A list with another `table-uuid` stays, and its files with it: a writer of a dropped table can leave one beside the
@@ -108,12 +110,15 @@ An expiry that listed the files, or was about to, when another process did that 
   delete were in the table's metadata log until then, so they are its own, and are read first: the files don't pile up.
   Own files below that many others stay, and so do the others: nothing but orphan cleanup (#50) could delete them.
 - The oldest are deleted first, so that the versions left still lead up to the newest. A process that sits on an old one
-  goes from each to the next. Where 10 requests go out side by side (below) and one fails, there can be a gap until the
-  next expiry (#313).
+  goes from each to the next: it takes version N for the newest if N is there and N+1 isn't. So a file that can't be
+  read or deleted keeps those above it, and the run deletes only the ones below. It reports the error when it has done
+  everything else (#313). One case is left: S3 and Azure can delete some files of one request and not others, and then
+  there is a gap until the next expiry.
 - Right before each request to delete, with at most 250 files, a look (a HEAD) shows whether the version committed is
   still there. A drop deletes it too, before another table can take the names. Where each file takes a request of its own
-  (GCS, local files), 10 go out side by side, with a look before each 10. A request is sent once: the client would
-  repeat one after a timeout, and that could arrive after the drop.
+  (GCS, local files), they go one after the other, with a look before each: side by side, one could fail and those above
+  it go. An expiry with the default settings deletes about 20. A request is sent once: the client would repeat one after
+  a timeout, and that could arrive after the drop.
 - A drop and a create between the look and its DELETE can't harm the new table (#274): its numbers are above those on
   the way. Without a marker they can.
 - Considered: reading only the lowest file of each run of consecutive versions, or its two ends, or searching it for the
@@ -160,5 +165,6 @@ An expiry that listed the files, or was about to, when another process did that 
   with backoff and a limit, as commits do.
 - 2026-12-23: files of expired snapshots wait for `expired-file-retention` (#13). Deletion is checked against the
   newest version (#256). Old metadata files are deleted only while the table is there, and only its own (#293).
+- 2026-12-24: a metadata file that can't be read or deleted keeps those above it (#313).
 - 2026-12-24: the engine expires snapshots also when an earlier step fails (#295).
 - 2026-12-24: expiry keeps the newest marker of a dropped table, and deletes all metadata files below it.

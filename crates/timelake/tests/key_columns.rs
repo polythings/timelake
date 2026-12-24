@@ -90,11 +90,11 @@ async fn appends_go_on_after_a_key_column_was_renamed() {
         );
         assert_eq!(f64_values(&rows(&Session::new(lake.clone()), &latest).await), [3.0, 3.5], "{what}");
 
-        // Files are read by column name, so queries stop and compaction leaves them (#291).
+        // Queries find a file's columns by name, so they stop (#291). Compaction goes by field id.
         let why = query_error(&lake).await;
         assert!(why.contains("changed the name of a key column"), "{what}: {why}");
-        let (after, report) = table.maintain(MaintainOptions::default()).await.unwrap();
-        assert_eq!((report.files_rewritten, after.files().await.unwrap().len()), (0, 4), "{what}");
+        let (_, report) = table.maintain(MaintainOptions::default()).await.unwrap();
+        assert_eq!((report.files_rewritten, report.duplicates_removed), (4, 0), "{what}");
     }
 }
 
@@ -310,10 +310,19 @@ async fn a_later_sort_order_does_not_change_the_key() {
                     without_key_ids(m);
                 }
             });
-            let (_, table) = reopened(&dir).await;
+            let (lake, table) = reopened(&dir).await;
             assert_eq!(table.contract().sort_columns(), ["slot", "time"], "{what}");
-            let (_, appended) = table.append(&[readings(names, 2)], no_maintenance()).await.unwrap();
+            let (table, appended) = table.append(&[readings(names, 2)], no_maintenance()).await.unwrap();
             assert_eq!(appended.rows, 2, "{what}");
+
+            // By name, the two devices of an older file would be one: they are in the same slot.
+            let (_, report) = table.maintain(MaintainOptions::default()).await.unwrap();
+            assert_eq!((report.files_rewritten, report.duplicates_removed), (3, 0), "{what}");
+            // Where the metadata shows the swap, queries stop (#291).
+            if first_schema_gone {
+                let devices = "SELECT count(DISTINCT slot) * 100 + count(*) FROM iot.r";
+                assert_eq!(scalar_i64(&Session::new(lake), devices).await, 206, "{what}");
+            }
         }
     }
 }
