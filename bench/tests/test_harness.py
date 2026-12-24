@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, ClassVar, override
 
 import pyarrow as pa
@@ -35,7 +36,6 @@ from timebench.workloads.tsbs import stream_windows, windows
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator, Iterator
-    from pathlib import Path
 
     from timebench.worker import Job
 
@@ -754,6 +754,21 @@ def test_timelake_reader_settings_reach_the_python_reader(config: BenchConfig) -
     assert Timelake.open_reader("timelake", place, place.load_state())(count).value == 120
     ab = dataclasses.replace(place, config=dataclasses.replace(config, timelake_settings={"read_dedup": "false"}))
     assert Timelake.open_reader("timelake", ab, place.load_state())(count).value == 240
+
+
+def test_duckdb_opens_the_current_metadata_file(config: BenchConfig) -> None:
+    """Every Iceberg table is opened by its metadata file, so no system pays for finding it on every query."""
+    from timebench.systems.timelake import Timelake
+
+    place = Place(Target("local"), "tiny", "timelake", config=config)
+    place.clear()
+    system = Timelake(place, "tiny")
+    system.create(TableSpec("readings", "time", ("device",), dedup=True), SCHEMA)
+    created = Timelake.metadata_files(place, system.state())["readings"]
+    system.append("readings", next(Tiny().stream())[0][1])
+    appended = Timelake.metadata_files(place, system.state())["readings"]
+    assert created != appended
+    assert all(Path(f.removeprefix("file://")).is_file() for f in (created, appended))
 
 
 def test_a_misconfigured_system_is_a_failed_result_and_the_run_goes_on(config: BenchConfig) -> None:
