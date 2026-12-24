@@ -1050,7 +1050,7 @@ mod tests {
             let bad = reopen(&store).table("iot.r").await.unwrap();
             store.fail(op, "/v5.metadata.json");
             let error = bad.maintain(expire_only()).await.unwrap_err();
-            assert!(error.to_string().contains("injected"), "{op:?}: {error}");
+            assert!(error.to_string().contains("/v5.metadata.json"), "{op:?}: {error}");
             crate::flush().await;
             assert_eq!(metadata_versions(&store).await, (5..=13).collect::<Vec<_>>(), "{op:?}");
             let count = rows_with(&store, 1.0).await;
