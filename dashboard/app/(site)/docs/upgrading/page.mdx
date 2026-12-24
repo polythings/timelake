@@ -38,6 +38,15 @@ If you sent all rows of a dropped day again before the upgrade, the day looks co
 
 If the record includes a day that has rows, `upgrade` and `maintain` print its name. Rollups count more rows there than the table has, so the day was dropped, and its rows came later. Its buckets stay as they are, and queries on the raw table read the rows that are there. Rows that another program deleted look the same if its snapshot has expired. If that’s what happened, drop the rollup and create it again to have its buckets without them.
 
+### Rollups and other programs
+
+This matters if another program, such as Spark or PyIceberg, deletes or overwrites rows of a table that has rollups. Timelake 0.7 and older don’t notice it: queries on the table can count the old rows, and a refresh leaves them in the rollups. Later versions [replace those buckets](/docs/rollups#after-rows-were-deleted). Their first refresh of a rollup also looks for what happened before the upgrade:
+
+- **As long as the snapshot of the change is there,** it finds the time that was changed.
+- **After that, it compares counts.** Where a rollup has `count(*)`, and counts more or fewer rows than the table has, the buckets are computed again. It can’t see a value that was overwritten, and it can’t see anything in a rollup without `count(*)`. If that may have happened before the upgrade, drop the rollup and create it again.
+
+If 0.7 or older goes on refreshing the rollups, the same can happen again, and each refresh by the later version looks again. So upgrade every program that writes to the table.
+
 ## Upgrading tables
 
 ```bash

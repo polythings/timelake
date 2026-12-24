@@ -157,6 +157,11 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   back (`timelake.rolled-back`), so such a rollup isn't used until its next refresh, which computes it again.
 - Rollups: after `timelake rollback` on a raw table, the next refresh computed its rollups again from scratch and deleted
   the buckets of partitions that the raw table's retention had dropped. Those buckets now stay (#307).
+- Rollups: after another program deleted or overwrote rows of a raw table, queries on it could still count the old rows,
+  from its rollups, and a refresh left them there ([#374](https://github.com/polythings/timelake/issues/374)). Such a
+  rollup isn't used now until its next refresh, which replaces the buckets of that time. `EXPLAIN` names the rollups that
+  aren't used (`unused_rollups`), and so does `timelake info`. Expiry records which time was changed
+  (`timelake.changed-rows`). For changes from before the upgrade, see the upgrade guide.
 - Rollups: after another program renamed or swapped columns that a rollup names, queries got the values of the wrong
   column from it, and a refresh mixed two columns in one. Such a rollup is no longer used, also after the names were
   changed back if Timelake 0.7.0 or older, or another program, wrote in between. `REFRESH` and `maintain` fail with the
