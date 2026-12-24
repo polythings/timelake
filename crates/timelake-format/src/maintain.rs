@@ -12,9 +12,8 @@ use arrow_array::RecordBatch;
 use arrow_select::concat::concat_batches;
 use bytes::Bytes;
 use futures_util::stream::{self, StreamExt};
-use parquet::arrow::arrow_reader::{
-    ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder, RowSelection, RowSelector,
-};
+use parquet::arrow::ProjectionMask;
+use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ParquetRecordBatchReaderBuilder, RowSelection, RowSelector};
 use parquet::errors::ParquetError;
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader};
 use parquet::file::reader::{ChunkReader, Length};
@@ -50,6 +49,8 @@ const READ_BATCH_ROWS: usize = 1024;
 const MERGED_BATCH_ROWS: usize = 8 * 1024;
 /// Compressed bytes of an input read per window (the pages covering a window's rows).
 const WINDOW_BYTES: u64 = 128 << 10;
+/// How many footers planning reads at once.
+const FOOTERS_AT_ONCE: usize = 16;
 
 /// Runs maintenance: retention, then compaction, then snapshot expiry. Returns the new version.
 ///
@@ -163,52 +164,97 @@ async fn compact<H: Host>(
     opts: &MaintainOptions,
     report: &mut MaintainReport,
 ) -> WriteResult<TableState> {
+    // `given` is the version to go on with while `base` is a newer one of others: the one given, or the one this run
+    // committed.
     let (mut base, mut given, mut plans) = (table, None, 1);
+    let mut partitions = HashSet::new();
+    let mut read_footers = false;
     loop {
-        if base.contract.keys_renamed {
-            // Files are read by column name: rows from before would get the wrong keys, and be taken
-            // for duplicates (#291).
-            return Ok(given.unwrap_or(base));
-        }
-        let plan = plan_compaction(host, &mut base, opts).await?;
-        report.more_to_compact = plan.more_to_compact;
-        if plan.groups.is_empty() {
-            return Ok(given.unwrap_or(base));
-        }
-        let files = base.live_files(host).await?;
-        let of = |group: &MergeGroup| group.files.iter().map(|&i| files[i].clone()).collect();
-        let groups: Vec<(Option<i32>, Vec<Entry>)> = plan.groups.iter().map(|g| (g.partition, of(g))).collect();
-        let files: Vec<Entry> = groups.iter().flat_map(|(_, files)| files.clone()).collect();
-        let mut done = report.clone();
-        match compact_groups(host, base.clone(), groups, &mut done).await {
-            Ok(table) => {
-                *report = done;
-                return Ok(table);
-            }
+        // Also in a table whose columns never changed, another writer may have left a file that doesn't
+        // match. The merge finds it, and the group stays; the rest of it is planned with the footers.
+        read_footers |= !base.columns()?.never_changed();
+        let mut attempt = Attempt { files: None, partitions: partitions.clone(), report: report.clone() };
+        let (merged, matched) = match attempt.run(host, &mut base, opts, read_footers).await {
+            Ok(result) => result,
             Err(e) => {
+                let files = match attempt.files {
+                    Some(files) => files,
+                    // Planning failed: perhaps on a footer, of any live file.
+                    None => base.live_files(host).await.map(<[Entry]>::to_vec).unwrap_or_default(),
+                };
                 let newest = after_lost_race(host, &base, &files, plans, e).await?;
                 given.get_or_insert(std::mem::replace(&mut base, newest));
+                plans += 1;
+                continue;
             }
+        };
+        (*report, partitions) = (attempt.report, attempt.partitions);
+        if let Some(merged) = merged {
+            (base, given) = (merged, None);
         }
-        plans += 1;
+        if matched || read_footers {
+            return Ok(given.unwrap_or(base));
+        }
+        if opts.max_bytes.is_some() && report.bytes_rewritten > 0 {
+            // A plan always has one group, which can be larger than what is left for this run.
+            report.more_to_compact = true;
+            return Ok(given.unwrap_or(base));
+        }
+        read_footers = true;
     }
 }
 
-/// Rewrites `groups`, each some files of a partition, and commits all of them at once.
-async fn compact_groups<H: Host>(
+/// One plan of [`compact`] and what came of it, which counts once it is committed.
+struct Attempt {
+    /// The files to merge, once they are planned.
+    files: Option<Vec<Entry>>,
+    partitions: HashSet<Option<i32>>,
+    report: MaintainReport,
+}
+
+impl Attempt {
+    /// Plans and merges. Returns the version it committed, if any, and whether all planned files
+    /// could be matched with the table's columns.
+    async fn run<H: Host>(
+        &mut self,
+        host: &H,
+        base: &mut TableState,
+        opts: &MaintainOptions,
+        read_footers: bool,
+    ) -> WriteResult<(Option<TableState>, bool)> {
+        let (plan, unmatched) = plan_compaction(host, base, opts, read_footers).await?;
+        (self.report.more_to_compact, self.report.files_unmatched) = (plan.more_to_compact, unmatched);
+        let live = base.live_files(host).await?;
+        self.files = Some(plan.groups.iter().flat_map(|g| &g.files).map(|&i| live[i].clone()).collect());
+        let (merged, unmatched) =
+            merge_groups(host, base.clone(), plan.groups, &mut self.partitions, &mut self.report).await?;
+        self.report.partitions_compacted = self.partitions.len();
+        let matched = unmatched.is_empty();
+        self.report.files_unmatched.extend(unmatched);
+        Ok((merged, matched))
+    }
+}
+
+/// Merges the files of each group and commits the result, if there is any. Also returns the paths of files whose
+/// columns can't be matched with the table's: their groups stay as they are.
+async fn merge_groups<H: Host>(
     host: &H,
-    table: TableState,
-    groups: Vec<(Option<i32>, Vec<Entry>)>,
+    mut table: TableState,
+    groups: Vec<MergeGroup>,
+    partitions: &mut HashSet<Option<i32>>,
     report: &mut MaintainReport,
-) -> WriteResult<TableState> {
-    report.partitions_compacted += groups.iter().map(|(p, _)| p).collect::<HashSet<_>>().len();
+) -> WriteResult<(Option<TableState>, Vec<String>)> {
+    let files = table.live_files(host).await?.to_vec();
     let (mut removed, mut added, mut sequence_numbers, mut written) = (vec![], vec![], vec![], vec![]);
-    let mut outcome = Ok(());
-    for (partition, files) in groups {
+    let (mut outcome, mut unmatched) = (Ok(()), vec![]);
+    for group in groups {
+        let files: Vec<Entry> = group.files.iter().map(|&i| files[i].clone()).collect();
         // The files are a run in commit order; the new files take the run's place in that order.
         let sequence_number = files.iter().map(|f| f.sequence_number).max().unwrap_or_default();
-        match rewrite(host, &table, partition, &files, report).await {
-            Ok(out) => {
+        match rewrite(host, &table, group.partition, &files, report).await {
+            Ok(Rewrite::Unmatched(paths)) => unmatched.extend(paths),
+            Ok(Rewrite::Done(out)) => {
+                partitions.insert(group.partition);
                 for (file, footer) in out {
                     written.push((file.path.clone(), footer));
                     sequence_numbers.push(sequence_number);
@@ -221,6 +267,9 @@ async fn compact_groups<H: Host>(
                 break;
             }
         }
+    }
+    if outcome.is_ok() && removed.is_empty() {
+        return Ok((None, unmatched));
     }
     report.files_written += added.len();
     let paths: Vec<String> = written.iter().map(|(p, _)| p.clone()).collect();
@@ -235,7 +284,7 @@ async fn compact_groups<H: Host>(
         Ok((mut table, _)) => {
             table.footers.extend(written);
             let _ = table.write_head(host).await;
-            Ok(table)
+            Ok((Some(table), unmatched))
         }
         Err(e) => {
             // Unreferenced, unless the commit's outcome is unknown: a failed cleanup only wastes space.
@@ -254,17 +303,44 @@ fn time_field_id(table: &TableState) -> Option<i32> {
     field.metadata().get(crate::metadata::FIELD_ID_KEY)?.parse().ok()
 }
 
-/// Which live files to merge ([`compaction_plan`]); groups index [`TableState::live_files`].
+/// Which live files to merge ([`compaction_plan`]), and, if `read_footers`, the ones that stay
+/// because their columns don't match the table's; groups index [`TableState::live_files`].
 async fn plan_compaction<H: Host>(
     host: &H,
     table: &mut TableState,
     opts: &MaintainOptions,
-) -> WriteResult<CompactionPlan> {
-    let time_id = time_field_id(table);
-    let sort_order_id = Some(table.metadata.sort_order_id());
-    let contract = table.contract.clone();
-    let files: Vec<PlanFile<'_>> = table.live_files(host).await?.iter().map(|e| plan_file(e, time_id)).collect();
-    Ok(compaction_plan(&contract, sort_order_id, &files, opts, host.now_ms().saturating_mul(1000)))
+    read_footers: bool,
+) -> WriteResult<(CompactionPlan, Vec<String>)> {
+    table.live_files(host).await?;
+    let table = &*table;
+    let files = table.files.as_deref().unwrap_or_default();
+    let (time_id, columns) = (time_field_id(table), table.columns()?);
+    let mut planned: Vec<PlanFile<'_>> = files.iter().map(|e| plan_file(e, time_id)).collect();
+    let now_micros = host.now_ms().saturating_mul(1000);
+    let mut checked = HashSet::new();
+    loop {
+        let plan = compaction_plan(&table.contract, Some(table.metadata.sort_order_id()), &planned, opts, now_micros);
+        let mut new = if read_footers { plan.unchecked(&mut checked) } else { vec![] };
+        for part in new.chunks(FOOTERS_AT_ONCE) {
+            let read = part.iter().map(|&i| async move { input_footer(host, table, &files[i]).await });
+            for (&i, footer) in part.iter().zip(futures_util::future::try_join_all(read).await?) {
+                planned[i].matches = columns.for_rewrite(&footer)?.is_some();
+            }
+        }
+        new.retain(|&i| !planned[i].matches);
+        if new.is_empty() {
+            let unmatched = planned.iter().filter(|f| !f.matches).map(|f| f.path.to_string()).collect();
+            return Ok((plan, unmatched));
+        }
+    }
+}
+
+/// The footer of a live file: from this process if it wrote the file.
+async fn input_footer<H: Host>(host: &H, table: &TableState, e: &Entry) -> WriteResult<Arc<ParquetMetaData>> {
+    match table.footers.get(&e.file.path) {
+        Some(bytes) => Ok(Arc::new(footer::decode(&Bytes::copy_from_slice(bytes), PageIndexPolicy::Skip)?)),
+        None => read_footer(host, &e.file.path, e.file.file_size).await,
+    }
 }
 
 /// A live file as compaction planning sees it; `time_id` is the time column's field id.
@@ -282,7 +358,16 @@ fn plan_file(e: &Entry, time_id: Option<i32>) -> PlanFile<'_> {
         sequence_number: e.sequence_number,
         sort_order_id: e.file.sort_order_id,
         newest_time,
+        matches: true,
     }
+}
+
+/// What became of a group of files.
+enum Rewrite {
+    /// The new files, each with its footer.
+    Done(Vec<(DataFile, Vec<u8>)>),
+    /// Nothing was written: the columns of these files can't be matched with the table's.
+    Unmatched(Vec<String>),
 }
 
 /// Merges the rows of `files` (oldest commit first) into sorted, deduplicated new files.
@@ -292,19 +377,27 @@ async fn rewrite<H: Host>(
     partition: Option<i32>,
     files: &[Entry],
     report: &mut MaintainReport,
-) -> WriteResult<Vec<(DataFile, Vec<u8>)>> {
+) -> WriteResult<Rewrite> {
     let c = &table.contract;
     let order = c.write_order();
     let unique = if c.dedup { c.sort_columns().len() } else { 0 };
     let sort_order_id = Some(table.metadata.sort_order_id());
-    let mut inputs = Vec::with_capacity(files.len());
+    let (mut inputs, mut unmatched) = (Vec::with_capacity(files.len()), vec![]);
+    let columns = table.columns()?;
+    // Timelake 0.7.0 and older sorted by the names: after a rename perhaps by another column, though
+    // the file names the table's sort order.
+    let sorted_by_key = !c.keys_renamed && columns.has_every_name();
     for e in files {
-        let footer = match table.footers.get(&e.file.path) {
-            Some(bytes) => Arc::new(footer::decode(&Bytes::copy_from_slice(bytes), PageIndexPolicy::Skip)?),
-            None => read_footer(host, &e.file.path, e.file.file_size).await?,
+        let footer = input_footer(host, table, e).await?;
+        let Some((metadata, columns)) = columns.for_rewrite(&footer)? else {
+            unmatched.push(e.file.path.clone());
+            continue;
         };
-        let sorted = order.is_empty() || e.file.sort_order_id == sort_order_id;
-        inputs.push(Input::new(e.file.path.clone(), e.file.file_size, footer, sorted));
+        let sorted = order.is_empty() || (e.file.sort_order_id == sort_order_id && sorted_by_key);
+        inputs.push(Input::new(e.file.path.clone(), e.file.file_size, metadata, columns, sorted));
+    }
+    if !unmatched.is_empty() {
+        return Ok(Rewrite::Unmatched(unmatched));
     }
     let keys: Vec<&str> = order.iter().map(String::as_str).collect();
     let options = MergeOptions { inputs: files.len(), unique, batch_rows: MERGED_BATCH_ROWS };
@@ -329,7 +422,7 @@ async fn rewrite<H: Host>(
     }
     let (rows_in, rows_out, _) = merge.stats();
     report.merged(files.len(), files.iter().map(|e| e.file.file_size).sum(), rows_in, rows_out);
-    out.finish().await
+    Ok(Rewrite::Done(out.finish().await?))
 }
 
 /// One input of a compaction, read a window of rows at a time: with an offset index (Timelake
@@ -337,7 +430,9 @@ async fn rewrite<H: Host>(
 struct Input {
     path: String,
     size: u64,
-    metadata: Arc<ParquetMetaData>,
+    metadata: ArrowReaderMetadata,
+    /// The columns to read: those the table has.
+    columns: ProjectionMask,
     /// Sorted in the table's order (else read whole and sorted first).
     sorted: bool,
     /// The row group being read, and its next row.
@@ -349,9 +444,13 @@ struct Input {
 }
 
 impl Input {
-    fn new(path: String, size: u64, metadata: Arc<ParquetMetaData>, sorted: bool) -> Self {
+    fn new(path: String, size: u64, metadata: ArrowReaderMetadata, columns: ProjectionMask, sorted: bool) -> Self {
         let batches: Batches = Box::new(std::iter::empty());
-        Self { path, size, metadata, sorted, group: 0, row: 0, dictionaries: vec![], batches }
+        Self { path, size, metadata, columns, sorted, group: 0, row: 0, dictionaries: vec![], batches }
+    }
+
+    fn footer(&self) -> &ParquetMetaData {
+        self.metadata.metadata()
     }
 
     /// The next batch, aligned to the table schema; `None` at the end.
@@ -365,13 +464,13 @@ impl Input {
             if let Some(batch) = self.batches.next() {
                 return Ok(Some(align_batch(&batch?, &table.schema)?));
             }
-            let groups = self.metadata.num_row_groups();
+            let groups = self.footer().num_row_groups();
             if self.group >= groups {
                 return Ok(None);
             }
             if !self.sorted {
                 // Another engine's file: read it whole and sort it on its own.
-                let all = read_row_groups(host, &self.path, self.size, &self.metadata, 0..groups).await?;
+                let all = self.read_row_groups(host, 0..groups).await?;
                 let aligned = all.map(|b| align_batch(&b?, &table.schema)).collect::<WriteResult<Vec<_>>>()?;
                 let sorted = stable_sort(&concat_batches(&table.schema, &aligned)?, order)?;
                 let n = sorted.num_rows();
@@ -381,15 +480,14 @@ impl Input {
                 self.group = groups;
                 continue;
             }
-            let rows = usize::try_from(self.metadata.row_group(self.group).num_rows()).unwrap_or(0);
+            let rows = usize::try_from(self.footer().row_group(self.group).num_rows()).unwrap_or(0);
             if self.row >= rows {
                 (self.group, self.row) = (self.group + 1, 0);
                 self.dictionaries.clear();
                 continue;
             }
-            if self.metadata.offset_index().is_none() {
-                let group = self.group..self.group + 1;
-                self.batches = read_row_groups(host, &self.path, self.size, &self.metadata, group).await?;
+            if self.footer().offset_index().is_none() {
+                self.batches = self.read_row_groups(host, self.group..self.group + 1).await?;
                 self.row = rows;
                 continue;
             }
@@ -401,20 +499,22 @@ impl Input {
 
     /// Rows per window: about `WINDOW_BYTES` of the row group's compressed data.
     fn window_rows(&self) -> usize {
-        let g = self.metadata.row_group(self.group);
+        let g = self.footer().row_group(self.group);
         let (rows, bytes) = (g.num_rows().unsigned_abs(), g.compressed_size().unsigned_abs().max(1));
         usize::try_from(rows.saturating_mul(WINDOW_BYTES) / bytes).unwrap_or(usize::MAX).max(READ_BATCH_ROWS)
     }
 
     /// Rows `start..end` of the current row group, from the pages that cover them.
     async fn read_window<H: Host>(&mut self, host: &H, start: usize, end: usize) -> WriteResult<Batches> {
-        let group = self.metadata.row_group(self.group);
+        let group = self.footer().row_group(self.group);
         let rows = group.num_rows().unsigned_abs();
-        let Some(index) = self.metadata.offset_index().and_then(|i| i.get(self.group)) else {
+        let Some(index) = self.footer().offset_index().and_then(|i| i.get(self.group)) else {
             return Err(crate::error::WriteError::Corrupt("offset index without the row group".into()));
         };
         let (mut ranges, mut dictionaries) = (vec![], vec![]);
-        for (column, offsets) in group.columns().iter().zip(index) {
+        for (_, (column, offsets)) in
+            group.columns().iter().zip(index).enumerate().filter(|(i, _)| self.columns.leaf_included(*i))
+        {
             let pages = offsets.page_locations();
             let covering: Vec<_> = pages
                 .iter()
@@ -453,14 +553,33 @@ impl Input {
         let mut parts = pages?;
         parts.extend(self.dictionaries.iter().cloned());
         let reader = Sparse { parts, file_len: self.size };
-        let options = ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Optional);
-        let metadata = ArrowReaderMetadata::try_new(Arc::clone(&self.metadata), options)?;
         let selection = RowSelection::from(vec![RowSelector::skip(start), RowSelector::select(end - start)]);
-        let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(reader, metadata)
+        let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(reader, self.metadata.clone())
+            .with_projection(self.columns.clone())
             .with_row_groups(vec![self.group])
             .with_row_selection(selection)
             .with_batch_size(READ_BATCH_ROWS)
             .build()?;
+        Ok(Box::new(reader))
+    }
+
+    /// The batches of row groups `groups`, read with one ranged request.
+    async fn read_row_groups<H: Host>(&self, host: &H, groups: std::ops::Range<usize>) -> WriteResult<Batches> {
+        let ranges = groups.clone().flat_map(|g| {
+            self.footer().row_group(g).columns().iter().map(parquet::file::metadata::ColumnChunkMetaData::byte_range)
+        });
+        let (start, end) = ranges.fold((u64::MAX, 0), |(s, e), (off, len)| (s.min(off), e.max(off + len)));
+        if start >= end {
+            return Ok(Box::new(std::iter::empty()));
+        }
+        let bytes = Bytes::from(host.get_range(&self.path, start, end - start).await?);
+        let reader = Sparse { parts: vec![(start, bytes)], file_len: self.size };
+        let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(reader, self.metadata.clone())
+            .with_projection(self.columns.clone())
+            .with_row_groups(groups.collect())
+            .with_batch_size(READ_BATCH_ROWS)
+            .build()?;
+        // Decoded a batch at a time as the merge asks.
         Ok(Box::new(reader))
     }
 }
@@ -501,33 +620,6 @@ impl Sparse {
             .map(|(offset, bytes)| (*offset, bytes))
             .ok_or_else(|| ParquetError::General(format!("bytes {start}+{length} were not fetched")))
     }
-}
-
-/// The batches of row groups `groups` of the file at `path`, read with one ranged request.
-async fn read_row_groups<H: Host>(
-    host: &H,
-    path: &str,
-    file_len: u64,
-    metadata: &Arc<ParquetMetaData>,
-    groups: std::ops::Range<usize>,
-) -> WriteResult<Batches> {
-    let ranges = groups.clone().flat_map(|g| {
-        metadata.row_group(g).columns().iter().map(parquet::file::metadata::ColumnChunkMetaData::byte_range)
-    });
-    let (start, end) = ranges.fold((u64::MAX, 0), |(s, e), (off, len)| (s.min(off), e.max(off + len)));
-    if start >= end {
-        return Ok(Box::new(std::iter::empty()));
-    }
-    let bytes = Bytes::from(host.get_range(path, start, end - start).await?);
-    let reader = Sparse { parts: vec![(start, bytes)], file_len };
-    let options = ArrowReaderOptions::new().with_page_index_policy(PageIndexPolicy::Skip);
-    let reader_metadata = ArrowReaderMetadata::try_new(Arc::clone(metadata), options)?;
-    let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(reader, reader_metadata)
-        .with_row_groups(groups.collect())
-        .with_batch_size(READ_BATCH_ROWS)
-        .build()?;
-    // Decoded a batch at a time as the merge asks.
-    Ok(Box::new(reader))
 }
 
 /// Batches decoded on demand.

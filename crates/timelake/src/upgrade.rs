@@ -188,7 +188,8 @@ async fn plan(table: &Table, opts: &UpgradeOptions) -> Result<Vec<UpgradeStep>> 
     }
     if opts.compact {
         let o = MaintainOptions { retention: false, expire: false, ..Default::default() };
-        let compaction = compaction_plan(table, &o).await?.groups;
+        // With the footers, or a group that compaction leaves alone would be a step each time.
+        let compaction = compaction_plan(table, &o, true).await?.groups;
         if !compaction.is_empty() {
             let files = compaction.iter().map(|(_, files)| files.len()).sum();
             let partitions = compaction.iter().map(|(p, _)| p).collect::<HashSet<_>>().len();
