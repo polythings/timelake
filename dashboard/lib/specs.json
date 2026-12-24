@@ -44,11 +44,11 @@
     "title": "Time-series table contract",
     "area": "Tables and storage",
     "status": "in-progress",
-    "updated": "2026-10-18",
-    "versions": ["0.1.0", "0.5.0"],
+    "updated": "2026-12-23",
+    "versions": ["0.1.0", "0.5.0", "unreleased"],
     "summary": "Users define their own schema; a table becomes a Timelake table by declaring a time column and, optionally, a series key, dedup and a chunk interval, stored as `timelake.*` table properties. The contract drives the layout, dedup, retention and rollups. Creating tables with a contract is built; adopting existing Iceberg tables is planned.",
     "related": [5, 9, 10, 12],
-    "issues": [130],
+    "issues": [130, 291, 295],
     "milestones": ["v0", "data-lifecycle", "technical-preview"]
   },
   {

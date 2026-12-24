@@ -100,6 +100,17 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   wider type. The last-value index still had the old columns; it is now read with the columns the table has, found by
   their Iceberg field ids. The copy of the index in the table head is read the same way: if two columns had swapped
   their names, queries for the latest rows could return each one's value under the other's name.
+- **Data loss after another program swapped the names of two columns**
+  ([#295](https://github.com/polythings/timelake/issues/295)). Timelake found the time column, the series key, and the
+  insertion-time column by the names in the table's properties. If one of these names had gone to another column, an
+  append could take readings of two devices for duplicates and keep one, without an error. This also happened with
+  0.7.0 and older. The key columns are now found by their Iceberg field ids, so appends keep every reading, under the
+  new names. Reading is not solved yet: on a table whose key columns were renamed, queries that read data files stop
+  with an error, and compaction leaves the files alone
+  ([#291](https://github.com/polythings/timelake/issues/291)). If Timelake can't tell which columns are the key, for
+  example because one was dropped, appends and compaction stop with an error that names the setting and says what to do.
+  `timelake alter` and `Table.set_properties` can now set `series-key`, `time-column`, and `ingest-time-column`, only to
+  the names that the same columns have now, or to settle which columns are meant.
 - **Data loss with a writer that fell behind** ([#256](https://github.com/polythings/timelake/issues/256)). A writer that
   held a table's version while others committed and expiry deleted the metadata of the version after it created that
   version again, reported success, and went on beside the table: rows it reported as written were not in it, and its

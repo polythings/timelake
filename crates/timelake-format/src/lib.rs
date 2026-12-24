@@ -27,6 +27,8 @@
 pub mod append;
 pub mod bounds;
 #[cfg(feature = "write")]
+pub mod columns;
+#[cfg(feature = "write")]
 pub mod commit;
 pub mod contract;
 #[cfg(feature = "write")]
@@ -39,6 +41,7 @@ pub mod footer;
 pub mod head;
 #[cfg(feature = "write")]
 pub mod iceberg;
+pub mod keys;
 pub mod layout;
 #[cfg(feature = "write")]
 pub mod lvi;

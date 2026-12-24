@@ -7,13 +7,14 @@ use futures::future::{BoxFuture, Shared};
 use iceberg::arrow::schema_to_arrow_schema;
 use iceberg::spec::{
     DataContentType, DataFile, DataFileBuilder, DataFileFormat, Datum, ManifestContentType, ManifestFile,
-    ManifestStatus, PrimitiveLiteral, PrimitiveType, SnapshotRef, TableMetadata, TableMetadataBuilder,
+    ManifestStatus, NestedFieldRef, PrimitiveLiteral, PrimitiveType, SnapshotRef, TableMetadata, TableMetadataBuilder,
 };
 use timelake_format::commit::{VersionId, is_table};
 use timelake_format::iceberg as shared;
+use timelake_format::keys::{ColumnHistory, PastColumn, PastSchema};
 
 use crate::TableName;
-use crate::contract::Contract;
+use crate::contract::{Chunk, Contract};
 use crate::error::{Error, Result};
 use crate::lake::Lake;
 use crate::storage::ETag;
@@ -188,6 +189,27 @@ impl LiveEntry {
     }
 }
 
+/// The columns of a table with `metadata`, now and in earlier schemas.
+pub(crate) fn column_history(metadata: &TableMetadata) -> ColumnHistory {
+    let column = |f: &NestedFieldRef| {
+        let has_default = f.initial_default.is_some();
+        PastColumn { id: f.id, name: f.name.clone(), required: f.required, has_default }
+    };
+    let schemas = metadata
+        .schemas_iter()
+        .map(|s| PastSchema { id: s.schema_id(), columns: s.as_struct().fields().iter().map(column).collect() });
+    let mut orders: Vec<_> = metadata.sort_orders_iter().collect();
+    orders.sort_by_key(|o| o.order_id);
+    let partition = metadata.default_partition_spec().fields();
+    let time = partition.iter().find(|f| Chunk::from_transform(&f.transform.to_string()).is_some());
+    ColumnHistory {
+        schemas: schemas.collect(),
+        current: metadata.current_schema_id(),
+        sort_orders: orders.iter().map(|o| o.fields.iter().map(|f| f.source_id).collect()).collect(),
+        partition_time: time.map(|f| f.source_id),
+    }
+}
+
 impl Table {
     pub(crate) fn new(
         lake: Lake,
@@ -196,7 +218,7 @@ impl Table {
         version: u64,
         metadata: TableMetadata,
     ) -> Result<Self> {
-        let contract = Contract::from_properties(metadata.properties())?;
+        let contract = Contract::of_table(metadata.properties(), &column_history(&metadata))?;
         contract.check_readable().map_err(|e| Error::invalid(format!("{name}: {e}")))?;
         let schema = Arc::new(schema_to_arrow_schema(metadata.current_schema())?);
         Ok(Self {

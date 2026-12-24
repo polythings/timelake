@@ -21,7 +21,7 @@ use timelake_format::merge::{Merge, MergeOptions, Step};
 use timelake_format::rows::{align_batch, stable_sort};
 use tokio::sync::{Semaphore, mpsc};
 
-use crate::commit::{Change, commit, publish_retrying, unless_gone};
+use crate::commit::{Change, commit, publish_retrying, rows_writable, unless_gone};
 use crate::error::{Error, Result};
 use crate::rollup::refresh_all;
 use crate::storage::Uploads;
@@ -92,6 +92,12 @@ async fn retention(table: &Table, report: &mut MaintainReport) -> Result<Table> 
 /// Rewrites partitions with many small (or unsorted) files into sorted files of the target size,
 /// removing duplicate `(series_key, time)` rows (latest write wins) when dedup is on.
 async fn compact(table: &Table, opts: &MaintainOptions, report: &mut MaintainReport) -> Result<Table> {
+    rows_writable(table)?;
+    if table.contract().keys_renamed {
+        // Files are read by column name: rows from before would get the wrong keys, and be taken
+        // for duplicates (#291).
+        return Ok(table.clone());
+    }
     let plan = compaction_plan(table, opts).await?;
     report.more_to_compact = plan.more_to_compact;
     if plan.groups.is_empty() {
