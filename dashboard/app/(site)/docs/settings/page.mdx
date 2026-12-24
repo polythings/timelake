@@ -52,7 +52,12 @@ Durations are a number and a unit: `s`, `m` (minutes), `h`, `d`, `w` or `y`, or 
 
 **The first `timelake maintain` after such a change rewrites the table.** If a name of a key column has also been another column’s, a file from 0.7.0 or older doesn’t tell which of the two it is sorted by. Until it is rewritten, queries sort each such file and remove copies within it, which takes longer. `timelake maintain` reads and writes each of these files once, so for a table that only has files from older versions, that is all of its data. The files it writes say which columns they are sorted by, and later runs leave them alone. Appends don’t start this: the compaction they bring merges small files, as in any other table.
 
-The same goes for a table whose metadata has lost an old schema, which some programs remove when they expire snapshots: Timelake can’t tell then whether a name has moved. Other tables whose key columns kept their names, or got new ones that no other column has had, aren’t affected.
+The same goes for two other kinds of tables:
+
+- The metadata has lost an old schema, which some programs remove when they expire snapshots. Timelake can’t tell then whether a name has moved.
+- Another program has changed the table’s default sort order. Timelake 0.7.0 and older name that one in every file, although they sort by the key.
+
+Other tables whose key columns kept their names, or got new ones that no other column has had, aren’t affected.
 
 If a setting names another column than the field ids do, and no rename explains that, queries, appends, compaction, and `timelake upgrade` stop, because Timelake could take different readings for duplicates. The error names the setting and says what to do. The key stays the one that the table was created with. So these are the only changes to the three settings that a table takes:
 

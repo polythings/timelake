@@ -277,9 +277,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   files in it. Queries and compaction then merged files that weren't in order, which left duplicates in answers and in
   the files that compaction wrote. 0.7.0 and older do the same. A file now counts as sorted only if the order it names
   is by the key, and if Timelake wrote it by these columns, as its footer says. That also covers a file that 0.7.0 wrote
-  while another program had `timelake.series-key` set to another column, and set it back since. Any other file is sorted when it is read, until `timelake maintain` has
-  rewritten it, which also removes the duplicates that an older version left. Files that Timelake writes name the key's
-  order, not the table's default.
+  while another program had `timelake.series-key` set to another column, and set it back since. Any other file is sorted
+  when it is read, until `timelake maintain` has rewritten it, which also removes the duplicates that an older version
+  left. For a table whose default sort order was changed, those are all files of 0.7.0 and older; appends don't rewrite
+  them. Files that Timelake writes name the key's order, not the table's default.
 - **An older copy of a reading instead of the newer one, from files of another engine.** An Iceberg sort order has the
   series and the time, not the insertion time, so an engine that sorts by it can write the newer copy first. Iceberg's
   Spark writer has named the table's sort order since 1.11. Queries returned both copies, or the older one, and

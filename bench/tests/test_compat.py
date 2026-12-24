@@ -248,6 +248,8 @@ SHOWN = {
     282: ("history-day", "arrow", "kept", shown("release", "rollup files after maintain", ONE, OTHER)),
     292: ("swapped-rollup", "arrow", "changed", shown("main", "changed, check rollup table", ONE, OTHER)),
     342: ("rekeyed", "arrow", "changed-back", shown("release", "changed back, check count", OTHER, ONE)),
+    406: ("rekeyed", "arrow", "changed-back", shown("main", "changed back, check latest", OTHER, ONE)),
+    407: ("rekeyed", "arrow", "changed-back-merged", shown("main", "changed back, check count", OTHER, ONE)),
     290: ("no-total", "arrow", "changed-refreshed", shown("main", "changed, check latest", None, ONE)),
     366: ("no-total", "arrow", "changed", shown("release", "changed, check latest", None, ONE)),
     369: ("renamed", "arrow", "changed-held", compat.Problem("main", "changed, check rows", MISSING)),

@@ -4365,18 +4365,24 @@ async fn as_another(dir: &tempfile::TempDir, contract: impl FnOnce(Contract) -> 
     (host, state)
 }
 
-/// A table with the same 3,000 readings written twice (the value 1, then 2) by another program, in an order of its own: by
-/// time alone, which it has made the table's default order, with the id 2. That of the key is still there, with the id 1.
+/// Another program makes an order by time alone the table's default, with the id 2. That of the key is still there, with
+/// the id 1.
+fn change_default_order(dir: &tempfile::TempDir, table: &Table) {
+    change_metadata(dir, table, |metadata| {
+        let time = json!({"transform": "identity", "source-id": 1, "direction": "asc", "null-order": "nulls-first"});
+        metadata["sort-orders"].as_array_mut().unwrap().push(json!({"order-id": 2, "fields": [time]}));
+        metadata["default-sort-order-id"] = json!(2);
+    });
+}
+
+/// A table with the same 3,000 readings written twice (the value 1, then 2) by another program, in the order of
+/// [`change_default_order`].
 async fn sorted_by_time(copies: Copies) -> tempfile::TempDir {
     use timelake_format::maintain::{MaintainOptions as SharedMaintain, maintain};
 
     let (dir, lake) = temp_lake();
     let table = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
-    change_metadata(&dir, &table, |metadata| {
-        let time = json!({"transform": "identity", "source-id": 1, "direction": "asc", "null-order": "nulls-first"});
-        metadata["sort-orders"].as_array_mut().unwrap().push(json!({"order-id": 2, "fields": [time]}));
-        metadata["default-sort-order-id"] = json!(2);
-    });
+    change_default_order(&dir, &table);
     let by_time = |c: Contract| Contract { series_key: vec![], dedup: false, key_sort_orders: vec![2], ..c };
     let rows = [readings(0, 1.0), readings(0, 2.0)];
     for written in rows.chunks(if copies == Copies::OneAppend { 2 } else { 1 }) {
@@ -4432,6 +4438,26 @@ impl Writer {
             }
         }
         timelake::flush().await;
+    }
+
+    /// Appends with the maintenance that an append brings: how many files it merged.
+    async fn append_and_maintain(self, dir: &tempfile::TempDir, batch: RecordBatch) -> usize {
+        let lake = reopen(dir);
+        let table = lake.table("iot.r").await.unwrap();
+        let report = match self {
+            Self::Engine => {
+                let (_, result) = table.append(&[batch], AppendOptions::default()).await.unwrap();
+                result.maintenance.map(|report| report.unwrap().files_rewritten)
+            }
+            Self::Shared => {
+                let host = EngineHost::new(&lake);
+                let state = TableState::load(&&host, table.location()).await.unwrap();
+                let (_, result) = append(&&host, state, &[batch], &SharedAppend::default()).await.unwrap();
+                result.maintenance.map(|report| report.unwrap().files_rewritten)
+            }
+        };
+        timelake::flush().await;
+        report.unwrap_or_default()
     }
 
     /// Compacts everything there is to: how many files, and duplicates in them.
@@ -4496,6 +4522,33 @@ async fn a_file_with_duplicates_is_put_right() {
             assert_eq!(file_orders(&dir).await, [Some(1)], "{writer:?}, {copies:?}");
             assert_readings(&dir, [3000, 3000], "compacted").await;
         }
+    }
+}
+
+/// Timelake 0.7.0 names the table's default order in its files, also if another program has made it one that isn't the
+/// key's. That could be every file of the table, so an append rewrites none for it, however old the partition is. `maintain`
+/// does, and once.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_append_rewrites_no_file_for_its_order_alone() {
+    for writer in [Writer::Engine, Writer::Shared] {
+        let (dir, lake) = temp_lake();
+        let table = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+        change_default_order(&dir, &table);
+        for day in 0..4 {
+            let by_key = |c: Contract| Contract { key_ids: None, key_sort_orders: vec![2], ..c };
+            let (host, state) = as_another(&dir, by_key).await;
+            append(&&host, state, &[readings(day, 1.0)], &shared_no_maintenance()).await.unwrap();
+        }
+        for day in [20, 21] {
+            assert_eq!(writer.append_and_maintain(&dir, readings(day, 2.0)).await, 0, "{writer:?}, day {day}");
+        }
+        assert_eq!(file_orders(&dir).await, [Some(2), Some(2), Some(2), Some(2), Some(1), Some(1)], "{writer:?}");
+        assert_readings(&dir, [18000, 6000], "appended").await;
+
+        assert_eq!(writer.compact(&dir).await, (4, 0), "{writer:?}");
+        assert_eq!(file_orders(&dir).await, [Some(1); 6], "{writer:?}");
+        assert_eq!(writer.compact(&dir).await, (0, 0), "{writer:?}: once");
+        assert_readings(&dir, [18000, 6000], "compacted").await;
     }
 }
 
