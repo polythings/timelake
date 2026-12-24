@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from dataclasses import replace
 from itertools import combinations
 from typing import TYPE_CHECKING, Any
@@ -16,6 +17,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
 MISSING = "RuntimeError: Schema error: No field named level."
+CANT = """ValueError: column "a": Struct("x": Int32) can't be written to the table's Struct("x": Int64)"""
 NO_KEYS = "Error: Arrow: Json error: Only UTF8 keys supported by JSON MapArray Writer: got Int32"
 
 
@@ -36,6 +38,10 @@ def cases() -> Iterator[compat.Cases]:
         *((kind, ["changed"]) for kind in ("swapped-in-key", "fields", "appended")),
         *((kind, ["changed-maintained"]) for kind in ("deleted", "corrected")),
         ("renamed", ["changed-held"]),
+        ("wider", ["changed-both"]),
+        ("wider-value", ["changed-both"]),
+        ("added-field", ["changed-upgraded"]),
+        ("removed", ["changed-upgraded-first"]),
         ("history-week", ["kept"]),
         ("expiring", ["dropped-held", "dropped-behind", "dropped-unmarked", "dropped-expired"]),
         ("rollup", ["dropped-behind"]),
@@ -171,6 +177,22 @@ def test_what_takes_the_place_of_a_field_has_an_id_that_none_had() -> None:
     assert change.after(row) == {"a": 1.0, "points": [["p", {"x": 1.0, "z": 2.0}]]}
 
 
+def test_rows_from_before_and_after_a_change_of_columns() -> None:
+    row = {"n": 1, "point": {"x": 2.0}, "by_name": [("a", 3)]}
+    columns = compat_changes.Columns(wider=("by_name.value", "long"))
+    assert columns.before(row) == row
+    assert columns.after(row) == row | {"by_name": [["a", 3 + 2**40]]}
+    assert compat_changes.Columns(wider=("n", "double")).after(row) == row | {"n": 1.1}
+    columns = compat_changes.Columns(added="point.z")
+    assert columns.before(row) == row | {"point": {"x": 2.0, "z": None}}
+    assert columns.after(row) == row | {"point": {"x": 2.0, "z": 0.5}}
+    assert columns.left(row) == [*row], "a field is no column"
+    change = compat_changes.Change(types={"int": "long"}, columns=compat_changes.Columns(added="z", dropped="n"))
+    assert change.before(row) == {"point": row["point"], "by_name": row["by_name"], "z": None}
+    assert change.left({"n": "int", "m": "int"}) == {"m": "long", "z": "double"}
+    assert change.final
+
+
 def test_a_rollup_keeps_the_bucket_that_a_cut_halves() -> None:
     history = compat_retention.History(compat_retention.WEEK)
     rows = compat_retention.readings(0)
@@ -192,10 +214,12 @@ def test_a_table_goes_with_the_orders_made_for_it() -> None:
         "renamed": ("changed", "changed-back"),
         "replaced": ("changed",),
         "fields": ("changed",),
+        "wider": ("changed", "changed-both"),
+        "removed": ("changed",),
         "rekeyed": ("changed", "changed-back", "changed-altered"),
         "history-day": ("kept",),
     }
-    some = ("cached", "changed", "changed-back", "changed-altered", "kept")
+    some = ("cached", "changed", "changed-both", "changed-back", "changed-altered", "kept")
     for name, orders in kinds.items():
         assert tuple(o for o in some if compat.possible(compat.KINDS[name], o)) == orders
 
@@ -266,31 +290,38 @@ def shown(who: str, step: str, got: compat.Row | None, want: compat.Row | None) 
 
 NAN, POINT = {"temp": math.nan}, {"device": "d1", "point": {"x": 1.0}}
 ONE, OTHER = {"n": 1}, {"n": 2}
-SHOWN = {
-    303: ("nested", "arrow", "cached", shown("release's client", "check rows", {"device": "d1"}, POINT)),
-    306: ("nan", "json", "cached", shown("release", "check latest", {"temp": None}, NAN)),
-    284: ("nan", "arrow", "cached", shown("release", "check high values", None, NAN)),
-    291: ("swapped", "arrow", "changed", shown("release", "changed, check rows", ONE, OTHER)),
-    282: ("history-day", "arrow", "kept", shown("release", "rollup files after maintain", ONE, OTHER)),
-    51: ("day", "arrow", "dropped-behind", shown("release", "lost, files after append", None, ONE)),
-    277: ("day", "arrow", "dropped-unmarked", shown("main", "hidden, check latest", OTHER, ONE)),
-    292: ("swapped-rollup", "arrow", "changed", shown("main", "changed, check rollup table", ONE, OTHER)),
-    342: ("rekeyed", "arrow", "changed-back", shown("release", "changed back, check count", OTHER, ONE)),
-    305: ("rekeyed", "arrow", "changed-back", shown("main", "changed back, check count", OTHER, ONE)),
-    290: ("no-total", "arrow", "changed-refreshed", shown("main", "changed, check latest", None, ONE)),
-    366: ("no-total", "arrow", "changed", shown("release", "changed, check latest", None, ONE)),
-    369: ("renamed", "arrow", "changed-held", compat.Problem("main", "changed, check rows", MISSING)),
-    370: ("history-day", "arrow", "kept-late", shown("main", "check days", OTHER, ONE)),
-    371: ("fields", "arrow", "changed", shown("main", "changed, check rows", OTHER, ONE)),
-    374: ("deleted-day", "arrow", "changed-maintained", shown("main", "changed, check days", OTHER, None)),
-    372: ("numbers", "arrow", "cached", compat.Problem("main's client", "check rows", NO_KEYS)),
-}
-"""How each known issue shows: the table, its head, and the order, and who does what wrong."""
+SHOWN: list[tuple[int, str, str, str, compat.Problem]] = [
+    (303, "nested", "arrow", "cached", shown("release's client", "check rows", {"device": "d1"}, POINT)),
+    (306, "nan", "json", "cached", shown("release", "check latest", {"temp": None}, NAN)),
+    (284, "nan", "arrow", "cached", shown("release", "check high values", None, NAN)),
+    (288, "removed", "arrow", "changed", shown("release", "changed, check latest", OTHER, ONE)),
+    (288, "added-field", "arrow", "changed", compat.Problem("main", "changed, append", CANT)),
+    (398, "wider-value", "arrow", "changed-held", compat.Problem("main", "changed, append:before", CANT)),
+    (291, "swapped", "arrow", "changed", shown("release", "changed, check rows", ONE, OTHER)),
+    (282, "history-day", "arrow", "kept", shown("release", "rollup files after maintain", ONE, OTHER)),
+    (51, "day", "arrow", "dropped-behind", shown("release", "lost, files after append", None, ONE)),
+    (277, "day", "arrow", "dropped-unmarked", shown("main", "hidden, check latest", OTHER, ONE)),
+    (292, "swapped-rollup", "arrow", "changed", shown("main", "changed, check rollup table", ONE, OTHER)),
+    (342, "rekeyed", "arrow", "changed-back", shown("release", "changed back, check count", OTHER, ONE)),
+    (305, "rekeyed", "arrow", "changed-back", shown("main", "changed back, check count", OTHER, ONE)),
+    (290, "no-total", "arrow", "changed-refreshed", shown("main", "changed, check latest", None, ONE)),
+    (366, "no-total", "arrow", "changed", shown("release", "changed, check latest", None, ONE)),
+    (369, "renamed", "arrow", "changed-held", compat.Problem("main", "changed, check rows", MISSING)),
+    (370, "history-day", "arrow", "kept-late", shown("main", "check days", OTHER, ONE)),
+    (371, "fields", "arrow", "changed", shown("main", "changed, check rows", OTHER, ONE)),
+    (374, "deleted-day", "arrow", "changed-maintained", shown("main", "changed, check days", OTHER, None)),
+    (372, "numbers", "arrow", "cached", compat.Problem("main's client", "check rows", NO_KEYS)),
+]
+"""How each known issue shows: its number, the table, its head, and the order, and who does what wrong."""
 
 
 @pytest.mark.parametrize("known", compat.KNOWN, ids=lambda known: known.issue)
 def test_a_fixed_issue_explains_nothing_in_later_versions(known: compat.Known) -> None:
-    kind, head, order, problem = SHOWN[known.issue]
+    kind, head, order, problem = next(
+        (kind, head, order, problem)
+        for issue, kind, head, order, problem in SHOWN
+        if issue == known.issue and re.match(known.who, problem.who)
+    )
     result = compat.Result(kind, head, order)
     release = known.release or (0, 7, 0)
     after = (*release[:-1], release[-1] + 1)

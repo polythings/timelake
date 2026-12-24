@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from timebench import BENCH, DATA, compat_changes, compat_retention, meta
-from timebench.compat_changes import SEQUENCE, Change, Readings
+from timebench.compat_changes import SEQUENCE, Change, Columns, Readings
 from timebench.compat_retention import History
 from timebench.process import CheckError, Process, python, side_by_side
 from timebench.s3_memory import BUCKET, Bucket, Gate, Server
@@ -137,6 +137,18 @@ def points(part: int) -> list[Row]:
     )
 
 
+def counted(part: int) -> list[Row]:
+    """Numbers of the types that Iceberg can widen: in columns of their own, and in a struct, a list, and a map."""
+    return readings(
+        part,
+        small=lambda s, i: s / 2 + i,
+        count=lambda s, i: s * 10 + i,
+        point=lambda s, i: {"x": float(s), "label": f"p{i}"},
+        counts=lambda s, i: [s + n for n in range(i)],
+        by_name=lambda s, i: [(f"n{n}", s + n) for n in range(i)],
+    )
+
+
 def one_device_later(part: int) -> list[Row]:
     """Only one of the devices still sends something after the third append, which brings the first rows of a day."""
     return one_series(part) if part > 2 else readings(part)
@@ -156,6 +168,13 @@ def dashed(part: int) -> list[Row]:
 
 READING = {"time": "time", "device": "string", "temp": "double"}
 MEASURED = READING | {"level": "double", "slot": "string", "note": "string"}
+COUNTED = READING | {
+    "small": "real",
+    "count": "int",
+    "point": "small point",
+    "counts": "ints",
+    "by_name": "ints by name",
+}
 
 
 @dataclass(frozen=True)
@@ -306,6 +325,34 @@ KINDS = {
             appends=True,
         ),
     ),
+    **{
+        name: Kind(f"another program {what}", counted, COUNTED, change=Change(types=types, columns=columns))
+        for name, what, types, columns in (
+            ("wider", "makes an int a long", {"int": "long"}, Columns(("count", "long"))),
+            ("wider-real", "makes a float a double", {"real": "double"}, Columns(("small", "double"))),
+            (
+                "wider-field",
+                "makes a float in a struct a double",
+                {"small point": "point"},
+                Columns(("point.x", "double")),
+            ),
+            ("wider-element", "makes a list's ints longs", {"ints": "longs"}, Columns(("counts.element", "long"))),
+            (
+                "wider-value",
+                "makes a map's ints longs",
+                {"ints by name": "longs by name"},
+                Columns(("by_name.value", "long")),
+            ),
+            ("added", "adds a column", {}, Columns(added="level")),
+            (
+                "added-field",
+                "adds a field to a struct",
+                {"small point": "small point in space"},
+                Columns(added="point.z"),
+            ),
+            ("removed", "drops a column", {}, Columns(dropped="count")),
+        )
+    },
     "appended": Kind("another program appends rows", measured, MEASURED, change=Change(appends=True)),
     **{
         name: Kind(
@@ -508,6 +555,30 @@ ORDERS = {
         "main: open check append check maintain check",
         "release: open check",
     ),
+    "changed-both": (
+        "release: create append append append check",
+        "main: open check",
+        "other: change",
+        "main: check append:before check append check maintain check append:before",
+        "release: open append:before append check maintain check",
+        "main: open append:before check maintain check",
+    ),
+    "changed-upgraded": (
+        "release: create append append append check",
+        "main: open check",
+        "other: change",
+        "release: append check",
+        "release: open append check upgrade open check append check",
+        "main: check append upgrade check",
+        "main: open check append maintain check",
+        "release: open check",
+    ),
+    "changed-upgraded-first": (
+        "release: create append append append check",
+        "other: change",
+        "main: open upgrade check append check maintain check",
+        "release: open check append check upgrade check",
+    ),
     "changed-altered": (
         "release: create append append append check",
         "other: change",
@@ -578,8 +649,10 @@ ORDERS = {
 """Who does what. ``open`` is a new process; without it, a process goes on with the table and the caches it has.
 
 ``change`` is what another program does to the table (``Kind.change``). ``back`` undoes it, and ``alter`` does so with
-this version's command for that. ``cut`` sets the retention (``compat_retention.CUTS``), ``late`` appends a reading of a
-day that it drops, and ``backfill`` one of each of these days.
+this version's command for that. ``append:before`` appends rows with the columns from before the change. ``upgrade``
+doesn't compact: in 0.7.0, that would write values into columns that got the name of theirs. ``cut`` sets the retention
+(``compat_retention.CUTS``), ``late`` appends a reading of a day that it drops, and ``backfill`` one of each of these
+days.
 
 Only this version drops tables: 0.7.0 leaves nothing that tells its table from the next one of the name. What that leads
 to is in ``dropped-unmarked`` and ``dropped-expired``. There, ``tidy`` deletes the metadata files of the dropped table,
@@ -596,6 +669,8 @@ def possible(kind: Kind, order: str) -> bool:
         return False
     if "change" not in steps or not kind.change:
         return "change" not in steps and not kind.change
+    if "append:before" in steps and not (kind.change.columns and not kind.change.columns.dropped):
+        return False
     undone = "other: back" not in steps or not kind.change.final
     return undone and ("alter" not in steps or bool(kind.change.settings))
 
@@ -827,6 +902,10 @@ RETAINED = "kept-(late|longer|removed)"
 """The orders in which that day comes back, with a reading, before this version has maintained the table."""
 LATE = "dropped-(behind|unmarked|expired)"
 """The orders in which 0.7.0 writes to a table that was dropped."""
+EVOLVED = "wider|added|removed"
+"""The kinds of tables whose columns PyIceberg changes."""
+REFUSED = "(ValueError|RuntimeError: External error: invalid): column .* can't be written to the table's"
+"""What this version says if it can't convert a column."""
 OUTDATED = r"RuntimeError: (Schema error: No field named|Error during planning: .* changed while the query was planned)"
 """What a process says that has planned a query with an older version of the table."""
 
@@ -870,7 +949,15 @@ class Known:
 
 
 KNOWN = (
-    Known(303, "no nested columns", "release's", "nested|fields|numbers", CLIENT, nested_left_out, release=(0, 7, 0)),
+    Known(
+        303,
+        "no nested columns",
+        "release's",
+        f"nested|fields|numbers|{EVOLVED}",
+        CLIENT,
+        nested_left_out,
+        release=(0, 7, 0),
+    ),
     Known(306, "no NaN in JSON", "release$", "nan|nested", "check latest", nan_is_null, "json", release=(0, 7, 0)),
     Known(284, "queries lose NaN", "release$", "nan|nested", "check high values", nan_rows_lost, release=(0, 7, 0)),
     Known(
@@ -895,6 +982,26 @@ KNOWN = (
         "changed, check latest",
         fewer,
         orders="changed-refreshed",
+    ),
+    Known(
+        288,
+        "columns that got a wider type, or that are new or gone",
+        "release",
+        EVOLVED,
+        "changed, ",
+        anything,
+        says=".",
+        release=(0, 7, 0),
+    ),
+    Known(398, "a map of another type", "main$", "wider-value", "changed, append:before", never, says=REFUSED),
+    Known(
+        288,
+        "an index with a struct or a map from before",
+        "main$",
+        "wider-value|added-field",
+        "changed, (append|upgrade|check latest)",
+        never,
+        says=REFUSED,
     ),
     Known(291, "columns go by name", "release", "", "(changed|altered)", anything, says=".", release=(0, 7, 0)),
     Known(282, "late readings replace buckets", "release", "history", "", anything, release=(0, 7, 0)),
@@ -1017,6 +1124,8 @@ class Case:
             return True
         if step == "recreate" and not self.kind.rollup:
             return True
+        if step == "append" and self.kind.change and self.held[who] is not self.names:
+            step = "append:before"  # it has the version of the table from before the change
         process = self.cases.process(who)
         if step == "check":
             self.check(who, process)
@@ -1048,6 +1157,7 @@ class Case:
             "create": (TABLE, self.kind.columns, self.kind.create(self.head), definition),
             "open": (TABLE,),
             "maintain": (self.kind.compacted,),
+            "upgrade": (),
             "drop": (),
             "recreate": (ROLLUP, definition),
         }
@@ -1060,18 +1170,17 @@ class Case:
         appended = {"append": self.kind.rows, "late": compat_retention.late, "backfill": compat_retention.backfill}
         rows, self.parts = appended[command](self.parts), self.parts + 1
         names, types = self.held[who], self.kind.columns
-        if self.kind.change and self.phase and names is self.names:
+        if self.kind.change and self.phase and cut != "before":
             rows = [self.kind.change.after(row) for row in rows]
-            types = {column: self.kind.change.types.get(type_, type_) for column, type_ in types.items()}
+            types = self.kind.change.left(types)
         sent = [{names[column]: value for column, value in row.items()} for row in rows]
         return "append", (sent, {names[column]: type_ for column, type_ in types.items()}), rows
 
     def done(self, who: str, step: str, rows: list[Row]) -> None:
         """What a step that worked makes of the table."""
-        outdated = self.held[who] is not self.names
         self.held[who] = self.names  # a process that has written holds the newest version
         if rows:
-            if outdated and self.kind.change:  # as if it had come before the change
+            if self.kind.change and step == "append:before":
                 rows = [self.kind.change.before(row) for row in rows]
             self.add(rows)
             self.refreshed = ""
@@ -1142,17 +1251,17 @@ class Case:
             raise CheckError(msg)
         back = step == "back"
         if not back:
-            self.change_rows(change)
+            self.use_pyiceberg(change)
         if change.in_metadata:
             compat_changes.commit(self.cases.bucket, FOLDER, (change.undone if back else change).edit)
-        self.names = {c: c if back else change.names.get(c, c) for c in self.names}
+        self.names = {c: c if back else change.names.get(c, c) for c in change.left(self.kind.columns)}
         self.stops = "" if back else change.stops
         self.phase = "changed back, " if back else "changed, "
         self.rows = [change.before(row) for row in self.rows]
         self.check_files("other", step)
 
-    def change_rows(self, change: Change) -> None:
-        """What another program does to the rows, with PyIceberg."""
+    def use_pyiceberg(self, change: Change) -> None:
+        """What another program does with PyIceberg."""
         table = self.cases.server, self.cases.bucket, FOLDER
         if change.appends:
             rows, self.parts = self.kind.rows(self.parts), self.parts + 1
@@ -1165,6 +1274,8 @@ class Case:
             rows = [row | {"temp": row["temp"] + 100} for row in self.rows if row in corrects]
             compat_changes.append(*table, rows, instead=corrects)
             self.add(rows)
+        if change.columns:
+            compat_changes.change_columns(*table, change.columns)
         if change.appends or deletes or corrects:
             self.refreshed = ""
 

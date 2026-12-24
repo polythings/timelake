@@ -21,11 +21,12 @@ from pyiceberg.io.pyarrow import ArrowScan, PyArrowFileIO
 from pyiceberg.table import CommitTableResponse, Table
 from pyiceberg.table.metadata import TableMetadataUtil
 from pyiceberg.table.update import update_table_metadata
+from pyiceberg.types import DoubleType, LongType
 
 from timebench.s3_memory import BUCKET
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Mapping
+    from collections.abc import Callable, Iterable, Iterator, Mapping
 
     from pyiceberg.table.update import TableRequirement, TableUpdate
 
@@ -57,6 +58,64 @@ class Readings:
         return f"time >= '{start}' and time < '{end}'{device}"
 
 
+WIDER = {"long": (LongType(), 2**40), "double": (DoubleType(), 0.1)}
+"""Iceberg's types that a number's type can become, each with what makes a number one that only the wider type holds."""
+
+
+@dataclass(frozen=True)
+class Columns:
+    """What PyIceberg changes of a table's columns: each is a column, or a value in one, as ``point.x``."""
+
+    wider: tuple[str, str] = ("", "")
+    """A number that gets a wider type, and that type."""
+    added: str = ""
+    """A new ``double``."""
+    dropped: str = ""
+
+    def edit(self, table: Table) -> None:
+        """Makes the change, as a commit."""
+        with table.update_schema() as update:
+            path, type_ = self.wider
+            if path:
+                update.update_column(path, WIDER[type_][0])
+            if self.added:
+                update.add_column(tuple(self.added.split(".")), DoubleType())
+            if self.dropped:
+                update.delete_column(self.dropped)
+
+    def left(self, columns: Iterable[str]) -> list[str]:
+        """The table's columns after the change, given those before it."""
+        new = [self.added] if self.added and "." not in self.added else []
+        return [column for column in columns if column != self.dropped] + new
+
+    def before(self, row: Json) -> Json:
+        """A row that was written without the change, as the table has it now."""
+        return self.with_added({column: value for column, value in row.items() if column != self.dropped}, None)
+
+    def after(self, row: Json) -> Json:
+        """The row that is written instead: with a value in what is new, and a number that needs its wider type."""
+        path, type_ = self.wider
+        wide = path.partition(".")[0]
+        row = {column: larger(v, WIDER[type_][1]) if column == wide else v for column, v in self.before(row).items()}
+        return self.with_added(row, 0.5)
+
+    def with_added(self, row: Json, value: float | None) -> Json:
+        """A row with a value in what is new."""
+        column, _, name = self.added.partition(".")
+        if not column:
+            return row
+        return row | {column: row[column] | {name: value} if name else value}
+
+
+def larger(value: object, more: float) -> object:
+    """A value with more in each of its numbers. A map is a list of its entries."""
+    if isinstance(value, (list, tuple)):
+        return [larger(v, more) for v in value]
+    if isinstance(value, dict):
+        return {k: larger(v, more) for k, v in value.items()}
+    return value + more if isinstance(value, (int, float)) else value
+
+
 @dataclass(frozen=True)
 class Change:
     """What another program changes, and can change back."""
@@ -68,7 +127,9 @@ class Change:
     inside: tuple[str, str] | None = None
     """A field that it drops in every struct, also in lists and maps, and the one it adds there."""
     types: Mapping[str, str] = field(default_factory=dict)
-    """The new types of such columns, as ``compat_process.TYPES`` names them."""
+    """The new types of columns that it changes, as ``compat_process.TYPES`` names them, by the old ones."""
+    columns: Columns | None = None
+    """What it changes of the columns with PyIceberg."""
     appends: bool = False
     """Whether it appends rows before that."""
     deletes: Readings | None = None
@@ -100,12 +161,19 @@ class Change:
 
     def before(self, row: Json) -> Json:
         """A row from before the change as the table has it now: without the values of what was dropped."""
-        row = row | dict.fromkeys(self.replaced)
+        row = self.columns.before(row) if self.columns else row | dict.fromkeys(self.replaced)
         return {k: renamed(v, *self.inside, keep=False) for k, v in row.items()} if self.inside else row
 
     def after(self, row: Json) -> Json:
         """A row that is written after the change."""
+        if self.columns:
+            return self.columns.after(row)
         return {k: renamed(v, *self.inside, keep=True) for k, v in row.items()} if self.inside else row
+
+    def left(self, columns: Mapping[str, str]) -> dict[str, str]:
+        """The columns after the change and their types, by the names they had first, given those before it."""
+        types = {column: self.types.get(type_, type_) for column, type_ in columns.items()}
+        return {c: types.get(c, "double") for c in self.columns.left(types)} if self.columns else types
 
     def edit(self, metadata: Json) -> None:
         """Makes the change in a table's metadata."""
@@ -250,6 +318,11 @@ def append(server: Server, bucket: Bucket, folder: str, rows: list[Json], instea
         table.overwrite(new, instead.filter)
     else:
         table.append(new)
+
+
+def change_columns(server: Server, bucket: Bucket, folder: str, columns: Columns) -> None:
+    """Changes the columns with PyIceberg."""
+    columns.edit(Folder(server, bucket, folder).table())
 
 
 def delete(server: Server, bucket: Bucket, folder: str, readings: Readings) -> None:

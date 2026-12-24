@@ -276,6 +276,9 @@ Three groups of orders are about more than taking turns:
   PyIceberg, sets another series key and sets it back, or leaves the number of rows out of a snapshot. Every answer must
   be right for the table as it is then, whichever version wrote it and whether a process had it open before. In one of
   the orders, the last release refreshes a rollup after the change, and this version drops it and creates it again.
+  PyIceberg also gives a number a wider type (in a column, a struct, a list, or a map), adds a column or a field of a
+  struct, and drops a column. Then both versions append rows with the columns from before and from after, and upgrade
+  the table without compaction.
 - **Rollups that keep what the table drops** (`kept…`): partitions pass a retention, the retention is made longer,
   shorter, or removed, readings for dropped days arrive late, and both versions do maintenance in turn. The rollup must
   keep the buckets of dropped days, and the table must not count them.
