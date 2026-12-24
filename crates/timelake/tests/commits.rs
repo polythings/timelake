@@ -8,7 +8,7 @@ pub mod common;
 use std::path::Path;
 
 use common::{T0, batch, files_under, no_maintenance, opts, scalar_i64, schema, temp_lake};
-use timelake::{AppendOptions, Error, MaintainOptions, Session};
+use timelake::{AppendOptions, MaintainOptions, Session, property};
 
 /// How many files under `dir` have a name containing `pattern`.
 fn count(dir: &Path, pattern: &str) -> usize {
