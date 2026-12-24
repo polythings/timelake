@@ -378,6 +378,16 @@ impl Table {
         self.lake.load(&self.name).await
     }
 
+    /// This table's newest version, to go on from after [`Error::CommitUnknown`](crate::Error::CommitUnknown):
+    /// this version may be far behind, and the next commit on it could end the same way. This version if the
+    /// newest can't be loaded, or if the table was dropped, whether or not there is another one with its name.
+    pub async fn caught_up(&self) -> Self {
+        match self.refresh().await {
+            Ok(newest) if newest.same_table(self) && newest.version() > self.version() => newest,
+            _ => self.clone(),
+        }
+    }
+
     /// The current snapshot, if anything was ever committed.
     pub fn current_snapshot(&self) -> Option<&SnapshotRef> {
         self.metadata.current_snapshot()

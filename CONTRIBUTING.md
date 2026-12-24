@@ -113,7 +113,11 @@ ideas we took and the projects we're studying.
   log text.
 - **Benchmarks are not tests.** They run by hand (`timebench`) or in the weekly run on AWS, never in CI.
 - **A change to commits, maintenance, or dropping a table** runs `uv run timebench orders`: every order of events around
-  a commit, on an S3 server in memory. `bench/tests` runs a small set of them.
+  a commit, on an S3 server in memory. A change to `timelake-format` or the TypeScript client runs it with `--writer js`,
+  too. `bench/tests` runs a small set of both.
+- **A change to what is written to a table**, the head included, runs `uv run timebench compat`: this version and the last
+  release write to and read the same tables, because an upgrade doesn't reach every process at once. CI runs a part of
+  it, with the release from PyPI and npm.
 
 ## Checks
 
@@ -206,8 +210,10 @@ uv run python scripts/release.py 0.4.0 --push  # the same, then pushes main, wai
 ```
 
 The script runs `cargo semver-checks` on the library crates against the previous tag, so a patch release can't break the
-API, and `timebench orders`, which tries every order of events around a commit
-([bench/README.md](bench/README.md#orders-of-events-around-a-commit)). It then sets the version in every package, turns
+API; `timebench orders`, which tries every order of events around a commit
+([bench/README.md](bench/README.md#orders-of-events-around-a-commit)); and `timebench compat`, which uses tables with
+this version and the last release in turns ([bench/README.md](bench/README.md#beside-the-last-release)). What `compat`
+names as wrong in the last release belongs in the release notes. The script then sets the version in every package, turns
 `## Unreleased` into the release's section, rebuilds the WASM bundle, adds the release's upgrade fixture, runs the
 checks, commits and tags. With `--push`, it pushes `main` first and waits
 for CI to pass on that commit; only then does it push the tag. If CI fails, the tag stays local: fix `main` and tag the

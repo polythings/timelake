@@ -60,7 +60,12 @@ impl DeadLetters {
         };
         let rows = self.rows(&table, letters)?;
         let options = AppendOptions { batch_id: Some(id.into()), ..AppendOptions::default() };
-        let (table, _) = table.append(&[rows], options).await?;
+        let appended = table.append(&[rows], options).await;
+        if matches!(appended, Err(Error::CommitUnknown(_))) {
+            let table = table.caught_up().await;
+            *self.table.lock().unwrap_or_else(PoisonError::into_inner) = Some(table);
+        }
+        let (table, _) = appended?;
         *self.table.lock().unwrap_or_else(PoisonError::into_inner) = Some(table);
         Ok(())
     }
