@@ -102,7 +102,7 @@ timelake maintain iot.readings --no-expire
 | `--no-expire` | Skip snapshot expiry and file cleanup. |
 | `--no-rollups` | Skip refreshing the tables' [rollups](/docs/rollups). |
 
-Each table gets a line saying what each step did: partitions and files compacted, rows, duplicates removed and megabytes read, partitions and files dropped, rollups refreshed (and rows they will never have), snapshots expired, and objects deleted. One merge reads at most 24 files; when a partition needed more, the line ends its compaction part with "more to compact, run again".
+Each table gets a line saying what each step did: partitions and files compacted, rows, duplicates removed and megabytes read, partitions and files dropped, rollups refreshed (and rows they will never have), snapshots expired, objects deleted, files that wait for `expired-file-retention` before a later run deletes them, and files that were due for deletion but kept because the newest version uses them (listed by an expiry that was cut short or gave up before it published, or by a writer with an outdated version). One merge reads at most 24 files; when a partition needed more, the line ends its compaction part with "more to compact, run again".
 
 ## upgrade
 

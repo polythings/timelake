@@ -41,7 +41,13 @@ class MaintainReport(TypedDict):
 
     ``more_to_compact`` says compaction left files a later run merges: a group of more files than one merge reads
     was merged in parts. ``rollup_rows_skipped`` counts rows that rollups will never have, since retention dropped
-    them or the rest of their bucket before a refresh saw them. ``seconds`` is the time the run took.
+    them or the rest of their bucket before a refresh saw them.
+    ``objects_waiting`` counts files of expired snapshots that stay for running queries until
+    ``expired-file-retention`` has passed; a later run deletes them. ``objects_kept`` counts files that were due for
+    deletion but stay because the newest version uses them: listed by an expiry that was cut short or gave up before
+    it published, or by a writer with an outdated version.
+    ``objects_outside`` counts files no snapshot uses any more that are in another store than the table: they are left
+    alone. ``seconds`` is the time the run took.
     """
 
     partitions_compacted: int
@@ -58,6 +64,9 @@ class MaintainReport(TypedDict):
     rollup_rows_skipped: int
     snapshots_expired: int
     objects_deleted: int
+    objects_waiting: int
+    objects_kept: int
+    objects_outside: int
     seconds: float
 
 

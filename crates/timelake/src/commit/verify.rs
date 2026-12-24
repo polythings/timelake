@@ -1,6 +1,8 @@
 //! Whether a version this process put is one of the table's, and which one is the table's newest:
 //! the requests around [`timelake_format::commit::Check`], which has the rules.
 
+use std::collections::BTreeSet;
+
 use bytes::Bytes;
 use timelake_format::commit::{Check, NewVersion, Newest, Outcome, Put, Step, Verdict, VersionId, newest_version};
 use timelake_format::layout::metadata_uri;
@@ -90,8 +92,8 @@ pub(super) async fn confirm(
     let landed = put == Put::Landed;
     let snapshot = next.current_snapshot().filter(|s| base.metadata().snapshot_by_id(s.snapshot_id()).is_none());
     let new = NewVersion { id: next.id(), snapshot: snapshot.map(|s| (s.snapshot_id(), s.sequence_number())) };
-    let check = Check::new(base.id(), new, put);
-    let outcome = settle(base, base_tag, check).await.map_err(|e| unknown(e.to_string()))?;
+    let mut check = Check::new(base.id(), new, put);
+    let outcome = settle(base, base_tag, &mut check).await.map_err(|e| unknown(e.to_string()))?;
     let verdict = outcome.verdict;
     if landed && matches!(verdict, Verdict::Outdated | Verdict::Replaced | Verdict::Dropped) {
         // Beside the table, or hiding the one created in its place. Left there, it is only safe
@@ -119,7 +121,12 @@ pub(super) async fn confirm(
 /// What [`find`] found.
 pub(crate) enum Found {
     /// The table's newest version, and the files above it.
-    There(VersionId, Outcome),
+    There {
+        newest: VersionId,
+        outcome: Outcome,
+        /// Every version listed.
+        listed: BTreeSet<u64>,
+    },
     /// The table was dropped, or replaced, as this error says.
     Gone(Error),
 }
@@ -127,9 +134,10 @@ pub(crate) enum Found {
 /// Finds the newest version of the table `base` is a version of, where a file that a writer of a
 /// dropped table left hides it from a load. An error if it can't be told.
 pub(crate) async fn find(base: &Table) -> Result<Found> {
-    let outcome = settle(base, &own_tag(base), Check::find(base.id())).await?;
+    let mut check = Check::find(base.id());
+    let outcome = settle(base, &own_tag(base), &mut check).await?;
     match (outcome.verdict, outcome.newest.clone()) {
-        (Verdict::Outdated, Some(newest)) => Ok(Found::There(newest, outcome)),
+        (Verdict::Outdated, Some(newest)) => Ok(Found::There { newest, outcome, listed: check.into_listed() }),
         (Verdict::Unknown(doubt), _) => {
             let what = "can't tell which version is the table's newest";
             Err(Error::Conflict(format!("{}: {what}: {doubt}", base.name())))
@@ -191,7 +199,7 @@ pub(crate) async fn confirm_created(table: &Table, bytes: &Bytes) -> Result<()> 
 
 /// Does what `check` asks for, until it is settled. `base_tag` is the `ETag` of `base`'s metadata
 /// file when the writer looked at it.
-async fn settle(base: &Table, base_tag: &ETag, mut check: Check) -> Result<Outcome> {
+async fn settle(base: &Table, base_tag: &ETag, check: &mut Check) -> Result<Outcome> {
     let storage = base.lake().storage();
     loop {
         match check.next() {

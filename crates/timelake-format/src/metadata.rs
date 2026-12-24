@@ -37,6 +37,8 @@ pub trait TimelakeMetadata {
     fn referenced_snapshots(&self) -> HashSet<i64>;
     /// This metadata with table property `key` set to `value`.
     fn with_property(&self, key: &str, value: &str) -> WriteResult<Metadata>;
+    /// Which snapshot became the current one when (ms since the epoch), oldest first.
+    fn snapshot_log(&self) -> Vec<(i64, i64)>;
 }
 
 impl TimelakeMetadata for Metadata {
@@ -125,6 +127,12 @@ impl TimelakeMetadata for Metadata {
         let properties = properties.as_object_mut().ok_or_else(|| corrupt("properties"))?;
         properties.insert(key.into(), value.into());
         Ok(Metadata::from_json(json)?)
+    }
+
+    fn snapshot_log(&self) -> Vec<(i64, i64)> {
+        let log = self.as_json().get("snapshot-log").and_then(Value::as_array);
+        let entry = |e: &Value| Some((e.get("snapshot-id")?.as_i64()?, e.get("timestamp-ms")?.as_i64()?));
+        log.map_or_default(|log| log.iter().filter_map(entry).collect())
     }
 }
 

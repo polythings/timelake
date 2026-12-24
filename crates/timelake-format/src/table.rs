@@ -72,7 +72,7 @@ impl TableState {
             return Ok(table);
         }
         match find(host, &head).await? {
-            Found::There(newest, _) => Self::load_version(host, location, newest.version).await,
+            Found::There { newest, .. } => Self::load_version(host, location, newest.version).await,
             Found::Gone(_) => Ok(table),
         }
     }

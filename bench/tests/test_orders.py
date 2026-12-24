@@ -141,14 +141,14 @@ def test_every_group_of_the_quick_set_exists() -> None:
 
 
 def test_the_groups_of_an_open_bug() -> None:
-    assert orders.Options(issue=274).chosen() == ["removers"]
-    assert orders.Options(("expiring/drop-5",), issue=293).chosen() == ["expiring/drop-5"]
+    assert orders.Options(issue=51).chosen() == ["dropper"]
+    assert orders.Options(("expiring/drop-5",), issue=274).chosen() == ["expiring/drop-5"]
     with pytest.raises(ValueError, match="no group for #1 "):
         orders.Options(issue=1).chosen()
 
 
 def test_an_open_bug_explains_only_what_follows_from_it() -> None:
-    bug = next(b for b in orders.BUGS if b.issue == 293)
+    bug = next(b for b in orders.BUGS if "expiring" in b.groups)
     result = orders.Result("expiring/drop-5", "299", "POST (many)", wrong=[orders.DELETED, orders.UNREADABLE])
     assert bug.explains(result)
     result.add(orders.MISSING, "a row that the bug doesn't take")

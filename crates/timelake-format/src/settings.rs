@@ -515,6 +515,18 @@ pub static SETTINGS: &[Setting] = &[
         description: "Snapshots kept at most: older ones expire even if younger than `snapshot-retention`.",
     },
     Setting {
+        name: "expired-file-retention",
+        kind: Kind::DurationOrOff,
+        default: DefaultValue::Value("1h"),
+        levels: &[Level::Table],
+        since: "0.8.0",
+        description: "How long files that only expired snapshots used are kept, counted from when the last of those \
+                      snapshots stopped being the current one. Set it above the longest query: one that started on \
+                      such a snapshot still reads its files. Files that have to wait stay for at least 10 minutes. \
+                      Measured with the writers' clocks, which must roughly agree. `off` deletes files as soon as \
+                      their snapshots expire.",
+    },
+    Setting {
         name: "head-format",
         kind: Kind::HeadFormat,
         default: DefaultValue::Value("arrow"),
@@ -705,6 +717,7 @@ mod tests {
             property::SNAPSHOT_RETENTION,
             property::MIN_SNAPSHOTS,
             property::MAX_SNAPSHOTS,
+            property::EXPIRED_FILE_RETENTION,
             property::COMPACT_MIN_FILES,
             property::COMPACT_COLD_AFTER,
             property::INGEST_TIME_COLUMN,

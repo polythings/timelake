@@ -188,7 +188,7 @@ class Bug:
 
 BUGS = (
     Bug("a late head after a drop", 277, "(fresh|behind)/drop-.*", "(GET|PUT) head|PUT hint", frozenset({UNREADABLE})),
-    Bug("expiry after a drop deletes the new table's metadata", 293, "expiring/drop-.*", ".*", frozenset({DELETED})),
+    Bug("a late DELETE of old metadata", 274, "expiring/drop-.*", r"POST \(many\)", frozenset({DELETED})),
     Bug("an append during a drop", 51, "dropper", r"POST \(many\)", frozenset({UNREADABLE})),
     Bug("a late DELETE of a leftover", 274, "removers", r"POST \(many\)", frozenset({DELETED, MISSING})),
 )

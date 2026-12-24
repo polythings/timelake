@@ -154,7 +154,7 @@ pub(crate) async fn rebase(base: &Table, mut newest: Option<VersionId>) -> Resul
         }
         // The table is hidden by a file that a dropped one left, or it isn't there any more.
         let (there, outcome) = match find(base).await? {
-            Found::There(there, outcome) => (there, outcome),
+            Found::There { newest, outcome, .. } => (newest, outcome),
             Found::Gone(e) => return Err(e),
         };
         remove_leftovers(base, &outcome).await;

@@ -302,7 +302,7 @@ impl Lake {
             return Ok(loaded);
         }
         match find(known).await? {
-            Found::There(newest, _) => self.load_version(known.name(), newest.version).await,
+            Found::There { newest, .. } => self.load_version(known.name(), newest.version).await,
             Found::Gone(_) => Ok(loaded),
         }
     }
