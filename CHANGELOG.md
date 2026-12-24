@@ -109,6 +109,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Fixed
 
+- A lake that had loaded a table was never freed ([#341](https://github.com/polythings/timelake/issues/341)): its cache
+  held the table, and the table held the lake. A process that opened a lake for each query or each event grew by the
+  data each one had read, and kept 2 to 6 connections open for each. Dropping the lake and its tables now frees both. A
+  table still works after the lake it came from is dropped.
 - Queries failed with "not found" if the warehouse's path had a space, a letter such as `ü`, or a character such as `~`,
   `%`, `#`, or `[` in it, as iCloud's folder `com~apple~CloudDocs` has (#322). Writing, `latest()`, and compaction worked.
 - The WebAssembly module in the TypeScript package contained folder names of the machine it was built on, as the places
@@ -195,6 +199,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   have the same ones, so every process then got "table not found". Expiry now makes sure that the files are its own
   table's, and that the table is still there, before it deletes any.
   ([#293](https://github.com/polythings/timelake/issues/293))
+- On GCS and local disk, an expiry in which one of several deletions failed could leave a gap in the table's versions.
+  A process that still had the version before the gap open then went on reading old data until the next expiry. The
+  versions that stay now have no gap there.
+  ([#313](https://github.com/polythings/timelake/issues/313))
 - Queries lost rows with NaN in a float column when a file, a row group, or a page was skipped by its bounds, which leave
   NaN out: `WHERE value > 7`, `value <> 5`, `value = 'NaN'`, and sorts with a limit could miss them, depending on how the
   data was spread over files. A file that has NaN in a column, or whose manifest doesn't count them, is no longer skipped
