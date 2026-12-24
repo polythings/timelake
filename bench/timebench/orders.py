@@ -67,6 +67,8 @@ SCENARIOS = {
     "again": "a batch is sent again after many commits by others, when the table has forgotten its id",
     "removers": "two processes remove the same leftover; the DELETE of one arrives when the other has used its number",
 }
+NOT_JS = ("dropper", "unread")
+"""What the JavaScript writer is never in: it drops no tables, and holds one only from its first append on."""
 QUICK = (
     *(f"fresh/{e}" for e in ("many", "lose", "drop-0")),
     *(f"behind/{e}" for e in ("one", "many", "kill", "drop-5")),
@@ -103,6 +105,11 @@ CONSEQUENCES = frozenset({UNREADABLE, STUCK, BLOCKED, UNTRUE})
 
 UNKNOWN = "commit outcome unknown"
 """What an error says when a writer can't tell whether its rows are in the table."""
+
+
+def bugs(*, js: bool) -> list[Bug]:
+    """The open bugs that orders with a writer can run into."""
+    return [bug for bug in BUGS if js or not bug.js]
 
 
 def groups() -> list[str]:
@@ -166,6 +173,10 @@ class Bug:
     """A pattern for the request the process was held at."""
     problems: frozenset[str]
     """One of them shows it is this bug. Beside them, only what follows from it is explained (``CONSEQUENCES``)."""
+    js: bool = False
+    """Only with the JavaScript writer and the TypeScript client."""
+    orders: str = ".*"
+    """A pattern for the orders of the groups."""
 
     def __str__(self) -> str:
         return f"{self.name} (#{self.issue})"
@@ -181,6 +192,7 @@ class Bug:
             and set(result.wrong) <= self.problems | CONSEQUENCES
             and re.fullmatch(self.groups, result.group)
             and re.fullmatch(self.requests, result.request)
+            and re.fullmatch(self.orders, result.order)
         )
 
 
@@ -189,6 +201,15 @@ BUGS = (
     Bug("expiry after a drop deletes the new table's metadata", 293, "expiring/drop-.*", ".*", frozenset({DELETED})),
     Bug("an append during a drop", 51, "dropper", r"POST \(many\)", frozenset({UNREADABLE})),
     Bug("a late DELETE of a leftover", 274, "removers", r"POST \(many\)", frozenset({DELETED, MISSING})),
+    Bug(
+        "the client reads a dropped table",
+        326,
+        "cold|below",
+        "",
+        frozenset({UNREADABLE, DROPPED, MISSING}),
+        js=True,
+        orders="read, (up to .*|.* is right after the newest version)",
+    ),
 )
 """Take an entry out when its bug is fixed: the test of the quick set fails until then."""
 
@@ -250,6 +271,15 @@ def versions(keys: Iterable[str]) -> list[int]:
     return [v for key in keys if (v := Request(0, "", key).version)]
 
 
+CLIENT = Path(__file__).parents[2] / "packages" / "timelake-client" / "src" / "index.ts"
+
+
+def js_client(server: Server) -> Process:
+    """The same with the JavaScript writer (``orders_process.mjs``)."""
+    script, url = Path(__file__).with_name("orders_process.mjs"), server.options()["aws_endpoint"]
+    return Process(["bun", str(script), str(CLIENT), url, ROOT])
+
+
 def client(server: Server, engine: Path | None) -> Process:
     """A process that uses Timelake (``orders_process.py``) on a server."""
     return python(Path(__file__).with_name("orders_process.py"), [ROOT, json.dumps(server.options())], engine)
@@ -258,12 +288,15 @@ def client(server: Server, engine: Path | None) -> Process:
 class Orders:
     """The server, the processes, and the states of the table that orders start from."""
 
-    def __init__(self, engine: Path | None = None, others: Path | None = None, life: Life = DEFAULT) -> None:
-        self.life = life
+    def __init__(
+        self, engine: Path | None = None, others: Path | None = None, life: Life = DEFAULT, *, js: bool = False
+    ) -> None:
+        self.life, self.js = life, js
+        self.bugs = bugs(js=js)
         self.bucket, self.gate = Bucket(), Gate()
         self.engine, self.gated, self.direct = engine, Server(self.bucket, self.gate), Server(self.bucket)
-        self.reader = client(self.direct, engine)
-        self.holder, self.late = (client(self.direct, others or engine) for _ in range(2))
+        self.reader, self.holder = client(self.direct, engine), client(self.direct, others or engine)
+        self.late = js_client(self.direct) if js else client(self.direct, others or engine)
         self.writers: list[Process] = []
         self.states: dict[str, State] = {}
         self.known_steps: dict[str, Steps] = {}
@@ -321,8 +354,8 @@ class Orders:
     def replace(self, commits: int) -> dict[str, int]:
         """Drops the table and creates it again, with some commits; returns the rows of the new one."""
         new = self.states[f"new {commits}"]
-        self.late.do("open", TABLE)
-        self.late.do("drop", TABLE)
+        self.holder.do("open", TABLE)
+        self.holder.do("drop", TABLE)
         with self.bucket.lock:
             self.bucket.objects |= new.objects
         self.require(self.reader.do("newest", TABLE) == new.version, "the new table isn't there")
@@ -374,8 +407,12 @@ class Orders:
     def writer(self) -> Process:
         """A process whose requests go through the gate."""
         self.end_writer()
-        self.writers = [client(self.gated, self.engine)]
+        self.writers = [self.new(self.gated)]
         return self.writers[0]
+
+    def new(self, server: Server) -> Process:
+        """A process of the kind that is checked."""
+        return js_client(server) if self.js else client(server, self.engine)
 
     def end_writer(self) -> None:
         """Ends the last writer, and lets what it had sent arrive before anything else happens."""
@@ -597,7 +634,7 @@ class Orders:
         version = self.state("fresh").version
         for ends in (False, True):
             result = Result("stale", "the first one ends" if ends else "the first one goes on")
-            second = client(self.direct, self.engine)
+            second = self.new(self.direct)
             self.start("fresh")  # its writer is replaced by the next one
             second.do("open", TABLE)
             second.do("warm")
@@ -810,7 +847,7 @@ class Orders:
         try:
             for result in self.orders(name, quick=quick):
                 result.seconds, began = round(time.monotonic() - began, 2), time.monotonic()
-                if bug := next((b for b in BUGS if b.issue != issue and b.explains(result)), None):
+                if bug := next((b for b in self.bugs if b.issue != issue and b.explains(result)), None):
                     result.known.append(str(bug))
                     result.wrong.clear()
                 results.append(result)
@@ -851,16 +888,24 @@ class Options:
     """A folder with the ``timelake`` package to check, instead of the installed one."""
     others: Path | None = None
     """The same for the processes beside the writer."""
+    js: bool = False
+    """The writer, and a process that opens the table late, are JavaScript. The others stay Python."""
     issue: int = 0
     """Only the groups that run into the open bug with this issue, and it counts as wrong."""
 
+    def possible(self) -> list[str]:
+        """The groups that the writer can be in."""
+        names = QUICK if self.quick else groups()
+        return [name for name in names if not (self.js and name.split("/")[0] in NOT_JS)]
+
     def chosen(self) -> list[str]:
         """The groups to run."""
-        names = list(QUICK) if self.quick else groups()
+        names = self.possible()
         if self.issue:
-            shown = {name for bug in BUGS if bug.issue == self.issue for name in bug.shown_by()}
+            known = bugs(js=self.js)
+            shown = {name for bug in known if bug.issue == self.issue for name in bug.shown_by()}
             if not shown:
-                msg = f"no group for #{self.issue} (issues: {', '.join(str(bug.issue) for bug in BUGS)})"
+                msg = f"no group for #{self.issue} (issues: {', '.join(str(bug.issue) for bug in known)})"
                 raise ValueError(msg)
             names = [name for name in names if name in shown]
         if unknown := [g for g in self.groups if g not in names and g not in POSITIONS]:
@@ -872,7 +917,7 @@ class Options:
 @contextmanager
 def started(options: Options) -> Generator[Callable[[str], list[Result]]]:
     """The server and the processes, and the function that runs a group of orders with them."""
-    orders = Orders(options.engine, options.others, SHORT if options.quick else DEFAULT)
+    orders = Orders(options.engine, options.others, SHORT if options.quick else DEFAULT, js=options.js)
     try:
         yield partial(orders.group, quick=options.quick, issue=options.issue)
     finally:

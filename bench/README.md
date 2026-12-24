@@ -208,13 +208,19 @@ uv run timebench orders --quick                       # the set in bench/tests, 
 uv run timebench orders behind fresh/lose             # some groups; --list says what they are
 uv run timebench orders --issue 277                   # the orders that show an open bug: they fail until it is fixed
 uv run timebench orders --engine DIR --others OLD     # another build of the Python package, beside an older release
+uv run timebench orders --writer js                   # the JavaScript writer instead of the Python package; needs Bun
 ```
 Nothing here is timed: the command checks that no row whose append reported success is missing or there twice, whatever
 happens around the append. The table is on an S3 server in memory (`timebench/s3_memory.py`), which holds a writer back at
 one of its requests while something else happens: other processes commit, enough of them for the metadata file of the
 writer's version to be deleted, the writer ends, an answer is lost, or the table is dropped and created again. One order
 after the other does that at the writer's first request, its second, and so on. In the end others commit, and a new
-process reads the table. A few groups are about what a dropped table's writer has left beside the new one. Every process is a real one with the Python package (`timebench/orders_process.py`).
+process reads the table. A few groups are about what a dropped table's writer has left beside the new one. Every process
+is a real one with the Python package (`timebench/orders_process.py`).
+
+With `--writer js`, the writer and a process that opens the table late are JavaScript, with `TableWriter` and `Lake` of
+the TypeScript client (`timebench/orders_process.mjs`). The others stay Python. It leaves out what that writer can't do:
+drop a table, or hold a version before it has read the table's files.
 
 An order fails when it isn't in the situation it is about, for example when the metadata file that others should have
 deleted is still there: it would say nothing about that situation.

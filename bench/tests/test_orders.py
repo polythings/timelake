@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 import threading
 import urllib.error
 import urllib.request
@@ -167,9 +168,14 @@ def test_an_open_bug_explains_only_what_follows_from_it() -> None:
     assert not bug.explains(result)
 
 
-def test_no_order_of_events_loses_or_doubles_a_row() -> None:
-    results = [result for _, group in orders.run(orders.Options(quick=True)) for result in group]
-    assert {r.group for r in results} == set(orders.QUICK)
+@pytest.mark.parametrize(
+    "js", [False, pytest.param(True, marks=pytest.mark.skipif(shutil.which("bun") is None, reason="needs Bun"))]
+)
+def test_no_order_of_events_loses_or_doubles_a_row(*, js: bool) -> None:
+    options = orders.Options(quick=True, js=js)
+    results = [result for _, group in orders.run(options) for result in group]
+    assert {r.group for r in results} == set(options.possible())
     assert not [r for r in results if r.wrong], orders.table(results)
     known = {name for r in results for name in r.known}
-    assert known >= {str(bug) for bug in orders.BUGS}, "fixed? then take it out of BUGS"
+    shown = {str(bug) for bug in orders.bugs(js=js) if set(bug.shown_by()) & set(options.possible())}
+    assert known >= shown, "fixed? then take it out of BUGS"

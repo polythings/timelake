@@ -113,7 +113,8 @@ ideas we took and the projects we're studying.
   log text.
 - **Benchmarks are not tests.** They run by hand (`timebench`) or in the weekly run on AWS, never in CI.
 - **A change to commits, maintenance, or dropping a table** runs `uv run timebench orders`: every order of events around
-  a commit, on an S3 server in memory. `bench/tests` runs a small set of them.
+  a commit, on an S3 server in memory. A change to `timelake-format` or the TypeScript client runs it with `--writer js`,
+  too. `bench/tests` runs a small set of both.
 - **A change to what is written to a table**, the head included, runs `uv run timebench compat`: this version and the last
   release write to and read the same tables, because an upgrade doesn't reach every process at once. CI runs a part of
   it, with the release from PyPI and npm.
