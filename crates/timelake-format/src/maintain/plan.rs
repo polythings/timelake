@@ -175,7 +175,7 @@ pub struct MaintainReport {
     /// Rows appended to them.
     pub rollup_rows: u64,
     /// Rows rollups will never have, counted for each rollup: retention dropped them, or the rest of their bucket,
-    /// before a refresh saw them.
+    /// before a refresh saw them. Counted by file, so rows that they do have count too once compaction merged both.
     pub rollup_rows_skipped: u64,
     /// Snapshots expired.
     pub snapshots_expired: usize,
@@ -201,7 +201,7 @@ fn seconds<S: Serializer>(d: &Duration, s: S) -> Result<S::Ok, S::Error> {
 }
 
 impl MaintainReport {
-    /// Whether nothing changed.
+    /// Whether there is nothing to report: nothing changed, and no rollup left rows out for good.
     pub fn is_noop(&self) -> bool {
         self.files_rewritten == 0
             && self.files_dropped == 0
@@ -210,6 +210,7 @@ impl MaintainReport {
             && self.objects_kept == 0
             && self.objects_outside == 0
             && self.rollups_refreshed == 0
+            && self.rollup_rows_skipped == 0
     }
 
     /// Counts a merge of `files` files of `bytes` bytes that read `rows_in` rows and wrote

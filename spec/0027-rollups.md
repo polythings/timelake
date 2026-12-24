@@ -93,8 +93,9 @@ one recomputes the same buckets.
   late reading, it would hold that reading only.
   - The late reading isn't merged into the stored bucket. `min`, `max`, and `m4` would allow it, but `count`, `sum`, and
     `avg` would count a reading twice that was sent again, and nothing tells whether the bucket has it.
-  - What is left out is counted: `rows_skipped` of `REFRESH`, `rollup_rows_skipped` of the maintenance report. That
-    includes rows that retention dropped before any refresh saw them.
+  - What is left out is counted: `rows_skipped` of `REFRESH`, `rollup_rows_skipped` of the maintenance report, which
+    also has the rows that retention dropped before any refresh saw them. The count goes by the files. If compaction has
+    merged such rows with rows the rollup has, those count too, and the number is too high.
   - The time doesn't depend on the retention the table has now, so one that was short for a while without dropping
     anything changes nothing, and rows older than the retention are computed for as long as they are there.
   - Rows written again for that time, a backfill, answer queries on the raw table, but no rollup takes them, also when
@@ -133,7 +134,9 @@ one recomputes the same buckets.
     anyway. One that stays for a rollup keeps its small files until the rollup has their rows.
 - **Settings that can't work are refused.** The raw table's retention has to cover the time from the end of a bucket's
   first partition to the refresh after the bucket's end: the refresh interval, plus the bucket without that partition
-  for buckets longer than one. It is checked when the rollup is created, and when the retention or the interval changes.
+  for buckets longer than one. If neither divides the other, as with 7-hour buckets and day partitions, it has to cover
+  the whole bucket and the refresh interval. It is checked when the rollup is created, and when the retention or the
+  interval changes.
 - Two refreshes at once are safe: the later commit wins each bucket, and its record names the raw snapshot those rows
   reflect, so any bucket changed after that snapshot counts as changed again.
 - If the recorded raw snapshot is no longer in the history of the raw table's current snapshot (a rollback past it),

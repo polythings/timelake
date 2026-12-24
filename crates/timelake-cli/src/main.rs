@@ -389,7 +389,7 @@ fn maintained(r: &MaintainReport) -> String {
     let more = if r.more_to_compact { "; more to compact, run again" } else { "" };
     let skipped = match r.rollup_rows_skipped {
         0 => String::new(),
-        n => format!(", {n} rows not in them: dropped, or the rest of their bucket was"),
+        n => format!(", up to {n} rows not in them: dropped, or the rest of their bucket was"),
     };
     format!(
         "compacted {} partitions ({} → {} files, {} rows, {} duplicates removed, {:.1} MB read{more}), dropped {} \

@@ -632,8 +632,9 @@ pub static SETTINGS: &[Setting] = &[
         levels: &[],
         since: "0.8.0",
         description: "Retention has dropped the partitions that ended by this time. Set by the commit that drops \
-                      them, and never moved back. Rollup buckets that start before it are not computed again, and \
-                      don't answer queries on the raw table.",
+                      them, and never moved back. If the table has rollups, their buckets that start before it are \
+                      not computed again. In a raw table or a rollup, buckets that start before it don't answer \
+                      queries on the raw table.",
     },
     Setting {
         name: "rolled-back",
