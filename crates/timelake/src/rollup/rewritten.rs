@@ -203,6 +203,115 @@ async fn a_rewritten_rollup_that_was_created_after_an_earlier_release_starts_ove
     assert_eq!(has(&store).await, want);
 }
 
+/// A rollup that is out of use doesn't tell what was dropped, and the others don't ask it. They take a late reading for
+/// a day past the retention that is still there.
+#[tokio::test]
+async fn a_rewritten_rollup_costs_the_others_no_late_reading() {
+    let store = before_retention(&WIDTHS[..2], "8d", &[12, 11, 10, 1, 0], &[0]).await;
+    without_record(&store).await;
+    by_an_earlier_release(&store).await;
+    for (name, _) in &WIDTHS[..2] {
+        change_properties(&store, &format!("iot.{name}"), &[], &[property::ROLLUP_CREATED_AFTER]).await;
+    }
+    rewrite(&store, "r_day").await;
+    append(&store, &[11], 3).await;
+    check_out_of_use(&store, &WIDTHS[1..2], "the other one").await;
+    let session = Session::new(reopen(&store));
+    session.sql("SET timelake.rollup_routing = false").await.unwrap();
+    let computed = "SELECT time_bucket(INTERVAL '1 hour', time) AS bucket, device, sum(value) AS total, count(*) AS n
+         FROM iot.r GROUP BY 1, 2 ORDER BY 1, 2";
+    assert_eq!(stored(&store, "r_hour").await, answer(&session, computed).await.unwrap());
+}
+
+async fn current(store: &Arc<FaultyStore>) -> i64 {
+    reopen(store).table("iot.r").await.unwrap().metadata().current_snapshot_id().unwrap()
+}
+
+async fn set_to(store: &Arc<FaultyStore>, snapshot: i64) {
+    reopen(store).table("iot.r").await.unwrap().rollback(snapshot).await.unwrap();
+    crate::flush().await;
+}
+
+/// The first four buckets of the hourly and of the daily rollup: two days of two devices.
+async fn first_days(store: &Arc<FaultyStore>) -> Vec<String> {
+    let session = Session::new(reopen(store));
+    let mut first = vec![];
+    for (name, _) in &WIDTHS[..2] {
+        let sql = format!("SELECT bucket, device, n FROM iot.{name} ORDER BY 1, 2 LIMIT 4");
+        first.push(answer(&session, &sql).await.unwrap());
+    }
+    first
+}
+
+async fn refresh_both(store: &Arc<FaultyStore>) {
+    for (name, _) in &WIDTHS[..2] {
+        answer(&Session::new(reopen(store)), &format!("REFRESH MATERIALIZED ROLLUP iot.{name}")).await.unwrap();
+    }
+    crate::flush().await;
+}
+
+/// An earlier release dropped days 14 and 13. Then a rollback brought them back, and the rollups were created. Now the
+/// table is set to the snapshot after the drop, which isn't behind the current one. A rewritten rollup keeps the days.
+#[tokio::test]
+async fn a_rewritten_rollup_keeps_days_that_were_dropped_on_another_branch() {
+    let (store, with_them) = dropped_by_an_earlier_release().await;
+    let dropped = current(&store).await;
+    set_to(&store, with_them).await;
+    append(&store, &[1], 3).await;
+    create_both(&store).await;
+    let want = first_days(&store).await;
+    set_to(&store, dropped).await;
+    check_kept(&store, &want).await;
+}
+
+/// The rollups were created after that drop. A refresh took the days into them while the table was set to a snapshot
+/// from before it. Then the table is set forward again, and a rewritten rollup keeps them.
+#[tokio::test]
+async fn a_rewritten_rollup_keeps_days_from_before_it_was_created() {
+    let (store, with_them) = dropped_by_an_earlier_release().await;
+    append(&store, &[1], 3).await;
+    create_both(&store).await;
+    let created_from = current(&store).await;
+    set_to(&store, with_them).await;
+    refresh_both(&store).await;
+    let want = first_days(&store).await;
+    set_to(&store, created_from).await;
+    refresh_both(&store).await;
+    check_kept(&store, &want).await;
+}
+
+/// `iot.r` without rollups, after an earlier release dropped days 14 and 13 of it, and a snapshot with these days.
+async fn dropped_by_an_earlier_release() -> (Arc<FaultyStore>, i64) {
+    let store = before_retention(&[], "12d", &[14, 13, 1, 0], &[0]).await;
+    let with_them = current(&store).await;
+    let options = MaintainOptions { expire: false, ..MaintainOptions::default() };
+    assert_eq!(maintain_with(&store, options).await.unwrap().partitions_dropped, 2);
+    change_properties(&store, "iot.r", &[], &[property::RETENTION]).await;
+    without_record(&store).await;
+    by_an_earlier_release(&store).await;
+    (store, with_them)
+}
+
+async fn create_both(store: &Arc<FaultyStore>) {
+    for (name, width) in &WIDTHS[..2] {
+        answer(&Session::new(reopen(store)), &create_rollup(name, width)).await.unwrap();
+    }
+    crate::flush().await;
+}
+
+/// The rollups have the days 14 and 13, as in `want`. After another program rewrote them, they are out of use, and still
+/// have them.
+async fn check_kept(store: &Arc<FaultyStore>, want: &[String]) {
+    let day = chrono::DateTime::from_timestamp_micros(days_ago(14)).unwrap().format("%Y-%m-%d").to_string();
+    assert!(want.iter().all(|rows| rows.contains(&day)), "{want:?}");
+    assert_eq!(first_days(store).await, want);
+    for (name, _) in &WIDTHS[..2] {
+        rewrite(store, name).await;
+    }
+    check_out_of_use(store, &WIDTHS[..2], "days that the raw table hasn't").await;
+    assert_eq!(first_days(store).await, want);
+}
+
 /// Instead of creating such a rollup again, it can be rolled back to its version from before the other program. That has
 /// the record, and loses nothing.
 #[tokio::test]

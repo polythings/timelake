@@ -220,14 +220,6 @@ class Bug:
 
 BUGS: tuple[Bug, ...] = (
     Bug("the index loses a series that others append", 290, "retention", "PUT v.*", frozenset({INDEX})),
-    Bug(
-        "a refresh keeps what another one has computed from rows of before a rollback",
-        405,
-        "restart",
-        "PUT v.*",
-        frozenset({TAKEN_BACK, INDEX}),
-        orders="the older refresh commits first",
-    ),
 )
 """Take an entry out when its bug is fixed: the test of the quick set fails until then."""
 

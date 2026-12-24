@@ -263,7 +263,7 @@ pub(crate) async fn newest_rows(table: &Table) -> Result<RecordBatch> {
     let Some(time_column) = &table.contract().time_column else {
         return Err(Error::invalid(format!("{} has no time column", table.name())));
     };
-    let session = Session::new(table.lake().clone());
+    let session = Session::new(table.lake().clone()).without_index();
     let rows = session.newest_rows(table.clone().deduplicated(), time_column)?.collect().await?;
     let schema = table.schema();
     let rows = rows.iter().map(|b| align_batch(b, &schema)).collect::<Result<Vec<_>, _>>()?;

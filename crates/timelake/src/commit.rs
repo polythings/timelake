@@ -40,7 +40,6 @@ use crate::error::{Error, Result};
 use crate::rollup::Reflects;
 use crate::storage::{ETag, Uploads};
 use crate::table::{LiveEntry, Table};
-use crate::write::file_partition;
 use crate::{background, head, lvi, summary};
 
 mod put;

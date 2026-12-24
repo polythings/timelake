@@ -463,7 +463,7 @@ async fn a_rollback_and_other_names_come_together() {
         assert_eq!(scalar_i64(&Session::new(open(path)), count).await, 360);
 
         change(&dir, "iot.r", |f| swap(f, "value", "extra")).await;
-        assert_eq!(problem(path).await, None);
+        assert!(problem(path).await.unwrap().ends_with("Its next refresh computes it again"));
         assert!(!routed(path, "max(value)").await);
         refresh(path).await.unwrap();
         assert!(routed(path, "max(value)").await);

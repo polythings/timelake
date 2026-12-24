@@ -61,7 +61,7 @@ pub(super) async fn write(
     let committed = new.commit(work, rollup, buckets, record).await;
     new.uploads.abort().await;
     if !matches!(committed, Ok(Some(_)) | Err(Error::CommitUnknown(_))) {
-        delete(rollup, new.computed.files.iter().chain(&new.kept.files)).await;
+        delete(rollup, new.computed.written.iter().chain(&new.kept.written)).await;
     }
     let Some((table, replaced)) = committed? else { return Ok(None) };
     if table.contract().auto_maintain {
@@ -98,7 +98,7 @@ struct New {
 /// Files, as they are written.
 #[derive(Default)]
 struct Files {
-    files: Vec<DataFile>,
+    written: Vec<DataFile>,
     rows: u64,
     /// The newest row per series in them.
     latest: Option<RecordBatch>,
@@ -120,13 +120,13 @@ impl Files {
         if rows.iter().all(|batch| batch.num_rows() == 0) {
             return Ok(());
         }
-        if !self.files.is_empty() {
+        if !self.written.is_empty() {
             // The end of each file waits in memory for the commit. With one part of many, that's too much.
             uploads.send().await?;
         }
         let (files, latest) = rollup.write_files(&rows, uploads).await?;
         self.rows += files.iter().map(DataFile::record_count).sum::<u64>();
-        self.files.extend(files);
+        self.written.extend(files);
         let parts: Vec<_> = self.latest.take().into_iter().chain(latest).collect();
         self.latest = merge_latest(&rollup.schema(), rollup.contract(), &parts)?;
         Ok(())
@@ -136,7 +136,7 @@ impl Files {
 impl New {
     /// The partitions with new files.
     fn touched(&self) -> HashSet<Option<i32>> {
-        self.computed.files.iter().chain(&self.kept.files).map(file_partition).collect()
+        self.computed.written.iter().chain(&self.kept.written).map(file_partition).collect()
     }
 
     /// The new version, and whether files left the rollup. `None` if another refresh has finished meanwhile.
@@ -166,7 +166,7 @@ impl New {
             }
             // Others compacted it, so other files have to go. What is computed stays right.
             self.uploads.send().await?;
-            delete(&rollup, std::mem::take(&mut self.kept).files.iter()).await;
+            delete(&rollup, std::mem::take(&mut self.kept).written.iter()).await;
             rollup = newest;
             back_off(attempt + 1).await;
         }
@@ -181,7 +181,7 @@ impl New {
             buckets.outdated.iter().any(|r| r.start < hull.end && hull.start < r.end)
         };
         let (removed, stay): (Vec<_>, Vec<_>) = files.iter().cloned().partition(has_outdated);
-        let mut added = self.computed.files.clone();
+        let mut added = self.computed.written.clone();
         if removed.is_empty() {
             let latest = self.computed.latest.clone();
             let nothing = Change::Delete { removed, lvi_cutoff: None, dropped_before: None };
@@ -197,7 +197,7 @@ impl New {
             }
         }
         self.kept.write(rollup, &self.uploads).await?;
-        added.extend(self.kept.files.iter().cloned());
+        added.extend(self.kept.written.iter().cloned());
 
         // The index goes by the files that are there afterwards: a series can have lost its newest bucket.
         let mut parts = vec![];

@@ -11,7 +11,7 @@ use timelake_format::changed_rows::{ChangedRows, OldRows, Since, changed_times};
 use timelake_format::history::Commit;
 
 use super::{Definition, Reflects, RollupFunction, partition_times, partitions};
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::maintain::is_not_found;
 use crate::ranges::{FAR, Ranges, ceil, floor, merge};
 use crate::table::{LiveEntry, Table};

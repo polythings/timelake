@@ -8,6 +8,7 @@ use datafusion::common::TableReference;
 use datafusion::execution::SessionStateBuilder;
 use datafusion::functions_window::expr_fn::row_number;
 use datafusion::logical_expr::{AggregateUDF, ExprFunctionExt};
+use datafusion::optimizer::OptimizerRule;
 use datafusion::prelude::{DataFrame, SessionConfig, SessionContext, ident, lit};
 use datafusion::sql::sqlparser::dialect::dialect_from_str;
 
@@ -337,7 +338,13 @@ impl Session {
         self.newest_rows(table, &time_column)
     }
 
-    /// The newest row of every series among the files of `table`, which are all read.
+    /// This session, reading the data files for the newest rows: for tables whose index isn't of their files.
+    pub(crate) fn without_index(self) -> Self {
+        self.ctx.remove_optimizer_rule(LatestRewrite.name());
+        self
+    }
+
+    /// The newest row of every series among the files of `table`, which are all read if it has no index.
     pub(crate) fn newest_rows(&self, table: Table, time_column: &str) -> Result<DataFrame> {
         let keys = table.contract().series_key.iter().map(ident).collect();
         let rn = row_number().partition_by(keys).order_by(vec![ident(time_column).sort(false, true)]).build()?;

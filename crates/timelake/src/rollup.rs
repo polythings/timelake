@@ -683,6 +683,11 @@ impl RefreshOf<'_> {
         record.insert(summary::ROLLUP_FIELD_IDS.into(), ids.to_string());
 
         let Some(buckets) = to_write(&raw, (&rollup, &def), &mut done).await? else { return Ok((done, true)) };
+        let lowered = lower_created_after(&rollup, snapshot.sequence_number()).await?;
+        if !Reflects::same(&rollup, &lowered) {
+            return Ok((done, false));
+        }
+        let rollup = lowered;
         let raw = done.recorded.as_ref().map_or(raw, |r| r.table.clone());
         let session = crate::query::refresh_session(lake, raw.name(), name).await?;
         let work = Work { raw: &raw, def: &def, session, rows_at_once };
@@ -691,6 +696,19 @@ impl RefreshOf<'_> {
         (done.rows, done.replaced) = written.map_or((0, false), |w| (w.rows, w.replaced));
         Ok((done, finished))
     }
+}
+
+/// `rollup` before a refresh from the raw table's snapshot `sequence`. If the raw table went back to before the rollup
+/// was created, the rollup can get rows that were dropped in between.
+async fn lower_created_after(rollup: &Table, sequence: i64) -> Result<Table> {
+    if created_after(rollup).is_none_or(|created| created <= sequence) {
+        return Ok(rollup.clone());
+    }
+    let lower = |rollup: &Table| {
+        let created = created_after(rollup).map_or(sequence, |created| created.min(sequence));
+        Ok((vec![(property::ROLLUP_CREATED_AFTER.into(), created.to_string())], vec![]))
+    };
+    update_properties(rollup, lower).await
 }
 
 /// What a refresh of `rollup` has to write, and in `done` what it leaves out, and the version of `raw` with a record of
@@ -723,7 +741,8 @@ async fn to_write(raw: &Table, (rollup, def): (&Table, &Definition), done: &mut 
     if let (Some(from), Some(after)) = (from, reflected.and_then(Reflects::sequence)) {
         done.skipped = rows_before(raw, &files, after, from).await?;
     }
-    let outdated = starting_at(outdated.unwrap_or_else(|| vec![-FAR..FAR]), kept.unwrap_or(-FAR));
+    let any_time = -FAR..FAR;
+    let outdated = starting_at(outdated.unwrap_or_else(|| vec![any_time]), kept.unwrap_or(-FAR));
     let computed = to_compute(raw, &files, after, def.width, &outdated)
         .map(|ranges| windows(&starting_at(ranges, from.unwrap_or(-FAR)), def.width).into_iter().map(Some).collect());
     // Without time bounds on each file, everything is computed again, in one query.
@@ -758,17 +777,17 @@ async fn nothing_tells(
     (rollup, def): (&Table, &Definition),
 ) -> Result<Option<FirstRecord>> {
     let Some(chunk) = raw.contract().chunk else { return Ok(None) };
-    let from = raw.contract().dropped_before.map_or(-FAR, |end| ceil(end, def.width));
+    let unrecorded = raw.contract().dropped_before.map_or(-FAR, |end| ceil(end, def.width))..FAR;
     let Some(times) = partitions(raw, files) else { return Ok(None) };
     let end = match times.first() {
         Some(first) => first.start,
         // It has none left.
-        None => match crate::query::last_time_in(rollup, vec![from..FAR]).await? {
+        None => match crate::query::last_time_in(rollup, vec![unrecorded.clone()]).await? {
             Some(last) => chunk.end_micros(chunk.value(last.saturating_add(def.width - 1))?)?,
             None => return Ok(None),
         },
     };
-    let buckets = from..floor(end, def.width);
+    let buckets = unrecorded.start..floor(end, def.width);
     if buckets.is_empty() || !crate::query::has_time_in(rollup, vec![buckets]).await? {
         return Ok(None);
     }
@@ -818,10 +837,17 @@ fn refreshable(def: &Definition, raw: &Table, rollup: &Table) -> Result<RollupFi
 
 /// Whether `raw` has a record of each partition that was dropped since `rollup` was created. This version records each
 /// drop. An earlier one or another program can drop some without a word, but not without a commit that
-/// [`Table::by_field_id_after`] knows of.
+/// [`Table::by_field_id_after`] knows of. If the rollup was created from a snapshot that a rollback took out of the
+/// history, it can have rows that were dropped on the way to the current one.
 fn drops_are_recorded(raw: &Table, rollup: &Table) -> bool {
-    let created = rollup.metadata().properties().get(property::ROLLUP_CREATED_AFTER);
-    created.and_then(|sequence| sequence.parse().ok()).is_some_and(|sequence| raw.by_field_id_after() <= sequence)
+    let recorded = |created| raw.by_field_id_after() <= created && !raw.contract().rolled_back.contains(created);
+    created_after(rollup).is_some_and(recorded)
+}
+
+/// The sequence number of the raw table's snapshot that `rollup` was created from, or of the oldest one that a refresh
+/// has read since.
+fn created_after(rollup: &Table) -> Option<i64> {
+    rollup.metadata().properties().get(property::ROLLUP_CREATED_AFTER)?.parse().ok()
 }
 
 /// Whether the next refresh of `rollup` has to know what an earlier release dropped of `raw`, which has no record of
@@ -996,6 +1022,11 @@ async fn dropped_unrecorded(raw: &Table) -> Result<Dropped> {
     let (mut dropped, mut unclear, mut current) = (vec![], false, vec![]);
     for name in names(raw) {
         let Some(rollup) = rollup_of(raw, raw.lake().table(&name).await)? else { continue };
+        if Reflects::of(&rollup) == Some(Reflects::Unknown) {
+            // [`refreshable`] decides on it alone. The others take late readings by what they show themselves.
+            unclear = true;
+            continue;
+        }
         let width = Definition::width(&rollup)?;
         // `raw` can be older than what the rollup reflects, and says nothing then.
         let reflected = Reflects::of(&rollup).filter(|r| r.sequence().is_none_or(|r| r <= newest));

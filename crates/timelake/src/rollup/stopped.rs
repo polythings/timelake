@@ -3,6 +3,8 @@
 
 use std::sync::Arc;
 
+use futures::StreamExt;
+
 use super::deleted_rows::{HOUR, change_rows, check_buckets, of_day, refresh_only, refreshed};
 use super::rewritten::rewrite_with;
 use super::tests::{check_answers, create_rollup, days, days_ago, stored};
