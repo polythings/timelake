@@ -60,7 +60,7 @@ one file.
   program can make one the default that isn't the key's. A file is in order only if the order it names has exactly the
   key's columns, by field id, ascending with nulls first, and if Timelake wrote it (`Contract::in_key_order`,
   [spec 5](0005-file-layout.md)). A merge looks at the footer of each file that it reads, which it has anyway, and any
-  other input is read whole and sorted. A merge of such files holds up to 24 of them in memory. Queries go by the same
+  other input is checked, and sorted if it has to be (streaming compaction, below). Queries go by the same
   function ([spec 21](0021-reader.md)). Files that Timelake writes name the newest order by the key, not the table's
   default. If the metadata has none, they name none, and compaction then rewrites no file only for being unsorted: the
   new one couldn't say that it is sorted either.
@@ -106,8 +106,14 @@ duplicates on its own ([spec 12](0012-late-data-and-dedup.md)). Compaction becom
 - Duplicates are dropped as they meet: the last row of each `(series…, time)` is kept when dedup is on.
 - Memory is one batch per input, the row group being written, and one upload part, whatever the partition's size.
   Outputs larger than an upload part go up as multipart uploads.
-- An input not sorted in the table's order (written by another engine, or before the table declared one) is sorted
-  on its own first: memory is then bounded by the largest such file, not the partition.
+- An input that isn't known to be in the key's order (from another engine, or from an older version after a name moved)
+  is read twice (`timelake_format::sort`, unreleased). First only its key columns: if they are in order, the file is
+  streamed like any other. Most files of a table whose key was renamed are. If not, its rows are sorted in runs of
+  64 MiB in Arrow's format (16 MiB in WebAssembly), each kept as compressed Parquet in memory, and merged from there.
+  Before, such a file was sorted at once, which takes three times its size in Arrow's format.
+- A merge takes at most `target-file-size-bytes` of such files, or one larger one, and the engine's merges that run at the
+  same time share that limit. The rest of a group goes to other merges, and `more_to_compact` is set. If the plan was
+  made without footers, the merge finds out, and the plan is made again with them, as for files that don't match.
 - The merge is a state machine with no I/O (it says which input needs its next batch, and takes batches as they come),
   so the engine (async, object store) and the WASM writer (JS store) run the same code.
 
@@ -159,5 +165,6 @@ them ignore them):
 - 2026-10-20: one compaction plan for both writers; the engine merges at most 24 files at once too.
 - 2026-12-23: a file's columns are found by field id; a file that can't be matched stays (#291).
 - 2026-12-24: partitions past the retention are left as they are.
+- 2026-12-24: files that aren't in order are sorted in runs, with a limit per merge.
 - 2026-12-24: a file is sorted if the order it names is the key's, and, once a name of a key column has moved, if its
   footer has the key's field ids (#305).

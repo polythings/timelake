@@ -2708,7 +2708,7 @@ async fn add_file(dir: &tempfile::TempDir, change: fn(&RecordBatch) -> RecordBat
     let mut writer = ArrowWriter::try_new(vec![], rows.schema(), None).unwrap();
     writer.write(&rows).unwrap();
     let bytes = writer.into_inner().unwrap();
-    (file.path, file.file_size) = (format!("{location}/data/added.parquet"), bytes.len() as u64);
+    (file.path, file.file_size) = (format!("{location}/data/added-{}.parquet", files.len()), bytes.len() as u64);
     lake.storage().write(&file.path, bytes.into()).await.unwrap();
     let path = file.path.clone();
     let change = Change::Append { files: vec![file], latest: None };
@@ -2913,25 +2913,57 @@ async fn compaction_sorts_a_file_that_only_claims_to_be_sorted() {
 /// reading before the older one, and a merge that believes it keeps the older one.
 #[tokio::test(flavor = "multi_thread")]
 async fn compaction_keeps_the_newer_copy_of_another_engines_file() {
-    let newer_first = |rows: &RecordBatch| {
-        let i = rows.schema().index_of("_ingest_ts").unwrap();
-        let (a, mut newer) = (rows.schema().index_of("a").unwrap(), rows.columns().to_vec());
-        let at = rows.column(i).as_primitive::<TimestampMicrosecondType>();
-        newer[i] = Arc::new(at.unary::<_, TimestampMicrosecondType>(|at| at + 3_600_000_000).with_timezone("UTC"));
-        newer[a] = Arc::new(Int32Array::from_value(7, rows.num_rows()));
-        let newer = RecordBatch::try_new(rows.schema(), newer).unwrap();
-        let order: Vec<_> = (0..rows.num_rows()).flat_map(|row| [(1, row), (0, row)]).collect();
-        arrow::compute::interleave_record_batch(&[rows, &newer], &order).unwrap()
-    };
     for engine in [true, false] {
         let (dir, lake) = temp_lake();
         numbers_table(&lake).await;
         add_file(&dir, newer_first).await;
         let (table, report) = compacted(&dir, engine, &MaintainOptions::default()).await;
         assert_eq!((report.files_rewritten, report.files_written), (3, 1), "engine: {engine}");
-        let rows = [1, 2].into_iter().flat_map(|device| [(device, 0, 7), (device, 1, 7), (device, 2, -20 - device)]);
-        let rows = rows.map(|(device, minute, a)| vec![Some(device), Some(T0 + minute * 60_000_000), Some(a)]);
-        assert_eq!(stored_in_order(&table, &[2, 1, 3]).await, rows.collect::<Vec<_>>(), "engine: {engine}");
+        assert_eq!(stored_in_order(&table, &[2, 1, 3]).await, with_newer_copies(), "engine: {engine}");
+    }
+}
+
+/// `rows`, each with a newer copy before it, in which `a` is 7.
+fn newer_first(rows: &RecordBatch) -> RecordBatch {
+    let i = rows.schema().index_of("_ingest_ts").unwrap();
+    let (a, mut newer) = (rows.schema().index_of("a").unwrap(), rows.columns().to_vec());
+    let at = rows.column(i).as_primitive::<TimestampMicrosecondType>();
+    newer[i] = Arc::new(at.unary::<_, TimestampMicrosecondType>(|at| at + 3_600_000_000).with_timezone("UTC"));
+    newer[a] = Arc::new(Int32Array::from_value(7, rows.num_rows()));
+    let newer = RecordBatch::try_new(rows.schema(), newer).unwrap();
+    let order: Vec<_> = (0..rows.num_rows()).flat_map(|row| [(1, row), (0, row)]).collect();
+    arrow::compute::interleave_record_batch(&[rows, &newer], &order).unwrap()
+}
+
+/// The device, the time, and `a` of the rows of [`numbers_table`] with those of [`newer_first`], in the order of the key.
+fn with_newer_copies() -> Vec<Vec<Option<i64>>> {
+    let rows = [1, 2].into_iter().flat_map(|device| [(device, 0, 7), (device, 1, 7), (device, 2, -20 - device)]);
+    rows.map(|(device, minute, a)| vec![Some(device), Some(T0 + minute * 60_000_000), Some(a)]).collect()
+}
+
+/// A merge holds the files that it has to sort, so it takes only as many as the target file size. The plan goes by the
+/// manifest, which doesn't show that another engine's files have to be sorted. The merge finds that, and leaves the rest
+/// to other merges, and to a later run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_that_finds_too_much_to_sort_leaves_some() {
+    for engine in [true, false] {
+        let (dir, lake) = temp_lake();
+        let table = numbers_table(&lake).await;
+        for _ in 0..2 {
+            add_file(&dir, newer_first).await;
+        }
+        let table = table.refresh().await.unwrap();
+        let sizes: Vec<_> = table.files().await.unwrap().iter().map(|f| f.data_file.file_size_in_bytes()).collect();
+        let target = (sizes.iter().max().unwrap() * 3 / 2).to_string();
+        table.set_properties(&[("target-file-size-bytes", Some(target.as_str()))]).await.unwrap();
+        let (mut rewritten, mut table) = (vec![], None);
+        for _ in 0..3 {
+            let (next, report) = compacted(&dir, engine, &MaintainOptions::default()).await;
+            rewritten.push((report.files_rewritten, report.files_written, report.more_to_compact));
+            table = Some(next);
+        }
+        assert_eq!(rewritten, [(4, 2, true), (2, 1, false), (0, 0, false)], "engine: {engine}, files of {sizes:?}");
+        assert_eq!(stored_in_order(&table.unwrap(), &[2, 1, 3]).await, with_newer_copies(), "engine: {engine}");
     }
 }
 
