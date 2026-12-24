@@ -295,7 +295,8 @@ a release in its first days: `--release` takes the one before. What is known to 
 (`timebench/compat.py`), each with its issue, and doesn't fail the command. A change that fixes one of them takes out
 its entry and the line in `SHOWN` (`tests/test_compat.py`). If the entry is about the last release as well, it stays,
 with `release=` that version, and the line in `SHOWN` then shows the problem with that release. A full run, and the one
-in CI, fails while an entry about this version no longer shows.
+in CI, fails while an entry about this version no longer shows. An entry is called lasting if it's about damage that the
+last release does to a table, which this version can't repair: that's not an open bug.
 
 ## Local S3 (RustFS + 20 ms per request)
 On macOS, run RustFS natively (the `rustfs-macos-aarch64` build from its GitHub releases): behind Docker Desktop's

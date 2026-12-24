@@ -1585,12 +1585,14 @@ def run(options: Options) -> Iterator[tuple[str, list[Result]]]:
 
 
 def summary(results: Sequence[Result]) -> str:
-    """Each problem once, with the cases that have it."""
+    """Each problem once, with the cases that have it. Damage that a fixed release does is no bug of this version."""
+    lasting = {k.issue for k in KNOWN if k.lasting}
     seen: dict[tuple[str, ...], tuple[str, list[Result]]] = {}
     for r in results:
         for p in r.problems:
             what = "" if p.issue else re.sub(r"\d+", "#", p.what)[:160]
-            key = (f"#{p.issue}" if p.issue else "WRONG", r.kind, p.who, p.step, what)
+            issue = f"#{p.issue}{' (lasting)' * (p.issue in lasting)}" if p.issue else "WRONG"
+            key = (issue, r.kind, p.who, p.step, what)
             _, cases = seen.setdefault(key, (p.what, []))
             if r not in cases:
                 cases.append(r)
