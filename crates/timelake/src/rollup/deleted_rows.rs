@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 
 use super::tests::{
     DAY, WIDTHS, before_retention, check_answers, completes_after_any, create_rollup, days_ago, maintain,
-    maintain_with, stored,
+    maintain_with, stored, without_record,
 };
 use super::*;
 use crate::testing::{
@@ -244,9 +244,9 @@ async fn buckets_lose_the_rows_that_another_program_deletes() {
     }
 }
 
-/// Another program expired snapshots after Timelake did, so nothing tells what they changed: all buckets are computed
-/// again. A table that had no record yet is one from an earlier release. There, the buckets that count more or fewer
-/// rows than the table has are.
+/// Another program expired snapshots, so nothing tells what they changed: all buckets are computed again. A table that
+/// had no record yet is one from an earlier release. There, the buckets that count more or fewer rows than the table
+/// has are. If the table has no rows left before some time, retention can have dropped them, and those buckets stay.
 #[tokio::test]
 async fn a_gap_in_the_record_is_not_taken_for_no_change() {
     for (recorded, edit) in EDITS.iter().flat_map(|edit| [(true, edit), (false, edit)]) {
@@ -254,8 +254,8 @@ async fn a_gap_in_the_record_is_not_taken_for_no_change() {
         let store = refreshed(&[12, 11, 10, 0]).await;
         if recorded {
             append_one(&store).await;
-            expired_by_timelake(&store).await;
-            refresh_only(&store).await;
+        } else {
+            without_record(&store).await;
         }
         edit.make(&store).await;
         let t = reopen(&store).table("iot.r").await.unwrap();
@@ -266,9 +266,12 @@ async fn a_gap_in_the_record_is_not_taken_for_no_change() {
             check_answers(&store, &case).await;
             assert_eq!(unused(&store).await.len(), 3, "{case}");
         }
-        refresh_only(&store).await;
-        // Counts can't tell of a new value.
-        if recorded || edit.what != "a new value" {
+        let report = refresh_only(&store).await;
+        if edit.what == "all rows" {
+            assert_eq!(report.partitions_taken_for_dropped.len(), usize::from(recorded), "{case}");
+            check_answers(&store, &case).await;
+        } else if recorded || edit.what != "a new value" {
+            // Counts can't tell of a new value.
             check_buckets(&store, &case).await;
             check_answers(&store, &case).await;
         }

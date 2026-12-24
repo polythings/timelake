@@ -39,7 +39,7 @@ use crate::table::{LiveEntry, Table};
 use crate::write::file_partition;
 use crate::{format_duration, parse_duration, property, summary};
 
-use changed::outdated_buckets;
+use changed::{first_changes, outdated_buckets};
 pub(crate) use changed::{record_of_changes, since_refresh};
 pub(crate) use columns::field_ids;
 use refilled::Refilled;
@@ -841,7 +841,8 @@ async fn record_dropped(raw: &Table, end: i64) -> Result<Table> {
             if !new || !has_partitions_of(base, &raw).await? {
                 return Ok(None);
             }
-            with_properties(base, vec![(property::DROPPED_BEFORE.into(), millis)], &[])
+            let dropped = (property::DROPPED_BEFORE.into(), millis);
+            with_properties(base, std::iter::once(dropped).chain(first_changes(base)).collect(), &[])
         })
     });
     Ok(published.await?.0)
@@ -871,7 +872,7 @@ const MAX_LOOKS: usize = 4;
 /// also if a rollup can't be read.
 pub(crate) async fn begin_record(raw: &Table) -> Result<Option<FirstRecord>> {
     let contract = raw.contract();
-    if contract.dropped_before.is_some() || contract.rollups.is_empty() {
+    if (contract.dropped_before.is_some() && contract.changed_rows.is_some()) || contract.rollups.is_empty() {
         return Ok(None);
     }
     let (mut raw, mut looks, mut refilled) = (rebase(raw, None).await?, 0, vec![]);
@@ -883,10 +884,14 @@ pub(crate) async fn begin_record(raw: &Table) -> Result<Option<FirstRecord>> {
         let end = match Box::pin(dropped_unrecorded(&raw)).await? {
             Dropped::Until(end) => end,
             Dropped::Nothing => -FAR,
-            Dropped::Unclear => return Ok(None),
+            Dropped::Unclear if raw.contract().changed_rows.is_some() => return Ok(None),
+            Dropped::Unclear => break,
         };
         refilled = Refilled::of(&raw, &raw.files().await?).labels(&raw, end);
         raw = record_dropped(&raw, end).await?;
+    }
+    if raw.contract().changed_rows.is_none() {
+        raw = update_properties(&raw, |raw| Ok((first_changes(raw).into_iter().collect(), vec![]))).await?;
     }
     Ok(Some(FirstRecord { table: raw, refilled }))
 }
@@ -1075,7 +1080,7 @@ pub(crate) async fn create(
         }
         let dropped_nothing = first.then(nothing_dropped);
         let rollups = (property::ROLLUPS.into(), names.join(","));
-        Ok((std::iter::once(rollups).chain(dropped_nothing).collect(), vec![]))
+        Ok((std::iter::once(rollups).chain(dropped_nothing).chain(first_changes(raw)).collect(), vec![]))
     })
     .await;
     if let Err(Error::Invalid(_)) = registered {
@@ -1198,9 +1203,10 @@ mod tests {
     }
 
     /// Makes `iot.r` a table that only an earlier release has written.
-    async fn without_record(store: &Arc<FaultyStore>) {
+    pub(super) async fn without_record(store: &Arc<FaultyStore>) {
         let t = reopen(store).table("iot.r").await.unwrap();
-        let t = update_properties(&t, |_| Ok((vec![], vec![property::DROPPED_BEFORE.into()]))).await.unwrap();
+        let records = [property::DROPPED_BEFORE, property::CHANGED_ROWS].map(String::from);
+        let t = update_properties(&t, |_| Ok((vec![], records.to_vec()))).await.unwrap();
         assert_eq!(t.contract().dropped_before, None);
         crate::flush().await;
     }

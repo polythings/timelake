@@ -104,6 +104,16 @@ pub struct ChangedRows {
 }
 
 impl ChangedRows {
+    /// The first record of a table, from before anything expires: once it's there, a gap shows. It tells of nothing yet
+    /// but of where the `history` begins (newest first, up to where a parent is missing).
+    pub fn begin(history: &[(Commit, OldRows)]) -> Self {
+        let (from, before) = match history.last() {
+            Some((Commit { sequence, parent: Some(parent), .. }, _)) => (*sequence, (sequence - 1, *parent)),
+            _ => (0, (0, 0)),
+        };
+        Self { from, to: before.0, snapshot: before.1, changes: vec![] }
+    }
+
     /// The snapshots whose [`changed_times`] the record needs before `expired` go: of the `history`, those that changed
     /// rows and that `known` doesn't tell of. The history is newest first, from the current snapshot up to where a
     /// parent is missing.
@@ -130,15 +140,13 @@ impl ChangedRows {
         let (oldest, _) = history.last()?;
         let mut next = match known {
             Some(known) if known.reaches(history) => known.clone(),
-            // The whole history is there.
-            _ if oldest.parent.is_none() => Self { from: 0, to: 0, snapshot: 0, changes: vec![] },
-            None => Self { from: oldest.sequence, to: 0, snapshot: 0, changes: vec![] },
             // Another program expired snapshots, and nothing tells what they did.
-            Some(known) => {
+            Some(known) if oldest.parent.is_some() => {
                 let mut next = known.clone();
                 next.changes.push(Change { commit: oldest.sequence - 1, time: None });
                 next
             }
+            _ => Self::begin(history),
         };
         let sequences: HashMap<i64, i64> = history.iter().map(|(c, _)| (c.id, c.sequence)).collect();
         for (id, _) in Self::needed(known, history, expired).into_iter().rev() {
@@ -370,6 +378,22 @@ mod tests {
         assert!(!since(7, &now, Some(&known)).unrecorded);
         let older = since(6, &now, Some(&known));
         assert_eq!((older.expired, older.unrecorded), (vec![day(9)], true));
+    }
+
+    /// A record from before anything expired: whatever another program expires then is a gap.
+    #[test]
+    fn a_first_record_shows_the_first_gap() {
+        for (begun, missed) in [(commits(6, 1, &[]), 0), (commits(6, 5, &[3]), 4), (vec![], 0)] {
+            let first = ChangedRows::begin(&begun);
+            assert_eq!(first.from, if missed == 0 { 0 } else { missed + 1 });
+            assert_eq!(since(6, &commits(9, 7, &[]), Some(&first)), Since::default());
+            assert_eq!(since(4, &commits(9, 8, &[]), Some(&first)).expired, [None]);
+            assert_eq!(since(1, &begun, Some(&first)).unrecorded, missed > 0);
+            // Timelake's own expiry goes on from it.
+            let all = if begun.is_empty() { commits(6, 1, &[]) } else { begun };
+            let next = expire(Some(&first), &all, 5).unwrap();
+            assert_eq!((next.from, next.to, next.changes.len()), (first.from, 5, 0));
+        }
     }
 
     /// Numbers that aren't in the history, of branches and after a rollback, are no gap.

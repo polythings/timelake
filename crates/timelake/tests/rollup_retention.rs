@@ -119,11 +119,14 @@ fn newest_metadata(folder: &Path) -> std::path::PathBuf {
     files_under(&folder.join("metadata")).into_iter().max_by_key(|p| version(p).unwrap_or(0u64)).unwrap()
 }
 
-/// Takes what 0.7.0 and older don't write out of the newest metadata: up to where retention dropped.
+/// Takes what 0.7.0 and older don't write out of the newest metadata: up to where retention dropped, and what other
+/// programs changed.
 fn without_record(dir: &Path) {
     let newest = newest_metadata(&dir.join("iot/r"));
     let mut metadata: serde_json::Value = serde_json::from_slice(&std::fs::read(&newest).unwrap()).unwrap();
-    let removed = metadata["properties"].as_object_mut().unwrap().remove(property::DROPPED_BEFORE);
+    let properties = metadata["properties"].as_object_mut().unwrap();
+    properties.remove(property::CHANGED_ROWS);
+    let removed = properties.remove(property::DROPPED_BEFORE);
     assert!(removed.is_some(), "retention dropped something");
     std::fs::write(&newest, serde_json::to_vec(&metadata).unwrap()).unwrap();
     let _ = std::fs::remove_file(dir.join("iot/r/metadata/timelake-head"));

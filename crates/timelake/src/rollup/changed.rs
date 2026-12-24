@@ -42,6 +42,14 @@ pub(crate) fn since_refresh(raw: &Table, rollup: &Table) -> Since {
     Since::commit(if checked { sequence } else { 0 }, past_commits(raw), raw.contract().changed_rows.as_ref())
 }
 
+/// The first record of what other programs do to the rows of `table`, unless it has one. Without it, their expiry would
+/// leave no gap to see.
+pub(super) fn first_changes(table: &Table) -> Option<(String, String)> {
+    let first = || ChangedRows::begin(&past_commits(table).collect::<Vec<_>>());
+    let missing = table.contract().changed_rows.is_none();
+    missing.then(|| (property::CHANGED_ROWS.to_string(), first().to_string()))
+}
+
 /// The property that records what the snapshots `expired` of `table` did to its rows, for the commit that removes them.
 /// Their manifests are read, as expiry does anyway.
 pub(crate) async fn record_of_changes(table: &Table, expired: &[i64]) -> Result<HashMap<String, String>> {

@@ -196,6 +196,8 @@ one recomputes the same buckets.
     snapshots, in both writers and by the same function: for each such commit its sequence number and the first and last
     time of its files, up to which commit this goes, and that one's snapshot. It reads the manifests of expired
     snapshots anyway, to find their files. Of more than 16 changes, the oldest become one, with the time between them.
+    - The record begins with the first rollup of a table, or with the first maintenance after an upgrade, before anything
+      has expired. Otherwise the first gap wouldn't show.
     - It is a property and no entry in the snapshot summary, which each commit would have to carry over: other programs
       and older releases keep properties they don't know, and appends cost nothing.
     - If the oldest snapshot is neither the next one after the record's end nor before it, another program expired some,
