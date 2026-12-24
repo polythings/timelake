@@ -18,7 +18,7 @@ use parquet::errors::Result as ParquetResult;
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader, RowGroupMetaData};
 use parquet::file::page_index::column_index::ColumnIndexMetaData;
 use parquet::file::statistics::Statistics;
-use timelake_format::columns::{NAME_MAPPING, TableColumns};
+use timelake_format::columns::{NAME_MAPPING, TableColumns, unclear_column};
 use timelake_format::footer::{self, PREFETCH};
 
 use crate::cache::MetadataFile;
@@ -89,13 +89,7 @@ impl DecodedFooter {
     /// which of its columns one of them is.
     pub(crate) fn check_known(&self, used: &HashSet<String>, uri: &str) -> Result<()> {
         let Some(column) = self.unclear.iter().find(|c| used.contains(*c)) else { return Ok(()) };
-        Err(Error::invalid(format!(
-            "{uri} doesn't tell which of its columns is {column:?}: it lacks Iceberg field ids, and a name in it has meant \
-             other columns of the table, or an earlier schema is gone from the table's metadata, or the table property \
-             {NAME_MAPPING} (Iceberg's name mapping) gives the fields inside the column other names than the table \
-             does. That property can say which columns the names in such files are. If it is the reason itself, replace \
-             the file: Timelake doesn't follow other names inside a column yet (issue #349)"
-        )))
+        Err(Error::invalid(unclear_column(uri, column)))
     }
 
     /// As a head carries it.

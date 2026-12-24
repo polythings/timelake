@@ -5,14 +5,14 @@ area: Tables and storage
 status: in-progress
 updated: 2026-12-24
 versions: [0.1.0, 0.5.0, unreleased]
-related: [7, 12, 19, 21]
-issues: [57, 119, 120, 288, 290, 361]
+related: [4, 7, 12, 19, 21]
+issues: [19, 57, 119, 120, 288, 290, 361, 366]
 ---
 
 # 6. Last-value index
 
 **In progress** · updated 2026-12-24 · versions 0.1.0, 0.5.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Millions of series](milestones/millions-of-series.md)
-· related: [spec 7](0007-table-head.md), [spec 12](0012-late-data-and-dedup.md), [spec 19](0019-compaction.md), [spec 21](0021-reader.md)
+· related: [spec 4](0004-table-contract.md), [spec 7](0007-table-head.md), [spec 12](0012-late-data-and-dedup.md), [spec 19](0019-compaction.md), [spec 21](0021-reader.md)
 
 ## Summary
 
@@ -30,6 +30,11 @@ hundreds of thousands of series; making its cost per commit independent of the s
   100,000-row append to a table of 1,000,000 series 264 → 171 ms
   ([`bench/results/PERFORMANCE.md`](../bench/results/PERFORMANCE.md), P10). Among rows with the same series, the latest
   insertion time wins, then the later commit ([spec 12](0012-late-data-and-dedup.md)).
+- **The first index.** An append starts an index only in a table without rows, since it would lack the series of rows
+  that are there. The snapshot's `total-records` isn't enough to tell. Iceberg makes it optional, its Rust library goes
+  on without it after a snapshot that lacks it, and PyIceberg and Timelake 0.7.0 can count on from 0. So if it isn't a
+  number above 0, both writers add up the row counts of the manifest list, which a commit reads anyway. If that has files
+  without a row count, the table counts as having rows, and the new snapshot has no total (#366).
 - **Built from the data** by `timelake upgrade` for a table that has none, and by a refresh for a rollup that starts over
   with some of its buckets ([spec 27](0027-rollups.md)): the newest row of every series, from a scan, sorted as the
   merge needs it. Of a row written twice it has the later write, also if `read-dedup` or `dedup` is off (#308). An
@@ -50,7 +55,8 @@ hundreds of thousands of series; making its cost per commit independent of the s
   structs goes by name or position, so fields inside a column move the same way. Even without an append, such a
   version can write the wrong values into a head, beside an index file that is still right. Nothing in either says so.
   So latest-row queries read the data files if any name has belonged to two columns, if the fields inside a column
-  have changed in more than added or dropped ones, or if the metadata has lost a schema (`Contract::index_counts`). If
+  have changed in more than added or dropped ones, or if the metadata has lost a schema (`Contract::index_counts`). The
+  same if the key's settings named other columns for a while ([spec 4](0004-table-contract.md), #342). If
   it can't be told which columns the key is, `latest` stops with the same error as other queries. `timelake duckdb`
   names the index only if it counts. One history can't be seen: names are swapped, 0.7.0 appends, the names are
   swapped back (for which Iceberg's Java library uses the first schema again), and a cleanup removes the schema in
@@ -87,6 +93,9 @@ hundreds of thousands of series; making its cost per commit independent of the s
 - 2026-10-19: extended by merging sorted indexes; moved from SPEC.md (spec 6, spec 26) into this spec when the specs
   were regrouped one per feature.
 - 2026-12-23: read and extended after another program changed the table's schema
+- 2026-12-24: not read once the key was set back (#342)
 - 2026-12-23: retention takes out exactly the series whose rows it drops (#281, #19); before, also those whose newest
   row was past the retention in a partition that stayed.
 - 2026-12-24: an upgrade's index has the rows that others append while it is built (#308), and is sorted (#361)
+- 2026-12-24: not begun in a table whose newest snapshot has no `total-records`, or a wrong 0 (#366); before, the index
+  had only the rows from then on.

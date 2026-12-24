@@ -26,7 +26,8 @@ use crate::iceberg::{
     write_manifest_list,
 };
 use crate::layout::{
-    hint_uri, last_value_index_uri, manifest_list_uri, manifest_uri, metadata_prefix, metadata_uri, metadata_version,
+    head_uri, hint_uri, last_value_index_uri, manifest_list_uri, manifest_uri, metadata_prefix, metadata_uri,
+    metadata_version,
 };
 use crate::lvi;
 use crate::metadata::{NewSnapshot, TimelakeMetadata};
@@ -35,12 +36,14 @@ use crate::store::{Host, Store, uuid_v4};
 use crate::table::TableState;
 use crate::{Contract, property, summary};
 
+mod dropped;
 mod put;
 mod verify;
 mod versions;
 
+pub use dropped::Dropped;
 pub use put::{MAX_SENDS, Put, Sends};
-pub use verify::{Check, Doubt, NewVersion, Outcome, Step, Verdict};
+pub use verify::{Check, Doubt, NewVersion, Outcome, Step, Verdict, other_table};
 pub use versions::{Newest, VersionId, is_table, newest_version, same_table, table_uuid_in};
 
 /// Above this many manifests, an append merges the existing ones into one, keeping scan planning
@@ -173,16 +176,12 @@ impl<D, E> Change<D, E> {
     /// whether the table has a time column: extended on append (only an index that covers every
     /// row), kept on compaction, trimmed to the retention cutoff on delete (or dropped without
     /// one), and set by [`Change::Index`].
-    pub fn index_action<S: BuildHasher>(
-        &self,
-        base_summary: &HashMap<String, String, S>,
-        time_column: bool,
-    ) -> IndexAction<'_> {
-        let has_index = base_summary.contains_key(summary::LAST_VALUE_INDEX);
+    pub fn index_action(&self, base_summary: Option<&HashMap<String, String>>, time_column: bool) -> IndexAction<'_> {
+        let has_index = base_summary.is_some_and(|base| base.contains_key(summary::LAST_VALUE_INDEX));
         match self {
             Self::Append { latest: Some(latest), .. } => {
-                let rows = base_summary.get(summary::TOTAL_RECORDS).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
-                if has_index || rows == 0 { IndexAction::Extend(latest) } else { IndexAction::Drop }
+                let empty = total(base_summary, summary::TOTAL_RECORDS) == Some(0);
+                if has_index || empty { IndexAction::Extend(latest) } else { IndexAction::Drop }
             }
             Self::Append { latest: None, .. } => IndexAction::Drop,
             Self::Delete { lvi_cutoff: Some(cutoff), .. } if has_index && time_column => IndexAction::Trim(*cutoff),
@@ -215,7 +214,60 @@ impl FileTotals {
     }
 }
 
-/// The snapshot that a commit adds another one to: without one, an empty summary and the number 0.
+/// The counters of a manifest, as its entry in the manifest list has them. One that isn't there is 0.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ManifestCounts {
+    /// Files that the manifest adds, and their rows.
+    pub added: (i64, i64),
+    /// Files that it carries over, and their rows.
+    pub existing: (i64, i64),
+    /// Files that it removes.
+    pub deleted_files: i64,
+}
+
+impl ManifestCounts {
+    /// How many rows the manifest's live files have. `None` if the counters don't say it for certain: no files at all, or
+    /// files without rows.
+    fn rows(self) -> Option<u64> {
+        let rows_of =
+            |(files, rows): (i64, i64)| if (files > 0) == (rows > 0) { u64::try_from(rows).ok() } else { None };
+        let says_files = self.added.0 > 0 || self.existing.0 > 0 || self.deleted_files > 0;
+        if says_files { rows_of(self.added)?.checked_add(rows_of(self.existing)?) } else { None }
+    }
+}
+
+impl From<&ManifestFile> for ManifestCounts {
+    fn from(m: &ManifestFile) -> Self {
+        Self {
+            added: (m.added_files.into(), m.added_rows),
+            existing: (m.existing_files.into(), m.existing_rows),
+            deleted_files: m.deleted_files.into(),
+        }
+    }
+}
+
+/// Whether the rows have to be counted ([`count_rows`]) because a snapshot's `summary` doesn't say that there are any.
+///
+/// Iceberg makes `total-records` optional. Its libraries go on without it after a snapshot that lacks it, or count on
+/// from 0, as Timelake 0.7.0 does. So 0 doesn't tell that a table is empty.
+pub fn rows_uncounted<S: BuildHasher>(summary: &HashMap<String, String, S>) -> bool {
+    total(Some(summary), summary::TOTAL_RECORDS).is_none_or(|rows| rows == 0)
+}
+
+/// Sets the `total-records` of a snapshot's `summary` to the rows that its manifest list has `counts` of, or removes it
+/// if one of them doesn't say how many.
+pub fn count_rows<S: BuildHasher>(
+    summary: &mut HashMap<String, String, S>,
+    counts: impl IntoIterator<Item = ManifestCounts>,
+) {
+    let rows = counts.into_iter().try_fold(0_u64, |rows, counts| rows.checked_add(counts.rows()?));
+    match rows {
+        Some(rows) => summary.insert(summary::TOTAL_RECORDS.into(), rows.to_string()),
+        None => summary.remove(summary::TOTAL_RECORDS),
+    };
+}
+
+/// The snapshot that a commit adds another one to.
 #[derive(Clone, Copy, Debug)]
 pub struct BaseSnapshot<'a, S> {
     /// Its summary.
@@ -238,33 +290,40 @@ impl<S: BuildHasher> BaseSnapshot<'_, S> {
 /// last-value index's location, and Iceberg's counters for the files `added` and `removed`.
 pub fn snapshot_summary<S: BuildHasher, T: BuildHasher>(
     props: &HashMap<String, String, S>,
-    base: &BaseSnapshot<'_, T>,
+    base: Option<BaseSnapshot<'_, T>>,
     index: Option<&str>,
     added: FileTotals,
     removed: FileTotals,
 ) -> HashMap<String, String> {
     let mut out: HashMap<String, String> = props.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    let base_summary = base.map(|base| base.summary);
     for key in [summary::ROLLUP_SOURCE_SNAPSHOT, summary::ROLLUP_SOURCE_SEQUENCE, summary::ROLLUP_FIELD_IDS] {
-        if let (false, Some(v)) = (out.contains_key(key), base.summary.get(key)) {
+        if let (false, Some(v)) = (out.contains_key(key), base_summary.and_then(|base| base.get(key))) {
             out.insert(key.into(), v.clone());
         }
     }
-    out.insert(summary::BY_FIELD_ID_AFTER.into(), base.by_field_id_after().to_string());
+    out.insert(summary::BY_FIELD_ID_AFTER.into(), base.map_or(0, |base| base.by_field_id_after()).to_string());
     if let Some(location) = index {
         out.insert(summary::LAST_VALUE_INDEX.into(), location.to_string());
     }
-    out.extend(counters(base.summary, added, removed));
+    out.extend(counters(base_summary, added, removed));
     out
 }
 
-/// Iceberg's standard snapshot summary counters: what changed (when anything did) and the totals.
+/// The total `key` of a table, given its newest snapshot's summary: 0 before the first one, and `None` if that doesn't
+/// say it.
+fn total<S: BuildHasher>(base: Option<&HashMap<String, String, S>>, key: &str) -> Option<u64> {
+    base.map_or(Some(0), |base| base.get(key)?.parse().ok())
+}
+
+/// Iceberg's standard snapshot summary counters: what changed (when anything did) and the totals, without those that the
+/// `base` doesn't say.
 fn counters<S: BuildHasher>(
-    base: &HashMap<String, String, S>,
+    base: Option<&HashMap<String, String, S>>,
     added: FileTotals,
     removed: FileTotals,
 ) -> BTreeMap<String, String> {
-    let total = |k: &str| base.get(k).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
-    let next = |k: &str, add: u64, remove: u64| total(k).saturating_add(add).saturating_sub(remove);
+    let next = |k: &str, add: u64, remove: u64| Some(total(base, k)?.saturating_add(add).saturating_sub(remove));
     let mut out = BTreeMap::new();
     for (k, v) in [
         (summary::ADDED_DATA_FILES, added.files),
@@ -282,11 +341,11 @@ fn counters<S: BuildHasher>(
         (summary::TOTAL_DATA_FILES, next(summary::TOTAL_DATA_FILES, added.files, removed.files)),
         (summary::TOTAL_RECORDS, next(summary::TOTAL_RECORDS, added.rows, removed.rows)),
         (summary::TOTAL_FILES_SIZE, next(summary::TOTAL_FILES_SIZE, added.bytes, removed.bytes)),
-        (summary::TOTAL_DELETE_FILES, 0),
-        (summary::TOTAL_POSITION_DELETES, 0),
-        (summary::TOTAL_EQUALITY_DELETES, 0),
+        (summary::TOTAL_DELETE_FILES, Some(0)),
+        (summary::TOTAL_POSITION_DELETES, Some(0)),
+        (summary::TOTAL_EQUALITY_DELETES, Some(0)),
     ] {
-        out.insert(k.to_string(), v.to_string());
+        out.extend(v.map(|v| (k.to_string(), v.to_string())));
     }
     out
 }
@@ -444,91 +503,34 @@ pub async fn commit<H: Host, S: BuildHasher>(
 }
 
 /// The newest version of the table `base` is a version of. An error if the table was dropped, or
-/// replaced: the schema and settings of the one there now may differ.
-pub(crate) async fn reload<H: Host>(host: &H, base: &TableState) -> WriteResult<TableState> {
-    let (mut table, mut newest) = (TableState::load(host, &base.location).await?, None);
-    for _ in 0..MAX_ATTEMPTS {
-        if is_next(host, base, &table, newest.as_ref()).await? {
-            return Ok(table);
-        }
-        // The table is hidden by a file that a dropped one left, or it isn't there any more.
-        let (there, outcome) = match find(host, base, true).await? {
-            Found::There { newest, outcome, .. } => (newest, outcome),
-            Found::Gone(e) => return Err(e),
-        };
-        remove_leftovers(host, base, &outcome).await;
-        table = TableState::load_version(host, &base.location, there.version).await?;
-        newest = Some(there);
+/// if another one is there: its schema and settings may differ.
+pub(crate) async fn reload<S: Store>(host: &S, base: &TableState) -> WriteResult<TableState> {
+    let mut table = TableState::load(host, &base.location).await?;
+    // Nothing newer, though `base` wasn't there: the head can be of a table that was dropped without a marker, and
+    // have the number of the newest version. Every load would take it again.
+    if table.id() == base.id()
+        && let Ok(there) = TableState::load_version(host, &base.location, base.version).await
+        && there.id().table_uuid != base.id().table_uuid
+    {
+        let _ = host.delete(&[head_uri(&base.location)]).await;
+        table = there;
     }
-    Err(gave_up(base))
+    let newest = table.id();
+    if newest.table_uuid == base.id().table_uuid { Ok(table) } else { Err(replaced(base, Some(&newest))) }
 }
 
 fn gave_up(base: &TableState) -> WriteError {
     WriteError::Conflict(format!("{}: gave up after {MAX_ATTEMPTS} attempts", base.location))
 }
 
-/// What [`find`] found.
-pub(crate) enum Found {
-    /// The table's newest version, and the files above it.
-    There {
-        newest: VersionId,
-        outcome: Outcome,
-        /// Every version listed.
-        listed: BTreeSet<u64>,
-    },
-    /// The table was dropped, or replaced, as this error says.
-    Gone(WriteError),
+/// The error of a writer that finds another table's version as the `newest` one.
+fn replaced(base: &TableState, newest: Option<&VersionId>) -> WriteError {
+    WriteError::Conflict(format!("{}: {}", base.location, other_table(&base.location, &base.id(), newest)))
 }
 
-/// Finds the newest version of the table `base` is a version of, where a file that a writer of a
-/// dropped table left hides it from a load. An error if it can't be told. `known`: the writer had
-/// `base` as a version of the table. One from a head may be of a dropped table even if its file is
-/// there: a writer with Timelake 0.7.0 goes on with such a table, and writes both.
-pub(crate) async fn find<S: Store>(host: &S, base: &TableState, known: bool) -> WriteResult<Found> {
-    let mut check = Check::find(base.id());
-    let outcome = settle(host, base, known, &mut check).await?;
-    match (outcome.verdict, outcome.newest.clone()) {
-        (Verdict::Outdated, Some(newest)) => Ok(Found::There { newest, outcome, listed: check.into_listed() }),
-        (Verdict::Unknown(doubt), _) => {
-            let what = "can't tell which version is the table's newest";
-            Err(WriteError::Conflict(format!("{}: {what}: {doubt}", base.location)))
-        }
-        (Verdict::Dropped, _) => Ok(Found::Gone(dropped(base))),
-        _ => Ok(Found::Gone(replaced(base))),
-    }
-}
-
-/// Whether `table`, loaded since `base`, is a version of the same table to go on from. Another writer
-/// of a dropped table may have left a file with its `table-uuid`, right after the newest version of
-/// the one created in its place. So it has to be `newest`, which a [`Check`] found, or the version
-/// before it is the table's too, once this one is loaded.
-async fn is_next<S: Store>(
-    host: &S,
-    base: &TableState,
-    table: &TableState,
-    newest: Option<&VersionId>,
-) -> WriteResult<bool> {
-    let (id, base) = (table.id(), base.id());
-    if id.table_uuid != base.table_uuid {
-        return Ok(false);
-    }
-    if newest == Some(&id) || id == base || id.version == 1 {
-        return Ok(true);
-    }
-    let before = host.get(&metadata_uri(&table.location, id.version - 1)).await?;
-    Ok(before.is_some_and(|file| is_table(&id.table_uuid, &file) == Some(true)))
-}
-
-/// The error of a writer whose table was dropped and created again.
-fn replaced(base: &TableState) -> WriteError {
-    WriteError::Conflict(format!(
-        "{}: the table was dropped and created again since version {} was loaded; load it again",
-        base.location, base.version
-    ))
-}
-
-fn dropped(base: &TableState) -> WriteError {
-    WriteError::NotFound(format!("{}: the table was dropped", base.location))
+/// The error where the marker of the table at `location` is.
+pub(crate) fn dropped(location: &str) -> WriteError {
+    WriteError::NotFound(format!("{location}: the table was dropped"))
 }
 
 /// Whether the metadata file of version `base` is still there to commit on top of. If not, expiry
@@ -538,16 +540,28 @@ pub(crate) async fn still_there<H: Host>(host: &H, base: &VersionId, uri: &str) 
     host.get(uri).await.map_or(true, |found| found.is_some_and(|file| base.is(&file) != Some(false)))
 }
 
-/// Whether `e`, from building the next version on `base`, only says that the table has gone on: a file that
-/// `base` uses expired. The metadata file of `base` can still be there, if its delete hasn't arrived yet, or
+/// Returns `e`, from building the next version on `base`, unless it only says that the table has gone on: a
+/// file that `base` uses expired. The metadata file of `base` can still be there, if its delete hasn't arrived yet, or
 /// failed, or with settings that keep metadata files longer than snapshots.
-async fn has_expired<H: Host>(host: &H, base: &TableState, e: &WriteError) -> bool {
-    matches!(e, WriteError::NotFound(_))
-        && match find(host, base, true).await {
-            Ok(Found::There { newest, .. }) => newest.version > base.version,
-            Ok(Found::Gone(_)) => true,
-            Err(_) => false,
+async fn has_expired<S: Store>(host: &S, base: &TableState, e: WriteError) -> WriteResult<()> {
+    let expired = matches!(e, WriteError::NotFound(_)) && reload(host, base).await?.version > base.version;
+    if expired { Ok(()) } else { Err(e) }
+}
+
+/// The newest version of the table `base` is a version of, and every version listed. An error if the table
+/// was dropped or replaced, or if it can't be told.
+pub(crate) async fn find<S: Store>(host: &S, base: &TableState) -> WriteResult<(VersionId, BTreeSet<u64>)> {
+    let mut check = Check::find(base.id());
+    let Outcome { verdict, newest } = settle(host, base, &mut check).await?;
+    match (verdict, newest) {
+        (Verdict::Outdated, Some(newest)) => Ok((newest, check.into_listed())),
+        (Verdict::Unknown(doubt), _) => {
+            let what = "can't tell which version is the table's newest";
+            Err(WriteError::Conflict(format!("{}: {what}: {doubt}", base.location)))
         }
+        (Verdict::Dropped, _) => Err(dropped(&base.location)),
+        (_, newest) => Err(replaced(base, newest.as_ref())),
+    }
 }
 
 /// Publishes `next`, built on `base`, unless a version with its number is there; `false` if the
@@ -563,30 +577,29 @@ pub(crate) async fn publish<H: Host>(host: &H, base: &TableState, next: &TableSt
     let new = NewVersion { id: next.id(), snapshot: snapshot.map(|id| (id, base.metadata.next_sequence_number())) };
     let (landed, refused) = (put == Put::Landed, put == Put::Refused);
     let mut check = Check::new(base.id(), new, put);
-    let outcome = match settle(host, base, true, &mut check).await {
+    let Outcome { verdict, newest } = match settle(host, base, &mut check).await {
         Err(_) if refused => return Ok(false),
         outcome => outcome.map_err(|e| unknown(e.to_string()))?,
     };
-    let verdict = outcome.verdict;
     if landed && matches!(verdict, Verdict::Outdated | Verdict::Replaced | Verdict::Dropped) {
-        // Beside the table, or hiding the one created in its place. Left there, it is only safe
-        // where newer versions exist.
+        // Nobody reads it, unless the table's files were deleted by hand: then nothing newer is there.
         let removed = remove_own(host, &uri, &bytes).await;
         if verdict != Verdict::Outdated {
             removed.map_err(|e| unknown(format!("the table was dropped, and removing this version failed: {e}")))?;
         }
     }
-    remove_leftovers(host, base, &outcome).await;
     match verdict {
         Verdict::Committed => Ok(true),
         Verdict::Outdated => Ok(false),
-        Verdict::Replaced => Err(replaced(base)),
-        Verdict::Dropped => Err(dropped(base)),
+        Verdict::Replaced => Err(replaced(base, newest.as_ref())),
+        Verdict::Dropped => Err(dropped(&base.location)),
         // Only which version to go on from.
         Verdict::Unknown(_) if refused => Ok(false),
         Verdict::Unknown(doubt) => {
             let failure = failure.map_or_default(|e| format!(" ({e})"));
-            Err(unknown(format!("can't tell whether the version is one of the table's: {doubt}{failure}")))
+            let other =
+                newest.map_or_default(|newest| format!(". {}", other_table(&base.location, &base.id(), Some(&newest))));
+            Err(unknown(format!("can't tell whether the version is one of the table's: {doubt}{failure}{other}")))
         }
     }
 }
@@ -611,7 +624,7 @@ async fn put_version<H: Host>(host: &H, uri: &str, version: u64, bytes: &[u8]) -
 }
 
 /// Does what `check` asks for, until it is settled.
-async fn settle<S: Store>(host: &S, base: &TableState, known: bool, check: &mut Check) -> WriteResult<Outcome> {
+async fn settle<S: Store>(host: &S, base: &TableState, check: &mut Check) -> WriteResult<Outcome> {
     let (prefix, id) = (metadata_prefix(&base.location), base.id());
     let base_uri = metadata_uri(&base.location, base.version);
     loop {
@@ -619,7 +632,7 @@ async fn settle<S: Store>(host: &S, base: &TableState, known: bool, check: &mut 
             Step::List => {
                 let (listed, before) = futures_util::future::join(host.list(&prefix), host.get(&base_uri)).await;
                 let there = before.is_ok_and(|file| file.is_some_and(|file| id.is(&file) == Some(true)));
-                check.listed(listed?.into_iter().filter_map(|o| metadata_version(&o.uri)), known && there);
+                check.listed(listed?.into_iter().filter_map(|o| Some((metadata_version(&o.uri)?, o.size))), there);
             }
             Step::Read(version) => {
                 check.read(host.get(&metadata_uri(&base.location, version)).await?.as_deref());
@@ -629,29 +642,15 @@ async fn settle<S: Store>(host: &S, base: &TableState, known: bool, check: &mut 
     }
 }
 
-/// Deletes the metadata files that writers of dropped tables left above the newest version of
-/// `base`'s table, as [`Outcome::above`] says. One that can't be read or deleted now stays: the next
-/// commit finds it again.
-async fn remove_leftovers<H: Host>(host: &H, base: &TableState, outcome: &Outcome) {
-    let Some(newest) = &outcome.newest else { return };
-    let read = async |version| host.get(&metadata_uri(&base.location, version)).await;
-    for &version in &outcome.above {
-        match read(version).await.map(|file| file.and_then(|file| is_table(&newest.table_uuid, &file))) {
-            Ok(Some(false)) => {}
-            Ok(None) => continue,
-            Ok(Some(true)) | Err(_) => return,
-        }
-        if !matches!(read(newest.version).await, Ok(Some(file)) if newest.is(&file) == Some(true)) {
-            return;
-        }
-        let _ = host.delete(&[metadata_uri(&base.location, version)]).await;
-    }
-}
-
-/// Deletes `uri` if it still holds the `bytes` this writer put there.
+/// Deletes `uri` if it still holds the `bytes` this writer put there. An error if the file may still be there.
 async fn remove_own<H: Host>(host: &H, uri: &str, bytes: &[u8]) -> WriteResult<()> {
-    if host.get(uri).await?.is_some_and(|found| found == bytes) {
-        host.delete(&[uri.to_string()]).await?;
+    let there = async || Ok::<_, WriteError>(host.get(uri).await?.is_some_and(|found| found == bytes));
+    if there().await? {
+        // Sent again, it could delete what another writer has put there since. The file tells whether it worked.
+        let deleted = host.delete(&[uri.to_string()]).await;
+        if deleted.is_err() && there().await? {
+            return Ok(deleted?);
+        }
     }
     Ok(())
 }
@@ -674,18 +673,21 @@ async fn attempt_commit<H: Host, S: BuildHasher>(
     let sequence_number = base.metadata.next_sequence_number();
     let mut uploads: Vec<(String, Vec<u8>)> = vec![];
     let result = async {
-        let (id, uri) = (base.id(), metadata_uri(&base.location, base.version));
+        let (id, uri, confirmed) = (base.id(), metadata_uri(&base.location, base.version), base.confirmed);
+        // A version from a head is compared with the file, which can be another table's.
+        let look = async || {
+            if confirmed { host.exists(&uri).await.unwrap_or(true) } else { still_there(host, &id, &uri).await }
+        };
         let prepare = prepare_snapshot(host, base, change, props, snapshot_id, &mut uploads);
-        let (there, prepared) = futures_util::future::join(still_there(host, &id, &uri), prepare).await;
-        // First: files this attempt couldn't read may have gone with the version. Its uploads are
-        // only the attempt's own files.
-        if !there {
-            return Ok(None);
-        }
+        let (there, prepared) = futures_util::future::join(look(), prepare).await;
         let (next, index) = match prepared {
+            // An idle writer's version may have expired long ago.
+            _ if !there => return Ok(None),
             Ok(prepared) => prepared,
-            Err(e) if has_expired(host, base, &e).await => return Ok(None),
-            Err(e) => return Err(e),
+            Err(e) => {
+                has_expired(host, base, e).await?;
+                return Ok(None);
+            }
         };
         Ok::<_, WriteError>(publish(host, base, &next).await?.then_some((next, index)))
     }
@@ -739,7 +741,9 @@ async fn prepare_snapshot<H: Host, S: BuildHasher>(
 ) -> WriteResult<(TableState, NewIndex)> {
     let sequence_number = base.metadata.next_sequence_number();
     let manifests = write_manifests(host, base, change, snapshot_id, uploads).await?;
-    let index = new_index(host, base, change, snapshot_id, uploads).await?;
+    let base_summary = base.summary(host).await?;
+    let action = change.index_action(base_summary.as_ref(), base.contract.time_column.is_some());
+    let index = new_index(host, base, action, snapshot_id, uploads).await?;
     let list_uri = manifest_list_uri(&base.location, snapshot_id, uuid_v4(host));
     let list = write_manifest_list(&manifests, snapshot_id, base.metadata.current_snapshot_id(), sequence_number)?;
     uploads.push((list_uri.clone(), list));
@@ -748,11 +752,11 @@ async fn prepare_snapshot<H: Host, S: BuildHasher>(
 
     let added = FileTotals::of(change.added().iter().map(|f| (f.record_count, f.file_size)));
     let removed = FileTotals::of(change.removed().iter().map(|e| (e.file.record_count, e.file.file_size)));
-    let current = BaseSnapshot {
-        summary: &base.metadata.summary(),
+    let current = base_summary.as_ref().map(|summary| BaseSnapshot {
+        summary,
         sequence_number: base.metadata.current_snapshot().map_or(0, |s| s.sequence_number),
-    };
-    let summary = snapshot_summary(props, &current, index.location.as_deref(), added, removed);
+    });
+    let summary = snapshot_summary(props, current, index.location.as_deref(), added, removed);
     // Snapshot and metadata logs must stay in time order, so a writer whose clock is behind the
     // last one's dates its commit at the table's last update.
     let now = host.now_ms().max(base.metadata.last_updated_ms());
@@ -855,16 +859,16 @@ struct NewIndex {
     written: Option<RecordBatch>,
 }
 
-/// The last-value index of the new snapshot, as [`Change::index_action`] says.
+/// The last-value index of the new snapshot.
 async fn new_index<H: Host>(
     host: &H,
     base: &mut TableState,
-    change: &Change<DataFile, Entry>,
+    action: IndexAction<'_>,
     snapshot_id: i64,
     uploads: &mut Vec<(String, Vec<u8>)>,
 ) -> WriteResult<NewIndex> {
     let time_column = base.contract.time_column.clone();
-    let index = match change.index_action(&base.metadata.summary(), time_column.is_some()) {
+    let index = match action {
         IndexAction::Keep => return Ok(NewIndex { location: base.last_value_index(), written: None }),
         IndexAction::Drop => None,
         IndexAction::Extend(latest) => {
@@ -916,27 +920,34 @@ mod tests {
         let latest = batch();
         let with_index = summary(&[(summary::LAST_VALUE_INDEX, "lvi"), (summary::TOTAL_RECORDS, "5")]);
         let without = summary(&[(summary::TOTAL_RECORDS, "5")]);
-        let empty = summary(&[]);
+        let empty = summary(&[(summary::TOTAL_RECORDS, "0")]);
         let append = |latest: Option<RecordBatch>| TestChange::Append { files: vec![], latest };
         let delete = |lvi_cutoff| TestChange::Delete { removed: vec![], lvi_cutoff, dropped_before: None };
         let replace = TestChange::Replace { removed: vec![], added: vec![], sequence_numbers: vec![] };
 
-        assert_eq!(append(Some(latest.clone())).index_action(&with_index, true), IndexAction::Extend(&latest));
+        assert_eq!(append(Some(latest.clone())).index_action(Some(&with_index), true), IndexAction::Extend(&latest));
         // An index that doesn't cover the rows already there isn't started by an append.
-        assert_eq!(append(Some(latest.clone())).index_action(&without, true), IndexAction::Drop);
-        assert_eq!(append(Some(latest.clone())).index_action(&empty, true), IndexAction::Extend(&latest));
-        assert_eq!(append(None).index_action(&with_index, true), IndexAction::Drop);
+        assert_eq!(append(Some(latest.clone())).index_action(Some(&without), true), IndexAction::Drop);
+        for unknown in
+            [summary(&[]), summary(&[(summary::TOTAL_RECORDS, "-1")]), summary(&[(summary::TOTAL_RECORDS, "")])]
+        {
+            assert_eq!(append(Some(latest.clone())).index_action(Some(&unknown), true), IndexAction::Drop);
+        }
+        for empty in [None, Some(&empty)] {
+            assert_eq!(append(Some(latest.clone())).index_action(empty, true), IndexAction::Extend(&latest));
+        }
+        assert_eq!(append(None).index_action(Some(&with_index), true), IndexAction::Drop);
         // Compaction keeps the newest row per series.
-        assert_eq!(replace.index_action(&with_index, true), IndexAction::Keep);
-        assert_eq!(delete(Some(7)).index_action(&with_index, true), IndexAction::Trim(7));
-        assert_eq!(delete(Some(7)).index_action(&without, true), IndexAction::Keep);
-        assert_eq!(delete(Some(7)).index_action(&with_index, false), IndexAction::Keep);
-        assert_eq!(delete(None).index_action(&with_index, true), IndexAction::Keep);
+        assert_eq!(replace.index_action(Some(&with_index), true), IndexAction::Keep);
+        assert_eq!(delete(Some(7)).index_action(Some(&with_index), true), IndexAction::Trim(7));
+        assert_eq!(delete(Some(7)).index_action(Some(&without), true), IndexAction::Keep);
+        assert_eq!(delete(Some(7)).index_action(Some(&with_index), false), IndexAction::Keep);
+        assert_eq!(delete(None).index_action(Some(&with_index), true), IndexAction::Keep);
         let without_cutoff =
             TestChange::Delete { removed: vec![TestEntry("a", true)], lvi_cutoff: None, dropped_before: None };
-        assert_eq!(without_cutoff.index_action(&with_index, true), IndexAction::Drop);
+        assert_eq!(without_cutoff.index_action(Some(&with_index), true), IndexAction::Drop);
         let index = TestChange::Index { latest: latest.clone() };
-        assert_eq!(index.index_action(&without, true), IndexAction::Set(&latest));
+        assert_eq!(index.index_action(Some(&without), true), IndexAction::Set(&latest));
         assert_eq!(index.operation(), Operation::Replace);
     }
 
@@ -983,8 +994,8 @@ mod tests {
         let props = summary(&[(summary::BATCH_ID, "b1")]);
         let added = FileTotals::of([(3, 30)]);
         let removed = FileTotals::of([(4, 40), (1, 10)]);
-        let base = |summary, sequence_number| BaseSnapshot { summary, sequence_number };
-        let s = snapshot_summary(&props, &base(&before, 7), Some("new"), added, removed);
+        let base = |summary, sequence_number| Some(BaseSnapshot { summary, sequence_number });
+        let s = snapshot_summary(&props, base(&before, 7), Some("new"), added, removed);
         let get = |k: &str| s.get(k).map(String::as_str);
         assert_eq!(get(summary::BATCH_ID), Some("b1"));
         assert_eq!(get(summary::ROLLUP_SOURCE_SNAPSHOT), Some("7"));
@@ -997,10 +1008,41 @@ mod tests {
         assert_eq!(get(summary::TOTAL_DELETE_FILES), Some("0"));
 
         // Nothing added or removed: no change counters, and totals saturate rather than wrap.
-        let empty = summary(&[]);
-        let s = snapshot_summary(&props, &base(&empty, 0), None, FileTotals::default(), FileTotals::of([(5, 5)]));
+        let nothing = None::<BaseSnapshot<'_, std::hash::RandomState>>;
+        let s = snapshot_summary(&props, nothing, None, FileTotals::default(), FileTotals::of([(5, 5)]));
         assert_eq!((s.get(summary::ADDED_RECORDS), s.get(summary::LAST_VALUE_INDEX)), (None, None));
         assert_eq!(s.get(summary::TOTAL_RECORDS).map(String::as_str), Some("0"));
+
+        // A total that the base doesn't say isn't made up.
+        let unsure = summary(&[(summary::TOTAL_DATA_FILES, "2"), (summary::TOTAL_FILES_SIZE, "-1")]);
+        let s = snapshot_summary(&props, base(&unsure, 7), None, added, removed);
+        let get = |k: &str| s.get(k).map(String::as_str);
+        assert_eq!((get(summary::TOTAL_DATA_FILES), get(summary::ADDED_RECORDS)), (Some("1"), Some("3")));
+        assert_eq!((get(summary::TOTAL_RECORDS), get(summary::TOTAL_FILES_SIZE)), (None, None));
+    }
+
+    #[test]
+    fn rows_are_counted_from_a_manifest_list_if_it_says_them_for_certain() {
+        let counts = |added, existing, deleted_files| ManifestCounts { added, existing, deleted_files };
+        for (list, rows) in [
+            (vec![], Some("0")),
+            (vec![counts((0, 0), (0, 0), 3)], Some("0")),
+            (vec![counts((2, 7), (0, 0), 0), counts((1, 1), (3, 4), 5)], Some("12")),
+            // Counters that aren't there read as 0.
+            (vec![counts((0, 0), (0, 0), 0)], None),
+            (vec![counts((2, 7), (0, 0), 0), counts((1, 0), (0, 0), 0)], None),
+            (vec![counts((2, 7), (3, 0), 0)], None),
+            (vec![counts((2, -7), (0, 0), 0)], None),
+            (vec![counts((0, 7), (0, 0), 1)], None),
+        ] {
+            let mut s = summary(&[(summary::TOTAL_RECORDS, "0")]);
+            count_rows(&mut s, list.clone());
+            assert_eq!(s.get(summary::TOTAL_RECORDS).map(String::as_str), rows, "{list:?}");
+        }
+        for (total, uncounted) in [("0", true), ("-1", true), ("many", true), ("1", false)] {
+            assert_eq!(rows_uncounted(&summary(&[(summary::TOTAL_RECORDS, total)])), uncounted, "{total}");
+        }
+        assert!(rows_uncounted(&summary(&[])));
     }
 
     /// Commits say after which one all of them went by field ids. A commit that doesn't say so starts that anew.
@@ -1008,7 +1050,7 @@ mod tests {
     fn summaries_say_since_when_commits_go_by_field_ids() {
         let none = FileTotals::default();
         let next = |summary: &HashMap<String, String>, sequence_number| {
-            snapshot_summary(&HashMap::new(), &BaseSnapshot { summary, sequence_number }, None, none, none)
+            snapshot_summary(&HashMap::new(), Some(BaseSnapshot { summary, sequence_number }), None, none, none)
         };
         let after = |summary: &HashMap<String, String>, sequence_number| {
             BaseSnapshot { summary, sequence_number }.by_field_id_after()

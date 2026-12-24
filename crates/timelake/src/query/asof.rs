@@ -23,7 +23,7 @@ use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::fmt;
 use std::ops::ControlFlow;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use arrow::array::{Array, ArrayRef, AsArray, RecordBatch, UInt32Array};
 use arrow::compute::{cast, concat_batches, take};
@@ -33,8 +33,10 @@ use async_trait::async_trait;
 use datafusion::catalog::Session;
 use datafusion::common::config::ConfigOptions;
 use datafusion::common::tree_node::{Transformed, TransformedResult, TreeNodeRecursion};
+use datafusion::common::utils::memory::{RecordBatchMemoryCounter, get_record_batch_memory_size};
 use datafusion::common::{DFSchemaRef, internal_err, plan_err};
-use datafusion::error::Result as DfResult;
+use datafusion::error::{DataFusionError, Result as DfResult};
+use datafusion::execution::memory_pool::{MemoryConsumer, MemoryReservation};
 use datafusion::execution::{SendableRecordBatchStream, TaskContext};
 use datafusion::logical_expr::logical_plan::builder::build_join_schema;
 use datafusion::logical_expr::physical_planning_context::PhysicalPlanningContext;
@@ -50,7 +52,7 @@ use datafusion::physical_expr::{EquivalenceProperties, PhysicalExpr};
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType, apply_expression_roots};
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
-    DisplayAs, DisplayFormatType, Distribution, ExecutionPlan, ExecutionPlanProperties, PlanProperties, collect,
+    DisplayAs, DisplayFormatType, Distribution, ExecutionPlan, ExecutionPlanProperties, PlanProperties, execute_stream,
 };
 use datafusion::physical_planner::{ExtensionPlanner, PhysicalPlanner};
 use datafusion::sql::sqlparser::ast::{
@@ -58,8 +60,8 @@ use datafusion::sql::sqlparser::ast::{
     JoinOperator, ObjectName, Query, SetExpr, Spanned, TableFactor, TableWithJoins, VisitMut, VisitorMut,
 };
 use datafusion::sql::sqlparser::tokenizer::Location;
-use futures::{StreamExt, TryStreamExt};
-use tokio::sync::OnceCell;
+use futures::future::{BoxFuture, Shared};
+use futures::{FutureExt, StreamExt, TryFutureExt, TryStreamExt};
 
 use super::time;
 
@@ -290,7 +292,7 @@ impl UserDefinedLogicalNodeCore for AsofJoin {
 
     fn with_exprs_and_inputs(&self, exprs: Vec<Expr>, inputs: Vec<LogicalPlan>) -> DfResult<Self> {
         let [left, right] = <[LogicalPlan; 2]>::try_from(inputs)
-            .map_err(|_| datafusion::error::DataFusionError::Internal("an ASOF join has two inputs".into()))?;
+            .map_err(|_| DataFusionError::Internal("an ASOF join has two inputs".into()))?;
         let n = self.on.len();
         if exprs.len() != 2 * n + 2 {
             return internal_err!("an ASOF join's expressions are its keys and two times");
@@ -523,8 +525,79 @@ impl ExtensionPlanner for AsofPlanner {
 #[derive(Debug)]
 struct Built {
     rows: RecordBatch,
-    by_key: HashMap<Box<[u8]>, Vec<(i64, u32)>>,
+    by_key: HashMap<Box<[u8]>, Rows>,
     converter: RowConverter,
+    /// The memory all of it takes, in the pool of the session until this is dropped.
+    _memory: MemoryReservation,
+}
+
+/// The right side for every partition of the left one, which fail together: it can't be read again.
+type BuiltOnce = Shared<BoxFuture<'static, Result<Arc<Built>, Arc<DataFusionError>>>>;
+
+/// The rows of a key: their times and positions.
+type Rows = Vec<(i64, u32)>;
+
+/// Building the lookup by key lets other tasks run, and counts its memory, once per this many rows.
+const ROWS_AT_ONCE: usize = 1 << 16;
+
+impl Built {
+    /// The rows of the right input in one batch, with their memory in `memory`.
+    async fn collect(
+        right: Arc<dyn ExecutionPlan>,
+        context: Arc<TaskContext>,
+        memory: &MemoryReservation,
+    ) -> DfResult<RecordBatch> {
+        let schema = right.schema();
+        let mut right = execute_stream(right, context)?;
+        let (mut batches, mut memory_of) = (vec![], RecordBatchMemoryCounter::new());
+        while let Some(batch) = right.try_next().await? {
+            memory.try_grow(memory_of.count_batch(&batch))?;
+            batches.push(batch);
+        }
+        // While they are copied into one batch, both are there.
+        memory.try_grow(memory.size())?;
+        let rows = concat_batches(&schema, &batches)?;
+        drop(batches);
+        memory.try_resize(get_record_batch_memory_size(&rows))?;
+        Ok(rows)
+    }
+
+    async fn new(right: Arc<dyn ExecutionPlan>, matching: Matching, context: Arc<TaskContext>) -> DfResult<Self> {
+        let memory = MemoryConsumer::new("AsofJoinExec").register(context.memory_pool());
+        let rows = Self::collect(right, context, &memory).await?;
+        let keys = evaluate(&matching.right_keys, &rows)?;
+        let fields = keys.iter().map(|k| SortField::new(k.data_type().clone())).collect();
+        let converter = RowConverter::new(fields)?;
+        let encoded = converter.convert_columns(&keys)?;
+        let time = times(&matching.right_time.evaluate(&rows)?.into_array(rows.num_rows())?)?;
+        let time = time.as_primitive::<Int64Type>();
+        memory.try_grow(encoded.size())?;
+        let (mut by_key, mut added) = (HashMap::<Box<[u8]>, Rows>::new(), 0);
+        for i in 0..rows.num_rows() {
+            if i % ROWS_AT_ONCE == 0 {
+                memory.try_grow(std::mem::take(&mut added))?;
+                tokio::task::yield_now().await;
+            }
+            if time.is_null(i) || keys.iter().any(|k| k.is_null(i)) {
+                continue;
+            }
+            let at = u32::try_from(i).map_err(|_| DataFusionError::Internal("rows".into()))?;
+            let key = encoded.row(i);
+            let list = by_key.entry(key.as_ref().into()).or_default();
+            if list.is_empty() {
+                added += size_of::<(Box<[u8]>, Rows)>() + key.as_ref().len();
+            }
+            let capacity = list.capacity();
+            list.push((time.value(i), at));
+            added += (list.capacity() - capacity) * size_of::<(i64, u32)>();
+        }
+        memory.try_grow(added)?;
+        memory.shrink(encoded.size());
+        for list in by_key.values_mut() {
+            list.sort_unstable();
+        }
+        Ok(Self { rows, by_key, converter, _memory: memory })
+    }
 }
 
 /// What an ASOF join matches rows on, over its inputs' columns.
@@ -547,7 +620,7 @@ pub(super) struct AsofJoinExec {
     matching: Matching,
     schema: SchemaRef,
     properties: Arc<PlanProperties>,
-    built: Arc<OnceCell<Arc<Built>>>,
+    built: Arc<OnceLock<BuiltOnce>>,
 }
 
 impl DisplayAs for AsofJoinExec {
@@ -578,30 +651,7 @@ impl AsofJoinExec {
             EmissionType::Incremental,
             Boundedness::Bounded,
         );
-        Self { left, right, matching, schema, properties: Arc::new(properties), built: Arc::new(OnceCell::new()) }
-    }
-
-    async fn build(&self, context: Arc<TaskContext>) -> DfResult<Arc<Built>> {
-        let batches = collect(Arc::clone(&self.right), context).await?;
-        let rows = concat_batches(&self.right.schema(), &batches)?;
-        let keys = evaluate(&self.matching.right_keys, &rows)?;
-        let fields = keys.iter().map(|k| SortField::new(k.data_type().clone())).collect();
-        let converter = RowConverter::new(fields)?;
-        let encoded = converter.convert_columns(&keys)?;
-        let time = times(&self.matching.right_time.evaluate(&rows)?.into_array(rows.num_rows())?)?;
-        let time = time.as_primitive::<Int64Type>();
-        let mut by_key: HashMap<Box<[u8]>, Vec<(i64, u32)>> = HashMap::new();
-        for i in 0..rows.num_rows() {
-            if time.is_null(i) || keys.iter().any(|k| k.is_null(i)) {
-                continue;
-            }
-            let at = u32::try_from(i).map_err(|_| datafusion::error::DataFusionError::Internal("rows".into()))?;
-            by_key.entry(encoded.row(i).as_ref().into()).or_default().push((time.value(i), at));
-        }
-        for list in by_key.values_mut() {
-            list.sort_unstable();
-        }
-        Ok(Arc::new(Built { rows, by_key, converter }))
+        Self { left, right, matching, schema, properties: Arc::new(properties), built: Arc::default() }
     }
 
     /// The left batch with its matches' right columns.
@@ -663,7 +713,7 @@ impl ExecutionPlan for AsofJoinExec {
 
     fn with_new_children(self: Arc<Self>, children: Vec<Arc<dyn ExecutionPlan>>) -> DfResult<Arc<dyn ExecutionPlan>> {
         let [left, right] = <[Arc<dyn ExecutionPlan>; 2]>::try_from(children)
-            .map_err(|_| datafusion::error::DataFusionError::Internal("an ASOF join has two inputs".into()))?;
+            .map_err(|_| DataFusionError::Internal("an ASOF join has two inputs".into()))?;
         Ok(Arc::new(Self::new(left, right, self.matching.clone(), Arc::clone(&self.schema))))
     }
 
@@ -677,10 +727,15 @@ impl ExecutionPlan for AsofJoinExec {
 
     fn execute(&self, partition: usize, context: Arc<TaskContext>) -> DfResult<SendableRecordBatchStream> {
         let left = self.left.execute(partition, Arc::clone(&context))?;
+        let build = || {
+            let built = Built::new(Arc::clone(&self.right), self.matching.clone(), context);
+            built.map_ok(Arc::new).map_err(Arc::new).boxed().shared()
+        };
+        let built = self.built.get_or_init(build).clone();
         let this = Arc::new(self.clone());
         let stream = futures::stream::once(async move {
-            let built = Arc::clone(this.built.get_or_try_init(|| this.build(context)).await?);
-            Ok::<_, datafusion::error::DataFusionError>(left.map(move |batch| this.probe(&built, &batch?)))
+            let built = built.await.map_err(DataFusionError::Shared)?;
+            Ok::<_, DataFusionError>(left.map(move |batch| this.probe(&built, &batch?)))
         })
         .try_flatten();
         Ok(Box::pin(RecordBatchStreamAdapter::new(Arc::clone(&self.schema), stream)))
@@ -695,6 +750,20 @@ mod tests {
     async fn answer(sql: &str) -> crate::Result<Vec<String>> {
         let text = answer_on_empty_lake(sql).await?;
         Ok(text.lines().filter(|l| l.starts_with("| ")).skip(1).map(str::to_owned).collect())
+    }
+
+    /// Every partition of the left side gets the error of the right one, which can be read only once.
+    #[tokio::test]
+    async fn an_error_of_the_right_side_is_the_querys() {
+        let error = answer(
+            "WITH l AS (SELECT value AS t, value % 10 AS k FROM generate_series(1, 20000)),
+                  r AS (SELECT value AS t, value % 10 AS k, 10 / (value - 30000) AS x FROM generate_series(1, 40000))
+             SELECT count(*), sum(x) FROM l ASOF JOIN r MATCH_CONDITION (l.t >= r.t) ON l.k = r.k",
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("Divide by zero"), "{error}");
     }
 
     const TABLES: &str = "

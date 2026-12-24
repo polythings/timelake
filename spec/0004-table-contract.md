@@ -80,6 +80,13 @@ The insertion-time column is in no sort order, so without the property only the 
 `required`. So of several columns that have had the name, the first `required` one counts, and if the first schema is
 gone, only a `required` one does: a nullable one may have taken over the name.
 
+If the settings of the series key or the time named other columns before `set_properties` set them back, the property
+also has `"settings-changed":true`, for good. Timelake 0.7.0 and older may have written by those columns meanwhile, so
+queries and compaction go by the order of no data file, and the last-value index isn't read, as after a name has moved
+([spec 21](0021-reader.md)). If another program sets them back, nothing shows it (#342). An insertion time that was set
+back isn't recorded: no order and no index depends on it, only which copy of a reading counts. The ids are those of the
+version that the change goes on, not of the one that a process has open.
+
 The names only confirm the ids: each column must have had the name of its setting in some schema, and a setting that is
 missing, or has more or fewer names, is wrong. If a schema is gone, an earlier name may not show. Then stored ids still
 count, and those of the sort order do unless another column has the name. Otherwise, or if a column was dropped, the key
@@ -99,10 +106,9 @@ readings that aren't duplicates, also those that a newer version wrote. Nothing 
 version lets them read and write ([spec 8](0008-format-versions.md)).
 
 Data files are matched with the table's columns by field id as well (`timelake_format::columns`): the footer of a file
-gets the names of today, and code that goes by name reads the right columns. Queries ([spec 21](0021-reader.md)) and
-compaction ([spec 19](0019-compaction.md)) do so. **Not done yet:** the browser reader still takes the names from the
-properties (#287). A rollup's definition names columns too; it goes with their field ids
-([spec 27](0027-rollups.md)).
+gets the names of today, and code that goes by name reads the right columns. Queries and the browser reader
+([spec 21](0021-reader.md)) and compaction ([spec 19](0019-compaction.md)) do so. A rollup's definition names columns
+too; it goes with their field ids ([spec 27](0027-rollups.md)).
 
 ### Documented schema templates (not mandatory)
 | Template | Example schema | Best for |
@@ -134,4 +140,5 @@ supported by the function library.
 - 2026-10-16: `_ingest_ts` (table format 0.3.0)
 - 2026-10-18: internal series ID decided (Q4)
 - 2026-10-19: moved from SPEC.md into spec 6, then into this spec when the specs were regrouped one per feature.
-- 2026-12-24: key columns found by field id after another program renamed them, and stored in the table (#295)
+- 2026-12-24: key columns found by field id after another program renamed them, and stored in the table (#295); a key
+  that was set back is remembered (#342)

@@ -12,9 +12,12 @@ use iceberg::spec::{
     Type,
 };
 use timelake_format::columns::{NAME_MAPPING, TableColumns};
-use timelake_format::commit::{BaseSnapshot, VersionId, is_table, table_uuid_in};
+use timelake_format::commit::{
+    BaseSnapshot, ManifestCounts, VersionId, count_rows, is_table, rows_uncounted, table_uuid_in,
+};
 use timelake_format::iceberg as shared;
 use timelake_format::keys::{ColumnHistory, PastColumn, PastSchema};
+use timelake_format::maintain::Owner;
 
 use crate::TableName;
 use crate::contract::{Chunk, Contract};
@@ -328,22 +331,23 @@ impl Table {
         is_table(&self.version.metadata.uuid().to_string(), metadata)
     }
 
-    /// Whether `uri` is a metadata file of this table. The first bytes say it in the files most writers write, and
-    /// the whole file in others.
-    pub(crate) async fn owns_file(&self, uri: &str) -> Result<bool> {
+    /// Whose the metadata file `uri` is, or `None` if it is gone. The first bytes say it in the files most
+    /// writers write, and the whole file in others.
+    pub(crate) async fn owner_of(&self, uri: &str) -> Result<Option<Owner>> {
         const START: u64 = 1024;
-        let storage = self.lake.storage();
+        let (storage, table_uuid) = (self.lake.storage(), self.version.metadata.uuid().to_string());
         match storage.read_prefix_versioned(uri, START).await {
-            Ok(None) => return Ok(false),
+            Ok(None) => return Ok(None),
             Ok(Some((start, _))) => {
                 if let Some(uuid) = table_uuid_in(&start) {
-                    return Ok(uuid.eq_ignore_ascii_case(&self.version.metadata.uuid().to_string()));
+                    let own = uuid.eq_ignore_ascii_case(&table_uuid);
+                    return Ok(Some(if own { Owner::Table } else { Owner::Other }));
                 }
             }
             // An empty file has no first bytes. Other failures come again.
             Err(_) => {}
         }
-        Ok(storage.read_opt(uri).await?.is_some_and(|file| self.owns(&file) == Some(true)))
+        Ok(storage.read_opt(uri).await?.map(|file| Owner::of(&table_uuid, &file)))
     }
 
     /// Whether `other` is a version of the same table, and not of another one under its name.
@@ -505,6 +509,24 @@ impl Table {
             Some(m) => Err(self.has_deletes(&m.manifest_path)),
             None => Ok(manifests),
         }
+    }
+
+    /// The summary of the current snapshot, `None` before the first one, with a `total-records` that can be relied on: its
+    /// own if it says that there are rows, and otherwise that of the manifest list, if that has one.
+    pub(crate) async fn summary(&self) -> Result<Option<HashMap<String, String>>> {
+        let Some(snapshot) = self.current_snapshot() else { return Ok(None) };
+        let mut summary = snapshot.summary().additional_properties.clone();
+        if rows_uncounted(&summary) {
+            let files = |n: Option<u32>| n.map_or(0, i64::from);
+            let rows = |n: Option<u64>| n.map_or(0, |n| i64::try_from(n).unwrap_or(i64::MAX));
+            let counts = |m: &ManifestFile| ManifestCounts {
+                added: (files(m.added_files_count), rows(m.added_rows_count)),
+                existing: (files(m.existing_files_count), rows(m.existing_rows_count)),
+                deleted_files: files(m.deleted_files_count),
+            };
+            count_rows(&mut summary, self.manifests().await?.iter().map(counts));
+        }
+        Ok(Some(summary))
     }
 
     /// All live data files of the current snapshot (an error with delete files, as [`Self::manifests`]).

@@ -7,7 +7,7 @@ use timelake_format::keys::KeyIds;
 use timelake_format::settings::{self, Level};
 use timelake_format::{Contract, FormatError};
 
-use crate::commit::{Next, publish_retrying};
+use crate::commit::{Next, publish_retrying, rebase};
 use crate::error::{Error, Result};
 use crate::property;
 use crate::table::{Table, column_history};
@@ -52,8 +52,12 @@ impl Table {
                 return Err(settings::not_settable(s, Level::Table).into());
             }
         }
-        // Checked against the version it goes on: this one may be out of date, without its newest rollup, say.
-        let published = publish_retrying(self, |base| {
+        // An error tells the names that the newest version has. A process that has the table open for long gives them to
+        // the version that it knows.
+        let table = if new_keys { rebase(self, None).await? } else { self.clone() };
+        // Checked against the version it goes on: this one may be out of date, with another key or without its newest
+        // rollup, say.
+        let published = publish_retrying(&table, |base| {
             let (mut set, remove) = (set.clone(), remove.clone());
             Box::pin(async move {
                 let contract = check(base, &set, &remove).await?;
@@ -129,13 +133,8 @@ pub(crate) fn property_key(key: &str) -> Result<String> {
 }
 
 /// Commits new table properties without checking them (no new snapshot): for Timelake's own
-/// changes, such as `timelake upgrade` recording the format.
-pub(crate) async fn write_properties(table: &Table, set: &[(String, String)], remove: &[String]) -> Result<Table> {
-    update_properties(table, |_| Ok((set.to_vec(), remove.to_vec()))).await
-}
-
-/// Like [`write_properties`], with the change computed from the table version it applies to
-/// (again after a concurrent commit), such as adding a name to a list. No change commits nothing.
+/// changes, such as `timelake upgrade` recording the format. `change` computes them from the table
+/// version they apply to (again after a concurrent commit). No change commits nothing.
 pub(crate) async fn update_properties(
     table: &Table,
     change: impl Fn(&Table) -> Result<(Vec<(String, String)>, Vec<String>)>,

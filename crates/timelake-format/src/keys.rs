@@ -28,6 +28,17 @@ pub struct KeyIds {
     /// The insertion-time column, if the table has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ingest_time_column: Option<i32>,
+    /// Whether the settings of the series key or the time once named other columns, until they were
+    /// set back. What Timelake 0.7.0 and older wrote meanwhile is by those columns.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub settings_changed: bool,
+}
+
+impl KeyIds {
+    /// The ids of the columns whose values make a reading, without the insertion time.
+    fn sorted_by(&self) -> Self {
+        Self { ingest_time_column: None, ..self.clone() }
+    }
 }
 
 impl fmt::Display for KeyIds {
@@ -120,7 +131,7 @@ struct Setting<'a> {
 }
 
 fn settings<'a>(contract: &'a Contract, ids: &KeyIds) -> [Setting<'a>; 3] {
-    let KeyIds { series_key, time_column, ingest_time_column } = ids;
+    let KeyIds { series_key, time_column, ingest_time_column, .. } = ids;
     [
         Setting { key: property::SERIES_KEY, names: contract.series_key.iter().collect(), ids: series_key.clone() },
         Setting { key: property::TIME_COLUMN, names: contract.time_column.iter().collect(), ids: vec![*time_column] },
@@ -210,7 +221,7 @@ impl ColumnHistory {
     fn with_names_now(&self, contract: &Contract, ids: KeyIds) -> Contract {
         let name = |id: &i32| self.name_now(*id).cloned();
         let key: Vec<i32> = settings(contract, &ids).iter().flat_map(|s| s.ids.iter().copied()).collect();
-        let key_names_moved = !self.is_complete() || self.share_names(|c| key.contains(&c.id));
+        let key_names_moved = ids.settings_changed || !self.is_complete() || self.share_names(|c| key.contains(&c.id));
         let names_moved = key_names_moved || self.share_names(|_| true) || self.fields_inside_moved();
         Contract {
             series_key: ids.series_key.iter().filter_map(name).collect(),
@@ -300,7 +311,7 @@ impl ColumnHistory {
             ));
         };
         let ingest_time_column = contract.ingest_time_column.as_ref().map(|n| self.find_ingest_time(n)).transpose()?;
-        Ok(KeyIds { series_key: series_key.to_vec(), time_column: *time, ingest_time_column })
+        Ok(KeyIds { series_key: series_key.to_vec(), time_column: *time, ingest_time_column, settings_changed: false })
     }
 
     /// The field id of the insertion-time column. It is in no sort order, so only the schemas tell.
@@ -394,7 +405,10 @@ impl ColumnHistory {
             Err(_) if new.ingest_time_column != old.ingest_time_column => self.with_another_ingest_time(old, new),
             ids => ids,
         };
-        let ids = ids.map_err(FormatError::new)?;
+        let mut ids = ids.map_err(FormatError::new)?;
+        // Files are sorted by the series and the time, whatever the insertion time.
+        let sorted_by = Contract { ingest_time_column: None, ..old.clone() };
+        ids.settings_changed |= self.agree(&sorted_by, &ids.sorted_by()).is_err();
         let now = self.with_names_now(new, ids.clone());
         let follows = (new.series_key == now.series_key || new.series_key == old.series_key)
             && (new.time_column == now.time_column || new.time_column == old.time_column)
@@ -699,6 +713,9 @@ mod tests {
     fn a_changed_setting_is_an_error_with_the_way_back() {
         let h = history(&CREATED);
         let ids: KeyIds = r#"{"series-key":[2],"time-column":1,"ingest-time-column":5}"#.parse().unwrap();
+        // The table remembers it, since an older version may have written by the other columns.
+        let changed = KeyIds { settings_changed: true, ..ids.clone() };
+        assert_eq!(changed.to_string().parse::<KeyIds>().unwrap(), changed);
         for key_ids in [None, Some(ids.clone())] {
             let created = Contract { key_ids, ..contract("device", "_ingest_ts") };
             let with_key = |key: &[&str]| Contract {
@@ -713,7 +730,7 @@ mod tests {
                 assert!(why.starts_with(&format!("timelake.series-key names {names}, but by")), "{why}");
                 assert!(why.ends_with("timelake alter TABLE --set series-key=device"), "{why}");
                 assert_eq!(why.contains(of_another), key.len() != 1, "{why}");
-                assert_eq!(h.settle(&with_key(key), &created).unwrap(), ids);
+                assert_eq!(h.settle(&with_key(key), &created).unwrap(), changed);
             }
             let without_time = Contract { time_column: None, ..created.clone() };
             let why = h.resolve(&without_time).unwrap_err();
@@ -722,12 +739,21 @@ mod tests {
                 "{why}"
             );
             assert!(why.ends_with("timelake alter TABLE --set time-column=time"), "{why}");
-            assert_eq!(h.settle(&without_time, &created).unwrap(), ids);
+            assert_eq!(h.settle(&without_time, &created).unwrap(), changed);
 
             // One at a time would be refused, so the command has both.
             let both = Contract { time_column: None, ..with_key(&["slot"]) };
             assert!(h.resolve(&both).unwrap_err().ends_with("--set series-key=device --set time-column=time"));
-            assert_eq!(h.settle(&both, &created).unwrap(), ids);
+            assert_eq!(h.settle(&both, &created).unwrap(), changed);
+            let back = Contract { key_ids: Some(changed.clone()), ..created.clone() };
+            let resolved = h.resolve(&back).unwrap();
+            assert!(resolved.key_names_moved && !resolved.index_counts());
+            assert_eq!(h.settle(&back, &created).unwrap(), changed, "for good");
+            // The files aren't sorted by the insertion time.
+            assert_eq!(h.settle(&created, &created).unwrap(), ids);
+            let another_time =
+                Contract { ingest_time_column: Some("arrived".into()), key_ids: Some(ids.clone()), ..created.clone() };
+            assert_eq!(h.settle(&another_time, &created).unwrap(), ids);
 
             // Sorted by the time alone: another engine's table, or the setting was added.
             let by_time = ColumnHistory { sort_orders: vec![vec![1]], ..h.clone() };
