@@ -825,7 +825,7 @@ mod tests {
                     .collect();
                 table = if strays {
                     let day = i32::try_from(T0 / DAY + rand(days.unsigned_abs())).unwrap();
-                    append_mistagged(&table, Some(day), batch(&rows)).await
+                    append_mistagged(&table, Some(day), batch(&rows), "device").await
                 } else {
                     table.append(&[batch(&rows)], no_maintenance()).await.unwrap().0
                 };
