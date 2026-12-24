@@ -86,7 +86,7 @@ async fn retention<H: Host>(host: &H, mut table: TableState, report: &mut Mainta
         return Ok(table);
     }
     // By the newest version's retention: `table` may be from before a longer one was set.
-    let (mut newest, mut plans) = (TableState::load(host, &table.location).await?, 1);
+    let (mut newest, mut plans) = (reload(host, &table).await?, 1);
     if let Err(e) = looked
         && newest.version == table.version
     {
@@ -117,7 +117,8 @@ async fn retention<H: Host>(host: &H, mut table: TableState, report: &mut Mainta
 
 /// The newest version of `table`, to plan a step again that failed with `error`, because another process has removed
 /// some of its `files` from the table since. The error itself if that isn't why, or if it was plan [`MAX_PLANS`].
-/// `files` is `None` if the list of them can't be read any more: then there has to be a newer version.
+/// `files` is `None` if the list of them can't be read any more: then there has to be a newer version. If the table was
+/// dropped, the error says that instead, whether or not there is another one with its name.
 async fn after_lost_race<H: Host>(
     host: &H,
     table: &TableState,
@@ -128,7 +129,11 @@ async fn after_lost_race<H: Host>(
     if plan >= MAX_PLANS || matches!(error, WriteError::CommitUnknown(_)) {
         return Err(error);
     }
-    let Ok(mut newest) = reload(host, table).await else { return Err(error) };
+    let mut newest = match reload(host, table).await {
+        Ok(newest) => newest,
+        Err(dropped @ (WriteError::NotFound(_) | WriteError::Conflict(_))) => return Err(dropped),
+        Err(_) => return Err(error),
+    };
     let Ok(live) = newest.live_files(host).await else { return Err(error) };
     let live: HashSet<&str> = live.iter().map(|e| e.file.path.as_str()).collect();
     let gone = files.map(|files| files.iter().any(|e| !live.contains(e.file.path.as_str())));
