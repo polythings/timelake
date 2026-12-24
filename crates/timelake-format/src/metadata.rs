@@ -35,6 +35,8 @@ pub trait TimelakeMetadata {
     fn snapshot_list(&self) -> Vec<SnapshotRef>;
     /// The snapshots a branch or tag points at (`main` among them).
     fn referenced_snapshots(&self) -> HashSet<i64>;
+    /// Which snapshot became the current one when (ms since the epoch), oldest first.
+    fn snapshot_log(&self) -> Vec<(i64, i64)>;
 }
 
 impl TimelakeMetadata for Metadata {
@@ -114,6 +116,12 @@ impl TimelakeMetadata for Metadata {
     fn referenced_snapshots(&self) -> HashSet<i64> {
         let Some(Value::Object(refs)) = self.as_json().get("refs") else { return HashSet::new() };
         refs.values().filter_map(|r| r.get("snapshot-id")?.as_i64()).collect()
+    }
+
+    fn snapshot_log(&self) -> Vec<(i64, i64)> {
+        let log = self.as_json().get("snapshot-log").and_then(Value::as_array);
+        let entry = |e: &Value| Some((e.get("snapshot-id")?.as_i64()?, e.get("timestamp-ms")?.as_i64()?));
+        log.map_or_default(|log| log.iter().filter_map(entry).collect())
     }
 }
 

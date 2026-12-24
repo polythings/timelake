@@ -127,7 +127,7 @@ impl RequestKind {
 /// (`requests_are_counted_on_every_store` tests it).
 #[derive(Debug)]
 pub(crate) struct CountingConnector<C> {
-    inner: C,
+    inner: Arc<C>,
     /// How many clients were connected.
     clients: Arc<AtomicUsize>,
     counters: Arc<RequestCounters>,
@@ -135,7 +135,12 @@ pub(crate) struct CountingConnector<C> {
 
 impl<C: HttpConnector> CountingConnector<C> {
     pub(crate) fn new(inner: C, counters: Arc<RequestCounters>) -> Self {
-        Self { inner, clients: Arc::default(), counters }
+        Self { inner: Arc::new(inner), clients: Arc::default(), counters }
+    }
+
+    /// One for another client of the same store, with the same counters.
+    pub(crate) fn another(&self) -> Self {
+        Self { inner: self.inner.clone(), clients: Arc::default(), counters: self.counters.clone() }
     }
 }
 
