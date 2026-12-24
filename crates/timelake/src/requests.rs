@@ -146,7 +146,7 @@ impl RequestKind {
 /// (`requests_are_counted_on_every_store` tests it).
 #[derive(Debug)]
 pub(crate) struct RequestConnector<C> {
-    inner: C,
+    inner: Arc<C>,
     /// How many clients were connected.
     clients: Arc<AtomicUsize>,
     requests: Arc<Requests>,
@@ -154,7 +154,12 @@ pub(crate) struct RequestConnector<C> {
 
 impl<C: HttpConnector> RequestConnector<C> {
     pub(crate) fn new(inner: C, requests: Arc<Requests>) -> Self {
-        Self { inner, clients: Arc::default(), requests }
+        Self { inner: Arc::new(inner), clients: Arc::default(), requests }
+    }
+
+    /// One for another client of the same store, with the same counters and the same limit.
+    pub(crate) fn another(&self) -> Self {
+        Self { inner: self.inner.clone(), clients: Arc::default(), requests: self.requests.clone() }
     }
 }
 

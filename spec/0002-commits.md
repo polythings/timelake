@@ -83,8 +83,8 @@ removes it too, and the commit fails: a change is never rebased onto another tab
   writer's table is gone: a writer of a table dropped earlier may have left it there a moment ago.
 - A version can be deleted between the listing and reading it, if others commit that fast. The writer then lists again,
   four times in all, and after that the outcome is unknown. So is one with more than 100 files of other tables. A search
-  for the newest version alone, before a retry or for a load, ends at two files in a row of the same other table: nothing
-  is deleted on the strength of that.
+  for the newest version alone, before a retry or for a load, ends at two files in a row of the same other table, unless
+  version N is known to be there: nothing is deleted on the strength of that.
 - Version N is compared by `ETag`. A different or missing one leads to a read, and a comparison of `table-uuid`,
   `last-updated-ms`, and current snapshot; it is never by itself a reason to delete anything. Nor is a file missing
   from the listing: with more files than fit one request, a listing isn't one moment.
@@ -125,12 +125,31 @@ that the store answered with an error, by when another writer can have deleted t
 under that name. Making the delete conditional is
 [#274](https://github.com/polythings/timelake/issues/274).
 
-A leftover *right after* the new table's newest version looks like its next version in a listing. The head tells the two
-apart. Without a head, or with one that a writer of the old table wrote after the drop, the leftover still hides the new
-table from a process that loads it for the first time. So do two or more in a row, which take a writer with Timelake
-0.7.0 or older, which doesn't check, or more than one crash. Both end with the next commit by a process that has the
-table open, or by deleting the files by hand. The first takes a table that grew to exactly the old one's version within
-one request of a writer that then crashed.
+In three cases a leftover hides the new table from a process that opens it, or that knows it by a version that has
+expired, or knows the dropped one:
+
+- The head is the dropped table's, and the leftover is *anywhere above* the new table's versions. The head names it, and
+  the listing agrees. Timelake 0.7.0 writes the hint and the head with every version, so one commit with it after the
+  drop is enough: dropped at version 500, with the new table at version 3, it writes version 501.
+- Two or more leftovers come *in a row*, wherever they are above, and whichever head is there: a process that doesn't
+  find the version it knows takes them for a table that is there. It takes a writer with Timelake 0.7.0 or older, which
+  doesn't check, or more than one crash.
+- There is no head, and the leftover comes *right after* the new table's newest version. In a listing it looks like the
+  next one.
+
+What such a process appends is acknowledged, and deleted by the new table's next commit. Its expiry leaves the new
+table's metadata files alone, as it reads whose each is ([spec 20](0020-maintenance.md)). All of this ends with a commit
+by a process that has the new table open, or by deleting the files by hand. A process records a version as seen, for its
+next load to start from, only once it has made sure that the file is the table's.
+
+Versions of a dropped table can also lie *below* the new table's: a process with Timelake 0.7.0 that goes on with the
+dropped one finds the numbers free that expiry has deleted, and writes the hint and the head with each version. The
+files alone don't tell this from the case above, where the new table is the lower one. So nothing is concluded from
+which table has the lowest version, nor from a head whose version is there: taken for the table, the dropped one would
+have the new one's versions above its own, and a commit to it would delete them as leftovers. That can still happen in
+two ways ([#51](https://github.com/polythings/timelake/issues/51)): with `timelake_version_lookup=hint`, which opens the
+version that the dropped table's hint or head names without comparing it with the listing, and for a writer that has the
+dropped table open, if its look at the versions fails or it stands still before its put, and the put is refused.
 
 **Idempotency.** A batch can carry an ID that is recorded in the snapshot summary. An append whose ID is in the history
 of the current snapshot is a no-op and reports 0 rows. The ID is known as long as that snapshot is kept: by default for
@@ -182,3 +201,4 @@ commit layer on iceberg-rust's public types (D13). Details: `spikes/iceberg-writ
   successor was expired, or its table was dropped, can't go on beside the table (#256). The newest version is the newest
   file that comes right after another, and writers remove what writers of dropped tables left above it. No writer goes on
   from a file only because it has its table's `table-uuid`, and a version missing from the listings is no commit.
+  A load that fails keeps no version that it hasn't accepted.

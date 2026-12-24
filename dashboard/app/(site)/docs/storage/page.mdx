@@ -92,6 +92,7 @@ So about 7 PUTs, 1 LIST, 2 GETs, and 1 HEAD: at one append per second, about $3.
 | The same, until the next commit, where a dropped table left a metadata file above the versions of this one | + 2 GETs; + 4 GETs, 1 HEAD, and 1 LIST if it comes right after the newest version | + 2 to 5 |
 | First query, `timelake_version_lookup=hint`, or plain HTTPS (can’t list) | 3 GETs (head, version hint, metadata file) + 1 HEAD | 2 |
 | Later queries, after `version-check-interval` (1 s) | 2 HEADs (1 HEAD and 1 LIST with `timelake_freshness_check=list`); the first time after a load from the head, 1 HEAD and 1 GET of the metadata file | 1, while the query is planned |
+| The same, until the next commit, where a dropped table left a metadata file right after the newest version | about 10, for each such query | about 6 |
 | Later queries within `version-check-interval` | none | none |
 | Table without a head | + GETs of the metadata, manifest list, and manifests | + 2 |
 

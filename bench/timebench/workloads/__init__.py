@@ -88,6 +88,8 @@ class Workload(ABC):
     """The suite a dashboard runs: probed during ingest and run by the concurrency clients."""
     dashboard: ClassVar[tuple[str, ...]] = ()
     """Only these queries of the dashboard suite (all of it when empty)."""
+    reads_suite: ClassVar[str | None] = None
+    """The suite of small reads of one series (``timebench reads``), with ``@SERIES`` for the series."""
     live_table: ClassVar[str | None] = None
     """The time-series table whose newest timestamp tells how fresh a reader's view is."""
     span_days: float
@@ -141,6 +143,10 @@ class Workload(ABC):
     def checkpoints(self) -> list[str]:
         """The checkpoints of the stream's stages, in order (``maintained`` follows them)."""
         return [s.checkpoint for s in self.stages() if s.checkpoint]
+
+    def series(self) -> list[str]:
+        """Every series, as ``@SERIES`` stands for it in the reads suite."""
+        return []
 
     def queries(self) -> list[Query]:
         """All queries of the workload's suites."""

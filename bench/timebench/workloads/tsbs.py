@@ -185,7 +185,12 @@ class TsbsIot(TsbsWorkload):
     )
     suites = ("tsbs_iot", "iot_point")
     dashboard_suite = "iot_point"
+    reads_suite = "tsbs_iot_reads"
     live_table = "readings"
+
+    @override
+    def series(self) -> list[str]:
+        return [str(tags_id) for tags_id in range(1, self.counts[self.scale] + 1)]
 
 
 class TsbsDevops(TsbsWorkload):
