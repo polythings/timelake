@@ -24,7 +24,7 @@ use crate::error::{Error, Result};
 use crate::lake::Lake;
 use crate::rollup::{Definition, RollupRefresh};
 use crate::{Chunk, TableOptions, parse_duration, property};
-use crate::{DEFAULT_NAMESPACE, TableName};
+use crate::{DEFAULT_NAMESPACE, Table, TableName};
 use timelake_format::rollup::FunctionFamily;
 
 /// Name of the helper column of [`Session::latest`]'s fallback query.
@@ -282,14 +282,16 @@ impl Session {
         if table.last_value_index().is_some() {
             return Ok(self.ctx.read_table(Arc::new(TimelakeProvider::latest(table)))?);
         }
-        // Fallback for tables without an index: the newest row per series with a window function.
+        self.newest_rows(table, &time_column)
+    }
+
+    /// The newest row of every series among the files of `table`, which are all read.
+    pub(crate) fn newest_rows(&self, table: Table, time_column: &str) -> Result<DataFrame> {
         let keys = table.contract().series_key.iter().map(ident).collect();
         let rn = row_number().partition_by(keys).order_by(vec![ident(time_column).sort(false, true)]).build()?;
-        let name = table.name();
         let df = self
             .ctx
-            .table(TableReference::full(CATALOG, name.namespace(), name.name()))
-            .await?
+            .read_table(Arc::new(TimelakeProvider::data(table)))?
             .window(vec![rn.alias(ROW_NUMBER)])?
             .filter(ident(ROW_NUMBER).eq(lit(1u64)))?
             .drop_columns(&[ROW_NUMBER])?;
