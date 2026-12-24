@@ -15,12 +15,11 @@ use parquet::arrow::{
 use parquet::errors::ParquetError;
 use parquet::file::metadata::{
     ColumnChunkMetaData, FileMetaData, KeyValue, PageIndexPolicy, ParquetMetaData, ParquetMetaDataBuilder,
-    ParquetMetaDataReader,
+    ParquetMetaDataReader, ParquetMetaDataWriter,
 };
 use parquet::schema::types::{SchemaDescriptor, Type, TypePtr};
 use serde_json::Value;
 
-use crate::footer;
 use crate::keys::ColumnHistory;
 use crate::rows::rewritable;
 
@@ -31,12 +30,11 @@ pub const NAME_MAPPING: &str = "schema.name-mapping.default";
 #[derive(Clone, Debug)]
 pub struct TableColumns {
     fields: FieldIndex,
-    /// The field ids each name has had, in the schemas and in the name mapping.
-    ids: HashMap<String, HashSet<i32>>,
-    /// Whether the table has had one schema only.
+    /// What a name means in a file without field ids: a column's field id, or no column. Names that
+    /// may mean several columns aren't in it.
+    names: HashMap<String, Option<i32>>,
+    /// Whether every file has the table's columns under their names: it has had one schema only.
     unchanged: bool,
-    /// Whether the metadata has every schema the table had.
-    complete: bool,
     /// The columns that rows have a value in even if their file lacks the column.
     never_null: Vec<Option<i32>>,
 }
@@ -101,23 +99,23 @@ impl TableColumns {
     /// in a table with `history` and, for files without field ids, `name_mapping` (the property
     /// [`NAME_MAPPING`]).
     pub fn new(schema: &Schema, history: &ColumnHistory, name_mapping: Option<&str>) -> Self {
-        let mut ids: HashMap<String, HashSet<i32>> = HashMap::new();
-        for column in history.schemas.iter().flat_map(|s| &s.columns) {
-            ids.entry(column.name.clone()).or_default().insert(column.id);
-        }
+        let past = history.schemas.iter().flat_map(|s| &s.columns).map(|c| (c.name.clone(), Some(c.id)));
         let mapping = name_mapping.map_or(Some(vec![]), mapped_names);
-        for (id, name) in mapping.iter().flatten() {
-            ids.entry(name.clone()).or_default().insert(*id);
-        }
         let complete = mapping.is_some() && history.is_complete();
+        let mut names = if complete { with_one_meaning(past) } else { HashMap::new() };
+        // Iceberg lets the mapping decide, also where a name has had several meanings.
+        let mapping = mapping.unwrap_or_default();
+        for (name, _) in &mapping {
+            names.remove(name);
+        }
+        names.extend(with_one_meaning(mapping));
         let columns = history.schemas.iter().flat_map(|s| &s.columns);
         let defaults: HashSet<i32> = columns.filter(|c| c.has_default).map(|c| c.id).collect();
         let never_null = |f: &&FieldRef| !f.is_nullable() || field_id(f).is_some_and(|id| defaults.contains(&id));
         Self {
             fields: FieldIndex::new(schema.fields()),
-            ids,
-            unchanged: history.schemas.len() == 1,
-            complete,
+            names,
+            unchanged: complete && history.schemas.len() == 1,
             never_null: schema.fields().iter().filter(never_null).map(|f| field_id(f)).collect(),
         }
     }
@@ -181,30 +179,36 @@ impl TableColumns {
         let ids: Vec<Option<i32>> = if by_id {
             nodes.iter().map(|n| node_id(n)).collect()
         } else {
-            nodes.iter().map(|n| self.only_id(n).map(Some)).collect::<Option<_>>()?
+            // What the fields inside a column were called before isn't known.
+            let known = |n: &&TypePtr| n.is_primitive() || self.unchanged;
+            let id = |n: &TypePtr| Some(n).filter(known).and_then(|n| self.names.get(n.name()).copied());
+            nodes.iter().map(id).collect::<Option<_>>()?
         };
         let mut seen = HashSet::new();
         ids.iter().flatten().all(|id| seen.insert(*id)).then_some(ids)
     }
-
-    /// The one field id that the name of `node`, a column without one, has ever had. What the
-    /// fields inside it were called before isn't known.
-    fn only_id(&self, node: &Type) -> Option<i32> {
-        let ids = self.ids.get(node.name()).filter(|ids| self.complete && ids.len() == 1)?;
-        ids.iter().next().copied().filter(|_| node.is_primitive() || self.unchanged)
-    }
 }
 
-/// The top-level names of a name mapping, with their field ids; `None` if it can't be read.
-fn mapped_names(json: &str) -> Option<Vec<(i32, String)>> {
+/// The names that always come with the same field id, or always with none.
+fn with_one_meaning(names: impl IntoIterator<Item = (String, Option<i32>)>) -> HashMap<String, Option<i32>> {
+    let mut meanings: HashMap<String, HashSet<Option<i32>>> = HashMap::new();
+    for (name, id) in names {
+        meanings.entry(name).or_default().insert(id);
+    }
+    let only = |ids: HashSet<Option<i32>>| (ids.len() == 1).then(|| ids.into_iter().next()).flatten();
+    meanings.into_iter().filter_map(|(name, ids)| Some((name, only(ids)?))).collect()
+}
+
+/// The top-level names in a name mapping, with their field ids; `None` if it can't be read.
+fn mapped_names(json: &str) -> Option<Vec<(String, Option<i32>)>> {
     let mapping: Value = serde_json::from_str(json).ok()?;
     let mut out = vec![];
     for column in mapping.as_array()? {
-        // Without a field id, a mapped name belongs to no column.
-        let Some(id) = column.get("field-id") else { continue };
-        let id = i32::try_from(id.as_i64()?).ok()?;
+        // Without a field id, the names belong to no column.
+        let id = column.get("field-id").map(|id| i32::try_from(id.as_i64()?).ok());
+        let id = id.map_or(Some(None), |id| id.map(Some))?;
         for name in column.get("names")?.as_array()? {
-            out.push((id, name.as_str()?.to_string()));
+            out.push((name.as_str()?.to_string(), id));
         }
     }
     Some(out)
@@ -399,10 +403,14 @@ fn with_schema(footer: &ParquetMetaData, root: Type, arrow: &Schema) -> Result<P
     );
     // A column chunk has its name from the schema it was read with, and nothing else sets it. So
     // the row groups are written with the new schema and read back: columns go by position there.
+    // Not with [`crate::footer::encode`], which forgets where the file's page indexes are if the
+    // footer doesn't hold them.
     let bare = ParquetMetaDataBuilder::new(file.clone()).set_row_groups(footer.row_groups().to_vec()).build();
+    let mut written = vec![];
+    ParquetMetaDataWriter::new(&mut written, &bare).finish()?;
     let read = ParquetMetaDataReader::new()
         .with_page_index_policy(PageIndexPolicy::Skip)
-        .parse_and_finish(&Bytes::from(footer::encode(&bare)?))?;
+        .parse_and_finish(&Bytes::from(written))?;
     let groups = read.row_groups().iter().zip(footer.row_groups()).map(|(group, before)| {
         let columns = group.columns().iter().zip(before.columns()).map(|(c, b)| with_page_encodings(c, b));
         group.clone().into_builder().set_column_metadata(columns.collect::<Result<_, _>>()?).build()
@@ -636,10 +644,17 @@ mod tests {
         assert_eq!(fit(["a", "b"], &[written, &[(1, "b"), (2, "a")]], None), ("a,b".into(), false));
         assert_eq!(fit(["a", "b"], &[written, &[(2, "b"), (3, "a")]], None), ("a,b".into(), false));
         assert_eq!(fit(["a", "z"], &[written], None), ("a,z".into(), false));
-        // Iceberg's name mapping gives names to files like that.
+        // Iceberg's name mapping says what the names in files like that mean, and decides.
         let mapping = r#"[{"field-id": 1, "names": ["a"]}, {"field-id": 2, "names": ["b", "z"]}]"#;
         assert_eq!(fit(["a", "z"], &[written], Some(mapping)), ("a,b".into(), true));
+        assert_eq!(fit(["a", "b"], &[written, &[(1, "b"), (2, "a")]], Some(mapping)), ("b,a".into(), true));
+        assert_eq!(fit(["a", "b"], &[written, &[(1, "b"), (2, "a")]], Some("[]")), ("a,b".into(), false));
         assert_eq!(fit(["a", "b"], &[written], Some("not JSON")), ("a,b".into(), false));
+        let twice = r#"[{"field-id": 1, "names": ["a"]}, {"field-id": 2, "names": ["a", "b"]}]"#;
+        assert_eq!(fit(["a", "b"], &[written], Some(twice)), ("a,b".into(), false));
+        // A name without a field id is no column of the table.
+        let none = r#"[{"names": ["a"]}, {"field-id": 2, "names": ["b"]}]"#;
+        assert_eq!(fit(["a", "b"], &[written], Some(none)), ("a (dropped),b".into(), true));
     }
 
     /// An earlier schema that the metadata has lost may have given a name to another column.
@@ -650,6 +665,9 @@ mod tests {
         history.schemas.remove(0);
         let columns = TableColumns::new(&Schema::new(vec![number(1, "a")]), &history, None);
         assert!(!columns.fit(&footer).unwrap().certain);
+        let mapping = r#"[{"field-id": 1, "names": ["a"]}]"#;
+        let mapped = TableColumns::new(&Schema::new(vec![number(1, "a")]), &history, Some(mapping));
+        assert!(mapped.fit(&footer).unwrap().certain);
         // With field ids, the names don't matter.
         let (_, footer) = file(vec![(number(1, "a"), numbers([10, 11]))]);
         assert!(columns.fit(&footer).unwrap().certain);
