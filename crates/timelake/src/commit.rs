@@ -41,6 +41,8 @@ use crate::storage::{ETag, Uploads};
 use crate::table::{LiveEntry, Table};
 use crate::{background, head, lvi, summary};
 
+#[cfg(test)]
+mod crash;
 mod put;
 mod verify;
 
