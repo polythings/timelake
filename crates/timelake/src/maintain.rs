@@ -289,7 +289,7 @@ fn read_ahead(table: &Table, df: &DataFile, sort: Option<Vec<String>>) -> mpsc::
 /// Expires old snapshots and deletes the files only they referenced. What it deletes, now or in a
 /// later run, is on a list before the version without the snapshots is published ([`RunLists`]).
 async fn expire(table: &Table, report: &mut MaintainReport) -> Result<Table> {
-    let lists = Arc::new(Mutex::new(RunLists::default()));
+    let lists = Arc::new(Mutex::new(RunLists::new(table.location(), &table.id().table_uuid)));
     // Built again on the newer version when another writer publishes first.
     let published = publish_retrying(table, |base| {
         let lists = Arc::clone(&lists);
@@ -350,7 +350,7 @@ async fn without_expired(base: &Table, lists: &Mutex<RunLists>) -> Result<Option
     let (due, waiting) = (in_store(due), in_store(waiting));
     // Reading all that can take a while, and lists are due some time after they are written.
     let (written_ms, unique) = (chrono::Utc::now().timestamp_millis(), || uuid::Uuid::new_v4().to_string());
-    let new = lock(lists).add(base.location(), [due, waiting], split.delete_after_ms, written_ms, unique)?;
+    let new = lock(lists).add([due, waiting], split.delete_after_ms, written_ms, unique)?;
     for (uri, bytes) in new {
         storage.write(&uri, bytes.into()).await?;
     }
@@ -505,12 +505,16 @@ async fn waiting_lists(table: &Table) -> Result<Vec<String>> {
 }
 
 /// Works through the list at `uri`, which another run left. A writer with an outdated version can
-/// have listed files that are `in_use`.
+/// have listed files that are `in_use`. A list of another table stays.
 async fn delete_waiting(table: &Table, uri: String, in_use: &InUse, report: &mut MaintainReport) -> Result<()> {
     // Another run took it, or it is there no more.
     let Some(bytes) = table.lake().storage().read_opt(&uri).await? else { return Ok(()) };
-    let files = ExpiredFiles::from_json(&uri, &bytes)?.files;
-    delete_listed(table, files, &[uri], in_use, report).await
+    let list = ExpiredFiles::from_json(&uri, &bytes)?;
+    if list.table_uuid != table.id().table_uuid {
+        // This run can't tell what of it is in use.
+        return Ok(());
+    }
+    delete_listed(table, list.files, &[uri], in_use, report).await
 }
 
 /// The snapshots a branch or tag points at, read from the metadata as written (iceberg-rust has
@@ -872,6 +876,11 @@ mod tests {
         crate::testing::answer(&Session::new(reopen(store)), &sql).await.unwrap_or_else(|e| e.to_string())
     }
 
+    /// The bytes of a list of `files` of `t` whose time has come.
+    fn due_list(t: &Table, files: Vec<String>) -> Vec<u8> {
+        ExpiredFiles { table_uuid: t.id().table_uuid, delete_after_ms: 1, files }.to_json().unwrap()
+    }
+
     /// #293: an expiry is held at each of its requests in turn while the table is dropped and created
     /// again, with fewer and with more versions than the old one. The new table keeps all its files
     /// and rows, unless the request held is the one that deletes metadata files: nothing can call
@@ -965,7 +974,7 @@ mod tests {
             crate::flush().await;
             let unused = format!("{}/data/unused.parquet", t.location());
             lake.storage().write(&unused, vec![0u8].into()).await.unwrap();
-            let list = ExpiredFiles { delete_after_ms: 1, files: vec![unused.clone()] }.to_json().unwrap();
+            let list = due_list(&t, vec![unused.clone()]);
             let uri = timelake_format::layout::expired_files_uri(t.location(), 1, "u");
             lake.storage().write(&uri, list.into()).await.unwrap();
 
@@ -999,7 +1008,7 @@ mod tests {
         for file in &replaced {
             lake.storage().write(file, vec![0u8].into()).await.unwrap();
         }
-        let list = ExpiredFiles { delete_after_ms: 1, files: replaced.clone() }.to_json().unwrap();
+        let list = due_list(&published, replaced.clone());
         let uri = timelake_format::layout::expired_files_uri(published.location(), 1, "u");
         lake.storage().write(&uri, list.into()).await.unwrap();
 
@@ -1042,7 +1051,7 @@ mod tests {
         let t = expiring(&lake, "1h", 1).await;
         for i in 0..10 {
             let files = vec![format!("{}/data/unused-{i}.parquet", t.location())];
-            let list = ExpiredFiles { delete_after_ms: 1, files }.to_json().unwrap();
+            let list = due_list(&t, files);
             let uri = timelake_format::layout::expired_files_uri(t.location(), 1, i);
             lake.storage().write(&uri, list.into()).await.unwrap();
         }

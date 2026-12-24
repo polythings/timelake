@@ -998,7 +998,7 @@ async fn files_of_expired_snapshots_wait_for_running_queries() {
 #[tokio::test(flavor = "multi_thread")]
 async fn waiting_files_are_deleted_from_a_stale_version() {
     use timelake_format::layout::expired_files_uri;
-    use timelake_format::maintain::{ExpiredFiles, maintain};
+    use timelake_format::maintain::maintain;
 
     for shared in [false, true] {
         let (_dir, lake) = temp_lake();
@@ -1022,7 +1022,7 @@ async fn waiting_files_are_deleted_from_a_stale_version() {
 
         let orphan = format!("{}/data/orphan.parquet", t.location());
         lake.storage().write(&orphan, vec![0u8].into()).await.unwrap();
-        let list = ExpiredFiles { delete_after_ms: 1, files: vec![orphan.clone()] };
+        let list = due_list(&t, vec![orphan.clone()]);
         let uri = expired_files_uri(t.location(), 1, "u");
         lake.storage().write(&uri, list.to_json().unwrap().into()).await.unwrap();
         let report = if shared {
@@ -1086,6 +1086,12 @@ fn expiring(max_snapshots: usize, expired_file_retention: &str) -> timelake::Tab
     o.properties.insert(timelake::property::MAX_SNAPSHOTS.into(), max_snapshots.to_string());
     o.properties.insert(timelake::property::EXPIRED_FILE_RETENTION.into(), expired_file_retention.into());
     o
+}
+
+/// A list of `files` of `t` whose time has come.
+fn due_list(t: &Table, files: Vec<String>) -> timelake_format::maintain::ExpiredFiles {
+    let table_uuid = t.metadata().uuid().to_string();
+    timelake_format::maintain::ExpiredFiles { table_uuid, delete_after_ms: 1, files }
 }
 
 /// Runs expiry on `iot.r` as another process would, by the shared writer or the engine.
@@ -1244,7 +1250,7 @@ async fn an_outdated_writer_deletes_no_file_in_use() {
 #[tokio::test(flavor = "multi_thread")]
 async fn files_in_use_on_a_due_list_are_kept_and_reported() {
     use timelake_format::layout::expired_files_uri;
-    use timelake_format::maintain::{ExpiredFiles, maintain};
+    use timelake_format::maintain::maintain;
 
     for shared in [false, true] {
         let (dir, lake) = temp_lake();
@@ -1263,7 +1269,7 @@ async fn files_in_use_on_a_due_list_are_kept_and_reported() {
 
         let unused = format!("{}/data/unused%20file.parquet", current.location());
         lake.storage().write(&unused, vec![0u8].into()).await.unwrap();
-        let list = ExpiredFiles { delete_after_ms: 1, files: [in_use.clone(), vec![unused.clone()]].concat() };
+        let list = due_list(&current, [in_use.clone(), vec![unused.clone()]].concat());
         let uri = expired_files_uri(current.location(), 1, "u");
         lake.storage().write(&uri, list.to_json().unwrap().into()).await.unwrap();
 
@@ -1309,7 +1315,7 @@ async fn files_in_use_on_a_due_list_are_kept_and_reported() {
 #[tokio::test(flavor = "multi_thread")]
 async fn nothing_is_deleted_when_what_is_in_use_is_unknown() {
     use timelake_format::layout::expired_files_uri;
-    use timelake_format::maintain::{ExpiredFiles, maintain};
+    use timelake_format::maintain::maintain;
 
     for (shared, versions_missing) in [(false, false), (false, true), (true, false), (true, true)] {
         let (dir, lake) = temp_lake();
@@ -1319,7 +1325,7 @@ async fn nothing_is_deleted_when_what_is_in_use_is_unknown() {
         let state = TableState::load(&&EngineHost::new(&lake), location).await.unwrap();
         let unused = format!("{location}/data/unused.parquet");
         lake.storage().write(&unused, vec![0u8].into()).await.unwrap();
-        let list = ExpiredFiles { delete_after_ms: 1, files: vec![unused.clone()] };
+        let list = due_list(&current, vec![unused.clone()]);
         let uri = expired_files_uri(location, 1, "u");
         lake.storage().write(&uri, list.to_json().unwrap().into()).await.unwrap();
         if versions_missing {
@@ -1391,7 +1397,6 @@ async fn an_expiry_that_cannot_check_leaves_its_files_to_the_next() {
 #[tokio::test(flavor = "multi_thread")]
 async fn one_bad_list_does_not_stop_the_others() {
     use timelake_format::layout::expired_files_uri;
-    use timelake_format::maintain::ExpiredFiles;
 
     for shared in [false, true] {
         let (dir, lake) = temp_lake();
@@ -1412,7 +1417,7 @@ async fn one_bad_list_does_not_stop_the_others() {
         let lists = [vec![outside, unused("a")], vec![], vec![unused("directory"), unused("b")], vec![unused("c")]];
         let uri = |i: usize| expired_files_uri(t.location(), 1, i);
         for (i, files) in lists.into_iter().enumerate() {
-            let list = ExpiredFiles { delete_after_ms: 1, files }.to_json().unwrap();
+            let list = due_list(&t, files).to_json().unwrap();
             storage
                 .write(&uri(i), if i == 1 { b"{\"delete-after-ms\":1,".to_vec() } else { list }.into())
                 .await
@@ -1442,7 +1447,7 @@ async fn one_bad_list_does_not_stop_the_others() {
             storage.delete(&uri(i)).await.unwrap();
         }
         let files = vec!["s3://elsewhere/data/x.parquet".into(), "s3://elsewhere/data/y.parquet".into()];
-        let list = ExpiredFiles { delete_after_ms: 1, files }.to_json().unwrap();
+        let list = due_list(&t, files).to_json().unwrap();
         storage.write(&uri(4), list.into()).await.unwrap();
         let report = expire(&dir, shared).await.unwrap();
         assert_eq!((report.objects_outside, report.objects_deleted), (2, 0), "shared: {shared}, {report:?}");
@@ -1609,7 +1614,7 @@ async fn cut_expiry_short(takes_effect: bool, stays_down: bool) {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_check_looks_again_when_the_newest_version_moved_on() {
     use timelake_format::layout::expired_files_uri;
-    use timelake_format::maintain::{ExpiredFiles, maintain};
+    use timelake_format::maintain::maintain;
 
     for (outdated_listings, deletes) in [(vec![6], true), ((6..16).collect::<Vec<u64>>(), false)] {
         let (dir, lake) = temp_lake();
@@ -1622,7 +1627,7 @@ async fn the_check_looks_again_when_the_newest_version_moved_on() {
         expire(&dir, false).await.unwrap();
         let unused = format!("{}/data/unused.parquet", t.location());
         lake.storage().write(&unused, vec![0u8].into()).await.unwrap();
-        let list = ExpiredFiles { delete_after_ms: 1, files: vec![unused.clone()] };
+        let list = due_list(&t, vec![unused.clone()]);
         lake.storage().write(&expired_files_uri(t.location(), 1, "u"), list.to_json().unwrap().into()).await.unwrap();
 
         // The run starts from version 6, which has no snapshot to expire, and takes that version and
@@ -1645,7 +1650,7 @@ async fn the_check_looks_again_when_the_newest_version_moved_on() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_list_stays_while_the_version_just_published_uses_its_files() {
     use timelake_format::layout::expired_files_uri;
-    use timelake_format::maintain::{ExpiredFiles, maintain};
+    use timelake_format::maintain::maintain;
 
     let (dir, lake) = temp_lake();
     let mut t = lake.create_table("iot.r", &schema(), expiring(1, "off")).await.unwrap();
@@ -1658,6 +1663,7 @@ async fn a_list_stays_while_the_version_just_published_uses_its_files() {
     let host = EngineHost::new(&lake);
     let state = TableState::load(&&host, t.location()).await.unwrap();
     let (other, files, uri) = (reopen(&dir), replaced.clone(), list.clone());
+    let bytes = due_list(&t, files.clone()).to_json().unwrap();
     host.faults.after_metadata_put.set(async move {
         let mut contents = vec![];
         for file in &files {
@@ -1666,11 +1672,10 @@ async fn a_list_stays_while_the_version_just_published_uses_its_files() {
         other.table("iot.r").await.unwrap().maintain(MaintainOptions::default()).await.unwrap();
         timelake::flush().await;
         // As if that run had been cut short before deleting them.
-        for (file, bytes) in files.iter().zip(contents) {
-            other.storage().write(file, bytes).await.unwrap();
+        for (file, bytes) in files.into_iter().zip(contents) {
+            other.storage().write(&file, bytes).await.unwrap();
         }
-        let list = ExpiredFiles { delete_after_ms: 1, files };
-        other.storage().write(&uri, list.to_json().unwrap().into()).await.unwrap();
+        other.storage().write(&uri, bytes.into()).await.unwrap();
     });
     host.faults.metadata_put.store(METADATA_LOSES_ONCE, Ordering::Relaxed);
     host.faults.read.lock().unwrap().clear();
@@ -1786,6 +1791,33 @@ async fn a_drop_between_two_shared_deletes_ends_the_pruning() {
         assert_eq!(prunes, if drops { 1 } else { 3 }, "{names:?}");
         assert_eq!((251..=260).filter(|v| has_version(dir.path(), *v)).count(), if drops { 10 } else { 0 });
         after_first = names.iter().position(is_prune).map(|first| first + 2);
+    }
+}
+
+/// The lists of a table that was at the same place, which a writer still running can leave, stay with
+/// their files. A run can't tell whether that table uses them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_of_another_table_stays() {
+    use timelake_format::layout::expired_files_uri;
+
+    for shared in [false, true] {
+        let (dir, lake) = temp_lake();
+        let other = lake.create_table("iot.other", &schema(), opts()).await.unwrap();
+        let t = lake.create_table("iot.r", &schema(), short_log()).await.unwrap();
+        let t = append_values(t, 0..6).await;
+        let file = |name: &str| format!("{}/data/{name}.parquet", t.location());
+        for (i, (table, name)) in [(&other, "others"), (&t, "ours"), (&other, "more")].into_iter().enumerate() {
+            lake.storage().write(&file(name), vec![0u8].into()).await.unwrap();
+            let list = due_list(table, vec![file(name)]).to_json().unwrap();
+            lake.storage().write(&expired_files_uri(t.location(), 1, i), list.into()).await.unwrap();
+        }
+        let report = expire(&dir, shared).await.unwrap();
+        assert_eq!((report.objects_kept, report.objects_outside), (0, 0), "shared: {shared}, {report:?}");
+        for (i, name, left) in [(0, "others", true), (1, "ours", false), (2, "more", true)] {
+            let list = expired_files_uri(t.location(), 1, i);
+            assert_eq!(lake.storage().exists(&file(name)).await.unwrap(), left, "{name}, shared: {shared}");
+            assert_eq!(lake.storage().exists(&list).await.unwrap(), left, "{name}, shared: {shared}");
+        }
     }
 }
 
@@ -1942,7 +1974,7 @@ async fn a_rollback_to_a_snapshot_on_a_list_keeps_its_files() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_run_stops_after_a_few_lists_it_cannot_delete() {
     use timelake_format::layout::expired_files_uri;
-    use timelake_format::maintain::{ExpiredFiles, MAX_FAILED_LISTS, maintain};
+    use timelake_format::maintain::{MAX_FAILED_LISTS, maintain};
 
     let (_dir, lake) = temp_lake();
     let t = lake.create_table("iot.r", &schema(), expiring(1, "1h")).await.unwrap();
@@ -1950,7 +1982,7 @@ async fn a_run_stops_after_a_few_lists_it_cannot_delete() {
     timelake::flush().await;
     for i in 0..30 {
         let files = vec![format!("{}/data/unused-{i}.parquet", t.location())];
-        let list = ExpiredFiles { delete_after_ms: 1, files }.to_json().unwrap();
+        let list = due_list(&t, files).to_json().unwrap();
         lake.storage().write(&expired_files_uri(t.location(), 1, i), list.into()).await.unwrap();
     }
     let host = EngineHost::new(&lake);

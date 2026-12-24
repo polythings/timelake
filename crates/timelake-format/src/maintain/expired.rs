@@ -23,6 +23,8 @@ use crate::{Contract, duration_millis};
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub struct ExpiredFiles {
+    /// The `table-uuid` of the table whose files they are. Another table can be created in its place.
+    pub table_uuid: String,
     /// When they may be deleted (ms since the epoch).
     pub delete_after_ms: i64,
     /// Their URIs.
@@ -54,6 +56,9 @@ pub const MAX_FAILED_LISTS: usize = 3;
 /// The lists an expiry run has written, over all its attempts to publish.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RunLists {
+    /// The table's location and `table-uuid`.
+    location: String,
+    table_uuid: String,
     /// The snapshots the first attempt expired.
     snapshots: Option<HashSet<i64>>,
     /// Files to delete once a version without them is published, and the lists that have them.
@@ -67,6 +72,11 @@ pub struct RunLists {
 }
 
 impl RunLists {
+    /// None yet, for the table at `location`.
+    pub fn new(location: &str, table_uuid: &str) -> Self {
+        Self { location: location.to_string(), table_uuid: table_uuid.to_string(), ..Self::default() }
+    }
+
     /// The snapshots an attempt expires: those of `expired` that the first attempt had too. On a busy
     /// table each attempt finds more, and would write another list for them before it can publish.
     pub fn snapshots(&mut self, mut expired: Vec<i64>) -> Vec<i64> {
@@ -75,12 +85,11 @@ impl RunLists {
         expired
     }
 
-    /// What to write (URI and bytes) before an attempt publishes a version of the table at
-    /// `location` that stops using `due`, files this run then deletes, and `waiting`, for a run
-    /// after `delete_after_ms`. Files that an attempt before this one listed aren't listed again.
+    /// What to write (URI and bytes) before an attempt publishes a version that stops using `due`,
+    /// files this run then deletes, and `waiting`, for a run after `delete_after_ms`. Files that an
+    /// attempt before this one listed aren't listed again.
     pub fn add(
         &mut self,
-        location: &str,
         [due, waiting]: [HashSet<String>; 2],
         delete_after_ms: i64,
         now_ms: i64,
@@ -92,8 +101,9 @@ impl RunLists {
                 return Ok(None);
             }
             let delete_after_ms = delete_after_ms.max(earliest);
-            let uri = expired_files_uri(location, delete_after_ms, unique());
-            Ok(Some((uri, ExpiredFiles { delete_after_ms, files }.to_json()?)))
+            let uri = expired_files_uri(&self.location, delete_after_ms, unique());
+            let table_uuid = self.table_uuid.clone();
+            Ok(Some((uri, ExpiredFiles { table_uuid, delete_after_ms, files }.to_json()?)))
         };
         let later: Vec<String> =
             waiting.iter().filter(|f| self.listed.get(*f).is_none_or(|&at| at < delete_after_ms)).cloned().collect();
@@ -337,16 +347,17 @@ mod tests {
     #[test]
     fn a_run_lists_its_files_once() {
         let mut n = 0;
-        let mut lists = RunLists::default();
+        let mut lists = RunLists::new("s3://b/t", "aaaa");
         let mut add = |lists: &mut RunLists, due: &[&str], waiting: &[&str], delete_after: i64, now: i64| {
             let unique = || {
                 n += 1;
                 n.to_string()
             };
-            let new = lists.add("s3://b/t", [files(due), files(waiting)], delete_after, now, unique).unwrap();
+            let new = lists.add([files(due), files(waiting)], delete_after, now, unique).unwrap();
             let read = |(uri, bytes): (String, Vec<u8>)| {
                 let list = ExpiredFiles::from_json(&uri, &bytes).unwrap();
-                assert_eq!(expired_files_due(&uri), Some(list.delete_after_ms));
+                assert!(uri.starts_with("s3://b/t/metadata/"), "{uri}");
+                assert_eq!((expired_files_due(&uri), &*list.table_uuid), (Some(list.delete_after_ms), "aaaa"));
                 (list.delete_after_ms, list.files.into_iter().collect::<HashSet<_>>())
             };
             new.into_iter().map(read).collect::<Vec<_>>()
@@ -390,8 +401,8 @@ mod tests {
 
     #[test]
     fn lists_round_trip() {
-        let list =
-            ExpiredFiles { delete_after_ms: 5, files: vec!["s3://b/t/data/time_day=2026-01-01/a b%20.parquet".into()] };
+        let files = vec!["s3://b/t/data/time_day=2026-01-01/a b%20.parquet".into()];
+        let list = ExpiredFiles { table_uuid: "aaaa".into(), delete_after_ms: 5, files };
         assert_eq!(ExpiredFiles::from_json("u", &list.to_json().unwrap()).unwrap(), list);
         let error = ExpiredFiles::from_json("s3://b/t/list.json", b"{\"delete-after-ms\":5,\"fi").unwrap_err();
         assert!(error.to_string().contains("s3://b/t/list.json"), "{error}");

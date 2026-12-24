@@ -455,7 +455,8 @@ async fn read_footer<H: Host>(host: &H, path: &str, size: u64) -> WriteResult<Ar
 /// later run, is on a list before the version without the snapshots is published ([`RunLists`]).
 async fn expire<H: Host>(host: &H, table: TableState, report: &mut MaintainReport) -> WriteResult<TableState> {
     let mut table = table;
-    let mut run = ExpiryRun::default();
+    let lists = RunLists::new(&table.location, &table.id().table_uuid);
+    let mut run = ExpiryRun { lists, manifests: Manifests::default() };
     // Built again on the newer version when another writer publishes first, as a commit is.
     for attempt in 1..=MAX_ATTEMPTS {
         if attempt > 1 {
@@ -483,7 +484,6 @@ async fn expire<H: Host>(host: &H, table: TableState, report: &mut MaintainRepor
 }
 
 /// What an expiry run keeps over its attempts to publish.
-#[derive(Default)]
 struct ExpiryRun {
     lists: RunLists,
     manifests: Manifests,
@@ -533,7 +533,7 @@ async fn publish_expiry<H: Host>(host: &H, table: &TableState, run: &mut ExpiryR
     let (due, waiting) = (ours(due), ours(waiting));
     // Reading all that can take a while, and lists are due some time after they are written.
     let (written_ms, unique) = (host.now_ms(), || uuid_v4(host));
-    for (uri, bytes) in run.lists.add(&table.location, [due, waiting], split.delete_after_ms, written_ms, unique)? {
+    for (uri, bytes) in run.lists.add([due, waiting], split.delete_after_ms, written_ms, unique)? {
         host.put(&uri, bytes).await?;
     }
     let previous = metadata_uri(&table.location, table.version);
@@ -573,7 +573,7 @@ async fn clean_up<H: Host>(
     // An error leaves everything: nothing is deleted unchecked, and a later run finds the lists.
     let (mut in_use, versions) = in_use(host, table, published, &mut manifests).await?;
     let (due, done) = run.published(&mut in_use);
-    let listed = Listed { host, location: &table.location, in_use };
+    let listed = Listed { host, table, in_use };
     failed.note(listed.delete(due, &done, report).await);
     let mut failures = 0;
     for uri in lists {
@@ -590,10 +590,10 @@ async fn clean_up<H: Host>(
     failed.into_result()
 }
 
-/// Deletes files that are on lists, from the table at `location`.
+/// Deletes files of `table` that are on lists.
 struct Listed<'a, H> {
     host: &'a H,
-    location: &'a str,
+    table: &'a TableState,
     in_use: InUse,
 }
 
@@ -601,7 +601,7 @@ impl<H: Host> Listed<'_, H> {
     /// Deletes those of `files` that aren't in use, then the `lists` that have them. A run cut
     /// short before that leaves the lists for the next one.
     async fn delete(&self, files: Vec<String>, lists: &[String], report: &mut MaintainReport) -> WriteResult<()> {
-        let checked = self.in_use.check(files, |uri| in_store(self.location, uri));
+        let checked = self.in_use.check(files, |uri| in_store(&self.table.location, uri));
         report.objects_kept += checked.kept;
         report.objects_outside += checked.outside;
         self.host.delete(&checked.unused).await?;
@@ -613,11 +613,16 @@ impl<H: Host> Listed<'_, H> {
     }
 
     /// Works through the list at `uri`, which another run left. A writer with an outdated version
-    /// can have listed files that are in use.
+    /// can have listed files that are in use. A list of another table stays.
     async fn delete_waiting(&self, uri: String, report: &mut MaintainReport) -> WriteResult<()> {
         // Another run took it, or it is there no more.
         let Some(bytes) = self.host.get(&uri).await? else { return Ok(()) };
-        self.delete(ExpiredFiles::from_json(&uri, &bytes)?.files, &[uri], report).await
+        let list = ExpiredFiles::from_json(&uri, &bytes)?;
+        if list.table_uuid != self.table.id().table_uuid {
+            // This run can't tell what of it is in use.
+            return Ok(());
+        }
+        self.delete(list.files, &[uri], report).await
     }
 }
 

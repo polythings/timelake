@@ -36,10 +36,10 @@ Timelake has to be scheduled. Orphan-file cleanup and sharded runs are open.
 
 **Expired files** (built 2026-12-23, #13). Snapshots expire by count to keep the metadata small, but a query reads the
 files of the snapshot it planned against for as long as it runs. When a snapshot stopped being current is in the
-metadata's snapshot log. Expiry deletes the files of snapshots replaced longer ago than the setting, and leaves the
-rest on a list, `metadata/timelake-expired-<ms>-<uuid>.json` (when they may go, and their URIs). The time is in the
-name, so an expiry finds the lists that are due with one LIST and no reads. Readers never look at the lists, and a
-Timelake that doesn't know them only leaves the files, so the table format version stays.
+metadata's snapshot log. Expiry deletes the files of snapshots replaced longer ago than the setting, and leaves the rest
+on a list, `metadata/timelake-expired-<ms>-<uuid>.json` (when they may go, and their URIs, with the table's
+`table-uuid`). The time is in the name, so an expiry finds the lists that are due with one LIST and no reads. Readers
+never look at the lists, and a Timelake that doesn't know them only leaves the files, so the table format version stays.
 - Both kinds are listed before the version without the snapshots is published, those the run deletes itself as well.
   Whatever fails after that, a later run finds the files; a list whose version was never published names files in use,
   which stay. A list is due 10 minutes after it is written at the earliest: a concurrent run that found it earlier, still
@@ -53,6 +53,8 @@ Timelake that doesn't know them only leaves the files, so the table format versi
   goes on with the others and the metadata files, and returns the first error at the end. After three such lists it
   leaves the rest, or a writer that may not delete would try more of them with every expiry. Each run starts at a random
   list, so a few bad ones don't block the others.
+- A list with another `table-uuid` stays, and its files with it: a writer of a dropped table can leave one beside the
+  table created in its place, and what of it is in use can only be told from its own table. Each expiry reads it again.
 - Files outside the table's store (`add_files` can register them) are never listed or deleted. `objects_outside` counts
   them.
 - Counted from when the snapshot was replaced, not from the file's age: a large old file that compaction replaced a
