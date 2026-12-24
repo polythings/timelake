@@ -32,7 +32,8 @@ one file.
   file keeps the data sequence number of the newest file it replaces, so an older write can never win over a newer one
   ([spec 12](0012-late-data-and-dedup.md)). For the same reason, a commit's files in a partition are merged with older
   files all together or not at all, also where a large group is cut into parts (unreleased, #362): a file left beside
-  the merged one would have the same sequence number, and could have the later write of a key.
+  the merged one would have the same sequence number, and could have the later write of a key. Files that stay for that
+  reason are merged with each other: those of one commit have no key in common.
 - **Cold partitions (0.5.0, setting `compact-cold-after`):** once newer data is that far (default 1 hour) past a
   partition's end, inline maintenance rewrites it into one sorted, duplicate-free file when it has more than one file.
   Dedup on read then only touches the current partitions.
