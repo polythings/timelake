@@ -100,13 +100,15 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   it unreadable, or added its rows to the new table, depending on how many versions that had. Writing through such a
   handle is now always an error that says so, and leaves the new table as it is. After `refresh()`, or with a new
   handle, writing works. Writing to a dropped table is a "not found" error and leaves no file behind. If such a writer
-  crashes in the middle of a commit, the new table skips the metadata file it leaves, and deletes it. A metadata file
-  above the newest version that can't be read is an error that names it.
+  crashes in the middle of a commit, the new table skips the metadata file it leaves, or several of them in a row (as
+  0.7.0 can leave), and deletes them. A metadata file above the newest version that can't be read is an error that names
+  it.
 - **A commit whose metadata write was refused or failed, though it had landed,** could be taken for lost if other
   writers committed and expired before the writer looked: its files were deleted, or its rows added twice.
 - The error "commit outcome unknown", its documentation, and that of batch ids say what to do: repeat an append with the
   same batch id. The id is known only as long as the snapshot of the first append is kept, which the documentation left
-  out in places.
+  out in places. Before repeating a rollback, look at the current snapshot: a second rollback takes out what others
+  appended after the first.
 - A process that had a table open and was idle while others committed and expired kept reading its old version. It now
   finds the newest one, as it does a table that was dropped and created again.
 - `create_table` could succeed over an existing table that had lost its version hint, and its version 1 to expiry.

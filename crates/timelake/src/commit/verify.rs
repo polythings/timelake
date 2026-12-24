@@ -1166,6 +1166,102 @@ mod tests {
         assert_eq!(devices(&store).await, rows((200..205).chain(300..301)));
     }
 
+    /// A load that finds a leftover first, and then fails, or takes its time: the next one, or
+    /// another one meanwhile, must not get the leftover.
+    #[tokio::test]
+    async fn a_leftover_found_by_a_load_is_not_kept() {
+        for (known, fails) in [(true, true), (true, false), (false, true), (false, false)] {
+            let case = format!("known: {known}, fails: {fails}");
+            let (store, new) = table_below_a_leftover(5).await;
+            crate::flush().await;
+            let lake = if known { new.lake().clone() } else { reopen(&store) };
+            let mut read = store.hold(Op::Get, "/v7.metadata.json");
+            let (first, ()) = tokio::join!(lake.table("iot.r"), async {
+                read.arrived().await;
+                if known {
+                    // That was the look for a newer version than the known one.
+                    let next = store.hold(Op::Get, "/v7.metadata.json");
+                    std::mem::replace(&mut read, next).release();
+                    read.arrived().await;
+                }
+                if fails {
+                    store.fail(Op::List, "iot/r/metadata");
+                    read.release();
+                    return;
+                }
+                let mut listing = store.hold(Op::List, "iot/r/metadata");
+                read.release();
+                listing.arrived().await;
+                let second = lake.table("iot.r").await.unwrap();
+                assert_eq!(second.id(), new.id(), "{case}");
+                let count = answer(&Session::new(lake.clone()), "SELECT count(*) FROM iot.r").await.unwrap();
+                assert!(count.contains("| 5 "), "{case}: {count}");
+                listing.release();
+            });
+            assert_eq!(first.is_err(), fails, "{case}");
+            store.heal();
+            let found = lake.table("iot.r").await.unwrap();
+            assert_eq!(found.id(), new.id(), "{case}");
+            append(&found, 300).await.unwrap();
+            assert_eq!(devices(&store).await, rows((200..205).chain(300..301)), "{case}");
+        }
+    }
+
+    /// Timelake 0.7.0 and older leave several versions of a dropped table in a row. A process that
+    /// has the table's head, and a writer whose version has expired, still find the newest one.
+    #[tokio::test]
+    async fn several_leftovers_do_not_hide_the_table() {
+        for left in 1..=4 {
+            let (lake, store) = faulty_lake();
+            let dropped = table_with(&lake, opts(), 0..2).await;
+            let (storage, uri) = (lake.storage(), |version| metadata_uri(dropped.location(), version));
+            let other = storage.read(&uri(dropped.version())).await.unwrap();
+            let idle = recreate_with(&store, expiring(1), 1).await;
+            let newest = more(&store, 30).await;
+            assert!(!versions(&store).await.contains(&idle.version()), "expired");
+            for above in 1..=left {
+                storage.write(&uri(newest.version() + above), other.clone()).await.unwrap();
+            }
+            assert_eq!(reopen(&store).table("iot.r").await.unwrap().id(), newest.id(), "{left} in a new process");
+            assert_eq!(newest.refresh().await.unwrap().id(), newest.id(), "{left} in one that knows it");
+            assert_eq!(devices(&store).await.len(), 31, "{left}");
+            let t = append(&idle, 300).await.unwrap();
+            assert_eq!(t.version(), newest.version() + 1, "{left} for a writer behind");
+            assert_eq!(versions(&store).await.last(), Some(&t.version()), "{left} are gone");
+            assert_eq!(devices(&store).await.len(), 32, "{left}");
+        }
+    }
+
+    /// A rollback whose outcome can't be told is the current snapshot, or followed by it, if it
+    /// went through. Repeated then, it takes out what others appended since.
+    #[tokio::test]
+    async fn an_unknown_rollback_can_be_looked_up() {
+        let (lake, store) = faulty_lake();
+        let t = table_with(&lake, opts(), 0..2).await;
+        let target = t.metadata().current_snapshot_id().unwrap();
+        let t = append(&t, 2).await.unwrap();
+        crate::flush().await;
+        // The rollback loads the table with one listing, or none, before it puts its version.
+        let mut put = store.hold(Op::Put, "/v5.metadata.json");
+        let (rolled, ()) = tokio::join!(t.rollback(target), async {
+            put.arrived().await;
+            store.fail(Op::List, "iot/r/metadata");
+            put.release();
+        });
+        let err = rolled.unwrap_err();
+        assert!(matches!(err, Error::CommitUnknown(_)) && err.to_string().contains("current snapshot"), "{err}");
+        store.heal();
+        let found = reopen(&store).table("iot.r").await.unwrap();
+        assert_eq!(found.metadata().current_snapshot_id(), Some(target), "it went through");
+        let after = append(&found, 300).await.unwrap();
+        let snapshot = after.current_snapshot().unwrap();
+        assert_eq!(snapshot.parent_snapshot_id(), Some(target), "and the next append is on top of it");
+        assert_eq!(devices(&store).await, rows((0..2).chain(300..301)));
+        after.rollback(target).await.unwrap();
+        crate::flush().await;
+        assert_eq!(devices(&store).await, rows(0..2), "row 300 is out again");
+    }
+
     /// A version put by a writer that stopped before its check is a commit like any other, or,
     /// with the name of a deleted version, a file nobody reads.
     #[tokio::test]
