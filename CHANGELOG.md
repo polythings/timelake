@@ -10,6 +10,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Added
 
+- `timebench compat` lets this version and the last release append to, maintain, and read the same tables in turns: many
+  kinds of tables, each form of the head, and several orders of who does what. The Python package and the TypeScript
+  client of both versions have to give the answers worked out from the rows. CI runs a part, the release script all.
 - Benchmarks: `timebench reads` sends a stream of small reads (latest values, the last hour, now and then a long range)
   to tables a run left, and reports p50, p90, and p99, requests, and the share served by each tier of the cache.
 - Benchmarks: `timebench writers` measures many writers on one table, closed loop or paced, with batches sent twice, and
@@ -88,7 +91,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   the rollup's `sum` and `count` of the column. With an hourly rollup on the industrial benchmark, 30 days of
   statistics per tag take 55 ms instead of 1.75 s, of time-weighted means 0.15 s instead of 1.5 s.
 - Rollups store `gap_count` and `gap_seconds` (as their state for the threshold) and answer both from it; 30 days of
-  gaps per tag from an hourly rollup: 44 ms instead of 1.34 s.
+  gaps per tag from an hourly rollup: 44 ms instead of 1.34 s. While a table has such a rollup, Timelake 0.7.0 can't
+  maintain it ("a rollup can't store gap_count"). It still appends to the table and queries it correctly, so run
+  maintenance with this version.
 - Setting `window-series-order` (`auto`, `true`, `false`): a window over each series in time order
   (`lead(…) OVER (PARTITION BY <series key> ORDER BY time)`) reads the files merged in series order, so they are
   neither redistributed nor sorted. `auto` does so when the files are in one time partition: IIoT `gaps` 260 → 215 ms,
@@ -223,7 +228,7 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   (`event-time_day`) that manifests can't hold: reading them without the head failed, and the TypeScript client
   couldn't commit at all. New tables name it as Iceberg's Avro encoding does (`event_x2Dtime_day`), and the TypeScript
   client writes any partition name, with the field id the partition spec gives it. Existing tables with such a
-  column need recreating.
+  column need recreating: neither 0.7.0 nor this version can maintain them, or read them once they have no head.
 - On a table with delete files (row-level deletes another engine such as Spark or Trino wrote), the TypeScript
   client's reads skipped them, so deleted rows came back, and its commits wrote their manifests back as data
   manifests. Both are now an error naming the delete file.
@@ -370,6 +375,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - Benchmarks: ingest seconds leave out reading the workload's data from its files (the initial rows and each
   arrival). With `--pace`, the next arrival is read while waiting for its time, and there is no wait after the last
   one.
+- The table head that `TableWriter` writes from JavaScript could be read by nothing, so queries of such a table loaded
+  its metadata file and manifests instead: right answers, with 16 requests instead of 7 for a table with 5 files. Arrow
+  59 writes a wrong length in front of compressed data on WebAssembly. The next append with this version leaves a head
+  that every version can read (#327).
 - Benchmarks: a `--reuse` run starts each database server and records its versions, and skips a query at later
   checkpoints once it timed out, as a full run does.
 - Benchmarks: `timebench report` shows only the costs the run priced; it showed S3 Standard storage prices for
