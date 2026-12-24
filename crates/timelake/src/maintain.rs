@@ -23,6 +23,7 @@ use timelake_format::maintain::{
     CompactionPlan, ExpiredFiles, FirstError, InUse, MAX_FAILED_LISTS, MAX_MERGE_INPUTS, MAX_PLANS, METADATA_READS,
     Missing, PRUNED_AT_ONCE, PlanFile, Pruning, RetentionPlan, RunLists, SnapshotTime, Unplanned,
     compaction_plan as plan, due_lists, expired_snapshots, max_to_sort, replaced_at, retention_plan, split_expired,
+    too_much_to_sort,
 };
 pub use timelake_format::maintain::{MaintainOptions, MaintainReport, MaintainSteps};
 use timelake_format::merge::{Merge, MergeOptions, Step};
@@ -486,11 +487,12 @@ async fn rewrite_partition(
         !order.is_empty() && !contract.in_key_order(e.data_file.sort_order_id(), opened.metadata.metadata())
     };
     let opened: Vec<_> = files.iter().zip(opened.into_iter().flatten()).collect();
-    let bytes = opened.iter().filter(|o| to_sort(o)).map(|(e, _)| e.data_file.file_size_in_bytes()).sum::<u64>();
-    if files.len() > 1 && bytes > max_to_sort(contract) {
+    let sizes = opened.iter().filter(|o| to_sort(o)).map(|(e, _)| e.data_file.file_size_in_bytes());
+    let sizes: Vec<u64> = sizes.collect();
+    if too_much_to_sort(contract, &sizes) {
         return Ok(Rewrite::TooMuchToSort);
     }
-    let _permits = memory.to_sort(bytes).await;
+    let _permits = memory.to_sort(sizes.iter().sum()).await;
     let mut inputs: Vec<_> = opened
         .into_iter()
         .map(|input| {

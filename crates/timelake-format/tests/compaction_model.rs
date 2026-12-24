@@ -91,7 +91,7 @@ impl Table {
         }
         self.commits += 1;
         for (rows, n) in rows.into_iter().zip(1..) {
-            let up_to = [1 << 16, 1 << 20, TARGET / 8, TARGET][self.random.index(4)];
+            let up_to = [1 << 16, 1 << 20, TARGET / 8, TARGET, 3 * TARGET][self.random.index(5)];
             let size = if other_engine || n == files { 1 + self.random.below(up_to) } else { TARGET };
             let (unsorted, unmatched) = (self.random.one_in(20), self.random.one_in(20));
             let file = self.add(size, self.commits, rows);
@@ -109,6 +109,11 @@ impl Table {
     /// Whether a merge would have to sort the file, which nothing else than a sort order by the key can tell.
     fn to_sort(&self, f: &File) -> bool {
         !f.sorted || self.contract.key_sort_orders.is_empty()
+    }
+
+    fn is_too_much_to_sort<'a>(&self, files: impl IntoIterator<Item = &'a File>) -> bool {
+        let sizes: Vec<_> = files.into_iter().filter(|f| self.to_sort(f)).map(|f| f.size).collect();
+        sizes.len() > 1 && sizes.iter().sum::<u64>() > TARGET
     }
 
     /// The groups of files that a run would merge now.
@@ -131,8 +136,8 @@ impl Table {
 
     /// Merges `groups` as both writers do, unless another run was faster: then one of the files is gone.
     fn merge(&mut self, groups: &[Vec<File>]) -> bool {
-        for group in groups.iter().filter(|g| g.len() > 1) {
-            assert!(group.iter().filter(|f| self.to_sort(f)).map(|f| f.size).sum::<u64>() <= TARGET);
+        for group in groups {
+            assert!(!self.is_too_much_to_sort(group), "{group:?}");
         }
         let inputs: Vec<&str> = groups.iter().flatten().map(|f| f.path.as_str()).collect();
         if !inputs.iter().all(|path| self.files.iter().any(|f| f.path == *path)) {
@@ -189,7 +194,10 @@ impl Table {
         for pair in self.files.windows(2) {
             let mut commit = self.files.iter().filter(|f| f.sequence_number == pair[1].sequence_number);
             let cut = pair[0].sequence_number < pair[1].sequence_number && !commit.all(small);
-            let too_much = pair.iter().all(|f| self.to_sort(f)) && pair[0].size + pair[1].size > TARGET;
+            // A file of an older commit can only be merged with all files of the later one.
+            let same = |f: &&File| f.sequence_number == pair[1].sequence_number;
+            let later = self.files.iter().filter(|f| if same(&&pair[0]) { f.path == pair[1].path } else { same(f) });
+            let too_much = self.is_too_much_to_sort(later.chain([&pair[0]]));
             assert!(!small(&pair[0]) || !small(&pair[1]) || cut || too_much, "{pair:?}");
         }
     }

@@ -467,8 +467,8 @@ fn limit(
     let mut split = false;
     let mut out: Vec<MergeGroup> = vec![];
     for g in groups {
-        let parts = merge_parts(contract, files, &g.files);
-        split |= parts.first().is_some_and(|part| part.len() < g.files.len());
+        let parts = merge_parts(contract, files, &g.files, gains);
+        split |= parts.first().is_none_or(|part| part.len() < g.files.len());
         out.extend(
             parts.into_iter().filter(|part| gains(part)).map(|files| MergeGroup { partition: g.partition, files }),
         );
@@ -490,36 +490,52 @@ fn limit(
     CompactionPlan { more_to_compact: !out.is_empty() && (split || stopped), groups: out }
 }
 
-/// `group` (in commit order) in parts of at most [`MAX_MERGE_INPUTS`] files, with at most [`max_to_sort`] bytes to sort,
-/// cut between commits, for the reason that [`leave_cut_commit`] gives. Of a commit that is too much for a merge
-/// (another engine's), one part is merged, with no other files; the next run goes on.
-fn merge_parts(contract: &Contract, files: &[PlanFile<'_>], group: &[usize]) -> Vec<Vec<usize>> {
-    let to_sort = |i: &usize| if files[*i].to_sort { files[*i].size } else { 0 };
-    // A single file always fits.
-    let fits = |held: u64, more: u64| held == 0 || more == 0 || held.saturating_add(more) <= max_to_sort(contract);
-    let balanced = group.len().div_ceil(group.len().div_ceil(MAX_MERGE_INPUTS).max(1));
+/// `group` (in commit order) as it is if one merge takes it: at most [`MAX_MERGE_INPUTS`] files, with at most
+/// [`max_to_sort`] bytes to sort. Else in balanced parts, cut between commits, for the reason that [`leave_cut_commit`]
+/// gives. Of the oldest commit of a part, only the files that gain from a merge are in it. Of a commit that is too much
+/// for one merge (another engine's), one part is merged, with no other files; the next run goes on.
+fn merge_parts(
+    contract: &Contract,
+    files: &[PlanFile<'_>],
+    group: &[usize],
+    gains: impl Fn(&[usize]) -> bool,
+) -> Vec<Vec<usize>> {
+    let sizes =
+        |run: &[usize]| run.iter().map(|&i| &files[i]).filter(|f| f.to_sort).map(|f| f.size).collect::<Vec<_>>();
+    let fits = |run: &[usize]| run.len() <= MAX_MERGE_INPUTS && !too_much_to_sort(contract, &sizes(run));
+    if fits(group) {
+        return vec![group.to_vec()];
+    }
+    let worth_it = |i: &usize| is_small(contract, &files[*i]) || is_unsorted(contract, &files[*i]);
+    let balanced = group.len().div_ceil(group.len().div_ceil(MAX_MERGE_INPUTS));
     let mut parts: Vec<Vec<usize>> = vec![];
-    // The bytes to sort of the last part, unless nothing more may go into it.
-    let mut held = None;
+    // Whether the next commit may go into the last part.
+    let mut open = false;
     for commit in group.chunk_by(|&a, &b| files[a].sequence_number == files[b].sequence_number) {
-        let (mut taken, mut bytes) = (0, 0u64);
-        for more in commit.iter().take(MAX_MERGE_INPUTS).map(to_sort) {
-            if !fits(bytes, more) {
-                break;
+        if let (true, Some(part)) = (open, parts.last_mut()) {
+            let both = [part.as_slice(), commit].concat();
+            if both.len() <= balanced && fits(&both) {
+                *part = both;
+                continue;
             }
-            (taken, bytes) = (taken + 1, bytes.saturating_add(more));
         }
-        let whole = taken == commit.len();
-        match (parts.last_mut(), held) {
-            (Some(part), Some(sum)) if whole && part.len() + taken <= balanced && fits(sum, bytes) => {
-                part.extend(commit);
-                bytes = bytes.saturating_add(sum);
+        let mut runs: Vec<Vec<usize>> = vec![];
+        for i in commit.iter().copied().filter(worth_it) {
+            match runs.last_mut() {
+                Some(run) if fits(&[run.as_slice(), &[i]].concat()) => run.push(i),
+                _ => runs.push(vec![i]),
             }
-            _ => parts.push(commit[..taken].to_vec()),
         }
-        held = whole.then_some(bytes);
+        open = runs.len() == 1;
+        parts.extend(if open { runs.pop() } else { runs.into_iter().find(|run| gains(run)) });
     }
     parts
+}
+
+/// Whether files of `sizes`, those that a merge has to sort first, are too much for one: more than [`max_to_sort`], unless
+/// it's a single file.
+pub fn too_much_to_sort(contract: &Contract, sizes: &[u64]) -> bool {
+    sizes.len() > 1 && sizes.iter().fold(0u64, |sum, size| sum.saturating_add(*size)) > max_to_sort(contract)
 }
 
 /// How many bytes of files a merge takes that it has to sort first, one file excepted: it holds these in memory,
@@ -824,6 +840,34 @@ mod tests {
         let files = [commit(1, &[10]), commit(2, &[60, 30, 60]), commit(3, &[10])].concat();
         assert_eq!(groups(&plan(&files)), [vec![0], vec![1, 2], vec![4]]);
         assert!(plan(&files).more_to_compact);
+        // One file is sorted however large it is, also beside files that are in order.
+        let files = [unsorted(1, 300_000_000), file("e", 1, 5_000_000, 2), file("f", 1, 5_000_000, 3)];
+        assert_eq!(groups(&plan(&files)), [vec![0, 1, 2]]);
+    }
+
+    /// Without a sort order by the key in the metadata, a merge has to sort every file, and none is rewritten for that.
+    /// What is too much for one merge must not keep small files from each other.
+    #[test]
+    fn small_files_beside_large_ones_are_merged_without_a_sort_order() {
+        let c = Contract { key_sort_orders: vec![], ..contract(&[]) };
+        let commit = |n, sizes: &[u64]| {
+            let one = |size: &u64| PlanFile { to_sort: true, sorted: false, ..file("a", 1, size * 1_000_000, n) };
+            sizes.iter().map(one).collect::<Vec<_>>()
+        };
+        for (commits, merged) in [
+            // The first part of a commit has nothing to gain, the second one does.
+            (vec![vec![60, 60, 30]], vec![vec![1, 2]]),
+            // The large file of the older commit stays.
+            (vec![vec![90, 20], vec![15]], vec![vec![1, 2]]),
+            (vec![vec![90], vec![20], vec![15]], vec![vec![1, 2]]),
+            // The small files of two commits aren't merged across one that stays.
+            (vec![vec![20], vec![90], vec![15]], vec![]),
+            (vec![vec![90, 20]], vec![]),
+        ] {
+            let files: Vec<_> = commits.iter().zip(1..).flat_map(|(sizes, n)| commit(n, sizes)).collect();
+            let plan = compaction_plan(&c, &files, &MaintainOptions::default(), 0);
+            assert_eq!((groups(&plan), plan.more_to_compact), (merged.clone(), !merged.is_empty()), "{commits:?}");
+        }
     }
 
     /// Partitions past the retention are left alone, by a full run and by one after an append, also if they are cold.

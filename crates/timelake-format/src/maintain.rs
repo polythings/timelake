@@ -432,7 +432,7 @@ async fn rewrite<H: Host>(
     let c = &table.contract;
     let order = c.write_order();
     let unique = if c.dedup { c.sort_columns().len() } else { 0 };
-    let (mut inputs, mut unmatched, mut to_sort) = (Vec::with_capacity(files.len()), vec![], 0u64);
+    let (mut inputs, mut unmatched, mut to_sort) = (Vec::with_capacity(files.len()), vec![], vec![]);
     let columns = table.columns()?;
     for e in files {
         let footer = input_footer(host, table, e).await?;
@@ -441,13 +441,13 @@ async fn rewrite<H: Host>(
             continue;
         };
         let sorted = order.is_empty() || c.in_key_order(e.file.sort_order_id, metadata.metadata());
-        to_sort = to_sort.saturating_add(if sorted { 0 } else { e.file.file_size });
+        to_sort.extend((!sorted).then_some(e.file.file_size));
         inputs.push(Input::new(e.file.path.clone(), e.file.file_size, metadata, columns, sorted));
     }
     if !unmatched.is_empty() {
         return Ok(Rewrite::Unmatched(unmatched));
     }
-    if files.len() > 1 && to_sort > max_to_sort(c) {
+    if too_much_to_sort(c, &to_sort) {
         return Ok(Rewrite::TooMuchToSort);
     }
     let keys: Vec<&str> = order.iter().map(String::as_str).collect();
