@@ -452,9 +452,9 @@ impl<'a> SnapshotWriter<'a> {
 
     /// Uploads the files of the new snapshot, and makes the metadata of the version that adds it.
     async fn prepare(&self, props: &HashMap<String, String>, data: &Uploads) -> Result<Prepared> {
-        let base_summary = self.base.current_snapshot().map_or_default(|s| s.summary().additional_properties.clone());
+        let base_summary = self.base.summary().await?;
         // Manifests and the last-value index don't depend on each other: prepare them concurrently.
-        let (manifests, index) = futures::join!(self.write_manifests(), self.write_index(&base_summary));
+        let (manifests, index) = futures::join!(self.write_manifests(), self.write_index(base_summary.as_ref()));
         let (manifests, index) = (manifests?, index?);
 
         let list: Vec<ManifestFile> = manifests.new.into_iter().chain(manifests.carried).collect();
@@ -467,7 +467,7 @@ impl<'a> SnapshotWriter<'a> {
         let added = FileTotals::of(added.iter().map(|f| (f.record_count(), f.file_size_in_bytes())));
         let removed =
             FileTotals::of(removed.iter().map(|e| (e.data_file.record_count(), e.data_file.file_size_in_bytes())));
-        let summary = snapshot_summary(props, &base_summary, index.location.as_deref(), added, removed);
+        let summary = snapshot_summary(props, base_summary.as_ref(), index.location.as_deref(), added, removed);
         let metadata = self.base.metadata();
         let snapshot = Snapshot::builder()
             .with_snapshot_id(self.snapshot_id)
@@ -587,7 +587,7 @@ impl<'a> SnapshotWriter<'a> {
     }
 
     /// The last-value index for the new snapshot, as [`Change::index_action`] says.
-    async fn write_index(&self, base_summary: &HashMap<String, String>) -> Result<LastValueIndex> {
+    async fn write_index(&self, base_summary: Option<&HashMap<String, String>>) -> Result<LastValueIndex> {
         let base = self.base;
         let time_column = &base.contract().time_column;
         let unchanged = || LastValueIndex { location: base.last_value_index(), written: None };
@@ -684,7 +684,7 @@ mod tests {
             timelake_format::FormatVersion::new(v.major, v.minor + minor, v.patch + patch).to_string()
         };
         let set_format = |t, v| async move {
-            crate::alter::write_properties(&t, &[(crate::property::FORMAT_VERSION.into(), v)], &[]).await
+            crate::testing::write_properties(&t, &[(crate::property::FORMAT_VERSION.into(), v)], &[]).await
         };
         let t = lake.create_table("iot.patch", &schema(), opts()).await.unwrap();
         let t = set_format(t, newer(1, 0)).await.unwrap();

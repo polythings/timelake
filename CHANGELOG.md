@@ -133,6 +133,11 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   that process returned the same error until `version-check-interval` was over, without asking the store again
   ([#351](https://github.com/polythings/timelake/issues/351)). With the default of a second it hardly showed. Now only
   the query that the look was for has the error, and the next one looks again. The TypeScript client had this too.
+- `latest` could leave out series, without an error, after another program had committed a snapshot without Iceberg's
+  optional `total-records`, or with a wrong 0: the next append took the table for empty, and started a last-value index
+  with only its own rows. Appends now count the rows from the manifest list if the snapshot doesn't say that there are
+  any. They start an index only in a table that is certainly empty, and record the right total again. `timelake upgrade`
+  builds the index of such a table, but can't tell one that an earlier version already began too late (#366).
 - Retention took a series out of the last-value index once its newest row was older than the retention, even while the
   partition with that row stayed, so `latest` and latest-row queries missed a series that a scan found. The index now
   loses exactly the series whose rows are dropped. In an existing table such a series is back with its next row.
@@ -201,6 +206,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   column has gone to another column, their last-value index can lack series or have values in the wrong column, so
   queries find the newest rows in the data files. If it was the name of a key column, their data files can be sorted by
   the wrong column and hold copies of readings, so queries also sort each file and remove the copies. Both take longer.
+  Both also happen after `timelake alter` has set `series-key` or `time-column` back that another program had changed
+  ([#342](https://github.com/polythings/timelake/issues/342)).
   The same goes for a table whose metadata has lost an old schema, whatever changed in it, since the names in it can't
   be checked any more. Some programs remove old schemas when they clean up.
 - **Values in the wrong column after compaction**, if another program had swapped the names of two columns, or dropped a
@@ -225,6 +232,11 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   a column that a file without field ids doesn't tell. After the name of any column has gone to another one, or if the
   metadata has lost an old schema, `latest()` reads the data files, since 0.7.0 and older may have left series out of the
   last-value index or put values into the wrong column.
+- TypeScript client: a query over a data file with its timestamps in milliseconds or nanoseconds, as other programs may
+  write them, next to one in the table's microseconds stopped with "column … is … in one file and … in another"
+  ([#368](https://github.com/polythings/timelake/issues/368)). The times are now in the table's unit, as in SQL: digits
+  that it can't hold are cut off, and a time out of its range is an error. A file that lacks a column no longer stops a
+  query, whatever type the column has in other files.
 - **The TypeScript client returns a column that a file lacks as null**, where the row didn't have it before, for example
   in readings from before the column was added. In a Zod schema of your own, such a column needs `.nullable()`;
   `.optional()` alone refuses the null. `zodSource` writes `.nullable()` already.

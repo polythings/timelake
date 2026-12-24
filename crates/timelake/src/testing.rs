@@ -654,12 +654,21 @@ async fn append_as(
     commit(table, Change::Append { files, latest: None }, HashMap::new(), uploads).await.unwrap().0
 }
 
+/// Commits table properties that nothing checks.
+pub(crate) async fn write_properties(table: &Table, set: &[(String, String)], remove: &[String]) -> Result<Table> {
+    crate::alter::update_properties(table, |_| Ok((set.to_vec(), remove.to_vec()))).await
+}
+
 /// Commits metadata made from that of `table`, its newest version, as another engine does.
 pub(crate) async fn change_metadata(table: &Table, change: impl FnOnce(&mut Value)) {
     let storage = table.lake().storage();
     let uri = |version| metadata_uri(table.location(), version);
     let mut metadata: Value = serde_json::from_slice(&storage.read(&uri(table.version())).await.unwrap()).unwrap();
     change(&mut metadata);
+    // The version before this one, which tells a writer who tried to take its place what became of it.
+    let before = json!({"timestamp-ms": metadata["last-updated-ms"], "metadata-file": uri(table.version())});
+    let log = metadata.as_object_mut().unwrap().entry("metadata-log").or_insert(json!([]));
+    log.as_array_mut().unwrap().push(before);
     storage.write(&uri(table.version() + 1), metadata.to_string().into()).await.unwrap();
 }
 
