@@ -5,6 +5,8 @@ area: Benchmarks
 status: in-progress
 updated: 2026-12-24
 versions: []
+related: [45, 46]
+issues: [64, 81, 90, 94, 132, 137, 138, 139, 147, 148, 149, 150, 151, 152, 153, 300]
 related: [8, 45, 46]
 issues: [64, 81, 90, 94, 132, 137, 138, 139, 140, 147, 148, 149, 150, 151, 152, 153, 300]
 ---
@@ -133,7 +135,7 @@ QuestDB, InfluxDB).
 - **Orders of events around a commit (2026-12-23):** a check from outside rather than a benchmark: `timebench orders` holds a writer back at each of its requests in turn, on an S3 server in memory, while others commit, the process ends, an answer is lost, or the table is dropped and created again, and then counts the rows. An order that isn't in the situation it is about fails. It found that a late write of the head, or an expiry, by a writer of a dropped table makes the new one unreadable ([#277](https://github.com/polythings/timelake/issues/277), [#293](https://github.com/polythings/timelake/issues/293)). Open bugs are listed in the check with their issue; whoever fixes one takes it out. `bench/tests` runs a small set, with tables that expire metadata sooner; all of them run before a release.
 - **Beside the last release (2026-12-24):** `timebench compat` lets this version and the last release, from PyPI and npm, use the same tables in turns ([spec 8](0008-format-versions.md)).
 - **Weekly regression run (decided 2026-10-15):** `bench/profiles/weekly.toml` every Monday (and `iiot.toml`, industrial IoT, every Thursday, so each fits in a day: every system on local disk, then the lake systems on S3, since 2026-10-20) on one fixed instance in us-east-2 (c8gd.2xlarge, local NVMe), started by a GitHub Actions workflow through a role limited to that instance. The instance stops itself when done; an hourly job commits finished runs, so a run may take longer than a GitHub job. When AWS has no capacity for the instance, the start asks again every 15 minutes for up to 5 hours. Same workloads, scales and pinned competitor versions each week, so changes in the history come from Timelake. No benchmark runs in CI.
-- **Spike: a CI gate on request and byte counts.** Those counts don't depend on the machine, so they could catch regressions (an extra metadata read, a lost pruning step) on every push. **Measured (2026-10-15, `spikes/request-counts`):** across three identical runs, query request counts were exact or within one or two requests, bytes within 0.5%, and Timelake's ingest within 0.1%. A gate, Timelake only at `small` scale (3–4 minutes), could require exact counts after maintenance (identical in every run) and allow 5% and 3 requests elsewhere. Not built yet: weekly runs only, for now.
+- **A gate on request and byte counts in CI (2026-12-23):** those counts don't depend on the machine, so they catch an extra metadata read or a lost pruning step on every push. The job streams 12 million IIoT rows (`iiot tiny`: 500 tags, 2 days, enough for every query to find rows) into Timelake on a local S3 server, runs the queries at every checkpoint, and `timebench gate` compares the counts with `bench/baselines/`: exact for the requests of queries, and 2%, 3 requests, or 4 KB elsewhere. In four CI runs of one commit, all 44 request counts of queries were equal, and ingest's requests differed by 0.3%. A change that moves a count updates the baseline. Measured first with `spikes/request-counts` (2026-10-15): across three runs, query request counts were exact or within one or two requests, bytes within 0.5%, and Timelake's ingest within 0.1%.
 
 ### Phase 0 baseline (2026-10-11)
 Full results: [`bench/results/BASELINE.md`](../bench/results/BASELINE.md).
@@ -196,7 +198,6 @@ We run the public benchmarks that fit a time-series lake, so results compare wit
 - [#137](https://github.com/polythings/timelake/issues/137) Bench: the public benchmarks still to run
 - [#138](https://github.com/polythings/timelake/issues/138) Bench: Iceberg written the way an expert team would
 - [#139](https://github.com/polythings/timelake/issues/139) Bench: one published run per popular object store, and a compatibility matrix in CI
-- [#140](https://github.com/polythings/timelake/issues/140) CI: a gate on request and byte counts
 - [#147](https://github.com/polythings/timelake/issues/147) timebench: run every system default and tuned
 - [#148](https://github.com/polythings/timelake/issues/148) Site: a Default / Tuned switch on benchmark sections
 - [#149](https://github.com/polythings/timelake/issues/149) Bench: default and tuned lake systems (Timelake, Iceberg, S3 Tables, Lance, Parquet)
@@ -222,3 +223,4 @@ We run the public benchmarks that fit a time-series lake, so results compare wit
 - 2026-12-23: a stream of small reads with latency percentiles and shares per cache tier (`timebench reads`, #81).
 - 2026-12-23: every order of events around a commit (`timebench orders`).
 - 2026-12-24: this version and the last release on the same tables (`timebench compat`, #25).
+- 2026-12-23: request and byte counts compared with a baseline in CI (`timebench gate`, #140).

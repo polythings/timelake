@@ -102,6 +102,49 @@ jobs:
       - name: This version and the last release on the same tables
         run: uv run --no-sync timebench compat --quick
 
+  requests:
+    # Times mean nothing on a shared runner; how many requests and bytes the engine needs doesn't depend on it.
+    name: Request and byte counts
+    runs-on: ubuntu-latest
+    services:
+      rustfs: # an S3-compatible server on localhost
+        image: rustfs/rustfs:1.1.0@sha256:2b7ab5b97481d4670de29826b09999ec809ad94e1825cec39642023477742620
+        ports: ["59000:9000"]
+        env:
+          RUSTFS_ACCESS_KEY: benchkey
+          RUSTFS_SECRET_KEY: benchsecret123
+    env:
+      BENCH_TIMELAKE_CLI: target/debug/timelake
+      CARGO_PROFILE_DEV_OPT_LEVEL: 1 # unoptimized, the run takes several times as long
+      MATURIN_PEP517_ARGS: --profile dev # the Python package from the same build
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: bench/tools/s3proxy/go.mod
+      - run: rustup toolchain install   # from rust-toolchain.toml
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-on-failure: true # a count that differs isn't a reason to compile everything again
+      - run: cargo build -p timelake-cli
+      - run: uv sync --locked
+      - name: The counting proxy
+        run: |
+          (cd bench/tools/s3proxy && go build -o "$RUNNER_TEMP/s3proxy" .)
+          "$RUNNER_TEMP/s3proxy" -listen :59100 -listen-uncounted :59102 -admin :59101 -upstream localhost:59000 &
+          AWS_ACCESS_KEY_ID=benchkey AWS_SECRET_ACCESS_KEY=benchsecret123 AWS_DEFAULT_REGION=us-east-1 \
+            aws s3api create-bucket --endpoint-url http://localhost:59000 --bucket bench
+      - run: uv run --no-sync timebench run iiot --scale tiny --target s3 --systems timelake --readers timelake --runs 1
+      - run: uv run --no-sync timebench gate latest
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: request-counts
+          path: bench/results/runs/*-iiot-tiny-s3.jsonl
+
   web:
     name: TypeScript (website and client)
     runs-on: ubuntu-latest
