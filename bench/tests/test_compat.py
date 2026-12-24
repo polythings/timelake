@@ -251,7 +251,6 @@ SHOWN = {
     290: ("no-total", "arrow", "changed-refreshed", shown("main", "changed, check latest", None, ONE)),
     366: ("no-total", "arrow", "changed", shown("release", "changed, check latest", None, ONE)),
     369: ("renamed", "arrow", "changed-held", compat.Problem("main", "changed, check rows", MISSING)),
-    370: ("history-day", "arrow", "kept-late", shown("main", "check days", OTHER, ONE)),
     374: ("deleted-day", "arrow", "changed-maintained", shown("main", "changed, check days", OTHER, None)),
     372: ("numbers", "arrow", "cached", compat.Problem("main's client", "check rows", NO_KEYS)),
 }

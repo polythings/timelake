@@ -775,10 +775,6 @@ def never(_got: list[Row], _want: list[Row]) -> bool:
 
 CLIENT = "check (rows|latest)"
 """What the TypeScript client is asked."""
-DROPPED = "(check (days|lowest|rollup)|rollup files)"
-"""Where rows of a day show that the table no longer has."""
-RETAINED = "kept-(late|longer|removed)"
-"""The orders in which that day comes back, with a reading, before this version has maintained the table."""
 OUTDATED = r"RuntimeError: (Schema error: No field named|Error during planning: .* changed while the query was planned)"
 """What a process says that has planned a query with an older version of the table."""
 
@@ -849,7 +845,6 @@ KNOWN = (
     Known(282, "late readings replace buckets", "release", "history", "", anything, release=(0, 7, 0)),
     Known(369, "a running process misses new names", "main$", "", "changed", never, says=OUTDATED),
     Known(372, "a map's keys as JSON", ".*client", "numbers", CLIENT, never, says=".*Only UTF8 keys"),
-    Known(370, "a late reading for a dropped day", "main$", "history", DROPPED, anything, orders=RETAINED),
 )
 """What is known to go wrong.
 
