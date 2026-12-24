@@ -38,10 +38,12 @@ few buckets" stop scanning the whole table.
   query left them out if they were in an older partition.
 - **More partitions at once** (2026-12-24, #421): if a condition holds for few rows, each partition was read only after
   the one before, a round trip or more each. Now one more partition is read at a time than have been read to the end: 1,
-  2, 4, 8, and so on. That's at most as many scans as a full scan runs in parallel, and at most about twice as many
-  partitions as needed. If the ones read so far had a part of the k rows, no more are read than are needed if the next
+  2, 4, 8, and so on. All of them together are at most as many streams as a full scan has, and at most about twice as
+  many partitions as needed. If the ones read so far had a part of the k rows, no more are read than are needed if the next
   ones hold as much. A partition that turns out not to be needed is given up while it is read. Partitions that the
-  filters rule out by their files' bounds don't count.
+  filters rule out by their files' bounds don't count. DataFusion doesn't split the batches of a small partition's scan
+  into more streams any more (it did for each partition, and they came together again right away), since one partition
+  then took up all streams.
 
 ## Open questions and issues
 

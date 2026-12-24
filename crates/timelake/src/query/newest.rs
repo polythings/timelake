@@ -511,8 +511,8 @@ mod tests {
     use arrow::datatypes::{Field, Schema};
 
     use crate::testing::{
-        FaultyStore, T0, answer, append_mistagged, append_unsorted, batch, faulty_lake, no_maintenance, opts, reopen,
-        schema,
+        FaultyStore, T0, answer, append_mistagged, append_unsorted, batch, change_fields, faulty_lake, no_maintenance,
+        opts, reopen, schema,
     };
     use crate::{Session, Table, property};
 
@@ -750,7 +750,8 @@ mod tests {
         }
     }
 
-    /// Rows without a time come first in a descending sort, wherever they are: another program can write them.
+    /// Rows without a time come first in a descending sort, wherever they are. Another program can write them, also into a
+    /// file with other rows, whose bounds don't tell.
     #[tokio::test]
     async fn rows_without_a_time_come_first() {
         let fields = schema().fields().iter().map(|f| f.as_ref().clone().with_nullable(true)).collect::<Vec<Field>>();
@@ -765,7 +766,10 @@ mod tests {
             RecordBatch::try_new(Arc::clone(&nullable), columns).unwrap()
         };
         let (lake, _store) = faulty_lake();
-        let mut table = lake.create_table("iot.r", &nullable, opts()).await.unwrap();
+        let table = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+        // The other program makes the column optional first.
+        change_fields(&table, |fields| fields[0]["required"] = serde_json::json!(false)).await;
+        let mut table = lake.table("iot.r").await.unwrap();
         let day = |n: i64| i32::try_from(T0 / DAY + n).unwrap();
         for n in 0..4 {
             let first = (n != 1).then_some(T0 + n * DAY);

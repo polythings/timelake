@@ -719,9 +719,13 @@ pub(super) fn time_bounds(table: &Table, f: &LiveEntry) -> (i64, i64) {
     (lo.unwrap_or(i64::MIN), hi.unwrap_or(i64::MAX))
 }
 
-/// Whether rows of the file may have no time: its manifest entry doesn't say that none is null.
+/// Whether rows of the file may have no time: the table allows it, and the file's manifest entry doesn't say that none is
+/// null.
 fn may_lack_times(table: &Table, f: &LiveEntry) -> bool {
-    table.time_field_id().is_some_and(|id| f.data_file.null_value_counts().get(&id) != Some(&0))
+    let schema = table.schema();
+    let time = table.contract().time_column.as_ref().and_then(|time| schema.field_with_name(time).ok());
+    time.is_some_and(Field::is_nullable)
+        && table.time_field_id().is_some_and(|id| f.data_file.null_value_counts().get(&id) != Some(&0))
 }
 
 /// What [`Scan::select_files`] picks: the files to scan as they are, the groups of files to

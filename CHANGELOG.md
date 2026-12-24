@@ -123,7 +123,12 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 ### Fixed
 
 - `ORDER BY time DESC LIMIT k` left out rows without a time, which come first in that order, if another program had written
-  them to an older partition than the k newest rows are in.
+  them into a file with other rows, and the k newest rows were in a newer partition.
+- On object storage, as many partitions as the machine has cores (`datafusion.execution.target_partitions`) counted as not
+  set, and a query used 4 times as many, or 32. The same for the smallest scan that is split into byte ranges, if it was
+  set to DataFusion's default. A number that the caller gives now counts, whatever it is. In Rust, a `SessionConfig` that
+  doesn't come from `Session::config()` keeps DataFusion's defaults
+  ([#429](https://github.com/polythings/timelake/issues/429)).
 - On the local disk, the head of an older version could replace that of a newer one if a process committed twice in a
   short time. No answer was wrong, but each load of the table read the manifests until the next commit. On object stores,
   that could happen if more than five writers wrote their heads at the same time.
