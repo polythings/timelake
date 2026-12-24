@@ -19,6 +19,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   Until a release, all builds have one version.
 - Benchmarks: `timebench reads` sends a stream of small reads (latest values, the last hour, now and then a long range)
   to tables a run left, and reports p50, p90, and p99, requests, and the share served by each tier of the cache.
+- Limits for queries, as session settings, all off by default: `memory-limit` with `spill-to-disk` (a query that needs
+  more memory uses temporary files, or fails with an error instead of taking the process down), `query-timeout`, and
+  `max-time-buckets` (a query for more time buckets fails before it reads data). `Error::LimitExceeded` in Rust.
 - Benchmarks: `timebench writers` measures many writers on one table, closed loop or paced, with batches sent twice, and
   compares every row with what was sent. One case lets a writer wait while another commits 150 times.
 - Storage option `timelake_request_rate`: when the store throttles (429 or 503), all requests of the lake slow down, and
@@ -46,9 +49,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   appended. The industrial workload can let a share of its rows arrive late (`--param late=20:6`).
 - `timelake-ingest`, a Rust library for programs that receive records ([docs](https://timelake.dev/docs/ingestion)): a
   pipeline from one YAML file takes JSON, newline-delimited JSON or Arrow batches, changes them with SQL if asked to,
-  and commits them by age, size or row count. Batches sent again with the same id are written once while the table's
-  history has their commit; records that can't be read or don't fit go to a dead-letter table as they were sent, with
-  the reason; a full pipeline refuses new batches at once. In the repository, not on crates.io yet.
+  and commits them by age, size or row count. Batches sent again to an input with the same id are written once while
+  the table's history has their commit; records that can't be read or don't fit go to a dead-letter table as they were
+  sent, with the reason; a full pipeline refuses new batches at once, and a batch can take only so much memory. In the
+  repository, not on crates.io yet.
 - `timelake::parse_schema` reads a schema written as `name:type,…`, as `timelake create --schema` takes it. A column
   given twice is an error that names it.
 - The website has a light theme. It follows the system's setting, and a button in the header switches between light and
@@ -160,6 +164,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   held the table, and the table held the lake. A process that opened a lake for each query or each event grew by the
   data each one had read, and kept 2 to 6 connections open for each. Dropping the lake and its tables now frees both. A
   table still works after the lake it came from is dropped.
+- With `head-format=json`, a series whose latest value was NaN or infinity got null for it in queries for the latest rows,
+  and the next append by another process wrote the null into the last-value index (#306). Such an index now stays out of
+  a JSON head, and one in a head of 0.7.0 or older isn't used if it has nulls in a float column. An index that already has
+  the null gets the right value with the series' next reading. Data files and other queries weren't affected.
 - Queries failed with "not found" if the warehouse's path had a space, a letter such as `ü`, or a character such as `~`,
   `%`, `#`, or `[` in it, as iCloud's folder `com~apple~CloudDocs` has (#322). Writing, `latest()`, and compaction worked.
 - The WebAssembly module in the TypeScript package contained folder names of the machine it was built on, as the places

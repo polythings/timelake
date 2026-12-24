@@ -702,6 +702,8 @@ def never(_got: list[Row], _want: list[Row]) -> bool:
     return False
 
 
+CLIENT = "check (rows|latest)"
+"""What the TypeScript client is asked."""
 DROPPED = "(check (days|lowest|rollup)|rollup files)"
 """Where rows of a day show that the table no longer has."""
 RETAINED = "kept-(late|longer|removed)"
@@ -746,15 +748,8 @@ class Known:
 
 
 KNOWN = (
-    Known(
-        303,
-        "the client has no nested columns",
-        ".*client",
-        "nested|fields|numbers",
-        "check (rows|latest)",
-        nested_left_out,
-    ),
-    Known(306, "a JSON head has no NaN", "(main|release)$", "nan|nested", "check latest", nan_is_null, heads="json"),
+    Known(303, "no nested columns", "release's", "nested|fields|numbers", CLIENT, nested_left_out, release=(0, 7, 0)),
+    Known(306, "no NaN in JSON", "release$", "nan|nested", "check latest", nan_is_null, "json", release=(0, 7, 0)),
     Known(284, "queries lose NaN", "release$", "nan|nested", "check high values", nan_rows_lost, release=(0, 7, 0)),
     Known(291, "columns go by name", "release", "", "(changed|altered)", anything, says=".", release=(0, 7, 0)),
     Known(282, "late readings replace buckets", "release", "history", "", anything, release=(0, 7, 0)),
@@ -763,7 +758,7 @@ KNOWN = (
     Known(366, "a missing total counts as 0", "main", "no-total", "changed, check latest", fewer),
     Known(369, "a running process misses new names", "main$", "", "changed", never, says=OUTDATED),
     Known(371, "a cast goes by position", "main$", "fields", "changed, check", anything),
-    Known(372, "a map's keys as JSON", ".*client", "numbers", "check (rows|latest)", never, says=".*Only UTF8 keys"),
+    Known(372, "a map's keys as JSON", ".*client", "numbers", CLIENT, never, says=".*Only UTF8 keys"),
     Known(370, "a late reading for a dropped day", "main$", "history", DROPPED, anything, orders=RETAINED),
 )
 """A fix gives its entry the last release that has the bug: until then, a full run fails if nothing shows it."""

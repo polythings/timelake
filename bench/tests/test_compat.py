@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+from dataclasses import replace
 from itertools import combinations
 from typing import TYPE_CHECKING, Any
 
@@ -13,6 +14,9 @@ from timebench import compat, compat_changes, compat_retention
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
+
+MISSING = "RuntimeError: Schema error: No field named level."
+NO_KEYS = "Error: Arrow: Json error: Only UTF8 keys supported by JSON MapArray Writer: got Int32"
 
 
 @pytest.fixture(scope="module")
@@ -195,16 +199,18 @@ def has_nan(row: compat.Row) -> bool:
 @pytest.mark.parametrize(
     ("where", "change", "issue"),
     [
-        ("main's client: nested, arrow: check rows", without("point", "samples"), 303),
-        ("main's client: nested, arrow: check rows", without("point"), 0),
-        ("main's client: nested, arrow: check rows", without("point", "samples", "temp"), 0),
-        ("main's client: nested, arrow: check rows", lambda r: r | {"samples": [7.0]}, 0),
-        ("main's client: nested, arrow: check rows", lambda _: None, 0),
+        ("release's client: nested, arrow: check rows", without("point", "samples"), 303),
+        ("release's client: nested, arrow: check rows", without("point"), 0),
+        ("release's client: nested, arrow: check rows", without("point", "samples", "temp"), 0),
+        ("release's client: nested, arrow: check rows", lambda r: r | {"samples": [7.0]}, 0),
+        ("release's client: nested, arrow: check rows", lambda _: None, 0),
+        ("main's client: nested, arrow: check rows", without("point", "samples"), 0),
         ("main: nested, arrow: check rows", without("point", "samples"), 0),
-        ("main: nan, json: check latest", compat.without_nan, 306),
-        ("main: nan, arrow: check latest", compat.without_nan, 0),
-        ("main: nan, json: check latest", lambda r: r | {"temp": None}, 0),
-        ("main: nan, json: check rows", compat.without_nan, 0),
+        ("release: nan, json: check latest", compat.without_nan, 306),
+        ("release: nan, arrow: check latest", compat.without_nan, 0),
+        ("release: nan, json: check latest", lambda r: r | {"temp": None}, 0),
+        ("release: nan, json: check rows", compat.without_nan, 0),
+        ("main: nan, json: check latest", compat.without_nan, 0),
         ("release: nan, arrow: check high values", lambda r: None if has_nan(r) else r, 284),
         ("release: nan, arrow: check high values", lambda r: r if has_nan(r) else None, 0),
         ("release: nan, arrow: check high values", lambda _: None, 0),
@@ -224,12 +230,40 @@ def test_a_known_issue_explains_only_what_follows_from_it(
     assert [p.issue for p in case.result.problems] == [issue]
 
 
-def test_a_fixed_issue_explains_nothing_in_later_versions() -> None:
-    known = next(k for k in compat.KNOWN if k.release)
-    problem = compat.Problem("release", known.steps, "", answers=([], [{"temp": math.nan}]))
-    after = (*known.release[:-1], known.release[-1] + 1)
-    explained = [known.explains(compat.Result("nan", "arrow", "cached"), problem, v) for v in (known.release, after)]
-    assert explained == [True, False]
+def shown(who: str, step: str, got: compat.Row | None, want: compat.Row | None) -> compat.Problem:
+    """A problem with an answer: one row or none, in place of one or none."""
+    return compat.Problem(who, step, "", answers=([got] if got else [], [want] if want else []))
+
+
+NAN, POINT = {"temp": math.nan}, {"device": "d1", "point": {"x": 1.0}}
+ONE, OTHER = {"n": 1}, {"n": 2}
+SHOWN = {
+    303: ("nested", "arrow", "cached", shown("release's client", "check rows", {"device": "d1"}, POINT)),
+    306: ("nan", "json", "cached", shown("release", "check latest", {"temp": None}, NAN)),
+    284: ("nan", "arrow", "cached", shown("release", "check high values", None, NAN)),
+    291: ("swapped", "arrow", "changed", shown("release", "changed, check rows", ONE, OTHER)),
+    282: ("history-day", "arrow", "kept", shown("release", "rollup files after maintain", ONE, OTHER)),
+    292: ("swapped-rollup", "arrow", "changed", shown("main", "changed, check rollup table", ONE, OTHER)),
+    342: ("rekeyed", "arrow", "changed-back", shown("main", "changed back, check count", OTHER, ONE)),
+    366: ("no-total", "arrow", "changed", shown("main", "changed, check latest", None, ONE)),
+    369: ("renamed", "arrow", "changed-held", compat.Problem("main", "changed, check rows", MISSING)),
+    370: ("history-day", "arrow", "kept-late", shown("main", "check days", OTHER, ONE)),
+    371: ("fields", "arrow", "changed", shown("main", "changed, check rows", OTHER, ONE)),
+    372: ("numbers", "arrow", "cached", compat.Problem("main's client", "check rows", NO_KEYS)),
+}
+"""How each known issue shows: the table, its head, and the order, and who does what wrong."""
+
+
+@pytest.mark.parametrize("known", compat.KNOWN, ids=lambda known: known.issue)
+def test_a_fixed_issue_explains_nothing_in_later_versions(known: compat.Known) -> None:
+    kind, head, order, problem = SHOWN[known.issue]
+    result = compat.Result(kind, head, order)
+    release = known.release or (0, 7, 0)
+    after = (*release[:-1], release[-1] + 1)
+    assert next(k for k in compat.KNOWN if k.explains(result, problem, release)) is known
+    assert known.explains(result, problem, after) == (not known.release)
+    in_main = replace(problem, who=problem.who.replace("release", "main"))
+    assert known.explains(result, in_main, release) == (not known.release)
 
 
 def test_an_error_is_only_known_by_what_it_says(cases: compat.Cases) -> None:
@@ -242,8 +276,8 @@ def test_an_error_is_only_known_by_what_it_says(cases: compat.Cases) -> None:
             for step in ("check rows", "check latest", "check high values"):
                 case.compare(who, step, {"error": "no", "ok": []}, case.kind.rows(0))
         assert not [p for p in case.result.problems if p.issue]
-    numbers.compare("main's client", "check rows", {"error": "Json error: Only UTF8 keys supported"}, [])
-    changed.compare("main", "check rows", {"error": "RuntimeError: Schema error: No field named level."}, [])
+    numbers.compare("main's client", "check rows", {"error": NO_KEYS}, [])
+    changed.compare("main", "check rows", {"error": MISSING}, [])
     assert [case.result.problems[-1].issue for case in (numbers, changed)] == [372, 369]
 
 
