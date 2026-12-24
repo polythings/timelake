@@ -558,6 +558,29 @@ impl Lake {
         self.load_for_query(name).await
     }
 
+    /// Whether one of `tables` has a newer version than this, which a query is planned with that began at `started`. The
+    /// next lookup then finds it. Asks the store, whatever `version-check-interval` says, unless the query already has.
+    pub(crate) async fn any_newer(&self, tables: &[Table], started: Instant) -> Result<bool> {
+        Ok(futures::future::try_join_all(tables.iter().map(|table| self.has_changed(table, started)))
+            .await?
+            .contains(&true))
+    }
+
+    async fn has_changed(&self, planned: &Table, started: Instant) -> Result<bool> {
+        let name = planned.name();
+        let known = match self.known(name) {
+            Some((_, known)) if known.version() != planned.version() || !known.same_table(planned) => return Ok(true),
+            Some((at, known)) if at >= started => known,
+            _ => self.reuse(Self::with_freshness_check(planned.clone())),
+        };
+        if matches!(known.is_stale().await, Ok(false)) {
+            return Ok(false);
+        }
+        // There is a newer one, or the check failed: this makes its own.
+        let current = self.load(name).await?;
+        Ok(current.version() != planned.version() || !current.same_table(planned))
+    }
+
     /// The newest version of `name` this process has loaded or committed, and when.
     pub(crate) fn known(&self, name: &TableName) -> Option<(Instant, Table)> {
         let (at, version) = self.caches().tables.get(name)?;

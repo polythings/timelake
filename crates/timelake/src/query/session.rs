@@ -154,34 +154,47 @@ impl Session {
     }
 
     async fn plan_sql(&self, statement: datafusion::sql::parser::Statement) -> Result<DataFrame> {
-        let state = self.ctx.state();
-        // DataFusion resolves tables one after another; on object storage each costs several
-        // round trips (version hint, metadata, manifest list, manifests). Load every table the
-        // query references concurrently first, so planning finds them all in cache.
-        if let Ok(references) = state.resolve_table_references(&statement) {
-            // DataFusion lists namespaces and tables synchronously; list them up front instead.
-            let create = matches!(statement, datafusion::sql::parser::Statement::CreateExternalTable(_));
-            if create || references.iter().any(|r| r.schema() == Some(INFORMATION_SCHEMA)) {
-                self.catalog.refresh_listing().await?;
+        let started = Instant::now();
+        let tables = self.load_tables(&statement).await?;
+        let plan = match self.ctx.state().statement_to_plan(statement.clone()).await {
+            // It can name a column that a table only has in a newer version. No scan is there to look for one.
+            Err(_) if self.lake.any_newer(&tables, started).await? => {
+                self.load_tables(&statement).await?;
+                self.ctx.state().statement_to_plan(statement).await?
             }
-            let default_namespace = &state.config().options().catalog.default_schema;
-            let names: Vec<TableName> = references
-                .iter()
-                .filter(|r| r.catalog().is_none_or(|c| c == CATALOG))
-                .filter_map(|r| TableName::new(r.schema().unwrap_or(default_namespace), r.table()).ok())
-                .collect();
-            let interval = self.version_check_interval();
-            self.catalog.set_interval(interval);
-            futures::future::join_all(names.iter().map(|n| self.prefetch(n, interval))).await;
-            // Finding a table's rollups takes another round trip.
-            if statement::aggregates(&statement, state.aggregate_functions()) {
-                let options = state.config().options();
-                let routes = names.iter().map(|n| prepare(&self.lake, n, options, &self.routes, None));
-                futures::future::join_all(routes).await;
-            }
-        }
-        let plan = state.statement_to_plan(statement).await?;
+            plan => plan?,
+        };
         Ok(self.ctx.execute_logical_plan(plan).await?)
+    }
+
+    /// Loads what planning `statement` needs into the lake's caches, and returns the tables it reads.
+    ///
+    /// DataFusion resolves tables one after another; on object storage each costs several round trips (version hint,
+    /// metadata, manifest list, manifests). This loads them all at once.
+    async fn load_tables(&self, statement: &datafusion::sql::parser::Statement) -> Result<Vec<Table>> {
+        let state = self.ctx.state();
+        let Ok(references) = state.resolve_table_references(statement) else { return Ok(vec![]) };
+        // DataFusion lists namespaces and tables synchronously; list them up front instead.
+        let create = matches!(statement, datafusion::sql::parser::Statement::CreateExternalTable(_));
+        if create || references.iter().any(|r| r.schema() == Some(INFORMATION_SCHEMA)) {
+            self.catalog.refresh_listing().await?;
+        }
+        let default_namespace = &state.config().options().catalog.default_schema;
+        let names: Vec<TableName> = references
+            .iter()
+            .filter(|r| r.catalog().is_none_or(|c| c == CATALOG))
+            .filter_map(|r| TableName::new(r.schema().unwrap_or(default_namespace), r.table()).ok())
+            .collect();
+        let interval = self.version_check_interval();
+        self.catalog.set_interval(interval);
+        let tables = futures::future::join_all(names.iter().map(|n| self.prefetch(n, interval))).await;
+        // Finding a table's rollups takes another round trip.
+        if statement::aggregates(statement, state.aggregate_functions()) {
+            let options = state.config().options();
+            let routes = names.iter().map(|n| prepare(&self.lake, n, options, &self.routes, None));
+            futures::future::join_all(routes).await;
+        }
+        Ok(tables.into_iter().flatten().collect())
     }
 
     /// `CREATE`, `DROP` or `REFRESH MATERIALIZED ROLLUP`: one row with the rollup, the rows
@@ -267,8 +280,8 @@ impl Session {
     /// Loads a table's metadata, file list and last-value index into the lake's caches: the
     /// query's first lookup of the table, so it decides whether to check for a newer version.
     /// Errors are left for planning to report.
-    async fn prefetch(&self, name: &TableName, interval: Option<Duration>) {
-        let Ok(table) = self.lake.table_recent(name, interval, Duration::ZERO).await else { return };
+    async fn prefetch(&self, name: &TableName, interval: Option<Duration>) -> Option<Table> {
+        let table = self.lake.table_recent(name, interval, Duration::ZERO).await.ok()?;
         let index = table.index_by_series();
         let read_index = async {
             if let Some(uri) = index {
@@ -276,6 +289,7 @@ impl Session {
             }
         };
         let (_, ()) = tokio::join!(table.files(), read_index);
+        Some(table)
     }
 
     /// The newest row of every series (from the last-value index when available).

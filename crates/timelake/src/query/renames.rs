@@ -24,8 +24,8 @@ use crate::footer::FileColumns;
 use crate::head;
 use crate::table::column_history;
 use crate::testing::{
-    FaultyStore, T0, append_mistagged, append_rewritten, change_fields, change_metadata, faulty_lake, no_maintenance,
-    opts, reopen,
+    FaultyStore, T0, answer, append_mistagged, append_rewritten, batch, change_fields, change_metadata, faulty_lake,
+    no_maintenance, opts, reopen, schema,
 };
 use crate::write::file_partition;
 use crate::{Lake, MaintainOptions, Session, Table, UpgradeOptions, property};
@@ -127,6 +127,77 @@ fn queries(columns: &[&Field], keys: &str) -> Vec<String> {
         queries.push(format!("SELECT min({c}), max({c}), count({c}), count(DISTINCT {c}) FROM $t"));
     }
     queries
+}
+
+/// A process that has read a table finds what another program did to its columns in its next query, whatever columns the
+/// query names, and never takes one column for another.
+#[tokio::test]
+async fn a_running_process_finds_changed_columns() {
+    fn add(fields: &mut Vec<Value>, at: usize) {
+        fields.insert(at, json!({"id": 9, "name": "added", "required": false, "type": "double"}));
+    }
+    let rename: Change = |f| f[3]["name"] = json!("lower");
+    let count = 3 * i64::from(ROWS.0); // Without the day that is there twice.
+    // What the other program does, a query, and the number it returns, if it can.
+    let cases: [(&str, Change, &str, Option<i64>); 10] = [
+        ("renamed", rename, "SELECT count(lower) FROM iot.r", Some(count)),
+        ("renamed", rename, "SELECT count(low) FROM iot.r", None),
+        ("renamed", rename, "SELECT count(*) FROM iot.r", Some(count)),
+        ("renamed", rename, "SELECT count(high) FROM iot.r WHERE slot >= 0", Some(count)),
+        ("renamed", rename, "SELECT count(b.lower) FROM iot.other a JOIN iot.r b USING (time, device)", Some(1)),
+        ("added", |f| add(f, 6), "SELECT count(*) - count(added) FROM iot.r", Some(count)),
+        ("added first", |f| add(f, 0), "SELECT count(high) FROM iot.r WHERE slot >= 0", Some(count)),
+        ("dropped", |f| drop(f.remove(3)), "SELECT count(low) FROM iot.r", None),
+        ("dropped", |f| drop(f.remove(3)), "SELECT count(high) FROM iot.r WHERE slot >= 0", Some(count)),
+        ("swapped", |f| swap(f, 3, 4), "SELECT count(low) FROM iot.r WHERE low < 1000", None),
+    ];
+    for (what, change, query, expected) in cases {
+        for interval in ["0s", "1h"] {
+            let what = format!("{what}, version-check-interval {interval}: {query}");
+            let (lake, store, table) = table(None).await;
+            let other = lake.create_table("iot.other", &schema(), opts()).await.unwrap();
+            other.append(&[batch(&[(T0, 0, 1.0)])], no_maintenance()).await.unwrap();
+            crate::flush().await;
+            let running = Session::new(reopen(&store));
+            running.sql(&format!("SET timelake.version_check_interval = '{interval}'")).await.unwrap();
+            for name in ["iot.r", "iot.other"] {
+                answer(&running, &format!("SELECT * FROM {name}")).await.unwrap();
+            }
+            change_fields(&table, change).await;
+            let answer = async || {
+                let rows = running.sql(query).await?.collect().await?;
+                crate::Result::Ok(rows[0].column(0).as_primitive::<Int64Type>().value(0))
+            };
+            // Until the interval is over, the version that the process knows may answer.
+            let as_before = interval == "1h" && !query.contains("lower") && !query.contains("added");
+            match answer().await {
+                Ok(_) if as_before => {}
+                Ok(value) => assert_eq!(Some(value), expected, "{what}"),
+                Err(e) => assert_eq!(expected, None, "{what}: {e}"),
+            }
+        }
+    }
+}
+
+/// A query with a name that no version has asks once for a newer version, and doesn't load the table again.
+#[tokio::test]
+async fn a_wrong_name_costs_one_check() {
+    let (_lake, store, _table) = table(None).await;
+    let running = Session::new(reopen(&store));
+    let requests = async |interval: &str, query: &str| {
+        running.sql(&format!("SET timelake.version_check_interval = '{interval}'")).await.unwrap();
+        store.cut(None);
+        let answered = answer(&running, query).await.is_ok();
+        (answered, store.requests())
+    };
+    let (right, wrong) = ("SELECT max(high) FROM iot.r", "SELECT max(hihg) FROM iot.r");
+    requests("0s", right).await;
+    let (_, check) = requests("0s", right).await;
+    assert!(check > 0);
+    assert_eq!(requests("1h", right).await, (true, 0));
+    for interval in ["0s", "1h"] {
+        assert_eq!(requests(interval, wrong).await, (false, check), "{interval}");
+    }
 }
 
 async fn rows(ctx: &SessionContext, sql: &str) -> RecordBatch {

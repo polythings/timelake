@@ -60,7 +60,12 @@ Each commit also writes a head object with the table's metadata, live files, the
 Setting `version-check-interval` (table, session; default 1 s, the planning cache's old lifetime): a reader uses a
 version it loaded or checked that long without the per-query check; writers always check, and a process sees its own
 commits at once. `0s` checks on every query (one query's lookups share one check). A check that fails is no check: its
-query has the error, and the next one checks again. Unit test: a warm `latest` takes 1 → 0 round trips. Not measured on
+query has the error, and the next one checks again. If a query can't be planned with the version at hand, for example
+because it names a column that isn't there, the reader checks as well, and plans again if there is a newer version: only
+scans wait for the check otherwise, and such a query has none ([#369](https://github.com/polythings/timelake/issues/369)).
+If a scan finds a newer version with another schema, it reads that one, as long as every column of the query is still
+the same one there, by name, field id, and type. If not, it stops with an error, since the query can mean another column.
+Unit test: a warm `latest` takes 1 → 0 round trips. Not measured on
 S3 yet. The TypeScript client follows the table's setting too unless it is given `cacheMs` (2026-10-21; it reused a
 version for 5 s before). Not built: a head pointer on S3 Express One Zone, for single-digit-millisecond checks.
 
@@ -82,3 +87,4 @@ version for 5 s before). Not built: a head pointer on S3 Express One Zone, for s
   with 4 bytes there, so every reader fell back to the manifests ([#327](https://github.com/polythings/timelake/issues/327)).
 - 2026-12-24: a failed check for a newer version isn't remembered for the rest of `version-check-interval`, in the engine
   and the TypeScript client ([#351](https://github.com/polythings/timelake/issues/351)).
+- 2026-12-24: a running process finds columns that another program renamed or added (#369).
