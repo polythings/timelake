@@ -429,6 +429,9 @@ pub fn latest_per_series(
 /// and sorted by the write order (as indexes are): merged, not sorted again, so extending an index
 /// of a million series by an append costs a pass over it. Later parts win ties, as in
 /// [`latest_per_series`]. Parts written before the table's `schema` changed are fitted to it.
+///
+/// `timelake upgrade` up to 0.7.0 built indexes that aren't sorted, and an append to one can have left a series in it
+/// twice (#361). If a part isn't sorted, everything is sorted as in [`latest_per_series`], which puts that right.
 pub fn merge_latest(
     schema: &SchemaRef,
     contract: &Contract,
@@ -447,11 +450,16 @@ pub fn merge_latest(
     let keys: Vec<&str> = order.iter().map(String::as_str).collect();
     let options = MergeOptions { inputs: parts.len(), unique: contract.series_key.len(), batch_rows: rows };
     let mut merge = Merge::new(schema.clone(), &keys, options)?;
-    let mut inputs: Vec<Option<RecordBatch>> = parts.into_iter().map(Some).collect();
+    let mut inputs: Vec<Option<RecordBatch>> = parts.iter().cloned().map(Some).collect();
     let mut out = vec![];
     loop {
         match merge.step()? {
-            Step::Need(i) => merge.push(i, inputs[i].take())?,
+            Step::Need(i) => {
+                merge.push(i, inputs[i].take())?;
+                if !merge.is_sorted(i) {
+                    return latest_per_series(schema, contract, &parts);
+                }
+            }
             Step::Output(batch) => out.push(batch),
             Step::Done => break,
         }
@@ -724,6 +732,20 @@ mod tests {
         assert_eq!(merged, latest_per_series(&schema, &contract, &parts).unwrap().unwrap());
         let values = merged.column(2).as_any().downcast_ref::<Float64Array>().unwrap().values().to_vec();
         assert_eq!(values, [7.0, 9.0, 6.0, 8.0, 4.0, 10.0]);
+        // An index of `timelake upgrade` 0.7.0: not sorted, and with an old row of `d` beside the new one (#361).
+        for order in [[4, 0, 1, 3, 2], [0, 1, 3, 2, 4], [0, 1, 2, 4, 3]] {
+            let old = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(arrow_array::Int64Array::from(vec![1, 5, 7, 9, 3])),
+                    Arc::new(StringArray::from(vec![None, Some("a"), Some("b"), Some("d"), Some("d")])),
+                    Arc::new(Float64Array::from(vec![3.0, 1.0, 2.0, 4.0, 0.0])),
+                ],
+            );
+            let old = arrow_select::take::take_record_batch(&old.unwrap(), &UInt32Array::from(order.to_vec())).unwrap();
+            let [_, late, newer] = parts.clone();
+            assert_eq!(merge_latest(&schema, &contract, &[old, late, newer]).unwrap().unwrap(), merged, "{order:?}");
+        }
     }
 
     /// Batches matched to a table by column name (moved from the engine with `align_batch`).
