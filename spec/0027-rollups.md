@@ -179,7 +179,10 @@ one recomputes the same buckets.
     rollback took out. Queries on the raw table don't use them, but one on the rollup shows them.
   - Without that record, and without a retention that tells where to look for a drop, buckets the raw table has no rows
     of are taken for rolled back, and go. That needs a table that 0.7.0 or earlier dropped partitions of, and whose
-    retention was made longer or removed since. The same goes for partitions that 0.7.0 dropped after the record.
+    retention was made longer or removed since. The same goes for partitions that 0.7.0 dropped after the record, or
+    from a table with a file in no partition, where nothing tells which are missing. And for those that 0.7.0 dropped on
+    another branch of the history: a rollback brought them back, the rollup was created, and the table is set to a
+    snapshot from after the drop.
   - `timelake.dropped-before` only moves forward, also when a rollback brings dropped partitions back: the metadata
     doesn't tell which of them an earlier drop had taken for good. The buckets of that time stay as they are, and late
     readings for it aren't added to them. They count in `rows_skipped`, and raw queries for that time read the raw table.
@@ -191,15 +194,24 @@ one recomputes the same buckets.
     `timelake.rollup-created-after`: the sequence number of the raw table's snapshot when it was created. Other programs
     keep it, as they lose only what is in summaries. If the raw table's `timelake.by-field-id-after` isn't higher, this
     version made all commits since then that did more than add rows, and it records what it drops.
+  - `timelake rollback` can set a table to any snapshot, also to one that isn't behind the current one. Then "created
+    after the drop" doesn't mean that the rollup never had those rows. So the number counts only if
+    `timelake.rolled-back` doesn't have it. And a refresh that reads an older snapshot than the one with that number
+    lowers the number to it first. That is a commit of its own, which changes only this property and adds no snapshot.
+    It only comes after the raw table was set to a snapshot from before the rollup was created.
   - Otherwise nothing is deleted, and the rollup is out of use until it is created again, or rolled back to its version
-    from before the other program. The error and `rollup.problem` say why. That goes for all rollups that 0.7.0 or older
-    created, and for all whose raw table another program has compacted since. The alternative, to compute what there is
-    and leave the rest, is what 0.7.0 does: rows that were rolled back stay, and late readings replace buckets of dropped
-    partitions, both without a word.
+    from before the other program. Until then, retention drops no partition of the raw table, and the first look for a
+    record goes by the other rollups alone. The error and `rollup.problem` say why. That goes for all rollups that 0.7.0
+    or older created, and for all whose raw table another program has compacted since. The alternative, to compute what
+    there is and leave the rest, is what 0.7.0 does: rows that were rolled back stay, and late readings replace buckets
+    of dropped partitions, both without a word.
   - **Rejected:** to tell from the raw table whether partitions are missing (#409). By their age, files of late readings
     can look like all others, as above. The rollup's counts tell more, but readings of another device, or copies of the
     same reading, can make up for those that were dropped. In a model of random orders of commits by all kinds of
-    programs, each of these rules lost buckets. The one above lost none in 30,000.
+    programs, each of these rules lost buckets. The one above lost none in 30,000, nor in 12,000 with rollbacks to
+    snapshots of any branch.
+  - The number, and the record of a refresh, are those of one raw table. If that is dropped and created again under its
+    name, they say nothing about the new one: #427.
   - The first commit of a new rollup says that it reflects nothing, if there are more. So one whose first refresh stopped
     isn't taken for such a rollup.
 - **Columns that are others now** (#292). A definition names columns, and Iceberg tells them apart by field id: another

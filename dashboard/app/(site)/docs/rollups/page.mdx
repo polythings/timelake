@@ -132,12 +132,14 @@ A rollup that has all rows of a partition doesn't keep it, and neither does one 
 
 A table with rollups from 0.7.0 or older has no record of what its retention dropped. Before this version first drops partitions of such a table, it looks for that in the rollups, also with `--no-rollups`. If one of them can't be read, the partitions stay until the next run, and the error says so.
 
-In two cases, a rollback of the raw table still costs rollups the buckets of dropped partitions, and nothing says so:
+In four cases, a rollback of the raw table still costs rollups the buckets of dropped partitions, and nothing says so:
 
 - Timelake 0.7.0 or older dropped the partitions, and the retention was made longer or removed before this version first maintained the table.
 - Timelake 0.7.0 or older dropped them later, beside this version, which hasn't dropped any since.
+- Timelake 0.7.0 or older dropped them, and the table has a data file that is in no partition. Then nothing tells which are missing.
+- A rollback brought them back after Timelake 0.7.0 or older had dropped them, and the rollup was created then. Now the table is set to a snapshot from after the drop.
 
-So maintain the table once after the upgrade, before you change its retention or roll it back, and upgrade every program that maintains it.
+So maintain the table once after the upgrade, before you change its retention or roll it back, and upgrade every program that maintains it. For the last case, only set a table back to snapshots that the current one came from.
 
 If the table was rolled back before that first maintenance, the buckets of all partitions past the retention stay as they are, since late readings can have begun a dropped partition again. Rows that the rollback took out stay in those buckets, too. Queries on the raw table don't use them, but one on the rollup itself shows them.
 
@@ -148,9 +150,10 @@ Timelake records in each version of a rollup which rows of the raw table it has.
 That needs a record of all partitions that were dropped since the rollup was created. There can be some without a record
 
 - if Timelake 0.7.0 or older created the rollup, or
-- if such a version, or another program, did more than add rows to the raw table after that, such as a compaction.
+- if such a version, or another program, did more than add rows to the raw table after that, such as a compaction, or
+- if the rollup was created from, or refreshed with, a snapshot that a rollback has taken out of the raw table's history.
 
-Then nothing is deleted, and the rollup is out of use. `REFRESH`, `maintain`, and `timelake info` on the rollup say so. There are two ways out:
+Then nothing is deleted, and the rollup is out of use. `REFRESH`, `maintain`, and `timelake info` on the rollup say so. As long as it is, `maintain` also keeps all partitions of the raw table past its retention, since a rollup that is created again needs their rows. `--no-rollups` drops them. There are two ways out:
 
 - Roll the rollup back to its version from before the other program, with `timelake rollback`, as long as [that snapshot](/docs/cli#rollback) hasn't expired. This loses nothing.
 - Drop it and create it again. It then has the buckets of the rows that the raw table still has. If you need the older ones, copy its rows to another table first.
