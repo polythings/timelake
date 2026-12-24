@@ -582,7 +582,12 @@ async fn publish_expiry<H: Host>(host: &H, table: &TableState, run: &mut ExpiryR
         host.put(&uri, bytes).await?;
     }
     let previous = metadata_uri(&table.location, table.version);
-    let metadata = table.metadata.without_snapshots(&ids, &previous, host.now_ms())?;
+    let mut metadata = table.metadata.without_snapshots(&ids, &previous, host.now_ms())?;
+    // The snapshots to expire may be all that shows a rollback.
+    let rolled_back = table.metadata.rolled_back(&table.contract.rolled_back);
+    if rolled_back != table.contract.rolled_back {
+        metadata = metadata.with_property(property::ROLLED_BACK, &rolled_back.to_string())?;
+    }
     // Loaded first: metadata this Timelake can't load is never committed.
     let next = TableState::from_metadata(&table.location, table.version + 1, metadata)?;
     if !publish(host, table, &next).await? {

@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use chrono::Datelike;
 
+use crate::history::RolledBack;
 use crate::keys::{ColumnHistory, KeyIds};
 use crate::value::{AutoBool, Choice, Compression, CompressionError, FloatEncoding, ReadDedupStrategy, SeriesOrder};
 use crate::{FORMAT_VERSION, FormatError, FormatVersion, Result, property};
@@ -239,6 +240,8 @@ pub struct Contract {
     pub rollups: Vec<String>,
     /// Retention has dropped the time partitions that ended by this time (µs since the epoch).
     pub dropped_before: Option<i64>,
+    /// What rollbacks took out of the table's history.
+    pub rolled_back: RolledBack,
     /// The Timelake reader may answer queries on this table from its rollups.
     pub rollup_routing: bool,
     /// For a rollup: inline maintenance of its raw table refreshes it once its last refresh is this
@@ -314,6 +317,7 @@ impl Contract {
             keep_snapshots_until: p.optional_number(property::KEEP_SNAPSHOTS_UNTIL)?,
             rollups: p.list(property::ROLLUPS),
             dropped_before: p.optional_number(property::DROPPED_BEFORE)?.map(|ms: i64| ms.saturating_mul(1000)),
+            rolled_back: p.get(property::ROLLED_BACK).map_or_else(|| Ok(RolledBack::default()), str::parse)?,
             rollup_routing: p.flag(property::ROLLUP_ROUTING, true)?,
             rollup_refresh_interval: p
                 .duration_or_off(property::ROLLUP_REFRESH_INTERVAL, Self::DEFAULT_ROLLUP_REFRESH_INTERVAL)?,

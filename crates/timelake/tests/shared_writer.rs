@@ -17,7 +17,8 @@ use arrow::array::{ArrayRef, AsArray, Float64Array, Int32Array, RecordBatch, Str
 use arrow::datatypes::{DataType, Float64Type, Schema};
 use bytes::Bytes;
 use common::{
-    Change, DAY, T0, batch, change_fields, files_under, no_maintenance, opts, rows, scalar_i64, schema, temp_lake,
+    Change, DAY, T0, batch, change_fields, change_metadata, files_under, no_maintenance, opts, rows, scalar_i64,
+    schema, temp_lake,
 };
 use futures::FutureExt;
 use futures::future::BoxFuture;
@@ -2076,6 +2077,36 @@ async fn the_shared_retention_counts_what_rollups_lack() {
         assert_eq!(dropped, Some(T0.div_euclid(DAY) * DAY + DAY));
     }
     assert_eq!(scalar_i64(&Session::new(reopen(&dir)), "SELECT count(*) FROM iot.r").await, 0);
+}
+
+/// Expiry of either writer records what the snapshots show of a rollback by another program.
+#[tokio::test(flavor = "multi_thread")]
+async fn both_writers_record_what_was_rolled_back() {
+    for shared in [false, true] {
+        let (dir, lake) = temp_lake();
+        let mut t = lake.create_table("iot.r", &schema(), expiring(1, "0s")).await.unwrap();
+        let mut ids = vec![];
+        for i in 0..4 {
+            t = t.append(&[batch(T0 + i, 1, 1, 1, |_, _| 1.0)], no_maintenance()).await.unwrap().0;
+            ids.push(t.metadata().current_snapshot_id().unwrap());
+        }
+        timelake::flush().await;
+        change_metadata(&dir, &t, |metadata| {
+            metadata["current-snapshot-id"] = serde_json::json!(ids[1]);
+            metadata["refs"]["main"]["snapshot-id"] = serde_json::json!(ids[1]);
+            let log = metadata["snapshot-log"].as_array_mut().unwrap();
+            let last = log.last().unwrap()["timestamp-ms"].clone();
+            log.push(serde_json::json!({ "snapshot-id": ids[1], "timestamp-ms": last }));
+        });
+        let _ = std::fs::remove_file(dir.path().join("iot/r/metadata/timelake-head"));
+        let t = reopen(&dir).table("iot.r").await.unwrap();
+        t.append(&[batch(T0 + 9, 1, 1, 1, |_, _| 1.0)], no_maintenance()).await.unwrap();
+        timelake::flush().await;
+        assert!(expire(&dir, shared).await.unwrap().snapshots_expired > 0);
+        let t = reopen(&dir).table("iot.r").await.unwrap();
+        assert_eq!(t.metadata().snapshots().len(), 1);
+        assert_eq!(t.contract().rolled_back.to_string(), "3-4", "by the shared writer: {shared}");
+    }
 }
 
 /// Of two expiries that find the same snapshots, one publishes. The other leaves nothing: its lists

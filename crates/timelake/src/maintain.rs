@@ -27,7 +27,7 @@ use tokio::sync::{Semaphore, mpsc};
 use crate::TableName;
 use crate::commit::{BaseFile, Change, Found, Next, commit, find, look, publish_retrying, rows_writable, unless_gone};
 use crate::error::{Error, Result};
-use crate::rollup::{RollupRefresh, lacking, refresh_all, rows_rollups_lack};
+use crate::rollup::{RollupRefresh, lacking, refresh_all, rolled_back, rows_rollups_lack};
 use crate::storage::Uploads;
 use crate::summary;
 use crate::table::{LiveEntry, Table};
@@ -469,7 +469,10 @@ async fn without_expired(base: &Table, lists: &Mutex<RunLists>) -> Result<Option
     for (uri, bytes) in new {
         storage.write(&uri, bytes.into()).await?;
     }
-    let metadata = base.next_metadata().remove_snapshots(&ids).build()?.metadata;
+    // The snapshots to expire may be all that shows a rollback.
+    let rolled_back = rolled_back(base, base.metadata().current_snapshot_id());
+    let next = base.next_metadata().remove_snapshots(&ids).set_properties(rolled_back)?;
+    let metadata = next.build()?.metadata;
     // Expiry keeps the current snapshot, so its files stay the same.
     Ok(Some((metadata, base.known_files().cloned(), Expired { snapshots: ids.len(), outside, kept })))
 }

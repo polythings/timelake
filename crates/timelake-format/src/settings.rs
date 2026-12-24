@@ -18,6 +18,7 @@
 use std::fmt;
 use std::str::FromStr;
 
+use crate::history::RolledBack;
 use crate::keys::KeyIds;
 use crate::name::TableName;
 use crate::value::{
@@ -121,6 +122,8 @@ pub enum Kind {
     RollupAggregates,
     /// The field ids of the key columns, as JSON ([`KeyIds`]).
     KeyIds,
+    /// Ranges of sequence numbers ([`RolledBack`]).
+    SequenceRanges,
 }
 
 impl Kind {
@@ -152,6 +155,7 @@ impl Kind {
             Self::OneOf { check, .. } => check(s),
             Self::Version => parses::<FormatVersion>(s),
             Self::KeyIds => parses::<KeyIds>(s),
+            Self::SequenceRanges => parses::<RolledBack>(s),
         }
     }
 }
@@ -173,6 +177,7 @@ impl fmt::Display for Kind {
             Self::HeadFormat => "codec name or none",
             Self::Version => "semantic version",
             Self::RollupAggregates | Self::KeyIds => "JSON",
+            Self::SequenceRanges => "ranges",
         })
     }
 }
@@ -631,6 +636,16 @@ pub static SETTINGS: &[Setting] = &[
                       don't answer queries on the raw table.",
     },
     Setting {
+        name: "rolled-back",
+        kind: Kind::SequenceRanges,
+        default: DefaultValue::Unset("none"),
+        levels: &[],
+        since: "0.8.0",
+        description: "The sequence numbers of snapshots that rollbacks took out of the table's history, for example \
+                      `9-10`. Set by rollbacks and by snapshot expiry. A rollup that reflects one of them isn't used, \
+                      and is computed again by its next refresh.",
+    },
+    Setting {
         name: "rollup-source",
         kind: Kind::TableName,
         default: DefaultValue::Unset("none"),
@@ -749,6 +764,7 @@ mod tests {
             property::KEY_FIELD_IDS,
             property::ROLLUPS,
             property::DROPPED_BEFORE,
+            property::ROLLED_BACK,
             property::ROLLUP_ROUTING,
             property::ROLLUP_SOURCE,
             property::ROLLUP_BUCKET,
@@ -760,7 +776,7 @@ mod tests {
         ] {
             assert_eq!(find(key).map(Setting::property).as_deref(), Some(key));
         }
-        assert_eq!(SETTINGS.len(), 37, "a new setting needs a property constant and an entry above");
+        assert_eq!(SETTINGS.len(), 38, "a new setting needs a property constant and an entry above");
     }
 
     /// A stated default is what the contract uses when the property is unset.
