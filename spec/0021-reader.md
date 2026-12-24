@@ -55,14 +55,23 @@ manifest have field ids, so they can still rule such a file out. While the key i
 series as duplicates, and the last-value index can lack series.
 
 Timelake 0.7.0 and older go by the names. If a name of a key column, now or before, has also been another column's,
-their files can be in the order of that one and hold copies of a reading, though they name the table's sort order. So
-queries on such a table sort each file and remove its copies (`Contract::is_sorted`). They also choose a row's partition
-by the time column's name, so two copies can lie in two partitions: queries then look for copies, and read the newest
-rows first, by the files' bounds, which have field ids (#344). If a name of any column has been another's, their
-last-value index can be wrong, and queries find the newest rows in the data files (`Contract::index_counts`,
-[spec 6](0006-last-value-index.md)). All of this also holds if the metadata has lost a schema and can't tell, and if the
-settings of the key named other columns until `alter` set them back ([spec 4](0004-table-contract.md), #342). Not yet:
-the default value of an added column for older rows, which are null instead (#291).
+their files can be in the order of that one and hold copies of a reading, though they name the key's sort order. So
+queries on such a table sort each file and remove its copies, except those whose footer has the key's field ids
+(`Contract::in_key_order`, [spec 19](0019-compaction.md)). They also choose a row's partition by the time column's name,
+so two copies can lie in two partitions: queries then look for copies, and read the newest rows first, by the files'
+bounds, which have field ids (#344). If a name of any column has been another's, their last-value index can be wrong, and
+queries find the newest rows in the data files (`Contract::index_counts`, [spec 6](0006-last-value-index.md)). All of
+this also holds if the metadata has lost a schema and can't tell, and if the settings of the key named other columns until
+`alter` set them back ([spec 4](0004-table-contract.md), #342). Not yet: the default value of an added column for older
+rows, which are null instead (#291).
+
+**Files that aren't sorted by the key:** a scan takes a file as sorted if the order it names is by the key, not if it is
+the table's default one, which another program can change (#305), and if its footer says that Timelake wrote it: a sort
+order doesn't say which copy of a reading comes first ([spec 5](0005-file-layout.md)). A scan has these footers before it
+decides which files to merge. Any other file is sorted before it is merged, always
+with `merge`, and can hold a reading more than once. The last copy in the file counts, as in compaction: the sort goes by
+the row's number in the file after the key, the insertion time, and the commit (#315). `keys-first` lists older copies by
+file and row, so it leaves out exactly these, also if a file that says it is sorted holds a reading twice.
 
 **Fields inside columns:** DataFusion casts a file's column to the table's type and finds the fields of a struct by
 name, also in a list. But a map, and a list of another kind (large, or of a fixed size), it leaves to Arrow, which goes
@@ -152,3 +161,4 @@ Structs, also in lists and maps, get the fields the table has now, a missing one
   queries (#291) and by the browser reader (#287), which also reads nested columns whole (#303); fields inside maps and
   lists of any kind are cast by name (#371).
 - 2026-12-24: copies are found in other partitions after the time column's name moved (#344).
+- 2026-12-24: only files in the key's own sort order count as sorted (#305); the last copy in a file counts (#315).
