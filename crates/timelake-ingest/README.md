@@ -14,8 +14,8 @@ receipt.committed().await?; // the rows are in the table
 pipeline.close(Duration::from_secs(30)).await?;
 ```
 
-Let only one process commit to a table for now, maintenance and rollup refreshes included: with others, an
-acknowledged batch can be lost ([#256](https://github.com/polythings/timelake/issues/256)).
+Other processes can commit to the same table, unless they use Timelake 0.7.0 or older
+([#256](https://github.com/polythings/timelake/issues/256)).
 
 - Docs: [timelake.dev/docs/ingestion](https://timelake.dev/docs/ingestion)
 - Design: [spec 36](https://timelake.dev/spec/0036-ingest-and-rules)

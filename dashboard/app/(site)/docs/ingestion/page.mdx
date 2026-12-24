@@ -60,7 +60,7 @@ A payload is `Payload::Json` (one object, or an array of them), `Payload::Ndjson
 
 ## What is guaranteed
 
-**Let only one process commit to a table for now.** What follows holds while the pipeline is the only one that does. If another process commits to the table meanwhile, the pipeline’s next commit can be lost although the batch was acknowledged ([#256](https://github.com/polythings/timelake/issues/256)). It happens when the pipeline had nothing to write during about 100 commits by others. Every process that commits to the table counts: a second pipeline, `timelake maintain` from a terminal or a scheduled job, a rollup refresh, and any other program that writes to it. Maintenance that the pipeline’s own commits run is not affected.
+Other processes can commit to the table too: a second pipeline, `timelake maintain` from a terminal or a scheduled job, or a rollup refresh. None of them may use Timelake 0.7.0 or older, which can delete what others wrote ([Limitations](/docs/limitations)).
 
 - **A batch is acknowledged when `Receipt::committed` returns.** Its rows are then committed to the table, and its rejected records to the dead-letter table.
 - **An accepted batch that isn’t acknowledged is in memory only.** The sender has to keep it until it is acknowledged, and send it again if the pipeline stops first or the wait times out.
