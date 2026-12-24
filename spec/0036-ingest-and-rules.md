@@ -53,10 +53,9 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
   client's records, a rejected row never has to be traced back through a query.
 - **Acknowledged** means committed to the table, and rejected records to the dead-letter table. Nothing is acknowledged
   from memory. Dead letters are written before the rows, so a crash can repeat them but not lose them.
-- **Only with one writer so far:** a process that holds a table while others commit past metadata expiry can lose its
-  next append and report it as committed (#256). Maintenance and rollup refreshes by another process count too. The fix
-  belongs in the engine. Until then the docs tell users to let one process commit to a table, and the test
-  `a_flush_after_many_commits_by_another_writer_loses_nothing` is ignored as a known gap.
+- **With other writers:** a process that held a table while others committed past metadata expiry could lose its next
+  append and report it as committed, until the engine checked every commit after its write (#256,
+  [spec 2](0002-commits.md)). The test is `a_flush_after_many_commits_by_another_writer_loses_nothing`.
 - **Redelivery:** a client's batch id is recorded in the snapshot summary ([spec 2](0002-commits.md)), looked up on
   every commit attempt, and forgotten when the snapshot expires (#48). So each batch with an id is an append of its own;
   batches without one share an append under a new id, which makes the pipeline's own retries safe. A batch sent again
@@ -94,10 +93,10 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
 | Absence of data (heartbeat, missing data) | "Last seen" per series | Can't be triggered by data that never arrives. A **scheduled sweep** (e.g. EventBridge every minute, or a timer in the container) checks the last-value index / hot store for overdue series. |
 
 ### Today: the quick start's Lambda handler
-Until the library exists, [`examples/aws-lambda`](../examples/aws-lambda) is the Lambda form: one file that loads
-readings from Kinesis, SQS, and S3 with `Table.append` and the event's own batch id, so a batch that comes again while
-its id is remembered loads nothing twice. Until [#256](https://github.com/polythings/timelake/issues/256) is fixed,
-several functions on one table can lose rows: opening the lake in every call makes that unlikely, not impossible. What
+Until the library has a Lambda form, [`examples/aws-lambda`](../examples/aws-lambda) is it: one file that loads readings
+from Kinesis, SQS, and S3 with `Table.append` and the event's own batch id, so a batch that comes again while its id is
+remembered loads nothing twice. It opens the lake in every call, because with Timelake 0.7 and older several functions
+on one table can lose rows ([#256](https://github.com/polythings/timelake/issues/256)), and that makes it unlikely. What
 it can't read goes to `rejected/` in the lake bucket with the reason, before the rest commits, and never fails the
 batch. Its tests run offline on recorded events; `bench/e2e/kinesis.py` runs it on AWS and checks every row ([spec
 44](0044-timebench.md)).
@@ -138,3 +137,4 @@ batch. Its tests run offline on recorded events; `bench/e2e/kinesis.py` runs it 
   function's commits were lost.
 - 2026-12-23: the library: configuration, decoding, SQL processors, buffering, batch ids, dead letters, limits
 - 2026-12-23: processors see the whole client batch, and dead letters have the record as sent (review of #266)
+- 2026-12-23: other processes can commit to a pipeline's table (#256)

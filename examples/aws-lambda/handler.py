@@ -30,9 +30,10 @@ Event = dict[str, Any]
 Reject = dict[str, str]
 
 
-# Open the lake again in every call, don't keep it while the function is warm. A lake kept through a pause can take its
-# old version of a table for the newest one, and what it then appends is lost (Timelake 0.7 and older). This makes that
-# unlikely, not impossible: https://github.com/polythings/timelake/issues/256
+# With Timelake 0.7 and older, open the lake again in every call, don't keep it while the function is warm: a lake kept
+# through a pause can take its old version of a table for the newest one, and what it then appends is lost. This makes
+# that unlikely, not impossible: https://github.com/polythings/timelake/issues/256. Newer versions check every commit.
+# There, ``@functools.cache`` on this function saves a warm function the loading of the table.
 def lake() -> timelake.Lake:
     """The lake at ``TIMELAKE_WAREHOUSE``."""
     return timelake.Lake(os.environ["TIMELAKE_WAREHOUSE"])
