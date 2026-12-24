@@ -193,7 +193,7 @@ pub(crate) mod tests {
         // S3 answers 409 when another request for the same name is on its way.
         for refused in [(412, ""), (409, "")] {
             for (there, expected) in
-                [((200, THEIRS), Put::Refused), ((404, ""), Put::Refused), ((403, ""), Put::Unsure(None))]
+                [((200, THEIRS), Put::Refused), ((404, ""), Put::Unsure(None)), ((403, ""), Put::Unsure(None))]
             {
                 let (put, requests) = put_on(&[refused, there]).await;
                 assert_eq!((put.put, requests.as_str()), (expected, "PUT GET"), "{refused:?}, {there:?}");

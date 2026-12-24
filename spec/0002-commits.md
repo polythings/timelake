@@ -34,8 +34,10 @@ such as a load balancer (nginx sends a PUT to the next server after an error or 
 store of the user's own. So unless the write says that it created `vN+1.metadata.json`, the writer reads that file back:
 
 - Its own bytes: the write landed.
-- After "already exists" from the first request, any other file: another writer's. The race is lost, however far the
-  table is by now. It counts as lost, too, if the file is gone by then.
+- After "already exists" from the first request:
+  - Another file: another writer's. The race is lost, however far the table is by now.
+  - No file: it's gone again. If the write was doubled on the way, it was the writer's own, and has expired since. The
+    check below decides.
 - After a write with no clear answer (a server error, a timeout, a lost connection), which may have landed, or may land
   later:
   - No file: it sends the write again after a wait. From here on, "already exists" isn't clear either.
@@ -53,20 +55,23 @@ is never written.
   repeated the write after server errors with these limits, and one request without an answer took up to 30 seconds, the
   default timeout. The shared writer, which may run where time is short, sends it up to 5 times and waits 1.5 seconds in
   all.
-- What stays open with a write that was doubled on the way: others have committed so much before the writer reads the
-  file back that expiry has deleted it. The check still looks for the commit's snapshot in the table's newest version,
-  which it reads in any case, to go on from it. If that has expired, too, the commit counts as a lost race: its rows are
-  written twice, and its manifests, which later snapshots use, are deleted. A change without a snapshot counts as lost
-  even if the table's log has an entry of the same millisecond: another writer's can have that, too. A rollback is then
-  made again, and takes out what others appended since.
+- What stays open with a write that was doubled on the way: before the writer reads the file back, others have committed
+  so much that expiry has deleted it, and one more writer, as far behind, has put its own version under the number,
+  which it hasn't removed yet. The check still looks for the commit's snapshot in the table's newest version, which it
+  reads in any case, to go on from it. If that has expired, too, the commit counts as a lost race: its rows are written
+  twice, and its manifests, which later snapshots use, are deleted. A change without a snapshot counts as lost even if
+  the table's log has an entry of the same millisecond: another writer's can have that, too. A rollback is then made
+  again, and takes out what others appended since.
 - Clients that repeat: `object_store` sends a conditional PUT again after any 5xx (not after a timeout). The engine has a
   second client without that, on the same connections, which also sends the deletes of metadata files, those of expiry
   ([spec 20](0020-maintenance.md)) as well as those of the check below. `write_if_absent` for other objects goes through
   the first.
 - The shared writer's stores are the user's code (`Store.putIfAbsent`). The interface says that a conditional write must
   not be repeated, but its error reported. R2 bindings and the store in memory send each once.
-- Other answers, such as 403 without permission, or 400 for a token that expired, aren't sent again. The client repeats
-  only 408, 429, and server errors, and so does the writer.
+- After other answers, such as 403 without permission, or 400 for a token that expired, the engine doesn't send the write
+  again. Its client repeats other requests only after 408, 429, and server errors, and the engine keeps to that. The
+  shared writer can't tell them apart: a store reports each failure as an error with a text. So it sends the write again
+  after a 403, too, up to 5 times in 1.5 seconds, and then fails as "commit outcome unknown", with the store's error.
 - Files on a local disk and in memory: one write, no repeats.
 
 **Which metadata files are the table's.** The highest number is the newest version, and no number is used twice under
@@ -154,8 +159,9 @@ removes it too, and the commit fails: a change is never rebased onto another tab
   `timelake-ingest`; the JavaScript writer loads the table again), so the next commit ends otherwise.
 - An idle writer whose version N hasn't been deleted yet: expiry has committed, and versions N and N+1 are still there
   until its deletes arrive, or until the next expiry if they failed or the settings keep metadata files longer than
-  snapshots. The write is refused, and M says nothing about N+1 any more. As the write was sent once, and the file there
-  is another writer's, that is a lost race.
+  snapshots. The write is refused, and M says nothing about N+1 any more. As the write was sent once, and the file read
+  back is another writer's, that is a lost race. If the file is deleted between the refusal and the read, and M doesn't
+  tell, the outcome is unknown.
 - Considered for that writer: a client that repeats, and a comparison of times. The race is lost if the file that refused
   the write, and all that M knows of, have an older `last-updated-ms` than our version. That is unsafe with clocks that
   differ: a writer ahead of the others would take a commit that landed and expired for lost, write its rows twice, and

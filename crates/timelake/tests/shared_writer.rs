@@ -105,9 +105,9 @@ const METADATA_LANDS_THEN_LOSES: usize = 1;
 const METADATA_LANDS_THEN_FAILS: usize = 2;
 /// Every metadata PUT fails without landing (until healed).
 const METADATA_FAILS: usize = 3;
-/// Every metadata PUT finds another writer's version there (until healed).
+/// Before every metadata PUT another writer commits the version (until healed).
 const METADATA_ALWAYS_LOSES: usize = 4;
-/// The next metadata PUT finds another writer's version there.
+/// Before the next metadata PUT another writer commits the version.
 const METADATA_LOSES_ONCE: usize = 5;
 /// The next metadata PUT fails without landing.
 const METADATA_FAILS_ONCE: usize = 6;
@@ -158,6 +158,16 @@ impl Upload for BufferedUpload<'_> {
 impl EngineHost {
     fn new(lake: &Lake) -> Self {
         Self { storage: lake.storage().clone(), seed: AtomicU64::new(7), faults: Arc::default(), row_group_bytes: None }
+    }
+
+    /// Another writer commits the version at `uri`: the one before it, a millisecond later.
+    async fn commit_as_another(&self, uri: &str) {
+        let version = timelake_format::layout::metadata_version(uri).unwrap();
+        let before = uri.replace(&format!("/v{version}."), &format!("/v{}.", version - 1));
+        let mut metadata: serde_json::Value =
+            serde_json::from_slice(&self.storage.read(&before).await.unwrap()).unwrap();
+        metadata["last-updated-ms"] = (metadata["last-updated-ms"].as_i64().unwrap() + 1).into();
+        assert!(self.storage.write_if_absent(uri, serde_json::to_vec(&metadata).unwrap().into()).await.unwrap());
     }
 }
 
@@ -218,9 +228,11 @@ impl Store for &EngineHost {
                 }
                 return Err(StoreError::Store(format!("injected failure writing {uri}")));
             }
-            METADATA_LOSES_ONCE => return Ok(false),
-            METADATA_ALWAYS_LOSES => {
-                self.faults.metadata_put.store(fault, Ordering::Relaxed);
+            METADATA_LOSES_ONCE | METADATA_ALWAYS_LOSES => {
+                if fault == METADATA_ALWAYS_LOSES {
+                    self.faults.metadata_put.store(fault, Ordering::Relaxed);
+                }
+                self.commit_as_another(uri).await;
                 return Ok(false);
             }
             _ => {}
@@ -931,10 +943,12 @@ async fn shared_expiry_gives_up_after_max_attempts() {
     let expire_only = MaintainOptions { compact: false, retention: false, ..MaintainOptions::default() };
     let err = maintain(&&host, state, &expire_only).await.unwrap_err();
     assert!(matches!(err, WriteError::Conflict(ref m) if m.contains("gave up")), "{err}");
-    // Only the list of what it would have deleted is new, one for all its attempts.
-    let (lists, others): (Vec<_>, Vec<_>) =
-        files_under(dir.path()).into_iter().partition(|p| p.to_string_lossy().contains("timelake-expired-"));
-    assert_eq!((others, lists.len()), (before, 1));
+    // Besides the others' versions, only the list of what it would have deleted is new, one for all its attempts.
+    let mut new = files_under(dir.path());
+    new.retain(|path| !before.contains(path) && !path.to_string_lossy().ends_with(".metadata.json"));
+    assert_eq!(new.len(), 1, "{new:?}");
+    assert!(new[0].to_string_lossy().contains("timelake-expired-"), "{new:?}");
+    assert!(before.iter().all(|path| path.exists()));
 }
 
 /// Files of a snapshot that `max-snapshots` expired minutes, not hours, after its commit stay for
@@ -2786,8 +2800,8 @@ async fn shared_writer_ignores_the_head_of_a_dropped_table() {
 /// it. A store that says that it was there already sent it twice: then only the snapshot tells.
 #[tokio::test(flavor = "multi_thread")]
 async fn shared_commit_that_expired_before_it_was_read_back() {
-    for (fault, kept) in [(METADATA_LANDS_THEN_FAILS, &[60, 1][..]), (METADATA_LANDS_THEN_LOSES, &[60])] {
-        for &snapshots in kept {
+    for fault in [METADATA_LANDS_THEN_FAILS, METADATA_LANDS_THEN_LOSES] {
+        for snapshots in [60, 1] {
             let (dir, lake) = temp_lake();
             let t = expiring_table(&lake, snapshots, 4).await;
             let host = EngineHost::new(&lake);
@@ -2802,6 +2816,42 @@ async fn shared_commit_that_expired_before_it_was_read_back() {
             assert_eq!(values(dir.path()).await, expected((0..5).chain(100..130)), "{what}");
         }
     }
+}
+
+/// The store got the writer's version twice, and refused the second. Until the writer reads it back, others build
+/// on it, and then the version and its snapshot expire. Nothing says any more what became of it, so the writer
+/// deletes nothing: the newest version still has its manifest.
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_version_put_twice_that_expired_is_an_unknown_outcome() {
+    let (dir, lake) = temp_lake();
+    let t = expiring_table(&lake, 1, 4).await;
+    let t = t.set_properties(&[("write.metadata.previous-versions-max", Some("1"))]).await.unwrap();
+    let host = EngineHost::new(&lake);
+    let state = TableState::load(&&host, t.location()).await.unwrap();
+    let ours = format!("v{}.metadata.json", state.version + 1);
+    host.faults.metadata_put.store(METADATA_LANDS_THEN_LOSES, Ordering::Relaxed);
+    let path = dir.path().to_path_buf();
+    host.faults.after_metadata_put.set(async move {
+        // Few appends, so that the manifests aren't merged.
+        let mut t = append_values(open(&path).table("iot.r").await.unwrap(), 100..101).await;
+        for retention in ["1000d", "2000d", "3000d"] {
+            t = t.set_properties(&[("retention", Some(retention))]).await.unwrap();
+        }
+        t.maintain(expire_only()).await.unwrap();
+        timelake::flush().await;
+    });
+    let appended = shared_append(&host, &state, 4).await.map(|state| state.version);
+    assert!(matches!(appended, Err(WriteError::CommitUnknown(_))), "{appended:?}");
+    let files = files_under(dir.path());
+    assert!(!files.iter().any(|path| path.ends_with(&ours)), "{files:?}");
+    let newest = open(dir.path()).table("iot.r").await.unwrap();
+    let manifests = newest.manifests().await.unwrap();
+    assert_eq!(manifests.len(), 6);
+    for manifest in manifests.iter() {
+        let name = manifest.manifest_path.rsplit('/').next().unwrap();
+        assert!(files.iter().any(|path| path.ends_with(name)), "{name} is deleted");
+    }
+    assert_eq!(values(dir.path()).await, expected((0..5).chain([100])));
 }
 
 /// The writer's own file refused its put, and then the check fails. The commit may be the table's, so nothing

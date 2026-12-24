@@ -14,13 +14,13 @@ use super::versions::VersionId;
 pub enum Put {
     /// The writer's file is there.
     Landed,
-    /// The first request found a file there, and that isn't the writer's: another writer committed the
-    /// version first, however far the table is by now. (Or it is gone by the time it is read back.
-    /// It was the writer's then only if something on the way sent the request twice.)
+    /// The first request found another writer's file there, as reading it back showed: that writer
+    /// committed the version first, however far the table is by now.
     Refused,
     /// A request had no clear answer, and the writer's file isn't there, or can't be read. It may
     /// have landed and expired since, or may still arrive. This version is there instead, if one is
-    /// and it can be read.
+    /// and it can be read. Or the first request found a file that is gone by now: if something on the
+    /// way sent the request twice, that was the writer's own.
     Unsure(Option<VersionId>),
 }
 
@@ -70,9 +70,9 @@ impl Sends {
     pub fn read_back<E>(&self, found: &Result<Option<&[u8]>, E>, ours: &[u8], version: u64) -> Option<Put> {
         match found {
             Ok(Some(found)) if *found == ours => Some(Put::Landed),
-            Ok(_) if !self.unclear => Some(Put::Refused),
+            Ok(Some(_)) if !self.unclear => Some(Put::Refused),
             Ok(Some(found)) => Some(Put::Unsure(VersionId::read(version, found))),
-            // Refused by a file that is gone by now: the name was used, and may have been before.
+            // Refused by a file that is gone by now: the name was used, perhaps by the writer.
             Ok(None) if self.left > 0 && !self.refused => None,
             Ok(None) | Err(_) => Some(Put::Unsure(None)),
         }
@@ -109,9 +109,10 @@ mod tests {
         let mut sends = Sends::new(3);
         assert_eq!(sends.answered(Some(false)), None);
         assert_eq!(read_back(&sends, Some(OURS)), Some(Put::Landed));
-        for theirs in [Some(&br#"{"table-uuid": "aaaa", "last-updated-ms": 81}"#[..]), Some(b"?"), None] {
-            assert_eq!(read_back(&sends, theirs), Some(Put::Refused));
+        for theirs in [&br#"{"table-uuid": "aaaa", "last-updated-ms": 81}"#[..], b"?"] {
+            assert_eq!(read_back(&sends, Some(theirs)), Some(Put::Refused));
         }
+        assert_eq!(read_back(&sends, None), Some(Put::Unsure(None)), "it may have been the writer's, and expired");
         assert_eq!(sends.read_back(&Err("timeout"), OURS, 8), Some(Put::Unsure(None)));
     }
 

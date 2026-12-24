@@ -84,7 +84,7 @@ pub enum Doubt {
 impl fmt::Display for Doubt {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::Failed => "the write failed, and the version isn't there, but may still arrive",
+            Self::Failed => "the write failed or was refused, and the version isn't there, but may still arrive",
             Self::Unreadable(version) => {
                 return write!(f, "v{version}.metadata.json isn't the metadata of a table with a table-uuid");
             }
@@ -608,7 +608,7 @@ mod tests {
                 assert_eq!(run(files.collect()).0, outcome(Verdict::Outdated, 90), "{snapshots:?} {log:?}");
             }
         }
-        // The file is gone again: an outdated writer's, or a marker in the wrong place, that its writer removed.
+        // The file that was read is gone again: an outdated writer's, or a marker in the wrong place, that its writer removed.
         assert_eq!(run(versions("aaaa", 6..=7)), (outcome(Verdict::Outdated, 7), "list".into()));
         // It is another table's.
         assert_eq!(run(and(versions("aaaa", 6..=7), "bbbb", [8])), (theirs(Verdict::Replaced, 8), "list 8".into()));

@@ -1663,6 +1663,23 @@ mod tests {
         }
     }
 
+    /// An S3 Express bucket gives out a session before any other request, and the client that commits needs one of its
+    /// own. That isn't a request for an object.
+    #[tokio::test]
+    async fn sessions_for_commits_are_not_counted() {
+        let url = "s3://latest--use2-az1--x-s3";
+        let options = [("aws_access_key_id", "k"), ("aws_secret_access_key", "s"), ("aws_s3_express", "true")];
+        let options = options.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let server = server_with_credentials();
+        let storage = Storage::open_store(&Url::parse(url).unwrap(), options, server.clone()).unwrap();
+        let uri = format!("{url}/iot/r/metadata/v2.metadata.json");
+        assert!(storage.create_once(&uri, Bytes::from_static(b"{}")).await.unwrap().is_some());
+        let seen = server.seen();
+        assert_eq!(seen.iter().filter(|request| request.contains("?session")).count(), 1, "{seen:?}");
+        let stats = storage.request_stats();
+        assert_eq!((stats.get, stats.put, stats.bytes_read), (0, 1, 0), "{seen:?}");
+    }
+
     /// An Azure URL can name the container before the account. Both are part of every object's URL.
     #[tokio::test]
     async fn a_container_can_come_before_the_account() {
