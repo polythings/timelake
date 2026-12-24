@@ -6,7 +6,7 @@ status: in-progress
 updated: 2026-12-23
 versions: [0.1.0, unreleased]
 related: [1, 6, 12, 22, 27, 33]
-issues: [17, 32, 36, 56, 62, 285, 286]
+issues: [17, 32, 36, 56, 62, 285, 286, 287, 291]
 ---
 
 # 21. Timelake reader
@@ -39,9 +39,9 @@ We don't try to beat DuckDB as a general engine. We win by using knowledge a gen
 **NaN and bounds:** floats are compared in Arrow's total order: NaN above every number, or below them with its sign bit
 set. Bounds leave NaN out, so a float column's bounds are used only where the manifest says the file has no NaN in it
 (`nan_value_counts` of 0; Timelake's writers record it, up to 0.7.0 only in tables without nested columns). Otherwise
-both count as unknown, for skipping files and for telling whether two files can share a series key, and the footer a
-scan gets has no statistics for that column. A head still carries the file's own
-footer: what a scan must not trust is a rule of the scan. Whether to change NaN when writing is open (#286).
+both count as unknown, for skipping files and for telling whether two files can share a series key, and the footer a scan
+gets has no statistics for that column. A head still carries the file's own footer: what a scan must not trust is a rule
+of the scan. Whether to change NaN when writing is open (#286).
 
 **Counters:** a query counts what it read (`timelake sql --stats`, `Lake.sql_with_stats()`, `Session::sql_with_stats`):
 data files considered, pruned by the metadata's bounds, and opened, row groups read and pruned by statistics and bloom
@@ -73,6 +73,8 @@ Results are Arrow, so Polars, pandas and DuckDB take them zero-copy.
 - [#62](https://github.com/polythings/timelake/issues/62) Permissions: re-apply row filters that the scan only uses for pruning
 - [#285](https://github.com/polythings/timelake/issues/285) Skip files at run time by bounds that cover the values, not exact ones
 - [#286](https://github.com/polythings/timelake/issues/286) NaN on write: keep, clear the sign bit, or store one NaN
+- [#287](https://github.com/polythings/timelake/issues/287) Browser reader: find columns by field id, so values written before a rename aren't missing
+- [#291](https://github.com/polythings/timelake/issues/291) Older data files are read by column name: a rename gives nulls, and compaction after a swap writes values into the wrong columns
 
 ## History
 

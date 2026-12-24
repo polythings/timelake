@@ -24,6 +24,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   the same version. The test runs once per opened lake, on the first table it creates, and costs two PUTs and a DELETE
   of an object of its own, `<namespace>/<id>.probe`. So credentials limited to a table's own prefix can no longer create
   it: allow writes to the namespace's prefix, or skip the test with `timelake_conditional_write_check=off`.
+- `timebench orders` tries every order of events around a commit, on an S3 server in memory: other writers commit while an
+  append waits at one of its requests, the process ends, an answer is lost, or the table is dropped and created again.
+  It fails if a row reported as written is missing or there twice, and names the open bugs that it runs into. The tests
+  run a small set, the release script all.
 - Benchmarks: runs report write amplification, files per partition, and requests, uploads, and dollars per GB of rows
   appended. The industrial workload can let a share of its rows arrive late (`--param late=20:6`).
 - `timelake-ingest`, a Rust library for programs that receive records ([docs](https://timelake.dev/docs/ingestion)): a
@@ -95,6 +99,11 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Fixed
 
+- After another program changed the schema of a time-series table, every append to it failed with "input 0 has a
+  different schema". Queries for the latest row of each series failed too if a column was added, dropped, or given a
+  wider type. The last-value index still had the old columns; it is now read with the columns the table has, found by
+  their Iceberg field ids. The copy of the index in the table head is read the same way: if two columns had swapped
+  their names, queries for the latest rows could return each one's value under the other's name.
 - **Data loss with a writer that fell behind** ([#256](https://github.com/polythings/timelake/issues/256)). A writer that
   held a table's version while others committed and expiry deleted the metadata of the version after it created that
   version again, reported success, and went on beside the table: rows it reported as written were not in it, and its

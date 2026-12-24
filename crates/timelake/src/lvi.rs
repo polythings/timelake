@@ -12,11 +12,11 @@ use crate::cache::MetadataFile;
 use crate::error::Result;
 use crate::table::Table;
 
-/// Reads an index (from the lake's cache when possible).
+/// Reads an index (from the lake's cache when possible), with the columns `table` has now.
 pub(crate) async fn read(table: &Table, uri: &str) -> Result<RecordBatch> {
     let cache = &table.lake().caches().metadata;
     if let Some(MetadataFile::LastValues(batch)) = cache.get(uri) {
-        return Ok(batch);
+        return Ok(timelake_format::lvi::fit(&batch, &table.schema())?);
     }
     let bytes = table.lake().storage().read(uri).await?;
     let batch = timelake_format::lvi::decode(bytes, &table.schema())?;
