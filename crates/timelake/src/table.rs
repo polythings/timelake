@@ -12,7 +12,7 @@ use iceberg::spec::{
     Type,
 };
 use timelake_format::columns::{NAME_MAPPING, TableColumns};
-use timelake_format::commit::{VersionId, is_table, table_uuid_in};
+use timelake_format::commit::{BaseSnapshot, VersionId, is_table, table_uuid_in};
 use timelake_format::iceberg as shared;
 use timelake_format::keys::{ColumnHistory, PastColumn, PastSchema};
 
@@ -464,6 +464,14 @@ impl Table {
     /// A value from the current snapshot's summary.
     pub(crate) fn summary_value(&self, key: &str) -> Option<&str> {
         self.current_snapshot()?.summary().additional_properties.get(key).map(String::as_str)
+    }
+
+    /// The sequence number after which all commits went by the field ids of columns, not by their names.
+    pub(crate) fn by_field_id_after(&self) -> i64 {
+        self.current_snapshot().map_or(0, |s| {
+            let summary = &s.summary().additional_properties;
+            BaseSnapshot { summary, sequence_number: s.sequence_number() }.by_field_id_after()
+        })
     }
 
     /// Location of the last-value index for the current snapshot, if the table has one.

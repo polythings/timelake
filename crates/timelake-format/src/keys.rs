@@ -144,7 +144,8 @@ impl ColumnHistory {
         self.schemas.iter().find(|s| s.id == self.current)
     }
 
-    fn name_now(&self, id: i32) -> Option<&String> {
+    /// The name that the column with this field id has now.
+    pub fn name_now(&self, id: i32) -> Option<&String> {
         self.current()?.columns.iter().find(|c| c.id == id).map(|c| &c.name)
     }
 
@@ -174,6 +175,23 @@ impl ColumnHistory {
     /// Whether a column in one of the schemas is `like` this.
     fn has(&self, like: impl Fn(&PastColumn) -> bool) -> bool {
         self.schemas.iter().flat_map(|s| &s.columns).any(like)
+    }
+
+    /// Whether the column `id` had another name before than now, or [shared one](Self::shared_a_name). To a program that
+    /// goes by names, it was another column then, or none. `None` if that can't be told, since a schema is gone from the
+    /// metadata.
+    pub fn had_other_name(&self, id: i32) -> Option<bool> {
+        let now = self.name_now(id)?;
+        Some(self.shared_a_name(id)? || self.has(|c| c.id == id && c.name != *now))
+    }
+
+    /// Whether another column has had one of the names of column `id`, now or before, or the fields inside it were
+    /// others. Then a program that goes by names can have written the values of the one into the other. `None` as for
+    /// [`Self::had_other_name`].
+    pub fn shared_a_name(&self, id: i32) -> Option<bool> {
+        let now = self.current()?.columns.iter().find(|c| c.id == id)?;
+        let shared = || self.share_names(|c| c.id == id) || self.has(|c| c.id == id && c.inside != now.inside);
+        self.is_complete().then(shared)
     }
 
     /// Whether the metadata still has the table's first schema and every later one.
@@ -585,6 +603,39 @@ mod tests {
     }
 
     const SWAPPED: [(i32, &str); 4] = [(1, "time"), (2, "slot"), (3, "device"), (5, "_ingest_ts")];
+
+    /// What a program that goes by names can't tell: that a column had another name, or shared one.
+    #[test]
+    fn columns_that_had_other_names() {
+        let (no, yes) = (Some(false), Some(true));
+        let other = |h: &ColumnHistory| [1, 2, 3, 4, 5].map(|id| h.had_other_name(id));
+        let shared = |h: &ColumnHistory| [1, 2, 3, 4, 5].map(|id| h.shared_a_name(id));
+        assert_eq!((other(&history(&CREATED)), shared(&history(&CREATED))), ([no; 5], [no; 5]));
+        // The names are swapped, also if they were changed back since. The fourth column is gone.
+        assert_eq!(other(&history(&SWAPPED)), [no, yes, yes, None, no]);
+        assert_eq!(shared(&history(&SWAPPED)), [no, yes, yes, None, no]);
+        let mut back = history(&SWAPPED);
+        back.current = 0;
+        assert_eq!((other(&back), shared(&back)), ([no, yes, yes, no, no], [no, yes, yes, no, no]));
+        // A new name, and another column under the old one of a column that is gone, or that has a new one.
+        let renamed = history(&[(1, "time"), (2, "unit"), (6, "slot")]);
+        assert_eq!([1, 2, 6].map(|id| renamed.had_other_name(id)), [no, yes, yes]);
+        assert_eq!([1, 2, 6].map(|id| renamed.shared_a_name(id)), [no, no, yes]);
+        let taken = history(&[(1, "time"), (2, "unit"), (6, "device")]);
+        assert_eq!([2, 6].map(|id| taken.shared_a_name(id)), [yes, yes]);
+        // The fields inside a column count as well.
+        let place = |fields: &[(i32, &str)]| {
+            column(3, "place", fields.iter().map(|&(id, name)| column(id, name, vec![])).collect())
+        };
+        let with = |id, place| PastSchema { id, columns: vec![column(1, "time", vec![]), place] };
+        let schemas = vec![with(0, place(&[(7, "x"), (8, "y")])), with(1, place(&[(7, "y"), (8, "x")]))];
+        let inside = ColumnHistory { schemas, ..history(&CREATED) };
+        assert_eq!([1, 3].map(|id| inside.shared_a_name(id)), [no, yes]);
+        // Without the first schema, nothing tells.
+        back.schemas.retain(|s| s.id != 0);
+        back.current = 1;
+        assert_eq!((back.had_other_name(1), back.shared_a_name(1)), (None, None));
+    }
 
     /// The first sort order that isn't empty is the one the table was created with.
     #[test]

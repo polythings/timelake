@@ -215,26 +215,45 @@ impl FileTotals {
     }
 }
 
-/// The new snapshot's summary: the caller's `props`, the rollup source carried over from the base
-/// snapshot's summary until a refresh records a newer one, the last-value index's location, and
-/// Iceberg's counters for the files `added` and `removed`.
+/// The snapshot that a commit adds another one to: without one, an empty summary and the number 0.
+#[derive(Clone, Copy, Debug)]
+pub struct BaseSnapshot<'a, S> {
+    /// Its summary.
+    pub summary: &'a HashMap<String, String, S>,
+    /// Its sequence number.
+    pub sequence_number: i64,
+}
+
+impl<S: BuildHasher> BaseSnapshot<'_, S> {
+    /// The sequence number after which all commits, up to this snapshot, went by field ids
+    /// ([`summary::BY_FIELD_ID_AFTER`]): its own if it doesn't say.
+    pub fn by_field_id_after(&self) -> i64 {
+        let after = self.summary.get(summary::BY_FIELD_ID_AFTER).and_then(|s| s.parse().ok());
+        after.unwrap_or(self.sequence_number)
+    }
+}
+
+/// The new snapshot's summary: the caller's `props`, what is known of a rollup carried over from the
+/// base snapshot's summary until a refresh records it anew, since when commits go by field ids, the
+/// last-value index's location, and Iceberg's counters for the files `added` and `removed`.
 pub fn snapshot_summary<S: BuildHasher, T: BuildHasher>(
     props: &HashMap<String, String, S>,
-    base: &HashMap<String, String, T>,
+    base: &BaseSnapshot<'_, T>,
     index: Option<&str>,
     added: FileTotals,
     removed: FileTotals,
 ) -> HashMap<String, String> {
     let mut out: HashMap<String, String> = props.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-    for key in [summary::ROLLUP_SOURCE_SNAPSHOT, summary::ROLLUP_SOURCE_SEQUENCE] {
-        if let (false, Some(v)) = (out.contains_key(key), base.get(key)) {
+    for key in [summary::ROLLUP_SOURCE_SNAPSHOT, summary::ROLLUP_SOURCE_SEQUENCE, summary::ROLLUP_FIELD_IDS] {
+        if let (false, Some(v)) = (out.contains_key(key), base.summary.get(key)) {
             out.insert(key.into(), v.clone());
         }
     }
+    out.insert(summary::BY_FIELD_ID_AFTER.into(), base.by_field_id_after().to_string());
     if let Some(location) = index {
         out.insert(summary::LAST_VALUE_INDEX.into(), location.to_string());
     }
-    out.extend(counters(base, added, removed));
+    out.extend(counters(base.summary, added, removed));
     out
 }
 
@@ -729,7 +748,11 @@ async fn prepare_snapshot<H: Host, S: BuildHasher>(
 
     let added = FileTotals::of(change.added().iter().map(|f| (f.record_count, f.file_size)));
     let removed = FileTotals::of(change.removed().iter().map(|e| (e.file.record_count, e.file.file_size)));
-    let summary = snapshot_summary(props, &base.metadata.summary(), index.location.as_deref(), added, removed);
+    let current = BaseSnapshot {
+        summary: &base.metadata.summary(),
+        sequence_number: base.metadata.current_snapshot().map_or(0, |s| s.sequence_number),
+    };
+    let summary = snapshot_summary(props, &current, index.location.as_deref(), added, removed);
     // Snapshot and metadata logs must stay in time order, so a writer whose clock is behind the
     // last one's dates its commit at the table's last update.
     let now = host.now_ms().max(base.metadata.last_updated_ms());
@@ -948,21 +971,24 @@ mod tests {
 
     #[test]
     fn summaries_carry_totals_rollup_sources_and_the_index() {
-        let base = summary(&[
+        let before = summary(&[
             (summary::TOTAL_RECORDS, "10"),
             (summary::TOTAL_DATA_FILES, "2"),
             (summary::TOTAL_FILES_SIZE, "100"),
             (summary::ROLLUP_SOURCE_SNAPSHOT, "7"),
+            (summary::ROLLUP_FIELD_IDS, "{}"),
             (summary::LAST_VALUE_INDEX, "old"),
             (summary::BATCH_ID, "b0"),
         ]);
         let props = summary(&[(summary::BATCH_ID, "b1")]);
         let added = FileTotals::of([(3, 30)]);
         let removed = FileTotals::of([(4, 40), (1, 10)]);
-        let s = snapshot_summary(&props, &base, Some("new"), added, removed);
+        let base = |summary, sequence_number| BaseSnapshot { summary, sequence_number };
+        let s = snapshot_summary(&props, &base(&before, 7), Some("new"), added, removed);
         let get = |k: &str| s.get(k).map(String::as_str);
         assert_eq!(get(summary::BATCH_ID), Some("b1"));
         assert_eq!(get(summary::ROLLUP_SOURCE_SNAPSHOT), Some("7"));
+        assert_eq!(get(summary::ROLLUP_FIELD_IDS), Some("{}"));
         assert_eq!(get(summary::LAST_VALUE_INDEX), Some("new"));
         assert_eq!((get(summary::ADDED_RECORDS), get(summary::DELETED_DATA_FILES)), (Some("3"), Some("2")));
         assert_eq!(get(summary::TOTAL_RECORDS), Some("8"));
@@ -971,9 +997,29 @@ mod tests {
         assert_eq!(get(summary::TOTAL_DELETE_FILES), Some("0"));
 
         // Nothing added or removed: no change counters, and totals saturate rather than wrap.
-        let s = snapshot_summary(&props, &summary(&[]), None, FileTotals::default(), FileTotals::of([(5, 5)]));
+        let empty = summary(&[]);
+        let s = snapshot_summary(&props, &base(&empty, 0), None, FileTotals::default(), FileTotals::of([(5, 5)]));
         assert_eq!((s.get(summary::ADDED_RECORDS), s.get(summary::LAST_VALUE_INDEX)), (None, None));
         assert_eq!(s.get(summary::TOTAL_RECORDS).map(String::as_str), Some("0"));
+    }
+
+    /// Commits say after which one all of them went by field ids. A commit that doesn't say so starts that anew.
+    #[test]
+    fn summaries_say_since_when_commits_go_by_field_ids() {
+        let none = FileTotals::default();
+        let next = |summary, sequence_number| {
+            snapshot_summary(&HashMap::new(), &BaseSnapshot { summary, sequence_number }, None, none, none)
+        };
+        let after = |summary, sequence_number| BaseSnapshot { summary, sequence_number }.by_field_id_after();
+        let first = next(&HashMap::new(), 0);
+        let second = next(&first, 1);
+        assert_eq!((after(&first, 1), after(&second, 2)), (0, 0));
+
+        let other = summary(&[(summary::TOTAL_RECORDS, "1")]);
+        assert_eq!(after(&other, 3), 3);
+        let fourth = next(&other, 3);
+        assert_eq!((after(&fourth, 4), after(&next(&fourth, 4), 5)), (3, 3));
+        assert_eq!(after(&summary(&[(summary::BY_FIELD_ID_AFTER, "?")]), 6), 6);
     }
 
     #[test]

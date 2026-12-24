@@ -128,7 +128,22 @@ If no refresh will work, as for a rollup with `time_weighted_mean` from 0.7.0, t
 
 A rollup that has all rows of a partition doesn't keep it, and neither does one that is only refreshed on request (`refresh_interval = 'off'`) in the maintenance after an append. If a listed name is another table by now, not a rollup of this one, maintenance leaves it alone.
 
-If another program renames a column that the rollup is made from, or one of the rollup's own, the rollup would mix two columns. So it isn't used any more, and `REFRESH` and `maintain` fail with an error that names the column. `timelake info` on the rollup says the same. Drop the rollup and create it again. Until you do, `maintain` drops no partitions of the raw table, so the new rollup finds all rows. Added columns, and changes to columns that the rollup doesn't use, make no difference.
+### After another program renamed a column
+
+A rollup is made from certain columns, and Timelake knows them by their Iceberg field ids. If another program renames one of them, or one of the rollup's own, the names in the rollup's definition mean other columns than the values in it. Queries on the raw table don't use the rollup then, and it isn't refreshed.
+
+Changing the names back helps if Timelake 0.8 or later did all writing in between. Timelake 0.7.0 and older go by the names. While these are changed, such a version reads the wrong column, or none, when it refreshes the rollup. If two columns have swapped names, its compaction also swaps their values in the raw table. So the rollup stays out of use if such a version, or another program,
+
+- wrote to the rollup, nothing newer has refreshed it since, and one of its columns has ever had another name, or
+- wrote to the raw table after the rollup's last refresh, and one of the columns has ever shared a name with another one.
+
+This goes for the columns the rollup is made from and for the key columns of the raw table. Timelake can't tell which values are wrong, so it doesn't repair the rollup by itself.
+
+`REFRESH` and `maintain` then fail with an error that names the column, an append returns it as the error of its maintenance, and `timelake info` on the rollup shows it. Queries give no error: they read the raw table, which takes longer.
+
+**What to do:** upgrade all programs that write to the table, then drop the rollup and create it again. It is computed from the rows that the raw table still has. Until then, `timelake maintain` keeps all partitions of the raw table, also those past its retention. Buckets from before are gone with the old rollup: copy its rows to another table first if you need them, but they can have the wrong values too.
+
+Added columns, and changes to other columns, make no difference.
 
 A table with rollups from 0.7.0 or older has no record of what its retention dropped. Before this version first drops partitions of such a table, it looks for that in the rollups, also with `--no-rollups`. If one of them can't be read, the partitions stay until the next run, and the error says so.
 

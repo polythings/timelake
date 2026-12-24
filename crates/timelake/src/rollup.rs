@@ -415,7 +415,15 @@ pub(crate) async fn rows_rollups_lack(raw: &Table, dropped: &[LiveEntry]) -> u64
 
 /// The start of the first bucket that `rollup` can still take rows of `files`, a part of the files of `raw`, for.
 /// `None` if it has all of them, or has them left out for good, since `raw` has dropped other rows of their buckets.
-fn lacks_from(raw: &Table, rollup: &Table, width: i64, files: &[LiveEntry]) -> Option<i64> {
+fn lacks_from(raw: &Table, (rollup, def): (&Table, &Definition), files: &[LiveEntry]) -> Option<i64> {
+    if files.is_empty() {
+        return None;
+    }
+    if field_ids(def, raw, rollup).is_err() {
+        // The rollup that is created in its place needs all rows.
+        return Some(i64::MIN);
+    }
+    let width = def.width;
     // After a rollback, it is computed again from all there is.
     let after = in_history(raw, rollup).then(|| Reflects::of(rollup).and_then(Reflects::sequence)).flatten();
     let taken_from = after.and(raw.contract().dropped_before).map_or(i64::MIN, |t| ceil(t, width));
@@ -445,7 +453,7 @@ pub(crate) async fn lacking(raw: &Table, mode: RollupRefresh, expired: &[LiveEnt
     let lacking = names(raw).map(|rollup| async move {
         let from = match listed(raw, raw.lake().table(&rollup).await) {
             Ok(Some((t, _))) if mode == RollupRefresh::Due && t.contract().rollup_refresh_interval.is_none() => None,
-            Ok(Some((t, def))) => lacks_from(raw, &t, def.width, expired),
+            Ok(Some((t, def))) => lacks_from(raw, (&t, &def), expired),
             Ok(None) => None,
             Err(_) => Some(i64::MIN),
         };
@@ -501,7 +509,7 @@ async fn to_refresh(raw: &Table, mode: RollupRefresh, expired: &[LiveEntry]) -> 
             Ok(rollup) => {
                 let (t, def) = rollup?;
                 let last_chance =
-                    t.contract().rollup_refresh_interval.is_some() && lacks_from(raw, &t, def.width, expired).is_some();
+                    t.contract().rollup_refresh_interval.is_some() && lacks_from(raw, (&t, &def), expired).is_some();
                 (def.width, last_chance, unsure(raw, &t, def.width).await.unwrap_or(true))
             }
             // The refresh finds out what is wrong with it.
@@ -562,7 +570,7 @@ async fn refresh_now(lake: &Lake, name: &TableName, raw: Option<&Table>, mode: R
         let recorded = if unsure(&raw, &rollup, def.width).await? { begin_record(&raw).await? } else { None };
         recorded.unwrap_or(raw)
     };
-    rollup = columns::store(&def, &raw, rollup).await?;
+    let ids = field_ids(&def, &raw, &rollup)?;
     let Some(snapshot) = raw.current_snapshot() else { return Ok(done) };
     let (snapshot_id, sequence) = (snapshot.snapshot_id(), snapshot.sequence_number());
     let reflected = Reflects::of(&rollup);
@@ -570,7 +578,9 @@ async fn refresh_now(lake: &Lake, name: &TableName, raw: Option<&Table>, mode: R
     let mut after = reflected.and_then(Reflects::sequence);
     // The raw table went back (a rollback): the rollup has rows that it hasn't.
     let rolled_back = !in_history(&raw, &rollup);
-    if !rolled_back && after.is_some_and(|r| r >= sequence) {
+    // Timelake 0.7.0 or older, or another program, wrote to one of the tables, and mixed up no columns.
+    let unsaid = rollup.summary_value(summary::ROLLUP_FIELD_IDS).is_none() || after < Some(raw.by_field_id_after());
+    if !rolled_back && !unsaid && after.is_some_and(|r| r >= sequence) {
         return Ok(done);
     }
     let files = raw.files().await?;
@@ -596,8 +606,9 @@ async fn refresh_now(lake: &Lake, name: &TableName, raw: Option<&Table>, mode: R
         // No time bounds on a changed file: recompute everything, in one query.
         (None, from) => vec![from.map(|from| from..i64::MAX)],
     };
-    let record = Reflects::Snapshot { id: snapshot_id, sequence }.record();
-    if windows.is_empty() && (done.skipped > 0 || reflected.is_some() && after.is_none()) {
+    let mut record = Reflects::Snapshot { id: snapshot_id, sequence }.record();
+    record.insert(summary::ROLLUP_FIELD_IDS.into(), ids.to_string());
+    if windows.is_empty() && (done.skipped > 0 || reflected.is_some() && (unsaid || after.is_none())) {
         // Nothing to compute, but recorded, so that the next refresh doesn't look at these rows again.
         let nothing = Change::Delete { removed: vec![], lvi_cutoff: None, dropped_before: None };
         commit(&rollup, nothing, record, Uploads::default()).await?;

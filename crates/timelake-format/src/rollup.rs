@@ -9,11 +9,11 @@ use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{FormatError, Result, property};
+use crate::{FormatError, Result, summary};
 
-/// The field ids of the columns that a rollup's definition names, as `timelake.rollup-field-ids`
-/// stores them: `{"source":{"series-key":[2],"time-column":1,"aggregates":[4,null]},"rollup":…}`.
-/// Another program can rename a column, or give its name to another one; the id stays.
+/// The field ids of the columns that a rollup's definition names, as `timelake.rollup-field-ids` in the summary of its
+/// snapshots has them: `{"source":{"series-key":[2],"time-column":1,"aggregates":[4,null]},"rollup":…}`. Another
+/// program can rename a column, or give its name to another one; the id stays.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RollupFieldIds {
     /// Of the raw table's columns.
@@ -45,7 +45,7 @@ impl FromStr for RollupFieldIds {
 
     fn from_str(s: &str) -> Result<Self> {
         serde_json::from_str(s)
-            .map_err(|e| FormatError::new(format!("{} has no field ids: {e}", property::ROLLUP_FIELD_IDS)))
+            .map_err(|e| FormatError::new(format!("{} has no field ids: {e}", summary::ROLLUP_FIELD_IDS)))
     }
 }
 

@@ -445,18 +445,6 @@
   },
   {
     "default": {
-      "derived": "the columns with those names, set by the next refresh"
-    },
-    "description": "On a rollup: the Iceberg field ids of the columns that its definition names, in the raw table and in the rollup. A rollup whose columns have other ids now isn't used or refreshed.",
-    "kind": "JSON",
-    "levels": [],
-    "name": "rollup-field-ids",
-    "property": "timelake.rollup-field-ids",
-    "since": "0.8.0",
-    "sql": "timelake.rollup_field_ids"
-  },
-  {
-    "default": {
       "derived": "taken from the table's first sort order if absent"
     },
     "description": "The Iceberg field ids of the series key, the time column, and the insertion-time column. They stay the same when another program renames a column.",

@@ -10,7 +10,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use arrow::array::{ArrayRef, Float64Array, Int32Array, RecordBatch, TimestampMicrosecondArray};
-use common::{Change, DAY, T0, change_fields, files_under, opts, rows, temp_lake};
+use common::{Change, DAY, T0, change_fields, files_under, opts, rows, scalar_i64, temp_lake};
 use serde_json::{Value, json};
 use timelake::{AppendOptions, Lake, MaintainOptions, Session, Table};
 
@@ -132,14 +132,20 @@ const IDS: &str = concat!(
 );
 
 async fn stored_ids(dir: &Path) -> Option<String> {
-    open(dir).table("iot.r_1h").await.unwrap().metadata().properties().get("timelake.rollup-field-ids").cloned()
+    let rollup = open(dir).table("iot.r_1h").await.unwrap();
+    let summary = rollup.metadata().current_snapshot().unwrap().summary();
+    summary.additional_properties.get("timelake.rollup-field-ids").cloned()
 }
 
-/// The rollup as 0.7.0 and older make it: without field ids.
-fn without_ids(dir: &Path) {
-    change_metadata(dir, "iot.r_1h", |metadata| {
-        let ids = metadata["properties"].as_object_mut().unwrap().remove("timelake.rollup-field-ids").unwrap();
-        assert_eq!(ids, IDS);
+/// The newest snapshot of a table as 0.7.0 and older write it: all it says of a rollup is which one it reflects.
+fn by_an_older_release(dir: &Path, table: &str) {
+    change_metadata(dir, table, |metadata| {
+        let current = metadata["current-snapshot-id"].clone();
+        let snapshots = metadata["snapshots"].as_array_mut().unwrap();
+        let snapshot = snapshots.iter_mut().find(|s| s["snapshot-id"] == current).unwrap();
+        let summary = snapshot["summary"].as_object_mut().unwrap();
+        assert!(summary.remove("timelake.by-field-id-after").is_some());
+        assert!(summary.remove("timelake.rollup-field-ids").is_none_or(|ids| ids == IDS));
     });
 }
 
@@ -153,8 +159,8 @@ fn common_columns(table: &Table, batch: &RecordBatch) -> RecordBatch {
     RecordBatch::try_from_iter(columns.collect::<Vec<_>>()).unwrap()
 }
 
-/// Columns that a rollup names stand for others, or are gone, in the raw table or in the rollup itself. With and without
-/// the field ids that 0.7.0 doesn't store.
+/// Columns that a rollup names stand for others, or are gone, in the raw table or in the rollup itself. With and
+/// without the field ids that 0.7.0 doesn't store.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rollup_whose_columns_changed_is_not_used() {
     let cases: [(&str, Change, &str, &str); 8] = [
@@ -174,7 +180,7 @@ async fn a_rollup_whose_columns_changed_is_not_used() {
             assert!(routed(path, "max(value)").await);
             assert_eq!(problem(path).await, None);
             if !stored {
-                without_ids(path);
+                by_an_older_release(path, "iot.r_1h");
                 assert!(routed(path, "max(value)").await, "nothing has changed");
             }
             change(&dir, table, changed).await;
@@ -212,7 +218,7 @@ async fn other_changes_of_columns_leave_a_rollup_alone() {
             let dir = lake_with_rollup().await;
             let path = dir.path();
             if !stored {
-                without_ids(path);
+                by_an_older_release(path, "iot.r_1h");
             }
             change(&dir, "iot.r", changed).await;
             assert!(routed(path, "max(value)").await, "stored: {stored}");
@@ -248,7 +254,7 @@ async fn an_older_rollup_gets_its_field_ids() {
     for refreshed in [true, false] {
         let dir = lake_with_rollup().await;
         let path = dir.path();
-        without_ids(path);
+        by_an_older_release(path, "iot.r_1h");
         assert_eq!(stored_ids(path).await, None);
         if refreshed {
             refresh(path).await.unwrap();
@@ -262,4 +268,141 @@ async fn an_older_rollup_gets_its_field_ids() {
         assert!(why.is_none_or(|why| why.contains("can't tell whether column device of iot.r")));
         assert_eq!(refresh(path).await.is_ok(), refreshed);
     }
+}
+
+/// The names of a rollup's columns, or of the raw table's key, changed and were changed back. If 0.7.0 or older wrote
+/// to the rollup last, or to the raw table since the last refresh while two columns shared a name, the rollup's values
+/// can be those of other columns: it isn't used until it is created again. Otherwise it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn names_that_were_changed_back_count_if_an_older_release_wrote() {
+    let changes: [(&str, Change, Change); 4] = [
+        ("value", |f| swap(f, "value", "extra"), |f| swap(f, "value", "extra")),
+        ("value", |f| rename(f, "value", "reading"), |f| rename(f, "reading", "value")),
+        ("device", |f| rename(f, "device", "unit"), |f| rename(f, "unit", "device")),
+        ("time", |f| rename(f, "time", "at"), |f| rename(f, "at", "time")),
+    ];
+    for (i, (column, changed, back)) in changes.into_iter().enumerate() {
+        for (written, why) in [
+            (None, None),
+            (Some("iot.r"), (i == 0).then_some("shared a name with another one before")),
+            (Some("iot.r_1h"), Some("had another name before")),
+        ] {
+            let case = format!("change {i} of {column}, written: {written:?}");
+            let dir = lake_with_rollup().await;
+            let path = dir.path();
+            change(&dir, "iot.r", changed).await;
+            let raw = open(path).table("iot.r").await.unwrap();
+            append(path, common_columns(&raw, &readings(T0 + DAY, 60))).await;
+            if let Some(table) = written {
+                by_an_older_release(path, table);
+            }
+            change(&dir, "iot.r", back).await;
+            assert_eq!(routed(path, "max(value)").await, why.is_none(), "{case}");
+
+            // Commits of this release after that don't make up for it.
+            append(path, readings(T0 + 2 * DAY, 60)).await;
+            assert_eq!(routed(path, "max(value)").await, why.is_none(), "{case}");
+            let Some(why) = why.map(|why| format!("column {column} of iot.r {why}")) else {
+                assert_eq!(problem(path).await, None, "{case}");
+                refresh(path).await.unwrap();
+                assert!(routed(path, "max(value)").await, "{case}");
+                continue;
+            };
+            assert!(problem(path).await.is_some_and(|p| p.contains(&why)), "{case}: {:?}", problem(path).await);
+            let raw = open(path).table("iot.r").await.unwrap();
+            let maintained = raw.maintain(MaintainOptions::default()).await.unwrap_err().to_string();
+            for error in [refresh(path).await.unwrap_err(), maintained] {
+                assert!(error.contains(&why) && error.contains("create it again"), "{case}: {error}");
+            }
+
+            let s = Session::new(open(path));
+            rows(&s, "DROP MATERIALIZED ROLLUP iot.r_1h").await;
+            rows(&s, CREATE).await;
+            timelake::flush().await;
+            assert_eq!(problem(path).await, None, "{case}");
+            assert!(routed(path, "max(value)").await, "{case}");
+        }
+    }
+}
+
+/// Names of the rollup's own columns that were changed back.
+#[tokio::test(flavor = "multi_thread")]
+async fn names_in_the_rollup_that_were_changed_back_count_too() {
+    for older in [false, true] {
+        let dir = lake_with_rollup().await;
+        let path = dir.path();
+        change(&dir, "iot.r_1h", |f| rename(f, "top", "highest")).await;
+        if older {
+            by_an_older_release(path, "iot.r_1h");
+        }
+        change(&dir, "iot.r_1h", |f| rename(f, "highest", "top")).await;
+        assert_eq!(routed(path, "max(value)").await, !older);
+        let why = problem(path).await;
+        assert_eq!(why.is_some_and(|p| p.contains("column top of iot.r_1h had another name before")), older);
+    }
+}
+
+/// What an older release writes before a column gets another name does no harm, also once one has: the next refresh
+/// says so, even with no bucket to compute. Nor do other columns count.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_older_release_that_wrote_before_the_names_changed_does_no_harm() {
+    let dir = lake_with_rollup().await;
+    let path = dir.path();
+    append(path, readings(T0 + DAY, 60)).await;
+    append(path, readings(T0 + DAY + 60 * MINUTE, 60)).await;
+    refresh(path).await.unwrap();
+    let raw = open(path).table("iot.r").await.unwrap();
+    assert_eq!(raw.maintain(MaintainOptions::default()).await.unwrap().1.files_rewritten, 2);
+    timelake::flush().await;
+    by_an_older_release(path, "iot.r");
+    by_an_older_release(path, "iot.r_1h");
+    assert_eq!((stored_ids(path).await, problem(path).await), (None, None));
+    assert!(routed(path, "max(value)").await);
+    refresh(path).await.unwrap();
+    assert_eq!(stored_ids(path).await.as_deref(), Some(IDS));
+    let version = open(path).table("iot.r_1h").await.unwrap().version();
+    refresh(path).await.unwrap();
+    assert_eq!(open(path).table("iot.r_1h").await.unwrap().version(), version, "once is enough");
+
+    change(&dir, "iot.r", |f| rename(f, "note", "remark")).await;
+    let raw = open(path).table("iot.r").await.unwrap();
+    append(path, common_columns(&raw, &readings(T0 + 2 * DAY, 60))).await;
+    by_an_older_release(path, "iot.r");
+    assert!(routed(path, "max(value)").await);
+    refresh(path).await.unwrap();
+    for _ in 0..2 {
+        change(&dir, "iot.r", |f| swap(f, "value", "extra")).await;
+    }
+    assert_eq!(problem(path).await, None);
+    assert!(routed(path, "max(value)").await);
+}
+
+/// While a rollup can't be used, retention drops nothing of the raw table: the rollup that is created in its place
+/// needs those rows, also the ones that the old one had.
+#[tokio::test(flavor = "multi_thread")]
+async fn retention_waits_for_the_rollup_that_is_created_again() {
+    let dir = lake_with_rollup().await;
+    let path = dir.path();
+    let today = chrono::Utc::now().timestamp_micros() / DAY * DAY;
+    append(path, readings(today, 60)).await;
+    refresh(path).await.unwrap();
+    change(&dir, "iot.r", |f| swap(f, "value", "extra")).await;
+    by_an_older_release(path, "iot.r_1h");
+    change(&dir, "iot.r", |f| swap(f, "value", "extra")).await;
+    let raw = open(path).table("iot.r").await.unwrap();
+    let raw = raw.set_properties(&[("retention", Some("30d"))]).await.unwrap();
+    let error = raw.maintain(MaintainOptions::default()).await.unwrap_err().to_string();
+    assert!(error.contains("had another name before") && error.contains("retention"), "{error}");
+    let count = "SELECT count(*) FROM iot.r";
+    assert_eq!(scalar_i64(&Session::new(open(path)), count).await, 360);
+
+    let s = Session::new(open(path));
+    rows(&s, "DROP MATERIALIZED ROLLUP iot.r_1h").await;
+    rows(&s, CREATE).await;
+    timelake::flush().await;
+    let raw = open(path).table("iot.r").await.unwrap();
+    assert_eq!(raw.maintain(MaintainOptions::default()).await.unwrap().1.partitions_dropped, 1);
+    timelake::flush().await;
+    assert_eq!(scalar_i64(&Session::new(open(path)), count).await, 60);
+    assert_eq!(scalar_i64(&Session::new(open(path)), "SELECT CAST(sum(n) AS BIGINT) FROM iot.r_1h").await, 360);
 }

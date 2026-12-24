@@ -176,18 +176,33 @@ one recomputes the same buckets.
     of are taken for rolled back, and go. That needs a table that 0.7.0 or earlier dropped partitions of, and whose
     retention was removed since.
 - **Columns that are others now** (#292). A definition names columns, and Iceberg tells them apart by field id: another
-  program can rename a column, or swap two names. So a rollup stores the ids behind the names, in the form of
-  `timelake.key-field-ids` ([spec 4](0004-table-contract.md)):
+  program can rename a column, or swap two names. So a refresh records the ids behind the names in the snapshot summary,
+  next to `timelake.rollup-source-snapshot`, in the form of `timelake.key-field-ids` ([spec 4](0004-table-contract.md)):
   `timelake.rollup-field-ids = {"source":{"series-key":[2],"time-column":1,"aggregates":[4,null]},"rollup":{…}}`, for the
   raw table and for the rollup itself, with `null` for `count(*)`. When a name stands for another id, or for none, no
   query is routed to the rollup and a refresh fails. Its error names the column, as does `rollup.problem` in the
   rollup's `info`. Creating the rollup again is the way out.
-  - Until then the raw table's retention keeps the partitions whose rows the rollup lacks, as after any refresh that
-    fails: the new rollup gets them.
-  - The first refresh stores the ids: at creation, and for a rollup of 0.7.0 or older the next one. Those versions ignore
-    the property, so it needs no new table format. Before that, the names count if no other column had one of them in any
-    schema of the table's metadata, and none of the schemas is missing. Otherwise the buckets can be of either column,
-    and the rollup isn't used.
+  - **Names that were changed back** can hide what 0.7.0 and older did in between, since they go by the names. Two things
+    tell of their commits:
+    - The ids are in the summary, not in a property, because those versions carry over the two `rollup-source` keys and
+      nothing else. A rollup without ids was written by one of them last. Its refresh can have read the wrong column, or
+      nulls for a name that a file doesn't have. So the rollup counts only if none of its columns, and of the raw
+      table's key columns, had another name in any schema of the metadata, and no other column had theirs.
+    - Every commit of a Timelake that goes by field ids carries `timelake.by-field-id-after` over to the new snapshot: the
+      sequence number after which all commits did. The first one after another program's starts it anew, with that one's
+      number. If the raw table's is higher than `timelake.rollup-source-sequence`, a commit that may have gone by names
+      came after the last refresh. A compaction by 0.7.0 of columns with swapped names swaps their values, and then a
+      rollup that was right no longer has what the raw table has. So the rollup counts only if none of these columns
+      ever shared a name with another one. A name that no other column had does no harm there: 0.5.0 to 0.7.0 refuse to
+      compact a file with a column that the table doesn't have.
+  - None of the schemas may be missing from the metadata then. If the rollup counts, the next refresh records ids and
+    source anew, even if it has nothing to compute.
+  - The rollup isn't repaired by itself: nothing tells which buckets are wrong, and buckets of partitions that the raw
+    table has dropped can't be computed again.
+  - Commits of other programs count as going by names, though most go by field ids: their summaries don't say. On a
+    table where two columns shared a name, such a commit puts the rollups on them out of use.
+  - Until the rollup is created again, the raw table's retention drops nothing: the new one needs the rows, also those
+    that the old one had.
   - Columns that are added, moved, or in no definition change nothing.
 - **Rollbacks are written down** (#334). The walk back from the current snapshot ends where expiry has removed one, and
   then nothing tells whether the recorded snapshot was before that or was rolled back. So `timelake.rolled-back` has the
@@ -290,5 +305,6 @@ against 1.9 s, gaps over 30 days 0.24 s against 1.2 s. The counts come from both
   refused (#15). Issue 15 asked for recomputed buckets to overwrite the old ones in one commit; they are appended
   instead, and dedup on read keeps the newest copy.
 - 2026-12-24: a rollback of the raw table leaves its rollups the buckets the raw table has dropped rows of (#307).
-- 2026-12-24: a rollup stores the field ids of the columns it names, and isn't used once they are other columns (#292).
+- 2026-12-24: a rollup records the field ids of the columns it names, and isn't used once they are other columns, or may
+  have been in between (#292).
 - 2026-12-24: rollbacks are recorded, so that rollups notice them after expiry (#334).

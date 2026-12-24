@@ -1,23 +1,33 @@
-//! Which columns a rollup's definition means. It names them, and Iceberg tells columns apart by their field ids: another
-//! engine can rename a column, or give its name to another one. Then the rollup's buckets are those of other columns than
-//! the names say, and can't answer for them or be extended.
+//! Which columns a rollup's definition means. It names them, and Iceberg tells columns apart by their field ids:
+//! another engine can rename a column, or give its name to another one. Then the rollup's buckets are those of other
+//! columns than the names say, and can't answer for them or be extended.
+//!
+//! Timelake 0.7.0 and older go by the names when they write, which stays when the names are changed back:
+//!
+//! - Their refresh takes the values of the wrong column into the rollup, or none. It loses the ids, which are in the
+//!   summary of the rollup's snapshots for that reason. A rollup without them counts only if no column ever had another
+//!   name.
+//! - Their compaction gives each of two columns that have swapped names the values of the other one in the raw table. (It
+//!   refuses a file with a name that the table doesn't have.) The raw table's snapshots say since when all commits went
+//!   by field ids. If that isn't since the last refresh, the rollup counts only if no column ever shared a name.
 
-use timelake_format::keys::OtherColumn;
+use timelake_format::keys::{ColumnHistory, OtherColumn};
 use timelake_format::rollup::{Aggregate, DefinitionIds, RollupFieldIds};
 
 use super::{Definition, Reflects};
-use crate::alter::update_properties;
 use crate::error::{Error, Result};
-use crate::property;
+use crate::summary;
 use crate::table::{Table, column_history};
 
 /// The field ids of the columns that `rollup`, defined by `def`, was computed from and stored in. An error that says
-/// which column isn't what it was, if there is one: nothing but creating the rollup again helps then.
+/// which column isn't what it was, or may not have been, if there is one: nothing but creating the rollup again helps
+/// then.
 pub(crate) fn field_ids(def: &Definition, raw: &Table, rollup: &Table) -> Result<RollupFieldIds> {
-    let stored = stored(rollup)?;
+    let stored = rollup.summary_value(summary::ROLLUP_FIELD_IDS).map(str::parse).transpose()?;
+    let reflects = Reflects::of(rollup);
     let known = match &stored {
+        _ if reflects.is_none() => Known::Nothing,
         Some(ids) => Known::Stored(ids),
-        None if Reflects::of(rollup).is_none() => Known::Nothing,
         None => Known::Names,
     };
     let time = raw.contract().time_column.as_deref();
@@ -25,28 +35,46 @@ pub(crate) fn field_ids(def: &Definition, raw: &Table, rollup: &Table) -> Result
     let of_raw = Names { keys: &def.keys, time, aggregates: |a| a.column.as_deref() };
     let of_rollup = Names { keys: &def.keys, time: &def.bucket, aggregates: |a| Some(&a.name) };
     let ids = of_raw.ids(def, raw, &known.map(|ids| &ids.source)).and_then(|source| {
-        Ok(RollupFieldIds { source, rollup: of_rollup.ids(def, rollup, &known.map(|ids| &ids.rollup))? })
+        let ids = RollupFieldIds { source, rollup: of_rollup.ids(def, rollup, &known.map(|ids| &ids.rollup))? };
+        let older = "and Timelake 0.7.0 or older, or another program, wrote to";
+        if matches!(known, Known::Names) {
+            let why = format!("had another name before, or another column had its name, {older} the rollup last");
+            sound(raw, &ids.source, ColumnHistory::had_other_name, &why)?;
+            sound(rollup, &ids.rollup, ColumnHistory::had_other_name, &why)?;
+        } else if reflects.and_then(Reflects::sequence).is_some_and(|last| raw.by_field_id_after() > last) {
+            let name = raw.name();
+            let why = format!("shared a name with another one before, {older} {name} after the rollup's last refresh");
+            sound(raw, &ids.source, ColumnHistory::shared_a_name, &why)?;
+        }
+        Ok(ids)
     });
     ids.map_err(|what| Error::invalid(format!("rollup {}: {what}. Drop the rollup and create it again", rollup.name())))
 }
 
-/// `rollup` with its field ids stored, if it hadn't any: a new one, or one from Timelake 0.7.0 or older. An error as from
-/// [`field_ids`].
-pub(super) async fn store(def: &Definition, raw: &Table, rollup: Table) -> Result<Table> {
-    field_ids(def, raw, &rollup)?;
-    if stored(&rollup)?.is_some() {
-        return Ok(rollup);
+/// An error that says `why` if one of the columns `ids` of `table`, or of its key, is `suspect`: a program that goes by
+/// names can have mixed up its values with those of another one.
+fn sound(
+    table: &Table,
+    ids: &DefinitionIds,
+    suspect: fn(&ColumnHistory, i32) -> Option<bool>,
+    why: &str,
+) -> Result<(), String> {
+    let columns = column_history(table.metadata());
+    let key = table.contract().key_ids.iter();
+    let key = key.flat_map(|k| k.series_key.iter().chain([&k.time_column]).chain(&k.ingest_time_column));
+    let own = ids.series_key.iter().chain([&ids.time_column]).chain(ids.aggregates.iter().flatten());
+    for id in own.chain(key) {
+        let name = columns.name_now(*id).map_or("", String::as_str);
+        match suspect(&columns, *id) {
+            Some(false) => {}
+            Some(true) => {
+                let column = format!("column {name} of {}", table.name());
+                return Err(format!("{column} {why}. So the rollup can have values of another column"));
+            }
+            None => return Err(describe(table, name, OtherColumn::Unknown)),
+        }
     }
-    update_properties(&rollup, |rollup| {
-        let ids = field_ids(def, raw, rollup)?;
-        Ok((vec![(property::ROLLUP_FIELD_IDS.into(), ids.to_string())], vec![]))
-    })
-    .await
-}
-
-/// The field ids that `rollup` has stored.
-fn stored(rollup: &Table) -> Result<Option<RollupFieldIds>> {
-    Ok(rollup.metadata().properties().get(property::ROLLUP_FIELD_IDS).map(|s| s.parse()).transpose()?)
+    Ok(())
 }
 
 /// What is known of a rollup's columns.
@@ -86,7 +114,7 @@ impl Names<'_> {
                 Known::Nothing => columns.id_now(name).ok_or(OtherColumn::Missing),
                 Known::Stored(ids) => match stored(ids) {
                     Some(id) => columns.same_column(name, Some(id)),
-                    None => return Err(format!("{} doesn't have the field id of {name}", property::ROLLUP_FIELD_IDS)),
+                    None => return Err(format!("{} doesn't have the field id of {name}", summary::ROLLUP_FIELD_IDS)),
                 },
                 Known::Names => columns.same_column(name, None),
             };

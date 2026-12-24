@@ -29,8 +29,8 @@ use futures::future::BoxFuture;
 
 pub use timelake_format::commit::CommitInfo;
 use timelake_format::commit::{
-    FileTotals, IndexAction, MAX_ATTEMPTS, ManifestEntry, ManifestPlan, VersionId, backoff_millis, manifest_plan,
-    rewrite_manifests, snapshot_summary,
+    BaseSnapshot, FileTotals, IndexAction, MAX_ATTEMPTS, ManifestEntry, ManifestPlan, VersionId, backoff_millis,
+    manifest_plan, rewrite_manifests, snapshot_summary,
 };
 use timelake_format::layout::{hint_uri, manifest_list_uri, manifest_uri, metadata_uri};
 
@@ -458,8 +458,12 @@ impl<'a> SnapshotWriter<'a> {
         let added = FileTotals::of(added.iter().map(|f| (f.record_count(), f.file_size_in_bytes())));
         let removed =
             FileTotals::of(removed.iter().map(|e| (e.data_file.record_count(), e.data_file.file_size_in_bytes())));
-        let summary = snapshot_summary(props, &base_summary, index.location.as_deref(), added, removed);
         let metadata = self.base.metadata();
+        let current = BaseSnapshot {
+            summary: &base_summary,
+            sequence_number: metadata.current_snapshot().map_or(0, |s| s.sequence_number()),
+        };
+        let summary = snapshot_summary(props, &current, index.location.as_deref(), added, removed);
         let snapshot = Snapshot::builder()
             .with_snapshot_id(self.snapshot_id)
             .with_parent_snapshot_id(metadata.current_snapshot_id())
