@@ -12,7 +12,8 @@ use bytes::Bytes;
 
 use crate::columns::{NAME_MAPPING, TableColumns};
 use crate::commit::{
-    Dropped, ManifestCounts, Newest, VersionId, count_rows, dropped, newest_version, rows_uncounted, same_table,
+    Dropped, ManifestCounts, Newest, VersionId, count_rows, dropped, is_table, newest_version, rows_uncounted,
+    same_table,
 };
 use crate::error::{WriteError, WriteResult};
 use crate::head::content::{Contents, HeadBuilder, footer_order};
@@ -177,7 +178,8 @@ impl TableState {
 
     /// Writes the head of this version unless the stored one is as new. Two writers racing can
     /// leave the older head; readers notice it is behind the listing and skip it. (The engine
-    /// replaces a head with a conditional PUT instead, so it never moves back.)
+    /// replaces a head with a conditional PUT instead, so it never moves back.) One of a dropped
+    /// table is replaced whatever its version is.
     pub async fn write_head<S: Store>(&self, host: &S) -> WriteResult<()> {
         let uri = head_uri(&self.location);
         let Some(codec) = self.contract.head_format.as_deref().and_then(built_in) else {
@@ -185,14 +187,17 @@ impl TableState {
             return Ok(host.delete(&[uri]).await?);
         };
         let stored = host.get_range(&uri, 0, MAX_HEADER).await.ok();
-        let keep = match stored.and_then(|prefix| Header::parse(&prefix).map(|h| h.version)).cmp(&Some(self.version)) {
-            Ordering::Less => false,
-            // It can be another table's, which was dropped without a marker (spec 3).
-            Ordering::Equal => {
-                let head = host.get(&uri).await?.and_then(|bytes| decode_head(&self.location, &bytes).ok());
-                head.is_some_and(|head| head.id().table_uuid == self.id().table_uuid)
-            }
-            Ordering::Greater => true,
+        let keep = match stored.and_then(|prefix| Header::parse(&prefix).map(|h| h.version)) {
+            Some(version) => match version.cmp(&self.version) {
+                Ordering::Less => false,
+                // It can be another table's, which was dropped without a marker (spec 3).
+                Ordering::Equal => {
+                    let head = host.get(&uri).await?.and_then(|bytes| decode_head(&self.location, &bytes).ok());
+                    head.is_some_and(|head| head.id().table_uuid == self.id().table_uuid)
+                }
+                Ordering::Greater => !self.is_below_a_left_over(host, version).await?,
+            },
+            None => false,
         };
         if keep {
             return Ok(());
@@ -212,6 +217,18 @@ impl TableState {
             }
         }
         Ok(host.put(&uri, head.finish()?).await?)
+    }
+
+    /// Whether the stored head, of `version` above this one, is of a table that was dropped without a marker, and not
+    /// of a commit after this one. That version's metadata file tells it: it is another table's, or gone. The same
+    /// holds if this table was dropped itself, and its own file is gone then. The head is the next table's in that case.
+    async fn is_below_a_left_over<S: Store>(&self, host: &S, version: u64) -> WriteResult<bool> {
+        let table_uuid = self.id().table_uuid;
+        let is_own = async |version| {
+            let file = host.get(&metadata_uri(&self.location, version)).await?;
+            WriteResult::Ok(file.is_some_and(|file| is_table(&table_uuid, &file) == Some(true)))
+        };
+        Ok(!is_own(version).await? && is_own(self.version).await?)
     }
 }
 
