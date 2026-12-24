@@ -149,7 +149,10 @@ class Lake:
 
 @final
 class Table:
-    """A Timelake table. Methods that commit (``append``, ``maintain``) advance this handle to the new version."""
+    """A Timelake table. Methods that commit (``append``, ``maintain``) advance this handle to the new version.
+
+    After "commit outcome unknown" the handle is at the table's newest version.
+    """
 
     @property
     def name(self) -> str:
@@ -202,7 +205,7 @@ class Table:
         Raises:
             ConflictError: Other processes replaced the files it was working on several times in a row, or kept
                 committing first. Call it again.
-            RollupError: A rollup could not be refreshed. The rest is done.
+            RollupError: A rollup could not be refreshed. The rest is done, and this handle is at the newest version.
             RuntimeError: "commit outcome unknown": the change may be in the table or not. Make it again.
         """
 

@@ -278,6 +278,7 @@ impl Lake {
 }
 
 /// A Timelake table. Methods that commit (append, maintain) advance this handle to the new version.
+/// After "commit outcome unknown" it is at the newest one.
 #[pyclass(frozen, module = "timelake")]
 struct Table {
     inner: Mutex<timelake::Table>,
@@ -293,9 +294,39 @@ impl Table {
         lock(&self.inner).clone()
     }
 
-    /// Advances the handle to `table`, a version the handle's table committed.
-    fn set(&self, table: timelake::Table) {
+    /// [`Table::try_commit`], with the call's own error raised as [`to_py_err`] has it.
+    fn commit<T, F>(&self, py: Python<'_>, call: impl FnOnce(timelake::Table) -> F + Send) -> PyResult<T>
+    where
+        T: Send,
+        F: Future<Output = timelake::Result<(timelake::Table, T)>> + Send,
+    {
+        self.try_commit(py, call)?.map_err(to_py_err)
+    }
+
+    /// Runs a call that commits, and advances the handle to the version it made. If the outcome is
+    /// unknown, or maintenance did all but a rollup's refresh, the error has no version: the handle
+    /// goes on from the table's newest one.
+    fn try_commit<T, F>(
+        &self,
+        py: Python<'_>,
+        call: impl FnOnce(timelake::Table) -> F + Send,
+    ) -> PyResult<timelake::Result<T>>
+    where
+        T: Send,
+        F: Future<Output = timelake::Result<(timelake::Table, T)>> + Send,
+    {
+        let from = self.get();
+        let (table, done) = run(py, async move {
+            Ok(match call(from.clone()).await {
+                Ok((table, done)) => (table, Ok(done)),
+                Err(err @ (Error::CommitUnknown(_) | Error::RollupNotRefreshed { .. })) => {
+                    (from.caught_up().await, Err(err))
+                }
+                Err(err) => (from, Err(err)),
+            })
+        })?;
         self.advance(&table.clone(), table);
+        Ok(done)
     }
 
     /// Advances the handle to `table`, which a call that began on `from` got. Calls on one handle
@@ -349,19 +380,21 @@ impl Table {
         maintain: Option<bool>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let batches = read_batches(data)?;
-        let table = self.get();
         let options = AppendOptions { batch_id, maintain, ..AppendOptions::default() };
-        let (table, result) = run(py, async move { table.append(&batches, options).await })?;
+        let (version, result) = self.commit(py, |table| async move {
+            let (table, result) = table.append(&batches, options).await?;
+            let version = table.version();
+            Ok((table, (version, result)))
+        })?;
         let summary = AppendSummary {
             rows: result.rows,
             files: result.files,
             bytes: result.bytes,
-            version: table.version(),
+            version,
             commit_ms: result.commit.duration.as_secs_f64() * 1000.0,
             attempts: result.commit.attempts,
             duplicate: result.commit.duplicate,
         };
-        self.set(table);
         let dict = summary.into_pyobject(py)?;
         // `maintenance` is only present when inline maintenance ran. A failed one doesn't undo the committed append:
         // report it instead of raising, with what it did if only a rollup failed.
@@ -390,11 +423,9 @@ impl Table {
         expire: bool,
         rollups: bool,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let table = self.get();
         let options = MaintainSteps { compact, retention, rollups, expire }.into();
-        let result = py.detach(|| runtime().block_on(table.maintain(options)));
-        let (table, report) = result.map_err(|err| maintain_err(py, err))?;
-        self.set(table);
+        let done = self.try_commit(py, |table| async move { table.maintain(options).await })?;
+        let report = done.map_err(|err| maintain_err(py, err))?;
         report_dict(py, &report)
     }
 
@@ -403,9 +434,7 @@ impl Table {
     fn upgrade(&self, py: Python<'_>, dry_run: bool, compact: bool, keep_snapshots: &str) -> PyResult<UpgradeSummary> {
         let keep_snapshots = timelake::parse_duration(keep_snapshots).map_err(|err| to_py_err(err.into()))?;
         let options = UpgradeOptions { dry_run, compact, keep_snapshots };
-        let table = self.get();
-        let (table, report) = run(py, async move { table.upgrade(&options).await })?;
-        self.set(table);
+        let report = self.commit(py, |table| async move { table.upgrade(&options).await })?;
         Ok(UpgradeSummary {
             steps: report.steps.iter().map(ToString::to_string).collect(),
             version_before: report.version_before,
@@ -417,22 +446,16 @@ impl Table {
     /// Sets table settings and properties; `None` removes one (back to its default).
     fn set_properties(&self, py: Python<'_>, properties: &Bound<'_, PyMapping>) -> PyResult<()> {
         let properties = mapping::<Option<String>>(Some(properties))?;
-        let table = self.get();
-        let table = run(py, async move {
+        self.commit(py, |table| async move {
             let changes: Vec<(&str, Option<&str>)> =
                 properties.iter().map(|(k, v)| (k.as_str(), v.as_deref())).collect();
-            table.set_properties(&changes).await
-        })?;
-        self.set(table);
-        Ok(())
+            Ok((table.set_properties(&changes).await?, ()))
+        })
     }
 
     /// Makes an earlier snapshot current again.
     fn rollback(&self, py: Python<'_>, snapshot_id: i64) -> PyResult<()> {
-        let table = self.get();
-        let table = run(py, async move { table.rollback(snapshot_id).await })?;
-        self.set(table);
-        Ok(())
+        self.commit(py, |table| async move { Ok((table.rollback(snapshot_id).await?, ())) })
     }
 
     /// Reloads the latest committed version; of the new table, if this one was dropped and created
