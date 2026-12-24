@@ -74,7 +74,7 @@
     "versions": ["0.1.0", "0.5.0", "unreleased"],
     "summary": "The latest row of every series, kept in a small Parquet file per snapshot, so \"the current state of every device\" is answered in a few requests instead of a scan. Latest-row queries are rewritten onto it automatically. It works at hundreds of thousands of series; making its cost per commit independent of the series count is open.",
     "related": [4, 7, 12, 19, 21],
-    "issues": [19, 57, 119, 120, 288, 290],
+    "issues": [19, 57, 119, 120, 288, 290, 361],
     "milestones": ["v0", "millions-of-series"]
   },
   {
@@ -343,7 +343,7 @@
     "title": "Materialized rollups",
     "area": "Reading",
     "status": "done",
-    "updated": "2026-12-23",
+    "updated": "2026-12-24",
     "versions": ["0.5.0", "0.7.0", "unreleased"],
     "summary": "A rollup is a Timelake table of aggregates per time bucket, defined in SQL, refreshed incrementally from the raw table's changed buckets, and used automatically by the reader with exact answers. Coarser queries and fewer keys are answered by re-aggregating a rollup, and wider rollups are computed from narrower ones.",
     "related": [12, 28, 30, 31],

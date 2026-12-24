@@ -29,7 +29,10 @@ use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde_json::json;
 use timelake::storage::Storage;
-use timelake::{AppendOptions, Lake, MaintainOptions, MaintainReport, Session, Table, UpgradeOptions, UpgradeStep};
+use timelake::{
+    AppendOptions, Lake, MaintainOptions, MaintainReport, Session, Table, TableOptions, UpgradeOptions, UpgradeStep,
+    property,
+};
 use timelake_format::Contract;
 use timelake_format::append::{AppendOptions as SharedAppend, append};
 use timelake_format::error::WriteError;
@@ -483,6 +486,88 @@ async fn shared_maintenance_compacts_and_expires() {
     assert_eq!(scalar_i64(&Session::new(reopen(&dir)), "SELECT count(*) FROM iot.r").await, 185);
 }
 
+/// The shared writer's maintenance leaves files to another process that replaced them first, and goes on with what is
+/// left. If nothing is, it returns the version it was given (#337).
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_maintenance_leaves_files_to_the_one_that_came_first() {
+    use timelake_format::maintain::{MaintainOptions as SharedMaintain, maintain};
+
+    for more in [0, 2] {
+        let (dir, lake) = temp_lake();
+        let t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+        let host = EngineHost::new(&lake);
+        let mut state = TableState::load(&&host, t.location()).await.unwrap();
+        for i in 0..4 {
+            let row = batch(T0 + i, 1, 1, 1, |_, _| 1.0);
+            state = append(&&host, state, &[row], &shared_no_maintenance()).await.unwrap().0;
+        }
+        let mut newest = reopen(&dir).table("iot.r").await.unwrap();
+        newest = newest.maintain(MaintainOptions::default()).await.unwrap().0;
+        for i in 0..more {
+            let row = batch(T0 + 10 + i, 1, 1, 1, |_, _| 1.0);
+            newest = newest.append(&[row], no_maintenance()).await.unwrap().0;
+        }
+        let given = state.version;
+        let options = SharedMaintain { expire: false, ..SharedMaintain::default() };
+        let (state, report) = maintain(&&host, state, &options).await.unwrap();
+        if more == 0 {
+            assert_eq!((state.version, report.is_noop()), (given, true), "{report:?}");
+        } else {
+            assert_eq!((state.version, report.files_rewritten), (newest.version() + 1, 3), "{report:?}");
+        }
+        assert_eq!(scalar_i64(&Session::new(reopen(&dir)), "SELECT count(*) FROM iot.r").await, 4 + more);
+    }
+}
+
+/// Recent rows in an old partition stay, in both writers, and so do their series in the last-value index: 0.7.0 went by
+/// the name of the time column, which another program can have given to another column. The partition's other rows go.
+#[tokio::test(flavor = "multi_thread")]
+async fn retention_keeps_recent_rows_in_an_old_partition() {
+    use timelake_format::append::write_files;
+    use timelake_format::commit::{Change, commit};
+    use timelake_format::maintain::{MaintainOptions as SharedMaintain, maintain};
+    use timelake_format::rows::{latest_of_sorted, sort_and_split};
+
+    let today = chrono::Utc::now().timestamp_micros().div_euclid(DAY) * DAY;
+    for shared in [false, true] {
+        let (dir, lake) = temp_lake();
+        let t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+        t.append(&[batch(today - 60 * DAY, 1, 1, 5, |_, _| 1.0)], no_maintenance()).await.unwrap();
+        timelake::flush().await;
+        let host = EngineHost::new(&lake);
+        let state = TableState::load(&&host, t.location()).await.unwrap();
+        let recent = batch(today - DAY, 1, 1, 3, |_, _| 2.0);
+        let split = sort_and_split(&state.schema, &state.contract, &[recent], 0).unwrap();
+        let latest = latest_of_sorted(&state.schema, &state.contract, &split).unwrap();
+        let old = state.contract.chunk.unwrap().value(today - 60 * DAY).unwrap();
+        let files = write_files(&&host, &state, Some(old), &split[0].1).await.unwrap();
+        let files = files.into_iter().map(|(file, _)| file).collect();
+        let none = std::collections::HashMap::<String, String>::new();
+        commit(&&host, state, &Change::Append { files, latest }, &none).await.unwrap();
+
+        let t = reopen(&dir).table("iot.r").await.unwrap();
+        t.set_properties(&[("retention", Some("30d"))]).await.unwrap();
+        timelake::flush().await;
+        let dropped = if shared {
+            let state = TableState::load(&&host, t.location()).await.unwrap();
+            let (_, report) = maintain(&&host, state, &SharedMaintain::default()).await.unwrap();
+            (report.files_dropped, report.partitions_dropped)
+        } else {
+            let t = reopen(&dir).table("iot.r").await.unwrap();
+            let (_, report) = t.maintain(MaintainOptions::default()).await.unwrap();
+            (report.files_dropped, report.partitions_dropped)
+        };
+        timelake::flush().await;
+        assert_eq!(dropped, (1, 0), "shared: {shared}");
+        let s = Session::new(reopen(&dir));
+        assert_eq!(scalar_i64(&s, "SELECT count(*) FROM iot.r").await, 3, "shared: {shared}");
+        let latest = s.latest("iot.r").await.unwrap().collect().await.unwrap();
+        assert_eq!(latest.iter().map(RecordBatch::num_rows).sum::<usize>(), 3, "shared: {shared}");
+        let t = reopen(&dir).table("iot.r").await.unwrap();
+        assert_eq!(t.contract().dropped_before, Some(today - 59 * DAY), "shared: {shared}");
+    }
+}
+
 /// The shared writer's compaction leaves partitions past the retention as they are, until a longer one is set.
 #[tokio::test(flavor = "multi_thread")]
 async fn shared_compaction_leaves_partitions_past_the_retention() {
@@ -555,6 +640,54 @@ fn aligned(
         }
     }
     out
+}
+
+/// Twelve commits of one file each, then one of fourteen files, of which the last has later rows for the keys in all
+/// the others. A run with a byte limit merges some of these files, and the next one the rest. Without the insertion
+/// time, only the order of the files tells which row of a key is the later one (#362).
+async fn compact_a_commit_of_many_files(shared: bool) {
+    use timelake_format::maintain::{MaintainOptions as SharedMaintain, maintain};
+
+    let (dir, lake) = temp_lake();
+    let mut o = TableOptions { ingest_time: Some(false), ..opts() };
+    for (setting, value) in [(property::TARGET_FILE_SIZE, "1"), (property::ROW_GROUP_ROWS, "10")] {
+        o.properties.insert(setting.into(), value.into());
+    }
+    let mut t = lake.create_table("iot.r", &schema(), o).await.unwrap();
+    for i in 0..12 {
+        let earlier = batch(T0 + 130, 10, 1, 1, |_, _| f64::from(i));
+        t = t.append(&[earlier], no_maintenance()).await.unwrap().0;
+    }
+    t = t.append(&[batch(T0, 140, 1, 1, |_, _| 100.0)], no_maintenance()).await.unwrap().0;
+    assert_eq!(t.files().await.unwrap().len(), 12 + 14, "a file for each ten rows");
+    // The files were large when they were written, and are small now.
+    t.set_properties(&[("target-file-size-bytes", None)]).await.unwrap();
+
+    let host = EngineHost::new(&lake);
+    for (max_bytes, files) in [(Some(1), 1 + 14), (None, 1)] {
+        if shared {
+            let state = TableState::load(&&host, t.location()).await.unwrap();
+            maintain(&&host, state, &SharedMaintain { max_bytes, ..SharedMaintain::default() }).await.unwrap();
+        } else {
+            let t = reopen(&dir).table("iot.r").await.unwrap();
+            t.maintain(MaintainOptions { max_bytes, ..MaintainOptions::default() }).await.unwrap();
+        }
+        let lake = reopen(&dir);
+        let s = Session::new(lake.clone());
+        assert_eq!(scalar_i64(&s, "SELECT count(*) FROM iot.r WHERE value < 100").await, 0, "earlier rows came back");
+        assert_eq!(scalar_i64(&s, "SELECT count(*) FROM iot.r").await, 140);
+        assert_eq!(lake.table("iot.r").await.unwrap().files().await.unwrap().len(), files);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn compaction_keeps_the_later_rows_of_a_commit_of_many_files() {
+    compact_a_commit_of_many_files(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_compaction_keeps_the_later_rows_of_a_commit_of_many_files() {
+    compact_a_commit_of_many_files(true).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2179,6 +2312,36 @@ async fn the_shared_retention_counts_what_rollups_lack() {
     assert_eq!(scalar_i64(&Session::new(reopen(&dir)), "SELECT count(*) FROM iot.r").await, 0);
 }
 
+/// Expiry of either writer records what the snapshots show of a rollback by another program.
+#[tokio::test(flavor = "multi_thread")]
+async fn both_writers_record_what_was_rolled_back() {
+    for shared in [false, true] {
+        let (dir, lake) = temp_lake();
+        let mut t = lake.create_table("iot.r", &schema(), expiring(1, "0s")).await.unwrap();
+        let mut ids = vec![];
+        for i in 0..4 {
+            t = t.append(&[batch(T0 + i, 1, 1, 1, |_, _| 1.0)], no_maintenance()).await.unwrap().0;
+            ids.push(t.metadata().current_snapshot_id().unwrap());
+        }
+        timelake::flush().await;
+        change_metadata(&dir, &t, |metadata| {
+            metadata["current-snapshot-id"] = serde_json::json!(ids[1]);
+            metadata["refs"]["main"]["snapshot-id"] = serde_json::json!(ids[1]);
+            let log = metadata["snapshot-log"].as_array_mut().unwrap();
+            let last = log.last().unwrap()["timestamp-ms"].clone();
+            log.push(serde_json::json!({ "snapshot-id": ids[1], "timestamp-ms": last }));
+        });
+        let _ = std::fs::remove_file(dir.path().join("iot/r/metadata/timelake-head"));
+        let t = reopen(&dir).table("iot.r").await.unwrap();
+        t.append(&[batch(T0 + 9, 1, 1, 1, |_, _| 1.0)], no_maintenance()).await.unwrap();
+        timelake::flush().await;
+        assert!(expire(&dir, shared).await.unwrap().snapshots_expired > 0);
+        let t = reopen(&dir).table("iot.r").await.unwrap();
+        assert_eq!(t.metadata().snapshots().len(), 1);
+        assert_eq!(t.contract().rolled_back.to_string(), "3-4", "by the shared writer: {shared}");
+    }
+}
+
 /// On a table with rollups from an earlier release, which can have dropped partitions without a record, a drop by the
 /// shared writer begins none: that would hide the others. The engine's next run finds both.
 #[tokio::test(flavor = "multi_thread")]
@@ -2906,6 +3069,7 @@ async fn compaction_sorts_a_file_that_only_claims_to_be_sorted() {
         let minutes = [0, 1, 2].map(|m| T0 + m * 60_000_000);
         let key = [1, 2].into_iter().flat_map(|device| minutes.map(|time| vec![Some(device), Some(time)]));
         assert_eq!(stored_in_order(&table, &[2, 1]).await, key.collect::<Vec<_>>(), "{what}");
+        assert_eq!(compacted(&dir, engine, &MaintainOptions::default()).await.1.files_rewritten, 0, "{what}");
     }
 }
 
@@ -2923,15 +3087,21 @@ async fn compaction_keeps_the_newer_copy_of_another_engines_file() {
         let order: Vec<_> = (0..rows.num_rows()).flat_map(|row| [(1, row), (0, row)]).collect();
         arrow::compute::interleave_record_batch(&[rows, &newer], &order).unwrap()
     };
-    for engine in [true, false] {
+    // After a change of another column, the plan reads the footers, and finds that the file isn't sorted.
+    for (engine, changed) in [(true, false), (true, true), (false, false), (false, true)] {
+        let what = format!("engine: {engine}, another column renamed: {changed}");
         let (dir, lake) = temp_lake();
-        numbers_table(&lake).await;
+        let table = numbers_table(&lake).await;
+        if changed {
+            change_fields(&dir, &table, |f| f[3]["name"] = "c".into());
+        }
         add_file(&dir, newer_first).await;
         let (table, report) = compacted(&dir, engine, &MaintainOptions::default()).await;
-        assert_eq!((report.files_rewritten, report.files_written), (3, 1), "engine: {engine}");
+        assert_eq!((report.files_rewritten, report.files_written), (3, 1), "{what}");
         let rows = [1, 2].into_iter().flat_map(|device| [(device, 0, 7), (device, 1, 7), (device, 2, -20 - device)]);
         let rows = rows.map(|(device, minute, a)| vec![Some(device), Some(T0 + minute * 60_000_000), Some(a)]);
-        assert_eq!(stored_in_order(&table, &[2, 1, 3]).await, rows.collect::<Vec<_>>(), "engine: {engine}");
+        assert_eq!(stored_in_order(&table, &[2, 1, 3]).await, rows.collect::<Vec<_>>(), "{what}");
+        assert_eq!(compacted(&dir, engine, &MaintainOptions::default()).await.1.files_rewritten, 0, "{what}");
     }
 }
 
@@ -3787,6 +3957,17 @@ async fn a_table_without_an_order_for_its_key_can_be_compacted() {
         assert_eq!(writer.compact(&dir).await, (2, 3000), "{writer:?}");
         assert_eq!(writer.compact(&dir).await, (0, 0), "{writer:?}");
         assert_readings(&dir, [6000, 6000], "compacted again").await;
+
+        // More files than a merge takes.
+        for _ in 0..26 {
+            writer.append(&dir, readings(1, 3.0)).await;
+        }
+        let mut rewritten = vec![];
+        for _ in 0..3 {
+            rewritten.push(writer.compact(&dir).await.0);
+        }
+        assert_eq!(rewritten, [27, 2, 0], "{writer:?}");
+        assert_readings(&dir, [6000, 6000], "compacted in parts").await;
     }
 }
 

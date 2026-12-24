@@ -84,27 +84,54 @@ async fn retention<H: Host>(host: &H, mut table: TableState, report: &mut Mainta
         return Ok(table);
     }
     // By the newest version's retention: `table` may be from before a longer one was set.
-    let mut newest = TableState::load(host, &table.location).await?;
-    let (plan, removed) = past_retention(host, &mut newest).await?;
-    if removed.is_empty() {
-        // Not the newest version: this run committed nothing on it.
-        return Ok(table);
+    let (mut newest, mut plans) = (TableState::load(host, &table.location).await?, 1);
+    loop {
+        let (plan, removed) = past_retention(host, &mut newest).await?;
+        if removed.is_empty() {
+            // Not the newest version: this run committed nothing on it.
+            return Ok(table);
+        }
+        let RetentionPlan { kept_from, dropped_before, partitions, .. } = plan;
+        let files_dropped = removed.len();
+        let change = Change::Delete { removed, lvi_cutoff: Some(kept_from), dropped_before };
+        match commit(host, newest.clone(), &change, &HashMap::<String, String>::new()).await {
+            Ok((table, _)) => {
+                report.partitions_dropped += partitions;
+                report.files_dropped += files_dropped;
+                report.rollup_rows_skipped += rows_rollups_lack(host, &table, change.removed()).await;
+                return Ok(table);
+            }
+            Err(e) => newest = after_lost_race(host, &newest, change.removed(), plans, e).await?,
+        }
+        plans += 1;
     }
-    report.partitions_dropped += plan.partitions;
-    report.files_dropped += removed.len();
-    let RetentionPlan { kept_from, dropped_before, .. } = plan;
-    let change = Change::Delete { removed, lvi_cutoff: Some(kept_from), dropped_before };
-    table = commit(host, newest, &change, &HashMap::<String, String>::new()).await?.0;
-    report.rollup_rows_skipped += rows_rollups_lack(host, &table, change.removed()).await;
-    Ok(table)
+}
+
+/// The newest version of `table`, to plan a step again that failed with `error`, because another process has removed
+/// some of its `files` from the table since. The error itself if that isn't why, or if it was plan [`MAX_PLANS`].
+async fn after_lost_race<H: Host>(
+    host: &H,
+    table: &TableState,
+    files: &[Entry],
+    plan: usize,
+    error: WriteError,
+) -> WriteResult<TableState> {
+    if plan >= MAX_PLANS || matches!(error, WriteError::CommitUnknown(_)) {
+        return Err(error);
+    }
+    let Ok(mut newest) = reload(host, table).await else { return Err(error) };
+    let Ok(live) = newest.live_files(host).await else { return Err(error) };
+    let live: HashSet<&str> = live.iter().map(|e| e.file.path.as_str()).collect();
+    if files.iter().all(|e| live.contains(e.file.path.as_str())) { Err(error) } else { Ok(newest) }
 }
 
 /// What the retention of `table` drops now, and those files.
 async fn past_retention<H: Host>(host: &H, table: &mut TableState) -> WriteResult<(RetentionPlan, Vec<Entry>)> {
     let now_micros = host.now_ms().saturating_mul(1000);
+    let time_id = time_field_id(table);
     let files = table.live_files(host).await?.to_vec();
-    let plan = retention_plan(&table.contract, now_micros, None, files.iter().map(|e| time_partition(&e.file)));
-    let plan = plan.unwrap_or_default();
+    let planned: Vec<_> = files.iter().map(|e| plan_file(e, time_id)).collect();
+    let plan = retention_plan(&table.contract, now_micros, None, &planned).unwrap_or_default();
     let removed = plan.files.iter().map(|&i| files[i].clone()).collect();
     Ok((plan, removed))
 }
@@ -131,39 +158,87 @@ async fn rows_rollups_lack<H: Host>(host: &H, table: &TableState, dropped: &[Ent
 }
 
 /// Rewrites groups of small (or unsorted) files into sorted files of the target size, removing
-/// duplicate `(series, time)` rows (latest write wins) when dedup is on.
+/// duplicate `(series, time)` rows (latest write wins) when dedup is on. Returns the new version, or
+/// `table` if there was nothing to rewrite, or nothing any more.
 async fn compact<H: Host>(
     host: &H,
-    mut table: TableState,
+    table: TableState,
     opts: &MaintainOptions,
     report: &mut MaintainReport,
 ) -> WriteResult<TableState> {
+    // `given` is the version to go on with while `base` is a newer one of others: the one given, or the one this run
+    // committed.
+    let (mut base, mut given, mut plans) = (table, None, 1);
     let mut partitions = HashSet::new();
-    // Also in a table whose columns never changed, another writer may have left a file that doesn't
-    // match. The merge finds it, and the group stays; the rest of it is planned with the footers.
-    // They also tell the order of files if a name of a key column has moved.
-    let mut read_footers = !table.columns()?.never_changed() || (table.contract.key_names_moved && !opts.tiered);
+    let mut read_footers = false;
     loop {
-        let (plan, unmatched) = plan_compaction(host, &mut table, opts, read_footers).await?;
-        (report.more_to_compact, report.files_unmatched) = (plan.more_to_compact, unmatched);
-        let (merged, unmatched) = merge_groups(host, table, plan.groups, &mut partitions, report).await?;
-        table = merged;
-        report.partitions_compacted = partitions.len();
-        let matched = unmatched.is_empty();
-        report.files_unmatched.extend(unmatched);
+        // Also in a table whose columns never changed, another writer may have left a file that doesn't
+        // match. The merge finds it, and the group stays; the rest of it is planned with the footers.
+        // They also tell the order of files if a name of a key column has moved.
+        read_footers |= !base.columns()?.never_changed() || (base.contract.key_names_moved && !opts.tiered);
+        let mut attempt = Attempt { files: None, partitions: partitions.clone(), report: report.clone() };
+        let (merged, matched) = match attempt.run(host, &mut base, opts, read_footers).await {
+            Ok(result) => result,
+            Err(e) => {
+                let files = match attempt.files {
+                    Some(files) => files,
+                    // Planning failed: perhaps on a footer, of any live file.
+                    None => base.live_files(host).await.map_or_default(<[Entry]>::to_vec),
+                };
+                let newest = after_lost_race(host, &base, &files, plans, e).await?;
+                given.get_or_insert(std::mem::replace(&mut base, newest));
+                plans += 1;
+                continue;
+            }
+        };
+        (*report, partitions) = (attempt.report, attempt.partitions);
+        if let Some(merged) = merged {
+            (base, given) = (merged, None);
+        }
         if matched || read_footers {
-            return Ok(table);
+            return Ok(given.unwrap_or(base));
         }
         if opts.max_bytes.is_some() && report.bytes_rewritten > 0 {
             // A plan always has one group, which can be larger than what is left for this run.
             report.more_to_compact = true;
-            return Ok(table);
+            return Ok(given.unwrap_or(base));
         }
         read_footers = true;
     }
 }
 
-/// Merges the files of each group and commits the result. Also returns the paths of files whose
+/// One plan of [`compact`] and what came of it, which counts once it is committed.
+struct Attempt {
+    /// The files to merge, once they are planned.
+    files: Option<Vec<Entry>>,
+    partitions: HashSet<Option<i32>>,
+    report: MaintainReport,
+}
+
+impl Attempt {
+    /// Plans and merges. Returns the version it committed, if any, and whether all planned files
+    /// could be matched with the table's columns.
+    async fn run<H: Host>(
+        &mut self,
+        host: &H,
+        base: &mut TableState,
+        opts: &MaintainOptions,
+        read_footers: bool,
+    ) -> WriteResult<(Option<TableState>, bool)> {
+        let (plan, unmatched) = plan_compaction(host, base, opts, read_footers).await?;
+        (self.report.more_to_compact, self.report.files_unmatched) = (plan.more_to_compact, unmatched);
+        let live = base.live_files(host).await?;
+        self.files = Some(plan.groups.iter().flat_map(|g| &g.files).map(|&i| live[i].clone()).collect());
+        let (merged, unmatched) =
+            merge_groups(host, base.clone(), plan.groups, &mut self.partitions, &mut self.report).await?;
+        self.report.partitions_compacted = self.partitions.len();
+        let matched = unmatched.is_empty();
+        self.report.files_unmatched.extend(unmatched);
+        Ok((merged, matched))
+    }
+}
+
+/// Merges the files of each group and commits the result, if there is any. Also returns the paths of files whose
 /// columns can't be matched with the table's: their groups stay as they are.
 async fn merge_groups<H: Host>(
     host: &H,
@@ -171,7 +246,7 @@ async fn merge_groups<H: Host>(
     groups: Vec<MergeGroup>,
     partitions: &mut HashSet<Option<i32>>,
     report: &mut MaintainReport,
-) -> WriteResult<(TableState, Vec<String>)> {
+) -> WriteResult<(Option<TableState>, Vec<String>)> {
     let files = table.live_files(host).await?.to_vec();
     let (mut removed, mut added, mut sequence_numbers, mut written) = (vec![], vec![], vec![], vec![]);
     let (mut outcome, mut unmatched) = (Ok(()), vec![]);
@@ -197,7 +272,7 @@ async fn merge_groups<H: Host>(
         }
     }
     if outcome.is_ok() && removed.is_empty() {
-        return Ok((table, unmatched));
+        return Ok((None, unmatched));
     }
     report.files_written += added.len();
     let paths: Vec<String> = written.iter().map(|(p, _)| p.clone()).collect();
@@ -212,7 +287,7 @@ async fn merge_groups<H: Host>(
         Ok((mut table, _)) => {
             table.footers.extend(written);
             let _ = table.write_head(host).await;
-            Ok((table, unmatched))
+            Ok((Some(table), unmatched))
         }
         Err(e) => {
             // Unreferenced, unless the commit's outcome is unknown: a failed cleanup only wastes space.
@@ -243,7 +318,10 @@ async fn plan_compaction<H: Host>(
     let table = &*table;
     let files = table.files.as_deref().unwrap_or_default();
     let (contract, time_id, columns) = (&table.contract, time_field_id(table), table.columns()?);
-    let mut planned: Vec<PlanFile<'_>> = files.iter().map(|e| plan_file(e, contract, opts, time_id)).collect();
+    let mut planned: Vec<PlanFile<'_>> = files
+        .iter()
+        .map(|e| PlanFile { sorted: opts.takes_for_sorted(contract, e.file.sort_order_id), ..plan_file(e, time_id) })
+        .collect();
     let now_micros = host.now_ms().saturating_mul(1000);
     let mut checked = HashSet::new();
     loop {
@@ -275,21 +353,22 @@ async fn input_footer<H: Host>(host: &H, table: &TableState, e: &Entry) -> Write
     }
 }
 
-/// A live file as compaction planning sees it; `time_id` is the time column's field id.
-fn plan_file<'a>(e: &'a Entry, contract: &Contract, opts: &MaintainOptions, time_id: Option<i32>) -> PlanFile<'a> {
+/// A live file as planning sees it, before anything looked at its columns and its order; `time_id` is the time column's
+/// field id.
+fn plan_file(e: &Entry, time_id: Option<i32>) -> PlanFile<'_> {
     // Every timestamp bound is a long in Iceberg's encoding, whatever its unit.
-    let newest_time =
-        time_id.and_then(|id| match bounds::decode(&crate::IcebergType::Timestamptz, e.file.upper_bounds.get(&id)?) {
-            Some(Bound::Int(t)) => Some(t),
-            _ => None,
-        });
+    let time = |bound: Option<&Vec<u8>>| match bounds::decode(&crate::IcebergType::Timestamptz, bound?) {
+        Some(Bound::Int(t)) => Some(t),
+        _ => None,
+    };
     PlanFile {
         path: &e.file.path,
         partition: time_partition(&e.file),
         size: e.file.file_size,
         sequence_number: e.sequence_number,
-        sorted: opts.takes_for_sorted(contract, e.file.sort_order_id),
-        newest_time,
+        sorted: true,
+        oldest_time: time_id.and_then(|id| time(e.file.lower_bounds.get(&id))),
+        newest_time: time_id.and_then(|id| time(e.file.upper_bounds.get(&id))),
         matches: true,
     }
 }
@@ -655,7 +734,12 @@ async fn publish_expiry<H: Host>(host: &H, table: &TableState, run: &mut ExpiryR
         host.put(&uri, bytes).await?;
     }
     let previous = metadata_uri(&table.location, table.version);
-    let metadata = table.metadata.without_snapshots(&ids, &previous, host.now_ms())?;
+    let mut metadata = table.metadata.without_snapshots(&ids, &previous, host.now_ms())?;
+    // The snapshots to expire may be all that shows a rollback.
+    let rolled_back = table.metadata.rolled_back(&table.contract.rolled_back);
+    if rolled_back != table.contract.rolled_back {
+        metadata = metadata.with_property(property::ROLLED_BACK, &rolled_back.to_string())?;
+    }
     // Loaded first: metadata this Timelake can't load is never committed.
     let next = TableState::from_metadata(&table.location, table.version + 1, metadata)?;
     if !publish(host, table, &next).await? {

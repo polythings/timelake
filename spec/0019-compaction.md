@@ -30,12 +30,15 @@ one file.
   partition into one sorted, deduplicated file.
 - **Commit order (fixed 0.5.0):** compaction merges only runs of files next to each other in commit order, and a merged
   file keeps the data sequence number of the newest file it replaces, so an older write can never win over a newer one
-  ([spec 12](0012-late-data-and-dedup.md)).
+  ([spec 12](0012-late-data-and-dedup.md)). For the same reason, a commit's files in a partition are merged with older
+  files all together or not at all, also where a large group is cut into parts (unreleased, #362): a file left beside
+  the merged one would have the same sequence number, and could have the later write of a key.
 - **Cold partitions (0.5.0, setting `compact-cold-after`):** once newer data is that far (default 1 hour) past a
   partition's end, inline maintenance rewrites it into one sorted, duplicate-free file when it has more than one file.
   Dedup on read then only touches the current partitions.
-- **Not past the retention (unreleased):** partitions that retention is about to drop, or keeps for a rollup, are left as
-  they are ([spec 27](0027-rollups.md)).
+- **Not past the retention (unreleased):** files that retention is about to drop, or keeps for a rollup, are left as they
+  are ([spec 27](0027-rollups.md)). That is a whole partition, unless other files in it have later rows (#347): those
+  are merged with each other, but not across a file that is past the retention.
 - **Columns by field id (unreleased, #291):** another program may have renamed, swapped, dropped, or added columns since
   a file was written. Compaction gives the file's footer the names of today by field id (`timelake_format::columns`),
   reads the columns the table has, and leaves out dropped ones. It rewrites a file only if every value ends up in its
@@ -158,6 +161,7 @@ them ignore them):
 - 2026-10-19: moved from SPEC.md into spec 15, then into this spec when the specs were regrouped one per feature.
 - 2026-10-20: one compaction plan for both writers; the engine merges at most 24 files at once too.
 - 2026-12-23: a file's columns are found by field id; a file that can't be matched stays (#291).
-- 2026-12-24: partitions past the retention are left as they are.
+- 2026-12-24: partitions past the retention are left as they are; a commit's files are merged with older ones all together
+  or not at all (#362).
 - 2026-12-24: a file is sorted if the order it names is the key's, and, once a name of a key column has moved, if its
   footer has the key's field ids (#305).
