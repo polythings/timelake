@@ -184,6 +184,12 @@ impl Merge {
         }
     }
 
+    /// Whether the batch that input `i` was given last is sorted by the keys. The merge relies on that and doesn't
+    /// look, as this compares each row with the one before it.
+    pub fn is_sorted(&self, i: usize) -> bool {
+        self.inputs[i].rows.as_ref().is_none_or(|rows| rows.iter().is_sorted())
+    }
+
     /// Rows read, rows output, and runs taken so far.
     pub fn stats(&self) -> (u64, u64, u64) {
         (self.rows_in, self.rows_out, self.runs)

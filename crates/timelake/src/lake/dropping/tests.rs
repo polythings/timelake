@@ -799,9 +799,85 @@ async fn a_late_head_of_the_same_version() {
     assert_ne!(opened.metadata().uuid(), new.metadata().uuid());
     let first = append(&opened, 400).await.map(|t| t.version());
     assert!(matches!(&first, Err(Error::Conflict(e)) if e.contains("load it again")), "{first:?}");
+    let stored = crate::head::read(&reopen(&store), new.name(), LOCATION).await.unwrap().unwrap();
+    assert_eq!((stored.version(), stored.metadata().uuid()), (6, new.metadata().uuid()), "it has the right head now");
     assert_eq!(append(&lake.table("iot.r").await.unwrap(), 401).await.unwrap().version(), 7);
     crate::flush().await;
     assert_eq!(devices(&store).await, rows((200..204).chain(300..301).chain(401..402)));
+}
+
+/// The head of a dropped table can have a higher version than the next one, if the drop left no marker. Its metadata
+/// file is gone, or still there and passed over. Either way the next commit replaces the head: readers that don't list
+/// the files would go on reading the old table.
+#[tokio::test]
+async fn a_late_head_of_a_higher_version() {
+    for file_left in [false, true] {
+        let (lake, store) = faulty_lake();
+        table_with(&lake, opts(), 0..5).await;
+        crate::flush().await;
+        let (storage, head, file) = (lake.storage(), head_uri(LOCATION), metadata_uri(LOCATION, 6));
+        let (old_head, old_file) = (storage.read(&head).await.unwrap(), storage.read(&file).await.unwrap());
+        drop_without_a_marker(&reopen(&store)).await;
+        let new = table_with(&reopen(&store), opts(), 200..202).await;
+        crate::flush().await;
+        storage.write(&head, old_head).await.unwrap();
+        if file_left {
+            storage.write(&file, old_file).await.unwrap();
+        }
+
+        let new = append(&new, 300).await.unwrap();
+        assert_eq!(new.version(), 4);
+        crate::flush().await;
+        let stored = crate::head::read(&reopen(&store), new.name(), LOCATION).await.unwrap().unwrap();
+        assert_eq!((stored.version(), stored.metadata().uuid()), (4, new.metadata().uuid()), "{file_left}");
+        assert_eq!(devices(&store).await, rows((200..202).chain(300..301)), "{file_left}");
+    }
+}
+
+/// The other way round: a process that wrote the last version of a dropped table comes to its head only when the next
+/// table is there, with a higher version. That one's head stays.
+#[tokio::test]
+async fn a_dropped_table_does_not_replace_the_head_of_the_next_one() {
+    for marker in [true, false] {
+        let (lake, store) = faulty_lake();
+        let old = table_with(&lake, opts(), 0..5).await;
+        crate::flush().await;
+        if marker {
+            reopen(&store).drop_table("iot.r").await.unwrap();
+        } else {
+            drop_without_a_marker(&reopen(&store)).await;
+        }
+        let new = table_with(&reopen(&store), opts(), 200..208).await;
+        crate::flush().await;
+        assert!(new.version() > old.version());
+
+        crate::head::write(&old).await.unwrap();
+        let stored = crate::head::read(&reopen(&store), new.name(), LOCATION).await.unwrap().unwrap();
+        assert_eq!((stored.version(), stored.metadata().uuid()), (new.version(), new.metadata().uuid()), "{marker}");
+    }
+}
+
+/// Expiry deletes many versions with one request, in no order that is known. So the version of a head can be gone while
+/// an older one is still there. No table was dropped then, and the slow writer of the older one leaves the head.
+#[tokio::test]
+async fn a_slow_writer_keeps_a_head_whose_version_has_expired() {
+    let (lake, store) = faulty_lake();
+    let slow = table_with(&lake, opts(), 0..4).await;
+    crate::flush().await;
+    let mut newest = reopen(&store).table("iot.r").await.unwrap();
+    let mut heads = vec![];
+    for i in 4..11 {
+        newest = append(&newest, i).await.unwrap();
+        crate::flush().await;
+        heads.push((newest.version(), lake.storage().read(&head_uri(LOCATION)).await.unwrap()));
+    }
+    let (version, head) = heads.swap_remove(3);
+    assert_eq!((slow.version(), version, newest.version()), (5, 9, 12));
+    lake.storage().write(&head_uri(LOCATION), head).await.unwrap();
+    lake.storage().delete(&metadata_uri(LOCATION, version)).await.unwrap();
+
+    crate::head::write(&slow).await.unwrap();
+    assert_eq!(crate::head::stored_version(&slow).await.unwrap(), Some(version));
 }
 
 /// A table with version 6 (rows 0 to 4) and a writer that has it open is dropped without a marker, and created

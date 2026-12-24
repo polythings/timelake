@@ -447,6 +447,18 @@
     "default": {
       "unset": "none"
     },
+    "description": "The sequence numbers of snapshots that rollbacks took out of the table's history, for example `9-10`. Set by rollbacks and by snapshot expiry. A rollup that reflects one of them isn't used, and is computed again by its next refresh.",
+    "kind": "ranges",
+    "levels": [],
+    "name": "rolled-back",
+    "property": "timelake.rolled-back",
+    "since": "0.8.0",
+    "sql": "timelake.rolled_back"
+  },
+  {
+    "default": {
+      "unset": "none"
+    },
     "description": "On a rollup: the raw table it summarises.",
     "kind": "table name",
     "levels": [],

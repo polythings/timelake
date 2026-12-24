@@ -247,6 +247,17 @@ def test_maintain_compacts_partitions(table: timelake.Table) -> None:
     assert table.maintain(expire=False)["partitions_compacted"] == 1
 
 
+def test_maintain_starts_from_the_newest_version(lake: timelake.Lake, table: timelake.Table) -> None:
+    """A handle that others have left behind maintains the table as it is now, and moves there."""
+    table.append(readings(), maintain=False)
+    table.append(readings(START + dt.timedelta(hours=1)), maintain=False)
+    other = timelake.Lake(lake.location).table("iot.readings")
+    assert other.maintain()["files_rewritten"] == 2
+    other.append(readings(START + dt.timedelta(hours=2)), maintain=False)
+    assert table.maintain()["files_rewritten"] == 2
+    assert table.version > other.version
+
+
 def test_maintain_report_has_documented_keys(table: timelake.Table) -> None:
     assert set(table.maintain()) == set(timelake.MaintainReport.__annotations__)
     assert "more_to_compact" in timelake.MaintainReport.__annotations__

@@ -404,6 +404,12 @@ impl Lake {
         Ok(versions(self.storage().list_prefix_all(&metadata_prefix(location)).await?))
     }
 
+    /// The newest version of the table at `location` by a listing. An error on stores that can't list.
+    pub(crate) async fn newest_listed(&self, location: &str) -> Result<Option<u64>> {
+        let versions = self.listed_versions(location).await?;
+        Ok(self.newest_of(location, versions).await?.map(|(version, _)| version))
+    }
+
     /// The newest version of the table among those listed at `location`, as
     /// [`timelake_format::commit::newest_version`] says.
     async fn newest_of(&self, location: &str, mut versions: Versions) -> Result<Option<(u64, VersionFile)>> {

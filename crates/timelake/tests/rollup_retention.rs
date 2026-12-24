@@ -13,7 +13,8 @@ use arrow::compute::cast;
 use arrow::datatypes::{DataType, Float64Type, Int32Type, Int64Type, TimeUnit, TimestampMicrosecondType};
 use common::{DAY, batch, files_under, no_maintenance, opts, rows, scalar_i64, temp_lake};
 use lakekit_core::{Rng, SeededRng};
-use timelake::{Lake, MaintainOptions, MaintainReport, Session, Table, property};
+use serde_json::{Value, json};
+use timelake::{Lake, MaintainOptions, MaintainReport, RollupRefresh, Session, Table, property};
 
 const HOUR: i64 = DAY / 24;
 const MINUTE: i64 = HOUR / 60;
@@ -187,11 +188,11 @@ async fn maintenance_from_an_outdated_version_drops_by_the_newest_retention() {
     let dir = lake_with_rollups("day", &["1h"]).await;
     let t = append(dir.path(), today() - 60 * DAY, 24 * 60, 1.0).await;
     let short = set_retention(&t, Some("30d")).await;
-    set_retention(&short, Some("90d")).await;
+    let newest = set_retention(&short, Some("90d")).await;
     let only = MaintainOptions { compact: false, expire: false, ..MaintainOptions::default() };
     let (t, report) = short.maintain(only).await.unwrap();
     assert_eq!(report.partitions_dropped, 0, "{report:?}");
-    assert_eq!(t.version(), short.version(), "a run that commits nothing doesn't return what others committed");
+    assert_eq!(t.version(), newest.version());
     assert_eq!(scalar_i64(&unrouted(dir.path()).await, "SELECT count(*) FROM iot.r").await, 2 * 24 * 60);
 }
 
@@ -331,6 +332,126 @@ async fn maintenance_goes_on_without_what_is_no_rollup_any_more() {
     let counts = (report.partitions_dropped, report.rollups_refreshed, report.rollup_rows_skipped);
     assert_eq!(counts, (1, 1, 0), "{report:?}");
     assert_eq!(scalar_i64(&unrouted(dir).await, "SELECT count(*) FROM iot.r_1h").await, 5);
+}
+
+/// Commits what `change` makes of the newest metadata of `iot.r`, as another program does.
+async fn commit_metadata(dir: &Path, change: impl FnOnce(&mut Value)) {
+    timelake::flush().await;
+    let newest = newest_metadata(&dir.join("iot/r"));
+    let mut metadata: Value = serde_json::from_slice(&std::fs::read(&newest).unwrap()).unwrap();
+    change(&mut metadata);
+    let version: u64 = newest.file_name().unwrap().to_str().unwrap()[1..].split('.').next().unwrap().parse().unwrap();
+    let next = newest.with_file_name(format!("v{}.metadata.json", version + 1));
+    std::fs::write(next, metadata.to_string()).unwrap();
+    std::fs::write(newest.with_file_name("version-hint.text"), (version + 1).to_string()).unwrap();
+    let _ = std::fs::remove_file(newest.with_file_name("timelake-head"));
+}
+
+/// What Iceberg's `rollback_to_snapshot` writes.
+fn roll_back_as_spark_does(metadata: &mut Value, snapshot: i64) {
+    metadata["current-snapshot-id"] = json!(snapshot);
+    metadata["refs"]["main"]["snapshot-id"] = json!(snapshot);
+    let entry = json!({ "snapshot-id": snapshot, "timestamp-ms": chrono::Utc::now().timestamp_millis() });
+    metadata["snapshot-log"].as_array_mut().unwrap().push(entry);
+}
+
+/// What a commit to branch `audit` writes, on its newest snapshot or the current one: the rows stay the same.
+fn commit_to_a_branch(metadata: &mut Value) {
+    let head = metadata["refs"].get("audit").unwrap_or(&metadata["refs"]["main"])["snapshot-id"].clone();
+    let snapshots = metadata["snapshots"].as_array_mut().unwrap();
+    let mut snapshot = snapshots.iter().find(|s| s["snapshot-id"] == head).unwrap().clone();
+    let (id, sequence) = (head.as_i64().unwrap() / 2, metadata["last-sequence-number"].as_i64().unwrap() + 1);
+    snapshot["parent-snapshot-id"] = head;
+    snapshot["snapshot-id"] = json!(id);
+    snapshot["sequence-number"] = json!(sequence);
+    metadata["snapshots"].as_array_mut().unwrap().push(snapshot);
+    metadata["refs"]["audit"] = json!({ "snapshot-id": id, "type": "branch" });
+    metadata["last-sequence-number"] = json!(sequence);
+}
+
+/// Expires all snapshots of `iot.r` but the newest, without a refresh of its rollups.
+async fn expire(dir: &Path) -> Table {
+    let t = raw(dir).await;
+    let t = t.set_properties(&[("snapshot-retention", Some("0s")), ("min-snapshots", Some("1"))]).await.unwrap();
+    let o = MaintainOptions { rollups: RollupRefresh::Never, compact: false, retention: false, ..Default::default() };
+    let t = t.maintain(o).await.unwrap().0;
+    timelake::flush().await;
+    t
+}
+
+/// Whether rollup `iot.r_<width>` answers a query for its buckets.
+async fn used(dir: &Path, width: &str) -> bool {
+    let sql = format!("SELECT time_bucket(INTERVAL '{}', time), count(*) FROM iot.r GROUP BY 1", interval(width));
+    let plan = Session::new(open(dir)).sql(&sql).await.unwrap().into_optimized_plan().unwrap();
+    plan.display_indent().to_string().contains(&format!("r_{width}"))
+}
+
+/// A rollup with rows that a rollback took out of the raw table isn't used until its next refresh, also when expiry has
+/// removed the snapshots that show the rollback, whoever rolled back. A rollup refreshed after the rollback is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollback_counts_after_its_snapshots_expired() {
+    for (timelake, branch) in [(true, false), (false, false), (true, true), (false, true)] {
+        let case = format!("rolled back by Timelake: {timelake}, with a branch: {branch}");
+        let widths = ["1h", "1d"];
+        let dir = lake_with_rollups("day", &widths).await;
+        let dir = dir.path();
+        let good = append(dir, today() - 2 * DAY, 60, 1.0).await.metadata().current_snapshot_id().unwrap();
+        if branch {
+            commit_metadata(dir, commit_to_a_branch).await;
+        }
+        let bad = append(dir, today() - 2 * DAY + 30 * MINUTE, 90, 100.0).await;
+        for width in widths {
+            refresh(dir, width).await;
+        }
+        if timelake {
+            raw(dir).await.rollback(good).await.unwrap();
+        } else {
+            commit_metadata(dir, |metadata| roll_back_as_spark_does(metadata, good)).await;
+        }
+        if branch {
+            commit_metadata(dir, commit_to_a_branch).await;
+        }
+        refresh(dir, "1d").await;
+        for day in 0..2 {
+            append(dir, today() - day * DAY, 60, 2.0).await;
+        }
+        let t = expire(dir).await;
+        assert!(t.metadata().snapshot_by_id(good).is_none(), "{case}");
+        let sequence = bad.metadata().current_snapshot().unwrap().sequence_number();
+        assert!(t.contract().rolled_back.contains(sequence), "{:?}, {case}", t.contract().rolled_back);
+        check_answers(dir, &case).await;
+        assert_eq!((used(dir, "1h").await, used(dir, "1d").await), (false, true), "{case}");
+        for width in widths {
+            refresh(dir, width).await;
+            assert_eq!(stored(dir, width).await, of_raw(&unrouted(dir).await, width).await, "{width}, {case}");
+            assert!(used(dir, width).await, "{width}, {case}");
+        }
+        check_answers(dir, &case).await;
+    }
+}
+
+/// A table that is rolled forward again has the snapshots back, so its rollups stay in use. Commits to a branch take none
+/// out either.
+#[tokio::test(flavor = "multi_thread")]
+async fn what_is_in_the_history_is_not_rolled_back() {
+    let dir = lake_with_rollups("day", &["1d"]).await;
+    let dir = dir.path();
+    let first = append(dir, today() - DAY, 60, 1.0).await.metadata().current_snapshot_id().unwrap();
+    commit_metadata(dir, commit_to_a_branch).await;
+    let t = append(dir, today() - DAY + HOUR, 60, 2.0).await;
+    let second = t.metadata().current_snapshot().unwrap();
+    let taken_out = |t: &Table| t.contract().rolled_back.contains(second.sequence_number());
+    refresh(dir, "1d").await;
+    let t = raw(dir).await.rollback(first).await.unwrap();
+    assert!(taken_out(&t));
+    let t = t.rollback(second.snapshot_id()).await.unwrap();
+    assert!(!taken_out(&t));
+    commit_metadata(dir, commit_to_a_branch).await;
+    append(dir, today(), 60, 3.0).await;
+    let t = expire(dir).await;
+    assert!(t.metadata().snapshot_by_id(second.snapshot_id()).is_none() && !taken_out(&t));
+    assert!(used(dir, "1d").await);
+    check_answers(dir, "rolled forward").await;
 }
 
 /// Rows that come back for time that retention dropped answer queries on the raw table. The rollup keeps the buckets it
