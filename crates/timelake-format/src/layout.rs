@@ -11,6 +11,7 @@
 //! <warehouse>/<namespace>/<table>/metadata/snap-<id>-<uuid>.avro    manifest list of snapshot <id>
 //! <warehouse>/<namespace>/<table>/metadata/<uuid>-<kind>-m.avro     manifest
 //! <warehouse>/<namespace>/<table>/metadata/lvi-<id>-<uuid>.parquet  last-value index of snapshot <id>
+//! <warehouse>/<namespace>/<table>/metadata/timelake-expired-<ms>-<uuid>.json  files to delete after <ms> (spec 20)
 //! <warehouse>/<namespace>/<table>/data/<time>_<chunk>=<label>/<uuid>.parquet
 //! ```
 
@@ -23,6 +24,9 @@ use crate::{Chunk, Contract, TABLES_INDEX};
 const HINT_FILE: &str = "version-hint.text";
 /// Name of the head object in a table's `metadata/` directory.
 pub const HEAD_FILE: &str = "timelake-head";
+
+/// How the names of the lists of expired files start.
+const EXPIRED_FILES: &str = "timelake-expired-";
 
 /// `<warehouse>/<namespace>/<table>`, for a warehouse URI without a trailing slash.
 pub fn table_location(warehouse: &str, name: &TableName) -> String {
@@ -77,6 +81,30 @@ pub fn manifest_uri(location: &str, unique: impl Display, kind: &str) -> String 
 /// A new last-value index of snapshot `snapshot_id`.
 pub fn last_value_index_uri(location: &str, snapshot_id: i64, unique: impl Display) -> String {
     format!("{location}/metadata/lvi-{snapshot_id}-{unique}.parquet")
+}
+
+/// The prefix of the lists of files only expired snapshots used: list it to find them.
+pub fn expired_files_prefix(location: &str) -> String {
+    format!("{location}/metadata/{EXPIRED_FILES}")
+}
+
+/// A new list of files only expired snapshots used, to delete at `due_ms` (ms since the epoch).
+pub fn expired_files_uri(location: &str, due_ms: i64, unique: impl Display) -> String {
+    format!("{}{due_ms}-{unique}.json", expired_files_prefix(location))
+}
+
+/// When the files a `…/timelake-expired-<ms>-<uuid>.json` URI lists may be deleted.
+pub fn expired_files_due(uri: &str) -> Option<i64> {
+    let name = uri.rsplit('/').next()?.strip_prefix(EXPIRED_FILES)?.strip_suffix(".json")?;
+    name.split_once('-')?.0.parse().ok()
+}
+
+/// Whether `uri` is in the store (`scheme://authority/`) that `location` is in. Another engine can
+/// have added a file from elsewhere to the table by its path.
+pub fn in_store(location: &str, uri: &str) -> bool {
+    let authority = location.find("://").map_or(0, |i| i + 3);
+    let end = location[authority..].find('/').map_or(location.len(), |i| authority + i);
+    uri.strip_prefix(&location[..end]).is_some_and(|rest| rest.starts_with('/'))
 }
 
 /// The directory of a partition's data files: `<location>/data/<time>_<chunk>=<label>`
@@ -140,6 +168,21 @@ mod tests {
         assert_eq!(manifest_list_uri(&t, 7, "u"), "s3://b/lake/iot/readings/metadata/snap-7-u.avro");
         assert_eq!(manifest_uri(&t, "u", "added"), "s3://b/lake/iot/readings/metadata/u-added-m.avro");
         assert_eq!(last_value_index_uri(&t, 7, "u"), "s3://b/lake/iot/readings/metadata/lvi-7-u.parquet");
+    }
+
+    #[test]
+    fn a_store_is_a_scheme_and_an_authority() {
+        let inside = [
+            ("s3://lake/iot/t", "s3://lake/other/x.parquet"),
+            ("s3://lake", "s3://lake/x"),
+            ("file:///tmp/wh/iot/t", "file:///elsewhere/x"),
+        ];
+        for (location, uri) in inside {
+            assert!(in_store(location, uri), "{location}, {uri}");
+        }
+        for uri in ["s3://lake-2/x", "s3://lak/x", "gs://lake/x", "s3://lake", "/lake/x", ""] {
+            assert!(!in_store("s3://lake/iot/t", uri), "{uri}");
+        }
     }
 
     #[test]

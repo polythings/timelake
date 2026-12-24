@@ -319,6 +319,14 @@ def cmd_orders(args: argparse.Namespace, _: BenchConfig) -> None:
         sys.exit(1)
 
 
+def at_least_one(value: str) -> int:
+    """An argument type: a whole number from 1 on."""
+    if (number := int(value)) < 1:
+        msg = f"{value} is less than 1"
+        raise argparse.ArgumentTypeError(msg)
+    return number
+
+
 def add_orders(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     """Adds the ``orders`` command."""
     o = commands.add_parser("orders", help="every order of events around a commit, on an S3 server in memory")
@@ -326,7 +334,9 @@ def add_orders(commands: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     o.add_argument("--list", action="store_true", help="what the positions, events and orders are")
     o.add_argument("--quick", action="store_true", help="the set the tests run: a commit's first, middle and last step")
     o.add_argument("--issue", type=int, default=0, help="only the orders that show this open bug, which then fail")
-    o.add_argument("--jobs", type=int, default=os.cpu_count() or 1, help="groups side by side (default: one per core)")
+    o.add_argument(
+        "--jobs", type=at_least_one, default=os.cpu_count() or 1, help="groups at once (default: one per core)"
+    )
     o.add_argument("--engine", type=Path, help="a folder with the timelake package to check (default: the installed)")
     o.add_argument("--writer", choices=("python", "js"), default="python", help="js: the JavaScript writer, with Bun")
     o.add_argument("--others", type=Path, help="the same for the processes beside the writer, e.g. an older release")
@@ -384,7 +394,9 @@ def add_compat(commands: argparse._SubParsersAction[argparse.ArgumentParser]) ->
         "--orders", type=some_of(compat.ORDERS), default=[*compat.ORDERS], help="who does what when, comma-separated"
     )
     c.add_argument("--release", help="another version than the last release")
-    c.add_argument("--jobs", type=int, default=os.cpu_count() or 1, help="kinds side by side (default: one per core)")
+    c.add_argument(
+        "--jobs", type=at_least_one, default=os.cpu_count() or 1, help="kinds at once (default: one per core)"
+    )
     c.add_argument("--engine", type=Path, help="a folder with the timelake package to check (default: the installed)")
     c.add_argument("--out", type=Path, help="a JSON Lines file for the outcome of each case")
     c.set_defaults(func=cmd_compat)

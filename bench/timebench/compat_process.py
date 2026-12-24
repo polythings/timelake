@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import datetime as dt
 import json
-import math
 import sys
 from typing import Any
 
@@ -29,11 +28,9 @@ TYPES = {
 
 
 def plain(value: object) -> object:
-    """A value as JSON has it and Python compares it: a time in seconds, and NaN by name, since it isn't itself."""
+    """A value as JSON has it: a time in seconds. Python's JSON has NaN."""
     if isinstance(value, dt.datetime):
         return value.timestamp()
-    if isinstance(value, float) and math.isnan(value):
-        return "NaN"
     if isinstance(value, dict):
         return {key: plain(v) for key, v in value.items()}
     if isinstance(value, list):
@@ -75,13 +72,13 @@ class Client:
         if rollup:
             self.lake.sql(rollup)
 
-    def append(self, rows: list[dict[str, Any]], columns: dict[str, str]) -> int:
-        """Appends rows; returns the version."""
+    def append(self, rows: list[dict[str, Any]], columns: dict[str, str]) -> str | None:
+        """Appends rows; returns why the maintenance after it failed, if it did."""
         schema = pa.schema([(name, TYPES[kind]) for name, kind in columns.items()])
         times = [name for name, kind in columns.items() if kind == "time"]
         for row in rows:
             row.update({name: dt.datetime.fromtimestamp(row[name], dt.timezone.utc) for name in times})
-        return self.held.append(pa.Table.from_pylist(rows, schema=schema))["version"]
+        return self.held.append(pa.Table.from_pylist(rows, schema=schema)).get("maintenance_error")
 
     def maintain(self) -> dict[str, Any]:
         """Compacts, applies retention, refreshes rollups, and expires snapshots."""

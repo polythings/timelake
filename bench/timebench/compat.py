@@ -347,9 +347,14 @@ def newest(kind: Kind, rows: Iterable[Row]) -> list[Row]:
 
 
 def canonical(value: object) -> object:
-    """A value that is equal to the same one from elsewhere: numbers as floats, NaN by name, structs by field."""
+    """A value that is equal to the same one from elsewhere, and to no other: numbers as floats, structs by field.
+
+    NaN, true, false, and null go by their names. Strings are in quotes, so that none is one of those.
+    """
     if isinstance(value, bool) or value is None:
         return str(value)
+    if isinstance(value, str):
+        return repr(value)
     if isinstance(value, (int, float)):
         return "NaN" if math.isnan(value) else round(float(value), 9)
     if isinstance(value, dict):
@@ -357,6 +362,10 @@ def canonical(value: object) -> object:
     if isinstance(value, (list, tuple)):
         return tuple(canonical(v) for v in value)
     return value
+
+
+NESTED = {"point", "doubles"}
+"""The types of columns that hold structs or lists."""
 
 
 def without_nan(value: object) -> object:
@@ -402,6 +411,8 @@ class Result:
     order: str
     problems: list[Problem] = field(default_factory=list)
     checks: int = 0
+    waiting: int = 0
+    """How many files at most were expired and waited to be deleted."""
     seconds: float = 0
 
     @property
@@ -438,8 +449,8 @@ class Known:
 
 
 KNOWN = (
-    Known(303, "the TypeScript client leaves nested columns out", ".*client", "nested", "check (rows|latest)"),
-    Known(306, "a JSON head has null for NaN", "(main|release)$", "nan|nested", "check latest", r".*'None'"),
+    Known(303, "the TypeScript client has no nested columns", ".*client", "nested", "nested columns", r"\{\}, not "),
+    Known(306, "a JSON head has null for NaN", "(main|release)$", "nan|nested", "check latest", r".*[ (]'None'"),
     Known(284, "queries lose rows with NaN", "release", "nan|nested", "check high values", release=(0, 7, 0)),
 )
 """A fix gives its entry the last release that has the bug: until then, a full run fails if nothing shows it."""
@@ -496,6 +507,8 @@ class Case:
         self.written: list[Row] = []
         """All that were appended."""
         self.parts = 0
+        self.gone: set[str] = set()
+        """Files that were deleted too early."""
         self.refreshed = False
         """Whether the rollup's own table is up to date."""
 
@@ -523,6 +536,7 @@ class Case:
             args = (TABLE, self.kind.columns, self.kind.create(self.head), self.kind.definition())
         else:
             args = (TABLE,) if step == "open" else ()
+        before = self.objects().keys()
         answer = process.call(step, *args)
         self.cases.gate.settle(0.05)  # the head and the hint follow in the background
         if "error" in answer:
@@ -534,10 +548,33 @@ class Case:
         if step == "append":
             self.add(rows)
             self.refreshed = False
+            if answer["ok"]:
+                self.problem(who, "maintenance after an append", answer["ok"])
         elif step == "maintain":
             self.rows = [r for r in self.rows if r[self.kind.time or "temp"] != LONG_AGO]
             self.refreshed = True
+        self.check_deleted(who, step, before)
         return True
+
+    def objects(self) -> dict[str, bytes]:
+        """What is in the store."""
+        with self.cases.bucket.lock:
+            return dict(self.cases.bucket.objects)
+
+    def check_deleted(self, who: str, step: str, before: Iterable[str]) -> None:
+        """Looks whether a step deleted files that running queries may read (``expired-file-retention``).
+
+        This version keeps them all for an hour, and the ones that expired on lists. The last release deletes what it
+        expires at once, up to 0.7.0, but has to leave those on the lists.
+        """
+        objects = self.objects()
+        lists = [json.loads(data) for key, data in objects.items() if "/metadata/timelake-expired-" in key]
+        waiting = {uri.removeprefix("s3://" + BUCKET + "/") for found in lists for uri in found["files"]}
+        self.result.waiting = max(self.result.waiting, len(waiting))
+        kept = waiting | {key for key in before if who == "main" and not key.endswith(".json")}
+        if gone := kept - objects.keys() - self.gone:
+            self.gone |= gone
+            self.problem(who, step, f"deleted {len(gone)} files that queries may read: {min(gone)}")
 
     def add(self, rows: list[Row]) -> None:
         """Adds rows as the table does: a newer row takes the place of one with its key."""
@@ -593,12 +630,23 @@ class Case:
         )
         answer = self.times(client.call("range", TABLE, columns))
         if self.kind.dedup and "error" not in answer:
-            old = {repr(canonical(r)) for r in written} - {repr(canonical(r)) for r in want}
-            answer["ok"] = [r for r in answer["ok"] if repr(canonical(r)) not in old]
-        self.compare(who, "check rows", answer, want)
+            old = {repr(canonical(r)) for r in self.flat(written)} - {repr(canonical(r)) for r in self.flat(want)}
+            answer["ok"] = [r for r in answer["ok"] if repr(canonical(self.flat([r])[0])) not in old]
+        self.compare_nested(who, "check rows", answer, want)
         if self.kind.series:
             answer = self.times(client.call("latest", TABLE, columns))
-            self.compare(who, "check latest", answer, newest(self.kind, want))
+            self.compare_nested(who, "check latest", answer, newest(self.kind, want))
+
+    def compare_nested(self, who: str, step: str, answer: Row, want: list[Row]) -> None:
+        """Compares an answer without its structs and lists, and then with them, if there are any."""
+        flat = answer | {"ok": self.flat(answer["ok"])}
+        self.compare(who, step, flat, self.flat(want))
+        if NESTED & {*self.kind.columns.values()} and "error" not in answer:
+            self.compare(who, f"nested columns, {step}", answer, want)
+
+    def flat(self, rows: Iterable[Row]) -> list[Row]:
+        """The rows without structs and lists."""
+        return [{k: v for k, v in r.items() if self.kind.columns.get(k) not in NESTED} for r in rows]
 
     def times(self, answer: Row) -> Row:
         """The TypeScript client's answer with its times in seconds."""

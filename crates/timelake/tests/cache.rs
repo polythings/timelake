@@ -41,6 +41,7 @@ async fn cached_reads_give_the_same_answers() {
 
     let mut o = opts();
     o.properties.insert(property::SNAPSHOT_RETENTION.into(), "0s".into());
+    o.properties.insert(property::EXPIRED_FILE_RETENTION.into(), "off".into());
     o.properties.insert(property::MIN_SNAPSHOTS.into(), "1".into());
     let mut t = cached.create_table("iot.r", &common::schema(), o).await.unwrap();
     for i in 0..6 {
