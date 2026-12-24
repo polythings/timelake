@@ -24,6 +24,7 @@ from collections import Counter, defaultdict
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from functools import partial
+from itertools import pairwise
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -823,9 +824,27 @@ class Question:
     sql: str
     answer: Callable[[list[Row]], list[Row]] | None = None
     """The answer from the table's rows; without it, it is what this Timelake says without the rollup."""
-    ordered: bool = False
+    limit: int = 0
+    """How many rows of the answer it asks for, the first ones ``by`` a key. Without a limit, their order is free."""
+    by: Callable[[Row], tuple[Any, ...]] = tuple
     whole: bool = False
     """Whether the answer is whole rows, chosen by nothing but their key."""
+
+    def right(self, rows: list[Row]) -> list[Row] | None:
+        """The answer from the table's rows, if they tell it.
+
+        If two rows tie in a question with a limit, more than one answer is right, and the check can't tell a wrong one.
+        """
+        if not self.answer:
+            return None
+        answer = self.answer(rows)
+        if not self.limit:
+            return answer
+        answer = sorted(answer, key=self.by)
+        if tie := next((pair for pair in pairwise(answer) if self.by(pair[0]) == self.by(pair[1])), None):
+            msg = f"the question for {self.name!r} has more than one answer, since these rows tie: {tie}"
+            raise CheckError(msg)
+        return answer[: self.limit]
 
 
 def above(value: float, limit: float) -> bool:
@@ -847,8 +866,22 @@ def of_all(rows: Iterable[Row], statistics: Callable[[list[float]], Row]) -> lis
     return [{column: value for column, value in day.items() if column != "device"} for day in days]
 
 
+def newest_rows(kind: Kind, name: Mapping[str, str], limit: int) -> Question:
+    """The newest rows, those of the same time by the rest of their key."""
+    at = kind.time or ""
+    return Question(
+        "newest",
+        f"SELECT {', '.join(name.values())} FROM {TABLE} "
+        f"ORDER BY {', '.join([f'{name[at]} DESC', *(name[column] for column in kind.series)])} LIMIT {limit}",
+        lambda rows: rows,
+        limit=limit,
+        by=lambda r: (-r[at], *(r[column] for column in kind.series)),
+        whole=True,
+    )
+
+
 def newest_with(name: Mapping[str, str], column: str, value: str, limit: int) -> Question:
-    """The newest rows with a value, which at most one row has at any time.
+    """The newest rows with a value, which at most one row may have at any time.
 
     The query sorts by nothing but the time: only then are the newest partitions read first.
     """
@@ -856,8 +889,9 @@ def newest_with(name: Mapping[str, str], column: str, value: str, limit: int) ->
         f"newest of {column} {value}",
         f"SELECT {', '.join(name.values())} FROM {TABLE} WHERE {name[column]} = '{value}' "
         f"ORDER BY {name['time']} DESC LIMIT {limit}",
-        lambda rows: sorted((r for r in rows if r[column] == value), key=lambda r: -r["time"])[:limit],
-        ordered=True,
+        lambda rows: [r for r in rows if r[column] == value],
+        limit=limit,
+        by=lambda r: (-r["time"],),
         whole=True,
     )
 
@@ -892,13 +926,7 @@ def questions(kind: Kind, names: Mapping[str, str]) -> Iterator[Question]:
         lambda rows: [r for r in rows if r["device"] == "d0" and first <= r[at] < last],
     )
     if kind.dedup:
-        yield Question(
-            "newest",
-            f"SELECT {columns} FROM {TABLE} ORDER BY {time_} DESC, {device} LIMIT 4",
-            lambda rows: sorted(rows, key=lambda r: (-r[at], r["device"]))[:4],
-            ordered=True,
-            whole=True,
-        )
+        yield newest_rows(kind, name, 4)
     if "state" in kind.columns:
         yield newest_with(name, "device", "d1", 4)
         yield newest_with(name, "state", "alarm", 10)
@@ -1709,11 +1737,13 @@ class Case:
         if self.either:
             asked = [q for q in asked if q.whole]
         for q in asked:
-            want = q.answer(self.rows) if q.answer else self.cases.process("main").do("unrouted", q.sql)
+            want = q.right(self.rows)
+            if want is None:
+                want = self.cases.process("main").do("unrouted", q.sql)
             answer = self.by_first_names(process.call("sql", q.sql))
             if q.whole:
                 answer["ok"] = self.settled(answer["ok"])
-            self.compare(who, f"check {q.name}", answer, want, ordered=q.ordered)
+            self.compare(who, f"check {q.name}", answer, want, ordered=bool(q.limit))
         columns = [*self.names.values()]
         # What a table of a rollup has that this version doesn't use any more isn't its answer.
         others = who == "main" and self.refreshed == "release" and self.kind.change

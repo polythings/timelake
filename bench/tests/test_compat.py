@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from timebench import compat, compat_changes, compat_retention
+from timebench.process import CheckError
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -287,6 +288,31 @@ def test_a_table_goes_with_the_orders_made_for_it() -> None:
     )
     for name, orders in kinds.items():
         assert tuple(o for o in some if compat.possible(compat.KINDS[name], o)) == orders
+
+
+@pytest.mark.parametrize("name", compat.KINDS)
+def test_a_question_with_a_limit_has_one_answer(name: str) -> None:
+    """Also after a process that has the old names of a table's columns has written rows, one column's in the other."""
+    kind = compat.KINDS[name]
+    change = kind.change.names if kind.change else {}
+    names = {column: change.get(column, column) for column in kind.columns}
+    first = {now: column for column, now in names.items()}
+    written = [row for part in range(4) for row in kind.rows(part)]
+    written += [{first.get(c, c): v for c, v in row.items()} for part in range(4, 6) for row in kind.rows(part)]
+    rows = [*{kind.key(row): row for row in written}.values()] if kind.dedup else written
+    for question in compat.questions(kind, names):
+        answer = question.right(rows)
+        assert answer is not None
+        assert not question.limit or 0 < len(answer) <= question.limit
+
+
+def test_a_question_whose_rows_tie_is_an_error_of_the_check() -> None:
+    names = dict(zip(compat.READING, compat.READING, strict=True))
+    question = compat.newest_with(names, "device", "d1", 4)
+    rows = [row for row in compat.readings(0) if row["device"] == "d1"]
+    assert question.right(rows) == rows[:-5:-1]
+    with pytest.raises(CheckError, match="more than one answer"):
+        question.right([*rows, rows[0] | {"temp": 0.0}])
 
 
 def test_answers_are_compared_as_sets_of_rows() -> None:
