@@ -902,10 +902,9 @@ mod tests {
     async fn a_failed_look_is_not_a_check() {
         let (store, next) = looks_once_an_hour().await;
         // By the hint, the first query looks. Listed, it doesn't, and one that wants a new look does.
-        let lakes: [(fn(&Arc<FaultyStore>) -> Lake, &str); 2] = [(reopen_hint_lookup, "1h"), (reopen, "0s")];
-        for (open, first) in lakes {
-            let session = Session::new(open(&store));
-            if first == "0s" {
+        for (by_hint, first) in [(true, "1h"), (false, "0s")] {
+            let session = Session::new(if by_hint { reopen_hint_lookup(&store) } else { reopen(&store) });
+            if !by_hint {
                 assert_eq!(rows(&session).await.unwrap(), 1);
             }
             store.fail(Op::Get, &next);
