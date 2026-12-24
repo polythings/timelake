@@ -274,7 +274,8 @@ Two groups of tables have orders of their own:
 - **Tables that another program changes** (`changed…`): it renames a column, swaps the names of two, drops a column and
   adds one with its name, does that with a field inside a list and a map, appends, deletes, or overwrites rows with
   PyIceberg, sets another series key and sets it back, or leaves the number of rows out of a snapshot. Every answer must
-  be right for the table as it is then, whichever version wrote it and whether a process had it open before.
+  be right for the table as it is then, whichever version wrote it and whether a process had it open before. In one of
+  the orders, the last release refreshes a rollup after the change, and this version drops it and creates it again.
 - **Rollups that keep what the table drops** (`kept…`): partitions pass a retention, the retention is made longer,
   shorter, or removed, readings for dropped days arrive late, and both versions do maintenance in turn. The rollup must
   keep the buckets of dropped days, and the table must not count them.
