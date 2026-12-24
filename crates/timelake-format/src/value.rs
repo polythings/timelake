@@ -7,7 +7,7 @@ use std::ops::RangeInclusive;
 use std::str::FromStr;
 use std::time::Duration;
 
-use crate::{FormatError, Result, parse_duration};
+use crate::{FormatError, Result, parse_duration, parse_duration_or_off};
 
 /// A setting's value, parsed from the text a table property or a session setting holds.
 pub trait SettingValue: Sized {
@@ -25,9 +25,22 @@ impl SettingValue for bool {
     }
 }
 
+impl SettingValue for u64 {
+    fn parse_setting(s: &str) -> Result<Self> {
+        s.trim().parse().map_err(|_| FormatError::new(format!("must be a non-negative integer, got {:?}", s.trim())))
+    }
+}
+
 impl SettingValue for Duration {
     fn parse_setting(s: &str) -> Result<Self> {
         parse_duration(s)
+    }
+}
+
+/// A duration, or `off` (`None`).
+impl SettingValue for Option<Duration> {
+    fn parse_setting(s: &str) -> Result<Self> {
+        parse_duration_or_off(s)
     }
 }
 

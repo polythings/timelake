@@ -16,7 +16,7 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::{
     Int64Type, TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType, TimestampSecondType,
 };
-use arrow_array::{ArrayRef, RecordBatch, RecordBatchOptions};
+use arrow_array::{Array, ArrayRef, RecordBatch, RecordBatchOptions, make_array};
 use arrow_ipc::CompressionType;
 use arrow_ipc::reader::StreamReader;
 use arrow_ipc::writer::{IpcWriteOptions, StreamWriter};
@@ -127,6 +127,12 @@ pub trait HeadCodec: Send + Sync + Debug {
     /// Decodes what [`HeadCodec::encode`] wrote, with the metadata of its fields: the columns of the
     /// last-value index are known by their Iceberg field ids.
     fn decode(&self, bytes: &[u8]) -> Result<HeadDoc>;
+
+    /// Whether every value of a section comes back as it is. A head goes without a last-value index
+    /// that its codec would change; readers then take the index from its file.
+    fn keeps(&self, _section: &RecordBatch) -> Result<bool> {
+        Ok(true)
+    }
 }
 
 /// Schema metadata key holding a section's name in the `arrow` codec.
@@ -214,7 +220,7 @@ fn next_stream(bytes: &[u8]) -> Result<(&[u8], &[u8])> {
 
 /// JSON: `{"properties": {…}, "sections": [{"name", "schema", "rows": [{…}]}]}`. Rows are Arrow's
 /// JSON form (binary as hex) with timestamps as integers in their unit; schemas are
-/// `arrow-schema`'s serde form.
+/// `arrow-schema`'s serde form. JSON has no NaN and no infinity: they would come back as nulls.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct JsonCodec;
 
@@ -229,6 +235,48 @@ struct JsonSection {
     name: String,
     schema: Schema,
     rows: Vec<serde_json::Value>,
+    /// Whether a null in a float column is one. Timelake 0.7.0 and older, which don't write this
+    /// field, also wrote NaN and infinity as null.
+    #[serde(default)]
+    exact_nulls: bool,
+}
+
+impl JsonSection {
+    fn encode(name: &str, batch: &RecordBatch) -> Result<Self> {
+        let mut w = arrow_json::WriterBuilder::new()
+            .with_explicit_nulls(true)
+            .build::<_, arrow_json::writer::JsonArray>(vec![]);
+        w.write(&timestamps_as_integers(batch)?)?;
+        w.finish()?;
+        let rows = serde_json::from_slice(&w.into_inner())?;
+        Ok(Self { name: name.into(), schema: batch.schema().as_ref().clone(), rows, exact_nulls: true })
+    }
+
+    fn decode(self) -> Result<RecordBatch> {
+        let schema = Arc::new(self.schema);
+        let read_as = Arc::new(Schema::new_with_metadata(
+            schema
+                .fields()
+                .iter()
+                .map(|f| match f.data_type() {
+                    DataType::Timestamp(_, _) => Arc::new(f.as_ref().clone().with_data_type(DataType::Int64)),
+                    _ => f.clone(),
+                })
+                .collect::<Vec<_>>(),
+            schema.metadata().clone(),
+        ));
+        let mut decoder =
+            arrow_json::ReaderBuilder::new(read_as.clone()).with_batch_size(self.rows.len().max(1)).build_decoder()?;
+        decoder.serialize(&self.rows)?;
+        let batch = decoder.flush()?.unwrap_or_else(|| RecordBatch::new_empty(read_as));
+        integers_as_timestamps(&batch, &schema)
+    }
+}
+
+/// Whether `column` or one inside it holds floats, some of them null.
+fn has_null_floats(column: &dyn Array) -> bool {
+    column.data_type().is_floating() && column.null_count() > 0
+        || column.to_data().child_data().iter().any(|inside| has_null_floats(&make_array(inside.clone())))
 }
 
 impl HeadCodec for JsonCodec {
@@ -237,19 +285,8 @@ impl HeadCodec for JsonCodec {
     }
 
     fn encode(&self, doc: &HeadDoc) -> Result<Vec<u8>> {
-        let sections = doc
-            .sections
-            .iter()
-            .map(|(name, batch)| {
-                let mut w = arrow_json::WriterBuilder::new()
-                    .with_explicit_nulls(true)
-                    .build::<_, arrow_json::writer::JsonArray>(vec![]);
-                w.write(&timestamps_as_integers(batch)?)?;
-                w.finish()?;
-                let rows = serde_json::from_slice(&w.into_inner())?;
-                Ok(JsonSection { name: name.clone(), schema: batch.schema().as_ref().clone(), rows })
-            })
-            .collect::<Result<_>>()?;
+        let sections =
+            doc.sections.iter().map(|(name, batch)| JsonSection::encode(name, batch)).collect::<Result<_>>()?;
         Ok(serde_json::to_vec(&JsonDoc { properties: doc.properties.clone(), sections })?)
     }
 
@@ -257,27 +294,19 @@ impl HeadCodec for JsonCodec {
         let json: JsonDoc = serde_json::from_slice(bytes)?;
         let mut doc = HeadDoc { properties: json.properties, sections: BTreeMap::new() };
         for section in json.sections {
-            let schema = Arc::new(section.schema);
-            let read_as = Arc::new(Schema::new_with_metadata(
-                schema
-                    .fields()
-                    .iter()
-                    .map(|f| match f.data_type() {
-                        DataType::Timestamp(_, _) => Arc::new(f.as_ref().clone().with_data_type(DataType::Int64)),
-                        _ => f.clone(),
-                    })
-                    .collect::<Vec<_>>(),
-                schema.metadata().clone(),
-            ));
-            let mut decoder = arrow_json::ReaderBuilder::new(read_as.clone())
-                .with_batch_size(section.rows.len().max(1))
-                .build_decoder()?;
-            decoder.serialize(&section.rows)?;
-            let batch = decoder.flush()?.unwrap_or_else(|| RecordBatch::new_empty(read_as));
-            let batch = integers_as_timestamps(&batch, &schema)?;
-            doc.sections.insert(section.name, batch);
+            let (name, exact_nulls) = (section.name.clone(), section.exact_nulls);
+            let batch = section.decode()?;
+            // An index with a null for a NaN would go into the next index file, and the NaN would be gone. (Only
+            // the last-value index has float columns; a head can lack it.)
+            if exact_nulls || !batch.columns().iter().any(|c| has_null_floats(c)) {
+                doc.sections.insert(name, batch);
+            }
         }
         Ok(doc)
+    }
+
+    fn keeps(&self, section: &RecordBatch) -> Result<bool> {
+        Ok(JsonSection::encode("", section)?.decode().is_ok_and(|read| read == *section))
     }
 }
 
@@ -349,7 +378,7 @@ fn as_timestamps(column: &ArrayRef, unit: TimeUnit, tz: Option<Arc<str>>) -> Arr
 mod tests {
     use std::collections::HashMap;
 
-    use arrow_array::{BinaryArray, Int64Array, StringArray, TimestampMicrosecondArray};
+    use arrow_array::{BinaryArray, Float64Array, Int64Array, StringArray, StructArray, TimestampMicrosecondArray};
     use arrow_schema::Field;
 
     use super::*;
@@ -385,6 +414,51 @@ mod tests {
             let doc = doc();
             assert_eq!(codec.decode(&codec.encode(&doc).unwrap()).unwrap(), doc, "{}", codec.name());
         }
+    }
+
+    /// Two float columns, one of them inside a struct.
+    fn floats(outer: Option<f64>, inner: Option<f64>) -> RecordBatch {
+        let inner: ArrayRef = Arc::new(Float64Array::from(vec![Some(1.0), inner]));
+        let nested = StructArray::from(vec![(Arc::new(Field::new("max", DataType::Float64, true)), inner)]);
+        let outer = Float64Array::from(vec![outer, Some(-0.0)]);
+        RecordBatch::try_from_iter_with_nullable([
+            ("value", Arc::new(outer) as ArrayRef, true),
+            ("state", Arc::new(nested) as ArrayRef, true),
+        ])
+        .unwrap()
+    }
+
+    #[test]
+    fn json_keeps_numbers_only() {
+        for value in [None, Some(1.5), Some(1e-300), Some(f64::MAX)] {
+            for section in [floats(value, None), floats(None, value)] {
+                assert!(JsonCodec.keeps(&section).unwrap(), "{value:?}");
+                let doc = HeadDoc { sections: BTreeMap::from([("s".into(), section)]), ..HeadDoc::default() };
+                assert_eq!(JsonCodec.decode(&JsonCodec.encode(&doc).unwrap()).unwrap(), doc);
+            }
+        }
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for section in [floats(Some(value), None), floats(None, Some(value))] {
+                assert!(!JsonCodec.keeps(&section).unwrap(), "{value}");
+                assert!(ArrowCodec.keeps(&section).unwrap(), "{value}");
+            }
+        }
+    }
+
+    /// In a head of 0.7.0, a null in a float column may have been a NaN.
+    #[test]
+    fn older_json_sections_with_null_floats_are_left_out() {
+        let nested = floats(Some(1.0), None);
+        let sections = [("top", floats(None, Some(1.0))), ("nested", nested), ("none", floats(Some(1.0), Some(2.0)))];
+        let mut doc = doc();
+        doc.sections.extend(sections.map(|(name, section)| (name.into(), section)));
+        let mut json: serde_json::Value = serde_json::from_slice(&JsonCodec.encode(&doc).unwrap()).unwrap();
+        for section in json["sections"].as_array_mut().unwrap() {
+            assert_eq!(section.as_object_mut().unwrap().remove("exact_nulls"), Some(true.into()));
+        }
+        let read = JsonCodec.decode(json.to_string().as_bytes()).unwrap();
+        doc.sections.retain(|name, _| name != "top" && name != "nested");
+        assert_eq!(read, doc);
     }
 
     #[test]

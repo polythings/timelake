@@ -473,7 +473,7 @@ class Known:
 
 KNOWN = (
     Known(303, "the client has no nested columns", ".*client", "nested", "check (rows|latest)", nested_left_out),
-    Known(306, "a JSON head has no NaN", "(main|release)$", "nan|nested", "check latest", nan_is_null, heads="json"),
+    Known(306, "a JSON head has no NaN", "release$", "nan|nested", "check latest", nan_is_null, "json", (0, 7, 0)),
     Known(284, "queries lose NaN", "release$", "nan|nested", "check high values", nan_rows_lost, release=(0, 7, 0)),
 )
 """A fix gives its entry the last release that has the bug: until then, a full run fails if nothing shows it."""

@@ -145,7 +145,7 @@ columns such as `trace_id`, which aren't in the sort order.
 - [ ] Count storage requests by kind inside the library (wrap the store once per process), so a maintenance run
   reports what it cost. ([#17](https://github.com/polythings/timelake/issues/17))
 - [ ] Re-apply tenant filters to rows when permissions arrive (§14, F1): pushdown into our provider only prunes. ([#62](https://github.com/polythings/timelake/issues/62))
-- [ ] Cap the number of time buckets a query may produce. ([#59](https://github.com/polythings/timelake/issues/59))
+- [x] Cap the number of time buckets a query may produce (`query/limits.rs`). ([#59](https://github.com/polythings/timelake/issues/59))
 
 **What to avoid.** IceGate reloads every table every 15 s whether used or not, scans Iceberg as one partition and
 ignores `LIMIT`, lists every WAL segment per scan, drops casts when converting filters (wrong pruning), caches HEAD
