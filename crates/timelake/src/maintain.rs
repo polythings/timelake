@@ -1202,8 +1202,9 @@ mod tests {
             held.arrived().await;
             let dropped = reopen(&store).drop_table("iot.r").await;
             assert_eq!(dropped.is_err(), op == Op::Delete, "{dropped:?}");
-            // The drop deletes in groups, and ends with the one that has the file. The marker is v14.
-            let left = if op == Op::Delete { vec![5, 11, 12, 13, 14] } else { vec![14] };
+            // The drop deletes in groups of ten, and ends with the one that has the file: v3 to v12, as the
+            // expiry has deleted those before. The marker is v14.
+            let left = if op == Op::Delete { vec![5, 13, 14] } else { vec![14] };
             let new = table_of(&reopen(&store), 2.0, 4).await;
             let with =
                 |versions: std::ops::RangeInclusive<u64>| left.iter().copied().chain(versions).collect::<Vec<_>>();

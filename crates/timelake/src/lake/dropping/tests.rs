@@ -209,11 +209,11 @@ async fn a_writer_leaves_the_marker_alone() {
     let t = table_with(&lake, opts(), 0..4).await;
     crate::flush().await;
     let opened = reopen(&store).table("iot.r").await.unwrap();
-    let mut delete = store.hold(Op::Delete, "/metadata/");
+    let mut delete = store.hold(Op::Delete, "/v5.metadata.json");
     let other = reopen(&store);
     let (dropped, ()) = tokio::join!(other.drop_table("iot.r"), async {
         delete.arrived().await;
-        assert_eq!(versions(&store).await, (1..=6).collect::<Vec<_>>());
+        assert_eq!(versions(&store).await, [5, 6]);
         for table in [&t, &opened] {
             let appended = append(table, 4).await;
             assert!(matches!(appended, Err(Error::NotFound(_))), "{appended:?}");
