@@ -23,7 +23,7 @@ use object_store::{
 };
 use tokio::sync::oneshot;
 
-use iceberg::spec::{DataFile, DataFileBuilder};
+use iceberg::spec::DataFileBuilder;
 use serde_json::{Value, json};
 use timelake_format::layout::{metadata_uri, metadata_version};
 use timelake_format::rows::{align_batch, sort_and_split, with_ingest_time};

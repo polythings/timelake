@@ -146,6 +146,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - `column IN (…)` with more than 20 values lost rows if a data file had its columns in another order than the table, as
   files of another engine can, and files from before a column in front of this one was dropped: row groups and pages were
   skipped by the bounds of the column at that position (#304).
+- With `timelake.read_dedup_strategy = 'keys-first'`, queries left out readings that a data file holds more than once,
+  every copy of them. Files that Timelake wrote don't, but those of another engine can. Files that aren't sorted by the
+  key are now read with `merge`.
 - **Data loss with a writer that fell behind** ([#256](https://github.com/polythings/timelake/issues/256)). A writer that
   held a table's version while others committed and expiry deleted the metadata of the version after it created that
   version again, reported success, and went on beside the table: rows it reported as written were not in it, and its

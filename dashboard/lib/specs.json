@@ -148,7 +148,7 @@
     "title": "Late data and dedup on read",
     "area": "Writing",
     "status": "done",
-    "updated": "2026-10-16",
+    "updated": "2026-12-24",
     "versions": ["0.5.0"],
     "summary": "Late data is normal: it lands in its time partition and each commit records the ranges it touched. Copies of a row are removed by compaction and on read (the latest write wins by insertion time, then commit order); cold partitions compact sooner so dedup on read only touches recent data.",
     "related": [4, 19, 27, 30],

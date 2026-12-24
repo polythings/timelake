@@ -18,9 +18,15 @@ use crate::table::Table;
 /// columns can share the index. So the cache keeps those of its file, or of the head it came with, which may lack some.
 pub(crate) async fn read(table: &Table, uri: &str) -> Result<RecordBatch> {
     let (cache, schema) = (&table.lake().caches().metadata, table.schema());
-    let rows = match cache.get(uri) {
+    let cached = cache.get(uri);
+    if let Some(MetadataFile::HeadLastValues(rows)) = &cached
+        && has_columns(rows, &schema)
+        && let Ok(rows) = fit(rows, &schema)
+    {
+        return Ok(rows);
+    }
+    let rows = match cached {
         Some(MetadataFile::LastValues(rows)) => rows,
-        Some(MetadataFile::HeadLastValues(rows)) if has_columns(&rows, &schema) => rows,
         _ => {
             let rows = decode(table.lake().storage().read(uri).await?)?;
             cache.insert(uri.to_string(), MetadataFile::LastValues(rows.clone()));

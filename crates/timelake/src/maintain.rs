@@ -870,6 +870,8 @@ mod tests {
             assert_eq!(t.files().await.unwrap().len(), 3, "nothing is compacted");
             make_lists_due(&lake, t.location()).await;
         }
+        let back = [(crate::property::SERIES_KEY.to_string(), "device".to_string())];
+        crate::alter::write_properties(&t, &back, &[]).await.unwrap();
         let rows = "SELECT count(*) AS rows FROM iot.r";
         let rows = crate::testing::answer(&Session::new(lake), rows).await.unwrap();
         assert!(rows.contains("| 3 "), "{rows}");

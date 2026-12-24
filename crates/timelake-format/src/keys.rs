@@ -484,7 +484,7 @@ mod tests {
         h.schemas.truncate(1);
         assert!(names(&h).unwrap_err().contains("timelake alter TABLE --set series-key=slot"));
         let c = h.resolve(&with_ids("device")).unwrap();
-        assert_eq!((c.series_key, c.key_ids.as_ref(), c.keys_renamed), (vec!["slot".to_string()], Some(&ids), true));
+        assert_eq!((c.series_key, c.key_ids.as_ref(), c.key_names_moved), (vec!["slot".to_string()], Some(&ids), true));
         // With a first sort order that isn't a key's, too, but not against one that is.
         h.sort_orders = vec![vec![3]];
         assert_eq!(h.resolve(&with_ids("device")).unwrap().series_key, ["slot"]);

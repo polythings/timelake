@@ -311,8 +311,10 @@ impl<'a> Scan<'a> {
             plans.push(self.in_series_order(reads.in_series_order)?);
         }
         if !reads.deduplicated.is_empty() {
-            // Keys-first doesn't read each series in order.
-            let strategy = if in_series_order {
+            // Keys-first doesn't read each series in order. It also tells copies of a reading apart by their file, and a
+            // file that isn't sorted by the key can hold several.
+            let sorted = reads.deduplicated.iter().all(|f| self.table.is_sorted(&f.data_file));
+            let strategy = if in_series_order || !sorted {
                 ReadDedupStrategy::Merge
             } else {
                 READ_DEDUP_STRATEGY.of(self.state.config().options(), self.table.contract())
