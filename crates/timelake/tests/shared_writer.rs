@@ -3151,8 +3151,18 @@ fn without_ids(rows: &RecordBatch) -> RecordBatch {
     RecordBatch::try_new(schema, rows.columns().to_vec()).unwrap()
 }
 
-/// Adds the rows of the oldest data file of `iot.r` again, in a file with `change` applied to them.
+/// Adds the rows of the oldest data file of `iot.r` again, in a file with `change` applied to them. It names the table's
+/// sort order, whether that's true or not.
 async fn add_file(dir: &tempfile::TempDir, change: fn(&RecordBatch) -> RecordBatch) -> String {
+    add_file_in_order(dir, change, true).await
+}
+
+/// [`add_file`], and whether the file names the table's sort order.
+async fn add_file_in_order(
+    dir: &tempfile::TempDir,
+    change: fn(&RecordBatch) -> RecordBatch,
+    names_order: bool,
+) -> String {
     use timelake_format::commit::{Change, commit};
 
     let lake = reopen(dir);
@@ -3168,6 +3178,7 @@ async fn add_file(dir: &tempfile::TempDir, change: fn(&RecordBatch) -> RecordBat
     writer.write(&rows).unwrap();
     let bytes = writer.into_inner().unwrap();
     (file.path, file.file_size) = (format!("{location}/data/added-{}.parquet", files.len()), bytes.len() as u64);
+    file.sort_order_id = file.sort_order_id.filter(|_| names_order);
     lake.storage().write(&file.path, bytes.into()).await.unwrap();
     let path = file.path.clone();
     let change = Change::Append { files: vec![file], latest: None };
@@ -3473,7 +3484,7 @@ async fn a_file_above_the_limit_is_sorted_beside_others() {
     for engine in [true, false] {
         let (dir, lake) = temp_lake();
         let table = numbers_table(&lake).await;
-        add_file(&dir, newer_first_and_more).await;
+        add_file_in_order(&dir, newer_first_and_more, false).await;
         let table = table.refresh().await.unwrap();
         let sizes: Vec<_> = table.files().await.unwrap().iter().map(|f| f.data_file.file_size_in_bytes()).collect();
         let target = (sizes.iter().max().unwrap() / 2).to_string();
