@@ -381,6 +381,12 @@ impl Contract {
             && (!self.key_names_moved || sorted_by_key())
     }
 
+    /// Whether compaction has to sort the rows of a data file that names `sort_order` first, unless its footer says that
+    /// they are in the order of the key ([`Self::in_key_order`]).
+    pub fn may_need_sort(&self, sort_order: Option<i32>) -> bool {
+        self.key_names_moved || !self.names_key_order(sort_order)
+    }
+
     /// Whether the rows are in the order of the key ([`Self::in_key_order`]), and no two of them are copies of a reading.
     pub fn in_key_order_once(&self, sort_order: Option<i32>, footer: &ParquetMetaData) -> bool {
         self.in_key_order(sort_order, footer) && !crate::file::may_have_copies(footer)

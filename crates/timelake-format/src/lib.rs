@@ -57,6 +57,8 @@ pub mod rollup;
 pub mod rows;
 pub mod settings;
 #[cfg(feature = "write")]
+pub mod sort;
+#[cfg(feature = "write")]
 pub mod store;
 #[cfg(feature = "write")]
 pub mod table;
