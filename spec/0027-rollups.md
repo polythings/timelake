@@ -3,7 +3,7 @@ number: 27
 title: Materialized rollups
 area: Reading
 status: done
-updated: 2026-12-23
+updated: 2026-12-24
 versions: [0.5.0, 0.7.0, unreleased]
 related: [12, 28, 30, 31]
 issues: [15, 108, 136]
@@ -11,7 +11,7 @@ issues: [15, 108, 136]
 
 # 27. Materialized rollups
 
-**Done** · updated 2026-12-23 · versions 0.5.0, 0.7.0, unreleased · milestones: [Time-series SQL](milestones/time-series-sql.md), [Millions of series](milestones/millions-of-series.md)
+**Done** · updated 2026-12-24 · versions 0.5.0, 0.7.0, unreleased · milestones: [Time-series SQL](milestones/time-series-sql.md), [Millions of series](milestones/millions-of-series.md)
 · related: [spec 12](0012-late-data-and-dedup.md), [spec 28](0028-function-library.md), [spec 30](0030-signal-aggregates.md), [spec 31](0031-m4.md)
 
 ## Summary
@@ -124,6 +124,21 @@ one recomputes the same buckets.
 - If the recorded raw snapshot is no longer in the history of the raw table's current snapshot (a rollback past it),
   the rollup may hold rows the raw table no longer has. Routing skips it, and the next refresh removes its files,
   records that it reflects nothing, and computes it again.
+- **Rollbacks are written down** (#NNN). The walk back from the current snapshot ends where expiry has removed one, and
+  then nothing tells whether the recorded snapshot was before that or was rolled back. So `timelake.rolled-back` has the
+  sequence numbers that rollbacks took out of the history, as ranges, such as `9-10`.
+  - `rollback` writes them, and so does expiry, in both writers and by the same function. Expiry finds what other
+    programs and older releases rolled back: numbers between a snapshot of the history and its parent, if one of those
+    snapshots was the current one. Commits to branches were not, and don't count. The record of `rollback` is for expiry
+    by a program that writes none.
+  - A rollback to a snapshot that an earlier one took out brings that and its ancestors back, so their numbers go from
+    the record. For ancestors that have expired this can't be told, and they stay: a rollup that reflects one is
+    computed again without need.
+  - It is written whether or not the table lists rollups. A rollup being created reflects a snapshot from the start, and
+    is listed when it is complete. With a condition, a rollback and an expiry in between would leave no trace.
+  - A rollback adds a few bytes. Ranges that meet become one; none is ever dropped, since expiry would need a request
+    for each rollup to know what they reflect.
+  - Not covered: a rollback and the expiry after it that are both by other programs or older releases.
 
 **Routing.** The Timelake reader answers `SELECT … GROUP BY time_bucket(w, time), keys…` on a raw table from a
 rollup when the grouping is the rollup's (same width, same key columns), every aggregate is one the rollup stores,
@@ -209,3 +224,4 @@ against 1.9 s, gaps over 30 days 0.24 s against 1.2 s. The counts come from both
   (#283), whatever dropped them. Maintenance refreshes rollups before retention. A retention too short for a rollup is
   refused (#15). Issue 15 asked for recomputed buckets to overwrite the old ones in one commit; they are appended
   instead, and dedup on read keeps the newest copy.
+- 2026-12-24: rollbacks are recorded, so that rollups notice them after expiry (#NNN).
