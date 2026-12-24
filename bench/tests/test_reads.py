@@ -82,6 +82,15 @@ def test_the_stream_follows_its_seed_mix_and_skew() -> None:
     assert max(even.values()) < 2 * min(even.values())
 
 
+def test_the_alarms_leave_the_other_reads_as_they_were() -> None:
+    series = [f"s{i}" for i in range(500)]
+    before = reads.Stream(mix={"latest": 85, "latest-all": 5, "hour": 9, "range": 1}).draw(series)
+    now = reads.Stream().draw(series)
+    changed = [(old, new) for old, new in zip(before, now, strict=True) if old != new]
+    assert changed
+    assert all(old == ("latest", new[1]) and new[0] == "alarms" for old, new in changed)
+
+
 @pytest.mark.parametrize("name", [n for n, w in workloads().items() if w.reads_suite])
 def test_every_workload_with_a_reads_suite_has_each_kind_of_read(name: str) -> None:
     workload = workloads()[name]()
