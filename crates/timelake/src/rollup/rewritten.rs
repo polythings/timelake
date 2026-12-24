@@ -245,49 +245,66 @@ async fn refresh_both(store: &Arc<FaultyStore>) {
     crate::flush().await;
 }
 
-/// `timelake rollback` can also set a table to a snapshot that isn't behind the current one. An earlier release dropped
-/// days 14 and 13 before the rollups were created, but they have these days: from another branch of the table's history,
-/// or since the table was set to a snapshot with them for a while. A rewritten rollup keeps them.
+/// An earlier release dropped days 14 and 13. Then a rollback brought them back, and the rollups were created. Now the
+/// table is set to the snapshot after the drop, which isn't behind the current one. A rewritten rollup keeps the days.
 #[tokio::test]
 async fn a_rewritten_rollup_keeps_days_that_were_dropped_on_another_branch() {
-    for branch in [true, false] {
-        let store = before_retention(&[], "12d", &[14, 13, 1, 0], &[0]).await;
-        let with_them = current(&store).await;
-        let options = MaintainOptions { expire: false, ..MaintainOptions::default() };
-        assert_eq!(maintain_with(&store, options).await.unwrap().partitions_dropped, 2);
-        change_properties(&store, "iot.r", &[], &[property::RETENTION]).await;
-        without_record(&store).await;
-        by_an_earlier_release(&store).await;
-        let dropped = current(&store).await;
-        if branch {
-            set_to(&store, with_them).await;
-        }
-        append(&store, &[1], 3).await;
-        let created_from = current(&store).await;
-        for (name, width) in &WIDTHS[..2] {
-            answer(&Session::new(reopen(&store)), &create_rollup(name, width)).await.unwrap();
-        }
-        crate::flush().await;
-        if !branch {
-            set_to(&store, with_them).await;
-            refresh_both(&store).await;
-        }
-        let want = first_days(&store).await;
-        if branch {
-            set_to(&store, dropped).await;
-        } else {
-            set_to(&store, created_from).await;
-            refresh_both(&store).await;
-        }
-        assert_eq!(first_days(&store).await, want);
-        for (name, _) in &WIDTHS[..2] {
-            rewrite(&store, name).await;
-        }
-        check_out_of_use(&store, &WIDTHS[..2], &format!("another branch: {branch}")).await;
-        assert_eq!(first_days(&store).await, want, "another branch: {branch}");
-        let day = chrono::DateTime::from_timestamp_micros(days_ago(14)).unwrap().format("%Y-%m-%d").to_string();
-        assert!(want.iter().all(|rows| rows.contains(&day)), "{want:?}");
+    let (store, with_them) = dropped_by_an_earlier_release().await;
+    let dropped = current(&store).await;
+    set_to(&store, with_them).await;
+    append(&store, &[1], 3).await;
+    create_both(&store).await;
+    let want = first_days(&store).await;
+    set_to(&store, dropped).await;
+    check_kept(&store, &want).await;
+}
+
+/// The rollups were created after that drop. A refresh took the days into them while the table was set to a snapshot
+/// from before it. Then the table is set forward again, and a rewritten rollup keeps them.
+#[tokio::test]
+async fn a_rewritten_rollup_keeps_days_from_before_it_was_created() {
+    let (store, with_them) = dropped_by_an_earlier_release().await;
+    append(&store, &[1], 3).await;
+    create_both(&store).await;
+    let created_from = current(&store).await;
+    set_to(&store, with_them).await;
+    refresh_both(&store).await;
+    let want = first_days(&store).await;
+    set_to(&store, created_from).await;
+    refresh_both(&store).await;
+    check_kept(&store, &want).await;
+}
+
+/// `iot.r` without rollups, after an earlier release dropped days 14 and 13 of it, and a snapshot with these days.
+async fn dropped_by_an_earlier_release() -> (Arc<FaultyStore>, i64) {
+    let store = before_retention(&[], "12d", &[14, 13, 1, 0], &[0]).await;
+    let with_them = current(&store).await;
+    let options = MaintainOptions { expire: false, ..MaintainOptions::default() };
+    assert_eq!(maintain_with(&store, options).await.unwrap().partitions_dropped, 2);
+    change_properties(&store, "iot.r", &[], &[property::RETENTION]).await;
+    without_record(&store).await;
+    by_an_earlier_release(&store).await;
+    (store, with_them)
+}
+
+async fn create_both(store: &Arc<FaultyStore>) {
+    for (name, width) in &WIDTHS[..2] {
+        answer(&Session::new(reopen(store)), &create_rollup(name, width)).await.unwrap();
     }
+    crate::flush().await;
+}
+
+/// The rollups have the days 14 and 13, as in `want`. After another program rewrote them, they are out of use, and still
+/// have them.
+async fn check_kept(store: &Arc<FaultyStore>, want: &[String]) {
+    let day = chrono::DateTime::from_timestamp_micros(days_ago(14)).unwrap().format("%Y-%m-%d").to_string();
+    assert!(want.iter().all(|rows| rows.contains(&day)), "{want:?}");
+    assert_eq!(first_days(store).await, want);
+    for (name, _) in &WIDTHS[..2] {
+        rewrite(store, name).await;
+    }
+    check_out_of_use(store, &WIDTHS[..2], "days that the raw table hasn't").await;
+    assert_eq!(first_days(store).await, want);
 }
 
 /// Instead of creating such a rollup again, it can be rolled back to its version from before the other program. That has
