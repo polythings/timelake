@@ -580,6 +580,10 @@ ORDERS = {
 ``change`` is what another program does to the table (``Kind.change``). ``back`` undoes it, and ``alter`` does so with
 this version's command for that. ``cut`` sets the retention (``compat_retention.CUTS``), ``late`` appends a reading of a
 day that it drops, and ``backfill`` one of each of these days.
+
+Only this version drops tables: 0.7.0 leaves nothing that tells its table from the next one of the name. What that leads
+to is in ``dropped-unmarked`` and ``dropped-expired``. There, ``tidy`` deletes the metadata files of the dropped table,
+as somebody does by hand, and ``expire`` is maintenance that merges no files.
 """
 
 
@@ -989,7 +993,7 @@ class Case:
         """What another program has done, or a late writer of a dropped table, before the name of each step."""
         self.id = ""
         """The table's id: 0.7.0 can leave versions of a dropped table beside its own."""
-        self.dropped = self.hidden = False
+        self.dropped = False
 
     def run(self) -> Result:
         """Does what the order says, until a write fails."""
@@ -1009,7 +1013,7 @@ class Case:
             return True
         if step == "tidy":
             compat_changes.tidy(self.cases.bucket, FOLDER, self.id)
-            self.phase, self.hidden = "tidied, ", False
+            self.phase = "tidied, "
             return True
         if step == "recreate" and not self.kind.rollup:
             return True
@@ -1098,12 +1102,16 @@ class Case:
         own = [version for version, of in versions.items() if of == self.id]
         if step == "drop" or all(of in ("", self.id) for of in versions.values()):
             return self.phase
-        self.hidden = max(versions) not in own
         if not own:
             return "gone, "
         if step != "open":
             return self.phase or "lost, "
-        return "hidden, " if self.hidden else "opened again, "
+        return "opened again, " if max(versions) in own else "hidden, "
+
+    def hinted(self) -> bool:
+        """Whether the version hint names a version of this table. The TypeScript client can't list, and goes by it."""
+        hint = int(self.objects()[f"{FOLDER}/metadata/version-hint.text"])
+        return compat_changes.versions(self.cases.bucket, FOLDER).get(hint) == self.id
 
     def failed(self, who: str, step: str, error: str) -> bool:
         """Notes that a step failed; returns whether to go on, which is so if it had to fail."""
@@ -1245,7 +1253,9 @@ class Case:
 
     def problem(self, who: str, step: str, what: str, answers: tuple[list[Row], list[Row]] | None = None) -> None:
         """Notes a problem, with its issue if it is known."""
-        phase = "hidden, " if self.hidden and who.endswith("client") else self.phase  # it opens the table each time
+        phase = self.phase
+        if phase and self.dropped and who.endswith("client"):
+            phase = "hinted, " if self.hinted() else "hidden, "
         problem = Problem(who, phase + step, what[:300], answers=answers)
         known = next((k for k in KNOWN if k.explains(self.result, problem, self.cases.version)), None)
         problem.issue, problem.answers = known.issue if known else 0, None

@@ -121,6 +121,7 @@ def test_a_late_writer_of_a_dropped_table_is_noticed(cases: compat.Cases) -> Non
     versions = compat_changes.versions(cases.bucket, compat.FOLDER)
     cases.bucket.objects[own(max(versions) + 5)] = b'{"table-uuid": "of the old table"}'
     assert case.beside_dropped("append") == "lost, "
+    assert case.hinted()
     assert case.beside_dropped("open") == "hidden, "
     case.check_files("main", "append")
     assert case.result.problems == [], "the version of the old table isn't one of this table"
