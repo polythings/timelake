@@ -33,6 +33,7 @@ second, threshold of 100,000 against 8,192 rows, interleaved, best and median of
 | 12 hours | 6.2 M | 922 / 1,197 ms | 914 / 1,253 ms |
 
 No difference beyond noise (the laptop was busy with other builds), so the default stays.
+
 ## Why plain DuckDB read Timelake tables slower than PyIceberg's (2026-12-23, #134)
 
 The benchmark gave DuckDB a Timelake table's directory and a PyIceberg table's metadata file. For a directory, DuckDB
