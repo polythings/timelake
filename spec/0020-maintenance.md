@@ -137,6 +137,26 @@ An expiry that listed the files, or was about to, when another process did that 
   refreshed (`--no-rollups` to skip), retention and expiry. Stateless: a cron job, a Kubernetes CronJob, a Lambda, or
   triggered by commit events (catalog events, S3 notifications).
 - **Concurrency:** safe through Iceberg optimistic commits and conflict-aware retries ([spec 2](0002-commits.md)).
+  - A run begins with the newest version, whichever one its caller has (#337). Inline maintenance begins with the version
+    that the append has just made.
+  - If another process has removed files that retention or a compaction works on, the step is planned again on the newest
+    version, and goes on with what is left. A compaction then has done its rewrite for nothing, so a run plans a step at
+    most four times. After that it's a conflict, and the next run has fewer files to begin with.
+  - What a lost plan read counts for the limit below, and in the report's `bytes_rewritten`. The next plan only merges
+    what still fits, and if nothing does, the run ends without an error and says that there is more to do.
+  - Whether files are missing decides that, not the kind of error: they can also be gone from the store while the step
+    reads them. If all are still in the table, the error is another one and stays. If the list of the files is gone too,
+    a newer version of the table decides it.
+  - If the table was dropped meanwhile, the run ends with an error that says so. It never goes on in another table that has
+    the name by then ([spec 3](0003-object-store-catalog.md)), and deletes nothing of it.
+- **Rows of another time than their partition.** 0.7.0 chose a row's partition by the name of the time column. If another
+  program had given that name to another column, such as the time of arrival, the partition says nothing about the time
+  that the table goes by. So retention drops a file only if its partition is past it, and the upper bound of its time
+  column too. The bounds are in the manifests. A file without bounds goes by its partition.
+  - Other files of such a partition go. The partition counts as dropped only if none stays, but the time of what was
+    dropped is recorded for rollups either way.
+  - The last-value index keeps the series whose newest row is from after the oldest row of such a file, since the file can
+    have older rows of them. So `latest` can show a row that was dropped, rather than miss a series that has rows.
 - **Limits per run:** a setting caps the bytes one run rewrites (needed on Workers, where a request has at most 5
   minutes of CPU; useful anywhere inline maintenance shouldn't hold up appends). A run that stops at the cap commits
   what it rewrote; the next run continues. Built in the shared (WASM) maintenance ([spec 13](0013-wasm-writes.md)),
@@ -144,6 +164,19 @@ An expiry that listed the files, or was about to, when another process did that 
 - **One plan for both writers:** which files compaction merges, which partitions retention drops, which snapshots
   expire and which metadata files go are decided by `timelake_format::maintain` for the engine and the WASM writer
   alike, and both report the same fields. Only the engine refreshes rollups.
+- **What compaction plans guarantee,** checked on a model of a table (`crates/timelake-format/tests/compaction_model.rs`):
+  500 random histories, the same in each run, of appends of 1 to 39 files, inline and full runs with and without a byte
+  limit, and a second process that plans on an older version. In half of them, other engines write files of any size, some
+  of them unsorted or with columns that don't match. The rows have no insertion time, so only the order of the files says
+  which write is the last. After each step:
+  - A read gets the last write of each key.
+  - No two files with the same sequence number have a key in common: nothing would tell which is newer.
+  - A plan that merges nothing doesn't say that there is more to merge.
+
+  Then full runs alone come to an end. They leave no two small files next to each other, except where the later one is of a
+  commit that has other files too and so can't be merged with older ones. The model plans as the writers do and does the
+  merges itself. It doesn't cover the writers, their commits, more than one partition, or a key that one commit of another
+  engine has twice, for which Iceberg defines no order.
 
 ## Open questions and issues
 
@@ -168,3 +201,5 @@ An expiry that listed the files, or was about to, when another process did that 
 - 2026-12-24: a metadata file that can't be read or deleted keeps those above it (#313).
 - 2026-12-24: the engine expires snapshots also when an earlier step fails (#295).
 - 2026-12-24: expiry keeps the newest marker of a dropped table, and deletes all metadata files below it.
+- 2026-12-24: a run begins with the newest version, and plans a step again whose files others replaced (#337).
+- 2026-12-24: retention goes by the time bounds of the files as well as by their partitions (#347).
