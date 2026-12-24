@@ -24,10 +24,10 @@ Opens a warehouse. `location` is a local path or an `s3://`, `gs://`, `az://`, o
 | --- | --- |
 | `create_table(name, schema, time_column=None, series_key=None, chunk=None, retention=None, dedup=None, ingest_time=None, properties=None)` | `Table`. `schema` is a pyarrow schema or anything with a `.schema`. `chunk` is "hour", "day", or "month"; `retention` a duration such as "90d"; `ingest_time=False` leaves out the `_ingest_ts` column; `properties` table [settings](/docs/settings) and Iceberg properties. |
 | `table(name)` | `Table` at its latest version. |
-| `tables()` | `list[str]` of `namespace.table`. |
+| `tables()` | `list[str]` of `namespace.table`, without dropped tables. |
 | `sql(query, namespace="default")` | `pyarrow.Table`. Unqualified names resolve in `namespace`. Also runs `CREATE`, `DROP`, and `REFRESH MATERIALIZED ROLLUP` ([Rollups](/docs/rollups)), which return one row with the rollup and the rows it took. |
 | `latest(table)` | `pyarrow.Table` with the newest row per series, from the last-value index (or a scan when the table has none). `table` is a full name such as `"iot.readings"`. |
-| `drop_table(name)` | Deletes the table and its files. Does nothing if the table doesn't exist. |
+| `drop_table(name)` | Deletes the table and its files. [A marker and the version hint stay](/docs/architecture#dropping-a-table), so that a process that still writes to the table notices, and doesn't get in the way of the next one with that name. Does nothing if the table doesn't exist. If a drop was cut short, a second one deletes the rest. |
 | `sql_with_stats(query, namespace="default")` | `(pyarrow.Table, dict)`: the result of `sql`, and [what the query read](/docs/querying#what-a-query-read). |
 | `request_stats()` | dict: requests sent to the object store since the lake was opened, by kind (`get`, `head`, `list`, `put`, `delete`, retries included), `throttled`, `bytes_read`, `bytes_written`. All zero for local files. |
 | `cache_stats()` | dict: `memory_hits`, `disk_hits`, `misses` (blocks), `bytes_fetched`, counted since the lake was opened; `None` with the [block cache](/docs/storage#block-cache) off. |
@@ -164,7 +164,8 @@ A batch id is remembered as long as the snapshot of its commit is kept: by defau
 - **An append without one:** look for its rows first. Appending again can write them twice. On a table with a series key, [deduplication](/docs/concepts) then keeps one row per series key and time.
 - **Compaction, retention, expiry, and settings:** run them again. If the first one went through, there is nothing left to do. An expiry that went through didn’t delete the files that only its snapshots used, and the second one doesn’t find them: they stay in the bucket ([#50](https://github.com/polythings/timelake/issues/50)).
 - **A rollback:** call `refresh()`, and look at `info()` first. If `current_snapshot` is the snapshot you rolled back to, the rollback went through. If it is another one, someone committed since, before or after the rollback: compare its `total_records` in `snapshots` with that of the snapshot you rolled back to. If they differ by more than what was written since, the rollback didn’t go through. Rolling back when it did takes out what others appended since.
-- **`create_table`:** call it again. `FileExistsError` means that the table is there: the first call went through, or someone else created it.
+- **`create_table`:** call it again. `FileExistsError` means that the table is there: the first call went through, or someone else created it. If the first call stopped before it wrote the version hint, which readers that can't list need, the second one writes it.
+- **`drop_table`:** call it again. It goes on where the first call stopped.
 
 ### Maintenance
 

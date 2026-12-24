@@ -34,6 +34,7 @@ use timelake_format::commit::{
 };
 use timelake_format::layout::{hint_uri, manifest_list_uri, manifest_uri, metadata_uri};
 
+use crate::TableName;
 use crate::cache::MetadataFile;
 use crate::error::{Error, Result};
 use crate::storage::{ETag, Uploads};
@@ -42,8 +43,8 @@ use crate::{background, head, lvi, summary};
 
 mod verify;
 
-pub(crate) use verify::{BaseFile, Found, confirm_created, find, look, owns_the_one_before};
-use verify::{Confirmed, PutResult, confirm, is_next, look_ahead, remove_leftovers};
+pub(crate) use verify::{BaseFile, dropped, look, remove_own};
+use verify::{Confirmed, PutResult, confirm, look_ahead, replaced};
 
 /// What a commit changes, with iceberg-rust's data files and the engine's manifest entries.
 pub(crate) type Change = timelake_format::commit::Change<DataFile, LiveEntry>;
@@ -132,37 +133,23 @@ async fn commit_with(
             }
         }
     }
-    Err(gave_up(table))
+    Err(gave_up(table.name()))
 }
 
 /// The newest version of the table `base` is a version of (`newest`, if a check found one, or a newer
-/// one), to try a commit on again. An error if the table was dropped, or replaced: the schema and
-/// settings of the one there now may differ.
-pub(crate) async fn rebase(base: &Table, mut newest: Option<VersionId>) -> Result<Table> {
+/// one), to try a commit on again. An error if the table was dropped, or if another one is there: its
+/// schema and settings may differ.
+pub(crate) async fn rebase(base: &Table, newest: Option<VersionId>) -> Result<Table> {
     let (lake, name) = (base.lake(), base.name());
-    let mut table = match &newest {
+    let table = match newest {
         Some(newest) => lake.load_from(name, newest.version).await?,
-        None => lake.find_newest(name).await?,
+        None => lake.load(name).await?,
     };
-    for _ in 0..MAX_ATTEMPTS {
-        if is_next(base, &table, newest.as_ref()).await? {
-            lake.remember(&table);
-            return Ok(table);
-        }
-        if table.same_table(base) {
-            // Nor may the next load find it here.
-            lake.forget(name);
-        }
-        // The table is hidden by a file that a dropped one left, or it isn't there any more.
-        let (there, outcome) = match find(base).await? {
-            Found::There(there, outcome) => (there, outcome),
-            Found::Gone(e) => return Err(e),
-        };
-        remove_leftovers(base, &outcome).await;
-        table = lake.load_version(name, there.version).await?;
-        newest = Some(there);
+    if !table.same_table(base) {
+        return Err(replaced(base, Some(&table.id())));
     }
-    Err(gave_up(base))
+    lake.remember(&table);
+    Ok(table)
 }
 
 /// `table`, or the newest version if expiry deleted this one's metadata file: files of it may be
@@ -174,13 +161,23 @@ pub(crate) async fn unless_gone(table: &Table) -> Result<Table> {
     }
 }
 
+/// The `ETag` of `base`'s metadata file, if known, and what was `prepared` for the next version; `None`
+/// if `base` is outdated. Where a file couldn't be read, it may have gone with the version.
+async fn unless_outdated<T>(base: &Table, looked: BaseFile, prepared: Result<T>) -> Result<Option<(ETag, T)>> {
+    let looked = if prepared.is_err() { look_ahead(base).await } else { looked };
+    match looked {
+        BaseFile::There(e_tag) => Ok(Some((e_tag, prepared?))),
+        BaseFile::Gone => Ok(None),
+    }
+}
+
 /// Waits before attempt `attempt` (from 2), as [`backoff_millis`] says.
-async fn back_off(attempt: usize) {
+pub(crate) async fn back_off(attempt: usize) {
     tokio::time::sleep(Duration::from_millis(backoff_millis(attempt, rand::random()))).await;
 }
 
-fn gave_up(table: &Table) -> Error {
-    Error::Conflict(format!("{}: gave up after {MAX_ATTEMPTS} attempts", table.name()))
+pub(crate) fn gave_up(name: &TableName) -> Error {
+    Error::Conflict(format!("{name}: gave up after {MAX_ATTEMPTS} attempts"))
 }
 
 /// A change built on one version: the next version's metadata, its live files if known, and what
@@ -206,15 +203,15 @@ pub(crate) async fn publish_retrying<T>(
         if matches!(built, Ok(None)) {
             return Ok((base, None));
         }
-        // First: files `build` couldn't read may have gone with the version.
-        let BaseFile::There(e_tag) = look_ahead(&base).await else { continue };
-        let Some((metadata, files, then)) = built? else { return Ok((base, None)) };
+        let looked = look_ahead(&base).await;
+        let Some((e_tag, built)) = unless_outdated(&base, looked, built).await? else { continue };
+        let Some((metadata, files, then)) = built else { return Ok((base, None)) };
         match publish(&base, &e_tag, metadata, files).await? {
             Published::Committed(published) => return Ok((*published, Some(then))),
             Published::Lost(found) => newest = found,
         }
     }
-    Err(gave_up(table))
+    Err(gave_up(table.name()))
 }
 
 /// Refuses to write to a table of a newer format than this Timelake knows: it could break what
@@ -371,15 +368,16 @@ impl<'a> SnapshotWriter<'a> {
     }
 
     async fn commit(&self, props: &HashMap<String, String>, data: &Uploads) -> Result<Attempt> {
-        let (file, prepared) = futures::join!(look_ahead(self.base), self.prepare(props, data));
-        let e_tag = match file {
-            BaseFile::There(e_tag) => e_tag,
-            // Files this attempt couldn't read may have gone with the version, so that is no error.
-            // Data files that aren't there are one for every attempt.
-            BaseFile::Gone if !data.incomplete() => return Ok(Attempt::Lost(None)),
-            BaseFile::Gone => ETag::default(),
+        let (looked, prepared) = futures::join!(look_ahead(self.base), self.prepare(props, data));
+        let prepared = match prepared {
+            // Data files that aren't there are an error for every attempt.
+            Err(e) if data.incomplete() => return Err(e),
+            prepared => prepared,
         };
-        let Prepared { metadata, manifest_list, manifests, index } = prepared?;
+        let Some((e_tag, prepared)) = unless_outdated(self.base, looked, prepared).await? else {
+            return Ok(Attempt::Lost(None));
+        };
+        let Prepared { metadata, manifest_list, manifests, index } = prepared;
         let table = match publish(self.base, &e_tag, metadata, self.next_files()).await? {
             Published::Committed(table) => table,
             Published::Lost(newest) => return Ok(Attempt::Lost(newest)),

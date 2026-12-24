@@ -29,6 +29,7 @@ import {
   headUri,
   heapPeakBytes,
   hintUri,
+  isDropped,
   memoryBytes,
   metadataUri,
   tableLocation,
@@ -412,9 +413,11 @@ export class TableHandle<T = Row> {
    * Loads the current version: from the table's head object (`metadata/timelake-head`: metadata,
    * files, and when they fit the last-value index and file footers) when it has one, checked for
    * a newer version while the first query runs; otherwise through the version hint, metadata,
-   * manifest list and manifests.
+   * manifest list and manifests. Only versions after `dropped` count, the marker of a table that was
+   * dropped, if one was found: the first versions of the next table may have expired, so that no
+   * request for the number after the marker finds it, but its head and its hint name a later one.
    */
-  private async fetchVersion(requests: Requests): Promise<Loaded> {
+  private async fetchVersion(requests: Requests, dropped = 0): Promise<Loaded> {
     ensureWasm()
     const [head, hintResponse] = await Promise.all([
       requests.open(headUri(this.location)),
@@ -427,9 +430,10 @@ export class TableHandle<T = Row> {
       throw new Error(`${this.name}: bad version hint ${JSON.stringify(hint)}`)
     }
     if (head) {
-      const loaded = this.fromHead(await requests.read(head), hinted, requests)
+      const loaded = this.fromHead(await requests.read(head), hinted, dropped, requests)
       if (loaded) return loaded
     }
+    if (dropped > 0 && (hinted ?? 0) <= dropped) throw new Error(`${this.name}: the table was dropped`)
     if (hinted === undefined) {
       throw new Error(`${this.name}: table not found (no head or version hint; HTTP 403 or 404 for both)`)
     }
@@ -488,7 +492,9 @@ export class TableHandle<T = Row> {
       response = await requests.open(this.metadataUrl(version))
     }
     if (!response) return undefined
-    const wasm = new WasmTable(new TextDecoder().decode(await requests.read(response)))
+    const metadata = new TextDecoder().decode(await requests.read(response))
+    if (isDropped(metadata)) return this.fetchVersion(requests, version)
+    const wasm = new WasmTable(metadata)
     let manifests: string[] = []
     try {
       if (wasm.manifestList) {
@@ -509,8 +515,16 @@ export class TableHandle<T = Row> {
     }
   }
 
-  /** The version a head describes; `undefined` if it can't be read here or the hint is newer. */
-  private fromHead(bytes: Uint8Array, hinted: number | undefined, requests: Requests): Loaded | undefined {
+  /**
+   * The version a head describes; `undefined` if it can't be read here, the hint is newer, or it isn't
+   * after `dropped`.
+   */
+  private fromHead(
+    bytes: Uint8Array,
+    hinted: number | undefined,
+    dropped: number,
+    requests: Requests,
+  ): Loaded | undefined {
     let wasm: WasmTable
     try {
       wasm = WasmTable.fromHead(bytes)
@@ -518,7 +532,7 @@ export class TableHandle<T = Row> {
       return undefined // a format or layout this reader doesn't know
     }
     const version = wasm.version
-    if (version === undefined || (hinted !== undefined && hinted > version)) {
+    if (version === undefined || version <= dropped || (hinted !== undefined && hinted > version)) {
       wasm.free()
       return undefined
     }

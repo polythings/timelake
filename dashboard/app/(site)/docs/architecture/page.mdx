@@ -44,21 +44,33 @@ This is Iceberg’s Hadoop-catalog convention, which is why DuckDB’s `iceberg_
 3. Create `vN+1.metadata.json` with put-if-absent. If it already exists, another writer won: delete this attempt’s manifests, reload, and retry on top of the new version (up to 10 attempts, with jittered backoff). Data files are reused across retries. A metadata file this Timelake couldn’t load is never written.
 
    A conditional write can land and still report a failure: the store client retries a request whose response was lost, and the retry finds the file it just created; a timeout says nothing either way. So after a failed or refused write, the writer reads `vN+1.metadata.json` back. Its own bytes there mean the write landed; for anything else, step 4 finds out whether the version was committed and has expired since. If that can’t tell, or the file is still missing after an error (the write may land later), the commit fails with “commit outcome unknown” and deletes nothing it wrote: unreferenced files only take space, deleting referenced ones would break the table. [What to do then](/docs/python#an-unknown-outcome) depends on the change.
-4. List the metadata files, to make sure that version N+1 is the table’s. It also “doesn’t exist yet” where it was deleted: expiry deletes the oldest metadata files, and dropping a table deletes all of them. A writer that held version N through that would add a version nobody reads, or one that hides a table created under the same name since.
+4. List the metadata files, to make sure that version N+1 is the table’s. It also “doesn’t exist yet” where it was deleted: expiry deletes the oldest metadata files, and dropping a table deletes all of them but a marker (below). A writer that held version N through that would add a version nobody reads.
 
-   With version N still there (the same `ETag`), version N+1 listed, and nothing newer, the commit is done. If version N+1 isn’t listed, the writer lists again, up to four times, and then the outcome is unknown. Otherwise it reads the files above N+1, from the last one down, until one has the table’s own `table-uuid`. If version N isn’t there any more, the version before that one has to have it too. That is the table’s newest version:
+   With version N still there (the same `ETag`), version N+1 listed, and nothing newer, the commit is done. If version N+1 isn’t listed, the writer lists again, up to four times, and then the outcome is unknown. Otherwise it reads the newest version listed:
 
    - Its metadata log or its snapshots have this commit: the commit is done, and others have built on it.
    - They have another version N+1: the writer lost the race. It removes its metadata file and retries on the newest version.
-   - There is none, and N is gone: the table was dropped, or dropped and created again. The writer lists once more to be sure, removes its metadata file, and the commit fails. Nothing of the old table is written to the new one, whatever their versions, until the writer loads the table again.
+   - It is a marker, or another table’s: the table was dropped, or dropped and created again. The writer removes its metadata file, and the commit fails. Nothing of the old table is written to the new one until the writer loads the table again.
    - Nothing tells: “commit outcome unknown”, as above, and nothing is deleted.
 
    Every commit is checked this way (appends, compaction, retention, expiry, settings, and rollups), before anything else is written or deleted on the strength of it. While it uploads, the writer also looks whether version N is still there, so one that has been idle for long goes straight to the newest version. A retry uses the data files again, and a commit that fails deletes all its files, unless its outcome is unknown.
 
-   A writer that crashes between steps 3 and 4 can leave a metadata file that isn’t the table’s. Expiry always keeps the version before the newest, so a file without the one before it isn’t the newest version, unless someone deleted that one by hand. A load reads such a file if it is above the version it would take, and skips it if its `table-uuid` is another one. The next commit deletes it. If the file comes right after the table’s newest version, the head tells that it isn’t the table’s.
+   A writer that crashes between steps 3 and 4 can leave a metadata file that isn’t a version of the table. It is below the newest version, so nobody reads it, and expiry deletes it.
 5. Overwrite `version-hint.text` with `N+1` and write the new head, in the background. The commit doesn’t wait for them; the CLI and the Python package wait for them before the process exits (`timelake::flush` in Rust). The WebAssembly writer waits for them before it returns, since a Worker may stop when its request ends.
 
 So a commit waits for three round trips to the store: the uploads, the conditional write, and the listing.
+
+### Dropping a table
+
+`drop_table` is a commit, too. It creates `vN+1.metadata.json` with put-if-absent, as a marker: a small JSON file that says when the table was dropped, and which one it was (`timelake-dropped-ms`, `timelake-dropped-table`). Then it lists the versions, to make sure that no version of the table is above the marker, writes the marker’s number to the version hint, and deletes all other files. The marker and the hint stay. A process that finds a marker as the newest version knows that there is no table.
+
+The next table created under the name goes on from the marker: its first version is N+2. So a version number is never used twice under a name, and whatever a process still writes for the old table (a version, the hint, or the head) has a lower number than everything of the new one. A commit to the old table fails.
+
+Several processes may drop a table at the same time, and create the next one while others still drop the old one: a drop deletes nothing of a table that isn’t the one it began with. If a drop is cut short, the table is there with everything it has, or it is dropped, and a second `drop_table` deletes the rest of the files. Dropping the next table leaves a new marker, and deletes the old one.
+
+This holds if every process that writes to the table, or drops it, has a Timelake that knows markers. What happens otherwise is under [Limitations](/docs/limitations).
+
+### Batch ids
 
 Appends carrying a batch id first check whether any retained snapshot already has that id; if so, the append is a no-op and its data files are never uploaded.
 
