@@ -43,7 +43,6 @@ def test_a_batch_written_twice_shows_in_the_table_of_a_case(tmp_path: Path) -> N
     assert check(lake, "bench.t", CASE, done(1, 1))["rows_twice"] == 100
 
 
-@pytest.mark.xfail(reason="#256: an idle writer commits onto a deleted version", raises=AssertionError, strict=True)
 def test_a_writer_that_waited_while_another_committed_loses_nothing(tmp_path: Path) -> None:
     """150 commits: more than the metadata files that expiry keeps (#256)."""
     place = Place(Target("local"), "idle", "timelake", config=BenchConfig(lakes=tmp_path))

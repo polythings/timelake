@@ -9,12 +9,14 @@ use iceberg::spec::{
     DataContentType, DataFile, DataFileBuilder, DataFileFormat, Datum, ManifestContentType, ManifestFile,
     ManifestStatus, PrimitiveLiteral, SnapshotRef, TableMetadata, TableMetadataBuilder,
 };
+use timelake_format::commit::{VersionId, is_table};
 use timelake_format::iceberg as shared;
 
 use crate::TableName;
 use crate::contract::Contract;
 use crate::error::{Error, Result};
 use crate::lake::Lake;
+use crate::storage::ETag;
 use crate::summary;
 use crate::write::{file_partition, partition_struct};
 
@@ -35,6 +37,18 @@ pub struct Table {
     files: Option<Arc<Vec<LiveEntry>>>,
     /// For a version loaded from the head for a query: whether a newer version exists.
     check: Option<FreshnessCheck>,
+    /// The version's metadata file.
+    metadata_file: MetadataFile,
+}
+
+/// What this process knows of a version's metadata file, to tell later whether it is still there.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct MetadataFile {
+    /// Its `ETag`.
+    pub e_tag: ETag,
+    /// Whether the version was read from the file or written to it. Otherwise it came from the
+    /// head, and the `ETag` is that of the file listed with it, most likely the same version.
+    pub confirmed: bool,
 }
 
 /// Resolves to whether a newer version than the table's exists. Started when the table is loaded
@@ -178,12 +192,47 @@ impl Table {
             schema,
             files: None,
             check: None,
+            metadata_file: MetadataFile::default(),
         })
     }
 
     pub(crate) fn with_files(mut self, files: Arc<Vec<LiveEntry>>) -> Self {
         self.files = Some(files);
         self
+    }
+
+    /// This version, read from or written to its metadata file with this `ETag`.
+    pub(crate) fn read_from(mut self, e_tag: ETag) -> Self {
+        self.metadata_file = MetadataFile { e_tag, confirmed: true };
+        self
+    }
+
+    /// This version, read from the head while its metadata file was listed with this `ETag`.
+    pub(crate) fn listed_as(mut self, e_tag: ETag) -> Self {
+        self.metadata_file = MetadataFile { e_tag, confirmed: false };
+        self
+    }
+
+    pub(crate) fn metadata_file(&self) -> &MetadataFile {
+        &self.metadata_file
+    }
+
+    /// Whether `metadata`, a metadata file, is of this table, and not of another one created under
+    /// its name. `None` if the file can't be read.
+    pub(crate) fn owns(&self, metadata: &[u8]) -> Option<bool> {
+        is_table(&self.metadata.uuid().to_string(), metadata)
+    }
+
+    /// Whether `other` is a version of the same table, and not of another one under its name.
+    pub(crate) fn same_table(&self, other: &Self) -> bool {
+        self.metadata.uuid() == other.metadata.uuid()
+    }
+
+    /// This version, to tell its metadata file from others.
+    pub(crate) fn id(&self) -> VersionId {
+        let metadata = &self.metadata;
+        let uuid = metadata.uuid().to_string();
+        VersionId::new(self.version, &uuid, metadata.last_updated_ms(), metadata.current_snapshot_id())
     }
 
     /// A builder of the next version's metadata: this version's, with this version's file as the
