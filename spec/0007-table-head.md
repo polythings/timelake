@@ -45,7 +45,7 @@ Each commit also writes a head object with the table's metadata, live files, the
 
 **Measured round trips** (unit test `cold_queries_read_the_head_first`): cold `latest` 3 → 1, cold filtered scan 6 → 2.
 
-**Known limit:** on plain HTTPS (no listing), if an older Timelake (which writes no heads) commits more than `write.metadata.previous-versions-max` (20) times after a newer one wrote a head, and expiry deletes `vN+1.metadata.json`, a reader can trust the old head. Fix: delete `metadata/timelake-head` after writing a table with an old version, or upgrade every writer.
+**Known limit:** on plain HTTPS (no listing), if an older Timelake (which writes no heads) commits more than `write.metadata.previous-versions-max` (20) times after a newer one wrote a head, and expiry deletes `vN+1.metadata.json`, a reader can trust the old head. Fix: delete `metadata/timelake-head` after writing a table with an old version, or upgrade every writer. A writer for JavaScript runtimes that hasn't read the table's files writes no head either. It looks for `vN+1.metadata.json` after its commit: if that is gone, it deletes the head, and otherwise it leaves it, because the head is all such a reader has if a write of the hint has failed.
 
 **P2, footers.** The head carries the Parquet footers (encoded with `ParquetMetaDataWriter`, page indexes included) of the newest files, newest partition first, in what the last-value index leaves of the budget. The writer reads each new file's footer once in the background (one GET) and keeps footers in memory, so later heads don't read them again. A process that keeps no metadata takes them from the head it replaces instead. Footers from the head go into the lake's metadata cache ([spec 21](0021-reader.md)) and are decoded for the scan that needs them.
 
@@ -87,3 +87,4 @@ version for 5 s before). Not built: a head pointer on S3 Express One Zone, for s
 - 2026-12-24: it replaces one of a higher version, too, if a dropped table left it. That one stayed until the new table
   had come so far, and readers that go by the head read the dropped table until then
   ([#397](https://github.com/polythings/timelake/issues/397)).
+- 2026-12-24: a shared writer without the table's files deletes an outdated head only if the version after it has expired.
