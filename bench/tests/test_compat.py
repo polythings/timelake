@@ -17,6 +17,8 @@ if TYPE_CHECKING:
 
 MISSING = "RuntimeError: Schema error: No field named level."
 CANT = """ValueError: column "a": Struct("x": Int32) can't be written to the table's Struct("x": Int64)"""
+ONE_DAY: compat.Row = {"day": 1.0, "device": "d1", "n": 2, "total": 3.0}
+OTHER_DAY = ONE_DAY | {"day": 2.0}
 NO_KEYS = "Error: Arrow: Json error: Only UTF8 keys supported by JSON MapArray Writer: got Int32"
 
 
@@ -72,6 +74,28 @@ def test_a_file_that_is_deleted_early_is_noticed(cases: compat.Cases) -> None:
     assert case.step("release", "open")
     assert case.step("release", "append")
     assert [(p.who, p.what[:15]) for p in case.result.wrong] == [("release", "deleted 1 files")], "it is told once"
+
+
+def test_a_file_that_a_refused_maintenance_deletes_is_noticed(
+    cases: compat.Cases, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case = compat.Case(cases, "swapped-rollup", "arrow", "changed")
+    cases.bucket.restore({})
+    for step in ("create", "append"):
+        assert case.step("main", step)
+    expired = f"{compat.FOLDER}/data/expired.parquet"
+    cases.bucket.objects[expired] = b""
+
+    def maintain(command: str, *_: object) -> compat.Row:
+        assert command == "maintain"
+        del cases.bucket.objects[expired]
+        return {"error": f"ValueError: {compat.OUT_OF_USE}"}
+
+    monkeypatch.setattr(cases.process("main"), "call", maintain)
+    assert case.step("main", "maintain"), "it has to be refused, so the case goes on"
+    assert [(p.step, p.what) for p in case.result.wrong] == [
+        ("maintain", f"deleted 1 files that queries may read: {expired}")
+    ]
 
 
 def test_maintenance_that_fails_after_an_append_is_noticed(cases: compat.Cases) -> None:
@@ -282,6 +306,38 @@ def test_a_known_issue_explains_only_what_follows_from_it(
     assert [p.issue for p in case.result.problems] == [issue]
 
 
+@pytest.mark.parametrize(
+    ("where", "got", "want", "issue"),
+    [
+        ("main: deleted-day, arrow: changed, check days", [ONE_DAY, OTHER_DAY], [ONE_DAY], 374),
+        ("main: deleted-day, arrow: changed, check days", [ONE_DAY], [ONE_DAY, OTHER_DAY], 0),
+        ("main: deleted-day, arrow: changed, check days", [OTHER_DAY], [ONE_DAY], 0),
+        ("main: rekeyed, arrow: changed back, check count", [{"n": 3}], [{"n": 2}], 305),
+        ("main: rekeyed, arrow: changed back, check count", [{"n": 1}], [{"n": 2}], 0),
+        ("main: rekeyed, arrow: changed back, check days", [ONE_DAY | {"n": 3}], [ONE_DAY], 305),
+        ("main: rekeyed, arrow: changed back, check days", [ONE_DAY | {"n": 1}], [ONE_DAY], 0),
+        ("main: rekeyed, arrow: changed back, check days", [OTHER_DAY | {"n": 3}], [ONE_DAY], 0),
+        ("main: swapped-rollup, arrow: changed, check rollup", [ONE_DAY | {"total": 9.0}], [ONE_DAY], 292),
+        ("main: swapped-rollup, arrow: changed, check rollup", [ONE_DAY | {"n": 1}], [ONE_DAY], 0),
+        ("release: wider, arrow: changed, check latest", [{"temp": 0.0}], [{"temp": 1.0}], 400),
+    ],
+)
+def test_a_known_issue_goes_one_way(
+    cases: compat.Cases, where: str, got: list[compat.Row], want: list[compat.Row], issue: int
+) -> None:
+    who, table, step = where.split(": ")
+    case = compat.Case(cases, *table.split(", "), "changed")
+    case.compare(who, step, {"ok": got}, want)
+    assert [p.issue for p in case.result.problems] == [issue]
+
+
+def test_a_late_reading_replaces_a_bucket_and_takes_none_away(cases: compat.Cases) -> None:
+    case = compat.Case(cases, "history-day", "arrow", "kept-late")
+    for got in ([ONE_DAY | {"n": 1}, OTHER_DAY], [ONE_DAY]):
+        case.compare("main", "rollup files after maintain", {"ok": got}, [ONE_DAY, OTHER_DAY])
+    assert [p.issue for p in case.result.problems] == [370, 0]
+
+
 def shown(who: str, step: str, got: compat.Row | None, want: compat.Row | None) -> compat.Problem:
     """A problem with an answer: one row or none, in place of one or none."""
     return compat.Problem(who, step, "", answers=([got] if got else [], [want] if want else []))
@@ -301,7 +357,12 @@ SHOWN = {
     400: ("wider", "arrow", "changed", shown("release", "changed, check latest", OTHER, ONE)),
     288: ("added-field", "arrow", "changed", compat.Problem("main", "changed, append", CANT)),
     398: ("wider-value", "arrow", "changed-held", compat.Problem("main", "changed, append:before", CANT)),
-    292: ("swapped-rollup", "arrow", "changed", shown("main", "changed, check rollup table", ONE, OTHER)),
+    292: (
+        "swapped-rollup",
+        "arrow",
+        "changed",
+        shown("main", "changed, check rollup table", ONE_DAY, ONE_DAY | {"total": 9.0}),
+    ),
     342: ("rekeyed", "arrow", "changed-back", shown("release", "changed back, check count", OTHER, ONE)),
     305: ("rekeyed", "arrow", "changed-back", shown("main", "changed back, check count", OTHER, ONE)),
     290: ("no-total", "arrow", "changed-refreshed", shown("main", "changed, check latest", None, ONE)),

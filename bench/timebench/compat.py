@@ -889,6 +889,29 @@ def fewer(got: list[Row], want: list[Row]) -> bool:
     return not Counter(repr(canonical(r)) for r in got) - Counter(repr(canonical(r)) for r in want)
 
 
+def more(got: list[Row], want: list[Row]) -> bool:
+    """Whether the only difference is that there are more rows."""
+    return fewer(want, got)
+
+
+def as_many(got: list[Row], want: list[Row]) -> bool:
+    """Whether there are as many rows as there should be or more, and each group of a day and a device."""
+    a, b = ({(r["day"], r["device"]) for r in rows if "day" in r} for rows in (got, want))
+    return len(got) >= len(want) and a >= b
+
+
+def counted_twice(got: list[Row], want: list[Row]) -> bool:
+    """Whether an answer is one of more rows than there are: none is missing, and no count is lower."""
+    a, b = ({(r.get("day"), r.get("device")): r.get("n", 0) for r in rows} for rows in (got, want))
+    return as_many(got, want) and all(a.get(group, 0) >= n for group, n in b.items())
+
+
+def other_values(got: list[Row], want: list[Row]) -> bool:
+    """Whether each group of a day and a device has the right count, and only other statistics differ."""
+    a, b = (Counter((r.get("day"), r.get("device"), r.get("n")) for r in rows) for rows in (got, want))
+    return a == b
+
+
 def never(_got: list[Row], _want: list[Row]) -> bool:
     """No wrong answer: only errors come from it."""
     return False
@@ -960,20 +983,18 @@ KNOWN = (
     ),
     Known(306, "no NaN in JSON", "release$", "nan|nested", "check latest", nan_is_null, "json", release=(0, 7, 0)),
     Known(284, "queries lose NaN", "release$", "nan|nested", "check high values", nan_rows_lost, release=(0, 7, 0)),
-    Known(
-        374, "a rollup keeps what was deleted", "(main|release)$", "deleted", "changed, check (days|rollup)", anything
-    ),
+    Known(374, "a rollup keeps what was deleted", "(main|release)$", "deleted", "changed, check (days|rollup)", more),
     Known(
         342,
         "a key that was set back",
         "release",
         "rekeyed",
         "(changed back|altered), check",
-        anything,
+        counted_twice,
         release=(0, 7, 0),
     ),
     Known(366, "a missing total counts as 0", "release", "no-total", "changed, check latest", fewer, release=(0, 7, 0)),
-    Known(305, "the other program sets the key back itself", "main", "rekeyed", "changed back, check", anything),
+    Known(305, "the other program sets the key back itself", "main", "rekeyed", "changed back, check", counted_twice),
     Known(
         290,
         "an index that 0.7.0 began too late",
@@ -989,7 +1010,7 @@ KNOWN = (
         "release$",
         EVOLVED,
         "changed, check latest",
-        anything,
+        as_many,
         says=".",
         release=(0, 7, 0),
     ),
@@ -1018,7 +1039,7 @@ KNOWN = (
         release=(0, 7, 0),
         lasting=True,
     ),
-    Known(292, "a rollup names columns", "main$", "swapped-rollup", "changed.*(days|rollup)", anything),
+    Known(292, "a rollup names columns", "main$", "swapped-rollup", "changed.*(days|rollup)", other_values),
     Known(369, "a running process misses new names", "main$", "", "changed", never, says=OUTDATED),
     Known(
         372,
@@ -1039,7 +1060,7 @@ KNOWN = (
         orders="dropped-unmarked",
         says=".*HTTP 404",
     ),
-    Known(370, "a late reading for a dropped day", "main$", "history", DROPPED, anything, orders=RETAINED),
+    Known(370, "a late reading for a dropped day", "main$", "history", DROPPED, as_many, orders=RETAINED),
 )
 """What is known to go wrong.
 
@@ -1155,8 +1176,13 @@ class Case:
         before = self.objects().keys()
         answer = process.call(command, *args)
         self.cases.gate.settle(0.05)  # the head and the hint follow in the background
-        if "error" in answer:
-            return self.failed(who, step, answer["error"])
+        go_on = self.failed(who, step, answer["error"]) if "error" in answer else self.worked(who, step, rows, answer)
+        if step not in ("recreate", "drop"):  # also if it failed: some of it may be done by then
+            self.check_deleted(who, step, before)
+        return go_on
+
+    def worked(self, who: str, step: str, rows: list[Row], answer: Row) -> bool:
+        """What follows from a step that worked. The next one can come."""
         self.done(who, step, rows)
         if rows and answer["ok"]:
             self.problem(who, "maintenance after an append", answer["ok"])
@@ -1164,8 +1190,6 @@ class Case:
             self.phase = self.beside_dropped(step)
         if step not in ("open", "drop"):
             self.check_files(who, step)
-        if step not in ("recreate", "drop"):
-            self.check_deleted(who, step, before)
         return True
 
     def request(self, who: str, step: str) -> tuple[str, tuple[object, ...], list[Row]]:
