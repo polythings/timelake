@@ -102,6 +102,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Fixed
 
+- With `head-format=json`, a series whose latest value was NaN or infinity got null for it in queries for the latest rows,
+  and the next append by another process wrote the null into the last-value index (#306). Such an index now stays out of
+  a JSON head, and one in a head of 0.7.0 or older isn't used if it has nulls in a float column. An index that already has
+  the null gets the right value with the series' next reading. Data files and other queries weren't affected.
 - After another program changed the schema of a time-series table, every append to it failed with "input 0 has a
   different schema". Queries for the latest row of each series failed too if a column was added, dropped, or given a
   wider type. The last-value index still had the old columns; it is now read with the columns the table has, found by
