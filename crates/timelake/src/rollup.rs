@@ -543,6 +543,36 @@ async fn dropped_before(
     Ok(Some(end))
 }
 
+/// The record of a table whose retention has dropped nothing that a rollup has.
+fn nothing_dropped() -> (String, String) {
+    (property::DROPPED_BEFORE.into(), (-FAR).div_euclid(1000).to_string())
+}
+
+/// Gives a `raw` table with rollups from an earlier release its first record, if it still has the partitions of all
+/// their buckets. Then no refresh has to look for what that release dropped.
+pub(crate) async fn begin_record(raw: &Table) -> Result<()> {
+    let contract = raw.contract();
+    if contract.dropped_before.is_some() || contract.retention.is_none() || contract.rollups.is_empty() {
+        return Ok(());
+    }
+    let files = raw.files().await?;
+    for name in names(raw) {
+        let Some((rollup, def)) = listed(raw, raw.lake().table(&name).await)? else { continue };
+        let reflected = Reflects::of(&rollup).and_then(Reflects::sequence).filter(|_| in_history(raw, &rollup));
+        let Some(reflected) = reflected else { return Ok(()) };
+        let known: Vec<LiveEntry> = files.iter().filter(|f| f.sequence_number <= reflected).cloned().collect();
+        if dropped_unrecorded(raw, &known, &rollup, def.width, -FAR..FAR).await?.is_some() {
+            return Ok(());
+        }
+    }
+    update_properties(raw, |raw| {
+        let first = raw.contract().dropped_before.is_none();
+        Ok((first.then(nothing_dropped).into_iter().collect(), vec![]))
+    })
+    .await?;
+    Ok(())
+}
+
 /// The end of the last time in `within` that `raw` has dropped, judged by what is stored: `rollup` has buckets that no
 /// partition of `known`, the raw files it reflects, could have given it.
 async fn dropped_unrecorded(
@@ -628,7 +658,7 @@ pub(crate) async fn create(
         if !names.contains(&name.to_string()) {
             names.push(name.to_string());
         }
-        let dropped_nothing = first.then(|| (property::DROPPED_BEFORE.into(), (-FAR).div_euclid(1000).to_string()));
+        let dropped_nothing = first.then(nothing_dropped);
         let rollups = (property::ROLLUPS.into(), names.join(","));
         Ok((std::iter::once(rollups).chain(dropped_nothing).collect(), vec![]))
     })
@@ -900,8 +930,15 @@ mod tests {
     /// also when their partition has passed the retention meanwhile. Whether or not retention has dropped one before.
     #[tokio::test]
     async fn late_rows_merged_before_a_refresh_are_not_lost() {
-        for (reflected, dropped) in [(vec![9, 0], 0), (vec![12, 9, 0], 1)] {
+        // The last one is a table with rollups from 0.7.0, which gets its record here.
+        for (reflected, dropped, recorded) in [(vec![9, 0], 0, true), (vec![12, 9, 0], 1, true), (vec![9, 0], 0, false)]
+        {
             let store = before_retention(&WIDTHS[..2], "10d", &reflected, &[0]).await;
+            if !recorded {
+                let t = reopen(&store).table("iot.r").await.unwrap();
+                let t = update_properties(&t, |_| Ok((vec![], vec![property::DROPPED_BEFORE.into()]))).await.unwrap();
+                assert_eq!(t.contract().dropped_before, None);
+            }
             let report = maintain(&store).await.unwrap();
             assert_eq!((report.partitions_dropped, report.rollup_rows_skipped), (dropped, 0));
             let t = reopen(&store).table("iot.r").await.unwrap();
