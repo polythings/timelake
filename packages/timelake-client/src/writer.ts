@@ -97,7 +97,10 @@ export interface MaintainReport {
   filesDropped: number
   /** Always 0 here: the engine refreshes rollups, the WebAssembly writer doesn't. */
   rollupsRefreshed: number
+  /** Always 0 here, as `rollupsRefreshed`. */
   rollupRows: number
+  /** Rows that retention dropped and that rollups don't have, counted for each rollup. */
+  rollupRowsSkipped: number
   snapshotsExpired: number
   objectsDeleted: number
   /** Files of the expired snapshots kept for running queries (`expired-file-retention`): a later run deletes them. */
