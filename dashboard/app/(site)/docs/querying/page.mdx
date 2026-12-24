@@ -346,6 +346,8 @@ SELECT * FROM iceberg_scan('s3://my-bucket/lake/iot/readings');
 SELECT * FROM read_parquet('s3://my-bucket/lake/iot/readings/metadata/lvi-….parquet');
 ```
 
+`timelake duckdb` leaves out the last-value index if Timelake doesn’t read it either: after another program has given the name of a column to another one, or removed an old schema from the metadata. The index can then hold values of the wrong column, or lack series ([more](/docs/limitations)). Don’t read it from DuckDB; ask for the newest rows of the table instead.
+
 Given a table's directory, DuckDB looks up the newest version for every query and every reference to the table: three small requests on object storage, one after another. To save them, name a version's metadata file, for example in a view. The query then reads that version, even after newer commits, until maintenance expires its snapshot and deletes its files. `timelake duckdb <table>` prints the current one:
 
 ```sql

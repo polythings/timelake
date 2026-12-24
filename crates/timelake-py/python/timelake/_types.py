@@ -41,10 +41,12 @@ class MaintainReport(TypedDict):
 
     ``more_to_compact`` says compaction left files a later run merges: a group of more files than one merge reads
     was merged in parts. ``files_unmatched`` has the files compaction left alone because it can't match their columns
-    with the table's for certain. ``objects_waiting`` counts files of expired snapshots that stay for running queries
-    until ``expired-file-retention`` has passed; a later run deletes them. ``objects_kept`` counts files that were due
-    for deletion but stay because the newest version uses them: listed by an expiry that was cut short or gave up
-    before it published, or by a writer with an outdated version.
+    with the table's for certain. ``rollup_rows_skipped`` counts rows that rollups will never have, since retention
+    dropped them or the rest of their bucket before a refresh saw them. It goes by the files, so rows that they do have
+    count too once compaction has merged both. ``objects_waiting`` counts files of expired snapshots that stay for
+    running queries until ``expired-file-retention`` has passed; a later run deletes them. ``objects_kept`` counts files
+    that were due for deletion but stay because the newest version uses them: listed by an expiry that was cut short or
+    gave up before it published, or by a writer with an outdated version.
     ``objects_outside`` counts files no snapshot uses any more that are in another store than the table: they are left
     alone. ``seconds`` is the time the run took.
     """
@@ -61,6 +63,7 @@ class MaintainReport(TypedDict):
     files_dropped: int
     rollups_refreshed: int
     rollup_rows: int
+    rollup_rows_skipped: int
     snapshots_expired: int
     objects_deleted: int
     objects_waiting: int
@@ -145,9 +148,11 @@ class _AppendResult(TypedDict):
 class AppendResult(_AppendResult, total=False):
     """Statistics of one append.
 
-    ``maintenance`` is present when inline maintenance ran; ``maintenance_error`` when it failed after the append
-    committed (the data is in the table; run ``Table.maintain()`` later instead of retrying the append). A skipped
-    duplicate batch reports 0 rows, files and bytes with ``duplicate`` set.
+    ``version`` is the table's version after the append and its inline maintenance. ``maintenance`` is present when
+    that ran; ``maintenance_error`` when it failed after the append committed (the data is in the table; run
+    ``Table.maintain()`` later instead of retrying the append). Both are there when only the refresh of a rollup
+    failed: ``maintenance`` says what the rest of the run did. ``version`` is the append's when maintenance failed, also
+    if a part of it committed. A skipped duplicate batch reports 0 rows, files and bytes with ``duplicate`` set.
     """
 
     maintenance: MaintainReport

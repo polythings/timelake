@@ -39,6 +39,10 @@ class Fate(Enum):
     """Answered with 503, which clients try again; the store doesn't change."""
     LOSE = auto()
     """Served, but the connection closes before the answer."""
+    STORED = auto()
+    """Served, but answered with 503."""
+    TWICE = auto()
+    """Served twice, as behind a load balancer that repeats requests. The answer is that to the second one."""
 
 
 @dataclass(frozen=True)
@@ -270,6 +274,18 @@ class Gate:
             self.reached.set()
 
 
+def carry_out(fate: Fate, serve: Callable[[], Answer]) -> Answer:
+    """The answer to a request with this fate, which is served or not."""
+    if fate is Fate.REFUSE:
+        return error(403, "AccessDenied")
+    if fate is Fate.BUSY:
+        return error(503, "SlowDown")
+    answer = serve()
+    if fate is Fate.TWICE:
+        answer = serve()
+    return error(503, "SlowDown") if fate is Fate.STORED else answer
+
+
 class Server:
     """Serves a bucket on a port of its own, through a gate if it has one."""
 
@@ -293,12 +309,8 @@ class Server:
                 listing = "list-type" in query
                 name = query.get("prefix", "") if listing else key
                 request, fate = gate.admit(self.command, name, body, listing=listing)
-                if fate is Fate.REFUSE:
-                    answer = error(403, "AccessDenied")
-                elif fate is Fate.BUSY:
-                    answer = error(503, "SlowDown")
-                else:
-                    answer = bucket.answer(request, query, {k.lower(): v for k, v in self.headers.items()})
+                headers = {k.lower(): v for k, v in self.headers.items()}
+                answer = carry_out(fate, lambda: bucket.answer(request, query, headers))
                 gate.done(request, answer.status)
                 if fate is Fate.LOSE:
                     self.close_connection = True

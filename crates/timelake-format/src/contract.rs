@@ -248,6 +248,8 @@ pub struct Contract {
     pub keep_snapshots_until: Option<i64>,
     /// The table's rollups (table names).
     pub rollups: Vec<String>,
+    /// Retention has dropped the time partitions that ended by this time (µs since the epoch).
+    pub dropped_before: Option<i64>,
     /// The Timelake reader may answer queries on this table from its rollups.
     pub rollup_routing: bool,
     /// For a rollup: inline maintenance of its raw table refreshes it once its last refresh is this
@@ -322,11 +324,9 @@ impl Contract {
             },
             head_inline_bytes: p.number(property::HEAD_INLINE_BYTES, Self::DEFAULT_HEAD_INLINE_BYTES)?,
             format_version: p.get(property::FORMAT_VERSION).map_or(Ok(FormatVersion::UNVERSIONED), str::parse)?,
-            keep_snapshots_until: p
-                .get(property::KEEP_SNAPSHOTS_UNTIL)
-                .map(|_| p.number(property::KEEP_SNAPSHOTS_UNTIL, 0))
-                .transpose()?,
+            keep_snapshots_until: p.optional_number(property::KEEP_SNAPSHOTS_UNTIL)?,
             rollups: p.list(property::ROLLUPS),
+            dropped_before: p.optional_number(property::DROPPED_BEFORE)?.map(|ms: i64| ms.saturating_mul(1000)),
             rollup_routing: p.flag(property::ROLLUP_ROUTING, true)?,
             rollup_refresh_interval: p
                 .duration_or_off(property::ROLLUP_REFRESH_INTERVAL, Self::DEFAULT_ROLLUP_REFRESH_INTERVAL)?,
@@ -420,6 +420,20 @@ impl Contract {
         self.retention.map(|r| now_micros.saturating_sub(duration_micros(r)))
     }
 
+    /// This retention has dropped no row from this time on (µs since the epoch) by `now_micros`: the start of the time
+    /// partition holding the cutoff, since only whole partitions are dropped. `None` without a retention.
+    pub fn kept_from(&self, now_micros: i64) -> Option<i64> {
+        let cutoff = self.retention_cutoff(now_micros)?;
+        let start = self.chunk.and_then(|c| c.start_micros(c.value(cutoff).ok()?).ok());
+        Some(start.unwrap_or(cutoff))
+    }
+
+    /// From this time on (µs since the epoch), no retention has dropped a row by `now_micros`: neither one the table
+    /// had, as recorded, nor this one, which an earlier release may have applied without a record. `None` if none did.
+    pub fn complete_from(&self, now_micros: i64) -> Option<i64> {
+        self.kept_from(now_micros).max(self.dropped_before)
+    }
+
     /// Snapshots made before this (ms since the epoch) are past the snapshot retention at
     /// `now_ms`, and may expire.
     pub fn snapshot_cutoff_ms(&self, now_ms: i64) -> i64 {
@@ -459,6 +473,11 @@ impl Properties<'_> {
         self.get(key).map_or(Ok(default), |s| {
             s.parse().map_err(|_| FormatError::new(format!("{key} must be a non-negative integer, got {s:?}")))
         })
+    }
+
+    /// A number that means something only when it is set.
+    fn optional_number(&self, key: &str) -> Result<Option<i64>> {
+        self.get(key).map(|_| self.number(key, 0)).transpose()
     }
 
     /// A count or size where 0 would mean nothing (a row group of no rows).
@@ -563,6 +582,19 @@ mod tests {
         assert_eq!(c.retention_cutoff(T), Some(T - 86_400_000_000));
         assert_eq!(c.snapshot_cutoff_ms(T / 1000), T / 1000 - 7_200_000);
         assert_eq!(Contract::from_properties(&HashMap::new()).unwrap().retention_cutoff(T), None);
+        // Retention drops whole partitions: what the cutoff's partition holds is complete.
+        assert_eq!((c.kept_from(T + 5), c.chunk), (Some(T + 5 - 86_400_000_000), None));
+        let days = Contract { chunk: Some(Chunk::Day), ..c };
+        assert_eq!(days.kept_from(T + 5), Some(T - 86_400_000_000));
+        let months = Contract { chunk: Some(Chunk::Month), ..days };
+        assert_eq!(months.kept_from(T), Some(T - 31 * 86_400_000_000), "from 1 December");
+        // What an earlier, shorter retention dropped doesn't come back, and drops nothing itself.
+        let day = 86_400_000_000;
+        let shorter = Contract { dropped_before: Some(T - 5 * day), ..months.clone() };
+        assert_eq!((shorter.complete_from(T), shorter.kept_from(T)), (Some(T - 5 * day), Some(T - 31 * day)));
+        let removed = Contract { retention: None, ..shorter };
+        assert_eq!((removed.complete_from(T), removed.kept_from(T)), (Some(T - 5 * day), None));
+        assert_eq!(months.complete_from(T), months.kept_from(T));
         // Durations past what i64 holds saturate rather than wrap.
         let forever = Duration::from_secs(u64::MAX);
         assert_eq!((duration_micros(forever), duration_millis(forever)), (i64::MAX, i64::MAX));

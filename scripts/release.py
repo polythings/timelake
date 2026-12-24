@@ -170,6 +170,8 @@ def main() -> None:
             )
 
     run("uv", "run", "timebench", "orders", capture=False)  # no order of events around a commit loses or doubles a row
+    run("uv", "run", "timebench", "orders", "--writer", "js", capture=False)  # nor with the JavaScript writer
+    run("uv", "run", "timebench", "compat", capture=False)  # this version and the last release use the same tables
 
     bump(args.version)
     changelog(args.version)

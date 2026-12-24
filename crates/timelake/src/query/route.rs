@@ -31,6 +31,7 @@ use timelake_format::rollup::FunctionFamily;
 
 use super::PLANNING_REUSE;
 use super::gaps;
+use super::outside::outside;
 use super::provider::{Kind, TimelakeProvider, scan_under};
 use super::rollup::{aggregate_of, bucket_width, is_time, unalias};
 use super::settings::{READ_DEDUP, ROLLUP_ROUTING, VERSION_CHECK_INTERVAL};
@@ -38,12 +39,9 @@ use super::signal::{Method, Output, state_type, udaf};
 use super::time;
 use crate::TableName;
 use crate::lake::Lake;
-use crate::rollup::{Definition, Ranges, Reflects, RollupFunction, changed, floor, in_history, layout};
+use crate::ranges::{FAR, Ranges, ceil, complement, floor, merge, subtract};
+use crate::rollup::{Definition, Reflects, RollupFunction, changed, cut_buckets, in_history, layout, partitions};
 use crate::table::{LiveEntry, Table};
-
-/// Stands for no bound: beyond any time a table holds (about ±73,000 years), with room to add a
-/// bucket width without overflow.
-const FAR: i64 = i64::MAX / 2;
 
 /// The rollups that may answer queries on one version of a raw table.
 #[derive(Debug)]
@@ -60,6 +58,8 @@ struct Candidate {
     /// The buckets this version of the rollup has right: unchanged in the raw table since its
     /// refresh, and within both tables' retention. Bucket-aligned, half-open.
     clean: Ranges,
+    /// Buckets it may have that the raw table has no rows of any more: not part of any answer.
+    gone: Ranges,
     /// How many raw rows each rollup row stands for, on average.
     raw_rows_per_row: u64,
 }
@@ -137,17 +137,40 @@ async fn candidate(
     if def.source != *raw.name() || !in_history(raw, &rollup) {
         return None;
     }
-    let dirty = changed(raw, files, reflects.sequence(), def.width)?;
-    // Retention drops whole partitions that end before now minus the retention: buckets from
-    // there on are complete in a table (and were when the rollup computed them).
-    let now = chrono::Utc::now().timestamp_micros();
-    let kept = |t: &Table| t.contract().retention_cutoff(now);
-    let from = [kept(raw), kept(&rollup)].into_iter().flatten().max();
-    let from = from.map_or(-FAR, |t| ceil(t, def.width));
-    let clean = complement(&dirty, from, FAR);
+    let mut dirty = changed(raw, files, reflects.sequence(), def.width)?;
     let rollup_files = rollup.files().await.ok()?;
+    let (gone, missing) = differences(raw, files, &rollup, &rollup_files, def.width)?;
+    dirty.extend(missing);
+    // Buckets from where retention has dropped nothing are complete in a table (and were when the rollup computed
+    // them).
+    let now = chrono::Utc::now().timestamp_micros();
+    let from = raw.contract().complete_from(now).max(rollup.contract().complete_from(now));
+    let from = from.map_or(-FAR, |t| ceil(t, def.width));
+    let clean = complement(&merge(dirty), from, FAR);
     let raw_rows_per_row = rows(files) / rows(&rollup_files).max(1);
-    Some(Candidate { def, rollup: rollup.without_check(), clean, raw_rows_per_row })
+    Some(Candidate { def, rollup: rollup.without_check(), clean, gone, raw_rows_per_row })
+}
+
+/// Where `raw` and `rollup` don't cover the same time, judged by their files, since an earlier release kept no record
+/// of what retention dropped. The buckets only the rollup can have, whose raw rows are gone, and those for the raw
+/// table to answer: the rollup doesn't have them, or the raw table dropped their first partitions. `None` if it can't
+/// be told.
+fn differences(
+    raw: &Table,
+    files: &[LiveEntry],
+    rollup: &Table,
+    rollup_files: &[LiveEntry],
+    width: i64,
+) -> Option<(Ranges, Ranges)> {
+    let in_raw = changed(raw, files, None, width).or_else(|| {
+        let whole = partitions(raw, files)?.into_iter().map(|p| floor(p.start, width)..ceil(p.end, width));
+        Some(merge(whole.collect()))
+    })?;
+    let in_rollup = changed(rollup, rollup_files, None, width)?;
+    let gone = subtract(&in_rollup, &in_raw);
+    let mut missing = subtract(&in_raw, &in_rollup);
+    missing.extend(cut_buckets(raw, files, width));
+    Some((gone, missing))
 }
 
 /// The rows of `files`.
@@ -160,29 +183,6 @@ fn rows(files: &[LiveEntry]) -> u64 {
 fn routable(table: &Table, options: &ConfigOptions) -> bool {
     let contract = table.contract();
     ROLLUP_ROUTING.of(options, contract) && (!contract.dedup || READ_DEDUP.of(options, contract))
-}
-
-/// The start of the first bucket at or after `t`.
-fn ceil(t: i64, width: i64) -> i64 {
-    let f = floor(t, width);
-    if f == t { f } else { f.saturating_add(width) }
-}
-
-/// `[from, to)` minus the (sorted, merged) `ranges`.
-fn complement(ranges: &[Range<i64>], from: i64, to: i64) -> Ranges {
-    let mut out = vec![];
-    let mut start = from;
-    for r in ranges {
-        if r.start > start {
-            out.push(start..r.start.min(to));
-        }
-        start = start.max(r.end);
-    }
-    if start < to {
-        out.push(start..to);
-    }
-    out.retain(|r| !r.is_empty());
-    out
 }
 
 /// The optimizer rule.
@@ -834,6 +834,11 @@ fn rollup_rows(
         .reduce(Expr::or)
         .expect("ranges");
     let mut builder = LogicalPlanBuilder::scan(reference.clone(), source, None)?.filter(inside)?;
+    let asked = |gone: &&Range<i64>| from_rollup.iter().any(|r| r.start < gone.end && gone.start < r.end);
+    let gone: Ranges = candidate.gone.iter().filter(asked).cloned().collect();
+    if !gone.is_empty() {
+        builder = builder.filter(outside(bucket, gone))?;
+    }
     for f in &q.key_filters {
         builder = builder.filter(unqualified((*f).clone())?)?;
     }

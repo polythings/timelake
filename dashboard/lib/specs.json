@@ -18,11 +18,11 @@
     "title": "Commits",
     "area": "Tables and storage",
     "status": "done",
-    "updated": "2026-12-23",
+    "updated": "2026-12-24",
     "versions": ["0.1.0", "0.2.0", "unreleased"],
     "summary": "Every append, compaction and upgrade is one atomic Iceberg commit, made by Timelake's own commit layer on iceberg-rust's public types. Concurrent writers are safe without a catalog service: a conflicting commit is rebased and retried. Commits take three steps: everything uploaded in parallel, one conditional write, and a listing that confirms it.",
     "related": [1, 3, 11],
-    "issues": [26, 39, 47, 48, 51, 274],
+    "issues": [26, 39, 47, 48, 51, 274, 312],
     "milestones": ["v0", "fast-first-queries", "real-data", "technical-preview"]
   },
   {
@@ -73,8 +73,8 @@
     "updated": "2026-12-24",
     "versions": ["0.1.0", "0.5.0", "unreleased"],
     "summary": "The latest row of every series, kept in a small Parquet file per snapshot, so \"the current state of every device\" is answered in a few requests instead of a scan. Latest-row queries are rewritten onto it automatically. It works at hundreds of thousands of series; making its cost per commit independent of the series count is open.",
-    "related": [4, 7, 12, 21],
-    "issues": [19, 57, 119, 120, 288],
+    "related": [4, 7, 12, 19, 21],
+    "issues": [19, 57, 119, 120, 288, 290],
     "milestones": ["v0", "millions-of-series"]
   },
   {
@@ -83,7 +83,7 @@
     "title": "One-request table state and version checks",
     "area": "Tables and storage",
     "status": "done",
-    "updated": "2026-12-23",
+    "updated": "2026-12-24",
     "versions": ["0.3.0", "0.6.0", "0.7.0", "unreleased"],
     "summary": "Each commit also writes a head object with the table's metadata, live files, the last-value index and Parquet footers, so a cold query plans after one GET instead of six or seven dependent requests. Readers validate it with a listing or a check for the next version, and may reuse a checked version for `version-check-interval`.",
     "related": [2, 21, 22],
@@ -99,7 +99,7 @@
     "updated": "2026-12-24",
     "versions": ["0.3.0", "0.4.0", "0.5.0", "unreleased"],
     "summary": "Tables record a table format version, a semantic version of its own separate from Timelake's, so a Timelake refuses tables it can't read or write correctly. `timelake upgrade` brings tables to the current format without data loss, as ordinary commits that `timelake rollback` can undo.",
-    "related": [2, 7],
+    "related": [2, 7, 44],
     "issues": [25],
     "milestones": ["upgrades-and-settings"]
   },
@@ -282,7 +282,7 @@
     "versions": ["0.5.0", "0.7.0", "unreleased"],
     "summary": "A caching layer under every read: immutable objects (data files, manifests, index files) in 1 MiB blocks, in memory and optionally on local disk shared by processes, with a read's missing blocks fetched together in GETs of at most 1 MiB. Repeat queries on S3 run at local speed.",
     "related": [7, 21, 23],
-    "issues": [42, 71, 84, 85, 88, 278],
+    "issues": [42, 71, 85, 88, 278],
     "milestones": ["fast-first-queries"]
   },
   {
@@ -343,7 +343,7 @@
     "title": "Materialized rollups",
     "area": "Reading",
     "status": "done",
-    "updated": "2026-10-21",
+    "updated": "2026-12-23",
     "versions": ["0.5.0", "0.7.0", "unreleased"],
     "summary": "A rollup is a Timelake table of aggregates per time bucket, defined in SQL, refreshed incrementally from the raw table's changed buckets, and used automatically by the reader with exact answers. Coarser queries and fewer keys are answered by re-aggregating a rollup, and wider rollups are computed from narrower ones.",
     "related": [12, 28, 30, 31],
@@ -564,11 +564,11 @@
     "title": "Benchmark harness: timebench",
     "area": "Benchmarks",
     "status": "in-progress",
-    "updated": "2026-12-23",
+    "updated": "2026-12-24",
     "versions": [],
     "summary": "One reproducible suite run against Timelake and every alternative with each system's own tooling: TSBS IoT and DevOps plus lake-specific workloads (streaming ingest, late data, maintenance, cost), local and on object storage, every run kept with its commit, and a weekly regression run.",
-    "related": [45, 46],
-    "issues": [64, 81, 90, 94, 132, 137, 138, 139, 147, 148, 149, 150, 151, 152, 153, 300],
+    "related": [8, 45, 46],
+    "issues": [64, 81, 90, 94, 132, 137, 138, 139, 147, 148, 149, 150, 151, 152, 153, 326],
     "milestones": ["v0", "benchmarks"]
   },
   {

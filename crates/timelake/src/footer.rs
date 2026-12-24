@@ -91,8 +91,10 @@ impl DecodedFooter {
         let Some(column) = self.unclear.iter().find(|c| used.contains(*c)) else { return Ok(()) };
         Err(Error::invalid(format!(
             "{uri} doesn't tell which of its columns is {column:?}: it lacks Iceberg field ids, and a name in it has meant \
-             other columns of the table, or an earlier schema is gone from the table's metadata. Say which columns the \
-             names in such files are, in the table property {NAME_MAPPING} (Iceberg's name mapping), or replace the file"
+             other columns of the table, or an earlier schema is gone from the table's metadata, or the table property \
+             {NAME_MAPPING} (Iceberg's name mapping) gives the fields inside the column other names than the table \
+             does. That property can say which columns the names in such files are. If it is the reason itself, replace \
+             the file: Timelake doesn't follow other names inside a column yet (issue #349)"
         )))
     }
 

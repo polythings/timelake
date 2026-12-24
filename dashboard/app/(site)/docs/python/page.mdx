@@ -20,6 +20,8 @@ lake = timelake.Lake(location, storage_options=None, settings=None)
 
 Opens a warehouse. `location` is a local path or an `s3://`, `gs://`, `az://`, or `file://` URL; `storage_options` is a dict of object store options (see Storage & configuration); `settings` is a dict of session [settings](/docs/settings) for every query, such as `{"read_dedup": "false"}`, which override the tables' own (`datafusion.*` keys set DataFusion options). `lake.location` returns the normalized URL.
 
+Open a lake once, and keep it for the life of the process. It holds the connections to the store, the metadata of the tables it loaded, and the data in its [block cache](/docs/storage#block-cache), so later calls send fewer requests than the first. All of it is freed when the lake and the tables that came from it are dropped.
+
 | Method | Returns |
 | --- | --- |
 | `create_table(name, schema, time_column=None, series_key=None, chunk=None, retention=None, dedup=None, ingest_time=None, properties=None)` | `Table`. `schema` is a pyarrow schema or anything with a `.schema`. `chunk` is "hour", "day", or "month"; `retention` a duration such as "90d"; `ingest_time=False` leaves out the `_ingest_ts` column; `properties` table [settings](/docs/settings) and Iceberg properties. |
@@ -38,11 +40,11 @@ Properties: `name`, `location`, `version`, `schema` (pyarrow). Methods that comm
 
 | Method | Returns |
 | --- | --- |
-| `append(data, batch_id=None, maintain=None)` | dict: `rows`, `files`, `bytes`, `version`, `commit_ms`, `attempts`, `duplicate`; `maintenance` when inline maintenance did work, or `maintenance_error` if it failed after the append committed (the data is in the table: run `maintain()` later rather than retrying the append). `version` is the version after the append and its inline maintenance. A skipped duplicate batch reports 0 rows, files, and bytes. `maintain` overrides the table’s auto-maintain setting. |
+| `append(data, batch_id=None, maintain=None)` | dict: `rows`, `files`, `bytes`, `version`, `commit_ms`, `attempts`, `duplicate`; `maintenance` when inline maintenance did work, or `maintenance_error` if it failed after the append committed (the data is in the table: run `maintain()` later rather than retrying the append). Both are there if only the refresh of a rollup failed. `version` is the version after the append and its inline maintenance, or the append's if that failed. A skipped duplicate batch reports 0 rows, files, and bytes. `maintain` overrides the table’s auto-maintain setting. |
 | `upgrade(dry_run=False, compact=True, keep_snapshots="7d")` | dict: `steps` (empty if the table was current), `version_before`, `snapshot_before`, `keep_snapshots_until_ms`. Brings the table to the current format; see [Upgrading](/docs/upgrading). |
 | `set_properties(properties)` | Changes table [settings](/docs/settings), such as `{"read_dedup": "false"}`; a value of `None` returns one to its default. One commit of new metadata, no new snapshot. `ValueError` for an unknown setting, a bad value, or one fixed at creation. |
 | `rollback(snapshot_id)` | Makes an earlier snapshot current again (`KeyError` if the table has none with that id). Before repeating one after an [unknown outcome](#an-unknown-outcome), look at the current snapshot. |
-| `maintain(compact=True, retention=True, expire=True, rollups=True)` | dict: `partitions_compacted`, `files_rewritten`, `files_written`, `rows_rewritten`, `bytes_rewritten`, `duplicates_removed`, `more_to_compact` (a group of more than 24 files was merged in parts: run again to finish), `files_unmatched` (paths of the [files that compaction leaves alone](/docs/cli#files-that-compaction-leaves-alone)), `partitions_dropped`, `files_dropped`, `rollups_refreshed`, `rollup_rows`, `snapshots_expired`, `objects_deleted`, `objects_waiting` (files of expired snapshots kept for running queries, see [`expired-file-retention`](/docs/settings)), `objects_kept` (files due for deletion that the newest version still uses: listed by an expiry that was cut short or gave up before it published, or by a writer with an outdated version), `objects_outside` (files no snapshot uses in another bucket, left alone), `seconds`. `rollups=False` skips refreshing the table's [rollups](/docs/rollups). |
+| `maintain(compact=True, retention=True, expire=True, rollups=True)` | dict: `partitions_compacted`, `files_rewritten`, `files_written`, `rows_rewritten`, `bytes_rewritten`, `duplicates_removed`, `more_to_compact` (a group of more than 24 files was merged in parts: run again to finish), `files_unmatched` (paths of the [files that compaction leaves alone](/docs/cli#files-that-compaction-leaves-alone)), `partitions_dropped`, `files_dropped`, `rollups_refreshed`, `rollup_rows`, `rollup_rows_skipped` (rows rollups will never have, see [Rollups](/docs/rollups#refresh)), `snapshots_expired`, `objects_deleted`, `objects_waiting` (files of expired snapshots kept for running queries, see [`expired-file-retention`](/docs/settings)), `objects_kept` (files due for deletion that the newest version still uses: listed by an expiry that was cut short or gave up before it published, or by a writer with an outdated version), `objects_outside` (files no snapshot uses in another bucket, left alone), `seconds`. `rollups=False` skips refreshing the table's [rollups](/docs/rollups). |
 | `info()` | dict, as `timelake info --json`: `name`, `version`, `location`, contract (`time_column`, `series_key`, `chunk`, `dedup`, `ingest_time_column`, `retention`), `schema`, size (`rows`, `files`, `bytes`, `partitions`), `snapshot_count` and the newest 50 `snapshots`, `manifests`, `last_value_index`. |
 | `refresh()` | Reloads the latest committed version; of the new table, if this one was dropped and created again. |
 
@@ -62,6 +64,7 @@ The package ships type information (`py.typed` and a stub), so editors complete 
 | `FileExistsError` | Creating a table that already exists. |
 | `ValueError` | Invalid input or configuration: a column not in the table, a missing required column, a value that can't be cast to the column type, an unknown storage option, a bad duration (`retention="90 parsecs"`), chunk name, or property value. |
 | `timelake.ConflictError` | Another writer kept committing first and the change could not be rebased (a subclass of `RuntimeError`). |
+| `timelake.RollupError` | `maintain()` couldn’t refresh a rollup, or read one that it has to look at before it drops partitions, and did the rest (a subclass of `RuntimeError`). `report` has what it returns otherwise, and the `Table` goes on from the newest version. The message says why, and which partitions past the retention stay: see [Rollups](/docs/rollups#a-rollup-that-cant-be-refreshed). |
 | `RuntimeError` | Storage and query failures. A commit whose outcome can't be told (its write may have landed) says “commit outcome unknown”: see [below](#an-unknown-outcome). |
 
 ## Without pyarrow
@@ -158,18 +161,20 @@ A batch id is remembered as long as the snapshot of its commit is kept: by defau
 
 ### An unknown outcome
 
-“Commit outcome unknown” means that the change may be in the table, or not: a write failed without saying whether it reached the store, or many other commits came between. Nothing is deleted in that case.
+“Commit outcome unknown” means that the change may be in the table, or not: a write failed without saying whether it reached the store, or many other commits came between. Nothing is deleted in that case, and the `Table` goes on from the newest version.
+
+A failed write alone is not an unknown outcome yet. Timelake looks whether the write arrived, and sends it again if not: up to 10 times, for up to 3 minutes while the store answers with server errors, and for up to 30 seconds if a request got no answer. With a store that stays down, an append can thus take several minutes before it fails, as other requests are repeated for up to 3 minutes, too. A function with a time limit, such as on AWS Lambda, may be stopped before that. Then the outcome is unknown as well, so do the same as after the error. (The [JavaScript writer](/docs/typescript) sends the write up to 4 more times, with waits that add up to 1.5 seconds at most.)
 
 - **An append with a batch id:** append the batch again with the same id, soon. If the first one is in the table and its snapshot is still kept, the second one is skipped. If that snapshot has expired, the rows are written twice.
 - **An append without one:** look for its rows first. Appending again can write them twice. On a table with a series key, [deduplication](/docs/concepts) then keeps one row per series key and time.
-- **Compaction, retention, expiry, and settings:** run them again. If the first one went through, there is nothing left to do. An expiry that went through didn’t delete the files that only its snapshots used, and the second one doesn’t find them: they stay in the bucket ([#50](https://github.com/polythings/timelake/issues/50)).
+- **Compaction, retention, expiry, and settings:** run them again. If the first one went through, there is nothing left to do. If an expiry went through, it hasn’t deleted the files that only its snapshots used yet. They are on a list in the bucket, and a later expiry deletes them.
 - **A rollback:** call `refresh()`, and look at `info()` first. If `current_snapshot` is the snapshot you rolled back to, the rollback went through. If it is another one, someone committed since, before or after the rollback, and `info()` can’t tell which ([#314](https://github.com/polythings/timelake/issues/314)). The row counts don’t tell either, as retention may have run in between. Don’t roll back again just to be sure: if the first rollback went through, the second one takes out what others appended since.
 - **`create_table`:** call it again. `FileExistsError` means that the table is there: the first call went through, or someone else created it.
 
 ### Maintenance
 
 ```python
-report = t.maintain()                          # compact, apply retention, refresh rollups, expire snapshots
+report = t.maintain()                          # refresh rollups, apply retention, compact, expire snapshots
 print(report["duplicates_removed"], report["files_rewritten"])
 t.maintain(expire=False)                       # keep old snapshots this time
 ```

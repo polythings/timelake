@@ -39,7 +39,7 @@ Outputs the query doesn't name get names like `bucket`, `avg_temp`, `count`, and
 
 `WITH` sets the rollup table's options:
 
-- `retention`: keep buckets this long, e.g. `2y`. It is independent of the raw table's retention, so a rollup can keep history the raw table has dropped.
+- `retention`: keep buckets this long, e.g. `2y`. It is independent of the raw table's retention, so a rollup can keep history the raw table has dropped. A retention of the raw table that is too short for the rollup is refused, when the rollup is created and when the retention or the refresh interval changes: rows would be dropped before a refresh sees them. It has to cover the refresh interval, and, for buckets longer than a partition, the bucket without its first partition. If neither divides the other, as with buckets of 7 hours and partitions of a day, it has to cover the whole bucket and the refresh interval.
 - `chunk_interval`: partition size, `hour`, `day`, or `month`. Default: day for buckets under an hour, else month.
 - `refresh_interval`: how often inline maintenance refreshes it (see below). Default `1m`; `off` for never.
 - Any other setting is set on the rollup table, e.g. `min_snapshots = 3`.
@@ -52,6 +52,8 @@ Query the rollup table like any table:
 SELECT device_id, bucket, avg_temp FROM iot.readings_1h
 WHERE bucket >= now() - INTERVAL '7 days'
 ```
+
+How soon such a query sees a refresh by another process depends on the rollup table's own `version_check_interval` (1 s by default), not on the raw table's. Set it in `WITH`, for example `WITH (version_check_interval = '0s')` to look for a newer version at every query. Queries of the raw table that are answered from the rollup are right all the same: what the rollup's version doesn't cover comes from the raw rows.
 
 Or query the raw table. The reader answers from the rollup when:
 
@@ -101,7 +103,7 @@ aggregates where it holds 4 or more: merging a bucket's stored run costs about w
 so a 1-minute rollup of one-second readings answers daily averages faster than the readings (0.29 s against 1.9 s)
 but daily time-weighted means slower (3.6 s against 2.0 s), and an hourly rollup answers both faster.
 
-Buckets older than the raw table's retention are never read from the rollup: the raw table has no rows there, so neither does the answer. Query the rollup table to see that history.
+Buckets whose rows the raw table's retention has dropped are left out of the answer: the raw table has no rows there, so neither does a query on it, also after the retention was made longer. Query the rollup table to see that history.
 
 The setting `rollup-routing` turns this off for one raw table, and `SET timelake.rollup_routing = false` for a session. As with every [setting](/docs/settings), the session's value overrides the table's: `SET timelake.rollup_routing = true` routes a table that has it off. A table read without dedup (`read-dedup` off, by its property or the session's `SET timelake.read_dedup = false`) isn't routed either, since a rollup counts each reading once.
 
@@ -110,10 +112,23 @@ The setting `rollup-routing` turns this off for one raw table, and `SET timelake
 A refresh recomputes the buckets that the raw table's new data files cover since the last refresh, and appends them to the rollup. The rollup reads with dedup on and keeps the newest copy of each bucket; its own compaction removes the older ones.
 
 - **Inline.** After an append to the raw table, maintenance refreshes each rollup whose last refresh is older than its `refresh_interval` (setting `rollup-refresh-interval`, default 1 minute), so a busy table doesn't commit to its rollups on every append.
-- **Maintain.** `timelake maintain` and `Table.maintain()` refresh every rollup of the table, after compaction (`--no-rollups`, `rollups=False` to skip).
+- **Maintain.** `timelake maintain` and `Table.maintain()` refresh every rollup of the table, before retention drops partitions (`--no-rollups`, `rollups=False` to skip).
 - **Now.** `REFRESH MATERIALIZED ROLLUP iot.readings_1h` brings one rollup up to date and returns the rows it took.
 
-Late data is handled the same way: a reading for last week makes its bucket count as changed until the next refresh recomputes it. A refresh that stops halfway leaves the rollup's record of what it reflects where it was, so the next one recomputes the same buckets. If the raw table is rolled back to an earlier snapshot, its rollups aren't used until the next refresh, which rebuilds them.
+Late data is handled the same way: a reading for last week makes its bucket count as changed until the next refresh recomputes it. A bucket that the raw table has dropped rows of is not recomputed: it stays as it was computed from all of them. The reading is not added to it either, because nothing tells whether the bucket has it already. The same goes for rows you write again for that time, such as a backfill after the retention was removed: queries on the raw table see them, and a rollup only has them if you create it again. `REFRESH` returns the number of such rows as `rows_skipped`, and the maintenance report as `rollup_rows_skipped`, which also counts rows that retention dropped before any refresh saw them. Both go by the files: if compaction has merged such rows with rows the rollup has, those count too, and the number is too high. A refresh that stops halfway leaves the rollup's record of what it reflects where it was, so the next one recomputes the same buckets. If the raw table is rolled back to an earlier snapshot, its rollups aren't used until the next refresh, which rebuilds them.
+
+### A rollup that can't be refreshed
+
+Maintenance goes on without it: it refreshes the other rollups, compacts, expires snapshots, and then reports the error. Retention keeps the partitions whose rows the rollup lacks, and the later ones past the retention, so that a refresh that works again finds them. **The raw table grows until then**, and those partitions keep their small files: compaction leaves them alone, so queries on that time get slower as late readings arrive. The error names the partitions and the rollup.
+
+If no refresh will work, as for a rollup with `time_weighted_mean` from 0.7.0, there are two ways out:
+
+- **Drop the rollup and create it again.** It is computed from the rows that the raw table still has, those partitions included. Buckets from before are gone, so copy the old rollup's rows to another table first if you need them.
+- **Run `timelake maintain --no-rollups`** (`rollups=False` in Python). It drops the partitions. The rollup keeps the buckets it has, and never gets the rows it lacks; the report counts them as `rollup_rows_skipped`.
+
+A rollup that has all rows of a partition doesn't keep it, and neither does one that is only refreshed on request (`refresh_interval = 'off'`) in the maintenance after an append. If a listed name is another table by now, not a rollup of this one, maintenance leaves it alone.
+
+A table with rollups from 0.7.0 or older has no record of what its retention dropped. Before this version first drops partitions of such a table, it looks for that in the rollups, also with `--no-rollups`. If one of them can't be read, the partitions stay until the next run, and the error says so.
 
 ## First, smallest, largest and last: `m4`
 

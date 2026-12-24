@@ -55,11 +55,12 @@ impl Table {
         // An error tells the names that the newest version has. A process that has the table open for long gives them to
         // the version that it knows.
         let table = if new_keys { rebase(self, None).await? } else { self.clone() };
-        // Checked against the version it goes on: this one may be out of date, with another key meanwhile, say.
+        // Checked against the version it goes on: this one may be out of date, with another key or without its newest
+        // rollup, say.
         let published = publish_retrying(&table, |base| {
             let (mut set, remove) = (set.clone(), remove.clone());
             Box::pin(async move {
-                let contract = check(base, &set, &remove)?;
+                let contract = check(base, &set, &remove).await?;
                 if new_keys {
                     set.push((property::KEY_FIELD_IDS.into(), base.key_ids_after(&contract)?.to_string()));
                 }
@@ -90,7 +91,7 @@ impl Table {
 }
 
 /// The contract of `table` once it has the properties `set` and lost `remove`; an error if it can't.
-fn check(table: &Table, set: &[(String, String)], remove: &[String]) -> Result<Contract> {
+async fn check(table: &Table, set: &[(String, String)], remove: &[String]) -> Result<Contract> {
     let mut merged = table.metadata().properties().clone();
     for key in remove {
         merged.remove(key);
@@ -98,6 +99,7 @@ fn check(table: &Table, set: &[(String, String)], remove: &[String]) -> Result<C
     merged.extend(set.iter().cloned());
     let contract = Contract::from_properties(&merged)?;
     table.lake().check_head_format(contract.head_format.as_deref())?;
+    crate::rollup::check_contract(table, &contract).await?;
     let compression = [property::COMPRESSION_CODEC, property::COMPRESSION_LEVEL];
     if set.iter().map(|(k, _)| k).chain(remove).any(|k| compression.contains(&k.as_str())) {
         contract.compression.clone().map_err(FormatError::from)?;
@@ -195,7 +197,7 @@ mod tests {
             t = t.append(&[batch(&[(T0 + i, 1, 1.0)])], no_maintenance()).await.unwrap().0;
         }
         let first = t.metadata().snapshots().map(|s| s.snapshot_id()).min().unwrap();
-        // Every version is taken by "another writer", which never shows up.
+        // Another writer commits each version first.
         store.set_latency(Duration::from_millis(10));
         store.fail(Op::LoseCreate, ".metadata.json");
         let expire = MaintainOptions { compact: false, retention: false, ..MaintainOptions::default() };
