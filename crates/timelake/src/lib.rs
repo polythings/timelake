@@ -37,6 +37,7 @@ mod lake;
 mod lvi;
 mod maintain;
 mod query;
+mod requests;
 mod rollup;
 mod schema;
 pub mod storage;
@@ -48,12 +49,15 @@ mod write;
 
 pub use append::{AppendOptions, AppendResult};
 pub use background::flush;
+pub use cache::MetadataCacheStats;
 pub use commit::CommitInfo;
 pub use error::{Error, Result};
 pub use info::{ColumnInfo, PartitionInfo, SnapshotInfo, TableInfo};
 pub use lake::Lake;
 pub use maintain::{MaintainOptions, MaintainReport, MaintainSteps};
-pub use query::{RollupStatement, Session, SessionSettings, Statement, session_key};
+pub use query::{
+    QueryResult, QueryStats, RollupStatement, ScanStats, Session, SessionSettings, Statement, session_key,
+};
 pub use rollup::RollupRefresh;
 pub use schema::parse_schema;
 pub use table::{LiveEntry, Table};

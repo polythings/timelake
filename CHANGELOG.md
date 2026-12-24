@@ -12,6 +12,13 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 - Benchmarks: `timebench writers` measures many writers on one table, closed loop or paced, with batches sent twice, and
   compares every row with what was sent. One case lets a writer wait while another commits 150 times.
+- Storage option `timelake_metadata_cache_bytes` (default 256 MiB; `0` keeps nothing): one memory budget for manifest
+  lists, manifests, last-value indexes, and Parquet footers, the least recently used dropped first. They were bounded by
+  count, so their memory depended on the tables. A footer is kept once: queries kept it in two forms, one of them per
+  session.
+- Counts of what a query read: data files considered, pruned, and opened, row groups read and pruned by statistics or
+  bloom filters, bytes, metadata and block cache hits, and requests by kind. `timelake sql --stats`, `Lake.sql_with_stats()`
+  in Python, `Session::sql_with_stats` in Rust. `Lake.request_stats()` counts every request since the lake was opened.
 - `timelake duckdb <table>` also prints the query that names the current metadata file, which saves DuckDB the three
   requests for the newest version that a query over the table's directory starts with.
 - Creating a table tests that the object store refuses to overwrite an object when a conditional write says it must not
@@ -121,6 +128,11 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - A process that had a table open and was idle while others committed and expired kept reading its old version. It now
   finds the newest one, as it does a table that was dropped and created again.
 - `create_table` could succeed over an existing table that had lost its version hint, and its version 1 to expiry.
+- A query failed on a data file of another engine that has Parquet offset indexes for only some columns, once its footer
+  came from the head or from the lake's cache. The indexes the reader drops are left out of the copy.
+- A lake at an Azure URL that names the container before the account
+  (`abfss://container@account.dfs.core.windows.net/…`) couldn't read or write anything: every path failed with "is not
+  under".
 - A commit from JavaScript by a writer whose clock is behind the table's last update is dated at that update, so the
   snapshot log stays in time order; iceberg-rust refused to load such a table.
 - A table with the property `read-dedup = false` was still answered from its rollups, which count each reading once,
