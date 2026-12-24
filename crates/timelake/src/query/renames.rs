@@ -4,11 +4,11 @@
 use std::sync::Arc;
 
 use arrow::array::{
-    Array, ArrayRef, AsArray, Float32Array, Float64Array, Int32Array, RecordBatch, RecordBatchReader,
-    TimestampMicrosecondArray, new_null_array,
+    Array, ArrayRef, Float32Array, Float64Array, Int32Array, RecordBatch, RecordBatchReader, TimestampMicrosecondArray,
+    new_null_array,
 };
 use arrow::compute::{cast, concat_batches};
-use arrow::datatypes::{DataType, Field, Int64Type, Schema, SchemaRef};
+use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::util::display::array_value_to_string;
 use bytes::Bytes;
 use datafusion::prelude::SessionContext;
