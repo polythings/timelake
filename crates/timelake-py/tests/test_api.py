@@ -175,6 +175,34 @@ def test_refresh_follows_a_recreated_table(lake: timelake.Lake, table: timelake.
     assert lake.sql("SELECT count(*) AS n FROM iot.readings").to_pylist() == [{"n": appends + 1}]
 
 
+def test_a_handle_goes_on_from_the_newest_version_after_an_unknown_outcome(tmp_path: Path) -> None:
+    """A handle at version 1 commits version 2 once more, whose metadata file expiry has deleted.
+
+    Nothing in the table tells whether that commit is in it, but the next one has to work.
+    """
+    lake = timelake.Lake(str(tmp_path))
+    settings = {
+        "timelake.max-snapshots": "3",
+        "timelake.min-snapshots": "1",
+        "write.metadata.previous-versions-max": "4",
+    }
+    table = lake.create_table("iot.readings", SCHEMA, time_column="time", properties=settings)
+    other = timelake.Lake(lake.location).table(table.name)
+    first = tmp_path / "iot/readings/metadata/v1.metadata.json"
+    metadata = first.read_bytes()
+    for minute in range(12):
+        other.append(readings(START + dt.timedelta(minutes=minute), minutes=1, devices=1))
+    other.maintain()
+    assert not first.exists()
+    first.write_bytes(metadata)  # as if the delete hadn't arrived yet
+    batch = readings(START + dt.timedelta(hours=1), minutes=1, devices=1)
+    with pytest.raises(RuntimeError, match="commit outcome unknown"):
+        table.append(batch, batch_id="one")
+    assert table.version == other.version
+    assert table.append(batch, batch_id="one")["version"] > other.version
+    assert lake.sql("SELECT count(*) AS n FROM iot.readings").to_pylist() == [{"n": 13}]
+
+
 def test_sql_resolves_unqualified_names_in_namespace(lake: timelake.Lake, table: timelake.Table) -> None:
     table.append(readings())
     assert lake.sql("SELECT count(*) AS n FROM readings", namespace="iot").to_pylist() == [{"n": 300}]

@@ -24,7 +24,7 @@ use iceberg::spec::{
 use crate::TableName;
 use crate::alter::property_key;
 use crate::cache::{Caches, MetadataCacheStats, MetadataFile};
-use crate::commit::{BaseFile, Found, confirm_created, find, look, owns_the_one_before};
+use crate::commit::{BaseFile, Found, PutResult, confirm_created, find, look, owns_the_one_before, put_version};
 use crate::contract::{Chunk, Contract, TableOptions, format_duration};
 use crate::error::{Error, Result};
 use crate::head::{self, Codecs, HeadCodec};
@@ -33,7 +33,7 @@ use crate::schema::{UTC, normalize_schema};
 use crate::settings::{self, Level};
 use crate::storage::{ETag, Listed, Storage, warehouse_url};
 use crate::table::{FreshnessCheck, LiveEntry, Table};
-use timelake_format::commit::{Newest as NewestVersion, newest_version, same_table};
+use timelake_format::commit::{Newest as NewestVersion, Put, newest_version, same_table};
 use timelake_format::iceberg::{Status, inherit_sequence};
 use timelake_format::layout::{
     hint_uri, metadata_prefix, metadata_uri, metadata_version, partition_field_name, table_location, tables_index_uri,
@@ -241,9 +241,11 @@ impl Lake {
         let probe = format!("{}/{}/{}.probe", self.inner.root, name.namespace(), uuid::Uuid::now_v7());
         storage.test_conditional_writes(&probe).await?;
         let table = Table::new(self.clone(), name, location, 1, metadata)?.with_files(Arc::default());
-        let created = storage.create(&metadata_uri(table.location(), 1), bytes.clone()).await?;
-        let Some(e_tag) = created else { return Err(Error::AlreadyExists(table.name().to_string())) };
-        let table = table.read_from(e_tag);
+        let table = match put_version(storage, &metadata_uri(table.location(), 1), 1, &bytes).await {
+            PutResult { put: Put::Landed, e_tag, .. } => table.read_from(e_tag),
+            PutResult { put: Put::Unsure(None), failure: Some(e), .. } => return Err(e),
+            _ => return Err(Error::AlreadyExists(table.name().to_string())),
+        };
         confirm_created(&table, &bytes).await?;
         storage.write(&hint_uri(table.location()), Bytes::from("1")).await?;
         self.remember(&table);

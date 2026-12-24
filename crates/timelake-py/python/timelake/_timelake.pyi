@@ -140,7 +140,10 @@ class Lake:
 
 @final
 class Table:
-    """A Timelake table. Methods that commit (``append``, ``maintain``) advance this handle to the new version."""
+    """A Timelake table. Methods that commit (``append``, ``maintain``) advance this handle to the new version.
+
+    After "commit outcome unknown" the handle is at the table's newest version.
+    """
 
     @property
     def name(self) -> str:
@@ -186,6 +189,8 @@ class Table:
         self, compact: bool = True, retention: bool = True, expire: bool = True, rollups: bool = True
     ) -> MaintainReport:
         """Compacts (sort and dedup), applies retention, refreshes the table's rollups and expires old snapshots.
+
+        Begins with the table's newest version, also if this handle is at an older one.
 
         Raises:
             ConflictError: A concurrent commit could not be rebased.

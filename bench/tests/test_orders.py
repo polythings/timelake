@@ -99,6 +99,14 @@ def test_the_gate_decides_what_happens_to_a_request(server: Server, gate: Gate) 
     assert ask(server, "GET", "b")[1] == b"x"
 
 
+def test_the_gate_can_hide_an_answer_or_repeat_a_request(server: Server, gate: Gate) -> None:
+    fates = {1: Fate.STORED, 2: Fate.TWICE}
+    gate.reset(lambda r: fates.get(r.number, Fate.SERVE))
+    assert ask(server, "PUT", "a", b"x", if_none_match="*")[0] == 503
+    assert ask(server, "PUT", "b", b"y", if_none_match="*")[0] == 412
+    assert [ask(server, "GET", key)[1] for key in ("a", "b")] == [b"x", b"y"]
+
+
 def test_a_held_request_reaches_the_store_when_the_gate_opens(server: Server, gate: Gate) -> None:
     gate.reset(orders.held_from(1))
     writer = threading.Thread(target=ask, args=(server, "PUT", "a", b"x"))
