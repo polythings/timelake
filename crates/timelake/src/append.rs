@@ -171,8 +171,8 @@ mod tests {
     }
 
     /// Another writer commits between an append and the commit of its inline compaction. The compaction
-    /// goes on from an append. If the other one compacted the same files, it reports a conflict and leaves
-    /// no file behind. The rows are there once either way.
+    /// goes on from an append. If the other one compacted the same files, it has nothing left to do: it leaves no file
+    /// behind, and the append returns its own version. The rows are there once either way.
     #[tokio::test]
     async fn inline_compaction_loses_a_race() {
         for other_compacts in [false, true] {
@@ -200,7 +200,7 @@ mod tests {
             let (t, result) = append.await.unwrap().unwrap();
             assert_eq!((result.commit.version, result.rows), (made, 1));
             let rows = if other_compacts {
-                assert!(matches!(result.maintenance, Some(Err(Error::Conflict(_)))), "{:?}", result.maintenance);
+                assert!(result.maintenance.is_none(), "{:?}", result.maintenance);
                 assert_eq!(t.version(), made);
                 vec![1.0, 2.0]
             } else {
