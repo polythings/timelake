@@ -104,6 +104,26 @@ test("rows appended from JavaScript read back in the engine and the client", asy
   expect(fx.cli("info", "iot.live")).toContain("files")
 })
 
+test("a table that JavaScript writes is read from its head", async () => {
+  fx.cli(
+    "create",
+    "iot.heads",
+    "--schema",
+    "time:timestamptz,device:int",
+    "--time-column",
+    "time",
+    "--series-key",
+    "device",
+  )
+  const writer = new TableWriter(dirStore(fx.dir), fx.url, "iot.heads")
+  await writer.append([{ time: Date.parse("2026-01-01T00:00:00Z"), device: 7 }])
+  const t = new Lake(fx.url).table("iot.heads")
+  expect((await t.latest()).map((r) => r.device)).toEqual([7])
+  // The head, the version hint, and a look for a newer version, as for a table that the engine writes. A head that
+  // can't be read goes unnoticed otherwise: the reader takes the metadata file and the manifests instead.
+  expect(t.lastStats.requests).toBe(3)
+})
+
 test("bigints beyond 2^53 are written exactly", async () => {
   fx.cli("create", "iot.counters", "--schema", "time:timestamptz,id:long", "--time-column", "time")
   const writer = new TableWriter(dirStore(fx.dir), fx.url, "iot.counters")

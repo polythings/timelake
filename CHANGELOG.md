@@ -348,6 +348,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - Benchmarks: ingest seconds leave out reading the workload's data from its files (the initial rows and each
   arrival). With `--pace`, the next arrival is read while waiting for its time, and there is no wait after the last
   one.
+- The table head that `TableWriter` writes from JavaScript could be read by nothing, so queries of such a table loaded
+  its metadata file and manifests instead: right answers, with 16 requests instead of 7 for a table with 5 files. Arrow
+  59 writes a wrong length in front of compressed data on WebAssembly. The next append with this version leaves a head
+  that every version can read (#327).
 - Benchmarks: a `--reuse` run starts each database server and records its versions, and skips a query at later
   checkpoints once it timed out, as a full run does.
 - Benchmarks: `timebench report` shows only the costs the run priced; it showed S3 Standard storage prices for
