@@ -139,6 +139,13 @@ impl MetadataCache {
         self.files.get(path)
     }
 
+    /// The memory of the files kept, each weighed again.
+    #[cfg(test)]
+    pub(crate) fn weigh(&self) -> u64 {
+        let state = self.files.lock();
+        state.entries.iter().map(|(path, e)| path.len() as u64 + e.value.weight()).sum()
+    }
+
     pub(crate) fn insert(&self, path: String, file: MetadataFile) {
         let weight = file.weight() + path.len() as u64;
         self.files.insert_weighing(path, file, weight);

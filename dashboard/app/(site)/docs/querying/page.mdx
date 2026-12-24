@@ -293,7 +293,7 @@ $ timelake -w s3://lake/wh sql --stats "SELECT avg(temp) FROM iot.readings WHERE
 +------------------------+
 | 32.475                 |
 +------------------------+
-files: 3 considered, 2 pruned
+files: 3 considered, 2 pruned, 1 opened
 row groups: 1 read, 0 pruned by statistics, 0 by bloom filters
 data read: 2141 bytes
 metadata cache: 2 hits, 0 misses
@@ -303,7 +303,7 @@ requests: 3 (2 GET, 0 HEAD, 1 LIST, 0 PUT, 0 DELETE), 0 throttled, 13095 bytes r
 
 | Count | Meaning |
 | --- | --- |
-| files | Live data files of the tables scanned, and those skipped by the column bounds in the table's metadata (of time, and any other filtered column). |
+| files | Live data files of the tables scanned; those skipped by the column bounds in the table's metadata (of time, and any other filtered column); and those opened. A query can be done before it opens every file that is left: `ORDER BY time DESC LIMIT 10` opens the newest files, until it has its 10 rows. |
 | row groups | Parts of the remaining files left to read, and those skipped by the statistics or bloom filters in the files’ footers. Page statistics, a limit, or a filter that a join or a sort finds while it runs can still skip parts of those left to read, or all of one. |
 | data read | Bytes of data files read, from the block cache or the store. |
 | metadata cache | Lookups of manifests, last-value indexes, and Parquet footers in the process's memory. |

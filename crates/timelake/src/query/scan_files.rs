@@ -3,7 +3,7 @@
 //! `DataFusion` has a cache of footers itself, one per session. A lake's files don't use it: their footers are in the
 //! lake's metadata cache (`footer.rs`), which all sessions share, which heads fill, and which one budget bounds.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -12,7 +12,7 @@ use datafusion::datasource::listing::PartitionedFile;
 use datafusion::datasource::physical_plan::ParquetFileReaderFactory;
 use datafusion::datasource::physical_plan::parquet::DefaultParquetFileReaderFactory;
 use datafusion::error::Result as DfResult;
-use datafusion::physical_plan::metrics::ExecutionPlanMetricsSet;
+use datafusion::physical_plan::metrics::{ExecutionPlanMetricsSet, MetricBuilder};
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use object_store::ObjectStore;
@@ -26,17 +26,22 @@ use crate::error::{Error, Result};
 use crate::footer;
 use crate::lake::Lake;
 
+/// The metric of a scan's plan that counts the files it opened, each once: the partitions that share a file each open
+/// it, as does a second pass over the files.
+pub(super) const FILES_OPENED: &str = "data_files_opened";
+
 /// Opens a scan's files. It keeps their footers for as long as the scan's plan exists, so a scan reads each once
 /// even when the lake's cache drops it or keeps none.
 #[derive(Debug)]
 pub(super) struct ScanFiles {
     files: DefaultParquetFileReaderFactory,
     footers: Mutex<HashMap<Path, Arc<ParquetMetaData>>>,
+    opened: Mutex<HashSet<Path>>,
 }
 
 impl ScanFiles {
     pub(super) fn new(store: Arc<dyn ObjectStore>) -> Self {
-        Self { files: DefaultParquetFileReaderFactory::new(store), footers: Mutex::default() }
+        Self { files: DefaultParquetFileReaderFactory::new(store), footers: Mutex::default(), opened: Mutex::default() }
     }
 
     /// Gets the footers of `files`, data files of `lake`, all at once: before planning, which prunes with them, and
@@ -77,7 +82,11 @@ impl ParquetFileReaderFactory for ScanFiles {
         prefetch: Option<usize>,
         metrics: &ExecutionPlanMetricsSet,
     ) -> DfResult<Box<dyn AsyncFileReader + Send>> {
-        let footer = self.footer(&file.object_meta.location);
+        let path = &file.object_meta.location;
+        if self.opened.lock().unwrap_or_else(PoisonError::into_inner).insert(path.clone()) {
+            MetricBuilder::new(metrics).counter(FILES_OPENED, partition).add(1);
+        }
+        let footer = self.footer(path);
         let file = self.files.create_reader(partition, file, prefetch, metrics)?;
         Ok(match footer {
             Some(footer) => Box::new(OpenFile { file, footer }),
@@ -161,6 +170,26 @@ mod tests {
         }
     }
 
+    /// The metadata kept takes no more than its budget, with footers as heads carry them or as scans read them, and the
+    /// answers are those without a limit.
+    #[tokio::test]
+    async fn the_metadata_kept_stays_within_its_budget() {
+        for head in [true, false] {
+            let store = three_files(head).await;
+            let roomy = reopen(&store);
+            let expected = ask(&Session::new(roomy.clone()), &store).await.0;
+            let all = roomy.caches().metadata.weigh();
+            for budget in [all / 2, all / 4] {
+                let lake = reopen_caching_metadata(&store, budget);
+                for _ in 0..3 {
+                    assert_eq!(ask(&Session::new(lake.clone()), &store).await.0, expected);
+                    let kept = lake.caches().metadata.weigh();
+                    assert!((1..=budget).contains(&kept), "{kept} of {budget} bytes, all {all}, head {head}");
+                }
+            }
+        }
+    }
+
     /// Sessions of one lake share the footers.
     #[tokio::test]
     async fn another_session_does_not_read_footers_again() {
@@ -202,6 +231,8 @@ mod tests {
         ask(&session, &store).await;
         assert!(is_decoded().all(|decoded| decoded));
         assert!(store.gets() > reads);
-        assert_eq!(encoded(0).await, carried);
+        let again = encoded(0).await;
+        assert_eq!(again, carried);
+        assert_eq!(Vec::from(again).capacity(), carried.len(), "no spare capacity");
     }
 }

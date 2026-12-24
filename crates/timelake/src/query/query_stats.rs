@@ -10,6 +10,7 @@ use datafusion::physical_plan::ExecutionPlan;
 use datafusion::physical_plan::metrics::{MetricValue, MetricsSet};
 use serde::Serialize;
 
+use super::scan_files::FILES_OPENED;
 use crate::cache::MetadataCacheStats;
 use crate::lake::Lake;
 use crate::storage::{CacheStats, RequestStats};
@@ -52,6 +53,9 @@ pub struct ScanStats {
     pub files: u64,
     /// Files skipped by the column bounds in the table's metadata: of time, and any other filtered column.
     pub files_pruned: u64,
+    /// Files opened. The rest were pruned, or the query was done before it came to them, as `ORDER BY time DESC LIMIT`
+    /// is once it has its rows.
+    pub files_opened: u64,
     /// Row groups skipped by their footer's statistics, of the row group or of its pages.
     pub row_groups_pruned_statistics: u64,
     /// Row groups skipped by a bloom filter.
@@ -112,6 +116,7 @@ impl ScanStats {
                 MetricValue::Count { name, count } if name == "bytes_scanned" => {
                     self.bytes_read += count.value() as u64;
                 }
+                MetricValue::Count { name, count } if name == FILES_OPENED => self.files_opened += count.value() as u64,
                 MetricValue::PruningMetrics { name, pruning_metrics } => match name.as_ref() {
                     "row_groups_pruned_statistics" => {
                         self.row_groups_pruned_statistics += pruning_metrics.pruned() as u64;
@@ -163,7 +168,7 @@ impl Shared {
 impl fmt::Display for QueryStats {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self { scan, metadata_cache, block_cache, requests } = self;
-        writeln!(f, "files: {} considered, {} pruned", scan.files, scan.files_pruned)?;
+        writeln!(f, "files: {} considered, {} pruned, {} opened", scan.files, scan.files_pruned, scan.files_opened)?;
         writeln!(
             f,
             "row groups: {} read, {} pruned by statistics, {} by bloom filters",
@@ -246,11 +251,42 @@ mod tests {
         assert!(again.metadata_cache.hits > 0, "{again}");
 
         let all = session.sql_with_stats("SELECT * FROM iot.r").await.unwrap().stats.scan;
-        assert_eq!((all.files, all.files_pruned, all.row_groups_read), (3, 0, 3));
+        assert_eq!((all.files, all.files_pruned, all.files_opened, all.row_groups_read), (3, 0, 3, 3));
         assert!(all.bytes_read > 0);
         // No file's bounds admit the filter.
         let none = session.sql_with_stats("SELECT * FROM iot.r WHERE value > 1e9").await.unwrap().stats.scan;
-        assert_eq!((none.files - none.files_pruned, none.bytes_read), (0, 0), "{none:?}");
+        assert_eq!((none.files - none.files_pruned, none.files_opened, none.bytes_read), (0, 0, 0), "{none:?}");
+    }
+
+    /// The newest rows are in the newest file, so a query for them opens no other, though all are considered.
+    #[tokio::test]
+    async fn a_newest_first_query_counts_the_files_it_opens() {
+        let session = Session::new(reopen(&three_days(true).await));
+        for (limit, opened) in [("LIMIT 2", 1), ("", 3)] {
+            let stats = scan(&session, &format!("SELECT value FROM iot.r ORDER BY time DESC {limit}")).await;
+            let files = (stats.files, stats.files_pruned, stats.files_opened, stats.row_groups_read);
+            assert_eq!(files, (3, 0, opened, opened), "{limit}");
+        }
+    }
+
+    /// A file that several partitions read parts of, or that is read twice to deduplicate it, is opened once.
+    #[tokio::test]
+    async fn a_file_is_counted_as_opened_once() {
+        let (lake, _store) = faulty_lake();
+        let mut o = opts();
+        o.properties.insert(property::READ_DEDUP_STRATEGY.into(), "keys-first".into());
+        let mut table = lake.create_table("iot.r", &schema(), o).await.unwrap();
+        for value in [1.0, 2.0] {
+            let rows: Vec<_> = (0..1000).map(|i| (T0 + i, 1, value)).collect();
+            table = table.append(&[batch(&rows)], no_maintenance()).await.unwrap().0;
+        }
+        let session = Session::new(lake);
+        session.sql("SET datafusion.optimizer.repartition_file_min_size = 1").await.unwrap();
+        for dedup in ["true", "false"] {
+            session.sql(&format!("SET timelake.read_dedup = {dedup}")).await.unwrap();
+            let stats = scan(&session, "SELECT sum(value) FROM iot.r").await;
+            assert_eq!((stats.files, stats.files_opened), (2, 2), "read_dedup = {dedup}");
+        }
     }
 
     /// Every scan of a query counts: both sides of a join and of a union, and a subquery's.
