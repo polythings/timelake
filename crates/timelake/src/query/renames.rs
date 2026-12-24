@@ -9,7 +9,7 @@ use arrow::array::{
     TimestampMicrosecondArray, new_null_array,
 };
 use arrow::compute::{SortColumn, cast, concat_batches, lexsort_to_indices, take_record_batch};
-use arrow::datatypes::{DataType, Field, Fields, Int32Type, Schema, SchemaRef};
+use arrow::datatypes::{DataType, Field, Fields, Int32Type, Int64Type, Schema, SchemaRef};
 use arrow::util::display::array_value_to_string;
 use bytes::Bytes;
 use datafusion::prelude::{SessionContext, col};
@@ -473,20 +473,61 @@ async fn a_snapshot_from_before_a_change_has_the_names_of_today() {
     }
 }
 
+/// Two rows with a struct, `limits`, whose fields are `from` and `until`.
+fn limits() -> RecordBatch {
+    let fields = ["from", "until"].map(|name| Field::new(name, DataType::Int32, true));
+    let values = [1, 2].map(|v| Arc::new(Int32Array::from(vec![v, 10 * v])) as ArrayRef);
+    let limits: ArrayRef = Arc::new(StructArray::new(fields.to_vec().into(), values.to_vec(), None));
+    let time = TimestampMicrosecondArray::from(vec![T0, T0 + 1]).with_timezone("UTC");
+    let columns: [(&str, ArrayRef); 3] =
+        [("time", Arc::new(time)), ("device", Arc::new(Int32Array::from(vec![1, 2]))), ("limits", limits)];
+    RecordBatch::try_from_iter(columns).unwrap()
+}
+
+/// The table's name mapping swaps the fields inside a struct, and a file has no field ids. Its other columns are read.
+#[tokio::test]
+async fn a_mapping_with_other_names_inside_a_struct_makes_only_that_unclear() {
+    let (lake, store) = faulty_lake();
+    let table = lake.create_table("iot.r", &limits().schema(), opts()).await.unwrap();
+    let without_ids: fn(&Bytes) -> Bytes = |_| {
+        let ingested: ArrayRef = Arc::new(TimestampMicrosecondArray::from(vec![T0; 2]).with_timezone("UTC"));
+        let columns = ["time", "device", "limits"].into_iter().zip(limits().columns().to_vec());
+        let rows = RecordBatch::try_from_iter(columns.chain([("_ingest_ts", ingested)])).unwrap();
+        let mut writer = ArrowWriter::try_new(vec![], rows.schema(), None).unwrap();
+        writer.write(&rows).unwrap();
+        writer.into_inner().unwrap().into()
+    };
+    let day = i32::try_from(T0 / DAY).unwrap();
+    let table = append_rewritten(&table, Some(day), limits(), without_ids).await;
+    change_metadata(&table, |metadata| {
+        let id = |field: &Value| field["id"].clone();
+        let fields = metadata["schemas"][0]["fields"].as_array().unwrap();
+        let inner = fields[2]["type"]["fields"].as_array().unwrap();
+        let named = |field: &Value| json!({"field-id": id(field), "names": [field["name"]]});
+        let mut mapping: Vec<_> = fields.iter().map(named).collect();
+        mapping[2]["fields"] = json!([
+            {"field-id": id(&inner[0]), "names": [inner[1]["name"]]},
+            {"field-id": id(&inner[1]), "names": [inner[0]["name"]]},
+        ]);
+        metadata["properties"]["schema.name-mapping.default"] = json!(json!(mapping).to_string());
+    })
+    .await;
+    let session = Session::new(reopen(&store));
+    for sql in ["SELECT * FROM iot.r", "SELECT limits FROM iot.r", "SELECT device FROM iot.r WHERE limits['from'] = 1"]
+    {
+        let error = async { session.sql(sql).await?.collect().await }.await.unwrap_err().to_string();
+        assert!(error.contains("\"limits\"") && error.contains("inside the column"), "{sql}: {error}");
+    }
+    let answer = rows(session.context(), "SELECT count(*) AS n, sum(device) AS sum FROM iot.r").await;
+    let number = |i: usize| answer.column(i).as_primitive::<Int64Type>().value(0);
+    assert_eq!((number(0), number(1)), (2, 3));
+}
+
 /// Fields inside a struct have field ids of their own.
 #[tokio::test]
 async fn renamed_fields_in_a_struct_are_read_by_field_id() {
-    let limits = |names: [&str; 2]| {
-        let fields = names.map(|name| Field::new(name, DataType::Int32, true));
-        let values = [1, 2].map(|v| Arc::new(Int32Array::from(vec![v, 10 * v])) as ArrayRef);
-        let limits: ArrayRef = Arc::new(StructArray::new(fields.to_vec().into(), values.to_vec(), None));
-        let time = TimestampMicrosecondArray::from(vec![T0, T0 + 1]).with_timezone("UTC");
-        let columns: [(&str, ArrayRef); 3] =
-            [("time", Arc::new(time)), ("device", Arc::new(Int32Array::from(vec![1, 2]))), ("limits", limits)];
-        RecordBatch::try_from_iter(columns).unwrap()
-    };
     let (lake, store) = faulty_lake();
-    let batch = limits(["from", "until"]);
+    let batch = limits();
     let table = lake.create_table("iot.r", &batch.schema(), opts()).await.unwrap();
     let (table, _) = table.append(&[batch], no_maintenance()).await.unwrap();
     crate::flush().await;
@@ -861,6 +902,32 @@ async fn a_file_that_only_claims_to_be_sorted_is_sorted_and_deduplicated() {
     }
 }
 
+/// Compaction merges files in the order that they name, and sorts them first only if it can be another column's. After a
+/// plain rename it can't: 0.7.0 finds no column under the old name, and stops. The file here isn't in its order, which no
+/// version of Timelake writes in such a table. So copies are left if compaction goes by it.
+#[tokio::test]
+async fn compaction_goes_by_the_order_of_files_after_a_plain_rename() {
+    let day = i32::try_from(T0 / DAY + 5).unwrap();
+    let renamed: Change = |f| f[1]["name"] = json!("dev");
+    let swapped: Change = |f| swap(f, 1, 2);
+    for (change, key, other, trusted) in [(renamed, "dev", "slot", true), (swapped, "slot", "device", false)] {
+        let (_, store, table) = table(None).await;
+        change_fields(&table, change).await;
+        let table = reopen(&store).table("iot.r").await.unwrap();
+        let (first, _, claims) = sorted_by_another(key, other);
+        let mut table = append_mistagged(&table, Some(day), claims).await;
+        for _ in 0..3 {
+            (table, _) = table.append(std::slice::from_ref(&first), no_maintenance()).await.unwrap();
+        }
+        let (table, report) = table.maintain(MaintainOptions::default()).await.unwrap();
+        assert!(report.files_rewritten >= 4, "{key}: {report:?}");
+        let files = table.files().await.unwrap();
+        let of_day_5 = files.iter().filter(|f| file_partition(&f.data_file) == Some(day));
+        let left: u64 = of_day_5.map(|f| f.data_file.record_count()).sum();
+        assert_eq!(left > first.num_rows() as u64, trusted, "{key}: {left} rows");
+    }
+}
+
 /// 0.7.0 also goes on with the last-value index by that column, so it can lack the newest rows of some series.
 #[tokio::test]
 async fn an_index_by_another_column_is_not_read() {
@@ -937,6 +1004,29 @@ async fn an_index_with_values_of_another_column_is_not_read() {
             assert_eq!(answer.num_columns(), expected.num_columns());
             assert_eq!(first_difference(&answer, &expected), None, "{what}, only in the head: {only_in_head}");
         }
+    }
+}
+
+/// Most changes leave each name with one column, and the index counts: the newest rows take no data file. The values
+/// alone wouldn't tell, since the data files hold the same.
+#[tokio::test]
+async fn an_index_still_answers_after_other_changes() {
+    let changes: [(&str, Change, bool); 5] = [
+        ("none", |_| (), true),
+        ("added", |f| f.push(json!({"id": 100, "name": "extra", "required": false, "type": "double"})), true),
+        ("renamed", |f| f[3]["name"] = json!("bottom"), true),
+        ("dropped", |f| drop(f.remove(5)), true),
+        ("swapped", |f| swap(f, 3, 4), false),
+    ];
+    for (what, change, from_index) in changes {
+        let (_, store, table) = table(None).await;
+        change_fields(&table, change).await;
+        let before = store.gets();
+        for answer in newest(&reopen(&store)).await {
+            assert_eq!(answer.num_rows(), 3, "{what}");
+        }
+        let read = store.read()[before..].iter().filter(|path| path.contains("/data/")).count();
+        assert_eq!(read == 0, from_index, "{what}: {read} reads of data files");
     }
 }
 
