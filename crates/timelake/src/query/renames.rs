@@ -111,11 +111,11 @@ fn under(schema: &SchemaRef, before: &RecordBatch) -> RecordBatch {
     RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()
 }
 
-/// Queries of every column of `schema` that could skip files, row groups, or pages, or read columns late.
+/// Queries of every column of `schema`, except the insertion time (the field id 7), that could skip files, row groups, or pages, or read columns late.
 fn queries(schema: &Schema, keys: &str) -> Vec<String> {
     let long_list = |from: i32| (0..30).map(|i| format!("{}", from + i)).collect::<Vec<_>>().join(", ");
     let mut queries = vec![format!("SELECT * FROM $t ORDER BY {keys}")];
-    for field in schema.fields().iter().filter(|f| f.name() != "_ingest_ts") {
+    for field in schema.fields().iter().filter(|f| f.metadata()["PARQUET:field_id"] != "7") {
         let c = field.name();
         let mut filters = vec![format!("{c} IS NULL")];
         match field.data_type() {
@@ -193,7 +193,7 @@ async fn assert_same_answers(lake: &Lake, expected: RecordBatch, strategy: &str,
 type Change = fn(&mut Vec<Value>);
 
 /// The changes, and the names of the columns with field ids 1 to 6 after each.
-const CHANGES: [(&str, Change, [&str; 6]); 9] = [
+const CHANGES: [(&str, Change, [&str; 6]); 10] = [
     ("renamed", |f| f[3]["name"] = json!("bottom"), ["time", "device", "slot", "bottom", "high", "small"]),
     ("swapped", |f| swap(f, 3, 4), ["time", "device", "slot", "high", "low", "small"]),
     (
@@ -232,6 +232,11 @@ const CHANGES: [(&str, Change, [&str; 6]); 9] = [
     ),
     ("time renamed", |f| f[0]["name"] = json!("at"), ["at", "device", "slot", "low", "high", "small"]),
     ("a key column swapped", |f| swap(f, 1, 2), ["time", "slot", "device", "low", "high", "small"]),
+    (
+        "insertion time renamed",
+        |f| f[6]["name"] = json!("inserted"),
+        ["time", "device", "slot", "low", "high", "small"],
+    ),
     (
         "a key column swapped, and both widened",
         |f| {
@@ -338,7 +343,7 @@ async fn files_without_field_ids_are_read_by_name() {
         let lake = reopen(&store);
         let changed = lake.table("iot.r").await.unwrap();
         let expected = match what {
-            "renamed" | "time renamed" => under(&changed.schema(), &before),
+            "renamed" | "time renamed" | "insertion time renamed" => under(&changed.schema(), &before),
             what if what.starts_with("a key column") => {
                 let error = Session::new(lake).sql("SELECT * FROM iot.r").await.unwrap().collect().await.unwrap_err();
                 assert!(error.to_string().contains("doesn't tell which of its columns are the table's key"), "{error}");

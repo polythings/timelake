@@ -48,6 +48,8 @@ Durations are a number and a unit: `s`, `m` (minutes), `h`, `d`, `w` or `y`, or 
 
 `time-column`, `series-key`, and `ingest-time-column` hold column names. If another program renames one of these columns, Timelake finds it by its Iceberg field id, which stays the same, and appends go on under the new name. `timelake info` shows the name it has now. Queries find the columns of older data files the same way. Compaction leaves the files of such a table alone for now ([#291](https://github.com/polythings/timelake/issues/291)).
 
+**Timelake 0.7.0 and older must not write to such a table.** They go by the names. After two names were swapped, their appends and compaction take different readings for duplicates and remove them, without an error. Upgrade every process that writes to the table first. The settings don’t have to change for this version, and older ones get no better with it: their queries then return nulls for the renamed column in older rows, where they stopped with an error before.
+
 If the table’s metadata doesn’t say which column is meant, appends and compaction stop, because Timelake could take different readings for duplicates. The error names the setting and says what to do. These are the changes to the three settings that a table takes after it was created:
 
 ```shell

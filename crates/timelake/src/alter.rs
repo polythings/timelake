@@ -58,7 +58,7 @@ impl Table {
         merged.extend(set.clone());
         let contract = Contract::from_properties(&merged)?;
         if new_keys {
-            self.check_key_change(&contract)?;
+            self.check_key_change(&merged)?;
         }
         self.lake().check_head_format(contract.head_format.as_deref())?;
         let compression = [property::COMPRESSION_CODEC, property::COMPRESSION_LEVEL];
@@ -72,9 +72,10 @@ impl Table {
     /// counts as a duplicate depends on them. But another program can rename or drop one. So their
     /// settings can change to other names of the same columns, and, if Timelake can't tell which
     /// columns are meant ([`Contract::check_keys`]), to what settles that.
-    fn check_key_change(&self, new: &Contract) -> Result<()> {
+    fn check_key_change(&self, new: &HashMap<String, String>) -> Result<()> {
+        let history = column_history(self.metadata());
         let old = Contract::from_properties(self.metadata().properties())?;
-        if !column_history(self.metadata()).allows_change(&old, new)? {
+        if !history.allows_change(&old, &Contract::from_properties(new)?)? {
             let names = self.contract().write_order().join(", ");
             return Err(Error::invalid(format!(
                 "the key columns are fixed when the table is created: {} can only be set to the names that the same \
@@ -85,7 +86,7 @@ impl Table {
         let timestamp = |name: &String| {
             self.schema().field_with_name(name).is_ok_and(|f| matches!(f.data_type(), DataType::Timestamp(..)))
         };
-        match new.ingest_time_column.iter().find(|name| !timestamp(name)) {
+        match Contract::of_table(new, &history)?.ingest_time_column.iter().find(|name| !timestamp(name)) {
             Some(name) => {
                 Err(Error::invalid(format!("{} must be a timestamp: {name:?}", property::INGEST_TIME_COLUMN)))
             }

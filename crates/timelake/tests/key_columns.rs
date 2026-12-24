@@ -155,6 +155,23 @@ async fn the_properties_take_the_new_names() {
     assert_eq!(appended.rows, 2);
 }
 
+/// Each property can follow on its own, while the others still have the old names.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_property_can_change_at_a_time() {
+    let now = [("series-key", "dev"), ("time-column", "ts"), ("ingest-time-column", "arrived")];
+    for first in 0..now.len() {
+        let (dir, table) = table().await;
+        change_fields(&dir, &table, |f| {
+            (f[0]["name"], f[1]["name"], f[4]["name"]) = (json!("ts"), json!("dev"), json!("arrived"));
+        });
+        let (_, mut table) = reopened(&dir).await;
+        for (key, name) in now.iter().cycle().skip(first).take(now.len()) {
+            table = table.set_properties(&[(key, Some(name))]).await.unwrap();
+            assert_eq!(table.contract().write_order(), ["dev", "ts", "arrived"], "{key}");
+        }
+    }
+}
+
 /// Another program set the series key to a column that the table isn't sorted by.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_disputed_series_key_can_be_set_right() {
