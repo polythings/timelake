@@ -7,7 +7,7 @@ use arrow::array::RecordBatch;
 use futures::StreamExt;
 use iceberg::spec::DataFile;
 
-use crate::commit::{Change, CommitInfo, commit};
+use crate::commit::{Change, CommitInfo, commit, rows_writable};
 use crate::error::{Error, Result};
 use crate::maintain::{MaintainOptions, MaintainReport};
 use crate::storage::Uploads;
@@ -61,6 +61,7 @@ impl Table {
     /// `(series_key…, time)` (the last of equal keys kept when dedup is on), and written to one file
     /// per time partition. Returns the new table version.
     pub async fn append(&self, batches: &[RecordBatch], opts: AppendOptions) -> Result<(Table, AppendResult)> {
+        rows_writable(self)?;
         let now = chrono::Utc::now().timestamp_micros();
         let partitions = sort_and_split(&self.schema(), self.contract(), batches, now)?;
         let rows = partitions.iter().flat_map(|(_, b)| b).map(RecordBatch::num_rows).sum();

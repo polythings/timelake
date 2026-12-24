@@ -24,7 +24,9 @@ use datafusion::execution::TaskContext;
 use datafusion::logical_expr::utils::split_conjunction;
 use datafusion::logical_expr::{Expr, Operator};
 use datafusion::physical_expr::expressions::Column;
-use datafusion::physical_expr::{EquivalenceProperties, LexOrdering, OrderingRequirements, PhysicalExpr};
+use datafusion::physical_expr::{
+    EquivalenceProperties, LexOrdering, OrderingRequirements, PhysicalExpr, PhysicalSortExpr,
+};
 use datafusion::physical_plan::execution_plan::apply_expression_roots;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::filter_pushdown::{ChildFilterDescription, FilterDescription, FilterPushdownPhase};
@@ -156,6 +158,74 @@ pub(super) enum SplitBy {
     Key,
 }
 
+/// The part of `ordering` that holds for groups. Files, sorts, and merges order a float column by its bits, all rows of
+/// `-0.0` before those of `0.0`, but a group has both: the columns after it would start again inside a group, and an
+/// aggregation over sorted input would return that group twice (#302). So the order ends with the first float column.
+pub(super) fn order_of_groups(schema: &SchemaRef, ordering: LexOrdering) -> LexOrdering {
+    let float = |sort: &PhysicalSortExpr| sort.expr.data_type(schema).is_ok_and(|t| t.is_floating());
+    let end = ordering.iter().position(float).map_or(ordering.len(), |i| i + 1);
+    LexOrdering::new(ordering.iter().take(end).cloned()).unwrap_or(ordering)
+}
+
+/// Rows in the order `ordering`, whatever a filter says about them. `level = 0` keeps rows of `-0.0` and of `0.0`, and
+/// DataFusion then takes `level` for constant and leaves it out of a merge, whose inputs aren't sorted without it.
+#[derive(Debug)]
+struct InOrder {
+    input: Arc<dyn ExecutionPlan>,
+    properties: Arc<PlanProperties>,
+}
+
+impl InOrder {
+    fn new(input: Arc<dyn ExecutionPlan>, ordering: LexOrdering) -> Self {
+        let eq = EquivalenceProperties::new_with_orderings(input.schema(), [ordering]);
+        let properties = PlanProperties::new(
+            eq,
+            input.properties().output_partitioning().clone(),
+            EmissionType::Incremental,
+            Boundedness::Bounded,
+        );
+        Self { input, properties: Arc::new(properties) }
+    }
+}
+
+impl DisplayAs for InOrder {
+    fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "InOrder")
+    }
+}
+
+impl ExecutionPlan for InOrder {
+    fn name(&self) -> &'static str {
+        "InOrder"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.properties
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![&self.input]
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        mut children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> DfResult<Arc<dyn ExecutionPlan>> {
+        Ok(Arc::new(Self { input: children.swap_remove(0), properties: self.properties.clone() }))
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DfResult<TreeNodeRecursion>,
+    ) -> DfResult<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
+
+    fn execute(&self, partition: usize, context: Arc<TaskContext>) -> DfResult<SendableRecordBatchStream> {
+        self.input.execute(partition, context)
+    }
+}
+
 /// Keeps the newest write of each key. Its input is sorted by the key and the commit rank (each
 /// partition on its own); it splits the rows into `slices` by a hash of the series (of the key,
 /// without a series), so every copy of a key lands in the same slice, merges each slice in order
@@ -193,9 +263,12 @@ impl DedupExec {
         let by = if split.by == SplitBy::Series && keys.len() > 1 { &keys[..keys.len() - 1] } else { &keys[..] };
         let hash = by.iter().map(|&k| Arc::new(Column::new(schema.field(k).name(), k)) as Arc<dyn PhysicalExpr>);
         let partitioning = Partitioning::Hash(hash.collect(), split.slices.max(1));
-        let repartition =
-            Arc::new(RepartitionExec::try_new(input.clone(), partitioning.clone())?.with_preserve_order());
-        let eq = EquivalenceProperties::new_with_orderings(schema, [ordering.clone()]);
+        let order = order_of_groups(&schema, ordering.clone());
+        // Without floats in the order, a key that a filter fixes is constant: leaving it out makes the merge cheaper.
+        let floats = order != ordering;
+        let sorted = if floats { Arc::new(InOrder::new(input.clone(), ordering.clone())) } else { input.clone() };
+        let repartition = Arc::new(RepartitionExec::try_new(sorted, partitioning.clone())?.with_preserve_order());
+        let eq = EquivalenceProperties::new_with_orderings(schema, [order]);
         let properties =
             Arc::new(PlanProperties::new(eq, partitioning, EmissionType::Incremental, Boundedness::Bounded));
         let split_by = split.by;

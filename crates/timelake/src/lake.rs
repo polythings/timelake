@@ -32,7 +32,7 @@ use crate::property;
 use crate::schema::{UTC, normalize_schema};
 use crate::settings::{self, Level};
 use crate::storage::{ETag, Listed, Storage, warehouse_url};
-use crate::table::{FreshnessCheck, LiveEntry, Table};
+use crate::table::{FreshnessCheck, LiveEntry, Table, column_history};
 use timelake_format::commit::{Newest as NewestVersion, Put, newest_version, same_table};
 use timelake_format::iceberg::{Status, inherit_sequence};
 use timelake_format::layout::{
@@ -706,7 +706,11 @@ fn new_table_metadata(
     props.extend(managed);
     Contract::from_properties(&props)?; // validate
     creation.properties = props;
-    Ok(TableMetadataBuilder::from_table_creation(creation)?.build()?.metadata)
+    let metadata = TableMetadataBuilder::from_table_creation(creation)?.build()?.metadata;
+    let contract = Contract::of_table(metadata.properties(), &column_history(&metadata))?;
+    let Some(ids) = &contract.key_ids else { return Ok(metadata) };
+    let ids = HashMap::from([(property::KEY_FIELD_IDS.to_string(), ids.to_string())]);
+    Ok(TableMetadataBuilder::new_from_metadata(metadata, None).set_properties(ids)?.build()?.metadata)
 }
 
 /// `schema` with the insertion-time column (`_ingest_ts`, a timestamp, never null) at the end, or

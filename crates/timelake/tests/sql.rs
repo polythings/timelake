@@ -2,8 +2,10 @@
 
 pub mod common;
 
-use common::{T0, batch, opts, rows, scalar_i64, schema, strings, temp_lake};
-use timelake::{AppendOptions, Session, TableOptions};
+use std::collections::HashMap;
+
+use common::{T0, assert_usable, batch, opts, rows, scalar_i64, schema, strings, temp_lake};
+use timelake::{AppendOptions, Lake, Session, TableOptions};
 
 /// `SHOW TABLES` and `information_schema` list the lake without blocking the runtime, so they
 /// work on a single-threaded runtime too.
@@ -39,4 +41,15 @@ async fn queries_run_on_current_thread_runtime() {
     t.append(&[batch(T0, 10, 1_000_000, 3, |_, _| 1.0)], AppendOptions::default()).await.unwrap();
     let s = Session::new(lake);
     assert_eq!(scalar_i64(&s, "SELECT count(*) FROM iot.readings").await, 30);
+}
+
+/// A warehouse can be in any folder, such as iCloud's `com~apple~CloudDocs`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_warehouse_can_be_in_any_folder() {
+    for name in ["a b", "a~b", "a%20b", "a#b", "a?b=c&d", "[a]{b}*", "ü"] {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join(name);
+        std::fs::create_dir(&folder).unwrap();
+        assert_usable(&Lake::open(folder.to_str().unwrap(), HashMap::new()).unwrap()).await;
+    }
 }

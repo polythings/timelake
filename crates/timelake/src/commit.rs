@@ -96,7 +96,7 @@ async fn commit_with(
             back_off(attempt).await;
             base = rebase(&base, newest.take()).await?;
         }
-        writable(&base)?;
+        rows_writable(&base)?;
         if is_duplicate(&base, change, props) {
             let snapshot_id = base.metadata().current_snapshot_id().unwrap_or_default();
             let info = CommitInfo {
@@ -230,6 +230,13 @@ pub(crate) async fn publish_retrying<T>(
 /// the newer format relies on.
 pub(crate) fn writable(table: &Table) -> Result<()> {
     table.contract().check_writable().map_err(|e| Error::invalid(format!("{}: {e}", table.name())))
+}
+
+/// Refuses to write rows, or to rewrite them, if [`writable`] does, or if Timelake can't tell which
+/// columns make two rows duplicates. The table's properties can still change: the way out.
+pub(crate) fn rows_writable(table: &Table) -> Result<()> {
+    writable(table)?;
+    table.contract().check_keys().map_err(|e| Error::invalid(format!("{}: {e}", table.name())))
 }
 
 /// Idempotency: an append whose batch id is already in the table's history (the current snapshot
