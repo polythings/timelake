@@ -77,9 +77,11 @@ If they disagree, or a column was dropped, the key is unknown. Then appends and 
 the property, the column, and the way out, which is `set_properties` for all but a dropped key column. No new property
 holds the ids: every case so far can be decided or has a way out without one.
 
-**Not done yet:** data files are read by column name (#291). Until that is solved, queries that read files of a table
-with a renamed key column stop with an error, and compaction skips the table. The browser reader still takes the names
-from the properties (#287), and so does a rollup's definition for its raw table's columns (#292).
+Data files are matched with the table's columns by field id as well (`timelake_format::columns`): the footer of a file
+gets the names of today, and code that goes by name reads the right columns. Queries do so
+([spec 21](0021-reader.md)). **Not done yet:** compaction, which skips a table with a renamed key column (#291). The
+browser reader still takes the names from the properties (#287), and so does a rollup's definition for its raw table's
+columns (#292).
 
 ### Documented schema templates (not mandatory)
 | Template | Example schema | Best for |
