@@ -237,8 +237,10 @@ async fn times(
     let DataType::Timestamp(_, tz) = table.schema().field_with_name(&time)?.data_type().clone() else {
         return Err(no_time());
     };
-    let ctx = SessionContext::new_with_config(Session::config());
-    let rows = ctx.read_table(Arc::new(TimelakeProvider::data(table.clone())))?;
+    let mut config = Session::config();
+    config.options_mut().set("timelake.read_dedup", "false")?;
+    let session = Session::with_config(table.lake().clone(), config);
+    let rows = session.context().read_table(Arc::new(TimelakeProvider::data(table.clone())))?;
     Ok(rows.select_columns(&[&time])?.filter(filter(ident(&time), tz))?.execute_stream().await?)
 }
 
