@@ -20,6 +20,8 @@ lake = timelake.Lake(location, storage_options=None, settings=None)
 
 Opens a warehouse. `location` is a local path or an `s3://`, `gs://`, `az://`, or `file://` URL; `storage_options` is a dict of object store options (see Storage & configuration); `settings` is a dict of session [settings](/docs/settings) for every query, such as `{"read_dedup": "false"}`, which override the tables' own (`datafusion.*` keys set DataFusion options). `lake.location` returns the normalized URL.
 
+Open a lake once, and keep it for the life of the process. It holds the connections to the store, the metadata of the tables it loaded, and the data in its [block cache](/docs/storage#block-cache), so later calls send fewer requests than the first. All of it is freed when the lake and the tables that came from it are dropped.
+
 | Method | Returns |
 | --- | --- |
 | `create_table(name, schema, time_column=None, series_key=None, chunk=None, retention=None, dedup=None, ingest_time=None, properties=None)` | `Table`. `schema` is a pyarrow schema or anything with a `.schema`. `chunk` is "hour", "day", or "month"; `retention` a duration such as "90d"; `ingest_time=False` leaves out the `_ingest_ts` column; `properties` table [settings](/docs/settings) and Iceberg properties. |
@@ -38,7 +40,7 @@ Properties: `name`, `location`, `version`, `schema` (pyarrow). Methods that comm
 
 | Method | Returns |
 | --- | --- |
-| `append(data, batch_id=None, maintain=None)` | dict: `rows`, `files`, `bytes`, `version`, `commit_ms`, `attempts`, `duplicate`; `maintenance` when inline maintenance did work, or `maintenance_error` if it failed after the append committed (the data is in the table: run `maintain()` later rather than retrying the append). `version` is the version after the append and its inline maintenance. A skipped duplicate batch reports 0 rows, files, and bytes. `maintain` overrides the table’s auto-maintain setting. |
+| `append(data, batch_id=None, maintain=None)` | dict: `rows`, `files`, `bytes`, `version`, `commit_ms`, `attempts`, `duplicate`; `maintenance` when inline maintenance did work, or `maintenance_error` if it failed after the append committed (the data is in the table: run `maintain()` later rather than retrying the append). `version` is the version after the append and its inline maintenance, or the append's if that failed. A skipped duplicate batch reports 0 rows, files, and bytes. `maintain` overrides the table’s auto-maintain setting. |
 | `upgrade(dry_run=False, compact=True, keep_snapshots="7d")` | dict: `steps` (empty if the table was current), `version_before`, `snapshot_before`, `keep_snapshots_until_ms`. Brings the table to the current format; see [Upgrading](/docs/upgrading). |
 | `set_properties(properties)` | Changes table [settings](/docs/settings), such as `{"read_dedup": "false"}`; a value of `None` returns one to its default. One commit of new metadata, no new snapshot. `ValueError` for an unknown setting, a bad value, or one fixed at creation. |
 | `rollback(snapshot_id)` | Makes an earlier snapshot current again (`KeyError` if the table has none with that id). Before repeating one after an [unknown outcome](#an-unknown-outcome), look at the current snapshot. |
@@ -158,7 +160,9 @@ A batch id is remembered as long as the snapshot of its commit is kept: by defau
 
 ### An unknown outcome
 
-“Commit outcome unknown” means that the change may be in the table, or not: a write failed without saying whether it reached the store, or many other commits came between. Nothing is deleted in that case.
+“Commit outcome unknown” means that the change may be in the table, or not: a write failed without saying whether it reached the store, or many other commits came between. Nothing is deleted in that case, and the `Table` goes on from the newest version.
+
+A failed write alone is not an unknown outcome yet. Timelake looks whether the write arrived, and sends it again if not: up to 10 times, for up to 3 minutes while the store answers with server errors, and for up to 30 seconds if a request got no answer. With a store that stays down, an append can thus take several minutes before it fails, as other requests are repeated for up to 3 minutes, too. A function with a time limit, such as on AWS Lambda, may be stopped before that. Then the outcome is unknown as well, so do the same as after the error. (The [JavaScript writer](/docs/typescript) sends the write up to 4 more times, with waits that add up to 1.5 seconds at most.)
 
 - **An append with a batch id:** append the batch again with the same id, soon. If the first one is in the table and its snapshot is still kept, the second one is skipped. If that snapshot has expired, the rows are written twice.
 - **An append without one:** look for its rows first. Appending again can write them twice. On a table with a series key, [deduplication](/docs/concepts) then keeps one row per series key and time.

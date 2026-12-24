@@ -115,9 +115,11 @@ async fn compact(table: &Table, opts: &MaintainOptions, report: &mut MaintainRep
     loop {
         let plan = compaction_plan(&table, opts, read_footers).await?;
         (report.more_to_compact, report.files_unmatched) = (plan.more_to_compact, plan.files_unmatched);
-        let (merged, matched) = merge_groups(&table, plan.groups, &mut partitions, report).await?;
+        let (merged, unmatched) = merge_groups(&table, plan.groups, &mut partitions, report).await?;
         table = merged;
         report.partitions_compacted = partitions.len();
+        let matched = unmatched.is_empty();
+        report.files_unmatched.extend(unmatched);
         if matched || read_footers {
             return Ok(table);
         }
@@ -130,23 +132,23 @@ async fn compact(table: &Table, opts: &MaintainOptions, report: &mut MaintainRep
     }
 }
 
-/// Merges the files of each group and commits the result, and whether that was all of them: a group
-/// with a file whose columns can't be matched with the table's stays as it is.
+/// Merges the files of each group and commits the result. Also returns the paths of files whose
+/// columns can't be matched with the table's: their groups stay as they are.
 async fn merge_groups(
     table: &Table,
     groups: Vec<(Option<i32>, Vec<LiveEntry>)>,
     partitions: &mut HashSet<Option<i32>>,
     report: &mut MaintainReport,
-) -> Result<(Table, bool)> {
+) -> Result<(Table, Vec<String>)> {
     let uploads = Uploads::default();
     let results = rewrite_groups(table, &groups, &uploads).await?;
     let (mut removed, mut added, mut sequence_numbers) = (vec![], vec![], vec![]);
-    let (mut outcome, mut matched) = (Ok(()), true);
+    let (mut outcome, mut unmatched) = (Ok(()), vec![]);
     for ((partition, files), result) in groups.into_iter().zip(results) {
         let rewritten = match result {
-            Ok(Some(rewritten)) => rewritten,
-            Ok(None) => {
-                matched = false;
+            Ok(Rewrite::Done(rewritten)) => rewritten,
+            Ok(Rewrite::Unmatched(paths)) => {
+                unmatched.extend(paths);
                 continue;
             }
             Err(e) => {
@@ -165,7 +167,7 @@ async fn merge_groups(
         removed.extend(files);
     }
     if outcome.is_ok() && removed.is_empty() {
-        return Ok((table.clone(), matched));
+        return Ok((table.clone(), unmatched));
     }
     report.files_written += added.len();
     let paths: Vec<String> = added.iter().map(|f| f.file_path().to_string()).collect();
@@ -180,7 +182,7 @@ async fn merge_groups(
         // Unreferenced: a failed cleanup only wastes space, and the original error matters more.
         let _ = table.lake().storage().delete_many(paths).await;
     }
-    Ok((committed?.0, matched))
+    Ok((committed?.0, unmatched))
 }
 
 /// Rewrites each group of files of a partition, uploads queued in `uploads`. Groups are rewritten
@@ -191,7 +193,7 @@ async fn rewrite_groups(
     table: &Table,
     groups: &[(Option<i32>, Vec<LiveEntry>)],
     uploads: &Uploads,
-) -> Result<Vec<Result<Option<Rewritten>>>> {
+) -> Result<Vec<Result<Rewrite>>> {
     let props = writer_properties(table)?;
     let inputs = Semaphore::new(MAX_MERGE_INPUTS);
     // The futures are created up front so the returned future stays `Send`.
@@ -211,13 +213,8 @@ async fn rewrite_groups(
 
 /// Merges the rows of `files` (oldest commit first), files of one partition, into sorted,
 /// deduplicated new files that `writer` writes, as streams (spec 19): memory is a few batches per
-/// file and the row group being written, however large the partition. `None`, with nothing written,
-/// if the columns of a file can't be matched with the table's.
-async fn rewrite_partition(
-    table: &Table,
-    files: &[LiveEntry],
-    mut writer: PartitionWriter<'_>,
-) -> Result<Option<Rewritten>> {
+/// file and the row group being written, however large the partition.
+async fn rewrite_partition(table: &Table, files: &[LiveEntry], mut writer: PartitionWriter<'_>) -> Result<Rewrite> {
     let contract = table.contract();
     let order = contract.write_order();
     let unique = if contract.dedup { contract.sort_columns().len() } else { 0 };
@@ -225,10 +222,14 @@ async fn rewrite_partition(
     // The futures are created up front so the returned future stays `Send`.
     let opened: Vec<_> = files.iter().map(|e| open(table, &columns, &e.data_file)).collect();
     let opened = futures::future::try_join_all(opened).await?;
-    let Some(opened) = opened.into_iter().collect::<Option<Vec<_>>>() else { return Ok(None) };
+    let unmatched = files.iter().zip(&opened).filter(|(_, opened)| opened.is_none());
+    let unmatched: Vec<_> = unmatched.map(|(e, _)| e.data_file.file_path().to_string()).collect();
+    if !unmatched.is_empty() {
+        return Ok(Rewrite::Unmatched(unmatched));
+    }
     let mut inputs: Vec<_> = files
         .iter()
-        .zip(opened)
+        .zip(opened.into_iter().flatten())
         .map(|(e, opened)| {
             let sort = (!table.is_sorted(&e.data_file) && !order.is_empty()).then(|| order.clone());
             read_ahead(table.schema(), opened, sort)
@@ -255,7 +256,14 @@ async fn rewrite_partition(
         return Err(e);
     }
     let (rows_in, rows_out, _) = merge.stats();
-    Ok(Some(Rewritten { files: writer.finish().await?, rows_in, rows_out }))
+    Ok(Rewrite::Done(Rewritten { files: writer.finish().await?, rows_in, rows_out }))
+}
+
+/// What became of a group of files.
+enum Rewrite {
+    Done(Rewritten),
+    /// Nothing was written: the columns of these files can't be matched with the table's.
+    Unmatched(Vec<String>),
 }
 
 /// What rewriting a group of files wrote, and the rows it merged.
@@ -483,7 +491,7 @@ async fn clean_up(
         }
     }
     if prune {
-        report.objects_deleted += failed.note(prune_metadata_files(table, &listed).await);
+        report.objects_deleted += prune_metadata_files(table, &listed, &mut failed).await;
     }
     failed.into_result()
 }
@@ -511,34 +519,45 @@ async fn delete_listed(
 /// Deletes the metadata files that [`pruned_metadata`] says, of the versions `listed`, from `table`,
 /// which this run committed. Each was read, and is the table's, and each request goes out right after
 /// a look at the version committed. A drop deletes that too, and only then can a new table take the
-/// names.
-async fn prune_metadata_files(table: &Table, listed: &BTreeSet<u64>) -> Result<usize> {
+/// names. What stays leads up to the newest version: one that can't be read or deleted keeps those
+/// above it. The error is noted in `failed`. Returns how many were deleted.
+async fn prune_metadata_files(table: &Table, listed: &BTreeSet<u64>, failed: &mut FirstError<Error>) -> usize {
     let storage = table.lake().storage();
     let versions = pruned_metadata(listed, table.version(), table.metadata().metadata_log().len());
     let own = async |version| {
         let uri = metadata_uri(table.location(), version);
-        Ok::<_, Error>(table.owns_file(&uri).await?.then_some(uri))
+        table.owns_file(&uri).await.map(|own| own.then_some(uri))
     };
     let (mut pruned, mut others) = (vec![], 0);
     let mut read = stream::iter(versions.into_iter().rev().map(own)).buffered(METADATA_READS);
     while others < MAX_FOREIGN_VERSIONS
         && let Some(own) = read.next().await
     {
-        match own? {
-            Some(file) => pruned.push(file),
-            None => others += 1,
+        match own {
+            Ok(Some(file)) => pruned.push(file),
+            Ok(None) => others += 1,
+            Err(e) => {
+                failed.note::<()>(Err(e));
+                pruned.clear();
+                others += 1;
+            }
         }
     }
     pruned.reverse();
     let mut deleted = 0;
     for files in pruned.chunks(PRUNED_AT_ONCE.min(storage.deletes_at_once())) {
-        if matches!(look(table).await?, BaseFile::Gone) {
+        let done = match look(table).await {
+            Ok(BaseFile::Gone) => break,
+            Ok(BaseFile::There(_)) => storage.delete_once(files).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = done {
+            failed.note::<()>(Err(e));
             break;
         }
-        storage.delete_once(files).await?;
         deleted += files.len();
     }
-    Ok(deleted)
+    deleted
 }
 
 /// The newest version of the table `table` is a version of, and every version listed. An error if
@@ -967,9 +986,9 @@ mod tests {
                     assert_eq!(metadata_versions(&store).await.len(), 4);
                     break;
                 }
-                // Below the last four, one of the requests side by side may have failed (#313).
+                // Those left lead up to the newest version.
                 let there = metadata_versions(&store).await;
-                assert_eq!(there.last().unwrap() - there[there.len() - 4], 3, "{case}: {there:?}");
+                assert!(there.len() >= 4 && there.windows(2).all(|two| two[0] + 1 == two[1]), "{case}: {there:?}");
                 // One to commit if that failed, one for its lists.
                 for _ in 0..2 {
                     make_lists_due(&reopen(&store), t.location()).await;
@@ -1102,7 +1121,7 @@ mod tests {
     /// store that gives no `ETag`s.
     #[tokio::test]
     async fn a_drop_between_two_deletes_ends_the_pruning() {
-        for (base, at_once, e_tags) in [("s3://test", 250, true), ("s3://test", 250, false), ("gs://test", 10, true)] {
+        for (base, at_once, e_tags) in [("s3://test", 250, true), ("s3://test", 250, false), ("gs://test", 1, true)] {
             let store = Arc::new(crate::testing::FaultyStore::default());
             if !e_tags {
                 store.forget_e_tags();
@@ -1136,6 +1155,31 @@ mod tests {
                 let uri = metadata_uri(new.location(), version);
                 assert!(lake.storage().exists(&uri).await.unwrap(), "{base}, v{version}, ETags: {e_tags}");
             }
+        }
+    }
+
+    /// #313: a metadata file that can't be read or deleted, whatever the reason, keeps those above
+    /// it, so what stays leads up to the newest version. Those below it go. The run reports the
+    /// error and has done everything else, and once the file can be, the rest goes too.
+    #[tokio::test]
+    async fn a_metadata_file_that_cannot_go_keeps_those_above_it() {
+        for op in [Op::Get, Op::Delete] {
+            let (lake, store) = faulty_lake();
+            table_of(&lake, 1.0, 11).await;
+            let bad = reopen(&store).table("iot.r").await.unwrap();
+            store.fail(op, "/v5.metadata.json");
+            let error = bad.maintain(expire_only()).await.unwrap_err();
+            assert!(error.to_string().contains("/v5.metadata.json"), "{op:?}: {error}");
+            crate::flush().await;
+            assert_eq!(metadata_versions(&store).await, (5..=13).collect::<Vec<_>>(), "{op:?}");
+            let count = rows_with(&store, 1.0).await;
+            assert!(count.contains("| 11 "), "{op:?}: {count}");
+            store.heal();
+            let t = reopen(&store).table("iot.r").await.unwrap();
+            let t = t.append(&[batch(&[(T0 + 20, 1, 1.0)])], no_maintenance()).await.unwrap().0;
+            t.maintain(expire_only()).await.unwrap();
+            crate::flush().await;
+            assert_eq!(metadata_versions(&store).await, (12..=15).collect::<Vec<_>>(), "{op:?}");
         }
     }
 

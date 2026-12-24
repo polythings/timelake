@@ -4430,6 +4430,7 @@ dependencies = [
  "arrow-select",
  "bytes",
  "chrono",
+ "flatbuffers",
  "futures-executor",
  "futures-util",
  "lakekit-core",
@@ -4441,6 +4442,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+ "zstd 0.13.6",
 ]
 
 [[package]]

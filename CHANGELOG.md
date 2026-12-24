@@ -10,6 +10,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Added
 
+- `timebench compat` lets this version and the last release append to, maintain, and read the same tables in turns: many
+  kinds of tables, each form of the head, and several orders of who does what. The Python package and the TypeScript
+  client of both versions have to give the answers worked out from the rows. CI runs a part, the release script all.
 - Benchmarks: `timebench reads` sends a stream of small reads (latest values, the last hour, now and then a long range)
   to tables a run left, and reports p50, p90, and p99, requests, and the share served by each tier of the cache.
 - Benchmarks: `timebench writers` measures many writers on one table, closed loop or paced, with batches sent twice, and
@@ -30,8 +33,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   it: allow writes to the namespace's prefix, or skip the test with `timelake_conditional_write_check=off`.
 - `timebench orders` tries every order of events around a commit, on an S3 server in memory: other writers commit while an
   append waits at one of its requests, the process ends, an answer is lost, or the table is dropped and created again.
-  It fails if a row reported as written is missing or there twice, and names the open bugs that it runs into. The tests
-  run a small set, the release script all.
+  It fails if a row reported as written is missing or there twice, and names the open bugs that it runs into. With
+  `--writer js`, the writer is JavaScript. The tests run a small set, the release script all.
 - Benchmarks: runs report write amplification, files per partition, and requests, uploads, and dollars per GB of rows
   appended. The industrial workload can let a share of its rows arrive late (`--param late=20:6`).
 - `timelake-ingest`, a Rust library for programs that receive records ([docs](https://timelake.dev/docs/ingestion)): a
@@ -88,7 +91,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   the rollup's `sum` and `count` of the column. With an hourly rollup on the industrial benchmark, 30 days of
   statistics per tag take 55 ms instead of 1.75 s, of time-weighted means 0.15 s instead of 1.5 s.
 - Rollups store `gap_count` and `gap_seconds` (as their state for the threshold) and answer both from it; 30 days of
-  gaps per tag from an hourly rollup: 44 ms instead of 1.34 s.
+  gaps per tag from an hourly rollup: 44 ms instead of 1.34 s. While a table has such a rollup, Timelake 0.7.0 can't
+  maintain it ("a rollup can't store gap_count"). It still appends to the table and queries it correctly, so run
+  maintenance with this version.
 - Setting `window-series-order` (`auto`, `true`, `false`): a window over each series in time order
   (`lead(…) OVER (PARTITION BY <series key> ORDER BY time)`) reads the files merged in series order, so they are
   neither redistributed nor sorted. `auto` does so when the files are in one time partition: IIoT `gaps` 260 → 215 ms,
@@ -104,8 +109,14 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Fixed
 
+- A lake that had loaded a table was never freed ([#341](https://github.com/polythings/timelake/issues/341)): its cache
+  held the table, and the table held the lake. A process that opened a lake for each query or each event grew by the
+  data each one had read, and kept 2 to 6 connections open for each. Dropping the lake and its tables now frees both. A
+  table still works after the lake it came from is dropped.
 - Queries failed with "not found" if the warehouse's path had a space, a letter such as `ü`, or a character such as `~`,
   `%`, `#`, or `[` in it, as iCloud's folder `com~apple~CloudDocs` has (#322). Writing, `latest()`, and compaction worked.
+- The WebAssembly module in the TypeScript package contained folder names of the machine it was built on, as the places
+  that error messages name. It has fixed names now.
 - After another program changed the schema of a time-series table, every append to it failed with "input 0 has a
   different schema". Queries for the latest row of each series failed too if a column was added, dropped, or given a
   wider type. The last-value index still had the old columns; it is now read with the columns the table has, found by
@@ -172,11 +183,17 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   newest version ([#51](https://github.com/polythings/timelake/issues/51)). A metadata file above the newest version
   that can't be read is an error that names it.
 - **A commit whose metadata write was refused or failed, though it had landed,** could be taken for lost if other
-  writers committed and expired before the writer looked: its files were deleted, or its rows added twice.
+  writers committed and expired before the writer looked: its files were deleted, or its rows added twice. The store's
+  client no longer repeats this write after a server error; the writer does, after it has looked for its file. It sends
+  none later than 3 minutes after the first, as before.
+- A commit whose metadata write timed out, or lost its connection, ended in "commit outcome unknown" at once. If the file
+  isn't there, the write is now sent again, for up to 30 seconds. The JavaScript writer sends it up to 5 times after any
+  error, which adds up to 1.5 seconds of waiting. A `Store` of your own for the JavaScript writer must not repeat
+  `putIfAbsent` itself (the AWS SDK does by default).
 - The error "commit outcome unknown", its documentation, and that of batch ids say what to do: repeat an append with the
   same batch id. The id is known only as long as the snapshot of the first append is kept, which the documentation left
   out in places. Before repeating a rollback, look whether the first one went through: a second rollback takes out what
-  others appended after the first.
+  others appended after the first. After this error, a Python `Table` goes on from the newest version.
 - A process that had a table open and was idle while others committed and expired kept reading its old version. It now
   finds the newest one, as it does a table that was dropped and created again.
 - `create_table` could succeed over an existing table that had lost its version hint, and its version 1 to expiry.
@@ -198,6 +215,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   have the same ones, so every process then got "table not found". Expiry now makes sure that the files are its own
   table's, and that the table is still there, before it deletes any.
   ([#293](https://github.com/polythings/timelake/issues/293))
+- On GCS and local disk, an expiry in which one of several deletions failed could leave a gap in the table's versions.
+  A process that still had the version before the gap open then went on reading old data until the next expiry. The
+  versions that stay now have no gap there.
+  ([#313](https://github.com/polythings/timelake/issues/313))
 - Queries lost rows with NaN in a float column when a file, a row group, or a page was skipped by its bounds, which leave
   NaN out: `WHERE value > 7`, `value <> 5`, `value = 'NaN'`, and sorts with a limit could miss them, depending on how the
   data was spread over files. A file that has NaN in a column, or whose manifest doesn't count them, is no longer skipped
@@ -247,7 +268,7 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   (`event-time_day`) that manifests can't hold: reading them without the head failed, and the TypeScript client
   couldn't commit at all. New tables name it as Iceberg's Avro encoding does (`event_x2Dtime_day`), and the TypeScript
   client writes any partition name, with the field id the partition spec gives it. Existing tables with such a
-  column need recreating.
+  column need recreating: neither 0.7.0 nor this version can maintain them, or read them once they have no head.
 - On a table with delete files (row-level deletes another engine such as Spark or Trino wrote), the TypeScript
   client's reads skipped them, so deleted rows came back, and its commits wrote their manifests back as data
   manifests. Both are now an error naming the delete file.
@@ -394,6 +415,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - Benchmarks: ingest seconds leave out reading the workload's data from its files (the initial rows and each
   arrival). With `--pace`, the next arrival is read while waiting for its time, and there is no wait after the last
   one.
+- The table head that `TableWriter` writes from JavaScript could be read by nothing, so queries of such a table loaded
+  its metadata file and manifests instead: right answers, with 16 requests instead of 7 for a table with 5 files. Arrow
+  59 writes a wrong length in front of compressed data on WebAssembly. The next append with this version leaves a head
+  that every version can read (#327).
 - Benchmarks: a `--reuse` run starts each database server and records its versions, and skips a query at later
   checkpoints once it timed out, as a full run does.
 - Benchmarks: `timebench report` shows only the costs the run priced; it showed S3 Standard storage prices for

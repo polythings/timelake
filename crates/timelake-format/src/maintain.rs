@@ -105,9 +105,11 @@ async fn compact<H: Host>(
     loop {
         let (plan, unmatched) = plan_compaction(host, &mut table, opts, read_footers).await?;
         (report.more_to_compact, report.files_unmatched) = (plan.more_to_compact, unmatched);
-        let (merged, matched) = merge_groups(host, table, plan.groups, &mut partitions, report).await?;
+        let (merged, unmatched) = merge_groups(host, table, plan.groups, &mut partitions, report).await?;
         table = merged;
         report.partitions_compacted = partitions.len();
+        let matched = unmatched.is_empty();
+        report.files_unmatched.extend(unmatched);
         if matched || read_footers {
             return Ok(table);
         }
@@ -120,25 +122,25 @@ async fn compact<H: Host>(
     }
 }
 
-/// Merges the files of each group and commits the result, and whether that was all of them: a group
-/// with a file whose columns can't be matched with the table's stays as it is.
+/// Merges the files of each group and commits the result. Also returns the paths of files whose
+/// columns can't be matched with the table's: their groups stay as they are.
 async fn merge_groups<H: Host>(
     host: &H,
     mut table: TableState,
     groups: Vec<MergeGroup>,
     partitions: &mut HashSet<Option<i32>>,
     report: &mut MaintainReport,
-) -> WriteResult<(TableState, bool)> {
+) -> WriteResult<(TableState, Vec<String>)> {
     let files = table.live_files(host).await?.to_vec();
     let (mut removed, mut added, mut sequence_numbers, mut written) = (vec![], vec![], vec![], vec![]);
-    let (mut outcome, mut matched) = (Ok(()), true);
+    let (mut outcome, mut unmatched) = (Ok(()), vec![]);
     for group in groups {
         let files: Vec<Entry> = group.files.iter().map(|&i| files[i].clone()).collect();
         // The files are a run in commit order; the new files take the run's place in that order.
         let sequence_number = files.iter().map(|f| f.sequence_number).max().unwrap_or_default();
         match rewrite(host, &table, group.partition, &files, report).await {
-            Ok(None) => matched = false,
-            Ok(Some(out)) => {
+            Ok(Rewrite::Unmatched(paths)) => unmatched.extend(paths),
+            Ok(Rewrite::Done(out)) => {
                 partitions.insert(group.partition);
                 for (file, footer) in out {
                     written.push((file.path.clone(), footer));
@@ -154,7 +156,7 @@ async fn merge_groups<H: Host>(
         }
     }
     if outcome.is_ok() && removed.is_empty() {
-        return Ok((table, matched));
+        return Ok((table, unmatched));
     }
     report.files_written += added.len();
     let paths: Vec<String> = written.iter().map(|(p, _)| p.clone()).collect();
@@ -169,7 +171,7 @@ async fn merge_groups<H: Host>(
         Ok((mut table, _)) => {
             table.footers.extend(written);
             let _ = table.write_head(host).await;
-            Ok((table, matched))
+            Ok((table, unmatched))
         }
         Err(e) => {
             // Unreferenced, unless the commit's outcome is unknown: a failed cleanup only wastes space.
@@ -246,26 +248,39 @@ fn plan_file(e: &Entry, time_id: Option<i32>) -> PlanFile<'_> {
     }
 }
 
-/// Merges the rows of `files` (oldest commit first) into sorted, deduplicated new files. `None`,
-/// with nothing written, if the columns of a file can't be matched with the table's.
+/// What became of a group of files.
+enum Rewrite {
+    /// The new files, each with its footer.
+    Done(Vec<(DataFile, Vec<u8>)>),
+    /// Nothing was written: the columns of these files can't be matched with the table's.
+    Unmatched(Vec<String>),
+}
+
+/// Merges the rows of `files` (oldest commit first) into sorted, deduplicated new files.
 async fn rewrite<H: Host>(
     host: &H,
     table: &TableState,
     partition: Option<i32>,
     files: &[Entry],
     report: &mut MaintainReport,
-) -> WriteResult<Option<Vec<(DataFile, Vec<u8>)>>> {
+) -> WriteResult<Rewrite> {
     let c = &table.contract;
     let order = c.write_order();
     let unique = if c.dedup { c.sort_columns().len() } else { 0 };
     let sort_order_id = Some(table.metadata.sort_order_id());
-    let mut inputs = Vec::with_capacity(files.len());
+    let (mut inputs, mut unmatched) = (Vec::with_capacity(files.len()), vec![]);
     let columns = table.columns()?;
     for e in files {
         let footer = input_footer(host, table, e).await?;
-        let Some((metadata, columns)) = columns.for_rewrite(&footer)? else { return Ok(None) };
+        let Some((metadata, columns)) = columns.for_rewrite(&footer)? else {
+            unmatched.push(e.file.path.clone());
+            continue;
+        };
         let sorted = order.is_empty() || c.is_sorted(e.file.sort_order_id, sort_order_id);
         inputs.push(Input::new(e.file.path.clone(), e.file.file_size, metadata, columns, sorted));
+    }
+    if !unmatched.is_empty() {
+        return Ok(Rewrite::Unmatched(unmatched));
     }
     let keys: Vec<&str> = order.iter().map(String::as_str).collect();
     let options = MergeOptions { inputs: files.len(), unique, batch_rows: MERGED_BATCH_ROWS };
@@ -290,7 +305,7 @@ async fn rewrite<H: Host>(
     }
     let (rows_in, rows_out, _) = merge.stats();
     report.merged(files.len(), files.iter().map(|e| e.file.file_size).sum(), rows_in, rows_out);
-    Ok(Some(out.finish().await?))
+    Ok(Rewrite::Done(out.finish().await?))
 }
 
 /// One input of a compaction, read a window of rows at a time: with an offset index (Timelake
@@ -643,7 +658,7 @@ async fn clean_up<H: Host>(
         }
     }
     if published {
-        report.objects_deleted += failed.note(prune_metadata_files(host, table, &versions).await);
+        report.objects_deleted += prune_metadata_files(host, table, &versions, &mut failed).await;
     }
     failed.into_result()
 }
@@ -662,12 +677,34 @@ impl<H: Host> Listed<'_, H> {
         let checked = self.in_use.check(files, |uri| in_store(&self.table.location, uri));
         report.objects_kept += checked.kept;
         report.objects_outside += checked.outside;
-        self.host.delete(&checked.unused).await?;
-        report.objects_deleted += checked.unused.len();
+        self.delete_each(&checked.unused, report).await?;
         if checked.done {
             self.host.delete(lists).await?;
         }
         Ok(())
+    }
+
+    /// Deletes `files`. The store may stop at the first that fails, so the files of a request that fails are sent again
+    /// in halves: one that can't be deleted keeps none of the others, and costs about two requests for each time that
+    /// the list can be halved. A run gives up after [`MAX_FAILED_LISTS`] such files.
+    async fn delete_each(&self, files: &[String], report: &mut MaintainReport) -> WriteResult<()> {
+        let (mut waiting, mut failures, mut failed) = (vec![files], 0, FirstError::default());
+        while failures < MAX_FAILED_LISTS
+            && let Some(files) = waiting.pop()
+        {
+            match self.host.delete(files).await {
+                Ok(()) => report.objects_deleted += files.len(),
+                Err(_) if files.len() > 1 => {
+                    let (first, second) = files.split_at(files.len() / 2);
+                    waiting.extend([second, first]);
+                }
+                Err(e) => {
+                    failures += 1;
+                    failed.note::<()>(Err(e));
+                }
+            }
+        }
+        Ok(failed.into_result()?)
     }
 
     /// Works through the list at `uri`, which another run left. A writer with an outdated version
@@ -687,36 +724,51 @@ impl<H: Host> Listed<'_, H> {
 /// Deletes the metadata files that [`pruned_metadata`] says, of the versions `listed`, from `table`,
 /// which this run committed. Each was read, and is the table's, and each request goes out right after
 /// a look at the version committed. A drop deletes that too, and only then can a new table take the
-/// names.
-async fn prune_metadata_files<H: Host>(host: &H, table: &TableState, listed: &BTreeSet<u64>) -> WriteResult<usize> {
+/// names. What stays leads up to the newest version: one that can't be read or deleted keeps those
+/// above it. The error is noted in `failed`. Returns how many were deleted.
+async fn prune_metadata_files<H: Host>(
+    host: &H,
+    table: &TableState,
+    listed: &BTreeSet<u64>,
+    failed: &mut FirstError<WriteError>,
+) -> usize {
     let (id, uri) = (table.id(), |version| metadata_uri(&table.location, version));
     let (id, versions) = (&id, pruned_metadata(listed, table.version, table.metadata.metadata_log_len()));
     let own = async |version| {
         let file = host.get(&uri(version)).await?;
-        Ok::<_, WriteError>(
-            file.is_some_and(|file| is_table(&id.table_uuid, &file) == Some(true)).then(|| uri(version)),
-        )
+        let own = file.is_some_and(|file| is_table(&id.table_uuid, &file) == Some(true));
+        Ok::<_, WriteError>(own.then(|| uri(version)))
     };
     let (mut pruned, mut others) = (vec![], 0);
     let mut read = stream::iter(versions.into_iter().rev().map(own)).buffered(METADATA_READS);
     while others < MAX_FOREIGN_VERSIONS
         && let Some(own) = read.next().await
     {
-        match own? {
-            Some(file) => pruned.push(file),
-            None => others += 1,
+        match own {
+            Ok(Some(file)) => pruned.push(file),
+            Ok(None) => others += 1,
+            Err(e) => {
+                failed.note::<()>(Err(e));
+                pruned.clear();
+                others += 1;
+            }
         }
     }
     pruned.reverse();
     let mut deleted = 0;
     for files in pruned.chunks(PRUNED_AT_ONCE) {
-        if host.get(&uri(table.version)).await?.is_none_or(|file| id.is(&file) != Some(true)) {
+        let done = match host.get(&uri(table.version)).await {
+            Ok(file) if file.as_ref().is_none_or(|file| id.is(file) != Some(true)) => break,
+            Ok(_) => host.delete(files).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = done {
+            failed.note::<()>(Err(e.into()));
             break;
         }
-        host.delete(files).await?;
         deleted += files.len();
     }
-    Ok(deleted)
+    deleted
 }
 
 /// The newest version of the table `table` is a version of, and every version listed. An error if
