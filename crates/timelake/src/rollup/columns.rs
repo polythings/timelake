@@ -23,7 +23,7 @@ use crate::table::{Table, column_history};
 /// which column isn't what it was, or may not have been, if there is one: nothing but creating the rollup again helps
 /// then.
 pub(crate) fn field_ids(def: &Definition, raw: &Table, rollup: &Table) -> Result<RollupFieldIds> {
-    let stored = rollup.summary_value(summary::ROLLUP_FIELD_IDS).map(str::parse).transpose()?;
+    let stored: Option<RollupFieldIds> = rollup.summary_value(summary::ROLLUP_FIELD_IDS).map(str::parse).transpose()?;
     let reflects = Reflects::of(rollup);
     let known = match &stored {
         _ if reflects.is_none() => Known::Nothing,

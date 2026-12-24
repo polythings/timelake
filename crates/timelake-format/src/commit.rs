@@ -1007,10 +1007,12 @@ mod tests {
     #[test]
     fn summaries_say_since_when_commits_go_by_field_ids() {
         let none = FileTotals::default();
-        let next = |summary, sequence_number| {
+        let next = |summary: &HashMap<String, String>, sequence_number| {
             snapshot_summary(&HashMap::new(), &BaseSnapshot { summary, sequence_number }, None, none, none)
         };
-        let after = |summary, sequence_number| BaseSnapshot { summary, sequence_number }.by_field_id_after();
+        let after = |summary: &HashMap<String, String>, sequence_number| {
+            BaseSnapshot { summary, sequence_number }.by_field_id_after()
+        };
         let first = next(&HashMap::new(), 0);
         let second = next(&first, 1);
         assert_eq!((after(&first, 1), after(&second, 2)), (0, 0));

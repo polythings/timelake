@@ -175,6 +175,9 @@ one recomputes the same buckets.
   - Without that record, and without a retention that tells where to look for a drop, buckets the raw table has no rows
     of are taken for rolled back, and go. That needs a table that 0.7.0 or earlier dropped partitions of, and whose
     retention was removed since.
+  - `timelake.dropped-before` only moves forward, also when a rollback brings dropped partitions back: the metadata
+    doesn't tell which of them an earlier drop had taken for good. The buckets of that time stay as they are, and late
+    readings for it aren't added to them. They count in `rows_skipped`, and raw queries for that time read the raw table.
 - **Columns that are others now** (#292). A definition names columns, and Iceberg tells them apart by field id: another
   program can rename a column, or swap two names. So a refresh records the ids behind the names in the snapshot summary,
   next to `timelake.rollup-source-snapshot`, in the form of `timelake.key-field-ids` ([spec 4](0004-table-contract.md)):
@@ -213,7 +216,7 @@ one recomputes the same buckets.
     by a program that writes none.
   - A rollback to a snapshot that an earlier one took out brings that and its ancestors back, so their numbers go from
     the record. For ancestors that have expired this can't be told, and they stay: a rollup that reflects one is
-    computed again without need.
+    computed again without need, but for the buckets from before `timelake.dropped-before`.
   - It is written whether or not the table lists rollups. A rollup being created reflects a snapshot from the start, and
     is listed when it is complete. With a condition, a rollback and an expiry in between would leave no trace.
   - A rollback adds a few bytes. Ranges that meet become one; none is ever dropped, since expiry would need a request
