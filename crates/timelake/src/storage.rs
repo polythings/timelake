@@ -152,6 +152,8 @@ impl ETag {
 #[derive(Clone, Debug)]
 pub(crate) struct Listed {
     pub uri: String,
+    /// Its size in bytes.
+    pub size: u64,
     pub e_tag: ETag,
 }
 
@@ -703,8 +705,11 @@ impl Storage {
             .strip_prefix(&self.base)
             .ok_or_else(|| Error::config(format!("{prefix} is not under {}", self.base)))?;
         let key_prefix = rest.trim_start_matches('/');
-        let listed =
-            |o: &ObjectMeta| Listed { uri: format!("{}/{}", self.base, o.location), e_tag: ETag::new(o.e_tag.clone()) };
+        let listed = |o: &ObjectMeta| Listed {
+            uri: format!("{}/{}", self.base, o.location),
+            size: o.size,
+            e_tag: ETag::new(o.e_tag.clone()),
+        };
         if let Some(Lister(lister)) = &self.lister {
             let (mut out, mut page_token, mut pages) = (vec![], None, 0);
             loop {
@@ -757,7 +762,7 @@ impl Storage {
     }
 
     /// Writes an object only if it is still at `version` (`None`: still absent). Stores without
-    /// conditional updates (local disk) overwrite.
+    /// conditional updates (local disk) overwrite, and so do those without `ETag`s.
     pub(crate) async fn write_versioned(
         &self,
         uri: &str,
@@ -765,7 +770,11 @@ impl Storage {
         version: Option<UpdateVersion>,
     ) -> Result<VersionedWrite> {
         let path = self.path(uri)?;
-        let mode = version.map_or(PutMode::Create, PutMode::Update);
+        let mode = match version {
+            None => PutMode::Create,
+            Some(UpdateVersion { e_tag: None, version: None }) => PutMode::Overwrite,
+            Some(version) => PutMode::Update(version),
+        };
         let opts = PutOptions { mode, ..Default::default() };
         match self.store.put_opts(&path, PutPayload::from_bytes(bytes.clone()), opts).await {
             Ok(_) => Ok(VersionedWrite::Written),
@@ -919,6 +928,15 @@ impl Storage {
             }
         }
         failed.map_or(Ok(()), |e| Err(e.into()))
+    }
+
+    /// Deletes objects from the first to the last, in groups: none is deleted before all of an earlier group are
+    /// gone. A group is as many as one request takes, or ten requests side by side.
+    pub(crate) async fn delete_in_order(&self, uris: &[String]) -> Result<()> {
+        for group in uris.chunks(self.deletes_at_once().max(10)) {
+            self.delete_many(group.to_vec()).await?;
+        }
+        Ok(())
     }
 
     /// Immediate child "directories" of `uri` (a prefix ending without `/`).
@@ -1532,13 +1550,16 @@ mod tests {
         assert!(remote_lake(&store).create_table("iot.c", &schema(), opts()).await.is_err());
     }
 
-    /// The hint can be missing: it is written after the first version, and a drop may delete it first.
+    /// The hint can be missing: it is written after the first version. Creating the table again writes it,
+    /// and changes nothing else.
     #[tokio::test]
-    async fn creating_a_table_that_exists_without_a_hint_changes_nothing() {
+    async fn creating_a_table_that_exists_without_a_hint_writes_the_hint() {
         let store = table_without_a_hint().await;
-        let (other, before) = (remote_lake(&store), store.paths().await);
+        let (other, mut paths) = (remote_lake(&store), store.paths().await);
         assert!(matches!(create(&other).await, Err(Error::AlreadyExists(_))));
-        assert_eq!(store.paths().await, before);
+        paths.push("wh/iot/r/metadata/version-hint.text".into());
+        paths.sort();
+        assert_eq!(store.paths().await, paths);
         assert_eq!(remote_lake(&store).table("iot.r").await.unwrap().version(), 1);
     }
 
