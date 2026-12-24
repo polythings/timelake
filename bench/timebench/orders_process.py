@@ -15,6 +15,7 @@ import timelake
 
 START = dt.datetime(2026, 1, 1, tzinfo=dt.UTC)
 SCHEMA = pa.schema([("time", pa.timestamp("us", tz="UTC")), ("name", pa.string()), ("value", pa.float64())])
+DAILY = "SELECT time_bucket(INTERVAL '1 day', time) AS time, name, count(value) AS n FROM {} GROUP BY 1, 2"
 
 
 class Client:
@@ -78,6 +79,38 @@ class Client:
         lake = self.new_lake() if new else self.lake
         rows = lake.sql(f"SELECT name, count(*) AS n FROM {table} GROUP BY name").to_pylist()
         return {row["name"]: row["n"] for row in rows}
+
+    def retain(self, table: str) -> None:
+        """Drops the partitions past the retention, as a new process."""
+        self.open(table)
+        self.held.maintain(compact=False, expire=False, rollups=False)
+
+    def rollup(self, table: str, name: str) -> None:
+        """Creates a rollup with a row for each day and name."""
+        self.new_lake().sql(f"CREATE MATERIALIZED ROLLUP {name} AS {DAILY.format(table)}")
+
+    def daily(self, table: str) -> dict[str, int]:
+        """How many rows of each name a new lake counts by the rollup's own query of the table."""
+        rows = self.new_lake().sql(DAILY.format(table)).to_pylist()
+        return {row["name"]: row["n"] for row in rows}
+
+    def recompute(self, rollup: str) -> None:
+        """Refreshes a rollup, as a new process."""
+        self.new_lake().sql(f"REFRESH MATERIALIZED ROLLUP {rollup}")
+
+    def rollback(self, snapshot: int) -> None:
+        """Makes an earlier snapshot the table's again."""
+        self.held.refresh()
+        self.held.rollback(snapshot)
+
+    def latest(self, table: str) -> dict[str, dict[str, str]]:
+        """The time of the newest row of each name as a new lake sees it: by the last-value index, and by the rows."""
+        lake = self.new_lake()
+        found = {
+            "index": lake.latest(table).to_pylist(),
+            "rows": lake.sql(f"SELECT name, time FROM {table} ORDER BY time").to_pylist(),
+        }
+        return {how: {row["name"]: str(row["time"]) for row in rows} for how, rows in found.items()}
 
     def newest(self, table: str) -> int:
         """The table's version as a new lake sees it."""

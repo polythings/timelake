@@ -40,7 +40,7 @@ def cases() -> Iterator[compat.Cases]:
         *((kind, ["changed"]) for kind in ("swapped-in-key", "fields", "appended")),
         *((kind, ["changed-maintained"]) for kind in ("corrected", "deleted-expired", "rolled-back")),
         ("deleted-all", ["changed-again"]),
-        ("deleted-history-week", ["kept-changed"]),
+        *((kind, ["kept-changed"]) for kind in ("deleted-history-week", "rewritten-history-half")),
         ("renamed", ["changed-held"]),
         ("wider", ["changed-both"]),
         ("wider-value", ["changed-both"]),
@@ -273,6 +273,7 @@ def test_a_table_goes_with_the_orders_made_for_it() -> None:
         "deleted": ("changed", "changed-again"),
         "history-day": ("kept",),
         "deleted-history-day": ("kept-changed",),
+        "rewritten-history-day": ("kept-changed",),
     }
     some = (
         "cached",
@@ -377,6 +378,24 @@ def test_a_late_reading_replaces_a_bucket_and_takes_none_away(cases: compat.Case
     assert [p.issue for p in case.result.problems] == [370, 0]
 
 
+@pytest.mark.parametrize("kind", ["wider", "added", "removed"])
+@pytest.mark.parametrize("who", ["release", "release's client"])
+def test_rows_that_the_release_loses_after_a_change_of_columns_are_no_known_issue(
+    cases: compat.Cases, kind: str, who: str
+) -> None:
+    case = compat.Case(cases, kind, "arrow", "changed")
+    case.compare(who, "changed, check latest", {"ok": []}, [ONE])
+    assert [p.issue for p in case.result.problems] == [0]
+
+
+def test_a_late_writer_explains_missing_files_until_they_are_deleted_by_hand(cases: compat.Cases) -> None:
+    case = compat.Case(cases, "day", "arrow", "dropped-unmarked")
+    gone, other = ({"error": f"RuntimeError: {e}"} for e in ("Object at location x.parquet not found", "Schema error"))
+    for phase, answer in (("lost, ", gone), ("lost, ", other), ("tidied, ", gone), ("tidied, ", {"ok": [OTHER]})):
+        case.compare("release", f"{phase}check count", answer, [ONE])
+    assert [p.issue for p in case.result.problems] == [51, 0, 0, 0]
+
+
 def shown(who: str, step: str, got: compat.Row | None, want: compat.Row | None) -> compat.Problem:
     """A problem with an answer: one row or none, in place of one or none."""
     return compat.Problem(who, step, "", answers=([got] if got else [], [want] if want else []))
@@ -395,12 +414,17 @@ SHOWN = {
         "changed",
         compat.Problem("release's client", "changed, check rows", TYPES),
     ),
+    "new columns and types are left out or an error": (
+        "added",
+        "arrow",
+        "changed",
+        shown("release's client", "changed, check rows", ONE, ONE | {"level": 0.5}),
+    ),
     282: ("history-day", "arrow", "kept", shown("release", "rollup files after maintain", ONE, OTHER)),
     51: ("day", "arrow", "dropped-behind", shown("release", "lost, files after append", None, ONE)),
     277: ("day", "arrow", "dropped-unmarked", shown("main", "hidden, check latest", OTHER, ONE)),
     400: ("wider", "arrow", "changed", shown("release", "changed, check latest", OTHER, ONE)),
     288: ("added-field", "arrow", "changed", compat.Problem("main", "changed, append", CANT)),
-    398: ("wider-value", "arrow", "changed-held", compat.Problem("main", "changed, append:before", CANT)),
     342: ("rekeyed", "arrow", "changed-back", shown("release", "changed back, check count", OTHER, ONE)),
     305: ("rekeyed", "arrow", "changed-back", shown("main", "changed back, check count", OTHER, ONE)),
     290: ("no-total", "arrow", "changed-refreshed", shown("main", "changed, check latest", None, ONE)),
@@ -408,7 +432,7 @@ SHOWN = {
     369: ("renamed", "arrow", "changed-held", compat.Problem("main", "changed, check rows", MISSING)),
     370: ("history-day", "arrow", "kept-late", shown("main", "check days", OTHER, ONE)),
     374: ("deleted-day", "arrow", "changed-maintained", shown("main", "changed, check days", OTHER, None)),
-    372: ("numbers", "arrow", "cached", compat.Problem("main's client", "check rows", NO_KEYS)),
+    372: ("numbers", "arrow", "cached", compat.Problem("release's client", "check rows", NO_KEYS)),
 }
 """How each known issue shows: the table, its head, and the order, and who does what wrong.
 
@@ -437,9 +461,18 @@ def test_an_error_is_only_known_by_what_it_says(cases: compat.Cases) -> None:
             for step in ("check rows", "check latest", "check high values"):
                 case.compare(who, step, {"error": "no", "ok": []}, case.kind.rows(0))
         assert not [p for p in case.result.problems if p.issue]
-    numbers.compare("main's client", "check rows", {"error": NO_KEYS}, [])
+    numbers.compare("release's client", "check rows", {"error": NO_KEYS}, [])
     changed.compare("main", "check rows", {"error": MISSING}, [])
     assert [case.result.problems[-1].issue for case in (numbers, changed)] == [372, 369]
+
+
+def test_the_client_has_the_keys_of_a_map_as_text() -> None:
+    kind = compat.KINDS["numbers"]
+    row = kind.rows(0)[0] | {"by_number": [(0, 1.5), (12, math.nan)]}
+    want = [compat.for_client(kind, row)]
+    assert compat.difference([row | {"by_number": {"12": None, "0": 1.5}}], want) == ""
+    assert compat.difference([row | {"by_number": {"12.0": None, "0": 1.5}}], want)
+    assert compat.difference([row], want)
 
 
 def test_the_summary_shows_a_problem_of_each_group() -> None:
