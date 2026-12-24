@@ -154,14 +154,16 @@ async fn a_refresh_with_an_older_version_of_the_raw_table_takes_nothing_out() {
 }
 
 /// `iot.r` with three snapshots, and `iot.r_hour` as it was refreshed after `reflected` of them (1 to 3). The first
-/// has rows of the last three days, the second one more of yesterday, and the third the only ones of older days.
+/// has rows of the last three days, the second one more of yesterday, and the third those of another device, of older
+/// days and of the first of the three. Queries leave out buckets of days that `iot.r` has no rows of, but not the other
+/// device's bucket of a day that it has.
 async fn three_snapshots(reflected: usize) -> (Arc<FaultyStore>, Vec<i64>) {
     let (lake, store) = faulty_lake();
     let o = TableOptions { chunk: Some("1d".parse().unwrap()), ..opts() };
     lake.create_table("iot.r", &schema(), o).await.unwrap();
     answer(&Session::new(lake.clone()), &create_rollup("r_hour", "1 hour")).await.unwrap();
     let mut snapshots = vec![];
-    for rows in [days(&[3, 2, 1], 0, &[1]), days(&[1], 1, &[1]), days(&[6, 5, 4], 0, &[1])] {
+    for rows in [days(&[3, 2, 1], 0, &[1]), days(&[1], 1, &[1]), days(&[6, 5, 4, 3], 0, &[2])] {
         let raw = lake.table("iot.r").await.unwrap().append(&[rows], no_maintenance()).await.unwrap().0;
         snapshots.push(raw.metadata().current_snapshot_id().unwrap());
         if snapshots.len() == reflected {
@@ -190,7 +192,7 @@ async fn check_rollup(store: &Arc<FaultyStore>, case: &str) {
 }
 
 /// A refresh that only adds buckets, in several parts, stops at any of its requests. Then `iot.r` is rolled back to a
-/// snapshot that the rollup's record fits: only the days that the third one added are gone (#405).
+/// snapshot that the rollup's record fits: only the device that the third one added is gone (#405).
 #[tokio::test]
 async fn a_refresh_that_stops_leaves_no_rows_that_are_rolled_back_later() {
     let (healthy, snapshots) = three_snapshots(1).await;
@@ -206,7 +208,7 @@ async fn a_refresh_that_stops_leaves_no_rows_that_are_rolled_back_later() {
         roll_back(&store, snapshots[1]).await;
         check_rollup(&store, &format!("stopped at request {request}")).await;
         if requests < request {
-            assert_eq!(done.unwrap().rows, 4);
+            assert_eq!(done.unwrap().rows, 6);
             break;
         }
     }
