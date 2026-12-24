@@ -125,7 +125,7 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   rollups. A listed name that is no rollup of the table any more is left alone. `DROP MATERIALIZED ROLLUP` now also
   drops a rollup from a newer release that this one can't refresh.
 - After a rollback of a raw table, queries could count the rows it took out, from a rollup that wasn't refreshed before
-  the snapshots in between expired, by default an hour later (#NNN). Rollbacks and expiry now record what was rolled
+  the snapshots in between expired, by default an hour later (#334). Rollbacks and expiry now record what was rolled
   back (`timelake.rolled-back`), so such a rollup isn't used until its next refresh, which computes it again.
 - Settings changed by a process with an older version of the table were checked against that version, and maintenance
   went by its retention. Both now go by the newest version.
