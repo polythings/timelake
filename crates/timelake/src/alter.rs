@@ -131,13 +131,8 @@ pub(crate) fn property_key(key: &str) -> Result<String> {
 }
 
 /// Commits new table properties without checking them (no new snapshot): for Timelake's own
-/// changes, such as `timelake upgrade` recording the format.
-pub(crate) async fn write_properties(table: &Table, set: &[(String, String)], remove: &[String]) -> Result<Table> {
-    update_properties(table, |_| Ok((set.to_vec(), remove.to_vec()))).await
-}
-
-/// Like [`write_properties`], with the change computed from the table version it applies to
-/// (again after a concurrent commit), such as adding a name to a list. No change commits nothing.
+/// changes, such as `timelake upgrade` recording the format. `change` computes them from the table
+/// version they apply to (again after a concurrent commit). No change commits nothing.
 pub(crate) async fn update_properties(
     table: &Table,
     change: impl Fn(&Table) -> Result<(Vec<(String, String)>, Vec<String>)>,

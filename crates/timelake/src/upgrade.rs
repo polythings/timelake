@@ -216,8 +216,7 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
-    use crate::alter::write_properties;
-    use crate::testing::{T0, append_without_index, batch, faulty_lake, no_maintenance, opts};
+    use crate::testing::{T0, append_without_index, batch, faulty_lake, no_maintenance, opts, write_properties};
     use crate::{AppendOptions, MaintainOptions};
 
     fn rows(t: &Table) -> u64 {

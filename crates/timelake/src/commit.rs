@@ -638,7 +638,7 @@ mod tests {
             timelake_format::FormatVersion::new(v.major, v.minor + minor, v.patch + patch).to_string()
         };
         let set_format = |t, v| async move {
-            crate::alter::write_properties(&t, &[(crate::property::FORMAT_VERSION.into(), v)], &[]).await
+            crate::testing::write_properties(&t, &[(crate::property::FORMAT_VERSION.into(), v)], &[]).await
         };
         let t = lake.create_table("iot.patch", &schema(), opts()).await.unwrap();
         let t = set_format(t, newer(1, 0)).await.unwrap();

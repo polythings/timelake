@@ -753,7 +753,7 @@ async fn an_upgrade_keeps_what_was_remembered_meanwhile() {
     changed.set_properties(&[("series-key", Some("device"))]).await.unwrap();
     write.release();
     let (upgraded, report) = upgrade.await.unwrap().unwrap();
-    assert!(!report.steps.is_empty());
+    assert_ne!(report.steps, []);
     assert_eq!(upgraded.contract().format_version, timelake_format::FORMAT_VERSION);
     assert_remembered(&store, "device", "upgraded meanwhile").await;
 }
