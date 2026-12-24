@@ -56,17 +56,17 @@ pipeline.close(Duration::from_secs(30)).await?;
 
 A payload is `Payload::Json` (one object, or an array of them), `Payload::Ndjson` (one object per line), `Payload::ArrowIpc` (an Arrow IPC stream) or `Payload::Arrow` (record batches).
 
-`push` doesn’t wait. `push_when_ready` on an input waits while the pipeline is full, for sources that can be read more slowly. `flush` commits what was accepted so far without waiting for the buffer. `stats` returns counts and the failure being retried, if there is one.
+`push` doesn’t wait. `push_when_ready` on an input waits while the pipeline is full, for sources that can be read more slowly. `flush` commits what was accepted so far without waiting for the buffer. `stats` returns counts, and as `failing` the failure being retried or the reason the pipeline stopped.
 
 ## What is guaranteed
 
 Other processes can commit to the table too: a second pipeline, `timelake maintain` from a terminal or a scheduled job, or a rollup refresh. All of them have to use this version of Timelake or a newer one: 0.7.0 and older can delete what others wrote ([Limitations](/docs/limitations)). Another engine that writes to the table beside a pipeline hasn’t been tested.
 
-Stop the pipeline before you drop its table, and start it again once the new table is there. Requests that are still under way can damage a table created under the same name ([Limitations](/docs/limitations)).
+Stop the pipeline before you drop its table, and start it again once the new table is there, also with [`when_replaced`](#when-the-table-changes). Requests that are still under way can damage a table created under the same name ([Limitations](/docs/limitations)).
 
 - **A batch is acknowledged when `Receipt::committed` returns.** Its rows are then committed to the table, and its rejected records to the dead-letter table.
 - **An accepted batch that isn’t acknowledged is in memory only.** The sender has to keep it until it is acknowledged, and send it again if the pipeline stops first or the wait times out.
-- **A batch sent again with the same id is not written again** while the commit that wrote it is in the table’s history, also after the pipeline was restarted. The id has to name the same records each time.
+- **A batch sent again to the same input with the same id is not written again** while the commit that wrote it is in the table’s history, also after the pipeline was restarted. The id has to name the same records each time: a batch with other contents under an id that is known counts as a duplicate and isn’t stored.
 - **A batch’s rows become visible together.** Batches of one flush can be in different commits.
 
 What a crash leaves behind depends on when it happens. In each case the sender has no acknowledgement and sends the batch again:
@@ -78,6 +78,12 @@ What a crash leaves behind depends on when it happens. In each case the sender h
 | after committing the rows, before acknowledging | rows and dead letters | its rows once, its dead letters twice |
 
 After the acknowledgement a crash of the pipeline loses nothing.
+
+### Batch ids
+
+An id has 1 to 256 bytes. It belongs to one input of one pipeline, so two inputs, or two pipelines that write to the same table, can use the same ids for different batches. The names of the pipeline and the input are part of what the table records. **Renaming a pipeline or an input forgets its ids**, and a batch that was written under the old name is written again if it is sent again.
+
+If several instances share the work, and a batch can be sent again to another instance than the first time, give them all the same `name` and the same input names: only then does each recognize the ids that the others wrote. Give different pipelines that write to one table different names. With the same name, a batch of one is taken for a duplicate, and not written, if the other used its id.
 
 ### Where the guarantee ends
 
@@ -107,13 +113,27 @@ Buffered rows are committed when one of these limits is reached. They are set un
 |---|---|---|
 | `max_age` | 10 s | the oldest buffered batch is this old |
 | `max_bytes` | 128 MiB | the buffered rows and rejected records take this much memory |
-| `max_rows` | 1,000,000 | there are this many buffered rows |
+| `max_rows` | 1,000,000 | there are this many buffered rows and rejected records |
 
-Half of `limits.max_held_batches` waiting batches are committed too, so that the pipeline has room for the next ones.
+Half of `limits.max_held_batches` waiting batches are committed too, and so is everything buffered when a batch is refused because the pipeline is full, to make room for the next ones.
 
 A longer `max_age` makes fewer commits and larger files, and senders wait longer for their acknowledgement. Batches without an id share one commit per flush. Batches with an id are committed one by one, at about nine requests to the store each, so give an id to batches of many records rather than to single ones, or turn off `commit_per_batch_id` ([above](#one-commit-per-flush)).
 
-A write that fails is tried again until it works, with waits from 0.2 to 30 seconds. Nothing is dropped meanwhile: the pipeline fills up and refuses new batches.
+A write that fails is tried again until it works, with waits from 0.2 to 30 seconds. Nothing is dropped meanwhile: the pipeline fills up and refuses new batches. The same goes for a lake table that a processor joins and that can’t be read.
+
+## When the table changes
+
+Another program can change the table while the pipeline runs. The pipeline sees a new schema when its next commit is done, and reads the batches after that into it. A record with a field that has no column any more is then a dead letter, as at any other time.
+
+The pipeline stops, instead of trying again, when what it holds can’t be committed any more:
+
+- **Rows it has read already don’t fit the new schema**, because a column they have was dropped or changed its type.
+- **The configuration doesn’t work with the new schema**, for example because a processor makes a column that is gone.
+- **The table was dropped, or dropped and created again.** A new table of the same name can be meant for other data, and it doesn’t know the ids of earlier batches.
+
+A pipeline that stopped refuses new batches, `committed` and `close` return an error, and `stats().failing` has the reason. The batches it held aren’t acknowledged, so their senders send them again. Opened again, it reads the table as it is then, and creates it if it is missing and `outputs.table.create` is set.
+
+With `when_replaced: continue` under `outputs.table`, the pipeline goes on when its table was dropped and created again: the rows it holds and all later ones go into the new table, if they fit it. The default is `stop`, because somebody made the new table, perhaps for other data. With `continue`, nothing that is in the new table is lost, but it also gets the rows that were meant for the old one. A batch that was written to the old table and is sent again is written to the new one too. While there is no table at all, the pipeline still stops.
 
 ## Limits
 
@@ -123,8 +143,11 @@ A write that fails is tried again until it works, with waits from 0.2 to 30 seco
 |---|---|---|
 | `max_held_bytes` | 256 MiB | Bytes accepted and not committed: as received until a batch is decoded, as rows in memory after |
 | `max_held_batches` | 10,000 | Batches accepted and not committed |
+| `max_bad_records` | 1,000 | How many records of a batch are looked for that [a query fails on](#when-a-query-fails-on-a-value) |
 
-`PushError::Full` means try later. `PushError::TooLarge` means the batch alone is over the limit. Rows can take more memory than the text they came from, so the pipeline can hold more than `max_held_bytes` after decoding. It then refuses new batches until it is below the limit again.
+`PushError::Full` means try later. `PushError::TooLarge` means the batch alone is over `max_held_bytes`, or over 1 GiB, the most one batch can have.
+
+Rows can take far more memory than the text they came from: `{}` is a row of nulls. A batch that takes more than `max_held_bytes` (or 1 GiB) once it is read is rejected as a whole, as one dead letter. Rejected records count too, with their reason and their text. Several batches are read at the same time, so the pipeline can hold more than `max_held_bytes` for a while. It then refuses new batches until it is below the limit again.
 
 ## Decoding
 
@@ -138,7 +161,12 @@ By default records have the table’s columns. `decode` changes how an input rea
 | `unknown_fields` | `reject` (default) or `ignore` fields without a column |
 | `time_unit` | `s`, `ms`, `us` or `ns`: the unit of times given as numbers. Without it they are rejected |
 
-A value is stored as it was written or not at all. `3.0` fits an `int` column and `3.7` doesn’t; `1.005` doesn’t fit a `decimal(6,2)`. Text is read as a number, a time (RFC 3339, UTC unless it says otherwise), a date, a UUID, or base64 bytes, as the column needs. Objects and arrays fit only string columns, as their JSON text. Times are stored in microseconds, and finer digits are cut off.
+A value that a column can’t hold is rejected instead of being changed. `3.0` fits an `int` column and `3.7` doesn’t; `1.005` doesn’t fit a `decimal(6,2)`. Text is read as a number, a time (RFC 3339, UTC unless it says otherwise), a date, a UUID, or base64 bytes, as the column needs. A date is only a date: `2026-01-01T23:00:00-05:00` doesn’t fit a `date` column, since the day depends on the time zone. A time of day needs a colon, so `1345` isn’t one. Objects and arrays fit only string columns, as their JSON text.
+
+Two kinds of values are rounded:
+
+- **Fractions in `float` and `double` columns** become the nearest value the type has, as in any program: `0.1` isn’t exact in either. Whole numbers are exact or rejected, so `9007199254740993` doesn’t fit a `double`, which has only the numbers next to it. Use a `long` or a `decimal` column for those.
+- **Times** are stored in microseconds, and finer digits are cut off.
 
 ## Processors
 
@@ -163,7 +191,7 @@ A cast that isn’t possible makes the whole query fail. What is rejected then d
 - **Only the records at fault**, if every processor makes rows of each record by itself. Such a query reads `batch` once and has only expressions, `WHERE`, `unnest`, and joins with lake tables, where an outer join keeps the rows of `batch`.
 - **The whole batch**, if a processor looks at several records together: an aggregate, a window function, `DISTINCT`, `ORDER BY`, `LIMIT`, or a query that reads `batch` twice. A total without the bad record would be wrong, and nothing in the table would say so. For the same reason a record that can’t be decoded rejects the whole batch here.
 
-The pipeline decides which it is from the query, and takes one it doesn’t recognize for the second kind. `TRY_CAST` gives a null instead of failing. To find the records at fault, the processors run again on halves of the batch, so a batch with many of them takes longer.
+The pipeline decides which it is from the query, and takes one it doesn’t recognize for the second kind. `TRY_CAST` gives a null instead of failing. To find the records at fault, the processors run again on halves of the batch, each time a part fails. If a batch has more of them than `limits.max_bad_records`, the search ends, and the parts that still fail are rejected together, as one dead letter each, whose `reason` starts with “at least one of these 12 records”. Good records can be among them. Raise the limit to find more bad records; a batch full of them then holds up the batches after it for longer. Arrow rows that don’t fit are searched for in the same way.
 
 A record is stored whole or not at all: if a processor makes several rows of it and one doesn’t fit the table, none are stored.
 
@@ -176,20 +204,20 @@ Rejected records go to `<table>_dead_letter`, or to `outputs.dead_letter.table`.
 | `received_at` | When the batch arrived |
 | `pipeline`, `input`, `batch_id` | Where it came from |
 | `record` | The record’s position in the batch, from 0 (its line, for newline-delimited JSON). Null if the row stands for a whole batch |
-| `records` | How many records the row stands for: more than one for a whole batch, or for an Arrow record batch with a column the table doesn’t have |
-| `reason` | What is wrong with it |
-| `payload`, `encoding` | The record as the client sent it, whichever step it failed at. `encoding` is `text`, or `base64` if it isn’t UTF-8 |
+| `records` | How many records the row stands for: more than one for a whole batch, for an Arrow record batch with a column the table doesn’t have, or for records that weren’t told apart |
+| `reason` | What is wrong with it, cut to 500 characters |
+| `payload`, `encoding` | The record as the client sent it, whichever step it failed at, with a line for each if there are several. `encoding` is `text`, or `base64` if it isn’t UTF-8 |
 
-Arrow rows are written as JSON lines, or as an Arrow IPC stream if JSON has no form for one of their types. If a client sent record batches with different columns, there is one stream after the other, since a stream has one schema.
+Arrow rows have no text of their own, so theirs is made: JSON lines, or an Arrow IPC stream if JSON has no form for one of their types. The JSON has the values but not the types they were sent with: a timestamp is text there, and a decimal is a number like any other. If a client sent record batches with different columns, there is one stream after the other, since a stream has one schema.
 
-If a whole batch is rejected, `payload` is all of it as it arrived, an Arrow IPC stream included, and `reason` names the first problem.
+If a whole batch is rejected, `payload` is all of it as it arrived, an Arrow IPC stream included, and `reason` names the first problem. A batch is also rejected as a whole if reading it makes the program panic. That is a bug to report; `stats().panics` counts it, and the pipeline goes on.
 
-A table that exists already is used if it has these columns, `batch_id` and `record` may be null, and `dedup` is off. The pipeline doesn’t open with another one: with `dedup` on, the table would keep one of the records that are rejected together.
+A table that exists already is used if it has these columns, `batch_id` and `record` may be null, and `dedup` is off. It can have a time column, such as `received_at`, to be split by day. The pipeline doesn’t open with another one: with `dedup` on, the table would keep one of the records that are rejected together.
 
 The acknowledgement has the first 20 reasons too.
 
 ## The configuration file
 
-`name`, `outputs.table.name` and `warehouse` are required. Unknown keys are errors. `${NAME}` in a value is replaced by that environment variable, `${NAME:-text}` by `text` if it isn’t set, and `$$` by a single `$`. The table has to exist unless `outputs.table.create` says how to create it (`schema`, `time_column`, `series_key`, `chunk`, `retention`, `properties`, as in [`timelake create`](/docs/cli)).
+`name`, `outputs.table.name` and `warehouse` are required. Unknown keys are errors, and so is a key given twice. `${NAME}` in a value is replaced by that environment variable, `${NAME:-text}` by `text` if it isn’t set, and `$$` by a single `$`. The table has to exist unless `outputs.table.create` says how to create it (`schema`, `time_column`, `series_key`, `chunk`, `retention`, `properties`, as in [`timelake create`](/docs/cli)).
 
 The file is checked when the pipeline opens: columns that don’t exist, a processor that can’t run, or rows that wouldn’t fit the table are errors then.

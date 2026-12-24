@@ -1,3 +1,4 @@
+use std::any::Any;
 use std::time::Duration;
 
 use thiserror::Error as ThisError;
@@ -9,7 +10,8 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 #[derive(Debug, ThisError)]
 #[non_exhaustive]
 pub enum Error {
-    /// A configuration that can't work; the message names the key.
+    /// A configuration with an unknown or missing key or a value of the wrong type, or one that
+    /// can't work; the message names the key.
     #[error("{0}")]
     Config(String),
     /// The configuration file can't be read.
@@ -21,12 +23,9 @@ pub enum Error {
         #[source]
         source: std::io::Error,
     },
-    /// The configuration isn't YAML.
+    /// The configuration isn't YAML, or has a key twice.
     #[error("the configuration isn't valid YAML")]
     Yaml(#[from] yaml_serde::Error),
-    /// The configuration is YAML with an unknown key, a missing one, or a value of the wrong type.
-    #[error("the configuration has an unknown, missing or mistyped key")]
-    Shape(#[from] serde_json::Error),
     /// From the engine: the lake or a table can't be opened or created.
     #[error(transparent)]
     Engine(#[from] timelake::Error),
@@ -39,12 +38,22 @@ pub enum Error {
         /// How long closing waited.
         waited: Duration,
     },
+    /// The pipeline stopped by itself, since it couldn't go on: the table was dropped, or rows no
+    /// longer fit its schema. Batches that weren't acknowledged are not committed.
+    #[error("the pipeline stopped: {0}")]
+    Stopped(String),
 }
 
 impl Error {
     pub(crate) fn config(message: impl Into<String>) -> Self {
         Self::Config(message.into())
     }
+}
+
+/// What a panic said.
+pub(crate) fn panic_message(panic: &(dyn Any + Send)) -> &str {
+    let text = panic.downcast_ref::<&str>().copied();
+    text.or_else(|| panic.downcast_ref::<String>().map(String::as_str)).unwrap_or("no message")
 }
 
 /// Why a batch wasn't accepted. Nothing of it was kept, so sending it again is always safe.
@@ -60,14 +69,20 @@ pub enum PushError {
         held_batches: usize,
     },
     /// The batch alone is over the limit, so sending it again won't help: split it.
-    #[error("the batch has {bytes} bytes, and the pipeline holds at most {limit}")]
+    #[error("the batch has {bytes} bytes, and a batch has at most {limit}")]
     TooLarge {
         /// The batch's size.
         bytes: usize,
-        /// `limits.max_held_bytes`.
+        /// `limits.max_held_bytes`, and at most 1 GiB.
         limit: usize,
     },
-    /// The pipeline is closed or closing.
+    /// The batch's id is empty or longer than 256 bytes.
+    #[error("a batch id has 1 to 256 bytes, and this one has {bytes}")]
+    BadId {
+        /// The id's length.
+        bytes: usize,
+    },
+    /// The pipeline is closed or closing, or stopped by itself: [`crate::Pipeline::close`] says why.
     #[error("the pipeline is closed")]
     Closed,
 }

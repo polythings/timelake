@@ -2,11 +2,14 @@
 //! knows how the engine recognises a batch it has already committed.
 
 use std::fmt;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
 use timelake::arrow::array::RecordBatch;
 use timelake::{AppendOptions, Table};
+
+use crate::config::WhenReplaced;
+use crate::target::Target;
 
 /// The rows of one client batch, or of all the batches without an id in a flush.
 #[derive(Clone, Debug)]
@@ -27,6 +30,21 @@ pub(crate) enum Appended {
     SomeKnown(Vec<String>),
 }
 
+/// Why an append failed.
+#[derive(Debug)]
+pub(crate) enum AppendError {
+    /// It may work the next time.
+    Retry(timelake::Error),
+    /// It never will, and this is why.
+    Never(String),
+}
+
+impl From<timelake::Error> for AppendError {
+    fn from(e: timelake::Error) -> Self {
+        Self::Retry(e)
+    }
+}
+
 /// A table that remembers the ids of the parts it holds.
 #[async_trait]
 pub(crate) trait Destination: fmt::Debug + Send + Sync {
@@ -34,7 +52,10 @@ pub(crate) trait Destination: fmt::Debug + Send + Sync {
     fn parts_per_append(&self) -> usize;
 
     /// Appends `parts` in one commit, unless some are in the table already.
-    async fn append(&self, parts: &[Part]) -> timelake::Result<Appended>;
+    async fn append(&self, parts: &[Part]) -> Result<Appended, AppendError>;
+
+    /// The table as the last append left it, if this is one.
+    fn table(&self) -> Option<Table>;
 }
 
 /// A Timelake table. The engine records one batch id per commit and looks for it in the
@@ -44,11 +65,44 @@ pub(crate) trait Destination: fmt::Debug + Send + Sync {
 pub(crate) struct LakeTable {
     /// The newest version this process knows, to commit on top of.
     table: Mutex<Table>,
+    when_replaced: WhenReplaced,
 }
 
 impl LakeTable {
-    pub(crate) fn new(table: Table) -> Self {
-        Self { table: Mutex::new(table) }
+    pub(crate) fn new(table: Table, when_replaced: WhenReplaced) -> Self {
+        Self { table: Mutex::new(table), when_replaced }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Table> {
+        self.table.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// What an append of `parts` that failed with `error` means. The engine doesn't say whether the
+    /// table was changed meanwhile, so this looks.
+    async fn judge(&self, error: timelake::Error, parts: &[Part]) -> AppendError {
+        let known = self.lock().clone();
+        let name = known.name();
+        let found = match known.refresh().await {
+            Ok(found) => found,
+            Err(timelake::Error::NotFound(_)) => return AppendError::Never(format!("{name} was dropped")),
+            // The store may be down, which `error` says too.
+            Err(_) => return AppendError::Retry(error),
+        };
+        if found.metadata().uuid() != known.metadata().uuid() {
+            match self.when_replaced {
+                WhenReplaced::Stop => return AppendError::Never(format!("{name} was dropped and created again")),
+                WhenReplaced::Continue => tracing::warn!(table = %name, "going on with the table created again"),
+            }
+        }
+        let target = Target::new(&found);
+        *self.lock() = found;
+        // The time they arrived doesn't matter for whether they fit.
+        match parts.iter().flat_map(|p| &p.rows).try_for_each(|rows| target.fit(rows, 0).map(drop)) {
+            Ok(()) => AppendError::Retry(error),
+            Err(why) => {
+                AppendError::Never(format!("the schema of {name} changed, and buffered rows don't fit it: {why}"))
+            }
+        }
     }
 }
 
@@ -58,19 +112,63 @@ impl Destination for LakeTable {
         1
     }
 
-    async fn append(&self, parts: &[Part]) -> timelake::Result<Appended> {
+    async fn append(&self, parts: &[Part]) -> Result<Appended, AppendError> {
         let [part] = parts else {
-            return Err(timelake::Error::Invalid(format!("{} batch ids in one append", parts.len())));
+            return Err(AppendError::Never(format!("{} batch ids in one append", parts.len())));
         };
-        let table = self.table.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let table = self.lock().clone();
         let options = AppendOptions { batch_id: Some(part.id.clone()), ..AppendOptions::default() };
-        let (table, result) = table.append(&part.rows, options).await?;
+        let (table, result) = match table.append(&part.rows, options).await {
+            Ok(done) => done,
+            Err(e) => return Err(self.judge(e, parts).await),
+        };
         if let Some(Err(e)) = &result.maintenance {
             // The rows are committed; the next append's maintenance picks up what this one left.
             tracing::warn!(table = %table.name(), error = %e, "maintenance after an append failed");
         }
         let version = table.version();
-        *self.table.lock().unwrap_or_else(PoisonError::into_inner) = table;
+        *self.lock() = table;
         Ok(if result.commit.duplicate { Appended::AllKnown(version) } else { Appended::Written(version) })
+    }
+
+    fn table(&self) -> Option<Table> {
+        Some(self.lock().clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use tempfile::TempDir;
+    use timelake::{Lake, TableOptions};
+
+    use super::*;
+
+    /// A failure that isn't about the table is tried again. The rows of a dropped table have
+    /// nowhere to go, and one created again under its name may be for something else.
+    #[tokio::test]
+    async fn an_append_to_a_dropped_table_is_not_tried_again() {
+        let when = [
+            (WhenReplaced::Stop, "never: iot.r was dropped and created again"),
+            (WhenReplaced::Continue, "retry: commit conflict: lost"),
+        ];
+        for (when, replaced) in when {
+            let dir = TempDir::new().unwrap();
+            let lake = Lake::open(&dir.path().display().to_string(), HashMap::new()).unwrap();
+            let schema = timelake::parse_schema("device:string, value:double").unwrap();
+            let table = lake.create_table("iot.r", &schema, TableOptions::default()).await.unwrap();
+            let table = LakeTable::new(table, when);
+            let parts = [Part { id: "one".into(), rows: vec![RecordBatch::new_empty(schema.clone())] }];
+            let judge = async || match table.judge(timelake::Error::Conflict("lost".into()), &parts).await {
+                AppendError::Retry(e) => format!("retry: {e}"),
+                AppendError::Never(why) => format!("never: {why}"),
+            };
+            assert_eq!(judge().await, "retry: commit conflict: lost");
+            lake.drop_table("iot.r").await.unwrap();
+            assert_eq!(judge().await, "never: iot.r was dropped");
+            lake.create_table("iot.r", &schema, TableOptions::default()).await.unwrap();
+            assert_eq!(judge().await, replaced);
+        }
     }
 }

@@ -3,6 +3,8 @@
 use bytes::Bytes;
 use timelake::arrow::array::RecordBatch;
 
+use crate::memory::used;
+
 /// Records as they arrived.
 #[derive(Clone, Debug)]
 #[non_exhaustive]
@@ -18,18 +20,14 @@ pub enum Payload {
 }
 
 impl Payload {
-    /// Bytes the payload holds in memory.
+    /// Bytes the records take: the body, or what the rows of Arrow batches use of the memory they
+    /// are in.
     pub fn size(&self) -> usize {
         match self {
             Self::Json(b) | Self::Ndjson(b) | Self::ArrowIpc(b) => b.len(),
-            Self::Arrow(batches) => memory_size(batches),
+            Self::Arrow(batches) => used(batches),
         }
     }
-}
-
-/// Bytes `batches` hold in memory.
-pub(crate) fn memory_size(batches: &[RecordBatch]) -> usize {
-    batches.iter().map(RecordBatch::get_array_memory_size).sum()
 }
 
 /// Records sent together: they are committed and acknowledged together.
@@ -46,8 +44,10 @@ impl Batch {
         Self { payload, id: None }
     }
 
-    /// Names the batch, so that sending it again writes nothing if it was committed. The same id
-    /// must always mean the same records.
+    /// Names the batch, so that sending it again writes nothing if it was committed. An id has 1 to
+    /// 256 bytes, and is the input's own: another input can use the same one for another batch.
+    /// Whatever is in the batch, only its id is compared, so the same one must always mean the same
+    /// records.
     #[must_use]
     pub fn with_id(mut self, id: impl Into<String>) -> Self {
         self.id = Some(id.into());

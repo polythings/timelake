@@ -205,6 +205,21 @@ pub struct TableConfig {
     /// How to create the table if it doesn't exist. Without it, a missing table is an error.
     #[serde(default)]
     pub create: Option<CreateConfig>,
+    /// What to do when the table was dropped and created again under its name.
+    #[serde(default)]
+    pub when_replaced: WhenReplaced,
+}
+
+/// What a pipeline does when its table was dropped and created again while it runs.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WhenReplaced {
+    /// It stops and acknowledges nothing more: the new table can be meant for other data.
+    #[default]
+    Stop,
+    /// It goes on with the new table, if the rows it holds fit. The new table doesn't know the ids
+    /// of earlier batches, so one that is sent again is written again.
+    Continue,
 }
 
 /// A table's definition, as `timelake create` takes it.
@@ -263,7 +278,7 @@ pub struct BufferConfig {
     /// Bytes of buffered rows in memory (default 128 MiB).
     #[serde(deserialize_with = "bytes")]
     pub max_bytes: usize,
-    /// Buffered rows (default 1,000,000).
+    /// Buffered rows and rejected records (default 1,000,000).
     pub max_rows: usize,
     /// Commit each batch that has an id by itself, and record the id, so that the batch sent again
     /// isn't written again (the default). With `false` a flush is one commit and ids aren't
@@ -278,22 +293,39 @@ impl Default for BufferConfig {
     }
 }
 
-/// How much the pipeline may hold, from accepting a batch to its commit. Over either limit it
-/// refuses new batches at once ([`crate::PushError::Full`]).
+/// How much the pipeline may hold, and how much work one batch may be.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct LimitsConfig {
-    /// Bytes held: a batch as received until it is decoded, its rows in memory after (default
-    /// 256 MiB).
+    /// Bytes held from accepting a batch to its commit: the batch as received until it is decoded,
+    /// its rows and rejected records in memory after (default 256 MiB). Over it, new batches are
+    /// refused at once ([`crate::PushError::Full`]).
+    ///
+    /// No batch may take more than this by itself, or more than 1 GiB: a larger one is refused
+    /// ([`crate::PushError::TooLarge`]), and one that turns out to be larger once it is decoded is
+    /// a dead letter as a whole.
     #[serde(deserialize_with = "bytes")]
     pub max_held_bytes: usize,
-    /// Batches held (default 10,000).
+    /// Batches held (default 10,000). Over it, new batches are refused at once.
     pub max_held_batches: usize,
+    /// How many records of one batch are looked for that a processor or a conversion of Arrow rows
+    /// fails on (default 1,000). They are found by trying halves of the batch, which costs about
+    /// `2k·log₂(n/k)` runs of the processors for `k` bad records among `n`. In a batch with more,
+    /// the parts that still fail are one dead letter each, which may have good records among them.
+    pub max_bad_records: usize,
 }
 
 impl Default for LimitsConfig {
     fn default() -> Self {
-        Self { max_held_bytes: 256 * MIB, max_held_batches: 10_000 }
+        Self { max_held_bytes: 256 * MIB, max_held_batches: 10_000, max_bad_records: 1_000 }
+    }
+}
+
+impl LimitsConfig {
+    /// Bytes one batch may take, as received and once it is decoded. An Arrow array of text holds
+    /// 2 GiB, and a dead letter may be a whole batch in base64.
+    pub(crate) fn max_batch_bytes(&self) -> usize {
+        self.max_held_bytes.min(1 << 30)
     }
 }
 
@@ -314,7 +346,9 @@ impl Config {
 
     /// Parses a configuration with the variables `lookup` knows.
     pub fn from_yaml_with(text: &str, lookup: impl Fn(&str) -> Option<String>) -> Result<Self> {
-        let mut value: Value = yaml_serde::from_str(text)?;
+        // YAML's own value first: it refuses a key given twice, and JSON's keeps the last one.
+        let value: yaml_serde::Value = yaml_serde::from_str(text)?;
+        let mut value = serde_json::to_value(value).map_err(|e| Error::config(e.to_string()))?;
         expand(&mut value, &lookup)?;
         let config: Self = parse(value)?;
         config.validate()?;
@@ -373,7 +407,22 @@ impl Config {
 }
 
 fn parse<T: DeserializeOwned>(value: Value) -> Result<T> {
-    Ok(serde_json::from_value(value)?)
+    serde_path_to_error::deserialize(value).map_err(|e| {
+        let why = without_value(&e.inner().to_string());
+        Error::config(match e.path().to_string().as_str() {
+            "." => why,
+            key => format!("{key}: {why}"),
+        })
+    })
+}
+
+/// Serde's message without the value it found: one in the wrong place may be a secret.
+fn without_value(message: &str) -> String {
+    let quotes_value = ["invalid type: ", "invalid value: ", "invalid length ", "unknown variant "];
+    match message.rsplit_once(", expected ") {
+        Some((_, expected)) if quotes_value.iter().any(|q| message.starts_with(q)) => format!("expected {expected}"),
+        _ => message.into(),
+    }
 }
 
 /// Replaces the variables in every string of `value` (not in keys).
@@ -538,6 +587,38 @@ limits: {max_held_bytes: 134217728}
         assert!(fails(&with("limits: {max_held_bytes: 1MiB}")).contains("limits.max_held_bytes"));
         assert!(fails("name: a b\noutputs: {table: {name: iot.r}}").contains("a b"));
         assert!(fails("name: p\noutputs: {table: {name: iot.r}, dead_letter: {table: iot.r}}").contains("dead_letter"));
+    }
+
+    /// The first of two values would be left out without a word.
+    #[test]
+    fn a_key_can_be_given_once() {
+        let twice = "name: p\noutputs: {table: {name: iot.r}}\nbuffer: {max_rows: 5}\nbuffer: {max_age: 1s}";
+        for text in
+            [twice, "name: p\noutputs: {table: {name: iot.r}}\nlimits: {max_held_batches: 5, max_held_batches: 6}"]
+        {
+            let error = Config::from_yaml_with(text, vars).map(drop).expect_err(text);
+            assert!(format!("{error:?}").contains("duplicate"), "{error:?}");
+        }
+    }
+
+    /// A value in the wrong place may be a secret, and errors end up in logs.
+    #[test]
+    fn errors_do_not_repeat_values() {
+        for more in [
+            "storage: {aws_secret_access_key: 12345678}",
+            "storage: s3cr3t",
+            "limits: {max_held_batches: s3cr3t}",
+            "inputs: [{type: push, name: a, decode: {unknown_fields: s3cr3t}}]",
+            "inputs: [{type: s3cr3t, name: a}]",
+        ] {
+            let text = format!("name: p\noutputs: {{table: {{name: iot.r}}}}\n{more}");
+            let error = Config::from_yaml_with(&text, vars).unwrap_err();
+            let source = std::error::Error::source(&error).map(ToString::to_string);
+            let message = format!("{error} {source:?} {error:?}");
+            assert!(!message.contains("s3cr3t") && !message.contains("12345678"), "{message}");
+            let key = more.split(':').next().unwrap();
+            assert!(message.contains(key), "{message}");
+        }
     }
 
     #[test]

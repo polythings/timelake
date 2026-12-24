@@ -4,11 +4,13 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use timelake::arrow::array::{Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray};
-use timelake::arrow::datatypes::Schema;
-use timelake::{AppendOptions, Error, Lake, Table, TableName, TableOptions};
+use timelake::arrow::array::{Int64Array, RecordBatch, StringArray, StringBuilder, TimestampMicrosecondArray};
+use timelake::arrow::error::ArrowError;
+use timelake::{AppendOptions, Lake, Table, TableName, TableOptions};
 
 use crate::decode::Rejected;
+use crate::destination::AppendError;
+use crate::error::{Error, Result};
 
 /// The table's columns. `encoding` says how `payload` holds the record: `text`, or `base64` for
 /// bytes that aren't UTF-8.
@@ -44,33 +46,35 @@ impl DeadLetters {
 
     /// Errs if the table exists and wouldn't keep every record: nobody looks at it before something
     /// has gone wrong.
-    pub(crate) async fn check(&self) -> timelake::Result<()> {
+    pub(crate) async fn check(&self) -> Result<()> {
         match self.lake.table(&self.name).await {
-            Err(Error::NotFound(_)) => Ok(()),
-            found => fits(&found?),
+            Err(timelake::Error::NotFound(_)) => Ok(()),
+            found => fits(&found?).map_err(Error::Config),
         }
     }
 
     /// Appends `letters` as one commit; the same `id` again writes nothing.
-    pub(crate) async fn write(&self, id: &str, letters: &[Letter]) -> timelake::Result<()> {
-        let known = self.table.lock().unwrap_or_else(PoisonError::into_inner).clone();
+    pub(crate) async fn write(&self, id: &str, letters: &[Letter]) -> Result<(), AppendError> {
+        // Put back once it has worked. After a failure the table is looked up again: it may have
+        // been changed or dropped.
+        let known = self.table.lock().unwrap_or_else(PoisonError::into_inner).take();
         let table = match known {
             Some(table) => table,
             None => self.open().await?,
         };
-        let rows = self.rows(&table, letters)?;
+        let rows = self.rows(letters).map_err(timelake::Error::from)?;
         let options = AppendOptions { batch_id: Some(id.into()), ..AppendOptions::default() };
         let (table, _) = table.append(&[rows], options).await?;
         *self.table.lock().unwrap_or_else(PoisonError::into_inner) = Some(table);
         Ok(())
     }
 
-    async fn open(&self) -> timelake::Result<Table> {
+    async fn open(&self) -> Result<Table, AppendError> {
         let table = match self.lake.table(&self.name).await {
-            Err(Error::NotFound(_)) => self.create().await?,
+            Err(timelake::Error::NotFound(_)) => self.create().await?,
             found => found?,
         };
-        fits(&table)?;
+        fits(&table).map_err(AppendError::Never)?;
         Ok(table)
     }
 
@@ -85,25 +89,29 @@ impl DeadLetters {
         };
         match self.lake.create_table(&self.name, timelake::parse_schema(SCHEMA)?.as_ref(), options).await {
             // Another instance of the pipeline created it first.
-            Err(Error::AlreadyExists(_)) => self.lake.table(&self.name).await,
+            Err(timelake::Error::AlreadyExists(_)) => self.lake.table(&self.name).await,
             created => created,
         }
     }
 
-    fn rows(&self, table: &Table, letters: &[Letter]) -> timelake::Result<RecordBatch> {
+    /// The table's rows, without the insertion time that the engine adds where it has one.
+    fn rows(&self, letters: &[Letter]) -> Result<RecordBatch, ArrowError> {
         let long = |n: usize| i64::try_from(n).unwrap_or(i64::MAX);
         let text = |f: fn(&Letter) -> Option<&str>| StringArray::from_iter(letters.iter().map(f));
-        let (payloads, encodings): (Vec<String>, Vec<&str>) = letters
-            .iter()
-            .map(|l| match std::str::from_utf8(&l.rejected.payload) {
-                Ok(s) => (s.to_string(), "text"),
-                Err(_) => (BASE64.encode(&l.rejected.payload), "base64"),
-            })
-            .unzip();
+        let bytes = letters.iter().map(|l| l.rejected.payload.len()).sum();
+        let (mut payloads, mut encodings) = (StringBuilder::with_capacity(letters.len(), bytes), vec![]);
+        for letter in letters {
+            if let Ok(text) = std::str::from_utf8(&letter.rejected.payload) {
+                payloads.append_value(text);
+                encodings.push("text");
+            } else {
+                payloads.append_value(BASE64.encode(&letter.rejected.payload));
+                encodings.push("base64");
+            }
+        }
         let times = TimestampMicrosecondArray::from_iter_values(letters.iter().map(|l| l.received_at));
         // The columns of `SCHEMA`, in its order.
-        let schema: Arc<Schema> = table.schema();
-        let batch = RecordBatch::try_from_iter_with_nullable([
+        RecordBatch::try_from_iter_with_nullable([
             ("received_at", Arc::new(times.with_timezone("UTC")) as _, false),
             ("pipeline", Arc::new(StringArray::from_iter_values(letters.iter().map(|_| &self.pipeline))) as _, true),
             ("input", Arc::new(text(|l| Some(&l.input))) as _, true),
@@ -115,22 +123,39 @@ impl DeadLetters {
                 true,
             ),
             ("reason", Arc::new(text(|l| Some(&l.rejected.reason))) as _, true),
-            ("payload", Arc::new(StringArray::from(payloads)) as _, true),
+            ("payload", Arc::new(payloads.finish()) as _, true),
             ("encoding", Arc::new(StringArray::from(encodings)) as _, true),
-        ])?;
-        Ok(timelake::align_batch(&batch, &schema)?)
+        ])
     }
 }
 
+/// `letters` in parts of about `most` bytes, none of them split: a column of text holds 2 GiB.
+pub(crate) fn parts(letters: Vec<Letter>, most: usize) -> Vec<Vec<Letter>> {
+    let (mut parts, mut bytes): (Vec<Vec<Letter>>, _) = (vec![], 0);
+    for letter in letters {
+        // Base64 makes four bytes of three.
+        let more = letter.rejected.payload.len() / 3 * 4;
+        match parts.last_mut() {
+            Some(part) if bytes + more <= most => part.push(letter),
+            _ => {
+                parts.push(vec![letter]);
+                bytes = 0;
+            }
+        }
+        bytes += more;
+    }
+    parts
+}
+
 /// Errs if `table` wouldn't keep every record with its reason.
-fn fits(table: &Table) -> timelake::Result<()> {
-    let refuse = |why: String| Err(Error::Invalid(format!("outputs.dead_letter.table: {} {why}", table.name())));
+fn fits(table: &Table) -> Result<(), String> {
+    let refuse = |why: String| Err(format!("outputs.dead_letter.table: {} {why}", table.name()));
     if table.contract().dedup {
         return refuse(
             "has dedup on, so it would keep one of the records rejected together; name another table".into(),
         );
     }
-    let (needed, schema) = (timelake::parse_schema(SCHEMA)?, table.schema());
+    let (needed, schema) = (timelake::parse_schema(SCHEMA).map_err(|e| e.to_string())?, table.schema());
     for column in needed.fields() {
         if !schema.field_with_name(column.name()).is_ok_and(|f| f.data_type() == column.data_type()) {
             return refuse(format!("has no column {:?} of type {}", column.name(), column.data_type()));
@@ -139,10 +164,36 @@ fn fits(table: &Table) -> timelake::Result<()> {
     if let Some(name) = NULLS.iter().find(|name| schema.field_with_name(name).is_ok_and(|f| !f.is_nullable())) {
         return refuse(format!("needs a value for its column {name:?}, which not every dead letter has"));
     }
-    match schema.fields().iter().find(|f| !f.is_nullable() && needed.field_with_name(f.name()).is_err()) {
+    let known = |name: &String| {
+        needed.field_with_name(name).is_ok() || Some(name) == table.contract().ingest_time_column.as_ref()
+    };
+    match schema.fields().iter().find(|f| !f.is_nullable() && !known(f.name())) {
         Some(extra) => {
             refuse(format!("needs a value for its column {:?}, which dead letters don't have", extra.name()))
         }
         None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// No part has more text than a column holds, and none is lost.
+    #[test]
+    fn letters_are_written_in_parts() {
+        let letter = |bytes: usize| Letter {
+            received_at: 0,
+            input: "a".into(),
+            batch_id: None,
+            rejected: Rejected::new(Some(bytes), 1, "", vec![b'x'; bytes].into()),
+        };
+        let sizes = |letters: &[usize]| {
+            let parts = parts(letters.iter().map(|n| letter(*n)).collect(), 100);
+            parts.iter().map(|p| p.iter().map(|l| l.rejected.payload.len()).collect()).collect::<Vec<Vec<_>>>()
+        };
+        assert_eq!(sizes(&[30, 30, 30, 3]), [vec![30, 30], vec![30, 3]]);
+        assert_eq!(sizes(&[3, 300, 3]), [vec![3], vec![300], vec![3]]);
+        assert_eq!(sizes(&[]), Vec::<Vec<usize>>::new());
     }
 }
