@@ -11,7 +11,7 @@ use parquet::file::properties::WriterProperties;
 use timelake_format::file::{FileStats, FileWriter};
 use timelake_format::layout::{data_file_uri, partition_dir};
 
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::storage::{DeferredWriter, Uploads};
 use crate::table::Table;
 

@@ -27,7 +27,6 @@ use crate::testing::{
     FaultyStore, Op, T0, append_mistagged, append_rewritten, change_fields, change_metadata, faulty_lake,
     no_maintenance, opts, reopen,
 };
-use crate::write::file_partition;
 use crate::{Lake, MaintainOptions, Session, Table, UpgradeOptions, property};
 
 const DAY: i64 = 86_400_000_000;
