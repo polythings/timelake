@@ -493,6 +493,40 @@ mod tests {
         (commits, optional as u64)
     }
 
+    /// A process that is slow can write the head of a table that was dropped over that of the one created again under its
+    /// name. The next commit takes no footers from it, and replaces it.
+    #[tokio::test]
+    async fn a_dropped_tables_head_has_nothing_for_the_new_one() {
+        const DAY: i64 = 86_400_000_000;
+        let (lake, store) = faulty_lake();
+        let with_days = async |days| {
+            let mut table = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+            for day in 0..days {
+                table = table.append(&[batch(&[(T0 + day * DAY, 1, 1.0)])], no_maintenance()).await.unwrap().0;
+            }
+            crate::flush().await;
+            (head_uri(table.location()), lake.storage().read(&head_uri(table.location())).await.unwrap())
+        };
+        let decode = |bytes: &[u8]| Contents::decode(bytes, |codec| lake.head_codecs().get(codec)).unwrap();
+        let (_, dropped) = with_days(2).await;
+        lake.drop_table("iot.r").await.unwrap();
+        let (uri, _) = with_days(4).await;
+        lake.storage().write(&uri, dropped.clone()).await.unwrap();
+
+        let table = reopen_caching_metadata(&store, 0).table("iot.r").await.unwrap();
+        let (table, _) = table.append(&[batch(&[(T0 + 4 * DAY, 1, 1.0)])], no_maintenance()).await.unwrap();
+        crate::flush().await;
+        let head = decode(&lake.storage().read(&uri).await.unwrap());
+        assert_eq!((head.version, head.files.len(), head.footers.len()), (table.version(), 5, 5));
+        let old = decode(&dropped).footers;
+        for (path, footer) in &head.footers {
+            assert!(old.iter().all(|(dropped, _)| dropped != path), "{path}");
+            let size = head.files.iter().find(|e| e.file.path == *path).unwrap().file.file_size;
+            let read = footer::encoded(&reopen_caching_metadata(&store, 0), path, size).await.unwrap();
+            assert_eq!(*footer, read, "{path}");
+        }
+    }
+
     /// The last-value index and footers are inline only while they fit the table's budget.
     #[tokio::test]
     async fn optional_sections_fit_the_budget() {

@@ -364,6 +364,9 @@ pub(crate) mod tests {
                 wrong.push(format!("{name}: {counted:?}"));
             }
         }
-        assert!(wrong.is_empty(), "{wrong:#?}");
+        assert!(
+            wrong.is_empty(),
+            "expected 1 GET and 1 LIST; does object_store still connect a store's own client last? {wrong:#?}"
+        );
     }
 }
