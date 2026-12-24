@@ -63,6 +63,18 @@ can't tell, and if the settings of the key named other columns until `alter` set
 ([spec 4](0004-table-contract.md), #342). Not yet: the default value of an added column for older rows, which are null
 instead (#291).
 
+**Fields inside columns:** DataFusion casts a file's column to the table's type and finds the fields of a struct by
+name, also in a list. But a map, and a list of another kind (large, or of a fixed size), it leaves to Arrow, which goes
+by position if the file lacks one of the table's fields. So `query/nested.rs` takes over the columns that would be cast
+like that, with the cast that the browser reader and compaction use (`timelake_format::nested`). It casts a single field
+only after reading it, since the scan filters rows while decoding only by conditions on `column['field']` itself, and
+leaves out any other that it has taken over. All other columns stay with DataFusion, and a table without structs gets no
+adapter.
+
+**Entries of maps inside structs:** `s['m']['k']` reaches the scan as two accesses, to `s['m']` and to its entry
+(`query/map_entries.rs`). DataFusion makes one of them, for which the scan looks for a column of the file with the path
+`s.m.k`, and reads nothing (#377).
+
 **Two zeros in the key:** files and merges are in the order of a float's bits, `-0.0` before `0.0`, while DataFusion's
 groups and filters take the two for equal. So a scan and the dedup merge declare their order only up to the first float
 column of the key: after it, time would start again inside a group, and an aggregation over sorted input would return
@@ -136,4 +148,5 @@ Structs, also in lists and maps, get the fields the table has now, a missing one
 - 2026-12-23: scan counters (#17); bounds of float columns with NaN are unknown (#284).
 - 2026-12-23: limits on a query's memory, time and time buckets (#14's reader half, #59).
 - 2026-12-24: scans declare their order only up to the first float column (#302); columns are found by field id, by
-  queries (#291) and by the browser reader (#287), which also reads nested columns whole (#303).
+  queries (#291) and by the browser reader (#287), which also reads nested columns whole (#303); fields inside maps and
+  lists of any kind are cast by name (#371).

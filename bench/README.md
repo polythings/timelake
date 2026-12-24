@@ -266,13 +266,28 @@ each form of the table head, and several orders of who does what, such as "appen
 after which a head carries what the query has cached. The answers must be those worked out from the rows: all rows,
 counts, filters, statistics per day, the newest rows, and the latest row of each series. A rollup must give the answers
 of the same query of the table itself, by this version. The TypeScript clients of both versions read the tables too.
+After each write, PyIceberg reads the files, so a row that a version loses or changes shows at that step, and the next
+steps go on from what is in the files.
+
+Two groups of tables have orders of their own:
+
+- **Tables that another program changes** (`changed…`): it renames a column, swaps the names of two, drops a column and
+  adds one with its name, does that with a field inside a list and a map, appends, deletes, or overwrites rows with
+  PyIceberg, sets another series key and sets it back, or leaves the number of rows out of a snapshot. Every answer must
+  be right for the table as it is then, whichever version wrote it and whether a process had it open before. In one of
+  the orders, the last release refreshes a rollup after the change, and this version drops it and creates it again.
+- **Rollups that keep what the table drops** (`kept…`): partitions pass a retention, the retention is made longer,
+  shorter, or removed, readings for dropped days arrive late, and both versions do maintenance in turn. The rollup must
+  keep the buckets of dropped days, and the table must not count them.
 
 The last release is the newest one with a lake in `fixtures/upgrade` that is on PyPI, so nobody has to name it:
 `scripts/release.py` adds the lake. Its Python package and TypeScript client are downloaded once, into
 `bench/data/releases`; the clients need Bun. A computer whose uv leaves out new packages (`exclude-newer`) can't install
 a release in its first days: `--release` takes the one before. What is known to go wrong is in `KNOWN`
-(`timebench/compat.py`), each with its issue, and doesn't fail the command. A change that fixes one of them gives its
-entry the last release that has the bug, and a full run fails while an entry about this version no longer shows.
+(`timebench/compat.py`), each with its issue, and doesn't fail the command. A change that fixes one of them takes out
+its entry and the line in `SHOWN` (`tests/test_compat.py`). If the entry is about the last release as well, it stays,
+with `release=` that version, and the line in `SHOWN` then shows the problem with that release. A full run, and the one
+in CI, fails while an entry about this version no longer shows.
 
 ## Local S3 (RustFS + 20 ms per request)
 On macOS, run RustFS natively (the `rustfs-macos-aarch64` build from its GitHub releases): behind Docker Desktop's

@@ -32,7 +32,7 @@ use timelake_format::commit::{
     FileTotals, IndexAction, MAX_ATTEMPTS, ManifestEntry, ManifestPlan, VersionId, backoff_millis, manifest_plan,
     rewrite_manifests, snapshot_summary,
 };
-use timelake_format::layout::{head_uri, hint_uri, manifest_list_uri, manifest_uri, metadata_uri};
+use timelake_format::layout::{hint_uri, manifest_list_uri, manifest_uri, metadata_uri};
 
 use crate::TableName;
 use crate::cache::MetadataFile;
@@ -195,13 +195,14 @@ pub(crate) async fn rebase(base: &Table, newest: Option<VersionId>) -> Result<Ta
         None => lake.load(name).await?,
     };
     // Nothing newer, though `base` wasn't there: the head can be of a table that was dropped without a marker, and
-    // have the number of the newest version. Every load would take it again.
+    // have the number of the newest version. Every load would take it again, so it gets the head of the version that is
+    // there. If the next table was created just now and is further already, its own newer head stays.
     if table.id() == base.id()
         && let Ok(there) = lake.load_version(name, base.version()).await
         && !there.same_table(base)
     {
         lake.forget(name);
-        let _ = lake.storage().delete(&head_uri(base.location())).await;
+        let _ = Box::pin(head::write(&there)).await;
         table = there;
     }
     if !table.same_table(base) {
@@ -209,15 +210,6 @@ pub(crate) async fn rebase(base: &Table, newest: Option<VersionId>) -> Result<Ta
     }
     lake.remember(&table);
     Ok(table)
-}
-
-/// `table`, or the newest version if expiry deleted this one's metadata file: files of it may be
-/// gone too.
-pub(crate) async fn unless_gone(table: &Table) -> Result<Table> {
-    match look_ahead(table).await {
-        BaseFile::There(_) => Ok(table.clone()),
-        BaseFile::Gone => rebase(table, None).await,
-    }
 }
 
 /// Waits before attempt `attempt` (from 2), as [`backoff_millis`] says.

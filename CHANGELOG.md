@@ -13,6 +13,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - `timebench compat` lets this version and the last release append to, maintain, and read the same tables in turns: many
   kinds of tables, each form of the head, and several orders of who does what. The Python package and the TypeScript
   client of both versions have to give the answers worked out from the rows. CI runs a part, the release script all.
+  Among the tables are some that another program changes in between (columns renamed, swapped, or replaced, and rows
+  appended, deleted, or overwritten by PyIceberg) and rollups that keep what a retention drops. PyIceberg reads the
+  files after each write.
 - Benchmarks: results say which build of Timelake they measured, by the SHA-256 of the library and the command line, and
   by its commit if they ran on the machine of the weekly runs. Until a release, all builds have one version.
 - Benchmarks: `timebench reads` sends a stream of small reads (latest values, the last hour, now and then a long range)
@@ -125,7 +128,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
     table no longer has. `latest()` answered from it until the next reading of each series. The upgrade now adds the
     rows that came meanwhile, or reads the table again (#308).
   - The index wasn't sorted, so the next append could leave a series in it twice, and `latest()` gave an old reading
-    beside the new one. An index that an earlier version built stays like this for now (#361).
+    beside the new one. An index that an earlier version built is put right by the next append, whichever writer
+    makes it (#361).
   - With `read-dedup` or `dedup` off, a reading that was written twice could be in the index with its earlier value,
     which `latest()` gave until the next reading of that series. The index now has the later write (#308).
 - If the look for a newer version of a table failed, for example with expired credentials, every query of the table in
@@ -163,6 +167,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   from before the run. `timelake maintain` goes on with the other tables, and `timelake upgrade` no longer refreshes
   rollups. A listed name that is no rollup of the table any more is left alone. `DROP MATERIALIZED ROLLUP` now also
   drops a rollup from a newer release that this one can't refresh.
+- After a rollback of a raw table, queries could count the rows it took out, from a rollup that wasn't refreshed before
+  the snapshots in between expired, by default an hour later (#334). Rollbacks and expiry now record what was rolled
+  back (`timelake.rolled-back`), so such a rollup isn't used until its next refresh, which computes it again.
 - Settings changed by a process with an older version of the table were checked against that version, and maintenance
   went by its retention. Both now go by the newest version.
 - A lake that had loaded a table was never freed ([#341](https://github.com/polythings/timelake/issues/341)): its cache
@@ -209,6 +216,22 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   ([#342](https://github.com/polythings/timelake/issues/342)).
   The same goes for a table whose metadata has lost an old schema, whatever changed in it, since the names in it can't
   be checked any more. Some programs remove old schemas when they clean up.
+- **Queries gave a field inside a map, or a large list, the values of another field**
+  ([#371](https://github.com/polythings/timelake/issues/371)), also in 0.7.0. It happened where another program had
+  dropped a field there and added a new one: in older files, the new field had the dropped one's values, without an
+  error. The same in a file without field ids that has another field in the place of one of the table's. If a field was
+  only added or only dropped there, queries of the column stopped with an error for each older file. Fields inside a
+  column now go by their names at every depth, and one that a file lacks is null, also if it lacks them all, which was
+  an error everywhere. Otherwise structs were right, and lists that aren't large ones or of a fixed size. The stored
+  data is right: compaction leaves such files as they are.
+- **Conditions on what is inside a struct were left out**, so that queries returned rows that don't meet them, without
+  an error ([#377](https://github.com/polythings/timelake/issues/377)). It happened with `filter-pushdown` on, the
+  default for local files, in each file whose struct has other fields than the table's, such as those from before a field
+  was added. In 0.7.0 it concerned every condition on a field of the struct (`s['a'] >= 20`), and since DataFusion 55
+  those on an entry of a map in it (`s['m']['k'] >= 20`). Until you have this version, turn `filter-pushdown` off for
+  such tables.
+- **An entry of a map inside a struct** (`s['m']['k']`) couldn't be read in most queries, also in 0.7.0: they stopped
+  with "Column references column 's' at index …" (#377). `map_extract(s['m'], 'k')[1]` works there.
 - **Values in the wrong column after compaction**, if another program had swapped the names of two columns, or dropped a
   column and added another with its name ([#291](https://github.com/polythings/timelake/issues/291)). Compaction read
   files by column name, so it put older values into the column that has the name now, without an error, and after a
@@ -278,9 +301,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
     or reports it as written though it is lost.
   - A table dropped by 0.7.0, by another engine, or by deleting its files has no marker. A file that a process still
     writes for it can then hide the new table, or stop it from committing. The error names the file to delete. A late
-    head can make queries fail because of missing files, until the new table's next commit. And the snapshot expiry of
-    a process with 0.7.0 that has the old table open can delete all metadata files of the new one: stop such processes
-    before you create the table again.
+    head can make queries fail because of missing files, or readers that don't list the files read the old table, until
+    the new table's next commit (#397). And the snapshot expiry of a process with 0.7.0 that has the old table open can
+    delete all metadata files of the new one: stop such processes before you create the table again.
 - A metadata file above the newest version that can't be read is an error that names it.
 - `create_table` could say "already exists" of the table that it had just created, if the store client sent the write
   twice. It reads the file back now. If a table is there without its version hint, as after a create that crashed, it
@@ -537,6 +560,22 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - Benchmarks: a system missing a setting (such as `BENCH_TIMESCALEDB_DSN` or S3 Tables' `BENCH_TABLE_BUCKET_ARN`)
   fails its own ingest and the run goes on; it stopped the whole profile and left the run file without its end. A
   database server is stopped even when reading its version fails.
+- `maintain` on a table that others had written to since it was opened planned on the old version, and failed once other
+  maintenance had replaced the files. It now begins with the newest version. If another process replaces files during the
+  run, it goes on with what is left, and raises a conflict only after four tries. A byte limit is for all tries
+  together, and `bytes_rewritten` counts them all (#337).
+- Retention went by the time partitions of the files alone, and could drop readings that were still within it: 0.7.0 and
+  older chose the partition by the name of the time column, which another program can have given to another column. A
+  file with such readings now stays until they are past the retention too (#347).
+- Compaction could give a reading that was written twice its earlier value back, for good. In 0.7.0 and older this can
+  happen to tables without the insertion time (`ingest_time=False`), and to rows that another engine wrote, if one
+  commit put several files into a partition and compaction merged only some of them with older files. A commit's files
+  are now merged with older ones all together or not at all (#362). `timelake rollback` to a snapshot from before the
+  compaction brings the later values back, without what was appended since, while that snapshot exists (by default an
+  hour).
+- Compaction with a byte limit, as the TypeScript writer runs it after appends, could rewrite the same files each time
+  and get nowhere. That needed a partition with more than 24 files, one of which another program had written unsorted
+  (#359).
 
 ### Changed
 

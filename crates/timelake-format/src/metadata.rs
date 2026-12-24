@@ -14,6 +14,7 @@ pub use lakekit_iceberg::metadata::{Metadata, NewSnapshot};
 use serde_json::{Map, Value};
 
 use crate::error::{WriteError, WriteResult};
+use crate::history::{Commit, RolledBack};
 use crate::iceberg::PartitionField;
 use crate::keys::{ColumnHistory, PastColumn, PastSchema};
 use crate::{Chunk, Contract, IcebergType, summary};
@@ -85,6 +86,8 @@ pub trait TimelakeMetadata {
     fn with_property(&self, key: &str, value: &str) -> WriteResult<Metadata>;
     /// Which snapshot became the current one when (ms since the epoch), oldest first.
     fn snapshot_log(&self) -> Vec<(i64, i64)>;
+    /// The record `known` of what rollbacks took out of the history, with what this metadata shows.
+    fn rolled_back(&self, known: &RolledBack) -> RolledBack;
 }
 
 impl TimelakeMetadata for Metadata {
@@ -213,6 +216,16 @@ impl TimelakeMetadata for Metadata {
         let log = self.as_json().get("snapshot-log").and_then(Value::as_array);
         let entry = |e: &Value| Some((e.get("snapshot-id")?.as_i64()?, e.get("timestamp-ms")?.as_i64()?));
         log.map_or_default(|log| log.iter().filter_map(entry).collect())
+    }
+
+    fn rolled_back(&self, known: &RolledBack) -> RolledBack {
+        let commits: Vec<_> = self
+            .snapshots()
+            .into_iter()
+            .map(|s| Commit { id: s.snapshot_id, parent: s.parent_snapshot_id, sequence: s.sequence_number })
+            .collect();
+        let once_current: HashSet<i64> = self.snapshot_log().into_iter().map(|(id, _)| id).collect();
+        known.updated(&commits, self.current_snapshot_id(), &once_current, self.next_sequence_number() - 1)
     }
 }
 

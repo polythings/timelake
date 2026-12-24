@@ -3,15 +3,15 @@ number: 23
 title: Filter pushdown
 area: Reading
 status: done
-updated: 2026-10-17
-versions: [0.7.0]
+updated: 2026-12-24
+versions: [0.7.0, unreleased]
 related: [21, 22]
 issues: [75]
 ---
 
 # 23. Filter pushdown
 
-**Done** · updated 2026-10-17 · versions 0.7.0 · milestone: [Fast first queries on object storage](milestones/fast-first-queries.md)
+**Done** · updated 2026-12-24 · versions 0.7.0, unreleased · milestone: [Fast first queries on object storage](milestones/fast-first-queries.md)
 · related: [spec 21](0021-reader.md), [spec 22](0022-block-cache.md)
 
 ## Summary
@@ -25,6 +25,11 @@ for local files only.
 - **Setting `filter-pushdown`** (`auto`, `true`, `false`; table and session). `auto`, the default, turns it on for local
   files and off on object storage. Timelake's scans don't follow DataFusion's
   `datafusion.execution.parquet.pushdown_filters` (0.7.0, breaking).
+- **Entries of a map inside a struct** (#377): DataFusion makes one access of `s['m']['k']`, with the path `m`, `k`, and
+  the scan accepts a condition on it as one on a field of a struct. But no column of the file has that path. The query
+  failed, or, if the file's struct had to be cast, left the condition out. So `query/map_entries.rs` makes two accesses
+  of it before the physical plan, and a filter above the scan applies the condition. Fields of structs keep the
+  pushdown.
 - **Measured** (2026-10-17, [`bench/results/PERFORMANCE.md`](../bench/results/PERFORMANCE.md), P8): TSBS geomeans 4–5%
   faster on local disk, selective group-bys up to 40%; first queries 12–17% slower at 20 ms per request. The Phase 0
   baseline found the same direction in plain DataFusion: 1.2–1.6× slower on object storage (extra range requests),
@@ -38,3 +43,4 @@ for local files only.
 
 - 2026-10-17: built and measured (P8)
 - 2026-10-19: moved from SPEC.md into spec 20, then into this spec when the specs were regrouped one per feature.
+- 2026-12-24: conditions on entries of maps inside structs are applied after decoding (#377).
