@@ -41,9 +41,9 @@ pub(crate) enum Op {
     Put,
     /// Put-if-absent reports "already exists", as if another writer won the commit race.
     LoseCreate,
-    /// Put-if-absent writes the object, then reports "already exists": a retry after a first try
-    /// that landed but returned an error.
-    LandThenLose,
+    /// Put-if-absent reaches the store twice, as something on the way, such as a load balancer, sent it
+    /// again. The answer is that to the second request.
+    SendTwice,
     /// Put-if-absent writes the object, then fails: a timeout after the write landed.
     LandThenFail,
     /// Put-if-absent overwrites, as on a store that ignores `If-None-Match`.
@@ -340,7 +340,7 @@ fn check(faults: &Mutex<Vec<Fault>>, op: Op, path: &Path) -> object_store::Resul
     }
     let path = path.to_string();
     Err(match op {
-        Op::LoseCreate | Op::LandThenLose => object_store::Error::AlreadyExists { path, source: "injected".into() },
+        Op::LoseCreate => object_store::Error::AlreadyExists { path, source: "injected".into() },
         Op::RejectCreate => object_store::Error::Generic {
             store: "faulty",
             source: "Server returned non-2xx status code: 501 Not Implemented: <Code>NotImplemented</Code>".into(),
@@ -425,10 +425,12 @@ impl ObjectStore for FaultyStore {
         if opts.mode == PutMode::Create {
             self.check(Op::LoseCreate, location)?;
             self.check(Op::RejectCreate, location)?;
-            let landed = [Op::LandThenLose, Op::LandThenFail].map(|op| self.check(op, location));
-            if let Some(Err(e)) = landed.into_iter().find(Result::is_err) {
+            if let Err(e) = self.check(Op::LandThenFail, location) {
                 self.inner.put_opts(location, payload, opts).await?;
                 return Err(e);
+            }
+            if self.check(Op::SendTwice, location).is_err() {
+                self.inner.put_opts(location, payload.clone(), opts.clone()).await?;
             }
             if self.check(Op::IgnoreCreate, location).is_err() {
                 opts.mode = PutMode::Overwrite;
@@ -631,6 +633,11 @@ pub(crate) fn faulty_lake_multipart() -> (Lake, Arc<FaultyStore>) {
 /// Another lake on the same store, with cold caches: what a new process sees.
 pub(crate) fn reopen(store: &Arc<FaultyStore>) -> Lake {
     Lake::with_storage(Storage::from_store(store.clone(), "memory://test"), "memory://test/wh")
+}
+
+/// Like [`reopen`], across a network: a put of a version that has no clear answer is sent again.
+pub(crate) fn reopen_remote(store: &Arc<FaultyStore>) -> Lake {
+    Lake::with_storage(Storage::from_store(store.clone(), "memory://test").as_remote(), "memory://test/wh")
 }
 
 /// Like [`reopen`], with `timelake_metadata_cache_bytes=<bytes>`.

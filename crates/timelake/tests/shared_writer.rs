@@ -98,16 +98,19 @@ impl Meanwhile {
     }
 }
 
-/// The metadata PUT lands, then reports "already exists" (a retry after a try that landed).
+/// The metadata PUT lands, then reports "already exists": a store that sent it twice, which it must
+/// not do.
 const METADATA_LANDS_THEN_LOSES: usize = 1;
 /// The metadata PUT lands, then fails (a timeout).
 const METADATA_LANDS_THEN_FAILS: usize = 2;
-/// The metadata PUT fails without landing.
+/// Every metadata PUT fails without landing (until healed).
 const METADATA_FAILS: usize = 3;
 /// Every metadata PUT finds another writer's version there (until healed).
 const METADATA_ALWAYS_LOSES: usize = 4;
 /// The next metadata PUT finds another writer's version there.
 const METADATA_LOSES_ONCE: usize = 5;
+/// The next metadata PUT fails without landing.
+const METADATA_FAILS_ONCE: usize = 6;
 
 type StoreResult<T> = Result<T, StoreError>;
 
@@ -221,7 +224,12 @@ impl Store for &EngineHost {
         let fault =
             if uri.ends_with(".metadata.json") { self.faults.metadata_put.swap(0, Ordering::Relaxed) } else { 0 };
         match fault {
-            METADATA_FAILS => return Err(StoreError::Store(format!("injected failure writing {uri}"))),
+            METADATA_FAILS | METADATA_FAILS_ONCE => {
+                if fault == METADATA_FAILS {
+                    self.faults.metadata_put.store(fault, Ordering::Relaxed);
+                }
+                return Err(StoreError::Store(format!("injected failure writing {uri}")));
+            }
             METADATA_LOSES_ONCE => return Ok(false),
             METADATA_ALWAYS_LOSES => {
                 self.faults.metadata_put.store(fault, Ordering::Relaxed);
@@ -289,7 +297,10 @@ impl Clock for &EngineHost {
     }
 
     async fn sleep(&self, duration: std::time::Duration) {
-        tokio::time::sleep(duration).await;
+        // Then waiting is of no use.
+        if self.faults.metadata_put.load(Ordering::Relaxed) != METADATA_FAILS {
+            tokio::time::sleep(duration).await;
+        }
     }
 }
 
@@ -526,8 +537,8 @@ async fn a_failed_write_aborts_its_multipart_upload() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_shared_commit_whose_metadata_landed_is_the_commit() {
-    for fault in [METADATA_LANDS_THEN_LOSES, METADATA_LANDS_THEN_FAILS] {
+async fn a_shared_commit_whose_metadata_landed_or_was_sent_again_is_the_commit() {
+    for fault in [METADATA_LANDS_THEN_LOSES, METADATA_LANDS_THEN_FAILS, METADATA_FAILS_ONCE] {
         let (dir, lake) = temp_lake();
         let t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
         let host = EngineHost::new(&lake);
@@ -2412,6 +2423,29 @@ async fn shared_commit_onto_a_deleted_version_is_taken_back() {
     assert_eq!(values(dir.path()).await, expected((0..9).chain(100..130)));
 }
 
+/// The writer's version and the one after it are still there though they have expired: the deletes haven't
+/// arrived yet, or failed. The version that refuses the put is another writer's: a lost race.
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_idle_writer_whose_version_expiry_has_not_deleted_yet() {
+    let (dir, lake) = temp_lake();
+    let t = expiring_table(&lake, 1, 1).await;
+    let host = EngineHost::new(&lake);
+    let state = TableState::load(&&host, t.location()).await.unwrap();
+    append_values(t, 1..2).await;
+    let files = [2, 3].map(|v| dir.path().join(format!("iot/r/metadata/v{v}.metadata.json")));
+    let bytes = files.clone().map(|file| std::fs::read(file).unwrap());
+    thirty_more(dir.path().into()).await;
+    for (file, bytes) in files.iter().zip(bytes) {
+        assert!(!file.exists());
+        std::fs::write(file, bytes).unwrap();
+    }
+    for i in 2..4 {
+        let appended = shared_append(&host, &state, i).await.map(|t| t.version);
+        assert!(appended.as_ref().is_ok_and(|&version| version > 30), "{appended:?}");
+    }
+    assert_eq!(values(dir.path()).await, expected((0..4).chain(100..130)));
+}
+
 /// A commit whose check runs only after many more commits is the table's all the same.
 #[tokio::test(flavor = "multi_thread")]
 async fn shared_commit_is_found_many_versions_later() {
@@ -2490,12 +2524,12 @@ async fn shared_writer_leaves_recreated_and_dropped_tables_alone() {
     }
 }
 
-/// The version lands, the store says it was there already or fails, and by the time the writer
-/// reads it back expiry has deleted it.
+/// The version lands, and the answer is lost. By the time the writer reads it back, expiry has deleted
+/// it. A store that says that it was there already sent it twice: then only the snapshot tells.
 #[tokio::test(flavor = "multi_thread")]
 async fn shared_commit_that_expired_before_it_was_read_back() {
-    for fault in [METADATA_LANDS_THEN_LOSES, METADATA_LANDS_THEN_FAILS] {
-        for snapshots in [60, 1] {
+    for (fault, kept) in [(METADATA_LANDS_THEN_FAILS, &[60, 1][..]), (METADATA_LANDS_THEN_LOSES, &[60])] {
+        for &snapshots in kept {
             let (dir, lake) = temp_lake();
             let t = expiring_table(&lake, snapshots, 4).await;
             let host = EngineHost::new(&lake);

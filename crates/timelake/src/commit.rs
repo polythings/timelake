@@ -29,7 +29,7 @@ use futures::future::BoxFuture;
 
 pub use timelake_format::commit::CommitInfo;
 use timelake_format::commit::{
-    FileTotals, IndexAction, MAX_ATTEMPTS, ManifestEntry, ManifestPlan, Put, VersionId, backoff_millis, manifest_plan,
+    FileTotals, IndexAction, MAX_ATTEMPTS, ManifestEntry, ManifestPlan, VersionId, backoff_millis, manifest_plan,
     rewrite_manifests, snapshot_summary,
 };
 use timelake_format::layout::{hint_uri, manifest_list_uri, manifest_uri, metadata_uri};
@@ -40,10 +40,12 @@ use crate::storage::{ETag, Uploads};
 use crate::table::{LiveEntry, Table};
 use crate::{background, head, lvi, summary};
 
+mod put;
 mod verify;
 
+pub(crate) use put::{PutResult, put_version};
 pub(crate) use verify::{BaseFile, Found, confirm_created, find, look, owns_the_one_before};
-use verify::{Confirmed, PutResult, confirm, is_next, look_ahead, remove_leftovers};
+use verify::{Confirmed, confirm, has_expired, is_next, look_ahead, remove_leftovers};
 
 /// What a commit changes, with iceberg-rust's data files and the engine's manifest entries.
 pub(crate) type Change = timelake_format::commit::Change<DataFile, LiveEntry>;
@@ -165,15 +167,6 @@ pub(crate) async fn rebase(base: &Table, mut newest: Option<VersionId>) -> Resul
     Err(gave_up(base))
 }
 
-/// `table`, or the newest version if expiry deleted this one's metadata file: files of it may be
-/// gone too.
-pub(crate) async fn unless_gone(table: &Table) -> Result<Table> {
-    match look_ahead(table).await {
-        BaseFile::There(_) => Ok(table.clone()),
-        BaseFile::Gone => rebase(table, None).await,
-    }
-}
-
 /// Waits before attempt `attempt` (from 2), as [`backoff_millis`] says.
 async fn back_off(attempt: usize) {
     tokio::time::sleep(Duration::from_millis(backoff_millis(attempt, rand::random()))).await;
@@ -208,7 +201,11 @@ pub(crate) async fn publish_retrying<T>(
         }
         // First: files `build` couldn't read may have gone with the version.
         let BaseFile::There(e_tag) = look_ahead(&base).await else { continue };
-        let Some((metadata, files, then)) = built? else { return Ok((base, None)) };
+        let built = match built {
+            Err(e) if has_expired(&base, &e).await => continue,
+            built => built?,
+        };
+        let Some((metadata, files, then)) = built else { return Ok((base, None)) };
         match publish(&base, &e_tag, metadata, files).await? {
             Published::Committed(published) => return Ok((*published, Some(then))),
             Published::Lost(found) => newest = found,
@@ -248,8 +245,8 @@ enum Published {
 /// Commits new table metadata as version N+1. `files` are the new version's live files, if known
 /// without reading its manifests; `base_tag` is the `ETag` of `base`'s metadata file.
 ///
-/// A conditional PUT that reports failure may have landed all the same: the version is then read
-/// back. One that landed may have taken the name of a deleted version. [`confirm`] judges both.
+/// A conditional PUT that failed may have landed all the same ([`put_version`]). One that landed may
+/// have taken the name of a deleted version. [`confirm`] judges both.
 /// Until then nothing is cached, and the hint and the head stay as they are. If it can't tell, the
 /// error is [`Error::CommitUnknown`], and callers must not delete what the metadata references.
 async fn publish(
@@ -259,28 +256,15 @@ async fn publish(
     files: Option<Arc<Vec<LiveEntry>>>,
 ) -> Result<Published> {
     writable(base)?;
-    let storage = base.lake().storage();
     let version = base.version() + 1;
     let uri = metadata_uri(base.location(), version);
     let bytes = Bytes::from(serde_json::to_vec(&metadata)?);
     // Built first: metadata this Timelake can't load is never committed.
     let mut table =
         Table::new(base.lake().clone(), base.name().clone(), base.location().to_string(), version, metadata)?;
-    let (put, e_tag) = match storage.create(&uri, bytes.clone()).await {
-        Ok(Some(e_tag)) => (PutResult { put: Put::Landed, failure: None }, e_tag),
-        answer => {
-            let found = storage.read_tagged(&uri).await;
-            let content = found.as_ref().map(|f| f.as_ref().map(|(bytes, _)| bytes.as_ref()));
-            let put = Put::read_back(answer.is_err(), &content, &bytes, version);
-            let (failure, found) = match found {
-                Ok(found) => (answer.err(), found),
-                Err(e) => (answer.err().or(Some(e)), None),
-            };
-            (PutResult { put, failure }, found.map_or_default(|(_, e_tag)| e_tag))
-        }
-    };
-    table = table.read_from(e_tag);
-    let newest = match confirm(base, base_tag, &table, &bytes, put).await? {
+    let sent = put_version(base.lake().storage(), &uri, version, &bytes).await;
+    table = table.read_from(sent.e_tag.clone());
+    let newest = match confirm(base, base_tag, &table, &bytes, sent).await? {
         Confirmed::Committed { newest } => newest,
         Confirmed::Lost { newest } => return Ok(Published::Lost(newest)),
     };
@@ -379,7 +363,11 @@ impl<'a> SnapshotWriter<'a> {
             BaseFile::Gone if !data.incomplete() => return Ok(Attempt::Lost(None)),
             BaseFile::Gone => ETag::default(),
         };
-        let Prepared { metadata, manifest_list, manifests, index } = prepared?;
+        let Prepared { metadata, manifest_list, manifests, index } = match prepared {
+            Ok(prepared) => prepared,
+            Err(e) if !data.incomplete() && has_expired(self.base, &e).await => return Ok(Attempt::Lost(None)),
+            Err(e) => return Err(e),
+        };
         let table = match publish(self.base, &e_tag, metadata, self.next_files()).await? {
             Published::Committed(table) => table,
             Published::Lost(newest) => return Ok(Attempt::Lost(newest)),
@@ -700,7 +688,7 @@ mod tests {
     /// is the commit: the batch is in the table once, and nothing it references is deleted.
     #[tokio::test]
     async fn a_metadata_put_that_landed_is_the_commit() {
-        for fault in [Op::LandThenLose, Op::LandThenFail] {
+        for fault in [Op::SendTwice, Op::LandThenFail] {
             let (lake, store) = faulty_lake();
             let t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
             store.fail(fault, "v2.metadata.json");

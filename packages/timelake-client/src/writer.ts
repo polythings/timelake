@@ -37,7 +37,11 @@ export interface Store {
   get(key: string): Promise<Uint8Array | null>
   getRange(key: string, start: number, length: number): Promise<Uint8Array>
   put(key: string, body: Uint8Array): Promise<void>
-  /** Writes only if no object has the key; false if one had. */
+  /**
+   * Writes only if no object has the key; false if one had. Don't send a request again that failed or timed out, but
+   * throw: the store may have carried it out, and would refuse the second one because of what the first one wrote. The
+   * writer would take its own commit for another's. It looks for the object, and tries again if there is none.
+   */
   putIfAbsent(key: string, body: Uint8Array): Promise<boolean>
   list(prefix: string): Promise<StoredObject[]>
   /**
