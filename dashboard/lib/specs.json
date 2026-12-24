@@ -73,7 +73,7 @@
     "updated": "2026-12-23",
     "versions": ["0.1.0", "0.5.0", "unreleased"],
     "summary": "The latest row of every series, kept in a small Parquet file per snapshot, so \"the current state of every device\" is answered in a few requests instead of a scan. Latest-row queries are rewritten onto it automatically. It works at hundreds of thousands of series; making its cost per commit independent of the series count is open.",
-    "related": [7, 12, 21],
+    "related": [7, 12, 19, 21],
     "issues": [57, 119, 120, 288, 290],
     "milestones": ["v0", "millions-of-series"]
   },
@@ -148,7 +148,7 @@
     "title": "Late data and dedup on read",
     "area": "Writing",
     "status": "done",
-    "updated": "2026-10-16",
+    "updated": "2026-12-24",
     "versions": ["0.5.0"],
     "summary": "Late data is normal: it lands in its time partition and each commit records the ranges it touched. Copies of a row are removed by compaction and on read (the latest write wins by insertion time, then commit order); cold partitions compact sooner so dedup on read only touches recent data.",
     "related": [4, 19, 27, 30],

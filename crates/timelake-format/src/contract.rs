@@ -190,8 +190,14 @@ pub struct Contract {
     /// Why Timelake can't tell which columns the key columns above are ([`Contract::check_keys`]);
     /// they have the names in the properties then.
     pub unknown_keys: Option<String>,
-    /// A key column had another name in an earlier schema, or its name was another column's.
-    pub keys_renamed: bool,
+    /// Whether a name of a key column has also been another column's, or may have been, because the
+    /// metadata lacks an earlier schema. Timelake 0.7.0 and older go by the names, so what they wrote
+    /// can be by that column. (Without such a name they can't write to the table.)
+    pub key_names_moved: bool,
+    /// The same for the name of any column, or for the fields inside one: Timelake 0.7.0 and older also take the values
+    /// of the last-value index by name, and those inside a struct by name or position. True if
+    /// [`Self::key_names_moved`] is.
+    pub names_moved: bool,
     /// Partitions entirely older than this are dropped by maintenance.
     pub retention: Option<Duration>,
     /// Compaction writes files of about this size.
@@ -289,7 +295,8 @@ impl Contract {
             ingest_time_column: p.get(property::INGEST_TIME_COLUMN).map(str::to_string),
             key_ids,
             unknown_keys,
-            keys_renamed: false,
+            key_names_moved: false,
+            names_moved: false,
             retention: p.duration(property::RETENTION)?,
             target_file_size: p.positive(property::TARGET_FILE_SIZE, Self::DEFAULT_TARGET_FILE_SIZE)?,
             row_group_rows: p.positive(property::ROW_GROUP_ROWS, Self::DEFAULT_ROW_GROUP_ROWS)?,
@@ -348,6 +355,20 @@ impl Contract {
     /// it could take readings of two series for duplicates. The error says what to do.
     pub fn check_keys(&self) -> Result<()> {
         self.unknown_keys.as_ref().map_or(Ok(()), |why| Err(FormatError::new(why.clone())))
+    }
+
+    /// Whether the rows of a data file with the sort order `file` are in the order of the key, each
+    /// key once, as Timelake writes them; `table` is the table's sort order.
+    pub fn is_sorted(&self, file: Option<i32>, table: Option<i32>) -> bool {
+        file == table && !self.key_names_moved
+    }
+
+    /// Whether the last-value index, its file and the copy in a head, has the newest row of every series with the
+    /// values of its own columns. Timelake 0.7.0 and older go by the names. If one has moved, or if it can't be told
+    /// which columns the key is, an index they went on with can have the newest rows by another column, or values under
+    /// the name of another one, and nothing in it says so.
+    pub fn index_counts(&self) -> bool {
+        self.unknown_keys.is_none() && !self.names_moved
     }
 
     /// Errors when this Timelake can't read the table correctly: its format is newer than
