@@ -29,7 +29,10 @@ use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde_json::json;
 use timelake::storage::Storage;
-use timelake::{AppendOptions, Lake, MaintainOptions, MaintainReport, Session, Table, UpgradeOptions, UpgradeStep};
+use timelake::{
+    AppendOptions, Lake, MaintainOptions, MaintainReport, Session, Table, TableOptions, UpgradeOptions, UpgradeStep,
+    property,
+};
 use timelake_format::append::{AppendOptions as SharedAppend, append};
 use timelake_format::error::WriteError;
 use timelake_format::head::built_in;
@@ -636,6 +639,54 @@ fn aligned(
         }
     }
     out
+}
+
+/// Twelve commits of one file each, then one of fourteen files, of which the last has later rows for the keys in all
+/// the others. A run with a byte limit merges some of these files, and the next one the rest. Without the insertion
+/// time, only the order of the files tells which row of a key is the later one (#362).
+async fn compact_a_commit_of_many_files(shared: bool) {
+    use timelake_format::maintain::{MaintainOptions as SharedMaintain, maintain};
+
+    let (dir, lake) = temp_lake();
+    let mut o = TableOptions { ingest_time: Some(false), ..opts() };
+    for (setting, value) in [(property::TARGET_FILE_SIZE, "1"), (property::ROW_GROUP_ROWS, "10")] {
+        o.properties.insert(setting.into(), value.into());
+    }
+    let mut t = lake.create_table("iot.r", &schema(), o).await.unwrap();
+    for i in 0..12 {
+        let earlier = batch(T0 + 130, 10, 1, 1, |_, _| f64::from(i));
+        t = t.append(&[earlier], no_maintenance()).await.unwrap().0;
+    }
+    t = t.append(&[batch(T0, 140, 1, 1, |_, _| 100.0)], no_maintenance()).await.unwrap().0;
+    assert_eq!(t.files().await.unwrap().len(), 12 + 14, "a file for each ten rows");
+    // The files were large when they were written, and are small now.
+    t.set_properties(&[("target-file-size-bytes", None)]).await.unwrap();
+
+    let host = EngineHost::new(&lake);
+    for (max_bytes, files) in [(Some(1), 1 + 14), (None, 1)] {
+        if shared {
+            let state = TableState::load(&&host, t.location()).await.unwrap();
+            maintain(&&host, state, &SharedMaintain { max_bytes, ..SharedMaintain::default() }).await.unwrap();
+        } else {
+            let t = reopen(&dir).table("iot.r").await.unwrap();
+            t.maintain(MaintainOptions { max_bytes, ..MaintainOptions::default() }).await.unwrap();
+        }
+        let lake = reopen(&dir);
+        let s = Session::new(lake.clone());
+        assert_eq!(scalar_i64(&s, "SELECT count(*) FROM iot.r WHERE value < 100").await, 0, "earlier rows came back");
+        assert_eq!(scalar_i64(&s, "SELECT count(*) FROM iot.r").await, 140);
+        assert_eq!(lake.table("iot.r").await.unwrap().files().await.unwrap().len(), files);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn compaction_keeps_the_later_rows_of_a_commit_of_many_files() {
+    compact_a_commit_of_many_files(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_compaction_keeps_the_later_rows_of_a_commit_of_many_files() {
+    compact_a_commit_of_many_files(true).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -808,6 +808,16 @@ mod tests {
         files[1].sequence_number = 3;
         assert_eq!(planned(&files, &full), (vec![vec![4, 5]], false), "one file is left");
 
+        // It has one that is past the retention and waits for a rollup, while the others have later rows.
+        let (now, day) = (100 * DAY + DAY / 2, contract(&[(property::RETENTION, "30d")]));
+        let mut files = commits(&|i| [1, 2, 3, 3][i], &small, 4);
+        for later in [0, 1, 2] {
+            files[later].newest_time = Some(80 * DAY);
+        }
+        for opts in [&tiered(2), &full] {
+            assert_eq!(groups(&compaction_plan(&day, Some(1), &files, opts, now)), [vec![0, 1]]);
+        }
+
         // More files than a merge takes: 12 commits of one file and one of 14, or a commit of all of them.
         let files = commits(&|i| i64::try_from(i.min(12)).unwrap(), &small, 26);
         assert_eq!(planned(&files, &full), (vec![(0..12).collect(), (12..26).collect()], true));
