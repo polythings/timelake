@@ -27,8 +27,8 @@ lists every bucket of a range, empty ones included, to join readings against; an
 - **`time_buckets(width, start, end [, origin])`** (pandas `date_range`): a table function returning one column,
   `bucket`, from the bucket holding `start` (aligned like `time_bucket`, to the Unix epoch or `origin`) to the last one
   starting before `end`. Arguments may be expressions (`now() - INTERVAL '1 day'`), folded before planning. At most
-  10 million buckets, a guard against a width typed in the wrong unit; months are rejected. Joined against a grouped
-  query, it keeps empty buckets, which a window function then fills:
+  10 million buckets, or `max-time-buckets` if it is set, a guard against a width typed in the wrong unit; months are
+  rejected. Joined against a grouped query, it keeps empty buckets, which a window function then fills:
   ```sql
   SELECT b.bucket, forward_fill(h.temp) OVER (ORDER BY b.bucket) AS temp
   FROM time_buckets(INTERVAL '1 hour', now() - INTERVAL '1 day', now()) b

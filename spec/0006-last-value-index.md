@@ -6,7 +6,7 @@ status: in-progress
 updated: 2026-12-24
 versions: [0.1.0, 0.5.0, unreleased]
 related: [4, 7, 12, 19, 21]
-issues: [19, 57, 119, 120, 288, 290, 361]
+issues: [19, 57, 119, 120, 288, 290, 361, 366]
 ---
 
 # 6. Last-value index
@@ -30,6 +30,11 @@ hundreds of thousands of series; making its cost per commit independent of the s
   100,000-row append to a table of 1,000,000 series 264 → 171 ms
   ([`bench/results/PERFORMANCE.md`](../bench/results/PERFORMANCE.md), P10). Among rows with the same series, the latest
   insertion time wins, then the later commit ([spec 12](0012-late-data-and-dedup.md)).
+- **The first index.** An append starts an index only in a table without rows, since it would lack the series of rows
+  that are there. The snapshot's `total-records` isn't enough to tell. Iceberg makes it optional, its Rust library goes
+  on without it after a snapshot that lacks it, and PyIceberg and Timelake 0.7.0 can count on from 0. So if it isn't a
+  number above 0, both writers add up the row counts of the manifest list, which a commit reads anyway. If that has files
+  without a row count, the table counts as having rows, and the new snapshot has no total (#366).
 - **Built by `timelake upgrade`** for a table that has none: the newest row of every series, from a scan, sorted as the
   merge needs it. Of a row written twice it has the later write, also if `read-dedup` or `dedup` is off (#308). An
   index is only right for the rows it was made from. If others commit first, the upgrade adds the
@@ -52,11 +57,12 @@ hundreds of thousands of series; making its cost per commit independent of the s
   have changed in more than added or dropped ones, or if the metadata has lost a schema (`Contract::index_counts`). The
   same if the key's settings named other columns until Timelake set them back
   ([spec 4](0004-table-contract.md), #342). If another program sets them back itself, the metadata doesn't show it, and
-  an index that Timelake 0.7.0 extended meanwhile still counts. If it can't be told which columns the key is, `latest` stops with the same error as other queries. `timelake duckdb`
-  names the index only if it counts. One history can't be seen: names are swapped, 0.7.0 appends, the names are
-  swapped back (for which Iceberg's Java library uses the first schema again), and a cleanup removes the schema in
-  between. Nothing in the metadata says then that it existed, so the wrong index counts ([spec 19](0019-compaction.md)
-  has the like for compaction). A mark that says that an index is by this key and these columns comes with #57.
+  an index that Timelake 0.7.0 extended meanwhile still counts. If it can't be told which columns the key is, `latest`
+  stops with the same error as other queries. `timelake duckdb` names the index only if it counts. One more history can't
+  be seen: names are swapped, 0.7.0 appends, the names are swapped back (for which Iceberg's Java library uses the first
+  schema again), and a cleanup removes the schema in between. Nothing in the metadata says then that it existed, so the
+  wrong index counts ([spec 19](0019-compaction.md) has the like for compaction). A mark that says that an index is by
+  this key and these columns comes with #57.
 - **Reads:** the Timelake reader rewrites latest-row queries (`ROW_NUMBER() … = 1`, `ORDER BY time DESC LIMIT 1` per
   series, `timelake latest`) onto the index. v0: 12 requests instead of 1,700–3,600 on S3; with the head, a cold
   `latest` takes one round trip.
@@ -92,3 +98,5 @@ hundreds of thousands of series; making its cost per commit independent of the s
 - 2026-12-23: retention takes out exactly the series whose rows it drops (#281, #19); before, also those whose newest
   row was past the retention in a partition that stayed.
 - 2026-12-24: an upgrade's index has the rows that others append while it is built (#308), and is sorted (#361)
+- 2026-12-24: not begun in a table whose newest snapshot has no `total-records`, or a wrong 0 (#366); before, the index
+  had only the rows from then on.

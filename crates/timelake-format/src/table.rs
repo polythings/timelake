@@ -3,14 +3,16 @@
 //! current, otherwise from the metadata chain. Heads are read and written with
 //! [`crate::head::content`], as the engine reads and writes them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use bytes::Bytes;
 
 use crate::columns::{NAME_MAPPING, TableColumns};
-use crate::commit::{Found, Newest, VersionId, find, newest_version, same_table};
+use crate::commit::{
+    Found, ManifestCounts, Newest, VersionId, count_rows, find, newest_version, rows_uncounted, same_table,
+};
 use crate::error::{WriteError, WriteResult};
 use crate::head::content::{Contents, HeadBuilder, footer_order};
 use crate::head::{Header, MAX_HEADER, built_in};
@@ -130,6 +132,17 @@ impl TableState {
             )));
         }
         Ok(manifests)
+    }
+
+    /// The summary of the newest snapshot, `None` before the first one, with a `total-records` that can be relied on: its
+    /// own if it says that there are rows, and otherwise that of the manifest list, if that has one.
+    pub(crate) async fn summary<S: Store>(&self, host: &S) -> WriteResult<Option<HashMap<String, String>>> {
+        let Some(snapshot) = self.metadata.current_snapshot() else { return Ok(None) };
+        let mut summary = snapshot.summary;
+        if rows_uncounted(&summary) {
+            count_rows(&mut summary, self.manifests(host).await?.iter().map(ManifestCounts::from));
+        }
+        Ok(Some(summary))
     }
 
     /// The entries of `manifest`.

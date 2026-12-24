@@ -1,29 +1,30 @@
 //! Decoding: a payload's bytes to Arrow rows in the input's schema, and every record that can't be
 //! read or doesn't fit as a [`Rejected`] with the reason.
 
+mod ipc;
 mod number;
 mod original;
 mod rows;
 
-use std::borrow::Cow;
 use std::collections::HashMap;
-use std::fmt;
 
 use bytes::Bytes;
-use serde::Deserialize;
-use serde::de::{Deserializer, MapAccess, Visitor};
-use serde_json::value::RawValue;
 use timelake::align_batch;
 use timelake::arrow::array::RecordBatch;
 use timelake::arrow::compute::concat_batches;
-use timelake::arrow::datatypes::{Schema, SchemaRef};
+use timelake::arrow::datatypes::SchemaRef;
 
 use crate::config::{DecodeConfig, UnknownFields};
 use crate::error::{Error, Result};
 use crate::halves::Halves;
+use crate::memory::{Budget, values_of};
 use crate::payload::Payload;
-use original::{items, json_lines, lines, read_ipc};
-use rows::{Layout, Rows, Value, readable, relaxed};
+use original::{items, lines, text};
+use rows::{Layout, Rows, Value, readable, shorten};
+
+/// The longest reason a record is rejected with, in characters: errors quote the values they are
+/// about.
+const REASON: usize = 500;
 
 /// Records that didn't become rows.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,11 +33,31 @@ pub(crate) struct Rejected {
     /// `None` if this is the whole batch.
     pub record: Option<usize>,
     /// How many there are: more than one if they have the same reason, such as an Arrow batch
-    /// with a column the table doesn't have.
+    /// with a column the table doesn't have, or if they weren't told apart.
     pub records: usize,
     pub reason: String,
     /// The records as they arrived, or as JSON lines if they came as Arrow rows.
     pub payload: Bytes,
+}
+
+impl Rejected {
+    pub(crate) fn new(record: Option<usize>, records: usize, reason: &str, payload: Bytes) -> Self {
+        Self { record, records, reason: shorten(reason, REASON).into_owned(), payload }
+    }
+
+    /// Bytes it takes in memory.
+    pub(crate) fn size(&self) -> usize {
+        /// What allocating the reason and the payload takes, and the payload's count of its users.
+        const OVERHEAD: usize = 64;
+        size_of::<Self>() + self.reason.capacity() + self.payload.len() + OVERHEAD
+    }
+}
+
+/// Why a payload is a dead letter as a whole.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Whole {
+    pub records: usize,
+    pub reason: String,
 }
 
 /// What came of a payload.
@@ -52,16 +73,17 @@ pub(crate) struct Decoded {
 #[derive(Debug)]
 pub(crate) struct Decoder {
     layout: Layout,
+    /// `limits.max_bad_records`.
+    max_bad_records: usize,
 }
 
 impl Decoder {
-    /// A decoder into `config.schema`, or else into the table's columns, of which `ingest_time`
-    /// may be missing (the pipeline fills it).
-    pub(crate) fn new(input: &str, config: &DecodeConfig, table: &Schema, ingest_time: Option<&str>) -> Result<Self> {
+    /// A decoder into `config.schema`, or else into `table`, the columns of the output table.
+    pub(crate) fn new(input: &str, config: &DecodeConfig, table: SchemaRef, max_bad_records: usize) -> Result<Self> {
         let invalid = |key: &str, why: String| Error::config(format!("input {input:?}: decode.{key}: {why}"));
         let schema: SchemaRef = match &config.schema {
             Some(s) => timelake::parse_schema(s).map_err(|e| invalid("schema", e.to_string()))?,
-            None => relaxed(table, ingest_time.unwrap_or_default()),
+            None => table,
         };
         let mut fields: HashMap<String, usize> =
             schema.fields().iter().enumerate().map(|(i, f)| (f.name().clone(), i)).collect();
@@ -83,7 +105,7 @@ impl Decoder {
         for c in 0..layout.defaults.len() {
             layout.constant(c, 1).map_err(|why| invalid("set", why))?;
         }
-        Ok(Self { layout })
+        Ok(Self { layout, max_bad_records })
     }
 
     /// The schema of the rows this decoder makes.
@@ -97,83 +119,99 @@ impl Decoder {
         fields.find(|f| !f.is_nullable() && !readable(f.data_type())).map(|f| f.name().as_str())
     }
 
-    pub(crate) fn decode(&self, payload: &Payload) -> Decoded {
+    /// The rows of `payload` and the records that make none, or why it is rejected as a whole: its
+    /// records can't be told apart, or take more than `budget`.
+    pub(crate) fn decode(&self, payload: &Payload, budget: &mut Budget) -> Result<Decoded, Whole> {
+        let unreadable = |reason| Whole { records: 1, reason };
         match payload {
-            Payload::Json(body) => match items(body) {
-                Ok(items) => self.records(body, items.into_iter().enumerate()),
-                Err(reason) => unreadable(body, reason),
-            },
-            Payload::Ndjson(body) => self.records(body, lines(body)),
-            Payload::ArrowIpc(body) => match read_ipc(body) {
-                Ok(batches) => self.arrow(&batches),
-                Err(e) => unreadable(body, format!("not an Arrow IPC stream: {e}")),
-            },
-            Payload::Arrow(batches) => self.arrow(batches),
-        }
-    }
-
-    /// Reads the JSON records of `body`, each with its position.
-    fn records<'b>(&self, body: &'b Bytes, records: impl Iterator<Item = (usize, &'b [u8])>) -> Decoded {
-        let mut rows = Rows::new(&self.layout);
-        let (mut fitting, mut rejected) = (vec![], vec![]);
-        for (record, bytes) in records {
-            match fields(bytes).and_then(|fields| rows.push(fields)) {
-                Ok(()) => fitting.push(record),
-                Err(reason) => {
-                    // A copy, or one bad record would keep the whole body in memory until its commit.
-                    let payload = Bytes::copy_from_slice(bytes);
-                    rejected.push(Rejected { record: Some(record), records: 1, reason, payload });
-                }
+            Payload::Json(body) => {
+                let mut records = Records::new(self, budget);
+                items(body, |position, record| records.add(position, record)).map_err(unreadable)?;
+                records.finish()
             }
-        }
-        match rows.finish() {
-            Ok(batch) => Decoded { rows: vec![batch], records: fitting, rejected },
-            // Each record was checked, so this would be a mistake of ours; the records are kept.
-            Err(e) => unreadable(body, format!("can't be stored: {e}")),
+            Payload::Ndjson(body) => {
+                let mut records = Records::new(self, budget);
+                lines(body).for_each(|(position, record)| records.add(position, record));
+                records.finish()
+            }
+            // Its buffers have a budget of their own, since the rows made from them take their place.
+            Payload::ArrowIpc(body) => {
+                let batches = ipc::read(body, &mut budget.clone()).map_err(unreadable)?;
+                self.arrow(&batches, budget)
+            }
+            Payload::Arrow(batches) => self.arrow(batches, budget),
         }
     }
 
-    fn arrow(&self, batches: &[RecordBatch]) -> Decoded {
-        let mut out = Decoded::default();
-        let mut first = 0;
+    fn arrow(&self, batches: &[RecordBatch], budget: &mut Budget) -> Result<Decoded, Whole> {
+        let records = batches.iter().map(RecordBatch::num_rows).fold(0, usize::saturating_add);
+        let (mut out, mut first, mut max_bad) = (Decoded::default(), 0, self.max_bad_records);
         for batch in batches {
-            self.arrow_batch(batch, first, &mut out);
+            self.arrow_batch(batch, first, &mut max_bad, budget, &mut out)
+                .map_err(|reason| Whole { records, reason })?;
             first += batch.num_rows();
         }
-        out
+        Ok(out)
     }
 
     /// Adds the rows of `batch` that fit to `out`, and the others as rejected. `first` is the
-    /// position of its first row in what the client sent.
-    fn arrow_batch(&self, batch: &RecordBatch, first: usize, out: &mut Decoded) {
+    /// position of its first row in what the client sent, and `max_bad` how many bad rows may still
+    /// be looked for in that.
+    fn arrow_batch(
+        &self,
+        batch: &RecordBatch,
+        first: usize,
+        max_bad: &mut usize,
+        budget: &mut Budget,
+        out: &mut Decoded,
+    ) -> Result<(), String> {
         if batch.num_rows() == 0 {
-            return;
+            return Ok(());
         }
-        let mut reject = |rows: &RecordBatch, at: usize, reason| {
-            let payload = json_lines(std::slice::from_ref(rows));
-            out.rejected.push(Rejected { record: Some(at), records: rows.num_rows(), reason, payload });
+        // Counted before anything is converted.
+        budget.take(self.values(batch).max(batch.num_rows().saturating_mul(self.layout.row_width())))?;
+        let mut reject = |rows: &RecordBatch, at: usize, reason: &str| {
+            let text = text(std::slice::from_ref(rows), budget)?;
+            out.rejected.push(Rejected::new(Some(at), rows.num_rows(), reason, text));
+            Ok(())
         };
         // Without rows, what fails is the schema: every row would have the same reason.
         if let Err(reason) = self.columns(&batch.slice(0, 0)) {
-            return reject(batch, first, reason);
+            return reject(batch, first, &reason);
         }
-        let mut pieces = vec![];
-        let mut halves = Halves::of(batch.num_rows());
+        let (mut fitting, mut failed) = (vec![], vec![]);
+        let mut halves = Halves::new(batch.num_rows(), *max_bad);
         while let Some(range) = halves.pop() {
-            let rows = batch.slice(range.start, range.len());
-            match self.columns(&rows) {
-                Ok(fitted) => {
-                    pieces.push(fitted);
-                    out.records.extend(first + range.start..first + range.end);
-                }
-                Err(reason) => {
-                    if !halves.split(&range) {
-                        reject(&rows, first + range.start, reason);
-                    }
-                }
+            match self.columns(&batch.slice(range.start, range.len())) {
+                Ok(rows) => fitting.push((range, rows)),
+                Err(reason) if !halves.split(&range) => failed.push((range, reason)),
+                Err(_) => {}
             }
         }
-        out.rows.extend(joined(pieces));
+        *max_bad = halves.left();
+        fitting.sort_unstable_by_key(|(range, _)| range.start);
+        failed.sort_unstable_by_key(|(range, _)| range.start);
+        for (range, reason) in failed {
+            reject(&batch.slice(range.start, range.len()), first + range.start, &together(range.len(), reason))?;
+        }
+        out.records.extend(fitting.iter().flat_map(|(range, _)| first + range.start..first + range.end));
+        out.rows.extend(joined(fitting.into_iter().map(|(_, rows)| rows).collect()));
+        Ok(())
+    }
+
+    /// Bytes the values of `batch` take in the input's schema, each written out: those of the columns
+    /// that are read, and the defaults of the others.
+    fn values(&self, batch: &RecordBatch) -> usize {
+        let default = |value: &Option<Value<'_>>| value.as_ref().map_or(0, Value::text_len);
+        let defaults = self.layout.defaults.iter().map(|d| default(d).saturating_mul(batch.num_rows()));
+        let mut columns: Vec<usize> = defaults.collect();
+        for (field, column) in batch.schema().fields().iter().zip(batch.columns()) {
+            if let Some(&c) = self.layout.fields.get(field.name()) {
+                // A type whose size isn't known isn't converted.
+                columns[c] = values_of(column).unwrap_or(0);
+            }
+        }
+        columns.into_iter().fold(0, usize::saturating_add)
     }
 
     /// `batch` with its columns renamed, defaults added and types converted to the input's schema.
@@ -205,8 +243,64 @@ impl Decoder {
     }
 }
 
-/// The pieces of a batch as one again. They share its buffers, and each would count as all of its
-/// memory.
+/// Builds rows of JSON records.
+struct Records<'d> {
+    decoder: &'d Decoder,
+    budget: &'d mut Budget,
+    rows: Rows<'d>,
+    out: Decoded,
+    count: usize,
+    /// Why the batch takes too much memory. The rest is only counted.
+    over: Option<String>,
+}
+
+impl<'d> Records<'d> {
+    fn new(decoder: &'d Decoder, budget: &'d mut Budget) -> Self {
+        Self { decoder, budget, rows: Rows::new(&decoder.layout), out: Decoded::default(), count: 0, over: None }
+    }
+
+    fn add(&mut self, position: usize, record: &[u8]) {
+        self.count += 1;
+        if self.over.is_some() {
+            return;
+        }
+        let layout = &self.decoder.layout;
+        let mut bytes = layout.row_width();
+        let row = layout.read(record);
+        // Counted before the row is added, which may be a text for each of its columns.
+        bytes += row.as_ref().map_or(0, |row| row.iter().map(Value::text_len).sum());
+        self.over = self.budget.take(bytes).err();
+        if self.over.is_some() {
+            return;
+        }
+        match row.and_then(|row| self.rows.push(&row)) {
+            Ok(()) => self.out.records.push(position),
+            Err(reason) => {
+                // A copy, or one bad record would keep the whole body in memory until its commit.
+                let rejected = Rejected::new(Some(position), 1, &reason, Bytes::copy_from_slice(record));
+                self.over = self.budget.take(rejected.size()).err();
+                self.out.rejected.push(rejected);
+            }
+        }
+    }
+
+    fn finish(self) -> Result<Decoded, Whole> {
+        let whole = |reason| Whole { records: self.count, reason };
+        if let Some(reason) = self.over {
+            return Err(whole(reason));
+        }
+        // Each record was checked, so an error would be a mistake of ours; the records are kept.
+        let rows = self.rows.finish().map_err(|e| whole(format!("can't be stored: {e}")))?;
+        Ok(Decoded { rows: vec![rows], ..self.out })
+    }
+}
+
+/// The reason for `records` that weren't told apart.
+pub(crate) fn together(records: usize, reason: String) -> String {
+    if records == 1 { reason } else { format!("at least one of these {records} records: {reason}") }
+}
+
+/// The pieces of a batch as one again, rather than hundreds of small ones until the commit.
 pub(crate) fn joined(pieces: Vec<RecordBatch>) -> Vec<RecordBatch> {
     match &pieces[..] {
         [first, _, ..] => match concat_batches(&first.schema(), &pieces) {
@@ -216,65 +310,6 @@ pub(crate) fn joined(pieces: Vec<RecordBatch>) -> Vec<RecordBatch> {
         },
         _ => pieces,
     }
-}
-
-/// What comes of a payload whose records can't be told apart.
-fn unreadable(body: &Bytes, reason: String) -> Decoded {
-    let rejected = vec![Rejected { record: None, records: 1, reason, payload: body.clone() }];
-    Decoded { rejected, ..Decoded::default() }
-}
-
-/// The fields of a JSON object, in order, each value as written.
-struct Record<'a>(Vec<(Cow<'a, str>, &'a RawValue)>);
-
-/// A field name, borrowed from the text unless it has escapes.
-#[derive(Deserialize)]
-struct Name<'a>(#[serde(borrow)] Cow<'a, str>);
-
-impl<'de: 'a, 'a> Deserialize<'de> for Record<'a> {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        struct Fields;
-
-        impl<'de> Visitor<'de> for Fields {
-            type Value = Record<'de>;
-
-            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("a JSON object")
-            }
-
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Record<'de>, A::Error> {
-                let mut out = Vec::with_capacity(map.size_hint().unwrap_or(8));
-                while let Some((Name(name), value)) = map.next_entry::<Name<'de>, &'de RawValue>()? {
-                    out.push((name, value));
-                }
-                Ok(Record(out))
-            }
-        }
-
-        d.deserialize_map(Fields)
-    }
-}
-
-/// The fields of one JSON record.
-fn fields(record: &[u8]) -> Result<Vec<(Cow<'_, str>, Value<'_>)>, String> {
-    let text = std::str::from_utf8(record).map_err(|_| "not UTF-8 text")?;
-    let Record(fields) = serde_json::from_str(text).map_err(|e| format!("not a JSON object: {e}"))?;
-    fields.into_iter().map(|(name, raw)| Ok((name, value(raw)?))).collect()
-}
-
-fn value(raw: &RawValue) -> Result<Value<'_>, String> {
-    let text = raw.get();
-    Ok(match text.as_bytes().first() {
-        Some(b'"') => {
-            let Name(s) = serde_json::from_str(text).map_err(|e| format!("not JSON text: {e}"))?;
-            Value::Text(s)
-        }
-        Some(b't') => Value::Bool(true),
-        Some(b'f') => Value::Bool(false),
-        Some(b'n') => Value::Null,
-        Some(b'{' | b'[') => Value::Nested(text),
-        _ => Value::Number(text.into()),
-    })
 }
 
 /// A value from the configuration.

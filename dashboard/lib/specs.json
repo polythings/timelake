@@ -74,7 +74,7 @@
     "versions": ["0.1.0", "0.5.0", "unreleased"],
     "summary": "The latest row of every series, kept in a small Parquet file per snapshot, so \"the current state of every device\" is answered in a few requests instead of a scan. Latest-row queries are rewritten onto it automatically. It works at hundreds of thousands of series; making its cost per commit independent of the series count is open.",
     "related": [4, 7, 12, 19, 21],
-    "issues": [19, 57, 119, 120, 288, 290, 361],
+    "issues": [19, 57, 119, 120, 288, 290, 361, 366],
     "milestones": ["v0", "millions-of-series"]
   },
   {
@@ -269,7 +269,7 @@
     "versions": ["0.1.0", "unreleased"],
     "summary": "The Timelake reader (CLI, Rust, Python, and a WebAssembly reader for JavaScript) runs SQL on DataFusion over Timelake tables, and uses what a generic engine doesn't know: dedup on read, the last-value index, rollup routing, series-aware scans, time-series functions, and I/O tuned for object storage. Plain DuckDB still reads the same tables ([spec 1](0001-iceberg-tables.md)).",
     "related": [1, 6, 12, 22, 27, 33],
-    "issues": [17, 32, 36, 56, 62, 285, 286, 287, 291],
+    "issues": [17, 32, 36, 56, 62, 285, 286, 291],
     "milestones": ["v0"]
   },
   {
@@ -460,11 +460,11 @@
     "title": "Ingestion and rules",
     "area": "Services",
     "status": "in-progress",
-    "updated": "2026-12-23",
+    "updated": "2026-12-24",
     "versions": ["unreleased"],
     "summary": "A library-first pipeline for ingestion with in-stream rules (thresholds, flatlines, heartbeats, anomalies), deployable embedded, on Lambda, as a container or at the edge, writing alarms to an events table and real-time sinks.",
     "related": [2, 11, 14, 37, 42],
-    "issues": [48, 54, 109, 110, 256, 270],
+    "issues": [48, 54, 109, 110, 270],
     "milestones": ["fresh-data", "technical-preview"]
   },
   {
