@@ -39,8 +39,13 @@ impl FromStr for KeyIds {
     type Err = FormatError;
 
     fn from_str(s: &str) -> Result<Self> {
-        serde_json::from_str(s)
-            .map_err(|e| FormatError::new(format!("{} has no field ids: {e}", property::KEY_FIELD_IDS)))
+        serde_json::from_str(s).map_err(|e| {
+            FormatError::new(format!(
+                "{} can't be read ({e}). If another program changed it, set the time column to the name it has now, \
+                 and Timelake finds the key columns again: timelake alter TABLE --set time-column=NAME",
+                property::KEY_FIELD_IDS
+            ))
+        })
     }
 }
 
@@ -86,11 +91,12 @@ pub struct ColumnHistory {
     pub current: i32,
     /// The field ids of the columns of each sort order the table has had, oldest first.
     pub sort_orders: Vec<Vec<i32>>,
-    /// The field id of the column that the partition spec takes the time from.
+    /// The field id of the column that the first partition spec takes the time from.
     pub partition_time: Option<i32>,
 }
 
 /// A property that names key columns, the names, and the field ids of the columns it means.
+#[derive(Clone)]
 struct Setting<'a> {
     key: &'static str,
     names: Vec<&'a String>,
@@ -158,11 +164,11 @@ impl ColumnHistory {
         Contract { keys_renamed: renamed || now.write_order() != contract.write_order(), ..now }
     }
 
-    /// The first sort order, if it can be that of a key with `columns` columns: Timelake creates a
-    /// table sorted by its series key and time, and partitioned by that time.
-    fn first_order(&self, columns: usize) -> Option<&Vec<i32>> {
+    /// The first sort order, if it is that of a key: Timelake creates a table sorted by its series
+    /// key and time, and partitioned by that time.
+    fn first_order(&self) -> Option<&Vec<i32>> {
         let first = self.sort_orders.iter().find(|ids| !ids.is_empty())?;
-        Some(first).filter(|ids| ids.len() == columns && ids.last().copied() == self.partition_time)
+        (first.last().copied() == self.partition_time).then_some(first)
     }
 
     /// The field ids of the key columns, all of them still in the table: the ones that Timelake
@@ -170,7 +176,7 @@ impl ColumnHistory {
     fn key_ids(&self, contract: &Contract) -> StdResult<KeyIds, String> {
         let ids = contract.key_ids.clone().map_or_else(|| self.find_key_ids(contract), Ok)?;
         let key: Vec<i32> = ids.series_key.iter().copied().chain([ids.time_column]).collect();
-        if let Some(first) = self.first_order(key.len()).filter(|first| **first != key) {
+        if let Some(first) = self.first_order().filter(|first| **first != key) {
             return Err(format!(
                 "{} has the columns with the field ids {key:?}, but the table was created with the key {first:?}. If \
                  another program changed this property, remove it with that program",
@@ -186,21 +192,30 @@ impl ColumnHistory {
         Ok(ids)
     }
 
-    /// Without stored field ids, the first sort order has them. Without one like that, the names
-    /// count, in the oldest schema that has them, if none before it is missing.
+    /// Without stored field ids, the first sort order has them, however many the settings name.
+    /// Without one like that, the names count, in the oldest schema that has them, if none before it
+    /// is missing.
     fn find_key_ids(&self, contract: &Contract) -> StdResult<KeyIds, String> {
         let names = contract.sort_columns();
-        let named = || self.oldest_first().into_iter().find_map(|s| s.ids(&names)).filter(|_| self.is_complete());
-        let ids = self.first_order(names.len()).cloned().or_else(named);
+        let has_time = contract.time_column.is_some();
+        let named = || {
+            let oldest = self.oldest_first().into_iter().find_map(|s| s.ids(&names));
+            oldest.filter(|_| has_time && self.is_complete())
+        };
+        let ids = self.first_order().cloned().or_else(named);
         let Some((time, series_key)) = ids.as_ref().and_then(|ids| ids.split_last()) else {
             return Err(format!(
-                "can't tell which columns {} and {} mean ({}): the table's first sort order isn't that of a Timelake \
-                 table with this key, and {}. If another program changed these settings, set them back with it; \
+                "can't tell which columns {} and {} mean ({}): the table's first sort order isn't that of a table \
+                 that Timelake created, and {}. If another program changed these settings, set them back with it; \
                  otherwise, copy the rows into a new table",
                 property::SERIES_KEY,
                 property::TIME_COLUMN,
                 quoted(&names),
-                if self.is_complete() { "no schema has these names" } else { "the first schema is gone" },
+                match (has_time, self.is_complete()) {
+                    (false, _) => "no time column is set",
+                    (_, true) => "no schema has these names",
+                    (_, false) => "the first schema is gone",
+                },
             ));
         };
         let ingest_time_column = contract.ingest_time_column.as_ref().map(|n| self.find_ingest_time(n)).transpose()?;
@@ -210,11 +225,14 @@ impl ColumnHistory {
     /// The field id of the insertion-time column. It is in no sort order, so only the schemas tell.
     fn find_ingest_time(&self, name: &String) -> StdResult<i32, String> {
         let key = property::INGEST_TIME_COLUMN;
-        let column = self.oldest_first().into_iter().find_map(|s| s.named(name));
+        // Timelake makes this column required, so one that is comes first: after a swap that the
+        // setting followed, the name was another column's before.
+        let named: Vec<_> = self.oldest_first().into_iter().filter_map(|s| s.named(name)).collect();
+        let column = named.iter().find(|c| c.required).or_else(|| named.first());
         let column = column
             .ok_or_else(|| format!("{key} names {name:?}, which no schema of the table has. {OTHER_INGEST_TIME}"))?;
-        // Timelake makes this column required. If the first schema is gone and the column with the
-        // name isn't, the name may have been another column's when the table was created.
+        // If the first schema is gone, the name may have been another column's when the table was
+        // created.
         if !self.is_complete() && !column.required {
             return Err(format!(
                 "{key} names {name:?}, but the table's first schema is gone from its metadata, and the column with \
@@ -234,23 +252,44 @@ impl ColumnHistory {
             self.has(|c| c.id == *id && is_named(c))
                 || (!self.is_complete() && (contract.key_ids.is_some() || !self.has(is_named)))
         };
-        for Setting { key, names, ids } in settings(contract, ids) {
-            if names.len() != ids.len() || !ids.iter().zip(&names).all(had_name) {
-                let now: Vec<String> = ids.iter().filter_map(|&id| self.name_now(id)).cloned().collect();
-                let setting = key.trim_start_matches(PREFIX);
-                let (is, back) = if now.is_empty() {
-                    ("nothing".to_string(), format!("--unset {setting}"))
-                } else {
-                    (quoted(&now), format!("--set {setting}={}", now.join(",")))
-                };
-                return Err(format!(
-                    "{key} names {}, but by the table's metadata it is {is}, and no rename there explains the \
-                     difference. If another program changed the setting, set it back: timelake alter TABLE {back}",
-                    if names.is_empty() { "nothing".to_string() } else { quoted(&names) },
-                ));
+        let mut wrong = settings(contract, ids).to_vec();
+        wrong.retain(|s| s.names.len() != s.ids.len() || !s.ids.iter().zip(&s.names).all(had_name));
+        if wrong.is_empty() { Ok(()) } else { Err(self.wrong_names(&wrong)) }
+    }
+
+    /// The error for settings that name other columns than they mean. Its command sets all of them
+    /// back at once, since one that leaves another wrong is refused.
+    fn wrong_names(&self, wrong: &[Setting<'_>]) -> String {
+        let (mut differences, mut options, mut other_length) = (vec![], vec![], false);
+        for Setting { key, names, ids } in wrong {
+            let now: Vec<_> = ids.iter().filter_map(|&id| self.name_now(id)).collect();
+            differences.push(format!(
+                "{key} names {}, but by the table's metadata it is {}",
+                quoted(names),
+                quoted(&now)
+            ));
+            let setting = key.trim_start_matches(PREFIX);
+            if !now.is_empty() {
+                let names: Vec<_> = now.iter().map(|n| n.as_str()).collect();
+                options.push(format!("--set {setting}={}", names.join(",")));
+            } else if *key != property::SERIES_KEY {
+                options.push(format!("--unset {setting}"));
             }
+            other_length |= *key == property::SERIES_KEY && names.len() != ids.len();
         }
-        Ok(())
+        let differences = differences.join(", and ");
+        // Another engine may have sorted its table by the time only, with rows that differ in more.
+        let of_another =
+            if other_length { "If another engine created the table, copy the rows into a new one. " } else { "" };
+        let back = if options.is_empty() {
+            "remove it with that program".to_string()
+        } else {
+            format!("set it back: timelake alter TABLE {}", options.join(" "))
+        };
+        format!(
+            "{differences}, and no rename there explains the difference. {of_another}If another program changed the \
+             setting, {back}"
+        )
     }
 
     /// The field ids to store when the settings that name key columns change from `old` to `new`,
@@ -267,7 +306,7 @@ impl ColumnHistory {
                 property::INGEST_TIME_COLUMN,
             ))
         };
-        if !old.is_time_series() && old.key_ids.is_none() {
+        if old.sort_columns().is_empty() && old.key_ids.is_none() {
             return Err(fixed(""));
         }
         let ids = match self.key_ids(old) {
@@ -319,8 +358,11 @@ fn dropped_column(key: &str, name: Option<&String>, id: i32) -> String {
     format!("{key} names the column{name} (field id {id}), which another program has dropped. {what_now}")
 }
 
-/// `"a", "b"`.
+/// `"a", "b"`, or `nothing`.
 fn quoted(names: &[impl fmt::Debug]) -> String {
+    if names.is_empty() {
+        return "nothing".to_string();
+    }
     names.iter().map(|name| format!("{name:?}")).collect::<Vec<_>>().join(", ")
 }
 
@@ -392,11 +434,14 @@ mod tests {
         assert_eq!(names(&h).unwrap(), found("slot", "time", "_ingest_ts", true));
         // The setting has followed the swap.
         assert_eq!(h.resolve(&contract("slot", "_ingest_ts")).unwrap().series_key, ["slot"]);
-        // One of other columns doesn't count: the oldest schema has the names.
-        for sort_orders in [vec![], vec![vec![]], vec![vec![3, 2]], vec![vec![2, 3, 1]]] {
+        // One that doesn't end with the partition's time doesn't count: the oldest schema has the names.
+        for sort_orders in [vec![], vec![vec![]], vec![vec![3, 2]]] {
             let h = ColumnHistory { sort_orders, ..history(&SWAPPED) };
             assert_eq!(names(&h).unwrap(), found("slot", "time", "_ingest_ts", true));
         }
+        // One with more columns than the setting names does.
+        let h = ColumnHistory { sort_orders: vec![vec![2, 3, 1]], ..history(&SWAPPED) };
+        assert!(names(&h).unwrap_err().ends_with("--set series-key=slot,device"));
         // The first schema is gone, and no other one has the name.
         let renamed = [(1, "time"), (2, "dev"), (5, "_ingest_ts")];
         let mut h = history(&renamed);
@@ -432,16 +477,57 @@ mod tests {
         let why = h.resolve(&with_ids("device")).unwrap_err();
         assert!(why.contains("[2, 1], but the table was created with the key [3, 1]"), "{why}");
 
-        // Another program changed or removed a setting.
-        let h = history(&CREATED);
-        for (key, names) in [("slot", r#""slot""#), ("device,slot", r#""device", "slot""#), ("", "nothing")] {
-            let why = h.resolve(&with_ids(key)).unwrap_err();
-            assert!(why.starts_with(&format!("timelake.series-key names {names}, but")), "{why}");
-            assert!(why.ends_with("--set series-key=device"), "{why}");
-        }
         let without_ingest =
             Contract { key_ids: Some(KeyIds { ingest_time_column: None, ..ids.clone() }), ..with_ids("device") };
-        assert!(h.resolve(&without_ingest).unwrap_err().ends_with("--unset ingest-time-column"));
+        assert!(history(&CREATED).resolve(&without_ingest).unwrap_err().ends_with("--unset ingest-time-column"));
+    }
+
+    /// Another program changed or removed settings. Stored ids or the first sort order tell, and the
+    /// command in the error is accepted.
+    #[test]
+    fn a_changed_setting_is_an_error_with_the_way_back() {
+        let h = history(&CREATED);
+        let ids: KeyIds = r#"{"series-key":[2],"time-column":1,"ingest-time-column":5}"#.parse().unwrap();
+        for key_ids in [None, Some(ids.clone())] {
+            let created = Contract { key_ids, ..contract("device", "_ingest_ts") };
+            let with_key = |key: &[&str]| Contract {
+                series_key: key.iter().map(ToString::to_string).collect(),
+                ..created.clone()
+            };
+            let of_another = "If another engine created the table, copy the rows into a new one";
+            for (key, names) in
+                [(&["slot"][..], r#""slot""#), (&["device", "slot"], r#""device", "slot""#), (&[], "nothing")]
+            {
+                let why = h.resolve(&with_key(key)).unwrap_err();
+                assert!(why.starts_with(&format!("timelake.series-key names {names}, but by")), "{why}");
+                assert!(why.ends_with("timelake alter TABLE --set series-key=device"), "{why}");
+                assert_eq!(why.contains(of_another), key.len() != 1, "{why}");
+                assert_eq!(h.settle(&with_key(key), &created).unwrap(), ids);
+            }
+            let without_time = Contract { time_column: None, ..created.clone() };
+            let why = h.resolve(&without_time).unwrap_err();
+            assert!(
+                why.starts_with(r#"timelake.time-column names nothing, but by the table's metadata it is "time""#),
+                "{why}"
+            );
+            assert!(why.ends_with("timelake alter TABLE --set time-column=time"), "{why}");
+            assert_eq!(h.settle(&without_time, &created).unwrap(), ids);
+
+            // One at a time would be refused, so the command has both.
+            let both = Contract { time_column: None, ..with_key(&["slot"]) };
+            assert!(h.resolve(&both).unwrap_err().ends_with("--set series-key=device --set time-column=time"));
+            assert_eq!(h.settle(&both, &created).unwrap(), ids);
+
+            // Sorted by the time alone: another engine's table, or the setting was added.
+            let by_time = ColumnHistory { sort_orders: vec![vec![1]], ..h.clone() };
+            let key_ids = created.key_ids.clone().map(|ids| KeyIds { series_key: vec![], ..ids });
+            let why = by_time.resolve(&Contract { key_ids, ..created.clone() }).unwrap_err();
+            assert!(why.contains(of_another) && !why.contains("timelake alter"), "{why}");
+        }
+        // Without a time column, the only name isn't taken for one.
+        let unsorted = ColumnHistory { sort_orders: vec![], ..h };
+        let why = unsorted.resolve(&Contract { time_column: None, ..contract("device", "") }).unwrap_err();
+        assert!(why.contains(r#"mean ("device")"#) && why.contains("no time column is set"), "{why}");
     }
 
     /// The settings take the names that the same columns have now, one at a time or together.
@@ -515,6 +601,16 @@ mod tests {
         assert!(why.contains("first schema is gone"), "{why}");
         h.schemas = vec![schema(1, &CREATED)];
         assert_eq!(names(&h).unwrap().2, "_ingest_ts");
+    }
+
+    /// A name that two columns have had is the one's that has no nulls. The oldest schema would say
+    /// the other one after a swap that the setting followed.
+    #[test]
+    fn the_insertion_time_is_the_required_column() {
+        let h = history(&[(1, "time"), (2, "device"), (4, "_ingest_ts"), (5, "arrived")]);
+        for setting in ["_ingest_ts", "arrived"] {
+            assert_eq!(h.resolve(&contract("device", setting)).unwrap().ingest_time_column.unwrap(), "arrived");
+        }
     }
 
     /// One property followed a rename and the other didn't: no schema has both names.

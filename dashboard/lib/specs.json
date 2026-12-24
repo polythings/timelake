@@ -252,11 +252,11 @@
     "title": "Maintenance runs, retention and expiry",
     "area": "Maintenance",
     "status": "in-progress",
-    "updated": "2026-10-20",
+    "updated": "2026-12-24",
     "versions": ["0.1.0", "0.3.0", "0.5.0", "unreleased"],
     "summary": "The jobs Timelake replaces Glue with (compaction, rollup refresh, retention, snapshot expiry and file cleanup) run inline after appends when thresholds are met, or as one stateless `timelake maintain` command. Nothing outside Timelake has to be scheduled. Orphan-file cleanup and sharded runs are open.",
     "related": [13, 19, 27],
-    "issues": [13, 18, 50],
+    "issues": [18, 50, 271, 313],
     "milestones": ["v0", "real-data", "technical-preview"]
   },
   {
@@ -568,7 +568,7 @@
     "versions": [],
     "summary": "One reproducible suite run against Timelake and every alternative with each system's own tooling: TSBS IoT and DevOps plus lake-specific workloads (streaming ingest, late data, maintenance, cost), local and on object storage, every run kept with its commit, and a weekly regression run.",
     "related": [45, 46],
-    "issues": [64, 81, 90, 94, 132, 137, 138, 139, 140, 147, 148, 149, 150, 151, 152, 153, 300],
+    "issues": [64, 81, 90, 94, 132, 137, 138, 139, 147, 148, 149, 150, 151, 152, 153, 300],
     "milestones": ["v0", "benchmarks"]
   },
   {

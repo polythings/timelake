@@ -5,6 +5,7 @@ from __future__ import annotations
 import threading
 import urllib.error
 import urllib.request
+from itertools import permutations
 from typing import TYPE_CHECKING
 
 import pytest
@@ -133,6 +134,17 @@ def test_names_of_requests() -> None:
     assert [str(Request(1, "PUT", key)) for key in names] == [f"PUT {name}" for name in names.values()]
 
 
+def test_the_last_request_holds_the_hint_and_the_head() -> None:
+    hint, head = "lake/iot/r/metadata/version-hint.text", "lake/iot/r/metadata/timelake-head"
+    before = [("PUT", "lake/iot/r/metadata/v2.metadata.json"), ("GET", "lake/iot/r/metadata/v1.metadata.json")]
+    background = [("PUT", hint), ("GET", head), ("PUT", head)]
+    for order in permutations(background):
+        sent = [Request(n, method, key) for n, (method, key) in enumerate((*before, *order), 1)]
+        assert orders.Steps.of(sent, 1) == orders.Steps([1, 2, 3, 4, 5], 1, last=3)
+    sent.append(Request(6, "POST", "lake"))
+    assert orders.Steps.of(sent, 1).last == 6
+
+
 def test_every_group_of_the_quick_set_exists() -> None:
     assert set(orders.QUICK) <= set(orders.groups())
     with pytest.raises(ValueError, match="nothing/one"):
@@ -141,14 +153,14 @@ def test_every_group_of_the_quick_set_exists() -> None:
 
 
 def test_the_groups_of_an_open_bug() -> None:
-    assert orders.Options(issue=274).chosen() == ["removers"]
-    assert orders.Options(("expiring/drop-5",), issue=293).chosen() == ["expiring/drop-5"]
+    assert orders.Options(issue=51).chosen() == ["dropper"]
+    assert orders.Options(("expiring/drop-5",), issue=274).chosen() == ["expiring/drop-5"]
     with pytest.raises(ValueError, match="no group for #1 "):
         orders.Options(issue=1).chosen()
 
 
 def test_an_open_bug_explains_only_what_follows_from_it() -> None:
-    bug = next(b for b in orders.BUGS if b.issue == 293)
+    bug = next(b for b in orders.BUGS if "expiring" in b.groups)
     result = orders.Result("expiring/drop-5", "299", "POST (many)", wrong=[orders.DELETED, orders.UNREADABLE])
     assert bug.explains(result)
     result.add(orders.MISSING, "a row that the bug doesn't take")

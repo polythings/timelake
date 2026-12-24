@@ -96,6 +96,9 @@ pub mod property {
     pub const MIN_SNAPSHOTS: &str = "timelake.min-snapshots";
     /// Snapshots kept at most.
     pub const MAX_SNAPSHOTS: &str = "timelake.max-snapshots";
+    /// How long files only expired snapshots used are kept after the last of those snapshots was
+    /// replaced, or `off` to delete them as soon as the snapshots expire.
+    pub const EXPIRED_FILE_RETENTION: &str = "timelake.expired-file-retention";
     /// Files per size tier that trigger inline compaction.
     pub const COMPACT_MIN_FILES: &str = "timelake.compact-min-files";
     /// Inline maintenance rewrites a partition whole (sorted, duplicates removed) once the table

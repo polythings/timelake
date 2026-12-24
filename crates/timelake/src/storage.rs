@@ -8,7 +8,7 @@ use std::ops::Range;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -29,7 +29,8 @@ use object_store::local::LocalFileSystem;
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{
-    GetOptions, GetRange, ObjectMeta, ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload, UpdateVersion,
+    GetOptions, GetRange, ObjectMeta, ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload, RetryConfig,
+    UpdateVersion,
 };
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::arrow::async_reader::AsyncFileReader;
@@ -49,6 +50,8 @@ use crate::requests::{CountingConnector, RequestCounters};
 #[derive(Clone, Debug)]
 pub struct Storage {
     store: Arc<dyn ObjectStore>,
+    /// The same store for requests that mustn't be repeated. `None` if `store` repeats none.
+    once: Option<Once>,
     /// `scheme://authority` with no trailing slash, e.g. `s3://bucket` or `file://`.
     base: String,
     /// `base` with a trailing slash, as DataFusion registers object stores.
@@ -76,6 +79,40 @@ pub struct Storage {
 
 /// What a file's upload buffers before it becomes a multipart upload: `object_store`'s default.
 const UPLOAD_BUFFER: usize = 10 << 20;
+
+/// A client that sends each request once. Others send one again that a server error or a timeout
+/// answered, though the store may have carried it out: a second DELETE then removes what another
+/// writer has put there since. It is made when it is first needed.
+#[derive(Clone)]
+struct Once {
+    client: Arc<OnceLock<Arc<dyn ObjectStore>>>,
+    open: Arc<dyn Fn() -> object_store::Result<Arc<dyn ObjectStore>> + Send + Sync>,
+}
+
+impl Once {
+    fn new(open: impl Fn() -> object_store::Result<Arc<dyn ObjectStore>> + Send + Sync + 'static) -> Self {
+        Self { client: Arc::default(), open: Arc::new(open) }
+    }
+
+    fn client(&self) -> Result<Arc<dyn ObjectStore>> {
+        if let Some(client) = self.client.get() {
+            return Ok(client.clone());
+        }
+        let client = (self.open)()?;
+        Ok(self.client.get_or_init(|| client).clone())
+    }
+}
+
+impl std::fmt::Debug for Once {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Once")
+    }
+}
+
+/// The settings of a client that repeats no request.
+fn no_retries() -> RetryConfig {
+    RetryConfig { max_retries: 0, ..RetryConfig::default() }
+}
 
 /// A store's raw-prefix listing.
 #[derive(Clone)]
@@ -266,6 +303,8 @@ fn take_bytes(options: &mut HashMap<String, String>, key: &str, default: u64) ->
 /// An object store as [`Storage::open`] builds it for a URL.
 struct Backend {
     store: Arc<dyn ObjectStore>,
+    /// The same store, without retries.
+    once: Option<Once>,
     /// Its listing by raw key prefix, and whether a LIST of an exact name is its faster check.
     lister: Option<(Arc<dyn PaginatedListStore>, bool)>,
     /// The endpoint requests go to, where the store has one besides its URL.
@@ -281,8 +320,13 @@ impl Backend {
         let bucket = url.host_str().unwrap_or_default();
         let requests = Arc::new(RequestCounters::default());
         let counting = CountingConnector::new(http, requests.clone());
-        let plain =
-            |store: Arc<dyn ObjectStore>| Self { store, lister: None, endpoint: None, requests: requests.clone() };
+        let plain = |store: Arc<dyn ObjectStore>| Self {
+            store,
+            once: None,
+            lister: None,
+            endpoint: None,
+            requests: requests.clone(),
+        };
         match url.scheme() {
             "file" => Ok(plain(Arc::new(LocalFileSystem::new()))),
             // Plain HTTPS (public buckets, Vercel Blob, CDNs): read-only, and it cannot list,
@@ -294,18 +338,24 @@ impl Backend {
                 Ok(plain(Arc::new(http.with_http_connector(counting).build()?)))
             }
             "memory" => Ok(plain(Arc::new(InMemory::new()))),
-            "s3" | "s3a" => Self::s3(bucket, options, counting, requests),
+            "s3" | "s3a" => Self::s3(bucket, options, counting, requests.clone()),
             "gs" => {
                 let b = GoogleCloudStorageBuilder::from_env().with_bucket_name(bucket);
                 let b = configured(b, options, "GCS", |b, k: GoogleConfigKey, v| b.with_config(k, v))?;
-                let gcs = Arc::new(b.with_http_connector(counting).build()?);
-                Ok(Self { store: gcs.clone(), lister: Some((gcs, false)), endpoint: None, requests })
+                let gcs = Arc::new(b.clone().with_http_connector(counting.another()).build()?);
+                let b = b.with_credentials(gcs.credentials().clone()).with_retry(no_retries());
+                let once = move || Ok(Arc::new(b.clone().with_http_connector(counting.another()).build()?) as _);
+                let once = Some(Once::new(once));
+                Ok(Self { store: gcs.clone(), once, lister: Some((gcs, false)), endpoint: None, requests })
             }
             "az" | "abfs" | "abfss" => {
                 let b = MicrosoftAzureBuilder::from_env().with_url(url.as_str());
                 let b = configured(b, options, "Azure", |b, k: AzureConfigKey, v| b.with_config(k, v))?;
-                let azure = Arc::new(b.with_http_connector(counting).build()?);
-                Ok(Self { store: azure.clone(), lister: Some((azure, false)), endpoint: None, requests })
+                let azure = Arc::new(b.clone().with_http_connector(counting.another()).build()?);
+                let b = b.with_credentials(azure.credentials().clone()).with_retry(no_retries());
+                let once = move || Ok(Arc::new(b.clone().with_http_connector(counting.another()).build()?) as _);
+                let once = Some(Once::new(once));
+                Ok(Self { store: azure.clone(), once, lister: Some((azure, false)), endpoint: None, requests })
             }
             other => Err(Error::config(format!("unsupported storage scheme {other:?}"))),
         }
@@ -314,7 +364,7 @@ impl Backend {
     fn s3(
         bucket: &str,
         options: &HashMap<String, String>,
-        http: impl HttpConnector,
+        http: CountingConnector<impl HttpConnector>,
         requests: Arc<RequestCounters>,
     ) -> Result<Self> {
         let b = AmazonS3Builder::from_env()
@@ -330,8 +380,10 @@ impl Backend {
             .or_else(|| b.get_config_value(&AmazonS3ConfigKey::Endpoint))
             .filter(|e| !e.is_empty());
         let tigris = endpoint.as_ref().is_some_and(|e| ["tigris", "storage.dev"].iter().any(|t| e.contains(t)));
-        let s3 = Arc::new(b.with_http_connector(http).build()?);
-        Ok(Self { store: s3.clone(), lister: Some((s3, tigris)), endpoint, requests })
+        let s3 = Arc::new(b.clone().with_http_connector(http.another()).build()?);
+        let b = b.with_credentials(s3.credentials().clone()).with_retry(no_retries());
+        let once = Some(Once::new(move || Ok(Arc::new(b.clone().with_http_connector(http.another()).build()?))));
+        Ok(Self { store: s3.clone(), once, lister: Some((s3, tigris)), endpoint, requests })
     }
 }
 
@@ -388,10 +440,10 @@ impl Storage {
     /// [`CONDITIONAL_WRITE_CHECK_OPTION`]).
     pub fn open(url: &Url, mut options: HashMap<String, String>) -> Result<Self> {
         let metadata_cache_bytes = take_bytes(&mut options, METADATA_CACHE_BYTES_OPTION, DEFAULT_METADATA_CACHE_BYTES)?;
-        Ok(Self { metadata_cache_bytes, ..Self::open_store(url, options)? })
+        Ok(Self { metadata_cache_bytes, ..Self::open_store(url, options, ReqwestConnector::default())? })
     }
 
-    fn open_store(url: &Url, mut options: HashMap<String, String>) -> Result<Self> {
+    fn open_store(url: &Url, mut options: HashMap<String, String>, http: impl HttpConnector) -> Result<Self> {
         let local_root = options.remove(LOCAL_ROOT_OPTION);
         let conditional_writes = take_option(&mut options, CONDITIONAL_WRITE_CHECK_OPTION)?;
         let read = ReadOptions::take(&mut options)?;
@@ -404,13 +456,13 @@ impl Storage {
             storage.trust_conditional_writes();
             return Ok(storage);
         }
-        let Backend { store, lister, endpoint, requests } =
-            Backend::open(url, &base, &options, ReqwestConnector::default())?;
+        let Backend { store, once, lister, endpoint, requests } = Backend::open(url, &base, &options, http)?;
         let listable = !matches!(scheme, "http" | "https");
         let endpoint = endpoint.or_else(|| options.get("endpoint").cloned());
         let (store, cached) = with_cache(store, &base, endpoint.as_deref(), cache);
         let mut storage = Self::new(store, base, listable)?;
         storage.cache = cached;
+        storage.once = once;
         storage.requests = requests;
         // Unset, the check is the faster one for the store.
         storage.check = match (&lister, read.freshness_check) {
@@ -435,6 +487,7 @@ impl Storage {
         let url = Url::parse(&format!("{base}/")).map_err(|e| Error::config(format!("bad store URL {base}: {e}")))?;
         Ok(Self {
             store,
+            once: None,
             base,
             url,
             listable,
@@ -530,8 +583,11 @@ impl Storage {
 
     /// Store path for an absolute URI under this store.
     pub fn path(&self, uri: &str) -> Result<Path> {
-        let rest =
-            uri.strip_prefix(&self.base).ok_or_else(|| Error::config(format!("{uri} is not under {}", self.base)))?;
+        // `s3://lake-2/x` isn't in `s3://lake`.
+        let rest = uri
+            .strip_prefix(&self.base)
+            .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+            .ok_or_else(|| Error::config(format!("{uri} is not under {}", self.base)))?;
         Ok(Path::parse(rest.trim_start_matches('/'))?)
     }
 
@@ -782,19 +838,44 @@ impl Storage {
     }
 
     /// Deletes many objects, using batch deletes where the backend supports them. Returns how
-    /// many were requested; missing objects are not an error.
+    /// many were requested; missing objects are not an error. One that can't be deleted doesn't
+    /// keep the others: the first error is returned at the end.
     pub async fn delete_many(&self, uris: Vec<String>) -> Result<usize> {
+        self.delete_with(self.store.as_ref(), &uris).await?;
+        Ok(uris.len())
+    }
+
+    /// [`Self::delete_many`], for metadata files whose names other writers may use again: no request
+    /// is sent a second time. On an error, the objects may be there, or deleted, or not yet.
+    pub(crate) async fn delete_once(&self, uris: &[String]) -> Result<()> {
+        match &self.once {
+            Some(once) => self.delete_with(once.client()?.as_ref(), uris).await,
+            None => self.delete_with(self.store.as_ref(), uris).await,
+        }
+    }
+
+    /// How many objects [`Self::delete_once`] deletes at a time: with one request, or, where each object takes a
+    /// request of its own, with as many side by side.
+    pub(crate) fn deletes_at_once(&self) -> usize {
+        match self.url.scheme() {
+            "s3" | "s3a" => 1000,
+            "az" | "abfs" | "abfss" => 256,
+            _ => 10,
+        }
+    }
+
+    async fn delete_with(&self, store: &dyn ObjectStore, uris: &[String]) -> Result<()> {
         let paths = uris.iter().map(|u| self.path(u)).collect::<Result<Vec<_>>>()?;
-        let n = paths.len();
         let stream = futures::stream::iter(paths.into_iter().map(Ok)).boxed();
-        let mut results = self.store.delete_stream(stream);
+        let mut results = store.delete_stream(stream);
+        let mut failed = None;
         while let Some(r) = results.next().await {
             match r {
                 Ok(_) | Err(object_store::Error::NotFound { .. }) => {}
-                Err(e) => return Err(e.into()),
+                Err(e) => failed = failed.or(Some(e)),
             }
         }
-        Ok(n)
+        failed.map_or(Ok(()), |e| Err(e.into()))
     }
 
     /// Immediate child "directories" of `uri` (a prefix ending without `/`).
@@ -1271,7 +1352,7 @@ pub fn warehouse_url(location: &str) -> Result<Url> {
 mod tests {
     use super::*;
     use crate::Lake;
-    use crate::requests::tests::server_with_credentials;
+    use crate::requests::tests::{FakeServer, respond, server_with_credentials};
     use crate::testing::{FaultyStore, Op, T0, answer, batch, opts, schema};
     use std::time::Duration;
 
@@ -1470,22 +1551,44 @@ mod tests {
         assert_eq!(trusted("s3://b", &[(CONDITIONAL_WRITE_CHECK_OPTION, "maybe")]), Err(error.to_string()));
     }
 
-    /// Requests are counted when the options name another bucket than the URL.
-    #[tokio::test]
-    async fn requests_are_counted_for_a_bucket_from_the_options() {
+    /// The options of an S3, a GCS, and an Azure store whose URL names another bucket than they do.
+    fn stores() -> [(&'static str, HashMap<String, String>); 3] {
         let s3 = [("aws_bucket", "real"), ("aws_access_key_id", "k"), ("aws_secret_access_key", "s")];
-        let gcs = [("google_bucket", "real"), ("google_skip_signature", "true")];
+        // Deletes sign their requests in any case, here with nothing.
+        let key = r#"{"private_key": "", "private_key_id": "", "client_email": "", "disable_oauth": true}"#;
+        let gcs = [("google_bucket", "real"), ("google_service_account_key", key)];
         let azure = [
             ("azure_container_name", "real"),
             ("azure_storage_account_name", "account"),
             ("azure_skip_signature", "true"),
         ];
-        let stores: [(&str, &[(&str, &str)]); 3] = [("s3://alias", &s3), ("gs://alias", &gcs), ("az://alias", &azure)];
-        for (url, options) in stores {
-            let options = options.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let options = |options: &[(&str, &str)]| options.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        [("s3://alias", options(&s3)), ("gs://alias", options(&gcs)), ("az://alias", options(&azure))]
+    }
+
+    /// Requests are counted when the options name another bucket than the URL.
+    #[tokio::test]
+    async fn requests_are_counted_for_a_bucket_from_the_options() {
+        for (url, options) in stores() {
             let backend = Backend::open(&Url::parse(url).unwrap(), url, &options, server_with_credentials()).unwrap();
             backend.store.get(&Path::from("a.parquet")).await.unwrap();
             assert_eq!(backend.requests.stats().get, 1, "{url}");
+        }
+    }
+
+    /// A store can carry out a DELETE that it answers with an error. Sent again, the DELETE could remove what another
+    /// writer has put there since.
+    #[tokio::test(start_paused = true)]
+    async fn a_delete_of_a_name_that_comes_again_is_sent_once() {
+        for ((url, options), at_once) in stores().into_iter().zip([1000, 10, 256]) {
+            let server = FakeServer::new(|_| respond(503, "SlowDown"));
+            let storage = Storage::open_store(&Url::parse(url).unwrap(), options, server).unwrap();
+            assert_eq!(storage.deletes_at_once(), at_once, "{url}");
+            let files = vec![format!("{url}/iot/r/metadata/v1.metadata.json")];
+            let error = storage.delete_once(&files).await.unwrap_err();
+            assert_eq!(storage.request_stats().delete, 1, "{url}: {error}");
+            assert!(storage.delete_many(files).await.is_err(), "{url}");
+            assert!(storage.request_stats().delete > 2, "{url}: other deletes are repeated");
         }
     }
 
@@ -1520,6 +1623,32 @@ mod tests {
         w.close().await.unwrap();
     }
 
+    /// A bucket whose name starts with this one's is another bucket.
+    #[test]
+    fn a_uri_in_another_bucket_has_no_path_here() {
+        let storage = Storage::from_store(Arc::new(InMemory::new()), "s3://lake");
+        assert_eq!(storage.path("s3://lake/iot/x.parquet").unwrap(), Path::from("iot/x.parquet"));
+        for uri in ["s3://lake-2/iot/x.parquet", "s3://other/x", "gs://lake/x", "file:///lake/x"] {
+            assert!(storage.path(uri).is_err(), "{uri}");
+        }
+    }
+
+    /// One object that can't be deleted doesn't keep the others.
+    #[tokio::test]
+    async fn deleting_goes_on_after_a_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = format!("file://{}", dir.path().display());
+        let storage = Storage::from_store(Arc::new(LocalFileSystem::new()), "file://");
+        for name in ["a", "directory/file", "b"] {
+            storage.write(&format!("{base}/{name}"), Bytes::from_static(b"x")).await.unwrap();
+        }
+        let uris = ["a", "directory", "b"].map(|name| format!("{base}/{name}"));
+        assert!(storage.delete_many(uris.to_vec()).await.is_err(), "a directory isn't deleted as a file");
+        for (uri, left) in uris.iter().zip([false, true, false]) {
+            assert_eq!(std::path::Path::new(uri.strip_prefix("file://").unwrap()).exists(), left, "{uri}");
+        }
+    }
+
     /// Deferred files, small and multipart, appear only when the queue is sent.
     /// A file that failed to upload is gone from the queue, so sending again can't succeed.
     #[tokio::test]
@@ -1548,7 +1677,7 @@ mod tests {
         let mut put = store.hold(Op::Put, "/d");
         tokio::select! {
             sent = uploads.send() => panic!("{sent:?}"),
-            () = put.arrived() => {}
+            _ = put.arrived() => {}
         }
         assert!(uploads.send().await.is_err());
     }

@@ -9,7 +9,7 @@ use iceberg::spec::{
     DataContentType, DataFile, DataFileBuilder, DataFileFormat, Datum, ManifestContentType, ManifestFile,
     ManifestStatus, NestedFieldRef, PrimitiveLiteral, PrimitiveType, SnapshotRef, TableMetadata, TableMetadataBuilder,
 };
-use timelake_format::commit::{VersionId, is_table};
+use timelake_format::commit::{VersionId, is_table, table_uuid_in};
 use timelake_format::iceberg as shared;
 use timelake_format::keys::{ColumnHistory, PastColumn, PastSchema};
 
@@ -200,8 +200,10 @@ pub(crate) fn column_history(metadata: &TableMetadata) -> ColumnHistory {
         .map(|s| PastSchema { id: s.schema_id(), columns: s.as_struct().fields().iter().map(column).collect() });
     let mut orders: Vec<_> = metadata.sort_orders_iter().collect();
     orders.sort_by_key(|o| o.order_id);
-    let partition = metadata.default_partition_spec().fields();
-    let time = partition.iter().find(|f| Chunk::from_transform(&f.transform.to_string()).is_some());
+    // The first one, as the first sort order: another engine may have added others.
+    let partition = metadata.partition_specs_iter().min_by_key(|s| s.spec_id());
+    let mut fields = partition.iter().flat_map(|s| s.fields());
+    let time = fields.find(|f| Chunk::from_transform(&f.transform.to_string()).is_some());
     ColumnHistory {
         schemas: schemas.collect(),
         current: metadata.current_schema_id(),
@@ -260,6 +262,24 @@ impl Table {
     /// its name. `None` if the file can't be read.
     pub(crate) fn owns(&self, metadata: &[u8]) -> Option<bool> {
         is_table(&self.metadata.uuid().to_string(), metadata)
+    }
+
+    /// Whether `uri` is a metadata file of this table. The first bytes say it in the files most writers write, and
+    /// the whole file in others.
+    pub(crate) async fn owns_file(&self, uri: &str) -> Result<bool> {
+        const START: u64 = 1024;
+        let storage = self.lake.storage();
+        match storage.read_prefix_versioned(uri, START).await {
+            Ok(None) => return Ok(false),
+            Ok(Some((start, _))) => {
+                if let Some(uuid) = table_uuid_in(&start) {
+                    return Ok(uuid.eq_ignore_ascii_case(&self.metadata.uuid().to_string()));
+                }
+            }
+            // An empty file has no first bytes. Other failures come again.
+            Err(_) => {}
+        }
+        Ok(storage.read_opt(uri).await?.is_some_and(|file| self.owns(&file) == Some(true)))
     }
 
     /// Whether `other` is a version of the same table, and not of another one under its name.

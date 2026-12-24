@@ -232,6 +232,11 @@ impl Check {
         }
     }
 
+    /// Every version in the last listing.
+    pub fn into_listed(self) -> BTreeSet<u64> {
+        self.listed
+    }
+
     /// What the writer does now.
     pub fn next(&self) -> Step {
         self.next.clone()
