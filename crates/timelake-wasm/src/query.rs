@@ -177,7 +177,8 @@ mod tests {
             {"id": 1, "name": "time", "type": "timestamptz", "required": true},
             {"id": 2, "name": "value", "type": "double", "required": false}]}],
             "partition-specs": [{"spec-id": 0, "fields": []}]}"#;
-        let mut file = FileReader::new(&TableMeta::parse(table).unwrap(), bytes.len() as u64, &bytes).unwrap();
+        let mut file =
+            FileReader::new(&TableMeta::parse(table).unwrap(), "f.parquet", bytes.len() as u64, &bytes).unwrap();
         file.plan(&spec(true, None, false)).unwrap();
         file.add_range(0, bytes);
         file

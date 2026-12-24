@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
 use arrow_array::{Array, ArrayRef, ListArray, MapArray, StructArray, new_null_array};
+use arrow_cast::cast;
 use arrow_schema::{DataType, Field, FieldRef, Fields};
 use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 
@@ -14,21 +15,48 @@ use crate::rows::convert;
 /// The fields `now` of the table or of a struct, from `columns` with the fields `then`, `rows` long.
 ///
 /// As in Iceberg, a field is known by its id: one that was renamed keeps its values, one that was
-/// dropped is left out, and a new one is null. Names count only if none of `then` has an id.
+/// dropped is left out, and a new one is null, or an error if it is required. Names count only if
+/// none of `then` has an id.
 pub fn fit_fields(then: &Fields, columns: &[ArrayRef], now: &Fields, rows: usize) -> WriteResult<Vec<ArrayRef>> {
-    let id = |f: &Field| f.metadata().get(PARQUET_FIELD_ID_META_KEY).cloned();
-    let by_id = then.iter().any(|f| id(f).is_some());
-    let same = |then: &Field, now: &Field| match id(then) {
-        Some(then) => Some(then) == id(now),
-        // Among fields with ids, one without is none of the table's.
-        None => !by_id && then.name() == now.name(),
-    };
-    let fit_field = |now: &FieldRef| match then.iter().position(|then| same(then, now)) {
+    let fit_field = |now: &FieldRef| match position(then, now) {
         Some(i) => fit_column(&columns[i], now),
         None if now.is_nullable() => Ok(new_null_array(now.data_type(), rows)),
         None => Err(WriteError::invalid(format!("required column {:?} is missing", now.name()))),
     };
     now.iter().map(fit_field).collect()
+}
+
+/// Which of the fields `then` is the table's field `now`.
+fn position(then: &Fields, now: &Field) -> Option<usize> {
+    let id = |f: &Field| f.metadata().get(PARQUET_FIELD_ID_META_KEY).cloned();
+    let by_id = then.iter().any(|f| id(f).is_some());
+    then.iter().position(|then| match id(then) {
+        Some(then) => Some(then) == id(now),
+        // Among fields with ids, one without is none of the table's.
+        None => !by_id && then.name() == now.name(),
+    })
+}
+
+/// Whether a value of the type `then` lacks a field of `now` that is required, at any depth.
+pub fn lacks_required(then: &DataType, now: &DataType) -> bool {
+    use DataType::{FixedSizeList, LargeList, List, Map, Struct};
+    match (then, now) {
+        (Struct(then), Struct(now)) => now.iter().any(|now| match position(then, now) {
+            Some(i) => lacks_required(then[i].data_type(), now.data_type()),
+            None => !now.is_nullable(),
+        }),
+        (List(then) | LargeList(then) | FixedSizeList(then, _), List(now)) => {
+            lacks_required(then.data_type(), now.data_type())
+        }
+        (Map(then, _), Map(now, _)) => match (then.data_type(), now.data_type()) {
+            // The key and the value, whatever a writer calls them.
+            (Struct(then), Struct(now)) => {
+                then.iter().zip(now).any(|(then, now)| lacks_required(then.data_type(), now.data_type()))
+            }
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 /// `column` with the type of `now`, the same column in the table: its fields as [`fit_fields`] has
@@ -40,6 +68,10 @@ pub fn fit_column(column: &ArrayRef, now: &Field) -> WriteResult<ArrayRef> {
         (DataType::Struct(then), DataType::Struct(now)) => {
             let columns = fit_fields(then, column.as_struct().columns(), now, column.len())?;
             Arc::new(StructArray::try_new_with_length(now.clone(), columns, nulls, column.len())?)
+        }
+        // As files keep the lists of other writers, a fixed size among them.
+        (DataType::LargeList(then) | DataType::FixedSizeList(then, _), DataType::List(_)) => {
+            fit_column(&cast(column, &DataType::List(then.clone()))?, now)?
         }
         (DataType::List(_), DataType::List(element)) => {
             let list = column.as_list::<i32>();
@@ -117,8 +149,15 @@ mod tests {
         assert_eq!(fit_fields(&then, &columns, &table, 2).unwrap(), expected);
 
         let required: Fields = now.iter().map(|f| f.as_ref().clone().with_nullable(f.name() != "gone")).collect();
-        let error = fit_column(&columns[0], &field(1, "s", DataType::Struct(required))).unwrap_err().to_string();
+        let error =
+            fit_column(&columns[0], &field(1, "s", DataType::Struct(required.clone()))).unwrap_err().to_string();
         assert!(error.contains("required column \"gone\" is missing"), "{error}");
+        let missing: Fields = vec![field(14, "gone", DataType::Int64).with_nullable(false)].into();
+        let missing = nested(&missing, vec![numbers(1)]).0;
+        for ((then, now), missing) in then.iter().zip(&table).zip(&missing) {
+            assert!(!lacks_required(then.data_type(), now.data_type()), "{now}");
+            assert!(lacks_required(then.data_type(), missing.data_type()), "{missing}");
+        }
     }
 
     /// Another writer may leave out the ids; then the names say which field is which.

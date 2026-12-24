@@ -12,7 +12,7 @@ use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions, Parq
 use parquet::errors::ParquetError;
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader};
 use parquet::file::reader::{ChunkReader, Length};
-use timelake_format::columns::NAME_MAPPING;
+use timelake_format::columns::unclear_column;
 
 use crate::columns::{FileColumns, with_fields};
 use crate::error::{Error, Result};
@@ -99,6 +99,7 @@ pub fn coalesce(mut ranges: Vec<Range<u64>>, gap: u64) -> Vec<Range<u64>> {
 /// [`add_range`](Self::add_range), [`read`](Self::read) decodes.
 #[derive(Debug)]
 pub struct FileReader {
+    path: String,
     data: SparseFile,
     meta: Arc<ParquetMetaData>,
     reader_meta: ArrowReaderMetadata,
@@ -113,29 +114,35 @@ pub struct FileReader {
 }
 
 impl FileReader {
-    /// Opens a file of `table`, of `size` bytes; `tail` must hold at least the last [`footer_len`] bytes.
-    pub fn new(table: &TableMeta, size: u64, tail: &[u8]) -> Result<Self> {
+    /// Opens the file of `table` at `path`, of `size` bytes; `tail` must hold at least the last [`footer_len`] bytes.
+    pub fn new(table: &TableMeta, path: &str, size: u64, tail: &[u8]) -> Result<Self> {
+        Self::from_tail(table, path, size, tail).map_err(|e| e.in_file(path))
+    }
+
+    /// Opens the file at `path`, of `size` bytes, from a footer stored apart from it, as the head object carries
+    /// them (written by `ParquetMetaDataWriter`: page indexes, metadata, length, magic).
+    pub fn from_footer(table: &TableMeta, path: &str, size: u64, footer: &Bytes) -> Result<Self> {
+        let reader = ParquetMetaDataReader::new().with_page_index_policy(PageIndexPolicy::Optional);
+        let meta = reader.parse_and_finish(footer).map_err(Error::from);
+        meta.and_then(|meta| Self::with_metadata(&table.columns, path, size, meta)).map_err(|e| e.in_file(path))
+    }
+
+    fn from_tail(table: &TableMeta, path: &str, size: u64, tail: &[u8]) -> Result<Self> {
         let need = footer_len(tail)?;
         let metadata = usize::try_from(need)
             .ok()
             .and_then(|need| tail.len().checked_sub(need))
             .map(|start| &tail[start..tail.len() - FOOTER_TRAILER])
             .ok_or_else(|| Error::invalid(format!("need the last {need} bytes for the footer")))?;
-        Self::with_metadata(&table.columns, size, ParquetMetaDataReader::decode_metadata(metadata)?)
+        Self::with_metadata(&table.columns, path, size, ParquetMetaDataReader::decode_metadata(metadata)?)
     }
 
-    /// Opens a file of `size` bytes from a footer stored apart from it, as the head object carries
-    /// them (written by `ParquetMetaDataWriter`: page indexes, metadata, length, magic).
-    pub fn from_footer(table: &TableMeta, size: u64, footer: &Bytes) -> Result<Self> {
-        let reader = ParquetMetaDataReader::new().with_page_index_policy(PageIndexPolicy::Optional);
-        Self::with_metadata(&table.columns, size, reader.parse_and_finish(footer)?)
-    }
-
-    fn with_metadata(columns: &FileColumns, size: u64, meta: ParquetMetaData) -> Result<Self> {
+    fn with_metadata(columns: &FileColumns, path: &str, size: u64, meta: ParquetMetaData) -> Result<Self> {
         let (meta, unclear) = columns.fit(meta)?;
         let meta = Arc::new(meta);
         let reader_meta = ArrowReaderMetadata::try_new(meta.clone(), ArrowReaderOptions::new())?;
         Ok(Self {
+            path: path.to_string(),
             data: SparseFile { len: size, chunks: BTreeMap::new() },
             meta,
             reader_meta,
@@ -153,13 +160,7 @@ impl FileReader {
     pub fn plan(&mut self, spec: &QuerySpec) -> Result<Vec<Range<u64>>> {
         let fields = spec.needed_columns(&self.schema);
         if let Some(field) = fields.iter().find(|f| self.unclear.contains(f.name())) {
-            return Err(Error::invalid(format!(
-                "a data file doesn't tell which of its columns is {:?}: it lacks Iceberg field ids, and a name in it has \
-                 meant other columns of the table, or an earlier schema is gone from the table's metadata. Say which \
-                 columns the names in such files are, in the table property {NAME_MAPPING} (Iceberg's name mapping), or \
-                 replace the file",
-                field.name()
-            )));
+            return Err(Error::invalid(unclear_column(&self.path, field.name())));
         }
         self.fields = fields;
         let descr = self.meta.file_metadata().schema_descr();
@@ -201,15 +202,13 @@ impl FileReader {
                     .with_batch_size(BATCH_ROWS)
                     .build()
             })
-            .transpose()?;
-        let fields = self.fields.clone();
-        Ok(reader.into_iter().flatten().filter_map(move |batch| match batch.map_err(Error::from) {
-            Ok(batch) => match with_fields(&batch, &fields).and_then(|batch| filter(&batch, spec)) {
-                Ok(batch) if batch.num_rows() == 0 => None,
-                result => Some(result),
-            },
-            Err(e) => Some(Err(e)),
-        }))
+            .transpose()
+            .map_err(|e| Error::from(e).in_file(&self.path))?;
+        let (path, fields) = (self.path.clone(), self.fields.clone());
+        let filtered = move |batch: RecordBatch| filter(&with_fields(&batch, &fields)?, spec);
+        let batches = reader.into_iter().flatten().map(move |batch| batch.map_err(Error::from).and_then(&filtered));
+        let batches = batches.filter(|batch| batch.as_ref().map_or(true, |b| b.num_rows() > 0));
+        Ok(batches.map(move |batch| batch.map_err(|e| e.in_file(&path))))
     }
 }
 

@@ -5,9 +5,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use arrow_array::builder::{Float64Builder, ListBuilder, MapBuilder, StringBuilder};
+use arrow_array::types::Int32Type;
 use arrow_array::{
-    ArrayRef, BinaryArray, Float64Array, Int32Array, Int64Array, RecordBatch, StructArray, TimestampMicrosecondArray,
+    Array, ArrayRef, BinaryArray, Float64Array, Int32Array, Int64Array, ListArray, RecordBatch, StructArray,
+    TimestampMicrosecondArray,
 };
+use arrow_cast::cast;
 use arrow_schema::{DataType, Field, Schema};
 use parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY};
 use parquet::file::properties::WriterProperties;
@@ -85,13 +88,13 @@ fn without_first_schema(schemas: &[Value]) -> TableMeta {
     TableMeta::parse(&json.to_string()).unwrap()
 }
 
-/// What the client gets for `spec` from `files`.
+/// What the client gets for `spec` from `files`, called `0.parquet`, `1.parquet`, and so on.
 fn query(table: &TableMeta, files: &[Vec<u8>], spec: Value) -> Result<Value> {
     let spec: QuerySpec = serde_json::from_value(spec).unwrap();
     table.check(&spec)?;
     let mut collector = Collector::new(spec.clone())?;
-    for bytes in files {
-        let mut reader = FileReader::new(table, bytes.len() as u64, bytes)?;
+    for (i, bytes) in files.iter().enumerate() {
+        let mut reader = FileReader::new(table, &format!("{i}.parquet"), bytes.len() as u64, bytes)?;
         for r in reader.plan(&spec)? {
             let range = usize::try_from(r.start).unwrap()..usize::try_from(r.end).unwrap();
             reader.add_range(r.start, bytes[range].to_vec());
@@ -191,28 +194,42 @@ fn a_filter_ignores_a_field_with_the_columns_name() {
     assert_eq!(of(json!({ "temp": [21.0] })), [21.0]);
 }
 
+/// [`created`] with another column, field id 5.
+fn created_with(name: &str, ty: &Value) -> Value {
+    let mut now = created();
+    now.as_array_mut().unwrap().push(json!({ "id": 5, "name": name, "type": ty, "required": false }));
+    now
+}
+
+/// The type of a struct with these `fields`, all of them ints.
+fn struct_type(fields: &[(i32, &str)]) -> Value {
+    let field = |&(id, name): &(i32, &str)| json!({ "id": id, "name": name, "type": "int", "required": false });
+    json!({ "type": "struct", "fields": fields.iter().map(field).collect::<Vec<_>>() })
+}
+
+/// One struct with these `fields`; each value is its field's id and the `minute`.
+fn one_struct(fields: &[(i32, &str)], minute: i64) -> StructArray {
+    let values = |id: i32| ints(&[id * 100 + i32::try_from(minute).unwrap()]);
+    let fields = fields.iter().map(|&(id, name)| (Arc::new(field(id, name, DataType::Int32)), values(id)));
+    StructArray::from(fields.collect::<Vec<_>>())
+}
+
+/// A file with one reading, which has `value` in the column `name` of [`created_with`].
+fn one_reading(minute: i64, name: &str, value: ArrayRef) -> Vec<u8> {
+    let one = readings([1, 2, 3, 4], OLD, minute..minute + 1).slice(0, 1);
+    let columns = one.schema_ref().fields().iter().zip(one.columns());
+    let columns = columns.map(|(f, c)| (f.as_ref().clone(), c.clone())).chain([column(5, name, value)]);
+    file(&batch(columns.collect()))
+}
+
 /// A struct that got a field, and one of whose fields got another name. An even older file has no struct.
 #[test]
 fn a_struct_has_the_tables_fields_in_every_row() {
-    let nested = |x: &str, more: Value| {
-        let mut fields = vec![json!({ "id": 10, "name": x, "type": "int", "required": false })];
-        fields.extend(more.as_array().unwrap().clone());
-        let s = json!({ "id": 5, "name": "s", "required": false, "type": { "type": "struct", "fields": fields } });
-        created().as_array().unwrap().iter().cloned().chain([s]).collect::<Vec<_>>().into()
-    };
-    let y = json!([{ "id": 11, "name": "y", "type": "int", "required": false }]);
-    let table = table(&[created(), nested("x", json!([])), nested("z", y)]);
-    let with = |minute: i64, fields: &[(i32, &str)]| {
-        let one = readings([1, 2, 3, 4], OLD, minute..minute + 1).slice(0, 1);
-        let values = |id: i32| ints(&[id * 100 + i32::try_from(minute).unwrap()]);
-        let fields = fields.iter().map(|&(id, name)| (Arc::new(field(id, name, DataType::Int32)), values(id)));
-        let s: ArrayRef = Arc::new(StructArray::from(fields.collect::<Vec<_>>()));
-        let columns = one.schema_ref().fields().iter().zip(one.columns());
-        let columns = columns.map(|(f, c)| (f.as_ref().clone(), c.clone())).chain([column(5, "s", s)]);
-        file(&batch(columns.collect()))
-    };
+    let (then, now): (&[_], &[_]) = (&[(10, "x")], &[(10, "z"), (11, "y")]);
+    let table = table(&[created(), created_with("s", &struct_type(then)), created_with("s", &struct_type(now))]);
+    let with = |minute, fields| one_reading(minute, "s", Arc::new(one_struct(fields, minute)));
     let oldest = file(&readings([1, 2, 3, 4], OLD, 0..1).slice(0, 1));
-    let files = [oldest, with(1, &[(10, "x")]), with(2, &[(10, "z"), (11, "y")])];
+    let files = [oldest, with(1, then), with(2, now)];
     let expected = json!([
         { "a": 1, "s": null },
         { "a": 11, "s": { "z": 1001, "y": null } },
@@ -223,19 +240,49 @@ fn a_struct_has_the_tables_fields_in_every_row() {
     assert_eq!(latest[0]["s"], expected[1]["s"]);
 }
 
+/// The same in lists as another writer keeps them.
+#[test]
+fn structs_in_large_and_fixed_size_lists_have_the_tables_fields() {
+    let (then, now): (&[_], &[_]) = (&[(10, "x")], &[(10, "x"), (11, "y")]);
+    let list = |fields| {
+        let element = struct_type(fields);
+        created_with("l", &json!({ "type": "list", "element-id": 6, "element": element, "element-required": false }))
+    };
+    let table = table(&[list(then), list(now)]);
+    let one_in_list = |values: StructArray| {
+        let offsets = ListArray::from_iter_primitive::<Int32Type, _, _>([Some([Some(0)])]).offsets().clone();
+        let element = Arc::new(field(6, "element", values.data_type().clone()));
+        (Arc::new(ListArray::new(element.clone(), offsets, Arc::new(values), None)) as ArrayRef, element)
+    };
+    let (old, element) = one_in_list(one_struct(then, 1));
+    let new = one_reading(2, "l", one_in_list(one_struct(now, 2)).0);
+    for kind in [DataType::LargeList(element.clone()), DataType::FixedSizeList(element, 1)] {
+        let old = cast(&old, &kind).unwrap();
+        let files = [one_reading(1, "l", old), new.clone()];
+        let expected = json!([{ "l": [{ "x": 1001, "y": null }] }, { "l": [{ "x": 1002, "y": 1102 }] }]);
+        assert_eq!(rows(&table, &files, &["l"]), expected);
+        assert_eq!(rows(&table, &files[..1], &["l"])[0], expected[0]);
+    }
+}
+
+/// A field that has to have a value can't be null, and there is no value to give.
+#[test]
+fn a_struct_without_a_required_field_is_an_error() {
+    let mut now = struct_type(&[(10, "x"), (11, "q")]);
+    now["fields"][1]["required"] = true.into();
+    let table = table(&[created_with("s", &struct_type(&[(10, "x")])), created_with("s", &now)]);
+    let files = [one_reading(1, "s", Arc::new(one_struct(&[(10, "x")], 1)))];
+    let error = query(&table, &files, json!({ "timeColumn": "time" })).unwrap_err().to_string();
+    assert_eq!(error, r#"0.parquet: invalid: required column "q" is missing"#);
+    assert_eq!(rows(&table, &files, &["a"]), json!([{ "a": 11 }]));
+}
+
 /// Files of other writers say `Binary`, where the table's type is `LargeBinary`.
 #[test]
 fn a_binary_column_that_older_files_lack() {
-    let mut now = created();
-    now.as_array_mut().unwrap().push(json!({ "id": 5, "name": "raw", "type": "binary", "required": false }));
-    let raw = BinaryArray::from_vec(vec![b"\x00\xff"]);
-    let new = file(&batch(vec![
-        column(1, "time", times([1])),
-        column(2, "device", ints(&[1])),
-        column(5, "raw", Arc::new(raw)),
-    ]));
+    let new = one_reading(1, "raw", Arc::new(BinaryArray::from_vec(vec![b"\x00\xff"])));
     let files = [file(&readings([1, 2, 3, 4], OLD, 0..1).slice(0, 1)), new];
-    let read = rows(&table(&[created(), now]), &files, &["device", "raw"]);
+    let read = rows(&table(&[created(), created_with("raw", &"binary".into())]), &files, &["device", "raw"]);
     assert_eq!(read, json!([{ "device": 1, "raw": null }, { "device": 1, "raw": "00ff" }]));
 }
 
@@ -368,7 +415,7 @@ fn a_file_without_field_ids() {
     let first = |table: &TableMeta, column: &str| rows(table, &files, &[column])[0][column].clone();
     let refused = |table: &TableMeta, spec: Value| {
         let error = query(table, &files, spec).unwrap_err().to_string();
-        assert!(error.contains("schema.name-mapping.default"), "{error}");
+        assert!(error.starts_with("0.parquet") && error.contains("schema.name-mapping.default"), "{error}");
         error
     };
     assert_eq!(first(&table(&[created()]), "a"), json!(1), "the names never changed");

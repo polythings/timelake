@@ -313,12 +313,13 @@ impl Table {
     }
 
     /// Runs `query` on the last-value index the head carried; returns the result as a JSON array
-    /// string, or undefined when the index wasn't in the head.
+    /// string, or undefined when the index wasn't in the head. Throws for a column that the table
+    /// doesn't have, also if the index wasn't in the head: a filter on it would match nothing.
     #[wasm_bindgen(js_name = queryLastValues)]
     pub fn query_last_values(&self, query: &JsValue) -> Result<Option<String>, JsValue> {
-        let Some(batch) = &self.last_values else { return Ok(None) };
         let spec = parse_query(query)?;
         self.meta.check_columns(&spec)?;
+        let Some(batch) = &self.last_values else { return Ok(None) };
         let mut collector = Collector::new(spec)?;
         collector.push_batch(batch)?;
         Ok(Some(collector.finish()?))
@@ -331,11 +332,10 @@ impl Table {
     pub fn open_file(&self, path: &str, size: f64, tail: Option<Vec<u8>>) -> Result<Option<ParquetFile>, JsValue> {
         let size = byte_offset(size)?;
         let reader = match (tail, self.footers.get(path)) {
-            (Some(tail), _) => FileReader::new(&self.meta, size, &tail),
-            (None, Some(footer)) => FileReader::from_footer(&self.meta, size, footer),
+            (Some(tail), _) => FileReader::new(&self.meta, path, size, &tail)?,
+            (None, Some(footer)) => FileReader::from_footer(&self.meta, path, size, footer)?,
             (None, None) => return Ok(None),
         };
-        let reader = reader.map_err(|e| Error::invalid(format!("{path}: {e}")))?;
         Ok(Some(ParquetFile { reader }))
     }
 

@@ -212,6 +212,19 @@ test("a renamed column keeps its values", async () => {
   expect(max.map((r) => [r.velocity, r.tags_id_max])).toEqual([[1, 2.5]])
 })
 
+test("latest refuses the old name of a renamed column", async () => {
+  createSmall("old_name", 1.5)
+  renameColumns("old_name", { tags_id: "device" })
+  const t = new Lake(fx.url).table("iot.old_name")
+  // The index counts, since no name went to another column, but it didn't come with a head.
+  expect((await t.info()).lastValueIndex).not.toBeNull()
+  const old = 'the table has no column "tags_id"'
+  await expect(t.latest({ series: { tags_id: 1 } })).rejects.toThrow(old)
+  await expect(t.latest({ columns: ["tags_id", "velocity"] })).rejects.toThrow(old)
+  const newest = await t.latest({ series: { device: 1 }, columns: ["device", "velocity"] })
+  expect(newest).toEqual([{ device: 1, velocity: 1.5 }])
+})
+
 test("a missing object answered with 403 reads like a 404", async () => {
   // Public S3 buckets without s3:ListBucket answer 403 for a key that doesn't exist.
   const forbidden: Fetch = async (url, init) => {

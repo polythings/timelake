@@ -93,6 +93,16 @@ pub struct Fitted {
     pub unclear: Vec<String>,
 }
 
+/// The error for a query that needs `column` from `file`, where it is [unclear](Fitted::unclear).
+pub fn unclear_column(file: &str, column: &str) -> String {
+    format!(
+        "{file} doesn't tell which of its columns is {column:?}: it lacks Iceberg field ids, and a name in it has \
+         meant other columns of the table, or an earlier schema is gone from the table's metadata. If the file has no \
+         field ids at all, the table property {NAME_MAPPING} (Iceberg's name mapping) can say which columns its names \
+         are, except for the fields inside structs, lists, and maps. Otherwise, replace the file"
+    )
+}
+
 /// What a column of a file can be to the table.
 enum Meaning {
     /// The column with this field id, or none of the table's.
@@ -857,9 +867,9 @@ mod tests {
         assert!(fitted.certain && fitted.unclear.is_empty());
         let batch = read(&bytes, &fitted.footer.unwrap());
         for (field, column) in nested([0, 0, 0, 14]) {
-            assert_eq!(batch[field.name().as_str()], column);
+            assert_eq!(&batch[field.name().as_str()], &column);
         }
-        assert_eq!(batch["b"], numbers([7, 8]));
+        assert_eq!(&batch["b"], &numbers([7, 8]));
 
         // As from DuckDB's `COPY` with `FIELD_IDS` that name the columns only.
         let (bytes, footer) = written([0; 4]);

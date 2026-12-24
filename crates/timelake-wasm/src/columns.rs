@@ -10,7 +10,7 @@ use arrow_schema::{DataType, Field, FieldRef, Schema, SchemaRef};
 use parquet::file::metadata::ParquetMetaData;
 use timelake_format::columns::{Fitted, NAME_MAPPING, TableColumns};
 use timelake_format::metadata::{Metadata, TimelakeMetadata};
-use timelake_format::nested::fit_column;
+use timelake_format::nested::{fit_column, lacks_required};
 use timelake_format::rows::rewritable;
 
 use crate::error::Result;
@@ -46,7 +46,7 @@ impl FileColumns {
 
 /// `batch`, read from a file, with exactly the columns `fields` of its table, in their order. One
 /// that the file lacks is null. So every file gives the same types, unless one has a type that the
-/// table's isn't a wider form of.
+/// table's isn't a wider form of. An error if a struct lacks a field that is required.
 pub(crate) fn with_fields(batch: &RecordBatch, fields: &[FieldRef]) -> Result<RecordBatch> {
     let column = |field: &FieldRef| match batch.column_by_name(field.name()) {
         Some(column) => promoted(column, field),
@@ -69,7 +69,12 @@ fn promoted(column: &ArrayRef, field: &Field) -> Result<ArrayRef> {
         (Timestamp(a, Some(_)), Timestamp(b, Some(_))) => a == b,
         (LargeUtf8 | Utf8View | Dictionary(_, _), Utf8) => rewritable(from, to),
         (Binary | BinaryView, LargeBinary) => true,
-        _ if from.is_nested() => return Ok(fit_column(column, field).unwrap_or_else(|_| column.clone())),
+        _ if from.is_nested() => {
+            return match fit_column(column, field) {
+                Err(e) if lacks_required(from, to) => Err(e.into()),
+                fitted => Ok(fitted.unwrap_or_else(|_| column.clone())),
+            };
+        }
         _ => wider(from, to).as_ref() == Some(to),
     };
     Ok(if same_values { cast(column, to)? } else { column.clone() })

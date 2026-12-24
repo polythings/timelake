@@ -40,7 +40,8 @@ fn file(times: ArrayRef) -> Vec<u8> {
 
 fn query(bytes: &[u8], spec: Value) -> (usize, Value) {
     let spec: QuerySpec = serde_json::from_value(spec).unwrap();
-    let mut reader = FileReader::new(&TableMeta::parse(METADATA).unwrap(), bytes.len() as u64, bytes).unwrap();
+    let mut reader =
+        FileReader::new(&TableMeta::parse(METADATA).unwrap(), "f.parquet", bytes.len() as u64, bytes).unwrap();
     let ranges = reader.plan(&spec).unwrap();
     for r in &ranges {
         let range = usize::try_from(r.start).unwrap()..usize::try_from(r.end).unwrap();
