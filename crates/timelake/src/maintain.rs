@@ -827,14 +827,25 @@ mod tests {
         t.lake().storage().write(&metadata_uri(t.location(), t.version() + 1), next.into()).await.unwrap();
     }
 
+    /// The versions of `iot.r` whose metadata file is there.
+    async fn metadata_versions(store: &crate::testing::FaultyStore) -> Vec<u64> {
+        let paths = store.paths().await.into_iter().filter(|path| path.contains("/iot/r/"));
+        let mut versions: Vec<u64> =
+            paths.filter_map(|path| timelake_format::layout::metadata_version(&path)).collect();
+        versions.sort_unstable();
+        versions
+    }
+
     /// An expiry can fail, or be cut short, at any request, also when the request took effect and
     /// only its answer was lost (an unknown commit among them). What the table uses stays, and later
     /// runs delete everything else. The files of some snapshots are due in that run, those of others
-    /// wait.
+    /// wait, and metadata files are old enough to go.
     #[tokio::test]
     async fn an_expiry_cut_short_anywhere_leaves_nothing_behind() {
         let (lake, saved) = faulty_lake();
         let t = expiring(&lake, "1h", 3).await;
+        let log = ("write.metadata.previous-versions-max", Some("2"));
+        let t = t.set_properties(&[log]).await.unwrap();
         let (t, _) = t.maintain(MaintainOptions { expire: false, ..MaintainOptions::default() }).await.unwrap();
         crate::flush().await;
         age_snapshots(&t).await;
@@ -860,8 +871,12 @@ mod tests {
                     let report = result.unwrap().1;
                     assert!(report.objects_deleted > 0 && report.objects_waiting > 0, "due and waiting: {report:?}");
                     assert!(request > 15, "{made} requests");
+                    assert_eq!(metadata_versions(&store).await.len(), 4);
                     break;
                 }
+                // Below the last four, one of the requests side by side may have failed (#313).
+                let there = metadata_versions(&store).await;
+                assert_eq!(there.last().unwrap() - there[there.len() - 4], 3, "{case}: {there:?}");
                 // One to commit if that failed, one for its lists.
                 for _ in 0..2 {
                     make_lists_due(&reopen(&store), t.location()).await;
@@ -987,6 +1002,11 @@ mod tests {
             let expiry = tokio::spawn(async move { old.maintain(expire_only()).await.map(|(_, report)| report) });
             held.arrived().await;
             let lake = open();
+            // The oldest go first: a process on an old version finds the way to the newest.
+            for version in at_once + 1..=600 {
+                let uri = metadata_uri(&format!("{base}/wh/iot/r"), version);
+                assert!(lake.storage().exists(&uri).await.unwrap(), "{base}, v{version}");
+            }
             lake.drop_table("iot.r").await.unwrap();
             let new = table_of(&lake, 2.0, 3).await;
             let next = at_once + 1..=at_once + 10;
@@ -1039,7 +1059,7 @@ mod tests {
             assert!((251..398).all(|v| read.contains(&v)), "{read:?}");
             assert_eq!(read.iter().filter(|&&v| v == 390).count(), 2, "its start, then all of it");
             let others = read.iter().filter(|&&v| v <= 250).count();
-            assert!(others < 2 * (MAX_FOREIGN_VERSIONS + METADATA_READS), "{others} files of the other table");
+            assert!((100..=MAX_FOREIGN_VERSIONS + METADATA_READS).contains(&others), "{others} of the other table");
         }
     }
 

@@ -36,8 +36,7 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   pipeline from one YAML file takes JSON, newline-delimited JSON or Arrow batches, changes them with SQL if asked to,
   and commits them by age, size or row count. Batches sent again with the same id are written once while the table's
   history has their commit; records that can't be read or don't fit go to a dead-letter table as they were sent, with
-  the reason; a full pipeline refuses new batches at once. Let only one process commit to a table for now, maintenance
-  included: with others, an acknowledged batch can be lost (#256). In the repository, not on crates.io yet.
+  the reason; a full pipeline refuses new batches at once. In the repository, not on crates.io yet.
 - `timelake::parse_schema` reads a schema written as `name:type,…`, as `timelake create --schema` takes it. A column
   given twice is an error that names it.
 - The website has a light theme. It follows the system's setting, and a button in the header switches between light and
@@ -136,13 +135,18 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   it unreadable, or added its rows to the new table, depending on how many versions that had. Writing through such a
   handle is now always an error that says so, and leaves the new table as it is. After `refresh()`, or with a new
   handle, writing works. Writing to a dropped table is a "not found" error and leaves no file behind. If such a writer
-  crashes in the middle of a commit, the new table skips the metadata file it leaves, and deletes it. A metadata file
-  above the newest version that can't be read is an error that names it.
+  crashes in the middle of a commit, the new table skips the metadata file it leaves, and deletes it. Some processes
+  still take such files for the table, and lose what they append to it: those that open the table when the head is the
+  old table's (0.7.0 writes one with each commit), wherever the file is above the new table's versions; when two or more
+  of them come in a row, as 0.7.0 leaves them; and when there is no head, and the file comes right after the new table's
+  newest version ([#51](https://github.com/polythings/timelake/issues/51)). A metadata file above the newest version
+  that can't be read is an error that names it.
 - **A commit whose metadata write was refused or failed, though it had landed,** could be taken for lost if other
   writers committed and expired before the writer looked: its files were deleted, or its rows added twice.
 - The error "commit outcome unknown", its documentation, and that of batch ids say what to do: repeat an append with the
   same batch id. The id is known only as long as the snapshot of the first append is kept, which the documentation left
-  out in places.
+  out in places. Before repeating a rollback, look whether the first one went through: a second rollback takes out what
+  others appended after the first.
 - A process that had a table open and was idle while others committed and expired kept reading its old version. It now
   finds the newest one, as it does a table that was dropped and created again.
 - `create_table` could succeed over an existing table that had lost its version hint, and its version 1 to expiry.
@@ -164,6 +168,13 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   have the same ones, so every process then got "table not found". Expiry now makes sure that the files are its own
   table's, and that the table is still there, before it deletes any.
   ([#293](https://github.com/polythings/timelake/issues/293))
+- Queries lost rows with NaN in a float column when a file, a row group, or a page was skipped by its bounds, which leave
+  NaN out: `WHERE value > 7`, `value <> 5`, `value = 'NaN'`, and sorts with a limit could miss them, depending on how the
+  data was spread over files. A file that has NaN in a column, or whose manifest doesn't count them, is no longer skipped
+  by that column. With a float series key, two copies of a row whose key is NaN are now recognised when their files' key
+  ranges don't overlap (#284).
+- Timelake's writers counted no NaN in tables with a struct, list, or map column, among them the rollups that keep
+  aggregate states. They now do. In files written before, no float column skips anything until they are compacted (#284).
 - A query failed on a data file of another engine that has Parquet offset indexes for only some columns, once its footer
   came from the head or from the lake's cache. The indexes the reader drops are left out of the copy.
 - A lake at an Azure URL that names the container before the account

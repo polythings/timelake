@@ -1544,7 +1544,7 @@ fn restore(from: &std::path::Path, to: &std::path::Path) {
 /// An expiry can fail, or be cut short, at any operation, also when the operation took effect and
 /// only its answer was lost (an unknown commit among them). What the table uses stays, and later
 /// runs delete everything else. The files of some snapshots are due in that run, those of others
-/// wait. The engine's own test is next to its code.
+/// wait, and metadata files are old enough to go. The engine's own test is next to its code.
 #[test]
 fn a_shared_expiry_cut_short_anywhere_leaves_nothing_behind() {
     // Each on a thread of its own: compaction's futures aren't `Send`.
@@ -1563,7 +1563,9 @@ async fn cut_expiry_short(takes_effect: bool, stays_down: bool) {
     use timelake_format::maintain::maintain;
 
     let (dir, lake) = temp_lake();
-    let mut t = lake.create_table("iot.r", &schema(), expiring(1, "1h")).await.unwrap();
+    let mut o = expiring(1, "1h");
+    o.properties.insert("write.metadata.previous-versions-max".into(), "2".into());
+    let mut t = lake.create_table("iot.r", &schema(), o).await.unwrap();
     for i in 0..4 {
         t = t.append(&[batch(T0 + i, 1, 1, 1, |_, _| 1.0)], no_maintenance()).await.unwrap().0;
         if i == 1 {
@@ -1594,8 +1596,12 @@ async fn cut_expiry_short(takes_effect: bool, stays_down: bool) {
             let report = result.unwrap().1;
             assert!(report.objects_deleted > 0 && report.objects_waiting > 0, "due and waiting: {report:?}");
             assert!(n > 15, "{n} operations");
+            assert_eq!(metadata_versions(dir.path()).len(), 4);
             break;
         }
+        // Those left lead up to the newest version.
+        let there = metadata_versions(dir.path());
+        assert!(there.len() >= 4 && there.windows(2).all(|two| two[0] + 1 == two[1]), "{case}: {there:?}");
         // One to commit if that failed, one for its lists.
         for _ in 0..2 {
             make_lists_due(&lake, t.location()).await;
@@ -1714,6 +1720,37 @@ fn short_log() -> timelake::TableOptions {
     o
 }
 
+/// A writer with Timelake 0.7.0 that goes on with a dropped table writes its versions and its head beside
+/// the new table, and a load by name can then give the old one. An expiry with nothing to commit, but
+/// with a list of the old table to work through, can't tell what that uses, and deletes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_expiry_that_loaded_a_dropped_table_leaves_its_lists() {
+    use timelake_format::layout::expired_files_uri;
+
+    for shared in [false, true] {
+        let (dir, lake) = temp_lake();
+        let old = append_values(lake.create_table("iot.r", &schema(), opts()).await.unwrap(), 0..6).await;
+        timelake::flush().await;
+        let (storage, head, newest) = (lake.storage(), head_uri(old.location()), metadata_uri(old.location(), 7));
+        let (head_bytes, newest_bytes) = (storage.read(&head).await.unwrap(), storage.read(&newest).await.unwrap());
+        recreate(dir.path().into(), 3).await;
+        timelake::flush().await;
+        let (file, list) = (format!("{}/data/old.parquet", old.location()), expired_files_uri(old.location(), 1, "u"));
+        let list_bytes = due_list(&old, vec![file.clone()]).to_json().unwrap();
+        let written =
+            [(&head, head_bytes), (&newest, newest_bytes), (&file, vec![0].into()), (&list, list_bytes.into())];
+        for (uri, bytes) in written {
+            storage.write(uri, bytes).await.unwrap();
+        }
+        assert_eq!(reopen(&dir).table("iot.r").await.unwrap().version(), 7, "the old one");
+        let result = expire(&dir, shared).await;
+        assert!(result.as_ref().is_err_and(|e| e.contains("is missing")), "shared: {shared}, {result:?}");
+        for uri in [&file, &list, &metadata_uri(old.location(), 4)] {
+            assert!(storage.exists(uri).await.unwrap(), "shared: {shared}, {uri}");
+        }
+    }
+}
+
 /// #293 for the shared writer: right before each operation of an expiry in turn, the table is dropped
 /// and created again, with fewer and with more versions than the old one. The new one keeps its
 /// rows, unless the operation is the one that deletes metadata files: nothing can call that back
@@ -1792,6 +1829,9 @@ async fn a_drop_between_two_shared_deletes_ends_the_pruning() {
         assert_eq!(prunes, if drops { 1 } else { 3 }, "{names:?}");
         assert_eq!((251..=260).filter(|v| has_version(dir.path(), *v)).count(), if drops { 10 } else { 0 });
         after_first = names.iter().position(is_prune).map(|first| first + 2);
+        // The oldest go first: a process on an old version finds the way to the newest.
+        let first = names.iter().find(|name| is_prune(name)).unwrap();
+        assert!(first.contains("/v1.metadata.json") && !first.contains("/v251.metadata.json"), "{first}");
     }
 }
 
@@ -1858,6 +1898,39 @@ async fn an_expiry_deletes_metadata_files_of_its_own_table_only() {
             let there: Vec<u64> = (1..=newest).filter(|v| file(*v).exists()).collect();
             assert_eq!(there, others.iter().copied().chain(newest - 3..=newest).collect::<Vec<_>>(), "{case}");
             assert_eq!(values(dir.path()).await.len(), rows, "{case}");
+            append_values(reopen(&dir).table("iot.r").await.unwrap(), 20..23).await;
+        }
+    }
+}
+
+/// A file in the middle of the table's versions that says it is of another table stays, however
+/// little else it says and however often expiry runs, and the table's own go on both sides of it. A
+/// version that marks where a dropped table ended can count on that. So does a file that doesn't say
+/// whose it is: one without a `table-uuid`, one cut short, or an empty one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_of_another_table_among_the_own_ones_stays() {
+    for shared in [false, true] {
+        let (dir, lake) = temp_lake();
+        let t = append_values(lake.create_table("iot.r", &schema(), short_log()).await.unwrap(), 1..12).await;
+        assert_eq!(t.version(), 12);
+        let others = [
+            (3, r#"{"table-uuid":"0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"}"#),
+            (5, r#"{"format-version":2,"location":"somewhere"}"#),
+            (6, r#"{"format-version":2,"table-uu"#),
+            (8, r#"{"table-uuid":"0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d","form"#),
+            (9, ""),
+        ];
+        let file = |version: u64| dir.path().join(format!("iot/r/metadata/v{version}.metadata.json"));
+        for (version, content) in others {
+            std::fs::write(file(version), content).unwrap();
+        }
+        for newest in [13, 17, 21] {
+            expire(&dir, shared).await.unwrap();
+            let there: Vec<u64> = others.iter().map(|(version, _)| *version).chain(newest - 3..=newest).collect();
+            assert_eq!(metadata_versions(dir.path()), there, "shared: {shared}");
+            for (version, content) in others {
+                assert_eq!(std::fs::read_to_string(file(version)).unwrap(), content, "shared: {shared}");
+            }
             append_values(reopen(&dir).table("iot.r").await.unwrap(), 20..23).await;
         }
     }
@@ -2659,6 +2732,58 @@ async fn shared_writer_removes_leftovers_from_the_last_to_the_first() {
     assert_eq!(shared_append(&host, &state, 301).await.unwrap().version, 6);
     assert_eq!(metadata_versions(dir.path()), [1, 2, 3, 4, 5, 6]);
     assert_eq!(values(dir.path()).await, expected((200..203).chain(300..302)));
+}
+
+/// A process with Timelake 0.7.0 doesn't notice that its table was dropped and created again. Its
+/// versions, here 5 to 7, end up right above the new table's, or below them, under numbers that expiry
+/// has freed, and with each it writes the hint and the head. Two such processes can leave some below
+/// and some above, here 40 to 42. Whichever table the shared writer opens then, its append deletes no
+/// version of the new one, and that one goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_versions_of_a_dropped_table_beside_those_of_the_new_one() {
+    for (below, above) in [(false, true), (true, false), (true, true)] {
+        for pointers in [false, true] {
+            shared_beside(below, above, pointers).await;
+        }
+    }
+}
+
+async fn shared_beside(below: bool, above: bool, pointers: bool) {
+    let left = |v: u64| (5..=7).contains(&v) || below && above && (40..=42).contains(&v);
+    let case = format!("below: {below}, above: {above}, with its hint and head: {pointers}");
+    let (dir, lake) = temp_lake();
+    expiring_table(&lake, 60, if below && above { 41 } else { 6 }).await;
+    let files: Vec<_> = files_under(dir.path()).into_iter().map(|f| (std::fs::read(&f).unwrap(), f)).collect();
+    lake.drop_table("iot.r").await.unwrap();
+    let mut new = expiring_table(&lake, 1, if below { 27 } else { 3 }).await;
+    if below {
+        new = new.maintain(expire_only()).await.unwrap().0;
+        timelake::flush().await;
+    }
+    let own = metadata_versions(dir.path());
+    assert_eq!(own, if below { 8..=29 } else { 1..=4 }.collect::<Vec<_>>(), "{case}");
+    for (content, file) in files {
+        let pointer = file.ends_with("timelake-head") || file.ends_with("version-hint.text");
+        let version = timelake_format::layout::metadata_version(file.to_str().unwrap());
+        if version.map_or(pointers || !pointer, left) {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, content).unwrap();
+        }
+    }
+
+    let host = EngineHost::new(&lake);
+    let found = TableState::load(&&host, new.location()).await.unwrap();
+    // Several versions right above the new table's look like the table that is there (#51).
+    let misled = above;
+    let new_uuid = new.metadata().uuid().to_string();
+    assert_eq!(found.metadata.table_uuid() == Some(new_uuid.as_str()), !misled, "{case}");
+    let _ = shared_append(&host, &found, 300).await;
+    let there = metadata_versions(dir.path());
+    assert!(own.iter().all(|version| there.contains(version)), "{case}: {there:?}");
+
+    let n = if below { 27 } else { 3 };
+    append_values(new, 301..302).await;
+    assert_eq!(values(dir.path()).await, expected((0..n).chain((!misled).then_some(300)).chain([301])), "{case}");
 }
 
 /// The writer of a dropped table goes on after the new table removed its version, and has one of its
