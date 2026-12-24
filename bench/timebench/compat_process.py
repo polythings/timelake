@@ -98,10 +98,10 @@ class Client:
         self.held.refresh()
         self.held.set_properties(properties)
 
-    def maintain(self) -> dict[str, Any]:
+    def maintain(self, compact: bool) -> dict[str, Any]:
         """Compacts, applies retention, refreshes rollups, and expires snapshots."""
         self.held.refresh()
-        return dict(self.held.maintain())
+        return dict(self.held.maintain(compact=compact))
 
     def sql(self, query: str) -> list[Any]:
         """A query's rows."""

@@ -174,6 +174,8 @@ class Kind:
     options: dict[str, Any] = field(default_factory=dict)
     """Further arguments of ``create_table``."""
     properties: dict[str, str] = field(default_factory=dict)
+    compacted: bool = True
+    """Whether maintenance merges the files of the appends."""
     rollup: str = ""
     """The aggregates of a rollup of the table."""
     bucket: str = "1 day"
@@ -310,7 +312,7 @@ KINDS = {
             f"another program {what} of a table with a rollup",
             rows,
             rollup="count(temp) AS n, sum(temp) AS total, max(temp) AS high",
-            properties={"timelake.compact-min-files": "2" if rows is one_device_later else "9"},
+            compacted=rows is one_device_later,
             change=change,
         )
         for name, what, rows, change in (
@@ -945,7 +947,7 @@ class Case:
         arguments = {
             "create": (TABLE, self.kind.columns, self.kind.create(self.head), definition),
             "open": (TABLE,),
-            "maintain": (),
+            "maintain": (self.kind.compacted,),
             "recreate": (ROLLUP, definition),
         }
         if command in arguments:
