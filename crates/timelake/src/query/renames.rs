@@ -829,6 +829,29 @@ async fn an_index_with_values_of_another_column_is_not_read() {
     }
 }
 
+/// Most changes leave each name with one column, and the index counts: the newest rows take no data file. The values
+/// alone wouldn't tell, since the data files hold the same.
+#[tokio::test]
+async fn an_index_still_answers_after_other_changes() {
+    let changes: [(&str, Change, bool); 5] = [
+        ("none", |_| (), true),
+        ("added", |f| f.push(json!({"id": 100, "name": "extra", "required": false, "type": "double"})), true),
+        ("renamed", |f| f[3]["name"] = json!("bottom"), true),
+        ("dropped", |f| drop(f.remove(5)), true),
+        ("swapped", |f| swap(f, 3, 4), false),
+    ];
+    for (what, change, from_index) in changes {
+        let (_, store, table) = table(None).await;
+        change_fields(&table, change).await;
+        let before = store.gets();
+        for answer in newest(&reopen(&store)).await {
+            assert_eq!(answer.num_rows(), 3, "{what}");
+        }
+        let read = store.read()[before..].iter().filter(|path| path.contains("/data/")).count();
+        assert_eq!(read == 0, from_index, "{what}: {read} reads of data files");
+    }
+}
+
 /// While it can't be told which columns the key is, the index isn't read either: 0.7.0 can have left series out of it, or
 /// given it the values of a dropped column. `latest` stops with the error of every other query.
 #[tokio::test]

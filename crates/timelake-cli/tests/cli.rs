@@ -91,6 +91,45 @@ fn create_import_query_maintain() {
     assert_eq!(out.trim(), "dropped iot.readings");
 }
 
+/// After another program swapped the names of two columns, Timelake 0.7.0 can have written the values of one as the
+/// other's into the last-value index. Queries don't read it then, and DuckDB isn't sent there either.
+#[test]
+fn duckdb_is_not_sent_to_an_index_that_does_not_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let warehouse = dir.path().join("warehouse");
+    let csv = dir.path().join("readings.csv");
+    std::fs::write(&csv, "time,device,low,high\n2026-01-01T00:00:00Z,1,1.5,2.5\n").unwrap();
+    let csv = csv.to_str().unwrap();
+    timelake(&warehouse, &["import", "iot.readings", csv, "--time-column", "time", "--series-key", "device"]);
+    let (out, _) = timelake(&warehouse, &["duckdb", "iot.readings"]);
+    assert!(out.contains("SELECT * FROM read_parquet('"), "{out}");
+
+    let metadata = warehouse.join("iot/readings/metadata");
+    let hint = metadata.join("version-hint.text");
+    let version: u64 = std::fs::read_to_string(&hint).unwrap().trim().parse().unwrap();
+    let file = |version: u64| metadata.join(format!("v{version}.metadata.json"));
+    let mut table: serde_json::Value = serde_json::from_slice(&std::fs::read(file(version)).unwrap()).unwrap();
+    let mut schema = table["schemas"][0].clone();
+    schema["schema-id"] = 1.into();
+    for field in schema["fields"].as_array_mut().unwrap() {
+        let swapped = match field["name"].as_str().unwrap() {
+            "low" => "high",
+            "high" => "low",
+            _ => continue,
+        };
+        field["name"] = swapped.into();
+    }
+    table["schemas"].as_array_mut().unwrap().push(schema);
+    table["current-schema-id"] = 1.into();
+    std::fs::write(file(version + 1), table.to_string()).unwrap();
+    std::fs::write(hint, (version + 1).to_string()).unwrap();
+
+    let (out, _) = timelake(&warehouse, &["latest", "iot.readings", "--format", "json"]);
+    assert!(out.contains(r#""high":1.5,"low":2.5"#) || out.contains(r#""low":2.5,"high":1.5"#), "{out}");
+    let (out, _) = timelake(&warehouse, &["duckdb", "iot.readings"]);
+    assert!(out.contains(&format!("v{}.metadata.json", version + 1)) && !out.contains("read_parquet"), "{out}");
+}
+
 #[test]
 fn rollups_from_sql() {
     let dir = tempfile::tempdir().unwrap();
