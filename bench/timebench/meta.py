@@ -57,14 +57,16 @@ def build(binary: Path | None) -> dict[str, str]:
     """Which build a binary of Timelake is: all of them have one version until the next release.
 
     ``sha256`` has the first 12 digits. ``commit`` is what a file ``COMMIT`` says that the build's script left beside
-    the binary, or beside the package it is in; without one it is left out. Empty if there is no binary.
+    the binary, or beside the package it is in. Without one it is left out, and also if the binary was built after it.
+    Empty if there is no binary.
     """
     if binary is None or not binary.is_file():
         return {}
     with binary.open("rb") as f:
         found = {"sha256": hashlib.file_digest(f, "sha256").hexdigest()[:12]}
     notes = (folder / "COMMIT" for folder in (binary.parent, binary.parent.parent))
-    note = next((n for n in notes if n.is_file()), None)
+    built = binary.stat().st_mtime
+    note = next((n for n in notes if n.is_file() and n.stat().st_mtime >= built), None)
     return {**found, "commit": note.read_text().strip()} if note else found
 
 

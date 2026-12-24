@@ -154,6 +154,12 @@ export function heapPeakBytes(): number;
 export function hintUri(location: string): string;
 
 /**
+ * Whether `metadata`, the content of a metadata file, is the marker of a table that was dropped, and
+ * not a version of a table.
+ */
+export function isDropped(metadata: string): boolean;
+
+/**
  * Bytes of WebAssembly memory the module has grown to. It never shrinks, so this is the peak of
  * everything the reader and writer did so far (what counts against a Worker's memory limit, with
  * the JavaScript heap).
@@ -208,6 +214,7 @@ export interface InitOutput {
     readonly headUri: (a: number, b: number) => [number, number];
     readonly heapPeakBytes: () => number;
     readonly hintUri: (a: number, b: number) => [number, number];
+    readonly isDropped: (a: number, b: number) => number;
     readonly memoryBytes: () => number;
     readonly metadataUri: (a: number, b: number, c: number) => [number, number, number, number];
     readonly metadataVersion: (a: number, b: number) => [number, number];
