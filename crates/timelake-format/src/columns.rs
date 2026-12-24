@@ -46,13 +46,14 @@ pub struct TableColumns {
 struct FieldIndex {
     fields: Fields,
     by_id: HashMap<i32, usize>,
-    names: HashSet<String>,
+    by_name: HashMap<String, usize>,
 }
 
 impl FieldIndex {
     fn new(fields: &Fields) -> Self {
         let by_id = fields.iter().enumerate().filter_map(|(i, f)| Some((field_id(f)?, i))).collect();
-        Self { fields: fields.clone(), by_id, names: fields.iter().map(|f| f.name().clone()).collect() }
+        let by_name = fields.iter().enumerate().map(|(i, f)| (f.name().clone(), i)).collect();
+        Self { fields: fields.clone(), by_id, by_name }
     }
 
     /// The table's field that a file's column with `id` is.
@@ -65,14 +66,14 @@ impl FieldIndex {
     fn names_are_current(&self, nodes: &[TypePtr], ids: &[Option<i32>], nested: bool) -> bool {
         nodes.iter().zip(ids).all(|(node, id)| match self.find(*id) {
             Some(f) => f.name() == node.name() && (!nested || nested_names_are_current(node, f.data_type())),
-            None => !self.names.contains(node.name()),
+            None => !self.by_name.contains_key(node.name()),
         })
     }
 
     /// `name` for a column that none of the fields is: changed if one of them has it.
     fn unused_name(&self, name: &str) -> String {
         let mut name = name.to_string();
-        while self.names.contains(&name) {
+        while self.by_name.contains_key(&name) {
             name.push_str(" (dropped)");
         }
         name
@@ -165,10 +166,10 @@ impl TableColumns {
         let metadata = ArrowReaderMetadata::try_new(footer, ArrowReaderOptions::new())?;
         let mut roots = vec![];
         for (i, column) in metadata.schema().fields().iter().enumerate() {
-            match self.schema.field_with_name(column.name()) {
-                Ok(field) if rewritable(column.data_type(), field.data_type()) => roots.push(i),
-                Ok(_) => return Ok(None),
-                Err(_) => {}
+            match self.fields.by_name.get(column.name()).map(|&i| &self.fields.fields[i]) {
+                Some(field) if rewritable(column.data_type(), field.data_type()) => roots.push(i),
+                Some(_) => return Ok(None),
+                None => {}
             }
         }
         let mask = ProjectionMask::roots(metadata.parquet_schema(), roots);

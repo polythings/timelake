@@ -89,11 +89,11 @@ async fn appends_go_on_after_a_key_column_was_renamed() {
         );
         assert_eq!(f64_values(&rows(&Session::new(lake.clone()), &latest).await), [3.0, 3.5], "{what}");
 
-        // Files are read by column name, so queries stop and compaction leaves them (#291).
+        // Queries find a file's columns by name, so they stop (#291). Compaction goes by field id.
         let why = query_error(&lake).await;
         assert!(why.contains("changed the name of a key column"), "{what}: {why}");
-        let (after, report) = table.maintain(MaintainOptions::default()).await.unwrap();
-        assert_eq!((report.files_rewritten, after.files().await.unwrap().len()), (0, 4), "{what}");
+        let (_, report) = table.maintain(MaintainOptions::default()).await.unwrap();
+        assert_eq!((report.files_rewritten, report.duplicates_removed), (4, 0), "{what}");
     }
 }
 

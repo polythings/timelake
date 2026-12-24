@@ -333,7 +333,7 @@ impl Table {
     /// The columns, to find them in data files whatever they were called when a file was written.
     pub(crate) fn columns(&self) -> TableColumns {
         let mapping = self.metadata().properties().get(NAME_MAPPING);
-        TableColumns::new(self.schema(), &column_history(self.metadata()), mapping.map(String::as_str))
+        TableColumns::new(&self.schema, &column_history(self.metadata()), mapping.map(String::as_str))
     }
 
     /// Loads the latest committed version.

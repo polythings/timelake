@@ -112,7 +112,7 @@ impl TableState {
     /// The columns, to find them in data files whatever they were called when a file was written.
     pub fn columns(&self) -> WriteResult<TableColumns> {
         let mapping = self.metadata.properties().remove(NAME_MAPPING);
-        Ok(TableColumns::new(self.schema.clone(), &self.metadata.column_history()?, mapping.as_deref()))
+        Ok(TableColumns::new(&self.schema, &self.metadata.column_history()?, mapping.as_deref()))
     }
 
     /// The current snapshot's manifests. A table with delete files (row-level deletes another
