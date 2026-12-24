@@ -6,7 +6,7 @@ status: done
 updated: 2026-10-19
 versions: [0.7.0, unreleased]
 related: [21, 27]
-issues: [72]
+issues: [72, 279]
 ---
 
 # 25. Newest-first scans
@@ -35,6 +35,7 @@ few buckets" stop scanning the whole table.
 ## Open questions and issues
 
 - [#72](https://github.com/polythings/timelake/issues/72) Query: newest-first pruning for latest-before-T and ORDER BY time DESC LIMIT
+- [#279](https://github.com/polythings/timelake/issues/279) Newest-first queries: read footers partition by partition
 
 ## History
 

@@ -13,6 +13,8 @@ from timelake._types import (
     CacheStats,
     HasArrowSchema,
     MaintainReport,
+    QueryStats,
+    RequestStats,
     TableInfo,
     UpgradeReport,
 )
@@ -105,6 +107,22 @@ class Lake:
 
         Raises:
             RuntimeError: The query failed to plan or run.
+        """
+
+    def sql_with_stats(self, query: str, namespace: str = "default") -> tuple[pa.Table, QueryStats]:
+        """Runs SQL like ``sql``, and also returns what the query read.
+
+        The ``scan`` counts are the query's own. The caches and the store are shared by the lake's users, so the
+        other counts include what queries running at the same time did.
+
+        Raises:
+            RuntimeError: The query failed to plan or run.
+        """
+
+    def request_stats(self) -> RequestStats:
+        """The requests sent to the object store since the lake was opened, by kind, with retries.
+
+        All zero for local files.
         """
 
     def cache_stats(self) -> CacheStats | None:

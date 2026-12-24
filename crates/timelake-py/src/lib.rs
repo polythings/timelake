@@ -13,7 +13,7 @@ use pyo3::exceptions::{PyFileExistsError, PyKeyError, PyRuntimeError, PyValueErr
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyMapping};
 use timelake::arrow::array::{RecordBatch, RecordBatchIterator, RecordBatchReader};
-use timelake::arrow::datatypes::Schema;
+use timelake::arrow::datatypes::{Schema, SchemaRef};
 use timelake::arrow::error::ArrowError;
 use timelake::datafusion::prelude::{DataFrame, SessionConfig};
 use timelake::{AppendOptions, Chunk, Error, MaintainSteps, Session, TableOptions, UpgradeOptions};
@@ -97,6 +97,10 @@ fn collect(py: Python<'_>, query: impl Future<Output = timelake::Result<DataFram
         let schema = Arc::new(df.schema().as_arrow().clone());
         Ok((schema, df.collect().await?))
     })?;
+    into_table(py, schema, batches)
+}
+
+fn into_table(py: Python<'_>, schema: SchemaRef, batches: Vec<RecordBatch>) -> PyResult<Py<PyAny>> {
     let reader: Box<dyn RecordBatchReader + Send> =
         Box::new(RecordBatchIterator::new(batches.into_iter().map(Ok), schema));
     Ok(reader.into_pyarrow(py)?.call_method0("read_all")?.unbind())
@@ -211,6 +215,25 @@ impl Lake {
     fn sql(&self, py: Python<'_>, query: String, namespace: &str) -> PyResult<Py<PyAny>> {
         let session = self.session(namespace);
         collect(py, async move { session.sql(&query).await })
+    }
+
+    /// Runs SQL like `sql`, and returns the pyarrow Table with what the query read.
+    #[pyo3(signature = (query, namespace="default"))]
+    fn sql_with_stats<'py>(
+        &self,
+        py: Python<'py>,
+        query: String,
+        namespace: &str,
+    ) -> PyResult<(Py<PyAny>, Bound<'py, PyAny>)> {
+        let session = self.session(namespace);
+        let result = run(py, async move { session.sql_with_stats(&query).await })?;
+        let table = into_table(py, result.schema, result.batches)?;
+        Ok((table, pythonize::pythonize(py, &result.stats)?))
+    }
+
+    /// The requests sent to the object store since the lake was opened, by kind.
+    fn request_stats<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        Ok(pythonize::pythonize(py, &self.inner.storage().request_stats())?)
     }
 
     /// What the block cache did since the lake was opened, or None with the cache off.
