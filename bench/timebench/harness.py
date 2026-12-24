@@ -115,6 +115,8 @@ class RunSpec:
     pace: float = 0
     """At least this many seconds between arrivals (0 = as fast as the system commits), so the replay is closer to
     real time and probes have something to see."""
+    run_id: str = ""
+    """This run's id, once it started; the tables it leaves name it."""
     _systems: dict[str, System] = field(default_factory=dict)
 
     def system(self, name: str) -> System:
@@ -153,7 +155,8 @@ def run(spec: RunSpec) -> Path:
     configure_proxy(spec)
     started = dt.datetime.now(dt.timezone.utc)
     header = run_header(spec, started)
-    path = RUNS / f"{header['id']}.jsonl"
+    spec.run_id = header["id"]
+    path = RUNS / f"{spec.run_id}.jsonl"
     append_jsonl(path, header)
     print(f"run {header['id']} → {path}", flush=True)
 
@@ -425,7 +428,8 @@ def ingest(
         for stage in spec.workload.stages():
             with requests.counting():
                 done = writer.stage(stage)
-            system.place.save_state({**system.state(), "phase": stage.checkpoint or stage.name, "ingested_at": now()})
+            phase = {"phase": stage.checkpoint or stage.name, "ingested_at": now(), "run": spec.run_id}
+            system.place.save_state({**system.state(), **phase})
             stages[stage.name] = {**done, **system.stats()}
             checkpoint(stage)
         out.update(ingest_summary(setup, stages, writer.latencies))

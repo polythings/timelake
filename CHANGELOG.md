@@ -10,6 +10,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Added
 
+- Benchmarks: `timebench reads` sends a stream of small reads (latest values, the last hour, now and then a long range)
+  to tables a run left, and reports p50, p90, and p99, requests, and the share served by each tier of the cache.
 - Benchmarks: `timebench writers` measures many writers on one table, closed loop or paced, with batches sent twice, and
   compares every row with what was sent. One case lets a writer wait while another commits 150 times.
 - Storage option `timelake_metadata_cache_bytes` (default 256 MiB; `0` keeps nothing): one memory budget for manifest
@@ -36,8 +38,7 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   pipeline from one YAML file takes JSON, newline-delimited JSON or Arrow batches, changes them with SQL if asked to,
   and commits them by age, size or row count. Batches sent again with the same id are written once while the table's
   history has their commit; records that can't be read or don't fit go to a dead-letter table as they were sent, with
-  the reason; a full pipeline refuses new batches at once. Let only one process commit to a table for now, maintenance
-  included: with others, an acknowledged batch can be lost (#256). In the repository, not on crates.io yet.
+  the reason; a full pipeline refuses new batches at once. In the repository, not on crates.io yet.
 - `timelake::parse_schema` reads a schema written as `name:type,…`, as `timelake create --schema` takes it. A column
   given twice is an error that names it.
 - The website has a light theme. It follows the system's setting, and a button in the header switches between light and
@@ -140,13 +141,18 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   it unreadable, or added its rows to the new table, depending on how many versions that had. Writing through such a
   handle is now always an error that says so, and leaves the new table as it is. After `refresh()`, or with a new
   handle, writing works. Writing to a dropped table is a "not found" error and leaves no file behind. If such a writer
-  crashes in the middle of a commit, the new table skips the metadata file it leaves, and deletes it. A metadata file
-  above the newest version that can't be read is an error that names it.
+  crashes in the middle of a commit, the new table skips the metadata file it leaves, and deletes it. Some processes
+  still take such files for the table, and lose what they append to it: those that open the table when the head is the
+  old table's (0.7.0 writes one with each commit), wherever the file is above the new table's versions; when two or more
+  of them come in a row, as 0.7.0 leaves them; and when there is no head, and the file comes right after the new table's
+  newest version ([#51](https://github.com/polythings/timelake/issues/51)). A metadata file above the newest version
+  that can't be read is an error that names it.
 - **A commit whose metadata write was refused or failed, though it had landed,** could be taken for lost if other
   writers committed and expired before the writer looked: its files were deleted, or its rows added twice.
 - The error "commit outcome unknown", its documentation, and that of batch ids say what to do: repeat an append with the
   same batch id. The id is known only as long as the snapshot of the first append is kept, which the documentation left
-  out in places.
+  out in places. Before repeating a rollback, look whether the first one went through: a second rollback takes out what
+  others appended after the first.
 - A process that had a table open and was idle while others committed and expired kept reading its old version. It now
   finds the newest one, as it does a table that was dropped and created again.
 - `create_table` could succeed over an existing table that had lost its version hint, and its version 1 to expiry.
