@@ -121,6 +121,11 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
   series key and microseconds, so that two points aren't mixed. If one of them doesn't fit, all are rejected: the
   corrected line, sent alone, would replace the row of the others. Lines in different requests aren't joined
   ([#426](https://github.com/polythings/timelake/issues/426)).
+- **As a service** (`service.rs`, `main.rs`, feature `service`): the program `timelake-ingest FILE` opens the inputs
+  and answers `/health`, `/ready`, and `/metrics` at an address of its own, whose connections have limits too
+  (`server.rs`). On SIGTERM it takes no more requests, commits, answers those that wait, and exits. It exits with the
+  reason if the pipeline stops by itself. It is a binary of its own, not a command of `timelake`: nothing published may
+  depend on this crate yet, and whether it joins the CLI is decided at release time.
 - **The place for the hot tier** ([spec 14](0014-hot-tier.md)) is between the buffer and the commit: a write-ahead log
   there would acknowledge batches earlier.
 
@@ -181,3 +186,4 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
 - 2026-12-24: at which points a batch is counted against the memory limits (review of #348)
 - 2026-12-24: the HTTP input, with InfluxDB line protocol; #54 done
 - 2026-12-24: the lines of one point are one row (#424)
+- 2026-12-24: the program `timelake-ingest`, with health, metrics, and a stop that commits
