@@ -172,16 +172,12 @@ impl<D, E> Change<D, E> {
     /// whether the table has a time column: extended on append (only an index that covers every
     /// row), kept on compaction, trimmed to the retention cutoff on delete, and set by
     /// [`Change::Index`].
-    pub fn index_action<S: BuildHasher>(
-        &self,
-        base_summary: &HashMap<String, String, S>,
-        time_column: bool,
-    ) -> IndexAction<'_> {
-        let has_index = base_summary.contains_key(summary::LAST_VALUE_INDEX);
+    pub fn index_action(&self, base_summary: Option<&HashMap<String, String>>, time_column: bool) -> IndexAction<'_> {
+        let has_index = base_summary.is_some_and(|base| base.contains_key(summary::LAST_VALUE_INDEX));
         match self {
             Self::Append { latest: Some(latest), .. } => {
-                let rows = base_summary.get(summary::TOTAL_RECORDS).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
-                if has_index || rows == 0 { IndexAction::Extend(latest) } else { IndexAction::Drop }
+                let empty = total(base_summary, summary::TOTAL_RECORDS) == Some(0);
+                if has_index || empty { IndexAction::Extend(latest) } else { IndexAction::Drop }
             }
             Self::Append { latest: None, .. } => IndexAction::Drop,
             Self::Delete { lvi_cutoff: Some(cutoff), .. } if has_index && time_column => IndexAction::Trim(*cutoff),
@@ -213,19 +209,72 @@ impl FileTotals {
     }
 }
 
+/// The counters of a manifest, as its entry in the manifest list has them. One that isn't there is 0.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ManifestCounts {
+    /// Files that the manifest adds, and their rows.
+    pub added: (i64, i64),
+    /// Files that it carries over, and their rows.
+    pub existing: (i64, i64),
+    /// Files that it removes.
+    pub deleted_files: i64,
+}
+
+impl ManifestCounts {
+    /// How many rows the manifest's live files have. `None` if the counters don't say it for certain: no files at all, or
+    /// files without rows.
+    fn rows(self) -> Option<u64> {
+        let rows_of =
+            |(files, rows): (i64, i64)| if (files > 0) == (rows > 0) { u64::try_from(rows).ok() } else { None };
+        let says_files = self.added.0 > 0 || self.existing.0 > 0 || self.deleted_files > 0;
+        if says_files { rows_of(self.added)?.checked_add(rows_of(self.existing)?) } else { None }
+    }
+}
+
+impl From<&ManifestFile> for ManifestCounts {
+    fn from(m: &ManifestFile) -> Self {
+        Self {
+            added: (m.added_files.into(), m.added_rows),
+            existing: (m.existing_files.into(), m.existing_rows),
+            deleted_files: m.deleted_files.into(),
+        }
+    }
+}
+
+/// Whether the rows have to be counted ([`count_rows`]) because a snapshot's `summary` doesn't say that there are any.
+///
+/// Iceberg makes `total-records` optional. Its libraries go on without it after a snapshot that lacks it, or count on
+/// from 0, as Timelake 0.7.0 does. So 0 doesn't tell that a table is empty.
+pub fn rows_uncounted<S: BuildHasher>(summary: &HashMap<String, String, S>) -> bool {
+    total(Some(summary), summary::TOTAL_RECORDS).is_none_or(|rows| rows == 0)
+}
+
+/// Sets the `total-records` of a snapshot's `summary` to the rows that its manifest list has `counts` of, or removes it
+/// if one of them doesn't say how many.
+pub fn count_rows<S: BuildHasher>(
+    summary: &mut HashMap<String, String, S>,
+    counts: impl IntoIterator<Item = ManifestCounts>,
+) {
+    let rows = counts.into_iter().try_fold(0_u64, |rows, counts| rows.checked_add(counts.rows()?));
+    match rows {
+        Some(rows) => summary.insert(summary::TOTAL_RECORDS.into(), rows.to_string()),
+        None => summary.remove(summary::TOTAL_RECORDS),
+    };
+}
+
 /// The new snapshot's summary: the caller's `props`, the rollup source carried over from the base
 /// snapshot's summary until a refresh records a newer one, the last-value index's location, and
 /// Iceberg's counters for the files `added` and `removed`.
 pub fn snapshot_summary<S: BuildHasher, T: BuildHasher>(
     props: &HashMap<String, String, S>,
-    base: &HashMap<String, String, T>,
+    base: Option<&HashMap<String, String, T>>,
     index: Option<&str>,
     added: FileTotals,
     removed: FileTotals,
 ) -> HashMap<String, String> {
     let mut out: HashMap<String, String> = props.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
     for key in [summary::ROLLUP_SOURCE_SNAPSHOT, summary::ROLLUP_SOURCE_SEQUENCE] {
-        if let (false, Some(v)) = (out.contains_key(key), base.get(key)) {
+        if let (false, Some(v)) = (out.contains_key(key), base.and_then(|base| base.get(key))) {
             out.insert(key.into(), v.clone());
         }
     }
@@ -236,14 +285,20 @@ pub fn snapshot_summary<S: BuildHasher, T: BuildHasher>(
     out
 }
 
-/// Iceberg's standard snapshot summary counters: what changed (when anything did) and the totals.
+/// The total `key` of a table, given its newest snapshot's summary: 0 before the first one, and `None` if that doesn't
+/// say it.
+fn total<S: BuildHasher>(base: Option<&HashMap<String, String, S>>, key: &str) -> Option<u64> {
+    base.map_or(Some(0), |base| base.get(key)?.parse().ok())
+}
+
+/// Iceberg's standard snapshot summary counters: what changed (when anything did) and the totals, without those that the
+/// `base` doesn't say.
 fn counters<S: BuildHasher>(
-    base: &HashMap<String, String, S>,
+    base: Option<&HashMap<String, String, S>>,
     added: FileTotals,
     removed: FileTotals,
 ) -> BTreeMap<String, String> {
-    let total = |k: &str| base.get(k).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
-    let next = |k: &str, add: u64, remove: u64| total(k).saturating_add(add).saturating_sub(remove);
+    let next = |k: &str, add: u64, remove: u64| Some(total(base, k)?.saturating_add(add).saturating_sub(remove));
     let mut out = BTreeMap::new();
     for (k, v) in [
         (summary::ADDED_DATA_FILES, added.files),
@@ -261,11 +316,11 @@ fn counters<S: BuildHasher>(
         (summary::TOTAL_DATA_FILES, next(summary::TOTAL_DATA_FILES, added.files, removed.files)),
         (summary::TOTAL_RECORDS, next(summary::TOTAL_RECORDS, added.rows, removed.rows)),
         (summary::TOTAL_FILES_SIZE, next(summary::TOTAL_FILES_SIZE, added.bytes, removed.bytes)),
-        (summary::TOTAL_DELETE_FILES, 0),
-        (summary::TOTAL_POSITION_DELETES, 0),
-        (summary::TOTAL_EQUALITY_DELETES, 0),
+        (summary::TOTAL_DELETE_FILES, Some(0)),
+        (summary::TOTAL_POSITION_DELETES, Some(0)),
+        (summary::TOTAL_EQUALITY_DELETES, Some(0)),
     ] {
-        out.insert(k.to_string(), v.to_string());
+        out.extend(v.map(|v| (k.to_string(), v.to_string())));
     }
     out
 }
@@ -718,7 +773,9 @@ async fn prepare_snapshot<H: Host, S: BuildHasher>(
 ) -> WriteResult<(TableState, NewIndex)> {
     let sequence_number = base.metadata.next_sequence_number();
     let manifests = write_manifests(host, base, change, snapshot_id, uploads).await?;
-    let index = new_index(host, base, change, snapshot_id, uploads).await?;
+    let base_summary = base.summary(host).await?;
+    let action = change.index_action(base_summary.as_ref(), base.contract.time_column.is_some());
+    let index = new_index(host, base, action, snapshot_id, uploads).await?;
     let list_uri = manifest_list_uri(&base.location, snapshot_id, uuid_v4(host));
     let list = write_manifest_list(&manifests, snapshot_id, base.metadata.current_snapshot_id(), sequence_number)?;
     uploads.push((list_uri.clone(), list));
@@ -727,7 +784,7 @@ async fn prepare_snapshot<H: Host, S: BuildHasher>(
 
     let added = FileTotals::of(change.added().iter().map(|f| (f.record_count, f.file_size)));
     let removed = FileTotals::of(change.removed().iter().map(|e| (e.file.record_count, e.file.file_size)));
-    let summary = snapshot_summary(props, &base.metadata.summary(), index.location.as_deref(), added, removed);
+    let summary = snapshot_summary(props, base_summary.as_ref(), index.location.as_deref(), added, removed);
     // Snapshot and metadata logs must stay in time order, so a writer whose clock is behind the
     // last one's dates its commit at the table's last update.
     let now = host.now_ms().max(base.metadata.last_updated_ms());
@@ -830,16 +887,16 @@ struct NewIndex {
     written: Option<RecordBatch>,
 }
 
-/// The last-value index of the new snapshot, as [`Change::index_action`] says.
+/// The last-value index of the new snapshot.
 async fn new_index<H: Host>(
     host: &H,
     base: &mut TableState,
-    change: &Change<DataFile, Entry>,
+    action: IndexAction<'_>,
     snapshot_id: i64,
     uploads: &mut Vec<(String, Vec<u8>)>,
 ) -> WriteResult<NewIndex> {
     let time_column = base.contract.time_column.clone();
-    let index = match change.index_action(&base.metadata.summary(), time_column.is_some()) {
+    let index = match action {
         IndexAction::Keep => return Ok(NewIndex { location: base.last_value_index(), written: None }),
         IndexAction::Drop => None,
         IndexAction::Extend(latest) => {
@@ -891,24 +948,31 @@ mod tests {
         let latest = batch();
         let with_index = summary(&[(summary::LAST_VALUE_INDEX, "lvi"), (summary::TOTAL_RECORDS, "5")]);
         let without = summary(&[(summary::TOTAL_RECORDS, "5")]);
-        let empty = summary(&[]);
+        let empty = summary(&[(summary::TOTAL_RECORDS, "0")]);
         let append = |latest: Option<RecordBatch>| TestChange::Append { files: vec![], latest };
         let delete = |lvi_cutoff| TestChange::Delete { removed: vec![], lvi_cutoff, dropped_before: None };
         let replace = TestChange::Replace { removed: vec![], added: vec![], sequence_numbers: vec![] };
 
-        assert_eq!(append(Some(latest.clone())).index_action(&with_index, true), IndexAction::Extend(&latest));
+        assert_eq!(append(Some(latest.clone())).index_action(Some(&with_index), true), IndexAction::Extend(&latest));
         // An index that doesn't cover the rows already there isn't started by an append.
-        assert_eq!(append(Some(latest.clone())).index_action(&without, true), IndexAction::Drop);
-        assert_eq!(append(Some(latest.clone())).index_action(&empty, true), IndexAction::Extend(&latest));
-        assert_eq!(append(None).index_action(&with_index, true), IndexAction::Drop);
+        assert_eq!(append(Some(latest.clone())).index_action(Some(&without), true), IndexAction::Drop);
+        for unknown in
+            [summary(&[]), summary(&[(summary::TOTAL_RECORDS, "-1")]), summary(&[(summary::TOTAL_RECORDS, "")])]
+        {
+            assert_eq!(append(Some(latest.clone())).index_action(Some(&unknown), true), IndexAction::Drop);
+        }
+        for empty in [None, Some(&empty)] {
+            assert_eq!(append(Some(latest.clone())).index_action(empty, true), IndexAction::Extend(&latest));
+        }
+        assert_eq!(append(None).index_action(Some(&with_index), true), IndexAction::Drop);
         // Compaction keeps the newest row per series.
-        assert_eq!(replace.index_action(&with_index, true), IndexAction::Keep);
-        assert_eq!(delete(Some(7)).index_action(&with_index, true), IndexAction::Trim(7));
-        assert_eq!(delete(Some(7)).index_action(&without, true), IndexAction::Keep);
-        assert_eq!(delete(Some(7)).index_action(&with_index, false), IndexAction::Keep);
-        assert_eq!(delete(None).index_action(&with_index, true), IndexAction::Keep);
+        assert_eq!(replace.index_action(Some(&with_index), true), IndexAction::Keep);
+        assert_eq!(delete(Some(7)).index_action(Some(&with_index), true), IndexAction::Trim(7));
+        assert_eq!(delete(Some(7)).index_action(Some(&without), true), IndexAction::Keep);
+        assert_eq!(delete(Some(7)).index_action(Some(&with_index), false), IndexAction::Keep);
+        assert_eq!(delete(None).index_action(Some(&with_index), true), IndexAction::Keep);
         let index = TestChange::Index { latest: latest.clone() };
-        assert_eq!(index.index_action(&without, true), IndexAction::Set(&latest));
+        assert_eq!(index.index_action(Some(&without), true), IndexAction::Set(&latest));
         assert_eq!(index.operation(), Operation::Replace);
     }
 
@@ -954,7 +1018,7 @@ mod tests {
         let props = summary(&[(summary::BATCH_ID, "b1")]);
         let added = FileTotals::of([(3, 30)]);
         let removed = FileTotals::of([(4, 40), (1, 10)]);
-        let s = snapshot_summary(&props, &base, Some("new"), added, removed);
+        let s = snapshot_summary(&props, Some(&base), Some("new"), added, removed);
         let get = |k: &str| s.get(k).map(String::as_str);
         assert_eq!(get(summary::BATCH_ID), Some("b1"));
         assert_eq!(get(summary::ROLLUP_SOURCE_SNAPSHOT), Some("7"));
@@ -966,9 +1030,46 @@ mod tests {
         assert_eq!(get(summary::TOTAL_DELETE_FILES), Some("0"));
 
         // Nothing added or removed: no change counters, and totals saturate rather than wrap.
-        let s = snapshot_summary(&props, &summary(&[]), None, FileTotals::default(), FileTotals::of([(5, 5)]));
+        let s = snapshot_summary(
+            &props,
+            None::<&HashMap<String, String>>,
+            None,
+            FileTotals::default(),
+            FileTotals::of([(5, 5)]),
+        );
         assert_eq!((s.get(summary::ADDED_RECORDS), s.get(summary::LAST_VALUE_INDEX)), (None, None));
         assert_eq!(s.get(summary::TOTAL_RECORDS).map(String::as_str), Some("0"));
+
+        // A total that the base doesn't say isn't made up.
+        let base = summary(&[(summary::TOTAL_DATA_FILES, "2"), (summary::TOTAL_FILES_SIZE, "-1")]);
+        let s = snapshot_summary(&props, Some(&base), None, added, removed);
+        let get = |k: &str| s.get(k).map(String::as_str);
+        assert_eq!((get(summary::TOTAL_DATA_FILES), get(summary::ADDED_RECORDS)), (Some("1"), Some("3")));
+        assert_eq!((get(summary::TOTAL_RECORDS), get(summary::TOTAL_FILES_SIZE)), (None, None));
+    }
+
+    #[test]
+    fn rows_are_counted_from_a_manifest_list_if_it_says_them_for_certain() {
+        let counts = |added, existing, deleted_files| ManifestCounts { added, existing, deleted_files };
+        for (list, rows) in [
+            (vec![], Some("0")),
+            (vec![counts((0, 0), (0, 0), 3)], Some("0")),
+            (vec![counts((2, 7), (0, 0), 0), counts((1, 1), (3, 4), 5)], Some("12")),
+            // Counters that aren't there read as 0.
+            (vec![counts((0, 0), (0, 0), 0)], None),
+            (vec![counts((2, 7), (0, 0), 0), counts((1, 0), (0, 0), 0)], None),
+            (vec![counts((2, 7), (3, 0), 0)], None),
+            (vec![counts((2, -7), (0, 0), 0)], None),
+            (vec![counts((0, 7), (0, 0), 1)], None),
+        ] {
+            let mut s = summary(&[(summary::TOTAL_RECORDS, "0")]);
+            count_rows(&mut s, list.clone());
+            assert_eq!(s.get(summary::TOTAL_RECORDS).map(String::as_str), rows, "{list:?}");
+        }
+        for (total, uncounted) in [("0", true), ("-1", true), ("many", true), ("1", false)] {
+            assert_eq!(rows_uncounted(&summary(&[(summary::TOTAL_RECORDS, total)])), uncounted, "{total}");
+        }
+        assert!(rows_uncounted(&summary(&[])));
     }
 
     #[test]
