@@ -824,7 +824,7 @@ mod tests {
     /// A name mapping can also name the fields inside a column. If it gives them other names than the
     /// table does, a rewrite by the table's names would put values into the wrong fields.
     #[test]
-    fn a_mapping_with_other_names_inside_a_column_is_uncertain() {
+    fn a_mapping_with_other_names_inside_a_column_makes_it_unclear() {
         let inner = |ids: [i32; 2]| Fields::from(vec![number(ids[0], "x"), number(ids[1], "y")]);
         let list = |ids: [i32; 3]| {
             DataType::List(Arc::new(field(ids[0], "element", DataType::Struct(inner([ids[1], ids[2]])))))
@@ -841,7 +841,7 @@ mod tests {
             field(3, "m", map([30, 31, 32, 33])),
         ];
         let history = history(&[&[(1, "s"), (2, "l"), (3, "m")]]);
-        let certain = |s: &str, mapping: Option<&Value>| {
+        let read = |s: &str, mapping: Option<&Value>| {
             let nothing = |name, data_type: DataType| {
                 (field(0, name, data_type.clone()), arrow_array::new_null_array(&data_type, 2))
             };
@@ -852,8 +852,14 @@ mod tests {
             ]);
             let mapping = mapping.map(ToString::to_string);
             let table = TableColumns::new(&Schema::new(columns.to_vec()), &history, mapping.as_deref());
-            table.for_rewrite(&Arc::new(file.1)).unwrap().is_some()
+            let fitted = table.fit(&file.1).unwrap();
+            let footer = fitted.footer.as_ref().unwrap_or(&file.1);
+            let names = footer.file_metadata().schema().get_fields().iter().map(|f| f.name().to_string()).collect();
+            let certain = table.for_rewrite(&Arc::new(file.1.clone())).unwrap().is_some();
+            assert_eq!(certain, fitted.certain);
+            (certain, fitted.unclear, names)
         };
+        let certain = |s: &str, mapping: Option<&Value>| read(s, mapping).0;
         assert!(certain("s", None));
 
         let fields = |x: i32, y: i32| json!([{"field-id": x, "names": ["x"]}, {"field-id": y, "names": ["y"]}]);
@@ -877,14 +883,18 @@ mod tests {
         assert!(certain("s", Some(&columns_only)));
         let missing = json!([{"field-id": 11, "names": ["x"]}]);
         let twice = json!([{"field-id": 11, "names": ["x"]}, {"field-id": 12, "names": ["x", "y"]}]);
-        for (what, other) in [
-            ("swapped in a struct", mapping(fields(12, 11), fields(21, 22), fields(32, 33))),
-            ("swapped in a list", mapping(fields(11, 12), fields(22, 21), fields(32, 33))),
-            ("swapped in a map", mapping(fields(11, 12), fields(21, 22), fields(33, 32))),
-            ("a field without a name", mapping(missing, fields(21, 22), fields(32, 33))),
-            ("a name for two fields", mapping(twice, fields(21, 22), fields(32, 33))),
+        for (what, unclear, other) in [
+            ("swapped in a struct", "s", mapping(fields(12, 11), fields(21, 22), fields(32, 33))),
+            ("swapped in a list", "l", mapping(fields(11, 12), fields(22, 21), fields(32, 33))),
+            ("swapped in a map", "m", mapping(fields(11, 12), fields(21, 22), fields(33, 32))),
+            ("a field without a name", "s", mapping(missing, fields(21, 22), fields(32, 33))),
+            ("a name for two fields", "s", mapping(twice, fields(21, 22), fields(32, 33))),
         ] {
-            assert!(!certain("s", Some(&other)) && !certain("old_s", Some(&other)), "{what}");
+            // The other two columns are read under their names.
+            let names = ["s", "l", "m"].map(|n| if n == unclear { format!("{n} (dropped)") } else { n.to_string() });
+            let expected = (false, vec![unclear.to_string()], names.to_vec());
+            assert_eq!(read("s", Some(&other)), expected, "{what}");
+            assert!(!certain("old_s", Some(&other)), "{what}");
         }
     }
 
@@ -904,6 +914,15 @@ mod tests {
             assert_eq!(fields.iter().map(|f| f.name()).collect::<Vec<_>>(), names);
             // A name that no column has ever had: not a column of the table.
             assert!(table.fit(&some("z")).unwrap().certain, "{now:?}");
+        }
+        // A name that only the mapping has, or a mapping that can't be read: the file isn't rewritten.
+        let schemas: &[&[(i32, &str)]] = &[&[(1, "a"), (2, "b")]];
+        let fields = Schema::new(vec![number(1, "a"), number(2, "b")]);
+        let mapping = r#"[{"field-id": 1, "names": ["a"]}, {"field-id": 2, "names": ["b", "z"]}]"#;
+        for mapping in [mapping, "not JSON"] {
+            let table = TableColumns::new(&fields, &history(schemas), Some(mapping));
+            assert_eq!(table.fit(&some("z")).unwrap().unclear, ["b"], "{mapping}");
+            assert!(table.for_rewrite(&Arc::new(some("z"))).unwrap().is_none(), "{mapping}");
         }
         // A schema that the metadata has lost may have had it.
         let mut history = history(&[&[(1, "a")], &[(1, "a")]]);
