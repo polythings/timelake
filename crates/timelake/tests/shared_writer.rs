@@ -32,8 +32,8 @@ use timelake::storage::Storage;
 use timelake::{AppendOptions, Lake, MaintainOptions, MaintainReport, Session, Table, UpgradeOptions, UpgradeStep};
 use timelake_format::append::{AppendOptions as SharedAppend, append};
 use timelake_format::error::WriteError;
-use timelake_format::head::built_in;
 use timelake_format::head::content::{Contents, HeadBuilder};
+use timelake_format::head::{Header, built_in};
 use timelake_format::layout::{head_uri, metadata_uri, metadata_version};
 use timelake_format::store::{Clock, Listed, Random, Store, Upload, WriteLimits};
 use timelake_format::table::TableState;
@@ -3614,6 +3614,34 @@ async fn shared_writer_and_a_late_head_of_the_same_version() {
     let opened = TableState::load(&&host, t.location()).await.unwrap();
     assert_eq!(shared_append(&host, &opened, 401).await.unwrap().version, 7);
     assert_eq!(values(dir.path()).await, expected((200..204).chain(300..301).chain(401..402)));
+}
+
+/// The same with a head of a higher version than the next table has, whose metadata file is gone, or still there and
+/// passed over.
+#[tokio::test]
+async fn shared_writer_and_a_late_head_of_a_higher_version() {
+    for file_left in [false, true] {
+        let (dir, lake) = temp_lake();
+        let t = expiring_table(&lake, 30, 5).await;
+        timelake::flush().await;
+        let metadata = dir.path().join("iot/r/metadata");
+        let (head, file) = (metadata.join("timelake-head"), metadata.join("v6.metadata.json"));
+        let (old_head, old_file) = (std::fs::read(&head).unwrap(), std::fs::read(&file).unwrap());
+        let new = recreate_without_a_marker(dir.path(), opts(), 2).await;
+        timelake::flush().await;
+        std::fs::write(&head, &old_head).unwrap();
+        if file_left {
+            std::fs::write(&file, &old_file).unwrap();
+        }
+
+        let host = EngineHost::new(&lake);
+        let state = TableState::load(&&host, t.location()).await.unwrap();
+        assert_eq!(shared_append(&host, &state, 300).await.unwrap().version, 4);
+        let stored = std::fs::read(&head).unwrap();
+        assert_eq!(Header::parse(&stored).map(|h| h.version), Some(4), "{file_left}");
+        assert_eq!(values(dir.path()).await, expected((200..202).chain(300..301)), "{file_left}");
+        assert_eq!(state.metadata.table_uuid().unwrap(), new.metadata().uuid().to_string());
+    }
 }
 
 /// Drops the table, whose version 7 holds six rows, without a marker, and creates it again with values 200 to
