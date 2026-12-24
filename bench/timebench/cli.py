@@ -378,6 +378,7 @@ def cmd_compat(args: argparse.Namespace, _: BenchConfig) -> None:
         args.engine,
         compat.install(version),
         version,
+        args.partitions,
     )
     if not compat.main(options, args.out):
         sys.exit(1)
@@ -400,6 +401,11 @@ def add_compat(commands: argparse._SubParsersAction[argparse.ArgumentParser]) ->
         "--jobs", type=at_least_one, default=os.cpu_count() or 1, help="kinds at once (default: one per core)"
     )
     c.add_argument("--engine", type=Path, help="a folder with the timelake package to check (default: the installed)")
+    c.add_argument(
+        "--partitions",
+        type=at_least_one,
+        help="of each query (default: 4 with the head json, else the engine's, which depends on the cores)",
+    )
     c.add_argument("--out", type=Path, help="a JSON Lines file for the outcome of each case")
     c.set_defaults(func=cmd_compat)
 

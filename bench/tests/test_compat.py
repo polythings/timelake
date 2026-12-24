@@ -116,6 +116,19 @@ def test_maintenance_that_fails_after_an_append_is_noticed(cases: compat.Cases) 
     assert {"maintenance after an append", "files after append"} <= {p.step for p in case.result.wrong}
 
 
+def test_the_queries_of_a_head_use_few_partitions(cases: compat.Cases) -> None:
+    asked = "SHOW datafusion.execution.target_partitions"
+    seen = []
+    for head in ("arrow", "json", "arrow"):
+        cases.kind("day", [head], ["cached"])
+        seen.append(
+            [int(cases.process(who).do(ask, asked)[0]["value"]) for who in cases.engines for ask in ("sql", "unrouted")]
+        )
+    assert seen[1] == [4] * 4
+    assert seen[0] == seen[2]
+    assert min(seen[0]) >= 32
+
+
 def test_a_wrong_answer_is_noticed(cases: compat.Cases) -> None:
     case = compat.Case(cases, "day", "arrow", "cached")
     cases.bucket.restore({})

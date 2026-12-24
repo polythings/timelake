@@ -512,6 +512,10 @@ HEADS = {
 }
 """What a table's head holds: everything, the same as JSON, no head, the sections that fit in 4 kB, or none of them."""
 
+PARTITIONS = {"json": 4}
+"""How many partitions the queries use with a head, if the engine doesn't choose. It takes 4 per core, and at least 32,
+so what depends on their number shows on some machines only."""
+
 ORDERS = {
     "cached": (
         "main: create append append check append",
@@ -1322,12 +1326,17 @@ Until then, a full run and the one in CI fail, since nothing shows the problem o
 class Cases:
     """A store and the processes of both sides."""
 
-    def __init__(self, engine: Path | None, release: Path | None, version: str = "") -> None:
+    def __init__(
+        self, engine: Path | None, release: Path | None, version: str = "", partitions: int | None = None
+    ) -> None:
         self.bucket, self.gate = Bucket(), Gate()
         self.server = Server(self.bucket, self.gate)
         self.engines = {"main": engine, "release": release and release / "python"}
         self.version = tuple(map(int, version.split("."))) if version else None
         self.processes: dict[str, Process] = {}
+        self.partitions, self.used = partitions, partitions
+        """How many partitions the queries use whatever the head is, and in this case; without a number, the engine
+        chooses."""
         if release:
             script, url = Path(__file__).with_name("compat_process.mjs"), self.server.options()["aws_endpoint"]
             for who, module in (("main", CLIENT), ("release", release / "bun" / INSTALLED_CLIENT)):
@@ -1346,7 +1355,14 @@ class Cases:
             script = Path(__file__).with_name("compat_process.py")
             args = [f"s3://{LAKE}", json.dumps(self.server.options())]
             process = self.processes[who] = python(script, args, self.engines[who])
+            process.do("use", self.used)
         return process
+
+    def use(self, head: str) -> None:
+        """Sets how many partitions the queries of both sides use from here on."""
+        self.used = self.partitions or PARTITIONS.get(head)
+        for who in self.engines.keys() & self.processes.keys():
+            self.process(who).do("use", self.used)
 
     def kind(self, name: str, heads: Sequence[str], orders: Sequence[str], *, quick: bool = False) -> list[Result]:
         """All cases of a kind of table, or those that CI runs."""
@@ -1410,6 +1426,7 @@ class Case:
         """Does what the order says, until a write fails."""
         began = time.monotonic()
         self.cases.bucket.restore({})
+        self.cases.use(self.result.head)
         for line in ORDERS[self.result.order]:
             who, steps = line.split(": ")
             if not all(self.step(who, step) for step in steps.split()):
@@ -1856,6 +1873,8 @@ class Options:
     """The folder of a release (``install``); without it, the installed package stands in."""
     version: str = ""
     """The release's version."""
+    partitions: int | None = None
+    """How many partitions the queries use with every head, instead of ``PARTITIONS``."""
 
     @property
     def complete(self) -> bool:
@@ -1867,7 +1886,7 @@ class Options:
 @contextmanager
 def started(options: Options) -> Generator[Callable[[str], list[Result]]]:
     """The store and the processes, and the function that runs the cases of a kind with them."""
-    cases = Cases(options.engine, options.release, options.version)
+    cases = Cases(options.engine, options.release, options.version, options.partitions)
     try:
         yield partial(cases.kind, heads=options.heads, orders=options.orders, quick=options.quick)
     finally:

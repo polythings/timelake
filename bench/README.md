@@ -265,11 +265,13 @@ uv run timebench compat --quick                       # those that CI runs
 uv run timebench compat --tables nan --heads arrow    # some; --list says what they are
 uv run timebench compat --release 0.6.0               # beside another version than the last release
 uv run timebench compat --engine DIR                  # another build of the Python package
+uv run timebench compat --partitions 32               # as on a machine with up to 8 cores, such as CI's
 ```
 An upgrade doesn't reach every process at once, so this version and the last release use the same tables for a while.
 The command lets each of the two read, append to, and maintain what the other has written, for many kinds of tables,
 each form of the table head, and several orders of who does what, such as "append, query, append again" in one process,
-after which a head carries what the query has cached. The answers must be those worked out from the rows: all rows,
+after which a head carries what the query has cached. With the head `json`, queries use 4 partitions. With the others,
+the engine chooses by the number of cores, 32 or more. The answers must be those worked out from the rows: all rows,
 counts, filters, statistics per day, the newest rows (of all, or of a device that has stopped sending), and the latest
 row of each series. A rollup must give the answers of the same query of the table itself, by this version. The
 TypeScript clients of both versions read the tables too.
