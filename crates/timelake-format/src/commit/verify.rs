@@ -187,8 +187,6 @@ pub struct Check {
     unproven: Option<(Step, u64)>,
     /// Whether a listing before had no version of the table either.
     gone: bool,
-    /// Whether the lowest version listed was found to be the table's.
-    lowest_is_ours: bool,
 }
 
 /// What a [`Check`] reads a file for.
@@ -202,8 +200,6 @@ enum Reading {
     Base,
     /// The newest version below that, to tell a dropped table from a replaced one.
     Below,
-    /// The lowest one, when the newest ones are another table's.
-    Lowest,
 }
 
 impl Check {
@@ -233,7 +229,6 @@ impl Check {
             other: None,
             unproven: None,
             gone: false,
-            lowest_is_ours: false,
         }
     }
 
@@ -261,7 +256,6 @@ impl Check {
     pub fn listed(&mut self, versions: impl IntoIterator<Item = u64>, base_unchanged: bool) {
         self.listings += 1;
         self.base_unchanged = base_unchanged;
-        self.lowest_is_ours = false;
         self.listed = versions.into_iter().collect();
         let maybe = |v: &u64| !self.foreign.contains(v) && !self.landed(*v);
         self.unread = self.listed.range(self.base.version..).copied().filter(maybe).collect();
@@ -275,10 +269,9 @@ impl Check {
         self.next = match (self.reading, facts) {
             (_, Some(None)) => Self::unknown(Doubt::Unreadable(version)),
             // Deleted since it was listed: others are committing that fast.
-            (Reading::Newest | Reading::Before | Reading::Lowest, None) => self.list_again(),
+            (Reading::Newest | Reading::Before, None) => self.list_again(),
             (Reading::Newest, Some(Some(facts))) => self.newest(version, &facts),
             (Reading::Before, Some(Some(facts))) => self.before(version, &facts),
-            (Reading::Lowest, Some(Some(facts))) => self.at_lowest(version, &facts),
             (Reading::Base, Some(Some(facts))) if facts.id(version) == self.base => Self::unknown(Doubt::Listings),
             (Reading::Base, facts) => {
                 if facts.flatten().is_some_and(|facts| !self.is_ours(&facts)) {
@@ -331,16 +324,13 @@ impl Check {
         if !self.is_ours(facts) {
             self.foreign.insert(version);
             let above = self.other.replace(facts.id(version));
-            let two = above.is_some_and(|above| above.version == version + 1 && facts.is_table(&above.table_uuid));
-            // Two in a row are the versions of a table that is there, or ones that an older Timelake
-            // left above this one. A writer that put a version needs better proof before it deletes
-            // what the version references: it reads them all.
-            if two && self.put.is_none() && !self.base_unchanged && !self.lowest_is_ours {
-                self.unread.pop();
-                return match self.lowest(version) {
-                    Some(lowest) => self.read_next(Reading::Lowest, lowest),
-                    None => self.table_gone(),
-                };
+            // Two in a row are the versions of a table that is there. A writer that put a version
+            // needs better proof before it deletes what the version references.
+            if self.put.is_none()
+                && !self.base_unchanged
+                && above.is_some_and(|above| above.version == version + 1 && facts.is_table(&above.table_uuid))
+            {
+                return self.table_gone();
             }
         } else if version != self.base.version {
             let outcome = self.judge(version, facts);
@@ -355,28 +345,6 @@ impl Check {
         // Another file of the table's under the number of the version the writer built on can only
         // be a leftover too.
         self.unread.pop();
-        self.look()
-    }
-
-    /// The last of the versions that are listed in a row down from `version`, or if there are none,
-    /// the lowest listed. Expiry deletes a table's versions from the lowest on, so those below a gap
-    /// were left under numbers that had been deleted.
-    fn lowest(&self, version: u64) -> Option<u64> {
-        let down = self.unread.iter().rev().zip((0..version).rev());
-        let in_a_row = down.take_while(|(listed, next)| *listed == next).last();
-        in_a_row.map(|(listed, _)| listed).or(self.unread.first()).copied()
-    }
-
-    /// Takes `facts`, the metadata of the [`Self::lowest`] version. If that is another table's too,
-    /// the writer's is gone.
-    fn at_lowest(&mut self, version: u64, facts: &Facts) -> Step {
-        let unchanged = facts.id(version) == self.base;
-        if !self.is_ours(facts) || (version == self.base.version && !unchanged) {
-            self.foreign.insert(version);
-            return self.table_gone();
-        }
-        self.base_unchanged = unchanged;
-        self.lowest_is_ours = true;
         self.look()
     }
 
@@ -815,54 +783,11 @@ mod tests {
         // The version before is gone, and other tables left files above the newest one.
         let files = and(versions("aaaa", 88..=89), "bbbb", [90, 92]);
         assert_eq!(find(files), (outcome(Verdict::Outdated, 89, &[92, 90]), "list 92 90 89 88".into()));
-        // Another table is there, with many versions: two of them and the lowest are enough. But not to
-        // delete what a version references, which expired long ago.
+        // Another table is there, with many versions: two of them are enough. But not to delete what
+        // a version references, which expired long ago.
         let files = versions("bbbb", 1..=500);
-        assert_eq!(find(files.clone()), (gone(Verdict::Replaced), "list 500 499 7".into()));
+        assert_eq!(find(files.clone()), (gone(Verdict::Replaced), "list 500 499".into()));
         assert_eq!(verdict(Put::Landed, &files), Verdict::Unknown(Doubt::Foreign));
-        let files = and(versions("bbbb", 89..=500), "aaaa", [8]);
-        assert_eq!(find(files), (gone(Verdict::Replaced), "list 500 499 89".into()));
-    }
-
-    /// Timelake 0.7.0 and older don't check, and can leave several versions in a row.
-    #[test]
-    fn several_leftovers_are_not_a_table() {
-        let find = |files: Files, unchanged| {
-            let (mut check, mut asked) = (Check::find(base()), vec![]);
-            loop {
-                match check.next() {
-                    Step::List => check.listed(files.keys().copied(), unchanged),
-                    Step::Read(v) => {
-                        asked.push(v);
-                        check.read(files.get(&v).map(Vec::as_slice));
-                    }
-                    Step::Done(outcome) => return (outcome, asked),
-                }
-            }
-        };
-        // The version before is there, as a file with that `ETag`, or it isn't known to be.
-        let files = and(versions("aaaa", 6..=7), "bbbb", 8..=10);
-        assert_eq!(find(files.clone(), true), (outcome(Verdict::Outdated, 7, &[10, 9, 8]), vec![10, 9, 8]));
-        assert_eq!(find(files, false), (outcome(Verdict::Outdated, 7, &[10, 9, 8]), vec![10, 9, 7, 8]));
-        // It has expired.
-        let files = and(versions("aaaa", 87..=89), "bbbb", 90..=92);
-        let found = outcome(Verdict::Outdated, 89, &[92, 91, 90]);
-        assert_eq!(find(files.clone(), false), (found.clone(), vec![92, 91, 87, 90, 89, 88]));
-        // Its number, or others that were free, were taken again.
-        for left in [7..=7, 8..=8, 7..=9] {
-            assert_eq!(find(and(files.clone(), "bbbb", left.clone()), false).0, found, "{left:?}");
-        }
-        // Someone deleted a version, or the newest one.
-        let files = and(versions("aaaa", [86, 87, 89]), "bbbb", 90..=91);
-        assert_eq!(find(files, false).0, outcome(Verdict::Outdated, 89, &[91, 90]));
-        let files = and(versions("aaaa", 86..=88), "bbbb", 90..=91);
-        assert_eq!(find(files, false).0, outcome(Verdict::Outdated, 88, &[91, 90]));
-        // Another table, with one that a writer of the first left above it, and not the one before.
-        let files = and(versions("bbbb", 1..=20), "aaaa", [22]);
-        assert_eq!(find(files, false).0, gone(Verdict::Replaced));
-        let mut files = versions("bbbb", 8..=20);
-        files.extend([(7, version("aaaa", 6, &[], &[]).1)]);
-        assert_eq!(find(files, false), (gone(Verdict::Replaced), vec![20, 19, 7]));
     }
 
     #[test]

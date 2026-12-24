@@ -83,9 +83,8 @@ removes it too, and the commit fails: a change is never rebased onto another tab
   writer's table is gone: a writer of a table dropped earlier may have left it there a moment ago.
 - A version can be deleted between the listing and reading it, if others commit that fast. The writer then lists again,
   four times in all, and after that the outcome is unknown. So is one with more than 100 files of other tables. A search
-  for the newest version alone, before a retry or for a load, reads fewer: after two in a row of the same other table, it
-  reads the last of the versions listed in a row down from them, but none below N. If that is another table's too, the
-  writer's is gone: nothing is deleted on the strength of that. If not, the two are leftovers (below), and it reads on.
+  for the newest version alone, before a retry or for a load, ends at two files in a row of the same other table, unless
+  version N is known to be there: nothing is deleted on the strength of that.
 - Version N is compared by `ETag`. A different or missing one leads to a read, and a comparison of `table-uuid`,
   `last-updated-ms`, and current snapshot; it is never by itself a reason to delete anything. Nor is a file missing
   from the listing: with more files than fit one request, a listing isn't one moment.
@@ -130,13 +129,20 @@ A leftover *right after* the new table's newest version looks like its next vers
 row, which take a writer with Timelake 0.7.0 or older, which doesn't check, or more than one crash. The head tells the
 two tables apart. Without a head, or with one that a writer of the old table wrote after the drop, a leftover there still
 hides the new table from a process that loads it for the first time. Timelake 0.7.0 writes the hint and the head with
-every version, so its leftovers come with a head that agrees with the listing. A process that knows the dropped table
-goes on from the last of two or more leftovers in a row, since the version before is that table's too. What such a
-process appends is acknowledged, and deleted by the new table's next commit. All of this ends with a commit by a process
+every version, so its leftovers come with a head that agrees with the listing. Two or more in a row hide the new table
+from every process that loads it for the first time, and from one that knows it by a version that has expired, and one
+that knows the dropped table goes on from the last of them, since the version before is that table's too. What such a process appends is acknowledged, and
+deleted by the new table's next commit. All of this ends with a commit by a process
 that has the new table open, or by deleting the files by hand. It takes a new table that has grown to exactly the version
 at which a writer of the old one goes on: with 0.7.0 at any time, and otherwise within one request of a writer that then
 crashed. A process records a version as seen, for its next load to start from, only once it has made sure that the file
 is the table's.
+
+Versions of a dropped table can also lie *below* the new table's: a process with Timelake 0.7.0 that goes on with the
+dropped one finds the numbers free that expiry has deleted, and writes the hint and the head with each version. The
+files alone don't tell this from the case above, where the new table is the lower one. So nothing is concluded from which
+table has the lowest version, nor from a head whose version is there: taken for the table, the dropped one would have the
+new one's versions above its own, and a commit to it would delete them as leftovers.
 
 **Idempotency.** A batch can carry an ID that is recorded in the snapshot summary. An append whose ID is in the history
 of the current snapshot is a no-op and reports 0 rows. The ID is known as long as that snapshot is kept: by default for
@@ -188,4 +194,4 @@ commit layer on iceberg-rust's public types (D13). Details: `spikes/iceberg-writ
   successor was expired, or its table was dropped, can't go on beside the table (#256). The newest version is the newest
   file that comes right after another, and writers remove what writers of dropped tables left above it. No writer goes on
   from a file only because it has its table's `table-uuid`, and a version missing from the listings is no commit.
-  Several leftovers in a row don't hide a table that has a head, and a load that fails keeps none of them.
+  A load that fails keeps no version that it hasn't accepted.

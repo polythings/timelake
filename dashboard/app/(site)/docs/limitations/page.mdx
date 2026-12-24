@@ -20,8 +20,8 @@ export const metadata = { title: "Limitations" }
 
   A commit made while the table is being dropped can also be acknowledged and deleted with it ([#51](https://github.com/polythings/timelake/issues/51)).
 - **A write to the old table after it was dropped and created again** can leave metadata files of the old table above the versions of the new one: one if the process crashes right after the write, and one per commit if it runs Timelake 0.7.0 or older, which doesn’t notice the new table. Loads skip such files and the next commit deletes them. If they come right after the new table’s newest version, these processes get the old table instead, whose data files are gone. What they append is reported as written, and the next commit to the new table deletes it ([#51](https://github.com/polythings/timelake/issues/51)):
-  - One that opens the table for the first time, if the table has no head (`timelake.head-format=none`), or one of the old table. Timelake 0.7.0 writes such a head with each commit, and a newer version only if it was still writing one during the drop.
-  - One that had the old table open, if there are two or more of these files in a row.
+  - One that opens the table for the first time, if the table has no head (`timelake.head-format=none`), or one of the old table, or if there are two or more of these files in a row. Timelake 0.7.0 writes a head of the old table with each commit, and a newer version only if it was still writing one during the drop.
+  - One that had the old table open, or has the new one open at a version that has expired since, if there are two or more in a row.
   - The TypeScript reader, also when it has the new table open already: it doesn’t compare the file with the table yet.
 
   Other processes load the table again for each query after the `version-check-interval`, with about 10 requests. All of this ends with the next commit by a process that already has the table open, or by deleting the file by hand: the newest `metadata/vN.metadata.json`, if its `table-uuid` isn’t the one in the file before it.

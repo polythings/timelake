@@ -1399,36 +1399,47 @@ async fn shared_writer_removes_leftovers_from_the_last_to_the_first() {
     assert_eq!(values(dir.path()).await, expected((200..203).chain(300..302)));
 }
 
-/// Several leftovers in a row, right after the newest version, don't hide the table from a writer
-/// whose version has expired, nor from a load, even if the head is of an expired version too: nobody
-/// needs to write it.
+/// A process with Timelake 0.7.0 doesn't notice that its table was dropped and created again. Its
+/// versions, here 5 to 7, end up right above the new table's, or below them, under numbers that expiry
+/// has freed, and with each it writes the hint and the head. Whichever table the shared writer opens
+/// then, its append deletes no version of the new one, and that one goes on.
 #[tokio::test(flavor = "multi_thread")]
-async fn shared_writer_finds_its_table_below_several_leftovers() {
-    for left in 1..=3 {
+async fn shared_versions_of_a_dropped_table_beside_those_of_the_new_one() {
+    for (below, pointers) in [(false, false), (false, true), (true, false), (true, true)] {
+        let case = format!("below: {below}, with its hint and head: {pointers}");
         let (dir, lake) = temp_lake();
-        let dropped = expiring_table(&lake, 1, 2).await;
-        let file = |version| dir.path().join(format!("iot/r/metadata/v{version}.metadata.json"));
-        let old = std::fs::read(file(dropped.version())).unwrap();
+        expiring_table(&lake, 30, 6).await;
+        let files: Vec<_> = files_under(dir.path()).into_iter().map(|f| (std::fs::read(&f).unwrap(), f)).collect();
         lake.drop_table("iot.r").await.unwrap();
-        let t = expiring_table(&lake, 1, 1).await;
-        let host = EngineHost::new(&lake);
-        let idle = TableState::load(&&host, t.location()).await.unwrap();
-        timelake::flush().await;
-        let head = dir.path().join("iot/r/metadata/timelake-head");
-        let expired = std::fs::read(&head).unwrap();
-        thirty_more(dir.path().into()).await;
-        timelake::flush().await;
-        let newest = open(dir.path()).table("iot.r").await.unwrap().version();
-        assert!(!has_version(dir.path(), idle.version), "expired");
-        for above in 1..=left {
-            std::fs::write(file(newest + above), &old).unwrap();
+        let mut new = expiring_table(&lake, 1, if below { 27 } else { 3 }).await;
+        if below {
+            new = new.maintain(expire_only()).await.unwrap().0;
+            timelake::flush().await;
         }
-        assert_eq!(TableState::load(&&host, t.location()).await.unwrap().version, newest, "{left}");
-        std::fs::write(&head, expired).unwrap();
-        assert_eq!(TableState::load(&&host, t.location()).await.unwrap().version, newest, "{left}");
-        assert_eq!(shared_append(&host, &idle, 1).await.unwrap().version, newest + 1, "{left}");
-        assert_eq!(metadata_versions(dir.path()).last(), Some(&(newest + 1)), "{left}");
-        assert_eq!(values(dir.path()).await, expected((0..2).chain(100..130)), "{left}");
+        let own = metadata_versions(dir.path());
+        assert_eq!(own, if below { 8..=29 } else { 1..=4 }.collect::<Vec<_>>(), "{case}");
+        for (content, file) in files {
+            let pointer = file.ends_with("timelake-head") || file.ends_with("version-hint.text");
+            let version = timelake_format::layout::metadata_version(file.to_str().unwrap());
+            if version.map_or(pointers || !pointer, |v| v > 4) {
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(file, content).unwrap();
+            }
+        }
+
+        let host = EngineHost::new(&lake);
+        let found = TableState::load(&&host, new.location()).await.unwrap();
+        // Several versions right above the new table's look like the table that is there (#51).
+        let misled = !below;
+        let new_uuid = new.metadata().uuid().to_string();
+        assert_eq!(found.metadata.table_uuid() == Some(new_uuid.as_str()), !misled, "{case}");
+        let _ = shared_append(&host, &found, 300).await;
+        let there = metadata_versions(dir.path());
+        assert!(own.iter().all(|version| there.contains(version)), "{case}: {there:?}");
+
+        let n = if below { 27 } else { 3 };
+        append_values(new, 301..302).await;
+        assert_eq!(values(dir.path()).await, expected((0..n).chain((!misled).then_some(300)).chain([301])), "{case}");
     }
 }
 

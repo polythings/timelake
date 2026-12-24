@@ -245,7 +245,7 @@ mod tests {
 
     use futures::FutureExt;
     use futures::future::LocalBoxFuture;
-    use timelake_format::layout::hint_uri;
+    use timelake_format::layout::{head_uri, hint_uri, metadata_version};
     use timelake_format::property;
 
     use super::*;
@@ -1207,28 +1207,51 @@ mod tests {
         }
     }
 
-    /// Timelake 0.7.0 and older leave several versions of a dropped table in a row. A process that
-    /// has the table's head, and a writer whose version has expired, still find the newest one.
+    /// A process with Timelake 0.7.0 doesn't notice that its table was dropped and created again. Its
+    /// versions, here 5 to 7, end up right above the new table's, or below them, under numbers that
+    /// expiry has freed, and with each it writes the hint and the head. Whichever table a process
+    /// opens then, its append deletes no version of the new one, and that one goes on.
     #[tokio::test]
-    async fn several_leftovers_do_not_hide_the_table() {
-        for left in 1..=4 {
+    async fn versions_of_a_dropped_table_beside_those_of_the_new_one() {
+        for (below, pointers) in [(false, false), (false, true), (true, false), (true, true)] {
+            let case = format!("below: {below}, with its hint and head: {pointers}");
             let (lake, store) = faulty_lake();
-            let dropped = table_with(&lake, opts(), 0..2).await;
-            let (storage, uri) = (lake.storage(), |version| metadata_uri(dropped.location(), version));
-            let other = storage.read(&uri(dropped.version())).await.unwrap();
-            let idle = recreate_with(&store, expiring(1), 1).await;
-            let newest = more(&store, 30).await;
-            assert!(!versions(&store).await.contains(&idle.version()), "expired");
-            for above in 1..=left {
-                storage.write(&uri(newest.version() + above), other.clone()).await.unwrap();
+            let old = table_with(&lake, opts(), 0..6).await;
+            crate::flush().await;
+            let storage = lake.storage();
+            let mut files = vec![];
+            for file in storage.list(old.location()).await.unwrap() {
+                files.push((file.uri.clone(), storage.read(&file.uri).await.unwrap()));
             }
-            assert_eq!(reopen(&store).table("iot.r").await.unwrap().id(), newest.id(), "{left} in a new process");
-            assert_eq!(newest.refresh().await.unwrap().id(), newest.id(), "{left} in one that knows it");
-            assert_eq!(devices(&store).await.len(), 31, "{left}");
-            let t = append(&idle, 300).await.unwrap();
-            assert_eq!(t.version(), newest.version() + 1, "{left} for a writer behind");
-            assert_eq!(versions(&store).await.last(), Some(&t.version()), "{left} are gone");
-            assert_eq!(devices(&store).await.len(), 32, "{left}");
+            let mut new = recreate_with(&store, expiring(1), if below { 27 } else { 3 }).await;
+            if below {
+                new = expire(&new).await;
+                crate::flush().await;
+            }
+            let own = versions(&store).await;
+            assert_eq!(own, if below { 8..=29 } else { 1..=4 }.collect::<Vec<_>>(), "{case}");
+            for (uri, file) in files {
+                let pointer = [hint_uri(old.location()), head_uri(old.location())].contains(&uri);
+                if metadata_version(&uri).map_or(pointers || !pointer, |v| v > 4) {
+                    storage.write(&uri, file).await.unwrap();
+                }
+            }
+
+            let found = reopen(&store).table("iot.r").await.unwrap();
+            // Several versions right above the new table's look like the table that is there (#51).
+            let misled = !below;
+            assert_eq!(found.same_table(&new), !misled, "{case}");
+            let _ = append(&found, 300).await;
+            crate::flush().await;
+            let there = versions(&store).await;
+            assert!(own.iter().all(|version| there.contains(version)), "{case}: {there:?}");
+
+            let t = append(&new, 301).await.unwrap();
+            assert!(t.same_table(&new), "{case}");
+            crate::flush().await;
+            let appended = 200 + if below { 27 } else { 3 };
+            let ours = (200..appended).chain((!misled).then_some(300)).chain([301]);
+            assert_eq!(devices(&store).await, rows(ours), "{case}");
         }
     }
 
