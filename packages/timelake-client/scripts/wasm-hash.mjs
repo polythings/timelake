@@ -1,6 +1,6 @@
-// Prints a SHA-256 over the sources the embedded WASM is built from. build-wasm.sh records it in
-// src/wasm/inline.js, and `build-wasm.sh --check` compares: rebuilding to compare bytes wouldn't
-// work, since wasm-opt's output differs between hosts.
+// Prints a SHA-256 over the sources the embedded WASM is built from and its build script.
+// build-wasm.sh records it in src/wasm/inline.js, and `build-wasm.sh --check` compares: rebuilding
+// to compare bytes wouldn't work, since wasm-opt's output differs between hosts.
 import { createHash } from "node:crypto"
 import { readdirSync, readFileSync, statSync } from "node:fs"
 import path from "node:path"
@@ -12,6 +12,7 @@ const INPUTS = [
   "crates/timelake-wasm/Cargo.lock",
   "crates/timelake-wasm/rust-toolchain.toml",
   "crates/timelake-format/src",
+  "packages/timelake-client/scripts/build-wasm.sh",
 ]
 
 /** Files under `rel` (or `rel` itself), as sorted repo-relative paths with `/` separators. */

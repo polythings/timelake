@@ -111,6 +111,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 - Queries failed with "not found" if the warehouse's path had a space, a letter such as `ü`, or a character such as `~`,
   `%`, `#`, or `[` in it, as iCloud's folder `com~apple~CloudDocs` has (#322). Writing, `latest()`, and compaction worked.
+- The WebAssembly module in the TypeScript package contained folder names of the machine it was built on, as the places
+  that error messages name. It has fixed names now.
 - After another program changed the schema of a time-series table, every append to it failed with "input 0 has a
   different schema". Queries for the latest row of each series failed too if a column was added, dropped, or given a
   wider type. The last-value index still had the old columns; it is now read with the columns the table has, found by
