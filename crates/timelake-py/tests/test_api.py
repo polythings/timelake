@@ -428,6 +428,9 @@ def test_a_rollup_that_cannot_be_refreshed(lake: timelake.Lake, table: timelake.
         "FROM iot.readings GROUP BY hour"
     )
     table.append(readings(minutes=1, value=100.0), maintain=False)
+    yesterday = dt.datetime.now(dt.UTC) - dt.timedelta(days=1)
+    for value in (1.0, 2.0):
+        table.append(readings(yesterday, minutes=1, value=value), maintain=False)
     table.set_properties({"retention": "30d"})
     warehouse = Path(urlparse(lake.location).path)
     metadata = warehouse / "iot/hourly/metadata"
@@ -444,6 +447,7 @@ def test_a_rollup_that_cannot_be_refreshed(lake: timelake.Lake, table: timelake.
     ) as raised:
         table.maintain()
     report = raised.value.report
+    # Of the two partitions, the one past the retention stays as it is.
     assert (report["partitions_dropped"], report["partitions_compacted"], report["rollups_refreshed"]) == (0, 1, 0)
 
     done = table.append(readings(minutes=1, value=200.0))
