@@ -359,16 +359,31 @@ impl Contract {
         self.unknown_keys.as_ref().map_or(Ok(()), |why| Err(FormatError::new(why.clone())))
     }
 
-    /// Whether the rows of a data file that names `sort_order` are in the order of the key, each key once, as Timelake
-    /// writes them.
+    /// Whether a data file that names `sort_order` in its manifest says that its rows are in the order of the key. Only
+    /// its footer tells whether that is so ([`Self::in_key_order`]).
+    pub fn names_key_order(&self, sort_order: Option<i32>) -> bool {
+        sort_order.is_some_and(|id| self.key_sort_orders.contains(&id))
+    }
+
+    /// Whether the rows of a data file that names `sort_order` are in the order of the key, and copies of a reading in
+    /// the order of their insertion times, as Timelake writes them.
+    ///
+    /// A sort order of the table is only the series and the time, so another engine's file that names it can have the
+    /// newer copy first (Iceberg's Spark writer names it since 1.11). Such a file doesn't count.
     ///
     /// If a name of a key column has moved, that isn't enough. Timelake 0.7.0 and older sort and merge by the columns that
     /// have the names in the properties, and name the key's order all the same. Newer versions also write the field ids of
-    /// the columns into the file's `footer`, which then has to be there and say so.
-    pub fn in_key_order(&self, sort_order: Option<i32>, footer: Option<&ParquetMetaData>) -> bool {
-        let named = sort_order.is_some_and(|id| self.key_sort_orders.contains(&id));
-        let sorted_by = || footer.and_then(crate::file::sorted_by_ids);
-        named && (!self.key_names_moved || sorted_by().is_some_and(|ids| ids == self.sort_ids()))
+    /// the columns into the file's `footer`, which then has to say so.
+    pub fn in_key_order(&self, sort_order: Option<i32>, footer: &ParquetMetaData) -> bool {
+        let sorted_by_key = || crate::file::sorted_by_ids(footer).is_some_and(|ids| ids == self.sort_ids());
+        self.names_key_order(sort_order)
+            && crate::file::written_by_timelake(footer)
+            && (!self.key_names_moved || sorted_by_key())
+    }
+
+    /// Whether the rows are in the order of the key ([`Self::in_key_order`]), and no two of them are copies of a reading.
+    pub fn in_key_order_once(&self, sort_order: Option<i32>, footer: &ParquetMetaData) -> bool {
+        self.in_key_order(sort_order, footer) && !crate::file::may_have_copies(footer)
     }
 
     /// The field ids of the [`Contract::sort_columns`]. Empty if the table's metadata wasn't there to tell.

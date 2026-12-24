@@ -232,7 +232,7 @@ async fn compact(table: &Table, opts: &MaintainOptions, report: &mut MaintainRep
     let (mut table, mut partitions) = (table.clone(), HashSet::new());
     // Also in a table whose columns never changed, another writer may have left a file that doesn't
     // match. The merge finds it, and the group stays; the rest of it is planned with the footers.
-    let mut read_footers = needs_footers(&table);
+    let mut read_footers = needs_footers(&table, opts);
     loop {
         let plan = compaction_plan(&table, opts, read_footers).await?;
         (report.more_to_compact, report.files_unmatched) = (plan.more_to_compact, plan.files_unmatched);
@@ -352,7 +352,7 @@ async fn rewrite_partition(table: &Table, files: &[LiveEntry], mut writer: Parti
         .iter()
         .zip(opened.into_iter().flatten())
         .map(|(e, opened)| {
-            let sorted = contract.in_key_order(e.data_file.sort_order_id(), Some(opened.metadata()));
+            let sorted = contract.in_key_order(e.data_file.sort_order_id(), opened.metadata());
             read_ahead(table.schema(), opened, (!sorted && !order.is_empty()).then(|| order.clone()))
         })
         .collect();
@@ -405,9 +405,9 @@ pub(crate) struct Compaction {
     pub files_unmatched: Vec<String>,
 }
 
-/// Whether only the footers tell which files can be rewritten, or which are in the order of the key.
-pub(crate) fn needs_footers(table: &Table) -> bool {
-    !table.columns().never_changed() || table.contract().key_names_moved
+/// Whether compaction needs the footers to tell which files can be rewritten, or which are in the order of the key.
+pub(crate) fn needs_footers(table: &Table, opts: &MaintainOptions) -> bool {
+    !table.columns().never_changed() || (table.contract().key_names_moved && !opts.tiered)
 }
 
 /// Which files of which partitions to rewrite. If `read_footers`, only files whose columns match the
@@ -415,7 +415,7 @@ pub(crate) fn needs_footers(table: &Table) -> bool {
 pub(crate) async fn compaction_plan(table: &Table, opts: &MaintainOptions, read_footers: bool) -> Result<Compaction> {
     let files = table.files().await?;
     let (time_id, columns) = (table.time_field_id(), table.columns());
-    let mut planned: Vec<PlanFile<'_>> = files.iter().map(|e| plan_file(table.contract(), e, time_id)).collect();
+    let mut planned: Vec<PlanFile<'_>> = files.iter().map(|e| plan_file(e, table.contract(), opts, time_id)).collect();
     let now = chrono::Utc::now().timestamp_micros();
     let mut checked = HashSet::new();
     let CompactionPlan { groups, more_to_compact } = loop {
@@ -428,8 +428,7 @@ pub(crate) async fn compaction_plan(table: &Table, opts: &MaintainOptions, read_
         while let Some((n, opened)) = checks.next().await {
             let (i, opened) = (new[n], opened?);
             let footer = opened.as_ref().map(|file| file.metadata().as_ref());
-            let sorted = table.contract().in_key_order(files[i].data_file.sort_order_id(), footer);
-            let file = PlanFile { matches: opened.is_some(), sorted, ..planned[i] };
+            let file = planned[i].with_footer(table.contract(), opts, files[i].data_file.sort_order_id(), footer);
             changed |= file != planned[i];
             planned[i] = file;
         }
@@ -458,7 +457,7 @@ async fn open(
 }
 
 /// A live file as compaction planning sees it; `time_id` is the time column's field id.
-fn plan_file<'a>(contract: &Contract, e: &'a LiveEntry, time_id: Option<i32>) -> PlanFile<'a> {
+fn plan_file<'a>(e: &'a LiveEntry, contract: &Contract, opts: &MaintainOptions, time_id: Option<i32>) -> PlanFile<'a> {
     let f = &e.data_file;
     let newest_time = time_id.and_then(|id| e.time_bounds(id).1);
     PlanFile {
@@ -466,7 +465,7 @@ fn plan_file<'a>(contract: &Contract, e: &'a LiveEntry, time_id: Option<i32>) ->
         partition: file_partition(f),
         size: f.file_size_in_bytes(),
         sequence_number: e.sequence_number,
-        sorted: contract.in_key_order(f.sort_order_id(), None),
+        sorted: opts.takes_for_sorted(contract, f.sort_order_id()),
         newest_time,
         matches: true,
     }

@@ -607,10 +607,18 @@ pub(crate) async fn append_sorted(
     contract: &Contract,
 ) -> Table {
     let props = file::writer_properties(&table.schema(), contract, file::DATA_PAGE_ROWS).unwrap();
-    let change = |file: &mut DataFileBuilder, table: &Table| {
-        file.sort_order_id(table.contract().written_sort_order().unwrap());
-    };
-    append_as(table, partition, batch, Another { props, change, ..Another::like(table) }).await
+    append_as(table, partition, batch, Another { props, change: name_sort_order, ..Another::like(table) }).await
+}
+
+/// Like [`append_unsorted`], a file of another engine that says that it has the table's sort order, as Iceberg's Spark
+/// writer does since 1.11. That order is the series and the time, so copies of a reading can come in any order.
+pub(crate) async fn append_by_sort_order(table: &Table, partition: Option<i32>, batch: RecordBatch) -> Table {
+    let props = WriterProperties::builder().set_created_by("parquet-mr version 1.16.0".into()).build();
+    append_as(table, partition, batch, Another { props, change: name_sort_order, ..Another::like(table) }).await
+}
+
+fn name_sort_order(file: &mut DataFileBuilder, table: &Table) {
+    file.sort_order_id(table.contract().written_sort_order().unwrap());
 }
 
 /// Like [`append_unsorted`], and the manifest doesn't say how many values are NaN, as those of other engines may not.

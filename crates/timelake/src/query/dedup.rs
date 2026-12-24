@@ -579,6 +579,78 @@ mod tests {
         }
     }
 
+    /// The sort order of a table is the series and the time. Another engine's file that names it can have the newer copy of
+    /// a reading before the older one. The newer one counts, for queries and for compaction, and when the file lies alone.
+    #[tokio::test]
+    async fn the_newer_copy_counts_in_any_order_of_another_engines_file() {
+        use timelake_format::rows::with_ingest_time;
+
+        use crate::testing::{T0, append_by_sort_order, batch as rows, faulty_lake, no_maintenance, opts, schema};
+        use crate::{MaintainOptions, Session};
+
+        let written = |readings: &[(i64, i32, f64)], at| with_ingest_time(&rows(readings), "_ingest_ts", at).unwrap();
+        let (newer, older) = (written(&[(T0, 1, 2.0)], T0 + 20), written(&[(T0, 1, 1.0)], T0 + 10));
+        let next = [written(&[(T0 + 5, 1, 1.0)], T0 + 10), written(&[(T0 + 5, 1, 2.0)], T0 + 20)];
+        let file = arrow::compute::concat_batches(newer.schema_ref(), [&newer, &older, &next[0], &next[1]]).unwrap();
+        for beside in [false, true] {
+            let t = faulty_lake().0.create_table("iot.r", &schema(), opts()).await.unwrap();
+            let days = timelake_format::rows::sort_and_split(&t.schema(), t.contract(), std::slice::from_ref(&file), 0)
+                .unwrap();
+            let mut t = append_by_sort_order(&t, days[0].0, file.clone()).await;
+            if beside {
+                t = t.append(&[rows(&[(T0 + 1, 1, 2.0), (T0 + 9, 1, 2.0)])], no_maintenance()).await.unwrap().0;
+            }
+            let answer = vec![2.0; if beside { 4 } else { 2 }];
+            for maintained in [false, true] {
+                if maintained {
+                    // Nothing in the manifest says that the file has copies. Alone, it stays.
+                    let report = t.maintain(MaintainOptions::default()).await.unwrap().1;
+                    assert_eq!(report.files_rewritten, if beside { 2 } else { 0 });
+                }
+                for strategy in ["merge", "keys-first"] {
+                    let session = Session::new(t.lake().clone());
+                    session.sql(&format!("SET timelake.read_dedup_strategy = '{strategy}'")).await.unwrap();
+                    for sql in [
+                        "SELECT value FROM iot.r ORDER BY device, time",
+                        "SELECT value FROM iot.r WHERE value > 0",
+                        "SELECT value FROM iot.r ORDER BY time DESC LIMIT 10",
+                    ] {
+                        let what = format!("beside {beside}, maintained {maintained}, {strategy}: {sql}");
+                        assert_eq!(values(&session, sql).await, answer, "{what}");
+                    }
+                    let older = values(&session, "SELECT value FROM iot.r WHERE value < 2").await;
+                    assert!(older.is_empty(), "beside {beside}, maintained {maintained}, {strategy}");
+                }
+            }
+        }
+    }
+
+    /// Another program can switch `timelake.dedup` off and on again (#360). A file that was written in between says that it
+    /// can hold a reading twice, and queries remove the older copy, also if the file lies alone.
+    #[tokio::test]
+    async fn a_file_written_while_dedup_was_off_counts_each_reading_once() {
+        use timelake_format::Contract;
+
+        use crate::Session;
+        use crate::testing::{T0, append_sorted, batch as rows, faulty_lake, opts, schema};
+
+        let twice = rows(&[(T0, 1, 1.0), (T0, 1, 2.0), (T0 + 5, 1, 1.0), (T0 + 5, 1, 2.0), (T0 + 7, 1, 2.0)]);
+        let t = faulty_lake().0.create_table("iot.r", &schema(), opts()).await.unwrap();
+        let days =
+            timelake_format::rows::sort_and_split(&t.schema(), t.contract(), std::slice::from_ref(&twice), 0).unwrap();
+        let off = Contract { dedup: false, ..t.contract().clone() };
+        let t = append_sorted(&t, days[0].0, twice, &off).await;
+        for strategy in ["merge", "keys-first"] {
+            let session = Session::new(t.lake().clone());
+            session.sql(&format!("SET timelake.read_dedup_strategy = '{strategy}'")).await.unwrap();
+            for sql in
+                ["SELECT value FROM iot.r ORDER BY device, time", "SELECT value FROM iot.r ORDER BY time DESC LIMIT 4"]
+            {
+                assert_eq!(values(&session, sql).await, [2.0, 2.0, 2.0], "{strategy}: {sql}");
+            }
+        }
+    }
+
     /// The footers of 0.7.0's files don't say which columns the rows are sorted by. As long as no name of a key column has
     /// moved, nobody asks: such a table has the plans, the requests, and the compaction of one whose files say so.
     #[tokio::test]

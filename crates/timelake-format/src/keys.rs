@@ -507,7 +507,7 @@ mod tests {
         let schemas = schemas.iter().zip(0..).map(|(more, id)| PastSchema { id, columns: [&first, *more].concat() });
         let h = ColumnHistory { schemas: schemas.collect(), current: 0, ..history(&CREATED) };
         let c = h.resolve(&contract("device", "_ingest_ts")).unwrap();
-        assert!(!c.key_names_moved && c.in_key_order(Some(1), None), "the key's names are the same");
+        assert!(!c.key_names_moved, "the key's names are the same");
         assert_eq!(c.index_counts(), !c.names_moved);
         c.names_moved
     }
@@ -795,14 +795,12 @@ mod tests {
         assert_eq!(of(&h).key_sort_orders, [1]);
         h.sort_orders = orders(&[&[2, 1], &[1], &[1, 2], &[2, 1, 3], &[2, 1], &[2, 1]]);
         h.sort_orders[4].ascending = false;
-        let sorted = |c: &Contract| [Some(1), Some(6), Some(2), None].map(|id| c.in_key_order(id, None));
+        let named = |c: &Contract| [Some(1), Some(6), Some(2), None].map(|id| c.names_key_order(id));
         let c = of(&h);
         assert_eq!((&c.key_sort_orders[..], c.written_sort_order()), (&[1, 6][..], Some(6)));
-        assert_eq!(sorted(&c), [true, true, false, false]);
-        // The same orders, but 0.7.0 sorts by the column that has the name now, so a footer has to tell.
+        assert_eq!(named(&c), [true, true, false, false]);
         let swapped = ColumnHistory { sort_orders: h.sort_orders.clone(), ..history(&SWAPPED) };
         assert_eq!(of(&swapped).key_sort_orders, [1, 6]);
-        assert_eq!(sorted(&of(&swapped)), [false; 4]);
         h.sort_orders.retain(|order| order.id == 2);
         assert_eq!(h.resolve(&contract("", "_ingest_ts")).unwrap().written_sort_order(), Some(2));
         let plain = Contract::of_table(&HashMap::new(), &h).unwrap();

@@ -16,6 +16,7 @@ use datafusion::prelude::{SessionContext, col};
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde_json::{Value, json};
+use timelake_format::Contract;
 use timelake_format::keys::ColumnHistory;
 use timelake_format::metadata::{Metadata, TimelakeMetadata};
 
@@ -24,11 +25,11 @@ use crate::footer::FileColumns;
 use crate::head;
 use crate::table::column_history;
 use crate::testing::{
-    FaultyStore, Op, T0, append_mistagged, append_rewritten, change_fields, change_metadata, faulty_lake,
-    no_maintenance, opts, reopen,
+    FaultyStore, Op, T0, append_mistagged, append_rewritten, append_sorted, change_fields, change_metadata,
+    faulty_lake, no_maintenance, opts, reopen,
 };
 use crate::write::file_partition;
-use crate::{Lake, MaintainOptions, Session, Table, UpgradeOptions, property};
+use crate::{AppendOptions, Lake, MaintainOptions, Session, Table, UpgradeOptions, property};
 
 const DAY: i64 = 86_400_000_000;
 /// Rows of a file, a row group, and a page.
@@ -850,6 +851,81 @@ fn queries_of_day_5(key: &str, other: &str) -> Vec<String> {
         format!("SELECT {key}, round(integral(time, low), 6) AS low {from} GROUP BY {key} ORDER BY {key}"),
         format!("SELECT {columns} FROM ({newest} FROM iot.r) WHERE n = 1 ORDER BY {key}"),
     ]
+}
+
+/// A day's file as 0.7.0 wrote it before a name moved: in the order of the key, which its footer doesn't say.
+async fn append_as_before(table: &Table, day: i64, names: [&str; 6]) -> Table {
+    let rows = timelake_format::rows::stable_sort(&readings(day, 0.0, names), &[names[1].into(), "time".into()]);
+    let contract = Contract { key_ids: None, ..table.contract().clone() };
+    append_sorted(table, Some(i32::try_from(T0 / DAY + day).unwrap()), rows.unwrap(), &contract).await
+}
+
+/// In a table whose key's names have moved, only `maintain` rewrites the files whose footers don't say what they are sorted
+/// by, and only once. The first append after the upgrade, with the compaction that it brings, costs what it costs in any
+/// other table, and so do the next ones.
+#[tokio::test]
+async fn only_maintain_rewrites_the_files_of_older_versions() {
+    let mut tables = vec![("an ordinary table", table(None).await.1, "device", "slot", 0)];
+    for (what, change, why, key, other) in MOVED_KEYS {
+        tables.push((what, moved(change, why, key, other).await.0, key, other, 12));
+    }
+    // Without the first schema, nobody knows which names the key had.
+    let (_, store, first) = table(None).await;
+    change_fields(&first, |f| f.push(json!({"id": 9, "name": "more", "required": false, "type": "int"}))).await;
+    change_metadata(&reopen(&store).table("iot.r").await.unwrap(), |metadata| {
+        metadata["schemas"].as_array_mut().unwrap().remove(0);
+    })
+    .await;
+    tables.push(("the first schema is gone", store, "device", "slot", 12));
+
+    for (what, store, key, other, older) in tables {
+        let names = ["time", key, other, "low", "high", "small"];
+        let open = async || reopen(&store).table("iot.r").await.unwrap();
+        let (mut table, _) = open().await.maintain(MaintainOptions::default()).await.unwrap();
+        assert_eq!(table.contract().key_names_moved, older > 0, "{what}");
+        for day in 10..22 {
+            table = append_as_before(&table, day, names).await;
+        }
+        for day in 30..33 {
+            crate::flush().await;
+            let table = open().await;
+            let before = store.read().len();
+            let (_, result) = table.append(&[readings(day, 0.0, names)], AppendOptions::default()).await.unwrap();
+            let report = result.maintenance.expect("an append maintains the table").unwrap();
+            assert_eq!((report.files_rewritten, report.more_to_compact), (0, false), "{what}, day {day}");
+            let read: Vec<_> = store.read().split_off(before).into_iter().filter(|p| p.contains("/data/")).collect();
+            assert!(read.is_empty(), "{what}, day {day}: {read:?}");
+        }
+        for expected in [older, 0] {
+            let (_, report) = open().await.maintain(MaintainOptions::default()).await.unwrap();
+            assert_eq!(report.files_rewritten, expected, "{what}");
+        }
+    }
+}
+
+/// The compaction that an append brings goes by sizes, and takes a file for a sorted one if the manifest says so. When it
+/// merges one, the footer decides.
+#[tokio::test]
+async fn an_append_merges_a_file_that_only_claims_to_be_sorted() {
+    let day = i32::try_from(T0 / DAY + 5).unwrap();
+    for (what, change, why, key, other) in MOVED_KEYS {
+        let (store, table) = moved(change, why, key, other).await;
+        let (table, _) = table.maintain(MaintainOptions::default()).await.unwrap();
+        let (first, second, claims) = sorted_by_another(key, other);
+        let mut table = append_mistagged(&table, Some(day), claims, other).await;
+        let mut merged = 0;
+        for _ in 0..8 {
+            let rows = [first.clone(), second.clone()];
+            let (next, result) = table.append(&rows, AppendOptions::default()).await.unwrap();
+            merged += result.maintenance.expect("an append maintains the table").unwrap().files_rewritten;
+            table = next;
+        }
+        assert!(merged > 0, "{what}");
+        crate::flush().await;
+        let session = Session::new(reopen(&store));
+        let found = rows(session.context(), &queries_of_day_5(key, other)[0]).await;
+        assert_eq!(found.num_rows(), first.num_rows(), "{what}: each reading once");
+    }
 }
 
 /// Timelake 0.7.0 goes by the names. Once the key's name is another column's, it sorts by that one, doesn't see that a

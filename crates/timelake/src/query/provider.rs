@@ -34,8 +34,9 @@ use datafusion::physical_plan::sorts::sort::SortExec;
 use datafusion::physical_plan::union::UnionExec;
 use futures::{StreamExt, TryStreamExt};
 use parquet::arrow::RowNumber;
-use timelake_format::ReadDedupStrategy;
+use parquet::file::metadata::ParquetMetaData;
 use timelake_format::rows::ASCENDING;
+use timelake_format::{Contract, ReadDedupStrategy};
 
 use super::dedup::{DedupExec, Keep, RANK, Split, SplitBy, order_of_groups, overlapping_groups, series_values};
 use super::in_list::{InList, SplitInLists, access_plan, long_in_lists};
@@ -262,11 +263,18 @@ impl<'a> Scan<'a> {
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
         let Scan { table, projection, .. } = *self;
         let considered = files.len();
-        let (files, groups, key_filters) = self.select_files(files).await?;
+        let (mut files, groups, key_filters) = self.select_files(files)?;
         // Keys never repeat across groups (different partitions or key ranges), so one scan serves all.
-        let merged: Vec<LiveEntry> = groups.into_iter().flatten().collect();
+        let mut merged: Vec<LiveEntry> = groups.into_iter().flatten().collect();
         self.counters.add_files(considered, files.len() + merged.len());
         self.read_footers(files.iter().chain(&merged)).await?;
+        if deduplicates(table, self.state) && !table.contract().sort_columns().is_empty() {
+            // A file can hold copies of its own rows, as those of other engines may.
+            let (once, copies): (Vec<_>, Vec<_>) =
+                files.into_iter().partition(|f| self.says(f, Contract::in_key_order_once));
+            files = once;
+            merged.extend(copies);
+        }
         let series_order = series_order.and_then(|order| order.for_files(files.iter().chain(&merged)));
         let reads = match series_order {
             Some(order) => Reads::in_series_order(self, files, merged, order)?,
@@ -293,12 +301,16 @@ impl<'a> Scan<'a> {
         Ok(self.opened.read_footers(self.table, files, prefetch).await?)
     }
 
-    /// Whether the rows of `file`, whose footer was read, are in the order of the key.
+    /// Whether the rows of `file` are in the order of the key. If its footer wasn't read, they aren't.
     fn in_key_order(&self, file: &LiveEntry) -> bool {
-        let (contract, storage) = (self.table.contract(), self.table.lake().storage());
-        let path = contract.key_names_moved.then(|| storage.path(file.data_file.file_path()).ok()).flatten();
-        let footer = path.and_then(|path| self.opened.footer(&path));
-        contract.in_key_order(file.data_file.sort_order_id(), footer.as_deref())
+        self.says(file, Contract::in_key_order)
+    }
+
+    /// Whether `order` is true of `file` by its manifest entry and its footer.
+    fn says(&self, file: &LiveEntry, order: fn(&Contract, Option<i32>, &ParquetMetaData) -> bool) -> bool {
+        let (table, file) = (self.table, &file.data_file);
+        let footer = table.lake().storage().path(file.file_path()).ok().and_then(|path| self.opened.footer(&path));
+        footer.is_some_and(|footer| order(table.contract(), file.sort_order_id(), &footer))
     }
 
     /// The scans of `reads`; `in_series_order` for a signal aggregate. `key_filters` are the
@@ -380,12 +392,13 @@ impl<'a> Scan<'a> {
 
     /// The files a scan reads: those that can match `filters` and share no key with another file, and
     /// the groups of files that may share keys (dedup on), read together and deduplicated; and the
-    /// filters on key columns only, which can apply before dedup.
+    /// filters on key columns only, which can apply before dedup. Whether a file has copies of its own rows is for its
+    /// footer to say, which isn't read yet.
     ///
     /// Rows are deduplicated before the filters apply, so files that may share keys are only pruned
     /// by filters on the key columns: an older copy of a row must not outlive a newer one that a
     /// filter on another column would have pruned.
-    async fn select_files(&self, files: &[LiveEntry]) -> DfResult<Selection> {
+    fn select_files(&self, files: &[LiveEntry]) -> DfResult<Selection> {
         let Scan { table, state, filters, .. } = *self;
         let keys = table.contract().sort_columns();
         if !deduplicates(table, state) || keys.is_empty() {
@@ -396,22 +409,12 @@ impl<'a> Scan<'a> {
             filters.iter().filter(|e| e.column_refs().iter().all(|c| keys.contains(&c.name))).cloned().collect();
         let keep = self.prune(files, &on_keys)?;
         let files = kept(files, &keep);
-        if table.contract().key_names_moved {
-            // Only the footers tell which of the files are in the order of the key.
-            self.read_footers(files.iter()).await?;
-        }
         let schema = table.schema();
         let key_indices = keys.iter().map(|k| schema.index_of(k)).collect::<Result<Vec<_>, _>>()?;
-        let mut overlapping = overlapping_groups(&schema, &key_indices, &files);
+        let overlapping = overlapping_groups(&schema, &key_indices, &files);
         let mut grouped = vec![false; files.len()];
         for &i in overlapping.iter().flatten() {
             grouped[i] = true;
-        }
-        // A file another engine wrote may be unsorted and repeat keys within itself.
-        let unsorted: Vec<usize> = (0..files.len()).filter(|&i| !grouped[i] && !self.in_key_order(&files[i])).collect();
-        for &i in &unsorted {
-            grouped[i] = true;
-            overlapping.push(vec![i]);
         }
         let keep = self.prune(&files, filters)?;
         let mut groups = vec![];

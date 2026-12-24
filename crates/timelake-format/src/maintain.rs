@@ -142,7 +142,7 @@ async fn compact<H: Host>(
     // Also in a table whose columns never changed, another writer may have left a file that doesn't
     // match. The merge finds it, and the group stays; the rest of it is planned with the footers.
     // They also tell the order of files if a name of a key column has moved.
-    let mut read_footers = !table.columns()?.never_changed() || table.contract.key_names_moved;
+    let mut read_footers = !table.columns()?.never_changed() || (table.contract.key_names_moved && !opts.tiered);
     loop {
         let (plan, unmatched) = plan_compaction(host, &mut table, opts, read_footers).await?;
         (report.more_to_compact, report.files_unmatched) = (plan.more_to_compact, unmatched);
@@ -243,7 +243,7 @@ async fn plan_compaction<H: Host>(
     let table = &*table;
     let files = table.files.as_deref().unwrap_or_default();
     let (contract, time_id, columns) = (&table.contract, time_field_id(table), table.columns()?);
-    let mut planned: Vec<PlanFile<'_>> = files.iter().map(|e| plan_file(contract, e, time_id)).collect();
+    let mut planned: Vec<PlanFile<'_>> = files.iter().map(|e| plan_file(e, contract, opts, time_id)).collect();
     let now_micros = host.now_ms().saturating_mul(1000);
     let mut checked = HashSet::new();
     loop {
@@ -255,8 +255,7 @@ async fn plan_compaction<H: Host>(
             for (&i, footer) in part.iter().zip(futures_util::future::try_join_all(read).await?) {
                 let found = columns.for_rewrite(&footer)?;
                 let footer = found.as_ref().map(|(metadata, _)| metadata.metadata().as_ref());
-                let sorted = contract.in_key_order(files[i].file.sort_order_id, footer);
-                let file = PlanFile { matches: found.is_some(), sorted, ..planned[i] };
+                let file = planned[i].with_footer(contract, opts, files[i].file.sort_order_id, footer);
                 changed |= file != planned[i];
                 planned[i] = file;
             }
@@ -277,7 +276,7 @@ async fn input_footer<H: Host>(host: &H, table: &TableState, e: &Entry) -> Write
 }
 
 /// A live file as compaction planning sees it; `time_id` is the time column's field id.
-fn plan_file<'a>(contract: &Contract, e: &'a Entry, time_id: Option<i32>) -> PlanFile<'a> {
+fn plan_file<'a>(e: &'a Entry, contract: &Contract, opts: &MaintainOptions, time_id: Option<i32>) -> PlanFile<'a> {
     // Every timestamp bound is a long in Iceberg's encoding, whatever its unit.
     let newest_time =
         time_id.and_then(|id| match bounds::decode(&crate::IcebergType::Timestamptz, e.file.upper_bounds.get(&id)?) {
@@ -289,7 +288,7 @@ fn plan_file<'a>(contract: &Contract, e: &'a Entry, time_id: Option<i32>) -> Pla
         partition: time_partition(&e.file),
         size: e.file.file_size,
         sequence_number: e.sequence_number,
-        sorted: contract.in_key_order(e.file.sort_order_id, None),
+        sorted: opts.takes_for_sorted(contract, e.file.sort_order_id),
         newest_time,
         matches: true,
     }
@@ -322,7 +321,7 @@ async fn rewrite<H: Host>(
             unmatched.push(e.file.path.clone());
             continue;
         };
-        let sorted = order.is_empty() || c.in_key_order(e.file.sort_order_id, Some(metadata.metadata()));
+        let sorted = order.is_empty() || c.in_key_order(e.file.sort_order_id, metadata.metadata());
         inputs.push(Input::new(e.file.path.clone(), e.file.file_size, metadata, columns, sorted));
     }
     if !unmatched.is_empty() {

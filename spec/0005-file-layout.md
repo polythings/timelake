@@ -59,13 +59,22 @@ A data file says in two places what its rows are sorted by:
   columns as a JSON list, such as `[2,1]`. Every Timelake writer after 0.7.0 adds it to a file that it sorted (appends,
   compaction, and the WebAssembly writer), and leaves it out if the table's metadata doesn't tell the field ids. It takes
   about 30 bytes. The footer's own `sorting_columns` are written as well, for other readers.
+- **Beside it, `timelake.one-row-per-key`** is `true` if the table had `timelake.dedup` on when the file was written, so
+  that no two of its rows have the same series and time, and else `false`.
 
-**What a reader does.** It goes by the sort order in the manifest, without looking at the footer, unless a name of a key
-column has also been another column's. Timelake 0.7.0 and older sort by whatever column has the name, and still name the
-key's order in the manifest and in `sorting_columns`. So in such a table, a file also needs the entry in its footer, with
-exactly the key's field ids. A file without the entry, or with other ids, counts as unsorted: queries sort it and
-remove copies within it, and `maintain` rewrites it once, after which it has the entry. Nothing is lost if another
-program drops the entry; the file is only read more slowly until then.
+**What a reader does.** A file is in the order of the key if its manifest entry names an order by the key and its footer
+has `created_by` beginning with `timelake `, which every version has written. Copies of a reading are then in the order of
+their insertion times. An Iceberg sort order doesn't say that: it has the series and the time only, and another engine
+that sorts by it, as Iceberg's Spark writer does since 1.11, can write the newer copy first. The footer is one that a
+query reads anyway.
+
+If a name of a key column has also been another column's, that isn't enough. Timelake 0.7.0 and older sort by whatever
+column has the name, and still name the key's order in the manifest and in `sorting_columns`. So in such a table, a file
+also needs the entry `timelake.sorted-by`, with exactly the key's field ids.
+
+Any other file counts as unsorted: queries sort it and remove copies within it, and so does a merge
+([spec 19](0019-compaction.md)). A sorted file with `timelake.one-row-per-key` `false` isn't sorted again, but queries
+remove the copies in it (#360). Nothing is lost if another program drops the entries; the file is only read more slowly.
 
 ### Vortex (Q8, measured 2026-10-11)
 
@@ -99,4 +108,5 @@ D16.
 - 2026-10-19: dictionary-encoded floats (`float-encoding`); moved from SPEC.md into spec 6 and spec 20, then into this
   spec when the specs were regrouped one per feature.
 - 2026-10-20: a compression level the codec doesn't have is an error, at creation and `alter` too
-- 2026-12-24: files record the field ids of the columns that they are sorted by (`timelake.sorted-by`, #305).
+- 2026-12-24: files record the field ids of the columns that they are sorted by (`timelake.sorted-by`, #305), and whether
+  they have one row per key (`timelake.one-row-per-key`, #360).

@@ -8,6 +8,7 @@ use std::fmt;
 use std::hash::BuildHasher;
 use std::time::Duration;
 
+use parquet::file::metadata::ParquetMetaData;
 use serde::{Serialize, Serializer};
 
 use crate::{Contract, duration_micros};
@@ -147,6 +148,19 @@ impl MaintainOptions {
     }
 }
 
+impl MaintainOptions {
+    /// Whether planning takes a file that names `sort_order` for one in the order of the key before it has read the
+    /// footer, and also after that in tiered mode.
+    ///
+    /// If a name of a key column has moved, only the footer tells. An append doesn't ask: files of Timelake 0.7.0 say
+    /// nothing, so the next one would rewrite the whole table, and those after it read every footer. `timelake maintain`
+    /// rewrites such files once. When any file is merged, its footer decides whether it's sorted first.
+    #[must_use]
+    pub fn takes_for_sorted(&self, contract: &Contract, sort_order: Option<i32>) -> bool {
+        contract.names_key_order(sort_order) && (self.tiered || !contract.key_names_moved)
+    }
+}
+
 /// What a maintenance run did. Serialized with its `duration` as `seconds`, for Python and
 /// JavaScript.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -237,13 +251,33 @@ pub struct PlanFile<'a> {
     pub size: u64,
     /// Its data sequence number: the order its rows were committed in.
     pub sequence_number: i64,
-    /// Whether its rows are in the order of the key ([`Contract::in_key_order`]).
+    /// Whether its rows are in the order of the key, each key once if the table deduplicates
+    /// ([`Contract::in_key_order`]), or are taken for it ([`MaintainOptions::takes_for_sorted`]).
     pub sorted: bool,
     /// The upper bound of its time column (µs since the epoch), if recorded.
     pub newest_time: Option<i64>,
     /// Whether its columns match the table's ([`crate::columns::TableColumns::for_rewrite`]). A
     /// file for which they don't stays, and nothing is merged across it.
     pub matches: bool,
+}
+
+impl PlanFile<'_> {
+    /// The file once its `footer` was read: `None` if its columns don't match the table's.
+    #[must_use]
+    pub fn with_footer(
+        self,
+        contract: &Contract,
+        opts: &MaintainOptions,
+        sort_order: Option<i32>,
+        footer: Option<&ParquetMetaData>,
+    ) -> Self {
+        let sorted = |footer| {
+            let once = contract.in_key_order_once(sort_order, footer);
+            once || (!contract.dedup && contract.in_key_order(sort_order, footer))
+        };
+        let sorted = if opts.tiered { self.sorted } else { footer.is_some_and(sorted) };
+        Self { matches: footer.is_some(), sorted, ..self }
+    }
 }
 
 /// Files to merge into new ones: a run of one partition's files next to each other in commit

@@ -66,7 +66,9 @@ can't tell, and if the settings of the key named other columns until `alter` set
 instead (#291).
 
 **Files that aren't sorted by the key:** a scan takes a file as sorted if the order it names is by the key, not if it is
-the table's default one, which another program can change (#305). Any other file is sorted before it is merged, always
+the table's default one, which another program can change (#305), and if its footer says that Timelake wrote it: a sort
+order doesn't say which copy of a reading comes first ([spec 5](0005-file-layout.md)). A scan has these footers before it
+decides which files to merge. Any other file is sorted before it is merged, always
 with `merge`, and can hold a reading more than once. The last copy in the file counts, as in compaction: the sort goes by
 the row's number in the file after the key, the insertion time, and the commit (#315). `keys-first` lists older copies by
 file and row, so it leaves out exactly these, also if a file that says it is sorted holds a reading twice.

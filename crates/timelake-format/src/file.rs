@@ -66,8 +66,11 @@ pub const WASM_DATA_PAGE_ROWS: usize = 8 * 1024;
 /// What data files record as their writer (`created_by`): the engine and the WASM writer write
 /// the same bytes.
 pub fn created_by() -> String {
-    format!("timelake {}", env!("CARGO_PKG_VERSION"))
+    format!("{CREATED_BY}{}", env!("CARGO_PKG_VERSION"))
 }
+
+/// What [`created_by`] begins with, in every version of Timelake.
+const CREATED_BY: &str = "timelake ";
 
 /// Parquet settings for a table's data files: ZSTD, page statistics and page index (for row-group
 /// and page pruning), delta encoding for the time column, dictionary encoding for everything else
@@ -110,7 +113,8 @@ pub fn writer_properties(
         b = b.set_sorting_columns(Some(sorting_columns(schema, &keys)?));
         let ids = contract.sort_ids();
         if !ids.is_empty() {
-            b = b.set_key_value_metadata(Some(vec![KeyValue::new(SORTED_BY.into(), json!(ids).to_string())]));
+            let entries = [(SORTED_BY, json!(ids).to_string()), (ONE_ROW_PER_KEY, contract.dedup.to_string())];
+            b = b.set_key_value_metadata(Some(entries.map(|(key, value)| KeyValue::new(key.into(), value)).into()));
         }
     }
     Ok(b.build())
@@ -135,10 +139,27 @@ fn sorting_columns(schema: &SchemaRef, keys: &[String]) -> Result<Vec<SortingCol
 /// records them too, by top-level instead of leaf column, and also for a file that it merged from files in another order.
 const SORTED_BY: &str = "timelake.sorted-by";
 
+/// The entry beside [`SORTED_BY`] that says whether no two rows of the file have the same key: `true` if the table had
+/// `timelake.dedup` on when the file was written, else `false`. Another program can switch that off and on again.
+const ONE_ROW_PER_KEY: &str = "timelake.one-row-per-key";
+
+fn entry<'a>(footer: &'a ParquetMetaData, key: &str) -> Option<&'a str> {
+    footer.file_metadata().key_value_metadata()?.iter().find(|entry| entry.key == key)?.value.as_deref()
+}
+
 /// The field ids of the columns that the rows of the file with `footer` are sorted by, if Timelake recorded them.
 pub(crate) fn sorted_by_ids(footer: &ParquetMetaData) -> Option<Vec<i32>> {
-    let entry = footer.file_metadata().key_value_metadata()?.iter().find(|entry| entry.key == SORTED_BY)?;
-    serde_json::from_str(entry.value.as_deref()?).ok()
+    serde_json::from_str(entry(footer, SORTED_BY)?).ok()
+}
+
+/// Whether the file with `footer` says that two of its rows can have the same key. Timelake 0.7.0 and older say nothing.
+pub(crate) fn may_have_copies(footer: &ParquetMetaData) -> bool {
+    entry(footer, SORTED_BY).is_some() && entry(footer, ONE_ROW_PER_KEY) != Some("true")
+}
+
+/// Whether Timelake wrote the file with `footer`. Every version has said so.
+pub(crate) fn written_by_timelake(footer: &ParquetMetaData) -> bool {
+    footer.file_metadata().created_by().is_some_and(|by| by.starts_with(CREATED_BY))
 }
 
 /// Bytes written and not yet taken by the caller.
@@ -417,6 +438,7 @@ mod tests {
     use arrow_array::{Int32Array, StringArray, StructArray, TimestampMicrosecondArray};
     use arrow_schema::{Field, Schema, TimeUnit};
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    use parquet::file::properties::WriterPropertiesBuilder;
 
     use super::*;
 
@@ -511,30 +533,77 @@ mod tests {
         assert_eq!(stats.iceberg.nan_counts, BTreeMap::from([(1, 2), (5, 1)]));
     }
 
+    /// The footer of a file that a table with `contract` gets, written with `change`d properties.
+    fn footer(
+        schema: &SchemaRef,
+        contract: &Contract,
+        change: impl FnOnce(WriterPropertiesBuilder) -> WriterPropertiesBuilder,
+    ) -> Arc<ParquetMetaData> {
+        let props = change(writer_properties(schema, contract, DATA_PAGE_ROWS).unwrap().into_builder()).build();
+        let mut writer = FileWriter::new(schema.clone(), props).unwrap();
+        let rows = schema.fields().iter().map(|f| arrow_array::new_null_array(f.data_type(), 1)).collect();
+        writer.write(&RecordBatch::try_new(schema.clone(), rows).unwrap()).unwrap();
+        let file = bytes::Bytes::from(writer.finish().unwrap().0);
+        ParquetRecordBatchReaderBuilder::try_new(file).unwrap().metadata().clone()
+    }
+
+    /// A table with a struct before the key columns, whose ids are 4 and 6, and the sort order 1 by them.
+    fn keyed() -> (SchemaRef, Contract) {
+        let state = DataType::Struct(vec![field("a", DataType::Int32, 2), field("b", DataType::Int32, 3)].into());
+        let time = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
+        let fields = vec![field("state", state, 1), field("device", DataType::Int32, 4), field("time", time, 6)];
+        let properties = [("timelake.time-column", "time"), ("timelake.series-key", "device")];
+        let names = Contract::from_properties(&properties.map(|(k, v)| (k.to_string(), v.to_string())).into()).unwrap();
+        let key_ids = Some(r#"{"series-key":[4],"time-column":6}"#.parse().unwrap());
+        (Arc::new(Schema::new(fields)), Contract { key_ids, key_sort_orders: vec![1], ..names })
+    }
+
     /// Parquet counts leaf columns, so the fields of a struct before the key columns move them. The field ids stay.
     #[test]
     fn a_file_says_what_its_rows_are_sorted_by() {
-        let state = DataType::Struct(vec![field("a", DataType::Int32, 2), field("b", DataType::Int32, 3)].into());
-        let time = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
-        let schema: SchemaRef = Arc::new(Schema::new(vec![
-            field("state", state, 1),
-            field("device", DataType::Int32, 4),
-            field("time", time, 6),
-        ]));
-        let properties = [("timelake.time-column", "time"), ("timelake.series-key", "device")];
-        let names = Contract::from_properties(&properties.map(|(k, v)| (k.to_string(), v.to_string())).into()).unwrap();
-        let ids = r#"{"series-key":[4],"time-column":6}"#.parse().unwrap();
-        for (key_ids, recorded) in [(Some(ids), Some(vec![4, 6])), (None, None)] {
-            let contract = Contract { key_ids, ..names.clone() };
-            let props = writer_properties(&schema, &contract, DATA_PAGE_ROWS).unwrap();
-            let mut writer = FileWriter::new(schema.clone(), props).unwrap();
-            let rows = schema.fields().iter().map(|f| arrow_array::new_null_array(f.data_type(), 1)).collect();
-            writer.write(&RecordBatch::try_new(schema.clone(), rows).unwrap()).unwrap();
-            let file =
-                ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(writer.finish().unwrap().0)).unwrap();
-            assert_eq!(sorted_by_ids(file.metadata()), recorded);
-            let sorting = file.metadata().row_group(0).sorting_columns().unwrap();
+        let (schema, contract) = keyed();
+        for (contract, recorded) in
+            [(contract.clone(), Some(vec![4, 6])), (Contract { key_ids: None, ..contract.clone() }, None)]
+        {
+            let footer = footer(&schema, &contract, |b| b);
+            assert_eq!(sorted_by_ids(&footer), recorded);
+            let sorting = footer.row_group(0).sorting_columns().unwrap();
             assert_eq!(sorting.iter().map(|c| c.column_idx).collect::<Vec<_>>(), [2, 3]);
+        }
+    }
+
+    /// Which files count as sorted by the key, and as free of copies: by the sort order that the manifest names, by who
+    /// wrote the file, and by what its footer says.
+    #[test]
+    fn a_footer_tells_whether_the_order_of_the_key_holds() {
+        let (schema, contract) = keyed();
+        let moved = Contract { key_names_moved: true, ..contract.clone() };
+        let without_dedup = Contract { dedup: false, ..contract.clone() };
+        // 0.7.0 says nothing about the key.
+        let old = Contract { key_ids: None, ..contract.clone() };
+        let other =
+            Contract { key_ids: Some(r#"{"series-key":[3],"time-column":6}"#.parse().unwrap()), ..moved.clone() };
+        let ours = footer(&schema, &contract, |b| b);
+        let with_copies = footer(&schema, &without_dedup, |b| b);
+        let by_old = footer(&schema, &old, |b| b.set_created_by("timelake 0.7.0".into()));
+        // Another program that copies the entries of a file that it read.
+        let by_spark = footer(&schema, &contract, |b| b.set_created_by("parquet-mr version 1.16.0".into()));
+        let unsigned = footer(&schema, &contract, |b| b.set_created_by(String::new()));
+        for (what, contract, footer, sorted, once) in [
+            ("ours", &contract, &ours, true, true),
+            ("ours, names moved", &moved, &ours, true, true),
+            ("ours, by another column", &other, &ours, false, false),
+            ("written without dedup", &contract, &with_copies, true, false),
+            ("0.7.0's", &contract, &by_old, true, true),
+            ("0.7.0's, names moved", &moved, &by_old, false, false),
+            ("Spark's", &contract, &by_spark, false, false),
+            ("nobody's", &contract, &unsigned, false, false),
+        ] {
+            assert_eq!(contract.in_key_order(Some(1), footer), sorted, "{what}");
+            assert_eq!(contract.in_key_order_once(Some(1), footer), once, "{what}");
+            for order in [None, Some(2)] {
+                assert!(!contract.in_key_order(order, footer) && !contract.in_key_order_once(order, footer), "{what}");
+            }
         }
     }
 

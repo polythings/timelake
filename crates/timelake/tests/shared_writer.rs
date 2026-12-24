@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use arrow::array::{
     Array, ArrayRef, AsArray, Float64Array, Int32Array, RecordBatch, StringArray, TimestampMicrosecondArray,
 };
-use arrow::datatypes::{DataType, Field, Float64Type, Int64Type, Schema};
+use arrow::datatypes::{DataType, Field, Float64Type, Int64Type, Schema, TimestampMicrosecondType};
 use bytes::Bytes;
 use common::{
     Change, DAY, T0, batch, change_fields, change_metadata, files_under, no_maintenance, opts, rows, scalar_i64,
@@ -2906,6 +2906,32 @@ async fn compaction_sorts_a_file_that_only_claims_to_be_sorted() {
         let minutes = [0, 1, 2].map(|m| T0 + m * 60_000_000);
         let key = [1, 2].into_iter().flat_map(|device| minutes.map(|time| vec![Some(device), Some(time)]));
         assert_eq!(stored_in_order(&table, &[2, 1]).await, key.collect::<Vec<_>>(), "{what}");
+    }
+}
+
+/// The sort order of a table is the series and the time. Another engine's file that names it can have the newer copy of a
+/// reading before the older one, and a merge that believes it keeps the older one.
+#[tokio::test(flavor = "multi_thread")]
+async fn compaction_keeps_the_newer_copy_of_another_engines_file() {
+    let newer_first = |rows: &RecordBatch| {
+        let i = rows.schema().index_of("_ingest_ts").unwrap();
+        let (a, mut newer) = (rows.schema().index_of("a").unwrap(), rows.columns().to_vec());
+        let at = rows.column(i).as_primitive::<TimestampMicrosecondType>();
+        newer[i] = Arc::new(at.unary::<_, TimestampMicrosecondType>(|at| at + 3_600_000_000).with_timezone("UTC"));
+        newer[a] = Arc::new(Int32Array::from_value(7, rows.num_rows()));
+        let newer = RecordBatch::try_new(rows.schema(), newer).unwrap();
+        let order: Vec<_> = (0..rows.num_rows()).flat_map(|row| [(1, row), (0, row)]).collect();
+        arrow::compute::interleave_record_batch(&[rows, &newer], &order).unwrap()
+    };
+    for engine in [true, false] {
+        let (dir, lake) = temp_lake();
+        numbers_table(&lake).await;
+        add_file(&dir, newer_first).await;
+        let (table, report) = compacted(&dir, engine, &MaintainOptions::default()).await;
+        assert_eq!((report.files_rewritten, report.files_written), (3, 1), "engine: {engine}");
+        let rows = [1, 2].into_iter().flat_map(|device| [(device, 0, 7), (device, 1, 7), (device, 2, -20 - device)]);
+        let rows = rows.map(|(device, minute, a)| vec![Some(device), Some(T0 + minute * 60_000_000), Some(a)]);
+        assert_eq!(stored_in_order(&table, &[2, 1, 3]).await, rows.collect::<Vec<_>>(), "engine: {engine}");
     }
 }
 

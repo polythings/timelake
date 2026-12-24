@@ -204,8 +204,18 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   named the table's default sort order. Another program can make that a different one, such as the time alone, and write
   files in it. Queries and compaction then merged files that weren't in order, which left duplicates in answers and in
   the files that compaction wrote. 0.7.0 and older do the same. A file now counts as sorted only if the order it names
-  is by the key. Any other file is sorted when it is read, until `timelake maintain` has rewritten it, which also removes
-  the duplicates that an older version left. Files that Timelake writes name the key's order, not the table's default.
+  is by the key, and if Timelake wrote it. Any other file is sorted when it is read, until `timelake maintain` has
+  rewritten it, which also removes the duplicates that an older version left. Files that Timelake writes name the key's
+  order, not the table's default.
+- **An older copy of a reading instead of the newer one, from files of another engine.** An Iceberg sort order has the
+  series and the time, not the insertion time, so an engine that sorts by it can write the newer copy first. Iceberg's
+  Spark writer has named the table's sort order since 1.11. Queries returned both copies, or the older one, and
+  compaction could remove the newer one for good. Such files are now sorted before they are merged. One that lies alone
+  in its partition stays as it is, and queries remove its copies each time
+  ([#305](https://github.com/polythings/timelake/issues/305)).
+- Data files say in their Parquet footers whether they have one row per key (`timelake.one-row-per-key`). If another
+  program switched `timelake.dedup` off and on again, queries remove the copies in the files that were written in between.
+  This doesn't cover files that 0.7.0 and older wrote ([#360](https://github.com/polythings/timelake/issues/360)).
 - With `timelake.read_dedup_strategy = 'keys-first'`, queries left out readings that a data file holds more than once,
   every copy of them. Files that Timelake wrote don't, but those of another engine can. The strategy now tells copies
   apart by their row in the file, and files that aren't sorted by the key are read with `merge`.
