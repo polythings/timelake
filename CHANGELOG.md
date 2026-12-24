@@ -122,6 +122,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Fixed
 
+- On the local disk, the head of an older version could replace that of a newer one if a process committed twice in a
+  short time. No answer was wrong, but each load of the table read the manifests until the next commit. On object stores,
+  that could happen if more than five writers wrote their heads at the same time.
 - In a checkout, `uv sync` builds the Python package again when only `Cargo.lock`, a `Cargo.toml`, or the version of Rust
   changed. Until now, a benchmark or a test could go on with the build from before an update of dependencies.
 - Python: a query whose rows don't have the types of its result is a `RuntimeError` that names the column. pyarrow would
@@ -245,7 +248,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   says what to do. 0.7.0 and older also go by name when they write. If a name of any
   column has gone to another column, their last-value index can lack series or have values in the wrong column, so
   queries find the newest rows in the data files. If it was the name of a key column, their data files can be sorted by
-  the wrong column and hold copies of readings, so queries also sort each file and remove the copies. Both take longer.
+  the wrong column and hold copies of readings, so queries also sort each file and remove the copies. Both take longer,
+  the second until `timelake maintain` has rewritten the files, each of them once.
   Both also happen after `timelake alter` has set `series-key` or `time-column` back that another program had changed
   ([#342](https://github.com/polythings/timelake/issues/342)).
   The same goes for a table whose metadata has lost an old schema, whatever changed in it, since the names in it can't
@@ -304,9 +308,32 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - `column IN (…)` with more than 20 values lost rows if a data file had its columns in another order than the table, as
   files of another engine can, and files from before a column in front of this one was dropped: row groups and pages were
   skipped by the bounds of the column at that position (#304).
+- **Duplicates after another program changed a table's sort order**
+  ([#305](https://github.com/polythings/timelake/issues/305)). Timelake took a data file as sorted by the key if the file
+  named the table's default sort order. Another program can make that a different one, such as the time alone, and write
+  files in it. Queries and compaction then merged files that weren't in order, which left duplicates in answers and in
+  the files that compaction wrote. 0.7.0 and older do the same. A file now counts as sorted only if the order it names
+  is by the key, and if Timelake wrote it by these columns, as its footer says. That also covers a file that 0.7.0 wrote
+  while another program had `timelake.series-key` set to another column, and set it back since. Any other file is sorted
+  when it is read, until `timelake maintain` has rewritten it, which also removes the duplicates that an older version
+  left. For a table whose default sort order was changed, those are all files of 0.7.0 and older; appends don't rewrite
+  them. Files that Timelake writes name the key's order, not the table's default.
+- **An older copy of a reading instead of the newer one, from files of another engine.** An Iceberg sort order has the
+  series and the time, not the insertion time, so an engine that sorts by it can write the newer copy first. Iceberg's
+  Spark writer has named the table's sort order since 1.11. Queries returned both copies, or the older one, and
+  compaction could remove the newer one for good. Such files are now sorted before they are merged. One that lies alone
+  in its partition stays as it is, and queries remove its copies each time
+  ([#305](https://github.com/polythings/timelake/issues/305)).
+- Data files say in their Parquet footers whether they have one row per key (`timelake.one-row-per-key`). If another
+  program switched `timelake.dedup` off and on again, queries remove the copies in the files that were written in between.
+  This doesn't cover files that 0.7.0 and older wrote ([#360](https://github.com/polythings/timelake/issues/360)).
 - With `timelake.read_dedup_strategy = 'keys-first'`, queries left out readings that a data file holds more than once,
-  every copy of them. Files that Timelake wrote don't, but those of another engine can. Files that aren't sorted by the
-  key are now read with `merge`.
+  every copy of them. Files that Timelake wrote don't, but those of another engine can. The strategy now tells copies
+  apart by their row in the file, and files that aren't sorted by the key are read with `merge`.
+- Of a reading that a data file of another program holds more than once, a query returned any copy, while compaction kept
+  the last one. Queries now return the last one too ([#315](https://github.com/polythings/timelake/issues/315)).
+- The sort order in the Parquet footers that Timelake writes named the wrong columns if a struct, list, or map column came
+  before a key column. New files name the right ones. No version of Timelake read them.
 - **Data loss with a writer that fell behind** ([#256](https://github.com/polythings/timelake/issues/256)). A writer that
   held a table's version while others committed and expiry deleted the metadata of the version after it created that
   version again, reported success, and went on beside the table: rows it reported as written were not in it, and its
@@ -341,6 +368,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
     head can make queries fail because of missing files, or readers that don't list the files read the old table, until
     the new table's next commit (#397). And the snapshot expiry of a process with 0.7.0 that has the old table open can
     delete all metadata files of the new one: stop such processes before you create the table again.
+- Readers over plain HTTPS and in browsers could take an outdated head for the newest version if the versions after it had
+  expired, and only writers for JavaScript runtimes that hadn't read the table's files had committed since. Such a writer
+  now deletes the head then.
 - A metadata file above the newest version that can't be read is an error that names it.
 - `create_table` could say "already exists" of the table that it had just created, if the store client sent the write
   twice. It reads the file back now. If a table is there without its version hint, as after a create that crashed, it

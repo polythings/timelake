@@ -272,7 +272,7 @@ async fn compact(table: &Table, opts: &MaintainOptions, report: &mut MaintainRep
         rows_writable(&base)?;
         // Also in a table whose columns never changed, another writer may have left a file that doesn't
         // match. The merge finds it, and the group stays; the rest of it is planned with the footers.
-        read_footers |= !base.columns().never_changed();
+        read_footers |= needs_footers(&base, opts);
         let mut attempt = Attempt { files: None, partitions: partitions.clone(), report: report.clone() };
         let (merged, matched) = match attempt.run(&base, opts, read_footers).await {
             Ok(result) => result,
@@ -439,8 +439,8 @@ async fn rewrite_partition(table: &Table, files: &[LiveEntry], mut writer: Parti
         .iter()
         .zip(opened.into_iter().flatten())
         .map(|(e, opened)| {
-            let sort = (!table.is_sorted(&e.data_file) && !order.is_empty()).then(|| order.clone());
-            read_ahead(table.schema(), opened, sort)
+            let sorted = contract.in_key_order(e.data_file.sort_order_id(), opened.metadata());
+            read_ahead(table.schema(), opened, (!sorted && !order.is_empty()).then(|| order.clone()))
         })
         .collect();
     let keys: Vec<&str> = order.iter().map(String::as_str).collect();
@@ -492,27 +492,40 @@ pub(crate) struct Compaction {
     pub files_unmatched: Vec<String>,
 }
 
+/// Whether compaction needs the footers to tell which files can be rewritten, or which are in the order of the key.
+pub(crate) fn needs_footers(table: &Table, opts: &MaintainOptions) -> bool {
+    !table.columns().never_changed() || (table.contract().key_names_moved && !opts.tiered)
+}
+
 /// Which files of which partitions to rewrite. If `read_footers`, only files whose columns match the
 /// table's.
 pub(crate) async fn compaction_plan(table: &Table, opts: &MaintainOptions, read_footers: bool) -> Result<Compaction> {
     let files = table.files().await?;
     let (time_id, columns) = (table.time_field_id(), table.columns());
-    let mut planned: Vec<PlanFile<'_>> = files.iter().map(|e| plan_file(e, time_id)).collect();
-    let sort_order_id = table.sort_order_id();
+    let mut planned: Vec<PlanFile<'_>> = files
+        .iter()
+        .map(|e| PlanFile {
+            sorted: opts.takes_for_sorted(table.contract(), e.data_file.sort_order_id()),
+            ..plan_file(e, time_id)
+        })
+        .collect();
     let now = chrono::Utc::now().timestamp_micros();
     let mut checked = HashSet::new();
     let CompactionPlan { groups, more_to_compact } = loop {
-        let plan = plan(table.contract(), sort_order_id, &planned, opts, now);
-        let mut new = if read_footers { plan.unchecked(&mut checked) } else { vec![] };
+        let plan = plan(table.contract(), &planned, opts, now);
+        let new = if read_footers { plan.unchecked(&mut checked) } else { vec![] };
+        let mut changed = false;
         // The futures are created up front so the returned future stays `Send`.
         let checks: Vec<_> = new.iter().map(|&i| open(table, &columns, &files[i].data_file)).collect();
         let mut checks = futures::stream::iter(checks).buffered(CONCURRENT_METADATA_READS).enumerate();
         while let Some((n, opened)) = checks.next().await {
-            planned[new[n]].matches = opened?.is_some();
+            let (i, opened) = (new[n], opened?);
+            let footer = opened.as_ref().map(|file| file.metadata().as_ref());
+            let file = planned[i].with_footer(table.contract(), opts, files[i].data_file.sort_order_id(), footer);
+            changed |= file != planned[i];
+            planned[i] = file;
         }
-        drop(checks);
-        new.retain(|&i| !planned[i].matches);
-        if new.is_empty() {
+        if !changed {
             break plan;
         }
     };
@@ -536,7 +549,8 @@ async fn open(
     }))
 }
 
-/// A live file as compaction planning sees it; `time_id` is the time column's field id.
+/// A live file as planning sees it, before anything looked at its columns and its order; `time_id` is the time column's
+/// field id.
 fn plan_file(e: &LiveEntry, time_id: Option<i32>) -> PlanFile<'_> {
     let f = &e.data_file;
     let (oldest_time, newest_time) = time_id.map_or((None, None), |id| e.time_bounds(id));
@@ -545,7 +559,7 @@ fn plan_file(e: &LiveEntry, time_id: Option<i32>) -> PlanFile<'_> {
         partition: file_partition(f),
         size: f.file_size_in_bytes(),
         sequence_number: e.sequence_number,
-        sort_order_id: f.sort_order_id(),
+        sorted: true,
         oldest_time,
         newest_time,
         matches: true,
@@ -553,7 +567,7 @@ fn plan_file(e: &LiveEntry, time_id: Option<i32>) -> PlanFile<'_> {
 }
 
 /// Reads a data file in a task of its own, a few batches ahead of the merge, aligned to the table
-/// `schema`. A file not in the table's sort order is read whole and sorted by `sort` first.
+/// `schema`. A file that isn't in the order of the key is read whole and sorted by `sort` first.
 fn read_ahead(
     schema: SchemaRef,
     file: ParquetRecordBatchStreamBuilder<ParquetFile>,
