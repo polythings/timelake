@@ -12,8 +12,11 @@ use crate::decode::Rejected;
 
 /// The table's columns. `encoding` says how `payload` holds the record: `text`, or `base64` for
 /// bytes that aren't UTF-8.
-const SCHEMA: &str = "received_at:timestamptz, pipeline:string, input:string, batch_id:string, record:long, \
+pub(crate) const SCHEMA: &str = "received_at:timestamptz, pipeline:string, input:string, batch_id:string, record:long, \
                       records:long, reason:string, payload:string, encoding:string";
+
+/// The columns a letter may have no value for.
+const NULLS: [&str; 2] = ["batch_id", "record"];
 
 /// Rejected records and where they came from.
 #[derive(Clone, Debug)]
@@ -39,6 +42,15 @@ impl DeadLetters {
         Self { lake, name, pipeline, table: Mutex::default() }
     }
 
+    /// Errs if the table exists and wouldn't keep every record: nobody looks at it before something
+    /// has gone wrong.
+    pub(crate) async fn check(&self) -> timelake::Result<()> {
+        match self.lake.table(&self.name).await {
+            Err(Error::NotFound(_)) => Ok(()),
+            found => fits(&found?),
+        }
+    }
+
     /// Appends `letters` as one commit; the same `id` again writes nothing.
     pub(crate) async fn write(&self, id: &str, letters: &[Letter]) -> timelake::Result<()> {
         let known = self.table.lock().unwrap_or_else(PoisonError::into_inner).clone();
@@ -54,10 +66,15 @@ impl DeadLetters {
     }
 
     async fn open(&self) -> timelake::Result<Table> {
-        match self.lake.table(&self.name).await {
-            Err(Error::NotFound(_)) => {}
-            found => return found,
-        }
+        let table = match self.lake.table(&self.name).await {
+            Err(Error::NotFound(_)) => self.create().await?,
+            found => found?,
+        };
+        fits(&table)?;
+        Ok(table)
+    }
+
+    async fn create(&self) -> timelake::Result<Table> {
         let options = TableOptions {
             time_column: Some("received_at".into()),
             series_key: vec!["pipeline".into(), "input".into()],
@@ -102,5 +119,30 @@ impl DeadLetters {
             ("encoding", Arc::new(StringArray::from(encodings)) as _, true),
         ])?;
         Ok(timelake::align_batch(&batch, &schema)?)
+    }
+}
+
+/// Errs if `table` wouldn't keep every record with its reason.
+fn fits(table: &Table) -> timelake::Result<()> {
+    let refuse = |why: String| Err(Error::Invalid(format!("outputs.dead_letter.table: {} {why}", table.name())));
+    if table.contract().dedup {
+        return refuse(
+            "has dedup on, so it would keep one of the records rejected together; name another table".into(),
+        );
+    }
+    let (needed, schema) = (timelake::parse_schema(SCHEMA)?, table.schema());
+    for column in needed.fields() {
+        if !schema.field_with_name(column.name()).is_ok_and(|f| f.data_type() == column.data_type()) {
+            return refuse(format!("has no column {:?} of type {}", column.name(), column.data_type()));
+        }
+    }
+    if let Some(name) = NULLS.iter().find(|name| schema.field_with_name(name).is_ok_and(|f| !f.is_nullable())) {
+        return refuse(format!("needs a value for its column {name:?}, which not every dead letter has"));
+    }
+    match schema.fields().iter().find(|f| !f.is_nullable() && needed.field_with_name(f.name()).is_err()) {
+        Some(extra) => {
+            refuse(format!("needs a value for its column {:?}, which dead letters don't have", extra.name()))
+        }
+        None => Ok(()),
     }
 }

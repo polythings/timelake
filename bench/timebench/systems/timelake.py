@@ -127,7 +127,20 @@ class Timelake(System):
             options = {**store_options(place, S3Endpoint.object_store_options), **config.timelake_options}
             lake = timelake.Lake(state["root"], storage_options=options, settings=dict(config.timelake_settings))
             return lambda sql: arrow_result(lake.sql(sql, namespace=state["namespace"]))
-        return duckdb_iceberg_runner(place, state["tables"])  # plain DuckDB over the Iceberg tables Timelake wrote
+        return duckdb_iceberg_runner(place, cls.metadata_files(place, state))  # plain DuckDB over the Iceberg tables
+
+    @classmethod
+    def metadata_files(cls, place: Place, state: dict[str, Any]) -> dict[str, str]:
+        """Each table's current metadata file, which DuckDB opens like the ones the Iceberg systems' catalogs name.
+
+        Given a table's directory instead, DuckDB looks up the current version on every query, in three requests one
+        after another for each table, which those systems' tables don't pay.
+        """
+        import timelake
+
+        lake = timelake.Lake(state["root"], storage_options=store_options(place, S3Endpoint.object_store_options))
+        versions = {t: lake.table(f"{state['namespace']}.{t}").version for t in state["tables"]}
+        return {t: f"{state['tables'][t]}/metadata/v{v}.metadata.json" for t, v in versions.items()}
 
     @override
     @classmethod

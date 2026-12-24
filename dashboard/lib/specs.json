@@ -5,8 +5,8 @@
     "title": "Iceberg tables",
     "area": "Tables and storage",
     "status": "done",
-    "updated": "2026-10-13",
-    "versions": ["0.1.0"],
+    "updated": "2026-12-23",
+    "versions": ["0.1.0", "unreleased"],
     "summary": "Every Timelake table is a plain Apache Iceberg table of Parquet files, so DuckDB, Spark, Trino, Snowflake and Athena read it with no Timelake software. Timelake adds its time-series conventions only through Iceberg's extension points (table properties, snapshot summaries, sidecar files), which other engines ignore.",
     "related": [2, 3, 4, 21],
     "issues": [104, 134],
@@ -464,7 +464,7 @@
     "versions": ["unreleased"],
     "summary": "A library-first pipeline for ingestion with in-stream rules (thresholds, flatlines, heartbeats, anomalies), deployable embedded, on Lambda, as a container or at the edge, writing alarms to an events table and real-time sinks.",
     "related": [2, 11, 14, 37, 42],
-    "issues": [48, 54, 109, 110, 256],
+    "issues": [48, 54, 109, 110, 256, 270],
     "milestones": ["fresh-data", "technical-preview"]
   },
   {
