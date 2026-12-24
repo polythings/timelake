@@ -437,8 +437,8 @@ fn mebibytes(bytes: u64) -> u32 {
 }
 
 /// Rewrites each group of files of a partition, uploads queued in `uploads`. Groups are rewritten
-/// at once while they take no more [`Memory`] together than one merge may. Every rewrite runs to its end, so one that fails doesn't drop the others halfway with
-/// their uploads open.
+/// at once while they take no more [`Memory`] together than one merge may. Every rewrite runs to its
+/// end, so one that fails doesn't drop the others halfway with their uploads open.
 async fn rewrite_groups(
     table: &Table,
     groups: &[(Option<i32>, Vec<LiveEntry>)],
