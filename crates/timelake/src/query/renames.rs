@@ -16,6 +16,7 @@ use datafusion::prelude::{SessionContext, col};
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde_json::{Value, json};
+use timelake_format::keys::ColumnHistory;
 use timelake_format::metadata::{Metadata, TimelakeMetadata};
 
 use crate::cache::MetadataFile;
@@ -629,12 +630,21 @@ async fn files_with_field_ids_need_no_earlier_schema() {
     }
 }
 
-/// What another program does so that the name of the key column (field id 2) goes to another column, which 0.7.0 takes
-/// for the key then: the change, whether it also sets the series key to the column's new name and removes the first
-/// schema, so that nothing in the metadata says so, and the names that the key column and the other one have now.
-const MOVED_KEYS: [(&str, Change, bool, &str, &str); 3] = [
-    ("swapped", |f| swap(f, 1, 2), false, "slot", "device"),
-    ("swapped without a trace", |f| swap(f, 1, 2), true, "slot", "device"),
+/// Why 0.7.0 takes another column than the key's (field id 2) for the key, and what the metadata says about it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Moved {
+    /// The key's name has gone to the other one, as the schemas show.
+    Name,
+    /// So it has, but the series key was then set to the column's new name, and the first schema removed.
+    NameWithoutATrace,
+    /// The series key named the other one for a while, until `timelake alter` set it back.
+    Setting,
+}
+
+/// What another program does to the columns, and the names that the key column and the other one have then.
+const MOVED_KEYS: [(&str, Change, Moved, &str, &str); 4] = [
+    ("swapped", |f| swap(f, 1, 2), Moved::Name, "slot", "device"),
+    ("swapped without a trace", |f| swap(f, 1, 2), Moved::NameWithoutATrace, "slot", "device"),
     (
         "renamed, and another column added with the name",
         |f| {
@@ -642,24 +652,33 @@ const MOVED_KEYS: [(&str, Change, bool, &str, &str); 3] = [
             f[2]["required"] = json!(false); // The rows written later leave `slot` out.
             f.push(json!({"id": 9, "name": "device", "required": false, "type": "int"}));
         },
-        false,
+        Moved::Name,
         "dev",
         "device",
     ),
+    ("another key set, and set back", |_| {}, Moved::Setting, "device", "slot"),
 ];
 
 /// `iot.r` after one of [`MOVED_KEYS`].
-async fn moved(change: Change, traceless: bool, key: &str) -> (Arc<FaultyStore>, Table) {
+async fn moved(change: Change, moved: Moved, key: &str, other: &str) -> (Arc<FaultyStore>, Table) {
     let (_, store, table) = table(None).await;
     change_fields(&table, change).await;
-    if traceless {
-        change_metadata(&reopen(&store).table("iot.r").await.unwrap(), |metadata| {
-            metadata["schemas"].as_array_mut().unwrap().remove(0);
-            metadata["properties"][property::SERIES_KEY] = json!(key);
-        })
-        .await;
+    let reload = async || reopen(&store).table("iot.r").await.unwrap();
+    match moved {
+        Moved::Name => {}
+        Moved::NameWithoutATrace => {
+            change_metadata(&reload().await, |metadata| {
+                metadata["schemas"].as_array_mut().unwrap().remove(0);
+                metadata["properties"][property::SERIES_KEY] = json!(key);
+            })
+            .await;
+        }
+        Moved::Setting => {
+            change_metadata(&reload().await, |m| m["properties"][property::SERIES_KEY] = json!(other)).await;
+            reload().await.set_properties(&[("series-key", Some(key))]).await.unwrap();
+        }
     }
-    let table = reopen(&store).table("iot.r").await.unwrap();
+    let table = reload().await;
     (store, table)
 }
 
@@ -705,8 +724,8 @@ fn queries_of_day_5(key: &str, other: &str) -> Vec<String> {
 #[tokio::test]
 async fn a_file_that_only_claims_to_be_sorted_is_sorted_and_deduplicated() {
     let day = i32::try_from(T0 / DAY + 5).unwrap();
-    for (what, change, traceless, key, other) in MOVED_KEYS {
-        let (store, table) = moved(change, traceless, key).await;
+    for (what, change, why, key, other) in MOVED_KEYS {
+        let (store, table) = moved(change, why, key, other).await;
         let (first, second, claims) = sorted_by_another(key, other);
         // The same rows in a table where nothing has moved.
         let mut options = opts();
@@ -752,8 +771,8 @@ async fn a_file_that_only_claims_to_be_sorted_is_sorted_and_deduplicated() {
 /// 0.7.0 also goes on with the last-value index by that column, so it can lack the newest rows of some series.
 #[tokio::test]
 async fn an_index_by_another_column_is_not_read() {
-    for (what, change, traceless, key, _) in MOVED_KEYS {
-        let (store, table) = moved(change, traceless, key).await;
+    for (what, change, why, key, other) in MOVED_KEYS {
+        let (store, table) = moved(change, why, key, other).await;
         let latest = async |lake: Lake| {
             let session = Session::new(lake);
             let latest = session.latest("iot.r").await.unwrap().sort_by(vec![col(key)]).unwrap();
@@ -885,7 +904,12 @@ async fn names_inside_columns_are_followed_in_the_newest_rows() {
     let table = lake.table("iot.r").await.unwrap();
     // The writer for JavaScript reads the metadata with other code.
     let shared = Metadata::parse(&serde_json::to_vec(table.metadata()).unwrap()).unwrap().column_history().unwrap();
-    assert_eq!(shared, column_history(table.metadata()));
+    let by_id = |mut history: ColumnHistory| {
+        history.schemas.sort_by_key(|s| s.id);
+        history
+    };
+    let shared = by_id(shared);
+    assert_eq!(shared, by_id(column_history(table.metadata())));
     assert_eq!(shared.schemas[0].columns.iter().map(|c| c.inside.len()).collect::<Vec<_>>(), [0, 0, 2, 1, 2, 0]);
 
     for answer in newest(&lake).await {

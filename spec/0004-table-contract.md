@@ -80,6 +80,11 @@ The insertion-time column is in no sort order, so without the property only the 
 `required`. So of several columns that have had the name, the first `required` one counts, and if the first schema is
 gone, only a `required` one does: a nullable one may have taken over the name.
 
+If the settings of the series key or the time named other columns before `set_properties` set them back, the property
+also has `"settings-changed":true`, for good. Timelake 0.7.0 and older may have written by those columns meanwhile, so
+queries and compaction go by the order of no data file, and the last-value index isn't read, as after a name has moved
+([spec 21](0021-reader.md)). If another program sets them back, nothing shows it (#342).
+
 The names only confirm the ids: each column must have had the name of its setting in some schema, and a setting that is
 missing, or has more or fewer names, is wrong. If a schema is gone, an earlier name may not show. Then stored ids still
 count, and those of the sort order do unless another column has the name. Otherwise, or if a column was dropped, the key
@@ -133,4 +138,5 @@ supported by the function library.
 - 2026-10-16: `_ingest_ts` (table format 0.3.0)
 - 2026-10-18: internal series ID decided (Q4)
 - 2026-10-19: moved from SPEC.md into spec 6, then into this spec when the specs were regrouped one per feature.
-- 2026-12-24: key columns found by field id after another program renamed them, and stored in the table (#295)
+- 2026-12-24: key columns found by field id after another program renamed them, and stored in the table (#295); a key
+  that was set back is remembered (#342)
