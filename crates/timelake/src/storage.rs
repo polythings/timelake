@@ -609,15 +609,6 @@ impl Storage {
         Ok(ParquetFile { store: self.store.clone(), path: self.path(uri)?, size })
     }
 
-    /// The Parquet file at `uri`, of `size` bytes, to read its footer from.
-    pub(crate) fn parquet_footer(&self, uri: &str, size: u64) -> Result<ParquetFile> {
-        let mut file = self.parquet_file(uri, size)?;
-        if let Some(store) = self.cache.as_ref().and_then(|c| c.past(&file.path, size)) {
-            file.store = Arc::clone(store);
-        }
-        Ok(file)
-    }
-
     /// Reads a whole object.
     pub async fn read(&self, uri: &str) -> Result<Bytes> {
         Ok(self.store.get(&self.path(uri)?).await?.bytes().await?)

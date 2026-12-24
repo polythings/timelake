@@ -3,6 +3,24 @@
 Measurements for the steps of the performance plan ([the milestone "Fast first queries on object storage"](../../spec/milestones/fast-first-queries.md)), newest first. Each step is
 measured from a laptop (M1 Pro) over the internet, against the numbers before it.
 
+## Looking for rollups only when one could answer (2026-12-24)
+
+Before a query, Timelake looked for rollups of each table in it, which takes a listing and reads of their metadata. Only a
+query that groups or aggregates can be answered from one. The industrial benchmark (IIoT tiny, local S3, the job "Request
+and byte counts"), first query of a process, requests and bytes read:
+
+| Query | State | Before | After |
+|---|---|---:|---:|
+| `latest-area` | ingested | 7 / 145,227 | 5 / 101,399 |
+| `recent-machines` | ingested | 5 / 557,205 | 3 / 513,313 |
+| `alarm-window` | ingested | 9 / 1,016,616 | 7 / 972,789 |
+| `latest-area` | maintained | 7 / 137,900 | 5 / 92,222 |
+| `recent-machines` | maintained | 5 / 1,169,822 | 3 / 1,124,080 |
+| `alarm-window` | maintained | 9 / 2,236,082 | 7 / 2,190,404 |
+
+The other queries aggregate, and take the same requests as before. Repeated queries took none before either. Not yet
+measured: the time this saves on S3.
+
 ## Read-ahead: nothing to add (2026-12-23, #84)
 
 Panning through one tag's history in the industrial benchmark (IIoT small, maintained, local S3), one process, requests

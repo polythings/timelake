@@ -20,12 +20,6 @@ use crate::error::Result;
 use crate::lake::Lake;
 use crate::table::LiveEntry;
 
-/// A footer with its page index takes up to about this share of a data file: 1/250 of the industrial benchmark's
-/// compacted files, whose million-row row groups have a hundred pages a column.
-const FOOTER_SHARE: u64 = 128;
-/// The most read from the end of a file before its footer's length is known.
-const MAX_PREFETCH: u64 = 512 << 10;
-
 /// A data file's footer as scans read it.
 #[derive(Clone, Debug)]
 pub(crate) struct DecodedFooter {
@@ -58,8 +52,7 @@ impl DecodedFooter {
 }
 
 /// The footer of the data file `file` as a scan may prune with it, from the lake's cache or the store: first the file's
-/// last `prefetch` bytes, then the rest of a larger footer. Unless given, `prefetch` grows with the file, so that one
-/// request is usually enough.
+/// last `prefetch` bytes ([`PREFETCH`] unless given), then the rest of a larger footer.
 pub(crate) async fn read(lake: &Lake, file: &LiveEntry, prefetch: Option<usize>) -> Result<Arc<ParquetMetaData>> {
     let (uri, size) = (file.data_file.file_path(), file.data_file.file_size_in_bytes());
     let encoded = match lake.caches().metadata.get(uri) {
@@ -151,9 +144,8 @@ fn encode(metadata: &ParquetMetaData) -> Result<Bytes> {
 }
 
 async fn fetch(lake: &Lake, uri: &str, size: u64, prefetch: Option<usize>) -> Result<ParquetMetaData> {
-    let mut reader = lake.storage().parquet_footer(uri, size)?;
-    let expected = (size / FOOTER_SHARE).clamp(PREFETCH, MAX_PREFETCH);
-    let prefetch = prefetch.unwrap_or(usize::try_from(expected).expect("512 KiB fits a usize"));
+    let mut reader = lake.storage().parquet_file(uri, size)?;
+    let prefetch = prefetch.unwrap_or(usize::try_from(PREFETCH).expect("64 KiB fits a usize"));
     let metadata = ParquetMetaDataReader::new()
         .with_page_index_policy(PageIndexPolicy::Optional)
         .with_prefetch_hint(Some(prefetch))

@@ -51,9 +51,6 @@ for a newer table version, which P6 addresses.
 - `timelake_cache = off | memory | disk`: memory by default for object stores and HTTPS, off for local disk.
 - Hits, misses and bytes fetched are counted per lake (`Storage::cache_stats`, `Lake.cache_stats()` in Python, and
   per run in the benchmark output).
-- Footers of files larger than 8 blocks are read past the cache, in one GET of a size that fits the file (1/128 of it,
-  64 to 512 KiB), unless the last block is in memory or a disk cache is on. As blocks, a footer of 100 KB took one or two
-  whole blocks, whose other bytes are the last series' rows.
 - The blocks are the read-ahead: a sorted file has a series' neighbouring times in the same block, so a read isn't
   widened further (#84, measured: no request for the hours before and the machine's other tags).
 - Table metadata (manifest lists, manifests, last-value indexes, footers) is kept parsed in one cache per lake, bounded
@@ -83,5 +80,5 @@ for a newer table version, which P6 addresses.
 - 2026-10-18: concurrent run fetches and 1 MiB requests
 - 2026-10-19: moved from SPEC.md into its own spec.
 - 2026-10-19: was spec 19; specs regrouped one per feature, with milestones on the roadmap.
-- 2026-12-23: footers of large files read past the cache; read-ahead (#84) measured and dropped.
+- 2026-12-23: read-ahead (#84) measured and dropped.
 - 2026-12-23: metadata caches bounded by bytes, one copy of each footer (#43).
