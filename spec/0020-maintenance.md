@@ -137,8 +137,11 @@ process did that deleted those of the new table, and with 0 to 20 commits all of
   - If another process has removed files that retention or a compaction works on, the step is planned again on the newest
     version, and goes on with what is left. A compaction then has done its rewrite for nothing, so a run plans a step at
     most four times. After that it's a conflict, and the next run has fewer files to begin with.
+  - What a lost plan read counts for the limit below, and in the report's `bytes_rewritten`. The next plan only merges
+    what still fits, and if nothing does, the run ends without an error and says that there is more to do.
   - Whether files are missing decides that, not the kind of error: they can also be gone from the store while the step
-    reads them. If all are still in the table, the error is another one and stays.
+    reads them. If all are still in the table, the error is another one and stays. If the list of the files is gone too,
+    a newer version of the table decides it.
 - **Rows of another time than their partition.** 0.7.0 chose a row's partition by the name of the time column. If another
   program had given that name to another column, such as the time of arrival, the partition says nothing about the time
   that the table goes by. So retention drops a file only if its partition is past it, and the upper bound of its time
@@ -154,6 +157,19 @@ process did that deleted those of the new table, and with 0 to 20 commits all of
 - **One plan for both writers:** which files compaction merges, which partitions retention drops, which snapshots
   expire and which metadata files go are decided by `timelake_format::maintain` for the engine and the WASM writer
   alike, and both report the same fields. Only the engine refreshes rollups.
+- **What compaction plans guarantee,** checked on a model of a table (`crates/timelake-format/tests/compaction_model.rs`):
+  500 random histories, the same in each run, of appends of 1 to 39 files, inline and full runs with and without a byte
+  limit, and a second process that plans on an older version. In half of them, other engines write files of any size, some
+  of them unsorted or with columns that don't match. The rows have no insertion time, so only the order of the files says
+  which write is the last. After each step:
+  - A read gets the last write of each key.
+  - No two files with the same sequence number have a key in common: nothing would tell which is newer.
+  - A plan that merges nothing doesn't say that there is more to merge.
+
+  Then full runs alone come to an end. They leave no two small files next to each other, except where the later one is of a
+  commit that has other files too and so can't be merged with older ones. The model plans as the writers do and does the
+  merges itself. It doesn't cover the writers, their commits, more than one partition, or a key that one commit of another
+  engine has twice, for which Iceberg defines no order.
 
 ## Open questions and issues
 
