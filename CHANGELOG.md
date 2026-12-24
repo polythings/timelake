@@ -300,7 +300,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   This doesn't cover files that 0.7.0 and older wrote ([#360](https://github.com/polythings/timelake/issues/360)).
 - Compaction never got to some files of a commit with more than 24 files in one partition: it took the first 24, and if
   those were sorted and large, it left all of them alone. An unsorted file, or several small ones, after them stayed for
-  good. It now takes those that are worth it.
+  good. It now takes those that are worth it. A single unsorted file also stayed if its commit had another file that can't
+  be merged, since its columns don't match the table's.
 - Compaction read each file that isn't in the order of the key whole, up to 24 at once, and sorted it in one piece. The
   first `maintain` after a key column was renamed meets files like that. Now it reads the key columns first and streams a
   file that is in order after all. Any other is sorted in runs that are kept compressed. The new setting
