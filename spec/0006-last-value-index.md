@@ -6,7 +6,7 @@ status: in-progress
 updated: 2026-12-24
 versions: [0.1.0, 0.5.0, unreleased]
 related: [4, 7, 12, 19, 21]
-issues: [19, 57, 119, 120, 288, 290, 366]
+issues: [19, 57, 119, 120, 288, 290, 361, 366]
 ---
 
 # 6. Last-value index
@@ -35,6 +35,11 @@ hundreds of thousands of series; making its cost per commit independent of the s
   on without it after a snapshot that lacks it, and PyIceberg and Timelake 0.7.0 can count on from 0. So if it isn't a
   number above 0, both writers add up the row counts of the manifest list, which a commit reads anyway. If that has files
   without a row count, the table counts as having rows, and the new snapshot has no total (#366).
+- **Built by `timelake upgrade`** for a table that has none: the newest row of every series, from a scan, sorted as the
+  merge needs it. Of a row written twice it has the later write, also if `read-dedup` or `dedup` is off (#308). An
+  index is only right for the rows it was made from. If others commit first, the upgrade adds the
+  newest rows of the files appended since, or, after anything but appends and compactions, scans the table again. It
+  goes on only on top of a version with the same rows (#308).
 - **Size.** The index has one row per series that has rows in the table. When retention drops partitions, the series
   whose newest row was in them leave the index in the same commit, so with a retention the index is bounded by the
   series seen within it, however many come and go. Without one it grows with every series ever seen, as the table does.
@@ -78,6 +83,7 @@ hundreds of thousands of series; making its cost per commit independent of the s
 - [#120](https://github.com/polythings/timelake/issues/120) Last-value index for mostly idle series
 - [#288](https://github.com/polythings/timelake/issues/288) Last-value index: fit fields added inside a struct column by another engine
 - [#290](https://github.com/polythings/timelake/issues/290) Last-value index: rebuild it in tables that lost series to retention
+- [#361](https://github.com/polythings/timelake/issues/361) An index that timelake upgrade built isn't sorted, so latest gives a series twice after an append
 
 ## History
 
@@ -89,5 +95,6 @@ hundreds of thousands of series; making its cost per commit independent of the s
 - 2026-12-24: not read once the key was set back (#342)
 - 2026-12-23: retention takes out exactly the series whose rows it drops (#281, #19); before, also those whose newest
   row was past the retention in a partition that stayed.
+- 2026-12-24: an upgrade's index has the rows that others append while it is built (#308), and is sorted (#361)
 - 2026-12-24: not begun in a table whose newest snapshot has no `total-records`, or a wrong 0 (#366); before, the index
   had only the rows from then on.
