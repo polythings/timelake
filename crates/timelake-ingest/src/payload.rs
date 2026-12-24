@@ -3,6 +3,7 @@
 use bytes::Bytes;
 use timelake::arrow::array::RecordBatch;
 
+use crate::config::EpochUnit;
 use crate::memory::{compact, compacted};
 
 /// Records as they arrived.
@@ -13,6 +14,14 @@ pub enum Payload {
     Json(Bytes),
     /// JSON objects, one per line.
     Ndjson(Bytes),
+    /// `InfluxDB` line protocol. The measurement goes to the column `measurement`, if there is one,
+    /// and the time to `time`; tags and fields go to the columns of their names.
+    LineProtocol {
+        /// The lines.
+        lines: Bytes,
+        /// The unit of their times.
+        unit: EpochUnit,
+    },
     /// An Arrow IPC stream.
     ArrowIpc(Bytes),
     /// Arrow batches.
@@ -25,7 +34,7 @@ impl Payload {
     /// take what the copy does.
     pub fn size(&self) -> usize {
         match self {
-            Self::Json(b) | Self::Ndjson(b) | Self::ArrowIpc(b) => b.len(),
+            Self::Json(b) | Self::Ndjson(b) | Self::ArrowIpc(b) | Self::LineProtocol { lines: b, .. } => b.len(),
             Self::Arrow(batches) => compacted(batches),
         }
     }

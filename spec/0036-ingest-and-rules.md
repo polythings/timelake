@@ -6,7 +6,7 @@ status: in-progress
 updated: 2026-12-24
 versions: [unreleased]
 related: [2, 11, 14, 37, 42]
-issues: [48, 54, 109, 110, 270]
+issues: [48, 109, 110, 270]
 ---
 
 # 36. Ingestion and rules
@@ -105,6 +105,10 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
   counted once it is there, since nothing says how large the result of a query will be. The query is the operator's own.
   If it makes rows by a number in the record, as `unnest(range(0, n))` does, whoever sends the records decides how many;
   the docs say so.
+- **HTTP** (`http.rs`, feature `http`): a request costs its token check first, then room in the pipeline, its body,
+  decompression, and decoding, each only if the one before passed (#54). It is answered after the commit, or with 503
+  before the client's own timeout; an `Idempotency-Key` makes the retry safe. It listens on localhost unless told
+  otherwise, and beyond that needs a token or `allow_anonymous`.
 - **The place for the hot tier** ([spec 14](0014-hot-tier.md)) is between the buffer and the commit: a write-ahead log
   there would acknowledge batches earlier.
 
@@ -147,7 +151,6 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
 ## Open questions and issues
 
 - [#48](https://github.com/polythings/timelake/issues/48) Batch ids are forgotten when their snapshot expires
-- [#54](https://github.com/polythings/timelake/issues/54) Ingest: backpressure and limits; what remains belongs to the HTTP input
 - [#270](https://github.com/polythings/timelake/issues/270) Question: which defaults and settings `timelake-ingest` should have
 - [#109](https://github.com/polythings/timelake/issues/109) Question: rule engine scope, a rules DSL or YAML presets with a SQL escape hatch
 - [#110](https://github.com/polythings/timelake/issues/110) Question: rule state on Lambda, and the sweep cadence for heartbeat rules
@@ -163,3 +166,4 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
 - 2026-12-23: ids belong to an input, bodies are checked before they are read, the search for bad records ends, and a
   pipeline whose table changed goes on or stops (second review of #266)
 - 2026-12-24: at which points a batch is counted against the memory limits (review of #348)
+- 2026-12-24: the HTTP input, with InfluxDB line protocol; #54 done

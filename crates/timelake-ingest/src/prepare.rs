@@ -197,7 +197,7 @@ impl Preparer {
 
     async fn read(&self, source: &Source, payload: &Payload, received_at: i64) -> Result<Prepared, Whole> {
         let mut budget = Budget::new(self.max_batch_bytes);
-        let Decoded { rows, records, mut rejected } = source.decoder.decode(payload, &mut budget)?;
+        let Decoded { rows, records, mut rejected } = source.decoder.decode(payload, received_at, &mut budget)?;
         let count = records.len() + rejected.iter().map(|r| r.records).sum::<usize>();
         if count == 0 {
             return Ok(Prepared::default());

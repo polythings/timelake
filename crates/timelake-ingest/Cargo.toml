@@ -12,14 +12,21 @@ categories = ["database"]
 # Not on crates.io yet (spec 36).
 publish = false
 
+[features]
+default = ["http"]
+# The HTTP input.
+http = ["dep:axum", "dep:flate2", "dep:subtle", "dep:zstd"]
+
 [dependencies]
 timelake.workspace = true
 # Stamping the insertion time, as the engine does on append.
 timelake-format = { workspace = true, features = ["write"] }
 async-trait.workspace = true
+axum = { workspace = true, optional = true }
 base64.workspace = true
 bytes.workspace = true
 chrono.workspace = true
+flate2 = { workspace = true, optional = true }
 flatbuffers.workspace = true
 futures.workspace = true
 lz4_flex.workspace = true
@@ -27,14 +34,18 @@ rand.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 serde_path_to_error.workspace = true
+subtle = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true
 yaml_serde.workspace = true
+zstd = { workspace = true, optional = true }
 
 [dev-dependencies]
 peak_alloc.workspace = true
+# The version object_store uses.
+reqwest = { version = "0.12", default-features = false }
 tempfile.workspace = true
 
 [lints]

@@ -15,15 +15,15 @@ use crate::config::{Config, TableConfig};
 use crate::dead_letter::DeadLetters;
 use crate::destination::{Destination, LakeTable};
 use crate::error::{Error, PushError, Result, WaitError, panic_message};
-use crate::gauge::Gauge;
+use crate::gauge::{Gauge, Share};
 use crate::payload::Batch;
 use crate::prepare::{Accepted, Steps};
-use crate::receipt::{InFlight, Receipt};
+use crate::receipt::{InFlight, Key, Receipt};
 use crate::stats::{Counters, Stats, add};
 use crate::worker::{Message, Worker};
 
 /// The longest batch id, in bytes: the table's history keeps one per commit.
-const MAX_ID: usize = 256;
+pub(crate) const MAX_ID: usize = 256;
 
 /// A running pipeline. Cheap to clone; clones feed the same one.
 ///
@@ -209,27 +209,34 @@ impl Pipeline {
     }
 
     fn accept(&self, input: usize, batch: Batch) -> Result<Receipt, PushError> {
-        let Batch { payload, id } = batch;
-        if let Some(bytes) = id.as_ref().map(String::len).filter(|n| !(1..=MAX_ID).contains(n)) {
-            return Err(PushError::BadId { bytes });
-        }
-        let key = id.clone().map(|id| (input, id));
+        let key = key(input, batch.id.as_deref())?;
         if let Some(receipt) = key.as_ref().and_then(|key| self.shared.in_flight.receipt(key)) {
             return Ok(receipt);
         }
+        // Before any work on the batch: refusing has to stay cheap when there is too much of it.
+        let share = self.admit(batch.payload.size())?;
+        self.enqueue(input, batch, share)
+    }
+
+    /// Room for one more batch of `bytes`.
+    fn admit(&self, bytes: usize) -> Result<Share, PushError> {
         // Not that it is full, which asks the sender to try again.
         if self.queue().is_none() {
             return Err(PushError::Closed);
         }
-        // Before any work on the batch: refusing has to stay cheap when there is too much of it. That
-        // includes copying it.
-        let share = self.shared.gauge.admit(payload.size()).inspect_err(|refused| {
-            add(&self.shared.counters.refused, 1);
-            if matches!(refused, PushError::Full { .. }) {
-                self.shared.wanted.notify_one();
-            }
-        })?;
-        let (receipt, reply) = match self.shared.in_flight.enter(key) {
+        self.shared.gauge.admit(bytes).inspect_err(|why| self.refused(why))
+    }
+
+    fn refused(&self, why: &PushError) {
+        add(&self.shared.counters.refused, 1);
+        if matches!(why, PushError::Full { .. }) {
+            self.shared.wanted.notify_one();
+        }
+    }
+
+    fn enqueue(&self, input: usize, batch: Batch, share: Share) -> Result<Receipt, PushError> {
+        let Batch { payload, id } = batch;
+        let (receipt, reply) = match self.shared.in_flight.enter(key(input, id.as_deref())?) {
             Ok(entered) => entered,
             Err(first) => return Ok(first),
         };
@@ -248,6 +255,14 @@ impl Pipeline {
     }
 }
 
+/// The name of the batch `id` of an input in the whole pipeline.
+fn key(input: usize, id: Option<&str>) -> Result<Option<Key>, PushError> {
+    match id {
+        Some(id) if !(1..=MAX_ID).contains(&id.len()) => Err(PushError::BadId { bytes: id.len() }),
+        id => Ok(id.map(|id| (input, id.into()))),
+    }
+}
+
 /// One of a pipeline's inputs.
 #[derive(Clone, Debug)]
 pub struct Input {
@@ -263,6 +278,17 @@ impl Input {
         self.pipeline.accept(self.index, batch.into())
     }
 
+    /// Takes room for a batch of `bytes` that is still to be read, so that a full pipeline refuses it
+    /// first. [`Reservation::grow_to`] takes more if it turns out larger.
+    pub fn reserve(&self, bytes: usize) -> Result<Reservation, PushError> {
+        Ok(Reservation { share: self.pipeline.admit(bytes)?, input: self.clone() })
+    }
+
+    /// The receipt of this input's batch `id`, if it is in the pipeline now.
+    pub fn in_flight(&self, id: &str) -> Option<Receipt> {
+        self.pipeline.shared.in_flight.receipt(&(self.index, id.into()))
+    }
+
     /// Like [`Input::push`], but waits while the pipeline is full: for sources that can be read
     /// more slowly.
     pub async fn push_when_ready(&self, batch: impl Into<Batch>) -> Result<Receipt, PushError> {
@@ -276,6 +302,30 @@ impl Input {
                 done => return done,
             }
         }
+    }
+}
+
+/// Room for one batch in a pipeline, given back when dropped.
+#[derive(Debug)]
+pub struct Reservation {
+    input: Input,
+    share: Share,
+}
+
+impl Reservation {
+    /// Makes sure there is room for `bytes` in all.
+    pub fn grow_to(&mut self, bytes: usize) -> Result<(), PushError> {
+        let Self { input, share } = self;
+        share.grow_to(bytes).inspect_err(|why| input.pipeline.refused(why))
+    }
+
+    /// Hands the batch to the pipeline, as [`Input::push`] does.
+    pub fn push(mut self, batch: impl Into<Batch>) -> Result<Receipt, PushError> {
+        let batch = batch.into();
+        // What it takes now, which may be less than while it was read.
+        self.grow_to(batch.payload.size())?;
+        self.share.resize(batch.payload.size());
+        self.input.pipeline.enqueue(self.input.index, batch, self.share)
     }
 }
 

@@ -59,7 +59,7 @@ impl Receipt {
 }
 
 /// A batch's name in the pipeline: the input it came to, and the id its sender gave it.
-type Key = (usize, String);
+pub(crate) type Key = (usize, String);
 
 /// Batches with an id that are in the pipeline: one sent again meanwhile shares the first one's
 /// outcome instead of being decoded and buffered twice.

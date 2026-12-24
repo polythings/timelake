@@ -74,6 +74,23 @@ impl Share {
         self.bytes
     }
 
+    /// Counts `bytes` from now on if there is room for them, or says why not: for a batch that is
+    /// still arriving.
+    pub(crate) fn grow_to(&mut self, bytes: usize) -> Result<(), PushError> {
+        let limit = self.gauge.limits.max_batch_bytes();
+        if bytes > limit {
+            return Err(PushError::TooLarge { bytes, limit });
+        }
+        let mut held = self.gauge.lock();
+        let more = bytes.saturating_sub(self.bytes);
+        if held.bytes.saturating_add(more) > self.gauge.limits.max_held_bytes {
+            return Err(PushError::Full { held_bytes: held.bytes, held_batches: held.batches });
+        }
+        held.bytes += more;
+        self.bytes += more;
+        Ok(())
+    }
+
     /// Counts `bytes` from now on: what a batch takes once it is decoded instead of its size as
     /// received. The batch is already in, so this may go over the limit, which keeps later ones out.
     pub(crate) fn resize(&mut self, bytes: usize) {

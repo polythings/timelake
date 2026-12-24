@@ -50,6 +50,8 @@ mod destination;
 mod error;
 mod gauge;
 mod halves;
+#[cfg(feature = "http")]
+mod http;
 mod memory;
 mod payload;
 mod pipeline;
@@ -63,7 +65,9 @@ mod worker;
 
 pub use config::Config;
 pub use error::{Error, PushError, Result, WaitError};
+#[cfg(feature = "http")]
+pub use http::HttpServer;
 pub use payload::{Batch, Payload};
-pub use pipeline::{Input, Pipeline};
+pub use pipeline::{Input, Pipeline, Reservation};
 pub use receipt::{Committed, Receipt, Rejection};
 pub use stats::Stats;

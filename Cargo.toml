@@ -51,7 +51,11 @@ thiserror = "2"
 chrono = "0.4"
 rand = "0.10"
 tempfile = "3"
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
 base64 = "0.22"
+flate2 = "1"
+subtle = "2"
+zstd = "0.14"
 tracing = "0.1"
 # serde_yaml, maintained by the YAML organization.
 yaml_serde = "0.10"

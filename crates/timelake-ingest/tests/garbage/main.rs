@@ -5,6 +5,7 @@
 mod costly;
 
 use std::collections::HashMap;
+use std::io::Write as _;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -22,6 +23,7 @@ use timelake::arrow::datatypes::{DataType, Int64Type};
 use timelake::arrow::ipc::CompressionType;
 use timelake::arrow::ipc::writer::{IpcWriteOptions, StreamWriter};
 use timelake::{Lake, TableOptions};
+use timelake_ingest::config::EpochUnit;
 use timelake_ingest::{Config, Payload, Pipeline};
 
 /// Counts this process's memory, so this file has one test.
@@ -78,6 +80,25 @@ fn lines(rng: &mut StdRng) -> Vec<u8> {
     out
 }
 
+fn influx(rng: &mut StdRng) -> Vec<u8> {
+    let values = ["1.5", "-0", "1e999", "3i", "\"x\"", "\"a\\\"b\nc\"", "t", "NaN", "9007199254740993i", ""];
+    let names = ["time", "device", "value", "no\\ pe", "a\\=b", ""];
+    let mut out = vec![];
+    for _ in 0..rng.random_range(1..50) {
+        out.extend_from_slice(b"m\\,1");
+        for _ in 0..rng.random_range(0..3) {
+            let tag = ["a", "b\\ c", "\"", ""].choose(rng).unwrap();
+            write!(out, ",{}={tag}", names.choose(rng).unwrap()).unwrap();
+        }
+        out.extend_from_slice(b" value=1");
+        for _ in 0..rng.random_range(0..3) {
+            write!(out, ",{}={}", names.choose(rng).unwrap(), values.choose(rng).unwrap()).unwrap();
+        }
+        writeln!(out, "{}", [" 1767225600000000000", "", " soon", " 5"].choose(rng).unwrap()).unwrap();
+    }
+    out
+}
+
 /// Damages `body` in one of the ways a body can be: cut off, random bytes, false lengths, a part
 /// that is missing or given twice.
 fn damage(rng: &mut StdRng, body: &mut Vec<u8>) {
@@ -106,10 +127,11 @@ fn damage(rng: &mut StdRng, body: &mut Vec<u8>) {
 }
 
 fn body(rng: &mut StdRng) -> Payload {
-    let kind = rng.random_range(0..10);
+    let kind = rng.random_range(0..12);
     let mut bytes = match kind {
         0..6 => stream(rng),
         6..9 => lines(rng),
+        9..11 => influx(rng),
         _ => (0..rng.random_range(1..500)).map(|_| rng.random()).collect(),
     };
     for _ in 0..rng.random_range(0..4) {
@@ -119,6 +141,7 @@ fn body(rng: &mut StdRng) -> Payload {
     }
     match (kind, rng.random_range(0..10)) {
         (0..6, 0..9) => Payload::ArrowIpc(bytes.into()),
+        (9..11, 0..9) => Payload::LineProtocol { lines: bytes.into(), unit: EpochUnit::Nanos },
         (_, 0..5) => Payload::Ndjson(bytes.into()),
         (_, 5..8) => {
             let records = String::from_utf8_lossy(&bytes).trim().replace('\n', ",");
@@ -126,6 +149,10 @@ fn body(rng: &mut StdRng) -> Payload {
         }
         _ => Payload::Json(bytes.into()),
     }
+}
+
+fn line_protocol(lines: String) -> Payload {
+    Payload::LineProtocol { lines: lines.into(), unit: EpochUnit::Nanos }
 }
 
 /// Bodies that are small and claim, or make, a lot.
@@ -153,6 +180,10 @@ fn bombs() -> Vec<Payload> {
         Payload::Json(format!("[{}1]", "1,".repeat(MIB)).into()),
         Payload::Json(format!("{{{}\"\":1}}", "\"\":1,".repeat(MIB / 2)).into()),
         Payload::Json("[".repeat(MIB).into()),
+        line_protocol("m a=1\n".repeat(MIB / 2)),
+        line_protocol(format!("m{} value=1", ",a=b".repeat(MIB / 2))),
+        line_protocol(format!("m value=1{}", ",a=1".repeat(MIB / 2))),
+        line_protocol(format!("m,a={} value=1", "\\ ".repeat(MIB / 2))),
         Payload::Json(format!("{{\"device\": {}}}", "[".repeat(MIB)).into()),
     ]
 }
@@ -166,7 +197,8 @@ async fn garbage_is_answered_within_the_memory_limit() {
     let numbers: Vec<_> = (0..60).map(|c| format!("c{c}:double")).collect();
     let columns = format!("time:timestamptz, device:string, value:double, {}", numbers.join(", "));
     let schema = timelake::parse_schema(&columns).unwrap();
-    let options = TableOptions { time_column: Some("time".into()), ..TableOptions::default() };
+    let properties = HashMap::from([("timelake.auto-maintain".into(), "false".into())]);
+    let options = TableOptions { time_column: Some("time".into()), properties, ..TableOptions::default() };
     lake.create_table("iot.r", &schema, options).await.unwrap();
     let yaml = format!(
         "name: p\nwarehouse: {warehouse}\noutputs: {{table: {{name: iot.r}}}}\n\
@@ -185,6 +217,11 @@ async fn garbage_is_answered_within_the_memory_limit() {
         (costly::many_dictionaries(), "too many dictionaries"),
     ];
     let input = pipeline.input("push").unwrap();
+    // Compaction of either table takes memory of its own, which grows with the files, not a body.
+    input.push(Payload::Json("1".into())).unwrap();
+    pipeline.flush().await.unwrap();
+    let dead_letters = lake.table("iot.r_dead_letter").await.unwrap();
+    dead_letters.set_properties(&[("auto-maintain", Some("false"))]).await.unwrap();
     let (mut rows, mut rejected) = (0, 0);
     let before = MEMORY.current_usage();
     MEMORY.reset_peak_usage();
@@ -213,7 +250,7 @@ async fn garbage_is_answered_within_the_memory_limit() {
     pipeline.close(Duration::from_secs(60)).await.unwrap();
     let stats = pipeline.stats();
     assert_eq!(stats.panics, 0, "a body made the pipeline panic: see its message above");
-    assert_eq!((stats.batches, stats.held_batches), (u64::try_from(bodies.len() + costly.len()).unwrap(), 0));
+    assert_eq!((stats.batches, stats.held_batches), (u64::try_from(1 + bodies.len() + costly.len()).unwrap(), 0));
     assert!(rows > 3_000 && rejected > 3_000, "{stats:?}");
     // Several batches are decoded at the same time, each into rows of its own, and a commit has
     // copies of what it writes.

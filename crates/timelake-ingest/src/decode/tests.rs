@@ -15,6 +15,7 @@ use timelake::arrow::ipc::{CompressionType, root_as_message};
 use timelake::arrow::util::pretty::pretty_format_batches;
 
 use super::*;
+use crate::config::EpochUnit;
 
 const SCHEMA: &str = "time:timestamptz, device:string, value:double, count:int";
 
@@ -28,7 +29,7 @@ fn decoder(yaml: &str) -> Decoder {
 
 /// What comes of a payload, also if it is rejected as a whole.
 fn decode(decoder: &Decoder, payload: &Payload) -> Decoded {
-    decoder.decode(payload, &mut Budget::new(LIMIT)).unwrap_or_else(|Whole { records, reason }| {
+    decoder.decode(payload, 0, &mut Budget::new(LIMIT)).unwrap_or_else(|Whole { records, reason }| {
         let rejected = vec![Rejected::new(None, records, &reason, payload.whole(LIMIT))];
         Decoded { rejected, ..Decoded::default() }
     })
@@ -299,6 +300,30 @@ fn a_longer_column_type_is_kept() {
     assert_eq!(out.rejected, []);
 }
 
+/// Tags and fields go to the columns of their names, each time in the unit the client gave, whatever
+/// `time_unit` says about the times of other records.
+#[test]
+fn line_protocol_becomes_rows() {
+    let lines = "weather,device=a value=1.5,count=2i 1767225600000\nweather,device=b value=2\nweather value=high 5\n\
+                 # a comment\nweather,site=x value=1 5";
+    let payload = Payload::LineProtocol { lines: lines.into(), unit: EpochUnit::Millis };
+    let d = decoder("{time_unit: s}");
+    let out = d.decode(&payload, 1_767_225_601_000_000, &mut Budget::new(LIMIT)).unwrap();
+    let times = out.rows[0].column(0).as_primitive::<TimestampMicrosecondType>().values().to_vec();
+    assert_eq!(times, [1_767_225_600_000_000, 1_767_225_601_000_000]);
+    assert_eq!(out.rows[0].column(3).as_primitive::<Int32Type>().iter().collect::<Vec<_>>(), [Some(2), None]);
+    assert_eq!(out.records, [0, 1]);
+    let found: Vec<_> = out.rejected.iter().map(|r| (r.record.unwrap(), &r.payload[..])).collect();
+    assert_eq!(found, [(2, &b"weather value=high 5"[..]), (4, &b"weather,site=x value=1 5"[..])]);
+    assert!(out.rejected[1].reason.contains("\"site\" has no column"), "{:?}", out.rejected);
+    // The measurement has a column here.
+    let named = decoder("schema: 'measurement:string, value:double'");
+    let line = Payload::LineProtocol { lines: "weather value=1".into(), unit: EpochUnit::Nanos };
+    assert_eq!(rows(&decode(&named, &line)), 0, "there is no column for the time");
+    let named = decoder("schema: 'time:timestamptz, measurement:string, value:double'");
+    assert_eq!(decode(&named, &line).rows[0].column(1).as_string::<i32>().value(0), "weather");
+}
+
 /// Records found at fault later are taken from the payload again, whatever form it has.
 #[test]
 fn a_payload_gives_its_records_back() {
@@ -313,6 +338,11 @@ fn a_payload_gives_its_records_back() {
         (Payload::Json(r#" {"x": 1} "#.into()), vec![0], vec![r#"{"x": 1}"#]),
         // The position is the line's, also after an empty one.
         (Payload::Ndjson("{\"x\": 1}\n\n {\"x\": 3}\r\n".into()), vec![2], vec![r#"{"x": 3}"#]),
+        (
+            Payload::LineProtocol { lines: "m a=1\n\nm s=\"x\ny\" 5\nm a=2".into(), unit: EpochUnit::Nanos },
+            vec![2, 4],
+            vec!["m s=\"x\ny\" 5", "m a=2"],
+        ),
         (Payload::Arrow(vec![arrow_batch(), arrow_batch()]), vec![1, 6], vec![&b, &c]),
         (Payload::ArrowIpc(ipc.into()), vec![2, 5], vec![&c, &b]),
     ] {
@@ -338,11 +368,12 @@ fn a_batch_that_takes_too_much_memory_is_rejected_whole() {
         (Payload::Ndjson("{}\n".repeat(5_000).into()), 5_000),
         (Payload::Json(format!("[{}{{}}]", "{},".repeat(4_999)).into()), 5_000),
         (Payload::Ndjson("x\n".repeat(200_000).into()), 200_000),
+        (Payload::LineProtocol { lines: "m c1=1\n".repeat(5_000).into(), unit: EpochUnit::Nanos }, 5_000),
         (Payload::Arrow(vec![nothing(3), nothing(1 << 40)]), (1 << 40) + 3),
         (Payload::Arrow(vec![RecordBatch::try_from_iter(repeated).unwrap()]), 1_000),
     ] {
         assert!(payload.size() < 500_000, "{} bytes", payload.size());
-        let whole = wide.decode(&payload, &mut Budget::new(LIMIT)).unwrap_err();
+        let whole = wide.decode(&payload, 0, &mut Budget::new(LIMIT)).unwrap_err();
         assert_eq!(whole.records, records);
         assert!(whole.reason.contains("limits.max_held_bytes"), "{}", whole.reason);
         // Kept as it came: written out it would take as much.
@@ -361,7 +392,7 @@ fn arrow_rows_count_with_their_defaults_and_without_ignored_columns() {
     let ignored = |array: ArrayRef| ("nope", array);
     let runs = cast(&StringArray::from(vec!["y"; 1_000]), &run_ends()).unwrap();
     let batch = |columns: Vec<(&str, ArrayRef)>| Payload::Arrow(vec![RecordBatch::try_from_iter(columns).unwrap()]);
-    let decode = |columns| d.decode(&batch(columns), &mut Budget::new(LIMIT));
+    let decode = |columns| d.decode(&batch(columns), 0, &mut Budget::new(LIMIT));
     let too_much = |whole: Whole| assert!(whole.reason.contains("limits.max_held_bytes"), "{}", whole.reason);
     too_much(decode(vec![count.clone()]).unwrap_err());
     too_much(decode(vec![device(&long), ignored(runs.clone())]).unwrap_err());
