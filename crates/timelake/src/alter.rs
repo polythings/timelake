@@ -194,7 +194,7 @@ mod tests {
             t = t.append(&[batch(&[(T0 + i, 1, 1.0)])], no_maintenance()).await.unwrap().0;
         }
         let first = t.metadata().snapshots().map(|s| s.snapshot_id()).min().unwrap();
-        // Every version is taken by "another writer", which never shows up.
+        // Another writer commits each version first.
         store.set_latency(Duration::from_millis(10));
         store.fail(Op::LoseCreate, ".metadata.json");
         let expire = MaintainOptions { compact: false, retention: false, ..MaintainOptions::default() };

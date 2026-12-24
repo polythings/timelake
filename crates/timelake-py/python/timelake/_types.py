@@ -150,8 +150,8 @@ class AppendResult(_AppendResult, total=False):
     ``version`` is the table's version after the append and its inline maintenance. ``maintenance`` is present when
     that ran; ``maintenance_error`` when it failed after the append committed (the data is in the table; run
     ``Table.maintain()`` later instead of retrying the append). Both are there when only the refresh of a rollup
-    failed: ``maintenance`` says what the rest of the run did. A skipped duplicate batch reports 0 rows, files and
-    bytes with ``duplicate`` set.
+    failed: ``maintenance`` says what the rest of the run did. ``version`` is the append's when maintenance failed, also
+    if a part of it committed. A skipped duplicate batch reports 0 rows, files and bytes with ``duplicate`` set.
     """
 
     maintenance: MaintainReport
