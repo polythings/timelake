@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use arrow_schema::{DataType, Field, FieldRef, Fields, Schema, SchemaRef};
+use arrow_schema::{DataType, Field, FieldRef, Fields, Schema};
 use bytes::Bytes;
 use parquet::arrow::{ARROW_SCHEMA_META_KEY, PARQUET_FIELD_ID_META_KEY, encode_arrow_schema, parquet_to_arrow_schema};
 use parquet::errors::ParquetError;
@@ -26,15 +26,53 @@ pub const NAME_MAPPING: &str = "schema.name-mapping.default";
 /// A table's columns, and what their names meant before.
 #[derive(Clone, Debug)]
 pub struct TableColumns {
-    schema: SchemaRef,
+    fields: FieldIndex,
     /// The field ids each name has had, in the schemas and in the name mapping.
     ids: HashMap<String, HashSet<i32>>,
     /// Whether the table has had one schema only.
     unchanged: bool,
     /// Whether the metadata has every schema the table had.
     complete: bool,
-    /// The columns that have a value other than null in rows from before they were added.
-    defaults: HashSet<i32>,
+    /// The columns that rows have a value in even if their file lacks the column.
+    never_null: Vec<Option<i32>>,
+}
+
+/// The fields of a table or of a struct, to look up once per column of a file.
+#[derive(Clone, Debug)]
+struct FieldIndex {
+    fields: Fields,
+    by_id: HashMap<i32, usize>,
+    names: HashSet<String>,
+}
+
+impl FieldIndex {
+    fn new(fields: &Fields) -> Self {
+        let by_id = fields.iter().enumerate().filter_map(|(i, f)| Some((field_id(f)?, i))).collect();
+        Self { fields: fields.clone(), by_id, names: fields.iter().map(|f| f.name().clone()).collect() }
+    }
+
+    /// The table's field that a file's column with `id` is.
+    fn find(&self, id: Option<i32>) -> Option<&FieldRef> {
+        self.fields.get(*self.by_id.get(&id?)?)
+    }
+
+    /// Whether every node (its field id beside it in `ids`) has the name of its field, and none has
+    /// the name of a field it isn't. Looks inside structs `if nested`.
+    fn names_are_current(&self, nodes: &[TypePtr], ids: &[Option<i32>], nested: bool) -> bool {
+        nodes.iter().zip(ids).all(|(node, id)| match self.find(*id) {
+            Some(f) => f.name() == node.name() && (!nested || nested_names_are_current(node, f.data_type())),
+            None => !self.names.contains(node.name()),
+        })
+    }
+
+    /// `name` for a column that none of the fields is: changed if one of them has it.
+    fn unused_name(&self, name: &str) -> String {
+        let mut name = name.to_string();
+        while self.names.contains(&name) {
+            name.push_str(" (dropped)");
+        }
+        name
+    }
 }
 
 /// What [`TableColumns::fit`] finds out about a file.
@@ -57,7 +95,7 @@ impl TableColumns {
     /// The columns of `schema`, whose fields have their Iceberg field ids ([`crate::metadata::FIELD_ID_KEY`]),
     /// in a table with `history` and, for files without field ids, `name_mapping` (the property
     /// [`NAME_MAPPING`]).
-    pub fn new(schema: SchemaRef, history: &ColumnHistory, name_mapping: Option<&str>) -> Self {
+    pub fn new(schema: &Schema, history: &ColumnHistory, name_mapping: Option<&str>) -> Self {
         let mut ids: HashMap<String, HashSet<i32>> = HashMap::new();
         for column in history.schemas.iter().flat_map(|s| &s.columns) {
             ids.entry(column.name.clone()).or_default().insert(column.id);
@@ -68,8 +106,15 @@ impl TableColumns {
         }
         let complete = mapping.is_some() && history.is_complete();
         let columns = history.schemas.iter().flat_map(|s| &s.columns);
-        let defaults = columns.filter(|c| c.has_default).map(|c| c.id).collect();
-        Self { schema, ids, unchanged: history.schemas.len() == 1, complete, defaults }
+        let defaults: HashSet<i32> = columns.filter(|c| c.has_default).map(|c| c.id).collect();
+        let never_null = |f: &&FieldRef| !f.is_nullable() || field_id(f).is_some_and(|id| defaults.contains(&id));
+        Self {
+            fields: FieldIndex::new(schema.fields()),
+            ids,
+            unchanged: history.schemas.len() == 1,
+            complete,
+            never_null: schema.fields().iter().filter(never_null).map(|f| field_id(f)).collect(),
+        }
     }
 
     /// The columns of the file with `footer` under the names the table has now:
@@ -84,15 +129,12 @@ impl TableColumns {
         let nodes = file.schema().get_fields();
         let by_id = nodes.iter().any(|n| has_ids(n));
         let Some(ids) = self.file_ids(nodes, by_id) else { return Ok(Fitted::unchanged(false)) };
-        let certain = self.schema.fields().iter().all(|f| {
-            let id = field_id(f);
-            ids.contains(&id) || (f.is_nullable() && !id.is_some_and(|id| self.defaults.contains(&id)))
-        });
-        if names_are_current(nodes, &ids, self.schema.fields(), by_id) {
+        let certain = self.never_null.iter().all(|id| ids.contains(id));
+        if self.fields.names_are_current(nodes, &ids, by_id) {
             return Ok(Fitted::unchanged(certain));
         }
         let arrow = parquet_to_arrow_schema(file.schema_descr(), file.key_value_metadata())?;
-        let Some((nodes, fields)) = renamed(nodes, arrow.fields(), &ids, self.schema.fields(), by_id)? else {
+        let Some((nodes, fields)) = renamed(nodes, arrow.fields(), &ids, &self.fields, by_id)? else {
             return Ok(Fitted::unchanged(false));
         };
         let root = Type::group_type_builder(file.schema().name()).with_fields(nodes).build()?;
@@ -146,25 +188,11 @@ fn has_ids(node: &Type) -> bool {
     node_id(node).is_some() || (node.is_group() && node.get_fields().iter().any(|n| has_ids(n)))
 }
 
-/// The table's field that a file's column with `id` is.
-fn find(id: Option<i32>, fields: &Fields) -> Option<&FieldRef> {
-    fields.iter().find(|f| id.is_some() && field_id(f) == id)
-}
-
-/// Whether every node (its field id beside it in `ids`) has the name of its field in `fields`, and
-/// none has the name of a field it isn't. Looks inside structs `if nested`.
-fn names_are_current(nodes: &[TypePtr], ids: &[Option<i32>], fields: &Fields, nested: bool) -> bool {
-    nodes.iter().zip(ids).all(|(node, id)| match find(*id, fields) {
-        Some(field) => field.name() == node.name() && (!nested || nested_names_are_current(node, field.data_type())),
-        None => fields.find(node.name()).is_none(),
-    })
-}
-
 fn nested_names_are_current(node: &Type, table: &DataType) -> bool {
     match table {
         DataType::Struct(fields) if node.is_group() => {
             let ids: Vec<_> = node.get_fields().iter().map(|n| node_id(n)).collect();
-            names_are_current(node.get_fields(), &ids, fields, true)
+            FieldIndex::new(fields).names_are_current(node.get_fields(), &ids, true)
         }
         DataType::List(f) | DataType::LargeList(f) | DataType::Map(f, _) if holds_struct(f.data_type()) => {
             let (inner, types) = (inside(node), entry_types(table));
@@ -214,7 +242,7 @@ fn renamed(
     nodes: &[TypePtr],
     arrow: &Fields,
     ids: &[Option<i32>],
-    fields: &Fields,
+    fields: &FieldIndex,
     nested: bool,
 ) -> Result<Option<Columns>, ParquetError> {
     if nodes.len() != arrow.len() {
@@ -222,13 +250,13 @@ fn renamed(
     }
     let (mut new_nodes, mut new_fields) = (vec![], vec![]);
     for ((node, column), id) in nodes.iter().zip(arrow).zip(ids) {
-        let (name, inner) = match find(*id, fields) {
+        let (name, inner) = match fields.find(*id) {
             Some(field) if nested => {
                 let Some(inner) = renamed_type(node, column.data_type(), field.data_type())? else { return Ok(None) };
                 (field.name().clone(), inner)
             }
             Some(field) => (field.name().clone(), (Arc::clone(node), column.data_type().clone())),
-            None => (unused_name(node.name(), fields), (Arc::clone(node), column.data_type().clone())),
+            None => (fields.unused_name(node.name()), (Arc::clone(node), column.data_type().clone())),
         };
         new_nodes.push(Arc::new(with_name(&inner.0, &name, *id)?));
         new_fields.push(Arc::new(column.as_ref().clone().with_name(name).with_data_type(inner.1)));
@@ -247,7 +275,9 @@ fn renamed_type(
     }
     if let (DataType::Struct(arrow), DataType::Struct(table), true) = (arrow, table, node.is_group()) {
         let ids: Vec<_> = node.get_fields().iter().map(|n| node_id(n)).collect();
-        let Some((nodes, fields)) = renamed(node.get_fields(), arrow, &ids, table, true)? else { return Ok(None) };
+        let Some((nodes, fields)) = renamed(node.get_fields(), arrow, &ids, &FieldIndex::new(table), true)? else {
+            return Ok(None);
+        };
         return Ok(Some((Arc::new(with_fields(node, nodes)?), DataType::Struct(fields.into()))));
     }
     let (inner, from, to) = (inside(node), entry_types(arrow), entry_types(table));
@@ -279,15 +309,6 @@ fn with_entry_types(data_type: &DataType, types: Vec<DataType>) -> Option<DataTy
         }
         _ => return None,
     })
-}
-
-/// `name` for a column that none of `fields` is: changed if one of them has it.
-fn unused_name(name: &str, fields: &Fields) -> String {
-    let mut name = name.to_string();
-    while fields.find(&name).is_some() {
-        name.push_str(" (dropped)");
-    }
-    name
 }
 
 /// `node` under another name, with `id` if it is known.
@@ -432,7 +453,7 @@ mod tests {
     /// The table with `fields`, whose files were written with [`ABC`].
     fn table(fields: &[Field]) -> TableColumns {
         let now: Vec<_> = fields.iter().map(|f| (field_id(f).unwrap(), f.name().as_str())).collect();
-        TableColumns::new(Arc::new(Schema::new(fields.to_vec())), &history(&[ABC, &now]), None)
+        TableColumns::new(&Schema::new(fields.to_vec()), &history(&[ABC, &now]), None)
     }
 
     /// What a reader finds that takes the file's columns by name.
@@ -566,7 +587,7 @@ mod tests {
         };
         let fit = |names, schemas: &[&[(i32, &str)]], mapping| {
             let fields: Vec<_> = schemas.last().unwrap().iter().map(|&(id, name)| number(id, name)).collect();
-            let columns = TableColumns::new(Arc::new(Schema::new(fields)), &history(schemas), mapping);
+            let columns = TableColumns::new(&Schema::new(fields), &history(schemas), mapping);
             let (_, footer) = without(names);
             let fitted = columns.fit(&footer).unwrap();
             let footer = fitted.footer.unwrap_or(footer);
@@ -592,7 +613,7 @@ mod tests {
         let (_, footer) = file(vec![(number(0, "a"), numbers([10, 11]))]);
         let mut history = history(&[&[(1, "a")], &[(1, "a")]]);
         history.schemas.remove(0);
-        let columns = TableColumns::new(Arc::new(Schema::new(vec![number(1, "a")])), &history, None);
+        let columns = TableColumns::new(&Schema::new(vec![number(1, "a")]), &history, None);
         assert!(!columns.fit(&footer).unwrap().certain);
         // With field ids, the names don't matter.
         let (_, footer) = file(vec![(number(1, "a"), numbers([10, 11]))]);
@@ -606,10 +627,10 @@ mod tests {
         let with = |f: Field| table(&[number(1, "a"), number(2, "b"), number(3, "c"), f]);
         assert!(with(number(4, "d")).fit(&footer).unwrap().certain);
         assert!(!with(number(4, "d").with_nullable(false)).fit(&footer).unwrap().certain);
-        let schema = Arc::new(Schema::new(vec![number(1, "a"), number(2, "b"), number(3, "c"), number(4, "d")]));
+        let schema = Schema::new(vec![number(1, "a"), number(2, "b"), number(3, "c"), number(4, "d")]);
         let mut history = history(&[ABC, &[(1, "a"), (2, "b"), (3, "c"), (4, "d")]]);
         history.schemas[1].columns[3].has_default = true;
-        assert!(!TableColumns::new(schema, &history, None).fit(&footer).unwrap().certain);
+        assert!(!TableColumns::new(&schema, &history, None).fit(&footer).unwrap().certain);
     }
 
     #[test]
