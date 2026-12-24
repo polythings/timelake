@@ -836,11 +836,11 @@ impl Work<'_> {
 /// program wrote to the rollup last, a refresh has to start it over. So there has to be a record then of all partitions
 /// that `raw` has dropped since the rollup got its first rows.
 fn refreshable(def: &Definition, raw: &Table, rollup: &Table) -> Result<RollupFieldIds> {
-    if source_uuid(rollup).is_some_and(|uuid| uuid != raw.metadata().uuid().to_string()) {
-        let (name, raw) = (rollup.name(), raw.name());
+    if let Some(why) = another_source(raw, rollup) {
+        let name = rollup.name();
         return Err(Error::invalid(format!(
-            "rollup {name}: {raw} was dropped and created again, so the rollup has rows of another table. A refresh \
-             would delete them{CREATE_AGAIN}, and copy its rows to another table first if you need the old ones"
+            "rollup {name}: {why}. A refresh would delete them{CREATE_AGAIN}, and copy its rows to another table first \
+             if you need the old ones"
         )));
     }
     let ids = field_ids(def, raw, rollup)?;
@@ -853,6 +853,19 @@ fn refreshable(def: &Definition, raw: &Table, rollup: &Table) -> Result<RollupFi
          again could lose buckets, since partitions of {raw} can have been dropped without a record after it was \
          created{CREATE_AGAIN}, and copy its rows to another table first if you need the old ones"
     )))
+}
+
+/// Why the rows of `rollup` aren't from `raw`, if they are from another table that had its name. One that only Timelake
+/// 0.7.0 or older has refreshed doesn't say which table it was. But that table lists it, and a new one doesn't.
+fn another_source(raw: &Table, rollup: &Table) -> Option<String> {
+    let name = raw.name();
+    if let Some(uuid) = source_uuid(rollup) {
+        let same = uuid == raw.metadata().uuid().to_string();
+        return (!same)
+            .then(|| format!("{name} was dropped and created again, so the rollup has rows of another table"));
+    }
+    let known = rollup.current_snapshot().is_none() || raw.contract().rollups.contains(&rollup.name().to_string());
+    (!known).then(|| format!("{name} doesn't list it as one of its rollups, so it seems to have rows of another table"))
 }
 
 /// Whether `raw` has a record of each partition that was dropped since `rollup` was created. This version records each

@@ -387,13 +387,19 @@ async fn a_rewritten_rollup_of_a_table_that_dropped_nothing_starts_over() {
 /// one has refreshed them.
 #[tokio::test]
 async fn a_rollup_takes_no_rows_of_another_table_with_the_name_of_its_own() {
-    for case in ["left alone", "rewritten", "from an earlier release"] {
+    // Of an earlier release, and refreshed once by this one, or not yet.
+    let (upgraded, old) = ("upgraded", "of an earlier release");
+    for case in ["left alone", "rewritten", upgraded, old] {
         let store = before_retention(&WIDTHS[..2], "30d", &[1, 0], &[3]).await;
-        for (name, _) in WIDTHS[..2].iter().filter(|_| case == "from an earlier release") {
-            let unset = [property::ROLLUP_SOURCE_UUID, property::ROLLUP_CREATED_AFTER];
-            change_properties(&store, &format!("iot.{name}"), &[], &unset).await;
-        }
+        let forget = async |release: &str| {
+            for (name, _) in WIDTHS[..2].iter().filter(|_| case == release) {
+                let unset = [property::ROLLUP_SOURCE_UUID, property::ROLLUP_CREATED_AFTER];
+                change_properties(&store, &format!("iot.{name}"), &[], &unset).await;
+            }
+        };
+        forget(upgraded).await;
         maintain(&store).await.unwrap();
+        forget(old).await;
         let want = has(&store).await;
         reopen(&store).drop_table("iot.r").await.unwrap();
         crate::flush().await;
@@ -410,7 +416,7 @@ async fn a_rollup_takes_no_rows_of_another_table_with_the_name_of_its_own() {
             let refresh = answer(&Session::new(reopen(&store)), &sql).await.unwrap_err().to_string();
             let info = reopen(&store).table(&format!("iot.{name}")).await.unwrap().info().await.unwrap();
             for why in [refresh, info.rollup.unwrap().problem.unwrap()] {
-                assert!(why.contains("iot.r was dropped and created again") && why.contains(CREATE_AGAIN), "{why}");
+                assert!(why.contains("rows of another table") && why.contains(CREATE_AGAIN), "{case}: {why}");
             }
         }
         maintain(&store).await.unwrap();

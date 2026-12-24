@@ -204,8 +204,7 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   rollup is out of use until it is rolled back to its version from before, or created again (#409).
 - Rollups: if a raw table was dropped, and a new one created with its name, `REFRESH` on a rollup of the old table deleted
   all its rows. It now fails, and says to create the rollup again
-  ([#427](https://github.com/polythings/timelake/issues/427)). A rollup from 0.7.0 or older has to be refreshed once with
-  this version before that.
+  ([#427](https://github.com/polythings/timelake/issues/427)).
 - Settings changed by a process with an older version of the table were checked against that version, and maintenance
   went by its retention. Both now go by the newest version.
 - A lake that had loaded a table was never freed ([#341](https://github.com/polythings/timelake/issues/341)): its cache

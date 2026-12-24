@@ -291,8 +291,8 @@ Dedup on read keeps the newest copy of each bucket, and the rollup's own compact
   them. Dropping the raw table leaves its rollups in place, for the history they have. So a rollup has the raw table's
   UUID (`timelake.rollup-source-uuid`), as a property, since other programs keep those. If the table has another UUID, a
   refresh fails, and the rollup is out of use until it is created again.
-  - A rollup from 0.7.0 or older gets the property with its first refresh, in a commit of its own. If the raw table was
-    created again before that, nothing tells.
+  - A rollup from 0.7.0 or older gets the property with its first refresh, in a commit of its own. Until then, the raw
+    table's list of its rollups tells: a new table doesn't have this one on it.
 - **Columns that are others now** (#292). A definition names columns, and Iceberg tells them apart by field id: another
   program can rename a column, or swap two names. So a refresh records the ids behind the names in the snapshot summary,
   next to `timelake.rollup-source-snapshot`, in the form of `timelake.key-field-ids` ([spec 4](0004-table-contract.md)):
