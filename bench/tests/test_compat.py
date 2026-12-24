@@ -5,11 +5,11 @@ from __future__ import annotations
 import json
 import math
 from itertools import combinations
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
-from timebench import compat
+from timebench import compat, compat_changes, compat_retention
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -22,9 +22,20 @@ def cases() -> Iterator[compat.Cases]:
     cases.close()
 
 
-@pytest.mark.parametrize("kind", ["day", "duplicates", "nested", "retention", "automatic", "rollup-states"])
-def test_a_version_uses_its_own_tables(cases: compat.Cases, kind: str) -> None:
-    for result in cases.kind(kind, ["part"], ["cached", "held"]):
+@pytest.mark.parametrize(
+    ("kind", "orders"),
+    [
+        *((kind, ["cached", "held"]) for kind in ("day", "duplicates", "nested", "retention", "automatic")),
+        ("rollup-states", ["cached", "held"]),
+        *((kind, ["changed"]) for kind in ("swapped-in-key", "fields", "appended")),
+        ("renamed", ["changed-held"]),
+        ("history-week", ["kept"]),
+    ],
+)
+def test_a_version_uses_its_own_tables(cases: compat.Cases, kind: str, orders: list[str]) -> None:
+    results = cases.kind(kind, ["part"], orders)
+    assert [r.order for r in results] == orders
+    for result in results:
         assert result.checks > 10
         assert result.wrong == [], (result.head, result.order)
 
@@ -60,7 +71,7 @@ def test_maintenance_that_fails_after_an_append_is_noticed(cases: compat.Cases) 
     case.step("release", "open")
     assert case.step("release", "append"), "the rows are in the table"
     assert len(case.rows) > len(case.kind.rows(0))
-    assert "maintenance after an append" in {p.step for p in case.result.wrong}
+    assert {"maintenance after an append", "files after append"} <= {p.step for p in case.result.wrong}
 
 
 def test_a_wrong_answer_is_noticed(cases: compat.Cases) -> None:
@@ -73,6 +84,87 @@ def test_a_wrong_answer_is_noticed(cases: compat.Cases) -> None:
     steps = {p.step for p in case.result.wrong}
     assert {"check rows", "check count", "check days"} <= steps
     assert not case.step("main", "create"), "it exists"
+
+
+def test_a_row_that_is_missing_in_the_files_is_noticed(cases: compat.Cases) -> None:
+    case = compat.Case(cases, "history-day", "arrow", "kept")
+    cases.bucket.restore({})
+    for step in ("create", "append", "maintain"):
+        assert case.step("main", step)
+    assert case.result.problems == []
+    assert case.history
+    lost = case.rows[-1]
+    case.rows.append(lost | {"time": lost["time"] + 1})
+    case.history.buckets[0.0, "d9"] = {"day": 0, "device": "d9", "n": 1}
+    case.check_files("main", "append")
+    assert [p.step for p in case.result.wrong] == ["files after append", "rollup files after append"]
+    case.check_files("main", "append")
+    assert len(case.result.wrong) == 2, "it goes on with what the files have"
+
+
+def metadata(*columns: dict[str, Any]) -> dict[str, Any]:
+    """A table's metadata with these columns."""
+    fields = [{"id": i, "required": False, "type": "double"} | column for i, column in enumerate(columns, 1)]
+    last = compat_changes.last_id(fields)
+    schema = {"schema-id": 0, "type": "struct", "fields": fields}
+    snapshot = {"snapshot-id": 7, "summary": {"total-records": "3", "operation": "append"}}
+    about = {"last-column-id": last, "current-schema-id": 0, "current-snapshot-id": 7}
+    return about | {"schemas": [schema], "snapshots": [snapshot], "properties": {"key": "a"}}
+
+
+def test_a_change_and_the_one_back_lead_to_the_same_table() -> None:
+    change = compat_changes.Change({"a": "b", "b": "a"}, settings={"key": ("a", "b")})
+    table = metadata({"name": "a"}, {"name": "b"})
+    change.edit(table)
+    assert [(f["id"], f["name"]) for f in table["schemas"][1]["fields"]] == [(1, "b"), (2, "a")]
+    assert (table["current-schema-id"], table["properties"]) == (1, {"key": "b"})
+    change.undone.edit(table)
+    assert (table["current-schema-id"], table["properties"]) == (0, {"key": "a"})
+    assert len(table["schemas"]) == 2, "the first schema is used again"
+
+
+def test_what_takes_the_place_of_a_field_has_an_id_that_none_had() -> None:
+    point = {"type": "struct", "fields": [{"id": 5, "name": "x"}, {"id": 6, "name": "y"}]}
+    points = {"type": "map", "key-id": 3, "key": "string", "value-id": 4, "value": point}
+    table = metadata({"name": "a"}, {"name": "points", "type": points})
+    change = compat_changes.Change(replaced=("a",), inside=("y", "z"), forgotten=("total-records",))
+    change.edit(table)
+    now, a = table["schemas"][1]["fields"]
+    assert [(f["id"], f["name"]) for f in now["type"]["value"]["fields"]] == [(5, "x"), (7, "z")]
+    assert (a["id"], a["name"], table["last-column-id"]) == (8, "a", 8)
+    assert table["snapshots"][0]["summary"] == {"operation": "append"}
+    row = {"a": 1.0, "points": [("p", {"x": 1.0, "y": 2.0})]}
+    assert change.before(row) == {"a": None, "points": [["p", {"x": 1.0, "z": None}]]}
+    assert change.after(row) == {"a": 1.0, "points": [["p", {"x": 1.0, "z": 2.0}]]}
+
+
+def test_a_rollup_keeps_the_bucket_that_a_cut_halves() -> None:
+    history = compat_retention.History(compat_retention.WEEK)
+    rows = compat_retention.readings(0)
+    kept = history.maintain(rows, "medium")
+    whole = dict(history.buckets)
+    assert whole == compat_retention.buckets(rows, compat_retention.WEEK)
+    assert history.maintain(kept, "medium") == kept
+    assert history.buckets == whole
+    half = {key: row for key, row in compat_retention.buckets(kept, compat_retention.WEEK).items() if row != whole[key]}
+    assert half, "one has rows on both sides of the cut"
+    history.go_on(whole | half, damaged=True)
+    history.maintain(kept, "medium")
+    assert history.replaced == half
+
+
+def test_a_table_goes_with_the_orders_made_for_it() -> None:
+    kinds = {
+        "day": ("cached",),
+        "renamed": ("changed", "changed-back"),
+        "replaced": ("changed",),
+        "fields": ("changed",),
+        "rekeyed": ("changed", "changed-back", "changed-altered"),
+        "history-day": ("kept",),
+    }
+    some = ("cached", "changed", "changed-back", "changed-altered", "kept")
+    for name, orders in kinds.items():
+        assert tuple(o for o in some if compat.possible(compat.KINDS[name], o)) == orders
 
 
 def test_answers_are_compared_as_sets_of_rows() -> None:
@@ -89,6 +181,7 @@ def test_a_value_is_equal_to_no_other() -> None:
     for a, b in combinations(values, 2):
         assert compat.canonical(a) != compat.canonical(b), (a, b)
     assert compat.canonical({"x": 1, "y": None}) == compat.canonical({"y": None, "x": 1.0})
+    assert compat.canonical({"x": 1}) == compat.canonical([("x", 1.0)]), "a map as an object, and as its entries"
 
 
 def without(*names: str) -> Callable[[compat.Row], compat.Row]:
@@ -139,13 +232,19 @@ def test_a_fixed_issue_explains_nothing_in_later_versions() -> None:
     assert explained == [True, False]
 
 
-def test_an_error_is_never_known(cases: compat.Cases) -> None:
-    for known in compat.KNOWN:
-        case = compat.Case(cases, "nested", "json", "cached")
-        for who in ("main", "release", "main's client", "release's client"):
+def test_an_error_is_only_known_by_what_it_says(cases: compat.Cases) -> None:
+    whole = compat.Case(cases, "nested", "json", "cached")
+    numbers = compat.Case(cases, "numbers", "arrow", "cached")
+    changed = compat.Case(cases, "renamed", "arrow", "changed-held")
+    changed.phase = "changed, "
+    for case in (whole, numbers, changed):
+        for who in ("main", "main's client"):
             for step in ("check rows", "check latest", "check high values"):
                 case.compare(who, step, {"error": "no", "ok": []}, case.kind.rows(0))
-        assert not [p for p in case.result.problems if p.issue], known.about
+        assert not [p for p in case.result.problems if p.issue]
+    numbers.compare("main's client", "check rows", {"error": "Json error: Only UTF8 keys supported"}, [])
+    changed.compare("main", "check rows", {"error": "RuntimeError: Schema error: No field named level."}, [])
+    assert [case.result.problems[-1].issue for case in (numbers, changed)] == [372, 369]
 
 
 def test_the_summary_shows_a_problem_of_each_group() -> None:

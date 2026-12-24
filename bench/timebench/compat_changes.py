@@ -126,9 +126,13 @@ def use_fields(metadata: Json, fields: list[Json]) -> None:
     if not schema:
         schema = {"schema-id": max(s["schema-id"] for s in schemas) + 1, "type": "struct", "fields": fields}
         schemas.append(schema)
-        ids = re.findall(r'"(?:id|key-id|value-id|element-id)": (\d+)', json.dumps(fields))
-        metadata["last-column-id"] = max(metadata["last-column-id"], *map(int, ids))
+        metadata["last-column-id"] = max(metadata["last-column-id"], last_id(fields))
     metadata["current-schema-id"] = schema["schema-id"]
+
+
+def last_id(fields: list[Json]) -> int:
+    """The highest id of the fields, and of those inside them."""
+    return max(map(int, re.findall(r'"(?:id|key-id|value-id|element-id)": (\d+)', json.dumps(fields))))
 
 
 def newest(bucket: Bucket, folder: str) -> int:

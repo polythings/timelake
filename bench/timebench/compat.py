@@ -738,11 +738,11 @@ class Known:
             (self.heads, result.head),
             (self.orders, result.order),
         )
-        return (
-            not fixed
-            and all(re.match(pattern, text) for pattern, text in where)
-            and (self.follows(*problem.answers) if problem.answers else self.says and re.match(self.says, problem.what))
-        )
+        if fixed or not all(re.match(pattern, text) for pattern, text in where):
+            return False
+        if problem.answers:
+            return self.follows(*problem.answers)
+        return bool(self.says and re.match(self.says, problem.what))
 
 
 KNOWN = (
@@ -954,7 +954,11 @@ class Case:
         PyIceberg reads them, by field id. What one version has lost, the other can't bring back.
         """
         columns = {now: column for column, now in self.names.items()}
-        stored = compat_changes.read(self.cases.server, self.cases.bucket, FOLDER)
+        try:
+            stored = compat_changes.read(self.cases.server, self.cases.bucket, FOLDER)
+        except FileNotFoundError as e:
+            self.problem(who, f"files after {step}", f"{type(e).__name__}: {e}")
+            return
         rows = self.stored = [{columns[c]: v for c, v in row.items() if c in columns} for row in stored]
         either = {}
         if self.kind.dedup:
@@ -974,7 +978,7 @@ class Case:
         rows.sort(key=lambda row: row.pop(SEQUENCE))
         buckets = {(row["day"], row["device"]): row for row in rows}
         self.result.checks += 1
-        right = history.buckets | {key: row for key, row in history.replaced.items() if row == buckets.get(key)}
+        right = history.buckets | {key: row for key, row in history.replaced.items() if row and row == buckets.get(key)}
         answers = [*buckets.values()], [*right.values()]
         if wrong := difference(*answers):
             self.problem(who, f"rollup files after {step}", wrong, answers)
@@ -1230,7 +1234,7 @@ def main(options: Options, out: Path | None = None) -> bool:
         results += done
         wrong = sum(bool(r.wrong) for r in done)
         checks, seconds = sum(r.checks for r in done), sum(r.seconds for r in done)
-        print(f"{kind:14} {len(done):3} cases, {checks:5} answers, {wrong} wrong, in {seconds:.0f} s", flush=True)
+        print(f"{kind:16} {len(done):3} cases, {checks:5} answers, {wrong} wrong, in {seconds:.0f} s", flush=True)
     if out:
         out.write_text("".join(json.dumps(asdict(r)) + "\n" for r in results))
     wrong, known = sum(bool(r.wrong) for r in results), sum(len(r.problems) > len(r.wrong) for r in results)
