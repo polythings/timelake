@@ -164,7 +164,10 @@ curl http://127.0.0.1:8080/ingest --data-binary @readings.ndjson \
 | `read_timeout` | 30 s | How long a client may take to send the headers of a request, and then its body. A connection without a request is closed after the same time |
 | `max_connections` | 512 | How many connections may be open. Further ones wait until one is closed. Each takes a file handle, so a higher number may need a higher `ulimit -n` |
 
-There is no TLS: put a proxy in front of an input that is reached over a network you don’t trust, or the token can be read on the way.
+The server speaks HTTP/1.1 without TLS. Put a proxy in front of an input that listens on an address other than localhost:
+
+- Without TLS, the token can be read on the way.
+- A client needs no token to hold one of the `max_connections` for up to `read_timeout`, so a single one that opens that many keeps the others out.
 
 The content type says how the body is read: `application/json`, `application/x-ndjson`, `application/vnd.apache.arrow.stream`, or `text/plain` for InfluxDB line protocol. Bodies can be compressed (`Content-Encoding: gzip` or `zstd`). `Idempotency-Key` is the [batch’s id](#batch-ids), up to 256 ASCII characters.
 
