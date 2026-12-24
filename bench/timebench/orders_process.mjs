@@ -75,6 +75,10 @@ const commands = {
   },
   /** `open` has done it. */
   async warm() {},
+  /** Drops the partitions past the retention: that's what `open` does. */
+  async retain(table) {
+    await commands.open(table)
+  },
   /** A writer has no such call: one append says that the table has to be loaded again, and the next one does that. */
   async refresh() {
     refreshed = true
