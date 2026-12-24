@@ -1090,6 +1090,12 @@ def fewer(got: list[Row], want: list[Row]) -> bool:
     return not Counter(repr(canonical(r)) for r in got) - Counter(repr(canonical(r)) for r in want)
 
 
+def fewer_in_order(got: list[Row], want: list[Row]) -> bool:
+    """Whether rows are missing, and the others are in the right order."""
+    rest = iter([repr(canonical(r)) for r in want])
+    return len(got) < len(want) and all(repr(canonical(r)) in rest for r in got)
+
+
 def as_many(got: list[Row], want: list[Row]) -> bool:
     """Whether there are as many rows as there should be or more, and each group of a day and a device."""
     a, b = ({(r["day"], r.get("device")) for r in rows if "day" in r} for rows in (got, want))
@@ -1191,7 +1197,7 @@ KNOWN = (
         "release$",
         "silent",
         "check newest of",
-        fewer,
+        fewer_in_order,
         release=(0, 7, 0),
     ),
     Known(

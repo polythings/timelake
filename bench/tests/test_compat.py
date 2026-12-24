@@ -414,6 +414,18 @@ def test_a_known_issue_goes_one_way(
     assert [p.issue for p in case.result.problems] == [issue]
 
 
+@pytest.mark.parametrize(
+    ("got", "issue"),
+    [([], 416), ([ONE_DAY], 416), ([OTHER_DAY], 416), ([ONE_DAY, OTHER_DAY], 0), ([ONE_DAY, ONE_DAY], 0)],
+)
+def test_the_newest_rows_in_a_wrong_order_are_no_known_issue(
+    cases: compat.Cases, got: list[compat.Row], issue: int
+) -> None:
+    case = compat.Case(cases, "silent", "arrow", "cached")
+    case.compare("release", "check newest of state alarm", {"ok": got}, [OTHER_DAY, ONE_DAY], ordered=True)
+    assert [p.issue for p in case.result.problems] == [issue]
+
+
 def test_a_late_reading_replaces_a_bucket_and_takes_none_away(cases: compat.Cases) -> None:
     case = compat.Case(cases, "history-day", "arrow", "kept-late")
     for got in ([ONE_DAY | {"n": 1}, OTHER_DAY], [ONE_DAY]):
