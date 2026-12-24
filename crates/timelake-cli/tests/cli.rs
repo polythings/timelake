@@ -123,24 +123,23 @@ fn rollups_from_sql() {
     timelake(&warehouse, &["append", "iot.readings", csv_path]);
     timelake(&warehouse, &["import", "iot.zz", csv_path, "--time-column", "time"]);
     timelake(&warehouse, &["alter", "iot.readings", "--set", "retention=30d"]);
-    let whole = with_unknown_aggregate(&warehouse.join("iot/daily/metadata"));
+    with_unknown_aggregate(&warehouse.join("iot/daily/metadata"));
     let (out, err) = failing(&warehouse, &["maintain"]);
     assert!(out.contains("iot.readings: compacted") && out.contains("dropped 0 partitions"), "{out}");
     assert!(out.contains("iot.zz: compacted"), "{out}");
     assert!(err.contains("iot.readings: rollup iot.daily was not refreshed"), "{err}");
     assert!(err.contains("keeps 2 partitions past its retention (2026-01-01 to 2026-01-02)"), "{err}");
-    std::fs::write(whole.0, whole.1).unwrap();
 
     let (out, _) = timelake(&warehouse, &["settings", "iot.readings"]);
     assert!(out.lines().any(|l| l.starts_with("rollups") && l.contains("iot.daily")), "{out}");
+    // It can still be dropped.
     timelake(&warehouse, &["sql", "DROP MATERIALIZED ROLLUP iot.daily"]);
     let (out, _) = timelake(&warehouse, &["ls"]);
     assert_eq!(out.trim(), "iot.readings\niot.zz");
 }
 
-/// Puts an aggregate this version doesn't know into the rollup's newest metadata, as a later version would. Returns the
-/// file and what it had.
-fn with_unknown_aggregate(metadata: &Path) -> (std::path::PathBuf, String) {
+/// Puts an aggregate this version doesn't know into the rollup's newest metadata, as a later version would.
+fn with_unknown_aggregate(metadata: &Path) {
     let version = std::fs::read_to_string(metadata.join("version-hint.text")).unwrap();
     let current = metadata.join(format!("v{}.metadata.json", version.trim()));
     let whole = std::fs::read_to_string(&current).unwrap();
@@ -148,7 +147,6 @@ fn with_unknown_aggregate(metadata: &Path) -> (std::path::PathBuf, String) {
     assert_ne!(changed, whole);
     std::fs::write(&current, changed).unwrap();
     std::fs::remove_file(metadata.join("timelake-head")).unwrap();
-    (current, whole)
 }
 
 /// Commits the table's metadata again without `timelake.format-version`, as Timelake 0.2 wrote it.

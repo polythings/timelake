@@ -239,7 +239,7 @@
     "title": "Compaction",
     "area": "Maintenance",
     "status": "done",
-    "updated": "2026-10-20",
+    "updated": "2026-12-24",
     "versions": ["0.1.0", "0.5.0", "0.6.0", "0.7.0", "unreleased"],
     "summary": "Compaction merges small files into large ones sorted by (series…, time), removing copies of rows (the latest write wins), so tables stay fast without Glue or Spark jobs. It is a streaming k-way merge with memory of one batch per input, shared by the engine and the WebAssembly writer. Inline compaction is size-tiered; cold partitions are rewritten into one file.",
     "related": [5, 12, 13, 20],

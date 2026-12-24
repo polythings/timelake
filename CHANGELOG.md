@@ -122,7 +122,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - One rollup that couldn't be refreshed kept a table's other rollups from being refreshed, and lost the report of what
   the run did. Maintenance now goes on, and reports both (`Error::RollupNotRefreshed`, `timelake.RollupError` in Python
   with the `report`). `timelake maintain` goes on with the other tables, and `timelake upgrade` no longer refreshes
-  rollups. A listed name that is no rollup of the table any more is left alone.
+  rollups. A listed name that is no rollup of the table any more is left alone. `DROP MATERIALIZED ROLLUP` now also
+  drops a rollup from a newer release that this one can't refresh.
+- Compaction no longer rewrites partitions past the retention.
 - Settings changed by a process with an older version of the table were checked against that version, and maintenance
   went by its retention. Both now go by the newest version.
 - Queries failed with "not found" if the warehouse's path had a space, a letter such as `ü`, or a character such as `~`,

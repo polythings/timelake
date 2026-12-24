@@ -211,7 +211,7 @@ async fn plan_compaction<H: Host>(
     let sort_order_id = Some(table.metadata.sort_order_id());
     let contract = table.contract.clone();
     let files: Vec<PlanFile<'_>> = table.live_files(host).await?.iter().map(|e| plan_file(e, time_id)).collect();
-    Ok(compaction_plan(&contract, sort_order_id, &files, opts))
+    Ok(compaction_plan(&contract, sort_order_id, &files, opts, host.now_ms().saturating_mul(1000)))
 }
 
 /// A live file as compaction planning sees it; `time_id` is the time column's field id.

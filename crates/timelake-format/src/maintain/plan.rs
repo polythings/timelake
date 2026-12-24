@@ -266,15 +266,22 @@ pub struct CompactionPlan {
 /// in the sort order, is compacted. In tiered mode, runs of small files of one size tier are
 /// merged; otherwise a partition holding an unsorted file or at most twice the target size is
 /// rewritten whole, and a larger one has its runs of small files merged.
+///
+/// Partitions past the retention at `now_micros` are left as they are. They are about to be dropped,
+/// or stay for a rollup that lacks rows of them: the files show which, as long as those rows aren't
+/// merged with older ones.
 pub fn compaction_plan(
     contract: &Contract,
     sort_order_id: Option<i32>,
     files: &[PlanFile<'_>],
     opts: &MaintainOptions,
+    now_micros: i64,
 ) -> CompactionPlan {
     let cold = cold_partitions(contract, files, opts);
+    let expired = retention_plan(contract, now_micros, None, files.iter().map(|f| f.partition));
+    let expired: HashSet<usize> = expired.unwrap_or_default().files.into_iter().collect();
     let mut by_partition: BTreeMap<Option<i32>, Vec<usize>> = BTreeMap::new();
-    for (i, f) in files.iter().enumerate() {
+    for (i, f) in files.iter().enumerate().filter(|(i, _)| !expired.contains(i)) {
         if opts.partitions.as_ref().is_none_or(|ps| ps.contains(&f.partition)) || cold.contains(&f.partition) {
             by_partition.entry(f.partition).or_default().push(i);
         }
@@ -567,7 +574,7 @@ mod tests {
         let opts = MaintainOptions::default();
         // In commit order: 0, 2, 1. A single small file is left alone.
         let files = [file("a", 1, MB, 1), file("b", 1, MB, 3), file("c", 1, MB, 2), file("d", 2, MB, 1)];
-        let plan = compaction_plan(&c, Some(1), &files, &opts);
+        let plan = compaction_plan(&c, Some(1), &files, &opts, 0);
         assert_eq!(groups(&plan), [vec![0, 2, 1]]);
         assert!(!plan.more_to_compact);
 
@@ -581,11 +588,11 @@ mod tests {
             file("e", 1, big, 5),
             file("f", 1, big, 6),
         ];
-        assert_eq!(groups(&compaction_plan(&c, Some(1), &files, &opts)), [vec![0, 1]]);
+        assert_eq!(groups(&compaction_plan(&c, Some(1), &files, &opts, 0)), [vec![0, 1]]);
         // An unsorted file rewrites the whole partition.
         let mut unsorted = files;
         unsorted[4].sort_order_id = None;
-        assert_eq!(groups(&compaction_plan(&c, Some(1), &unsorted, &opts)), [vec![0, 1, 2, 3, 4, 5]]);
+        assert_eq!(groups(&compaction_plan(&c, Some(1), &unsorted, &opts, 0)), [vec![0, 1, 2, 3, 4, 5]]);
     }
 
     #[test]
@@ -601,7 +608,7 @@ mod tests {
             file("e", 1, tiny, 5),
             file("f", 1, tiny, 6),
         ];
-        assert_eq!(groups(&compaction_plan(&c, Some(1), &files, &opts)), [vec![0, 1, 2]]);
+        assert_eq!(groups(&compaction_plan(&c, Some(1), &files, &opts, 0)), [vec![0, 1, 2]]);
     }
 
     #[test]
@@ -617,9 +624,9 @@ mod tests {
         };
         let mut files = vec![file("a", day(1), 1000, 1), file("b", day(1), 1000, 2), file("c", day(3), 1000, 3)];
         files[2].newest_time = Some(3 * DAY + 1);
-        assert_eq!(groups(&compaction_plan(&c, Some(1), &files, &opts)), [vec![0, 1]]);
+        assert_eq!(groups(&compaction_plan(&c, Some(1), &files, &opts, 0)), [vec![0, 1]]);
         opts.cold_after = None;
-        assert_eq!(compaction_plan(&c, Some(1), &files, &opts).groups, []);
+        assert_eq!(compaction_plan(&c, Some(1), &files, &opts, 0).groups, []);
     }
 
     #[test]
@@ -638,17 +645,17 @@ mod tests {
                 newest_time: None,
             })
             .collect();
-        let plan = compaction_plan(&c, Some(1), &files, &MaintainOptions::default());
+        let plan = compaction_plan(&c, Some(1), &files, &MaintainOptions::default(), 0);
         let sizes: Vec<usize> = plan.groups.iter().map(|g| g.files.len()).collect();
         assert_eq!(sizes, [17, 17, 16], "balanced parts of at most {MAX_MERGE_INPUTS}");
         assert_eq!(plan.groups.iter().flat_map(|g| g.files.clone()).collect::<Vec<_>>(), (0..50).collect::<Vec<_>>());
         assert!(plan.more_to_compact);
 
         let capped = MaintainOptions { max_bytes: Some(20 * MB), ..MaintainOptions::default() };
-        let plan = compaction_plan(&c, Some(1), &files[..20], &capped);
+        let plan = compaction_plan(&c, Some(1), &files[..20], &capped, 0);
         assert_eq!((plan.groups.len(), plan.more_to_compact), (1, false));
         let capped = MaintainOptions { max_bytes: Some(MB), ..MaintainOptions::default() };
-        let plan = compaction_plan(&c, Some(1), &files, &capped);
+        let plan = compaction_plan(&c, Some(1), &files, &capped, 0);
         assert_eq!((plan.groups.len(), plan.more_to_compact), (1, true), "at least one group");
     }
 

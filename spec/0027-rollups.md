@@ -116,6 +116,11 @@ one recomputes the same buckets.
   meets a reading older than the retention looks for it as well, and records it before it leaves anything out. It can't
   look at newer readings: compaction puts a late reading and older rows into one file, and nothing tells them apart. So if
   the retention was made longer or removed since, a late reading still replaces the bucket.
+  - A refresh only looks while the table has no record. The first drop with one covers all before it, and to look any
+    further would take a partition for dropped whose files compaction has all merged with late readings. So a drop by
+    0.7.0 or older beside a newer release isn't noticed, and a late reading for that time replaces the bucket.
+  - For the same reason, compaction leaves partitions past the retention as they are. One that stays for a rollup keeps
+    the late readings in files of their own until the rollup has them.
 - **Settings that can't work are refused.** The raw table's retention has to cover the time from the end of a bucket's
   first partition to the refresh after the bucket's end: the refresh interval, plus the bucket without that partition
   for buckets longer than one. It is checked when the rollup is created, and when the retention or the interval changes.
