@@ -212,6 +212,8 @@ one recomputes the same buckets.
     files, as an `overwrite`. A reader sees the old buckets of a partition or the new ones, never both or neither, and a
     rollup of any size needs the memory and the time of one partition at once. Until the last commit the rollup reflects
     what it did before, so that a refresh that stops on the way is begun again, and no query uses it in between.
+    Who reads the rollup's own table between two of these commits sees some partitions corrected and others not yet,
+    which is no worse than before the refresh.
     - If another process commits to the rollup meanwhile, the partition is computed again only if its files changed.
     - These commits take the rollup's last-value index, since its newest bucket can be one that goes. The refresh builds
       it again after the last of them.
