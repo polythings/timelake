@@ -114,7 +114,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   ([#291](https://github.com/polythings/timelake/issues/291)). If Timelake can't tell which columns are the key, for
   example because one was dropped, appends and compaction stop with an error that names the setting and says what to do.
   `timelake alter` and `Table.set_properties` can now set `series-key`, `time-column`, and `ingest-time-column`, only to
-  the names that the same columns have now, or to settle which columns are meant.
+  the names that the same columns have now, or to settle which columns are meant. **Upgrade every process that writes
+  to a table whose key columns were renamed**: compaction by 0.7.0 or older removes readings that aren't duplicates
+  there, also those that a newer version wrote.
 - **Data loss with a writer that fell behind** ([#256](https://github.com/polythings/timelake/issues/256)). A writer that
   held a table's version while others committed and expiry deleted the metadata of the version after it created that
   version again, reported success, and went on beside the table: rows it reported as written were not in it, and its
