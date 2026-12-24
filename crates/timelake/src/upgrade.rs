@@ -13,7 +13,7 @@ use iceberg::spec::{MAIN_BRANCH, SnapshotReference, SnapshotRetention};
 use timelake_format::rows::align_batch;
 use timelake_format::{FORMAT_VERSION, FormatVersion, duration_millis};
 
-use crate::alter::write_properties;
+use crate::alter::update_properties;
 use crate::commit::{Change, commit, publish_retrying, rows_writable};
 use crate::error::{Error, Result};
 use crate::maintain::{MaintainOptions, compaction_plan};
@@ -118,12 +118,17 @@ impl Table {
         report.keep_snapshots_until_ms = Some(until);
 
         // Protect the snapshots before anything else commits, and record the format.
-        let mut set = vec![
-            (property::FORMAT_VERSION.into(), FORMAT_VERSION.to_string()),
-            (property::KEEP_SNAPSHOTS_UNTIL.into(), until.to_string()),
-        ];
-        set.extend(table.contract().key_ids.iter().map(|ids| (property::KEY_FIELD_IDS.into(), ids.to_string())));
-        let mut table = write_properties(&table, &set, &[]).await?;
+        let mut table = update_properties(&table, |base| {
+            // The key can have been changed, and set back, since the steps were planned.
+            rows_writable(base)?;
+            let mut set = vec![
+                (property::FORMAT_VERSION.into(), FORMAT_VERSION.to_string()),
+                (property::KEEP_SNAPSHOTS_UNTIL.into(), until.to_string()),
+            ];
+            set.extend(base.contract().key_ids.iter().map(|ids| (property::KEY_FIELD_IDS.into(), ids.to_string())));
+            Ok((set, vec![]))
+        })
+        .await?;
         for step in &report.steps {
             table = match step {
                 UpgradeStep::BuildLastValueIndex => build_index(&table).await?,
@@ -217,7 +222,7 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
-    use crate::testing::{T0, append_without_index, batch, faulty_lake, no_maintenance, opts};
+    use crate::testing::{T0, append_without_index, batch, faulty_lake, no_maintenance, opts, write_properties};
     use crate::{AppendOptions, MaintainOptions};
 
     fn rows(t: &Table) -> u64 {
