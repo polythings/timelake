@@ -180,7 +180,7 @@ async fn compact<H: Host>(
                 let files = match attempt.files {
                     Some(files) => files,
                     // Planning failed: perhaps on a footer, of any live file.
-                    None => base.live_files(host).await.map(<[Entry]>::to_vec).unwrap_or_default(),
+                    None => base.live_files(host).await.map_or_default(<[Entry]>::to_vec),
                 };
                 let newest = after_lost_race(host, &base, &files, plans, e).await?;
                 given.get_or_insert(std::mem::replace(&mut base, newest));
