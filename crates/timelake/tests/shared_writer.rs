@@ -2202,6 +2202,57 @@ async fn a_rollback_to_a_snapshot_on_a_list_keeps_its_files() {
     }
 }
 
+/// A file that can't be deleted keeps none of the others of its list, and takes few requests to find: a Worker may only
+/// send so many.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_that_cannot_be_deleted_keeps_none_of_its_list() {
+    use timelake_format::layout::expired_files_uri;
+    use timelake_format::maintain::maintain;
+
+    for (name, bad) in [("unused-0.", 1), ("unused-61.", 1), ("unused-99.", 1), ("7.parquet", 10)] {
+        let (_dir, lake) = temp_lake();
+        let t = lake.create_table("iot.r", &schema(), expiring(1, "1h")).await.unwrap();
+        let (t, _) = t.append(&[batch(T0, 1, 1, 1, |_, _| 1.0)], no_maintenance()).await.unwrap();
+        timelake::flush().await;
+        let files: Vec<_> = (0..100).map(|i| format!("{}/data/unused-{i}.parquet", t.location())).collect();
+        for uri in &files {
+            lake.storage().write(uri, "a".into()).await.unwrap();
+        }
+        let list = expired_files_uri(t.location(), 1, 1);
+        lake.storage().write(&list, due_list(&t, files.clone()).to_json().unwrap().into()).await.unwrap();
+        let host = EngineHost::new(&lake);
+        let is_bad = |uri: &String| uri.contains(name);
+        *host.faults.undeletable.lock().unwrap() =
+            Some(if bad == 1 { files.iter().find(|uri| is_bad(uri)).unwrap().clone().leak() } else { name });
+        let state = TableState::load(&&host, t.location()).await.unwrap();
+        let error = maintain(&&host, state, &MaintainOptions::default()).await.unwrap_err().to_string();
+        assert!(error.contains("injected refusal"), "{name}: {error}");
+        let mut left = vec![];
+        for uri in &files {
+            if lake.storage().exists(uri).await.unwrap() {
+                left.push(uri.clone());
+            }
+        }
+        let sent = host.faults.operation_names.lock().unwrap().clone();
+        let requests = sent.iter().filter(|o| o.starts_with("delete ") && o.contains("/unused-")).count();
+        if bad == 1 {
+            assert!(left.iter().all(is_bad) && left.len() == 1, "{name}: {left:?}");
+            // The whole list, and two for each of at most seven halves.
+            assert!(requests <= 1 + 2 * 7, "{name}: {requests}");
+        } else {
+            assert!(requests <= 3 * (1 + 2 * 7), "it gives up after three files: {requests}");
+        }
+        // The list stays, and with it what is left. Once the files can go, they do.
+        assert!(lake.storage().exists(&list).await.unwrap(), "{name}");
+        *host.faults.undeletable.lock().unwrap() = None;
+        let state = TableState::load(&&host, t.location()).await.unwrap();
+        maintain(&&host, state, &MaintainOptions::default()).await.unwrap();
+        for uri in files.iter().chain([&list]) {
+            assert!(!lake.storage().exists(uri).await.unwrap(), "{name}: {uri}");
+        }
+    }
+}
+
 /// A writer that may not delete tries a few lists, not all there are, and not the same ones each
 /// time.
 #[tokio::test(flavor = "multi_thread")]

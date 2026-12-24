@@ -50,7 +50,9 @@ never look at the lists, and a Timelake that doesn't know them only leaves the f
 - A list whose version was never published can end the wait of a file early: after a rollback to a snapshot on it, and a
   later expiry of that snapshot, the file goes when the first list is due, not the second.
 - Each list is worked through on its own. One that can't be read, or has a file that can't be deleted, stays; the run
-  goes on with the others and the metadata files, and returns the first error at the end. After three such lists it
+  goes on with the others and the metadata files, and returns the first error at the end. A file that can't be deleted
+  keeps none of the others of its list: the shared writer sends a request that failed again in halves, so that it takes
+  about 15 for one bad file in 100, and a Worker's limit on requests isn't reached. After three such files, or lists, it
   leaves the rest, or a writer that may not delete would try more of them with every expiry. Each run starts at a random
   list, so a few bad ones don't block the others.
 - A list with another `table-uuid` stays, and its files with it: a writer of a dropped table can leave one beside the

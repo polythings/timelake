@@ -5,7 +5,6 @@
 //! run rewrites keeps a run within a request's CPU time. Rollups are left to the engine.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::slice::from_ref;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -618,26 +617,27 @@ impl<H: Host> Listed<'_, H> {
         Ok(())
     }
 
-    /// Deletes `files`. The store may stop at the first that fails, so each is then sent on its own: one
-    /// that can't be deleted keeps none of the others. A run gives up after [`MAX_FAILED_LISTS`].
+    /// Deletes `files`. The store may stop at the first that fails, so the files of a request that fails are sent again
+    /// in halves: one that can't be deleted keeps none of the others, and costs about two requests for each time that
+    /// the list can be halved. A run gives up after [`MAX_FAILED_LISTS`] such files.
     async fn delete_each(&self, files: &[String], report: &mut MaintainReport) -> WriteResult<()> {
-        let mut deleted = self.host.delete(files).await;
-        if deleted.is_ok() {
-            report.objects_deleted += files.len();
-        } else if files.len() > 1 {
-            let mut failed = vec![];
-            for file in files {
-                match self.host.delete(from_ref(file)).await {
-                    Ok(()) => report.objects_deleted += 1,
-                    Err(e) => failed.push(e),
+        let (mut waiting, mut failures, mut failed) = (vec![files], 0, FirstError::default());
+        while failures < MAX_FAILED_LISTS
+            && let Some(files) = waiting.pop()
+        {
+            match self.host.delete(files).await {
+                Ok(()) => report.objects_deleted += files.len(),
+                Err(_) if files.len() > 1 => {
+                    let (first, second) = files.split_at(files.len() / 2);
+                    waiting.extend([second, first]);
                 }
-                if failed.len() == MAX_FAILED_LISTS {
-                    break;
+                Err(e) => {
+                    failures += 1;
+                    failed.note::<()>(Err(e));
                 }
             }
-            deleted = failed.into_iter().next().map_or(Ok(()), Err);
         }
-        Ok(deleted?)
+        Ok(failed.into_result()?)
     }
 
     /// Works through the list at `uri`, which another run left. A writer with an outdated version
