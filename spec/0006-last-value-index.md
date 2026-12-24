@@ -34,10 +34,14 @@ hundreds of thousands of series; making its cost per commit independent of the s
   the table's schema by Iceberg field id: a renamed column keeps its values, a dropped one is left out, and a new one
   is null. The same goes for the index in a head, whose metadata can be newer than its index: a Timelake up to 0.7 that
   commits on top of a schema change can write such heads. Only top-level columns are fitted (#288).
-- **An index by another column (#291):** Timelake 0.7.0 and older find the key by name. If a name of a key column, now or
-  before, has also been another column's, they go on with an index that has the newest rows by that column, and lacks
-  series. Nothing in the index says so, so for such a table, and for one whose metadata has lost a schema, latest-row
-  queries read the data files (`Table::index_by_series`). A mark that says by which key an index was made comes with #57.
+- **An index with another column's values (#291):** Timelake 0.7.0 and older take the columns of the last index by name.
+  Once a name has gone to another column, they go on with values under the wrong one for series that send nothing. If it
+  was a name of the key, the index has the newest rows by that column, and lacks series. A cast between structs goes by
+  name or position, so fields inside a column move the same way. Even without an append, such a version can write the
+  wrong values into a head, beside an index file that is still right. Nothing in either says so. So latest-row queries
+  read the data files if any name has belonged to two columns, if the fields inside a column have changed in more than
+  added or dropped ones, or if the metadata has lost a schema (`Contract::index_counts`). A mark that says that an index
+  is by this key and these columns comes with #57.
 - **Reads:** the Timelake reader rewrites latest-row queries (`ROW_NUMBER() … = 1`, `ORDER BY time DESC LIMIT 1` per
   series, `timelake latest`) onto the index. v0: 12 requests instead of 1,700–3,600 on S3; with the head, a cold
   `latest` takes one round trip.

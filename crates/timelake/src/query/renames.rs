@@ -9,16 +9,19 @@ use arrow::array::{
     TimestampMicrosecondArray, new_null_array,
 };
 use arrow::compute::{SortColumn, cast, concat_batches, lexsort_to_indices, take_record_batch};
-use arrow::datatypes::{DataType, Field, Int32Type, Schema, SchemaRef};
+use arrow::datatypes::{DataType, Field, Fields, Int32Type, Schema, SchemaRef};
 use arrow::util::display::array_value_to_string;
 use bytes::Bytes;
 use datafusion::prelude::{SessionContext, col};
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde_json::{Value, json};
+use timelake_format::metadata::{Metadata, TimelakeMetadata};
 
+use crate::cache::MetadataFile;
 use crate::footer::FileColumns;
 use crate::head;
+use crate::table::column_history;
 use crate::testing::{
     FaultyStore, T0, append_mistagged, append_rewritten, change_fields, change_metadata, faulty_lake, no_maintenance,
     opts, reopen,
@@ -636,6 +639,7 @@ const MOVED_KEYS: [(&str, Change, bool, &str, &str); 3] = [
         "renamed, and another column added with the name",
         |f| {
             f[1]["name"] = json!("dev");
+            f[2]["required"] = json!(false); // The rows written later leave `slot` out.
             f.push(json!({"id": 9, "name": "device", "required": false, "type": "int"}));
         },
         false,
@@ -774,6 +778,93 @@ async fn an_index_by_another_column_is_not_read() {
         let lake = reopen(&store);
         assert_eq!(lake.table("iot.r").await.unwrap().last_value_index(), Some(uri), "{what}");
         assert_eq!(latest(lake).await, expected, "{what}");
+    }
+}
+
+/// The newest rows of `iot.r`, from [`Session::latest`] and from a query for them.
+async fn newest(lake: &Lake) -> [RecordBatch; 2] {
+    let session = Session::new(lake.clone());
+    let latest = session.latest("iot.r").await.unwrap().sort_by(vec![col("device")]).unwrap().collect().await.unwrap();
+    let ranked = "SELECT *, row_number() OVER (PARTITION BY device ORDER BY time DESC) AS n FROM iot.r";
+    let sql = format!("SELECT * EXCEPT (n) FROM ({ranked}) WHERE n = 1 ORDER BY device");
+    [concat_batches(latest[0].schema_ref(), &latest).unwrap(), rows(session.context(), &sql).await]
+}
+
+/// 0.7.0 takes the columns of the last index by name, not only those of the key. So once a name has gone to another
+/// column, it writes the values of devices that send nothing under the wrong one: into the next index, or only into a
+/// head, beside an index that is still right.
+#[tokio::test]
+async fn an_index_with_values_of_another_column_is_not_read() {
+    let renamed_and_added: Change = |f| {
+        // If it had to have a value, 0.7.0 would stop.
+        (f[3]["name"], f[3]["required"]) = (json!("bottom"), json!(false));
+        f.push(json!({"id": 100, "name": "low", "required": false, "type": "double"}));
+    };
+    let changes =
+        [(CHANGES[1].0, CHANGES[1].1), (CHANGES[2].0, CHANGES[2].1), ("renamed, and added", renamed_and_added)];
+    for ((what, change), only_in_head) in changes.into_iter().flat_map(|c| [(c, false), (c, true)]) {
+        let (lake, store, table) = table(None).await;
+        let memory = SessionContext::new();
+        memory.register_batch("r", all(&lake).await).unwrap();
+        let before = rows(&memory, "SELECT * FROM r WHERE time = (SELECT max(time) FROM r) ORDER BY device").await;
+        change_fields(&table, change).await;
+
+        let changed = reopen(&store).table("iot.r").await.unwrap();
+        let (storage, uri) = (changed.lake().storage(), changed.last_value_index().unwrap());
+        let index = timelake_format::lvi::decode(storage.read(&uri).await.unwrap()).unwrap();
+        let by_name = timelake_format::rows::align_batch(&index, &changed.schema()).unwrap();
+        if only_in_head {
+            changed.lake().caches().metadata.insert(uri, MetadataFile::LastValues(by_name));
+            head::write(&changed).await.unwrap();
+            assert_eq!(head::stored_version(&changed).await.unwrap(), Some(changed.version()));
+        } else {
+            storage.write(&uri, timelake_format::lvi::encode(&by_name).unwrap().into()).await.unwrap();
+        }
+        let expected = under(&changed.schema(), &before);
+        for answer in newest(&reopen(&store)).await {
+            assert_eq!(answer.num_columns(), expected.num_columns());
+            assert_eq!(first_difference(&answer, &expected), None, "{what}, only in the head: {only_in_head}");
+        }
+    }
+}
+
+/// The fields inside a column have ids, too. A cast of a struct goes by their names.
+#[tokio::test]
+async fn names_inside_columns_are_followed_in_the_newest_rows() {
+    let values = |v: f64| Arc::new(Float64Array::from(vec![v, v + 1.0])) as ArrayRef;
+    let s = StructArray::from(vec![
+        (Arc::new(Field::new("low", DataType::Float64, true)), values(0.0)),
+        (Arc::new(Field::new("high", DataType::Float64, true)), values(1000.0)),
+    ]);
+    let list = DataType::List(Arc::new(Field::new("item", s.data_type().clone(), true)));
+    let entries =
+        Fields::from(vec![Field::new("key", DataType::Utf8, false), Field::new("value", s.data_type().clone(), true)]);
+    let map = DataType::Map(Arc::new(Field::new("entries", DataType::Struct(entries), false)), false);
+    let columns: [(&str, ArrayRef); 5] = [
+        ("time", Arc::new(TimestampMicrosecondArray::from(vec![T0; 2]).with_timezone("UTC"))),
+        ("device", Arc::new(Int32Array::from(vec![0, 1]))),
+        ("s", Arc::new(s)),
+        ("l", new_null_array(&list, 2)),
+        ("m", new_null_array(&map, 2)),
+    ];
+    let batch = RecordBatch::try_from_iter_with_nullable(columns.map(|(name, column)| (name, column, true))).unwrap();
+    let (lake, store) = faulty_lake();
+    let table = lake.create_table("iot.r", &batch.schema(), opts()).await.unwrap();
+    let (table, _) = table.append(&[batch], no_maintenance()).await.unwrap();
+    crate::flush().await;
+    change_fields(&table, |f| swap(f[2]["type"]["fields"].as_array_mut().unwrap(), 0, 1)).await;
+
+    let lake = reopen(&store);
+    let table = lake.table("iot.r").await.unwrap();
+    // The writer for JavaScript reads the metadata with other code.
+    let shared = Metadata::parse(&serde_json::to_vec(table.metadata()).unwrap()).unwrap().column_history().unwrap();
+    assert_eq!(shared, column_history(table.metadata()));
+    assert_eq!(shared.schemas[0].columns.iter().map(|c| c.inside.len()).collect::<Vec<_>>(), [0, 0, 2, 1, 2, 0]);
+
+    for answer in newest(&lake).await {
+        let s = answer.column_by_name("s").unwrap().as_struct();
+        assert_eq!(s.column_by_name("high").unwrap(), &values(0.0));
+        assert_eq!(s.column_by_name("low").unwrap(), &values(1000.0));
     }
 }
 

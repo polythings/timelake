@@ -5,7 +5,7 @@
 //! duplicates. So a table stores the field ids too ([`KeyIds`]). For one from before that, the
 //! sort order it was created with has them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::result::Result as StdResult;
 use std::str::FromStr;
@@ -61,6 +61,8 @@ pub struct PastColumn {
     pub required: bool,
     /// Whether rows from before it was added have a value in it (Iceberg's `initial-default`).
     pub has_default: bool,
+    /// The fields inside it: those of a struct, the element of a list, or the key and value of a map.
+    pub inside: Vec<Self>,
 }
 
 /// One of the schemas in a table's metadata.
@@ -154,23 +156,39 @@ impl ColumnHistory {
     fn with_names_now(&self, contract: &Contract, ids: KeyIds) -> Contract {
         let name = |id: &i32| self.name_now(*id).cloned();
         let key: Vec<i32> = settings(contract, &ids).iter().flat_map(|s| s.ids.iter().copied()).collect();
-        let key_names_moved = !self.is_complete() || self.share_names(&key);
+        let key_names_moved = !self.is_complete() || self.share_names(|c| key.contains(&c.id));
+        let names_moved = key_names_moved || self.share_names(|_| true) || self.fields_inside_moved();
         Contract {
             series_key: ids.series_key.iter().filter_map(name).collect(),
             time_column: name(&ids.time_column),
             ingest_time_column: ids.ingest_time_column.as_ref().and_then(name),
             key_ids: Some(ids),
             key_names_moved,
+            names_moved,
             ..contract.clone()
         }
     }
 
-    /// Whether a name of one of the columns `ids`, now or before, has also been another column's.
-    fn share_names(&self, ids: &[i32]) -> bool {
+    /// Whether a name of one of the columns `among` them, now or before, has also been another column's.
+    fn share_names(&self, among: impl Fn(&PastColumn) -> bool) -> bool {
         let columns = || self.schemas.iter().flat_map(|s| &s.columns);
-        let names: HashMap<&str, i32> =
-            columns().filter(|c| ids.contains(&c.id)).map(|c| (c.name.as_str(), c.id)).collect();
+        let names: HashMap<&str, i32> = columns().filter(|c| among(c)).map(|c| (c.name.as_str(), c.id)).collect();
         columns().any(|c| names.get(c.name.as_str()).is_some_and(|id| *id != c.id))
+    }
+
+    /// Whether the fields inside a column differ between two schemas in more than some that only one of them has. A
+    /// cast from the one struct to the other, by name or by position, can then give a field the values of another.
+    fn fields_inside_moved(&self) -> bool {
+        let mut inside: HashMap<i32, Vec<HashSet<(i32, &str)>>> = HashMap::new();
+        let mut columns: Vec<_> = self.schemas.iter().flat_map(|s| &s.columns).collect();
+        while let Some(c) = columns.pop() {
+            inside.entry(c.id).or_default().push(c.inside.iter().map(|f| (f.id, f.name.as_str())).collect());
+            columns.extend(&c.inside);
+        }
+        inside.into_values().any(|mut fields| {
+            fields.sort_by_key(HashSet::len);
+            fields.windows(2).any(|pair| !pair[0].is_subset(&pair[1]))
+        })
     }
 
     /// The first sort order, if it is that of a key: Timelake creates a table sorted by its series
@@ -378,14 +396,17 @@ fn quoted(names: &[impl fmt::Debug]) -> String {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::slice::from_ref;
 
     use super::*;
 
+    fn column(id: i32, name: &str, inside: Vec<PastColumn>) -> PastColumn {
+        PastColumn { id, name: name.into(), required: id == 5, has_default: false, inside }
+    }
+
     /// A schema with columns by id and name; the insertion time is required.
     fn schema(id: i32, columns: &[(i32, &str)]) -> PastSchema {
-        let column =
-            |&(id, name): &(i32, &str)| PastColumn { id, name: name.into(), required: id == 5, has_default: false };
-        PastSchema { id, columns: columns.iter().map(column).collect() }
+        PastSchema { id, columns: columns.iter().map(|&(id, name)| column(id, name, vec![])).collect() }
     }
 
     const CREATED: [(i32, &str); 5] = [(1, "time"), (2, "device"), (3, "slot"), (4, "arrived"), (5, "_ingest_ts")];
@@ -437,6 +458,55 @@ mod tests {
         let schemas = vec![schema(0, &CREATED), schema(1, &again), schema(2, &dropped)];
         let later = ColumnHistory { schemas, current: 2, ..history(&dropped) };
         assert_eq!(names(&later).unwrap(), found("dev", "time", "_ingest_ts", true));
+    }
+
+    /// Whether the last-value index of a table with these columns, one schema after the other, can have a value of
+    /// another column.
+    fn index_may_be_wrong(schemas: &[&[PastColumn]]) -> bool {
+        let first = CREATED.map(|(id, name)| column(id, name, vec![])).to_vec();
+        let schemas = schemas.iter().zip(0..).map(|(more, id)| PastSchema { id, columns: [&first, *more].concat() });
+        let h = ColumnHistory { schemas: schemas.collect(), current: 0, ..history(&CREATED) };
+        let c = h.resolve(&contract("device", "_ingest_ts")).unwrap();
+        assert!(!c.key_names_moved && c.is_sorted(Some(1), Some(1)), "the key's names are the same");
+        assert_eq!(c.index_counts(), !c.names_moved);
+        c.names_moved
+    }
+
+    /// Any column can have its name from another one, not only one of the key.
+    #[test]
+    fn names_of_values_move_too() {
+        let c = |id: i32, name: &str| column(id, name, vec![]);
+        let created = [c(6, "low"), c(7, "high")];
+        assert!(!index_may_be_wrong(&[&created]));
+        assert!(!index_may_be_wrong(&[&created, &[c(6, "bottom"), c(7, "high")]]), "renamed");
+        assert!(!index_may_be_wrong(&[&created, &[c(7, "high")], &[c(7, "high"), c(8, "top")]]), "dropped, and added");
+        assert!(index_may_be_wrong(&[&created, &[c(6, "high"), c(7, "low")]]), "swapped");
+        assert!(index_may_be_wrong(&[&created, &[c(7, "high")], &[c(7, "high"), c(8, "low")]]), "added again");
+        let renamed = [c(6, "bottom"), c(7, "high")];
+        assert!(index_may_be_wrong(&[&created, &renamed, &[&renamed[..], &[c(8, "low")]].concat()]), "added again");
+        assert!(index_may_be_wrong(&[&created, &[c(6, "high"), c(7, "low")], &created]), "swapped, and back");
+    }
+
+    /// So can a field inside one, and one that only takes the place of another.
+    #[test]
+    fn names_inside_columns_move_too() {
+        let c = |id: i32, name: &str| column(id, name, vec![]);
+        for depth in 0..3 {
+            let of = |fields: &[PastColumn]| {
+                (0..depth).fold(column(20, "s", fields.to_vec()), |s, i| column(21 + i, "list", vec![s]))
+            };
+            let created = of(&[c(10, "low"), c(11, "high")]);
+            let more = of(&[c(10, "low"), c(12, "mean"), c(11, "high")]);
+            let fewer = of(&[c(11, "high")]);
+            assert!(!index_may_be_wrong(&[&[], from_ref(&created), &[more], &[fewer]]), "added, and dropped");
+            for (what, later) in [
+                ("swapped", [c(10, "high"), c(11, "low")]),
+                ("added again", [c(12, "low"), c(11, "high")]),
+                ("another in its place", [c(12, "mean"), c(11, "high")]),
+            ] {
+                assert!(index_may_be_wrong(&[from_ref(&created), &[of(&later)]]), "{what}");
+            }
+        }
     }
 
     const SWAPPED: [(i32, &str); 4] = [(1, "time"), (2, "slot"), (3, "device"), (5, "_ingest_ts")];

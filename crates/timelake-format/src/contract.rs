@@ -193,6 +193,10 @@ pub struct Contract {
     /// metadata lacks an earlier schema. Timelake 0.7.0 and older go by the names, so what they wrote
     /// can be by that column. (Without such a name they can't write to the table.)
     pub key_names_moved: bool,
+    /// The same for the name of any column, or for the fields inside one: Timelake 0.7.0 and older also take the values
+    /// of the last-value index by name, and those inside a struct by name or position. True if
+    /// [`Self::key_names_moved`] is.
+    pub names_moved: bool,
     /// Partitions entirely older than this are dropped by maintenance.
     pub retention: Option<Duration>,
     /// Compaction writes files of about this size.
@@ -287,6 +291,7 @@ impl Contract {
             key_ids,
             unknown_keys,
             key_names_moved: false,
+            names_moved: false,
             retention: p.duration(property::RETENTION)?,
             target_file_size: p.positive(property::TARGET_FILE_SIZE, Self::DEFAULT_TARGET_FILE_SIZE)?,
             row_group_rows: p.positive(property::ROW_GROUP_ROWS, Self::DEFAULT_ROW_GROUP_ROWS)?,
@@ -352,6 +357,13 @@ impl Contract {
     /// key once, as Timelake writes them; `table` is the table's sort order.
     pub fn is_sorted(&self, file: Option<i32>, table: Option<i32>) -> bool {
         file == table && !self.key_names_moved
+    }
+
+    /// Whether the last-value index, its file and the copy in a head, has the newest row of every series with the
+    /// values of its own columns. If names have moved, one that Timelake 0.7.0 went on with has the newest rows by
+    /// another column, or values under the name of another one, and nothing in it says so.
+    pub fn index_counts(&self) -> bool {
+        !self.names_moved
     }
 
     /// Errors when this Timelake can't read the table correctly: its format is newer than

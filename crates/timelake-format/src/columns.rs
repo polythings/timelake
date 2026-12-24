@@ -563,8 +563,13 @@ mod tests {
 
     /// Schemas with these columns, one after the other.
     fn history(schemas: &[&[(i32, &str)]]) -> ColumnHistory {
-        let column =
-            |&(id, name): &(i32, &str)| PastColumn { id, name: name.into(), required: false, has_default: false };
+        let column = |&(id, name): &(i32, &str)| PastColumn {
+            id,
+            name: name.into(),
+            required: false,
+            has_default: false,
+            inside: vec![],
+        };
         let schemas = schemas.iter().zip(0..);
         let schemas: Vec<_> =
             schemas.map(|(s, id)| PastSchema { id, columns: s.iter().map(column).collect() }).collect();

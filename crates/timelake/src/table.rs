@@ -8,6 +8,7 @@ use iceberg::arrow::schema_to_arrow_schema;
 use iceberg::spec::{
     DataContentType, DataFile, DataFileBuilder, DataFileFormat, Datum, ManifestContentType, ManifestFile,
     ManifestStatus, NestedFieldRef, PrimitiveLiteral, PrimitiveType, SnapshotRef, TableMetadata, TableMetadataBuilder,
+    Type,
 };
 use timelake_format::columns::{NAME_MAPPING, TableColumns};
 use timelake_format::commit::{VersionId, is_table, table_uuid_in};
@@ -193,15 +194,27 @@ impl LiveEntry {
     }
 }
 
+fn past_column(f: &NestedFieldRef) -> PastColumn {
+    let inside = match f.field_type.as_ref() {
+        Type::Primitive(_) => vec![],
+        Type::Struct(s) => s.fields().iter().map(past_column).collect(),
+        Type::List(l) => vec![past_column(&l.element_field)],
+        Type::Map(m) => vec![past_column(&m.key_field), past_column(&m.value_field)],
+    };
+    PastColumn {
+        id: f.id,
+        name: f.name.clone(),
+        required: f.required,
+        has_default: f.initial_default.is_some(),
+        inside,
+    }
+}
+
 /// The columns of a table with `metadata`, now and in earlier schemas.
 pub(crate) fn column_history(metadata: &TableMetadata) -> ColumnHistory {
-    let column = |f: &NestedFieldRef| {
-        let has_default = f.initial_default.is_some();
-        PastColumn { id: f.id, name: f.name.clone(), required: f.required, has_default }
-    };
     let mut schemas: Vec<_> = metadata
         .schemas_iter()
-        .map(|s| PastSchema { id: s.schema_id(), columns: s.as_struct().fields().iter().map(column).collect() })
+        .map(|s| PastSchema { id: s.schema_id(), columns: s.as_struct().fields().iter().map(past_column).collect() })
         .collect();
     schemas.sort_by_key(|s| s.id);
     let mut orders: Vec<_> = metadata.sort_orders_iter().collect();
@@ -404,10 +417,9 @@ impl Table {
         self.summary_value(summary::LAST_VALUE_INDEX).map(str::to_string)
     }
 
-    /// The last-value index if it has the newest row of every series. If a name of the key has moved, one that Timelake
-    /// 0.7.0 went on with has the newest rows by another column: of two devices in one slot, only one.
+    /// The last-value index if it can be relied on ([`Contract::index_counts`](timelake_format::Contract::index_counts)).
     pub(crate) fn index_by_series(&self) -> Option<String> {
-        self.last_value_index().filter(|_| !self.contract().key_names_moved)
+        self.last_value_index().filter(|_| self.contract().index_counts())
     }
 
     /// The id of the table's sort order, as data files written by Timelake carry it.
