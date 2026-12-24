@@ -149,11 +149,13 @@ fn by_an_older_release(dir: &Path, table: &str) {
     });
 }
 
-/// The columns of `batch` that `table` has, under the names it has for them.
+/// The columns of `batch` that `table` has, under the names it has for them. One with a new name gets the values of the
+/// first of its type.
 fn common_columns(table: &Table, batch: &RecordBatch) -> RecordBatch {
     let schema = table.schema();
     let columns = schema.fields().iter().filter(|field| field.name() != "_ingest_ts").map(|field| {
-        let column = batch.column_by_name(field.name()).or_else(|| batch.column_by_name("value"));
+        let of_type = || batch.columns().iter().find(|column| column.data_type() == field.data_type());
+        let column = batch.column_by_name(field.name()).or_else(of_type);
         (field.name().clone(), Arc::clone(column.unwrap()))
     });
     RecordBatch::try_from_iter(columns.collect::<Vec<_>>()).unwrap()
