@@ -52,10 +52,12 @@ pub(super) fn file_statistics(schema: &SchemaRef, f: &LiveEntry) -> Statistics {
             let mut cs = ColumnStatistics::new_unknown();
             if let Some(id) = field_id(schema, i) {
                 let dt = schema.field(i).data_type();
-                if let Some(v) = df.lower_bounds().get(&id).and_then(|d| datum_to_scalar(d, dt)) {
+                let bound = |bound: Option<&Datum>| bound.and_then(|d| datum_to_scalar(d, dt));
+                let (lower, upper) = f.bounds(id);
+                if let Some(v) = bound(lower) {
                     cs.min_value = Precision::Inexact(v);
                 }
-                if let Some(v) = df.upper_bounds().get(&id).and_then(|d| datum_to_scalar(d, dt)) {
+                if let Some(v) = bound(upper) {
                     cs.max_value = Precision::Inexact(v);
                 }
                 if let Some(n) = df.null_value_counts().get(&id) {
@@ -94,10 +96,10 @@ impl FileStats {
                     files.iter().map(|f| bound(f).and_then(|d| datum_to_scalar(d, dt)).unwrap_or_else(|| null.clone()));
                 ScalarValue::iter_to_array(values).ok()
             };
-            if let Some(a) = column(&|f| f.data_file.lower_bounds().get(&id)) {
+            if let Some(a) = column(&|f| f.bounds(id).0) {
                 mins.insert(field.name().clone(), a);
             }
-            if let Some(a) = column(&|f| f.data_file.upper_bounds().get(&id)) {
+            if let Some(a) = column(&|f| f.bounds(id).1) {
                 maxs.insert(field.name().clone(), a);
             }
             let counts: UInt64Array = files.iter().map(|f| f.data_file.null_value_counts().get(&id).copied()).collect();
@@ -137,6 +139,169 @@ impl PruningStatistics for FileStats {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arrow::array::{AsArray, Float32Array, Float64Array, Int32Array, RecordBatch, TimestampMicrosecondArray};
+    use arrow::compute::concat_batches;
+    use arrow::datatypes::{Field, Schema};
+    use datafusion::prelude::SessionContext;
+
+    use crate::testing::{T0, append_rewritten, faulty_lake, no_maintenance, opts, reopen};
+    use crate::{Lake, Session, property};
+
+    const DAY: i64 = 86_400_000_000;
+    /// Rows of a data page in the tables with NaN.
+    const PAGE: usize = 100;
+
+    /// Readings of one device, or null: a time, the value as `value` (double) and as `small` (real).
+    fn readings(rows: &[(i64, Option<f64>)]) -> RecordBatch {
+        let utc = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
+        let schema = Schema::new(vec![
+            Field::new("time", utc, false),
+            Field::new("device", DataType::Int32, true),
+            Field::new("value", DataType::Float64, true),
+            Field::new("small", DataType::Float32, true),
+        ]);
+        #[expect(clippy::cast_possible_truncation, reason = "small numbers and NaN")]
+        let small = rows.iter().map(|r| r.1.map(|v| v as f32)).collect::<Float32Array>();
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(TimestampMicrosecondArray::from_iter_values(rows.iter().map(|r| r.0)).with_timezone("UTC")),
+            Arc::new(Int32Array::from(vec![1; rows.len()])),
+            Arc::new(rows.iter().map(|r| r.1).collect::<Float64Array>()),
+            Arc::new(small),
+        ];
+        RecordBatch::try_new(Arc::new(schema), columns).unwrap()
+    }
+
+    /// The values of a file each: without NaN, with some, and with nothing else, of both signs; and of three pages.
+    fn values() -> Vec<Vec<Option<f64>>> {
+        let (nan, negative) = (f64::NAN, f64::NAN.copysign(-1.0));
+        let files: [&[f64]; 12] = [
+            &[1.0, 2.0, 3.0],
+            &[9.0, 10.0],
+            &[5.0, 5.0],
+            &[1.0, nan],
+            &[9.0, nan],
+            &[5.0, 5.0, nan],
+            &[1.0, negative],
+            &[9.0, negative],
+            &[nan],
+            &[negative],
+            &[nan, negative],
+            &[1.0, 9.0, nan, negative],
+        ];
+        let mut files: Vec<Vec<Option<f64>>> = files.iter().map(|f| f.iter().copied().map(Some).collect()).collect();
+        files.extend([vec![None], vec![None, Some(nan)]]);
+        let mut pages = vec![Some(1.0); 3 * PAGE];
+        pages[PAGE + 1] = Some(nan);
+        pages[PAGE + 2] = Some(negative);
+        pages[2 * PAGE..].fill(Some(9.0));
+        files.push(pages);
+        files
+    }
+
+    /// A table of [`values`], `apart` in a day for each file, or all files over the same hours of one day. Without `counts`,
+    /// the manifests don't say how many values are NaN, as those of other engines may not.
+    async fn table_with_nan(apart: bool, counts: bool) -> (Lake, Lake) {
+        let (lake, store) = faulty_lake();
+        let mut options = opts();
+        options.properties.insert(property::DATA_PAGE_ROWS.into(), PAGE.to_string());
+        let mut table = lake.create_table("iot.r", readings(&[]).schema().as_ref(), options).await.unwrap();
+        for (file, values) in (0i32..).zip(values()) {
+            let start = T0 + if apart { i64::from(file) * DAY } else { i64::from(file) };
+            let rows: Vec<_> = values.into_iter().zip(0..).map(|(v, i)| (start + i * 1_000_000, v)).collect();
+            let rows = readings(&rows);
+            table = if counts {
+                table.append(&[rows], no_maintenance()).await.unwrap().0
+            } else {
+                let day = i32::try_from(T0 / DAY).unwrap() + if apart { file } else { 0 };
+                append_rewritten(&table, Some(day), rows, bytes::Bytes::clone).await
+            };
+        }
+        crate::flush().await;
+        (lake, reopen(&store))
+    }
+
+    /// Queries of a float column `$c` of table `$t` that could skip files, row groups, or pages by their bounds.
+    fn queries() -> Vec<String> {
+        let nan = "'NaN'::double";
+        let long_list = (0..30).map(|i| format!("{}", 5 + i * 10)).collect::<Vec<_>>().join(", ");
+        let mut filters = vec![
+            "NOT $c <= 7".into(),
+            "$c BETWEEN 2 AND 9".into(),
+            "$c NOT BETWEEN 2 AND 9".into(),
+            "$c NOT IN (5)".into(),
+            "$c IS DISTINCT FROM 5".into(),
+            "$c IS NULL".into(),
+            "isnan($c)".into(),
+            "-$c < -7".into(),
+            format!("$c IN (5, {nan})"),
+            format!("$c IN ({long_list})"),
+            format!("$c IN ({long_list}, {nan})"),
+        ];
+        for value in ["5", "7", nan] {
+            filters.extend([">", ">=", "<", "<=", "=", "<>"].map(|op| format!("$c {op} {value}")));
+        }
+        let mut queries: Vec<String> =
+            filters.iter().map(|f| format!("SELECT time, $c FROM $t WHERE {f} ORDER BY time")).collect();
+        for order in ["", "NULLS FIRST", "NULLS LAST", "DESC", "DESC NULLS LAST"] {
+            queries.extend([1, 5, 50].map(|k| format!("SELECT $c FROM $t ORDER BY $c {order} LIMIT {k}")));
+        }
+        queries.push("SELECT min($c), max($c), count(DISTINCT $c) FROM $t".into());
+        for value in ["9", nan] {
+            queries.push(format!("SELECT count(*) FROM $t JOIN (VALUES ({value}::double)) AS v(x) ON $c = x"));
+        }
+        queries
+    }
+
+    async fn rows(ctx: &SessionContext, sql: &str) -> RecordBatch {
+        let batches = ctx.sql(sql).await.unwrap().collect().await.unwrap();
+        let schema = batches.first().map_or_else(|| Arc::new(Schema::empty()), RecordBatch::schema);
+        concat_batches(&schema, &batches).unwrap()
+    }
+
+    /// NaN is above every number, or below them with its sign bit set, and bounds leave it out: skipping by them must
+    /// not lose it. Every answer is that of the same rows in memory, where nothing is skipped.
+    #[tokio::test]
+    async fn pruning_keeps_nan() {
+        /// How the table's files are spread, whether manifests count NaN, whether footers come from the head, and which
+        /// columns to ask for.
+        const CASES: [(bool, bool, bool, &[&str]); 4] = [
+            (true, true, false, &["value", "small"]),
+            (true, true, true, &["value"]),
+            (true, false, false, &["value"]),
+            (false, true, false, &["value"]),
+        ];
+        for (apart, counts, from_head, columns) in CASES {
+            let (warm, cold) = table_with_nan(apart, counts).await;
+            let session = Session::new(if from_head { cold } else { warm });
+            session.sql("SET datafusion.execution.target_partitions = 2").await.unwrap();
+            let all = rows(session.context(), "SELECT * FROM iot.r").await;
+            assert_eq!(all.num_rows(), values().iter().map(Vec::len).sum::<usize>());
+            let memory = SessionContext::new();
+            memory.register_batch("r", all).unwrap();
+            for (query, column) in queries().iter().flat_map(|q| columns.iter().map(move |c| (q, c))) {
+                let of = |table| query.replace("$t", table).replace("$c", column);
+                let answer = rows(session.context(), &of("iot.r")).await;
+                let expected = rows(&memory, &of("r")).await;
+                let case = format!("{}, apart: {apart}, counts: {counts}, from the head: {from_head}", of("iot.r"));
+                assert_eq!(answer.columns(), expected.columns(), "{case}");
+            }
+        }
+    }
+
+    /// Files whose bounds on a float series key don't overlap can still hold the same key, if it is NaN.
+    #[tokio::test]
+    async fn a_nan_key_is_deduplicated() {
+        let (lake, _store) = faulty_lake();
+        let mut options = opts();
+        options.series_key = vec!["value".into()];
+        let mut table = lake.create_table("iot.r", readings(&[]).schema().as_ref(), options).await.unwrap();
+        for number in [1.0, 5.0] {
+            let rows = readings(&[(T0, Some(number)), (T0, Some(f64::NAN))]);
+            table = table.append(&[rows], no_maintenance()).await.unwrap().0;
+        }
+        let count = rows(Session::new(lake).context(), "SELECT count(*) FROM iot.r").await;
+        assert_eq!(count.column(0).as_primitive::<arrow::datatypes::Int64Type>().values(), &[3]);
+    }
 
     #[test]
     fn bounds_convert_to_the_column_type() {
