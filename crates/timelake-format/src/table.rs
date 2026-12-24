@@ -145,12 +145,11 @@ impl TableState {
     /// The live files, read from the manifests unless known.
     pub async fn live_files<S: Store>(&mut self, host: &S) -> WriteResult<&[Entry]> {
         if self.files.is_none() {
-            let mut files = vec![];
-            for m in self.manifests(host).await? {
-                let entries = Self::manifest(host, &m).await?;
-                files.extend(entries.into_iter().filter(|e| e.status != Status::Deleted));
-            }
-            self.files = Some(files);
+            // All at once, as a commit that merges them reads them.
+            let manifests = self.manifests(host).await?;
+            let read = manifests.iter().map(|m| Self::manifest(host, m));
+            let entries = futures_util::future::try_join_all(read).await?.into_iter().flatten();
+            self.files = Some(entries.filter(|e| e.status != Status::Deleted).collect());
         }
         Ok(self.files.as_deref().unwrap_or_default())
     }
@@ -174,17 +173,20 @@ impl TableState {
     /// Writes the head of this version unless the stored one is as new. Two writers racing can
     /// leave the older head; readers notice it is behind the listing and skip it. (The engine
     /// replaces a head with a conditional PUT instead, so it never moves back.) One of a dropped
-    /// table is replaced whatever its version is. A writer that hasn't read the table's files
-    /// has none to put there, and deletes the stored one if readers are better off without it.
-    pub async fn write_head<S: Store>(&self, host: &S) -> WriteResult<()> {
+    /// table is replaced whatever its version is. A writer that opened the table without a head of
+    /// its version reads the table's files here, from the manifests, and knows them from then on. If
+    /// they can't be read, a head that it would replace is deleted: readers then go by the metadata
+    /// files.
+    pub async fn write_head<S: Store>(&mut self, host: &S) -> WriteResult<()> {
         let uri = head_uri(&self.location);
         let Some(codec) = self.contract.head_format.as_deref().and_then(built_in) else {
             // Turned off, or a codec the shared writer doesn't have: leave no stale head behind.
             return Ok(host.delete(&[uri]).await?);
         };
+        // Before the look at the stored head, so that another writer has less time to replace it after that.
+        let known = self.live_files(host).await.map(|_| ());
         let stored = host.get_range(&uri, 0, MAX_HEADER).await.ok();
-        let version = stored.as_ref().and_then(|prefix| Header::parse(prefix).map(|h| h.version));
-        let keep = match version {
+        let keep = match stored.as_ref().and_then(|prefix| Header::parse(prefix).map(|h| h.version)) {
             Some(version) => match version.cmp(&self.version) {
                 Ordering::Less => false,
                 // It can be another table's, which was dropped without a marker (spec 3).
@@ -199,13 +201,11 @@ impl TableState {
         if keep {
             return Ok(());
         }
-        let Some(files) = &self.files else {
-            let leads_here = match version {
-                Some(version) if version < self.version => self.is_reached_from(host, version).await?,
-                _ => false,
-            };
-            return if stored.is_some() && !leads_here { Ok(host.delete(&[uri]).await?) } else { Ok(()) };
-        };
+        if known.is_err() && stored.is_some() {
+            host.delete(std::slice::from_ref(&uri)).await?;
+        }
+        known?;
+        let files = self.files.as_deref().unwrap_or_default();
         let budget = self.contract.head_inline_bytes;
         let mut head = HeadBuilder::new(self.version, codec, self.metadata.to_json(), files, budget)?;
         if let Some(index) = &self.last_values {
@@ -220,14 +220,6 @@ impl TableState {
             }
         }
         Ok(host.put(&uri, head.finish()?).await?)
-    }
-
-    /// Whether a reader gets from a head of the older `version` to this one. Readers that don't list the files (plain
-    /// HTTPS, web browsers) take the newer of the head and the hint, and go forward from there while there is a next
-    /// version. If the write of the hint has failed, an outdated head is all they have. But if the next version has
-    /// expired, they take the head for the newest one, and give outdated rows, or those of a dropped table.
-    async fn is_reached_from<S: Store>(&self, host: &S, version: u64) -> WriteResult<bool> {
-        Ok(host.exists(&metadata_uri(&self.location, version + 1)).await?)
     }
 
     /// Whether the stored head, of `version` above this one, was left by a table that was dropped without a marker, and

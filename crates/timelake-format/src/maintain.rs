@@ -693,7 +693,7 @@ async fn expire<H: Host>(host: &H, table: TableState, report: &mut MaintainRepor
                 return Ok(table);
             }
             Expiry::Lost => {}
-            Expiry::Published { table, snapshots, outside } => {
+            Expiry::Published { mut table, snapshots, outside } => {
                 report.snapshots_expired += snapshots;
                 report.objects_waiting += run.lists.waiting();
                 report.objects_outside += outside;

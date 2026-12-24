@@ -4062,9 +4062,75 @@ async fn shared_writer_and_a_late_head_of_the_same_version() {
     assert_eq!(values(dir.path()).await, expected((200..204).chain(300..301).chain(401..402)));
 }
 
+/// The data files of a version, by path.
+async fn live_paths(host: &EngineHost, mut state: TableState) -> Vec<String> {
+    let mut paths: Vec<_> = state.live_files(&host).await.unwrap().iter().map(|e| e.file.path.clone()).collect();
+    paths.sort_unstable();
+    paths
+}
+
+/// A writer that opens a table without a head, or with an older one, doesn't know its files. It reads them for the head
+/// of its first commit, and that one has all of them. So a process that opens the table for each append, as a function
+/// does, finds a head there the next time.
+#[tokio::test]
+async fn shared_writer_brings_the_head_back() {
+    for (old_head, maintain) in [(false, false), (true, false), (false, true), (true, true)] {
+        let case = format!("an old head: {old_head}, maintenance: {maintain}");
+        let (dir, lake) = temp_lake();
+        let head = dir.path().join("iot/r/metadata/timelake-head");
+        let t = append_values(lake.create_table("iot.r", &schema(), opts()).await.unwrap(), 0..2).await;
+        let old = std::fs::read(&head).unwrap();
+        append_values(t.clone(), 2..5).await;
+        std::fs::remove_file(&head).unwrap();
+        if old_head {
+            std::fs::write(&head, old).unwrap();
+        }
+
+        let host = EngineHost::new(&open(dir.path()));
+        let state = TableState::load(&&host, t.location()).await.unwrap();
+        let options = SharedAppend { maintain: Some(maintain), ..SharedAppend::default() };
+        let (appended, _) = append(&&host, state, &[value(5)], &options).await.unwrap();
+        let stored = std::fs::read(&head).unwrap();
+        assert_eq!(Header::parse(&stored).map(|h| h.version), Some(appended.version), "{case}");
+        assert_eq!(values(dir.path()).await, expected(0..6), "{case}");
+
+        // The files that the next process has from the head are those of the manifests.
+        let read = host.faults.read.lock().unwrap().len();
+        let opened = TableState::load(&&host, t.location()).await.unwrap();
+        assert_eq!(opened.version, appended.version, "{case}");
+        let from_head = live_paths(&host, opened).await;
+        assert_eq!(host.faults.read.lock().unwrap()[read..], [head_uri(t.location())], "{case}: nothing else is read");
+        let loaded = TableState::load_version(&&host, t.location(), appended.version).await.unwrap();
+        assert_eq!(from_head, live_paths(&host, loaded).await, "{case}");
+        assert_eq!(from_head.len(), 6, "{case}");
+    }
+}
+
+/// If the files can't be read for the head, an older one goes, and the append is done all the same.
+#[tokio::test]
+async fn shared_writer_without_the_files_leaves_no_old_head() {
+    let (dir, lake) = temp_lake();
+    let head = dir.path().join("iot/r/metadata/timelake-head");
+    let t = append_values(lake.create_table("iot.r", &schema(), opts()).await.unwrap(), 0..2).await;
+    let old = std::fs::read(&head).unwrap();
+    append_values(t.clone(), 2..3).await;
+    std::fs::write(&head, old).unwrap();
+
+    let host = EngineHost::new(&open(dir.path()));
+    let state = TableState::load(&&host, t.location()).await.unwrap();
+    *host.faults.unreadable.lock().unwrap() = Some("-m.avro");
+    let appended = shared_append(&host, &state, 3).await.unwrap();
+    assert!(!head.exists());
+    assert_eq!(values(dir.path()).await, expected(0..4));
+
+    *host.faults.unreadable.lock().unwrap() = None;
+    let appended = shared_append(&host, &appended, 4).await.unwrap();
+    let stored = std::fs::read(&head).unwrap();
+    assert_eq!(Header::parse(&stored).map(|h| h.version), Some(appended.version));
+}
+
 /// The same with a head of a higher version than the next table has, whose metadata file is gone, or still there and
-/// passed over. A writer that opened the table when the head was there already hasn't got the table's files, and
-/// deletes the head.
+/// passed over. The writer opened the table before the head was there, or after.
 #[tokio::test]
 async fn shared_writer_and_a_late_head_of_a_higher_version() {
     for (file_left, opened_after) in [(false, false), (false, true), (true, false), (true, true)] {
@@ -4090,8 +4156,8 @@ async fn shared_writer_and_a_late_head_of_a_higher_version() {
         let case = format!("file left: {file_left}, opened after: {opened_after}");
         assert_eq!(state.files.is_some(), !opened_after, "it has the files if it was opened by the right head, {case}");
         assert_eq!(shared_append(&host, &state, 300).await.unwrap().version, 4);
-        let stored = std::fs::read(&head).ok().map(|head| Header::parse(&head).unwrap().version);
-        assert_eq!(stored, (!opened_after).then_some(4), "{case}");
+        let stored = std::fs::read(&head).unwrap();
+        assert_eq!(Header::parse(&stored).map(|h| h.version), Some(4), "{case}");
         assert_eq!(values(dir.path()).await, expected((200..202).chain(300..301)), "{case}");
     }
 }
@@ -4139,12 +4205,12 @@ fn answer(dir: &Path, mut connection: std::net::TcpStream) {
     }
 }
 
-/// A shared writer without the table's files leaves an outdated head from which readers get to the newest version: if the
-/// hint is missing or too old, those that can't list have nothing else. It deletes a head whose next version has expired.
-/// Such a reader would take it for the newest version, and give its rows, also those of a table that was dropped.
+/// A shared writer that opened the table with an outdated head replaces it, whether or not the version after that head is
+/// still there. If the hint is missing or too old, readers that can't list have nothing else, and would take a head whose
+/// next version has expired for the newest one, and give its rows, also those of a table that was dropped.
 #[tokio::test(flavor = "multi_thread")]
-async fn shared_writer_leaves_a_head_that_leads_to_its_version() {
-    for (dropped, leads_on) in [(false, true), (false, false), (true, true), (true, false)] {
+async fn shared_writer_replaces_an_outdated_head() {
+    for (dropped, stored) in [(false, 8), (false, 7), (true, 8), (true, 7)] {
         let (dir, lake) = temp_lake();
         let metadata = dir.path().join("iot/r/metadata");
         let (head, hint) = (metadata.join("timelake-head"), metadata.join("version-hint.text"));
@@ -4160,15 +4226,14 @@ async fn shared_writer_leaves_a_head_that_leads_to_its_version() {
         let newest = t.maintain(expire_only()).await.unwrap().0;
         timelake::flush().await;
         assert_eq!((newest.version(), metadata_versions(dir.path())), (12, vec![9, 10, 11, 12]));
-        let stored = if leads_on { 8 } else { 7 };
         std::fs::write(&head, &heads[&stored]).unwrap();
 
         let host = EngineHost::new(&reopen(&dir));
         let state = TableState::load(&&host, newest.location()).await.unwrap();
         assert_eq!(shared_append(&host, &state, 300).await.unwrap().version, 13);
-        let case = format!("of a dropped table: {dropped}, the next version is there: {leads_on}");
-        let left = std::fs::read(&head).ok().map(|head| Header::parse(&head).unwrap().version);
-        assert_eq!(left, leads_on.then_some(stored), "{case}");
+        let case = format!("of a dropped table: {dropped}, of version {stored}");
+        let left = std::fs::read(&head).unwrap();
+        assert_eq!(Header::parse(&left).map(|h| h.version), Some(13), "{case}");
         // The writes of the hint have failed, or it never had one.
         for old_hint in [Some("3"), None] {
             match old_hint {
@@ -4177,7 +4242,7 @@ async fn shared_writer_leaves_a_head_that_leads_to_its_version() {
             }
             let read = Lake::open(&serve(dir.path()), HashMap::new()).unwrap().table("iot.r").await;
             let found = read.ok().map(|t| (t.version(), t.metadata().uuid() == newest.metadata().uuid()));
-            assert_eq!(found, leads_on.then_some((13, true)), "{case}, hint: {old_hint:?}");
+            assert_eq!(found, Some((13, true)), "{case}, hint: {old_hint:?}");
         }
     }
 }
@@ -4190,7 +4255,7 @@ async fn shared_writer_keeps_a_head_whose_version_has_expired() {
     let t = expiring_table(&lake, 30, 4).await;
     timelake::flush().await;
     let host = EngineHost::new(&lake);
-    let slow = TableState::load(&&host, t.location()).await.unwrap();
+    let mut slow = TableState::load(&&host, t.location()).await.unwrap();
     let metadata = dir.path().join("iot/r/metadata");
     let newer = append_values(open(dir.path()).table("iot.r").await.unwrap(), 4..8).await;
     timelake::flush().await;

@@ -490,9 +490,7 @@ pub(crate) async fn reload<S: Store>(host: &S, base: &TableState) -> WriteResult
         && let Ok(mut there) = TableState::load_version(host, &base.location, base.version).await
         && there.id().table_uuid != base.id().table_uuid
     {
-        if there.live_files(host).await.is_ok() {
-            let _ = there.write_head(host).await;
-        }
+        let _ = there.write_head(host).await;
         table = there;
     }
     let newest = table.id();
