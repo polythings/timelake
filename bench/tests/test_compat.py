@@ -15,7 +15,6 @@ from timebench import compat, compat_changes, compat_retention
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
-MISSING = "RuntimeError: Schema error: No field named level."
 NO_KEYS = "Error: Arrow: Json error: Only UTF8 keys supported by JSON MapArray Writer: got Int32"
 
 
@@ -251,7 +250,6 @@ SHOWN = {
     305: ("rekeyed", "arrow", "changed-back", shown("main", "changed back, check count", OTHER, ONE)),
     290: ("no-total", "arrow", "changed-refreshed", shown("main", "changed, check latest", None, ONE)),
     366: ("no-total", "arrow", "changed", shown("release", "changed, check latest", None, ONE)),
-    369: ("renamed", "arrow", "changed-held", compat.Problem("main", "changed, check rows", MISSING)),
     370: ("history-day", "arrow", "kept-late", shown("main", "check days", OTHER, ONE)),
     374: ("deleted-day", "arrow", "changed-maintained", shown("main", "changed, check days", OTHER, None)),
     372: ("numbers", "arrow", "cached", compat.Problem("main's client", "check rows", NO_KEYS)),
@@ -274,16 +272,13 @@ def test_a_fixed_issue_explains_nothing_in_later_versions(known: compat.Known) -
 def test_an_error_is_only_known_by_what_it_says(cases: compat.Cases) -> None:
     whole = compat.Case(cases, "nested", "json", "cached")
     numbers = compat.Case(cases, "numbers", "arrow", "cached")
-    changed = compat.Case(cases, "renamed", "arrow", "changed-held")
-    changed.phase = "changed, "
-    for case in (whole, numbers, changed):
+    for case in (whole, numbers):
         for who in ("main", "main's client"):
             for step in ("check rows", "check latest", "check high values"):
                 case.compare(who, step, {"error": "no", "ok": []}, case.kind.rows(0))
         assert not [p for p in case.result.problems if p.issue]
     numbers.compare("main's client", "check rows", {"error": NO_KEYS}, [])
-    changed.compare("main", "check rows", {"error": MISSING}, [])
-    assert [case.result.problems[-1].issue for case in (numbers, changed)] == [372, 369]
+    assert numbers.result.problems[-1].issue == 372
 
 
 def test_the_summary_shows_a_problem_of_each_group() -> None:

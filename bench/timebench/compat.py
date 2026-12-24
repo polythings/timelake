@@ -779,8 +779,6 @@ DROPPED = "(check (days|lowest|rollup)|rollup files)"
 """Where rows of a day show that the table no longer has."""
 RETAINED = "kept-(late|longer|removed)"
 """The orders in which that day comes back, with a reading, before this version has maintained the table."""
-OUTDATED = r"RuntimeError: (Schema error: No field named|Error during planning: .* changed while the query was planned)"
-"""What a process says that has planned a query with an older version of the table."""
 
 
 @dataclass(frozen=True)
@@ -848,7 +846,6 @@ KNOWN = (
     Known(291, "columns go by name", "release", "", "(changed|altered)", anything, says=".", release=(0, 7, 0)),
     Known(282, "late readings replace buckets", "release", "history", "", anything, release=(0, 7, 0)),
     Known(292, "a rollup names columns", "main$", "swapped-rollup", "changed.*(days|rollup)", anything),
-    Known(369, "a running process misses new names", "main$", "", "changed", never, says=OUTDATED),
     Known(372, "a map's keys as JSON", ".*client", "numbers", CLIENT, never, says=".*Only UTF8 keys"),
     Known(370, "a late reading for a dropped day", "main$", "history", DROPPED, anything, orders=RETAINED),
 )
