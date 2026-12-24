@@ -1,7 +1,7 @@
 //! A Timelake table as a DataFusion table: pruned Parquet scans, or the last-value index.
 
 use std::any::Any;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::fmt;
 use std::sync::Arc;
 
@@ -36,7 +36,9 @@ use futures::{StreamExt, TryStreamExt};
 use timelake_format::ReadDedupStrategy;
 use timelake_format::rows::ASCENDING;
 
-use super::dedup::{DedupExec, Keep, RANK, Split, SplitBy, order_of_groups, overlapping_groups, series_values};
+use super::dedup::{
+    DedupExec, Keep, RANK, Split, SplitBy, apart_in_time, order_of_groups, overlapping_groups, series_values, time_span,
+};
 use super::in_list::{InList, SplitInLists, access_plan, long_in_lists};
 use super::newest::{Newest, NewestFirstExec};
 use super::query_stats::PlanCounters;
@@ -333,13 +335,12 @@ impl<'a> Scan<'a> {
     async fn newest(&self, newest: Newest) -> DfResult<Arc<dyn ExecutionPlan>> {
         let Scan { table, .. } = *self;
         let files = table.files().await?;
-        let mut partitions: BTreeMap<Option<i32>, (i64, Vec<LiveEntry>)> = BTreeMap::new();
-        for f in files.iter().cloned() {
-            let entry = partitions.entry(crate::write::file_partition(&f.data_file)).or_insert((i64::MIN, vec![]));
-            entry.0 = entry.0.max(time_bounds(table, &f).1);
-            entry.1.push(f);
-        }
-        let mut partitions: Vec<(i64, Vec<LiveEntry>)> = partitions.into_values().collect();
+        let partition = |of_it: Vec<usize>| {
+            let last = of_it.iter().map(|&i| time_span(table, &files[i]).1).max().unwrap_or(i64::MIN);
+            (last, of_it.into_iter().map(|i| files[i].clone()).collect())
+        };
+        let mut partitions: Vec<(i64, Vec<LiveEntry>)> =
+            apart_in_time(table, &files).into_iter().map(partition).collect();
         partitions.sort_by_key(|(newest, _)| std::cmp::Reverse(*newest));
         let scans = partitions
             .into_iter()
@@ -388,9 +389,7 @@ impl<'a> Scan<'a> {
             filters.iter().filter(|e| e.column_refs().iter().all(|c| keys.contains(&c.name))).cloned().collect();
         let keep = self.prune(files, &on_keys)?;
         let files = kept(files, &keep);
-        let schema = table.schema();
-        let key_indices = keys.iter().map(|k| schema.index_of(k)).collect::<Result<Vec<_>, _>>()?;
-        let mut overlapping = overlapping_groups(&schema, &key_indices, &files);
+        let mut overlapping = overlapping_groups(table, &files)?;
         let mut grouped = vec![false; files.len()];
         for &i in overlapping.iter().flatten() {
             grouped[i] = true;
@@ -474,7 +473,7 @@ impl<'a> Scan<'a> {
         let size = |f: &LiveEntry| f.data_file.file_size_in_bytes();
         let per_group = files.iter().map(size).sum::<u64>().div_ceil(n.max(1) as u64).max(1);
         match spread {
-            Spread::InTime => files.sort_by_cached_key(|f| time_bounds(table, f)),
+            Spread::InTime => files.sort_by_cached_key(|f| time_span(table, f)),
             Spread::BySize => files.sort_by_key(|f| std::cmp::Reverse(size(f))),
         }
         let mut groups: Vec<Vec<PartitionedFile>> = vec![vec![]; n];
@@ -662,10 +661,7 @@ const CONCURRENT_PARTITION_SCANS: usize = 16;
 /// and time, or aren't sorted.
 fn out_of_order(table: &Table, files: &[LiveEntry]) -> DfResult<Vec<bool>> {
     let mut merge: Vec<bool> = files.iter().map(|f| !table.is_sorted(&f.data_file)).collect();
-    let schema = table.schema();
-    let keys = table.contract().sort_columns();
-    let key_indices = keys.iter().map(|k| schema.index_of(k)).collect::<Result<Vec<_>, _>>()?;
-    for &i in overlapping_groups(&schema, &key_indices, files).iter().flatten() {
+    for &i in overlapping_groups(table, files)?.iter().flatten() {
         merge[i] = true;
     }
     Ok(merge)
@@ -681,7 +677,7 @@ fn around(
     if merged.is_empty() {
         return (merged, files, vec![]);
     }
-    let bounds = |f: &LiveEntry| time_bounds(table, f);
+    let bounds = |f: &LiveEntry| time_span(table, f);
     let (mut lo, mut hi) = merged.iter().map(bounds).fold((i64::MAX, i64::MIN), |(l, h), (a, b)| (l.min(a), h.max(b)));
     let mut rest = files;
     loop {
@@ -700,12 +696,6 @@ fn around(
     }
     let (before, after) = rest.into_iter().partition(|f| bounds(f).1 < lo);
     (merged, before, after)
-}
-
-/// The bounds of `f`'s time column (the widest where its manifest entry lacks them).
-pub(super) fn time_bounds(table: &Table, f: &LiveEntry) -> (i64, i64) {
-    let (lo, hi) = table.time_field_id().map_or((None, None), |id| f.time_bounds(id));
-    (lo.unwrap_or(i64::MIN), hi.unwrap_or(i64::MAX))
 }
 
 /// What [`Scan::select_files`] picks: the files to scan as they are, the groups of files to

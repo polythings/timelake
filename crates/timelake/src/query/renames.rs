@@ -953,6 +953,33 @@ async fn a_file_that_only_claims_to_be_sorted_is_sorted_and_deduplicated() {
     }
 }
 
+/// 0.7.0 chooses the partition of a row by the time column's name. Once that is another column's, a reading that is
+/// written again can lie in another partition than its first copy.
+#[tokio::test]
+async fn copies_in_two_partitions_are_found_once_the_name_of_the_time_moved() {
+    let (_, store, table) = table(None).await;
+    let received = json!({"id": 9, "name": "received", "required": false, "type": "timestamptz"});
+    change_fields(&table, |f| f.push(received)).await;
+    change_fields(&reopen(&store).table("iot.r").await.unwrap(), |f| swap(f, 0, 7)).await;
+    // Day 2 again, as if it had been received on day 5.
+    let again = readings(2, 700.0, ["received", "device", "slot", "low", "high", "small"]);
+    let arrived = TimestampMicrosecondArray::from(vec![T0 + 5 * DAY; again.num_rows()]).with_timezone("UTC");
+    let mut columns = again.columns().to_vec();
+    columns.push(Arc::new(arrived));
+    let names = ["received", "device", "slot", "low", "high", "small", "time"];
+    let written = RecordBatch::try_from_iter(names.into_iter().zip(columns)).unwrap();
+    let day_5 = i32::try_from(T0 / DAY + 5).unwrap();
+    let table = append_mistagged(&reopen(&store).table("iot.r").await.unwrap(), Some(day_5), written).await;
+    assert_eq!(table.contract().time_column.as_deref(), Some("received"));
+
+    let days =
+        [(0, 0.0), (1, 300.0), (2, 700.0)].map(|(day, shift)| readings(day, shift, names[..6].try_into().unwrap()));
+    let expected = under_same_names(&concat_batches(days[0].schema_ref(), &days).unwrap());
+    for strategy in ["merge", "keys-first"] {
+        assert_same_answers(&reopen(&store), expected.clone(), strategy, "time swapped").await;
+    }
+}
+
 /// Compaction merges files in the order that they name, and sorts them first only if it can be another column's. After a
 /// plain rename it can't: 0.7.0 finds no column under the old name, and stops. The file here isn't in its order, which no
 /// version of Timelake writes in such a table. So copies are left if compaction goes by it.

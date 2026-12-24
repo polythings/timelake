@@ -3,7 +3,8 @@
 //! hasn't removed yet.
 //!
 //! Every file is sorted by the key and free of duplicates on its own (a write keeps the last of
-//! equal keys), so only files of one partition whose key bounds overlap can share a key. Such files
+//! equal keys), so only files of one partition whose key bounds overlap can share a key (after a
+//! rename, see [`apart_in_time`]). Such files
 //! are read with their commit rank as a constant column, split by a hash of the series (every copy
 //! of a key lands in the same slice), each slice merged by `(series…, time, rank)`, and [`DedupExec`]
 //! keeps the last row of each key in each slice.
@@ -40,28 +41,49 @@ use datafusion::physical_plan::{
 use futures::StreamExt;
 
 use super::stats::field_id;
-use crate::table::LiveEntry;
+use crate::table::{LiveEntry, Table};
 use crate::write::file_partition;
 
 /// The column that carries each file's commit rank in a deduplicated scan (dropped before output).
 pub(super) const RANK: &str = "__timelake_rank";
 
-/// Groups of two or more `files` (indices) that may hold rows with the same key: files of one
-/// partition whose bounds overlap on every key column. A file in no group shares no key.
-///
-/// `keys` are the sort columns, `(series…, time)`, as indices into `schema`.
-pub(super) fn overlapping_groups(schema: &SchemaRef, keys: &[usize], files: &[LiveEntry]) -> Vec<Vec<usize>> {
-    let Some((&time, _)) = keys.split_last() else { return vec![] };
-    let ids: Vec<Option<i32>> = keys.iter().map(|&k| field_id(schema, k)).collect();
-    let time_id = field_id(schema, time);
-    let mut by_partition: BTreeMap<Option<i32>, Vec<usize>> = BTreeMap::new();
-    for (i, f) in files.iter().enumerate() {
-        by_partition.entry(file_partition(&f.data_file)).or_default().push(i);
+/// `files` (indices) in sets that have no time in common: by partition, unless the contract says that names of key columns
+/// have moved. Timelake 0.7.0 and older chose a row's partition by the time column's name, so then the bounds decide.
+pub(super) fn apart_in_time(table: &Table, files: &[LiveEntry]) -> Vec<Vec<usize>> {
+    if !table.contract().key_names_moved {
+        let mut partitions: BTreeMap<Option<i32>, Vec<usize>> = BTreeMap::new();
+        for (i, f) in files.iter().enumerate() {
+            partitions.entry(file_partition(&f.data_file)).or_default().push(i);
+        }
+        return partitions.into_values().collect();
+    }
+    let mut spans: Vec<_> = files.iter().map(|f| time_span(table, f)).zip(0..).collect();
+    spans.sort_unstable();
+    let mut sets: Vec<Vec<usize>> = vec![];
+    let mut end = i64::MIN;
+    for ((start, last), i) in spans {
+        match sets.last_mut() {
+            Some(set) if start <= end => set.push(i),
+            _ => sets.push(vec![i]),
+        }
+        end = end.max(last);
+    }
+    sets
+}
+
+/// Groups of two or more `files` (indices) that may hold rows with the same key: files that aren't
+/// [apart in time](apart_in_time) and whose bounds overlap on every key column. A file in no group shares no key.
+pub(super) fn overlapping_groups(table: &Table, files: &[LiveEntry]) -> DfResult<Vec<Vec<usize>>> {
+    let schema = table.schema();
+    let keys = table.contract().sort_columns();
+    let ids = keys.iter().map(|k| Ok(field_id(&schema, schema.index_of(k)?))).collect::<DfResult<Vec<_>>>()?;
+    if ids.is_empty() {
+        return Ok(vec![]);
     }
     let mut parent: Vec<usize> = (0..files.len()).collect();
-    for mut members in by_partition.into_values() {
+    for mut members in apart_in_time(table, files) {
         // Sweep in order of the earliest time: a file can only overlap the files still open.
-        let span = |i: usize| time_span(&files[i], time_id);
+        let span = |i: usize| time_span(table, &files[i]);
         members.sort_by_key(|&i| span(i));
         let mut open: Vec<usize> = vec![];
         for &i in &members {
@@ -79,12 +101,12 @@ pub(super) fn overlapping_groups(schema: &SchemaRef, keys: &[usize], files: &[Li
     for i in 0..files.len() {
         groups.entry(find(&mut parent, i)).or_default().push(i);
     }
-    groups.into_values().filter(|g| g.len() > 1).collect()
+    Ok(groups.into_values().filter(|g| g.len() > 1).collect())
 }
 
-/// The file's time bounds (unbounded where the manifest has none).
-fn time_span(f: &LiveEntry, id: Option<i32>) -> (i64, i64) {
-    let (lo, hi) = id.map_or((None, None), |id| f.time_bounds(id));
+/// The bounds of `f`'s time column (the widest where its manifest entry lacks them).
+pub(super) fn time_span(table: &Table, f: &LiveEntry) -> (i64, i64) {
+    let (lo, hi) = table.time_field_id().map_or((None, None), |id| f.time_bounds(id));
     (lo.unwrap_or(i64::MIN), hi.unwrap_or(i64::MAX))
 }
 
