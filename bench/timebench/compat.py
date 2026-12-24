@@ -835,7 +835,6 @@ KNOWN = (
         release=(0, 7, 0),
     ),
     Known(366, "a missing total counts as 0", "release", "no-total", "changed, check latest", fewer, release=(0, 7, 0)),
-    Known(305, "the other program sets the key back itself", "main", "rekeyed", "changed back, check", anything),
     Known(
         290,
         "an index that 0.7.0 began too late",
