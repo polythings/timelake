@@ -41,7 +41,8 @@ class MaintainReport(TypedDict):
 
     ``more_to_compact`` says compaction left files a later run merges: a group of more files than one merge reads
     was merged in parts. ``rollup_rows_skipped`` counts rows that rollups will never have, since retention dropped
-    them or the rest of their bucket before a refresh saw them.
+    them or the rest of their bucket before a refresh saw them. It goes by the files, so rows that they do have count
+    too once compaction has merged both.
     ``objects_waiting`` counts files of expired snapshots that stay for running queries until
     ``expired-file-retention`` has passed; a later run deletes them. ``objects_kept`` counts files that were due for
     deletion but stay because the newest version uses them: listed by an expiry that was cut short or gave up before

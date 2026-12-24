@@ -1101,7 +1101,9 @@ mod tests {
         let t = update_properties(&t, |_| Ok((vec![], vec![property::CHUNK.into()]))).await.unwrap();
         assert_eq!(t.contract().chunk, None);
         crate::flush().await;
-        maintain(&store).await.unwrap();
+        let rollups_only = MaintainOptions { compact: false, expire: false, ..MaintainOptions::default() };
+        reopen(&store).table("iot.r").await.unwrap().maintain(rollups_only).await.unwrap();
+        crate::flush().await;
         assert_eq!(reopen(&store).table("iot.r").await.unwrap().contract().dropped_before, None);
     }
 

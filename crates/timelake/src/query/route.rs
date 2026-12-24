@@ -42,7 +42,6 @@ use crate::lake::Lake;
 use crate::ranges::{FAR, Ranges, ceil, complement, floor, merge, subtract};
 use crate::rollup::{Definition, Reflects, RollupFunction, changed, cut_buckets, in_history, layout, partitions};
 use crate::table::{LiveEntry, Table};
-use crate::write::file_partition;
 
 /// The rollups that may answer queries on one version of a raw table.
 #[derive(Debug)]
