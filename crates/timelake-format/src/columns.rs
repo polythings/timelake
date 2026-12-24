@@ -146,7 +146,7 @@ impl TableColumns {
 
     /// Whether the table has had the same columns since it was created, so that every file has them.
     pub fn never_changed(&self) -> bool {
-        self.unchanged && self.complete
+        self.unchanged
     }
 
     /// How to read the file with `footer` to write its rows again with the table's columns: under

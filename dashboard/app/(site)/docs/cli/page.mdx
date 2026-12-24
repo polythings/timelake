@@ -110,7 +110,7 @@ If another program changed the table’s columns, compaction finds them in older
 
 No rows are lost, but such a file stays small: later runs leave it alone too, and never merge files written before it with files written after it. For a few files that is fine. To have them merged, find out why they don’t match:
 
-- **The file has no field ids, and a name in it has belonged to more than one column.** Another writer can leave the ids out. If you know which columns the file has, say so in Iceberg’s name mapping, with the names in the file and the field ids in the table’s current schema, and run `timelake maintain` again. The mapping counts for every file without field ids, so it has to be right for all of them.
+- **The file has no field ids, and a name in it has belonged to more than one column.** Another writer can leave the ids out. If you know which columns the file has, say so in Iceberg’s name mapping, with the names in the file and the field ids in the table’s current schema, and run `timelake maintain` again. The mapping counts for every file without field ids, in Timelake and in other Iceberg readers, so it has to be right for all of them and name all of their columns.
 
   ```bash
   timelake alter iot.readings --set 'schema.name-mapping.default=[
