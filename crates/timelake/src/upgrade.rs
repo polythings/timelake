@@ -330,7 +330,7 @@ mod tests {
                 (rows["device"].as_primitive::<Int32Type>(), rows["value"].as_primitive::<Float64Type>());
             latest.extend(devices.values().iter().copied().zip(values.values().iter().copied()));
         }
-        latest.sort_by(|a, b| a.0.cmp(&b.0));
+        latest.sort_by_key(|row| row.0);
         latest
     }
 
