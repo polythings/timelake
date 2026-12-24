@@ -17,6 +17,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   to tables a run left, and reports p50, p90, and p99, requests, and the share served by each tier of the cache.
 - Benchmarks: `timebench writers` measures many writers on one table, closed loop or paced, with batches sent twice, and
   compares every row with what was sent. One case lets a writer wait while another commits 150 times.
+- Storage option `timelake_request_rate`: when the store throttles (429 or 503), all requests of the lake slow down, and
+  speed up again once it stops. Those for the metadata of tables go first, so commits don't wait behind the
+  reads of a scan. `adaptive` by default; a number is a cap, `off` turns it off.
 - Storage option `timelake_metadata_cache_bytes` (default 256 MiB; `0` keeps nothing): one memory budget for manifest
   lists, manifests, last-value indexes, and Parquet footers, the least recently used dropped first. They were bounded by
   count, so their memory depended on the tables. A footer is kept once: queries kept it in two forms, one of them per
@@ -109,6 +112,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Fixed
 
+- If the look for a newer version of a table failed, for example with expired credentials, every query of the table in
+  that process returned the same error until `version-check-interval` was over, without asking the store again
+  ([#351](https://github.com/polythings/timelake/issues/351)). With the default of a second it hardly showed. Now only
+  the query that the look was for has the error, and the next one looks again. The TypeScript client had this too.
 - Retention took a series out of the last-value index once its newest row was older than the retention, even while the
   partition with that row stayed, so `latest` and latest-row queries missed a series that a scan found. The index now
   loses exactly the series whose rows are dropped. In an existing table such a series is back with its next row.
