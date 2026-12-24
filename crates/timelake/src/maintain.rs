@@ -91,10 +91,20 @@ async fn maintain_rows(
     (report.rollups_refreshed, report.rollup_rows) = (refreshed.rollups, refreshed.rows);
     report.rollup_rows_skipped += refreshed.skipped;
     behind.failed = refreshed.failed;
+    // Before retention too: after a longer one was set, it can drop partitions older than those an earlier release did,
+    // and its record would hide those.
+    let look = opts.rollups == RollupRefresh::Always
+        || report.rollups_refreshed > 0
+        || (opts.rollups == RollupRefresh::Due && !expired.is_empty());
+    if behind.failed.is_empty()
+        && look
+        && let Ok(Some(recorded)) = begin_record(&newest).await
+    {
+        // An error is no reason to stop: the next run looks again.
+        *table = recorded;
+    }
     if !expired.is_empty() {
         (*table, behind.held) = retention(table, opts.rollups, report).await?;
-    } else if behind.failed.is_empty() && (opts.rollups == RollupRefresh::Always || report.rollups_refreshed > 0) {
-        begin_record(&newest).await?;
     }
     if opts.compact {
         *table = compact(table, opts, report).await?;

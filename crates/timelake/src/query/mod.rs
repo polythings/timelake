@@ -40,7 +40,7 @@ mod stats;
 pub(crate) mod time;
 
 pub use query_stats::{QueryResult, QueryStats, ScanStats};
-pub(crate) use rollup::{last_time_in, refresh_session, rollup_frame, rows_older_than};
+pub(crate) use rollup::{has_time_in, last_time_in, refresh_session, rollup_frame, rows_older_than};
 pub use session::Session;
 pub use settings::{SessionSettings, session_key};
 pub use statement::{RollupStatement, Statement};
