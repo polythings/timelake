@@ -973,6 +973,42 @@ mod tests {
         }
     }
 
+    /// The store got the writer's version twice, and refused the second. Until the writer reads it back, others
+    /// build on it, and then the version and its snapshot expire. Nothing says any more what became of it, so the
+    /// writer deletes nothing: the newest version still has its manifest.
+    #[tokio::test]
+    async fn a_version_put_twice_that_expired_is_an_unknown_outcome() {
+        let (lake, store) = faulty_lake();
+        let mut o = expiring(1);
+        o.properties.insert(property::METADATA_PREVIOUS_VERSIONS_MAX.into(), "1".into());
+        let t = table_with(&lake, o, 0..4).await;
+        store.fail(Op::SendTwice, "/v6.metadata.json");
+        let mut read = store.hold(Op::Get, "/v6.metadata.json");
+        let (appended, newest) = tokio::join!(append(&t, 4), async {
+            read.arrived().await;
+            store.heal();
+            // Few appends, so that the manifests aren't merged.
+            let mut t = append(&reopen(&store).table("iot.r").await.unwrap(), 100).await.unwrap();
+            for retention in ["1000d", "2000d", "3000d"] {
+                t = t.set_properties(&[("retention", Some(retention))]).await.unwrap();
+            }
+            let t = expire(&t).await;
+            crate::flush().await;
+            read.release();
+            t
+        });
+        assert!(matches!(appended, Err(Error::CommitUnknown(_))), "{appended:?}");
+        let paths = store.paths().await;
+        assert!(!paths.iter().any(|path| path.ends_with("/v6.metadata.json")), "{paths:?}");
+        let manifests = newest.manifests().await.unwrap();
+        assert_eq!(manifests.len(), 6);
+        for manifest in manifests.iter() {
+            let name = manifest.manifest_path.rsplit('/').next().unwrap();
+            assert!(paths.iter().any(|path| path.ends_with(name)), "{name} is deleted");
+        }
+        assert_eq!(devices(&store).await, rows((0..5).chain([100])));
+    }
+
     /// The writer's own file refused its put, and then the check fails. The commit may be the table's, so
     /// nothing that it references is deleted, whether or not the store works again right after.
     #[tokio::test]

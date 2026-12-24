@@ -130,7 +130,7 @@ pub(crate) struct CountingConnector<C> {
     inner: Arc<C>,
     /// How many clients were connected.
     clients: Arc<AtomicUsize>,
-    /// The one connected last.
+    /// What the one connected last sends its requests with.
     last: Connected,
     counters: Arc<RequestCounters>,
 }
@@ -147,10 +147,11 @@ impl<C: HttpConnector> CountingConnector<C> {
         Self { inner: Arc::new(inner), clients: Arc::default(), last: Connected::default(), counters }
     }
 
-    /// Connects nothing new, but gives the client for objects of the store built with this one, for a
-    /// second store that differs from it only in how it uses the client. Both then share connections.
-    pub(crate) fn connected(&self) -> Connected {
-        self.last.clone()
+    /// For a second store that differs from the one built with this connector only in how it uses the client. It
+    /// connects nothing new: both share the connections of the first one's client for objects. The second store
+    /// gets clients for its credentials, too, which aren't counted either.
+    pub(crate) fn connected(&self) -> CountingConnector<Connected> {
+        CountingConnector::new(self.last.clone(), self.counters.clone())
     }
 }
 
@@ -167,14 +168,14 @@ impl HttpConnector for Connected {
 
 impl<C: HttpConnector> HttpConnector for CountingConnector<C> {
     fn connect(&self, options: &ClientOptions) -> object_store::Result<HttpClient> {
-        let client = HttpClient::new(Counting {
-            inner: self.inner.connect(options)?,
+        let inner = self.inner.connect(options)?;
+        *self.last.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(inner.clone());
+        Ok(HttpClient::new(Counting {
+            inner,
             number: self.clients.fetch_add(1, Ordering::Relaxed) + 1,
             clients: self.clients.clone(),
             counters: self.counters.clone(),
-        });
-        *self.last.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(client.clone());
-        Ok(client)
+        }))
     }
 }
 

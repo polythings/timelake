@@ -39,7 +39,7 @@ pub(crate) enum Op {
     Get,
     /// Writes of any kind.
     Put,
-    /// Put-if-absent reports "already exists", as if another writer won the commit race.
+    /// Another writer commits the version first: the one before it, a millisecond later.
     LoseCreate,
     /// Put-if-absent reaches the store twice, as something on the way, such as a load balancer, sent it
     /// again. The answer is that to the second request.
@@ -325,6 +325,16 @@ impl FaultyStore {
     fn check(&self, op: Op, path: &Path) -> object_store::Result<()> {
         check(&self.faults, op, path)
     }
+
+    /// The metadata file at `path` as another writer commits it that changes nothing.
+    async fn others_version(&self, path: &Path) -> object_store::Result<Vec<u8>> {
+        let version = metadata_version(path.as_ref()).unwrap();
+        let before = path.as_ref().replace(&format!("/v{version}."), &format!("/v{}.", version - 1));
+        let before = self.inner.get(&before.into()).await?.bytes().await?;
+        let mut metadata: serde_json::Value = serde_json::from_slice(&before).unwrap();
+        metadata["last-updated-ms"] = (metadata["last-updated-ms"].as_i64().unwrap() + 1).into();
+        Ok(serde_json::to_vec(&metadata).unwrap())
+    }
 }
 
 async fn round_trip(latency: &Mutex<Duration>) {
@@ -425,7 +435,10 @@ impl ObjectStore for FaultyStore {
             self.check(Op::Rewrite, location)?;
         }
         if opts.mode == PutMode::Create {
-            self.check(Op::LoseCreate, location)?;
+            if let Err(lost) = self.check(Op::LoseCreate, location) {
+                self.inner.put_opts(location, self.others_version(location).await?.into(), opts).await?;
+                return Err(lost);
+            }
             self.check(Op::RejectCreate, location)?;
             if let Err(e) = self.check(Op::LandThenFail, location) {
                 self.inner.put_opts(location, payload, opts).await?;

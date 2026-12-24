@@ -600,7 +600,7 @@ impl<'a> SnapshotWriter<'a> {
 mod tests {
     use std::time::Duration;
 
-    use timelake_format::layout::{hint_uri, metadata_uri};
+    use timelake_format::layout::{hint_uri, metadata_uri, metadata_version};
 
     use crate::testing::{Op, T0, batch, faulty_lake, no_maintenance, opts, reopen, schema};
     use crate::{AppendOptions, Error};
@@ -700,12 +700,16 @@ mod tests {
         let (lake, store) = faulty_lake();
         let t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
         crate::flush().await;
-        let before = store.paths().await;
+        let but_versions = async || {
+            let paths = store.paths().await;
+            paths.into_iter().filter(|path| metadata_version(path).is_none()).collect::<Vec<_>>()
+        };
+        let before = but_versions().await;
 
         store.fail(Op::LoseCreate, ".metadata.json");
         let err = t.append(&[batch(&[(T0, 1, 1.0)])], no_maintenance()).await.unwrap_err();
         assert!(matches!(err, Error::Conflict(_)), "{err}");
-        assert_eq!(store.paths().await, before);
+        assert_eq!(but_versions().await, before);
     }
 
     /// A commit whose metadata PUT landed but reported a failure (a retry's 412, or a timeout)
