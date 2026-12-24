@@ -124,6 +124,11 @@ class Iceberg(System):
 
     @override
     @classmethod
+    def current_state(cls, place: Place) -> dict[str, Any]:
+        return {"tables": cls(place, place.load_state()["namespace"]).current_tables()}
+
+    @override
+    @classmethod
     def open_reader(cls, reader: str, place: Place, state: dict[str, Any]) -> Runner:
         # The tables' current versions, as a reader asking the catalog sees them (they change with every commit).
         tables = cls(place, state["namespace"]).current_tables() if "namespace" in state else state["tables"]

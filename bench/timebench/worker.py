@@ -186,10 +186,11 @@ def reads(job: Job, queries: list[dict[str, str]], config: BenchConfig) -> list[
     place = place_of(job, config)
     system = systems()[job["system"]]
     counted = system.on_s3(place.target)
+    state = system.current_state(place)  # not timed: PyIceberg's imports take longer than the read
     out: list[ReadResult] = []
     before = config.proxy.stats() if counted else None
     start = time.perf_counter()
-    run = system.open_reader(job["reader"], place, place.load_state())
+    run = system.open_reader(job["reader"], place, state)
     used = (0, 0, 0)
     for query in queries:
         result = run(query["sql"])

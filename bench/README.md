@@ -145,7 +145,10 @@ series' latest value, 5% for every series' latest value, 9% for one series' last
 most popular one in proportion to 1 / r^1.1 (`--zipf`).
 
 One process keeps its reader open for the whole stream (`kept`), as a backend does. The first 100 reads (`--fresh`) also
-run in a new process each (`fresh`), as in a function that starts for every request. Each kind of read gets p50, p90,
+run in a new process each (`fresh`), as in a function that starts for every request: their times include opening the
+reader, but not asking the catalog for an Iceberg table's current metadata file. A service would answer that; here it is
+PyIceberg, whose imports take longer than the read. Timelake finds its current version in the store, and that counts.
+Each kind of read gets p50, p90,
 and p99, and on S3 the requests and bytes per read and the share of reads that needed no request. For Timelake, the
 last column says how many of the blocks its cache was asked for came from memory, from disk, and from the store.
 

@@ -267,6 +267,11 @@ class System(ABC):
         return {}
 
     @classmethod
+    def current_state(cls, place: Place) -> dict[str, Any]:
+        """What ingest left for the readers, with the answers of the catalog, if the system has one."""
+        return place.load_state()
+
+    @classmethod
     def open_reader(cls, reader: str, place: Place, state: dict[str, Any]) -> Runner:
         """Opens a reader in the worker process (readers that run in Python)."""
         msg = f"{cls.name} has no Python reader {reader}"
