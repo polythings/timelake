@@ -424,6 +424,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Changed
 
+- The first query of a table on object storage takes 2 requests fewer if it has no aggregates: it no longer looks for the
+  table's rollups.
 - The Python wheels no longer contain symbol names, so the installed package is about 55 MB smaller (Linux on arm64: 188 →
   133 MB), and the backtrace of a crash has no function names; its message still says where it happened. Creating
   tables, appending, and maintenance work without pyarrow, which is now tested and documented: with `pip install

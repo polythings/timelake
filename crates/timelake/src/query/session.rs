@@ -171,8 +171,12 @@ impl Session {
             let interval = self.version_check_interval();
             self.catalog.set_interval(interval);
             futures::future::join_all(names.iter().map(|n| self.prefetch(n, interval))).await;
-            let options = state.config().options();
-            futures::future::join_all(names.iter().map(|n| prepare(&self.lake, n, options, &self.routes, None))).await;
+            // Finding a table's rollups takes another round trip.
+            if statement::aggregates(&statement, state.aggregate_functions()) {
+                let options = state.config().options();
+                let routes = names.iter().map(|n| prepare(&self.lake, n, options, &self.routes, None));
+                futures::future::join_all(routes).await;
+            }
         }
         let plan = state.statement_to_plan(statement).await?;
         Ok(self.ctx.execute_logical_plan(plan).await?)
@@ -472,9 +476,9 @@ mod tests {
         assert_eq!(values.values(), &[2.0, 4.0]);
     }
 
-    /// With rollup routing off, a query doesn't look up the table's rollups.
+    /// A query looks up the table's rollups only if one could answer it: with rollup routing on, and if it aggregates.
     #[tokio::test]
-    async fn no_routes_are_prepared_with_routing_off() {
+    async fn rollups_are_looked_up_for_queries_they_could_answer() {
         let (lake, _store) = faulty_lake();
         let t = lake.create_table("iot.r", &crate::testing::schema(), crate::testing::opts()).await.unwrap();
         t.append(&[crate::testing::batch(&[(T0, 1, 1.0)])], crate::AppendOptions::default()).await.unwrap();
@@ -488,8 +492,20 @@ mod tests {
         s.sql(query).await.unwrap().collect().await.unwrap();
         assert!(!prepared());
         s.sql("SET timelake.rollup_routing = true").await.unwrap();
-        s.sql(query).await.unwrap().collect().await.unwrap();
-        assert!(prepared());
+        for (query, looked_up) in [
+            ("SELECT * FROM iot.r WHERE device = 1", false),
+            ("SELECT time_bucket(INTERVAL '1 hour', time), abs(value) FROM iot.r ORDER BY 1", false),
+            ("SELECT max(value) FROM iot.r", true),
+            ("SELECT DISTINCT device FROM iot.r", true),
+            ("SELECT * FROM (SELECT device FROM iot.r GROUP BY device) WHERE device > 0", true),
+            ("SELECT 1 UNION ALL SELECT COUNT(value) FROM iot.r", true),
+            ("EXPLAIN SELECT avg(value) FROM iot.r", true),
+            (query, true),
+        ] {
+            s.routes.write().unwrap().clear();
+            s.sql(query).await.unwrap().collect().await.unwrap();
+            assert_eq!(prepared(), looked_up, "{query}");
+        }
     }
 
     /// Scans are split into byte ranges from 10 MiB on, unless the caller chose otherwise.
