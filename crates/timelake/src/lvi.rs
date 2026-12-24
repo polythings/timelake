@@ -25,13 +25,12 @@ pub(crate) async fn read(table: &Table, uri: &str) -> Result<RecordBatch> {
     {
         return Ok(rows);
     }
-    let rows = match cached {
-        Some(MetadataFile::LastValues(rows)) => rows,
-        _ => {
-            let rows = decode(table.lake().storage().read(uri).await?)?;
-            cache.insert(uri.to_string(), MetadataFile::LastValues(rows.clone()));
-            rows
-        }
+    let rows = if let Some(MetadataFile::LastValues(rows)) = cached {
+        rows
+    } else {
+        let rows = decode(table.lake().storage().read(uri).await?)?;
+        cache.insert(uri.to_string(), MetadataFile::LastValues(rows.clone()));
+        rows
     };
     Ok(fit(&rows, &schema)?)
 }
