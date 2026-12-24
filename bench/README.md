@@ -272,9 +272,9 @@ steps go on from what is in the files.
 Two groups of tables have orders of their own:
 
 - **Tables that another program changes** (`changed…`): it renames a column, swaps the names of two, drops a column and
-  adds one with its name, does that with a field inside a list and a map, appends rows with PyIceberg, sets another
-  series key and sets it back, or leaves the number of rows out of a snapshot. The rows stay the same rows under the new
-  names, whichever version wrote them and whether a process had the table open before.
+  adds one with its name, does that with a field inside a list and a map, appends, deletes, or overwrites rows with
+  PyIceberg, sets another series key and sets it back, or leaves the number of rows out of a snapshot. Every answer must
+  be right for the table as it is then, whichever version wrote it and whether a process had it open before.
 - **Rollups that keep what the table drops** (`kept…`): partitions pass a retention, the retention is made longer,
   shorter, or removed, readings for dropped days arrive late, and both versions do maintenance in turn. The rollup must
   keep the buckets of dropped days, and the table must not count them.

@@ -39,6 +39,25 @@ SEQUENCE = "sequence number"
 
 
 @dataclass(frozen=True)
+class Readings:
+    """The readings of a time, of one device or of all."""
+
+    start: int
+    end: int
+    device: str = ""
+
+    def __contains__(self, row: Json) -> bool:
+        return self.start <= row["time"] < self.end and self.device in ("", row["device"])
+
+    @property
+    def filter(self) -> str:
+        """The same for PyIceberg."""
+        start, end = (dt.datetime.fromtimestamp(t, dt.UTC).isoformat() for t in (self.start, self.end))
+        device = f" and device == '{self.device}'" if self.device else ""
+        return f"time >= '{start}' and time < '{end}'{device}"
+
+
+@dataclass(frozen=True)
 class Change:
     """What another program changes, and can change back."""
 
@@ -52,6 +71,10 @@ class Change:
     """The new types of such columns, as ``compat_process.TYPES`` names them."""
     appends: bool = False
     """Whether it appends rows before that."""
+    deletes: Readings | None = None
+    """What it deletes with PyIceberg."""
+    corrects: Readings | None = None
+    """Readings whose temperature it overwrites with another one, also with PyIceberg."""
     settings: Mapping[str, tuple[str, str]] = field(default_factory=dict)
     """Table properties, each with the value from before and the new one."""
     forgotten: tuple[str, ...] = ()
@@ -69,6 +92,11 @@ class Change:
     def final(self) -> bool:
         """Whether it can't be changed back."""
         return not self.names and not self.settings
+
+    @property
+    def in_metadata(self) -> bool:
+        """Whether it changes the table's metadata, and not only its rows."""
+        return bool(self.names or self.replaced or self.inside or self.settings or self.forgotten)
 
     def before(self, row: Json) -> Json:
         """A row from before the change as the table has it now: without the values of what was dropped."""
@@ -190,14 +218,26 @@ class Folder(NoopCatalog):
         return CommitTableResponse(metadata=table.metadata, **{"metadata-location": table.metadata_location})
 
 
-def append(server: Server, bucket: Bucket, folder: str, rows: list[Json]) -> None:
-    """Appends rows with PyIceberg, in no order, and with each list as a ``large_list``, which is what it writes."""
+def append(server: Server, bucket: Bucket, folder: str, rows: list[Json], instead: Readings | None = None) -> None:
+    """Appends rows with PyIceberg, in no order, and with each list as a ``large_list``, which is what it writes.
+
+    With ``instead``, they take the place of those readings.
+    """
     table = Folder(server, bucket, folder).table()
     schema = table.schema().as_arrow()
     now = dt.datetime.now(dt.UTC)
     times = [f.name for f in schema if pa.types.is_timestamp(f.type)]
     whole = [{t: dt.datetime.fromtimestamp(row[t], dt.UTC) if t in row else now for t in times} for row in rows]
-    table.append(pa.Table.from_pylist([row | time for row, time in zip(rows, whole, strict=True)][::-1], schema))
+    new = pa.Table.from_pylist([row | time for row, time in zip(rows, whole, strict=True)][::-1], schema)
+    if instead:
+        table.overwrite(new, instead.filter)
+    else:
+        table.append(new)
+
+
+def delete(server: Server, bucket: Bucket, folder: str, readings: Readings) -> None:
+    """Deletes readings with PyIceberg, which writes files without them, or drops a file that has no others."""
+    Folder(server, bucket, folder).table().delete(readings.filter)
 
 
 def read(server: Server, bucket: Bucket, folder: str) -> list[Json]:

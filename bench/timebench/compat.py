@@ -28,7 +28,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from timebench import BENCH, DATA, compat_changes, compat_retention, meta
-from timebench.compat_changes import SEQUENCE, Change
+from timebench.compat_changes import SEQUENCE, Change, Readings
 from timebench.compat_retention import History
 from timebench.process import CheckError, Process, python, side_by_side
 from timebench.s3_memory import BUCKET, Bucket, Gate, Server
@@ -135,7 +135,7 @@ def points(part: int) -> list[Row]:
 
 
 def one_device_later(part: int) -> list[Row]:
-    """Only one of the devices still sends something after the third append."""
+    """Only one of the devices still sends something after the third append, which brings the first rows of a day."""
     return one_series(part) if part > 2 else readings(part)
 
 
@@ -290,6 +290,28 @@ KINDS = {
         ),
     ),
     "appended": Kind("another program appends rows", measured, MEASURED, change=Change(appends=True)),
+    **{
+        name: Kind(
+            about, one_device_later, rollup="count(temp) AS n, sum(temp) AS total, max(temp) AS high", change=change
+        )
+        for name, about, change in (
+            (
+                "deleted",
+                "another program deletes a device's readings of the newest day of a table with a rollup",
+                Change(deletes=Readings(START + DAY, START + 2 * DAY, "d1")),
+            ),
+            (
+                "deleted-day",
+                "another program deletes all readings of that day",
+                Change(deletes=Readings(START + DAY, START + 2 * DAY)),
+            ),
+            (
+                "corrected",
+                "another program overwrites readings of a device on two days of a table with a rollup",
+                Change(corrects=Readings(START, START + DAY + HOUR, "d1")),
+            ),
+        )
+    },
     "rekeyed": Kind(
         "another program sets the series key to another column",
         measured,
@@ -379,6 +401,13 @@ ORDERS = {
         "main: check append check maintain check append",
         "release: check append check maintain check",
         "main: check append check maintain check",
+    ),
+    "changed-maintained": (
+        "release: create append append append maintain check",
+        "other: change",
+        "main: open check append check maintain check append",
+        "release: open check append maintain check",
+        "main: open check maintain check",
     ),
     "changed-compacted": (
         "release: create append append append check",
@@ -481,7 +510,7 @@ def possible(kind: Kind, order: str) -> bool:
     return undone and ("alter" not in steps or bool(kind.change.settings))
 
 
-CI = ("cached", "upgraded", "changed-held", "changed-back", "kept", "kept-removed")
+CI = ("cached", "upgraded", "changed-held", "changed-maintained", "changed-back", "kept", "kept-removed")
 """The orders that CI runs with every kind of table: enough for each entry of ``KNOWN`` about this version to show."""
 
 
@@ -751,6 +780,9 @@ KNOWN = (
     Known(303, "no nested columns", "release's", "nested|fields|numbers", CLIENT, nested_left_out, release=(0, 7, 0)),
     Known(306, "no NaN in JSON", "release$", "nan|nested", "check latest", nan_is_null, "json", release=(0, 7, 0)),
     Known(284, "queries lose NaN", "release$", "nan|nested", "check high values", nan_rows_lost, release=(0, 7, 0)),
+    Known(
+        374, "a rollup keeps what was deleted", "(main|release)$", "deleted", "changed, check (days|rollup)", anything
+    ),
     Known(291, "columns go by name", "release", "", "(changed|altered)", anything, says=".", release=(0, 7, 0)),
     Known(282, "late readings replace buckets", "release", "history", "", anything, release=(0, 7, 0)),
     Known(292, "a rollup names columns", "main$", "swapped-rollup", "changed.*(days|rollup)", anything),
@@ -925,23 +957,38 @@ class Case:
         return True
 
     def change(self, step: str) -> None:
-        """What another program does. The rows stay, except the values of a column that it replaces."""
+        """What another program does. The rows stay, except those it deletes and the values of a column it replaces."""
         change = self.kind.change
         if not change:
             msg = f"nothing to change in {self.result.kind}"
             raise CheckError(msg)
         back = step == "back"
-        if change.appends and not back:
-            rows, self.parts = self.kind.rows(self.parts), self.parts + 1
-            compat_changes.append(self.cases.server, self.cases.bucket, FOLDER, rows)
-            self.add(rows)
-            self.check_files("other", "append")
-        compat_changes.commit(self.cases.bucket, FOLDER, (change.undone if back else change).edit)
+        if not back:
+            self.change_rows(change)
+        if change.in_metadata:
+            compat_changes.commit(self.cases.bucket, FOLDER, (change.undone if back else change).edit)
         self.names = {c: c if back else change.names.get(c, c) for c in self.names}
         self.stops = "" if back else change.stops
         self.phase = "changed back, " if back else "changed, "
         self.rows = [change.before(row) for row in self.rows]
         self.check_files("other", step)
+
+    def change_rows(self, change: Change) -> None:
+        """What another program does to the rows, with PyIceberg."""
+        table = self.cases.server, self.cases.bucket, FOLDER
+        if change.appends:
+            rows, self.parts = self.kind.rows(self.parts), self.parts + 1
+            compat_changes.append(*table, rows)
+            self.add(rows)
+        if deletes := change.deletes:
+            compat_changes.delete(*table, deletes)
+            self.rows = [row for row in self.rows if row not in deletes]
+        if corrects := change.corrects:
+            rows = [row | {"temp": row["temp"] + 100} for row in self.rows if row in corrects]
+            compat_changes.append(*table, rows, instead=corrects)
+            self.add(rows)
+        if change.appends or deletes or corrects:
+            self.refreshed = False
 
     def check_files(self, who: str, step: str) -> None:
         """Compares the rows in the table's files with those the table must have, and goes on with those in the files.
