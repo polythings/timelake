@@ -270,8 +270,9 @@ An upgrade doesn't reach every process at once, so this version and the last rel
 The command lets each of the two read, append to, and maintain what the other has written, for many kinds of tables,
 each form of the table head, and several orders of who does what, such as "append, query, append again" in one process,
 after which a head carries what the query has cached. The answers must be those worked out from the rows: all rows,
-counts, filters, statistics per day, the newest rows, and the latest row of each series. A rollup must give the answers
-of the same query of the table itself, by this version. The TypeScript clients of both versions read the tables too.
+counts, filters, statistics per day, the newest rows (of all, or of a device that has stopped sending), and the latest
+row of each series. A rollup must give the answers of the same query of the table itself, by this version. The
+TypeScript clients of both versions read the tables too.
 After each write, PyIceberg reads the files, so a row that a version loses or changes shows at that step, and the next
 steps go on from what is in the files.
 
