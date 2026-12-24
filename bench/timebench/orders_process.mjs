@@ -8,12 +8,15 @@ const { Lake, TableWriter } = await import(pathToFileURL(client).href)
 const bucket = `${server}/${new URL(root).host}`
 const START = Date.UTC(2026, 0, 1)
 
-/** One request. S3 clients send it again when the store is busy. */
-async function send(method, url, { ok = [200, 204, 206], ...init } = {}) {
+/**
+ * One request. S3 clients send it again when the store is busy. Not with `once`: `Store` says for some that the writer
+ * decides that. Bun would repeat them too, if the server closes a connection that was used before.
+ */
+async function send(method, url, { ok = [200, 204, 206], once = false, ...init } = {}) {
   for (;;) {
-    const answer = await fetch(url, { method, ...init })
+    const answer = await fetch(url, { method, keepalive: !once, ...init })
     const body = new Uint8Array(await answer.arrayBuffer())
-    if (answer.status === 503) continue
+    if (answer.status === 503 && !once) continue
     if (!ok.includes(answer.status)) throw new Error(`${method} ${new URL(url).pathname}: HTTP ${answer.status}`)
     return { status: answer.status, body }
   }
@@ -36,7 +39,7 @@ const store = {
     await send("PUT", `${bucket}/${key}`, { body })
   },
   async putIfAbsent(key, body) {
-    const init = { body, headers: { "if-none-match": "*" }, ok: [200, 412] }
+    const init = { body, headers: { "if-none-match": "*" }, ok: [200, 412], once: true }
     return (await send("PUT", `${bucket}/${key}`, init)).status === 200
   },
   async list(prefix) {
@@ -52,7 +55,7 @@ const store = {
   },
   async delete(keys) {
     const objects = keys.map((key) => `<Object><Key>${escape(key)}</Key></Object>`).join("")
-    await send("POST", `${bucket}?delete`, { body: `<Delete>${objects}</Delete>` })
+    await send("POST", `${bucket}?delete`, { body: `<Delete>${objects}</Delete>`, once: true })
   },
   async exists(key) {
     return (await send("HEAD", `${bucket}/${key}`, { ok: [200, 404] })).status === 200

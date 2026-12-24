@@ -804,10 +804,13 @@ class Orders:
             yield result
 
     def removers(self) -> Iterator[Result]:
-        """Two processes delete a leftover, and one DELETE arrives when the other process has used its number."""
+        """Two processes delete a leftover, and one DELETE arrives when the other process has used its number.
+
+        The JavaScript writer's store sends a DELETE once.
+        """
         number = self.state("fresh").version + 1
         name = f"/v{number}.metadata.json"
-        for how in ("sent again after 503", "slow"):
+        for how in ("slow",) if self.js else ("sent again after 503", "slow"):
             for where, below in (("right after the newest version", 1), ("further up", 3)):
                 result = Result("removers", f"{how}, the leftover is {where}")
                 want = self.leftover(self.state("fresh").version - below)
