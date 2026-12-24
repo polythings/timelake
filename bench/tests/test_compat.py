@@ -251,7 +251,7 @@ SHOWN = {
     290: ("no-total", "arrow", "changed-refreshed", shown("main", "changed, check latest", None, ONE)),
     366: ("no-total", "arrow", "changed", shown("release", "changed, check latest", None, ONE)),
     369: ("renamed", "arrow", "changed-held", compat.Problem("main", "changed, check rows", MISSING)),
-    374: ("deleted-day", "arrow", "changed-maintained", shown("main", "changed, check days", OTHER, None)),
+    374: ("deleted-day", "arrow", "changed-maintained", shown("release", "changed, check days", OTHER, None)),
     372: ("numbers", "arrow", "cached", compat.Problem("main's client", "check rows", NO_KEYS)),
 }
 """How each known issue shows: the table, its head, and the order, and who does what wrong."""

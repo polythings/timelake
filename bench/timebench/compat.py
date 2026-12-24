@@ -819,7 +819,13 @@ KNOWN = (
     Known(306, "no NaN in JSON", "release$", "nan|nested", "check latest", nan_is_null, "json", release=(0, 7, 0)),
     Known(284, "queries lose NaN", "release$", "nan|nested", "check high values", nan_rows_lost, release=(0, 7, 0)),
     Known(
-        374, "a rollup keeps what was deleted", "(main|release)$", "deleted", "changed, check (days|rollup)", anything
+        374,
+        "a rollup keeps what was deleted",
+        "(main|release)$",
+        "deleted",
+        "changed, check (days|rollup)",
+        anything,
+        release=(0, 7, 0),
     ),
     Known(
         342,
