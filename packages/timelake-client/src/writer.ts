@@ -97,7 +97,10 @@ export interface MaintainReport {
   rowsRewritten: number
   bytesRewritten: number
   duplicatesRemoved: number
-  /** Compaction left files a later run merges: it stopped at `maxBytes`, or merged a group in parts. */
+  /**
+   * Compaction left files a later run merges: it stopped at `maxBytes`, or merged a group in parts. If not, a later run
+   * usually has nothing to merge, but it can: how large the new files are is only known after the merge.
+   */
   moreToCompact: boolean
   /** Files compaction left alone, because it can't match their columns with the table's for certain. */
   filesUnmatched: string[]
