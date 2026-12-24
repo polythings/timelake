@@ -167,8 +167,14 @@ one recomputes the same buckets.
 - Two refreshes at once are safe: the later commit wins each bucket, and its record names the raw snapshot those rows
   reflect, so any bucket changed after that snapshot counts as changed again.
 - If the recorded raw snapshot is no longer in the history of the raw table's current snapshot (a rollback past it),
-  the rollup may hold rows the raw table no longer has. Routing skips it, and the next refresh removes its files,
-  records that it reflects nothing, and computes it again.
+  the rollup may hold rows the raw table no longer has. Routing skips it, and the next refresh starts it over: it
+  removes the buckets, records that the rollup reflects nothing, and computes them again.
+  - Buckets from before `timelake.dropped-before` stay (#307): the raw table can't give them again. Where one file has
+    buckets of both kinds, those that stay are appended again before the file goes, so a refresh that stops in between
+    has lost nothing.
+  - Without that record, and without a retention that tells where to look for a drop, buckets the raw table has no rows
+    of are taken for rolled back, and go. That needs a table that 0.7.0 or earlier dropped partitions of, and whose
+    retention was removed since.
 - **Rollbacks are written down** (#334). The walk back from the current snapshot ends where expiry has removed one, and
   then nothing tells whether the recorded snapshot was before that or was rolled back. So `timelake.rolled-back` has the
   sequence numbers that rollbacks took out of the history, as ranges, such as `9-10`.
@@ -269,4 +275,5 @@ against 1.9 s, gaps over 30 days 0.24 s against 1.2 s. The counts come from both
   (#283), whatever dropped them. Maintenance refreshes rollups before retention. A retention too short for a rollup is
   refused (#15). Issue 15 asked for recomputed buckets to overwrite the old ones in one commit; they are appended
   instead, and dedup on read keeps the newest copy.
+- 2026-12-24: a rollback of the raw table leaves its rollups the buckets the raw table has dropped rows of (#307).
 - 2026-12-24: rollbacks are recorded, so that rollups notice them after expiry (#334).

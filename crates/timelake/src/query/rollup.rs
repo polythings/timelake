@@ -256,16 +256,35 @@ async fn times(
     table: &Table,
     filter: impl FnOnce(Expr, Option<Arc<str>>) -> Expr,
 ) -> Result<SendableRecordBatchStream> {
+    let (time, tz) = time_of(table)?;
+    let rows = data(table, false)?;
+    Ok(rows.select_columns(&[&time])?.filter(filter(ident(&time), tz))?.execute_stream().await?)
+}
+
+/// The rows of `table` with a time in `range`, the newest copy of each.
+pub(crate) async fn rows_in(table: &Table, range: Range<i64>) -> Result<SendableRecordBatchStream> {
+    let (time, tz) = time_of(table)?;
+    let from = ident(&time).gt_eq(time::timestamp_literal(range.start, tz.clone()));
+    let until = ident(&time).lt(time::timestamp_literal(range.end, tz));
+    Ok(data(table, true)?.filter(from.and(until))?.execute_stream().await?)
+}
+
+/// The rows in the data files of `table`: every copy of each, or with `dedup` the newest.
+fn data(table: &Table, dedup: bool) -> Result<DataFrame> {
+    let mut config = Session::config();
+    config.options_mut().set("timelake.read_dedup", &dedup.to_string())?;
+    let session = Session::with_config(table.lake().clone(), config);
+    Ok(session.context().read_table(Arc::new(TimelakeProvider::data(table.clone())))?)
+}
+
+/// The time column of `table`, and its time zone.
+fn time_of(table: &Table) -> Result<(String, Option<Arc<str>>)> {
     let no_time = || Error::invalid(format!("{} has no time column", table.name()));
     let time = table.contract().time_column.clone().ok_or_else(no_time)?;
     let DataType::Timestamp(_, tz) = table.schema().field_with_name(&time)?.data_type().clone() else {
         return Err(no_time());
     };
-    let mut config = Session::config();
-    config.options_mut().set("timelake.read_dedup", "false")?;
-    let session = Session::with_config(table.lake().clone(), config);
-    let rows = session.context().read_table(Arc::new(TimelakeProvider::data(table.clone())))?;
-    Ok(rows.select_columns(&[&time])?.filter(filter(ident(&time), tz))?.execute_stream().await?)
+    Ok((time, tz))
 }
 
 /// Output columns of a rollup query: (name, aggregate output index, whether the query named it).

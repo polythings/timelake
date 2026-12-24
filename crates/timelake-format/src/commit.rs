@@ -85,7 +85,8 @@ pub enum Change<D, E> {
     Delete {
         /// Files removed.
         removed: Vec<E>,
-        /// Series whose newest row is older leave the last-value index.
+        /// Series whose newest row is older leave the last-value index. With `None`, the table has no index
+        /// afterwards, unless no file is removed: nothing says which rows are the newest of those left.
         lvi_cutoff: Option<i64>,
         /// Retention dropped the partitions that ended by this time (µs since the epoch): recorded in the table's
         /// properties by the same commit ([`Change::property`]).
@@ -170,8 +171,8 @@ impl<D, E> Change<D, E> {
 
     /// What the commit does with the last-value index, given the base snapshot's summary and
     /// whether the table has a time column: extended on append (only an index that covers every
-    /// row), kept on compaction, trimmed to the retention cutoff on delete, and set by
-    /// [`Change::Index`].
+    /// row), kept on compaction, trimmed to the retention cutoff on delete (or dropped without
+    /// one), and set by [`Change::Index`].
     pub fn index_action<S: BuildHasher>(
         &self,
         base_summary: &HashMap<String, String, S>,
@@ -185,6 +186,7 @@ impl<D, E> Change<D, E> {
             }
             Self::Append { latest: None, .. } => IndexAction::Drop,
             Self::Delete { lvi_cutoff: Some(cutoff), .. } if has_index && time_column => IndexAction::Trim(*cutoff),
+            Self::Delete { removed, lvi_cutoff: None, .. } if !removed.is_empty() => IndexAction::Drop,
             Self::Replace { .. } | Self::Delete { .. } => IndexAction::Keep,
             Self::Index { latest } => IndexAction::Set(latest),
         }
@@ -907,6 +909,9 @@ mod tests {
         assert_eq!(delete(Some(7)).index_action(&without, true), IndexAction::Keep);
         assert_eq!(delete(Some(7)).index_action(&with_index, false), IndexAction::Keep);
         assert_eq!(delete(None).index_action(&with_index, true), IndexAction::Keep);
+        let without_cutoff =
+            TestChange::Delete { removed: vec![TestEntry("a", true)], lvi_cutoff: None, dropped_before: None };
+        assert_eq!(without_cutoff.index_action(&with_index, true), IndexAction::Drop);
         let index = TestChange::Index { latest: latest.clone() };
         assert_eq!(index.index_action(&without, true), IndexAction::Set(&latest));
         assert_eq!(index.operation(), Operation::Replace);

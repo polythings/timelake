@@ -30,11 +30,12 @@ hundreds of thousands of series; making its cost per commit independent of the s
   100,000-row append to a table of 1,000,000 series 264 → 171 ms
   ([`bench/results/PERFORMANCE.md`](../bench/results/PERFORMANCE.md), P10). Among rows with the same series, the latest
   insertion time wins, then the later commit ([spec 12](0012-late-data-and-dedup.md)).
-- **Built by `timelake upgrade`** for a table that has none: the newest row of every series, from a scan, sorted as the
+- **Built from the data** by `timelake upgrade` for a table that has none, and by a refresh for a rollup that starts over
+  with some of its buckets ([spec 27](0027-rollups.md)): the newest row of every series, from a scan, sorted as the
   merge needs it. Of a row written twice it has the later write, also if `read-dedup` or `dedup` is off (#308). An
-  index is only right for the rows it was made from. If others commit first, the upgrade adds the
-  newest rows of the files appended since, or, after anything but appends and compactions, scans the table again. It
-  goes on only on top of a version with the same rows (#308).
+  index is only right for the rows it was made from. If others commit first, the newest rows of the files appended since
+  are added, or, after anything but appends and compactions, the table is scanned again. The commit goes on only on
+  top of a version with the same rows (#308).
 - **Size.** The index has one row per series that has rows in the table. When retention drops partitions, the series
   whose newest row was in them leave the index in the same commit, so with a retention the index is bounded by the
   series seen within it, however many come and go. Without one it grows with every series ever seen, as the table does.
