@@ -165,7 +165,8 @@ async fn settle(base: &Table, base_tag: &ETag, check: &mut Check) -> Result<Outc
 /// Deletes the metadata file `uri` if it still holds the `bytes` this process put there.
 pub(crate) async fn remove_own(storage: &Storage, uri: &str, bytes: &Bytes) -> Result<()> {
     if storage.read_opt(uri).await?.is_some_and(|found| found == bytes) {
-        storage.delete(uri).await?;
+        // Sent again, it could delete what another writer has put there since.
+        storage.delete_once(&[uri.to_string()]).await?;
     }
     Ok(())
 }
@@ -182,7 +183,7 @@ mod tests {
         append, devices, expire, expiring, more, recreate, rows, stopped_append, table_with, thirty_more, versions,
     };
     use crate::testing::{
-        FaultyStore, Held, Op, T0, answer, batch, faulty_lake, no_maintenance, opts, reopen, reopen_hint_lookup,
+        Cut, FaultyStore, Held, Op, T0, answer, batch, faulty_lake, no_maintenance, opts, reopen, reopen_hint_lookup,
         reopen_remote, schema,
     };
     use crate::{AppendOptions, MaintainOptions, Session};
@@ -365,10 +366,11 @@ mod tests {
             if !next_is_there && only_opened && retention == "off" {
                 // The appends noticed that files of the snapshot had expired. This reads none of them.
                 assert!(matches!(set, Err(Error::CommitUnknown(_))), "{case}: {set:?}");
+                // Made in the same millisecond, the change is the same file again, and as unclear.
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
                 set = t.set_properties(&settings).await;
             }
             assert_eq!(set.unwrap_or_else(|e| panic!("{case}: {e}")).version(), newest + 3, "{case}");
-            assert!(t.maintain(MaintainOptions::default()).await.unwrap().0.version() >= newest + 3, "{case}");
             assert_eq!(devices(&store).await, rows((0..4).chain(100..130)), "{case}");
         }
     }
@@ -490,10 +492,10 @@ mod tests {
                 let stray = reopen(&store).load_from(t.name(), 11).await.unwrap();
                 assert_eq!((stray.version(), stray.metadata().snapshots().count()), (11, 10));
                 let compact = MaintainOptions { expire: false, ..MaintainOptions::default() };
-                let compacted = stray.maintain_this(compact).await.map(|_| ());
+                let compacted = stray.maintain(compact).await.map(|_| ());
                 assert!(matches!(compacted, Err(Error::Conflict(_))), "{compacted:?}");
                 let only = MaintainOptions { compact: false, retention: false, ..MaintainOptions::default() };
-                match (stray.maintain_this(only).await, retention) {
+                match (stray.maintain(only).await, retention) {
                     (Ok((expired, _)), "off") => assert!(expired.version() >= theirs.version(), "{expired:?}"),
                     (expired, _) => assert!(matches!(expired, Err(Error::CommitUnknown(_))), "{retention}"),
                 }
@@ -712,6 +714,86 @@ mod tests {
         }
     }
 
+    /// The writer's own file refused its put, and then the check fails. The commit may be the table's, so
+    /// nothing that it references is deleted, whether or not the store works again right after.
+    #[tokio::test]
+    async fn a_failed_check_of_a_version_put_twice_is_an_unknown_outcome() {
+        for (id, stays_down) in [(Some("b1"), false), (Some("b1"), true), (None, false), (None, true)] {
+            let case = format!("batch id: {id:?}, the store stays down: {stays_down}");
+            let (lake, store) = faulty_lake();
+            let t = table_with(&lake, opts(), 0..1).await;
+            crate::flush().await;
+            let deleted = store.deleted();
+            store.fail(Op::SendTwice, "/v3.metadata.json");
+            let mut listing = store.hold(Op::List, "iot/r/metadata");
+            let one = || AppendOptions { batch_id: id.map(Into::into), ..no_maintenance() };
+            let row = [batch(&[(T0 + 1, 1, 1.0)])];
+            let (appended, ()) = tokio::join!(t.append(&row, one()), async {
+                listing.arrived().await;
+                store.heal();
+                store.cut(Some(Cut { request: 1, takes_effect: false, stays_down }));
+                listing.release();
+            });
+            store.cut(None);
+            assert!(matches!(appended, Err(Error::CommitUnknown(_))), "{case}: {appended:?}");
+            assert_eq!(store.deleted(), deleted, "{case}");
+            assert_eq!(devices(&store).await, rows(0..2), "{case}");
+            let mut table = lake.table("iot.r").await.unwrap();
+            if id.is_some() {
+                let (known, report) = table.append(&row, one()).await.unwrap();
+                assert!(report.commit.duplicate, "{case}");
+                table = known;
+            }
+            append(&table, 2).await.unwrap();
+            assert_eq!(devices(&store).await, rows(0..3), "{case}");
+        }
+    }
+
+    /// An expiry finds that its version is there, and not another run's: the lists that name the expired
+    /// files stay.
+    #[tokio::test]
+    async fn an_expiry_put_twice_keeps_its_lists() {
+        let (lake, store) = faulty_lake();
+        let t = table_with(&lake, expiring(1), 0..3).await;
+        store.fail(Op::SendTwice, "/v5.metadata.json");
+        let only = MaintainOptions { compact: false, retention: false, ..MaintainOptions::default() };
+        let (expired, report) = t.maintain(only).await.unwrap();
+        assert_eq!((expired.version(), report.snapshots_expired), (5, 2), "{report:?}");
+        assert!(report.objects_waiting > 0, "{report:?}");
+        let files = store.paths().await;
+        assert_eq!(files.iter().filter(|path| path.contains("/timelake-expired-")).count(), 1, "{files:?}");
+    }
+
+    /// Another writer appends to the version that a rollback made. The rollback isn't made again on top of
+    /// that, which would take the row out.
+    #[tokio::test]
+    async fn a_rollback_put_twice_runs_once() {
+        let (lake, store) = faulty_lake();
+        let t = table_with(&lake, opts(), 0..3).await;
+        let first = t.metadata().snapshots().min_by_key(|s| s.sequence_number()).unwrap().snapshot_id();
+        store.fail(Op::SendTwice, "/v5.metadata.json");
+        let mut listing = store.hold(Op::List, "iot/r/metadata");
+        let (rolled_back, ()) = tokio::join!(t.rollback(first), async {
+            listing.arrived().await;
+            store.heal();
+            let other = append(&reopen(&store).table("iot.r").await.unwrap(), 100).await.unwrap();
+            assert_eq!(other.version(), 6);
+            listing.release();
+        });
+        assert_eq!(rolled_back.unwrap().version(), 5);
+        assert_eq!(devices(&store).await, [0, 100]);
+    }
+
+    /// The first version of a new table isn't taken for another table's.
+    #[tokio::test]
+    async fn a_first_version_put_twice_creates_the_table() {
+        let (lake, store) = faulty_lake();
+        store.fail(Op::SendTwice, "/v1.metadata.json");
+        let t = table_with(&lake, opts(), 0..2).await;
+        assert_eq!(t.version(), 3);
+        assert_eq!(devices(&store).await, rows(0..2));
+    }
+
     /// The writer's own version isn't in the listing, though the one before it is: a listing that
     /// lags, or another process deleted the version. Neither is a commit.
     #[tokio::test]
@@ -905,6 +987,24 @@ mod tests {
         let (_, report) = lake.table("iot.r").await.unwrap().append(&row, one()).await.unwrap();
         assert!(report.commit.duplicate);
         assert_eq!(devices(&store).await, rows(0..2));
+    }
+
+    /// A second DELETE could arrive when another writer has put a version there.
+    #[tokio::test(start_paused = true)]
+    async fn the_delete_after_a_check_is_sent_once() {
+        use crate::commit::put::tests::storage_on;
+        use crate::requests::tests::{FakeServer, respond};
+
+        let server = FakeServer::new(|r| match r.method().as_str() {
+            "GET" => respond(200, "ours"),
+            _ => respond(503, "SlowDown"),
+        });
+        let uri = "s3://lake/iot/r/metadata/v2.metadata.json";
+        let removed = remove_own(&storage_on(server.clone()), uri, &Bytes::from("ours")).await;
+        assert!(removed.is_err());
+        let requests = server.seen();
+        let methods: Vec<_> = requests.iter().filter_map(|r| r.split(' ').next()).collect();
+        assert_eq!(methods, ["GET", "POST"], "{requests:?}");
     }
 
     /// A table that lost its version hint, and its version 1 to expiry, still exists.

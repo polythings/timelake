@@ -790,7 +790,7 @@ impl Storage {
     }
 
     /// Like [`Self::write_if_absent`], with the new object's `ETag`; `None` if one already existed. The request
-    /// is sent once, so that means another one. On an error, the object may be there, or not, or not yet.
+    /// is sent once from here. On an error, the object may be there, or not, or not yet.
     /// This is the commit primitive of the object-store catalog.
     pub(crate) async fn create_once(&self, uri: &str, bytes: Bytes) -> Result<Option<ETag>> {
         match &self.once {

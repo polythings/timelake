@@ -24,7 +24,7 @@ one wins:
 A setting has one name. Table properties spell it with dashes (`timelake.read-dedup`); SQL needs identifiers, so it
 uses underscores (`timelake.read_dedup`). Both spellings, and the bare name, name the same setting. An unknown name, a
 bad value, or a setting set at a level it doesn't allow is an error. The table below gives the bare names;
-`format-version` is set by Timelake itself (at creation and by `timelake upgrade`). Tables written by a newer Timelake may carry
+`format-version` and `key-field-ids` are set by Timelake itself (at creation and by `timelake upgrade`). Tables written by a newer Timelake may carry
 settings this one doesn't know; reading ignores them. Storage options, which say how to reach the bucket and which
 requests to use, are given when a lake is opened; they are on the [Storage](/docs/storage) page.
 
@@ -43,6 +43,27 @@ lake = timelake.Lake("s3://bucket/lake", settings={"read_dedup": "false"})
 <SettingsTable />
 
 Durations are a number and a unit: `s`, `m` (minutes), `h`, `d`, `w` or `y`, or the long forms (`90 days`, `2 weeks`). Examples: `30m`, `36h`, `90d`, `1y`.
+
+## Key columns that another program renamed
+
+`time-column`, `series-key`, and `ingest-time-column` hold column names. If another program renames one of these columns, Timelake finds it by its Iceberg field id, which stays the same, and appends go on under the new name. `timelake info` shows the name it has now. The table stores the field ids of its key columns in `key-field-ids`. A table made by Timelake 0.7.0 or older gets them from `timelake upgrade`; without them, Timelake takes the ones in the table’s first sort order, which is the key it was created with. Data files are still read by column name, so queries that read them stop with an error on such a table, and compaction leaves its files alone ([#291](https://github.com/polythings/timelake/issues/291)).
+
+**Timelake 0.7.0 and older must not write to such a table.** They go by the names. After two names were swapped, their appends and compaction take different readings for duplicates and remove them, without an error. Upgrade every process that writes to the table first. The settings don’t have to change for this version, and older ones get no better with it: their queries then return nulls for the renamed column in older rows, where they stopped with an error before.
+
+If a setting names another column than the field ids do, and no rename explains that, appends, compaction, and `timelake upgrade` stop, because Timelake could take different readings for duplicates. Queries still run, but on a table with `dedup` they can leave out rows until the setting is right again. The error names the setting and says what to do. The key stays the one that the table was created with. So these are the only changes to the three settings that a table takes:
+
+```shell
+# The name that the same column has now
+timelake alter iot.readings --set series-key=device
+# Only if another program dropped that column, or Timelake can't tell which one it is
+timelake alter iot.readings --unset ingest-time-column
+```
+
+- **The insertion-time column was dropped.** Unset the setting, or set it to another timestamp column. Without it, the later commit wins among rows with the same series and time.
+- **The time column or a column of the series key was dropped.** There is no way to go on with the table. Copy the rows into a new one, with a program that goes by field ids.
+- **Another program changed or removed a setting.** Set it back; the error has the command with the right names. Timelake accepts no others.
+- **Another engine created the table, sorted by other columns than the series key and time.** Copy the rows into a new table that Timelake creates.
+- **The metadata has neither the field ids nor the first sort order nor the first schema.** Then nothing says which columns the key is. Copy the rows into a new table.
 
 ## Filter pushdown
 

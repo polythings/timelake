@@ -96,8 +96,8 @@ impl Meanwhile {
     }
 }
 
-/// The metadata PUT lands, then reports "already exists": a store that sent it twice, which it must
-/// not do.
+/// The metadata PUT lands, then reports "already exists": the store, or something on the way to it, sent
+/// it twice.
 const METADATA_LANDS_THEN_LOSES: usize = 1;
 /// The metadata PUT lands, then fails (a timeout).
 const METADATA_LANDS_THEN_FAILS: usize = 2;
@@ -2298,6 +2298,82 @@ async fn an_index_in_a_head_follows_the_table_schema() {
     }
 }
 
+/// Four devices, of which two are at the same site: if the site's column passed for the series key,
+/// one of the two readings would be lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn key_columns_keep_their_field_ids_in_both_writers() {
+    use timelake_format::maintain::maintain;
+
+    /// The columns of a batch of readings under the names they have now.
+    type Names = [&'static str; 4];
+    let changes: [(&str, Change, Names); 3] = [
+        ("device renamed", |f| f[1]["name"] = "dev".into(), ["time", "dev", "site", "value"]),
+        ("time renamed", |f| f[0]["name"] = "ts".into(), ["ts", "device", "site", "value"]),
+        (
+            "device and site swapped",
+            |f| (f[1]["name"], f[2]["name"]) = ("site".into(), "device".into()),
+            ["time", "site", "device", "value"],
+        ),
+    ];
+    for (what, change, names) in changes {
+        let (dir, lake) = temp_lake();
+        let mut table = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+        for i in 0..2 {
+            table = table.append(&[batch(T0 + i, 1, 1, 4, |_, _| 1.0)], no_maintenance()).await.unwrap().0;
+        }
+        timelake::flush().await;
+        change_fields(&dir, &table, change);
+
+        let lake = reopen(&dir);
+        let host = EngineHost::new(&lake);
+        let state = TableState::load(&&host, table.location()).await.unwrap();
+        assert_eq!(state.contract.sort_columns(), [names[1], names[0]], "{what}");
+        let engine = lake.table("iot.r").await.unwrap();
+        assert_eq!(format!("{:?}", state.contract), format!("{:?}", engine.contract()), "{what}");
+
+        let readings = batch(T0 + 9, 1, 1, 4, |device, _| f64::from(device));
+        let readings = RecordBatch::try_from_iter(names.into_iter().zip(readings.columns().to_vec())).unwrap();
+        let (mut state, appended) = append(&&host, state, &[readings], &shared_no_maintenance()).await.unwrap();
+        assert_eq!(appended.rows, 4, "{what}");
+        let latest = state.last_values(&&host).await.unwrap().unwrap();
+        let values = latest.column_by_name("value").unwrap().as_primitive::<Float64Type>().values().to_vec();
+        assert_eq!(values, [0.0, 1.0, 2.0, 3.0], "{what}");
+
+        // Files are read by column name, so compaction leaves them (#291).
+        let (_, report) = maintain(&&host, state, &MaintainOptions::default()).await.unwrap();
+        assert_eq!(report.files_rewritten, 0, "{what}");
+    }
+}
+
+/// The shared writer refuses such a table with the engine's words. The engine can't even open one
+/// whose partition spec uses the column.
+#[tokio::test(flavor = "multi_thread")]
+async fn both_writers_refuse_a_table_without_a_key_column() {
+    let changes: [(&str, Change); 3] = [
+        ("time", |fields| fields.retain(|f| f["name"] != "time")),
+        ("device", |fields| fields.retain(|f| f["name"] != "device")),
+        ("_ingest_ts", |fields| fields.retain(|f| f["name"] != "_ingest_ts")),
+    ];
+    for (name, change) in changes {
+        let (dir, lake) = temp_lake();
+        let table = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+        change_fields(&dir, &table, change);
+        let lake = reopen(&dir);
+        let host = EngineHost::new(&lake);
+        let shared = TableState::load(&&host, table.location()).await.unwrap_err().to_string();
+        let mut errors = vec![shared];
+        if name != "time" {
+            let table = lake.table("iot.r").await.unwrap();
+            let appended = table.append(&[batch(T0, 1, 1, 2, |_, _| 1.0)], no_maintenance()).await;
+            errors.push(appended.unwrap_err().to_string());
+        }
+        for why in errors {
+            assert!(why.contains(&format!("the column {name:?} (field id")), "{why}");
+            assert!(why.contains("which another program has dropped"), "{why}");
+        }
+    }
+}
+
 /// A head is a shortcut: with one that can't be read, a table is loaded from its metadata file.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_table_with_a_broken_head_is_read_without_it() {
@@ -2691,6 +2767,61 @@ async fn shared_commit_that_expired_before_it_was_read_back() {
             assert_eq!(values(dir.path()).await, expected((0..5).chain(100..130)), "{what}");
         }
     }
+}
+
+/// The writer's own file refused its put, and then the check fails. The commit may be the table's, so nothing
+/// that it references is deleted, whether or not the store works again right after.
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_failed_check_of_a_version_put_twice_is_an_unknown_outcome() {
+    for (id, stays_down) in [(Some("b1"), false), (Some("b1"), true), (None, false), (None, true)] {
+        let case = format!("batch id: {id:?}, the store stays down: {stays_down}");
+        let (dir, lake) = temp_lake();
+        let t = expiring_table(&lake, 60, 1).await;
+        let host = EngineHost::new(&lake);
+        let state = TableState::load(&&host, t.location()).await.unwrap();
+        host.faults.metadata_put.store(METADATA_LANDS_THEN_LOSES, Ordering::Relaxed);
+        let faults = host.faults.clone();
+        host.faults.before_listing.set(async move {
+            faults.stays_down.store(stays_down, Ordering::Relaxed);
+            faults.fail_operation.store(faults.operations.load(Ordering::Relaxed) + 1, Ordering::Relaxed);
+        });
+        let one = SharedAppend { batch_id: id.map(Into::into), ..shared_no_maintenance() };
+        let appended = append(&&host, state, &[value(1)], &one).await.map(|(state, _)| state.version);
+        assert!(matches!(appended, Err(WriteError::CommitUnknown(_))), "{case}: {appended:?}");
+        let names = host.faults.operation_names.lock().unwrap().clone();
+        assert!(!names.iter().any(|name| name.starts_with("delete")), "{case}: {names:?}");
+        assert_eq!(values(dir.path()).await, expected(0..2), "{case}");
+
+        let host = EngineHost::new(&lake);
+        let mut state = TableState::load(&&host, t.location()).await.unwrap();
+        if id.is_some() {
+            let (known, report) = append(&&host, state, &[value(1)], &one).await.unwrap();
+            assert!(report.commit.duplicate, "{case}");
+            state = known;
+        }
+        shared_append(&host, &state, 2).await.unwrap();
+        assert_eq!(values(dir.path()).await, expected(0..3), "{case}");
+    }
+}
+
+/// An expiry finds that its version is there, and not another run's: the lists that name the expired files
+/// stay.
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_expiry_put_twice_keeps_its_lists() {
+    use timelake_format::layout::expired_files_prefix;
+    use timelake_format::maintain::maintain;
+
+    let (_dir, lake) = temp_lake();
+    let t = expiring_table(&lake, 1, 3).await;
+    let host = EngineHost::new(&lake);
+    let state = TableState::load(&&host, t.location()).await.unwrap();
+    host.faults.metadata_put.store(METADATA_LANDS_THEN_LOSES, Ordering::Relaxed);
+    let (state, report) = maintain(&&host, state, &expire_only()).await.unwrap();
+    assert_eq!((state.version, report.snapshots_expired), (5, 2), "{report:?}");
+    assert!(report.objects_waiting > 0, "{report:?}");
+    let objects = lake.storage().list(&format!("{}/metadata", t.location())).await.unwrap();
+    let prefix = expired_files_prefix(t.location());
+    assert_eq!(objects.iter().filter(|o| o.uri.starts_with(&prefix)).count(), 1);
 }
 
 /// Drops the table, whose version 7 holds six rows, without a marker, and creates it again with values 200 to

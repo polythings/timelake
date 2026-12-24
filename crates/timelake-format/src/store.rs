@@ -33,8 +33,8 @@ pub trait WriteLimits {
 /// Two of the store's requests must be sent once, and their errors returned. A failed or timed-out
 /// one may have been carried out:
 ///
-/// - `put_if_absent` is the commit. A second request is refused by what the first one wrote, and
-///   `false` says that another writer's file was there. The write path looks, and sends it again.
+/// - `put_if_absent` is the commit. A second request is refused by what the first one wrote. The write
+///   path looks what is there, and sends it again.
 /// - `delete` of a metadata file: another writer may have put a new one there since.
 pub trait Host: Store + Clock + Random + WriteLimits {
     /// A random number.

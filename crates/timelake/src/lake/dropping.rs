@@ -128,12 +128,7 @@ impl Lake {
         match put_version(self.storage(), &uri, version, bytes).await {
             PutResult { put: Put::Landed, e_tag, .. } => Ok(Some(e_tag)),
             PutResult { put: Put::Unsure(None), failure: Some(e), .. } => Err(e),
-            // What sent it twice on its way to the store, such as a load balancer, passes on that the second one
-            // was refused.
-            PutResult { .. } => {
-                let found = self.storage().read_tagged(&uri).await?;
-                Ok(found.filter(|(file, _)| file == bytes).map(|(_, e_tag)| e_tag))
-            }
+            _ => Ok(None),
         }
     }
 

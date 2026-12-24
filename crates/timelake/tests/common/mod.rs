@@ -15,7 +15,7 @@ use timelake::datafusion::datasource::physical_plan::{FileGroup, FileScanConfig}
 use timelake::datafusion::datasource::source::DataSourceExec;
 use timelake::datafusion::physical_plan::ExecutionPlan;
 use timelake::datafusion::physical_plan::empty::EmptyExec;
-use timelake::{AppendOptions, Lake, Session, Table, TableOptions};
+use timelake::{AppendOptions, Lake, MaintainOptions, Session, Table, TableOptions};
 
 pub const DAY: i64 = 86_400_000_000;
 pub const T0: i64 = 1_767_225_600_000_000; // 2026-01-01T00:00:00Z
@@ -62,21 +62,44 @@ pub fn temp_lake() -> (tempfile::TempDir, Lake) {
     (dir, lake)
 }
 
+/// Writes to a new table of `lake`, and reads it: files on their own, files that share readings, the latest rows, and a
+/// compacted table.
+pub async fn assert_usable(lake: &Lake) {
+    let session = Session::new(lake.clone());
+    let sum = "SELECT CAST(sum(value) AS BIGINT) FROM iot.readings";
+    let mut table = lake.create_table("iot.readings", &schema(), opts()).await.unwrap();
+    for (value, expected) in [(1.0, 30), (2.0, 60)] {
+        table = table.append(&[batch(T0, 10, 1_000_000, 3, |_, _| value)], no_maintenance()).await.unwrap().0;
+        assert_eq!(scalar_i64(&session, sum).await, expected);
+    }
+    assert_eq!(session.latest("iot.readings").await.unwrap().count().await.unwrap(), 3);
+    table.maintain(MaintainOptions::default()).await.unwrap();
+    assert_eq!(scalar_i64(&session, sum).await, 60);
+}
+
 /// What another engine does to a table's columns, as they are in its metadata.
 pub type Change = fn(&mut Vec<Value>);
 
 /// Commits a new schema for `iot.r` made from its fields, the way another engine does.
 pub fn change_fields(dir: &tempfile::TempDir, table: &Table, change: Change) {
+    change_metadata(dir, table, |metadata| {
+        let schemas = metadata["schemas"].as_array().unwrap();
+        let mut schema = schemas.iter().max_by_key(|s| s["schema-id"].as_i64()).unwrap().clone();
+        let id = schema["schema-id"].as_i64().unwrap() + 1;
+        schema["schema-id"] = json!(id);
+        change(schema["fields"].as_array_mut().unwrap());
+        metadata["schemas"].as_array_mut().unwrap().push(schema);
+        metadata["current-schema-id"] = json!(id);
+        metadata["last-column-id"] = json!(100);
+    });
+}
+
+/// Commits changed metadata for `iot.r`, which `table` is the newest version of.
+pub fn change_metadata(dir: &tempfile::TempDir, table: &Table, change: impl FnOnce(&mut Value)) {
     let file = |version: u64| dir.path().join(format!("iot/r/metadata/v{version}.metadata.json"));
     let version = table.version();
     let mut metadata: Value = serde_json::from_slice(&std::fs::read(file(version)).unwrap()).unwrap();
-    let mut schema = metadata["schemas"].as_array().unwrap().last().unwrap().clone();
-    let id = schema["schema-id"].as_i64().unwrap() + 1;
-    schema["schema-id"] = json!(id);
-    change(schema["fields"].as_array_mut().unwrap());
-    metadata["schemas"].as_array_mut().unwrap().push(schema);
-    metadata["current-schema-id"] = json!(id);
-    metadata["last-column-id"] = json!(100);
+    change(&mut metadata);
     std::fs::write(file(version + 1), metadata.to_string()).unwrap();
     std::fs::write(dir.path().join("iot/r/metadata/version-hint.text"), (version + 1).to_string()).unwrap();
 }

@@ -97,7 +97,7 @@ async fn commit_with(
             back_off(attempt).await;
             base = rebase(&base, newest.take()).await?;
         }
-        writable(&base)?;
+        rows_writable(&base)?;
         if is_duplicate(&base, change, props) {
             let snapshot_id = base.metadata().current_snapshot_id().unwrap_or_default();
             let info = CommitInfo {
@@ -154,6 +154,15 @@ pub(crate) async fn rebase(base: &Table, newest: Option<VersionId>) -> Result<Ta
     Ok(table)
 }
 
+/// `table`, or the newest version if expiry deleted this one's metadata file: files of it may be
+/// gone too.
+pub(crate) async fn unless_gone(table: &Table) -> Result<Table> {
+    match look_ahead(table).await {
+        BaseFile::There(_) => Ok(table.clone()),
+        BaseFile::Gone => rebase(table, None).await,
+    }
+}
+
 /// Waits before attempt `attempt` (from 2), as [`backoff_millis`] says.
 pub(crate) async fn back_off(attempt: usize) {
     tokio::time::sleep(Duration::from_millis(backoff_millis(attempt, rand::random()))).await;
@@ -208,6 +217,13 @@ pub(crate) async fn publish_retrying<T>(
 /// the newer format relies on.
 pub(crate) fn writable(table: &Table) -> Result<()> {
     table.contract().check_writable().map_err(|e| Error::invalid(format!("{}: {e}", table.name())))
+}
+
+/// Refuses to write rows, or to rewrite them, if [`writable`] does, or if Timelake can't tell which
+/// columns make two rows duplicates. The table's properties can still change: the way out.
+pub(crate) fn rows_writable(table: &Table) -> Result<()> {
+    writable(table)?;
+    table.contract().check_keys().map_err(|e| Error::invalid(format!("{}: {e}", table.name())))
 }
 
 /// Idempotency: an append whose batch id is already in the table's history (the current snapshot

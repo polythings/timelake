@@ -23,7 +23,7 @@ use timelake_format::merge::{Merge, MergeOptions, Step};
 use timelake_format::rows::{align_batch, stable_sort};
 use tokio::sync::{Semaphore, mpsc};
 
-use crate::commit::{BaseFile, Change, Next, commit, find, look, publish_retrying, rebase};
+use crate::commit::{BaseFile, Change, Next, commit, find, look, publish_retrying, rows_writable, unless_gone};
 use crate::error::{Error, Result};
 use crate::rollup::refresh_all;
 use crate::storage::Uploads;
@@ -46,10 +46,10 @@ const CONCURRENT_METADATA_READS: usize = 16;
 
 impl Table {
     /// Runs maintenance: retention, then compaction, then refreshing rollups, then snapshot expiry
-    /// and file cleanup, on the newest version: files that an older one uses may be gone. Returns the new
-    /// table version.
+    /// and file cleanup. Returns the new table version. A version so old that its metadata file is
+    /// gone gives way to the newest one first: files it uses may be gone too.
     pub async fn maintain(&self, opts: MaintainOptions) -> Result<(Table, MaintainReport)> {
-        rebase(self, None).await?.maintain_this(opts).await
+        unless_gone(self).await?.maintain_this(opts).await
     }
 
     /// Like [`Table::maintain`], on this version: for one that was just committed.
@@ -57,20 +57,29 @@ impl Table {
         let started = Instant::now();
         let mut report = MaintainReport::default();
         let mut table = self.clone();
-        if opts.retention {
-            table = retention(&table, &mut report).await?;
-        }
-        if opts.compact {
-            table = compact(&table, &opts, &mut report).await?;
-        }
-        let refreshed = refresh_all(&table, opts.rollups).await?;
-        (report.rollups_refreshed, report.rollup_rows) = (refreshed.rollups, refreshed.rows);
-        if opts.expire {
-            table = expire(&table, &mut report).await?;
-        }
+        let rows = maintain_rows(&mut table, &opts, &mut report).await;
+        // Also after an error, such as a key that can't be told: the snapshots would pile up until
+        // it is solved.
+        let expired = if opts.expire { expire(&table, &mut report).await } else { Ok(table) };
+        rows?;
+        let table = expired?;
         report.duration = started.elapsed();
         Ok((table, report))
     }
+}
+
+/// The steps that change rows: retention, then compaction, then refreshing rollups. `table` is the
+/// newest version they made, also after an error.
+async fn maintain_rows(table: &mut Table, opts: &MaintainOptions, report: &mut MaintainReport) -> Result<()> {
+    if opts.retention {
+        *table = retention(table, report).await?;
+    }
+    if opts.compact {
+        *table = compact(table, opts, report).await?;
+    }
+    let refreshed = refresh_all(table, opts.rollups).await?;
+    (report.rollups_refreshed, report.rollup_rows) = (refreshed.rollups, refreshed.rows);
+    Ok(())
 }
 
 /// Drops whole time partitions that are entirely older than the retention period.
@@ -94,6 +103,12 @@ async fn retention(table: &Table, report: &mut MaintainReport) -> Result<Table> 
 /// Rewrites partitions with many small (or unsorted) files into sorted files of the target size,
 /// removing duplicate `(series_key, time)` rows (latest write wins) when dedup is on.
 async fn compact(table: &Table, opts: &MaintainOptions, report: &mut MaintainReport) -> Result<Table> {
+    rows_writable(table)?;
+    if table.contract().keys_renamed {
+        // Files are read by column name: rows from before would get the wrong keys, and be taken
+        // for duplicates (#291).
+        return Ok(table.clone());
+    }
     let plan = compaction_plan(table, opts).await?;
     report.more_to_compact = plan.more_to_compact;
     if plan.groups.is_empty() {
@@ -760,6 +775,28 @@ mod tests {
         }
         crate::flush().await;
         t
+    }
+
+    /// Without knowing which rows are duplicates, nothing is rewritten. Snapshots still expire, and
+    /// the files on the lists of earlier runs go.
+    #[tokio::test]
+    async fn snapshots_expire_although_the_key_is_unknown() {
+        let (lake, _store) = faulty_lake();
+        let t = expiring(&lake, "1h", 3).await;
+        let changed = [(crate::property::SERIES_KEY.to_string(), "value".to_string())];
+        let mut t = crate::alter::write_properties(&t, &changed, &[]).await.unwrap();
+        for waiting in [true, false] {
+            let why = t.maintain(MaintainOptions::default()).await.unwrap_err().to_string();
+            assert!(why.contains("timelake.series-key names \"value\""), "{why}");
+            t = lake.table("iot.r").await.unwrap();
+            assert_eq!(t.metadata().snapshots().count(), 1);
+            assert_eq!(!leftovers(&lake).await.is_empty(), waiting);
+            assert_eq!(t.files().await.unwrap().len(), 3, "nothing is compacted");
+            make_lists_due(&lake, t.location()).await;
+        }
+        let rows = "SELECT count(*) AS rows FROM iot.r";
+        let rows = crate::testing::answer(&Session::new(lake), rows).await.unwrap();
+        assert!(rows.contains("| 3 "), "{rows}");
     }
 
     /// Lets the time of every list of expired files come.
