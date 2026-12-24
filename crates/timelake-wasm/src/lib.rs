@@ -52,8 +52,8 @@ pub use error::{Error, Result};
 pub use file::{COALESCE_GAP, FileReader, coalesce, footer_len};
 pub use head::Head;
 pub use layout::{
-    footer_prefetch_bytes, head_uri, hint_uri, metadata_uri, metadata_version, parse_duration_micros, parse_table_name,
-    table_location, tables_index_uri,
+    footer_prefetch_bytes, head_uri, hint_uri, is_dropped, metadata_uri, metadata_version, parse_duration_micros,
+    parse_table_name, table_location, tables_index_uri,
 };
 pub use meta::{DataFile, Field, SnapshotInfo, TableMeta, data_manifests, parse_manifest};
 pub use prune::plan_files;
