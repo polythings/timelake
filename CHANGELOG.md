@@ -233,6 +233,11 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   a column that a file without field ids doesn't tell. After the name of any column has gone to another one, or if the
   metadata has lost an old schema, `latest()` reads the data files, since 0.7.0 and older may have left series out of the
   last-value index or put values into the wrong column.
+- TypeScript client: a query over a data file with its timestamps in milliseconds or nanoseconds, as other programs may
+  write them, next to one in the table's microseconds stopped with "column … is … in one file and … in another"
+  ([#368](https://github.com/polythings/timelake/issues/368)). The times are now in the table's unit, as in SQL: digits
+  that it can't hold are cut off, and a time out of its range is an error. A file that lacks a column no longer stops a
+  query, whatever type the column has in other files.
 - **The TypeScript client returns a column that a file lacks as null**, where the row didn't have it before, for example
   in readings from before the column was added. In a Zod schema of your own, such a column needs `.nullable()`;
   `.optional()` alone refuses the null. `zodSource` writes `.nullable()` already.
@@ -277,13 +282,33 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - **A handle to a table that was dropped and created again** wrote the old table's metadata over the new one, which made
   it unreadable, or added its rows to the new table, depending on how many versions that had. Writing through such a
   handle is now always an error that says so, and leaves the new table as it is. After `refresh()`, or with a new
-  handle, writing works. Writing to a dropped table is a "not found" error and leaves no file behind. If such a writer
-  crashes in the middle of a commit, the new table skips the metadata file it leaves, and deletes it. Some processes
-  still take such files for the table, and lose what they append to it: those that open the table when the head is the
-  old table's (0.7.0 writes one with each commit), wherever the file is above the new table's versions; when two or more
-  of them come in a row, as 0.7.0 leaves them; and when there is no head, and the file comes right after the new table's
-  newest version ([#51](https://github.com/polythings/timelake/issues/51)). A metadata file above the newest version
-  that can't be read is an error that names it.
+  handle, writing works. Writing to a dropped table is a "not found" error and leaves no file behind.
+- **A table created under the name of a dropped one** could be hidden or damaged by what processes still did to the old
+  one: a late version hint or head made it unreadable
+  ([#277](https://github.com/polythings/timelake/issues/277)), an append during the drop came back in the new table, or
+  was reported as done and deleted ([#51](https://github.com/polythings/timelake/issues/51)), and late deletes removed
+  its versions ([#274](https://github.com/polythings/timelake/issues/274)). `drop_table` now leaves a marker as the
+  table's last version, and the version hint: two small files. The next table goes on from the marker's number instead
+  of starting at version 1 again, so nothing of the old table is ever above it. A drop that was cut short is finished
+  by the next one. As before, `drop_table` drops the table that has the name when it is called: if another process has
+  created a new one since, repeating the drop deletes that one. The errors say so. **If you write to a table from
+  several processes, or read the lake from them, upgrade all of them before you drop it.** With Timelake 0.7.0 beside
+  newer versions:
+  - `SHOW TABLES` and queries on `information_schema` fail in 0.7.0 for the whole lake as long as there is a name whose
+    table a newer version dropped, and its `tables()` lists that name.
+  - `create_table` by 0.7.0 fails with "already exists" for a table that a newer version dropped. Create the table with
+    the newer version, or delete the directory of the dropped one by hand first, once no process uses it.
+  - A process with 0.7.0 that has the old table open adds what it writes to the new one, if it held the newest version,
+    or reports it as written though it is lost.
+  - A table dropped by 0.7.0, by another engine, or by deleting its files has no marker. A file that a process still
+    writes for it can then hide the new table, or stop it from committing. The error names the file to delete. A late
+    head can make queries fail because of missing files, until the new table's next commit. And the snapshot expiry of
+    a process with 0.7.0 that has the old table open can delete all metadata files of the new one: stop such processes
+    before you create the table again.
+- A metadata file above the newest version that can't be read is an error that names it.
+- `create_table` could say "already exists" of the table that it had just created, if the store client sent the write
+  twice. It reads the file back now. If a table is there without its version hint, as after a create that crashed, it
+  writes the hint before it says that the table exists.
 - **A commit whose metadata write was refused or failed, though it had landed,** could be taken for lost if other
   writers committed and expired before the writer looked: its files were deleted, or its rows added twice. The store's
   client no longer repeats this write after a server error; the writer does, after it has looked for its file. It sends

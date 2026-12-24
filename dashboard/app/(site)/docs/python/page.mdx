@@ -26,10 +26,10 @@ Open a lake once, and keep it for the life of the process. It holds the connecti
 | --- | --- |
 | `create_table(name, schema, time_column=None, series_key=None, chunk=None, retention=None, dedup=None, ingest_time=None, properties=None)` | `Table`. `schema` is a pyarrow schema or anything with a `.schema`. `chunk` is "hour", "day", or "month"; `retention` a duration such as "90d"; `ingest_time=False` leaves out the `_ingest_ts` column; `properties` table [settings](/docs/settings) and Iceberg properties. |
 | `table(name)` | `Table` at its latest version. |
-| `tables()` | `list[str]` of `namespace.table`. |
+| `tables()` | `list[str]` of `namespace.table`, without dropped tables. |
 | `sql(query, namespace="default")` | `pyarrow.Table`. Unqualified names resolve in `namespace`. Also runs `CREATE`, `DROP`, and `REFRESH MATERIALIZED ROLLUP` ([Rollups](/docs/rollups)), which return one row with the rollup and the rows it took. |
 | `latest(table)` | `pyarrow.Table` with the newest row per series, from the last-value index (or a scan when the table has none). `table` is a full name such as `"iot.readings"`. |
-| `drop_table(name)` | Deletes the table and its files. Does nothing if the table doesn't exist. |
+| `drop_table(name)` | Deletes the table and its files. [A marker and the version hint stay](/docs/architecture#dropping-a-table), so that a process that still writes to the table notices, and doesn't get in the way of the next one with that name. Does nothing if the table doesn't exist. If a drop was cut short, a second one deletes the rest. |
 | `sql_with_stats(query, namespace="default")` | `(pyarrow.Table, dict)`: the result of `sql`, and [what the query read](/docs/querying#what-a-query-read). |
 | `request_stats()` | dict: requests sent to the object store since the lake was opened, by kind (`get`, `head`, `list`, `put`, `delete`, retries included), `throttled`, `bytes_read`, `bytes_written`. All zero for local files. |
 | `cache_stats()` | dict: `memory_hits`, `disk_hits`, `misses` (blocks), `bytes_fetched`, counted since the lake was opened; `None` with the [block cache](/docs/storage#block-cache) off. |
@@ -169,7 +169,8 @@ A failed write alone is not an unknown outcome yet. Timelake looks whether the w
 - **An append without one:** look for its rows first. Appending again can write them twice. On a table with a series key, [deduplication](/docs/concepts) then keeps one row per series key and time.
 - **Compaction, retention, expiry, and settings:** run them again. If the first one went through, there is nothing left to do. If an expiry went through, it hasn’t deleted the files that only its snapshots used yet. They are on a list in the bucket, and a later expiry deletes them.
 - **A rollback:** call `refresh()`, and look at `info()` first. If `current_snapshot` is the snapshot you rolled back to, the rollback went through. If it is another one, someone committed since, before or after the rollback, and `info()` can’t tell which ([#314](https://github.com/polythings/timelake/issues/314)). The row counts don’t tell either, as retention may have run in between. Don’t roll back again just to be sure: if the first rollback went through, the second one takes out what others appended since.
-- **`create_table`:** call it again. `FileExistsError` means that the table is there: the first call went through, or someone else created it.
+- **`create_table`:** call it again. `FileExistsError` means that the table is there: the first call went through, or someone else created it. If the first call stopped before it wrote the version hint, which readers that can't list need, the second one writes it.
+- **`drop_table`:** if another process may have created a table under the name since, look first whether the one that is there now is the one you want to drop. A second call drops whatever table has the name, also a new one with its rows. If there is no new one, call it again: it goes on where the first call stopped. Files that the first call left beside a new table stay until that table is dropped ([#50](https://github.com/polythings/timelake/issues/50)).
 
 ### Maintenance
 

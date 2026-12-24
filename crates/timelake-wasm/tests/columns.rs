@@ -7,8 +7,8 @@ use std::sync::Arc;
 use arrow_array::builder::{Float64Builder, ListBuilder, MapBuilder, StringBuilder};
 use arrow_array::types::Int32Type;
 use arrow_array::{
-    Array, ArrayRef, BinaryArray, Float64Array, Int32Array, Int64Array, ListArray, RecordBatch, StructArray,
-    TimestampMicrosecondArray,
+    Array, ArrayRef, BinaryArray, Date32Array, Float64Array, Int32Array, Int64Array, ListArray, RecordBatch,
+    StructArray, TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
 };
 use arrow_cast::cast;
 use arrow_schema::{DataType, Field, Schema};
@@ -284,6 +284,93 @@ fn a_binary_column_that_older_files_lack() {
     let files = [file(&readings([1, 2, 3, 4], OLD, 0..1).slice(0, 1)), new];
     let read = rows(&table(&[created(), created_with("raw", &"binary".into())]), &files, &["device", "raw"]);
     assert_eq!(read, json!([{ "device": 1, "raw": null }, { "device": 1, "raw": "00ff" }]));
+}
+
+/// Times of a writer that keeps them in milliseconds or nanoseconds, and what the engine makes of them in the table's
+/// microseconds: finer digits are cut off.
+fn other_units() -> [(ArrayRef, &'static str); 3] {
+    let nanos = |digits| Arc::new(TimestampNanosecondArray::from(vec![T0 * 1000 + digits]).with_timezone(UTC));
+    let millis = TimestampMillisecondArray::from(vec![T0 / 1000 + 7]).with_timezone(UTC);
+    [
+        (Arc::new(millis), "2026-01-01T00:00:00.007Z"),
+        (nanos(7_000), "2026-01-01T00:00:00.000007Z"),
+        (nanos(7_999), "2026-01-01T00:00:00.000007Z"),
+    ]
+}
+
+/// Next to a file without the column, next to one in the table's microseconds, and next to both.
+#[test]
+fn a_time_in_another_unit_is_in_the_tables() {
+    let table = table(&[created(), created_with("seen", &"timestamptz".into())]);
+    let without = file(&readings([1, 2, 3, 4], OLD, 0..1).slice(0, 1));
+    let micros = TimestampMicrosecondArray::from(vec![T0 + 5]).with_timezone(UTC);
+    let micros = one_reading(2, "seen", Arc::new(micros));
+    for (seen, text) in other_units() {
+        let kind = seen.data_type().clone();
+        let files = [without.clone(), one_reading(1, "seen", seen), micros.clone()];
+        let expected = [json!(null), json!(text), json!("2026-01-01T00:00:00.000005Z")];
+        for range in [0..2, 1..3, 0..3] {
+            let (files, expected) = (&files[range.clone()], &expected[range.clone()]);
+            let read = rows(&table, files, &["seen"]);
+            assert_eq!(read, expected.iter().map(|e| json!({ "seen": e })).collect::<Value>(), "{kind} in {range:?}");
+            let latest = json!({ "timeColumn": "time", "latestBy": ["device"], "columns": ["seen"] });
+            assert_eq!(query(&table, files, latest).unwrap(), json!([{ "seen": expected.last() }]), "{kind}");
+
+            let times: Vec<_> = expected.iter().filter(|e| !e.is_null()).collect();
+            let filter = json!({ "timeColumn": "time", "series": { "seen": times }, "columns": ["seen"] });
+            let found = query(&table, files, filter).unwrap();
+            assert_eq!(found, times.iter().map(|e| json!({ "seen": e })).collect::<Value>(), "{kind} in {range:?}");
+        }
+    }
+}
+
+/// The same for the time that rows are sorted and chosen by.
+#[test]
+fn the_time_column_in_another_unit_is_in_the_tables() {
+    let table = table(&[created()]);
+    let micros = file(&readings([1, 2, 3, 4], OLD, 1..2).slice(0, 1));
+    for (time, text) in other_units() {
+        let kind = time.data_type().clone();
+        let other = batch(vec![column(1, "time", time), column(2, "device", ints(&[1])), column(3, "a", ints(&[7]))]);
+        let files = [micros.clone(), file(&other)];
+        let expected = json!([{ "time": text, "a": 7 }, { "time": "2026-01-01T00:01:00Z", "a": 11 }]);
+        assert_eq!(rows(&table, &files, &["time", "a"]), expected, "{kind}");
+        let latest = json!({ "timeColumn": "time", "latestBy": ["device"], "columns": ["time", "a"] });
+        assert_eq!(query(&table, &files, latest).unwrap(), json!([expected[1]]), "{kind}");
+        let early = json!({ "timeColumn": "time", "from": T0, "to": T0 + MINUTE, "columns": ["time", "a"] });
+        assert_eq!(query(&table, &files, early).unwrap(), json!([expected[0]]), "{kind}");
+    }
+}
+
+/// A year that microseconds can't hold isn't a missing value.
+#[test]
+fn a_time_that_the_tables_unit_cannot_hold_is_an_error() {
+    let table = table(&[created(), created_with("seen", &"timestamptz".into())]);
+    let seen = TimestampMillisecondArray::from(vec![i64::MAX / 10]).with_timezone(UTC);
+    let files = [one_reading(1, "seen", Arc::new(seen))];
+    let error = query(&table, &files, json!({ "timeColumn": "time" })).unwrap_err().to_string();
+    assert!(error.starts_with("0.parquet: ") && error.contains("seen"), "{error}");
+    assert_eq!(rows(&table, &files, &["a"]), json!([{ "a": 11 }]));
+}
+
+/// A file that doesn't have the column says nothing about its type, so it fits any other file: here one with dates
+/// from before the column became a timestamp, which come as they are (#345).
+#[test]
+fn a_file_without_a_column_fits_one_with_another_type() {
+    let day = |kind: &str| created_with("day", &kind.into());
+    let table = table(&[created(), day("date"), day("timestamp")]);
+    let without = |minute: i64| file(&readings([1, 2, 3, 4], OLD, minute..minute + 1).slice(0, 1));
+    let dates = one_reading(1, "day", Arc::new(Date32Array::from(vec![20_454])));
+    let all = [without(0), dates, without(2)];
+    for range in [0..2, 1..3, 0..3] {
+        let expected = [json!(null), json!("2026-01-01"), json!(null)];
+        let expected = &expected[range.clone()];
+        let read = rows(&table, &all[range.clone()], &["day"]);
+        assert_eq!(read, expected.iter().map(|e| json!({ "day": e })).collect::<Value>(), "{range:?}");
+        let latest = json!({ "timeColumn": "time", "latestBy": ["device"], "columns": ["day"] });
+        let latest = query(&table, &all[range.clone()], latest).unwrap();
+        assert_eq!(latest, json!([{ "day": expected.last() }]), "{range:?}");
+    }
 }
 
 // --- changed columns ---------------------------------------------------------------------------------------------------
