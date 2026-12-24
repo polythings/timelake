@@ -923,6 +923,16 @@ KNOWN = (
         never,
         says=".*Only UTF8 keys",
     ),
+    Known(
+        397,
+        "a dropped table's head stays",
+        "main's client",
+        "",
+        "hinted, ",
+        anything,
+        orders="dropped-unmarked",
+        says=".*HTTP 404",
+    ),
     Known(370, "a late reading for a dropped day", "main$", "history", DROPPED, anything, orders=RETAINED),
 )
 """A fix gives its entry the last release that has the bug: until then, a full run fails if nothing shows it."""

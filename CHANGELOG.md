@@ -16,8 +16,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   Among the tables are some that another program changes in between (columns renamed, swapped, or replaced, and rows
   appended, deleted, or overwritten by PyIceberg) and rollups that keep what a retention drops. PyIceberg reads the
   files after each write.
-- Benchmarks: results say which build of Timelake they measured, by the SHA-256 of the library and the command line.
-  Until a release, all builds have one version.
+- Benchmarks: results say which build of Timelake they measured, by the SHA-256 of the library and the command line, and
+  by its commit if they ran on the machine of the weekly runs. Until a release, all builds have one version.
 - Benchmarks: `timebench reads` sends a stream of small reads (latest values, the last hour, now and then a long range)
   to tables a run left, and reports p50, p90, and p99, requests, and the share served by each tier of the cache.
 - Limits for queries, as session settings, all off by default: `memory-limit` with `spill-to-disk` (a query that needs
@@ -121,6 +121,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Fixed
 
+- In a checkout, `uv sync` builds the Python package again when only `Cargo.lock`, a `Cargo.toml`, or the version of Rust
+  changed. Until now, a benchmark or a test could go on with the build from before an update of dependencies.
 - `timelake upgrade` on a table without a last-value index, such as one that another engine has written to:
   - Rows that others appended while it read the table weren't in the index, and after a rollback it had rows that the
     table no longer has. `latest()` answered from it until the next reading of each series. The upgrade now adds the
