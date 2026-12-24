@@ -563,10 +563,15 @@ impl ObjectStore for FaultyStore {
 
 /// Appends rows the way another Iceberg writer would: without a last-value index.
 pub(crate) async fn append_without_index(table: &Table, batches: &[RecordBatch]) -> Table {
+    append_inserted_at(table, batches, 0).await
+}
+
+/// Like [`append_without_index`], with the insertion time `micros`.
+pub(crate) async fn append_inserted_at(table: &Table, batches: &[RecordBatch], micros: i64) -> Table {
     let props = writer_properties(table).unwrap();
     let uploads = Uploads::default();
     let mut files = vec![];
-    for (partition, batches) in sort_and_split(&table.schema(), table.contract(), batches, 0).unwrap() {
+    for (partition, batches) in sort_and_split(&table.schema(), table.contract(), batches, micros).unwrap() {
         files.extend(write_partition(table, partition, batches, &props, &uploads).await.unwrap());
     }
     commit(table, Change::Append { files, latest: None }, HashMap::new(), uploads).await.unwrap().0
