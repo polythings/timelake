@@ -24,7 +24,7 @@ use iceberg::spec::{
 use crate::TableName;
 use crate::alter::property_key;
 use crate::cache::Caches;
-use crate::commit::{BaseFile, confirm_created, find, look};
+use crate::commit::{BaseFile, Found, confirm_created, find, look, owns_the_one_before};
 use crate::contract::{Chunk, Contract, TableOptions, format_duration};
 use crate::error::{Error, Result};
 use crate::head::{self, Codecs, HeadCodec};
@@ -46,10 +46,10 @@ enum Start {
     Current(Box<Table>),
     /// The head, not yet checked for a newer version.
     Unchecked(Box<Table>),
-    /// The metadata of this version (or a newer one).
-    Version(u64),
+    /// The metadata of this version (or a newer one), and the head, if there is one.
+    Version(u64, Option<Box<Table>>),
     /// The same, by the version hint alone.
-    Hinted(u64),
+    Hinted(u64, Option<Box<Table>>),
 }
 
 /// The newest version as a cold load finds it.
@@ -280,33 +280,66 @@ impl Lake {
             return Ok(self.reuse(known));
         }
         let table = self.load_cold(name).await?;
-        if freshness == Freshness::Gone || table.metadata().uuid() == known.metadata().uuid() {
-            return Ok(table);
+        // With the known version gone, the table may have been dropped, and this version of it be one
+        // that another writer left, right after the newest version of the table there now.
+        if freshness == Freshness::Gone && table.same_table(&known) && owns_the_one_before(&table).await? == Some(false)
+        {
+            self.forget(name);
+            return self.load_version(name, table.version() - 1).await;
         }
-        // The version this process knows was still there, so a file that a dropped table left hides
-        // the versions after it, unless the table was replaced since.
-        match find(&known).await {
-            Ok((newest, _)) => self.load_version(name, newest).await,
-            Err(Error::Conflict(_) | Error::NotFound(_)) => Ok(table),
-            Err(e) => Err(e),
+        self.not_hidden(&known, table).await
+    }
+
+    /// `loaded`, unless it is another table's file that hides the newest version of `known`'s: then
+    /// that version. An error if it can't be told which table is there.
+    async fn not_hidden(&self, known: &Table, loaded: Table) -> Result<Table> {
+        if loaded.same_table(known) || !self.storage().can_list() {
+            return Ok(loaded);
+        }
+        match find(known).await? {
+            Found::There(newest, _) => self.load_version(known.name(), newest.version).await,
+            Found::Gone(_) => Ok(loaded),
         }
     }
 
     /// Loads the current version of a table this process doesn't know, or not any more.
     async fn load_cold(&self, name: &TableName) -> Result<Table> {
-        match self.start_load(name).await? {
+        let start = self.start_load(name).await?;
+        self.finish_load(name, start).await
+    }
+
+    /// The rest of a cold load.
+    async fn finish_load(&self, name: &TableName, start: Start) -> Result<Table> {
+        match start {
             Start::Current(table) => Ok(self.reuse(*table)),
             Start::Unchecked(mut table) => match freshness(&mut table).await? {
                 Freshness::Newest => Ok(self.reuse(*table)),
-                Freshness::Behind => self.load_from(name, table.version() + 1).await,
+                Freshness::Behind => {
+                    let loaded = self.load_from(name, table.version() + 1).await?;
+                    self.not_hidden(&table, loaded).await
+                }
                 Freshness::Gone => match self.load_from(name, table.version()).await {
                     // Without a listing nothing newer can be found: the head is the newest there is.
                     Err(Error::NotFound(_)) if !self.storage().can_list() => Ok(self.reuse(*table)),
-                    loaded => loaded,
+                    loaded => self.not_hidden(&table, loaded?).await,
                 },
             },
-            Start::Version(version) => self.load_from(name, version).await,
-            Start::Hinted(version) => self.load_hinted(name, version).await,
+            Start::Version(version, head) => {
+                let loaded = self.load_from(name, version).await?;
+                self.not_hidden_from(head, loaded).await
+            }
+            Start::Hinted(version, head) => {
+                let loaded = self.load_hinted(name, version).await?;
+                self.not_hidden_from(head, loaded).await
+            }
+        }
+    }
+
+    /// [`Lake::not_hidden`], by the table's head, if it has one.
+    async fn not_hidden_from(&self, head: Option<Box<Table>>, loaded: Table) -> Result<Table> {
+        match head {
+            Some(head) => self.not_hidden(&head, loaded).await,
+            None => Ok(loaded),
         }
     }
 
@@ -318,10 +351,8 @@ impl Lake {
             return Ok(self.reuse(Self::with_freshness_check(table)));
         }
         match self.start_load(name).await? {
-            Start::Current(table) => Ok(self.reuse(*table)),
             Start::Unchecked(table) => Ok(self.reuse(Self::with_freshness_check(*table))),
-            Start::Version(version) => self.load_from(name, version).await,
-            Start::Hinted(version) => self.load_hinted(name, version).await,
+            start => self.finish_load(name, start).await,
         }
     }
 
@@ -368,10 +399,11 @@ impl Lake {
                 Ok(Start::Current(Box::new(table.listed_as(e_tag))))
             }
             // The hint is ahead: the head is outdated.
-            (Some(table), Newest::Hint(Some(hint))) if hint > table.version() => Ok(Start::Hinted(hint)),
-            (Some(table), Newest::Hint(_)) => Ok(Start::Unchecked(Box::new(table))),
-            (_, Newest::Listed(Some((version, _)))) => Ok(Start::Version(version)),
-            (_, Newest::Hint(Some(version))) => Ok(Start::Hinted(version)),
+            (Some(table), Newest::Hint(hint)) if hint.is_none_or(|hint| hint <= table.version()) => {
+                Ok(Start::Unchecked(Box::new(table)))
+            }
+            (head, Newest::Listed(Some((version, _)))) => Ok(Start::Version(version, head.map(Box::new))),
+            (head, Newest::Hint(Some(version))) => Ok(Start::Hinted(version, head.map(Box::new))),
             (_, Newest::Listed(None) | Newest::Hint(None)) => Err(Error::NotFound(name.to_string())),
         }
     }
@@ -403,23 +435,24 @@ impl Lake {
         let newest = match newest_version(&versions.keys().copied().collect()) {
             NewestVersion::None => return Ok(None),
             NewestVersion::Version(newest) => newest,
-            NewestVersion::Unclear(later) => self.newest_like_first(location, &later).await?,
+            NewestVersion::Unclear { sure, above } => self.newest_like(location, sure, &above).await?,
         };
         Ok(Some((newest, versions.remove(&newest).unwrap_or_default())))
     }
 
-    /// The newest of the versions `later` (newest first) that is of the same table as version 1, or
-    /// 1.
-    async fn newest_like_first(&self, location: &str, later: &[u64]) -> Result<u64> {
-        let first = self.storage().read_opt(&metadata_uri(location, 1)).await?.unwrap_or_default();
-        for &version in later {
-            let file = self.storage().read_opt(&metadata_uri(location, version)).await?.unwrap_or_default();
+    /// The newest of the versions `above` (newest first) that is of the same table as version `sure`,
+    /// or that one.
+    async fn newest_like(&self, location: &str, sure: u64, above: &[u64]) -> Result<u64> {
+        let read = async |version| self.storage().read_opt(&metadata_uri(location, version)).await;
+        // Without it, the load finds it gone, and lists again.
+        let Some(known) = read(sure).await? else { return Ok(sure) };
+        for &version in above {
             // One that can't be read is an error when it is loaded, and not skipped.
-            if same_table(&first, &file) != Some(false) {
+            if read(version).await?.is_some_and(|file| same_table(&known, &file) != Some(false)) {
                 return Ok(version);
             }
         }
-        Ok(1)
+        Ok(sure)
     }
 
     /// Loads version `hint`, or a newer one if it exists. A hint may be of a table dropped since,
@@ -522,6 +555,11 @@ impl Lake {
         self.caches().tables.insert_unless(table.name().clone(), entry, |(_, old)| newer(old));
     }
 
+    /// Forgets the version of `name` this process has seen, so the next load is a cold one.
+    pub(crate) fn forget(&self, name: &TableName) {
+        self.caches().tables.remove(name);
+    }
+
     /// Deletes a table and all its files.
     pub async fn drop_table<N>(&self, name: N) -> Result<()>
     where
@@ -531,7 +569,7 @@ impl Lake {
         let name = name.try_into()?;
         // The hint and the head of a commit just made would be written after the drop.
         crate::flush().await;
-        self.caches().tables.remove(&name);
+        self.forget(&name);
         let uris = self.storage().list(&self.table_location(&name)).await?.into_iter().map(|o| o.uri).collect();
         self.storage().delete_many(uris).await?;
         // The table is gone; a stale index entry only makes index-based readers see "not found".

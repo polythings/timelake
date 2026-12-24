@@ -223,14 +223,16 @@ impl Table {
         is_table(&self.metadata.uuid().to_string(), metadata)
     }
 
+    /// Whether `other` is a version of the same table, and not of another one under its name.
+    pub(crate) fn same_table(&self, other: &Self) -> bool {
+        self.metadata.uuid() == other.metadata.uuid()
+    }
+
     /// This version, to tell its metadata file from others.
     pub(crate) fn id(&self) -> VersionId {
-        VersionId {
-            version: self.version,
-            table_uuid: self.metadata.uuid().to_string(),
-            updated_ms: self.metadata.last_updated_ms(),
-            snapshot_id: self.metadata.current_snapshot_id(),
-        }
+        let metadata = &self.metadata;
+        let uuid = metadata.uuid().to_string();
+        VersionId::new(self.version, &uuid, metadata.last_updated_ms(), metadata.current_snapshot_id())
     }
 
     /// A builder of the next version's metadata: this version's, with this version's file as the

@@ -115,7 +115,7 @@ async fn pass(gates: &Mutex<Vec<Gate>>, op: Op, path: &str) {
 }
 
 /// Which paths a listing leaves out.
-type Hidden = Box<dyn Fn(&str) -> bool + Send + Sync>;
+type Hidden = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 /// An in-memory store with switchable faults, gates and latency, which counts the multipart
 /// uploads left open.
@@ -128,8 +128,8 @@ pub(crate) struct FaultyStore {
     open_uploads: Arc<AtomicUsize>,
     deleted: Arc<Mutex<Vec<String>>>,
     gets: Arc<AtomicUsize>,
-    /// What the next listing leaves out.
-    hidden: Arc<Mutex<Option<Hidden>>>,
+    /// What the next listings leave out, and how many of them.
+    hidden: Arc<Mutex<Option<(usize, Hidden)>>>,
     no_e_tags: Arc<AtomicBool>,
 }
 
@@ -179,10 +179,10 @@ impl FaultyStore {
         Held { arrived: Some(on_arrival), release }
     }
 
-    /// Leaves the paths `hidden` says out of the next listing: with more objects than a page has,
+    /// Leaves the paths `hidden` says out of the next `listings`: with more objects than a page has,
     /// those written while the pages are read can be missing.
-    pub(crate) fn hide_once(&self, hidden: impl Fn(&str) -> bool + Send + Sync + 'static) {
-        *self.hidden.lock().unwrap_or_else(PoisonError::into_inner) = Some(Box::new(hidden));
+    pub(crate) fn hide(&self, listings: usize, hidden: impl Fn(&str) -> bool + Send + Sync + 'static) {
+        *self.hidden.lock().unwrap_or_else(PoisonError::into_inner) = Some((listings, Arc::new(hidden)));
     }
 
     /// Answers without `ETag`s from now on.
@@ -212,6 +212,14 @@ impl FaultyStore {
     fn check(&self, op: Op, path: &Path) -> object_store::Result<()> {
         check(&self.faults, op, path)
     }
+}
+
+/// What this listing leaves out, by [`FaultyStore::hide`].
+fn hidden_from_next(hidden: &Mutex<Option<(usize, Hidden)>>) -> Option<Hidden> {
+    let mut next = hidden.lock().unwrap_or_else(PoisonError::into_inner);
+    let (listings, hidden) = next.take()?;
+    *next = (listings > 1).then(|| (listings - 1, Arc::clone(&hidden)));
+    Some(hidden)
 }
 
 async fn round_trip(latency: &Mutex<Duration>) {
@@ -381,7 +389,7 @@ impl ObjectStore for FaultyStore {
             pass(&gates, Op::List, prefix.as_ref()).await;
             match check(&faults, Op::List, &prefix) {
                 Ok(()) => {
-                    let hidden = hidden.lock().unwrap_or_else(PoisonError::into_inner).take();
+                    let hidden = hidden_from_next(&hidden);
                     let shown = move |o: &ObjectMeta| hidden.as_ref().is_none_or(|h| !h(o.location.as_ref()));
                     let listed: Vec<_> = inner.list(Some(&prefix)).try_filter(|o| ready(shown(o))).collect().await;
                     let no_e_tags = no_e_tags.load(Ordering::SeqCst);

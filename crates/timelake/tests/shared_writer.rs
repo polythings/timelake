@@ -9,7 +9,7 @@ pub mod common;
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
@@ -47,8 +47,8 @@ struct Faults {
     after_metadata_put: Meanwhile,
     /// What others do before the next listing (once).
     before_listing: Meanwhile,
-    /// Whether the next listing finds no metadata files (once).
-    hide_metadata: AtomicBool,
+    /// What the next listings leave out (URIs with this part), and how many of them.
+    hidden: Mutex<Option<(usize, &'static str)>>,
     /// What others do before the next GET of a URI with this end (once).
     before_get: Mutex<Option<(&'static str, BoxFuture<'static, ()>)>>,
 }
@@ -82,6 +82,10 @@ const METADATA_ALWAYS_LOSES: usize = 4;
 type StoreResult<T> = Result<T, StoreError>;
 
 impl Faults {
+    fn hide(&self, listings: usize, part: &'static str) {
+        *self.hidden.lock().unwrap() = Some((listings, part));
+    }
+
     fn before_get(&self, end: &'static str, work: impl Future<Output = ()> + Send + 'static) {
         *self.before_get.lock().unwrap() = Some((end, work.boxed()));
     }
@@ -191,10 +195,15 @@ impl Store for &EngineHost {
         self.faults.before_listing.run().await;
         let dir = &prefix[..prefix.rfind('/').unwrap()];
         let listed = self.storage.list(dir).await.map_err(|e| err(&e))?;
-        let hidden = self.faults.hide_metadata.swap(false, Ordering::Relaxed);
+        let hidden = {
+            let mut next = self.faults.hidden.lock().unwrap();
+            let hidden = next.take();
+            *next = hidden.and_then(|(listings, part)| (listings > 1).then(|| (listings - 1, part)));
+            hidden.map(|(_, part)| part)
+        };
         Ok(listed
             .into_iter()
-            .filter(|o| o.uri.starts_with(prefix) && !hidden)
+            .filter(|o| o.uri.starts_with(prefix) && hidden.is_none_or(|part| !o.uri.contains(part)))
             .map(|o| Listed { uri: o.uri, size: o.size })
             .collect())
     }
@@ -1100,16 +1109,97 @@ async fn shared_writer_ignores_and_removes_what_a_dropped_table_left() {
         let t = expiring_table(&lake, 30, 6).await;
         let old = recreate_below_version_seven(dir.path(), n).await;
         let host = EngineHost::new(&lake);
-        let known = TableState::load(&&host, t.location()).await.unwrap();
         std::fs::write(dir.path().join("iot/r/metadata/v7.metadata.json"), old).unwrap();
-        // Right below the file, only a process that has the table open can tell.
-        let mut state = if n < 5 { TableState::load(&&host, t.location()).await.unwrap() } else { known };
+        // Right below the file, the head says which table it is.
+        let mut state = TableState::load(&&host, t.location()).await.unwrap();
         assert_eq!(state.version, u64::try_from(n).unwrap() + 1);
         for i in 300..310 {
             state = shared_append(&host, &state, i).await.unwrap();
         }
         assert_eq!(values(dir.path()).await, expected((200..200 + n).chain(300..310)), "{n} rows");
     }
+}
+
+/// Two writers of a dropped table: one leaves a version right after the new table's newest. The other
+/// finds its own version gone, and must not go on from that one.
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_writer_does_not_go_on_from_a_leftover() {
+    for head in [true, false] {
+        let (dir, lake) = temp_lake();
+        let t = expiring_table(&lake, 30, 6).await;
+        let host = EngineHost::new(&lake);
+        let state = TableState::load_version(&&host, t.location(), 6).await.unwrap();
+        // With the files version 7 references, as a writer has them that uploads after the drop.
+        let metadata = dir.path().join("iot/r/metadata");
+        let is_avro = |path: &PathBuf| path.extension().is_some_and(|e| e == "avro");
+        let avro = files_under(dir.path()).into_iter().map(|path| dir.path().join(path)).filter(is_avro);
+        let kept: Vec<_> = avro.map(|path| (path.clone(), std::fs::read(path).unwrap())).collect();
+        let old = recreate_below_version_seven(dir.path(), 5).await;
+        for (path, bytes) in kept {
+            std::fs::write(path, bytes).unwrap();
+        }
+        std::fs::write(metadata.join("v7.metadata.json"), old).unwrap();
+        if !head {
+            std::fs::remove_file(metadata.join("timelake-head")).unwrap();
+        }
+        let appended = shared_append(&host, &state, 6).await.map(|t| t.version);
+        assert!(matches!(appended, Err(WriteError::Conflict(_))), "head: {head}, {appended:?}");
+        assert_eq!(metadata_versions(dir.path()), (1..=7).collect::<Vec<_>>());
+    }
+}
+
+/// The writer's own version isn't in the listing, though the one before it is: a listing that lags,
+/// or another process deleted the version. Neither is a commit.
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_commit_missing_from_the_listings_is_unknown() {
+    let own = "/metadata/v5.metadata.json";
+    for listings in [1, 3, 4] {
+        let (dir, lake) = temp_lake();
+        let t = expiring_table(&lake, 30, 3).await;
+        let host = EngineHost::new(&lake);
+        let state = TableState::load(&&host, t.location()).await.unwrap();
+        host.faults.hide(listings, own);
+        let appended = shared_append(&host, &state, 3).await.map(|t| t.version);
+        if listings < 4 {
+            assert_eq!(appended.unwrap(), 5);
+        } else {
+            assert!(matches!(appended, Err(WriteError::CommitUnknown(_))), "{appended:?}");
+        }
+        assert_eq!(values(dir.path()).await, expected(0..4), "nothing was deleted");
+    }
+
+    let (dir, lake) = temp_lake();
+    let t = expiring_table(&lake, 30, 3).await;
+    let host = EngineHost::new(&lake);
+    let state = TableState::load(&&host, t.location()).await.unwrap();
+    let path = dir.path().join("iot/r").join(&own[1..]);
+    host.faults.before_listing.set(async move { std::fs::remove_file(path).unwrap() });
+    let appended = shared_append(&host, &state, 3).await.map(|t| t.version);
+    assert!(matches!(appended, Err(WriteError::CommitUnknown(_))), "{appended:?}");
+    assert_eq!(values(dir.path()).await, expected(0..3));
+}
+
+/// Someone deleted the version before the newest one. The newest one is still the table's, and a
+/// writer that has the one before both doesn't take the number between them.
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_newest_version_without_the_one_before_it() {
+    let (dir, lake) = temp_lake();
+    let t = expiring_table(&lake, 30, 9).await;
+    assert_eq!(t.version(), 10);
+    let host = EngineHost::new(&lake);
+    let held = TableState::load_version(&&host, t.location(), 8).await.unwrap();
+    let metadata = dir.path().join("iot/r/metadata");
+    std::fs::remove_file(metadata.join("v9.metadata.json")).unwrap();
+    assert_eq!(TableState::load(&&host, t.location()).await.unwrap().version, 10);
+    std::fs::remove_file(metadata.join("timelake-head")).unwrap();
+    assert_eq!(TableState::load(&&host, t.location()).await.unwrap().version, 10);
+
+    let appended = shared_append(&host, &held, 9).await.map(|t| t.version);
+    assert!(matches!(appended, Err(WriteError::CommitUnknown(_))), "{appended:?}");
+    assert_eq!(values(dir.path()).await, expected(0..9));
+    let state = TableState::load(&&host, t.location()).await.unwrap();
+    assert_eq!(shared_append(&host, &state, 9).await.unwrap().version, 11);
+    assert_eq!(values(dir.path()).await, expected(0..10));
 }
 
 /// Versions committed and expired while a listing's pages are read can hide every newer one.
@@ -1123,7 +1213,7 @@ async fn shared_commit_with_a_listing_that_misses_the_newer_versions() {
     let path = dir.path().to_path_buf();
     host.faults.before_listing.set(async move {
         thirty_more(path).await;
-        faults.hide_metadata.store(true, Ordering::Relaxed);
+        faults.hide(1, "/metadata/v");
     });
     assert_eq!(shared_append(&host, &state, 4).await.unwrap().version, 6);
     assert_eq!(values(dir.path()).await, expected((0..5).chain(100..130)));
@@ -1162,6 +1252,19 @@ async fn shared_writer_keeps_the_versions_of_a_newer_table() {
     assert_eq!(shared_append(&host, &state, 300).await.unwrap().version, 5, "confirmed before the drop");
     assert_eq!(metadata_versions(dir.path()), (1..=9).collect::<Vec<_>>());
     assert_eq!(values(dir.path()).await, expected(200..208));
+}
+
+/// Before a writer deletes a leftover, the version it confirmed has to be there still, and not another
+/// one of the same table and number.
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_leftover_stays_if_the_table_is_another_one_by_now() {
+    let (dir, host, state) = table_below_leftovers(&[7]).await;
+    let metadata = dir.path().join("iot/r/metadata");
+    host.faults.before_get("/v5.metadata.json", async move {
+        std::fs::copy(metadata.join("v4.metadata.json"), metadata.join("v5.metadata.json")).unwrap();
+    });
+    assert_eq!(shared_append(&host, &state, 300).await.unwrap().version, 5, "confirmed before that");
+    assert!(has_version(dir.path(), 7));
 }
 
 /// Several leftovers in a row are removed from the last to the first: whenever a writer stops, those
@@ -1210,16 +1313,17 @@ async fn shared_writer_whose_version_was_removed_leaves_the_new_table_alone() {
     assert_eq!(values(dir.path()).await, expected((200..203).chain(300..304)));
 }
 
-/// A file that isn't a table's metadata is nobody's to delete. The commit that needs its number says
-/// what is there.
+/// A file above the table's newest version that can't be read may be a newer one, whose version
+/// before it someone deleted. It is nobody's to delete, and loads and commits say what is there.
 #[tokio::test(flavor = "multi_thread")]
 async fn shared_writer_reports_an_unreadable_file() {
     let (dir, host, state) = table_below_leftovers(&[]).await;
     let file = dir.path().join("iot/r/metadata/v6.metadata.json");
     std::fs::write(&file, "{}").unwrap();
-    let state = shared_append(&host, &state, 300).await.unwrap();
-    let err = shared_append(&host, &state, 301).await.map(|t| t.version).unwrap_err();
-    assert!(err.to_string().contains("v6.metadata.json"), "{err}");
+    let loaded = TableState::load(&&host, &state.location).await.map(|t| t.version).unwrap_err();
+    assert!(loaded.to_string().contains("v6.metadata.json"), "{loaded}");
+    let err = shared_append(&host, &state, 300).await.map(|t| t.version).unwrap_err();
+    assert!(matches!(&err, WriteError::CommitUnknown(e) if e.contains("v6.metadata.json")), "{err}");
     assert_eq!(std::fs::read(&file).unwrap(), b"{}");
     std::fs::remove_file(&file).unwrap();
     shared_append(&host, &state, 301).await.unwrap();

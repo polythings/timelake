@@ -29,7 +29,7 @@ use futures::future::BoxFuture;
 
 pub use timelake_format::commit::CommitInfo;
 use timelake_format::commit::{
-    FileTotals, IndexAction, MAX_ATTEMPTS, ManifestEntry, ManifestPlan, Put, backoff_millis, manifest_plan,
+    FileTotals, IndexAction, MAX_ATTEMPTS, ManifestEntry, ManifestPlan, Put, VersionId, backoff_millis, manifest_plan,
     rewrite_manifests, snapshot_summary,
 };
 use timelake_format::layout::{hint_uri, manifest_list_uri, manifest_uri, metadata_uri};
@@ -41,8 +41,8 @@ use crate::{background, head, lvi, summary};
 
 mod verify;
 
-pub(crate) use verify::{BaseFile, confirm_created, find, look};
-use verify::{Confirmed, PutResult, confirm, look_ahead, remove_leftovers};
+pub(crate) use verify::{BaseFile, Found, confirm_created, find, look, owns_the_one_before};
+use verify::{Confirmed, PutResult, confirm, is_next, look_ahead, remove_leftovers};
 
 /// What a commit changes, with iceberg-rust's data files and the engine's manifest entries.
 pub(crate) type Change = timelake_format::commit::Change<DataFile, LiveEntry>;
@@ -134,21 +134,33 @@ async fn commit_with(
     Err(gave_up(table))
 }
 
-/// The newest version of the table `base` is a version of (`newest`, if it is known, or a newer one),
-/// to try a commit on again. An error if that is another table by now, created in the place of a
-/// dropped one: its schema and settings may differ.
-pub(crate) async fn rebase(base: &Table, newest: Option<u64>) -> Result<Table> {
-    let table = match newest {
-        Some(version) => base.lake().load_from(base.name(), version).await?,
+/// The newest version of the table `base` is a version of (`newest`, if a check found one, or a newer
+/// one), to try a commit on again. An error if the table was dropped, or replaced: the schema and
+/// settings of the one there now may differ.
+pub(crate) async fn rebase(base: &Table, mut newest: Option<VersionId>) -> Result<Table> {
+    let (lake, name) = (base.lake(), base.name());
+    let mut table = match &newest {
+        Some(newest) => lake.load_from(name, newest.version).await?,
         None => base.refresh().await?,
     };
-    if table.metadata().uuid() == base.metadata().uuid() {
-        return Ok(table);
+    for _ in 0..MAX_ATTEMPTS {
+        if is_next(base, &table, newest.as_ref()).await? {
+            return Ok(table);
+        }
+        if table.same_table(base) {
+            // Nor may the next load find it here.
+            lake.forget(name);
+        }
+        // The table is hidden by a file that a dropped one left, or it isn't there any more.
+        let (there, outcome) = match find(base).await? {
+            Found::There(there, outcome) => (there, outcome),
+            Found::Gone(e) => return Err(e),
+        };
+        remove_leftovers(base, &outcome).await;
+        table = lake.load_version(name, there.version).await?;
+        newest = Some(there);
     }
-    // Or a file that a dropped table left right after the newest version hides the table.
-    let (newest, leftovers) = find(base).await?;
-    remove_leftovers(base, leftovers.as_ref()).await;
-    base.lake().load_version(base.name(), newest).await
+    Err(gave_up(base))
 }
 
 /// `table`, or the newest version if expiry deleted this one's metadata file: files of it may be
@@ -228,7 +240,7 @@ fn is_duplicate(base: &Table, change: &Change, props: &HashMap<String, String>) 
 enum Published {
     Committed(Box<Table>),
     /// Another writer committed this version first; with the newest version, if that is known.
-    Lost(Option<u64>),
+    Lost(Option<VersionId>),
 }
 
 /// Commits new table metadata as version N+1. `files` are the new version's live files, if known
@@ -257,7 +269,7 @@ async fn publish(
         answer => {
             let found = storage.read_tagged(&uri).await;
             let content = found.as_ref().map(|f| f.as_ref().map(|(bytes, _)| bytes.as_ref()));
-            let put = Put::read_back(answer.is_err(), &content, &bytes, &base.id().table_uuid);
+            let put = Put::read_back(answer.is_err(), &content, &bytes, version);
             let (failure, found) = match found {
                 Ok(found) => (answer.err(), found),
                 Err(e) => (answer.err().or(Some(e)), None),
@@ -268,7 +280,7 @@ async fn publish(
     table = table.read_from(e_tag);
     let newest = match confirm(base, base_tag, &table, &bytes, put).await? {
         Confirmed::Committed { newest } => newest,
-        Confirmed::Lost { newest } => return Ok(Published::Lost(Some(newest))),
+        Confirmed::Lost { newest } => return Ok(Published::Lost(newest)),
     };
     if let Some(files) = files {
         table = table.with_files(files);
@@ -300,7 +312,7 @@ fn update_hint(table: &Table) {
 enum Attempt {
     Committed(Box<Table>),
     /// Another writer committed this version first; with the newest version, if that is known.
-    Lost(Option<u64>),
+    Lost(Option<VersionId>),
 }
 
 /// One commit attempt: writes the files of a new snapshot on top of `base` and publishes it.
