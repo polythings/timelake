@@ -454,6 +454,39 @@ async fn shared_maintenance_compacts_and_expires() {
     assert_eq!(scalar_i64(&Session::new(reopen(&dir)), "SELECT count(*) FROM iot.r").await, 185);
 }
 
+/// The shared writer's maintenance leaves files to another process that replaced them first, and goes on with what is
+/// left. If nothing is, it returns the version it was given (#337).
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_maintenance_leaves_files_to_the_one_that_came_first() {
+    use timelake_format::maintain::{MaintainOptions as SharedMaintain, maintain};
+
+    for more in [0, 2] {
+        let (dir, lake) = temp_lake();
+        let t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+        let host = EngineHost::new(&lake);
+        let mut state = TableState::load(&&host, t.location()).await.unwrap();
+        for i in 0..4 {
+            let row = batch(T0 + i, 1, 1, 1, |_, _| 1.0);
+            state = append(&&host, state, &[row], &shared_no_maintenance()).await.unwrap().0;
+        }
+        let mut newest = reopen(&dir).table("iot.r").await.unwrap();
+        newest = newest.maintain(MaintainOptions::default()).await.unwrap().0;
+        for i in 0..more {
+            let row = batch(T0 + 10 + i, 1, 1, 1, |_, _| 1.0);
+            newest = newest.append(&[row], no_maintenance()).await.unwrap().0;
+        }
+        let given = state.version;
+        let options = SharedMaintain { expire: false, ..SharedMaintain::default() };
+        let (state, report) = maintain(&&host, state, &options).await.unwrap();
+        if more == 0 {
+            assert_eq!((state.version, report.is_noop()), (given, true), "{report:?}");
+        } else {
+            assert_eq!((state.version, report.files_rewritten), (newest.version() + 1, 3), "{report:?}");
+        }
+        assert_eq!(scalar_i64(&Session::new(reopen(&dir)), "SELECT count(*) FROM iot.r").await, 4 + more);
+    }
+}
+
 /// Compaction reads its inputs a window of pages at a time: on a table without dedup (where a row
 /// read twice would show), files large enough for many windows merge to exactly their rows.
 #[tokio::test(flavor = "multi_thread")]

@@ -196,8 +196,12 @@ class Table:
     ) -> MaintainReport:
         """Compacts (sort and dedup), applies retention, refreshes the table's rollups and expires old snapshots.
 
+        Works on the newest version of the table, whichever one this handle has. Files that another process replaces
+        meanwhile are left to it, and the run goes on with the rest.
+
         Raises:
-            ConflictError: A concurrent commit could not be rebased.
+            ConflictError: Other processes replaced the files it was working on several times in a row, or kept
+                committing first. Call it again.
             RollupError: A rollup could not be refreshed. The rest is done.
             RuntimeError: "commit outcome unknown": the change may be in the table or not. Make it again.
         """

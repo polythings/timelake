@@ -419,6 +419,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - Benchmarks: a system missing a setting (such as `BENCH_TIMESCALEDB_DSN` or S3 Tables' `BENCH_TABLE_BUCKET_ARN`)
   fails its own ingest and the run goes on; it stopped the whole profile and left the run file without its end. A
   database server is stopped even when reading its version fails.
+- `maintain` on a table that others had written to since it was opened planned on the old version, and failed once other
+  maintenance had replaced the files. It now begins with the newest version. If another process replaces files during the
+  run, it goes on with what is left, and raises a conflict only after four tries (#337).
 
 ### Changed
 

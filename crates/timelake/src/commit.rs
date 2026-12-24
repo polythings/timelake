@@ -165,15 +165,6 @@ pub(crate) async fn rebase(base: &Table, mut newest: Option<VersionId>) -> Resul
     Err(gave_up(base))
 }
 
-/// `table`, or the newest version if expiry deleted this one's metadata file: files of it may be
-/// gone too.
-pub(crate) async fn unless_gone(table: &Table) -> Result<Table> {
-    match look_ahead(table).await {
-        BaseFile::There(_) => Ok(table.clone()),
-        BaseFile::Gone => rebase(table, None).await,
-    }
-}
-
 /// Waits before attempt `attempt` (from 2), as [`backoff_millis`] says.
 async fn back_off(attempt: usize) {
     tokio::time::sleep(Duration::from_millis(backoff_millis(attempt, rand::random()))).await;

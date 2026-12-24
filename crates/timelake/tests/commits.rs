@@ -10,51 +10,37 @@ use std::path::Path;
 use common::{T0, batch, files_under, no_maintenance, opts, scalar_i64, schema, temp_lake};
 use timelake::{AppendOptions, Error, MaintainOptions, Session};
 
-fn compact_only() -> MaintainOptions {
-    MaintainOptions { retention: false, expire: false, ..MaintainOptions::default() }
-}
-
 /// How many files under `dir` have a name containing `pattern`.
 fn count(dir: &Path, pattern: &str) -> usize {
     files_under(dir).iter().filter(|p| p.file_name().unwrap().to_str().unwrap().contains(pattern)).count()
 }
 
-/// Compaction planned against an old version still commits after an append: the files it
-/// replaces are all still there.
+/// `maintain` on a handle that others have left behind works on the newest version, and moves the handle there: also once
+/// the files that the handle knows are deleted (#337).
 #[tokio::test]
-async fn compaction_rebases_over_a_concurrent_append() {
-    let (_dir, lake) = temp_lake();
-    let t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
-    let (t, _) = t.append(&[batch(T0, 1, 1, 2, |_, _| 1.0)], no_maintenance()).await.unwrap();
-    let (stale, _) = t.append(&[batch(T0 + 1, 1, 1, 2, |_, _| 2.0)], no_maintenance()).await.unwrap();
-    let (latest, _) = stale.append(&[batch(T0 + 2, 1, 1, 2, |_, _| 3.0)], no_maintenance()).await.unwrap();
+async fn maintenance_on_an_old_handle_goes_on_from_the_newest_version() {
+    for replaced_files_stay in ["1h", "off"] {
+        let (_dir, lake) = temp_lake();
+        let mut o = opts();
+        for (key, value) in [
+            (property::MIN_SNAPSHOTS, "1"),
+            (property::MAX_SNAPSHOTS, "1"),
+            (property::EXPIRED_FILE_RETENTION, replaced_files_stay),
+        ] {
+            o.properties.insert(key.into(), value.into());
+        }
+        let mut old = lake.create_table("iot.r", &schema(), o).await.unwrap();
+        for i in 0..8 {
+            old = old.append(&[batch(T0 + i, 1, 1, 2, |_, _| 1.0)], no_maintenance()).await.unwrap().0;
+        }
+        let (newest, report) = old.maintain(MaintainOptions::default()).await.unwrap();
+        assert_eq!((report.files_rewritten, report.objects_deleted > 0), (8, replaced_files_stay == "off"));
+        timelake::flush().await;
 
-    // Compact the first two files from the stale version: rebases over the third append.
-    let (after, report) = stale.maintain(compact_only()).await.unwrap();
-    assert_eq!(report.files_rewritten, 2);
-    assert_eq!(after.version(), latest.version() + 1);
-    assert_eq!(after.files().await.unwrap().len(), 2);
-    assert_eq!(scalar_i64(&Session::new(lake), "SELECT count(*) FROM iot.r").await, 6);
-}
-
-/// Two compactions of the same files: the second finds them gone, reports a conflict, and
-/// deletes what it wrote.
-#[tokio::test]
-async fn compactions_of_the_same_files_conflict() {
-    let (dir, lake) = temp_lake();
-    let t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
-    let (t, _) = t.append(&[batch(T0, 1, 1, 2, |_, _| 1.0)], no_maintenance()).await.unwrap();
-    let (t, _) = t.append(&[batch(T0 + 1, 1, 1, 2, |_, _| 2.0)], no_maintenance()).await.unwrap();
-
-    let (first, _) = t.maintain(compact_only()).await.unwrap();
-    let err = t.maintain(compact_only()).await.unwrap_err();
-    assert!(matches!(err, Error::Conflict(_)), "{err}");
-
-    // The two original files (not expired yet) and the first compaction's output; nothing from
-    // the second.
-    assert_eq!(count(&dir.path().join("iot/r/data"), ".parquet"), 3);
-    assert_eq!(first.files().await.unwrap().len(), 1);
-    assert_eq!(scalar_i64(&Session::new(lake), "SELECT count(*) FROM iot.r").await, 4);
+        let (again, report) = old.maintain(MaintainOptions::default()).await.unwrap();
+        assert_eq!((report.files_rewritten, again.version()), (0, newest.version()), "{replaced_files_stay}");
+        assert_eq!(scalar_i64(&Session::new(lake), "SELECT count(*) FROM iot.r").await, 16);
+    }
 }
 
 /// A writer that loses the race to a commit with the same batch id finds it on retry and

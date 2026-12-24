@@ -132,6 +132,13 @@ process did that deleted those of the new table, and with 0 to 20 commits all of
   refreshed (`--no-rollups` to skip), retention and expiry. Stateless: a cron job, a Kubernetes CronJob, a Lambda, or
   triggered by commit events (catalog events, S3 notifications).
 - **Concurrency:** safe through Iceberg optimistic commits and conflict-aware retries ([spec 2](0002-commits.md)).
+  - A run begins with the newest version, whichever one its caller has (#337). Inline maintenance begins with the version
+    that the append has just made.
+  - If another process has removed files that retention or a compaction works on, the step is planned again on the newest
+    version, and goes on with what is left. A compaction then has done its rewrite for nothing, so a run plans a step at
+    most four times. After that it's a conflict, and the next run has fewer files to begin with.
+  - Whether files are missing decides that, not the kind of error: they can also be gone from the store while the step
+    reads them. If all are still in the table, the error is another one and stays.
 - **Limits per run:** a setting caps the bytes one run rewrites (needed on Workers, where a request has at most 5
   minutes of CPU; useful anywhere inline maintenance shouldn't hold up appends). A run that stops at the cap commits
   what it rewrote; the next run continues. Built in the shared (WASM) maintenance ([spec 13](0013-wasm-writes.md)),
@@ -162,3 +169,4 @@ process did that deleted those of the new table, and with 0 to 20 commits all of
   newest version (#256). Old metadata files are deleted only while the table is there, and only its own (#293).
 - 2026-12-24: a metadata file that can't be read or deleted keeps those above it (#313).
 - 2026-12-24: the engine expires snapshots also when an earlier step fails (#295).
+- 2026-12-24: a run begins with the newest version, and plans a step again whose files others replaced (#337).

@@ -188,11 +188,11 @@ async fn maintenance_from_an_outdated_version_drops_by_the_newest_retention() {
     let dir = lake_with_rollups("day", &["1h"]).await;
     let t = append(dir.path(), today() - 60 * DAY, 24 * 60, 1.0).await;
     let short = set_retention(&t, Some("30d")).await;
-    set_retention(&short, Some("90d")).await;
+    let newest = set_retention(&short, Some("90d")).await;
     let only = MaintainOptions { compact: false, expire: false, ..MaintainOptions::default() };
     let (t, report) = short.maintain(only).await.unwrap();
     assert_eq!(report.partitions_dropped, 0, "{report:?}");
-    assert_eq!(t.version(), short.version(), "a run that commits nothing doesn't return what others committed");
+    assert_eq!(t.version(), newest.version());
     assert_eq!(scalar_i64(&unrouted(dir.path()).await, "SELECT count(*) FROM iot.r").await, 2 * 24 * 60);
 }
 

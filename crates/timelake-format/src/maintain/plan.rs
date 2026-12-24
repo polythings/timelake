@@ -26,6 +26,9 @@ const REWRITE_WHOLE_PARTITION_TARGETS: u64 = 2;
 /// memory (a row group per input in the engine, a window of pages in WebAssembly, where 24 inputs
 /// kept a Worker within 128 MB). A larger group is merged in parts, which later runs merge again.
 pub const MAX_MERGE_INPUTS: usize = 24;
+/// How often a run plans retention or compaction, if other processes replace files it works on each time. Every plan of
+/// a compaction costs a rewrite; a run after that one starts with fewer files.
+pub const MAX_PLANS: usize = 4;
 /// Inline maintenance expires snapshots in batches of about this many, not after every commit.
 const EXPIRE_BATCH: usize = 20;
 

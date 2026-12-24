@@ -82,19 +82,45 @@ async fn retention<H: Host>(host: &H, mut table: TableState, report: &mut Mainta
         return Ok(table);
     }
     // By the newest version's retention: `table` may be from before a longer one was set.
-    let mut newest = TableState::load(host, &table.location).await?;
-    let (plan, removed) = past_retention(host, &mut newest).await?;
-    if removed.is_empty() {
-        // Not the newest version: this run committed nothing on it.
-        return Ok(table);
+    let (mut newest, mut plans) = (TableState::load(host, &table.location).await?, 1);
+    loop {
+        let (plan, removed) = past_retention(host, &mut newest).await?;
+        if removed.is_empty() {
+            // Not the newest version: this run committed nothing on it.
+            return Ok(table);
+        }
+        let RetentionPlan { kept_from, dropped_before, partitions, .. } = plan;
+        let files_dropped = removed.len();
+        let change = Change::Delete { removed, lvi_cutoff: Some(kept_from), dropped_before };
+        match commit(host, newest.clone(), &change, &HashMap::<String, String>::new()).await {
+            Ok((table, _)) => {
+                report.partitions_dropped += partitions;
+                report.files_dropped += files_dropped;
+                report.rollup_rows_skipped += rows_rollups_lack(host, &table, change.removed()).await;
+                return Ok(table);
+            }
+            Err(e) => newest = after_lost_race(host, &newest, change.removed(), plans, e).await?,
+        }
+        plans += 1;
     }
-    report.partitions_dropped += plan.partitions;
-    report.files_dropped += removed.len();
-    let RetentionPlan { kept_from, dropped_before, .. } = plan;
-    let change = Change::Delete { removed, lvi_cutoff: Some(kept_from), dropped_before };
-    table = commit(host, newest, &change, &HashMap::<String, String>::new()).await?.0;
-    report.rollup_rows_skipped += rows_rollups_lack(host, &table, change.removed()).await;
-    Ok(table)
+}
+
+/// The newest version of `table`, to plan a step again that failed with `error`, because another process has removed
+/// some of its `files` from the table since. The error itself if that isn't why, or if it was plan [`MAX_PLANS`].
+async fn after_lost_race<H: Host>(
+    host: &H,
+    table: &TableState,
+    files: &[Entry],
+    plan: usize,
+    error: WriteError,
+) -> WriteResult<TableState> {
+    if plan >= MAX_PLANS || matches!(error, WriteError::CommitUnknown(_)) {
+        return Err(error);
+    }
+    let Ok(mut newest) = reload(host, table).await else { return Err(error) };
+    let Ok(live) = newest.live_files(host).await else { return Err(error) };
+    let live: HashSet<&str> = live.iter().map(|e| e.file.path.as_str()).collect();
+    if files.iter().all(|e| live.contains(e.file.path.as_str())) { Err(error) } else { Ok(newest) }
 }
 
 /// What the retention of `table` drops now, and those files.
@@ -129,32 +155,59 @@ async fn rows_rollups_lack<H: Host>(host: &H, table: &TableState, dropped: &[Ent
 }
 
 /// Rewrites groups of small (or unsorted) files into sorted files of the target size, removing
-/// duplicate `(series, time)` rows (latest write wins) when dedup is on.
+/// duplicate `(series, time)` rows (latest write wins) when dedup is on. Returns the new version, or
+/// `table` if there was nothing to rewrite, or nothing any more.
 async fn compact<H: Host>(
     host: &H,
-    mut table: TableState,
+    table: TableState,
     opts: &MaintainOptions,
     report: &mut MaintainReport,
 ) -> WriteResult<TableState> {
-    if table.contract.keys_renamed {
-        // Files are read by column name: rows from before would get the wrong keys, and be taken
-        // for duplicates (#291).
-        return Ok(table);
+    let (mut base, mut given, mut plans) = (table, None, 1);
+    loop {
+        if base.contract.keys_renamed {
+            // Files are read by column name: rows from before would get the wrong keys, and be taken
+            // for duplicates (#291).
+            return Ok(given.unwrap_or(base));
+        }
+        let plan = plan_compaction(host, &mut base, opts).await?;
+        report.more_to_compact = plan.more_to_compact;
+        if plan.groups.is_empty() {
+            return Ok(given.unwrap_or(base));
+        }
+        let files = base.live_files(host).await?;
+        let of = |group: &MergeGroup| group.files.iter().map(|&i| files[i].clone()).collect();
+        let groups: Vec<(Option<i32>, Vec<Entry>)> = plan.groups.iter().map(|g| (g.partition, of(g))).collect();
+        let files: Vec<Entry> = groups.iter().flat_map(|(_, files)| files.clone()).collect();
+        let mut done = report.clone();
+        match compact_groups(host, base.clone(), groups, &mut done).await {
+            Ok(table) => {
+                *report = done;
+                return Ok(table);
+            }
+            Err(e) => {
+                let newest = after_lost_race(host, &base, &files, plans, e).await?;
+                given.get_or_insert(std::mem::replace(&mut base, newest));
+            }
+        }
+        plans += 1;
     }
-    let plan = plan_compaction(host, &mut table, opts).await?;
-    report.more_to_compact = plan.more_to_compact;
-    if plan.groups.is_empty() {
-        return Ok(table);
-    }
-    report.partitions_compacted += plan.groups.iter().map(|g| g.partition).collect::<HashSet<_>>().len();
-    let files = table.live_files(host).await?.to_vec();
+}
+
+/// Rewrites `groups`, each some files of a partition, and commits all of them at once.
+async fn compact_groups<H: Host>(
+    host: &H,
+    table: TableState,
+    groups: Vec<(Option<i32>, Vec<Entry>)>,
+    report: &mut MaintainReport,
+) -> WriteResult<TableState> {
+    report.partitions_compacted += groups.iter().map(|(p, _)| p).collect::<HashSet<_>>().len();
     let (mut removed, mut added, mut sequence_numbers, mut written) = (vec![], vec![], vec![], vec![]);
     let mut outcome = Ok(());
-    for group in plan.groups {
-        let files: Vec<Entry> = group.files.iter().map(|&i| files[i].clone()).collect();
+    for (partition, files) in groups {
         // The files are a run in commit order; the new files take the run's place in that order.
         let sequence_number = files.iter().map(|f| f.sequence_number).max().unwrap_or_default();
-        match rewrite(host, &table, group.partition, &files, report).await {
+        match rewrite(host, &table, partition, &files, report).await {
             Ok(out) => {
                 for (file, footer) in out {
                     written.push((file.path.clone(), footer));
