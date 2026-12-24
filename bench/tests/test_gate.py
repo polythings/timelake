@@ -12,7 +12,8 @@ from timebench import gate
 if TYPE_CHECKING:
     from pathlib import Path
 
-HEADER = {"kind": "run", "workload": "iiot", "scale": "tiny", "tuning": "tuned", "params": {"days": 8}}
+RUN = {"kind": "run", "id": "20261224T000000Z-iiot-tiny-s3", "commit": "0123abc"}
+HEADER = RUN | {"workload": "iiot", "scale": "tiny", "tuning": "tuned", "params": {"days": 8}}
 
 
 def run_file(
