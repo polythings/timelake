@@ -3,7 +3,7 @@ number: 4
 title: Time-series table contract
 area: Tables and storage
 status: in-progress
-updated: 2026-12-23
+updated: 2026-12-24
 versions: [0.1.0, 0.5.0, unreleased]
 related: [5, 9, 10, 12]
 issues: [130, 291, 295]
@@ -11,7 +11,7 @@ issues: [130, 291, 295]
 
 # 4. Time-series table contract
 
-**In progress** · updated 2026-12-23 · versions 0.1.0, 0.5.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Data lifecycle](milestones/data-lifecycle.md), [Technical preview](milestones/technical-preview.md)
+**In progress** · updated 2026-12-24 · versions 0.1.0, 0.5.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Data lifecycle](milestones/data-lifecycle.md), [Technical preview](milestones/technical-preview.md)
 · related: [spec 5](0005-file-layout.md), [spec 9](0009-settings.md), [spec 10](0010-supplemental-timestamps.md), [spec 12](0012-late-data-and-dedup.md)
 
 ## Summary
@@ -64,18 +64,31 @@ and the insertion-time column are resolved once, when a table version is loaded 
 everything else uses the names the columns have now. A swap of two names would otherwise make different readings
 duplicates, and an append would lose one of them (#295).
 
-Where the ids come from, in this order:
+The first of these that is there decides, and nothing is inferred from the others:
 
-1. A sort order, of all those in the metadata, whose last column is the partition spec's time column and that has as
-   many columns as the properties name. It counts if the names agree with it in the oldest schema that has them all, in
-   the current one, or each in some schema, as when only one of two properties followed a rename.
-2. The oldest schema that has all the names. The insertion-time column is in no sort order and no partition spec, so
-   this is its only source. If the table's first schema is gone from the metadata, the column must be `required`, as
-   Timelake makes it: a nullable one may have taken over the name.
+1. The property `timelake.key-field-ids`, as JSON: `{"series-key":[2],"time-column":1,"ingest-time-column":5}`. It is
+   written when a table is created, by `upgrade`, and when `set_properties` changes one of the three settings.
+   Timelake 0.7.0 ignores properties it doesn't know, so this is a patch of the table format, 0.3.1
+   ([spec 8](0008-format-versions.md)).
+2. The first sort order in the metadata, if its last column is the partition spec's time column and it has as many
+   columns as the properties name. Every release since 0.1.0 has created tables sorted by their key. Another engine can
+   add sort orders, but not before this one.
+3. The oldest schema that has the names, if no schema before it is missing.
 
-If they disagree, or a column was dropped, the key is unknown. Then appends and compaction stop with an error that names
-the property, the column, and the way out, which is `set_properties` for all but a dropped key column. No new property
-holds the ids: every case so far can be decided or has a way out without one.
+The insertion-time column is in no sort order, so without the property only the schemas have it. If the first one is
+gone, the column must be `required`, as Timelake makes it: a nullable one may have taken over the name.
+
+The names only confirm the ids: each column must have had the name of its setting in some schema. If a schema is gone,
+that may not show. Then stored ids still count, and those of the sort order do unless another column has the name.
+Otherwise, or if a column was dropped, the key is unknown, and appends and compaction stop with an error that names the
+property, the columns, and the way out. `set_properties` takes the names that the same columns have now, never others:
+with another number of key columns, or another time column, different readings would become duplicates. Only the
+insertion-time column can be replaced or unset, once it is dropped or can't be told. For a dropped key column there is
+no way out but a new table.
+
+Not covered: schema ids can't show everything. If names are swapped and swapped back, Iceberg's Java library uses the
+first schema's id again, and once the one in between is removed, nothing says that it existed. Files written meanwhile
+are then read by name, until scans go by field id (#291).
 
 Timelake 0.7.0 and older go by the names. On a table whose key columns were swapped, their appends and compaction remove
 readings that aren't duplicates, also those that a newer version wrote. Nothing stops them: the table's format version
@@ -115,4 +128,4 @@ supported by the function library.
 - 2026-10-16: `_ingest_ts` (table format 0.3.0)
 - 2026-10-18: internal series ID decided (Q4)
 - 2026-10-19: moved from SPEC.md into spec 6, then into this spec when the specs were regrouped one per feature.
-- 2026-12-23: key columns found by field id after another program renamed them (#295)
+- 2026-12-24: key columns found by field id after another program renamed them, and stored in the table (#295)

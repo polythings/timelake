@@ -409,6 +409,18 @@
   },
   {
     "default": {
+      "derived": "taken from the table's first sort order if absent"
+    },
+    "description": "The Iceberg field ids of the series key, the time column, and the insertion-time column. They stay the same when another program renames a column.",
+    "kind": "JSON",
+    "levels": [],
+    "name": "key-field-ids",
+    "property": "timelake.key-field-ids",
+    "since": "0.8.0",
+    "sql": "timelake.key_field_ids"
+  },
+  {
+    "default": {
       "derived": "the current format for new tables; 0.1.0 if absent"
     },
     "description": "The table format. Timelake refuses tables of a newer format it can't handle; `timelake upgrade` brings a table to the current format.",
