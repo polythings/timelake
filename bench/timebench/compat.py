@@ -144,10 +144,10 @@ class Kind:
         return options
 
     def definition(self) -> str:
-        """The rollup's SQL."""
+        """The rollup's SQL. As with the table itself, a lake looks for a newer version at every query."""
         return self.rollup and (
             f"CREATE MATERIALIZED ROLLUP {ROLLUP} AS SELECT time_bucket(INTERVAL '1 day', time) AS day, device, "
-            f"{self.rollup} FROM {TABLE} GROUP BY 1, 2"
+            f"{self.rollup} FROM {TABLE} GROUP BY 1, 2 WITH (version_check_interval = '0s')"
         )
 
     def key(self, row: Row) -> tuple[Any, ...]:
