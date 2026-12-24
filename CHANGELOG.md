@@ -17,6 +17,22 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - Counts of what a query read: data files considered and pruned, row groups read and pruned by statistics or bloom
   filters, bytes, metadata and block cache hits, and requests by kind. `timelake sql --stats`, `Lake.sql_with_stats()`
   in Python, `Session::sql_with_stats` in Rust. `Lake.request_stats()` counts every request since the lake was opened.
+- `timelake duckdb <table>` also prints the query that names the current metadata file, which saves DuckDB the three
+  requests for the newest version that a query over the table's directory starts with.
+- Creating a table tests that the object store refuses to overwrite an object when a conditional write says it must not
+  exist, and fails with "does not support conditional writes" if it doesn't: on such a store, two writers could commit
+  the same version. The test runs once per opened lake, on the first table it creates, and costs two PUTs and a DELETE
+  of an object of its own, `<namespace>/<id>.probe`. So credentials limited to a table's own prefix can no longer create
+  it: allow writes to the namespace's prefix, or skip the test with `timelake_conditional_write_check=off`.
+- Benchmarks: runs report write amplification, files per partition, and requests, uploads, and dollars per GB of rows
+  appended. The industrial workload can let a share of its rows arrive late (`--param late=20:6`).
+- `timelake-ingest`, a Rust library for programs that receive records ([docs](https://timelake.dev/docs/ingestion)): a
+  pipeline from one YAML file takes JSON, newline-delimited JSON or Arrow batches, changes them with SQL if asked to,
+  and commits them by age, size or row count. Batches sent again with the same id are written once while the table's
+  history has their commit; records that can't be read or don't fit go to a dead-letter table with the reason; a full
+  pipeline refuses new batches at once. Let only one process commit to a table for now, maintenance included: with
+  others, an acknowledged batch can be lost (#256). In the repository, not on crates.io yet.
+- `timelake::parse_schema` reads a schema written as `name:type,…`, as `timelake create --schema` takes it.
 - The website has a light theme. It follows the system's setting, and a button in the header switches between light and
   dark.
 - `ASOF [LEFT] JOIN r ON l.key = r.key AND l.time >= r.time` (DuckDB's form) and `ASOF JOIN r MATCH_CONDITION
@@ -275,6 +291,11 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Changed
 
+- The Python wheels no longer contain symbol names, so the installed package is about 55 MB smaller (Linux on arm64: 188 →
+  133 MB), and the backtrace of a crash has no function names; its message still says where it happened. Creating
+  tables, appending, and maintenance work without pyarrow, which is now tested and documented: with `pip install
+  --no-deps timelake arro3-core arro3-io` a function that writes takes about 162 MB and fits in a zip-deployed AWS Lambda
+  function (250 MB) (#98).
 - The WASM reader and the writer for JavaScript runtimes read and write Iceberg manifests, manifest lists and table
   metadata through [lakekit](https://github.com/polythings/lakekit), a separate project for table formats without I/O of
   their own, and both writers, the engine's included, take a data file's Iceberg statistics from it. The files they

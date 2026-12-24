@@ -128,6 +128,9 @@ cargo build -p timelake-cli && (cd packages/timelake-client && bun test)    # Ty
 After changing `crates/timelake-wasm` or `crates/timelake-format`, rebuild the embedded WASM with
 `(cd packages/timelake-client && bun run build:wasm)`. CI runs all of the above on every push and pull request.
 
+CI also runs `crates/timelake/tests/s3_compatible.rs`, writers that race on RustFS. To run it, start an S3-compatible
+server with an empty bucket and set the variables its first lines name.
+
 ## Dependencies
 
 Keep dependencies on their newest versions. [Dependabot](.github/dependabot.yml) opens a pull request each week per
@@ -200,13 +203,20 @@ uv run python scripts/release.py 0.4.0         # checks, bumps, changelog sectio
 uv run python scripts/release.py 0.4.0 --push  # the same, then pushes main, waits for CI, and pushes the tag
 ```
 
-The script runs `cargo semver-checks` on the library crates against the previous tag, so a patch release can't
-break the API, then sets the version in every package, turns `## Unreleased` into the release's section, rebuilds
-the WASM bundle, runs the checks, commits and tags. With `--push`, it pushes `main` first and waits for CI to pass on
-that commit; only then does it push the tag. If CI fails, the tag stays local: fix `main` and tag the fixed commit.
-`publish.yml` checks the same before it publishes anything, so a tag on a commit without a passing CI run publishes
-nothing. CI runs every commit on `main` to the end (only a pull request's older runs are cancelled), so every release
-commit has a run.
+The script runs `cargo semver-checks` on the library crates against the previous tag, so a patch release can't break the
+API, then sets the version in every package, turns `## Unreleased` into the release's section, rebuilds the WASM bundle,
+adds the release's upgrade fixture, runs the checks, commits and tags. With `--push`, it pushes `main` first and waits
+for CI to pass on that commit; only then does it push the tag. If CI fails, the tag stays local: fix `main` and tag the
+fixed commit. `publish.yml` checks the same before it publishes anything, so a tag on a commit without a passing CI run
+publishes nothing. CI runs every commit on `main` to the end (only a pull request's older runs are cancelled), so every
+release commit has a run.
+
+**Upgrade fixtures** (`fixtures/upgrade/<version>`) are small lakes written by each release's own CLI. The Rust, Python,
+and TypeScript tests read every one and compare it with its `expect.json`, whose answers come from the rows, not from
+the release; the Rust tests also upgrade, append to, and maintain a copy. `scripts/upgrade_fixture.py` writes them, and
+an existing one is never written again: it stands for the tables people have. A change to the table format that needs
+new state in the fixtures extends the script, for the versions from then on. `fixtures/upgrade/future` has a format
+version no release knows, which every reader must refuse.
 
 Pushing the tag starts two workflows:
 

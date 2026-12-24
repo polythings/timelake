@@ -335,6 +335,12 @@ SELECT * FROM iceberg_scan('s3://my-bucket/lake/iot/readings');
 SELECT * FROM read_parquet('s3://my-bucket/lake/iot/readings/metadata/lvi-….parquet');
 ```
 
+Given a table's directory, DuckDB looks up the newest version for every query and every reference to the table: three small requests on object storage, one after another. To save them, name a version's metadata file, for example in a view. The query then reads that version, even after newer commits, until maintenance expires its snapshot and deletes its files. `timelake duckdb <table>` prints the current one:
+
+```sql
+SELECT * FROM iceberg_scan('s3://my-bucket/lake/iot/readings/metadata/v1042.metadata.json');
+```
+
 Duplicates written since the last compaction are visible to DuckDB until compaction removes them. The Timelake reader skips them: it merges the files that may hold the same `(series, time)` and keeps the latest write. In DuckDB, the insertion time picks the same rows:
 
 ```sql

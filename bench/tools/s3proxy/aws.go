@@ -173,6 +173,9 @@ func (p *awsProxy) RoundTrip(r *http.Request) (*http.Response, error) {
 	}
 	if counted {
 		requests.Add(1)
+		if r.Body != nil && r.ContentLength != 0 {
+			r.Body = &countingBody{r.Body, &bytesIn}
+		}
 	}
 	count(classify(r))
 
@@ -263,7 +266,7 @@ func (p *awsProxy) RoundTrip(r *http.Request) (*http.Response, error) {
 		}
 	}
 	if counted {
-		resp.Body = &countingBody{resp.Body}
+		resp.Body = &countingBody{resp.Body, &bytesOut}
 	}
 	return resp, nil
 }
@@ -289,11 +292,15 @@ func (p *awsProxy) credentials(ctx context.Context, express bool) (aws.Credentia
 	return p.session, nil
 }
 
-type countingBody struct{ io.ReadCloser }
+// countingBody adds the bytes read from a body to total.
+type countingBody struct {
+	io.ReadCloser
+	total *atomic.Int64
+}
 
 func (b *countingBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
-	bytesOut.Add(int64(n))
+	b.total.Add(int64(n))
 	return n, err
 }
 

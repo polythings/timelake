@@ -31,6 +31,7 @@ What lives where, which technologies are used and why, and how a write and a que
 | --- | --- | --- |
 | `crates/timelake` | Rust | The engine: storage, catalog, writer, commits, maintenance, and the SQL reader. Everything else wraps or mirrors it. |
 | `crates/timelake-format` | Rust | Shared rules with no I/O: the table contract (time column, series key, …), the settings registry and the typed values of its settings (`settings`, `value`), table names and where a table's objects live (`layout`), time-partition math, Iceberg column types and decoding their min/max values (`types`, `bounds`), a rollup's aggregates (`rollup`), the rules of commits and the plans of maintenance both writers follow, and the shared write path (on lakekit's Iceberg layer). Used by the engine and the WASM reader and writer. |
+| `crates/timelake-ingest` | Rust | The ingestion library: decodes, buffers, and commits batches of records through the engine, with a dead-letter table. |
 | `crates/timelake-cli` | Rust | The timelake command. Parses arguments, reads CSV/Parquet, calls the engine, prints results. |
 | `crates/timelake-py` | Rust + Python | The Python package. Thin bindings over the engine (PyO3), built with maturin. |
 | `crates/timelake-wasm` | Rust | A small read-only engine for browsers and JavaScript, compiled to WebAssembly. It does no network I/O itself. |

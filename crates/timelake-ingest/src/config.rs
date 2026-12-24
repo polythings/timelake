@@ -1,0 +1,547 @@
+//! A pipeline's configuration: one YAML (or JSON) file with its inputs, processors and outputs
+//! (spec 36).
+
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
+use std::path::Path;
+use std::str::FromStr;
+use std::time::Duration;
+
+use serde::de::{self, Deserializer, Visitor};
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::Value;
+use timelake::{Chunk, TableName, TableOptions};
+
+use crate::error::{Error, Result};
+
+const MIB: usize = 1 << 20;
+
+/// A pipeline: where records come from, how they are changed, and the table they go to.
+///
+/// ```
+/// let config = timelake_ingest::Config::from_yaml("
+/// name: plant-1
+/// warehouse: ./warehouse
+/// outputs:
+///   table: {name: iot.readings}
+/// ")?;
+/// assert_eq!(config.outputs.table.name.to_string(), "iot.readings");
+/// # Ok::<(), timelake_ingest::Error>(())
+/// ```
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    /// Names the pipeline in batch ids, dead letters and logs. Instances that share the work of
+    /// one pipeline share its name; two different pipelines on one table need different ones.
+    pub name: String,
+    /// The lake: `s3://bucket/prefix`, `gs://…`, `az://…`, or a local path.
+    #[serde(default)]
+    pub warehouse: Option<String>,
+    /// Storage options, such as `aws_endpoint`.
+    #[serde(default)]
+    pub storage: StorageOptions,
+    /// Where records come from. Without any, the pipeline has one [`PushConfig`] named `push`.
+    #[serde(default)]
+    pub inputs: Vec<InputConfig>,
+    /// What happens to the records of each batch before they reach the table, in order.
+    #[serde(default)]
+    pub processors: Vec<ProcessorConfig>,
+    /// Where records go.
+    pub outputs: OutputsConfig,
+    /// When buffered rows are committed.
+    #[serde(default)]
+    pub buffer: BufferConfig,
+    /// How much the pipeline may hold.
+    #[serde(default)]
+    pub limits: LimitsConfig,
+}
+
+/// Storage options by name. Some are credentials, so `Debug` prints the names only.
+#[derive(Clone, Default, PartialEq, Deserialize)]
+#[serde(transparent)]
+pub struct StorageOptions(pub HashMap<String, String>);
+
+impl fmt::Debug for StorageOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_set().entries(self.0.keys()).finish()
+    }
+}
+
+/// One input.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum InputConfig {
+    /// Batches the program pushes itself ([`crate::Input::push`]).
+    Push(PushConfig),
+}
+
+impl InputConfig {
+    /// The input's name.
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Push(c) => &c.name,
+        }
+    }
+
+    /// How the input's records are read.
+    pub fn decode(&self) -> &DecodeConfig {
+        match self {
+            Self::Push(c) => &c.decode,
+        }
+    }
+}
+
+/// An input that the program pushes batches to.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PushConfig {
+    /// Names the input in dead letters and logs.
+    pub name: String,
+    /// How its records are read.
+    #[serde(default)]
+    pub decode: DecodeConfig,
+}
+
+impl Default for PushConfig {
+    fn default() -> Self {
+        Self { name: "push".into(), decode: DecodeConfig::default() }
+    }
+}
+
+/// How records become rows.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecodeConfig {
+    /// The columns records are read as, `name:type,…` as in `timelake create --schema`. The
+    /// default is the table's columns; processors that rename or compute columns need it.
+    #[serde(default)]
+    pub schema: Option<String>,
+    /// Fields named differently in the records: `record field: column`.
+    #[serde(default)]
+    pub rename: BTreeMap<String, String>,
+    /// Values for columns a record doesn't have, such as `site: plant-1`.
+    #[serde(default)]
+    pub set: BTreeMap<String, Value>,
+    /// What to do with a field that has no column.
+    #[serde(default)]
+    pub unknown_fields: UnknownFields,
+    /// The unit of times given as numbers since the epoch. Without it they are rejected, since a
+    /// wrong guess would store wrong times.
+    #[serde(default)]
+    pub time_unit: Option<EpochUnit>,
+}
+
+/// What happens to a record with a field that has no column.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnknownFields {
+    /// The record is a dead letter.
+    #[default]
+    Reject,
+    /// The field is left out.
+    Ignore,
+}
+
+/// The unit of a time given as a number since the epoch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+pub enum EpochUnit {
+    /// Seconds.
+    #[serde(rename = "s")]
+    Seconds,
+    /// Milliseconds.
+    #[serde(rename = "ms")]
+    Millis,
+    /// Microseconds.
+    #[serde(rename = "us")]
+    Micros,
+    /// Nanoseconds. Tables store microseconds, so the last three digits are cut off.
+    #[serde(rename = "ns")]
+    Nanos,
+}
+
+impl EpochUnit {
+    /// The unit is `10^-digits` seconds.
+    pub(crate) fn digits(self) -> i32 {
+        match self {
+            Self::Seconds => 0,
+            Self::Millis => 3,
+            Self::Micros => 6,
+            Self::Nanos => 9,
+        }
+    }
+}
+
+/// One step between decoding and the table.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ProcessorConfig {
+    /// A `SELECT` over the table `batch`, which holds one batch's rows; its result takes their
+    /// place. The lake's tables can be joined as `timelake.<namespace>.<table>`.
+    Sql(String),
+}
+
+/// Where records go.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutputsConfig {
+    /// The table rows are appended to.
+    pub table: TableConfig,
+    /// Where records go that can't be read or don't fit the table.
+    #[serde(default)]
+    pub dead_letter: DeadLetterConfig,
+}
+
+/// The table rows are appended to.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TableConfig {
+    /// `namespace.table`.
+    #[serde(deserialize_with = "from_text")]
+    pub name: TableName,
+    /// How to create the table if it doesn't exist. Without it, a missing table is an error.
+    #[serde(default)]
+    pub create: Option<CreateConfig>,
+}
+
+/// A table's definition, as `timelake create` takes it.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateConfig {
+    /// `name:type,…`, with Iceberg's types (`timestamptz`, `long`, `double`, `string`, …).
+    pub schema: String,
+    /// The time column.
+    pub time_column: String,
+    /// The columns that name a series.
+    #[serde(default)]
+    pub series_key: Vec<String>,
+    /// Time partition size.
+    #[serde(default, deserialize_with = "from_optional_text")]
+    pub chunk: Option<Chunk>,
+    /// Data older than this is dropped.
+    #[serde(default, deserialize_with = "optional_duration")]
+    pub retention: Option<Duration>,
+    /// Table settings and Iceberg properties.
+    #[serde(default)]
+    pub properties: HashMap<String, String>,
+}
+
+impl CreateConfig {
+    pub(crate) fn options(&self) -> TableOptions {
+        TableOptions {
+            time_column: Some(self.time_column.clone()),
+            series_key: self.series_key.clone(),
+            chunk: self.chunk,
+            retention: self.retention,
+            properties: self.properties.clone(),
+            ..TableOptions::default()
+        }
+    }
+}
+
+/// Where records go that can't be read or don't fit the table.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeadLetterConfig {
+    /// The table that keeps them, created when the first one arrives. The default is the output
+    /// table's name with `_dead_letter` added.
+    #[serde(default, deserialize_with = "from_optional_text")]
+    pub table: Option<TableName>,
+}
+
+/// When buffered rows are committed: at whichever limit is reached first. Longer intervals make
+/// fewer, larger commits; shorter ones make rows visible and acknowledge batches sooner.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct BufferConfig {
+    /// Time since the oldest buffered batch arrived (default 10 s).
+    #[serde(deserialize_with = "duration")]
+    pub max_age: Duration,
+    /// Bytes of buffered rows in memory (default 128 MiB).
+    #[serde(deserialize_with = "bytes")]
+    pub max_bytes: usize,
+    /// Buffered rows (default 1,000,000).
+    pub max_rows: usize,
+    /// Commit each batch that has an id by itself, and record the id, so that the batch sent again
+    /// isn't written again (the default). With `false` a flush is one commit and ids aren't
+    /// recorded: a batch sent again is written again, reported as written, and its rows count as
+    /// the newest copies of theirs. That needs a table with `dedup` on.
+    pub commit_per_batch_id: bool,
+}
+
+impl Default for BufferConfig {
+    fn default() -> Self {
+        Self { max_age: Duration::from_secs(10), max_bytes: 128 * MIB, max_rows: 1_000_000, commit_per_batch_id: true }
+    }
+}
+
+/// How much the pipeline may hold, from accepting a batch to its commit. Over either limit it
+/// refuses new batches at once ([`crate::PushError::Full`]).
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct LimitsConfig {
+    /// Bytes held: a batch as received until it is decoded, its rows in memory after (default
+    /// 256 MiB).
+    #[serde(deserialize_with = "bytes")]
+    pub max_held_bytes: usize,
+    /// Batches held (default 10,000).
+    pub max_held_batches: usize,
+}
+
+impl Default for LimitsConfig {
+    fn default() -> Self {
+        Self { max_held_bytes: 256 * MIB, max_held_batches: 10_000 }
+    }
+}
+
+impl Config {
+    /// Reads a configuration file. `${NAME}` in a value is replaced by that environment variable,
+    /// `${NAME:-text}` by `text` if it isn't set, and `$$` by one `$`.
+    pub fn read(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let text =
+            std::fs::read_to_string(path).map_err(|source| Error::Read { path: path.display().to_string(), source })?;
+        Self::from_yaml(&text)
+    }
+
+    /// Parses a configuration, with the environment's variables as [`Config::read`] uses them.
+    pub fn from_yaml(text: &str) -> Result<Self> {
+        Self::from_yaml_with(text, |name| std::env::var(name).ok())
+    }
+
+    /// Parses a configuration with the variables `lookup` knows.
+    pub fn from_yaml_with(text: &str, lookup: impl Fn(&str) -> Option<String>) -> Result<Self> {
+        let mut value: Value = yaml_serde::from_str(text)?;
+        expand(&mut value, &lookup)?;
+        let config: Self = parse(value)?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// The table dead letters go to.
+    pub(crate) fn dead_letter_table(&self) -> Result<TableName> {
+        let output = &self.outputs.table.name;
+        match &self.outputs.dead_letter.table {
+            Some(t) => Ok(t.clone()),
+            None => TableName::new(output.namespace(), &format!("{}_dead_letter", output.name()))
+                .map_err(|e| Error::Engine(e.into())),
+        }
+    }
+
+    /// Checks what types alone don't: names, and limits that work together.
+    pub(crate) fn validate(&self) -> Result<()> {
+        let valid = |name: &str| {
+            !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        };
+        for (key, name) in
+            std::iter::once(("name", self.name.as_str())).chain(self.inputs.iter().map(|i| ("inputs", i.name())))
+        {
+            if !valid(name) {
+                return Err(Error::config(format!("{key}: a name uses [A-Za-z0-9_.-], got {name:?}")));
+            }
+        }
+        for (i, input) in self.inputs.iter().enumerate() {
+            if self.inputs[..i].iter().any(|other| other.name() == input.name()) {
+                return Err(Error::config(format!("inputs: two inputs are named {:?}", input.name())));
+            }
+        }
+        if self.dead_letter_table()? == self.outputs.table.name {
+            return Err(Error::config("outputs.dead_letter.table: must not be the output table"));
+        }
+        for (key, zero) in [
+            ("buffer.max_age", self.buffer.max_age.is_zero()),
+            ("buffer.max_bytes", self.buffer.max_bytes == 0),
+            ("buffer.max_rows", self.buffer.max_rows == 0),
+            ("limits.max_held_batches", self.limits.max_held_batches == 0),
+        ] {
+            if zero {
+                return Err(Error::config(format!("{key}: must be more than 0")));
+            }
+        }
+        if self.limits.max_held_bytes < self.buffer.max_bytes {
+            return Err(Error::config(format!(
+                "limits.max_held_bytes ({}) must be at least buffer.max_bytes ({}): the pipeline would refuse batches \
+                 before the buffer is full",
+                self.limits.max_held_bytes, self.buffer.max_bytes
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn parse<T: DeserializeOwned>(value: Value) -> Result<T> {
+    Ok(serde_json::from_value(value)?)
+}
+
+/// Replaces the variables in every string of `value` (not in keys).
+fn expand(value: &mut Value, lookup: &impl Fn(&str) -> Option<String>) -> Result<()> {
+    match value {
+        Value::String(s) if s.contains('$') => *s = expand_text(s, lookup)?,
+        Value::Array(items) => items.iter_mut().try_for_each(|v| expand(v, lookup))?,
+        Value::Object(fields) => fields.values_mut().try_for_each(|v| expand(v, lookup))?,
+        _ => {}
+    }
+    Ok(())
+}
+
+fn expand_text(text: &str, lookup: &impl Fn(&str) -> Option<String>) -> Result<String> {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some((before, after)) = rest.split_once('$') {
+        out.push_str(before);
+        if let Some(tail) = after.strip_prefix('$') {
+            out.push('$');
+            rest = tail;
+        } else if let Some((reference, tail)) = after.strip_prefix('{').and_then(|a| a.split_once('}')) {
+            let (name, default) = reference.split_once(":-").map_or((reference, None), |(n, d)| (n, Some(d)));
+            match lookup(name).or_else(|| default.map(str::to_string)) {
+                Some(v) => out.push_str(&v),
+                None => return Err(Error::config(format!("the environment variable {name} isn't set"))),
+            }
+            rest = tail;
+        } else {
+            out.push('$');
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+/// A value written as text, such as a table name.
+fn from_text<'de, D: Deserializer<'de>, T: FromStr<Err: fmt::Display>>(d: D) -> Result<T, D::Error> {
+    String::deserialize(d)?.parse().map_err(de::Error::custom)
+}
+
+fn from_optional_text<'de, D: Deserializer<'de>, T: FromStr<Err: fmt::Display>>(d: D) -> Result<Option<T>, D::Error> {
+    Option::<String>::deserialize(d)?.map(|s| s.parse().map_err(de::Error::custom)).transpose()
+}
+
+/// `10s`, `5m`, `90d`.
+fn duration<'de, D: Deserializer<'de>>(d: D) -> Result<Duration, D::Error> {
+    timelake::parse_duration(&String::deserialize(d)?).map_err(de::Error::custom)
+}
+
+fn optional_duration<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Duration>, D::Error> {
+    let text = Option::<String>::deserialize(d)?;
+    text.map(|s| timelake::parse_duration(&s).map_err(de::Error::custom)).transpose()
+}
+
+/// A number of bytes, or text with a unit: `512KiB`, `128MiB`, `1GiB`.
+fn bytes<'de, D: Deserializer<'de>>(d: D) -> Result<usize, D::Error> {
+    struct Bytes;
+
+    impl Visitor<'_> for Bytes {
+        type Value = usize;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a number of bytes, or a size such as 128MiB")
+        }
+
+        fn visit_u64<E: de::Error>(self, n: u64) -> Result<usize, E> {
+            usize::try_from(n).map_err(E::custom)
+        }
+
+        fn visit_str<E: de::Error>(self, s: &str) -> Result<usize, E> {
+            parse_bytes(s).ok_or_else(|| E::custom(format!("bad size {s:?} (use bytes, KiB, MiB or GiB)")))
+        }
+    }
+
+    d.deserialize_any(Bytes)
+}
+
+fn parse_bytes(s: &str) -> Option<usize> {
+    let s = s.trim();
+    let (number, unit) = s.split_at(s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len()));
+    let unit = match unit.trim() {
+        "" | "B" => 1,
+        "KiB" => 1 << 10,
+        "MiB" => MIB,
+        "GiB" => 1 << 30,
+        _ => return None,
+    };
+    number.parse::<usize>().ok()?.checked_mul(unit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const FULL: &str = r#"
+name: plant-1
+warehouse: s3://${BUCKET}/lake
+storage: {aws_region: "${REGION:-eu-west-1}"}
+inputs:
+  - type: push
+    name: app
+    decode:
+      rename: {temp: value}
+      set: {site: plant-1, line: 7}
+      unknown_fields: ignore
+      time_unit: ms
+processors:
+  - sql: SELECT * FROM batch WHERE value IS NOT NULL
+outputs:
+  table:
+    name: iot.readings
+    create:
+      schema: "time:timestamptz, device:string, value:double"
+      time_column: time
+      series_key: [device]
+      chunk: hour
+      retention: 90d
+buffer: {max_age: 5s, max_bytes: 64MiB}
+limits: {max_held_bytes: 134217728}
+"#;
+
+    fn vars(name: &str) -> Option<String> {
+        (name == "BUCKET").then(|| "b".to_string())
+    }
+
+    #[test]
+    fn reads_every_section() {
+        let c = Config::from_yaml_with(FULL, vars).unwrap();
+        assert_eq!(c.warehouse.as_deref(), Some("s3://b/lake"));
+        assert_eq!(c.storage.0["aws_region"], "eu-west-1");
+        assert_eq!(format!("{:?}", c.storage), r#"{"aws_region"}"#);
+        let decode = c.inputs[0].decode();
+        assert_eq!(decode.rename["temp"], "value");
+        assert_eq!(decode.set["line"], Value::from(7));
+        assert_eq!((decode.unknown_fields, decode.time_unit), (UnknownFields::Ignore, Some(EpochUnit::Millis)));
+        assert_eq!(c.processors, [ProcessorConfig::Sql("SELECT * FROM batch WHERE value IS NOT NULL".into())]);
+        let create = c.outputs.table.create.as_ref().unwrap().options();
+        assert_eq!((create.chunk, create.retention), (Some(Chunk::Hour), Some(Duration::from_hours(90 * 24))));
+        assert_eq!(c.dead_letter_table().unwrap().to_string(), "iot.readings_dead_letter");
+        assert_eq!((c.buffer.max_age, c.buffer.max_bytes), (Duration::from_secs(5), 64 * MIB));
+        assert_eq!((c.buffer.max_rows, c.limits.max_held_bytes), (1_000_000, 128 * MIB));
+    }
+
+    /// A misspelled key, a missing variable or limits that contradict each other stop the
+    /// pipeline from opening, and the message says which.
+    #[test]
+    fn names_what_is_wrong() {
+        let fails = |text: &str| {
+            let e = Config::from_yaml_with(text, vars).unwrap_err();
+            let source = std::error::Error::source(&e).map(ToString::to_string);
+            format!("{e}: {}", source.unwrap_or_default())
+        };
+        let with = |more: &str| format!("name: p\noutputs: {{table: {{name: iot.r}}}}\n{more}");
+        assert!(fails(&with("bufer: {}")).contains("bufer"));
+        assert!(fails(&with("inputs: [{type: push, name: a, decode: {tme_unit: s}}]")).contains("tme_unit"));
+        assert!(fails(&with("inputs: [{type: push, name: a}, {type: push, name: a}]")).contains("\"a\""));
+        assert!(fails(&with("warehouse: ${NOPE}")).contains("NOPE"));
+        assert!(fails(&with("buffer: {max_age: 0s}")).contains("buffer.max_age"));
+        assert!(fails(&with("buffer: {max_bytes: 12 parsecs}")).contains("12 parsecs"));
+        assert!(fails(&with("limits: {max_held_bytes: 1MiB}")).contains("limits.max_held_bytes"));
+        assert!(fails("name: a b\noutputs: {table: {name: iot.r}}").contains("a b"));
+        assert!(fails("name: p\noutputs: {table: {name: iot.r}, dead_letter: {table: iot.r}}").contains("dead_letter"));
+    }
+
+    #[test]
+    fn variables_expand_in_values_only() {
+        let lookup = |n: &str| (n == "A").then(|| "x".to_string());
+        assert_eq!(expand_text("${A}/$$1/$b/${B:-y}/", &lookup).unwrap(), "x/$1/$b/y/");
+        assert!(expand_text("${B}", &lookup).is_err());
+    }
+}
