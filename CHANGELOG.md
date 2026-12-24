@@ -518,6 +518,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Changed
 
+- Queries that start together on a table that nothing has loaded yet, such as the panels of a dashboard, load it once,
+  with its manifests, last-value index, and Parquet footers. Each query sent these requests itself (#56).
 - The first query of a table on object storage takes 2 requests fewer if it has no aggregates: it no longer looks for the
   table's rollups.
 - A retention of a raw table that is too short for one of its rollups is refused, when the rollup is created and when

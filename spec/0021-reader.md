@@ -75,6 +75,14 @@ filters, bytes, metadata and block cache hits, and requests by kind. Files and r
 physical plan's metrics). Caches and requests are the lake's counters, compared before and after, since a request often serves several
 queries. Requests are counted where `object_store` sends HTTP, so listings, retries and throttled answers are in.
 
+**Concurrent queries (#56):** queries that need a table this process hasn't seen, or the same manifest, last-value
+index, or footer, at the same time read it once (`flights.rs`). A load goes on while any query waits for it, so it
+doesn't matter whether the one that started it is dropped. If it fails, that one gets the error, and those that joined
+load once more, together, so an outage costs each query at most two loads. A load that began before a query can have
+looked up the version before another process's commit, so a query that joined one longer ago than
+`version-check-interval` allows checks for a newer version again. Data pages are shared by the block cache already. No
+setting turns this off: it changes no answer, and leaves out only requests that repeat one another.
+
 **Limits** are session settings ([spec 9](0009-settings.md)), and a query past one fails with an error that names it:
 - `memory-limit` (default none) is one DataFusion memory pool for the session's queries (`FairSpillPool`), so queries that
   run together share it. Sorts and aggregations spill to the temporary directory (`spill-to-disk`, default on). A query
@@ -121,7 +129,6 @@ Structs, also in lists and maps, get the fields the table has now, a missing one
 - [#17](https://github.com/polythings/timelake/issues/17) Metrics: scan counters, table health in info, last maintenance time
 - [#32](https://github.com/polythings/timelake/issues/32) Query: read string columns as Utf8View
 - [#36](https://github.com/polythings/timelake/issues/36) Reader: a series index that covers some files, with statistics pruning for the rest
-- [#56](https://github.com/polythings/timelake/issues/56) Query: load each table once when concurrent queries need it
 - [#62](https://github.com/polythings/timelake/issues/62) Permissions: re-apply row filters that the scan only uses for pruning
 - [#285](https://github.com/polythings/timelake/issues/285) Skip files at run time by bounds that cover the values, not exact ones
 - [#286](https://github.com/polythings/timelake/issues/286) NaN on write: keep, clear the sign bit, or store one NaN
@@ -137,3 +144,4 @@ Structs, also in lists and maps, get the fields the table has now, a missing one
 - 2026-12-23: limits on a query's memory, time and time buckets (#14's reader half, #59).
 - 2026-12-24: scans declare their order only up to the first float column (#302); columns are found by field id, by
   queries (#291) and by the browser reader (#287), which also reads nested columns whole (#303).
+- 2026-12-24: concurrent queries load a table once (#56).

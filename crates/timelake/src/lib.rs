@@ -30,6 +30,7 @@ mod block_cache;
 mod cache;
 mod commit;
 mod error;
+mod flights;
 mod footer;
 pub mod head;
 mod info;

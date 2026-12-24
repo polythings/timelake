@@ -11,9 +11,11 @@ use std::time::Instant;
 use arrow::array::{Array, RecordBatch};
 use bytes::Bytes;
 use iceberg::spec::{DataFile, ManifestFile};
+use parquet::file::metadata::ParquetMetaData;
 use serde::Serialize;
 
 use crate::TableName;
+use crate::flights::Flights;
 use crate::footer::DecodedFooter;
 use crate::table::{LiveEntry, TableVersion};
 
@@ -26,6 +28,17 @@ pub(crate) struct Caches {
     pub(crate) tables: LruCache<TableName, (Instant, TableVersion)>,
     /// Heads (by URI) this process deleted and hasn't written since: not deleted again.
     pub(crate) deleted_heads: LruCache<String, ()>,
+    pub(crate) loading: Loading,
+}
+
+/// What is being loaded into the [`Caches`]: tables that aren't there by name, and metadata files by path.
+#[derive(Debug, Default)]
+pub(crate) struct Loading {
+    pub(crate) tables: Flights<TableName, Table>,
+    pub(crate) manifest_lists: Flights<String, Arc<Vec<ManifestFile>>>,
+    pub(crate) manifests: Flights<String, Arc<Vec<LiveEntry>>>,
+    pub(crate) last_values: Flights<String, RecordBatch>,
+    pub(crate) footers: Flights<String, Arc<ParquetMetaData>>,
 }
 
 /// How many tables' newest versions are kept.
@@ -38,6 +51,7 @@ impl Caches {
             metadata: MetadataCache::new(metadata_bytes),
             tables: LruCache::new(TABLES),
             deleted_heads: LruCache::new(TABLES),
+            loading: Loading::default(),
         }
     }
 }
