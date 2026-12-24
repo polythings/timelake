@@ -5,15 +5,18 @@
 use std::sync::Arc;
 
 use arrow::array::{
-    Array, ArrayRef, AsArray, Float32Array, Float64Array, Int32Array, RecordBatch, RecordBatchReader, StructArray,
-    TimestampMicrosecondArray, new_null_array,
+    Array, ArrayRef, AsArray, Float32Array, Float64Array, Int32Array, ListArray, MapArray, RecordBatch,
+    RecordBatchReader, StringArray, StructArray, TimestampMicrosecondArray, new_null_array,
 };
+use arrow::buffer::OffsetBuffer;
 use arrow::compute::{SortColumn, cast, concat_batches, lexsort_to_indices, take_record_batch};
 use arrow::datatypes::{
     DataType, Field, Fields, Int32Type, Int64Type, Schema, SchemaRef, TimeUnit, TimestampNanosecondType,
 };
 use arrow::util::display::array_value_to_string;
+use arrow::util::pretty::pretty_format_batches;
 use bytes::Bytes;
+use datafusion::physical_plan::displayable;
 use datafusion::prelude::{SessionContext, col};
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
@@ -596,6 +599,388 @@ async fn renamed_fields_in_a_struct_are_read_by_field_id() {
         let expected: [ArrayRef; 2] = [vec![2, 20], vec![1, 10]].map(|v| Arc::new(Int32Array::from(v)) as ArrayRef);
         assert_eq!(answer.columns(), expected);
     }
+}
+
+fn numbers(values: &[Option<i32>]) -> ArrayRef {
+    Arc::new(Int32Array::from(values.to_vec()))
+}
+
+/// Structs with these fields.
+fn struct_of(fields: &[(&str, ArrayRef)]) -> ArrayRef {
+    let field = |(name, values): &(&str, ArrayRef)| {
+        (Arc::new(Field::new(*name, values.data_type().clone(), true)), values.clone())
+    };
+    Arc::new(StructArray::from(fields.iter().map(field).collect::<Vec<_>>()))
+}
+
+/// Lists of one element each.
+fn list_of(elements: &ArrayRef) -> ArrayRef {
+    let element = Arc::new(Field::new("item", elements.data_type().clone(), true));
+    let one_each = OffsetBuffer::from_repeated_length(1, elements.len());
+    Arc::new(ListArray::new(element, one_each, elements.clone(), None))
+}
+
+/// Maps with one entry each, whose key is `k`.
+fn map_of(values: &ArrayRef) -> ArrayRef {
+    let both = [Field::new("key", DataType::Utf8, false), Field::new("value", values.data_type().clone(), true)];
+    let keys: ArrayRef = Arc::new(StringArray::from(vec!["k"; values.len()]));
+    let entries = StructArray::new(both.into_iter().collect(), vec![keys, values.clone()], None);
+    let entry = Arc::new(Field::new("entries", entries.data_type().clone(), false));
+    Arc::new(MapArray::new(entry, OffsetBuffer::from_repeated_length(1, values.len()), entries, None, false))
+}
+
+/// A row for each device, counting from 1, all with the same time.
+fn devices(time: i64, count: i32, columns: &[(&str, ArrayRef)]) -> RecordBatch {
+    let times = TimestampMicrosecondArray::from_iter_values((0..count).map(|_| time)).with_timezone("UTC");
+    let keys: [(&str, ArrayRef); 2] =
+        [("time", Arc::new(times)), ("device", Arc::new(Int32Array::from_iter_values(1..=count)))];
+    let columns = keys.into_iter().chain(columns.iter().cloned());
+    RecordBatch::try_from_iter_with_nullable(columns.map(|(name, column)| (name, column, true))).unwrap()
+}
+
+/// Two rows for each time, whose columns hold a struct with `fields` in every way that a file can: in a map (`m`), a
+/// list (`l`), a large list (`g`), a list of a fixed size (`f`), and a map in a struct (`s`).
+fn holders(time: i64, fields: &[(&str, [Option<i32>; 2])]) -> RecordBatch {
+    let one = struct_of(&fields.iter().map(|(name, v)| (*name, numbers(v))).collect::<Vec<_>>());
+    let (map, list) = (map_of(&one), list_of(&one));
+    let s = struct_of(&[("n", numbers(&[Some(1), Some(2)])), ("m", map.clone())]);
+    devices(time, 2, &[("m", map), ("l", list.clone()), ("g", list.clone()), ("f", list), ("s", s)])
+}
+
+/// The fields of the structs in the columns of [`holders`].
+fn held(columns: &mut [Value]) -> impl Iterator<Item = &mut Vec<Value>> {
+    fn fields(holder: &mut Value) -> &mut Vec<Value> {
+        let inside = match holder["type"].as_str().unwrap() {
+            "map" => &mut holder["value"],
+            "list" => &mut holder["element"],
+            _ => return fields(&mut holder["fields"][1]["type"]),
+        };
+        inside["fields"].as_array_mut().unwrap()
+    }
+    columns[2..7].iter_mut().map(|column| fields(&mut column["type"]))
+}
+
+/// The file with `g` as a large list and `f` as a list of a fixed size, as other engines may write them.
+fn other_lists(file: &Bytes) -> Bytes {
+    let reader = ParquetRecordBatchReaderBuilder::try_new(file.clone()).unwrap().build().unwrap();
+    let written = reader.schema();
+    let fields = written.fields().iter().map(|field| {
+        let DataType::List(element) = field.data_type() else { return field.as_ref().clone() };
+        let other = match field.name().as_str() {
+            "g" => DataType::LargeList(element.clone()),
+            "f" => DataType::FixedSizeList(element.clone(), 1),
+            _ => return field.as_ref().clone(),
+        };
+        field.as_ref().clone().with_data_type(other)
+    });
+    let schema = Arc::new(Schema::new(fields.collect::<Vec<_>>()));
+    let mut writer = ArrowWriter::try_new(vec![], schema.clone(), None).unwrap();
+    for batch in reader {
+        let batch = batch.unwrap();
+        let columns = batch.columns().iter().zip(schema.fields()).map(|(c, f)| cast(c, f.data_type()).unwrap());
+        writer.write(&RecordBatch::try_new(schema.clone(), columns.collect()).unwrap()).unwrap();
+    }
+    writer.into_inner().unwrap().into()
+}
+
+/// The answer to `query`, or its error, as text without the titles: a computed column has the table in its name.
+async fn printed(context: &SessionContext, query: &str) -> String {
+    let answer = async { context.sql(query).await?.collect().await };
+    let batches = match answer.await {
+        Ok(batches) => batches,
+        Err(e) => return format!("error: {e}"),
+    };
+    let untitled = batches.iter().filter(|batch| batch.num_rows() > 0).map(|batch| {
+        let columns = batch.columns().iter().zip(1..).map(|(c, i)| (format!("column {i}"), c.clone(), true));
+        RecordBatch::try_from_iter_with_nullable(columns).unwrap()
+    });
+    pretty_format_batches(&untitled.collect::<Vec<_>>()).unwrap().to_string()
+}
+
+/// [`printed`] for a column of these numbers.
+fn printed_numbers(values: &[i32]) -> String {
+    let column: ArrayRef = Arc::new(Int32Array::from(values.to_vec()));
+    pretty_format_batches(&[RecordBatch::try_from_iter([("column 1", column)]).unwrap()]).unwrap().to_string()
+}
+
+/// Compares queries of whole columns, of fields inside them, and with conditions on both, with those of `expected`.
+async fn assert_same_fields(lake: &Lake, expected: &[RecordBatch], names: &[&str], what: &str) {
+    let expected = expected.iter().map(under_same_names).collect::<Vec<_>>();
+    let memory = SessionContext::new();
+    memory.register_batch("r", concat_batches(expected[0].schema_ref(), &expected).unwrap()).unwrap();
+    let mut queries = vec!["SELECT m, l, g, f, s FROM $t".into(), "SELECT s['n'], s['m'] FROM $t".into()];
+    for condition in ["s['n'] = 2", "s['n'] > 5", "m IS NOT NULL", "l IS NULL", "s['m'] IS NOT NULL"] {
+        queries.push(format!("SELECT device, m, s FROM $t WHERE {condition}"));
+    }
+    for name in names {
+        for of in ["m['k']", "l[1]", "g[1]", "f[1]", "s['m']['k']"] {
+            queries.push(format!("SELECT {of}['{name}'] FROM $t"));
+            queries.push(format!("SELECT device, m, g FROM $t WHERE {of}['{name}'] >= 20"));
+            queries.push(format!("SELECT device, f, s FROM $t WHERE {of}['{name}'] IS NULL"));
+        }
+    }
+    for query in &mut queries {
+        query.push_str(" ORDER BY time, device");
+    }
+    queries.extend(
+        names.iter().map(|name| format!("SELECT s FROM $t ORDER BY s['m']['k']['{name}'], time, device LIMIT 1")),
+    );
+    let mut wrong = vec![];
+    for pushdown in [false, true] {
+        let session = Session::new(lake.clone());
+        session.sql(&format!("SET timelake.filter_pushdown = {pushdown}")).await.unwrap();
+        for query in &queries {
+            let answer = printed(session.context(), &query.replace("$t", "iot.r")).await;
+            let expected = printed(&memory, &query.replace("$t", "r")).await;
+            if answer != expected {
+                wrong.push(format!("{query}, pushdown {pushdown}\n{answer}\ninstead of\n{expected}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{what}, {} answers:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// Another program drops the second of the fields inside maps and lists, adds another, or both. In files from before,
+/// each field keeps its own values.
+async fn change_fields_inside(what: &str, dropped: bool, added: bool) {
+    let (x, y, z) = ([Some(1), Some(20)], [Some(30), None], [Some(5), Some(60)]);
+    let (lake, store) = faulty_lake();
+    let written = holders(T0, &[("x", x), ("y", y)]);
+    let table = lake.create_table("iot.r", &written.schema(), opts()).await.unwrap();
+    let day = i32::try_from(T0 / DAY).unwrap();
+    let table = append_rewritten(&table, Some(day), written.clone(), other_lists).await;
+    crate::flush().await;
+    assert_same_fields(&lake, &[written], &["x", "y"], "before").await;
+
+    change_fields(&table, |columns| {
+        for (id, fields) in held(columns).enumerate() {
+            if dropped {
+                fields.remove(1);
+            }
+            if added {
+                fields.push(json!({"id": 80 + id, "name": "z", "required": false, "type": "int"}));
+            }
+        }
+    })
+    .await;
+    let mut kept = vec![("x", x)];
+    kept.extend((!dropped).then_some(("y", y)));
+    let with = |z| kept.iter().copied().chain(added.then_some(("z", z))).collect::<Vec<_>>();
+    let older = holders(T0, &with([None, None]));
+    let names: Vec<&str> = with(z).into_iter().map(|(name, _)| name).collect();
+    let lake = reopen(&store);
+    assert_same_fields(&lake, std::slice::from_ref(&older), &names, what).await;
+
+    let newer = holders(T0 + 1, &with(z));
+    lake.table("iot.r").await.unwrap().append(std::slice::from_ref(&newer), no_maintenance()).await.unwrap();
+    crate::flush().await;
+    assert_same_fields(&reopen(&store), &[older, newer], &names, &format!("{what}, with a newer file")).await;
+}
+
+#[tokio::test]
+async fn a_new_field_inside_maps_and_lists_does_not_get_the_values_of_a_dropped_one() {
+    change_fields_inside("one dropped, another added", true, true).await;
+}
+
+#[tokio::test]
+async fn a_new_field_inside_maps_and_lists_is_null_in_older_files() {
+    change_fields_inside("one added", false, true).await;
+}
+
+#[tokio::test]
+async fn a_field_dropped_inside_maps_and_lists_is_left_out() {
+    change_fields_inside("one dropped", true, false).await;
+}
+
+/// The file of another program, without field ids: [`holders`] with these fields.
+fn foreign(fields: &[(&str, [Option<i32>; 2])]) -> Bytes {
+    let rows = holders(T0, fields);
+    let ingested: ArrayRef = Arc::new(TimestampMicrosecondArray::from(vec![T0; 2]).with_timezone("UTC"));
+    let mut fields = rows.schema().fields().to_vec();
+    fields.push(Arc::new(Field::new("_ingest_ts", ingested.data_type().clone(), true)));
+    let columns = rows.columns().iter().cloned().chain([ingested]).collect();
+    let rows = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
+    let mut writer = ArrowWriter::try_new(vec![], rows.schema(), None).unwrap();
+    writer.write(&rows).unwrap();
+    other_lists(&writer.into_inner().unwrap().into())
+}
+
+/// In a table that never changed, a file without field ids has fields inside that the table doesn't know, in the place
+/// of some or all of its own.
+#[tokio::test]
+async fn a_field_that_the_table_does_not_have_is_left_out() {
+    const X: [Option<i32>; 2] = [Some(1), Some(20)];
+    const OTHER: [Option<i32>; 2] = [Some(7), Some(8)];
+    let written = holders(T0, &[("x", X), ("y", [Some(30), None])]);
+    let one: fn(&Bytes) -> Bytes = |_| foreign(&[("x", X), ("other", OTHER)]);
+    let all: fn(&Bytes) -> Bytes = |_| foreign(&[("one", X), ("other", OTHER)]);
+    for (what, file, x) in [("one other field", one, X), ("only other fields", all, [None, None])] {
+        let (lake, store) = faulty_lake();
+        let table = lake.create_table("iot.r", &written.schema(), opts()).await.unwrap();
+        append_rewritten(&table, Some(i32::try_from(T0 / DAY).unwrap()), written.clone(), file).await;
+        crate::flush().await;
+        let expected = holders(T0, &[("x", x), ("y", [None, None])]);
+        assert_same_fields(&reopen(&store), &[expected], &["x", "y"], what).await;
+    }
+}
+
+/// A field `z` for every struct in the type of a column, and `long` for `int`, so that older files have to be cast.
+fn widen(data_type: &mut Value, id: &mut i32) {
+    if data_type == "int" {
+        *data_type = json!("long");
+        return;
+    }
+    match data_type["type"].as_str() {
+        Some("struct") => {
+            let fields = data_type["fields"].as_array_mut().unwrap();
+            for field in fields.iter_mut() {
+                widen(&mut field["type"], id);
+            }
+            *id += 1;
+            fields.push(json!({"id": *id, "name": "z", "required": false, "type": "int"}));
+        }
+        Some("list") => widen(&mut data_type["element"], id),
+        Some("map") => widen(&mut data_type["value"], id),
+        _ => {}
+    }
+}
+
+/// What `iot.r` has in each path of [`PATHS`], by device.
+const HELD: [Option<i32>; 6] = [Some(1), Some(20), None, Some(30), Some(5), Some(40)];
+
+/// Paths into nested columns, and whether a scan can filter rows by them while decoding: by fields of structs only.
+const PATHS: [(&str, bool); 13] = [
+    ("m['k']", false),
+    ("ms['k']['x']", false),
+    ("l[1]['x']", false),
+    ("s['n']", true),
+    ("s['t']['x']", true),
+    ("sl['n']", true),
+    ("sl['l'][1]", false),
+    ("sl['ls'][1]['x']", false),
+    ("sl['lm'][1]['k']", false),
+    ("sm['n']", true),
+    ("sm['m']['k']", false),
+    ("sm['ms']['k']['x']", false),
+    ("sm['t']['m']['k']", false),
+];
+
+/// What a session gets wrong about [`PATHS`] in `iot.r`, which has each row `copies` times. `while_decoding`: whether
+/// its scans filter rows by fields of structs, `None` for scans that remove duplicates and decide that themselves.
+async fn wrong_answers(session: &Session, copies: usize, while_decoding: Option<bool>) -> Vec<String> {
+    let mut wrong = vec![];
+    let held = numbers(&HELD.iter().flat_map(|&v| std::iter::repeat_n(v, copies)).collect::<Vec<_>>());
+    for (path, is_field) in PATHS {
+        for (rest, devices) in [
+            (format!("WHERE {path} >= 20 ORDER BY device"), vec![2, 4, 6]),
+            (format!("WHERE {path} IS NULL ORDER BY device"), vec![3]),
+            (format!("WHERE {path} >= 20 OR device = 1 ORDER BY device"), vec![1, 2, 4, 6]),
+            (format!("WHERE {path} >= 20 AND device < 5 ORDER BY device"), vec![2, 4]),
+            (format!("ORDER BY {path} DESC NULLS LAST LIMIT {}", 2 * copies), vec![6, 4]),
+        ] {
+            let expected: Vec<i32> = devices.into_iter().flat_map(|d| std::iter::repeat_n(d, copies)).collect();
+            let answer = printed(session.context(), &format!("SELECT device FROM iot.r {rest}")).await;
+            if answer != printed_numbers(&expected) {
+                wrong.push(format!("{rest}\n{answer}\ninstead of {expected:?}"));
+            }
+        }
+
+        let query = session.sql(&format!("SELECT {path}, device FROM iot.r ORDER BY device")).await.unwrap();
+        let name = query.schema().field(0).name().clone();
+        match query.collect().await {
+            Ok(rows) => {
+                let rows = concat_batches(rows[0].schema_ref(), &rows).unwrap();
+                assert_eq!(rows.schema().field(0).name(), &name);
+                let values = cast(rows.column(0), &DataType::Int32).unwrap();
+                if *values != *held {
+                    wrong.push(format!("{path} is {values:?}"));
+                }
+            }
+            Err(e) => wrong.push(format!("{path}: {e}")),
+        }
+
+        // The plan that runs, after all of DataFusion's rules.
+        let sql = format!("SELECT {path} FROM iot.r WHERE {path} >= 20 ORDER BY {path}");
+        let plan = session.sql(&sql).await.unwrap().create_physical_plan().await.unwrap();
+        let plan = displayable(plan.as_ref()).indent(true).to_string();
+        let filters_after = plan.contains("FilterExec");
+        if [", m, k", ", ms, k"].iter().any(|one_access| plan.contains(one_access))
+            || while_decoding.map_or(!is_field && !filters_after, |early| filters_after == (is_field && early))
+        {
+            wrong.push(format!("{path} has the plan\n{plan}"));
+        }
+    }
+    wrong
+}
+
+/// What nested columns hold is read, and conditions on it keep the right rows, applied while decoding or after it: in a
+/// file with the table's fields, in one that is cast to them, and in both together (#377).
+#[tokio::test]
+async fn what_nested_columns_hold_is_read_and_filtered() {
+    let int = numbers(&HELD);
+    let (n, one) = (("n", int.clone()), struct_of(&[("x", int.clone())]));
+    let (m, ms, ls) = (map_of(&int), map_of(&one), list_of(&one));
+    let s = struct_of(&[n.clone(), ("t", one)]);
+    let sl = struct_of(&[n.clone(), ("l", list_of(&int)), ("ls", ls.clone()), ("lm", list_of(&m))]);
+    let sm = struct_of(&[n, ("m", m.clone()), ("ms", ms.clone()), ("t", struct_of(&[("m", m.clone())]))]);
+    let written = devices(T0, 6, &[("m", m), ("ms", ms), ("l", ls), ("s", s), ("sl", sl), ("sm", sm)]);
+    let (lake, store) = faulty_lake();
+    let table = lake.create_table("iot.r", &written.schema(), opts()).await.unwrap();
+    let table = table.append(&[written], no_maintenance()).await.unwrap().0;
+    crate::flush().await;
+
+    let mut wrong = vec![];
+    let mut check = async |file: &str, copies: usize, dedup: Option<&str>| {
+        // DataFusion's own setting lets a scan filter rows while decoding, too.
+        for (pushdown, datafusions) in [(false, false), (true, false), (false, true), (true, true)] {
+            let session = Session::new(reopen(&store));
+            let mut settings = vec![
+                format!("timelake.filter_pushdown = {pushdown}"),
+                format!("datafusion.execution.parquet.pushdown_filters = {datafusions}"),
+                format!("timelake.read_dedup = {}", dedup.is_some()),
+            ];
+            settings.extend(dedup.map(|strategy| format!("timelake.read_dedup_strategy = '{strategy}'")));
+            for setting in &settings {
+                session.sql(&format!("SET {setting}")).await.unwrap();
+            }
+            let while_decoding = dedup.is_none().then_some(pushdown || datafusions);
+            let answers = wrong_answers(&session, copies, while_decoding).await;
+            wrong.extend(answers.into_iter().map(|answer| format!("{file}, {settings:?}: {answer}")));
+        }
+    };
+    check("the table's fields", 1, None).await;
+
+    change_fields(&table, |columns| {
+        let mut id = 60;
+        for column in &mut columns[2..8] {
+            widen(&mut column["type"], &mut id);
+        }
+        let map = json!({"type": "map", "key-id": 82, "key": "string", "value-id": 83, "value": "int",
+                         "value-required": false});
+        let field = json!({"id": 81, "name": "m", "required": false, "type": map});
+        columns.push(json!({"id": 80, "name": "added", "required": false,
+                            "type": {"type": "struct", "fields": [field]}}));
+    })
+    .await;
+    check("cast", 1, None).await;
+    let added = "SELECT device FROM iot.r WHERE added['m']['k'] IS NULL ORDER BY device";
+    assert_eq!(printed(Session::new(reopen(&store)).context(), added).await, printed_numbers(&[1, 2, 3, 4, 5, 6]));
+
+    let lake = reopen(&store);
+    let same = rows(Session::new(lake.clone()).context(), "SELECT * FROM iot.r").await;
+    // Without the index of the rows so far: it can't be brought to the new type of a map's values yet (#288).
+    change_metadata(&lake.table("iot.r").await.unwrap(), |metadata| {
+        let summary = metadata["snapshots"][0]["summary"].as_object_mut().unwrap();
+        assert!(summary.remove(crate::summary::LAST_VALUE_INDEX).is_some());
+    })
+    .await;
+    reopen(&store).table("iot.r").await.unwrap().append(&[same], no_maintenance()).await.unwrap();
+    crate::flush().await;
+    check("both", 2, None).await;
+    for strategy in ["merge", "keys-first"] {
+        check("both", 1, Some(strategy)).await;
+    }
+    assert!(wrong.is_empty(), "{} answers:\n{}", wrong.len(), wrong.join("\n"));
 }
 
 /// The index that `timelake upgrade` builds for a table without one comes from the data files.
