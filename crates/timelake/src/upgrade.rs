@@ -1,9 +1,8 @@
 //! Bringing a table to the current format (`timelake upgrade`) and undoing it (`rollback`).
 //!
-//! Every step is an ordinary commit, so nothing is lost: the previous snapshots stay readable,
-//! and the upgrade first sets `timelake.keep-snapshots-until` so none of them expires for a while
-//! ([`DEFAULT_KEEP_SNAPSHOTS`] unless told otherwise). Within that time, [`Table::rollback`] returns the table to the snapshot it
-//! had before the upgrade.
+//! Every step is an ordinary commit, so nothing is lost: the previous snapshots stay readable, and the upgrade first
+//! sets `timelake.keep-snapshots-until` so none of them expires for a while ([`DEFAULT_KEEP_SNAPSHOTS`] unless told
+//! otherwise). Within that time, [`Table::rollback`] returns the table to the snapshot it had before the upgrade.
 
 use std::collections::HashSet;
 use std::fmt;
@@ -20,6 +19,7 @@ use crate::alter::write_properties;
 use crate::commit::{Outcome, back_off, commit_index, gave_up, operations_since, publish_retrying, rows_writable};
 use crate::error::{Error, Result};
 use crate::maintain::{MaintainOptions, compaction_plan};
+use crate::rollup::RollupRefresh;
 use crate::table::Table;
 use crate::{Session, head, property, summary};
 
@@ -161,7 +161,12 @@ impl Table {
 /// merged in parts).
 async fn compact(mut table: Table) -> Result<Table> {
     loop {
-        let o = MaintainOptions { retention: false, expire: false, ..Default::default() };
+        let o = MaintainOptions {
+            retention: false,
+            rollups: RollupRefresh::Never,
+            expire: false,
+            ..MaintainOptions::default()
+        };
         let (compacted, report) = table.maintain(o).await?;
         table = compacted;
         if !report.more_to_compact || report.files_rewritten == 0 {
@@ -345,6 +350,8 @@ mod tests {
         Rollback,
         /// Other rows on top of the first snapshot.
         RollbackAndAppend,
+        /// A row of today, and the partition with all the others is past the retention.
+        Drop,
     }
 
     impl Meanwhile {
@@ -361,6 +368,12 @@ mod tests {
             }
             if matches!(self, Self::Compact | Self::AppendAndCompact) {
                 compact(t).await.unwrap();
+            } else if matches!(self, Self::Drop) {
+                let today = [batch(&[(chrono::Utc::now().timestamp_micros(), 3 + i, 9.0)])];
+                let t = t.append(&today, no_maintenance()).await.unwrap().0;
+                let t = t.set_properties(&[("retention", Some("7d"))]).await.unwrap();
+                let report = t.maintain(MaintainOptions::default()).await.unwrap().1;
+                assert_eq!(report.partitions_dropped, 1);
             }
             crate::flush().await;
         }
@@ -370,7 +383,7 @@ mod tests {
     /// twice. The index has the newest rows of the version that it is committed on.
     #[tokio::test]
     async fn the_index_has_what_changed_while_it_was_built() {
-        use Meanwhile::{Append, AppendAndCompact, Compact, Rollback, RollbackAndAppend};
+        use Meanwhile::{Append, AppendAndCompact, Compact, Drop, Rollback, RollbackAndAppend};
         for (meanwhile, expected) in [
             (vec![Append], vec![(1, 9.0), (2, 2.0), (3, 9.0)]),
             (vec![Append, Append], vec![(1, 10.0), (2, 2.0), (3, 9.0), (4, 9.0)]),
@@ -378,6 +391,7 @@ mod tests {
             (vec![AppendAndCompact], vec![(1, 9.0), (2, 2.0), (3, 9.0)]),
             (vec![Rollback], vec![(1, 1.0), (2, 2.0)]),
             (vec![RollbackAndAppend], vec![(1, 9.0), (2, 2.0), (3, 9.0)]),
+            (vec![Drop], vec![(3, 9.0)]),
             (vec![Append, Rollback], vec![(1, 1.0), (2, 2.0)]),
         ] {
             let (_, store, t) = old_table_on().await;

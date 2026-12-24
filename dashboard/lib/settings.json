@@ -387,6 +387,18 @@
     "default": {
       "unset": "none"
     },
+    "description": "Retention has dropped the partitions that ended by this time. Set by the commit that drops them, and never moved back. If the table has rollups, their buckets that start before it are not computed again. In a raw table or a rollup, buckets that start before it don't answer queries on the raw table.",
+    "kind": "milliseconds since the epoch",
+    "levels": [],
+    "name": "dropped-before",
+    "property": "timelake.dropped-before",
+    "since": "0.8.0",
+    "sql": "timelake.dropped_before"
+  },
+  {
+    "default": {
+      "unset": "none"
+    },
     "description": "On a rollup: the raw table it summarises.",
     "kind": "table name",
     "levels": [],

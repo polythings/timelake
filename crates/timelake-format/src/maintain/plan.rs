@@ -177,6 +177,9 @@ pub struct MaintainReport {
     pub rollups_refreshed: usize,
     /// Rows appended to them.
     pub rollup_rows: u64,
+    /// Rows rollups will never have, counted for each rollup: retention dropped them, or the rest of their bucket,
+    /// before a refresh saw them. Counted by file, so rows that they do have count too once compaction merged both.
+    pub rollup_rows_skipped: u64,
     /// Snapshots expired.
     pub snapshots_expired: usize,
     /// Objects deleted after expiry (data files, manifests, metadata files).
@@ -201,7 +204,7 @@ fn seconds<S: Serializer>(d: &Duration, s: S) -> Result<S::Ok, S::Error> {
 }
 
 impl MaintainReport {
-    /// Whether nothing changed.
+    /// Whether there is nothing to report: nothing changed, and no rollup left rows out for good.
     pub fn is_noop(&self) -> bool {
         self.files_rewritten == 0
             && self.files_dropped == 0
@@ -210,6 +213,7 @@ impl MaintainReport {
             && self.objects_kept == 0
             && self.objects_outside == 0
             && self.rollups_refreshed == 0
+            && self.rollup_rows_skipped == 0
     }
 
     /// Counts a merge of `files` files of `bytes` bytes that read `rows_in` rows and wrote
@@ -277,15 +281,22 @@ impl CompactionPlan {
 /// merged; otherwise a partition holding an unsorted file or at most twice the target size is
 /// rewritten whole, and a larger one has its runs of small files merged. A file whose columns don't
 /// match the table's splits its partition: the files before and after it are looked at on their own.
+///
+/// Partitions past the retention at `now_micros` are left as they are. They are about to be dropped,
+/// or stay for a rollup that lacks rows of them: the files show which, as long as those rows aren't
+/// merged with older ones.
 pub fn compaction_plan(
     contract: &Contract,
     sort_order_id: Option<i32>,
     files: &[PlanFile<'_>],
     opts: &MaintainOptions,
+    now_micros: i64,
 ) -> CompactionPlan {
     let cold = cold_partitions(contract, files, opts);
+    let expired = retention_plan(contract, now_micros, None, files.iter().map(|f| f.partition));
+    let expired: HashSet<usize> = expired.unwrap_or_default().files.into_iter().collect();
     let mut by_partition: BTreeMap<Option<i32>, Vec<usize>> = BTreeMap::new();
-    for (i, f) in files.iter().enumerate() {
+    for (i, f) in files.iter().enumerate().filter(|(i, _)| !expired.contains(i)) {
         if opts.partitions.as_ref().is_none_or(|ps| ps.contains(&f.partition)) || cold.contains(&f.partition) {
             by_partition.entry(f.partition).or_default().push(i);
         }
@@ -386,34 +397,42 @@ fn limit(files: &[PlanFile<'_>], groups: Vec<MergeGroup>, max_bytes: Option<u64>
     CompactionPlan { groups: out, more_to_compact: split || stopped }
 }
 
-/// What retention drops.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// What retention drops: nothing, by default.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RetentionPlan {
-    /// The retention cutoff (µs since the epoch): the last-value index drops series older than it.
-    pub cutoff: i64,
-    /// Indexes of the files to drop: those of time partitions that end at or before the cutoff.
+    /// The start of the oldest partition kept (µs since the epoch): a series whose newest row is older has no rows
+    /// left, and leaves the last-value index.
+    pub kept_from: i64,
+    /// The end of the newest partition dropped (µs since the epoch), for [`Change::Delete`](crate::commit::Change);
+    /// `None` if there is nothing to drop.
+    pub dropped_before: Option<i64>,
+    /// Indexes of the files to drop: those of time partitions that end by `kept_from`.
     pub files: Vec<usize>,
     /// How many partitions they make.
     pub partitions: usize,
 }
 
 /// What retention drops at `now_micros` of files in `partitions` (each file's), or `None` if the
-/// table keeps its data (no retention, or no time partitions).
+/// table keeps its data (no retention, or no time partitions). The partition that `keep_from` is in
+/// stays, and so do all later ones: a series whose newest row is dropped must not have older ones left.
 pub fn retention_plan(
     contract: &Contract,
     now_micros: i64,
+    keep_from: Option<i64>,
     partitions: impl IntoIterator<Item = Option<i32>>,
 ) -> Option<RetentionPlan> {
-    let (Some(cutoff), Some(chunk)) = (contract.retention_cutoff(now_micros), contract.chunk) else { return None };
-    let expired = |p: i32| chunk.end_micros(p).is_ok_and(|end| end <= cutoff);
-    let (mut files, mut dropped) = (vec![], HashSet::new());
+    let (Some(kept_from), Some(chunk)) = (contract.kept_from(now_micros), contract.chunk) else { return None };
+    let kept_from = keep_from.map_or(kept_from, |t| {
+        kept_from.min(chunk.value(t).and_then(|partition| chunk.start_micros(partition)).unwrap_or(t))
+    });
+    let (mut files, mut dropped) = (vec![], BTreeSet::new());
     for (i, p) in partitions.into_iter().enumerate() {
-        if let Some(p) = p.filter(|&p| expired(p)) {
+        if let Some(end) = p.and_then(|p| chunk.end_micros(p).ok()).filter(|&end| end <= kept_from) {
             files.push(i);
-            dropped.insert(p);
+            dropped.insert(end);
         }
     }
-    Some(RetentionPlan { cutoff, files, partitions: dropped.len() })
+    Some(RetentionPlan { kept_from, dropped_before: dropped.last().copied(), files, partitions: dropped.len() })
 }
 
 /// A snapshot, as expiry sees it.
@@ -567,13 +586,33 @@ mod tests {
         plan.groups.iter().map(|g| g.files.clone()).collect()
     }
 
+    /// Partitions past the retention are left alone, by a full run and by one after an append, also if they are cold.
+    /// The one that the retention ends in isn't past it.
+    #[test]
+    fn compaction_leaves_partitions_past_the_retention() {
+        let now = 100 * DAY + DAY / 2;
+        let files: Vec<_> = (0..4).flat_map(|i| [60, 69, 70, 99].map(|day| file("f", day, MB, 1 + i))).collect();
+        let inline = MaintainOptions { partitions: Some([Some(60), Some(99)].into()), ..MaintainOptions::default() };
+        for (retention, opts, want) in [
+            (Some("30d"), MaintainOptions::default(), vec![70, 99]),
+            (Some("30d"), inline.clone(), vec![99]),
+            (Some("90d"), MaintainOptions::default(), vec![60, 69, 70, 99]),
+            (None, MaintainOptions::default(), vec![60, 69, 70, 99]),
+        ] {
+            let c = contract(&retention.map(|r| (property::RETENTION, r)).into_iter().collect::<Vec<_>>());
+            let plan = compaction_plan(&c, Some(1), &files, &opts, now);
+            let partitions: Vec<_> = plan.groups.iter().filter_map(|g| g.partition).collect();
+            assert_eq!((partitions, plan.more_to_compact), (want, false), "{retention:?}");
+        }
+    }
+
     #[test]
     fn full_compaction_rewrites_small_partitions_whole_and_runs_of_small_files_otherwise() {
         let c = contract(&[]);
         let opts = MaintainOptions::default();
         // In commit order: 0, 2, 1. A single small file is left alone.
         let files = [file("a", 1, MB, 1), file("b", 1, MB, 3), file("c", 1, MB, 2), file("d", 2, MB, 1)];
-        let plan = compaction_plan(&c, Some(1), &files, &opts);
+        let plan = compaction_plan(&c, Some(1), &files, &opts, 0);
         assert_eq!(groups(&plan), [vec![0, 2, 1]]);
         assert!(!plan.more_to_compact);
 
@@ -587,11 +626,11 @@ mod tests {
             file("e", 1, big, 5),
             file("f", 1, big, 6),
         ];
-        assert_eq!(groups(&compaction_plan(&c, Some(1), &files, &opts)), [vec![0, 1]]);
+        assert_eq!(groups(&compaction_plan(&c, Some(1), &files, &opts, 0)), [vec![0, 1]]);
         // An unsorted file rewrites the whole partition.
         let mut unsorted = files;
         unsorted[4].sort_order_id = None;
-        assert_eq!(groups(&compaction_plan(&c, Some(1), &unsorted, &opts)), [vec![0, 1, 2, 3, 4, 5]]);
+        assert_eq!(groups(&compaction_plan(&c, Some(1), &unsorted, &opts, 0)), [vec![0, 1, 2, 3, 4, 5]]);
     }
 
     /// A key the file holds may have been written before or after it.
@@ -605,11 +644,11 @@ mod tests {
         let tiered = MaintainOptions { tiered: true, ..MaintainOptions::default() };
         for opts in [MaintainOptions::default(), tiered] {
             files[2].matches = false;
-            assert_eq!(groups(&compaction_plan(&c, Some(1), &files, &opts)), [vec![0, 1], vec![3, 4]]);
+            assert_eq!(groups(&compaction_plan(&c, Some(1), &files, &opts, 0)), [vec![0, 1], vec![3, 4]]);
             // One file is left on each side: nothing to merge, also if the one that stays is unsorted.
             (files[2].matches, files[1].matches, files[3].matches) = (true, false, false);
             files[1].sort_order_id = None;
-            assert_eq!(compaction_plan(&c, Some(1), &files, &opts), CompactionPlan::default());
+            assert_eq!(compaction_plan(&c, Some(1), &files, &opts, 0), CompactionPlan::default());
             (files[1].matches, files[3].matches) = (true, true);
             files[1].sort_order_id = Some(1);
         }
@@ -628,7 +667,7 @@ mod tests {
             file("e", 1, tiny, 5),
             file("f", 1, tiny, 6),
         ];
-        assert_eq!(groups(&compaction_plan(&c, Some(1), &files, &opts)), [vec![0, 1, 2]]);
+        assert_eq!(groups(&compaction_plan(&c, Some(1), &files, &opts, 0)), [vec![0, 1, 2]]);
     }
 
     #[test]
@@ -644,9 +683,9 @@ mod tests {
         };
         let mut files = vec![file("a", day(1), 1000, 1), file("b", day(1), 1000, 2), file("c", day(3), 1000, 3)];
         files[2].newest_time = Some(3 * DAY + 1);
-        assert_eq!(groups(&compaction_plan(&c, Some(1), &files, &opts)), [vec![0, 1]]);
+        assert_eq!(groups(&compaction_plan(&c, Some(1), &files, &opts, 0)), [vec![0, 1]]);
         opts.cold_after = None;
-        assert_eq!(compaction_plan(&c, Some(1), &files, &opts).groups, []);
+        assert_eq!(compaction_plan(&c, Some(1), &files, &opts, 0).groups, []);
     }
 
     #[test]
@@ -666,27 +705,46 @@ mod tests {
                 matches: true,
             })
             .collect();
-        let plan = compaction_plan(&c, Some(1), &files, &MaintainOptions::default());
+        let plan = compaction_plan(&c, Some(1), &files, &MaintainOptions::default(), 0);
         let sizes: Vec<usize> = plan.groups.iter().map(|g| g.files.len()).collect();
         assert_eq!(sizes, [17, 17, 16], "balanced parts of at most {MAX_MERGE_INPUTS}");
         assert_eq!(plan.groups.iter().flat_map(|g| g.files.clone()).collect::<Vec<_>>(), (0..50).collect::<Vec<_>>());
         assert!(plan.more_to_compact);
 
         let capped = MaintainOptions { max_bytes: Some(20 * MB), ..MaintainOptions::default() };
-        let plan = compaction_plan(&c, Some(1), &files[..20], &capped);
+        let plan = compaction_plan(&c, Some(1), &files[..20], &capped, 0);
         assert_eq!((plan.groups.len(), plan.more_to_compact), (1, false));
         let capped = MaintainOptions { max_bytes: Some(MB), ..MaintainOptions::default() };
-        let plan = compaction_plan(&c, Some(1), &files, &capped);
+        let plan = compaction_plan(&c, Some(1), &files, &capped, 0);
         assert_eq!((plan.groups.len(), plan.more_to_compact), (1, true), "at least one group");
     }
 
     #[test]
     fn retention_drops_partitions_that_ended_before_the_cutoff() {
         let c = contract(&[(property::RETENTION, "2d")]);
-        let now = 10 * DAY;
-        let plan = retention_plan(&c, now, [Some(7), Some(8), Some(7), Some(5), None]).unwrap();
-        assert_eq!((plan.cutoff, plan.files, plan.partitions), (8 * DAY, vec![0, 2, 3], 2));
-        assert_eq!(retention_plan(&contract(&[]), now, [Some(1)]), None);
+        // The cutoff is within day 8, which stays, with the series last seen in it.
+        let now = 10 * DAY + DAY / 2;
+        let plan = retention_plan(&c, now, None, [Some(6), Some(8), Some(6), Some(5), None]).unwrap();
+        assert_eq!((plan.kept_from, plan.files, plan.partitions), (8 * DAY, vec![0, 2, 3], 2));
+        // Nothing was in day 7, so a row for it that arrives later finds a bucket that lost none.
+        assert_eq!(plan.dropped_before, Some(7 * DAY));
+        assert_eq!(retention_plan(&c, now, None, [Some(8)]).unwrap().dropped_before, None);
+        assert_eq!(retention_plan(&contract(&[]), now, None, [Some(1)]), None);
+    }
+
+    /// Partitions from `keep_from` on stay, whole, and what the plan says of the time before is about the others.
+    #[test]
+    fn retention_keeps_what_it_is_told_to() {
+        let c = contract(&[(property::RETENTION, "2d")]);
+        let now = 10 * DAY + DAY / 2;
+        let plan = |keep_from| retention_plan(&c, now, Some(keep_from), [Some(4), Some(5), Some(6), Some(8)]).unwrap();
+        for keep_from in [6 * DAY, 6 * DAY + 1, 7 * DAY - 1] {
+            let plan = plan(keep_from);
+            assert_eq!((plan.kept_from, plan.dropped_before), (6 * DAY, Some(6 * DAY)), "{keep_from}");
+            assert_eq!((plan.files, plan.partitions), (vec![0, 1], 2), "{keep_from}");
+        }
+        assert_eq!(plan(20 * DAY).kept_from, 8 * DAY, "not longer than the retention says");
+        assert_eq!((plan(i64::MIN).files, plan(i64::MIN).dropped_before), (vec![], None));
     }
 
     #[test]
