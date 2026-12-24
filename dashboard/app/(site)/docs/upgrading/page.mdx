@@ -44,6 +44,7 @@ This matters if another program, such as Spark or PyIceberg, deletes or overwrit
 
 - **As long as the snapshot of the change is there,** it finds the time that was changed.
 - **After that, it compares counts.** Where a rollup has `count(*)`, and counts more or fewer rows than the table has, the buckets are computed again. It can’t see a value that was overwritten, and it can’t see anything in a rollup without `count(*)`. If that may have happened before the upgrade, drop the rollup and create it again.
+- **If retention has dropped the partitions since,** the deleted rows stay in the rollup, which has the only copy of the rest. Creating the rollup again leaves out all buckets of that time.
 
 If 0.7 or older goes on refreshing the rollups, the same can happen again, and each refresh by the later version looks again. So upgrade every program that writes to the table.
 
