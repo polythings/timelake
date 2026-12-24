@@ -746,6 +746,8 @@ async fn a_late_head_of_the_same_version() {
     assert_ne!(opened.metadata().uuid(), new.metadata().uuid());
     let first = append(&opened, 400).await.map(|t| t.version());
     assert!(matches!(&first, Err(Error::Conflict(e)) if e.contains("load it again")), "{first:?}");
+    let stored = crate::head::read(&reopen(&store), new.name(), LOCATION).await.unwrap().unwrap();
+    assert_eq!((stored.version(), stored.metadata().uuid()), (6, new.metadata().uuid()), "it has the right head now");
     assert_eq!(append(&lake.table("iot.r").await.unwrap(), 401).await.unwrap().version(), 7);
     crate::flush().await;
     assert_eq!(devices(&store).await, rows((200..204).chain(300..301).chain(401..402)));
