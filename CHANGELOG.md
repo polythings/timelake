@@ -115,12 +115,12 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   it unreadable, or added its rows to the new table, depending on how many versions that had. Writing through such a
   handle is now always an error that says so, and leaves the new table as it is. After `refresh()`, or with a new
   handle, writing works. Writing to a dropped table is a "not found" error and leaves no file behind. If such a writer
-  crashes in the middle of a commit, the new table skips the metadata file it leaves, and deletes it. Where such files
-  come right after the new table's newest version, some processes still take them for the table, and lose what they
-  append to it: those that open the table for the first time and find no head, or one of the old table (0.7.0 writes one
-  with each commit), and those that had either table open and find two or more in a row, as 0.7.0 leaves them
-  ([#51](https://github.com/polythings/timelake/issues/51)). A metadata file above the newest version that can't be read
-  is an error that names it.
+  crashes in the middle of a commit, the new table skips the metadata file it leaves, and deletes it. Some processes
+  still take such files for the table, and lose what they append to it: those that open the table when the head is the
+  old table's (0.7.0 writes one with each commit), wherever the file is above the new table's versions; when two or more
+  of them come in a row, as 0.7.0 leaves them; and when there is no head, and the file comes right after the new table's
+  newest version ([#51](https://github.com/polythings/timelake/issues/51)). A metadata file above the newest version
+  that can't be read is an error that names it.
 - **A commit whose metadata write was refused or failed, though it had landed,** could be taken for lost if other
   writers committed and expired before the writer looked: its files were deleted, or its rows added twice.
 - The error "commit outcome unknown", its documentation, and that of batch ids say what to do: repeat an append with the
