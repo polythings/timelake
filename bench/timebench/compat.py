@@ -142,6 +142,13 @@ def one_device_later(part: int) -> list[Row]:
     return one_series(part) if part > 2 else readings(part)
 
 
+def device_by_device(part: int) -> list[Row]:
+    """The first three parts have two days of one device each, so that each has its own files."""
+    if part > 2:
+        return one_series(part)
+    return [row for p in (0, 2) for row in readings(p) if row["device"] == DEVICES[part]]
+
+
 def dashed(part: int) -> list[Row]:
     """A time column whose name isn't an identifier."""
     return [{"event-time" if name == "time" else name: v for name, v in row.items()} for row in readings(part)]
@@ -300,22 +307,35 @@ KINDS = {
     "appended": Kind("another program appends rows", measured, MEASURED, change=Change(appends=True)),
     **{
         name: Kind(
-            about, one_device_later, rollup="count(temp) AS n, sum(temp) AS total, max(temp) AS high", change=change
+            f"another program {what} of a table with a rollup",
+            rows,
+            rollup="count(temp) AS n, sum(temp) AS total, max(temp) AS high",
+            properties={"timelake.compact-min-files": "2" if rows is one_device_later else "9"},
+            change=change,
         )
-        for name, about, change in (
+        for name, what, rows, change in (
             (
                 "deleted",
-                "another program deletes a device's readings of the newest day of a table with a rollup",
+                "deletes a device's readings of the newest day",
+                one_device_later,
+                Change(deletes=Readings(START + DAY, START + 2 * DAY, "d1")),
+            ),
+            (
+                "deleted-file",
+                "deletes readings that are the only ones in their file",
+                device_by_device,
                 Change(deletes=Readings(START + DAY, START + 2 * DAY, "d1")),
             ),
             (
                 "deleted-day",
-                "another program deletes all readings of that day",
+                "deletes all readings of the newest day",
+                one_device_later,
                 Change(deletes=Readings(START + DAY, START + 2 * DAY)),
             ),
             (
                 "corrected",
-                "another program overwrites readings of a device on two days of a table with a rollup",
+                "overwrites readings of a device on two days",
+                one_device_later,
                 Change(corrects=Readings(START, START + DAY + HOUR, "d1")),
             ),
         )
