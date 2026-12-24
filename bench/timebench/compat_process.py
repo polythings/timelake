@@ -83,6 +83,11 @@ class Client:
         self.lake.drop_table(rollup)
         self.lake.sql(definition)
 
+    def drop(self) -> None:
+        """Drops every table, a rollup before the table it is of."""
+        for table in reversed(self.lake.tables()):
+            self.lake.drop_table(table)
+
     def append(self, rows: list[dict[str, Any]], columns: dict[str, str]) -> str | None:
         """Appends rows; returns why the maintenance after it failed, if it did."""
         schema = pa.schema([(name, TYPES[kind]) for name, kind in columns.items()])
