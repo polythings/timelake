@@ -3,16 +3,16 @@ number: 6
 title: Last-value index
 area: Tables and storage
 status: in-progress
-updated: 2026-12-23
+updated: 2026-12-24
 versions: [0.1.0, 0.5.0, unreleased]
-related: [7, 12, 21]
+related: [4, 7, 12, 21]
 issues: [19, 57, 119, 120, 288]
 ---
 
 # 6. Last-value index
 
-**In progress** · updated 2026-12-23 · versions 0.1.0, 0.5.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Millions of series](milestones/millions-of-series.md)
-· related: [spec 7](0007-table-head.md), [spec 12](0012-late-data-and-dedup.md), [spec 21](0021-reader.md)
+**In progress** · updated 2026-12-24 · versions 0.1.0, 0.5.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Millions of series](milestones/millions-of-series.md)
+· related: [spec 4](0004-table-contract.md), [spec 7](0007-table-head.md), [spec 12](0012-late-data-and-dedup.md), [spec 21](0021-reader.md)
 
 ## Summary
 
@@ -40,9 +40,10 @@ hundreds of thousands of series; making its cost per commit independent of the s
   name or position, so fields inside a column move the same way. Even without an append, such a version can write the
   wrong values into a head, beside an index file that is still right. Nothing in either says so. So latest-row queries
   read the data files if any name has belonged to two columns, if the fields inside a column have changed in more than
-  added or dropped ones, or if the metadata has lost a schema (`Contract::index_counts`). If it can't be told which
-  columns the key is, `latest` stops with the same error as other queries. A mark that says that an index is by this key
-  and these columns comes with #57.
+  added or dropped ones, or if the metadata has lost a schema (`Contract::index_counts`). The same if the key's settings
+  named other columns for a while ([spec 4](0004-table-contract.md), #342). If it can't be told which columns the key
+  is, `latest` stops with the same error as other queries. A mark that says that an index is by this key and these
+  columns comes with #57.
 - **Reads:** the Timelake reader rewrites latest-row queries (`ROW_NUMBER() … = 1`, `ORDER BY time DESC LIMIT 1` per
   series, `timelake latest`) onto the index. v0: 12 requests instead of 1,700–3,600 on S3; with the head, a cold
   `latest` takes one round trip.
@@ -73,3 +74,4 @@ hundreds of thousands of series; making its cost per commit independent of the s
 - 2026-10-19: extended by merging sorted indexes; moved from SPEC.md (spec 6, spec 26) into this spec when the specs
   were regrouped one per feature.
 - 2026-12-23: read and extended after another program changed the table's schema
+- 2026-12-24: not read once the key was set back (#342)

@@ -58,7 +58,9 @@ their files can be in the order of that one and hold copies of a reading, though
 queries on such a table sort each file and remove its copies (`Contract::is_sorted`). If a name of any column has been
 another's, their last-value index can be wrong, and queries find the newest rows in the data files
 (`Contract::index_counts`, [spec 6](0006-last-value-index.md)). Both also hold if the metadata has lost a schema and
-can't tell. Not yet: the default value of an added column for older rows, which are null instead (#291).
+can't tell, and if the settings of the key named other columns until `alter` set them back
+([spec 4](0004-table-contract.md), #342). Not yet: the default value of an added column for older rows, which are null
+instead (#291).
 
 **Two zeros in the key:** files and merges are in the order of a float's bits, `-0.0` before `0.0`, while DataFusion's
 groups and filters take the two for equal. So a scan and the dedup merge declare their order only up to the first float

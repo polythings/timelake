@@ -24,8 +24,8 @@ use crate::footer::FileColumns;
 use crate::head;
 use crate::table::column_history;
 use crate::testing::{
-    FaultyStore, T0, append_mistagged, append_rewritten, change_fields, change_metadata, faulty_lake, no_maintenance,
-    opts, reopen,
+    FaultyStore, Op, T0, append_mistagged, append_rewritten, change_fields, change_metadata, faulty_lake,
+    no_maintenance, opts, reopen,
 };
 use crate::write::file_partition;
 use crate::{Lake, MaintainOptions, Session, Table, UpgradeOptions, property};
@@ -680,6 +680,99 @@ async fn moved(change: Change, moved: Moved, key: &str, other: &str) -> (Arc<Fau
     }
     let table = reload().await;
     (store, table)
+}
+
+/// Another program sets the series key of `iot.r`, or removes the setting.
+async fn set_key(store: &Arc<FaultyStore>, key: Option<&str>) {
+    change_metadata(&reopen(store).table("iot.r").await.unwrap(), |metadata| {
+        let properties = metadata["properties"].as_object_mut().unwrap();
+        match key {
+            Some(key) => properties.insert(property::SERIES_KEY.into(), json!(key)),
+            None => properties.remove(property::SERIES_KEY),
+        };
+    })
+    .await;
+}
+
+/// Whether `iot.r` has its key back, and remembers that it had another one: queries go neither by the order of files nor
+/// by the index.
+async fn assert_remembered(store: &Arc<FaultyStore>, key: &str, what: &str) {
+    let table = reopen(store).table("iot.r").await.unwrap();
+    let c = table.contract();
+    assert_eq!((c.series_key.join(","), c.unknown_keys.as_ref()), (key.to_string(), None), "{what}");
+    assert!(c.key_ids.as_ref().is_some_and(|ids| ids.settings_changed), "{what}");
+    assert!(c.key_names_moved && !c.index_counts(), "{what}");
+}
+
+/// A process that has the table open from before another program changed the key gets an error with a command, and runs
+/// it on the table that it has.
+#[tokio::test]
+async fn a_key_set_back_with_an_outdated_table_is_remembered() {
+    for (what, set, renamed) in
+        [("another column", Some("slot"), false), ("no key", None, false), ("renamed as well", Some("slot"), true)]
+    {
+        let (_, store, _) = table(None).await;
+        let old = reopen(&store).table("iot.r").await.unwrap();
+        let key = if renamed { "dev" } else { "device" };
+        change_fields(&reopen(&store).table("iot.r").await.unwrap(), |fields| fields[1]["name"] = json!(key)).await;
+        set_key(&store, set).await;
+        let command = format!("--set series-key={key}");
+        let error = reopen(&store).table("iot.r").await.unwrap().contract().check_keys().unwrap_err().to_string();
+        assert!(error.contains(&command), "{what}: {error}");
+        if !renamed {
+            let error = old.append(&[readings(6, 0.0, NAMES)], no_maintenance()).await.unwrap_err().to_string();
+            assert!(error.contains(&command), "{what}: {error}");
+        }
+        let back = old.set_properties(&[("series-key", Some(key))]).await.unwrap();
+        assert!(!back.contract().index_counts(), "{what}");
+        assert_remembered(&store, key, what).await;
+
+        // Set once more by that table, and any other setting.
+        old.set_properties(&[("series-key", Some(key))]).await.unwrap();
+        assert_remembered(&store, key, what).await;
+        old.set_properties(&[("retention", Some("9999d"))]).await.unwrap();
+        let table = reopen(&store).table("iot.r").await.unwrap();
+        let more = readings(6, 0.0, ["time", key, "slot", "low", "high", "small"]);
+        let (table, _) = table.append(&[more], no_maintenance()).await.unwrap();
+        table.upgrade(&UpgradeOptions::default()).await.unwrap();
+        assert_remembered(&store, key, what).await;
+    }
+}
+
+/// `upgrade` writes the ids of the key as well. The key is changed and set back while it runs.
+#[tokio::test]
+async fn an_upgrade_keeps_what_was_remembered_meanwhile() {
+    let (_, store, table) = table(None).await;
+    change_metadata(&table, |metadata| metadata["properties"][property::FORMAT_VERSION] = json!("0.3.0")).await;
+    let old = reopen(&store).table("iot.r").await.unwrap();
+    let mut write = store.hold(Op::Put, "iot/r/metadata/v");
+    let upgrade = tokio::spawn(async move { old.upgrade(&UpgradeOptions::default()).await });
+    write.arrived().await;
+    set_key(&store, Some("slot")).await;
+    let changed = reopen(&store).table("iot.r").await.unwrap();
+    changed.set_properties(&[("series-key", Some("device"))]).await.unwrap();
+    write.release();
+    let (upgraded, report) = upgrade.await.unwrap().unwrap();
+    assert!(!report.steps.is_empty());
+    assert_eq!(upgraded.contract().format_version, timelake_format::FORMAT_VERSION);
+    assert_remembered(&store, "device", "upgraded meanwhile").await;
+}
+
+/// Nor does it record the ids of a key that can't be told any more.
+#[tokio::test]
+async fn an_upgrade_stops_if_the_key_changes_meanwhile() {
+    let (_, store, table) = table(None).await;
+    change_metadata(&table, |metadata| metadata["properties"][property::FORMAT_VERSION] = json!("0.3.0")).await;
+    let old = reopen(&store).table("iot.r").await.unwrap();
+    let mut write = store.hold(Op::Put, "iot/r/metadata/v");
+    let upgrade = tokio::spawn(async move { old.upgrade(&UpgradeOptions::default()).await });
+    write.arrived().await;
+    set_key(&store, Some("slot")).await;
+    write.release();
+    let error = upgrade.await.unwrap().unwrap_err().to_string();
+    assert!(error.contains("--set series-key=device"), "{error}");
+    let table = reopen(&store).table("iot.r").await.unwrap();
+    assert_eq!(table.metadata().properties()[property::FORMAT_VERSION], "0.3.0");
 }
 
 /// Two writes of the readings of day 5, which differ in the column `other`, as Timelake 0.7.0 writes them in one file
