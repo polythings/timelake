@@ -572,6 +572,26 @@ mod tests {
         plan.groups.iter().map(|g| g.files.clone()).collect()
     }
 
+    /// Partitions past the retention are left alone, by a full run and by one after an append, also if they are cold. The
+    /// one that the retention ends in isn't past it.
+    #[test]
+    fn compaction_leaves_partitions_past_the_retention() {
+        let now = 100 * DAY + DAY / 2;
+        let files: Vec<_> = (0..4).flat_map(|i| [60, 69, 70, 99].map(|day| file("f", day, MB, 1 + i))).collect();
+        let inline = MaintainOptions { partitions: Some([Some(60), Some(99)].into()), ..MaintainOptions::default() };
+        for (retention, opts, want) in [
+            (Some("30d"), MaintainOptions::default(), vec![70, 99]),
+            (Some("30d"), inline.clone(), vec![99]),
+            (Some("90d"), MaintainOptions::default(), vec![60, 69, 70, 99]),
+            (None, MaintainOptions::default(), vec![60, 69, 70, 99]),
+        ] {
+            let c = contract(&retention.map(|r| (property::RETENTION, r)).into_iter().collect::<Vec<_>>());
+            let plan = compaction_plan(&c, Some(1), &files, &opts, now);
+            let partitions: Vec<_> = plan.groups.iter().filter_map(|g| g.partition).collect();
+            assert_eq!((partitions, plan.more_to_compact), (want, false), "{retention:?}");
+        }
+    }
+
     #[test]
     fn full_compaction_rewrites_small_partitions_whole_and_runs_of_small_files_otherwise() {
         let c = contract(&[]);

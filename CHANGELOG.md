@@ -116,11 +116,16 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   rollup's bucket, computed from every reading, with one computed from that reading alone. Such a bucket now stays, and
   the commit that drops partitions records up to where (`timelake.dropped-before`). Buckets already replaced can't be
   computed again from the raw table. Only `timelake rollback` on the rollup brings them back, while its snapshot from
-  before that refresh exists (by default an hour). If 0.7.0 or earlier dropped the partitions, and the retention was
-  made longer or removed since, a late reading still replaces the bucket.
+  before that refresh exists (by default an hour). For partitions that 0.7.0 or earlier dropped, the first maintenance
+  that refreshes a rollup finds out up to where, and records it. It can't if the table only has rollups with buckets
+  wider than a partition, and the drop ended inside a bucket: if the retention was made longer or removed, a late
+  reading still replaces that one.
 - Rollups: after the retention of a raw table was lengthened or removed, queries on it counted rows it had dropped
   before, from the rollup's history; after that of a rollup was, they missed rows the raw table still has. Queries now
-  see from the tables' files which rows are gone, so tables from earlier releases answer right as well.
+  see from the tables' files which rows are gone, also in tables from earlier releases. One case is left: if 0.7.0 or
+  earlier dropped partitions, the retention was made longer or removed, and a late reading for the last of these
+  partitions reached a rollup before the first maintenance with this version, queries still count what the rollup has of
+  that partition. Create the rollup again then.
 - Maintenance dropped partitions before it refreshed the rollups, so rows that no refresh had seen yet were missing from
   the rollups for good. It now refreshes first. If a rollup can't be refreshed, the partitions whose rows it lacks stay,
   and the raw table grows until a refresh works; the error says which, and what to do.
