@@ -79,3 +79,5 @@ single-digit-millisecond checks.
   counts only if its version is the newest one listed (#256).
 - 2026-12-24: heads that the WebAssembly writer writes can be read. arrow-ipc 59 wrote the lengths of compressed buffers
   with 4 bytes there, so every reader fell back to the manifests ([#327](https://github.com/polythings/timelake/issues/327)).
+- 2026-12-24: a commit replaces a stored head of the same version that is another table's, as a late commit to a table
+  dropped without a marker leaves it (#277).
