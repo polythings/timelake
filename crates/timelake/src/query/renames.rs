@@ -166,7 +166,7 @@ async fn a_running_process_finds_changed_columns() {
             change_fields(&table, change).await;
             let answer = async || {
                 let rows = running.sql(query).await?.collect().await?;
-                crate::Result::Ok(rows[0].column(0).as_primitive::<Int64Type>().value(0))
+                Ok::<_, crate::Error>(rows[0].column(0).as_primitive::<Int64Type>().value(0))
             };
             // Until the interval is over, the version that the process knows may answer.
             let as_before = interval == "1h" && !query.contains("lower") && !query.contains("added");
