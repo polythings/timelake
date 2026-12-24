@@ -332,7 +332,7 @@ Settings of a session bound what its queries may use. None is on by default. A q
 
 | Setting | Default | What it limits |
 | --- | --- | --- |
-| `memory-limit` | no limit | The memory that the session’s queries use together for sorts, aggregations, joins, and window functions, in bytes. |
+| `memory-limit` | no limit | The memory that the session’s queries use together for sorts, aggregations, and joins, in bytes. |
 | `spill-to-disk` | `true` | Whether a query at the memory limit writes to temporary files or fails. |
 | `query-timeout` | `off` | How long a query may run, loading its tables and planning included. |
 | `max-time-buckets` | no limit | How many time buckets a query may group by, or `time_buckets` may make (10 million if this isn’t set). |
@@ -342,10 +342,10 @@ SET timelake.memory_limit = 1073741824;  -- 1 GiB
 SET timelake.query_timeout = '30s';
 ```
 
-On the CLI they are `--set memory-limit=1073741824`; in Python `Lake(…, settings={"memory-limit": 1073741824})`, where an error is a `RuntimeError`.
+On the CLI they are `--set memory-limit=1073741824`; in Python `Lake(…, settings={"memory-limit": "1073741824"})`, where an error is a `RuntimeError`.
 
-- **`memory-limit`** is off because the right number depends on what else the process does. Set it where running out of memory ends the process: on a serverless function, or in a service with other work. It doesn’t count the [block cache](/docs/storage#block-cache) and the [metadata cache](/docs/storage#metadata-cache), which have budgets of their own (256 MiB each by default), the batches a scan is decoding, or the result. Each partition of a query needs some memory before it can spill, so a query runs in at most one partition per 16 MiB of the limit: a low limit makes queries slower as well as smaller.
-- **`spill-to-disk`** uses the system’s temporary directory (`TMPDIR`). Sorts and aggregations can spill; some joins can’t, and fail at the limit.
+- **`memory-limit`** is off because the right number depends on what else the process does. Set it where running out of memory ends the process: on a serverless function, or in a service with other work. It doesn’t count the [block cache](/docs/storage#block-cache) and the [metadata cache](/docs/storage#metadata-cache), which have budgets of their own (256 MiB each by default), the batches a scan is decoding, the rows of the `PARTITION BY` group that a window function works on, the buckets of `time_buckets` (8 bytes each), or the result. Each partition of a query needs some memory before it can spill, so a query runs in at most one partition per 16 MiB of the limit: a low limit makes queries slower as well as smaller.
+- **`spill-to-disk`** uses the system’s temporary directory (`TMPDIR`). Sorts and aggregations can spill; some joins can’t, the [ASOF join](#asof-join) among them, and fail at the limit.
 - **`max-time-buckets`** is checked before any data is read. `time_bucket(INTERVAL '1 second', time)` over a year is 31 million groups for each series, usually a width in the wrong unit. The count comes from the query’s time filter and the time its files span, and is at most their number of rows. So the count can be far above the buckets that a query returns, for example with a filter on one series of many. That is why it is off by default. With 10,000,000, one-second buckets over 115 days still pass.
 
 ## Joins with plain tables

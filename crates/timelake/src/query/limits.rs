@@ -13,8 +13,9 @@ use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
 use datafusion::execution::memory_pool::FairSpillPool;
 use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
 use datafusion::execution::{SessionStateBuilder, TaskContext};
-use datafusion::logical_expr::utils::split_conjunction;
-use datafusion::logical_expr::{Aggregate, LogicalPlan};
+use datafusion::logical_expr::utils::{grouping_set_to_exprlist, split_conjunction_owned};
+use datafusion::logical_expr::{Aggregate, Expr, LogicalPlan, Projection};
+use datafusion::optimizer::AnalyzerRule;
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_plan::coop::CooperativeExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
@@ -26,7 +27,7 @@ use futures::StreamExt;
 use tokio::time::Instant;
 
 use super::provider::{Kind, TimelakeProvider, scan_under, time_bounds as file_times};
-use super::rollup::bucket_width;
+use super::rollup::{bucket, unalias};
 use super::route::time_bounds;
 use super::settings::session;
 use crate::error::{Error, Result};
@@ -95,7 +96,15 @@ impl SessionMemory {
             state = SessionStateBuilder::from(state).with_runtime_env(runtime).build();
             limit.fit(state.config_mut());
         }
-        state.config_mut().set_extension(Arc::new(QueryLimits { memory, timeout, planning }));
+        let optimizing = Optimizing::default();
+        if timeout.is_some() {
+            let mut builder = SessionStateBuilder::from(state);
+            if let Some(analyzer) = builder.analyzer() {
+                analyzer.rules.insert(0, Arc::new(optimizing.clone()));
+            }
+            state = builder.build();
+        }
+        state.config_mut().set_extension(Arc::new(QueryLimits { memory, timeout, planning, optimizing }));
         Ok(DataFrame::new(state, plan))
     }
 }
@@ -115,6 +124,28 @@ fn timed_out(timeout: Duration) -> Error {
     Error::LimitExceeded(format!("the query ran longer than timelake.query_timeout, {timeout:?}"))
 }
 
+/// When DataFusion last began to optimize the query, which it does before it asks for a physical plan. As the first
+/// rule it runs, this notes the time and leaves the plan as it is.
+#[derive(Clone, Debug, Default)]
+struct Optimizing(Arc<Mutex<Option<Instant>>>);
+
+impl Optimizing {
+    fn started(&self) -> Option<Instant> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+}
+
+impl AnalyzerRule for Optimizing {
+    fn name(&self) -> &'static str {
+        "timelake_query_timeout"
+    }
+
+    fn analyze(&self, plan: LogicalPlan, _config: &ConfigOptions) -> DfResult<LogicalPlan> {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(Instant::now());
+        Ok(plan)
+    }
+}
+
 /// The limits one query runs under, carried by its session configuration to the planner.
 #[derive(Clone, Debug, Default)]
 pub(super) struct QueryLimits {
@@ -122,6 +153,7 @@ pub(super) struct QueryLimits {
     timeout: Option<Duration>,
     /// What loading its tables and planning it took of the timeout.
     planning: Duration,
+    optimizing: Optimizing,
 }
 
 impl QueryLimits {
@@ -129,13 +161,15 @@ impl QueryLimits {
         config.get_extension::<Self>().as_deref().cloned().unwrap_or_default()
     }
 
-    /// The physical plan `plan` makes, which ends with an error at the timeout, counted from now.
+    /// The physical plan `plan` makes, which ends with an error at the timeout, counted from when the query began to be
+    /// optimized. A timeout too far away for the clock is none.
     pub(super) async fn enforce(
         self,
         plan: impl Future<Output = DfResult<Arc<dyn ExecutionPlan>>>,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
         let left = self.timeout.map(|t| t.saturating_sub(self.planning));
-        let deadline = left.map(|left| Instant::now() + left);
+        let started = self.optimizing.started().unwrap_or_else(Instant::now);
+        let deadline = left.and_then(|left| started.checked_add(left));
         let input = match (deadline, self.timeout) {
             (Some(deadline), Some(timeout)) => {
                 let plan = tokio::time::timeout_at(deadline, plan).await;
@@ -261,7 +295,7 @@ pub(super) async fn check_time_buckets(plan: &LogicalPlan, options: &ConfigOptio
     let mut bucketed = vec![];
     plan.apply_with_subqueries(|node| {
         if let LogicalPlan::Aggregate(a) = node {
-            bucketed.extend(Bucketed::read(a));
+            bucketed.extend(Bucketed::read(a, max)?);
         }
         Ok(TreeNodeRecursion::Continue)
     })?;
@@ -282,32 +316,48 @@ pub(super) async fn check_time_buckets(plan: &LogicalPlan, options: &ConfigOptio
 /// An aggregation of a table's rows by time bucket.
 struct Bucketed {
     provider: TimelakeProvider,
-    /// The buckets' width, and the inclusive bounds the query's filters put on the time, in microseconds.
+    /// The width of the buckets and where one of them starts, and the inclusive bounds the query's filters put on the
+    /// time, in microseconds.
     width: i64,
+    origin: i64,
     from: i64,
     to: i64,
 }
 
 impl Bucketed {
-    fn read(a: &Aggregate) -> Option<Self> {
+    /// The buckets of `a`, unless it can't have more than `max`. Grouped by several widths, it has at least as many
+    /// groups as the narrowest one has buckets.
+    fn read(a: &Aggregate, max: u64) -> DfResult<Option<Self>> {
+        let mut groups: Vec<Expr> = grouping_set_to_exprlist(&a.group_expr)?.into_iter().cloned().collect();
         let mut filters = vec![];
         let scan = scan_under(&a.input, |node| match node {
             LogicalPlan::Filter(f) => {
-                filters.extend(split_conjunction(&f.predicate));
+                filters.extend(split_conjunction_owned(f.predicate.clone()));
                 Some(&f.input)
             }
+            LogicalPlan::Projection(p) => {
+                for e in groups.iter_mut().chain(&mut filters) {
+                    *e = below(e, p)?;
+                }
+                Some(&p.input)
+            }
             _ => None,
-        })?;
-        let provider = TimelakeProvider::of_scan(scan)?.clone();
-        // The newest k buckets: the scan stops after them.
-        if matches!(provider.kind(), Kind::Latest | Kind::Newest(_)) {
-            return None;
+        });
+        let Some(scan) = scan else { return Ok(None) };
+        let Some(provider) = TimelakeProvider::of_scan(scan) else { return Ok(None) };
+        match provider.kind() {
+            Kind::Latest => return Ok(None),
+            // The scan stops after the newest k buckets.
+            Kind::Newest(n) if u64::try_from(n.k).is_ok_and(|k| k <= max) => return Ok(None),
+            Kind::Newest(_) | Kind::Data => {}
         }
-        let time = provider.table().contract().time_column.clone()?;
-        let width = a.group_expr.iter().find_map(|e| bucket_width(e, &time))?;
-        let bounds = filters.into_iter().chain(&scan.filters).filter_map(|f| time_bounds(f, &time));
+        let Some(time) = &provider.table().contract().time_column else { return Ok(None) };
+        let narrowest = groups.iter().filter_map(|e| bucket(e, time)).min_by_key(|(width, _)| *width);
+        let Some((width, origin)) = narrowest else { return Ok(None) };
+        let origin = i64::try_from(origin.div_euclid(1000)).unwrap_or(0);
+        let bounds = filters.iter().chain(&scan.filters).filter_map(|f| time_bounds(f, time));
         let (from, to) = bounds.fold((i64::MIN, i64::MAX), |(from, to), (lo, hi)| (from.max(lo), to.min(hi)));
-        Some(Self { provider, width, from, to })
+        Ok(Some(Self { provider: provider.clone(), width, origin, from, to }))
     }
 
     /// At most how many buckets there are: those of the time the files read span, and no more than their rows. Stops
@@ -332,12 +382,27 @@ impl Bucketed {
 
     /// The buckets with a time in `from..=to`.
     fn buckets(&self, from: i64, to: i64) -> u64 {
-        if to < from { 0 } else { (to.div_euclid(self.width)).abs_diff(from.div_euclid(self.width)).saturating_add(1) }
+        let bucket = |t: i64| t.saturating_sub(self.origin).div_euclid(self.width);
+        if to < from { 0 } else { bucket(to).abs_diff(bucket(from)).saturating_add(1) }
     }
+}
+
+/// `e`, which is over the output of `p`, over the input of `p` instead.
+fn below(e: &Expr, p: &Projection) -> Option<Expr> {
+    let input = |name: &str| p.schema.fields().iter().position(|f| f.name() == name).map(|i| unalias(&p.expr[i]));
+    let replaced = e.clone().transform(|e| {
+        Ok(match &e {
+            Expr::Column(c) => input(&c.name).cloned().map_or_else(|| Transformed::no(e.clone()), Transformed::yes),
+            _ => Transformed::no(e),
+        })
+    });
+    replaced.data().ok()
 }
 
 #[cfg(test)]
 mod tests {
+    use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
+
     use super::*;
     use crate::testing::{T0, answer, batch, faulty_lake, no_maintenance, opts, reopen, schema};
     use crate::{Session, TableOptions};
@@ -377,6 +442,26 @@ mod tests {
         assert_eq!(answer(&lifted, GROUPS).await.unwrap(), unlimited);
     }
 
+    /// An ASOF join keeps its whole right side, about 150 MB here. A second run finds the memory of the first free.
+    #[tokio::test]
+    async fn an_asof_join_over_the_memory_limit_fails() {
+        const JOIN: &str = "WITH l AS (SELECT value AS t, value % 10 AS k FROM generate_series(1, 100)), \
+                            r AS (SELECT value AS t, value % 10 AS k FROM generate_series(1, 2000000)) \
+                            SELECT count(*), sum(r.t) FROM l ASOF JOIN r MATCH_CONDITION (l.t >= r.t) ON l.k = r.k";
+        let lake = faulty_lake().0;
+        let unlimited = answer(&Session::new(lake.clone()), JOIN).await.unwrap();
+        assert!(unlimited.contains("| 100      | 5050"), "{unlimited}");
+        for bytes in ["16777216", "50000000", "100000000"] {
+            let session = session_with(Session::new(lake.clone()), &[("memory_limit", bytes)]).await;
+            let message = limit_of(answer(&session, JOIN).await);
+            assert!(message.contains("timelake.memory_limit") && message.contains("AsofJoinExec"), "{message}");
+        }
+        let session = session_with(Session::new(lake), &[("memory_limit", "200000000")]).await;
+        for _ in 0..3 {
+            assert_eq!(answer(&session, JOIN).await.unwrap(), unlimited);
+        }
+    }
+
     #[tokio::test]
     async fn a_query_past_its_timeout_ends() {
         let endless =
@@ -387,9 +472,36 @@ mod tests {
         assert!(message.contains("timelake.query_timeout"), "{message}");
         assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
         assert!(answer(&session, "SELECT 1").await.is_ok());
+        // Longer than the clock goes.
+        let session = session_with(session, &[("query_timeout", "9223372036854775808s")]).await;
+        assert!(answer(&session, "SELECT 1").await.is_ok());
     }
 
-    /// Loading a table counts toward the timeout.
+    /// An optimizer rule that takes longer than a second, once.
+    #[derive(Debug, Default)]
+    struct Slow(std::sync::Once);
+
+    impl OptimizerRule for Slow {
+        fn name(&self) -> &'static str {
+            "slow"
+        }
+
+        fn rewrite(&self, plan: LogicalPlan, _config: &dyn OptimizerConfig) -> DfResult<Transformed<LogicalPlan>> {
+            self.0.call_once(|| std::thread::sleep(Duration::from_millis(1100)));
+            Ok(Transformed::no(plan))
+        }
+    }
+
+    /// Optimizing the query, which DataFusion does before it asks for a physical plan, counts toward the timeout.
+    #[tokio::test]
+    async fn optimizing_counts_toward_the_timeout() {
+        let session = session_with(Session::new(faulty_lake().0), &[("query_timeout", "1s")]).await;
+        session.context().add_optimizer_rule(Arc::new(Slow::default()));
+        assert!(limit_of(answer(&session, "SELECT 1").await).contains("timelake.query_timeout"));
+        assert!(answer(&session, "SELECT 1").await.is_ok());
+    }
+
+    /// So does loading a table.
     #[tokio::test(start_paused = true)]
     async fn a_store_that_does_not_answer_times_out() {
         let (lake, store) = faulty_lake();
@@ -417,8 +529,27 @@ mod tests {
         let message = limit_of(answer(&session, &grouped("1 day", "")).await);
         assert!(message.contains("iot.r into up to 10 time buckets"), "{message}");
         let filtered = grouped("1 second", "WHERE time >= '2026-01-02' AND time < '2026-01-09'");
-        assert!(limit_of(answer(&session, &filtered).await).contains("timelake.max_time_buckets"));
+        let second = "time_bucket(INTERVAL '1 second', time)";
+        for refused in [
+            filtered.clone(),
+            // The narrowest buckets count, wherever they are.
+            format!("SELECT count(*) FROM iot.r GROUP BY time_bucket(INTERVAL '5 days', time), {second}"),
+            format!("SELECT count(*) FROM iot.r GROUP BY ROLLUP (device, {second})"),
+            format!("SELECT DISTINCT {second} FROM iot.r"),
+            format!("SELECT b, count(*) FROM (SELECT {second} AS b, device FROM iot.r) GROUP BY b"),
+            format!(
+                "WITH t AS (SELECT {second} AS b, value AS time FROM iot.r) SELECT b, avg(time) FROM t WHERE time < 9 GROUP BY b"
+            ),
+            "SELECT count(*) FROM iot.r GROUP BY time_bucket(INTERVAL '1 day', time, TIMESTAMP '1970-01-01 00:00:01')"
+                .to_string(),
+            format!("SELECT {second} AS b, count(*) FROM iot.r GROUP BY b ORDER BY b DESC LIMIT 6"),
+        ] {
+            let message = limit_of(answer(&session, &refused).await);
+            assert!(message.contains("timelake.max_time_buckets"), "{refused}: {message}");
+        }
         for allowed in [
+            // The scan stops after the newest five.
+            format!("SELECT {second} AS b, count(*) FROM iot.r GROUP BY b ORDER BY b DESC LIMIT 5"),
             grouped("2 days", ""),
             // Four rows, however fine the buckets.
             grouped("1 second", "WHERE time >= '2026-01-07'"),

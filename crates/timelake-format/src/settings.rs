@@ -479,11 +479,11 @@ pub static SETTINGS: &[Setting] = &[
         default: DefaultValue::Value("0"),
         levels: &[Level::Session],
         since: "0.8.0",
-        description: "The most memory the session's queries may use together for sorts, aggregations, joins, and \
-                      window functions; 0 is no limit. A query that needs more writes to temporary files \
-                      (`spill-to-disk`), and fails where it can't. Leaves out the block and metadata caches, which \
-                      have limits of their own, and the batches a scan is decoding. A limit under 16 MiB per core \
-                      also lowers the number of partitions a query runs in.",
+        description: "The most memory the session's queries may use together for sorts, aggregations, and joins; 0 \
+                      is no limit. A query that needs more writes to temporary files (`spill-to-disk`), and fails \
+                      where it can't. Leaves out the block and metadata caches, which have limits of their own, the \
+                      batches a scan is decoding, and the rows that a window function holds. A limit under 16 MiB per \
+                      core also lowers the number of partitions a query runs in.",
     },
     Setting {
         name: "spill-to-disk",
