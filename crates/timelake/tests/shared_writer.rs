@@ -3081,7 +3081,8 @@ async fn compaction_keeps_the_newer_copy_of_another_engines_file() {
         let i = rows.schema().index_of("_ingest_ts").unwrap();
         let (a, mut newer) = (rows.schema().index_of("a").unwrap(), rows.columns().to_vec());
         let at = rows.column(i).as_primitive::<TimestampMicrosecondType>();
-        newer[i] = Arc::new(at.unary::<_, TimestampMicrosecondType>(|at| at + 3_600_000_000).with_timezone("UTC"));
+        let later = at.unary::<_, TimestampMicrosecondType>(|at| at + 3_600_000_000);
+        newer[i] = Arc::new(later.with_timezone_opt(at.timezone().map(Arc::from)));
         newer[a] = Arc::new(Int32Array::from_value(7, rows.num_rows()));
         let newer = RecordBatch::try_new(rows.schema(), newer).unwrap();
         let order: Vec<_> = (0..rows.num_rows()).flat_map(|row| [(1, row), (0, row)]).collect();
