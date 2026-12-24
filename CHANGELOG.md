@@ -123,6 +123,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 - In a checkout, `uv sync` builds the Python package again when only `Cargo.lock`, a `Cargo.toml`, or the version of Rust
   changed. Until now, a benchmark or a test could go on with the build from before an update of dependencies.
+- Python: a query whose rows don't have the types of its result is a `RuntimeError` that names the column. pyarrow would
+  read them as other numbers without an error, as `Lake.latest` in 0.7.0 does after another program gave a column a wider
+  type or dropped one ([#400](https://github.com/polythings/timelake/issues/400)).
 - `timelake upgrade` on a table without a last-value index, such as one that another engine has written to:
   - Rows that others appended while it read the table weren't in the index, and after a rollback it had rows that the
     table no longer has. `latest()` answered from it until the next reading of each series. The upgrade now adds the
@@ -166,6 +169,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   from before the run. `timelake maintain` goes on with the other tables, and `timelake upgrade` no longer refreshes
   rollups. A listed name that is no rollup of the table any more is left alone. `DROP MATERIALIZED ROLLUP` now also
   drops a rollup from a newer release that this one can't refresh.
+- After a rollback of a raw table, queries could count the rows it took out, from a rollup that wasn't refreshed before
+  the snapshots in between expired, by default an hour later (#334). Rollbacks and expiry now record what was rolled
+  back (`timelake.rolled-back`), so such a rollup isn't used until its next refresh, which computes it again.
 - Settings changed by a process with an older version of the table were checked against that version, and maintenance
   went by its retention. Both now go by the newest version.
 - A lake that had loaded a table was never freed ([#341](https://github.com/polythings/timelake/issues/341)): its cache
@@ -558,6 +564,22 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - Benchmarks: a system missing a setting (such as `BENCH_TIMESCALEDB_DSN` or S3 Tables' `BENCH_TABLE_BUCKET_ARN`)
   fails its own ingest and the run goes on; it stopped the whole profile and left the run file without its end. A
   database server is stopped even when reading its version fails.
+- `maintain` on a table that others had written to since it was opened planned on the old version, and failed once other
+  maintenance had replaced the files. It now begins with the newest version. If another process replaces files during the
+  run, it goes on with what is left, and raises a conflict only after four tries. A byte limit is for all tries
+  together, and `bytes_rewritten` counts them all (#337).
+- Retention went by the time partitions of the files alone, and could drop readings that were still within it: 0.7.0 and
+  older chose the partition by the name of the time column, which another program can have given to another column. A
+  file with such readings now stays until they are past the retention too (#347).
+- Compaction could give a reading that was written twice its earlier value back, for good. In 0.7.0 and older this can
+  happen to tables without the insertion time (`ingest_time=False`), and to rows that another engine wrote, if one
+  commit put several files into a partition and compaction merged only some of them with older files. A commit's files
+  are now merged with older ones all together or not at all (#362). `timelake rollback` to a snapshot from before the
+  compaction brings the later values back, without what was appended since, while that snapshot exists (by default an
+  hour).
+- Compaction with a byte limit, as the TypeScript writer runs it after appends, could rewrite the same files each time
+  and get nowhere. That needed a partition with more than 24 files, one of which another program had written unsorted
+  (#359).
 
 ### Changed
 
