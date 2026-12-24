@@ -40,17 +40,20 @@ pub fn decode(bytes: Bytes, schema: &SchemaRef) -> WriteResult<RecordBatch> {
 
 /// The rows of an index with the columns of the table's `schema`, which another program may have
 /// changed since they were written. As in Iceberg, a column is known by its field id: one that was
-/// renamed keeps its values, one that was dropped is left out, and a new one is null.
+/// renamed keeps its values, one that was dropped is left out, and a new one is null. Names count
+/// only if none of the columns has an id.
 pub fn fit(rows: &RecordBatch, schema: &SchemaRef) -> WriteResult<RecordBatch> {
     if rows.schema_ref() == schema {
         return Ok(rows.clone());
     }
     let id = |f: &Field| f.metadata().get(PARQUET_FIELD_ID_META_KEY).cloned();
+    let by_id = rows.schema_ref().fields().iter().any(|f| id(f).is_some());
     let (mut fields, mut columns) = (vec![], vec![]);
     for (field, column) in rows.schema_ref().fields().iter().zip(rows.columns()) {
-        let same = |now: &&FieldRef| match (id(field), id(now)) {
-            (Some(then), Some(now)) => then == now,
-            _ => field.name() == now.name(),
+        let same = |now: &&FieldRef| match id(field) {
+            Some(then) => Some(then) == id(now),
+            // Among columns with ids, one without is none of the table's.
+            None => !by_id && field.name() == now.name(),
         };
         if let Some(now) = schema.fields().iter().find(same) {
             fields.push(field.as_ref().clone().with_name(now.name()));

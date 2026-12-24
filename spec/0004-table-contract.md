@@ -98,10 +98,12 @@ Timelake 0.7.0 and older go by the names. On a table whose key columns were swap
 readings that aren't duplicates, also those that a newer version wrote. Nothing stops them: a patch of the format
 version lets them read and write ([spec 8](0008-format-versions.md)).
 
-**Not done yet:** data files are read by column name (#291). Until that is solved, queries that read files of a table
-with a renamed key column stop with an error, and compaction skips the table. If the key is unknown, queries go on and
-remove duplicates by the names in the properties, so they can leave out rows. The browser reader still takes the names
-from the properties (#287), and so does a rollup's definition for its raw table's columns (#292).
+Data files are matched with the table's columns by field id as well (`timelake_format::columns`): the footer of a file
+gets the names of today, and code that goes by name reads the right columns. Compaction does so
+([spec 19](0019-compaction.md)). **Not done yet:** queries (#291). Until then, those that read files of a table with a
+renamed key column stop with an error. If the key is unknown, queries go on and remove duplicates by the names in the
+properties, so they can leave out rows. The browser reader still takes the names from the properties (#287), and so does
+a rollup's definition for its raw table's columns (#292).
 
 ### Documented schema templates (not mandatory)
 | Template | Example schema | Best for |

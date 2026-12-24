@@ -15,14 +15,15 @@ use serde::Serialize;
 
 use crate::TableName;
 use crate::footer::DecodedFooter;
-use crate::table::{LiveEntry, Table};
+use crate::table::{LiveEntry, TableVersion};
 
 /// The caches of one [`Lake`](crate::Lake).
 #[derive(Debug)]
 pub(crate) struct Caches {
     pub(crate) metadata: MetadataCache,
-    /// Table versions this process loaded or committed, with when (see `Lake::table_recent`).
-    pub(crate) tables: LruCache<TableName, (Instant, Table)>,
+    /// Table versions this process loaded or committed, with when (see `Lake::known`). Nothing in
+    /// a lake's caches may hold the lake.
+    pub(crate) tables: LruCache<TableName, (Instant, TableVersion)>,
     /// Heads (by URI) this process deleted and hasn't written since: not deleted again.
     pub(crate) deleted_heads: LruCache<String, ()>,
 }

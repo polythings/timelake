@@ -199,7 +199,7 @@ test("appends compact small files inline, and maintain compacts the rest", async
   }
   expect(rewritten).toBe(3)
   const maintained = await writer.maintain()
-  expect(maintained).toMatchObject({ filesRewritten: 2, filesWritten: 1, moreToCompact: false })
+  expect(maintained).toMatchObject({ filesRewritten: 2, filesWritten: 1, moreToCompact: false, filesUnmatched: [] })
   // Every field of the interface, and no other: the type and the WebAssembly module agree.
   const fields = {
     partitionsCompacted: true,
@@ -209,6 +209,7 @@ test("appends compact small files inline, and maintain compacts the rest", async
     bytesRewritten: true,
     duplicatesRemoved: true,
     moreToCompact: true,
+    filesUnmatched: true,
     partitionsDropped: true,
     filesDropped: true,
     rollupsRefreshed: true,
