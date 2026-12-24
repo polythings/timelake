@@ -39,17 +39,24 @@ one file.
   reads the columns the table has, and leaves out dropped ones. It rewrites a file only if every value ends up in its
   column for certain. These files stay, and the report lists them in `files_unmatched`:
   - without field ids, in a table where a name has meant more than one column, unless Iceberg's name mapping tells;
+  - with field ids on some columns only, if a column without one has a name that a column of the table has or had;
   - without a column that isn't null in older rows (required, or with an `initial-default`);
   - with a struct whose fields differ from the table's (#288), or a type that has no conversion that keeps every value.
 
   Nothing is merged across a file that stays, so the commit order of copies holds: the files before and after it are
   merged on their own. In a table whose columns never changed, no footer is read for this while planning. If a group
-  there turns out to hold such a file, the other groups are merged, and the rest is planned again with the footers.
+  there turns out to hold such a file, the other groups are merged, and the rest is planned again with the footers, or
+  by the next run if this one has a limit of bytes and has used some.
+
+  **Not detected:** a column that was renamed and renamed back, or added, dropped, and added again, after which the
+  schema in between was removed. Iceberg's Java library uses that schema's id again, so the history looks complete. A
+  file without field ids from in between is then matched by name.
 - **Sort order after a rename (unreleased, #291):** Timelake 0.7.0 and older sort by the names. After a swap, their files
   are sorted by the wrong column and still name the table's sort order. So if a name of a key column, now or before, has
   also been another column's, or if the metadata no longer has every schema and can't tell, compaction reads each input
-  whole and sorts it, as for a file of another engine. Queries do the same ([spec 21](0021-reader.md)). A plain rename
-  isn't such a case: 0.7.0 doesn't find the column then, and stops with an error.
+  whole and sorts it, as for a file of another engine. A merge then holds up to 24 files in memory. Queries do the same
+  ([spec 21](0021-reader.md)). A plain rename isn't such a case: 0.7.0 doesn't find the column then, and stops with an
+  error. After the two renames that aren't detected, a file from in between counts as sorted.
 
 ### Streaming compaction (decided 2026-10-17, built in the engine 2026-10-17)
 

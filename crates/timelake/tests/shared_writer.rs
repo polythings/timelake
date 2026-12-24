@@ -2562,16 +2562,18 @@ async fn compaction_merges_a_file_without_field_ids() {
     }
 }
 
-/// Also there, another writer can leave a file with a column that the table doesn't have, and without
-/// field ids to say so. It stays, everything else is merged, and a run that may read little gets on.
+/// `rows` with a column that the table doesn't have, and without field ids to say so.
+fn with_another_column(rows: &RecordBatch) -> RecordBatch {
+    let rows = without_ids(rows);
+    let named = rows.schema_ref().fields().iter().map(|f| f.name().clone()).zip(rows.columns().iter().cloned());
+    let note: ArrayRef = Arc::new(Int32Array::from(vec![1; rows.num_rows()]));
+    RecordBatch::try_from_iter(named.chain([("note".to_string(), note)])).unwrap()
+}
+
+/// Also there, another writer can leave a file that doesn't match. It stays, everything else is
+/// merged, and a run that may read little gets on.
 #[tokio::test(flavor = "multi_thread")]
 async fn one_file_that_does_not_match_does_not_stop_the_others() {
-    let with_another_column = |rows: &RecordBatch| {
-        let rows = without_ids(rows);
-        let named = rows.schema_ref().fields().iter().map(|f| f.name().clone()).zip(rows.columns().iter().cloned());
-        let note: ArrayRef = Arc::new(Int32Array::from(vec![1; rows.num_rows()]));
-        RecordBatch::try_from_iter(named.chain([("note".to_string(), note)])).unwrap()
-    };
     for (engine, max_bytes) in [(true, None), (false, None), (true, Some(1)), (false, Some(1))] {
         let what = format!("engine: {engine}, at most {max_bytes:?} bytes");
         let (dir, lake) = temp_lake();
@@ -2603,6 +2605,38 @@ async fn one_file_that_does_not_match_does_not_stop_the_others() {
         assert!(live.iter().any(|f| f.data_file.file_path() == odd), "{what}");
         assert_eq!(report.files_unmatched, [odd.as_str()], "{what}");
         assert_eq!(lake.storage().read(&odd).await.unwrap(), before, "{what}");
+    }
+}
+
+/// Such a file is found after a part of the run's bytes has been read. What is left of them can be
+/// too little for the partition that comes next.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_that_finds_such_a_file_reads_no_more_than_it_may() {
+    let names = ["time", "device", "a", "b"];
+    for engine in [true, false] {
+        let (dir, lake) = temp_lake();
+        let schema = two_devices(names, 0..1, 1).schema();
+        let mut table = lake.create_table("iot.r", &schema, opts()).await.unwrap();
+        // The file stands between two others in the first day, the next has two, and the last four.
+        for minute in [0, 1, 1441, 1442, 2881, 2882, 2883, 2884] {
+            let rows = two_devices(names, minute..minute + 1, 1);
+            table = table.append(&[rows], no_maintenance()).await.unwrap().0;
+            timelake::flush().await;
+            if minute == 0 {
+                add_file(&dir, with_another_column).await;
+                table = table.refresh().await.unwrap();
+            }
+        }
+        let mut files: Vec<_> = table.files().await.unwrap().to_vec();
+        files.sort_by_key(|f| f.sequence_number);
+        let max_bytes = files[..5].iter().map(|f| f.data_file.file_size_in_bytes()).sum();
+
+        let opts = MaintainOptions { expire: false, max_bytes: Some(max_bytes), ..MaintainOptions::default() };
+        for (merged, more) in [(2, true), (4, false), (0, false)] {
+            let (_, report) = compacted(&dir, engine, &opts).await;
+            assert_eq!((report.files_rewritten, report.more_to_compact), (merged, more), "{engine}: {report:?}");
+            assert!(report.bytes_rewritten <= max_bytes, "{engine}: {} of {max_bytes}", report.bytes_rewritten);
+        }
     }
 }
 

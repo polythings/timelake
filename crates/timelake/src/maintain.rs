@@ -108,12 +108,12 @@ async fn retention(table: &Table, report: &mut MaintainReport) -> Result<Table> 
 /// removing duplicate `(series_key, time)` rows (latest write wins) when dedup is on.
 async fn compact(table: &Table, opts: &MaintainOptions, report: &mut MaintainReport) -> Result<Table> {
     rows_writable(table)?;
-    let (mut table, mut opts, mut partitions) = (table.clone(), opts.clone(), HashSet::new());
+    let (mut table, mut partitions) = (table.clone(), HashSet::new());
     // Also in a table whose columns never changed, another writer may have left a file that doesn't
     // match. The merge finds it, and the group stays; the rest of it is planned with the footers.
     let mut read_footers = !table.columns().never_changed();
     loop {
-        let plan = compaction_plan(&table, &opts, read_footers).await?;
+        let plan = compaction_plan(&table, opts, read_footers).await?;
         (report.more_to_compact, report.files_unmatched) = (plan.more_to_compact, plan.files_unmatched);
         let (merged, matched) = merge_groups(&table, plan.groups, &mut partitions, report).await?;
         table = merged;
@@ -121,8 +121,12 @@ async fn compact(table: &Table, opts: &MaintainOptions, report: &mut MaintainRep
         if matched || read_footers {
             return Ok(table);
         }
+        if opts.max_bytes.is_some() && report.bytes_rewritten > 0 {
+            // A plan always has one group, which can be larger than what is left for this run.
+            report.more_to_compact = true;
+            return Ok(table);
+        }
         read_footers = true;
-        opts.max_bytes = opts.max_bytes.map(|max| max.saturating_sub(report.bytes_rewritten));
     }
 }
 

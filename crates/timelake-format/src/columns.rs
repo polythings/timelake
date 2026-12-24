@@ -30,7 +30,7 @@ pub const NAME_MAPPING: &str = "schema.name-mapping.default";
 #[derive(Clone, Debug)]
 pub struct TableColumns {
     fields: FieldIndex,
-    /// What a name can mean in a file without field ids: the field ids of columns, or no column.
+    /// What a name can mean where a file has no field id: the field ids of columns, or no column.
     names: HashMap<String, Vec<Option<i32>>>,
     /// Whether a name that isn't in `names` is no column of the table. If not, it can be any of them.
     names_known: bool,
@@ -242,18 +242,14 @@ impl TableColumns {
     }
 
     fn meaning(&self, node: &Type, by_id: bool) -> Meaning {
-        if by_id {
-            return match (node_id(node), self.fields.by_name.get(node.name())) {
-                (None, Some(&i)) => Meaning::Of(field_id(&self.fields.fields[i]).into_iter().collect()),
-                (id, _) => Meaning::One(id),
-            };
-        }
-        match self.names.get(node.name()).map(Vec::as_slice) {
+        match (node_id(node), self.names.get(node.name()).map(Vec::as_slice)) {
+            (Some(id), _) if by_id => Meaning::One(Some(id)),
             // What the fields inside a column were called before isn't known.
-            Some(&[id]) if node.is_primitive() || self.unchanged => Meaning::One(id),
-            Some(ids) => Meaning::Of(ids.iter().flatten().copied().collect()),
-            None if self.names_known => Meaning::Of(vec![]),
-            None => Meaning::Any,
+            (_, Some(&[id])) if !by_id && (node.is_primitive() || self.unchanged) => Meaning::One(id),
+            (_, Some(ids)) => Meaning::Of(ids.iter().flatten().copied().collect()),
+            (_, None) if !self.names_known => Meaning::Any,
+            (_, None) if by_id => Meaning::One(None),
+            (_, None) => Meaning::Of(vec![]),
         }
     }
 
@@ -780,16 +776,24 @@ mod tests {
     #[test]
     fn a_column_without_an_id_beside_others_is_unclear() {
         let some = |last: &str| file(vec![(number(1, "a"), numbers([10, 11])), (number(0, last), numbers([20, 21]))]).1;
-        for now in ["a", "x"] {
-            let table = table(&[number(1, now), number(2, "b")]);
+        // `b` is still called so, beside a column that was renamed, or has another name now.
+        for (now, names) in
+            [(["a", "b"], ["a", "b (dropped)"]), (["x", "b"], ["x", "b (dropped)"]), (["x", "y"], ["x", "b"])]
+        {
+            let table = table(&[number(1, now[0]), number(2, now[1])]);
             let fitted = table.fit(&some("b")).unwrap();
-            assert!(!fitted.certain && fitted.unclear == ["b"], "{now}");
+            assert!(!fitted.certain && fitted.unclear == [now[1]], "{now:?}");
             let fields = fitted.footer.unwrap();
             let fields = fields.file_metadata().schema().get_fields();
-            assert_eq!(fields.iter().map(|f| f.name()).collect::<Vec<_>>(), [now, "b (dropped)"]);
-            // A name that none of the table's columns has: not a column of the table.
-            assert!(table.fit(&some("z")).unwrap().certain, "{now}");
+            assert_eq!(fields.iter().map(|f| f.name()).collect::<Vec<_>>(), names);
+            // A name that no column has ever had: not a column of the table.
+            assert!(table.fit(&some("z")).unwrap().certain, "{now:?}");
         }
+        // A schema that the metadata has lost may have had it.
+        let mut history = history(&[&[(1, "a")], &[(1, "a")]]);
+        history.schemas.remove(0);
+        let table = TableColumns::new(&Schema::new(vec![number(1, "a")]), &history, None);
+        assert!(!table.fit(&some("z")).unwrap().certain);
     }
 
     /// A struct in the file where the table has a list: the column can't be told, the others can.
