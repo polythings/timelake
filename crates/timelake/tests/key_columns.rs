@@ -109,7 +109,7 @@ async fn a_dropped_insertion_time_can_be_unset() {
         assert!(why.contains(r#"timelake.ingest-time-column names the column "_ingest_ts" (field id 5)"#), "{why}");
         assert!(why.contains("or unset it"), "{why}");
     }
-    for (value, why) in [("value", "must be a timestamp"), ("arrived", "which no schema")] {
+    for (value, why) in [("value", "must be a timestamp"), ("arrived", "which the table doesn't have")] {
         let err = table.set_properties(&[("ingest-time-column", Some(value))]).await.unwrap_err().to_string();
         assert!(err.contains(why), "{err}");
     }
@@ -182,6 +182,12 @@ async fn a_disputed_series_key_can_be_set_right() {
     assert_eq!(appended.rows, 2);
 }
 
+/// Removes the schema the table was created with, as other engines do with ones no snapshot uses.
+fn without_first_schema(metadata: &mut Value) {
+    // Timelake writes them in any order.
+    metadata["schemas"].as_array_mut().unwrap().retain(|s| s["schema-id"] != 0);
+}
+
 /// A table as Timelake 0.7.0 and older made it: without the field ids of its key columns.
 fn without_key_ids(metadata: &mut Value) {
     metadata["properties"].as_object_mut().unwrap().remove("timelake.key-field-ids");
@@ -251,7 +257,7 @@ async fn a_later_sort_order_does_not_change_the_key() {
             change_metadata(&dir, &table, |m| {
                 sorted_by(m, [3, 1]);
                 if first_schema_gone {
-                    m["schemas"].as_array_mut().unwrap().remove(0);
+                    without_first_schema(m);
                 }
                 if old {
                     without_key_ids(m);
@@ -275,7 +281,7 @@ async fn a_swap_without_the_first_schema_needs_the_stored_ids() {
         let (_, table) = reopened(&dir).await;
         change_metadata(&dir, &table, |m| {
             sorted_by(m, [3, 1]);
-            m["schemas"].as_array_mut().unwrap().remove(0);
+            without_first_schema(m);
             if old {
                 without_key_ids(m);
             }
@@ -293,8 +299,8 @@ async fn a_swap_without_the_first_schema_needs_the_stored_ids() {
     }
 }
 
-/// The rollup of a renamed table can't be refreshed yet. Snapshots still expire, or the table's
-/// metadata would grow with each commit.
+/// The rollup of a renamed table can't be refreshed, since its query has the column's old name (#292).
+/// Snapshots still expire, or the table's metadata would grow with each commit.
 #[tokio::test(flavor = "multi_thread")]
 async fn snapshots_expire_although_a_rollup_cannot_be_refreshed() {
     let (dir, lake) = temp_lake();
@@ -315,6 +321,6 @@ async fn snapshots_expire_although_a_rollup_cannot_be_refreshed() {
         (table, _) = table.append(&[readings], no_maintenance()).await.unwrap();
     }
     let why = table.maintain(MaintainOptions::default()).await.unwrap_err().to_string();
-    assert!(why.contains("changed the name of a key column"), "{why}");
+    assert!(why.contains("device"), "{why}");
     assert_eq!(lake.table("iot.r").await.unwrap().metadata().snapshots().count(), 1);
 }

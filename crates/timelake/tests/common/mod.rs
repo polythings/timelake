@@ -68,7 +68,8 @@ pub type Change = fn(&mut Vec<Value>);
 /// Commits a new schema for `iot.r` made from its fields, the way another engine does.
 pub fn change_fields(dir: &tempfile::TempDir, table: &Table, change: Change) {
     change_metadata(dir, table, |metadata| {
-        let mut schema = metadata["schemas"].as_array().unwrap().last().unwrap().clone();
+        let schemas = metadata["schemas"].as_array().unwrap();
+        let mut schema = schemas.iter().max_by_key(|s| s["schema-id"].as_i64()).unwrap().clone();
         let id = schema["schema-id"].as_i64().unwrap() + 1;
         schema["schema-id"] = json!(id);
         change(schema["fields"].as_array_mut().unwrap());
