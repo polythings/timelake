@@ -703,7 +703,7 @@ fn around(
 }
 
 /// The bounds of `f`'s time column (the widest where its manifest entry lacks them).
-fn time_bounds(table: &Table, f: &LiveEntry) -> (i64, i64) {
+pub(super) fn time_bounds(table: &Table, f: &LiveEntry) -> (i64, i64) {
     let (lo, hi) = table.time_field_id().map_or((None, None), |id| f.time_bounds(id));
     (lo.unwrap_or(i64::MIN), hi.unwrap_or(i64::MAX))
 }

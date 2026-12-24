@@ -340,7 +340,7 @@ mod codec_tests {
         let err = lake.create_table("iot.zip", &schema(), o).await.unwrap_err();
         assert!(err.to_string().contains("compression-codec \"zip\""), "{err}");
         let t = lake.create_table("iot.zip", &schema(), opts()).await.unwrap();
-        let t = crate::alter::write_properties(&t, &[zip], &[]).await.unwrap();
+        let t = crate::testing::write_properties(&t, &[zip], &[]).await.unwrap();
         assert!(t.contract().compression.is_err());
         let err = t.append(&[batch(&[(T0, 1, 1.0)])], AppendOptions::default()).await.unwrap_err();
         assert!(err.to_string().contains("compression-codec \"zip\""), "{err}");

@@ -6,6 +6,9 @@
 //! one replaced, or of this one, under a name that expiry had freed. The latter are below the newest
 //! version, as expiry frees only names below it. So one above it that is of the same table is a
 //! version whose predecessor someone deleted by hand.
+//!
+//! The marker of a dropped table ([`super::Dropped`]) is a version here: the first one of the next table comes
+//! right after it. It is of no table, so it is never passed over as another one's file.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -158,6 +161,7 @@ pub(super) struct LogEntry {
 }
 
 impl Facts {
+    /// `None` if `metadata` can't be read, or has no `table-uuid`, as the marker of a dropped table.
     pub(super) fn read(metadata: &[u8]) -> Option<Self> {
         serde_json::from_slice(metadata).ok()
     }

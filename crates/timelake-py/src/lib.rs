@@ -215,14 +215,15 @@ impl Lake {
         Ok(Table::new(table))
     }
 
-    /// Names of all tables as "namespace.table".
+    /// Names of all tables as "namespace.table", without dropped ones.
     fn tables(&self, py: Python<'_>) -> PyResult<Vec<String>> {
         let lake = self.inner.clone();
         let names = run(py, async move { lake.all_tables().await })?;
         Ok(names.iter().map(ToString::to_string).collect())
     }
 
-    /// Deletes a table and its files.
+    /// Deletes a table and its files. A marker and the version hint stay, for processes that still write to it.
+    /// If a drop was cut short, dropping the table again deletes the rest.
     fn drop_table(&self, py: Python<'_>, name: String) -> PyResult<()> {
         let lake = self.inner.clone();
         run(py, async move { lake.drop_table(&name).await })

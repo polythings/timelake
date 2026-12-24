@@ -33,6 +33,8 @@ use crate::storage::{Storage, Uploads};
 use crate::write::{write_partition, writer_properties};
 use crate::{AppendOptions, Lake, Result, Session, Table, TableOptions};
 
+pub(crate) mod commits;
+
 /// Which operation a [`Fault`] breaks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Op {
@@ -520,7 +522,8 @@ impl ObjectStore for FaultyStore {
                 if fate == Fate::Works { Ok(path) } else { Err(injected(path.as_ref())) }
             }
         };
-        locations.then(delete).boxed()
+        // As the `object_store` crate does it where each object takes a request of its own.
+        locations.map(delete).buffered(10).boxed()
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
@@ -654,12 +657,21 @@ async fn append_as(
     commit(table, Change::Append { files, latest: None }, HashMap::new(), uploads).await.unwrap().0
 }
 
+/// Commits table properties that nothing checks.
+pub(crate) async fn write_properties(table: &Table, set: &[(String, String)], remove: &[String]) -> Result<Table> {
+    crate::alter::update_properties(table, |_| Ok((set.to_vec(), remove.to_vec()))).await
+}
+
 /// Commits metadata made from that of `table`, its newest version, as another engine does.
 pub(crate) async fn change_metadata(table: &Table, change: impl FnOnce(&mut Value)) {
     let storage = table.lake().storage();
     let uri = |version| metadata_uri(table.location(), version);
     let mut metadata: Value = serde_json::from_slice(&storage.read(&uri(table.version())).await.unwrap()).unwrap();
     change(&mut metadata);
+    // The version before this one, which tells a writer who tried to take its place what became of it.
+    let before = json!({"timestamp-ms": metadata["last-updated-ms"], "metadata-file": uri(table.version())});
+    let log = metadata.as_object_mut().unwrap().entry("metadata-log").or_insert(json!([]));
+    log.as_array_mut().unwrap().push(before);
     storage.write(&uri(table.version() + 1), metadata.to_string().into()).await.unwrap();
 }
 
