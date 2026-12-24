@@ -279,9 +279,15 @@ Three groups of orders are about more than taking turns:
   PyIceberg also gives a number a wider type (in a column, a struct, a list, or a map), adds a column or a field of a
   struct, and drops a column. Then both versions append rows with the columns from before and from after, and upgrade
   the table without compaction.
+  Rows can go from under a rollup in many ways: a device's readings of a day or all of them, a whole day, the only
+  readings in a file, or the whole table are deleted, readings get another device, or a rollback takes the newest append
+  back. The rollup must then lose what it has of them at the next refresh, also if the snapshots in between have expired,
+  and no query of the table may count it before that. In `changed-again`, the deleted readings are sent again.
 - **Rollups that keep what the table drops** (`kept…`): partitions pass a retention, the retention is made longer,
   shorter, or removed, readings for dropped days arrive late, and both versions do maintenance in turn. The rollup must
-  keep the buckets of dropped days, and the table must not count them.
+  keep the buckets of dropped days, and the table must not count them. In `kept-changed…`, another program also deletes
+  readings, before or after a drop. The rollup must lose what was deleted of the days that the table still
+  has, and keep the buckets of dropped days.
 - **Tables that are dropped and created again** (`dropped…`) while the last release has the old one open and goes on
   writing. If this version drops the table, everything in the next one must stay right. If 0.7.0 drops it, a late
   writer with 0.7.0 can hide the next table or delete its metadata, and this version can't repair that. The orders check

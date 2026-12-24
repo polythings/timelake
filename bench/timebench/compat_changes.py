@@ -135,7 +135,13 @@ class Change:
     deletes: Readings | None = None
     """What it deletes with PyIceberg."""
     corrects: Readings | None = None
-    """Readings whose temperature it overwrites with another one, also with PyIceberg."""
+    """Readings that it overwrites, also with PyIceberg: with another temperature, or as those of another device."""
+    device: str = ""
+    """That device."""
+    expires: bool = False
+    """Whether it then appends a reading, and expires all snapshots but that one."""
+    rolls_back: bool = False
+    """Whether it sets the table back to the snapshot before the newest append."""
     settings: Mapping[str, tuple[str, str]] = field(default_factory=dict)
     """Table properties, each with the value from before and the new one."""
     forgotten: tuple[str, ...] = ()
@@ -153,6 +159,15 @@ class Change:
     def final(self) -> bool:
         """Whether it can't be changed back."""
         return not self.names and not self.settings
+
+    @property
+    def in_rows(self) -> bool:
+        """Whether it changes what rows the table has."""
+        return bool(self.appends or self.deletes or self.corrects or self.rolls_back)
+
+    def corrected(self, row: Json) -> Json:
+        """The reading that it writes in place of one."""
+        return row | ({"device": self.device} if self.device else {"temp": row["temp"] + 100})
 
     @property
     def in_metadata(self) -> bool:
@@ -328,6 +343,23 @@ def change_columns(server: Server, bucket: Bucket, folder: str, columns: Columns
 def delete(server: Server, bucket: Bucket, folder: str, readings: Readings) -> None:
     """Deletes readings with PyIceberg, which writes files without them, or drops a file that has no others."""
     Folder(server, bucket, folder).table().delete(readings.filter)
+
+
+def expire(server: Server, bucket: Bucket, folder: str) -> None:
+    """Expires all snapshots but the newest with PyIceberg, which leaves their files."""
+    table = Folder(server, bucket, folder).table()
+    old = [s.snapshot_id for s in table.snapshots() if s.snapshot_id != table.metadata.current_snapshot_id]
+    table.maintenance.expire_snapshots().by_ids(old).commit()
+
+
+def snapshot(server: Server, bucket: Bucket, folder: str) -> int:
+    """The id of the newest snapshot."""
+    return Folder(server, bucket, folder).table().metadata.current_snapshot_id or 0
+
+
+def roll_back(server: Server, bucket: Bucket, folder: str, to: int) -> None:
+    """Sets the table back to a snapshot with PyIceberg."""
+    Folder(server, bucket, folder).table().manage_snapshots().rollback_to_snapshot(to).commit()
 
 
 def read(server: Server, bucket: Bucket, folder: str, id_: str = "") -> list[Json]:

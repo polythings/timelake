@@ -22,7 +22,7 @@ import urllib.error
 import urllib.request
 from collections import Counter, defaultdict
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -46,6 +46,7 @@ START = 1_769_731_200
 """2026-01-30 00:00 UTC: the first rows cross into another month."""
 HOUR = 3600
 DAY = 24 * HOUR
+YEAR = 365 * DAY
 STEP = 2 * HOUR
 DEVICES = ("d0", "d1", "d2")
 OUT_OF_USE = "Drop the rollup and create it again"
@@ -175,6 +176,12 @@ COUNTED = READING | {
     "counts": "ints",
     "by_name": "ints by name",
 }
+STATES = (
+    "count(temp) AS n, sum(temp) AS total, time_weighted_mean(time, temp) AS mean, "
+    "gap_count(time, INTERVAL '3 hours') AS gaps"
+)
+"""The aggregates of a rollup, two of which it can only keep as states."""
+OF_A_DAY = Change(deletes=Readings(START + DAY, START + 2 * DAY, "d1"))
 
 
 @dataclass(frozen=True)
@@ -277,8 +284,7 @@ KINDS = {
     ),
     "rollup-states": Kind(
         "a daily rollup that keeps the states of signal and gap aggregates",
-        rollup="count(temp) AS n, sum(temp) AS total, time_weighted_mean(time, temp) AS mean, "
-        "gap_count(time, INTERVAL '3 hours') AS gaps",
+        rollup=STATES,
         states=("mean", "gaps"),
         since=(0, 8, 0),
         refused="ValueError: a rollup can't store ",
@@ -360,35 +366,74 @@ KINDS = {
             rows,
             rollup="count(temp) AS n, sum(temp) AS total, max(temp) AS high",
             compacted=rows is one_device_later,
+            bucket=bucket,
             change=change,
         )
-        for name, what, rows, change in (
-            (
-                "deleted",
-                "deletes a device's readings of the newest day",
-                one_device_later,
-                Change(deletes=Readings(START + DAY, START + 2 * DAY, "d1")),
-            ),
-            (
-                "deleted-file",
-                "deletes readings that are the only ones in their file",
-                device_by_device,
-                Change(deletes=Readings(START + DAY, START + 2 * DAY, "d1")),
-            ),
+        for name, what, rows, change, bucket in (
+            ("deleted", "deletes a device's readings of the newest day", one_device_later, OF_A_DAY, "1 day"),
+            ("deleted-hour", "deletes a device's readings of a day", one_device_later, OF_A_DAY, "1 hour"),
+            ("deleted-file", "deletes readings that have a file of their own", device_by_device, OF_A_DAY, "1 day"),
+            ("deleted-file-week", "deletes readings with a file of their own", device_by_device, OF_A_DAY, "7 days"),
             (
                 "deleted-day",
                 "deletes all readings of the newest day",
                 one_device_later,
                 Change(deletes=Readings(START + DAY, START + 2 * DAY)),
+                "1 day",
+            ),
+            (
+                "deleted-device",
+                "deletes all readings of a device",
+                one_device_later,
+                Change(deletes=Readings(START, START + YEAR, "d1")),
+                "7 days",
+            ),
+            (
+                "deleted-all",
+                "deletes all readings",
+                one_device_later,
+                Change(deletes=Readings(START, START + YEAR)),
+                "1 day",
+            ),
+            (
+                "deleted-expired",
+                "deletes readings and expires the snapshots up to then",
+                device_by_device,
+                replace(OF_A_DAY, expires=True),
+                "1 day",
             ),
             (
                 "corrected",
                 "overwrites readings of a device on two days",
                 one_device_later,
                 Change(corrects=Readings(START, START + DAY + HOUR, "d1")),
+                "1 day",
+            ),
+            (
+                "corrected-device",
+                "gives readings of a device to another one",
+                one_device_later,
+                Change(corrects=Readings(START + DAY, START + 2 * DAY, "d1"), device="d9"),
+                "1 day",
+            ),
+            (
+                "rolled-back",
+                "takes the newest append back, by a rollback to the snapshot before it",
+                device_by_device,
+                Change(rolls_back=True),
+                "1 day",
             ),
         )
     },
+    "deleted-states": Kind(
+        "another program deletes a device's readings of a day of a table with a rollup that keeps states",
+        one_device_later,
+        rollup=STATES,
+        states=("mean", "gaps"),
+        since=(0, 8, 0),
+        refused="ValueError: a rollup can't store ",
+        change=OF_A_DAY,
+    ),
     "rekeyed": Kind(
         "another program sets the series key to another column",
         measured,
@@ -403,14 +448,16 @@ KINDS = {
         change=Change({"temp": "level", "level": "temp"}),
     ),
     **{
-        f"history-{name}": Kind(
-            f"a retention, and a rollup by {name} that keeps the history",
+        f"{also}history-{name}": Kind(
+            f"a retention, and a rollup by {name} that keeps the history" + (also and "; another program deletes some"),
             compat_retention.readings,
             options={"retention": compat_retention.retention("long")},
             rollup="count(temp) AS n, sum(temp) AS total, min(temp) AS low, max(temp) AS high",
             bucket=bucket,
             history=width,
+            change=Change(deletes=compat_retention.deleted(width)) if also else None,
         )
+        for also in ("", "deleted-")
         for name, bucket, width in (("hour", "1 hour", HOUR), ("day", "1 day", DAY), ("week", "7 days", 7 * DAY))
     },
     "no-total": Kind(
@@ -603,6 +650,15 @@ ORDERS = {
         "main: check append check maintain check",
         "release: open check",
     ),
+    "changed-again": (
+        "main: create append append append maintain check",
+        "other: change",
+        "main: maintain check again check maintain check",
+        "other: change",
+        "main: check maintain check",
+        "release: open again maintain check",
+        "main: open check maintain check",
+    ),
     "kept": (
         "main: create append maintain check cut:medium append maintain check late maintain check",
         "release: open check append maintain check late maintain check",
@@ -645,11 +701,32 @@ ORDERS = {
         "main: open check append maintain check cut:none late maintain check",
         "release: open check",
     ),
+    "kept-changed": (
+        "main: create append maintain cut:medium append maintain check",
+        "other: change",
+        "main: check maintain check append maintain check",
+        "release: open check append maintain check",
+        "main: check maintain check",
+    ),
+    "kept-changed-first": (
+        "main: create append maintain check",
+        "other: change",
+        "main: cut:short maintain check append maintain check",
+        "release: open check append maintain check",
+        "main: check maintain check",
+    ),
+    "kept-changed-unseen": (
+        "release: create append maintain check",
+        "other: change",
+        "release: open cut:short append maintain check",
+        "main: open check maintain check append maintain check",
+    ),
 }
 """Who does what. ``open`` is a new process; without it, a process goes on with the table and the caches it has.
 
 ``change`` is what another program does to the table (``Kind.change``). ``back`` undoes it, and ``alter`` does so with
-this version's command for that. ``append:before`` appends rows with the columns from before the change. ``upgrade``
+this version's command for that. ``append:before`` appends rows with the columns from before the change, and ``again``
+the ones that it deleted. ``upgrade``
 doesn't compact: in 0.7.0, that would write values into columns that got the name of theirs. ``cut`` sets the retention
 (``compat_retention.CUTS``), ``late`` appends a reading of a day that it drops, and ``backfill`` one of each of these
 days.
@@ -664,18 +741,30 @@ def possible(kind: Kind, order: str) -> bool:
     """Whether a kind of table goes with an order: those that another program changes have orders of their own."""
     steps = " ".join(ORDERS[order])
     if "cut" in steps or kind.history:
-        return "cut" in steps and bool(kind.history)
+        return "cut" in steps and bool(kind.history) and ("change" in steps) == bool(kind.change)
     if "expire" in steps and not EXPIRING.items() <= kind.properties.items():
         return False
     if "change" not in steps or not kind.change:
         return "change" not in steps and not kind.change
     if "append:before" in steps and not (kind.change.columns and not kind.change.columns.dropped):
         return False
+    if "again" in steps and not kind.change.deletes:
+        return False
     undone = "other: back" not in steps or not kind.change.final
     return undone and ("alter" not in steps or bool(kind.change.settings))
 
 
-CI = ("cached", "upgraded", "changed-held", "changed-refreshed", "changed-back", "kept", "kept-removed")
+CI = (
+    "cached",
+    "upgraded",
+    "changed-held",
+    "changed-refreshed",
+    "changed-back",
+    "changed-again",
+    "kept",
+    "kept-removed",
+    "kept-changed-first",
+)
 """The orders that CI runs with every kind of table: enough for each entry of ``KNOWN`` about this version to show."""
 
 
@@ -708,6 +797,12 @@ def per_day(rows: Iterable[Row], statistics: Callable[[list[float]], Row]) -> li
     for row in rows:
         groups[row["time"] // DAY * DAY, row["device"]].append(row["temp"])
     return [{"day": day, "device": device} | statistics(v) for (day, device), v in groups.items()]
+
+
+def of_all(rows: Iterable[Row], statistics: Callable[[list[float]], Row]) -> list[Row]:
+    """The same of each day, for all devices together."""
+    days = per_day([row | {"device": ""} for row in rows], statistics)
+    return [{column: value for column, value in day.items() if column != "device"} for day in days]
 
 
 def questions(kind: Kind, names: Mapping[str, str]) -> Iterator[Question]:
@@ -753,6 +848,13 @@ def questions(kind: Kind, names: Mapping[str, str]) -> Iterator[Question]:
             "days",
             f"{days}, count({temp}) AS n, sum({temp}) AS total FROM {TABLE} GROUP BY 1, 2",
             lambda rows: per_day(rows, lambda v: {"n": len(v), "total": sum(v)}),
+        )
+    if kind.rollup:
+        yield Question(
+            "days of all devices",
+            f"SELECT time_bucket(INTERVAL '1 day', {time_}) AS day, count({temp}) AS n, sum({temp}) AS total "
+            f"FROM {TABLE} GROUP BY 1",
+            lambda rows: of_all(rows, lambda v: {"n": len(v), "total": sum(v)}),
         )
     if at == "time" and kind.rows is not with_nan:  # what min and max make of NaN isn't about versions
         yield Question(
@@ -889,14 +991,9 @@ def fewer(got: list[Row], want: list[Row]) -> bool:
     return not Counter(repr(canonical(r)) for r in got) - Counter(repr(canonical(r)) for r in want)
 
 
-def more(got: list[Row], want: list[Row]) -> bool:
-    """Whether the only difference is that there are more rows."""
-    return fewer(want, got)
-
-
 def as_many(got: list[Row], want: list[Row]) -> bool:
     """Whether there are as many rows as there should be or more, and each group of a day and a device."""
-    a, b = ({(r["day"], r["device"]) for r in rows if "day" in r} for rows in (got, want))
+    a, b = ({(r["day"], r.get("device")) for r in rows if "day" in r} for rows in (got, want))
     return len(got) >= len(want) and a >= b
 
 
@@ -925,6 +1022,8 @@ RETAINED = "kept-(late|longer|removed)"
 """The orders in which that day comes back, with a reading, before this version has maintained the table."""
 LATE = "dropped-(behind|unmarked|expired)"
 """The orders in which 0.7.0 writes to a table that was dropped."""
+ONLY_ROWS = "appended|deleted|corrected|rolled"
+"""The kinds of tables in which another program changes no column: only its files are written in another way."""
 EVOLVED = "wider|added|removed"
 """The kinds of tables whose columns PyIceberg changes."""
 REFUSED = "(ValueError|RuntimeError: External error: invalid): column .* can't be written to the table's"
@@ -983,7 +1082,14 @@ KNOWN = (
     ),
     Known(306, "no NaN in JSON", "release$", "nan|nested", "check latest", nan_is_null, "json", release=(0, 7, 0)),
     Known(284, "queries lose NaN", "release$", "nan|nested", "check high values", nan_rows_lost, release=(0, 7, 0)),
-    Known(374, "a rollup keeps what was deleted", "(main|release)$", "deleted", "changed, check (days|rollup)", more),
+    Known(
+        374,
+        "a rollup keeps what was deleted",
+        "(main|release)$",
+        "deleted|corrected-device",
+        "changed, (check (days|lowest|rollup)|rollup files)",
+        counted_twice,
+    ),
     Known(
         342,
         "a key that was set back",
@@ -1024,8 +1130,27 @@ KNOWN = (
         never,
         says=REFUSED,
     ),
-    Known(291, "columns go by name", "release", "", "(changed|altered)", anything, says=".", release=(0, 7, 0)),
-    Known(282, "late readings replace buckets", "release", "history", "", anything, release=(0, 7, 0)),
+    Known(282, "late readings replace buckets", "release", "(deleted-)?history", "", anything, release=(0, 7, 0)),
+    Known(
+        291,
+        "columns go by name",
+        "release",
+        f"(?!{ONLY_ROWS})",
+        "(changed|altered)",
+        anything,
+        says=".",
+        release=(0, 7, 0),
+    ),
+    Known(
+        291,
+        "a type goes by its name",
+        "release's",
+        ONLY_ROWS,
+        "changed, check",
+        never,
+        says=".*different data types",
+        release=(0, 7, 0),
+    ),
     Known(51, "a commit to a dropped table", "release", "", ".*, ", anything, orders=LATE, says=".", release=(0, 7, 0)),
     Known(
         277,
@@ -1133,6 +1258,15 @@ class Case:
         self.id = ""
         """The table's id: 0.7.0 can leave versions of a dropped table beside its own."""
         self.dropped = False
+        self.appends: list[tuple[int, list[Row]]] = []
+        """The snapshots of the appends, each with the rows that the table had."""
+        self.deleted: list[Row] = []
+        """The rows that another program has deleted."""
+
+    @property
+    def table(self) -> tuple[Server, Bucket, str]:
+        """The table, for PyIceberg."""
+        return self.cases.server, self.cases.bucket, FOLDER
 
     def run(self) -> Result:
         """Does what the order says, until a write fails."""
@@ -1202,7 +1336,12 @@ class Case:
             return "set", ({"timelake.retention": compat_retention.retention(cut)},), []
         if command == "alter" and self.kind.change:
             return "set", ({name: old for name, (old, _) in self.kind.change.settings.items()},), []
-        appended = {"append": self.kind.rows, "late": compat_retention.late, "backfill": compat_retention.backfill}
+        appended = {
+            "append": self.kind.rows,
+            "again": lambda _: self.deleted,
+            "late": compat_retention.late,
+            "backfill": compat_retention.backfill,
+        }
         rows, self.parts = appended[command](self.parts), self.parts + 1
         names, types = self.held[who], self.kind.columns
         if self.kind.change and self.phase and cut != "before":
@@ -1219,6 +1358,8 @@ class Case:
                 rows = [self.kind.change.before(row) for row in rows]
             self.add(rows)
             self.refreshed = ""
+            if self.kind.change and self.kind.change.rolls_back:
+                self.appends.append((compat_changes.snapshot(*self.table), self.rows))
         elif step == "maintain":
             self.rows = [r for r in self.rows if r[self.kind.time or "temp"] != LONG_AGO]
             if self.history:
@@ -1298,21 +1439,31 @@ class Case:
 
     def use_pyiceberg(self, change: Change) -> None:
         """What another program does with PyIceberg."""
-        table = self.cases.server, self.cases.bucket, FOLDER
+        table = self.table
         if change.appends:
             rows, self.parts = self.kind.rows(self.parts), self.parts + 1
             compat_changes.append(*table, rows)
             self.add(rows)
         if deletes := change.deletes:
             compat_changes.delete(*table, deletes)
+            self.deleted = [row for row in self.rows if row in deletes]
             self.rows = [row for row in self.rows if row not in deletes]
         if corrects := change.corrects:
-            rows = [row | {"temp": row["temp"] + 100} for row in self.rows if row in corrects]
+            rows = [change.corrected(row) for row in self.rows if row in corrects]
             compat_changes.append(*table, rows, instead=corrects)
+            self.rows = [row for row in self.rows if row not in corrects]
             self.add(rows)
+        if change.expires:
+            rows = [{"time": START + 5 * DAY, "device": "d0", "temp": 30.0 + self.parts}]
+            compat_changes.append(*table, rows)
+            compat_changes.expire(*table)
+            self.add(rows)
+        if change.rolls_back:
+            snapshot, self.rows = self.appends[-2]
+            compat_changes.roll_back(*table, snapshot)
         if change.columns:
             compat_changes.change_columns(*table, change.columns)
-        if change.appends or deletes or corrects:
+        if change.in_rows:
             self.refreshed = ""
 
     def check_files(self, who: str, step: str) -> None:
@@ -1349,7 +1500,7 @@ class Case:
         answers = [*buckets.values()], [*right.values()]
         if wrong := difference(*answers):
             self.problem(who, f"rollup files after {step}", wrong, answers)
-        history.go_on(buckets, damaged=bool(wrong) and who == "release")
+        history.go_on(buckets, self.rows, damaged=bool(wrong) and who == "release")
 
     def last_written(self, rows: list[Row], written: list[float]) -> dict[tuple[Any, ...], list[Row]]:
         """The row of each key that was written last.

@@ -19,6 +19,7 @@ MISSING = "RuntimeError: Schema error: No field named level."
 CANT = """ValueError: column "a": Struct("x": Int32) can't be written to the table's Struct("x": Int64)"""
 ONE_DAY: compat.Row = {"day": 1.0, "device": "d1", "n": 2, "total": 3.0}
 OTHER_DAY = ONE_DAY | {"day": 2.0}
+TYPES = "Error: Arrow: Invalid argument error: It is not possible to concatenate arrays of different data types"
 NO_KEYS = "Error: Arrow: Json error: Only UTF8 keys supported by JSON MapArray Writer: got Int32"
 
 
@@ -37,7 +38,9 @@ def cases() -> Iterator[compat.Cases]:
             for kind in ("day", "duplicates", "nested", "retention", "automatic", "rollup-states")
         ),
         *((kind, ["changed"]) for kind in ("swapped-in-key", "fields", "appended")),
-        *((kind, ["changed-maintained"]) for kind in ("deleted", "corrected")),
+        *((kind, ["changed-maintained"]) for kind in ("deleted", "corrected", "deleted-expired", "rolled-back")),
+        ("deleted-all", ["changed-again"]),
+        ("deleted-history-week", ["kept-changed"]),
         ("renamed", ["changed-held"]),
         ("wider", ["changed-both"]),
         ("wider-value", ["changed-both"]),
@@ -226,9 +229,35 @@ def test_a_rollup_keeps_the_bucket_that_a_cut_halves() -> None:
     assert history.buckets == whole
     half = {key: row for key, row in compat_retention.buckets(kept, compat_retention.WEEK).items() if row != whole[key]}
     assert half, "one has rows on both sides of the cut"
-    history.go_on(whole | half, damaged=True)
+    history.go_on(whole | half, kept, damaged=True)
     history.maintain(kept, "medium")
     assert history.replaced == half
+
+
+@pytest.mark.parametrize("width", [compat_retention.DAY, compat_retention.WEEK])
+def test_a_rollup_loses_what_another_program_deletes_and_keeps_what_was_dropped(width: int) -> None:
+    history = compat_retention.History(width)
+    rows = history.maintain(compat_retention.readings(0), "medium")
+    before, gone = dict(history.buckets), compat_retention.deleted(width)
+    rows = [row for row in rows if row not in gone]
+    assert history.maintain(rows, "medium") == rows
+    lost = before.keys() - history.buckets.keys()
+    assert lost == {
+        (day, d) for day, d in before if d == "d1" and day >= max(gone.start, history.dropped) and day < gone.end
+    }
+    assert lost
+    assert history.buckets == {key: row for key, row in before.items() if key not in lost}
+
+
+def test_a_bucket_goes_on_if_a_release_replaced_it_or_no_row_of_it_was_dropped() -> None:
+    history, week = compat_retention.History(compat_retention.WEEK), compat_retention.deleted(compat_retention.WEEK)
+    rows = [row for row in compat_retention.readings(0) if row not in week]
+    kept = history.maintain([*rows, compat_retention.reading(-15, 4, "d1", 52.0)], "short")
+    left = compat_retention.buckets(kept, compat_retention.WEEK)
+    first, second, third = ((week.start, device) for device in ("d0", "d1", "d2"))
+    assert [left[key] == history.buckets[key] for key in (first, second, third)] == [False, True, False]
+    history.go_on(history.buckets | {first: left[first]}, kept, damaged=True)
+    assert history.replaced.keys() == {first, second}
 
 
 def test_a_table_goes_with_the_orders_made_for_it() -> None:
@@ -240,9 +269,21 @@ def test_a_table_goes_with_the_orders_made_for_it() -> None:
         "wider": ("changed", "changed-both"),
         "removed": ("changed",),
         "rekeyed": ("changed", "changed-back", "changed-altered"),
+        "corrected": ("changed",),
+        "deleted": ("changed", "changed-again"),
         "history-day": ("kept",),
+        "deleted-history-day": ("kept-changed",),
     }
-    some = ("cached", "changed", "changed-both", "changed-back", "changed-altered", "kept")
+    some = (
+        "cached",
+        "changed",
+        "changed-both",
+        "changed-back",
+        "changed-altered",
+        "changed-again",
+        "kept",
+        "kept-changed",
+    )
     for name, orders in kinds.items():
         assert tuple(o for o in some if compat.possible(compat.KINDS[name], o)) == orders
 
@@ -350,6 +391,12 @@ SHOWN = {
     306: ("nan", "json", "cached", shown("release", "check latest", {"temp": None}, NAN)),
     284: ("nan", "arrow", "cached", shown("release", "check high values", None, NAN)),
     291: ("swapped", "arrow", "changed", shown("release", "changed, check rows", ONE, OTHER)),
+    "a type goes by its name": (
+        "appended",
+        "arrow",
+        "changed",
+        compat.Problem("release's client", "changed, check rows", TYPES),
+    ),
     282: ("history-day", "arrow", "kept", shown("release", "rollup files after maintain", ONE, OTHER)),
     51: ("day", "arrow", "dropped-behind", shown("release", "lost, files after append", None, ONE)),
     277: ("day", "arrow", "dropped-unmarked", shown("main", "hidden, check latest", OTHER, ONE)),
@@ -371,12 +418,14 @@ SHOWN = {
     374: ("deleted-day", "arrow", "changed-maintained", shown("main", "changed, check days", OTHER, None)),
     372: ("numbers", "arrow", "cached", compat.Problem("main's client", "check rows", NO_KEYS)),
 }
-"""How each known issue shows: the table, its head, and the order, and who does what wrong."""
+"""How each known issue shows: the table, its head, and the order, and who does what wrong.
+
+If an issue has two entries, the second is under what it is about."""
 
 
 @pytest.mark.parametrize("known", compat.KNOWN, ids=lambda known: known.issue)
 def test_a_fixed_issue_explains_nothing_in_later_versions(known: compat.Known) -> None:
-    kind, head, order, problem = SHOWN[known.issue]
+    kind, head, order, problem = SHOWN.get(known.about, SHOWN[known.issue])
     result = compat.Result(kind, head, order)
     release = known.release or (0, 7, 0)
     after = (*release[:-1], release[-1] + 1)
