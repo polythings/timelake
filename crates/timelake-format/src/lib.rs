@@ -131,9 +131,9 @@ pub mod property {
     pub const FORMAT_VERSION: &str = "timelake.format-version";
     /// On a raw table: its rollups, comma-separated table names (spec 27).
     pub const ROLLUPS: &str = "timelake.rollups";
-    /// On a rollup and on a table with rollups: an earlier, shorter retention may have dropped rows of buckets that
-    /// start before this time (milliseconds since the epoch).
-    pub const ROLLUP_COMPLETE_FROM: &str = "timelake.rollup-complete-from";
+    /// Retention has dropped the time partitions that ended by this time (milliseconds since the epoch). Set by the
+    /// commit that drops them; it never moves back.
+    pub const DROPPED_BEFORE: &str = "timelake.dropped-before";
     /// `false` to stop the Timelake reader answering queries on this table from its rollups.
     pub const ROLLUP_ROUTING: &str = "timelake.rollup-routing";
     /// On a rollup: the raw table it summarises.

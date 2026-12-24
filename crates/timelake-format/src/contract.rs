@@ -225,9 +225,8 @@ pub struct Contract {
     pub keep_snapshots_until: Option<i64>,
     /// The table's rollups (table names).
     pub rollups: Vec<String>,
-    /// A retention the table had may have dropped rows of rollup buckets that start before this time (milliseconds since
-    /// the epoch).
-    pub rollup_complete_from: Option<i64>,
+    /// Retention has dropped the time partitions that ended by this time (µs since the epoch).
+    pub dropped_before: Option<i64>,
     /// The Timelake reader may answer queries on this table from its rollups.
     pub rollup_routing: bool,
     /// For a rollup: inline maintenance of its raw table refreshes it once its last refresh is this
@@ -292,7 +291,7 @@ impl Contract {
             format_version: p.get(property::FORMAT_VERSION).map_or(Ok(FormatVersion::UNVERSIONED), str::parse)?,
             keep_snapshots_until: p.optional_number(property::KEEP_SNAPSHOTS_UNTIL)?,
             rollups: p.list(property::ROLLUPS),
-            rollup_complete_from: p.optional_number(property::ROLLUP_COMPLETE_FROM)?,
+            dropped_before: p.optional_number(property::DROPPED_BEFORE)?.map(|ms: i64| ms.saturating_mul(1000)),
             rollup_routing: p.flag(property::ROLLUP_ROUTING, true)?,
             rollup_refresh_interval: p
                 .duration_or_off(property::ROLLUP_REFRESH_INTERVAL, Self::DEFAULT_ROLLUP_REFRESH_INTERVAL)?,
@@ -346,11 +345,10 @@ impl Contract {
         Some(start.unwrap_or(cutoff))
     }
 
-    /// No retention the table has or had dropped a row from this time on (µs since the epoch) by `now_micros`, as far
-    /// as its rollups need to know. `None` if none dropped any.
+    /// From this time on (µs since the epoch), no retention has dropped a row by `now_micros`: neither one the table
+    /// had, as recorded, nor this one, which an earlier release may have applied without a record. `None` if none did.
     pub fn complete_from(&self, now_micros: i64) -> Option<i64> {
-        let recorded = self.rollup_complete_from.map(|ms| ms.saturating_mul(1000));
-        self.kept_from(now_micros).max(recorded)
+        self.kept_from(now_micros).max(self.dropped_before)
     }
 
     /// Snapshots made before this (ms since the epoch) are past the snapshot retention at
@@ -507,9 +505,9 @@ mod tests {
         assert_eq!(days.kept_from(T + 5), Some(T - 86_400_000_000));
         let months = Contract { chunk: Some(Chunk::Month), ..days };
         assert_eq!(months.kept_from(T), Some(T - 31 * 86_400_000_000), "from 1 December");
-        // What an earlier, shorter retention may have dropped doesn't come back, and drops nothing itself.
+        // What an earlier, shorter retention dropped doesn't come back, and drops nothing itself.
         let day = 86_400_000_000;
-        let shorter = Contract { rollup_complete_from: Some((T - 5 * day) / 1000), ..months.clone() };
+        let shorter = Contract { dropped_before: Some(T - 5 * day), ..months.clone() };
         assert_eq!((shorter.complete_from(T), shorter.kept_from(T)), (Some(T - 5 * day), Some(T - 31 * day)));
         let removed = Contract { retention: None, ..shorter };
         assert_eq!((removed.complete_from(T), removed.kept_from(T)), (Some(T - 5 * day), None));

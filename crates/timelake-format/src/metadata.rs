@@ -7,7 +7,7 @@
 use std::collections::{HashMap, HashSet};
 
 pub use lakekit_iceberg::metadata::{Metadata, NewSnapshot};
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::error::{WriteError, WriteResult};
 use crate::iceberg::PartitionField;
@@ -35,6 +35,8 @@ pub trait TimelakeMetadata {
     fn snapshot_list(&self) -> Vec<SnapshotRef>;
     /// The snapshots a branch or tag points at (`main` among them).
     fn referenced_snapshots(&self) -> HashSet<i64>;
+    /// This metadata with table property `key` set to `value`.
+    fn with_property(&self, key: &str, value: &str) -> WriteResult<Metadata>;
 }
 
 impl TimelakeMetadata for Metadata {
@@ -114,6 +116,15 @@ impl TimelakeMetadata for Metadata {
     fn referenced_snapshots(&self) -> HashSet<i64> {
         let Some(Value::Object(refs)) = self.as_json().get("refs") else { return HashSet::new() };
         refs.values().filter_map(|r| r.get("snapshot-id")?.as_i64()).collect()
+    }
+
+    fn with_property(&self, key: &str, value: &str) -> WriteResult<Metadata> {
+        let mut json = self.as_json().clone();
+        let object = json.as_object_mut().ok_or_else(|| corrupt("not an object"))?;
+        let properties = object.entry("properties").or_insert_with(|| Value::Object(Map::new()));
+        let properties = properties.as_object_mut().ok_or_else(|| corrupt("properties"))?;
+        properties.insert(key.into(), value.into());
+        Ok(Metadata::from_json(json)?)
     }
 }
 

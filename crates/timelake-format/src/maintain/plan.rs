@@ -3,7 +3,7 @@
 //! metadata files go, and what an expiry must not lose. The engine (`timelake::maintain`) and the
 //! shared writer ([`super::maintain`]) read files and commit around these.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::hash::BuildHasher;
 use std::time::Duration;
@@ -362,13 +362,16 @@ fn limit(files: &[PlanFile<'_>], groups: Vec<MergeGroup>, max_bytes: Option<u64>
     CompactionPlan { groups: out, more_to_compact: split || stopped }
 }
 
-/// What retention drops.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// What retention drops: nothing, by default.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RetentionPlan {
     /// The start of the oldest partition kept (µs since the epoch): a series whose newest row is older has no rows
     /// left, and leaves the last-value index.
     pub kept_from: i64,
-    /// Indexes of the files to drop: those of time partitions that end by then.
+    /// The end of the newest partition dropped (µs since the epoch), for [`Change::Delete`](crate::commit::Change);
+    /// `None` if there is nothing to drop.
+    pub dropped_before: Option<i64>,
+    /// Indexes of the files to drop: those of time partitions that end by `kept_from`.
     pub files: Vec<usize>,
     /// How many partitions they make.
     pub partitions: usize,
@@ -382,15 +385,14 @@ pub fn retention_plan(
     partitions: impl IntoIterator<Item = Option<i32>>,
 ) -> Option<RetentionPlan> {
     let (Some(kept_from), Some(chunk)) = (contract.kept_from(now_micros), contract.chunk) else { return None };
-    let expired = |p: i32| chunk.end_micros(p).is_ok_and(|end| end <= kept_from);
-    let (mut files, mut dropped) = (vec![], HashSet::new());
+    let (mut files, mut dropped) = (vec![], BTreeSet::new());
     for (i, p) in partitions.into_iter().enumerate() {
-        if let Some(p) = p.filter(|&p| expired(p)) {
+        if let Some(end) = p.and_then(|p| chunk.end_micros(p).ok()).filter(|&end| end <= kept_from) {
             files.push(i);
-            dropped.insert(p);
+            dropped.insert(end);
         }
     }
-    Some(RetentionPlan { kept_from, files, partitions: dropped.len() })
+    Some(RetentionPlan { kept_from, dropped_before: dropped.last().copied(), files, partitions: dropped.len() })
 }
 
 /// A snapshot, as expiry sees it.
@@ -614,8 +616,11 @@ mod tests {
         let c = contract(&[(property::RETENTION, "2d")]);
         // The cutoff is within day 8, which stays, with the series last seen in it.
         let now = 10 * DAY + DAY / 2;
-        let plan = retention_plan(&c, now, [Some(7), Some(8), Some(7), Some(5), None]).unwrap();
+        let plan = retention_plan(&c, now, [Some(6), Some(8), Some(6), Some(5), None]).unwrap();
         assert_eq!((plan.kept_from, plan.files, plan.partitions), (8 * DAY, vec![0, 2, 3], 2));
+        // Nothing was in day 7, so a row for it that arrives later finds a bucket that lost none.
+        assert_eq!(plan.dropped_before, Some(7 * DAY));
+        assert_eq!(retention_plan(&c, now, [Some(8)]).unwrap().dropped_before, None);
         assert_eq!(retention_plan(&contract(&[]), now, [Some(1)]), None);
     }
 

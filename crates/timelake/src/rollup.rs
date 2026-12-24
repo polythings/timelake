@@ -31,9 +31,6 @@ const ROWS_PER_COMMIT: usize = 1 << 20;
 /// A refresh recomputes at least this much time per query (a window of whole buckets).
 const MIN_WINDOW_MICROS: i64 = crate::query::time::DAY_MICROS;
 
-/// Half-open ranges of time, in microseconds since the epoch.
-pub(crate) type Ranges = Vec<Range<i64>>;
-
 pub(crate) use timelake_format::rollup::{Aggregate, RollupFunction};
 
 /// What a rollup computes.
@@ -142,17 +139,6 @@ pub(crate) fn in_history(raw: &Table, rollup: &Table) -> bool {
     true
 }
 
-/// The start of the bucket holding `t`.
-pub(crate) fn floor(t: i64, width: i64) -> i64 {
-    t.div_euclid(width).saturating_mul(width)
-}
-
-/// The start of the first bucket at or after `t`.
-pub(crate) fn ceil(t: i64, width: i64) -> i64 {
-    let f = floor(t, width);
-    if f == t { f } else { f.saturating_add(width) }
-}
-
 /// The buckets holding rows of the raw table's data files committed after sequence number
 /// `after` (all files for `None`), as merged bucket-aligned ranges. `None` if such a file has no
 /// time bounds, so any bucket may have changed.
@@ -164,19 +150,6 @@ pub(crate) fn changed(raw: &Table, files: &[LiveEntry], after: Option<i64>, widt
         ranges.push(floor(lo, width)..floor(hi, width).saturating_add(width));
     }
     Some(merge(ranges))
-}
-
-/// Sorts ranges and merges those that overlap or touch.
-pub(crate) fn merge(mut ranges: Ranges) -> Ranges {
-    ranges.sort_unstable_by_key(|r| (r.start, r.end));
-    let mut out: Ranges = vec![];
-    for r in ranges {
-        match out.last_mut() {
-            Some(last) if r.start <= last.end => last.end = last.end.max(r.end),
-            _ => out.push(r),
-        }
-    }
-    out
 }
 
 /// `ranges` cut into windows of whole buckets, at least a day long where the range is.
@@ -202,23 +175,6 @@ fn each(ranges: Ranges) -> Vec<Option<Range<i64>>> {
 /// The parts of `ranges` from `start` on.
 fn starting_at(ranges: Ranges, start: i64) -> Ranges {
     ranges.into_iter().map(|r| r.start.max(start)..r.end).filter(|r| r.start < r.end).collect()
-}
-
-/// What to record on `table`, a rollup or a table with rollups, when its contract becomes `new`: where buckets are
-/// complete, if a longer retention would make those look complete that the present one may have dropped rows of.
-pub(crate) fn dropped_so_far(table: &Table, new: &Contract) -> Option<(String, String)> {
-    let now = chrono::Utc::now().timestamp_micros();
-    let dropped = table.contract().complete_from(now)?;
-    let forgotten = new.complete_from(now).is_none_or(|from| from < dropped);
-    let concerned = !new.rollups.is_empty() || Definition::of(table).is_ok();
-    let millis = ceil(dropped, 1000).div_euclid(1000);
-    (forgotten && concerned).then(|| (property::ROLLUP_COMPLETE_FROM.into(), millis.to_string()))
-}
-
-/// The start of the first bucket that `raw` still has every row of; `None` when no retention dropped any.
-fn complete_from(raw: &Table, width: i64) -> Option<i64> {
-    let from = raw.contract().complete_from(chrono::Utc::now().timestamp_micros())?;
-    Some(ceil(from, width))
 }
 
 /// Errors if a rollup's raw table drops rows before the rollup can have them: the first rows of a bucket before its

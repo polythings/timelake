@@ -41,10 +41,6 @@ use crate::lake::Lake;
 use crate::rollup::{Definition, Ranges, Reflects, RollupFunction, ceil, changed, floor, in_history, layout};
 use crate::table::{LiveEntry, Table};
 
-/// Stands for no bound: beyond any time a table holds (about ±73,000 years), with room to add a
-/// bucket width without overflow.
-const FAR: i64 = i64::MAX / 2;
-
 /// The rollups that may answer queries on one version of a raw table.
 #[derive(Debug)]
 pub(super) struct Routes {
@@ -158,23 +154,6 @@ fn rows(files: &[LiveEntry]) -> u64 {
 fn routable(table: &Table, options: &ConfigOptions) -> bool {
     let contract = table.contract();
     ROLLUP_ROUTING.of(options, contract) && (!contract.dedup || READ_DEDUP.of(options, contract))
-}
-
-/// `[from, to)` minus the (sorted, merged) `ranges`.
-fn complement(ranges: &[Range<i64>], from: i64, to: i64) -> Ranges {
-    let mut out = vec![];
-    let mut start = from;
-    for r in ranges {
-        if r.start > start {
-            out.push(start..r.start.min(to));
-        }
-        start = start.max(r.end);
-    }
-    if start < to {
-        out.push(start..to);
-    }
-    out.retain(|r| !r.is_empty());
-    out
 }
 
 /// The optimizer rule.

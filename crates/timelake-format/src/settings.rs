@@ -605,14 +605,14 @@ pub static SETTINGS: &[Setting] = &[
         description: "On a raw table: its rollups, comma-separated. `CREATE` and `DROP MATERIALIZED ROLLUP` keep it.",
     },
     Setting {
-        name: "rollup-complete-from",
+        name: "dropped-before",
         kind: Kind::EpochMillis,
         default: DefaultValue::Unset("none"),
         levels: &[],
         since: "0.8.0",
-        description: "On a rollup and on a table with rollups: buckets that start before this time are not computed \
-                      again and don't answer queries on the raw table. Set when the retention is lengthened or \
-                      removed, since the old one may have dropped rows of them.",
+        description: "Retention has dropped the partitions that ended by this time. Set by the commit that drops \
+                      them, and never moved back. Rollup buckets that start before it are not computed again, and \
+                      don't answer queries on the raw table.",
     },
     Setting {
         name: "rollup-source",
@@ -721,7 +721,7 @@ mod tests {
             property::KEEP_SNAPSHOTS_UNTIL,
             property::FORMAT_VERSION,
             property::ROLLUPS,
-            property::ROLLUP_COMPLETE_FROM,
+            property::DROPPED_BEFORE,
             property::ROLLUP_ROUTING,
             property::ROLLUP_SOURCE,
             property::ROLLUP_BUCKET,
