@@ -564,14 +564,13 @@ async fn a_rollback_of_the_raw_table_leaves_rollups_their_history() {
 async fn a_rollback_takes_old_readings_out_of_rollups() {
     let dir = lake_with_rollups("day", &["1h"]).await;
     let dir = dir.path();
-    append(dir, today() - 2 * DAY, 60, 1.0).await;
+    let good = append(dir, today() - 2 * DAY, 60, 1.0).await;
     refresh(dir, "1h").await;
-    without_record(dir);
-    let good = raw(dir).await;
     let want = stored(dir, "1h").await;
     append(dir, today() - 50 * DAY, 60, 100.0).await;
     refresh(dir, "1h").await;
     assert_ne!(stored(dir, "1h").await, want);
+    without_record(dir);
     raw(dir).await.rollback(good.metadata().current_snapshot_id().unwrap()).await.unwrap();
     refresh(dir, "1h").await;
     assert_eq!(stored(dir, "1h").await, want);
