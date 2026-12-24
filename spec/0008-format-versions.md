@@ -40,8 +40,8 @@ ordinary commits that `timelake rollback` can undo.
 - **Beside the last release:** an upgrade doesn't reach every process at once, so two versions use the same tables for a
   while. `timebench compat` ([spec 44](0044-timebench.md)) lets this version and the last release append to, maintain, and
   read the same tables in turns, for 16 kinds of tables and each form of the head, and compares every answer with the
-  rows. A part of it runs in CI, all of it before a release. A format version says what is meant to work; this checks
-  what does.
+  rows (those of rollups with the same query of the table itself, by this version). A part of it runs in CI, all of it
+  before a release. A format version says what is meant to work; this checks what does.
 - **Releases** follow the same semantic-versioning rules; how they are cut and published is in
   [releases](releases.md).
 
