@@ -44,6 +44,7 @@ use super::scan_files::ScanFiles;
 use super::series_order::Order;
 use super::settings::{FILTER_PUSHDOWN, IN_LIST_PRUNING, READ_DEDUP, READ_DEDUP_STRATEGY};
 use super::stats::{FileStats, file_statistics};
+use crate::storage::Storage;
 use crate::summary;
 use crate::table::{LiveEntry, Table};
 
@@ -469,9 +470,7 @@ impl<'a> Scan<'a> {
         let mut groups: Vec<Vec<PartitionedFile>> = vec![vec![]; n];
         let mut before = 0u64;
         for (i, f) in files.iter().enumerate() {
-            let path = storage.path(f.data_file.file_path())?;
-            let pf =
-                PartitionedFile::new(path.to_string(), size(f)).with_statistics(Arc::new(file_statistics(&schema, f)));
+            let pf = scanned(storage, f)?.with_statistics(Arc::new(file_statistics(&schema, f)));
             let group = match spread {
                 Spread::InTime => usize::try_from(before / per_group).unwrap_or(usize::MAX).min(n - 1),
                 Spread::BySize => i % n,
@@ -606,6 +605,14 @@ impl<'a> Scan<'a> {
     }
 }
 
+/// `file` for a scan, under its path in the store. (`PartitionedFile::new` takes the path as text and encodes it, a second
+/// time then: a space would become `%2520`.)
+fn scanned(storage: &Storage, file: &LiveEntry) -> DfResult<PartitionedFile> {
+    let mut scanned = PartitionedFile::new("", file.data_file.file_size_in_bytes());
+    scanned.object_meta.location = storage.path(file.data_file.file_path())?;
+    Ok(scanned)
+}
+
 /// The `files` that `keep` says to keep.
 fn kept(files: &[LiveEntry], keep: &[bool]) -> Vec<LiveEntry> {
     files.iter().zip(keep).filter(|(_, k)| **k).map(|(f, _)| f.clone()).collect()
@@ -725,9 +732,7 @@ impl Ranked {
         for (rank, f) in files.iter().enumerate() {
             rows += f.data_file.record_count();
             let rank = u32::try_from(rank).map_err(|e| DataFusionError::External(Box::new(e)))?;
-            let path = storage.path(f.data_file.file_path())?;
-            let pf = PartitionedFile::new(path.to_string(), f.data_file.file_size_in_bytes())
-                .with_partition_values(vec![ScalarValue::UInt32(Some(rank))]);
+            let pf = scanned(storage, f)?.with_partition_values(vec![ScalarValue::UInt32(Some(rank))]);
             groups.push(FileGroup::new(vec![pf]));
         }
         Ok(Self { groups, rows, sorted })
