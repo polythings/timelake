@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use timelake::arrow::array::RecordBatch;
 use timelake::arrow::datatypes::SchemaRef;
+use timelake::arrow::error::ArrowError;
 use timelake::datafusion::catalog::{
     CatalogProvider, CatalogProviderList, MemoryCatalogProvider, MemoryCatalogProviderList, MemorySchemaProvider,
 };
@@ -30,10 +31,11 @@ const LAKE: &str = "timelake";
 /// Why the processors gave no result.
 #[derive(Debug)]
 pub(crate) enum Failure {
-    /// A value of the rows, such as a cast that isn't possible.
+    /// A value of the rows, such as a cast that isn't possible, or a query that can't run on their
+    /// columns.
     Rows(String),
     /// Reading a lake table, so not the rows' fault: try again.
-    Table(DataFusionError),
+    Table(Box<DataFusionError>),
 }
 
 /// The pipeline's processors.
@@ -67,17 +69,23 @@ impl Transform {
 
     /// The schema `input` rows have after every processor, and whether the processors make rows of
     /// each record by itself. Or which one can't run on them.
-    pub(crate) async fn output(&self, input: SchemaRef) -> Result<(SchemaRef, bool), String> {
+    pub(crate) async fn output(&self, input: SchemaRef) -> Result<(SchemaRef, bool), Failure> {
         let (mut schema, mut by_record) = (input, true);
         for (i, query) in self.queries.iter().enumerate() {
             let none = vec![RecordBatch::new_empty(schema)];
-            let frame = self.plan(none, query).await.map_err(|e| failed(i, &e))?;
-            by_record &= keeps_records_apart(frame.logical_plan()).map_err(|e| failed(i, &e))?;
+            // Planning reads the metadata of lake tables.
+            let frame = match self.plan(none, query).await {
+                Ok(frame) => frame,
+                Err(e) if is_storage_error(&e) => return Err(Failure::Table(Box::new(e))),
+                Err(e) => return Err(Failure::Rows(failed(i, &e))),
+            };
+            by_record &= keeps_records_apart(frame.logical_plan()).map_err(|e| Failure::Rows(failed(i, &e)))?;
             schema = Arc::new(frame.schema().as_arrow().clone());
             let mut names = HashSet::new();
             // `a.value, b.value` of a join: only one of them could be stored.
             if let Some(twice) = schema.fields().iter().find(|f| !names.insert(f.name().as_str())) {
-                return Err(format!("processor {}: column {:?} is given twice", i + 1, twice.name()));
+                let why = format!("processor {}: column {:?} is given twice", i + 1, twice.name());
+                return Err(Failure::Rows(why));
             }
         }
         Ok((schema, by_record))
@@ -89,7 +97,7 @@ impl Transform {
             rows = match self.run(rows, query).await {
                 Ok(rows) => rows,
                 Err(e) if is_data_error(&e) => return Err(Failure::Rows(failed(i, &e))),
-                Err(e) => return Err(Failure::Table(e)),
+                Err(e) => return Err(Failure::Table(Box::new(e))),
             };
         }
         Ok(rows)
@@ -130,7 +138,26 @@ fn failed(processor: usize, e: &DataFusionError) -> String {
 /// Whether the values of the rows made a query fail (a cast, a division by zero), rather than
 /// reading a table it joins.
 fn is_data_error(e: &DataFusionError) -> bool {
-    matches!(e.find_root(), DataFusionError::ArrowError(..) | DataFusionError::Execution(_))
+    match e.find_root() {
+        DataFusionError::Execution(_) => true,
+        DataFusionError::ArrowError(e, _) => matches!(
+            **e,
+            ArrowError::CastError(_)
+                | ArrowError::ParseError(_)
+                | ArrowError::ComputeError(_)
+                | ArrowError::DivideByZero
+                | ArrowError::ArithmeticOverflow(_)
+                | ArrowError::InvalidArgumentError(_)
+                | ArrowError::OffsetOverflowError(_)
+        ),
+        _ => false,
+    }
+}
+
+/// Whether reading the lake failed, which may work the next time.
+fn is_storage_error(e: &DataFusionError) -> bool {
+    use DataFusionError as E;
+    matches!(e.find_root(), E::ObjectStore(_) | E::IoError(_) | E::External(_) | E::ParquetError(_))
 }
 
 /// Whether a query makes rows of each record by itself, so that half a batch gives that half of the

@@ -24,8 +24,9 @@
 //!   committed to the table and its rejected records to the dead-letter table.
 //! - **A batch that isn't acknowledged may or may not be in the table.** A crash, or
 //!   [`WaitError`], leaves that open. Send it again.
-//! - **Sending a batch again with the same id writes nothing** if its commit is in the table's
-//!   history, also after a restart. The history ends when snapshots expire: by default after
+//! - **Sending a batch again to the same input with the same id writes nothing** if its commit is in
+//!   the table's history, also after a restart. An id belongs to one input of one pipeline, so
+//!   renaming either forgets its ids. The history ends when snapshots expire: by default after
 //!   1 hour (`snapshot-retention`) or 100 later commits to the table by any writer
 //!   (`max-snapshots`), whichever comes first. A batch sent again after that is written again. On a
 //!   table with `dedup` on, the copies have the same `(series key, time)` and read as one row, the
@@ -33,6 +34,11 @@
 //!   [`commit_per_batch_id`](config::BufferConfig::commit_per_batch_id) is off.
 //! - **A batch is visible as a whole or not at all.** Batches of one flush may be in different
 //!   commits.
+//!
+//! The pipeline stops by itself if the table is dropped or replaced
+//! ([`when_replaced`](config::TableConfig::when_replaced) can make it go on), or if rows it holds
+//! don't fit the schema another program gave the table. [`Stats::failing`] then says why, and the
+//! batches that weren't acknowledged have to be sent again to a pipeline that is opened anew.
 
 #![warn(missing_docs)]
 
@@ -44,10 +50,12 @@ mod destination;
 mod error;
 mod gauge;
 mod halves;
+mod memory;
 mod payload;
 mod pipeline;
 mod prepare;
 mod receipt;
+mod slices;
 mod stats;
 mod target;
 mod transform;

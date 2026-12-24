@@ -122,7 +122,7 @@ Milestones are done, in progress, planned, or exploring (an idea being looked in
 
 | # | Spec | Status | Versions | Updated |
 |---:|---|---|---|---|
-| 36 | [Ingestion and rules](0036-ingest-and-rules.md) | In progress | unreleased | 2026-12-23 |
+| 36 | [Ingestion and rules](0036-ingest-and-rules.md) | In progress | unreleased | 2026-12-24 |
 | 37 | [Data to events](0037-data-to-events.md) | Planned | – | 2026-10-13 |
 | 38 | [Static read models](0038-read-models.md) | Planned | – | 2026-10-13 |
 | 39 | [Computed metrics](0039-computed-metrics.md) | Planned | – | 2026-11-30 |
