@@ -337,7 +337,8 @@ pub(crate) async fn compaction_plan(table: &Table, opts: &MaintainOptions) -> Re
     let time_id = table.time_field_id();
     let planned: Vec<PlanFile<'_>> = files.iter().map(|e| plan_file(e, time_id)).collect();
     let sort_order_id = i32::try_from(table.metadata().default_sort_order_id()).ok();
-    let CompactionPlan { groups, more_to_compact } = plan(table.contract(), sort_order_id, &planned, opts);
+    let now = chrono::Utc::now().timestamp_micros();
+    let CompactionPlan { groups, more_to_compact } = plan(table.contract(), sort_order_id, &planned, opts, now);
     let groups = groups.into_iter().map(|g| (g.partition, g.files.iter().map(|&i| files[i].clone()).collect()));
     Ok(Compaction { groups: groups.collect(), more_to_compact })
 }

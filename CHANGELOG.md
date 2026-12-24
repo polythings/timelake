@@ -122,12 +122,15 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - One rollup that couldn't be refreshed kept a table's other rollups from being refreshed, and lost the report of what
   the run did. Maintenance now goes on, and reports both (`Error::RollupNotRefreshed`, `timelake.RollupError` in Python
   with the `report`). `timelake maintain` goes on with the other tables, and `timelake upgrade` no longer refreshes
-  rollups. A listed name that is no rollup of the table any more is left alone.
+  rollups. A listed name that is no rollup of the table any more is left alone. `DROP MATERIALIZED ROLLUP` now also
+  drops a rollup from a newer release that this one can't refresh.
 - After a rollback of a raw table, queries could count the rows it took out, from a rollup that wasn't refreshed before
   the snapshots in between expired, by default an hour later (#NNN). Rollbacks and expiry now record what was rolled
   back (`timelake.rolled-back`), so such a rollup isn't used until its next refresh, which computes it again.
 - Settings changed by a process with an older version of the table were checked against that version, and maintenance
   went by its retention. Both now go by the newest version.
+- Queries failed with "not found" if the warehouse's path had a space, a letter such as `ü`, or a character such as `~`,
+  `%`, `#`, or `[` in it, as iCloud's folder `com~apple~CloudDocs` has (#322). Writing, `latest()`, and compaction worked.
 - After another program changed the schema of a time-series table, every append to it failed with "input 0 has a
   different schema". Queries for the latest row of each series failed too if a column was added, dropped, or given a
   wider type. The last-value index still had the old columns; it is now read with the columns the table has, found by
@@ -202,6 +205,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   ranges don't overlap (#284).
 - Timelake's writers counted no NaN in tables with a struct, list, or map column, among them the rollups that keep
   aggregate states. They now do. In files written before, no float column skips anything until they are compacted (#284).
+- `GROUP BY`, `DISTINCT`, and window functions returned a group twice if a table's series key has a float column that holds
+  both `0.0` and `-0.0` (#302). SQL takes the two for equal, but the files are in the order of their bits, so a group's rows
+  weren't next to each other as the plan assumed. Such a query on a float key now sorts or hashes its rows, which takes
+  longer.
 - A query failed on a data file of another engine that has Parquet offset indexes for only some columns, once its footer
   came from the head or from the lake's cache. The indexes the reader drops are left out of the copy.
 - A lake at an Azure URL that names the container before the account
@@ -404,6 +411,7 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 - A retention of a raw table that is too short for one of its rollups is refused, when the rollup is created and when
   the retention or the rollup's refresh interval changes: rows would be dropped before the rollup has them.
+- Compaction no longer rewrites partitions past the retention.
 - `REFRESH MATERIALIZED ROLLUP` returns `rows_skipped`, and maintenance reports `rollup_rows_skipped`: rows a rollup will
   never have, because retention dropped them, or the rest of their bucket, first.
 - The Python wheels no longer contain symbol names, so the installed package is about 55 MB smaller (Linux on arm64: 188 →

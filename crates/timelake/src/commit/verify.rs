@@ -1224,7 +1224,7 @@ mod tests {
     async fn versions_of_a_dropped_table_beside_those_of_the_new_one() {
         for (below, above) in [(false, true), (true, false), (true, true)] {
             for pointers in [false, true] {
-                beside(below, above, pointers).await;
+                Box::pin(beside(below, above, pointers)).await;
             }
         }
     }

@@ -51,12 +51,18 @@ pub(crate) struct Definition {
 }
 
 impl Definition {
+    /// The raw table of `rollup`.
+    fn source(rollup: &Table) -> Result<TableName> {
+        let source = rollup.metadata().properties().get(property::ROLLUP_SOURCE);
+        Ok(source.ok_or_else(|| Error::invalid(format!("{} is not a rollup", rollup.name())))?.parse()?)
+    }
+
     /// The definition of `rollup`, from its properties.
     pub(crate) fn of(rollup: &Table) -> Result<Self> {
+        let source = Self::source(rollup)?;
         let props = rollup.metadata().properties();
         let get =
             |key: &str| props.get(key).ok_or_else(|| Error::invalid(format!("{} is not a rollup", rollup.name())));
-        let source: TableName = get(property::ROLLUP_SOURCE)?.parse()?;
         let width = duration_micros(parse_duration(get(property::ROLLUP_BUCKET)?)?);
         let aggregates = timelake_format::rollup::parse_aggregates(get(property::ROLLUP_AGGREGATES)?)?;
         let contract = rollup.contract();
@@ -523,9 +529,9 @@ async fn refresh_now(lake: &Lake, name: &TableName, raw: Option<&Table>, mode: R
     Ok(done)
 }
 
-/// Up to where retention has dropped partitions of `raw`, as recorded. If a changed bucket is older than the retention,
-/// it also looks for what an earlier release dropped without a record ([`dropped_unrecorded`]), and records it before
-/// the rollup leaves any bucket out, so that routing leaves the same ones out.
+/// Up to where retention has dropped partitions of `raw`, as recorded. Without a record, and if a changed bucket is
+/// older than the retention, it looks for what an earlier release dropped ([`dropped_unrecorded`]), and records it
+/// before the rollup leaves any bucket out, so that routing leaves the same ones out.
 async fn dropped_before(
     raw: &Table,
     files: &[LiveEntry],
@@ -535,16 +541,16 @@ async fn dropped_before(
     width: i64,
 ) -> Result<Option<i64>> {
     let recorded = raw.contract().dropped_before;
-    let Some(kept_from) = raw.contract().kept_from(chrono::Utc::now().timestamp_micros()) else { return Ok(recorded) };
+    let kept_from = raw.contract().kept_from(chrono::Utc::now().timestamp_micros());
+    // The first drop with a record covers what was dropped before it. To look any further would take a partition for
+    // dropped whose files were all merged with late readings.
+    let (None, Some(kept_from)) = (recorded, kept_from) else { return Ok(recorded) };
     let oldest = changed.map_or(Some(i64::MIN), |ranges| ranges.first().map(|r| r.start));
-    if oldest.is_none_or(|oldest| oldest >= kept_from) || recorded >= Some(kept_from) {
-        return Ok(recorded);
+    if oldest.is_none_or(|oldest| oldest >= kept_from) {
+        return Ok(None);
     }
     let known: Vec<LiveEntry> = files.iter().filter(|f| f.sequence_number <= after).cloned().collect();
-    let from = recorded.unwrap_or(-FAR);
-    let Some(end) = dropped_unrecorded(raw, &known, rollup, width, from..kept_from).await? else {
-        return Ok(recorded);
-    };
+    let Some(end) = dropped_unrecorded(raw, &known, rollup, width, -FAR..kept_from).await? else { return Ok(None) };
     let millis = end.div_euclid(1000).to_string();
     update_properties(raw, |raw| {
         let new = raw.contract().dropped_before.is_none_or(|before| before < end);
@@ -647,11 +653,11 @@ pub(crate) async fn create(
     Ok(rows)
 }
 
-/// Drops rollup `name`: takes it out of its raw table's rollups, then deletes it.
+/// Drops rollup `name`: takes it out of its raw table's rollups, then deletes it. Also one that this release can't
+/// refresh, since its definition is of a newer one.
 pub(crate) async fn drop(lake: &Lake, name: &TableName) -> Result<()> {
-    let rollup = lake.load(name).await?;
-    let def = Definition::of(&rollup)?;
-    match lake.load(&def.source).await {
+    let source = Definition::source(&lake.load(name).await?)?;
+    match lake.load(&source).await {
         Ok(raw) if raw.contract().rollups.contains(&name.to_string()) => {
             let name = name.to_string();
             update_properties(&raw, |raw| {
@@ -897,6 +903,32 @@ mod tests {
             assert_eq!(stored(&store, name).await, want, "{name}");
         }
         check_answers(&store, "after the second run").await;
+    }
+
+    /// Late readings that compaction merges with the rows that a rollup has, before a refresh sees them, still get there,
+    /// also when their partition has passed the retention meanwhile.
+    #[tokio::test]
+    async fn late_rows_merged_before_a_refresh_are_not_lost() {
+        let store = before_retention(&WIDTHS[..2], "10d", &[12, 9, 0], &[0]).await;
+        let report = maintain(&store).await.unwrap();
+        assert_eq!((report.partitions_dropped, report.rollup_rows_skipped), (1, 0));
+        let t = reopen(&store).table("iot.r").await.unwrap();
+        let (t, _) = t.append(&[days(&[9], 7, &[1, 3])], no_maintenance()).await.unwrap();
+        let o = MaintainOptions { rollups: RollupRefresh::Never, ..MaintainOptions::default() };
+        let (t, report) = t.maintain(o).await.unwrap();
+        assert_eq!((report.files_rewritten, report.files_written), (2, 1));
+        t.set_properties(&[("retention", Some("8d"))]).await.unwrap();
+        crate::flush().await;
+        let mut want = vec![];
+        for (name, _) in &WIDTHS[..2] {
+            want.push(complete(&store, name).await);
+        }
+        let report = maintain(&store).await.unwrap();
+        assert_eq!((report.partitions_dropped, report.rollup_rows_skipped), (1, 0));
+        for ((name, _), want) in WIDTHS.iter().zip(want) {
+            assert_eq!(stored(&store, name).await, want, "{name}");
+        }
+        check_answers(&store, "after the refresh").await;
     }
 
     /// A retention that another process shortens while a rollup is created, which it can't know of, is checked before the

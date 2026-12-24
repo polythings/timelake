@@ -9,7 +9,7 @@ pub mod common;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-use common::{T0, batch, opts, scalar_i64, schema};
+use common::{T0, assert_usable, batch, opts, scalar_i64, schema};
 use timelake::{AppendOptions, Error, Lake, Session};
 
 /// Writers that commit at once, and each one's appends.
@@ -95,4 +95,10 @@ async fn a_second_conditional_write_is_refused() {
     assert!(lake.storage().write_if_absent(&uri, "one".into()).await.unwrap());
     assert!(!lake.storage().write_if_absent(&uri, "two".into()).await.unwrap());
     assert_eq!(lake.storage().read(&uri).await.unwrap(), "one");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs an S3-compatible server"]
+async fn a_warehouse_can_have_any_prefix() {
+    assert_usable(&open(&prefix("a b~c/ü"))).await;
 }
