@@ -486,22 +486,29 @@ async fn shared_maintenance_compacts_and_expires() {
 }
 
 /// The shared writer's maintenance leaves files to another process that replaced them first, and goes on with what is
-/// left. If nothing is, it returns the version it was given (#337).
+/// left. If nothing is, it returns the version it was given (#337). The files can be gone from the store by then, with the
+/// list of them, which the writer hasn't read (`unread`).
 #[tokio::test(flavor = "multi_thread")]
 async fn shared_maintenance_leaves_files_to_the_one_that_came_first() {
     use timelake_format::maintain::{MaintainOptions as SharedMaintain, maintain};
 
-    for more in [0, 2] {
+    for (more, unread) in [(0, false), (2, false), (0, true), (2, true)] {
         let (dir, lake) = temp_lake();
-        let t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+        let options = if unread { expiring(1, "off") } else { opts() };
+        let t = lake.create_table("iot.r", &schema(), options).await.unwrap();
         let host = EngineHost::new(&lake);
         let mut state = TableState::load(&&host, t.location()).await.unwrap();
         for i in 0..4 {
             let row = batch(T0 + i, 1, 1, 1, |_, _| 1.0);
             state = append(&&host, state, &[row], &shared_no_maintenance()).await.unwrap().0;
         }
-        let mut newest = reopen(&dir).table("iot.r").await.unwrap();
-        newest = newest.maintain(MaintainOptions::default()).await.unwrap().0;
+        let host = EngineHost::new(&lake);
+        if unread {
+            state = TableState::load_version(&&host, t.location(), state.version).await.unwrap();
+        }
+        let other = reopen(&dir).table("iot.r").await.unwrap();
+        let (mut newest, report) = other.maintain(MaintainOptions::default()).await.unwrap();
+        assert_eq!(report.objects_deleted > 0, unread, "{report:?}");
         for i in 0..more {
             let row = batch(T0 + 10 + i, 1, 1, 1, |_, _| 1.0);
             newest = newest.append(&[row], no_maintenance()).await.unwrap().0;
@@ -2370,6 +2377,48 @@ async fn the_shared_retention_counts_what_rollups_lack() {
         assert_eq!(dropped, Some(T0.div_euclid(DAY) * DAY + DAY));
     }
     assert_eq!(scalar_i64(&Session::new(reopen(&dir)), "SELECT count(*) FROM iot.r").await, 0);
+}
+
+/// What the shared writer read for plans that it lost counts for the limit of a run, so a process that loses every time
+/// ends there and leaves the rest to the next run.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_limit_of_a_shared_run_is_for_all_its_plans() {
+    use timelake_format::maintain::{MaintainOptions as SharedMaintain, maintain};
+
+    // The first plan has 2 files, and each later one 3: what the other process made of the last ones, and its new ones.
+    for (files, lost, read) in [(2, 1, 2), (4, 1, 2), (6, 2, 5), (100, 2, 8)] {
+        let (dir, lake) = temp_lake();
+        let mut t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+        for i in 0..2 {
+            t = t.append(&[batch(T0 + i, 1, 1, 1, |_, _| 1.0)], no_maintenance()).await.unwrap().0;
+        }
+        timelake::flush().await;
+        let size = t.files().await.unwrap()[0].data_file.file_size_in_bytes();
+        let host = EngineHost::new(&lake);
+        for plan in 1..=lost {
+            let other = reopen(&dir);
+            host.faults.before_publish.lock().unwrap().push_back(Box::pin(async move {
+                let mut t = other.table("iot.r").await.unwrap();
+                t = t.maintain(MaintainOptions::default()).await.unwrap().0;
+                for i in 0..2 {
+                    let row = batch(T0 + 10 * plan + i, 1, 1, 1, |_, _| 1.0);
+                    t = t.append(&[row], no_maintenance()).await.unwrap().0;
+                }
+                timelake::flush().await;
+            }));
+        }
+        let state = TableState::load(&&host, t.location()).await.unwrap();
+        let max_bytes = Some(files * size + size / 2);
+        let options = SharedMaintain { expire: false, max_bytes, ..SharedMaintain::default() };
+        let (after, report) = maintain(&&host, state, &options).await.unwrap();
+        let case = format!("at most {files} files, lost {lost}: {report:?}");
+        assert_eq!(report.bytes_rewritten.div_ceil(size + size / 8), read, "{case}");
+        if files == 100 {
+            assert_eq!((report.files_rewritten, report.more_to_compact), (3, false), "{case}");
+        } else {
+            assert_eq!((after.version, report.is_noop(), report.more_to_compact), (t.version(), true, true), "{case}");
+        }
+    }
 }
 
 /// Expiry of either writer records what the snapshots show of a rollback by another program.

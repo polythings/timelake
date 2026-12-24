@@ -698,7 +698,8 @@ mod tests {
                 let merged = theirs.contains(&file);
                 only_there += usize::from(!merged);
                 let there = lake.storage().exists(&file).await.unwrap();
-                assert!(there || (merged && retention == "off"), "{snapshots_left} left, {retention}: {file}");
+                let may_go = merged && (snapshots_left, retention) == ("1", "off");
+                assert!(there || may_go, "{snapshots_left} left, {retention}: {file}");
             }
             assert_eq!((files.len(), only_there), (10, 1));
         }

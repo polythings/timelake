@@ -83,11 +83,18 @@ pub async fn maintain<H: Host>(
 
 /// Drops whole time partitions entirely older than the retention period.
 async fn retention<H: Host>(host: &H, mut table: TableState, report: &mut MaintainReport) -> WriteResult<TableState> {
-    if past_retention(host, &mut table).await?.1.is_empty() {
+    let looked = past_retention(host, &mut table).await;
+    if looked.as_ref().is_ok_and(|(_, removed)| removed.is_empty()) {
         return Ok(table);
     }
     // By the newest version's retention: `table` may be from before a longer one was set.
     let (mut newest, mut plans) = (TableState::load(host, &table.location).await?, 1);
+    if let Err(e) = looked
+        && newest.version == table.version
+    {
+        // Otherwise, another process may have expired `table`, and the list of its files with it.
+        return Err(e);
+    }
     loop {
         let (plan, removed) = past_retention(host, &mut newest).await?;
         if removed.is_empty() {
@@ -104,7 +111,7 @@ async fn retention<H: Host>(host: &H, mut table: TableState, report: &mut Mainta
                 report.rollup_rows_skipped += rows_rollups_lack(host, &table, change.removed()).await;
                 return Ok(table);
             }
-            Err(e) => newest = after_lost_race(host, &newest, change.removed(), plans, e).await?,
+            Err(e) => newest = after_lost_race(host, &newest, Some(change.removed()), plans, e).await?,
         }
         plans += 1;
     }
@@ -112,10 +119,11 @@ async fn retention<H: Host>(host: &H, mut table: TableState, report: &mut Mainta
 
 /// The newest version of `table`, to plan a step again that failed with `error`, because another process has removed
 /// some of its `files` from the table since. The error itself if that isn't why, or if it was plan [`MAX_PLANS`].
+/// `files` is `None` if the list of them can't be read any more: then there has to be a newer version.
 async fn after_lost_race<H: Host>(
     host: &H,
     table: &TableState,
-    files: &[Entry],
+    files: Option<&[Entry]>,
     plan: usize,
     error: WriteError,
 ) -> WriteResult<TableState> {
@@ -125,7 +133,8 @@ async fn after_lost_race<H: Host>(
     let Ok(mut newest) = reload(host, table).await else { return Err(error) };
     let Ok(live) = newest.live_files(host).await else { return Err(error) };
     let live: HashSet<&str> = live.iter().map(|e| e.file.path.as_str()).collect();
-    if files.iter().all(|e| live.contains(e.file.path.as_str())) { Err(error) } else { Ok(newest) }
+    let gone = files.map(|files| files.iter().any(|e| !live.contains(e.file.path.as_str())));
+    if gone.unwrap_or(newest.version > table.version) { Ok(newest) } else { Err(error) }
 }
 
 /// What the retention of `table` drops now, and those files.
@@ -183,12 +192,14 @@ async fn compact<H: Host>(
             Ok(result) => result,
             Err(e) => {
                 let files = match attempt.files {
-                    Some(files) => files,
-                    // Planning failed: perhaps on a footer, of any live file.
-                    None => base.live_files(host).await.map_or_default(<[Entry]>::to_vec),
+                    Some(files) => Some(files),
+                    // Planning failed: perhaps on a footer, of any live file, or on the list of them.
+                    None => base.live_files(host).await.ok().map(<[Entry]>::to_vec),
                 };
-                let newest = after_lost_race(host, &base, &files, plans, e).await?;
+                let newest = after_lost_race(host, &base, files.as_deref(), plans, e).await?;
                 given.get_or_insert(std::mem::replace(&mut base, newest));
+                // The limit is for all plans together.
+                report.bytes_rewritten = attempt.report.bytes_rewritten;
                 plans += 1;
                 continue;
             }
@@ -227,10 +238,20 @@ impl Attempt {
         opts: &MaintainOptions,
         read_footers: bool,
     ) -> WriteResult<(Option<TableState>, bool)> {
-        let (plan, unmatched) = plan_compaction(host, base, opts, read_footers).await?;
+        let lost = self.report.bytes_rewritten;
+        let left = opts.max_bytes.map(|max| max.saturating_sub(lost));
+        let opts = MaintainOptions { max_bytes: left, ..opts.clone() };
+        let (plan, unmatched) = plan_compaction(host, base, &opts, read_footers).await?;
         (self.report.more_to_compact, self.report.files_unmatched) = (plan.more_to_compact, unmatched);
         let live = base.live_files(host).await?;
-        self.files = Some(plan.groups.iter().flat_map(|g| &g.files).map(|&i| live[i].clone()).collect());
+        let files: Vec<_> = plan.groups.iter().flat_map(|g| &g.files).map(|&i| live[i].clone()).collect();
+        let bytes: u64 = files.iter().map(|e| e.file.file_size).sum();
+        self.files = Some(files);
+        if lost > 0 && left.is_some_and(|left| bytes > left) {
+            // A plan always has one group, which can be larger than what the lost ones left of the limit.
+            self.report.more_to_compact = true;
+            return Ok((None, true));
+        }
         let (merged, unmatched) =
             merge_groups(host, base.clone(), plan.groups, &mut self.partitions, &mut self.report).await?;
         self.report.partitions_compacted = self.partitions.len();
@@ -268,6 +289,9 @@ async fn merge_groups<H: Host>(
                 removed.extend(files);
             }
             Err(e) => {
+                // At most, but the limit of a run may count too much, not too little.
+                let bytes = files.iter().map(|e| e.file.file_size).sum();
+                report.bytes_rewritten = report.bytes_rewritten.saturating_add(bytes);
                 outcome = Err(e);
                 break;
             }
