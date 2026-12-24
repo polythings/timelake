@@ -48,6 +48,9 @@ HOUR = 3600
 DAY = 24 * HOUR
 STEP = 2 * HOUR
 DEVICES = ("d0", "d1", "d2")
+OUT_OF_USE = "Drop the rollup and create it again"
+"""What this version says when it maintains a table with a rollup that it can't refresh: another program has changed the
+columns. It doesn't answer from the rollup then, and does the rest of the maintenance."""
 INGESTED = "_ingest_ts"
 """The column in which Timelake notes when a row was written: the newer of two rows with the same key stays."""
 RETENTION_DAYS = 7300
@@ -188,12 +191,17 @@ class Kind:
             options["series_key"] = [*self.series]
         return options
 
-    def definition(self) -> str:
+    def definition(self, names: Mapping[str, str]) -> str:
         """The rollup's SQL. As with the table itself, a lake looks for a newer version at every query."""
         return self.rollup and (
-            f"CREATE MATERIALIZED ROLLUP {ROLLUP} AS SELECT time_bucket(INTERVAL '{self.bucket}', time) AS day, "
-            f"device, {self.rollup} FROM {TABLE} GROUP BY 1, 2 WITH (version_check_interval = '0s')"
+            f"CREATE MATERIALIZED ROLLUP {ROLLUP} AS {self.aggregated(names)} WITH (version_check_interval = '0s')"
         )
+
+    def aggregated(self, names: Mapping[str, str]) -> str:
+        """The query that the rollup stores the answer of, with the names that the table's columns have now."""
+        aggregates = re.sub(r"\(temp\b", f"({names['temp']}", self.rollup)
+        day = f"time_bucket(INTERVAL '{self.bucket}', time) AS day"
+        return f"SELECT {day}, device, {aggregates} FROM {TABLE} GROUP BY 1, 2"
 
     def key(self, row: Row) -> tuple[Any, ...]:
         """What makes two rows one, if the table does that."""
@@ -409,6 +417,13 @@ ORDERS = {
         "release: open check append maintain check",
         "main: open check maintain check",
     ),
+    "changed-refreshed": (
+        "release: create append append append maintain check",
+        "other: change",
+        "release: open append maintain",
+        "main: open check append check maintain check recreate check maintain check",
+        "release: open check",
+    ),
     "changed-compacted": (
         "release: create append append append check",
         "other: change",
@@ -599,12 +614,10 @@ def questions(kind: Kind, names: Mapping[str, str]) -> Iterator[Question]:
 
 def rollup_question(kind: Kind, names: Mapping[str, str]) -> Question:
     """The rollup's own query, which the rollup answers."""
-    aggregates = re.sub(r"\(temp\b", f"({names['temp']}", kind.rollup)
-    day = f"time_bucket(INTERVAL '{kind.bucket}', time) AS day"
-    query = f"SELECT {day}, device, {aggregates} FROM {TABLE} GROUP BY 1, 2"
     if kind.history:
-        return Question("rollup", query, lambda rows: [*compat_retention.buckets(rows, kind.history).values()])
-    return Question("rollup", query)
+        buckets = partial(compat_retention.buckets, width=kind.history)
+        return Question("rollup", kind.aggregated(names), lambda rows: [*buckets(rows).values()])
+    return Question("rollup", kind.aggregated(names))
 
 
 def newest(kind: Kind, rows: Iterable[Row]) -> list[Row]:
@@ -851,8 +864,8 @@ class Case:
         self.parts = 0
         self.gone: set[str] = set()
         """Files that were deleted too early."""
-        self.refreshed = False
-        """Whether the rollup's own table is up to date."""
+        self.refreshed = ""
+        """Who has refreshed the rollup, if it has all of the table's rows."""
         self.names = {column: column for column in self.kind.columns}
         """The names the columns have now, by those they were created with."""
         self.held = dict.fromkeys(("main", "release"), self.names)
@@ -884,6 +897,8 @@ class Case:
         if step in ("change", "back"):
             self.change(step)
             return True
+        if step == "recreate" and not self.kind.rollup:
+            return True
         process = self.cases.process(who)
         if step == "check":
             self.check(who, process)
@@ -899,18 +914,22 @@ class Case:
             self.problem(who, "maintenance after an append", answer["ok"])
         if step != "open":
             self.check_files(who, step)
-        self.check_deleted(who, step, before)
+        if step != "recreate":
+            self.check_deleted(who, step, before)
         return True
 
     def request(self, who: str, step: str) -> tuple[str, tuple[object, ...], list[Row]]:
         """The command of a step, its arguments, and the rows it appends."""
         command, _, cut = step.partition(":")
-        if command == "create":
-            return command, (TABLE, self.kind.columns, self.kind.create(self.head), self.kind.definition()), []
-        if command == "open":
-            return command, (TABLE,), []
-        if command == "maintain":
-            return command, (), []
+        definition = self.kind.definition(self.names)
+        arguments = {
+            "create": (TABLE, self.kind.columns, self.kind.create(self.head), definition),
+            "open": (TABLE,),
+            "maintain": (),
+            "recreate": (ROLLUP, definition),
+        }
+        if command in arguments:
+            return command, arguments[command], []
         if command == "cut":
             return "set", ({"timelake.retention": compat_retention.retention(cut)},), []
         if command == "alter" and self.kind.change:
@@ -932,12 +951,14 @@ class Case:
             if outdated and self.kind.change:  # as if it had come before the change
                 rows = [self.kind.change.before(row) for row in rows]
             self.add(rows)
-            self.refreshed = False
+            self.refreshed = ""
         elif step == "maintain":
             self.rows = [r for r in self.rows if r[self.kind.time or "temp"] != LONG_AGO]
             if self.history:
                 self.rows = self.history.maintain(self.rows, self.cut)
-            self.refreshed = True
+            self.refreshed = who
+        elif step == "recreate":
+            self.refreshed = who
         elif step.startswith("cut:"):
             self.cut = step.partition(":")[2]
         elif step == "alter":
@@ -949,6 +970,11 @@ class Case:
         if old and step == "maintain" and self.kind.refused and error.startswith(self.kind.refused):
             return True
         if who == "main" and self.stops and self.stops in error:
+            return True
+        if who == "main" and step == "maintain" and self.kind.change and OUT_OF_USE in error:
+            self.done(who, step, [])  # everything but the refresh
+            self.refreshed = ""
+            self.check_files(who, step)
             return True
         self.problem(who, step, error)
         if not self.result.problems[-1].issue:
@@ -988,7 +1014,7 @@ class Case:
             compat_changes.append(*table, rows, instead=corrects)
             self.add(rows)
         if change.appends or deletes or corrects:
-            self.refreshed = False
+            self.refreshed = ""
 
     def check_files(self, who: str, step: str) -> None:
         """Compares the rows in the table's files with those the table must have, and goes on with those in the files.
@@ -1113,7 +1139,9 @@ class Case:
                 answer["ok"] = self.settled(answer["ok"])
             self.compare(who, f"check {q.name}", answer, want, ordered=q.ordered)
         columns = [*self.names.values()]
-        if self.kind.rollup and (self.refreshed or self.history):
+        # What a table of a rollup has that this version doesn't use any more isn't its answer.
+        others = who == "main" and self.refreshed == "release" and self.kind.change
+        if self.kind.rollup and (self.refreshed or self.history) and not others:
             names = [n for n in re.findall(r" AS (\w+)", self.kind.rollup) if n not in self.kind.states]
             if self.history:
                 want = [*self.history.buckets.values()]

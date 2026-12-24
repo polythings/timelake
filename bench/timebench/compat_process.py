@@ -78,6 +78,11 @@ class Client:
         if rollup:
             self.lake.sql(rollup)
 
+    def recreate(self, rollup: str, definition: str) -> None:
+        """Drops a rollup and creates it again."""
+        self.lake.drop_table(rollup)
+        self.lake.sql(definition)
+
     def append(self, rows: list[dict[str, Any]], columns: dict[str, str]) -> str | None:
         """Appends rows; returns why the maintenance after it failed, if it did."""
         schema = pa.schema([(name, TYPES[kind]) for name, kind in columns.items()])
