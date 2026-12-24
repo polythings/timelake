@@ -124,7 +124,7 @@ def test_the_gate_can_hide_an_answer_or_repeat_a_request(server: Server, gate: G
 
 
 def test_a_held_request_reaches_the_store_when_the_gate_opens(server: Server, gate: Gate) -> None:
-    gate.reset(orders.held_from(1))
+    gate.reset(orders.held_from(orders.Step(("PUT a",))))
     writer = threading.Thread(target=ask, args=(server, "PUT", "a", b"x"))
     writer.start()
     assert gate.reached.wait(5)
@@ -135,8 +135,8 @@ def test_a_held_request_reaches_the_store_when_the_gate_opens(server: Server, ga
 
 
 def test_an_open_gate_can_hold_what_comes_next(server: Server, gate: Gate) -> None:
-    gate.reset(orders.held_from(1))
-    gate.open(orders.held_from(2))
+    gate.reset(orders.held_from(orders.Step(("PUT a",))))
+    gate.open(orders.held_from(orders.Step(("PUT b",))))
     assert ask(server, "PUT", "a", b"x")[0] == 200
     writer = threading.Thread(target=ask, args=(server, "PUT", "b", b"x"))
     writer.start()
@@ -158,15 +158,71 @@ def test_names_of_requests() -> None:
     assert [str(Request(1, "PUT", key)) for key in names] == [f"PUT {name}" for name in names.values()]
 
 
+def test_what_a_request_does() -> None:
+    both = b"<Key>lake/iot/r/data/x.parquet</Key><Key>lake/iot/r/metadata/v3.metadata.json</Key>"
+    for request, name, kind in (
+        (Request(1, "PUT", f"{METADATA}/v12.metadata.json"), "PUT v12", "PUT v"),
+        (Request(1, "GET", f"{METADATA}/v", listing=True), "LIST v", "LIST v"),
+        (Request(1, "PUT", f"{METADATA}/timelake-expired-17-ab.json"), "PUT expired files", "PUT expired files"),
+        (Request(1, "DELETE", f"{METADATA}/v3.metadata.json"), "DELETE v3", "DELETE v"),
+        (Request(1, "POST", "", body=both), "DELETE data, v", "DELETE data, v"),
+    ):
+        assert (str(request), request.kind) == (name, kind)
+
+
+def requests(*sent: str) -> list[Request]:
+    """Requests, each given as method and file."""
+    return [Request(n, what.split(" ")[0], what.split(" ")[1]) for n, what in enumerate(sent, 1)]
+
+
+METADATA = "lake/iot/r/metadata"
+VERSION, HINT = f"PUT {METADATA}/v2.metadata.json", f"PUT {METADATA}/version-hint.text"
+READ, WRITE = f"GET {METADATA}/timelake-head", f"PUT {METADATA}/timelake-head"
+AT_ONCE = orders.Step(("PUT hint", "GET head", "PUT head"))
+
+
 def test_the_last_request_holds_the_hint_and_the_head() -> None:
-    hint, head = "lake/iot/r/metadata/version-hint.text", "lake/iot/r/metadata/timelake-head"
-    before = [("PUT", "lake/iot/r/metadata/v2.metadata.json"), ("GET", "lake/iot/r/metadata/v1.metadata.json")]
-    background = [("PUT", hint), ("GET", head), ("PUT", head)]
-    for order in permutations(background):
-        sent = [Request(n, method, key) for n, (method, key) in enumerate((*before, *order), 1)]
-        assert orders.Steps.of(sent, 1) == orders.Steps([1, 2, 3, 4, 5], 1, last=3)
-    sent.append(Request(6, "POST", "lake", body=b"<Key>lake/iot/r/metadata/v1.metadata.json</Key>"))
-    assert (orders.Steps.of(sent, 1).last, orders.Steps.of(sent, 1).pruned) == (6, 6)
+    for background in permutations((HINT, READ, WRITE)):
+        steps = orders.Steps.of([requests(VERSION, *background)])
+        assert steps
+        assert set(steps.last.kinds) == set(AT_ONCE.kinds)
+        assert (steps.last.nth, steps.commit, steps.pruned) == (1, orders.Step(("PUT v",)), None)
+    steps = orders.Steps.of([requests(READ, VERSION, HINT, READ, f"DELETE {METADATA}/v1.metadata.json")])
+    assert steps
+    assert steps.last == steps.pruned == orders.Step(("DELETE v",))
+    steps = orders.Steps.of([requests(READ, VERSION, HINT, READ)])
+    assert steps
+    assert steps.last.nth == 2, "the first one of the head is before the commit"
+    assert orders.Steps.of([requests(READ, HINT)]) is None
+    # Each of the appends has to do it, not only the one with the fewest requests.
+    assert orders.Steps.of([requests(VERSION), requests(READ, HINT)]) is None
+    pruning = requests(VERSION, f"DELETE {METADATA}/v1.metadata.json")
+    steps = orders.Steps.of([pruning, requests(READ, READ, VERSION)])
+    assert steps
+    assert steps.pruned is None
+
+
+def test_a_writer_is_held_only_where_every_append_comes() -> None:
+    data = "PUT lake/iot/r/data/x.parquet"
+    steps = orders.Steps.of([requests(READ, data, data, VERSION), requests(data, READ, READ, data, VERSION)])
+    assert steps
+    assert [str(step) for step in steps.tried] == ["GET head", "PUT data", "PUT data 2", "PUT v"]
+    steps = orders.Steps.of([requests(READ, data, data, VERSION), requests(data, READ, READ, READ, VERSION)])
+    assert steps
+    assert [str(step) for step in steps.tried] == ["GET head", "PUT data", "PUT v"]
+
+
+def test_a_writer_is_held_at_what_a_request_does_and_not_at_its_number() -> None:
+    data = "PUT lake/iot/r/data/x.parquet"
+    for sent in ((data, VERSION, HINT), (data, READ, data, VERSION, READ, HINT)):
+        rule = orders.held_from(orders.Step(("PUT v",)))
+        fates = [rule(r) for r in requests(*sent)]
+        at = sent.index(VERSION)
+        assert fates == [Fate.SERVE] * at + [Fate.HOLD] * (len(sent) - at)
+        rule = orders.only(orders.Step(("PUT v",)), Fate.LOSE)
+        assert [rule(r) for r in requests(*sent)] == [Fate.LOSE if r == VERSION else Fate.SERVE for r in sent]
+    rule = orders.held_from(orders.Step(("PUT data",), 2))
+    assert [rule(r) for r in requests(data, READ, data, READ)] == [Fate.SERVE, Fate.SERVE, Fate.HOLD, Fate.HOLD]
 
 
 def test_every_group_of_the_quick_set_exists() -> None:
