@@ -86,7 +86,8 @@ async fn a_rollup_that_another_program_rewrote_starts_over() {
     check_answers(&store, "refreshed").await;
 }
 
-/// Makes all commits to `iot.r` ones of an earlier release, which don't say how they go by columns.
+/// Makes all commits to `iot.r` so far ones of an earlier release, which don't say how they go by columns. Neither did
+/// such a release say so when it dropped partitions.
 async fn by_an_earlier_release(store: &Arc<FaultyStore>) {
     let t = reopen(store).table("iot.r").await.unwrap();
     change_metadata(&t, |metadata| {
@@ -95,8 +96,13 @@ async fn by_an_earlier_release(store: &Arc<FaultyStore>) {
         }
     })
     .await;
-    let t = reopen(store).table("iot.r").await.unwrap();
-    assert!(!drops_are_recorded(&t));
+}
+
+async fn change_properties(store: &Arc<FaultyStore>, name: &str, set: &[(String, String)], unset: &[&str]) {
+    let t = reopen(store).table(name).await.unwrap();
+    let unset: Vec<_> = unset.iter().map(ToString::to_string).collect();
+    update_properties(&t, |_| Ok((set.to_vec(), unset.clone()))).await.unwrap();
+    crate::flush().await;
 }
 
 /// The refresh of these rollups fails, and says that another program rewrote them. So do `REFRESH` and `info`.
@@ -112,103 +118,125 @@ async fn check_out_of_use(store: &Arc<FaultyStore>, names: &[(&str, &str)], case
     }
 }
 
-/// An earlier release dropped the partitions, and no record says so. Then the retention tells which buckets have to
-/// stay. If it was made longer since, or removed, nothing tells: the rollup loses none, and is out of use. Late
-/// readings can have begun some of the partitions again.
+/// Partitions can have been dropped without a record since the rollup was created. Then it loses no bucket, and is out
+/// of use. Whatever else is there makes no difference: a record of some, a retention, or late readings that began
+/// dropped partitions again.
 #[tokio::test]
-async fn a_rewritten_rollup_loses_no_bucket_that_an_earlier_release_dropped_the_rows_of() {
-    for (retention, known) in [(Some("8d"), true), (Some("10d"), false), (Some("100d"), false), (None, false)] {
-        for late in [&[][..], &[11], &[10], &[12, 11, 10]] {
-            let case = format!("retention {retention:?}, late readings: {late:?}");
-            let (store, want) = dropped().await;
-            without_record(&store).await;
-            by_an_earlier_release(&store).await;
-            reopen(&store).table("iot.r").await.unwrap().set_properties(&[("retention", retention)]).await.unwrap();
-            crate::flush().await;
-            if !late.is_empty() {
-                append(&store, late, 1).await;
-            }
-            for (name, _) in &WIDTHS[..2] {
-                rewrite(&store, name).await;
-            }
-            if known {
-                assert_eq!(maintain(&store).await.unwrap().rollups_refreshed, 2, "{case}");
-            } else {
+async fn a_rewritten_rollup_is_out_of_use_if_drops_can_be_missing_in_the_record() {
+    // The record is as it was, or is missing, or is from before the last drops.
+    for (record, retention) in [("whole", true), ("none", true), ("none", false), ("old", false)] {
+        for late in [&[][..], &[10], &[12, 11, 10]] {
+            for created_earlier in [false, true] {
+                let case = format!(
+                    "record: {record}, retention: {retention}, late readings: {late:?}, rollup of an earlier release: \
+                     {created_earlier}"
+                );
+                let (store, want) = dropped().await;
+                if created_earlier {
+                    for (name, _) in &WIDTHS[..2] {
+                        change_properties(&store, &format!("iot.{name}"), &[], &[property::ROLLUP_CREATED_AFTER]).await;
+                    }
+                } else {
+                    by_an_earlier_release(&store).await;
+                }
+                let old = (property::DROPPED_BEFORE.to_string(), (days_ago(11) / 1000).to_string());
+                match record {
+                    "none" => without_record(&store).await,
+                    "old" => change_properties(&store, "iot.r", &[old], &[]).await,
+                    _ => {}
+                }
+                if !late.is_empty() {
+                    append(&store, late, 1).await;
+                }
+                if !retention {
+                    change_properties(&store, "iot.r", &[], &[property::RETENTION]).await;
+                }
+                for (name, _) in &WIDTHS[..2] {
+                    rewrite(&store, name).await;
+                }
                 check_out_of_use(&store, &WIDTHS[..2], &case).await;
+                assert_eq!(has(&store).await, want, "{case}");
+                check_answers(&store, &case).await;
             }
-            assert_eq!(has(&store).await, want, "{case}");
-            check_answers(&store, &case).await;
         }
     }
 }
 
-/// Partitions were dropped after the record, by an earlier release beside this one: the rollup has buckets of a time
-/// that the raw table has nothing of, or only late readings.
+/// An earlier release can have dropped partitions, but only before the rollups were created. So the record has all that
+/// were dropped since.
 #[tokio::test]
-async fn a_rewritten_rollup_keeps_what_was_dropped_after_the_record() {
-    for (dropped_since, late) in [(2, &[][..]), (1, &[10]), (2, &[11, 10])] {
-        let case = format!("{dropped_since} days dropped after the record, late readings: {late:?}");
-        let (store, want) = dropped().await;
-        let t = reopen(&store).table("iot.r").await.unwrap();
-        let record = t.contract().dropped_before.unwrap() - dropped_since * DAY;
-        let set = (property::DROPPED_BEFORE.to_string(), (record / 1000).to_string());
-        let t = update_properties(&t, |_| Ok((vec![set.clone()], vec![property::RETENTION.into()]))).await.unwrap();
-        assert_eq!(t.contract().dropped_before, Some(record));
-        crate::flush().await;
-        by_an_earlier_release(&store).await;
-        if !late.is_empty() {
-            append(&store, late, 1).await;
-        }
-        for (name, _) in &WIDTHS[..2] {
-            rewrite(&store, name).await;
-        }
-        check_out_of_use(&store, &WIDTHS[..2], &case).await;
-        assert_eq!(has(&store).await, want, "{case}");
-        check_answers(&store, &case).await;
+async fn a_rewritten_rollup_that_was_created_after_an_earlier_release_starts_over() {
+    let store = before_retention(&[], "12d", &[14, 11, 10, 0], &[1, 0]).await;
+    assert_eq!(maintain(&store).await.unwrap().partitions_dropped, 1);
+    without_record(&store).await;
+    by_an_earlier_release(&store).await;
+    let session = Session::new(reopen(&store));
+    for (name, width) in &WIDTHS[..2] {
+        answer(&session, &create_rollup(name, width)).await.unwrap();
     }
+    crate::flush().await;
+    let t = reopen(&store).table("iot.r").await.unwrap();
+    assert!(t.by_field_id_after() > 0);
+    t.set_properties(&[("retention", Some("8d"))]).await.unwrap();
+    crate::flush().await;
+    assert_eq!(maintain(&store).await.unwrap().partitions_dropped, 2);
+    let want = has(&store).await;
+    append(&store, &[11, 10], 1).await;
+    for (name, _) in &WIDTHS[..2] {
+        rewrite(&store, name).await;
+    }
+    assert_eq!(maintain(&store).await.unwrap().rollups_refreshed, 2);
+    assert_eq!(has(&store).await, want);
+    check_answers(&store, "created later").await;
+
+    // Once more, by a version that keeps no record.
+    by_an_earlier_release(&store).await;
+    for (name, _) in &WIDTHS[..2] {
+        rewrite(&store, name).await;
+    }
+    check_out_of_use(&store, &WIDTHS[..2], "an earlier release after that").await;
+    assert_eq!(has(&store).await, want);
 }
 
-/// Retention has dropped the first two days of a week, and the others are there. The bucket stays as it is, whoever
-/// dropped them, or the rollup is out of use. No other bucket hints at a drop.
+/// Instead of creating such a rollup again, it can be rolled back to its version from before the other program. That has
+/// the record, and loses nothing.
+#[tokio::test]
+async fn a_rewritten_rollup_can_be_rolled_back() {
+    let (store, want) = dropped().await;
+    by_an_earlier_release(&store).await;
+    append(&store, &[11, 10], 1).await;
+    let mut before = vec![];
+    for (name, _) in &WIDTHS[..2] {
+        let t = reopen(&store).table(&format!("iot.{name}")).await.unwrap();
+        before.push(t.metadata().current_snapshot_id().unwrap());
+        rewrite(&store, name).await;
+    }
+    check_out_of_use(&store, &WIDTHS[..2], "before the rollback").await;
+    for ((name, _), snapshot) in WIDTHS[..2].iter().zip(before) {
+        reopen(&store).table(&format!("iot.{name}")).await.unwrap().rollback(snapshot).await.unwrap();
+    }
+    crate::flush().await;
+    maintain(&store).await.unwrap();
+    assert_eq!(has(&store).await, want);
+    check_answers(&store, "rolled back").await;
+}
+
+/// Retention has dropped the first two days of a week, and the others are there. The bucket stays as it is if there is
+/// a record of that. If there can't be, the rollup is out of use.
 #[tokio::test]
 async fn a_rewritten_rollup_keeps_a_week_that_retention_has_cut() {
-    enum Record {
-        Kept,
-        /// By a release that keeps none.
-        Missing,
-        /// From before the drop.
-        Older,
-    }
     // The day that a week begins with.
     let week = days_ago(0).div_euclid(DAY).rem_euclid(7) + 14;
-    for (record, retention, known) in [
-        (Record::Kept, true, true),
-        (Record::Missing, true, true),
-        (Record::Missing, false, false),
-        (Record::Older, false, false),
-    ] {
+    for recorded in [true, false] {
         let days = [week, week - 1, week - 2, week - 3];
         let store = before_retention(&WIDTHS[2..], &format!("{}d", week - 2), &days, &[0]).await;
         assert_eq!(maintain(&store).await.unwrap().partitions_dropped, 2);
         let want = stored(&store, "r_week").await;
-        match record {
-            Record::Kept => {}
-            Record::Missing => without_record(&store).await,
-            Record::Older => {
-                let t = reopen(&store).table("iot.r").await.unwrap();
-                update_properties(&t, |_| Ok((vec![nothing_dropped()], vec![]))).await.unwrap();
-                crate::flush().await;
-            }
-        }
-        if !matches!(record, Record::Kept) {
+        if !recorded {
             by_an_earlier_release(&store).await;
         }
-        if !retention {
-            reopen(&store).table("iot.r").await.unwrap().set_properties(&[("retention", None)]).await.unwrap();
-            crate::flush().await;
-        }
         rewrite(&store, "r_week").await;
-        if known {
+        if recorded {
             assert_eq!(maintain(&store).await.unwrap().rollups_refreshed, 1);
         } else {
             check_out_of_use(&store, &WIDTHS[2..], "a week cut in two").await;
@@ -237,35 +265,4 @@ async fn a_rewritten_rollup_of_a_table_that_dropped_nothing_starts_over() {
         assert_eq!(maintain(&store).await.unwrap().rollups_refreshed, 3, "{age}");
         check_answers(&store, &format!("a reading from {age} days ago")).await;
     }
-}
-
-/// Older days were loaded after newer ones, and an earlier release has compacted the raw table. Their files look like
-/// those of dropped days that late readings began again, so a rewritten rollup is out of use although nothing was
-/// dropped. It keeps its buckets, and creating it again gives all of them.
-#[tokio::test]
-async fn a_rewritten_rollup_of_older_data_that_was_loaded_later_can_be_created_again() {
-    let store = before_retention(&WIDTHS[..2], "3650d", &[1, 0], &[0]).await;
-    append(&store, &[30, 29], 1).await;
-    maintain(&store).await.unwrap();
-    let t = reopen(&store).table("iot.r").await.unwrap();
-    update_properties(&t, |_| Ok((vec![nothing_dropped()], vec![]))).await.unwrap();
-    crate::flush().await;
-    by_an_earlier_release(&store).await;
-    let want = has(&store).await;
-    for (name, _) in &WIDTHS[..2] {
-        rewrite(&store, name).await;
-    }
-    check_out_of_use(&store, &WIDTHS[..2], "older data loaded later").await;
-    assert_eq!(has(&store).await, want);
-    check_answers(&store, "older data loaded later").await;
-
-    let session = Session::new(reopen(&store));
-    for (name, width) in &WIDTHS[..2] {
-        answer(&session, &format!("DROP MATERIALIZED ROLLUP iot.{name}")).await.unwrap();
-        answer(&session, &create_rollup(name, width)).await.unwrap();
-    }
-    crate::flush().await;
-    maintain(&store).await.unwrap();
-    assert_eq!(has(&store).await, want);
-    check_answers(&store, "created again").await;
 }

@@ -106,9 +106,14 @@ readings that aren't duplicates, also those that a newer version wrote. Nothing 
 version lets them read and write ([spec 8](0008-format-versions.md)).
 
 Data files are matched with the table's columns by field id as well (`timelake_format::columns`): the footer of a file
-gets the names of today, and code that goes by name reads the right columns. Queries and the browser reader
-([spec 21](0021-reader.md)) and compaction ([spec 19](0019-compaction.md)) do so. A rollup's definition names columns
-too; it goes with their field ids ([spec 27](0027-rollups.md)).
+gets the names of today, and code that goes by name reads the right columns. In a file without field ids, a name is the
+column that Iceberg's name mapping says, else the one that has had it, if there was only one and every schema is known.
+The fields of a struct inside a column follow the same rule, each struct by its own fields, whatever has ids around it.
+If only some of a struct's fields have ids, its column is unclear. The element of a list, and the key and value of a
+map, are known by their place, also in the older forms of lists in Parquet. A mapping that leaves out their level
+tells nothing about the fields below. Queries and the browser reader ([spec 21](0021-reader.md)) and compaction
+([spec 19](0019-compaction.md)) do so. A rollup's definition names columns too; it goes with their field ids
+([spec 27](0027-rollups.md)).
 
 ### Documented schema templates (not mandatory)
 | Template | Example schema | Best for |
@@ -141,4 +146,5 @@ supported by the function library.
 - 2026-10-18: internal series ID decided (Q4)
 - 2026-10-19: moved from SPEC.md into spec 6, then into this spec when the specs were regrouped one per feature.
 - 2026-12-24: key columns found by field id after another program renamed them, and stored in the table (#295); a key
-  that was set back is remembered (#342)
+  that was set back is remembered (#342); the names inside structs, lists, and maps tell their fields in files without
+  field ids there (#349).

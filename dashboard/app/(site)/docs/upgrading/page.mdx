@@ -30,13 +30,53 @@ So upgrade every reader and writer of a table before you upgrade the table.
 
 ### Tables with a retention and rollups
 
-Timelake 0.7 and older drop partitions without a record of how far. Later versions need it: a reading that arrives for a dropped day must not replace that day’s buckets in the rollups. The first `timelake upgrade` or `timelake maintain` with the new version finds out from the files and the rollups, and records it.
+Timelake 0.7 and older drop partitions without a record of how far. Later versions need it: a reading that arrives for a dropped day must not replace that day’s buckets in the rollups. The first `timelake upgrade` or `timelake maintain` with the new version finds out from the files and the rollups, and records it. If the table’s first day has no row that was inserted before the day was over, as after a load of older data, it reads each rollup once for that.
 
 **Run one of the two before you make a table’s retention longer or remove it.** After that, only the rollups can tell which days were dropped: they count more rows for those than the table has.
 
-If you sent all rows of a dropped day again before the upgrade, the day looks complete, and Timelake can take days that were dropped with it for complete, too. Later readings for those days then replace their buckets. Drop the table’s rollups and create them again after the upgrade.
+It can still miss days that were dropped, if no day is missing in the table by then:
 
-If the record includes a day that has rows, `upgrade` and `maintain` print its name. Rollups count more rows there than the table has, so the day was dropped, and its rows came later. Its buckets stay as they are, and queries on the raw table read the rows that are there. Rows that another program deleted look the same if its snapshot has expired. If that’s what happened, drop the rollup and create it again to have its buckets without them.
+- Rows arrived again for the first dropped day, or for an even older one, and 0.7.0 refreshed the rollup with them. The rollup then counts no more rows for its first day than the table has, so it looks as if nothing was dropped.
+- At least as many rows arrived again for the last dropped day as it had.
+
+Later readings for such a day then replace its buckets.
+
+If the record includes a day that has rows, `upgrade` and `maintain` print its name. Rollups count more rows there than the table has, so the day was dropped, and its rows came later. Its buckets stay as they are, and queries on the raw table read the rows that are there. Rows that another program deleted can look the same if its snapshot has expired and none of the day’s rows was inserted before the day was over. If that’s what happened, drop the rollup and create it again to have its buckets without them.
+
+## Columns that another program changed
+
+Other programs can add, widen, rename, and drop the columns of an Iceberg table. Timelake 0.7.0 and older look for a column by its name, and the last-value index keeps the columns from before. With 0.7.0, a table goes on as in this table. “Upgraded” is about appends and `latest` after `timelake upgrade --no-compact`:
+
+| The other program | Queries | `latest` | Appends | Upgraded | Compaction |
+| --- | --- | --- | --- | --- | --- |
+| gave a column, or a value inside one, a wider type | right | **wrong numbers in Python** | fail | right | right |
+| dropped a column | right | **another column’s values in Python** | fail | both fail | fails |
+| dropped a column and added one with its name | the new one has the old one’s values | **wrong numbers in Python**, else as queries | fail | work, with the same wrong values | **writes the old values into the new column for good** |
+| dropped a column and gave its name to another | that one has the dropped one’s values | as queries | fail | both fail | fails |
+| swapped the names of two columns | each has the other’s older values | as queries, but right in Python | work | work, with the same wrong values | **writes older values into the other column for good** |
+| renamed a column | null in older rows | right, under the old name in the CLI | work | both fail | fails |
+| added a column | right | fails | fail | right | right |
+| added a field to a struct | right, but see [Limitations](/docs/limitations) | fails in Python | fail | both fail | fails |
+
+None of the wrong values come with an error. The best way on is a newer version of Timelake, which knows columns by their field ids. If you have to stay with 0.7.0:
+
+- **`latest` in Python** takes the values of the index by their place and with the new types. So after a column got a wider type or was dropped, its results are wrong for every program that reads them, also if none writes. Use `sql` until the table is right again.
+- **If a column was added or got a wider type,** run `timelake upgrade --no-compact TABLE` once, and restart the programs that read or write the table. They hold the old index in memory.
+- **If a column was renamed or dropped,** or a struct got a field, don’t run `timelake upgrade`, and don’t change a setting of the table: afterwards, `latest` and every append fail. Once another program has committed a snapshot, such as an append, `latest` gives what queries give, and appends work, since that snapshot has no last-value index.
+- **After a swap,** or if a new column has the name of a dropped one, append without maintenance (`timelake append --no-maintain`, or `maintain=False` in Python), and don’t run `maintain`.
+
+If the renamed column is part of the key, 0.7.0 can also [lose rows](/docs/settings#key-columns-that-another-program-renamed).
+
+The same goes for the settings that name the key columns, on a table with [dedup](/docs/settings) on. If another program removed or changed one, 0.7.0 takes readings of different devices for duplicates. This is what it does then:
+
+| The other program | Queries | Appends | Compaction |
+| --- | --- | --- | --- |
+| set `timelake.series-key` to another column, or removed it | leaves out rows | **leaves out rows** | **removes rows that aren’t duplicates** |
+| removed `timelake.time-column` | right | stops with a panic | **removes rows that aren’t duplicates** |
+
+In a test with 12 readings of four devices, compaction removed 3 of them in the first case and 8 in the second. Newer versions stop with an error that has the command to [set them back](/docs/settings#key-columns-that-another-program-renamed).
+
+So upgrade every reader and writer of a table before another program changes its columns or these settings. The table format doesn’t keep older versions out.
 
 ## Upgrading tables
 

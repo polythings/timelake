@@ -435,6 +435,12 @@ impl Table {
         Some(self.version.metadata.current_schema().field_by_name(time)?.id)
     }
 
+    /// The field id of the insertion-time column, if the table has one.
+    pub(crate) fn ingest_time_field_id(&self) -> Option<i32> {
+        let inserted = self.version.contract.ingest_time_column.as_ref()?;
+        Some(self.version.metadata.current_schema().field_by_name(inserted)?.id)
+    }
+
     /// Arrow schema of the table (fields carry Iceberg field ids as `PARQUET:field_id` metadata).
     pub fn schema(&self) -> SchemaRef {
         self.version.schema.clone()
@@ -474,10 +480,11 @@ impl Table {
     /// The sequence number after which all commits went by the field ids of columns, not by their names, or left the
     /// rows alone that were there.
     pub(crate) fn by_field_id_after(&self) -> i64 {
-        by_field_id_after(history(self).map(|s| {
-            let (summary, first) = (s.summary(), s.parent_snapshot_id().is_none());
-            PastSnapshot::new(&summary.additional_properties, summary.operation.as_str(), s.sequence_number(), !first)
-        }))
+        let past = history(self).map(|s| {
+            let summary = s.summary();
+            PastSnapshot::new(&summary.additional_properties, summary.operation.as_str(), s.sequence_number())
+        });
+        by_field_id_after(past, self.metadata().last_sequence_number())
     }
 
     /// Location of the last-value index for the current snapshot, if the table has one.

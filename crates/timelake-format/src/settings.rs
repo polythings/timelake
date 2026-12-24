@@ -712,6 +712,16 @@ pub static SETTINGS: &[Setting] = &[
         description: "On a rollup: its aggregates, each an output column, a function, and the column it reads.",
     },
     Setting {
+        name: "rollup-created-after",
+        kind: Kind::Count,
+        default: DefaultValue::Unset("none"),
+        levels: &[],
+        since: "0.8.0",
+        description: "On a rollup: the sequence number of the raw table's snapshot when the rollup was created. After \
+                      another program wrote to the rollup, it tells whether the raw table has a record of all \
+                      partitions that were dropped since.",
+    },
+    Setting {
         name: "key-field-ids",
         kind: Kind::KeyIds,
         default: DefaultValue::Derived("taken from the table's first sort order if absent"),
@@ -811,6 +821,7 @@ mod tests {
             property::ROLLUP_SOURCE,
             property::ROLLUP_BUCKET,
             property::ROLLUP_AGGREGATES,
+            property::ROLLUP_CREATED_AFTER,
             property::ROLLUP_REFRESH_INTERVAL,
             property::VERSION_CHECK_INTERVAL,
             property::DATA_PAGE_ROWS,
@@ -822,7 +833,7 @@ mod tests {
         ] {
             assert_eq!(find(key).map(Setting::property).as_deref(), Some(key));
         }
-        assert_eq!(SETTINGS.len(), 43, "a new setting needs a property constant and an entry above");
+        assert_eq!(SETTINGS.len(), 44, "a new setting needs a property constant and an entry above");
     }
 
     /// A stated default is what the contract uses when the property is unset.

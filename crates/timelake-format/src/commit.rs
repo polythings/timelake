@@ -266,12 +266,12 @@ pub fn count_rows<S: BuildHasher>(
     };
 }
 
-/// The snapshot that a commit adds another one to.
+/// What a commit adds a snapshot to.
 #[derive(Clone, Copy, Debug)]
 pub struct BaseSnapshot<'a, S> {
-    /// Its summary.
-    pub summary: &'a HashMap<String, String, S>,
-    /// The sequence number after which all commits, up to this snapshot, went by field ids ([`by_field_id_after`]).
+    /// The summary of the table's current snapshot, if it has one.
+    pub summary: Option<&'a HashMap<String, String, S>>,
+    /// The sequence number after which all commits so far went by field ids ([`by_field_id_after`]).
     pub by_field_id_after: i64,
 }
 
@@ -281,28 +281,23 @@ pub struct PastSnapshot {
     by_field_id_after: Option<i64>,
     append: bool,
     sequence_number: i64,
-    has_parent: bool,
 }
 
 impl PastSnapshot {
-    /// From a snapshot's `summary`, its `operation` in Iceberg's terms, its sequence number, and whether there was one
-    /// before it.
-    pub fn new<S: BuildHasher>(
-        summary: &HashMap<String, String, S>,
-        operation: &str,
-        sequence_number: i64,
-        has_parent: bool,
-    ) -> Self {
+    /// From a snapshot's `summary`, its `operation` in Iceberg's terms, and its sequence number.
+    pub fn new<S: BuildHasher>(summary: &HashMap<String, String, S>, operation: &str, sequence_number: i64) -> Self {
         let by_field_id_after = summary.get(summary::BY_FIELD_ID_AFTER).and_then(|after| after.parse().ok());
-        Self { by_field_id_after, append: operation == Operation::Append.as_str(), sequence_number, has_parent }
+        Self { by_field_id_after, append: operation == Operation::Append.as_str(), sequence_number }
     }
 }
 
 /// The sequence number after which all commits went by field ids or left the rows alone that were there
-/// ([`summary::BY_FIELD_ID_AFTER`]). `history` has the current snapshot and those that led to it, newest first. An
-/// append that doesn't say it rewrote nothing: the one before it tells, if that is still there.
-pub fn by_field_id_after(history: impl IntoIterator<Item = PastSnapshot>) -> i64 {
-    let mut oldest = 0;
+/// ([`summary::BY_FIELD_ID_AFTER`]). `history` has the current snapshot and those that led to it, newest first, and
+/// `last` is the table's last sequence number. An append that doesn't say it rewrote nothing: the one before it tells,
+/// if that is still there. If not, it was expired, or the history began again: `CREATE OR REPLACE TABLE` in Spark
+/// leaves a table without a current snapshot, and the next one has no parent, but the sequence numbers go on.
+pub fn by_field_id_after(history: impl IntoIterator<Item = PastSnapshot>, last: i64) -> i64 {
+    let mut oldest = last;
     for snapshot in history {
         if let Some(after) = snapshot.by_field_id_after {
             return after;
@@ -310,7 +305,7 @@ pub fn by_field_id_after(history: impl IntoIterator<Item = PastSnapshot>) -> i64
         if !snapshot.append {
             return snapshot.sequence_number;
         }
-        oldest = if snapshot.has_parent { snapshot.sequence_number } else { 0 };
+        oldest = if snapshot.sequence_number > 1 { snapshot.sequence_number } else { 0 };
     }
     oldest
 }
@@ -320,14 +315,13 @@ pub fn by_field_id_after(history: impl IntoIterator<Item = PastSnapshot>) -> i64
 /// last-value index's location, and Iceberg's counters for the files `added` and `removed`.
 pub fn snapshot_summary<S: BuildHasher, T: BuildHasher>(
     props: &HashMap<String, String, S>,
-    base: Option<BaseSnapshot<'_, T>>,
+    base: &BaseSnapshot<'_, T>,
     index: Option<&str>,
     added: FileTotals,
     removed: FileTotals,
 ) -> HashMap<String, String> {
     let mut out: HashMap<String, String> = props.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-    let by_field_id_after = base.as_ref().map_or(0, |base| base.by_field_id_after);
-    let base_summary = base.map(|base| base.summary);
+    let BaseSnapshot { summary: base_summary, by_field_id_after } = *base;
     for key in [summary::ROLLUP_SOURCE_SNAPSHOT, summary::ROLLUP_SOURCE_SEQUENCE, summary::ROLLUP_FIELD_IDS] {
         if let (false, Some(v)) = (out.contains_key(key), base_summary.and_then(|base| base.get(key))) {
             out.insert(key.into(), v.clone());
@@ -787,8 +781,8 @@ async fn prepare_snapshot<H: Host, S: BuildHasher>(
     let added = FileTotals::of(change.added().iter().map(|f| (f.record_count, f.file_size)));
     let removed = FileTotals::of(change.removed().iter().map(|e| (e.file.record_count, e.file.file_size)));
     let by_field_id_after = base.metadata.by_field_id_after();
-    let current = base_summary.as_ref().map(|summary| BaseSnapshot { summary, by_field_id_after });
-    let summary = snapshot_summary(props, current, index.location.as_deref(), added, removed);
+    let current = BaseSnapshot { summary: base_summary.as_ref(), by_field_id_after };
+    let summary = snapshot_summary(props, &current, index.location.as_deref(), added, removed);
     // Snapshot and metadata logs must stay in time order, so a writer whose clock is behind the
     // last one's dates its commit at the table's last update.
     let now = host.now_ms().max(base.metadata.last_updated_ms());
@@ -1026,8 +1020,8 @@ mod tests {
         let props = summary(&[(summary::BATCH_ID, "b1")]);
         let added = FileTotals::of([(3, 30)]);
         let removed = FileTotals::of([(4, 40), (1, 10)]);
-        let base = |summary| Some(BaseSnapshot { summary, by_field_id_after: 7 });
-        let s = snapshot_summary(&props, base(&before), Some("new"), added, removed);
+        let base = |summary| BaseSnapshot { summary: Some(summary), by_field_id_after: 7 };
+        let s = snapshot_summary(&props, &base(&before), Some("new"), added, removed);
         let get = |k: &str| s.get(k).map(String::as_str);
         assert_eq!(get(summary::BATCH_ID), Some("b1"));
         assert_eq!(get(summary::ROLLUP_SOURCE_SNAPSHOT), Some("7"));
@@ -1041,14 +1035,14 @@ mod tests {
         assert_eq!(get(summary::TOTAL_DELETE_FILES), Some("0"));
 
         // Nothing added or removed: no change counters, and totals saturate rather than wrap.
-        let nothing = None::<BaseSnapshot<'_, std::hash::RandomState>>;
-        let s = snapshot_summary(&props, nothing, None, FileTotals::default(), FileTotals::of([(5, 5)]));
+        let nothing = BaseSnapshot::<std::hash::RandomState> { summary: None, by_field_id_after: 0 };
+        let s = snapshot_summary(&props, &nothing, None, FileTotals::default(), FileTotals::of([(5, 5)]));
         assert_eq!((s.get(summary::ADDED_RECORDS), s.get(summary::LAST_VALUE_INDEX)), (None, None));
         assert_eq!(s.get(summary::TOTAL_RECORDS).map(String::as_str), Some("0"));
 
         // A total that the base doesn't say isn't made up.
         let unsure = summary(&[(summary::TOTAL_DATA_FILES, "2"), (summary::TOTAL_FILES_SIZE, "-1")]);
-        let s = snapshot_summary(&props, base(&unsure), None, added, removed);
+        let s = snapshot_summary(&props, &base(&unsure), None, added, removed);
         let get = |k: &str| s.get(k).map(String::as_str);
         assert_eq!((get(summary::TOTAL_DATA_FILES), get(summary::ADDED_RECORDS)), (Some("1"), Some("3")));
         assert_eq!((get(summary::TOTAL_RECORDS), get(summary::TOTAL_FILES_SIZE)), (None, None));
@@ -1084,9 +1078,10 @@ mod tests {
     fn a_table_tells_since_when_its_commits_go_by_field_ids() {
         let past = |&(sequence_number, operation, after): &(i64, &str, Option<&str>)| {
             let said: Vec<_> = after.iter().map(|after| (summary::BY_FIELD_ID_AFTER, *after)).collect();
-            PastSnapshot::new(&summary(&said), operation, sequence_number, sequence_number > 1)
+            PastSnapshot::new(&summary(&said), operation, sequence_number)
         };
-        let after = |history: &[_]| by_field_id_after(history.iter().rev().map(past));
+        let last = |history: &[(i64, _, _)]| history.last().map_or(0, |snapshot| snapshot.0);
+        let after = |history: &[_]| by_field_id_after(history.iter().rev().map(past), last(history));
         let (ours, theirs) = ((1, "append", Some("0")), (1, "append", None));
         for (history, expected) in [
             (vec![], 0),
@@ -1099,12 +1094,13 @@ mod tests {
             (vec![ours, (2, "append", None), (3, "replace", Some("0"))], 0),
             (vec![ours, (2, "append", Some("?"))], 0),
             (vec![ours, (2, "replace", Some("?"))], 2),
-            // The one before was expired.
+            // The one before was expired, or the history began again.
             (vec![(3, "append", None)], 3),
             (vec![(3, "append", None), (4, "append", None)], 3),
         ] {
             assert_eq!(after(&history), expected, "{history:?}");
         }
+        assert_eq!(by_field_id_after([], 5), 5, "replaced by a table without a snapshot");
     }
 
     #[test]

@@ -1,126 +1,146 @@
 //! Partitions that an earlier release dropped without a record, and that late readings have begun again. Such a
 //! partition is there, so its rollups' buckets look like ones to compute again. What gives it away is that a rollup
-//! counts more rows there than the table has.
+//! counts more rows there than the table has. The files don't: compaction, and other programs, change which are older.
 //!
 //! Rows that another program deleted look the same. If its snapshot is still there and came after the rollup's last
-//! refresh, it tells. If not, the partition is taken for a dropped one: queries on the raw table read its rows then,
-//! and the bucket stays as it was.
+//! refresh, it tells. If not, the partition can be taken for a dropped one: queries on the raw table read its rows
+//! then, and the bucket stays as it was.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
 
-use arrow::array::AsArray;
-use arrow::datatypes::Int64Type;
-use futures::StreamExt;
 use iceberg::spec::{Operation, SnapshotRef};
 use timelake_format::settings::PREFIX;
 
-use super::{Definition, RollupFunction, kept_since, oldest_files, partition_times, partitions};
+use super::{Definition, RollupFunction, partition_times, partitions};
+use crate::Chunk;
 use crate::commit::history;
 use crate::error::Result;
-use crate::ranges::{Ranges, ceil, floor};
+use crate::ranges::Ranges;
 use crate::table::{LiveEntry, Table};
 use crate::write::file_partition;
 
-/// The first partitions of a table, as far as each has only files from after one of a later time. Retention drops the
-/// oldest partitions, so it can have dropped these, and rows for them can have arrived since.
-#[derive(Debug)]
-pub(super) struct Refilled {
-    /// Their times, oldest first.
-    partitions: Ranges,
-    /// The start of the partition after them. That one has older files, so nothing was dropped from there on.
-    until: i64,
+/// From here on, retention has dropped nothing of `raw`, whose live files are `files`: the first partition that has a row
+/// from before its end, or the one that is open now. Retention only drops partitions that have ended, all their rows
+/// at once, and the oldest first. So a row that came in time shows that no drop has reached it. That goes by the
+/// insertion times. `None` if the table has no partitions.
+pub(super) fn kept_since(raw: &Table, files: &[LiveEntry]) -> Option<i64> {
+    let chunk = raw.contract().chunk?;
+    let open = chunk.start_micros(chunk.value(chrono::Utc::now().timestamp_micros()).ok()?).ok()?;
+    let Some(inserted) = raw.ingest_time_field_id() else { return Some(open) };
+    let in_time = |f: &LiveEntry| {
+        let Range { start, end } = partition_times(raw, file_partition(&f.data_file)?)?;
+        // A device's clock can be ahead. But a time long before isn't one that Timelake has written.
+        f.time_bounds(inserted).0.filter(|first| (start - (end - start)..=end).contains(first)).map(|_| start)
+    };
+    Some(files.iter().filter_map(in_time).fold(open, i64::min))
 }
 
-impl Refilled {
-    /// Those of `raw`, whose live files are `files`.
-    pub(super) fn of(raw: &Table, files: &[LiveEntry]) -> Self {
-        let until = kept_since(raw, files);
-        let times = oldest_files(files).unwrap_or_default().into_iter().map_while(|p| partition_times(raw, p.value));
-        Self { partitions: times.take_while(|times| times.start < until).collect(), until }
+/// The names of the partitions that `files` of `raw` are in and that begin before `end`.
+pub(super) fn labels(raw: &Table, files: &[LiveEntry], end: i64) -> Vec<String> {
+    let Some(chunk) = raw.contract().chunk else { return vec![] };
+    let mut values: Vec<_> = files.iter().filter_map(|f| file_partition(&f.data_file)).collect();
+    values.sort_unstable();
+    values.dedup();
+    let before = values.into_iter().filter(|value| chunk.start_micros(*value).is_ok_and(|start| start < end));
+    before.map(|value| chunk.label(value)).collect()
+}
+
+/// The rows that a table has, to compare with those that its rollups count.
+pub(super) struct Rows<'a> {
+    raw: &'a Table,
+    files: &'a [LiveEntry],
+    /// The time of the partition that each of `files` is in.
+    times: Ranges,
+    /// How many rows of each of `files` are sure to be readings that no other one has.
+    sure: Vec<u64>,
+    chunk: Chunk,
+    /// [`kept_since`].
+    kept: i64,
+}
+
+impl<'a> Rows<'a> {
+    /// Those of `raw`, whose live files are `files`. `None` if nothing can be compared: a file is in no partition.
+    pub(super) fn of(raw: &'a Table, files: &'a [LiveEntry]) -> Result<Option<Self>> {
+        let (Some(chunk), Some(kept)) = (raw.contract().chunk, kept_since(raw, files)) else { return Ok(None) };
+        let times = files.iter().map(|f| partition_times(raw, file_partition(&f.data_file)?));
+        let Some(times) = times.collect::<Option<Ranges>>() else { return Ok(None) };
+        Ok(Some(Self { raw, files, times, sure: crate::query::sure_readings(raw, files)?, chunk, kept }))
     }
 
-    /// Where the last of them ends, if there are any.
-    pub(super) fn end(&self) -> Option<i64> {
-        self.partitions.last().map(|p| p.end)
-    }
-
-    /// The names of those that begin before `end`.
-    pub(super) fn labels(&self, raw: &Table, end: i64) -> Vec<String> {
-        let Some(chunk) = raw.contract().chunk else { return vec![] };
-        let dropped = self.partitions.iter().take_while(|p| p.start < end);
-        dropped.filter_map(|p| Some(chunk.label(chunk.value(p.start).ok()?))).collect()
-    }
-
-    /// The newest of these partitions that `rollup`, up to date with commit `after` of `raw`, counts more rows of than
-    /// there are: up to where the drop may have ended. For buckets wider than a partition, this goes by the bucket.
+    /// The newest time that `rollup`, up to date with commit `after`, counts more rows of than there are: up to where
+    /// a drop ended. That is a partition, or a bucket if those are longer.
     ///
-    /// Retention drops the oldest partitions first. So if none is missing before these, by the buckets that rollups
-    /// still have (up to `shown`), and the first of them has all its rows, none was dropped, and the others aren't
-    /// looked at.
+    /// Retention drops the oldest partitions first. So if no missing partition shows that some were dropped (up to
+    /// `shown`), the first time that the rollup has rows of decides: if they are all there, none was. Then rows that
+    /// are missing later were deleted by another program.
     pub(super) async fn dropped(
         &self,
-        raw: &Table,
-        files: &[LiveEntry],
         (rollup, def): (&Table, &Definition),
         after: i64,
         shown: Option<i64>,
     ) -> Result<Option<Range<i64>>> {
-        let mut units: Ranges = self.partitions.iter().map(|p| unit(p, def.width)).collect();
-        units.dedup();
-        let short = async |unit: &Range<i64>| {
-            let fewer = counted(rollup, def, unit).await? > rows_in_partitions(raw, files, unit);
-            Ok::<_, crate::Error>(fewer && !deleted(raw, after, unit).await?)
-        };
-        let Some(first) = units.first() else { return Ok(None) };
-        if shown.is_none() && !short(first).await? {
-            return Ok(None);
+        let counted = self.counted(rollup, def).await?;
+        let mut counted: Vec<_> = counted.into_iter().map(|((start, end), rows)| (start..end, rows)).collect();
+        counted.retain(|(time, _)| shown.is_none_or(|end| end <= time.start));
+        let mut found = None;
+        if shown.is_none() && !counted.is_empty() {
+            let (first, rows) = counted.remove(0);
+            if !self.lacks(&first, rows, after).await? {
+                return Ok(None);
+            }
+            found = Some(first);
         }
-        for unit in units.iter().rev().filter(|unit| shown.is_none_or(|end| end < unit.end)) {
-            if short(unit).await? {
-                return Ok(Some(unit.start..unit.end.min(self.until)));
+        for (time, rows) in counted.into_iter().rev() {
+            if self.lacks(&time, rows, after).await? {
+                found = Some(time);
+                break;
             }
         }
-        Ok(None)
+        Ok(found.map(|time| time.start..time.end.min(self.kept)))
     }
-}
 
-/// The time to compare the rows of for a `partition` and buckets of `width`: the longer of the two.
-fn unit(partition: &Range<i64>, width: i64) -> Range<i64> {
-    if width <= partition.end - partition.start {
-        return partition.clone();
-    }
-    let start = floor(partition.start, width);
-    start..start.saturating_add(width)
-}
-
-/// The rows of the partitions of `raw` that reach into `time`.
-fn rows_in_partitions(raw: &Table, files: &[LiveEntry], time: &Range<i64>) -> u64 {
-    let times = |f: &LiveEntry| partition_times(raw, file_partition(&f.data_file)?);
-    let inside = files.iter().filter(|f| times(f).is_none_or(|p| p.start < time.end && time.start < p.end));
-    inside.map(|f| f.data_file.record_count()).sum()
-}
-
-/// At least how many rows the buckets of `rollup` in `time` were computed from: what its counts say, and one for a
-/// bucket without a count.
-async fn counted(rollup: &Table, def: &Definition, time: &Range<i64>) -> Result<u64> {
-    let whole = ceil(time.start, def.width)..floor(time.end, def.width);
-    if whole.is_empty() {
-        return Ok(0);
-    }
-    let counts = def.aggregates.iter().filter(|a| a.function == RollupFunction::Count).map(|a| a.name.as_str());
-    let counts: Vec<_> = counts.collect();
-    let (mut rows, mut buckets) = (0, crate::query::rows_in(rollup, whole).await?);
-    while let Some(batch) = buckets.next().await {
-        let batch = batch?;
-        let columns: Vec<_> = counts.iter().filter_map(|name| batch.column_by_name(name)).collect();
-        let columns: Vec<_> = columns.iter().filter_map(|c| c.as_primitive_opt::<Int64Type>()).collect();
-        for row in 0..batch.num_rows() {
-            let most = columns.iter().map(|c| u64::try_from(c.value(row)).unwrap_or(0)).max();
-            rows += most.unwrap_or(0).max(1);
+    /// How many rows `rollup` counts in each partition that can have been dropped, or in each bucket that begins with
+    /// one if buckets are longer. A bucket that reaches into the next partition is left out.
+    async fn counted(&self, rollup: &Table, def: &Definition) -> Result<BTreeMap<(i64, i64), u64>> {
+        let counts = def.aggregates.iter().filter(|a| a.function == RollupFunction::Count).map(|a| a.name.as_str());
+        let buckets = crate::query::counted(rollup, &counts.collect::<Vec<_>>(), self.kept).await?;
+        let mut counted = BTreeMap::new();
+        for (start, rows) in buckets {
+            let end = start.saturating_add(def.width);
+            let Some(partition) = self.chunk.value(start).ok().and_then(|value| partition_times(self.raw, value))
+            else {
+                continue;
+            };
+            if def.width > partition.end - partition.start {
+                counted.insert((start, end), rows);
+            } else if end <= partition.end {
+                *counted.entry((partition.start, partition.end)).or_insert(0) += rows;
+            }
         }
+        Ok(counted)
     }
-    Ok(rows)
+
+    /// Whether the partitions that reach into `time` have fewer than `counted` readings, those that a rollup up to date
+    /// with commit `after` had, and no snapshot shows that another program deleted some.
+    async fn lacks(&self, time: &Range<i64>, counted: u64, after: i64) -> Result<bool> {
+        let inside =
+            || (0..self.files.len()).filter(|&i| self.times[i].start < time.end && time.start < self.times[i].end);
+        let rows = |i: usize| self.files[i].data_file.record_count();
+        if inside().map(rows).sum::<u64>() >= counted {
+            // Copies of readings count once in a rollup. There are none if its files had as many rows as it counts.
+            let seen = inside().filter(|&i| self.files[i].sequence_number <= after).map(rows).sum::<u64>();
+            if seen == counted || inside().map(|i| self.sure[i]).sum::<u64>() >= counted {
+                return Ok(false);
+            }
+            let start = inside().map(|i| self.times[i].start).min().unwrap_or(time.start);
+            let end = inside().map(|i| self.times[i].end).max().unwrap_or(time.end);
+            if crate::query::readings_in(self.raw, start..end).await? >= counted {
+                return Ok(false);
+            }
+        }
+        Ok(!deleted(self.raw, after, time).await?)
+    }
 }
 
 /// Whether a snapshot from after commit `after` of `raw` shows that another program took files of `time` out. Such a
