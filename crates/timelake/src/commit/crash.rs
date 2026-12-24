@@ -204,9 +204,9 @@ async fn kill_at_every_request(stage: Stage, change: Change, expired_file_retent
         let found = rows(&stage).await;
         assert!(found == after || (!finished && found == before), "{case}: {found:?}");
         if found == after {
-            done += 1
+            done += 1;
         } else {
-            undone += 1
+            undone += 1;
         }
 
         // The next process does it again, and goes on.
