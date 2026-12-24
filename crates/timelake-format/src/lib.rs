@@ -142,6 +142,10 @@ pub mod property {
     pub const FORMAT_VERSION: &str = "timelake.format-version";
     /// On a raw table: its rollups, comma-separated table names (spec 27).
     pub const ROLLUPS: &str = "timelake.rollups";
+    /// Retention has dropped the time partitions that ended by this time (milliseconds since the epoch). Set by the
+    /// commit that drops them; it never moves back. A table with rollups that has dropped nothing has a time before all
+    /// others.
+    pub const DROPPED_BEFORE: &str = "timelake.dropped-before";
     /// `false` to stop the Timelake reader answering queries on this table from its rollups.
     pub const ROLLUP_ROUTING: &str = "timelake.rollup-routing";
     /// On a rollup: the raw table it summarises.

@@ -97,9 +97,10 @@ pub struct Fitted {
 pub fn unclear_column(file: &str, column: &str) -> String {
     format!(
         "{file} doesn't tell which of its columns is {column:?}: it lacks Iceberg field ids, and a name in it has \
-         meant other columns of the table, or an earlier schema is gone from the table's metadata. If the file has no \
-         field ids at all, the table property {NAME_MAPPING} (Iceberg's name mapping) can say which columns its names \
-         are, except for the fields inside structs, lists, and maps. Otherwise, replace the file"
+         meant other columns of the table, or an earlier schema is gone from the table's metadata, or the table property \
+         {NAME_MAPPING} (Iceberg's name mapping) gives the fields inside the column other names than the table does. If \
+         the file has no field ids at all, that property can say which columns its names are, except for the fields \
+         inside a column (issue #349). Otherwise, or if it is the reason itself, replace the file"
     )
 }
 
@@ -138,14 +139,14 @@ impl TableColumns {
     /// [`NAME_MAPPING`]).
     pub fn new(schema: &Schema, history: &ColumnHistory, name_mapping: Option<&str>) -> Self {
         let past = history.schemas.iter().flat_map(|s| &s.columns).map(|c| (c.name.clone(), Some(c.id)));
-        let mapping = name_mapping.map_or(Some(vec![]), mapped_names);
+        let mapping = name_mapping.map_or(Some(Mapping::default()), |json| Mapping::parse(json, schema.fields()));
         let names_known = mapping.is_some() && history.is_complete();
-        let mapping = meanings(mapping.unwrap_or_default());
-        let mut names = meanings(past);
+        let mapping = mapping.unwrap_or_default();
+        let mut names = if names_known { meanings(past) } else { HashMap::new() };
         // Iceberg lets the mapping decide, also where a name has had several meanings.
-        names.extend(mapping.clone());
-        if !names_known {
-            names = mapping;
+        names.extend(meanings(mapping.names));
+        for name in mapping.others_inside {
+            names.entry(name).or_default().push(None); // A second meaning, so the column is unclear.
         }
         let columns = history.schemas.iter().flat_map(|s| &s.columns);
         let defaults: HashSet<i32> = columns.filter(|c| c.has_default).map(|c| c.id).collect();
@@ -289,19 +290,66 @@ fn meanings(names: impl IntoIterator<Item = (String, Option<i32>)>) -> HashMap<S
     meanings
 }
 
-/// The top-level names in a name mapping, with their field ids; `None` if it can't be read.
-fn mapped_names(json: &str) -> Option<Vec<(String, Option<i32>)>> {
-    let mapping: Value = serde_json::from_str(json).ok()?;
-    let mut out = vec![];
-    for column in mapping.as_array()? {
-        // Without a field id, the names belong to no column.
-        let id = column.get("field-id").map(|id| i32::try_from(id.as_i64()?).ok());
-        let id = id.map_or(Some(None), |id| id.map(Some))?;
-        for name in column.get("names")?.as_array()? {
-            out.push((name.as_str()?.to_string(), id));
+/// What a table's name mapping says about its columns.
+#[derive(Default)]
+struct Mapping {
+    /// The names, with their field ids.
+    names: Vec<(String, Option<i32>)>,
+    /// The names of columns with fields inside that the mapping calls something else than the table.
+    others_inside: HashSet<String>,
+}
+
+impl Mapping {
+    /// `None` if it can't be read.
+    fn parse(json: &str, columns: &Fields) -> Option<Self> {
+        let mapping: Value = serde_json::from_str(json).ok()?;
+        let mut out = Self::default();
+        for column in mapping.as_array()? {
+            // Without a field id, the names belong to no column.
+            let id = column.get("field-id").map(|id| i32::try_from(id.as_i64()?).ok());
+            let id = id.map_or(Some(None), |id| id.map(Some))?;
+            let ours = columns.iter().find(|f| id.is_some() && field_id(f) == id);
+            let same_inside = ours.is_none_or(|f| same_names_inside(column, f.data_type()));
+            for name in column.get("names")?.as_array()? {
+                let name = name.as_str()?.to_string();
+                if !same_inside {
+                    out.others_inside.insert(name.clone());
+                }
+                out.names.push((name, id));
+            }
         }
+        Some(out)
     }
-    Some(out)
+}
+
+/// Whether `entry`, a name mapping's entry for a column with `data_type`, says nothing about the
+/// fields inside, or gives each the name that it has in the table, at every depth.
+fn same_names_inside(entry: &Value, data_type: &DataType) -> bool {
+    let entries = match entry.get("fields") {
+        None | Some(Value::Null) => return true,
+        Some(Value::Array(entries)) => entries,
+        Some(_) => return false,
+    };
+    let names = |entry: &Value, name: &str| {
+        entry.get("names").and_then(Value::as_array).is_some_and(|names| names.iter().any(|n| n == name))
+    };
+    let same = |field: &FieldRef| {
+        let mut named = entries.iter().filter(|e| names(e, field.name()));
+        let (Some(entry), None) = (named.next(), named.next()) else { return false };
+        let id = entry.get("field-id").and_then(Value::as_i64);
+        id.is_some() && id == field_id(field).map(i64::from) && same_names_inside(entry, field.data_type())
+    };
+    entries.is_empty() || fields_inside(data_type).iter().all(same)
+}
+
+/// The fields of a struct, the element of a list, or the key and value of a map.
+fn fields_inside(data_type: &DataType) -> &[FieldRef] {
+    match data_type {
+        DataType::Struct(fields) => fields,
+        DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _) => std::slice::from_ref(f),
+        DataType::Map(entries, _) => fields_inside(entries.data_type()),
+        _ => &[],
+    }
 }
 
 fn field_id(field: &Field) -> Option<i32> {
@@ -344,12 +392,8 @@ fn holds_struct(data_type: &DataType) -> bool {
 /// The types in a list (its elements) or a map (its keys and values).
 fn entry_types(data_type: &DataType) -> Vec<&DataType> {
     match data_type {
-        DataType::List(f) | DataType::LargeList(f) | DataType::FixedSizeList(f, _) => vec![f.data_type()],
-        DataType::Map(entries, _) => match entries.data_type() {
-            DataType::Struct(fields) => fields.iter().map(|f| f.data_type()).collect(),
-            _ => vec![],
-        },
-        _ => vec![],
+        DataType::Struct(_) => vec![],
+        _ => fields_inside(data_type).iter().map(|f| f.data_type()).collect(),
     }
 }
 
@@ -540,6 +584,7 @@ mod tests {
     use parquet::arrow::ArrowWriter;
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     use parquet::file::properties::{EnabledStatistics, WriterProperties};
+    use serde_json::json;
 
     use super::*;
     use crate::keys::{PastColumn, PastSchema};
@@ -793,6 +838,83 @@ mod tests {
         assert_eq!(fit_names(&["z", "c"], &table(Some(mapping))), (names("z,d"), false, names("b,a")));
     }
 
+    /// A name mapping can also name the fields inside a column. If it gives them other names than the
+    /// table does, a rewrite by the table's names would put values into the wrong fields.
+    #[test]
+    fn a_mapping_with_other_names_inside_a_column_makes_it_unclear() {
+        let inner = |ids: [i32; 2]| Fields::from(vec![number(ids[0], "x"), number(ids[1], "y")]);
+        let list = |ids: [i32; 3]| {
+            DataType::List(Arc::new(field(ids[0], "element", DataType::Struct(inner([ids[1], ids[2]])))))
+        };
+        let map = |ids: [i32; 4]| {
+            let value = field(ids[1], "value", DataType::Struct(inner([ids[2], ids[3]])));
+            let key = field(ids[0], "key", DataType::Utf8).with_nullable(false);
+            let entries = DataType::Struct(Fields::from(vec![key, value]));
+            DataType::Map(Arc::new(Field::new("entries", entries, false)), false)
+        };
+        let columns = [
+            field(1, "s", DataType::Struct(inner([11, 12]))),
+            field(2, "l", list([20, 21, 22])),
+            field(3, "m", map([30, 31, 32, 33])),
+        ];
+        let history = history(&[&[(1, "s"), (2, "l"), (3, "m")]]);
+        let read = |s: &str, mapping: Option<&Value>| {
+            let nothing = |name, data_type: DataType| {
+                (field(0, name, data_type.clone()), arrow_array::new_null_array(&data_type, 2))
+            };
+            let file = file(vec![
+                nothing(s, DataType::Struct(inner([0, 0]))),
+                nothing("l", list([0, 0, 0])),
+                nothing("m", map([0, 0, 0, 0])),
+            ]);
+            let mapping = mapping.map(ToString::to_string);
+            let table = TableColumns::new(&Schema::new(columns.to_vec()), &history, mapping.as_deref());
+            let fitted = table.fit(&file.1).unwrap();
+            let footer = fitted.footer.as_ref().unwrap_or(&file.1);
+            let names = footer.file_metadata().schema().get_fields().iter().map(|f| f.name().to_string()).collect();
+            let certain = table.for_rewrite(&Arc::new(file.1.clone())).unwrap().is_some();
+            assert_eq!(certain, fitted.certain);
+            (certain, fitted.unclear, names)
+        };
+        let certain = |s: &str, mapping: Option<&Value>| read(s, mapping).0;
+        assert!(certain("s", None));
+
+        let fields = |x: i32, y: i32| json!([{"field-id": x, "names": ["x"]}, {"field-id": y, "names": ["y"]}]);
+        let mapping = |s: Value, element: Value, value: Value| {
+            json!([
+                {"field-id": 1, "names": ["s", "old_s"], "fields": s},
+                {"field-id": 2, "names": ["l"], "fields": [{"field-id": 20, "names": ["element"], "fields": element}]},
+                {"field-id": 3, "names": ["m"], "fields": [
+                    {"field-id": 30, "names": ["key"]},
+                    {"field-id": 31, "names": ["value"], "fields": value},
+                ]},
+            ])
+        };
+        let same = mapping(fields(11, 12), fields(21, 22), fields(32, 33));
+        // A program that sets a mapping when it adds files names every field.
+        assert!(certain("s", Some(&same)) && certain("old_s", Some(&same)));
+        // One that says nothing about them.
+        let columns_only = json!([
+            {"field-id": 1, "names": ["s"]}, {"field-id": 2, "names": ["l"]}, {"field-id": 3, "names": ["m"], "fields": []},
+        ]);
+        assert!(certain("s", Some(&columns_only)));
+        let missing = json!([{"field-id": 11, "names": ["x"]}]);
+        let twice = json!([{"field-id": 11, "names": ["x"]}, {"field-id": 12, "names": ["x", "y"]}]);
+        for (what, unclear, other) in [
+            ("swapped in a struct", "s", mapping(fields(12, 11), fields(21, 22), fields(32, 33))),
+            ("swapped in a list", "l", mapping(fields(11, 12), fields(22, 21), fields(32, 33))),
+            ("swapped in a map", "m", mapping(fields(11, 12), fields(21, 22), fields(33, 32))),
+            ("a field without a name", "s", mapping(missing, fields(21, 22), fields(32, 33))),
+            ("a name for two fields", "s", mapping(twice, fields(21, 22), fields(32, 33))),
+        ] {
+            // The other two columns are read under their names.
+            let names = ["s", "l", "m"].map(|n| if n == unclear { format!("{n} (dropped)") } else { n.to_string() });
+            let expected = (false, vec![unclear.to_string()], names.to_vec());
+            assert_eq!(read("s", Some(&other)), expected, "{what}");
+            assert!(!certain("old_s", Some(&other)), "{what}");
+        }
+    }
+
     /// Field ids on some of the columns only. No writer is known to leave a file like that.
     #[test]
     fn a_column_without_an_id_beside_others_is_unclear() {
@@ -809,6 +931,15 @@ mod tests {
             assert_eq!(fields.iter().map(|f| f.name()).collect::<Vec<_>>(), names);
             // A name that no column has ever had: not a column of the table.
             assert!(table.fit(&some("z")).unwrap().certain, "{now:?}");
+        }
+        // A name that only the mapping has, or a mapping that can't be read: the file isn't rewritten.
+        let schemas: &[&[(i32, &str)]] = &[&[(1, "a"), (2, "b")]];
+        let fields = Schema::new(vec![number(1, "a"), number(2, "b")]);
+        let mapping = r#"[{"field-id": 1, "names": ["a"]}, {"field-id": 2, "names": ["b", "z"]}]"#;
+        for mapping in [mapping, "not JSON"] {
+            let table = TableColumns::new(&fields, &history(schemas), Some(mapping));
+            assert_eq!(table.fit(&some("z")).unwrap().unclear, ["b"], "{mapping}");
+            assert!(table.for_rewrite(&Arc::new(some("z"))).unwrap().is_none(), "{mapping}");
         }
         // A schema that the metadata has lost may have had it.
         let mut history = history(&[&[(1, "a")], &[(1, "a")]]);

@@ -1,9 +1,8 @@
 //! Bringing a table to the current format (`timelake upgrade`) and undoing it (`rollback`).
 //!
-//! Every step is an ordinary commit, so nothing is lost: the previous snapshots stay readable,
-//! and the upgrade first sets `timelake.keep-snapshots-until` so none of them expires for a while
-//! ([`DEFAULT_KEEP_SNAPSHOTS`] unless told otherwise). Within that time, [`Table::rollback`] returns the table to the snapshot it
-//! had before the upgrade.
+//! Every step is an ordinary commit, so nothing is lost: the previous snapshots stay readable, and the upgrade first
+//! sets `timelake.keep-snapshots-until` so none of them expires for a while ([`DEFAULT_KEEP_SNAPSHOTS`] unless told
+//! otherwise). Within that time, [`Table::rollback`] returns the table to the snapshot it had before the upgrade.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -18,6 +17,7 @@ use crate::alter::write_properties;
 use crate::commit::{Change, commit, publish_retrying, rows_writable};
 use crate::error::{Error, Result};
 use crate::maintain::{MaintainOptions, compaction_plan};
+use crate::rollup::RollupRefresh;
 use crate::storage::Uploads;
 use crate::table::Table;
 use crate::{Session, head, property, summary};
@@ -160,7 +160,12 @@ impl Table {
 /// merged in parts).
 async fn compact(mut table: Table) -> Result<Table> {
     loop {
-        let o = MaintainOptions { retention: false, expire: false, ..Default::default() };
+        let o = MaintainOptions {
+            retention: false,
+            rollups: RollupRefresh::Never,
+            expire: false,
+            ..MaintainOptions::default()
+        };
         let (compacted, report) = table.maintain(o).await?;
         table = compacted;
         if !report.more_to_compact || report.files_rewritten == 0 {
@@ -182,7 +187,8 @@ async fn plan(table: &Table, opts: &UpgradeOptions) -> Result<Vec<UpgradeStep>> 
     }
     if opts.compact {
         let o = MaintainOptions { retention: false, expire: false, ..Default::default() };
-        let compaction = compaction_plan(table, &o, !table.columns().never_changed()).await?.groups;
+        // With the footers, or a group that compaction leaves alone would be a step each time.
+        let compaction = compaction_plan(table, &o, true).await?.groups;
         if !compaction.is_empty() {
             let files = compaction.iter().map(|(_, files)| files.len()).sum();
             let partitions = compaction.iter().map(|(p, _)| p).collect::<HashSet<_>>().len();

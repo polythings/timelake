@@ -112,7 +112,8 @@ pub async fn append<H: Host>(
     let snapshot_times = table.metadata.snapshot_list().into_iter().map(|s| s.timestamp_ms);
     let mut maintain_opts = MaintainOptions::inline(&table.contract, snapshot_times, touched, host.now_ms());
     maintain_opts.max_bytes = opts.max_compact_bytes;
-    match maintain(host, table.clone(), &maintain_opts).await {
+    // Boxed, or the future of every append has its size.
+    match Box::pin(maintain(host, table.clone(), &maintain_opts)).await {
         Ok((maintained, done)) => {
             report.maintenance = (!done.is_noop()).then_some(Ok(done));
             Ok((maintained, report))

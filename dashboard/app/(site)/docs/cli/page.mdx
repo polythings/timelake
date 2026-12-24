@@ -102,7 +102,7 @@ timelake maintain iot.readings --no-expire
 | `--no-expire` | Skip snapshot expiry and file cleanup. |
 | `--no-rollups` | Skip refreshing the tables' [rollups](/docs/rollups). |
 
-Each table gets a line saying what each step did: partitions and files compacted, rows, duplicates removed and megabytes read, partitions and files dropped, rollups refreshed, snapshots expired, objects deleted, files that wait for `expired-file-retention` before a later run deletes them, and files that were due for deletion but kept because the newest version uses them (listed by an expiry that was cut short or gave up before it published, or by a writer with an outdated version). One merge reads at most 24 files; when a partition needed more, the line ends its compaction part with "more to compact, run again".
+Each table gets a line saying what each step did: partitions and files compacted, rows, duplicates removed and megabytes read, partitions and files dropped, rollups refreshed (and rows they will never have), snapshots expired, objects deleted, files that wait for `expired-file-retention` before a later run deletes them, and files that were due for deletion but kept because the newest version uses them (listed by an expiry that was cut short or gave up before it published, or by a writer with an outdated version). One merge reads at most 24 files; when a partition needed more, the line ends its compaction part with "more to compact, run again".
 
 ### Files that compaction leaves alone
 
@@ -120,6 +120,7 @@ No rows are lost, but such a file stays small: later runs leave it alone too, an
     {"field-id": 4, "names": ["_ingest_ts"]}
   ]'
   ```
+- **The file has no field ids, and the name mapping gives the fields inside a column (`fields`) other names than the table does.** Timelake doesn’t follow these names yet ([#349](https://github.com/polythings/timelake/issues/349)). Another program may have set the mapping.
 - **A required column was added after the file was written.** Make the column optional, with the program that added it.
 - **A column with a default value for older rows was added** (`initial-default`, Iceberg v3). Timelake doesn’t fill in such values. A program that does can rewrite the file.
 - **The fields inside a struct changed.** Timelake can’t rewrite these files yet ([#288](https://github.com/polythings/timelake/issues/288)).
@@ -188,7 +189,7 @@ List tables as `namespace.table`; `--json` prints a JSON array.
 
 ## duckdb
 
-Print the DuckDB SQL that reads a table without Timelake: the newest version, the current version by its metadata file (fewer requests per query, see [Reading with DuckDB](/docs/querying#reading-with-duckdb)), and the location of the table's last-value index.
+Print the DuckDB SQL that reads a table without Timelake: the newest version, the current version by its metadata file (fewer requests per query, see [Reading with DuckDB](/docs/querying#reading-with-duckdb)), and the location of the table's last-value index, unless Timelake doesn’t read the index either ([when](/docs/querying#reading-with-duckdb)).
 
 ## index
 
