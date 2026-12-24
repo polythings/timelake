@@ -553,12 +553,13 @@ mod tests {
         let once = rows(&[(T0 + 5, 1, 6.0), (T0 + 9, 1, 7.0)]);
         for twice_first in [true, false] {
             let t = faulty_lake().0.create_table("iot.r", &schema(), opts()).await.unwrap();
-            let days = timelake_format::rows::sort_and_split(&t.schema(), t.contract(), &[once.clone()], 0).unwrap();
+            let days = timelake_format::rows::sort_and_split(&t.schema(), t.contract(), std::slice::from_ref(&once), 0)
+                .unwrap();
             let t = if twice_first {
                 let t = append_mistagged(&t, days[0].0, twice.clone(), "device").await;
-                t.append(&[once.clone()], no_maintenance()).await.unwrap().0
+                t.append(std::slice::from_ref(&once), no_maintenance()).await.unwrap().0
             } else {
-                let (t, _) = t.append(&[once.clone()], no_maintenance()).await.unwrap();
+                let (t, _) = t.append(std::slice::from_ref(&once), no_maintenance()).await.unwrap();
                 append_mistagged(&t, days[0].0, twice.clone(), "device").await
             };
             for strategy in ["merge", "keys-first"] {
@@ -578,7 +579,7 @@ mod tests {
     #[tokio::test]
     async fn files_of_older_versions_cost_nothing_more() {
         use crate::testing::{T0, append_sorted, batch as rows, faulty_lake, opts, reopen, schema};
-        use crate::{Contract, MaintainOptions, Session};
+        use crate::{MaintainOptions, Session};
 
         fn steps(plan: &Arc<dyn ExecutionPlan>) -> Vec<String> {
             let below = plan.children().into_iter().flat_map(steps);
@@ -589,15 +590,20 @@ mod tests {
         for older in [false, true] {
             let (lake, store) = faulty_lake();
             let mut t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
-            let contract = match older {
-                true => Contract { key_ids: None, ..t.contract().clone() },
-                false => t.contract().clone(),
-            };
+            let mut contract = t.contract().clone();
+            if older {
+                contract.key_ids = None;
+            }
             // Two files of the first day share a reading. The other days have a file each.
             for (day, from) in [(0, 0), (0, 5), (1, 0), (2, 0)] {
-                let at = |i| T0 + day * crate::query::time::DAY_MICROS + i;
-                let batch = rows(&(from..from + 6).map(|i| (at(i), 1, (day * 10 + i) as f64)).collect::<Vec<_>>());
-                let days = timelake_format::rows::sort_and_split(&t.schema(), &contract, &[batch.clone()], 0).unwrap();
+                let row = |i: i32| {
+                    let time = T0 + i64::from(day) * crate::query::time::DAY_MICROS + i64::from(i);
+                    (time, 1, f64::from(day * 10 + i))
+                };
+                let batch = rows(&(from..from + 6).map(row).collect::<Vec<_>>());
+                let days =
+                    timelake_format::rows::sort_and_split(&t.schema(), &contract, std::slice::from_ref(&batch), 0)
+                        .unwrap();
                 t = append_sorted(&t, days[0].0, batch, &contract).await;
             }
             crate::flush().await;
