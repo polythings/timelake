@@ -804,7 +804,7 @@ mod tests {
     fn the_error_says_which_file_to_delete() {
         let error = other_table("s3://b/t", &base(), Some(&id("bbbb", 501)));
         assert!(error.starts_with("s3://b/t/metadata/v501.metadata.json is of another table (table-uuid bbbb)"));
-        assert!(error.contains("version 7, which was loaded before (table-uuid aaaa)"), "{error}");
+        assert!(error.contains("version 7, which was loaded before (table-uuid aaaa)"));
         assert!(other_table("s3://b/t", &base(), None).contains("since version 7 was loaded; load it again"));
     }
 
