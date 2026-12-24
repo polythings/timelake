@@ -122,6 +122,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Fixed
 
+- `ORDER BY time DESC LIMIT k` left out rows without a time, which come first in that order, if another program had written
+  them to an older partition than the k newest rows are in.
 - On the local disk, the head of an older version could replace that of a newer one if a process committed twice in a
   short time. No answer was wrong, but each load of the table read the manifests until the next commit. On object stores,
   that could happen if more than five writers wrote their heads at the same time.
@@ -590,6 +592,12 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Changed
 
+- `ORDER BY time DESC, device LIMIT k` reads the newest time partitions first and stops there, as `ORDER BY time DESC LIMIT
+  k` does (setting `newest-first`). With a second sort column, it read the whole table
+  ([#419](https://github.com/polythings/timelake/issues/419)).
+- Such a query that finds few rows in the newest partition, for example because a device went silent, goes back in time 2,
+  4, 8, and so on partitions at once, instead of one after another
+  ([#421](https://github.com/polythings/timelake/issues/421)).
 - The first query of a table on object storage takes 2 requests fewer if it has no aggregates: it no longer looks for the
   table's rollups.
 - A retention of a raw table that is too short for one of its rollups is refused, when the rollup is created and when
