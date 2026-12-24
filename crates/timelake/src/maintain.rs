@@ -1084,9 +1084,11 @@ mod tests {
             let mut o = short_log();
             o.properties.insert(crate::property::EXPIRED_FILE_RETENTION.into(), kept.into());
             let t = small_files(&lake.create_table("iot.r", &schema(), o).await.unwrap(), 0, 4).await;
+            let inputs: Vec<_> = store.paths().await.into_iter().filter(|p| p.contains("/data/")).collect();
             let first = reopen(&store).table("iot.r").await.unwrap();
             let (first, report) = first.maintain(MaintainOptions::default()).await.unwrap();
-            assert_eq!((report.files_rewritten, report.objects_deleted > 0), (4, kept == "off"));
+            let left = store.paths().await.into_iter().filter(|p| inputs.contains(p)).count();
+            assert_eq!((report.files_rewritten, left), (4, if kept == "off" { 0 } else { 4 }));
             let newest = small_files(&first, 4, more).await;
             let before = store.paths().await;
 
