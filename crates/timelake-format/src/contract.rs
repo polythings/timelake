@@ -360,10 +360,11 @@ impl Contract {
     }
 
     /// Whether the last-value index, its file and the copy in a head, has the newest row of every series with the
-    /// values of its own columns. If names have moved, one that Timelake 0.7.0 went on with has the newest rows by
-    /// another column, or values under the name of another one, and nothing in it says so.
+    /// values of its own columns. Timelake 0.7.0 and older go by the names. If one has moved, or if it can't be told
+    /// which columns the key is, an index they went on with can have the newest rows by another column, or values under
+    /// the name of another one, and nothing in it says so.
     pub fn index_counts(&self) -> bool {
-        !self.names_moved
+        self.unknown_keys.is_none() && !self.names_moved
     }
 
     /// Errors when this Timelake can't read the table correctly: its format is newer than

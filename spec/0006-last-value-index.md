@@ -40,8 +40,9 @@ hundreds of thousands of series; making its cost per commit independent of the s
   name or position, so fields inside a column move the same way. Even without an append, such a version can write the
   wrong values into a head, beside an index file that is still right. Nothing in either says so. So latest-row queries
   read the data files if any name has belonged to two columns, if the fields inside a column have changed in more than
-  added or dropped ones, or if the metadata has lost a schema (`Contract::index_counts`). A mark that says that an index
-  is by this key and these columns comes with #57.
+  added or dropped ones, or if the metadata has lost a schema (`Contract::index_counts`). If it can't be told which
+  columns the key is, `latest` stops with the same error as other queries. A mark that says that an index is by this key
+  and these columns comes with #57.
 - **Reads:** the Timelake reader rewrites latest-row queries (`ROW_NUMBER() … = 1`, `ORDER BY time DESC LIMIT 1` per
   series, `timelake latest`) onto the index. v0: 12 requests instead of 1,700–3,600 on S3; with the head, a cold
   `latest` takes one round trip.

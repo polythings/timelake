@@ -487,6 +487,24 @@ mod tests {
         assert!(index_may_be_wrong(&[&created, &[c(6, "high"), c(7, "low")], &created]), "swapped, and back");
     }
 
+    /// The key's names may have moved if the key can't be told.
+    #[test]
+    fn an_index_counts_only_with_a_known_key() {
+        let properties = [(property::TIME_COLUMN, "time"), (property::INGEST_TIME_COLUMN, "_ingest_ts")];
+        let of_table = |key: &str, now: &[(i32, &str)]| {
+            let properties = properties.into_iter().chain([(property::SERIES_KEY, key)]);
+            let properties = properties.map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            Contract::of_table(&properties, &history(now)).unwrap()
+        };
+        let known = of_table("device", &CREATED);
+        assert!(known.unknown_keys.is_none() && known.index_counts());
+        let dropped = [CREATED[0], CREATED[2], CREATED[4]];
+        for (key, now) in [("slot", &CREATED[..]), ("device", &dropped[..])] {
+            let unknown = of_table(key, now);
+            assert!(unknown.unknown_keys.is_some() && !unknown.index_counts());
+        }
+    }
+
     /// So can a field inside one, and one that only takes the place of another.
     #[test]
     fn names_inside_columns_move_too() {

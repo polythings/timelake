@@ -144,9 +144,7 @@ impl TimelakeProvider {
         filters: &[Expr],
         limit: Option<usize>,
     ) -> DfResult<(Arc<dyn ExecutionPlan>, PlanCounters)> {
-        if self.kind != Kind::Latest {
-            keys_known(table)?;
-        }
+        keys_known(table)?;
         let scan = Scan::new(table, state, projection, filters)?;
         let plan = match self.kind {
             Kind::Latest => scan_latest(table, projection).await?,
@@ -157,14 +155,17 @@ impl TimelakeProvider {
     }
 }
 
-/// Refuses to read the table's files if it can't be told which columns are its key: readings of two series could count as
-/// copies of one, also when the columns named exist.
-fn keys_known(table: &Table) -> DfResult<()> {
+/// Refuses to read the table if it can't be told which columns are its key: readings of two series could count as copies
+/// of one, also when the columns named exist, and Timelake 0.7.0 may have left series out of the last-value index.
+pub(super) fn keys_known(table: &Table) -> DfResult<()> {
     table.contract().check_keys().map_err(|why| DataFusionError::Plan(format!("{}: {why}", table.name())))
 }
 
 async fn scan_latest(table: &Table, projection: Option<&Vec<usize>>) -> DfResult<Arc<dyn ExecutionPlan>> {
-    let uri = table.last_value_index().ok_or_else(|| DataFusionError::Plan("no last-value index".into()))?;
+    let uri = table.index_by_series().ok_or_else(|| {
+        // The query was planned with an earlier version.
+        DataFusionError::Plan(format!("another program changed {}: run the query again", table.name()))
+    })?;
     let batch = crate::lvi::read(table, &uri).await?;
     Ok(MemorySourceConfig::try_new_exec(&[vec![batch]], table.schema(), projection.cloned())?)
 }

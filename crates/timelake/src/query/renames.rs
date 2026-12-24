@@ -828,6 +828,33 @@ async fn an_index_with_values_of_another_column_is_not_read() {
     }
 }
 
+/// While it can't be told which columns the key is, the index isn't read either: 0.7.0 can have left series out of it, or
+/// given it the values of a dropped column. `latest` stops with the error of every other query.
+#[tokio::test]
+async fn the_newest_rows_need_a_known_key() {
+    let another_key = |metadata: &mut Value| metadata["properties"][property::SERIES_KEY] = json!("slot");
+    let added_again: Change = |f| {
+        let mut device = f.remove(1);
+        device["id"] = json!(100);
+        f.push(device);
+    };
+    for (what, dropped) in [("--set series-key=device", false), ("another program has dropped", true)] {
+        let (_, store, table) = table(None).await;
+        if dropped {
+            change_fields(&table, added_again).await;
+        } else {
+            change_metadata(&table, another_key).await;
+        }
+        let lake = reopen(&store);
+        let changed = lake.table("iot.r").await.unwrap();
+        assert!(changed.last_value_index().is_some() && !changed.contract().index_counts());
+        let session = Session::new(lake);
+        let query = session.sql("SELECT low FROM iot.r").await.unwrap().collect().await.unwrap_err();
+        assert!(query.to_string().contains(what), "{query}");
+        assert_eq!(session.latest("iot.r").await.unwrap_err().to_string(), query.to_string());
+    }
+}
+
 /// The fields inside a column have ids, too. A cast of a struct goes by their names.
 #[tokio::test]
 async fn names_inside_columns_are_followed_in_the_newest_rows() {

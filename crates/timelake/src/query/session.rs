@@ -13,7 +13,7 @@ use datafusion::sql::sqlparser::dialect::dialect_from_str;
 
 use super::CATALOG;
 use super::catalog::{INFORMATION_SCHEMA, LakeCatalog};
-use super::provider::TimelakeProvider;
+use super::provider::{TimelakeProvider, keys_known};
 use super::query_stats::{PlanCounters, QueryResult, ScanStats, Shared};
 use super::rewrite::LatestRewrite;
 use super::rollup::{definition_of, refresh_session, rollup_frame};
@@ -276,6 +276,7 @@ impl Session {
         let interval = self.version_check_interval();
         self.catalog.set_interval(interval);
         let table = self.lake.table_recent(&table.try_into()?, interval, Duration::ZERO).await?;
+        keys_known(&table)?;
         let Some(time_column) = table.contract().time_column.clone() else {
             return Err(Error::invalid(format!("{} has no time column", table.name())));
         };

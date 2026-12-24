@@ -50,8 +50,8 @@ cache). A file without field ids has the columns its names have meant, also in t
 meant several, or the metadata has lost a schema, each of the columns it may mean is unclear in the file
 (`Fitted::unclear`), and a query that uses one stops with an error; a query that doesn't goes on. The bounds in a
 manifest have field ids, so they can still rule such a file out. While the key itself isn't known
-(`Contract::unknown_keys`), every query of the data stops: going by the names could leave out readings of other series
-as duplicates.
+(`Contract::unknown_keys`), every query stops, `latest` included: going by the names could leave out readings of other
+series as duplicates, and the last-value index can lack series.
 
 Timelake 0.7.0 and older go by the names. If a name of a key column, now or before, has also been another column's,
 their files can be in the order of that one and hold copies of a reading, though they name the table's sort order. So
