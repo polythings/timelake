@@ -7,7 +7,7 @@ use std::sync::atomic::AtomicUsize;
 use async_trait::async_trait;
 use tempfile::TempDir;
 use timelake::arrow::array::{ArrayRef, AsArray, Float64Array, StringArray, TimestampMicrosecondArray};
-use timelake::arrow::datatypes::Int64Type;
+use timelake::arrow::datatypes::{Int64Type, Schema};
 use timelake::{MaintainOptions, Session, TableOptions};
 use tokio::runtime::Runtime;
 use tokio::sync::Semaphore;
@@ -596,9 +596,9 @@ async fn a_query_over_several_records_fails_as_a_whole() {
                 GROUP BY device\n";
     let pipeline = Pipeline::open(config(&dir, more)).await.unwrap();
     let line = |v: &str| format!(r#"{{"time": "2026-01-01T00:00:00Z", "device": "a", "v": "{v}"}}"#);
-    // One value the query fails on, and one record that isn't JSON.
-    for bad in [line("?"), "{".into()] {
-        let lines = [line("1"), bad, line("3")];
+    // One value the query fails on, one record that isn't JSON, and nothing but such records.
+    let bad: [String; 3] = ["{".into(), "3".into(), "}".into()];
+    for lines in [[line("1"), line("?"), line("3")], [line("1"), "{".into(), line("3")], bad] {
         let receipt = pipeline.push(ndjson(&lines)).unwrap();
         pipeline.flush().await.unwrap();
         let done = receipt.committed().await.unwrap();
@@ -610,6 +610,12 @@ async fn a_query_over_several_records_fails_as_a_whole() {
         );
         assert_eq!(count(&dir, &letter).await, 1, "{done:?}");
     }
+    // A body that is one dead letter already keeps its reason.
+    let receipt = pipeline.push(Payload::Json("[1, ".into())).unwrap();
+    pipeline.flush().await.unwrap();
+    let done = receipt.committed().await.unwrap();
+    assert!(done.rejections.len() == 1 && done.rejections[0].reason.starts_with("not a JSON array"), "{done:?}");
+    assert!(!done.rejections[0].reason.contains("the processors"), "{done:?}");
 }
 
 /// What can't be stored is kept as the client sent it, with its place in the batch, whichever step
@@ -650,6 +656,25 @@ async fn a_dead_letter_table_that_drops_records_is_refused_on_opening() {
     config.outputs.dead_letter.table = Some("iot.letters".parse().unwrap());
     let error = Pipeline::open(config).await.unwrap_err().to_string();
     assert!(error.contains("iot.letters") && error.contains("pipeline"), "{error}");
+}
+
+/// A letter for a whole batch has no `record`, and one for a batch without an id no `batch_id`. The
+/// other columns always have a value.
+#[tokio::test]
+async fn a_dead_letter_table_that_needs_every_value_is_refused_on_opening() {
+    let dir = TempDir::new().unwrap();
+    let schema = timelake::parse_schema(crate::dead_letter::SCHEMA).unwrap();
+    for (required, refused) in [("record", true), ("batch_id", true), ("received_at", false), ("reason", false)] {
+        let fields = schema.fields().iter().map(|f| f.as_ref().clone().with_nullable(f.name() != required));
+        let schema = Schema::new(fields.collect::<Vec<_>>());
+        let name = format!("iot.needs_{required}");
+        lake(&dir).create_table(name.as_str(), &schema, TableOptions::default()).await.unwrap();
+        let mut config = config(&dir, "");
+        config.outputs.dead_letter.table = Some(name.parse().unwrap());
+        let opened = Pipeline::open(config).await.map(drop);
+        let named = |e: &Error| e.to_string().contains(&format!("{required:?}"));
+        assert!(if refused { opened.as_ref().is_err_and(named) } else { opened.is_ok() }, "{required}: {opened:?}");
+    }
 }
 
 #[tokio::test]

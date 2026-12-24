@@ -71,7 +71,7 @@ pub(super) fn read_ipc(body: &[u8]) -> Result<Vec<RecordBatch>, ArrowError> {
     StreamReader::try_new(body, None)?.collect()
 }
 
-/// `batches` as JSON lines, or as an Arrow IPC stream if JSON has no form for one of their types.
+/// `batches` as JSON lines, or as Arrow IPC streams if JSON has no form for one of their types.
 pub(super) fn json_lines(batches: &[RecordBatch]) -> Bytes {
     let mut writer = LineDelimitedWriter::new(vec![]);
     if batches.iter().try_for_each(|b| writer.write(b)).and_then(|()| writer.finish()).is_ok() {
@@ -80,9 +80,13 @@ pub(super) fn json_lines(batches: &[RecordBatch]) -> Bytes {
     write_ipc(batches).unwrap_or_else(|e| format!("can't be written: {e}").into())
 }
 
+/// A stream has one schema, so where the next batch has another one, another stream follows.
 fn write_ipc(batches: &[RecordBatch]) -> Result<Bytes, ArrowError> {
-    let Some(first) = batches.first() else { return Ok(Bytes::new()) };
-    let mut writer = StreamWriter::try_new(vec![], &first.schema())?;
-    batches.iter().try_for_each(|b| writer.write(b))?;
-    Ok(writer.into_inner()?.into())
+    let mut out = vec![];
+    for alike in batches.chunk_by(|a, b| a.schema() == b.schema()) {
+        let mut writer = StreamWriter::try_new(out, &alike[0].schema())?;
+        alike.iter().try_for_each(|b| writer.write(b))?;
+        out = writer.into_inner()?;
+    }
+    Ok(out.into())
 }

@@ -1,10 +1,11 @@
 use std::io::Write as _;
 use std::sync::Arc;
 
-use timelake::arrow::array::{Array, AsArray, Int32Array, Int64Array, StringArray, UnionArray};
+use timelake::arrow::array::{Array, ArrayRef, AsArray, Int32Array, Int64Array, StringArray, UnionArray};
 use timelake::arrow::datatypes::{
     DataType, Field, Float64Type, Int32Type, Int64Type, TimestampMicrosecondType, UnionFields,
 };
+use timelake::arrow::ipc::reader::StreamReader;
 use timelake::arrow::ipc::writer::StreamWriter;
 use timelake::arrow::util::pretty::pretty_format_batches;
 
@@ -242,17 +243,37 @@ fn a_payload_gives_its_records_back() {
     }
 }
 
+/// A union, for which JSON has no form.
+fn union(values: Vec<i32>) -> ArrayRef {
+    let fields = UnionFields::try_new([0], [Field::new("int", DataType::Int32, false)]).unwrap();
+    let ids = vec![0; values.len()].into();
+    Arc::new(UnionArray::try_new(fields, ids, None, vec![Arc::new(Int32Array::from(values))]).unwrap())
+}
+
 /// A column JSON has no form for keeps its values as an Arrow IPC stream.
 #[test]
 fn rows_without_a_json_form_are_kept_as_arrow() {
-    let values = UnionArray::try_new(
-        UnionFields::try_new([0], [Field::new("int", DataType::Int32, false)]).unwrap(),
-        vec![0, 0].into(),
-        None,
-        vec![Arc::new(Int32Array::from(vec![7, 8]))],
-    );
-    let batch = RecordBatch::try_from_iter([("nope", Arc::new(values.unwrap()) as _)]).unwrap();
+    let batch = RecordBatch::try_from_iter([("nope", union(vec![7, 8]))]).unwrap();
     let out = decoder("{}").decode(&Payload::Arrow(vec![batch.clone()]));
     assert_eq!((out.rejected.len(), out.rejected[0].records), (1, 2));
     assert_eq!(read_ipc(&out.rejected[0].payload).unwrap(), [batch]);
+}
+
+/// An IPC stream has one schema. Batches of a payload may have several, and under another one's
+/// their values would be in the wrong columns.
+#[test]
+fn a_payload_kept_as_arrow_has_each_batch_with_its_own_columns() {
+    let text = |s: &str| Arc::new(StringArray::from(vec![s])) as ArrayRef;
+    let batch = |columns| RecordBatch::try_from_iter(columns).unwrap();
+    let batches = [
+        batch([("device", text("a")), ("v", text("1")), ("nope", union(vec![1]))]),
+        batch([("device", text("b")), ("v", text("2")), ("nope", union(vec![2]))]),
+        batch([("v", text("3")), ("device", text("c")), ("nope", union(vec![3]))]),
+    ];
+    let whole = Payload::Arrow(batches.to_vec()).whole();
+    let (mut rest, mut kept) = (whole.as_ref(), vec![]);
+    while !rest.is_empty() {
+        kept.extend(StreamReader::try_new(&mut rest, None).unwrap().map(Result::unwrap));
+    }
+    assert_eq!(kept, batches);
 }

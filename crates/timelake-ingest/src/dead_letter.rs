@@ -15,6 +15,9 @@ use crate::decode::Rejected;
 pub(crate) const SCHEMA: &str = "received_at:timestamptz, pipeline:string, input:string, batch_id:string, record:long, \
                       records:long, reason:string, payload:string, encoding:string";
 
+/// The columns a letter may have no value for.
+const NULLS: [&str; 2] = ["batch_id", "record"];
+
 /// Rejected records and where they came from.
 #[derive(Clone, Debug)]
 pub(crate) struct Letter {
@@ -132,6 +135,9 @@ fn fits(table: &Table) -> timelake::Result<()> {
         if !schema.field_with_name(column.name()).is_ok_and(|f| f.data_type() == column.data_type()) {
             return refuse(format!("has no column {:?} of type {}", column.name(), column.data_type()));
         }
+    }
+    if let Some(name) = NULLS.iter().find(|name| schema.field_with_name(name).is_ok_and(|f| !f.is_nullable())) {
+        return refuse(format!("needs a value for its column {name:?}, which not every dead letter has"));
     }
     match schema.fields().iter().find(|f| !f.is_nullable() && needed.field_with_name(f.name()).is_err()) {
         Some(extra) => {

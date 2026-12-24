@@ -61,7 +61,9 @@ impl Preparer {
         let source = &self.sources[batch.input];
         let Accepted { id, payload, received_at, mut share, reply, .. } = batch;
         let Decoded { rows, records, mut rejected } = source.decoder.decode(&payload);
-        let rows = if records.is_empty() {
+        // Not when every record failed to decode: a batch that is needed whole is rejected as one.
+        let nothing_to_do = records.is_empty() && (source.by_record || rejected.iter().all(|r| r.record.is_none()));
+        let rows = if nothing_to_do {
             vec![]
         } else if source.by_record {
             let (rows, failed) = self.each(source, &rows, records.len(), received_at).await;
@@ -96,10 +98,17 @@ impl Preparer {
         count: usize,
         received_at: i64,
     ) -> (Vec<RecordBatch>, Vec<(usize, String)>) {
+        let ends: Vec<usize> = rows
+            .iter()
+            .scan(0, |end, batch| {
+                *end += batch.num_rows();
+                Some(*end)
+            })
+            .collect();
         let (mut done, mut failed) = (vec![], vec![]);
         let mut halves = Halves::of(count);
         while let Some(range) = halves.pop() {
-            match self.steps(source, slice(rows, &range), received_at).await {
+            match self.steps(source, slice(rows, &ends, &range), received_at).await {
                 Ok(rows) => done.extend(rows),
                 Err(reason) => {
                     if !halves.split(&range) {
@@ -153,16 +162,44 @@ impl Preparer {
     }
 }
 
-/// The rows `range` of `batches` counted through.
-fn slice(batches: &[RecordBatch], range: &Range<usize>) -> Vec<RecordBatch> {
-    let mut first = 0;
+/// The rows `range` of `batches` counted through; `ends` says where each batch ends.
+fn slice(batches: &[RecordBatch], ends: &[usize], range: &Range<usize>) -> Vec<RecordBatch> {
+    let first = ends.partition_point(|end| *end <= range.start);
     let mut out = vec![];
-    for batch in batches {
-        let (start, end) = (range.start.max(first), range.end.min(first + batch.num_rows()));
-        if start < end {
-            out.push(batch.slice(start - first, end - start));
+    for (batch, end) in batches.iter().zip(ends).skip(first) {
+        let start = end - batch.num_rows();
+        if start >= range.end {
+            break;
         }
-        first += batch.num_rows();
+        let (from, to) = (range.start.max(start), range.end.min(*end));
+        if from < to {
+            out.push(batch.slice(from - start, to - from));
+        }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use timelake::arrow::array::{AsArray, Int64Array};
+    use timelake::arrow::datatypes::Int64Type;
+
+    use super::*;
+
+    #[test]
+    fn slices_rows_across_batches() {
+        let schema = timelake::parse_schema("n:long").unwrap();
+        let batch =
+            |values: Vec<i64>| RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(values))]).unwrap();
+        let batches = [batch(vec![0]), batch(vec![1, 2, 3]), batch(vec![]), batch(vec![4, 5])];
+        let ends = [1, 4, 4, 6];
+        for start in 0..=6 {
+            for end in start..=6 {
+                let rows = slice(&batches, &ends, &(start..end));
+                assert!(rows.iter().all(|b| b.num_rows() > 0), "{start}..{end}: {rows:?}");
+                let found = rows.iter().flat_map(|b| b.column(0).as_primitive::<Int64Type>().values().to_vec());
+                assert!(found.map(|n| usize::try_from(n).unwrap()).eq(start..end), "{start}..{end}: {rows:?}");
+            }
+        }
+    }
 }

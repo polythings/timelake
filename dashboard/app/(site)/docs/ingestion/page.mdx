@@ -178,11 +178,11 @@ Rejected records go to `<table>_dead_letter`, or to `outputs.dead_letter.table`.
 | `reason` | What is wrong with it |
 | `payload`, `encoding` | The record as the client sent it, whichever step it failed at. `encoding` is `text`, or `base64` if it isn’t UTF-8 |
 
-Arrow rows are written as JSON lines, or as an Arrow IPC stream if JSON has no form for one of their types.
+Arrow rows are written as JSON lines, or as an Arrow IPC stream if JSON has no form for one of their types. If a client sent record batches with different columns, there is one stream after the other, since a stream has one schema.
 
 If a whole batch is rejected, `payload` is all of it as it arrived, an Arrow IPC stream included, and `reason` names the first problem.
 
-A table that exists already is used if it has these columns and `dedup` off. The pipeline doesn’t open with another one: with `dedup` on, the table would keep one of the records that are rejected together.
+A table that exists already is used if it has these columns, `batch_id` and `record` may be null, and `dedup` is off. The pipeline doesn’t open with another one: with `dedup` on, the table would keep one of the records that are rejected together.
 
 The acknowledgement has the first 20 reasons too.
 
