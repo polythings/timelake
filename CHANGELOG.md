@@ -111,6 +111,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 - Queries failed with "not found" if the warehouse's path had a space, a letter such as `ü`, or a character such as `~`,
   `%`, `#`, or `[` in it, as iCloud's folder `com~apple~CloudDocs` has (#322). Writing, `latest()`, and compaction worked.
+- The WebAssembly module in the TypeScript package contained folder names of the machine it was built on, as the places
+  that error messages name. It has fixed names now.
 - After another program changed the schema of a time-series table, every append to it failed with "input 0 has a
   different schema". Queries for the latest row of each series failed too if a column was added, dropped, or given a
   wider type. The last-value index still had the old columns; it is now read with the columns the table has, found by
@@ -152,11 +154,17 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   newest version ([#51](https://github.com/polythings/timelake/issues/51)). A metadata file above the newest version
   that can't be read is an error that names it.
 - **A commit whose metadata write was refused or failed, though it had landed,** could be taken for lost if other
-  writers committed and expired before the writer looked: its files were deleted, or its rows added twice.
+  writers committed and expired before the writer looked: its files were deleted, or its rows added twice. The store's
+  client no longer repeats this write after a server error; the writer does, after it has looked for its file. It sends
+  none later than 3 minutes after the first, as before.
+- A commit whose metadata write timed out, or lost its connection, ended in "commit outcome unknown" at once. If the file
+  isn't there, the write is now sent again, for up to 30 seconds. The JavaScript writer sends it up to 5 times after any
+  error, which adds up to 1.5 seconds of waiting. A `Store` of your own for the JavaScript writer must not repeat
+  `putIfAbsent` itself (the AWS SDK does by default).
 - The error "commit outcome unknown", its documentation, and that of batch ids say what to do: repeat an append with the
   same batch id. The id is known only as long as the snapshot of the first append is kept, which the documentation left
   out in places. Before repeating a rollback, look whether the first one went through: a second rollback takes out what
-  others appended after the first.
+  others appended after the first. After this error, a Python `Table` goes on from the newest version.
 - A process that had a table open and was idle while others committed and expired kept reading its old version. It now
   finds the newest one, as it does a table that was dropped and created again.
 - `create_table` could succeed over an existing table that had lost its version hint, and its version 1 to expiry.

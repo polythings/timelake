@@ -64,8 +64,10 @@ SCENARIOS = {
     "cold": "a new process opens the new table beside a version that a writer of the old one left",
     "below": "versions of a dropped table lie below the new one's, with its hint and head, as 0.7.0 leaves them",
     "gap": "the metadata file before the newest version is missing",
+    "undeleted": "expiry has committed, but the metadata file of the writer's version is still there",
+    "unclear": "the PUT that commits gets no clear answer, or arrives twice",
     "again": "a batch is sent again after many commits by others, when the table has forgotten its id",
-    "removers": "two processes remove the same leftover; the DELETE of one arrives when the other has used its number",
+    "removers": "two processes remove the same leftover; one goes on when the other has used its number",
 }
 NOT_JS = ("dropper", "unread")
 """What the JavaScript writer is never in: it drops no tables, and holds one only from its first append on."""
@@ -87,6 +89,8 @@ DELETED = "files of the new table deleted"
 UNTRUE = "reported as written, but the table was dropped"
 STUCK = "the writer can't go on"
 BLOCKED = "others can't go on"
+REPEATED = "the client sent the PUT again by itself"
+UNREAD = "a DELETE without a look at the file since the one before"
 BROKEN = "the check failed"
 NOTICED = "the writer noticed the drop, and left no version"
 """Not what a ``left`` order is about: it doesn't count as right, and at the commit itself it is a failure."""
@@ -601,6 +605,18 @@ class Orders:
         self.require(self.gate.reached.wait(PATIENCE), "the writer never came to its commit")
         return writer, self.replace(commits)
 
+    def unread(self, name: str) -> list[Request]:
+        """The held process's DELETEs of a file that it hasn't read since the DELETE before."""
+        found, read = [], False
+        for request, _ in self.gate.served:
+            if request.deletes(name):
+                if not read:
+                    found.append(request)
+                read = False
+            elif request.method == "GET" and request.key.endswith(name):
+                read = True
+        return found
+
     def leftover(self, commits: int) -> dict[str, int]:
         """A new table, and in it the version that a writer of the old one wrote before it ended; returns its rows."""
         _, want = self.replaced_at_commit(commits)
@@ -779,6 +795,62 @@ class Orders:
             self.go_on(result, want)
             yield result
 
+    def undeleted(self) -> Iterator[Result]:
+        """The writer's version has expired, and its file isn't deleted yet, or that failed; nor is the next one."""
+        version = self.state("fresh").version
+        path = f"{FILES}metadata/v{{}}.metadata.json"
+        following = self.save("one more", "fresh", 1).objects  # another writer's version of the number to write
+        for left in ("the next version is there, too", "the next version is deleted"):
+            result = Result("undeleted", left)
+            writer, state = self.start("behind")
+            with self.bucket.lock:
+                for number in (version, version + 1)[: 2 if left.endswith("too") else 1]:
+                    self.bucket.objects[path.format(number)] = following[path.format(number)]
+            want = dict(state.rows)
+            answer = writer.call("append", "w", 0, BATCH)
+            if UNKNOWN in answer.get("error", "") and left.endswith("deleted"):
+                result.notes.append("it is told that the outcome is unknown, and its row isn't there")
+                answer = writer.call("append", "w", 0, BATCH)
+            if result.expect(answer, STUCK, "append"):
+                want["w"] = 1
+            result.compare(self.rows(), want, "after the append")
+            self.holder.call("open", TABLE)
+            self.go_on(result, want)
+            yield result
+
+    def unclear(self) -> Iterator[Result]:
+        """The PUT that commits gets no clear answer, or arrives twice: one commit, and the writer says so."""
+        for how, fate in (
+            ("503, and not stored", Fate.BUSY),
+            ("503, though stored", Fate.STORED),
+            ("stored, and no answer", Fate.LOSE),
+            ("stored twice", Fate.TWICE),
+        ):
+            result = Result("unclear", how)
+            writer, state = self.start("fresh")
+            version = state.version + 1
+            seen: list[Request] = []
+
+            def first(request: Request, fate: Fate = fate, version: int = version, seen: list = seen) -> Fate:
+                if request.version != version:
+                    return Fate.SERVE
+                seen.append(request)
+                return fate if len(seen) == 1 else Fate.SERVE
+
+            self.gate.reset(first)
+            want = dict(state.rows)
+            if result.expect(writer.call("append", "w", 0, BATCH), STUCK, "append"):
+                want["w"] = 1
+            self.gate.settle()
+            self.require(seen and seen[0].method == "PUT", "the first request for the new version is its PUT")
+            result.request = str(seen[0])
+            if [r.method for r in seen[:2]] == ["PUT", "PUT"]:
+                result.add(REPEATED, "without a look whether the first one arrived")
+            result.compare(self.rows(), want, "after the append")
+            self.holder.call("open", TABLE)
+            self.go_on(result, want)
+            yield result
+
     def again(self) -> Iterator[Result]:
         """A batch sent again when the snapshot that knows its id has expired. A doubled row is the known limit."""
         for by in ("the same process", "a new process"):
@@ -804,23 +876,24 @@ class Orders:
             yield result
 
     def removers(self) -> Iterator[Result]:
-        """Two processes delete a leftover, and one DELETE arrives when the other process has used its number.
+        """Two processes delete a leftover, and the other one has used its number when the first goes on.
 
-        The JavaScript writer's store sends a DELETE once.
+        The first one's DELETE is on its way until then, or was answered with 503. After that it must not come again
+        before the process has looked what is there now.
         """
         number = self.state("fresh").version + 1
         name = f"/v{number}.metadata.json"
-        for how in ("slow",) if self.js else ("sent again after 503", "slow"):
+        for how in ("answered with 503", "slow"):
             for where, below in (("right after the newest version", 1), ("further up", 3)):
                 result = Result("removers", f"{how}, the leftover is {where}")
                 want = self.leftover(self.state("fresh").version - below)
                 seen: list[Request] = []
 
                 def late(request: Request, how: str = how, seen: list[Request] = seen) -> Fate:
-                    if not request.deletes(name):
-                        return Fate.SERVE
-                    seen.append(request)
-                    return Fate.BUSY if how != "slow" and len(seen) == 1 else Fate.HOLD
+                    if request.deletes(name):
+                        seen.append(request)
+                        return Fate.BUSY if how != "slow" and len(seen) == 1 else Fate.HOLD
+                    return Fate.HOLD if seen and how != "slow" else Fate.SERVE
 
                 first = self.writer()
                 first.call("open", TABLE)
@@ -839,6 +912,8 @@ class Orders:
                 self.gate.settle()
                 if f"metadata{name}" in before - self.files():
                     result.add(DELETED, f"the late DELETE removed {name}, written by the second one")
+                if unread := self.unread(name):
+                    result.add(UNREAD, f"{name}: {', '.join(map(str, unread))}")
                 want["second"] = seconds
                 if result.expect(answer, STUCK, "the first one"):
                     want["first"] = 4
