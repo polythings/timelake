@@ -233,8 +233,8 @@ pub struct PlanFile<'a> {
     pub size: u64,
     /// Its data sequence number: the order its rows were committed in.
     pub sequence_number: i64,
-    /// The table sort order it follows.
-    pub sort_order_id: Option<i32>,
+    /// Whether its rows are in the order of the key ([`Contract::in_key_order`]).
+    pub sorted: bool,
     /// The upper bound of its time column (µs since the epoch), if recorded.
     pub newest_time: Option<i64>,
     /// Whether its columns match the table's ([`crate::columns::TableColumns::for_rewrite`]). A
@@ -269,20 +269,14 @@ impl CompactionPlan {
     }
 }
 
-/// Which of `files` (a table's live files) to merge, in a table with `contract` whose current
-/// sort order is `sort_order_id`.
+/// Which of `files` (a table's live files) to merge, in a table with `contract`.
 ///
 /// A partition with at least two small files (`min_small_files` in tiered mode), or any file not
-/// in the sort order, is compacted. In tiered mode, runs of small files of one size tier are
+/// in the order of the key, is compacted. In tiered mode, runs of small files of one size tier are
 /// merged; otherwise a partition holding an unsorted file or at most twice the target size is
 /// rewritten whole, and a larger one has its runs of small files merged. A file whose columns don't
 /// match the table's splits its partition: the files before and after it are looked at on their own.
-pub fn compaction_plan(
-    contract: &Contract,
-    sort_order_id: Option<i32>,
-    files: &[PlanFile<'_>],
-    opts: &MaintainOptions,
-) -> CompactionPlan {
+pub fn compaction_plan(contract: &Contract, files: &[PlanFile<'_>], opts: &MaintainOptions) -> CompactionPlan {
     let cold = cold_partitions(contract, files, opts);
     let mut by_partition: BTreeMap<Option<i32>, Vec<usize>> = BTreeMap::new();
     for (i, f) in files.iter().enumerate() {
@@ -299,7 +293,7 @@ pub fn compaction_plan(
             let picked = if tiered {
                 size_tiers(contract, files, run, min_files)
             } else {
-                whole_or_small_runs(contract, sort_order_id, files, run, min_files)
+                whole_or_small_runs(contract, files, run, min_files)
             };
             groups.extend(picked.into_iter().map(|files| MergeGroup { partition, files }));
         }
@@ -328,14 +322,16 @@ fn size_tiers(contract: &Contract, files: &[PlanFile<'_>], run: &[usize], min_fi
 /// [`REWRITE_WHOLE_PARTITION_TARGETS`] target sizes, else its runs of small files.
 fn whole_or_small_runs(
     contract: &Contract,
-    sort_order_id: Option<i32>,
     files: &[PlanFile<'_>],
     run: &[usize],
     min_files: usize,
 ) -> Vec<Vec<usize>> {
     let small = |i: &usize| is_small(contract, &files[*i]);
     let n_small = run.iter().filter(|i| small(i)).count();
-    let unsorted = !contract.sort_columns().is_empty() && run.iter().any(|&i| files[i].sort_order_id != sort_order_id);
+    // If the metadata has no sort order by the key, no file can say that it is sorted. A rewritten one couldn't either,
+    // and would be rewritten again.
+    let can_tell = !contract.key_sort_orders.is_empty();
+    let unsorted = can_tell && run.iter().any(|&i| !files[i].sorted);
     if n_small < min_files && !(unsorted && min_files <= 2) {
         return vec![];
     }
@@ -548,7 +544,7 @@ mod tests {
         .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
         .collect();
         p.extend(props.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())));
-        Contract::from_properties(&p).unwrap()
+        Contract { key_sort_orders: vec![1], ..Contract::from_properties(&p).unwrap() }
     }
 
     fn file(path: &'static str, partition: i32, size: u64, sequence_number: i64) -> PlanFile<'static> {
@@ -557,7 +553,7 @@ mod tests {
             partition: Some(partition),
             size,
             sequence_number,
-            sort_order_id: Some(1),
+            sorted: true,
             newest_time: Chunk::Day.start_micros(partition).ok(),
             matches: true,
         }
@@ -573,7 +569,7 @@ mod tests {
         let opts = MaintainOptions::default();
         // In commit order: 0, 2, 1. A single small file is left alone.
         let files = [file("a", 1, MB, 1), file("b", 1, MB, 3), file("c", 1, MB, 2), file("d", 2, MB, 1)];
-        let plan = compaction_plan(&c, Some(1), &files, &opts);
+        let plan = compaction_plan(&c, &files, &opts);
         assert_eq!(groups(&plan), [vec![0, 2, 1]]);
         assert!(!plan.more_to_compact);
 
@@ -587,11 +583,14 @@ mod tests {
             file("e", 1, big, 5),
             file("f", 1, big, 6),
         ];
-        assert_eq!(groups(&compaction_plan(&c, Some(1), &files, &opts)), [vec![0, 1]]);
+        assert_eq!(groups(&compaction_plan(&c, &files, &opts)), [vec![0, 1]]);
         // An unsorted file rewrites the whole partition.
         let mut unsorted = files;
-        unsorted[4].sort_order_id = None;
-        assert_eq!(groups(&compaction_plan(&c, Some(1), &unsorted, &opts)), [vec![0, 1, 2, 3, 4, 5]]);
+        unsorted[4].sorted = false;
+        assert_eq!(groups(&compaction_plan(&c, &unsorted, &opts)), [vec![0, 1, 2, 3, 4, 5]]);
+        // Not if none can be told to be sorted.
+        let c = Contract { key_sort_orders: vec![], ..c };
+        assert_eq!(groups(&compaction_plan(&c, &unsorted, &opts)), [vec![0, 1]]);
     }
 
     /// A key the file holds may have been written before or after it.
@@ -605,13 +604,13 @@ mod tests {
         let tiered = MaintainOptions { tiered: true, ..MaintainOptions::default() };
         for opts in [MaintainOptions::default(), tiered] {
             files[2].matches = false;
-            assert_eq!(groups(&compaction_plan(&c, Some(1), &files, &opts)), [vec![0, 1], vec![3, 4]]);
+            assert_eq!(groups(&compaction_plan(&c, &files, &opts)), [vec![0, 1], vec![3, 4]]);
             // One file is left on each side: nothing to merge, also if the one that stays is unsorted.
             (files[2].matches, files[1].matches, files[3].matches) = (true, false, false);
-            files[1].sort_order_id = None;
-            assert_eq!(compaction_plan(&c, Some(1), &files, &opts), CompactionPlan::default());
+            files[1].sorted = false;
+            assert_eq!(compaction_plan(&c, &files, &opts), CompactionPlan::default());
             (files[1].matches, files[3].matches) = (true, true);
-            files[1].sort_order_id = Some(1);
+            files[1].sorted = true;
         }
     }
 
@@ -628,7 +627,7 @@ mod tests {
             file("e", 1, tiny, 5),
             file("f", 1, tiny, 6),
         ];
-        assert_eq!(groups(&compaction_plan(&c, Some(1), &files, &opts)), [vec![0, 1, 2]]);
+        assert_eq!(groups(&compaction_plan(&c, &files, &opts)), [vec![0, 1, 2]]);
     }
 
     #[test]
@@ -644,9 +643,9 @@ mod tests {
         };
         let mut files = vec![file("a", day(1), 1000, 1), file("b", day(1), 1000, 2), file("c", day(3), 1000, 3)];
         files[2].newest_time = Some(3 * DAY + 1);
-        assert_eq!(groups(&compaction_plan(&c, Some(1), &files, &opts)), [vec![0, 1]]);
+        assert_eq!(groups(&compaction_plan(&c, &files, &opts)), [vec![0, 1]]);
         opts.cold_after = None;
-        assert_eq!(compaction_plan(&c, Some(1), &files, &opts).groups, []);
+        assert_eq!(compaction_plan(&c, &files, &opts).groups, []);
     }
 
     #[test]
@@ -661,22 +660,22 @@ mod tests {
                 partition: Some(1),
                 size: MB,
                 sequence_number: i,
-                sort_order_id: Some(1),
+                sorted: true,
                 newest_time: None,
                 matches: true,
             })
             .collect();
-        let plan = compaction_plan(&c, Some(1), &files, &MaintainOptions::default());
+        let plan = compaction_plan(&c, &files, &MaintainOptions::default());
         let sizes: Vec<usize> = plan.groups.iter().map(|g| g.files.len()).collect();
         assert_eq!(sizes, [17, 17, 16], "balanced parts of at most {MAX_MERGE_INPUTS}");
         assert_eq!(plan.groups.iter().flat_map(|g| g.files.clone()).collect::<Vec<_>>(), (0..50).collect::<Vec<_>>());
         assert!(plan.more_to_compact);
 
         let capped = MaintainOptions { max_bytes: Some(20 * MB), ..MaintainOptions::default() };
-        let plan = compaction_plan(&c, Some(1), &files[..20], &capped);
+        let plan = compaction_plan(&c, &files[..20], &capped);
         assert_eq!((plan.groups.len(), plan.more_to_compact), (1, false));
         let capped = MaintainOptions { max_bytes: Some(MB), ..MaintainOptions::default() };
-        let plan = compaction_plan(&c, Some(1), &files, &capped);
+        let plan = compaction_plan(&c, &files, &capped);
         assert_eq!((plan.groups.len(), plan.more_to_compact), (1, true), "at least one group");
     }
 

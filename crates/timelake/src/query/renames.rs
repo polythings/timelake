@@ -701,8 +701,7 @@ fn queries_of_day_5(key: &str, other: &str) -> Vec<String> {
 }
 
 /// Timelake 0.7.0 goes by the names. Once the key's name is another column's, it sorts by that one, doesn't see that a
-/// reading was written twice, and says that the file has the table's sort order. Alone in its partition, the file
-/// stays.
+/// reading was written twice, and says that the file has the table's sort order. Only the footer tells.
 #[tokio::test]
 async fn a_file_that_only_claims_to_be_sorted_is_sorted_and_deduplicated() {
     let day = i32::try_from(T0 / DAY + 5).unwrap();
@@ -718,15 +717,16 @@ async fn a_file_that_only_claims_to_be_sorted_is_sorted_and_deduplicated() {
         let (same, _) = same.append(&[first], no_maintenance()).await.unwrap();
         same.append(&[second], no_maintenance()).await.unwrap();
 
-        let table = append_mistagged(&table, Some(day), claims).await;
+        let copies = claims.num_rows() as u64 / 2;
+        let table = append_mistagged(&table, Some(day), claims, other).await;
         for maintained in [false, true] {
             if maintained {
-                table.maintain(MaintainOptions::default()).await.unwrap();
+                let (table, first) = table.maintain(MaintainOptions::default()).await.unwrap();
+                assert!(first.duplicates_removed >= copies, "{what}: {first:?}");
+                let (_, again) = table.maintain(MaintainOptions::default()).await.unwrap();
+                assert_eq!(again.files_rewritten, 0, "{what}: the new files are in the order of the key");
+                right.table("iot.r").await.unwrap().maintain(MaintainOptions::default()).await.unwrap();
             }
-            let files = table.refresh().await.unwrap().files().await.unwrap();
-            let of_day_5 = files.iter().filter(|f| file_partition(&f.data_file) == Some(day));
-            let orders: Vec<_> = of_day_5.map(|f| f.data_file.sort_order_id()).collect();
-            assert_eq!(orders, [table.sort_order_id()], "{what}: the file stays, and still says so");
             for (setting, value) in
                 [("read_dedup_strategy", "'merge'"), ("read_dedup_strategy", "'keys-first'"), ("read_dedup", "false")]
             {

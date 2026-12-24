@@ -11,7 +11,7 @@ use serde_json::Value;
 
 use crate::error::{WriteError, WriteResult};
 use crate::iceberg::PartitionField;
-use crate::keys::{ColumnHistory, PastColumn, PastSchema};
+use crate::keys::{ColumnHistory, PastColumn, PastSchema, PastSortOrder};
 use crate::{Chunk, Contract, IcebergType, summary};
 
 pub use lakekit_iceberg::arrow::FIELD_ID_KEY;
@@ -56,6 +56,18 @@ fn fields_inside(iceberg_type: &Value) -> Option<Vec<PastColumn>> {
     }
 }
 
+fn past_sort_order(order: &Value) -> Option<PastSortOrder> {
+    let fields = order.get("fields")?.as_array()?;
+    let is = |f: &Value, key: &str, value: &str| f.get(key).and_then(Value::as_str) == Some(value);
+    let ascending =
+        |f: &Value| is(f, "transform", "identity") && is(f, "direction", "asc") && is(f, "null-order", "nulls-first");
+    Some(PastSortOrder {
+        id: id(order, "order-id")?,
+        columns: fields.iter().map(|f| id(f, "source-id")).collect::<Option<_>>()?,
+        ascending: fields.iter().all(ascending),
+    })
+}
+
 /// What Timelake reads from table metadata, besides what lakekit reads.
 pub trait TimelakeMetadata {
     /// The Timelake contract in the properties, with the names the key columns have now.
@@ -93,7 +105,6 @@ impl TimelakeMetadata for Metadata {
         }
         let mut orders: Vec<&Value> = list("sort-orders").iter().collect();
         orders.sort_by_key(|o| o.get("order-id").and_then(Value::as_i64));
-        let sources = |o: &Value| o.get("fields")?.as_array()?.iter().map(|f| id(f, "source-id")).collect();
         // The first partition spec, as the first sort order: another engine may have added others.
         let first = list("partition-specs").iter().min_by_key(|s| s.get("spec-id").and_then(Value::as_i64));
         let partition = match first {
@@ -106,7 +117,7 @@ impl TimelakeMetadata for Metadata {
         Ok(ColumnHistory {
             schemas,
             current: current.id,
-            sort_orders: orders.into_iter().filter_map(sources).collect(),
+            sort_orders: orders.into_iter().filter_map(past_sort_order).collect(),
             partition_time: time.and_then(|f| id(f, "source-id")),
         })
     }

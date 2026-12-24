@@ -3,7 +3,7 @@ number: 21
 title: Timelake reader
 area: Reading
 status: in-progress
-updated: 2026-12-23
+updated: 2026-12-24
 versions: [0.1.0, unreleased]
 related: [1, 6, 12, 22, 27, 33]
 issues: [17, 32, 36, 56, 62, 285, 286, 287, 291]
@@ -11,7 +11,7 @@ issues: [17, 32, 36, 56, 62, 285, 286, 287, 291]
 
 # 21. Timelake reader
 
-**In progress** · updated 2026-12-23 · versions 0.1.0, unreleased · milestone: [v0: a maintenance-free time-series table on S3](milestones/v0.md)
+**In progress** · updated 2026-12-24 · versions 0.1.0, unreleased · milestone: [v0: a maintenance-free time-series table on S3](milestones/v0.md)
 · related: [spec 1](0001-iceberg-tables.md), [spec 6](0006-last-value-index.md), [spec 12](0012-late-data-and-dedup.md), [spec 22](0022-block-cache.md), [spec 27](0027-rollups.md), [spec 33](0033-duckdb-extension.md)
 
 ## Summary
@@ -54,11 +54,19 @@ manifest have field ids, so they can still rule such a file out. While the key i
 series as duplicates, and the last-value index can lack series.
 
 Timelake 0.7.0 and older go by the names. If a name of a key column, now or before, has also been another column's,
-their files can be in the order of that one and hold copies of a reading, though they name the table's sort order. So
-queries on such a table sort each file and remove its copies (`Contract::is_sorted`). If a name of any column has been
+their files can be in the order of that one and hold copies of a reading, though they name the key's sort order. So
+queries on such a table sort each file and remove its copies, except those whose footer has the key's field ids
+(`Contract::in_key_order`, [spec 19](0019-compaction.md)). They read the footers of the files that the filters on the key
+leave before they choose how to read them. If a name of any column has been
 another's, their last-value index can be wrong, and queries find the newest rows in the data files
 (`Contract::index_counts`, [spec 6](0006-last-value-index.md)). Both also hold if the metadata has lost a schema and
 can't tell. Not yet: the default value of an added column for older rows, which are null instead (#291).
+
+**Files that aren't sorted by the key:** a scan takes a file as sorted if the order it names is by the key, not if it is
+the table's default one, which another program can change (#305). Any other file is sorted before it is merged, always
+with `merge`, and can hold a reading more than once. The last copy in the file counts, as in compaction: the sort goes by
+the row's number in the file after the key, the insertion time, and the commit (#315). `keys-first` lists older copies by
+file and row, so it leaves out exactly these, also if a file that says it is sorted holds a reading twice.
 
 **Two zeros in the key:** files and merges are in the order of a float's bits, `-0.0` before `0.0`, while DataFusion's
 groups and filters take the two for equal. So a scan and the dedup merge declare their order only up to the first float
@@ -107,3 +115,4 @@ Results are Arrow, so Polars, pandas and DuckDB take them zero-copy.
 - 2026-10-20: links D24, the reason the table provider is Timelake's own rather than `iceberg-datafusion`.
 - 2026-12-23: scan counters (#17); bounds of float columns with NaN are unknown (#284).
 - 2026-12-24: scans declare their order only up to the first float column (#302); columns are found by field id (#291).
+- 2026-12-24: only files in the key's own sort order count as sorted (#305); the last copy in a file counts (#315).

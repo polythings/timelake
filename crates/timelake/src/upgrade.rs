@@ -17,7 +17,7 @@ use timelake_format::{FORMAT_VERSION, FormatVersion, duration_millis};
 use crate::alter::write_properties;
 use crate::commit::{Change, commit, publish_retrying, rows_writable};
 use crate::error::{Error, Result};
-use crate::maintain::{MaintainOptions, compaction_plan};
+use crate::maintain::{MaintainOptions, compaction_plan, needs_footers};
 use crate::storage::Uploads;
 use crate::table::Table;
 use crate::{Session, head, property, summary};
@@ -182,7 +182,7 @@ async fn plan(table: &Table, opts: &UpgradeOptions) -> Result<Vec<UpgradeStep>> 
     }
     if opts.compact {
         let o = MaintainOptions { retention: false, expire: false, ..Default::default() };
-        let compaction = compaction_plan(table, &o, !table.columns().never_changed()).await?.groups;
+        let compaction = compaction_plan(table, &o, needs_footers(table)).await?.groups;
         if !compaction.is_empty() {
             let files = compaction.iter().map(|(_, files)| files.len()).sum();
             let partitions = compaction.iter().map(|(p, _)| p).collect::<HashSet<_>>().len();

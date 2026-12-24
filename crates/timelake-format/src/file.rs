@@ -18,10 +18,11 @@ use parquet::arrow::arrow_writer::{
 };
 use parquet::basic::{BrotliLevel, Compression, Encoding, GzipLevel, ZstdLevel};
 use parquet::errors::ParquetError;
-use parquet::file::metadata::{ParquetMetaData, SortingColumn};
+use parquet::file::metadata::{KeyValue, ParquetMetaData, SortingColumn};
 use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterPropertiesPtr};
 use parquet::file::writer::SerializedFileWriter;
 use parquet::schema::types::{BasicTypeInfo, ColumnPath, TypePtr};
+use serde_json::json;
 
 use crate::error::WriteResult;
 use crate::value::{CompressionCodec, FloatEncoding};
@@ -104,19 +105,40 @@ pub fn writer_properties(
             _ => {}
         }
     }
-    let sorting = contract
-        .sort_columns()
-        .iter()
-        .map(|c| {
-            let column_idx = schema.index_of(c).map_err(|e| ParquetError::External(Box::new(e)))?;
-            let column_idx = i32::try_from(column_idx).map_err(|_| ParquetError::General("too many columns".into()))?;
-            Ok(SortingColumn { column_idx, descending: false, nulls_first: true })
-        })
-        .collect::<Result<Vec<_>, ParquetError>>()?;
-    if !sorting.is_empty() {
-        b = b.set_sorting_columns(Some(sorting));
+    let keys = contract.sort_columns();
+    if !keys.is_empty() {
+        b = b.set_sorting_columns(Some(sorting_columns(schema, &keys)?));
+        let ids = contract.sort_ids();
+        if !ids.is_empty() {
+            b = b.set_key_value_metadata(Some(vec![KeyValue::new(SORTED_BY.into(), json!(ids).to_string())]));
+        }
     }
     Ok(b.build())
+}
+
+/// `keys`, columns of `schema`, as a footer says that rows are sorted by them. It counts leaf columns: a struct before
+/// a key is as many as it has fields.
+fn sorting_columns(schema: &SchemaRef, keys: &[String]) -> Result<Vec<SortingColumn>, ParquetError> {
+    let leaves = ArrowSchemaConverter::new().convert(schema)?;
+    let sorted_by = |key: &String| {
+        let is_key = |leaf: &usize| matches!(leaves.column(*leaf).path().parts(), [top] if top == key);
+        let leaf = (0..leaves.num_columns()).find(is_key);
+        let leaf = leaf.ok_or_else(|| ParquetError::General(format!("no column {key:?} to sort by")))?;
+        let column_idx = i32::try_from(leaf).map_err(|_| ParquetError::General("too many columns".into()))?;
+        Ok(SortingColumn { column_idx, descending: false, nulls_first: true })
+    };
+    keys.iter().map(sorted_by).collect()
+}
+
+/// The entry of a footer's metadata with the Iceberg field ids of the columns that the rows are sorted by, as a JSON
+/// list. Timelake writes it since the version after 0.7.0. Parquet's own [`SortingColumn`]s can't replace it: 0.7.0
+/// records them too, by top-level instead of leaf column, and also for a file that it merged from files in another order.
+const SORTED_BY: &str = "timelake.sorted-by";
+
+/// The field ids of the columns that the rows of the file with `footer` are sorted by, if Timelake recorded them.
+pub(crate) fn sorted_by_ids(footer: &ParquetMetaData) -> Option<Vec<i32>> {
+    let entry = footer.file_metadata().key_value_metadata()?.iter().find(|entry| entry.key == SORTED_BY)?;
+    serde_json::from_str(entry.value.as_deref()?).ok()
 }
 
 /// Bytes written and not yet taken by the caller.
@@ -487,6 +509,33 @@ mod tests {
         writer.write(&RecordBatch::try_new(schema, columns).unwrap()).unwrap();
         let (_, stats) = writer.finish().unwrap();
         assert_eq!(stats.iceberg.nan_counts, BTreeMap::from([(1, 2), (5, 1)]));
+    }
+
+    /// Parquet counts leaf columns, so the fields of a struct before the key columns move them. The field ids stay.
+    #[test]
+    fn a_file_says_what_its_rows_are_sorted_by() {
+        let state = DataType::Struct(vec![field("a", DataType::Int32, 2), field("b", DataType::Int32, 3)].into());
+        let time = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
+        let schema: SchemaRef = Arc::new(Schema::new(vec![
+            field("state", state, 1),
+            field("device", DataType::Int32, 4),
+            field("time", time, 6),
+        ]));
+        let properties = [("timelake.time-column", "time"), ("timelake.series-key", "device")];
+        let names = Contract::from_properties(&properties.map(|(k, v)| (k.to_string(), v.to_string())).into()).unwrap();
+        let ids = r#"{"series-key":[4],"time-column":6}"#.parse().unwrap();
+        for (key_ids, recorded) in [(Some(ids), Some(vec![4, 6])), (None, None)] {
+            let contract = Contract { key_ids, ..names.clone() };
+            let props = writer_properties(&schema, &contract, DATA_PAGE_ROWS).unwrap();
+            let mut writer = FileWriter::new(schema.clone(), props).unwrap();
+            let rows = schema.fields().iter().map(|f| arrow_array::new_null_array(f.data_type(), 1)).collect();
+            writer.write(&RecordBatch::try_new(schema.clone(), rows).unwrap()).unwrap();
+            let file =
+                ParquetRecordBatchReaderBuilder::try_new(bytes::Bytes::from(writer.finish().unwrap().0)).unwrap();
+            assert_eq!(sorted_by_ids(file.metadata()), recorded);
+            let sorting = file.metadata().row_group(0).sorting_columns().unwrap();
+            assert_eq!(sorting.iter().map(|c| c.column_idx).collect::<Vec<_>>(), [2, 3]);
+        }
     }
 
     /// Parallel and sequential encoding write the same bytes.

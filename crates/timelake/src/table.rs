@@ -7,13 +7,13 @@ use futures::future::{BoxFuture, Shared};
 use iceberg::arrow::schema_to_arrow_schema;
 use iceberg::spec::{
     DataContentType, DataFile, DataFileBuilder, DataFileFormat, Datum, ManifestContentType, ManifestFile,
-    ManifestStatus, NestedFieldRef, PrimitiveLiteral, PrimitiveType, SnapshotRef, TableMetadata, TableMetadataBuilder,
-    Type,
+    ManifestStatus, NestedFieldRef, NullOrder, PrimitiveLiteral, PrimitiveType, SnapshotRef, SortDirection, SortField,
+    SortOrderRef, TableMetadata, TableMetadataBuilder, Transform, Type,
 };
 use timelake_format::columns::{NAME_MAPPING, TableColumns};
 use timelake_format::commit::{VersionId, is_table, table_uuid_in};
 use timelake_format::iceberg as shared;
-use timelake_format::keys::{ColumnHistory, PastColumn, PastSchema};
+use timelake_format::keys::{ColumnHistory, PastColumn, PastSchema, PastSortOrder};
 
 use crate::TableName;
 use crate::contract::{Chunk, Contract};
@@ -210,6 +210,20 @@ fn past_column(f: &NestedFieldRef) -> PastColumn {
     }
 }
 
+/// `None` if a data file can't name the order: its id doesn't fit there.
+fn past_sort_order(order: &SortOrderRef) -> Option<PastSortOrder> {
+    let ascending = |f: &SortField| {
+        f.transform == Transform::Identity
+            && f.direction == SortDirection::Ascending
+            && f.null_order == NullOrder::First
+    };
+    Some(PastSortOrder {
+        id: i32::try_from(order.order_id).ok()?,
+        columns: order.fields.iter().map(|f| f.source_id).collect(),
+        ascending: order.fields.iter().all(ascending),
+    })
+}
+
 /// The columns of a table with `metadata`, now and in earlier schemas.
 pub(crate) fn column_history(metadata: &TableMetadata) -> ColumnHistory {
     let mut schemas: Vec<_> = metadata
@@ -226,7 +240,7 @@ pub(crate) fn column_history(metadata: &TableMetadata) -> ColumnHistory {
     ColumnHistory {
         schemas,
         current: metadata.current_schema_id(),
-        sort_orders: orders.iter().map(|o| o.fields.iter().map(|f| f.source_id).collect()).collect(),
+        sort_orders: orders.into_iter().filter_map(past_sort_order).collect(),
         partition_time: time.map(|f| f.source_id),
     }
 }
@@ -420,16 +434,6 @@ impl Table {
     /// The last-value index if it can be relied on ([`Contract::index_counts`](timelake_format::Contract::index_counts)).
     pub(crate) fn index_by_series(&self) -> Option<String> {
         self.last_value_index().filter(|_| self.contract().index_counts())
-    }
-
-    /// The id of the table's sort order, as data files written by Timelake carry it.
-    pub(crate) fn sort_order_id(&self) -> Option<i32> {
-        i32::try_from(self.metadata().default_sort_order_id()).ok()
-    }
-
-    /// Whether the rows of `file` are in the order of the key, each key once.
-    pub(crate) fn is_sorted(&self, file: &DataFile) -> bool {
-        self.contract().is_sorted(file.sort_order_id(), self.sort_order_id())
     }
 
     /// Manifests of the current snapshot. A table with delete files (row-level deletes another

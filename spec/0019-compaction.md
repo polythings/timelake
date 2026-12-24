@@ -3,7 +3,7 @@ number: 19
 title: Compaction
 area: Maintenance
 status: done
-updated: 2026-12-23
+updated: 2026-12-24
 versions: [0.1.0, 0.5.0, 0.6.0, 0.7.0, unreleased]
 related: [5, 12, 13, 20]
 issues: [12, 49, 52, 61, 66, 68, 69, 70, 77, 135, 291]
@@ -11,7 +11,7 @@ issues: [12, 49, 52, 61, 66, 68, 69, 70, 77, 135, 291]
 
 # 19. Compaction
 
-**Done** · updated 2026-12-23 · versions 0.1.0, 0.5.0, 0.6.0, 0.7.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Exact answers before compaction](milestones/exact-before-compaction.md), [Writes from JavaScript](milestones/javascript-writes.md)
+**Done** · updated 2026-12-24 · versions 0.1.0, 0.5.0, 0.6.0, 0.7.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Exact answers before compaction](milestones/exact-before-compaction.md), [Writes from JavaScript](milestones/javascript-writes.md)
 · related: [spec 5](0005-file-layout.md), [spec 12](0012-late-data-and-dedup.md), [spec 13](0013-wasm-writes.md), [spec 20](0020-maintenance.md)
 
 ## Summary
@@ -51,12 +51,22 @@ one file.
   **Not detected:** a column that was renamed and renamed back, or added, dropped, and added again, after which the
   schema in between was removed. Iceberg's Java library uses that schema's id again, so the history looks complete. A
   file without field ids from in between is then matched by name.
-- **Sort order after a rename (unreleased, #291):** Timelake 0.7.0 and older sort by the names. After a swap, their files
-  are sorted by the wrong column and still name the table's sort order. So if a name of a key column, now or before, has
-  also been another column's, or if the metadata no longer has every schema and can't tell, compaction reads each input
-  whole and sorts it, as for a file of another engine. A merge then holds up to 24 files in memory. Queries do the same
-  ([spec 21](0021-reader.md)). A plain rename isn't such a case: 0.7.0 doesn't find the column then, and stops with an
-  error. After the two renames that aren't detected, a file from in between counts as sorted.
+- **Which files are in the order of the key (unreleased, #305):** a table can have several sort orders, and another
+  program can make one the default that isn't the key's. A file is in order only if the order it names has exactly the
+  key's columns, by field id, ascending with nulls first (`Contract::in_key_order`). Any other input is read whole and
+  sorted, and rewritten also if it is alone in its partition. A merge of such files holds up to 24 of them in memory.
+  Queries go by the same function ([spec 21](0021-reader.md)). Files that Timelake writes name the newest order by the
+  key, not the table's default. If the metadata has none, they name none, and compaction then rewrites no file only for
+  being unsorted: the new one couldn't say that it is sorted either.
+- **Sort order after a rename (unreleased, #291, #305):** Timelake 0.7.0 and older sort by the names. After a swap, their
+  files are sorted by the wrong column and still name the key's sort order. After a swap back, they merge such files as if
+  they were sorted, and the result looks right in everything it records. So newer versions write the field ids of the
+  columns they sort by into the Parquet footer (`timelake.sorted-by`, a JSON list). If a name of a key column, now or
+  before, has also been another column's, or if the metadata no longer has every schema and can't tell, only a file with
+  the key's ids there counts as sorted. The plan of a compaction then reads the footers, and each older file is rewritten
+  once. Without the ids no file of such a table could count, and each run would rewrite all of them. A plain rename isn't
+  such a case: 0.7.0 doesn't find the column then, and stops with an error. After the two renames that aren't detected, a
+  file from in between counts as sorted.
 
 ### Streaming compaction (decided 2026-10-17, built in the engine 2026-10-17)
 
@@ -134,3 +144,5 @@ them ignore them):
 - 2026-10-19: moved from SPEC.md into spec 15, then into this spec when the specs were regrouped one per feature.
 - 2026-10-20: one compaction plan for both writers; the engine merges at most 24 files at once too.
 - 2026-12-23: a file's columns are found by field id; a file that can't be matched stays (#291).
+- 2026-12-24: a file is sorted if the order it names is the key's, and, once a name of a key column has moved, if its
+  footer has the key's field ids (#305).

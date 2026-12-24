@@ -518,8 +518,8 @@ fn same_keys(keys: &[usize], a: &RecordBatch, b: &RecordBatch) -> DfResult<Boole
 
 #[cfg(test)]
 mod tests {
-    use arrow::array::{Array, Int32Array, StringArray};
-    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::array::{Array, AsArray, Int32Array, StringArray};
+    use arrow::datatypes::{DataType, Field, Float64Type, Schema};
 
     use super::*;
 
@@ -541,6 +541,91 @@ mod tests {
                 (0..t.len()).map(move |i| t.value(i).to_string())
             })
             .collect()
+    }
+
+    /// Another engine's file can say that it is in the order of the key and still hold a reading twice. Next to other
+    /// copies, one of them counts, whichever strategy finds them.
+    #[tokio::test]
+    async fn a_file_that_holds_a_reading_twice_keeps_one() {
+        use crate::testing::{T0, append_mistagged, batch as rows, faulty_lake, no_maintenance, opts, schema};
+
+        let twice = rows(&[(T0, 1, 1.0), (T0, 1, 2.0), (T0 + 5, 1, 3.0), (T0 + 5, 1, 4.0), (T0 + 7, 1, 5.0)]);
+        let once = rows(&[(T0 + 5, 1, 6.0), (T0 + 9, 1, 7.0)]);
+        for twice_first in [true, false] {
+            let t = faulty_lake().0.create_table("iot.r", &schema(), opts()).await.unwrap();
+            let days = timelake_format::rows::sort_and_split(&t.schema(), t.contract(), &[once.clone()], 0).unwrap();
+            let t = if twice_first {
+                let t = append_mistagged(&t, days[0].0, twice.clone(), "device").await;
+                t.append(&[once.clone()], no_maintenance()).await.unwrap().0
+            } else {
+                let (t, _) = t.append(&[once.clone()], no_maintenance()).await.unwrap();
+                append_mistagged(&t, days[0].0, twice.clone(), "device").await
+            };
+            for strategy in ["merge", "keys-first"] {
+                let session = crate::Session::new(t.lake().clone());
+                session.sql(&format!("SET timelake.read_dedup_strategy = '{strategy}'")).await.unwrap();
+                // The other file was inserted later, whichever was committed first.
+                let newest = "SELECT value FROM iot.r ORDER BY time";
+                assert_eq!(values(&session, newest).await, [2.0, 6.0, 5.0, 7.0], "{twice_first}, {strategy}");
+                let older = "SELECT value FROM iot.r WHERE value < 5 ORDER BY time";
+                assert_eq!(values(&session, older).await, [2.0], "{twice_first}, {strategy}");
+            }
+        }
+    }
+
+    /// The footers of 0.7.0's files don't say which columns the rows are sorted by. As long as no name of a key column has
+    /// moved, nobody asks: such a table has the plans, the requests, and the compaction of one whose files say so.
+    #[tokio::test]
+    async fn files_of_older_versions_cost_nothing_more() {
+        use crate::testing::{T0, append_sorted, batch as rows, faulty_lake, opts, reopen, schema};
+        use crate::{Contract, MaintainOptions, Session};
+
+        fn steps(plan: &Arc<dyn ExecutionPlan>) -> Vec<String> {
+            let below = plan.children().into_iter().flat_map(steps);
+            std::iter::once(plan.name().to_string()).chain(below).collect()
+        }
+
+        let mut tables = vec![];
+        for older in [false, true] {
+            let (lake, store) = faulty_lake();
+            let mut t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+            let contract = match older {
+                true => Contract { key_ids: None, ..t.contract().clone() },
+                false => t.contract().clone(),
+            };
+            // Two files of the first day share a reading. The other days have a file each.
+            for (day, from) in [(0, 0), (0, 5), (1, 0), (2, 0)] {
+                let at = |i| T0 + day * crate::query::time::DAY_MICROS + i;
+                let batch = rows(&(from..from + 6).map(|i| (at(i), 1, (day * 10 + i) as f64)).collect::<Vec<_>>());
+                let days = timelake_format::rows::sort_and_split(&t.schema(), &contract, &[batch.clone()], 0).unwrap();
+                t = append_sorted(&t, days[0].0, batch, &contract).await;
+            }
+            crate::flush().await;
+
+            let mut seen = vec![];
+            for strategy in ["merge", "keys-first"] {
+                let session = Session::new(reopen(&store));
+                session.sql(&format!("SET timelake.read_dedup_strategy = '{strategy}'")).await.unwrap();
+                for sql in ["SELECT value FROM iot.r ORDER BY time", "SELECT sum(value) FROM iot.r WHERE device = 1"] {
+                    let before = store.gets();
+                    let plan = session.sql(sql).await.unwrap().create_physical_plan().await.unwrap();
+                    seen.push((steps(&plan), values(&session, sql).await, store.gets() - before));
+                }
+            }
+            let before = store.gets();
+            let (t, first) = t.maintain(MaintainOptions::default()).await.unwrap();
+            let (_, again) = t.maintain(MaintainOptions::default()).await.unwrap();
+            assert_eq!((first.files_rewritten, again.files_rewritten), (2, 0), "only the files that share a reading");
+            tables.push((seen, store.gets() - before));
+        }
+        assert_eq!(tables[0].0[0].1.len(), 23);
+        assert_eq!(tables[0], tables[1]);
+    }
+
+    /// The first column of the answer to `sql`.
+    async fn values(session: &crate::Session, sql: &str) -> Vec<f64> {
+        let batches = session.sql(sql).await.unwrap().collect().await.unwrap();
+        batches.iter().flat_map(|b| b.column(0).as_primitive::<Float64Type>().values().to_vec()).collect()
     }
 
     /// A file another engine wrote, unsorted and repeating a key, is deduplicated on its own; a

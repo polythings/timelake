@@ -9,6 +9,7 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use chrono::Datelike;
+use parquet::file::metadata::ParquetMetaData;
 
 use crate::keys::{ColumnHistory, KeyIds};
 use crate::value::{AutoBool, Choice, Compression, CompressionError, FloatEncoding, ReadDedupStrategy, SeriesOrder};
@@ -189,6 +190,9 @@ pub struct Contract {
     /// Why Timelake can't tell which columns the key columns above are ([`Contract::check_keys`]);
     /// they have the names in the properties then.
     pub unknown_keys: Option<String>,
+    /// The ids of the table's sort orders that are by the series key and the time, oldest first. Another program can
+    /// give the table other orders, and make one of them the default.
+    pub key_sort_orders: Vec<i32>,
     /// Whether a name of a key column has also been another column's, or may have been, because the
     /// metadata lacks an earlier schema. Timelake 0.7.0 and older go by the names, so what they wrote
     /// can be by that column. (Without such a name they can't write to the table.)
@@ -290,6 +294,7 @@ impl Contract {
             ingest_time_column: p.get(property::INGEST_TIME_COLUMN).map(str::to_string),
             key_ids,
             unknown_keys,
+            key_sort_orders: vec![],
             key_names_moved: false,
             names_moved: false,
             retention: p.duration(property::RETENTION)?,
@@ -353,10 +358,27 @@ impl Contract {
         self.unknown_keys.as_ref().map_or(Ok(()), |why| Err(FormatError::new(why.clone())))
     }
 
-    /// Whether the rows of a data file with the sort order `file` are in the order of the key, each
-    /// key once, as Timelake writes them; `table` is the table's sort order.
-    pub fn is_sorted(&self, file: Option<i32>, table: Option<i32>) -> bool {
-        file == table && !self.key_names_moved
+    /// Whether the rows of a data file that names `sort_order` are in the order of the key, each key once, as Timelake
+    /// writes them.
+    ///
+    /// If a name of a key column has moved, that isn't enough. Timelake 0.7.0 and older sort and merge by the columns that
+    /// have the names in the properties, and name the key's order all the same. Newer versions also write the field ids of
+    /// the columns into the file's `footer`, which then has to be there and say so.
+    pub fn in_key_order(&self, sort_order: Option<i32>, footer: Option<&ParquetMetaData>) -> bool {
+        let named = sort_order.is_some_and(|id| self.key_sort_orders.contains(&id));
+        let sorted_by = || footer.and_then(crate::file::sorted_by_ids);
+        named && (!self.key_names_moved || sorted_by().is_some_and(|ids| ids == self.sort_ids()))
+    }
+
+    /// The field ids of the [`Contract::sort_columns`]. Empty if the table's metadata wasn't there to tell.
+    pub fn sort_ids(&self) -> Vec<i32> {
+        self.key_ids.as_ref().map_or_else(Vec::new, KeyIds::sort_columns)
+    }
+
+    /// The sort order that a file written by Timelake names: one by the key, as its rows are. `None` if the metadata has
+    /// none, whatever the table's default order is.
+    pub fn written_sort_order(&self) -> Option<i32> {
+        self.key_sort_orders.last().copied()
     }
 
     /// Whether the last-value index, its file and the copy in a head, has the newest row of every series with the

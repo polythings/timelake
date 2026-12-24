@@ -30,6 +30,7 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde_json::json;
 use timelake::storage::Storage;
 use timelake::{AppendOptions, Lake, MaintainOptions, MaintainReport, Session, Table, UpgradeOptions, UpgradeStep};
+use timelake_format::Contract;
 use timelake_format::append::{AppendOptions as SharedAppend, append};
 use timelake_format::error::WriteError;
 use timelake_format::head::built_in;
@@ -3235,4 +3236,236 @@ async fn shared_writer_reports_an_unreadable_file() {
     std::fs::remove_file(&file).unwrap();
     shared_append(&host, &state, 301).await.unwrap();
     assert_eq!(values(dir.path()).await, expected((200..203).chain(300..302)));
+}
+
+/// Where the two copies of a reading are.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Copies {
+    /// A file each.
+    TwoFiles,
+    /// In one file, as compaction by 0.7.0 leaves them.
+    Compacted,
+    /// In one file, with the same insertion time: only their order tells which one is newer.
+    OneAppend,
+}
+
+/// The table for a program that goes by `contract`, made from the table's own.
+async fn as_another(dir: &tempfile::TempDir, contract: impl FnOnce(Contract) -> Contract) -> (EngineHost, TableState) {
+    let lake = reopen(dir);
+    let host = EngineHost::new(&lake);
+    let mut state = TableState::load(&&host, lake.table("iot.r").await.unwrap().location()).await.unwrap();
+    state.contract = contract(state.contract.clone());
+    (host, state)
+}
+
+/// A table with the same 3,000 readings written twice (the value 1, then 2) by another program, in an order of its own: by
+/// time alone, which it has made the table's default order, with the id 2. That of the key is still there, with the id 1.
+async fn sorted_by_time(copies: Copies) -> tempfile::TempDir {
+    use timelake_format::maintain::{MaintainOptions as SharedMaintain, maintain};
+
+    let (dir, lake) = temp_lake();
+    let table = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+    change_metadata(&dir, &table, |metadata| {
+        let time = json!({"transform": "identity", "source-id": 1, "direction": "asc", "null-order": "nulls-first"});
+        metadata["sort-orders"].as_array_mut().unwrap().push(json!({"order-id": 2, "fields": [time]}));
+        metadata["default-sort-order-id"] = json!(2);
+    });
+    let by_time = |c: Contract| Contract { series_key: vec![], dedup: false, key_sort_orders: vec![2], ..c };
+    let rows = [readings(0, 1.0), readings(0, 2.0)];
+    for written in rows.chunks(if copies == Copies::OneAppend { 2 } else { 1 }) {
+        let (host, state) = as_another(&dir, by_time).await;
+        append(&&host, state, written, &shared_no_maintenance()).await.unwrap();
+    }
+    if copies == Copies::Compacted {
+        let (host, state) = as_another(&dir, by_time).await;
+        maintain(&&host, state, &SharedMaintain::default()).await.unwrap();
+    }
+    // It keeps no last-value index.
+    change_metadata(&dir, &reopen(&dir).table("iot.r").await.unwrap(), |metadata| {
+        for snapshot in metadata["snapshots"].as_array_mut().unwrap() {
+            snapshot["summary"].as_object_mut().unwrap().remove("timelake.last-value-index");
+        }
+    });
+    dir
+}
+
+/// 600 readings of 5 devices on a day.
+fn readings(day: i64, value: f64) -> RecordBatch {
+    batch(T0 + day * DAY, 600, 1_000_000, 5, |_, _| value)
+}
+
+/// Which readings queries return, by both ways to find duplicates: how many, and how many of the newest value.
+async fn assert_readings(dir: &tempfile::TempDir, expected: [i64; 2], what: &str) {
+    for strategy in ["merge", "keys-first"] {
+        let session = Session::new(reopen(dir));
+        session.sql(&format!("SET timelake.read_dedup_strategy = '{strategy}'")).await.unwrap();
+        let newest = "SELECT count(*) FROM iot.r WHERE value = (SELECT max(value) FROM iot.r)";
+        let found = [scalar_i64(&session, "SELECT count(*) FROM iot.r").await, scalar_i64(&session, newest).await];
+        assert_eq!(found, expected, "{what}, {strategy}");
+    }
+}
+
+/// One of the two writers of this file, on the newest version of a table.
+#[derive(Clone, Copy, Debug)]
+enum Writer {
+    Engine,
+    Shared,
+}
+
+impl Writer {
+    async fn append(self, dir: &tempfile::TempDir, batch: RecordBatch) {
+        let lake = reopen(dir);
+        let table = lake.table("iot.r").await.unwrap();
+        match self {
+            Self::Engine => drop(table.append(&[batch], no_maintenance()).await.unwrap()),
+            Self::Shared => {
+                let host = EngineHost::new(&lake);
+                let state = TableState::load(&&host, table.location()).await.unwrap();
+                drop(append(&&host, state, &[batch], &shared_no_maintenance()).await.unwrap());
+            }
+        }
+        timelake::flush().await;
+    }
+
+    /// Compacts everything there is to: how many files, and duplicates in them.
+    async fn compact(self, dir: &tempfile::TempDir) -> (usize, u64) {
+        use timelake_format::maintain::{MaintainOptions as SharedMaintain, maintain};
+
+        let lake = reopen(dir);
+        let table = lake.table("iot.r").await.unwrap();
+        let report = match self {
+            Self::Engine => table.maintain(MaintainOptions::default()).await.unwrap().1,
+            Self::Shared => {
+                let host = EngineHost::new(&lake);
+                let state = TableState::load(&&host, table.location()).await.unwrap();
+                maintain(&&host, state, &SharedMaintain::default()).await.unwrap().1
+            }
+        };
+        timelake::flush().await;
+        (report.files_rewritten, report.duplicates_removed)
+    }
+}
+
+/// The sort orders that the table's files name, oldest file first.
+async fn file_orders(dir: &tempfile::TempDir) -> Vec<Option<i32>> {
+    let files = reopen(dir).table("iot.r").await.unwrap().files().await.unwrap();
+    let mut files: Vec<_> = files.iter().collect();
+    files.sort_by_key(|f| f.sequence_number);
+    files.iter().map(|f| f.data_file.sort_order_id()).collect()
+}
+
+/// Another program can give a table a default sort order that isn't its key's, and write files in it. Those are sorted
+/// before they are merged, by queries and by compaction. Files that Timelake wrote name the key's order.
+#[tokio::test(flavor = "multi_thread")]
+async fn files_in_the_order_of_another_program_are_sorted_first() {
+    for writer in [Writer::Engine, Writer::Shared] {
+        let dir = sorted_by_time(Copies::TwoFiles).await;
+        assert_eq!(file_orders(&dir).await, [Some(2); 2]);
+        assert_readings(&dir, [3000, 3000], "in the order of time").await;
+
+        writer.append(&dir, readings(1, 3.0)).await;
+        assert_eq!(file_orders(&dir).await, [Some(2), Some(2), Some(1)], "{writer:?}");
+        assert_readings(&dir, [6000, 3000], "with a file by the key").await;
+
+        assert_eq!(writer.compact(&dir).await, (2, 3000), "{writer:?}");
+        assert_eq!(file_orders(&dir).await, [Some(1); 2], "{writer:?}");
+        // Merged with a file that is in order: this one has to be.
+        writer.append(&dir, readings(0, 3.0)).await;
+        assert_readings(&dir, [6000, 6000], "compacted, and written again").await;
+        assert_eq!(writer.compact(&dir).await, (2, 3000), "{writer:?}");
+        assert_eq!(writer.compact(&dir).await, (0, 0), "{writer:?}");
+    }
+}
+
+/// Compaction by 0.7.0 merged such files as if they were in order, which leaves duplicates in one file.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_with_duplicates_is_put_right() {
+    for writer in [Writer::Engine, Writer::Shared] {
+        for copies in [Copies::Compacted, Copies::OneAppend] {
+            let dir = sorted_by_time(copies).await;
+            assert_eq!(file_orders(&dir).await, [Some(2)]);
+            assert_readings(&dir, [3000, 3000], &format!("{copies:?}")).await;
+            assert_eq!(writer.compact(&dir).await, (1, 3000), "{writer:?}, {copies:?}");
+            assert_eq!(file_orders(&dir).await, [Some(1)], "{writer:?}, {copies:?}");
+            assert_readings(&dir, [3000, 3000], "compacted").await;
+        }
+    }
+}
+
+/// If the metadata has no sort order for the key, no file says that it is in order, and compaction doesn't rewrite its
+/// own files for it over and over.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_table_without_an_order_for_its_key_can_be_compacted() {
+    for writer in [Writer::Engine, Writer::Shared] {
+        let dir = sorted_by_time(Copies::TwoFiles).await;
+        change_metadata(&dir, &reopen(&dir).table("iot.r").await.unwrap(), |metadata| {
+            metadata["sort-orders"] = json!([{"order-id": 0, "fields": []}]);
+            metadata["default-sort-order-id"] = json!(0);
+        });
+        writer.append(&dir, readings(1, 3.0)).await;
+        assert_eq!(file_orders(&dir).await, [Some(2), Some(2), None], "{writer:?}");
+        assert_eq!(writer.compact(&dir).await, (2, 3000), "{writer:?}");
+        writer.append(&dir, readings(0, 3.0)).await;
+        assert_readings(&dir, [6000, 6000], "compacted, and written again").await;
+        assert_eq!(writer.compact(&dir).await, (2, 3000), "{writer:?}");
+        assert_eq!(writer.compact(&dir).await, (0, 0), "{writer:?}");
+        assert_readings(&dir, [6000, 6000], "compacted again").await;
+    }
+}
+
+/// A reading of each of 40 devices at each of 75 minutes of a day, under these names. No two devices have one slot at once.
+fn slots(names: [&str; 4], day: i64, value: i32) -> RecordBatch {
+    let rows = || (0..40).flat_map(|device| (0..75).map(move |minute| (device, minute)));
+    let time = rows().map(|(_, minute)| T0 + day * DAY + minute * 60_000_000);
+    let time = TimestampMicrosecondArray::from_iter_values(time).with_timezone("UTC");
+    let devices = Int32Array::from_iter_values(rows().map(|(device, _)| device));
+    let slots = rows().map(|(device, minute)| (device * 7 + i32::try_from(minute).unwrap()) % 40);
+    let columns: [ArrayRef; 4] = [
+        Arc::new(time),
+        Arc::new(devices),
+        Arc::new(Int32Array::from_iter_values(slots)),
+        Arc::new(Int32Array::from(vec![value; 3000])),
+    ];
+    RecordBatch::try_from_iter(names.into_iter().zip(columns)).unwrap()
+}
+
+/// Appends `rows` as Timelake 0.7.0 and older do: the key columns are those with the names in the properties.
+async fn append_by_names(dir: &tempfile::TempDir, rows: RecordBatch) {
+    let properties = reopen(dir).table("iot.r").await.unwrap().metadata().properties().clone();
+    let by_names =
+        |_| Contract { key_ids: None, key_sort_orders: vec![1], ..Contract::from_properties(&properties).unwrap() };
+    let (host, state) = as_another(dir, by_names).await;
+    append(&&host, state, &[rows], &shared_no_maintenance()).await.unwrap();
+}
+
+/// Once two key columns have swapped names, Timelake 0.7.0 sorts by the wrong one, and its files name the key's order all
+/// the same. They are sorted before they are merged, and written again once.
+#[tokio::test(flavor = "multi_thread")]
+async fn files_sorted_by_a_column_with_the_name_of_the_key_are_sorted_first() {
+    for writer in [Writer::Engine, Writer::Shared] {
+        let (dir, lake) = temp_lake();
+        let rows = slots(["time", "device", "slot", "value"], 0, 1);
+        let table = lake.create_table("iot.r", &rows.schema(), opts()).await.unwrap();
+        let (table, _) = table.append(&[rows], no_maintenance()).await.unwrap();
+        timelake::flush().await;
+        change_fields(&dir, &table, |f| (f[1]["name"], f[2]["name"]) = ("slot".into(), "device".into()));
+        assert_eq!(writer.compact(&dir).await, (0, 0), "{writer:?}: the file from before is in order");
+
+        for (day, value) in [(0, 2), (0, 3), (1, 3)] {
+            append_by_names(&dir, slots(["time", "slot", "device", "value"], day, value)).await;
+        }
+        assert_eq!(file_orders(&dir).await, [Some(1); 4]);
+        let session = Session::new(reopen(&dir));
+        session.sql("SET timelake.window_series_order = 'true'").await.unwrap();
+        let before = "SELECT time, lag(time) OVER (PARTITION BY slot ORDER BY time) AS before FROM iot.r";
+        for (condition, rows) in [("before IS NULL", 40), ("before >= time", 0), ("before < time", 5960)] {
+            let found = scalar_i64(&session, &format!("SELECT count(*) FROM ({before}) WHERE {condition}")).await;
+            assert_eq!(found, rows, "{writer:?}: {condition}");
+        }
+        assert_readings(&dir, [6000, 6000], "sorted by the wrong column").await;
+
+        assert_eq!(writer.compact(&dir).await, (4, 6000), "{writer:?}");
+        assert_readings(&dir, [6000, 6000], "compacted").await;
+        assert_eq!(writer.compact(&dir).await, (0, 0), "{writer:?}: its own files are in order");
+    }
 }

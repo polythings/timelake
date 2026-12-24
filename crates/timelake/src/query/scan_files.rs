@@ -50,19 +50,20 @@ impl ScanFiles {
 
     /// Gets the footers of `files`, data files of `table`, all at once: before planning, which prunes with them, and
     /// before the scan's partitions, which would each read the footers of the files they share. `prefetch` is how
-    /// many bytes of a file's end are read first. An error if a file doesn't tell which of its columns is one that the scan
-    /// uses.
+    /// many bytes of a file's end are read first. Those it has already aren't read again. An error if a file doesn't tell
+    /// which of its columns is one that the scan uses.
     pub(super) async fn read_footers(
         &self,
         table: &Table,
         files: impl Iterator<Item = &LiveEntry>,
         prefetch: Option<usize>,
     ) -> Result<()> {
-        let reads = files.map(|file| async move {
-            let uri = file.data_file.file_path();
-            let path = table.lake().storage().path(uri)?;
+        let paths = files.map(|file| Ok((table.lake().storage().path(file.data_file.file_path())?, file)));
+        let mut missing = paths.collect::<Result<Vec<_>>>()?;
+        missing.retain(|(path, _)| self.footer(path).is_none());
+        let reads = missing.into_iter().map(|(path, file)| async move {
             let footer = footer::read(table, file, prefetch).await?;
-            footer.check_known(&self.used, uri)?;
+            footer.check_known(&self.used, file.data_file.file_path())?;
             Ok::<_, Error>((path, Arc::clone(footer.metadata())))
         });
         let read = futures::future::try_join_all(reads).await?;

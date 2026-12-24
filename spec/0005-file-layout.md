@@ -3,16 +3,16 @@ number: 5
 title: File layout and encodings
 area: Tables and storage
 status: in-progress
-updated: 2026-10-20
+updated: 2026-12-24
 versions: [0.1.0, 0.6.0, 0.7.0, unreleased]
-related: [4, 19, 23]
+related: [4, 12, 19, 21, 23]
 issues: [33, 44, 55, 74, 76, 131]
 ---
 
 # 5. File layout and encodings
 
-**In progress** · updated 2026-10-20 · versions 0.1.0, 0.6.0, 0.7.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Fast first queries on object storage](milestones/fast-first-queries.md)
-· related: [spec 4](0004-table-contract.md), [spec 19](0019-compaction.md), [spec 23](0023-filter-pushdown.md)
+**In progress** · updated 2026-12-24 · versions 0.1.0, 0.6.0, 0.7.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Fast first queries on object storage](milestones/fast-first-queries.md)
+· related: [spec 4](0004-table-contract.md), [spec 12](0012-late-data-and-dedup.md), [spec 19](0019-compaction.md), [spec 21](0021-reader.md), [spec 23](0023-filter-pushdown.md)
 
 ## Summary
 
@@ -48,6 +48,25 @@ path.
   136 ms), random doubles +5% size and +6% scan time. The dictionary size limit stays Parquet's 1 MiB: 128 KiB was a
   few percent faster on TSBS IoT and made IIoT data three times larger.
 
+### What a file says about its order
+
+A data file says in two places what its rows are sorted by:
+
+- **The manifest** names one of the table's Iceberg sort orders (`sort_order_id`). Timelake names the newest one whose
+  columns are, by field id, those of the series key and the time, whichever order is the table's default. If the
+  metadata has no such order, it names none.
+- **The Parquet footer** has the entry `timelake.sorted-by` in its key-value metadata: the field ids of the same
+  columns as a JSON list, such as `[2,1]`. Every Timelake writer after 0.7.0 adds it to a file that it sorted (appends,
+  compaction, and the WebAssembly writer), and leaves it out if the table's metadata doesn't tell the field ids. It takes
+  about 30 bytes. The footer's own `sorting_columns` are written as well, for other readers.
+
+**What a reader does.** It goes by the sort order in the manifest, without looking at the footer, unless a name of a key
+column has also been another column's. Timelake 0.7.0 and older sort by whatever column has the name, and still name the
+key's order in the manifest and in `sorting_columns`. So in such a table, a file also needs the entry in its footer, with
+exactly the key's field ids. A file without the entry, or with other ids, counts as unsorted: queries sort it and
+remove copies within it, and `maintain` rewrites it once, after which it has the entry. Nothing is lost if another
+program drops the entry; the file is only read more slowly until then.
+
 ### Vortex (Q8, measured 2026-10-11)
 
 Keep a file-format abstraction from day one, for when Iceberg supports pluggable formats. Measured
@@ -80,3 +99,4 @@ D16.
 - 2026-10-19: dictionary-encoded floats (`float-encoding`); moved from SPEC.md into spec 6 and spec 20, then into this
   spec when the specs were regrouped one per feature.
 - 2026-10-20: a compression level the codec doesn't have is an error, at creation and `alter` too
+- 2026-12-24: files record the field ids of the columns that they are sorted by (`timelake.sorted-by`, #305).
