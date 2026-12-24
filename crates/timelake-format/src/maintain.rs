@@ -51,8 +51,10 @@ const MERGED_BATCH_ROWS: usize = 8 * 1024;
 /// Compressed bytes of an input read per window (the pages covering a window's rows).
 const WINDOW_BYTES: u64 = 128 << 10;
 
-/// Runs maintenance: retention, then compaction, then snapshot expiry (not rollups: `opts.rollups`
-/// is the engine's). Returns the new version.
+/// Runs maintenance: retention, then compaction, then snapshot expiry. Returns the new version.
+///
+/// Rollups aren't refreshed (`opts.rollups` is the engine's). What they lack of the partitions that retention drops is
+/// lost to them, and counted in [`MaintainReport::rollup_rows_skipped`].
 pub async fn maintain<H: Host>(
     host: &H,
     table: TableState,
