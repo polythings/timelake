@@ -432,7 +432,6 @@ pub(crate) mod tests {
         ]
     }
 
-    /// Requests for objects are counted on every store, and those for credentials aren't, whatever the bucket's name.
     /// Each store writes the path of an object and the prefix of a listing in its own way. Tables and namespaces can be
     /// named `metadata`.
     #[tokio::test]
@@ -466,6 +465,7 @@ pub(crate) mod tests {
         }
     }
 
+    /// Requests for objects are counted on every store, and those for credentials aren't, whatever the bucket's name.
     #[tokio::test]
     async fn requests_are_counted_on_every_store() {
         let (server, requests) = (server_with_credentials(), Arc::new(Requests::default()));
