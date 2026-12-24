@@ -15,7 +15,7 @@ use timelake_format::rows::align_batch;
 use timelake_format::{FORMAT_VERSION, FormatVersion, duration_millis};
 
 use crate::alter::write_properties;
-use crate::commit::{Change, commit, publish_retrying};
+use crate::commit::{Change, commit, publish_retrying, rows_writable};
 use crate::error::{Error, Result};
 use crate::maintain::{MaintainOptions, compaction_plan};
 use crate::storage::Uploads;
@@ -99,6 +99,7 @@ impl Table {
     /// [`Table::rollback`] to `report.snapshot_before` undoes it. Returns the new version.
     pub async fn upgrade(&self, opts: &UpgradeOptions) -> Result<(Table, UpgradeReport)> {
         let table = self.refresh().await?;
+        rows_writable(&table)?;
         let steps = plan(&table, opts).await?;
         let mut report = UpgradeReport {
             steps,
@@ -117,15 +118,12 @@ impl Table {
         report.keep_snapshots_until_ms = Some(until);
 
         // Protect the snapshots before anything else commits, and record the format.
-        let mut table = write_properties(
-            &table,
-            &[
-                (property::FORMAT_VERSION.into(), FORMAT_VERSION.to_string()),
-                (property::KEEP_SNAPSHOTS_UNTIL.into(), until.to_string()),
-            ],
-            &[],
-        )
-        .await?;
+        let mut set = vec![
+            (property::FORMAT_VERSION.into(), FORMAT_VERSION.to_string()),
+            (property::KEEP_SNAPSHOTS_UNTIL.into(), until.to_string()),
+        ];
+        set.extend(table.contract().key_ids.iter().map(|ids| (property::KEY_FIELD_IDS.into(), ids.to_string())));
+        let mut table = write_properties(&table, &set, &[]).await?;
         for step in &report.steps {
             table = match step {
                 UpgradeStep::BuildLastValueIndex => build_index(&table).await?,
@@ -184,7 +182,7 @@ async fn plan(table: &Table, opts: &UpgradeOptions) -> Result<Vec<UpgradeStep>> 
     }
     if opts.compact {
         let o = MaintainOptions { retention: false, expire: false, ..Default::default() };
-        let compaction = compaction_plan(table, &o).await?.groups;
+        let compaction = compaction_plan(table, &o, !table.columns().never_changed()).await?.groups;
         if !compaction.is_empty() {
             let files = compaction.iter().map(|(_, files)| files.len()).sum();
             let partitions = compaction.iter().map(|(p, _)| p).collect::<HashSet<_>>().len();

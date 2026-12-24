@@ -8,7 +8,10 @@ use std::sync::Arc;
 
 use arrow_schema::{DataType, Field, FieldRef, Fields, Schema};
 use bytes::Bytes;
-use parquet::arrow::{ARROW_SCHEMA_META_KEY, PARQUET_FIELD_ID_META_KEY, encode_arrow_schema, parquet_to_arrow_schema};
+use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
+use parquet::arrow::{
+    ARROW_SCHEMA_META_KEY, PARQUET_FIELD_ID_META_KEY, ProjectionMask, encode_arrow_schema, parquet_to_arrow_schema,
+};
 use parquet::errors::ParquetError;
 use parquet::file::metadata::{
     ColumnChunkMetaData, FileMetaData, KeyValue, PageIndexPolicy, ParquetMetaData, ParquetMetaDataBuilder,
@@ -18,6 +21,7 @@ use parquet::schema::types::{SchemaDescriptor, Type, TypePtr};
 use serde_json::Value;
 
 use crate::keys::ColumnHistory;
+use crate::rows::rewritable;
 
 /// Iceberg's table property with the names that files without field ids use.
 pub const NAME_MAPPING: &str = "schema.name-mapping.default";
@@ -29,9 +33,11 @@ pub struct TableColumns {
     /// What a name can mean in a file without field ids: the field ids of columns, or no column.
     names: HashMap<String, Vec<Option<i32>>>,
     /// Whether a name that isn't in `names` is no column of the table. If not, it can be any of them.
-    complete: bool,
+    names_known: bool,
     /// Whether every file has the table's columns under their names: it has had one schema only.
     unchanged: bool,
+    /// Whether the metadata has every schema since the table was created.
+    complete: bool,
     /// The columns that rows have a value in even if their file lacks the column.
     never_null: Vec<Option<i32>>,
 }
@@ -125,12 +131,12 @@ impl TableColumns {
     pub fn new(schema: &Schema, history: &ColumnHistory, name_mapping: Option<&str>) -> Self {
         let past = history.schemas.iter().flat_map(|s| &s.columns).map(|c| (c.name.clone(), Some(c.id)));
         let mapping = name_mapping.map_or(Some(vec![]), mapped_names);
-        let complete = mapping.is_some() && history.is_complete();
+        let names_known = mapping.is_some() && history.is_complete();
         let mapping = meanings(mapping.unwrap_or_default());
         let mut names = meanings(past);
         // Iceberg lets the mapping decide, also where a name has had several meanings.
         names.extend(mapping.clone());
-        if !complete {
+        if !names_known {
             names = mapping;
         }
         let columns = history.schemas.iter().flat_map(|s| &s.columns);
@@ -139,8 +145,9 @@ impl TableColumns {
         Self {
             fields: FieldIndex::new(schema.fields()),
             names,
-            complete,
-            unchanged: complete && history.schemas.len() == 1,
+            names_known,
+            unchanged: names_known && history.schemas.len() == 1,
+            complete: history.is_complete(),
             never_null: schema.fields().iter().filter(never_null).map(|f| field_id(f)).collect(),
         }
     }
@@ -177,6 +184,42 @@ impl TableColumns {
         let is_unclear = |f: &&FieldRef| field_id(f).is_some_and(|id| matched.unclear.contains(&id));
         let unclear = self.fields.fields.iter().filter(is_unclear).map(|f| f.name().clone()).collect();
         Ok(Fitted { footer, certain, unclear })
+    }
+
+    /// Whether the table has had the same columns since it was created, so that every file has them.
+    pub fn never_changed(&self) -> bool {
+        self.unchanged
+    }
+
+    /// Whether the metadata shows every name that a column has had. If not, a file's sort order may
+    /// be that of another column, which had the name when an older version of Timelake wrote it.
+    pub fn has_every_name(&self) -> bool {
+        self.complete
+    }
+
+    /// How to read the file with `footer` to write its rows again with the table's columns: under
+    /// the names of today, without the columns that the table doesn't have. `None` for a file that
+    /// has to stay as it is, because a value might get into the wrong column or be lost.
+    pub fn for_rewrite(
+        &self,
+        footer: &Arc<ParquetMetaData>,
+    ) -> Result<Option<(ArrowReaderMetadata, ProjectionMask)>, ParquetError> {
+        let fitted = self.fit(footer)?;
+        if !fitted.certain {
+            return Ok(None);
+        }
+        let footer = fitted.footer.map_or_else(|| Arc::clone(footer), Arc::new);
+        let metadata = ArrowReaderMetadata::try_new(footer, ArrowReaderOptions::new())?;
+        let mut roots = vec![];
+        for (i, column) in metadata.schema().fields().iter().enumerate() {
+            match self.fields.by_name.get(column.name()).map(|&i| &self.fields.fields[i]) {
+                Some(field) if rewritable(column.data_type(), field.data_type()) => roots.push(i),
+                Some(_) => return Ok(None),
+                None => {}
+            }
+        }
+        let mask = ProjectionMask::roots(metadata.parquet_schema(), roots);
+        Ok(Some((metadata, mask)))
     }
 
     /// Which columns of the table a file's top-level columns are.
@@ -218,7 +261,7 @@ impl TableColumns {
             // What the fields inside a column were called before isn't known.
             Some(&[id]) if node.is_primitive() || self.unchanged => Meaning::One(id),
             Some(ids) => Meaning::Of(ids.iter().flatten().copied().collect()),
-            None if self.complete => Meaning::Of(vec![]),
+            None if self.names_known => Meaning::Of(vec![]),
             None => Meaning::Any,
         }
     }
@@ -492,7 +535,7 @@ mod tests {
     use arrow_array::builder::{Int32Builder, ListBuilder, StructBuilder};
     use arrow_array::{ArrayRef, Float64Array, Int32Array, ListArray, RecordBatch, StringArray, StructArray};
     use parquet::arrow::ArrowWriter;
-    use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     use parquet::file::properties::{EnabledStatistics, WriterProperties};
 
     use super::*;
@@ -802,6 +845,38 @@ mod tests {
         let mut history = history(&[ABC, &[(1, "a"), (2, "b"), (3, "c"), (4, "d")]]);
         history.schemas[1].columns[3].has_default = true;
         assert!(!TableColumns::new(&schema, &history, None).fit(&footer).unwrap().certain);
+    }
+
+    /// A rewrite reads the columns the table has. A file whose values it can't place stays.
+    #[test]
+    fn a_rewrite_reads_the_columns_the_table_has() {
+        let columns_read = |table: &TableColumns, footer: &ParquetMetaData| {
+            let (metadata, mask) = table.for_rewrite(&Arc::new(footer.clone())).unwrap()?;
+            let names = metadata.schema().fields().iter().enumerate();
+            Some(names.filter(|(i, _)| mask.leaf_included(*i)).map(|(_, f)| f.name().clone()).collect::<Vec<_>>())
+        };
+        let (_, footer) = abc();
+        let read = |fields: &[Field]| columns_read(&table(fields), &footer);
+        assert_eq!(
+            read(&[number(1, "a"), number(2, "b"), number(3, "c")]),
+            Some(["a", "b", "c"].map(String::from).into())
+        );
+        assert_eq!(read(&[number(1, "b"), number(4, "a"), number(3, "c")]), Some(["b", "c"].map(String::from).into()));
+        assert_eq!(read(&[field(1, "a", DataType::Int64)]), Some(vec!["a".into()]));
+        assert_eq!(read(&[field(1, "a", DataType::Boolean)]), None, "no conversion");
+        assert_eq!(read(&[number(1, "a"), number(4, "d").with_nullable(false)]), None, "no value for a column");
+
+        // A cast between structs whose fields differ would go by their places.
+        let inner =
+            |fields: &[(i32, &str)]| DataType::Struct(fields.iter().map(|&(id, name)| number(id, name)).collect());
+        let written = StructArray::from(vec![
+            (Arc::new(number(11, "x")), numbers([1, 2])),
+            (Arc::new(number(12, "y")), numbers([3, 4])),
+        ]);
+        let (_, footer) = file(vec![(field(1, "s", inner(&[(11, "x"), (12, "y")])), Arc::new(written))]);
+        let read = |fields: &[(i32, &str)]| columns_read(&table(&[field(1, "s", inner(fields))]), &footer);
+        assert_eq!(read(&[(11, "y"), (12, "x")]), Some(vec!["s".into()]));
+        assert_eq!(read(&[(12, "y"), (13, "z")]), None, "one dropped, one added");
     }
 
     #[test]

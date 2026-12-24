@@ -104,6 +104,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Fixed
 
+- Queries failed with "not found" if the warehouse's path had a space, a letter such as `ü`, or a character such as `~`,
+  `%`, `#`, or `[` in it, as iCloud's folder `com~apple~CloudDocs` has (#322). Writing, `latest()`, and compaction worked.
 - After another program changed the schema of a time-series table, every append to it failed with "input 0 has a
   different schema". Queries for the latest row of each series failed too if a column was added, dropped, or given a
   wider type. The last-value index still had the old columns; it is now read with the columns the table has, found by
@@ -112,22 +114,33 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - **Data loss after another program swapped the names of two columns**
   ([#295](https://github.com/polythings/timelake/issues/295)). Timelake found the time column, the series key, and the
   insertion-time column by the names in the table's properties. If one of these names had gone to another column, an
-  append could take readings of two devices for duplicates and keep one, without an error. This also happened with
-  0.7.0 and older. The key columns are now found by their Iceberg field ids, so appends keep every reading, under the
-  new names. On a table whose key columns were renamed, compaction leaves the files alone for now
-  ([#291](https://github.com/polythings/timelake/issues/291)). If Timelake can't tell which columns are the key, for
-  example because one was dropped, queries, appends, and compaction stop with an error that names the setting and says
-  what to do. Queries went on with the names, and left out readings of other devices as duplicates.
-  `timelake alter` and `Table.set_properties` can now set `series-key`, `time-column`, and `ingest-time-column`, only to
-  the names that the same columns have now, or to settle which columns are meant. **Upgrade every process that writes
-  to a table whose key columns were renamed**: compaction by 0.7.0 or older removes readings that aren't duplicates
-  there, also those that a newer version wrote.
+  append could take readings of two devices for duplicates and keep one, without an error. This also happened with 0.7.0
+  and older. The key columns are now found by their Iceberg field ids, so appends keep every reading, under the new
+  names. New and upgraded tables store these ids (`timelake.key-field-ids`, table format 0.3.1, which 0.5 to 0.7 read
+  and write too); for others they come from the table's first sort order. If a key column was dropped, or another program
+  removed `series-key` or `time-column` or made them name other columns than the table was created with, queries,
+  appends, compaction, and `timelake upgrade` stop with an error that says what to do. Queries went on with the names
+  before, and left out readings of other devices as duplicates. Compaction removed other devices' readings of the same
+  time before if `series-key` was missing. `timelake alter` and `Table.set_properties` can now set `series-key`,
+  `time-column`, and `ingest-time-column`, only to the names that the same columns have now. **Upgrade every process
+  that writes to a table whose key columns were renamed**: compaction by 0.7.0 or older removes readings that aren't
+  duplicates there, also those that a newer version wrote.
 - **Wrong values after another program renamed columns** ([#291](https://github.com/polythings/timelake/issues/291)).
   Queries found the columns of a data file by name. In files written before a rename the column was null, and after two
   columns had swapped names, each had the values of the other, without an error. Filters skipped files, row groups, and
-  pages by the bounds of the wrong column. Queries now go by the Iceberg field ids in the file. A file without field ids is
-  still read by name. If a name in it has meant several columns, queries that need one of these from it stop with an
+  pages by the bounds of the wrong column. Queries now go by the Iceberg field ids in the file. A file without field ids
+  is still read by name. If a name in it has meant several columns, queries that need one of these from it stop with an
   error that names the file and says what to do.
+- **Values in the wrong column after compaction**, if another program had swapped the names of two columns
+  ([#291](https://github.com/polythings/timelake/issues/291)). Compaction read files by column name, so it put older
+  values of each column into the other one, without an error, and after a column was renamed or dropped it failed on
+  every older file. 0.7.0 and older do the same. Compaction, in the engine and in the writer for JavaScript, now finds
+  a file's columns by their Iceberg field ids. A file that it can't match for certain, for example one without field ids
+  in a table whose columns were swapped, stays as it is, and the files before and after it are merged on their own.
+  Files that an older version compacted after a swap stay wrong: `timelake rollback` to a snapshot from before that
+  compaction brings the old files back, without the rows written since, until that snapshot expires.
+- `timelake maintain` expires snapshots and deletes unused files also when a step before that fails, such as refreshing a
+  rollup. It returned the error first, so such a table kept every snapshot.
 - `column IN (…)` with more than 20 values lost rows if a data file had its columns in another order than the table, as
   files of another engine can, and files from before a column in front of this one was dropped: row groups and pages were
   skipped by the bounds of the column at that position (#304).
@@ -186,6 +199,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   filters on one read more: on S3, a filter that had left one of 30 files to read went from 266 to 441 ms the first time,
   and from 8 to 21 ms after that. This ends for a file when compaction writes it again, which it does with small files,
   not with those that have reached their size (#284).
+- `GROUP BY`, `DISTINCT`, and window functions returned a group twice if a table's series key has a float column that holds
+  both `0.0` and `-0.0` (#302). SQL takes the two for equal, but the files are in the order of their bits, so a group's rows
+  weren't next to each other as the plan assumed. Such a query on a float key now sorts or hashes its rows, which takes
+  longer.
 - A query failed on a data file of another engine that has Parquet offset indexes for only some columns, once its footer
   came from the head or from the lake's cache. The indexes the reader drops are left out of the copy.
 - A lake at an Azure URL that names the container before the account
@@ -413,6 +430,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   TypeScript writer does, so a merge's memory stays bounded. A partition with more files to merge is merged in parts,
   the report's `more_to_compact` says so, and the next run finishes it (`timelake upgrade` runs until it is done). A
   table now compacts to the same files whichever writer runs maintenance.
+- Maintenance reports have a new field, `files_unmatched` (`filesUnmatched` in TypeScript): the files that compaction
+  left alone because it can't match their columns with the table's. `timelake maintain` lists them. The
+  [docs](https://timelake.dev/docs/cli#files-that-compaction-leaves-alone) say what to do about them.
 - Maintenance reports have the same fields everywhere. Rust's `MaintainReport` gains `bytes_rewritten` and
   `more_to_compact`; Python's dict gains those and `files_dropped`; the TypeScript `MaintainReport` gains
   `rollupsRefreshed`, `rollupRows` (always 0 there: only the engine refreshes rollups) and `seconds`.

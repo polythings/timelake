@@ -73,9 +73,15 @@ impl TimelakeMetadata for Metadata {
         let mut orders: Vec<&Value> = list("sort-orders").iter().collect();
         orders.sort_by_key(|o| o.get("order-id").and_then(Value::as_i64));
         let sources = |o: &Value| o.get("fields")?.as_array()?.iter().map(|f| id(f, "source-id")).collect();
-        let (_, partition) = self.partition_spec_json()?;
+        // The first partition spec, as the first sort order: another engine may have added others.
+        let first = list("partition-specs").iter().min_by_key(|s| s.get("spec-id").and_then(Value::as_i64));
+        let partition = match first {
+            Some(spec) => spec.get("fields"),
+            // Format v1 may have the current one only.
+            None => Some(self.partition_spec_json()?.1),
+        };
         let by_time = |f: &&Value| f.get("transform").and_then(Value::as_str).and_then(Chunk::from_transform).is_some();
-        let time = partition.as_array().and_then(|fields| fields.iter().find(by_time));
+        let time = partition.and_then(Value::as_array).and_then(|fields| fields.iter().find(by_time));
         Ok(ColumnHistory {
             schemas,
             current: current.id,

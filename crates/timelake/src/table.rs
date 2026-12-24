@@ -9,6 +9,7 @@ use iceberg::spec::{
     DataContentType, DataFile, DataFileBuilder, DataFileFormat, Datum, ManifestContentType, ManifestFile,
     ManifestStatus, NestedFieldRef, PrimitiveLiteral, PrimitiveType, SnapshotRef, TableMetadata, TableMetadataBuilder,
 };
+use timelake_format::columns::{NAME_MAPPING, TableColumns};
 use timelake_format::commit::{VersionId, is_table, table_uuid_in};
 use timelake_format::iceberg as shared;
 use timelake_format::keys::{ColumnHistory, PastColumn, PastSchema};
@@ -205,8 +206,10 @@ pub(crate) fn column_history(metadata: &TableMetadata) -> ColumnHistory {
     schemas.sort_by_key(|s| s.id);
     let mut orders: Vec<_> = metadata.sort_orders_iter().collect();
     orders.sort_by_key(|o| o.order_id);
-    let partition = metadata.default_partition_spec().fields();
-    let time = partition.iter().find(|f| Chunk::from_transform(&f.transform.to_string()).is_some());
+    // The first one, as the first sort order: another engine may have added others.
+    let partition = metadata.partition_specs_iter().min_by_key(|s| s.spec_id());
+    let mut fields = partition.iter().flat_map(|s| s.fields());
+    let time = fields.find(|f| Chunk::from_transform(&f.transform.to_string()).is_some());
     ColumnHistory {
         schemas,
         current: metadata.current_schema_id(),
@@ -373,6 +376,12 @@ impl Table {
     /// Arrow schema of the table (fields carry Iceberg field ids as `PARQUET:field_id` metadata).
     pub fn schema(&self) -> SchemaRef {
         self.schema.clone()
+    }
+
+    /// The columns, to find them in data files whatever they were called when a file was written.
+    pub(crate) fn columns(&self) -> TableColumns {
+        let mapping = self.metadata().properties().get(NAME_MAPPING);
+        TableColumns::new(&self.schema, &column_history(self.metadata()), mapping.map(String::as_str))
     }
 
     /// Loads the latest committed version.

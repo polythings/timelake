@@ -83,6 +83,8 @@ export interface MaintainReport {
   duplicatesRemoved: number
   /** Compaction left files a later run merges: it stopped at `maxBytes`, or merged a large group in parts. */
   moreToCompact: boolean
+  /** Files compaction left alone, because it can't match their columns with the table's for certain. */
+  filesUnmatched: string[]
   partitionsDropped: number
   filesDropped: number
   /** Always 0 here: the engine refreshes rollups, the WebAssembly writer doesn't. */

@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use chrono::Datelike;
 
-use crate::keys::ColumnHistory;
+use crate::keys::{ColumnHistory, KeyIds};
 use crate::value::{AutoBool, Choice, Compression, CompressionError, FloatEncoding, ReadDedupStrategy, SeriesOrder};
 use crate::{FORMAT_VERSION, FormatError, FormatVersion, Result, property};
 
@@ -183,6 +183,9 @@ pub struct Contract {
     pub dedup: bool,
     /// The column holding each row's insertion time, if the table has one.
     pub ingest_time_column: Option<String>,
+    /// The field ids of the key columns above. From [`Contract::of_table`], also for a table that
+    /// doesn't store them.
+    pub key_ids: Option<KeyIds>,
     /// Why Timelake can't tell which columns the key columns above are ([`Contract::check_keys`]);
     /// they have the names in the properties then.
     pub unknown_keys: Option<String>,
@@ -269,13 +272,18 @@ impl Contract {
     /// Reads the contract from Iceberg table properties, with defaults for what isn't set.
     pub fn from_properties(properties: &HashMap<String, String>) -> Result<Self> {
         let p = Properties(properties);
+        let (key_ids, unknown_keys) = match p.get(property::KEY_FIELD_IDS).map(str::parse::<KeyIds>).transpose() {
+            Ok(ids) => (ids, None),
+            Err(e) => (None, Some(e.to_string())),
+        };
         Ok(Self {
             time_column: p.get(property::TIME_COLUMN).map(str::to_string),
             series_key: p.list(property::SERIES_KEY),
             chunk: p.get(property::CHUNK).map(str::parse).transpose()?,
             dedup: p.flag(property::DEDUP, false)?,
             ingest_time_column: p.get(property::INGEST_TIME_COLUMN).map(str::to_string),
-            unknown_keys: None,
+            key_ids,
+            unknown_keys,
             keys_renamed: false,
             retention: p.duration(property::RETENTION)?,
             target_file_size: p.positive(property::TARGET_FILE_SIZE, Self::DEFAULT_TARGET_FILE_SIZE)?,
@@ -324,17 +332,12 @@ impl Contract {
     /// The contract in the `properties` of a table with `history`: its key columns under the names
     /// they have now, whatever the properties call them.
     pub fn of_table(properties: &HashMap<String, String>, history: &ColumnHistory) -> Result<Self> {
-        let mut contract = Self::from_properties(properties)?;
-        match history.key_names(&contract) {
-            Ok(names) => {
-                contract.series_key = names.series_key;
-                contract.time_column = names.time_column;
-                contract.ingest_time_column = names.ingest_time_column;
-                contract.keys_renamed = names.changed;
-            }
-            Err(why) => contract.unknown_keys = Some(why),
+        let contract = Self::from_properties(properties)?;
+        let no_key = contract.sort_columns().is_empty() && contract.key_ids.is_none();
+        if no_key || contract.unknown_keys.is_some() {
+            return Ok(contract);
         }
-        Ok(contract)
+        Ok(history.resolve(&contract).unwrap_or_else(|why| Self { unknown_keys: Some(why), ..contract }))
     }
 
     /// Errors when Timelake can't tell which columns the key columns are, so must not write rows:
