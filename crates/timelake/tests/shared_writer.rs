@@ -8,7 +8,6 @@
 pub mod common;
 
 use std::future::Future;
-use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1407,16 +1406,15 @@ async fn shared_writer_removes_leftovers_from_the_last_to_the_first() {
 /// version of the new one, and that one goes on.
 #[tokio::test(flavor = "multi_thread")]
 async fn shared_versions_of_a_dropped_table_beside_those_of_the_new_one() {
-    let places = [vec![5..=7], vec![5..=7], vec![5..=7, 40..=42]];
-    for (place, left) in places.into_iter().enumerate() {
+    for (below, above) in [(false, true), (true, false), (true, true)] {
         for pointers in [false, true] {
-            let (below, above) = (place > 0, place != 1);
-            shared_beside(below, above, &left, pointers).await;
+            shared_beside(below, above, pointers).await;
         }
     }
 }
 
-async fn shared_beside(below: bool, above: bool, left: &[RangeInclusive<u64>], pointers: bool) {
+async fn shared_beside(below: bool, above: bool, pointers: bool) {
+    let left = |v: u64| (5..=7).contains(&v) || below && above && (40..=42).contains(&v);
     let case = format!("below: {below}, above: {above}, with its hint and head: {pointers}");
     let (dir, lake) = temp_lake();
     expiring_table(&lake, 60, if below && above { 41 } else { 6 }).await;
@@ -1432,7 +1430,7 @@ async fn shared_beside(below: bool, above: bool, left: &[RangeInclusive<u64>], p
     for (content, file) in files {
         let pointer = file.ends_with("timelake-head") || file.ends_with("version-hint.text");
         let version = timelake_format::layout::metadata_version(file.to_str().unwrap());
-        if version.map_or(pointers || !pointer, |v| left.iter().any(|left| left.contains(&v))) {
+        if version.map_or(pointers || !pointer, left) {
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
             std::fs::write(file, content).unwrap();
         }

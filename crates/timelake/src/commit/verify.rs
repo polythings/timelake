@@ -240,7 +240,7 @@ pub(super) async fn remove_leftovers(base: &Table, outcome: &Outcome) {
 #[cfg(test)]
 mod tests {
     use std::future::Future;
-    use std::ops::{Range, RangeInclusive};
+    use std::ops::Range;
     use std::sync::Arc;
 
     use futures::FutureExt;
@@ -1214,16 +1214,15 @@ mod tests {
     /// deletes no version of the new one, and that one goes on.
     #[tokio::test]
     async fn versions_of_a_dropped_table_beside_those_of_the_new_one() {
-        let places = [vec![5..=7], vec![5..=7], vec![5..=7, 40..=42]];
-        for (place, left) in places.into_iter().enumerate() {
+        for (below, above) in [(false, true), (true, false), (true, true)] {
             for pointers in [false, true] {
-                let (below, above) = (place > 0, place != 1);
-                beside(below, above, &left, pointers).await;
+                beside(below, above, pointers).await;
             }
         }
     }
 
-    async fn beside(below: bool, above: bool, left: &[RangeInclusive<u64>], pointers: bool) {
+    async fn beside(below: bool, above: bool, pointers: bool) {
+        let left = |v: u64| (5..=7).contains(&v) || below && above && (40..=42).contains(&v);
         let case = format!("below: {below}, above: {above}, with its hint and head: {pointers}");
         let (lake, store) = faulty_lake();
         let old = table_with(&lake, opts(), 0..if below && above { 41 } else { 6 }).await;
@@ -1242,7 +1241,7 @@ mod tests {
         assert_eq!(own, if below { 8..=29 } else { 1..=4 }.collect::<Vec<_>>(), "{case}");
         for (uri, file) in files {
             let pointer = [hint_uri(old.location()), head_uri(old.location())].contains(&uri);
-            if metadata_version(&uri).map_or(pointers || !pointer, |v| left.iter().any(|left| left.contains(&v))) {
+            if metadata_version(&uri).map_or(pointers || !pointer, left) {
                 storage.write(&uri, file).await.unwrap();
             }
         }
