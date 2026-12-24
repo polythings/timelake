@@ -741,7 +741,10 @@ async fn prepare_snapshot<H: Host, S: BuildHasher>(
     };
     let previous = metadata_uri(&base.location, base.version);
     let mut metadata = base.metadata.with_snapshot(&snapshot, &previous, now)?;
-    if let Some((key, value)) = change.property(&base.contract) {
+    // On a table with rollups, the first record of what retention dropped is the engine's: it has to say what an
+    // earlier release dropped too, which this writer doesn't look for.
+    let first_of_engine = base.contract.dropped_before.is_none() && !base.contract.rollups.is_empty();
+    if let Some((key, value)) = change.property(&base.contract).filter(|_| !first_of_engine) {
         metadata = metadata.with_property(&key, &value)?;
     }
     // Loaded first: metadata this Timelake can't load is never committed.

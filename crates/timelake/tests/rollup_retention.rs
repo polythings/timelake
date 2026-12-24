@@ -1,5 +1,5 @@
-//! Rollups beside retention (spec 27): whatever retention dropped, and whatever arrived or was set since, a query on the
-//! raw table gives what its rows give, and a rollup keeps every bucket it computed from all of its rows.
+//! Rollups beside retention (spec 27): whatever retention dropped, and whatever arrived or was set since, a query on
+//! the raw table gives what its rows give, and a rollup keeps every bucket it computed from all of its rows.
 
 #![expect(clippy::unwrap_used, reason = "test code")]
 
@@ -246,8 +246,8 @@ async fn what_retention_has_not_dropped_is_computed() {
     check_answers(dir, "all dropped").await;
 }
 
-/// Inline maintenance refreshes a rollup before its interval has passed if retention is about to drop rows it lacks. One
-/// that is only refreshed on request doesn't get them: they are counted.
+/// Inline maintenance refreshes a rollup before its interval has passed if retention is about to drop rows it lacks.
+/// One that is only refreshed on request doesn't get them: they are counted.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_append_gives_rollups_the_rows_that_its_retention_drops() {
     for on_request in [false, true] {
@@ -302,8 +302,8 @@ async fn rows_left_out_are_counted_by_their_time() {
     }
 }
 
-/// A listed name that is another table by now is no rollup: maintenance leaves the table alone, and retention goes on. A
-/// rollup whose definition can't be read is an error, and keeps the rows.
+/// A listed name that is another table by now is no rollup: maintenance leaves the table alone, and retention goes on.
+/// A rollup whose definition can't be read is an error, and keeps the rows.
 #[tokio::test(flavor = "multi_thread")]
 async fn maintenance_goes_on_without_what_is_no_rollup_any_more() {
     let dir = lake_with_rollups("day", &["1h", "1d"]).await;
@@ -383,9 +383,9 @@ async fn what_an_earlier_release_dropped_is_found_in_the_files() {
     }
 }
 
-/// An earlier release dropped days, and the retention was made longer or removed since. A late reading of one device for
-/// one of these days changes no bucket, and queries don't count what the rollup still has of the other device: on the
-/// last of the days once a maintenance has recorded it, and on the others at once.
+/// An earlier release dropped days, and the retention was made longer or removed since. A late reading of one device
+/// for one of these days changes no bucket, and queries don't count what the rollup still has of the other device: on
+/// the last of the days once a maintenance has recorded it, and on the others at once.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_late_reading_of_one_device_leaves_what_an_earlier_release_dropped() {
     for (longer, recorded) in [(Some("3650d"), true), (Some("3650d"), false), (None, true), (None, false)] {

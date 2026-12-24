@@ -17,7 +17,8 @@ use arrow::array::{ArrayRef, AsArray, Float64Array, Int32Array, RecordBatch, Str
 use arrow::datatypes::{DataType, Float64Type, Schema};
 use bytes::Bytes;
 use common::{
-    Change, DAY, T0, batch, change_fields, files_under, no_maintenance, opts, rows, scalar_i64, schema, temp_lake,
+    Change, DAY, T0, batch, change_fields, change_metadata, files_under, no_maintenance, opts, rows, scalar_i64,
+    schema, temp_lake,
 };
 use futures::FutureExt;
 use futures::future::BoxFuture;
@@ -2126,6 +2127,41 @@ async fn the_shared_retention_counts_what_rollups_lack() {
         assert_eq!(dropped, Some(T0.div_euclid(DAY) * DAY + DAY));
     }
     assert_eq!(scalar_i64(&Session::new(reopen(&dir)), "SELECT count(*) FROM iot.r").await, 0);
+}
+
+/// On a table with rollups from an earlier release, which can have dropped partitions without a record, a drop by the
+/// shared writer begins none: that would hide the others. The engine's next run finds both.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_shared_retention_leaves_the_first_record_to_the_engine() {
+    use timelake_format::maintain::maintain;
+
+    let (dir, lake) = temp_lake();
+    let today = chrono::Utc::now().timestamp_micros().div_euclid(DAY) * DAY;
+    let dropped_before = async || reopen(&dir).table("iot.r").await.unwrap().contract().dropped_before;
+    let t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+    let sql = "CREATE MATERIALIZED ROLLUP iot.r_hour AS SELECT device, time_bucket(INTERVAL '1 hour', time) AS bucket,
+               count(*) AS n FROM iot.r GROUP BY device, bucket";
+    rows(&Session::new(lake), sql).await;
+    let t = t.append(&[batch(today - 60 * DAY, 60, DAY, 2, |_, _| 1.0)], no_maintenance()).await.unwrap().0;
+    let t = t.set_properties(&[("retention", Some("57d"))]).await.unwrap();
+    let (t, report) = t.maintain(MaintainOptions::default()).await.unwrap();
+    assert_eq!((report.partitions_dropped, dropped_before().await), (3, Some(today - 57 * DAY)));
+    timelake::flush().await;
+    change_metadata(&dir, &t, |metadata| {
+        metadata["properties"].as_object_mut().unwrap().remove(timelake::property::DROPPED_BEFORE);
+    });
+    let _ = std::fs::remove_file(dir.path().join("iot/r/metadata/timelake-head"));
+    let t = reopen(&dir).table("iot.r").await.unwrap();
+    let t = t.set_properties(&[("retention", Some("90d"))]).await.unwrap();
+    let old = batch(today - 100 * DAY, 1, 1, 1, |_, _| 2.0);
+    let t = t.append(&[old], no_maintenance()).await.unwrap().0;
+    timelake::flush().await;
+    let host = EngineHost::new(&reopen(&dir));
+    let state = TableState::load(&&host, t.location()).await.unwrap();
+    let (_, report) = maintain(&&host, state, &MaintainOptions::default()).await.unwrap();
+    assert_eq!((report.partitions_dropped, dropped_before().await), (1, None));
+    reopen(&dir).table("iot.r").await.unwrap().maintain(MaintainOptions::default()).await.unwrap();
+    assert_eq!(dropped_before().await, Some(today - 57 * DAY));
 }
 
 /// Of two expiries that find the same snapshots, one publishes. The other leaves nothing: its lists

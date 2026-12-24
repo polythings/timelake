@@ -221,8 +221,8 @@ pub(crate) async fn last_time_in(table: &Table, ranges: Ranges) -> Result<Option
     Ok(newest)
 }
 
-/// Whether `table`, one that Timelake writes, has a row in the sorted `ranges`. Most often the time bounds of its files,
-/// which are times of rows, are enough to tell. Otherwise it reads up to the first such row.
+/// Whether `table`, one that Timelake writes, has a row in the sorted `ranges`. Most often the time bounds of its
+/// files, which are times of rows, are enough to tell. Otherwise it reads up to the first such row.
 pub(crate) async fn has_time_in(table: &Table, ranges: Ranges) -> Result<bool> {
     if ranges.is_empty() {
         return Ok(false);
