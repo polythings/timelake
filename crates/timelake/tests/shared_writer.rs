@@ -2049,7 +2049,7 @@ async fn many_files_of_another_table_do_not_stop_the_shared_pruning() {
 async fn the_shared_retention_counts_what_rollups_lack() {
     use timelake_format::maintain::maintain;
 
-    let (_dir, lake) = temp_lake();
+    let (dir, lake) = temp_lake();
     let t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
     let (t, _) = t.append(&[batch(T0, 60, 1, 2, |_, _| 1.0)], no_maintenance()).await.unwrap();
     let s = Session::new(lake.clone());
@@ -2072,7 +2072,7 @@ async fn the_shared_retention_counts_what_rollups_lack() {
         let (_, report) = maintain(&&host, state, &MaintainOptions::default()).await.unwrap();
         assert_eq!(report.rollup_rows_skipped, lacking, "{report:?}");
     }
-    assert_eq!(scalar_i64(&Session::new(lake.clone()), "SELECT count(*) FROM iot.r").await, 0);
+    assert_eq!(scalar_i64(&Session::new(reopen(&dir)), "SELECT count(*) FROM iot.r").await, 0);
 }
 
 /// Of two expiries that find the same snapshots, one publishes. The other leaves nothing: its lists
