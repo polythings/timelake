@@ -566,6 +566,59 @@ async fn versions_with_other_names_have_other_footers() {
     assert_eq!(ids.len(), 3);
 }
 
+/// Every load of a version finds the same id, so the footers in the cache are good for the next version, too.
+#[tokio::test]
+async fn each_load_of_a_table_has_the_same_footers() {
+    let (_, store, table) = table(None).await;
+    let mut changed = table;
+    for name in ["a", "b", "c", "d", "e"] {
+        change_fields(&changed, |fields| fields[3]["name"] = json!(name)).await;
+        changed = reopen(&store).table("iot.r").await.unwrap();
+    }
+    let id = FileColumns::of(&changed).id();
+    for _ in 0..5 {
+        assert_eq!(FileColumns::of(&reopen(&store).table("iot.r").await.unwrap()).id(), id);
+    }
+    let more = readings(3, 0.0, ["time", "device", "slot", "e", "high", "small"]);
+    changed.append(&[more], no_maintenance()).await.unwrap();
+    assert_eq!(FileColumns::of(&reopen(&store).table("iot.r").await.unwrap()).id(), id);
+}
+
+/// Another program swapped a key column with another, corrected the setting, and removed the first schema. So nothing in
+/// the metadata says that the names had other meanings. The field ids in the files still do; a file without any is refused.
+#[tokio::test]
+async fn files_with_field_ids_need_no_earlier_schema() {
+    for rewrite in [None, Some(without_ids as fn(&Bytes) -> Bytes)] {
+        let (lake, store, table) = table(rewrite).await;
+        let before = all(&lake).await;
+        change_fields(&table, |fields| swap(fields, 1, 2)).await;
+        change_metadata(&reopen(&store).table("iot.r").await.unwrap(), |metadata| {
+            metadata["schemas"].as_array_mut().unwrap().remove(0);
+            metadata["properties"][property::SERIES_KEY] = json!("slot");
+        })
+        .await;
+        for (lake, strategy) in [(lake, "merge"), (reopen(&store), "keys-first")] {
+            let changed = lake.table("iot.r").await.unwrap();
+            assert!(!changed.contract().keys_renamed);
+            let session = Session::new(lake.clone());
+            let latest = session.latest("iot.r").await.unwrap().sort_by(vec![col("slot")]).unwrap();
+            if rewrite.is_none() {
+                let expected = under(&changed.schema(), &before);
+                let newest = "SELECT * FROM r WHERE time = (SELECT max(time) FROM r) ORDER BY slot";
+                let memory = SessionContext::new();
+                memory.register_batch("r", expected.clone()).unwrap();
+                let latest = latest.collect().await.unwrap();
+                let latest = concat_batches(latest[0].schema_ref(), &latest).unwrap();
+                assert_eq!(first_difference(&latest, &rows(&memory, newest).await), None, "{strategy}");
+                assert_same_answers(&lake, expected, strategy, "the first schema removed").await;
+                continue;
+            }
+            let error = session.sql("SELECT low FROM iot.r").await.unwrap().collect().await.unwrap_err().to_string();
+            assert!(error.contains("doesn't tell which"), "{error}");
+        }
+    }
+}
+
 /// Versions of a table share the last-value index in the cache, each with the columns it has: in a process that wrote the
 /// index, and in one that only knows it from heads.
 #[tokio::test]
