@@ -33,6 +33,28 @@ second, threshold of 100,000 against 8,192 rows, interleaved, best and median of
 | 12 hours | 6.2 M | 922 / 1,197 ms | 914 / 1,253 ms |
 
 No difference beyond noise (the laptop was busy with other builds), so the default stays.
+## Why plain DuckDB read Timelake tables slower than PyIceberg's (2026-12-23, #134)
+
+The benchmark gave DuckDB a Timelake table's directory and a PyIceberg table's metadata file. For a directory, DuckDB
+looks the version up again for every query and every reference to the table: `HEAD` and `GET` of `version-hint.text`,
+then `HEAD` of `vN.metadata.json`, one after another. The metadata file and the manifests are cached after the first
+query, so on repeats this is what's left. Median over the queries of two AWS runs, after maintenance:
+
+| Run | First: Timelake / Iceberg | Median difference | Repeats: median difference |
+|---|---:|---:|---:|
+| TSBS IoT, 2026-12-15 | 471 / 260 ms | 133 ms | 132 ms |
+| IIoT, 2026-12-17 | 526 / 304 ms | 160 ms | 114 ms |
+
+The difference on TSBS IoT is the same for first queries and repeats, so it comes from these requests, not from the
+data files. The files are no slower to read: on a local disk DuckDB reads Timelake's faster (median first query 44 ms,
+Iceberg's 68), and one tag's 30 days from a file of the `timelake` layout take 3 requests and 2 MB, from a file sorted
+by time 38 requests and 32 MB. On a local S3 server, a repeated query over a maintained IIoT lake sends three requests
+for each reference to a table opened by directory (six for two references), and none when the table is opened by its
+metadata file (five queries, medians of three interleaved runs; the laptop was too busy to compare times). The
+benchmark now opens Timelake tables by metadata file too, as a catalog would, so its DuckDB times before and after this
+date don't compare. DuckDB's `enable_http_metadata_cache` isn't a way around the lookup: on the local S3 server, with
+DuckDB 1.5.6, the first query after each commit failed ("ETag on reading file … version-hint.text was initially …"), and
+the next one read the new version.
 
 ## DataFusion 55 upgrade (2026-10-21, #184)
 

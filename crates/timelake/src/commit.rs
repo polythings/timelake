@@ -32,6 +32,7 @@ use timelake_format::commit::{
 };
 use timelake_format::layout::{hint_uri, manifest_list_uri, manifest_uri, metadata_uri};
 
+use crate::cache::MetadataFile;
 use crate::error::{Error, Result};
 use crate::storage::Uploads;
 use crate::table::{LiveEntry, Table};
@@ -318,13 +319,13 @@ impl<'a> SnapshotWriter<'a> {
 
         // Prime the caches with what this commit wrote, so the next commit and inline maintenance
         // don't read it back from object storage.
-        let caches = self.base.lake().caches();
+        let cache = &self.base.lake().caches().metadata;
         for (path, entries) in manifests.entries {
-            caches.manifests.insert(path, Arc::new(entries));
+            cache.insert(path, MetadataFile::Manifest(Arc::new(entries)));
         }
-        caches.manifest_lists.insert(list_uri, Arc::new(self.with_sequence_numbers(list)));
+        cache.insert(list_uri, MetadataFile::ManifestList(Arc::new(self.with_sequence_numbers(list))));
         if let (Some(location), Some(batch)) = (index.location, index.written) {
-            caches.last_value_indexes.insert(location, batch);
+            cache.insert(location, MetadataFile::LastValues(batch));
         }
         Ok(Attempt::Committed(Box::new(table)))
     }

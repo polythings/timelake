@@ -20,6 +20,7 @@ use iceberg::spec::TableMetadata;
 pub(crate) use self::codec::Codecs;
 use crate::TableName;
 use crate::background;
+use crate::cache::MetadataFile;
 use crate::error::Result;
 use crate::lake::Lake;
 use crate::storage::{Storage, VersionedWrite};
@@ -81,7 +82,7 @@ pub(crate) async fn write(table: &Table) -> Result<()> {
     }
     // Footers this process doesn't have yet are read from the store (by this background task).
     'footers: for chunk in footer_order(&files).chunks(FOOTER_READS) {
-        let reads = chunk.iter().map(|e| footer::read(lake, &e.file.path, e.file.file_size, None));
+        let reads = chunk.iter().map(|e| footer::encoded(lake, &e.file.path, e.file.file_size));
         for (e, bytes) in chunk.iter().zip(futures::future::try_join_all(reads).await?) {
             if !head.footer(&e.file.path, &bytes) {
                 break 'footers;
@@ -120,10 +121,10 @@ fn decode(lake: &Lake, name: &TableName, location: &str, bytes: &[u8]) -> Result
     let table = Table::new(lake.clone(), name.clone(), location.to_string(), head.version, metadata)?;
     let files = head.files.iter().map(|e| LiveEntry::from_shared(e, table.metadata())).collect::<Result<Vec<_>>>()?;
     if let (Some(uri), Some(index)) = (table.last_value_index(), &head.last_values) {
-        lake.caches().last_value_indexes.insert(uri, align_batch(index, &table.schema())?);
+        lake.caches().metadata.insert(uri, MetadataFile::LastValues(align_batch(index, &table.schema())?));
     }
-    for (path, footer) in head.footers {
-        lake.caches().footers.insert(path, Bytes::from(footer));
+    for (path, encoded) in head.footers {
+        footer::keep_encoded(lake, path, encoded.into());
     }
     Ok(table.with_files(Arc::new(files)))
 }
@@ -188,7 +189,7 @@ mod tests {
             assert_eq!((g.snapshot_id, g.sequence_number), (e.snapshot_id, e.sequence_number));
         }
         let index = from_head.last_value_index().unwrap();
-        assert!(cold.caches().last_value_indexes.get(&index).is_some(), "index inline");
+        assert!(cold.caches().metadata.peek(&index).is_some(), "index inline");
     }
 
     /// Round trips a cold query waits for, one after another, on a store where each request
@@ -427,9 +428,9 @@ mod tests {
         crate::flush().await;
         let cold = reopen(&store);
         let table = cold.table("iot.r").await.unwrap();
-        assert!(cold.caches().last_value_indexes.get(&table.last_value_index().unwrap()).is_none());
+        assert!(cold.caches().metadata.peek(&table.last_value_index().unwrap()).is_none());
         let file = table.files().await.unwrap()[0].data_file.file_path().to_string();
-        assert!(cold.caches().footers.get(&file).is_none());
+        assert!(cold.caches().metadata.peek(&file).is_none());
 
         // With the default budget, both come with the head.
         let t = lake.create_table("iot.d", &schema(), opts()).await.unwrap();
@@ -437,8 +438,8 @@ mod tests {
         crate::flush().await;
         let cold = reopen(&store);
         let table = cold.table("iot.d").await.unwrap();
-        assert!(cold.caches().last_value_indexes.get(&table.last_value_index().unwrap()).is_some());
+        assert!(cold.caches().metadata.peek(&table.last_value_index().unwrap()).is_some());
         let file = table.files().await.unwrap()[0].data_file.file_path().to_string();
-        assert!(cold.caches().footers.get(&file).is_some());
+        assert!(cold.caches().metadata.peek(&file).is_some());
     }
 }

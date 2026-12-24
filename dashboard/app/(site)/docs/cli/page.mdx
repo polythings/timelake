@@ -163,7 +163,7 @@ List tables as `namespace.table`; `--json` prints a JSON array.
 
 ## duckdb
 
-Print the DuckDB SQL that reads a table without Timelake, plus the location of its last-value index.
+Print the DuckDB SQL that reads a table without Timelake: the newest version, the current version by its metadata file (fewer requests per query, see [Reading with DuckDB](/docs/querying#reading-with-duckdb)), and the location of the table's last-value index.
 
 ## index
 

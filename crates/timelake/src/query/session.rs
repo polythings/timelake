@@ -14,7 +14,7 @@ use datafusion::sql::sqlparser::dialect::dialect_from_str;
 use super::CATALOG;
 use super::catalog::{INFORMATION_SCHEMA, LakeCatalog};
 use super::provider::TimelakeProvider;
-use super::query_stats::{FileCounters, QueryResult, ScanStats, Shared};
+use super::query_stats::{PlanCounters, QueryResult, ScanStats, Shared};
 use super::rewrite::LatestRewrite;
 use super::rollup::{definition_of, refresh_session, rollup_frame};
 use super::route::{RollupRewrite, RouteMap, prepare};
@@ -128,7 +128,8 @@ impl Session {
         }
     }
 
-    /// Runs one parsed statement and counts what it read: files and row groups, cache hits, and requests.
+    /// Runs one parsed statement and counts what it read: files and row groups, cache hits, and requests. Statements
+    /// about rollups count no scan, though `CREATE` and `REFRESH` read the table: only the requests and cache lookups.
     ///
     /// ```no_run
     /// # async fn demo(session: timelake::Session) -> timelake::Result<()> {
@@ -142,11 +143,11 @@ impl Session {
         let before = Shared::now(&self.lake);
         let (mut state, plan) = self.execute(statement).await?.into_parts();
         let schema = Arc::new(plan.schema().as_arrow().clone());
-        let files = Arc::new(FileCounters::default());
-        state.config_mut().set_extension(files.clone());
+        let planned = Arc::new(PlanCounters::default());
+        state.config_mut().set_extension(planned.clone());
         let plan = state.create_physical_plan(&plan).await?;
         let batches = datafusion::physical_plan::collect(plan.clone(), state.task_ctx()).await?;
-        let stats = before.until_now(&self.lake, ScanStats::of(&files, &plan));
+        let stats = before.until_now(&self.lake, ScanStats::of(&planned, &plan));
         Ok(QueryResult { schema, batches, stats })
     }
 

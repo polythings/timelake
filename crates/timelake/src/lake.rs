@@ -23,7 +23,7 @@ use iceberg::spec::{
 
 use crate::TableName;
 use crate::alter::property_key;
-use crate::cache::{Caches, MetadataCacheStats};
+use crate::cache::{Caches, MetadataCacheStats, MetadataFile};
 use crate::contract::{Chunk, Contract, TableOptions, format_duration};
 use crate::error::{Error, Result};
 use crate::head::{self, Codecs, HeadCodec};
@@ -86,9 +86,9 @@ impl Lake {
     pub(crate) fn with_storage(storage: Storage, root: &str) -> Self {
         Self {
             inner: Arc::new(LakeInner {
+                caches: Caches::new(storage.metadata_cache_bytes()),
                 storage,
                 root: root.to_string(),
-                caches: Caches::default(),
                 head_codecs: Codecs::default(),
             }),
         }
@@ -106,7 +106,7 @@ impl Lake {
 
     /// How often this process found the table metadata it needed in memory, since the lake was opened.
     pub fn metadata_cache_stats(&self) -> MetadataCacheStats {
-        self.inner.caches.stats()
+        self.inner.caches.metadata.stats()
     }
 
     pub(crate) fn caches(&self) -> &Caches {
@@ -217,6 +217,9 @@ impl Lake {
         let contract = Contract::from_properties(metadata.properties())?;
         self.check_head_format(contract.head_format.as_deref())?;
         contract.compression.map_err(timelake_format::FormatError::from)?;
+        // Beside the tables, where neither a listing nor a drop takes it for one's file.
+        let probe = format!("{}/{}/{}.probe", self.inner.root, name.namespace(), uuid::Uuid::now_v7());
+        storage.test_conditional_writes(&probe).await?;
         if !storage.write_if_absent(&metadata_uri(&location, 1), Bytes::from(serde_json::to_vec(&metadata)?)).await? {
             return Err(Error::AlreadyExists(name.to_string()));
         }
@@ -409,19 +412,19 @@ impl Lake {
     }
 
     pub(crate) async fn manifest_list(&self, uri: &str, version: FormatVersion) -> Result<Arc<Vec<ManifestFile>>> {
-        if let Some(list) = self.caches().manifest_lists.get(uri) {
+        if let Some(MetadataFile::ManifestList(list)) = self.caches().metadata.get(uri) {
             return Ok(list);
         }
         let bytes = self.storage().read(uri).await?;
         let list: Arc<Vec<ManifestFile>> =
             Arc::new(ManifestList::parse_with_version(&bytes, version)?.consume_entries().into_iter().collect());
-        self.caches().manifest_lists.insert(uri.to_string(), list.clone());
+        self.caches().metadata.insert(uri.to_string(), MetadataFile::ManifestList(list.clone()));
         Ok(list)
     }
 
     /// Entries of one manifest with inherited snapshot ids and sequence numbers filled in.
     pub(crate) async fn manifest(&self, mf: &ManifestFile) -> Result<Arc<Vec<LiveEntry>>> {
-        if let Some(entries) = self.caches().manifests.get(&mf.manifest_path) {
+        if let Some(MetadataFile::Manifest(entries)) = self.caches().metadata.get(&mf.manifest_path) {
             return Ok(entries);
         }
         let bytes = self.storage().read(&mf.manifest_path).await?;
@@ -442,7 +445,7 @@ impl Lake {
                 })
                 .collect(),
         );
-        self.caches().manifests.insert(mf.manifest_path.clone(), entries.clone());
+        self.caches().metadata.insert(mf.manifest_path.clone(), MetadataFile::Manifest(entries.clone()));
         Ok(entries)
     }
 }

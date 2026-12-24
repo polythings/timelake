@@ -17,7 +17,7 @@ use futures::stream::BoxStream;
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, PutMode,
+    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreExt, PutMode,
     PutMultipartOptions, PutOptions, PutPayload, PutResult, UploadPart,
 };
 
@@ -43,6 +43,16 @@ pub(crate) enum Op {
     LandThenLose,
     /// Put-if-absent writes the object, then fails: a timeout after the write landed.
     LandThenFail,
+    /// Put-if-absent overwrites, as on a store that ignores `If-None-Match`.
+    IgnoreCreate,
+    /// Put-if-absent is refused, as by a store that knows it has no conditional writes.
+    RejectCreate,
+    /// Writes to an object that exists.
+    Rewrite,
+    /// Writes, for lack of permission.
+    Deny,
+    /// Deletes, which leave the object.
+    Delete,
     /// A part of a multipart upload.
     PutPart,
     /// Completing a multipart upload, which then stays open (as on S3).
@@ -65,7 +75,7 @@ pub(crate) struct FaultyStore {
     latency: Arc<Mutex<Duration>>,
     open_uploads: Arc<AtomicUsize>,
     deleted: Arc<Mutex<Vec<String>>>,
-    gets: Arc<AtomicUsize>,
+    read: Arc<Mutex<Vec<String>>>,
 }
 
 impl FaultyStore {
@@ -74,9 +84,18 @@ impl FaultyStore {
         self.deleted.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
+    /// The path of every read request so far, in order.
+    pub(crate) fn read(&self) -> Vec<String> {
+        self.read.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
     /// Read requests so far.
     pub(crate) fn gets(&self) -> usize {
-        self.gets.load(Ordering::SeqCst)
+        self.read.lock().unwrap_or_else(PoisonError::into_inner).len()
+    }
+
+    fn count_read(&self, path: &Path) {
+        self.read.lock().unwrap_or_else(PoisonError::into_inner).push(path.to_string());
     }
 
     /// Multipart uploads started and neither completed nor aborted.
@@ -135,9 +154,12 @@ fn check(faults: &Mutex<Vec<Fault>>, op: Op, path: &Path) -> object_store::Resul
     let path = path.to_string();
     Err(match op {
         Op::LoseCreate | Op::LandThenLose => object_store::Error::AlreadyExists { path, source: "injected".into() },
-        Op::Get | Op::Put | Op::LandThenFail | Op::PutPart | Op::Complete => {
-            object_store::Error::Generic { store: "faulty", source: format!("{op:?} {path}").into() }
-        }
+        Op::RejectCreate => object_store::Error::Generic {
+            store: "faulty",
+            source: "Server returned non-2xx status code: 501 Not Implemented: <Code>NotImplemented</Code>".into(),
+        },
+        Op::Deny => object_store::Error::PermissionDenied { path, source: "AccessDenied".into() },
+        _ => object_store::Error::Generic { store: "faulty", source: format!("{op:?} {path}").into() },
     })
 }
 
@@ -196,16 +218,24 @@ impl ObjectStore for FaultyStore {
         &self,
         location: &Path,
         payload: PutPayload,
-        opts: PutOptions,
+        mut opts: PutOptions,
     ) -> object_store::Result<PutResult> {
         self.round_trip().await;
         self.check(Op::Put, location)?;
+        self.check(Op::Deny, location)?;
+        if self.inner.head(location).await.is_ok() {
+            self.check(Op::Rewrite, location)?;
+        }
         if opts.mode == PutMode::Create {
             self.check(Op::LoseCreate, location)?;
+            self.check(Op::RejectCreate, location)?;
             let landed = [Op::LandThenLose, Op::LandThenFail].map(|op| self.check(op, location));
             if let Some(Err(e)) = landed.into_iter().find(Result::is_err) {
                 self.inner.put_opts(location, payload, opts).await?;
                 return Err(e);
+            }
+            if self.check(Op::IgnoreCreate, location).is_err() {
+                opts.mode = PutMode::Overwrite;
             }
         }
         self.inner.put_opts(location, payload, opts).await
@@ -231,14 +261,14 @@ impl ObjectStore for FaultyStore {
     }
 
     async fn get_opts(&self, location: &Path, options: GetOptions) -> object_store::Result<GetResult> {
-        self.gets.fetch_add(1, Ordering::SeqCst);
+        self.count_read(location);
         self.round_trip().await;
         self.check(Op::Get, location)?;
         self.inner.get_opts(location, options).await
     }
 
     async fn get_ranges(&self, location: &Path, ranges: &[Range<u64>]) -> object_store::Result<Vec<Bytes>> {
-        self.gets.fetch_add(1, Ordering::SeqCst);
+        self.count_read(location);
         self.round_trip().await;
         self.check(Op::Get, location)?;
         self.inner.get_ranges(location, ranges).await
@@ -248,12 +278,12 @@ impl ObjectStore for FaultyStore {
         &self,
         locations: BoxStream<'static, object_store::Result<Path>>,
     ) -> BoxStream<'static, object_store::Result<Path>> {
-        let deleted = Arc::clone(&self.deleted);
+        let (deleted, faults) = (Arc::clone(&self.deleted), Arc::clone(&self.faults));
         let locations = locations
-            .inspect(move |p| {
-                if let Ok(p) = p {
-                    deleted.lock().unwrap_or_else(PoisonError::into_inner).push(p.to_string());
-                }
+            .map(move |p| {
+                let p = p?;
+                deleted.lock().unwrap_or_else(PoisonError::into_inner).push(p.to_string());
+                check(&faults, Op::Delete, &p).map(|()| p)
             })
             .boxed();
         self.inner.delete_stream(locations)
@@ -293,6 +323,17 @@ pub(crate) async fn append_without_index(table: &Table, batches: &[RecordBatch])
 /// Appends rows as another Iceberg engine might: in the given order (unsorted, keys may repeat),
 /// to one partition, without a sort order id or a last-value index.
 pub(crate) async fn append_unsorted(table: &Table, partition: Option<i32>, batch: RecordBatch) -> Table {
+    append_rewritten(table, partition, batch, Bytes::clone).await
+}
+
+/// Like [`append_unsorted`], a file of the bytes `rewrite` makes of the one Timelake would write.
+pub(crate) async fn append_rewritten(
+    table: &Table,
+    partition: Option<i32>,
+    batch: RecordBatch,
+    rewrite: fn(&Bytes) -> Bytes,
+) -> Table {
+    let storage = table.lake().storage();
     let props = writer_properties(table).unwrap();
     let uploads = Uploads::default();
     let spec_id = table.metadata().default_partition_spec().spec_id();
@@ -301,24 +342,31 @@ pub(crate) async fn append_unsorted(table: &Table, partition: Option<i32>, batch
         None => batch,
     };
     let batch = align_batch(&batch, &table.schema()).unwrap();
-    let files = write_partition(table, partition, [batch], &props, &uploads).await.unwrap().into_iter().map(|f| {
-        DataFileBuilder::default()
+    let written = write_partition(table, partition, [batch], &props, &uploads).await.unwrap();
+    uploads.send().await.unwrap();
+    let mut files = vec![];
+    for f in written {
+        let bytes = rewrite(&storage.read(f.file_path()).await.unwrap());
+        let size = bytes.len() as u64;
+        storage.write(f.file_path(), bytes).await.unwrap();
+        let file = DataFileBuilder::default()
             .content(f.content_type())
             .file_path(f.file_path().to_string())
             .file_format(f.file_format())
             .partition(f.partition().clone())
             .partition_spec_id(spec_id)
             .record_count(f.record_count())
-            .file_size_in_bytes(f.file_size_in_bytes())
+            .file_size_in_bytes(size)
             .column_sizes(f.column_sizes().clone())
             .value_counts(f.value_counts().clone())
             .null_value_counts(f.null_value_counts().clone())
             .lower_bounds(f.lower_bounds().clone())
             .upper_bounds(f.upper_bounds().clone())
             .build()
-            .unwrap()
-    });
-    commit(table, Change::Append { files: files.collect(), latest: None }, HashMap::new(), uploads).await.unwrap().0
+            .unwrap();
+        files.push(file);
+    }
+    commit(table, Change::Append { files, latest: None }, HashMap::new(), uploads).await.unwrap().0
 }
 
 /// A lake on a [`FaultyStore`].
@@ -348,6 +396,12 @@ pub(crate) fn faulty_lake_multipart() -> (Lake, Arc<FaultyStore>) {
 /// Another lake on the same store, with cold caches: what a new process sees.
 pub(crate) fn reopen(store: &Arc<FaultyStore>) -> Lake {
     Lake::with_storage(Storage::from_store(store.clone(), "memory://test"), "memory://test/wh")
+}
+
+/// Like [`reopen`], with `timelake_metadata_cache_bytes=<bytes>`.
+pub(crate) fn reopen_caching_metadata(store: &Arc<FaultyStore>, bytes: u64) -> Lake {
+    let storage = Storage::from_store(store.clone(), "memory://test").cache_metadata(bytes);
+    Lake::with_storage(storage, "memory://test/wh")
 }
 
 /// Like [`reopen`], with `timelake_version_lookup=hint`.

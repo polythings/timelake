@@ -6,7 +6,7 @@ status: done
 updated: 2026-12-23
 versions: [0.5.0, 0.7.0, unreleased]
 related: [7, 21, 23]
-issues: [42, 43, 71, 85, 88]
+issues: [42, 71, 85, 88]
 ---
 
 # 22. Block cache
@@ -56,6 +56,13 @@ for a newer table version, which P6 addresses.
   whole blocks, whose other bytes are the last series' rows.
 - The blocks are the read-ahead: a sorted file has a series' neighbouring times in the same block, so a read isn't
   widened further (#84, measured: no request for the hours before and the machine's other tags).
+- Table metadata (manifest lists, manifests, last-value indexes, footers) is kept parsed in one cache per lake, bounded
+  by the estimated memory of what it holds (`timelake_metadata_cache_bytes`, default 256 MiB, `0` for none), the least
+  recently used dropped first. Budgets by count, as before, let the memory depend on the tables: a footer of 300
+  measurement columns takes about 0.4 MB, more with more row groups and pages, so 8,192 of them would take 3 GB.
+- A footer is in that cache once: encoded, as a head carries it, until a scan needs it, and decoded from then on. All
+  sessions share it; DataFusion's own cache of footers (one per session) isn't used for a lake's files. A scan holds the
+  footers of its files while it runs, so it reads each at most once with any budget.
 - Not covered: the WASM reader and the TypeScript client (the browser has its own HTTP cache).
 
 **Measure:** the S3 query-only runs and the 16-client test on the benchmark instance, and a new CLI process running
@@ -64,7 +71,6 @@ for a newer table version, which P6 addresses.
 ## Open questions and issues
 
 - [#42](https://github.com/polythings/timelake/issues/42) Storage: lower the request rate when S3 throttles
-- [#43](https://github.com/polythings/timelake/issues/43) Caches: bound metadata caches by bytes, with LRU eviction
 - [#71](https://github.com/polythings/timelake/issues/71) Storage: hedge slow GETs
 - [#85](https://github.com/polythings/timelake/issues/85) Spike: keep cached data compressed (Parquet bytes, Arrow or Vortex)
 - [#88](https://github.com/polythings/timelake/issues/88) Spike: an optional read-through cache shared by readers in one region
@@ -76,3 +82,4 @@ for a newer table version, which P6 addresses.
 - 2026-10-19: moved from SPEC.md into its own spec.
 - 2026-10-19: was spec 19; specs regrouped one per feature, with milestones on the roadmap.
 - 2026-12-23: footers of large files read past the cache; read-ahead (#84) measured and dropped.
+- 2026-12-23: metadata caches bounded by bytes, one copy of each footer (#43).
