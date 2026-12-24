@@ -10,6 +10,7 @@ export const metadata = { title: "Limitations" }
 - **No schema evolution.** Timelake can't change the columns of a table after it was created. If another program renames, adds, drops, or widens columns, queries and appends follow it, by the Iceberg field ids ([more](/docs/settings#key-columns-that-another-program-renamed)). These don't yet:
   - Compaction of files from before the change can fail or, after two columns swapped their names, put values into the wrong one ([#291](https://github.com/polythings/timelake/issues/291)).
   - A column that was added with a default value for older rows is null in them.
+  - A rollup names the columns it was made from. Create it again after one of them was renamed ([#292](https://github.com/polythings/timelake/issues/292)).
   - The TypeScript client finds the columns of a data file by name ([#287](https://github.com/polythings/timelake/issues/287)).
 - **Duplicates until compaction, outside Timelake.** The Timelake reader (CLI, Python, Rust) skips older copies of a row when reading; DuckDB, other Iceberg readers, and the TypeScript client see them until compaction removes them.
 - **Rollups don't store percentiles,** and have no calendar buckets (months) or filters in their definition. A query is answered from a rollup whose bucket width divides its own and whose grouping includes its own, only by Timelake's reader (not plain DuckDB). Rollups don't see deletes (there are none yet). See [Rollups](/docs/rollups#not-yet).
