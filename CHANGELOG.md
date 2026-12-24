@@ -137,10 +137,12 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   or removed, a late reading can still replace that one.
 - Rollups: after the retention of a raw table was lengthened or removed, queries on it counted rows it had dropped
   before, from the rollup's history; after that of a rollup was, they missed rows the raw table still has. Queries now
-  see from the tables' files which rows are gone, also in tables from earlier releases. One case is left: if 0.7.0 or
-  earlier dropped partitions, the retention was made longer or removed, and a late reading for the last of these
-  partitions reached a rollup before the first maintenance with this version, queries still count what the rollup has of
-  that partition. Create the rollup again then.
+  see from the tables' files which rows are gone, also in tables from earlier releases. Late readings can hide what
+  0.7.0 or earlier dropped, if the retention was made longer or removed before the first maintenance with this version
+  ([#370](https://github.com/polythings/timelake/issues/370)). That maintenance then goes by the rollups: a partition
+  that has fewer rows than they count was dropped, so its buckets stay. The report names it in
+  `partitions_taken_for_dropped`. `timelake upgrade` records what was dropped, too. Run one of the two before you change
+  the retention, since a partition with as many late rows as the rollups count isn't found.
 - Maintenance dropped partitions before it refreshed the rollups, so rows that no refresh had seen yet were missing from
   the rollups for good. It now refreshes first. If a rollup can't be refreshed, the partitions whose rows it lacks stay,
   and the raw table grows until a refresh works; the error says which, and what to do.

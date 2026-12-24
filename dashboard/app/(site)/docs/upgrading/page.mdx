@@ -28,6 +28,14 @@ Timelake 0.3.0 wrote the format as `2`; it reads as 0.2.0, so those tables need 
 
 So upgrade every reader and writer of a table before you upgrade the table.
 
+### Tables with a retention and rollups
+
+Timelake 0.7 and older drop partitions without a record of how far. Later versions need it: a reading that arrives for a dropped day must not replace that day’s buckets in the rollups. The first `timelake upgrade` or `timelake maintain` with the new version finds out from the files and the rollups, and records it.
+
+**Run one of the two before you make a table’s retention longer or remove it.** After that, only the rollups can tell which days were dropped, and a few cases can’t be told: those where rollups count no more rows than arrived late for that day.
+
+If the record includes a day that has rows, `upgrade` and `maintain` print its name. Rollups count more rows there than the table has, so the day was dropped, and its rows came later. Its buckets stay as they are, and queries on the raw table read the rows that are there. Rows that another program deleted look the same if its snapshot has expired. If that’s what happened, drop the rollup and create it again to have its buckets without them.
+
 ## Upgrading tables
 
 ```bash
@@ -44,9 +52,10 @@ report = table.upgrade()
 An upgrade brings a table to the current format and layout:
 
 1. Records the table format and the field ids of the key columns, and keeps every snapshot for 7 days (`--keep-snapshots`).
-2. Builds the last-value index, if a time-series table has none (written by another engine).
-3. Rewrites unsorted or small files into sorted ones, as `maintain` does (`--no-compact` skips it).
-4. Writes the head object.
+2. Records how far retention has dropped partitions, if the table has [rollups](#tables-with-a-retention-and-rollups) and no such record.
+3. Builds the last-value index, if a time-series table has none (written by another engine).
+4. Rewrites unsorted or small files into sorted ones, as `maintain` does (`--no-compact` skips it).
+5. Writes the head object.
 
 A table that is already current is left alone. An upgrade reads all of a table’s data only when it builds a last-value index or rewrites files.
 

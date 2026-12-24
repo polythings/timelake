@@ -498,7 +498,13 @@ impl Table {
     /// engine wrote) is an error: Timelake doesn't apply them, so it would read the deleted rows
     /// back, and carry the delete files over as data when it writes.
     pub async fn manifests(&self) -> Result<Arc<Vec<ManifestFile>>> {
-        let Some(snapshot) = self.current_snapshot() else { return Ok(Arc::default()) };
+        match self.current_snapshot() {
+            Some(snapshot) => self.manifests_at(snapshot).await,
+            None => Ok(Arc::default()),
+        }
+    }
+
+    async fn manifests_at(&self, snapshot: &SnapshotRef) -> Result<Arc<Vec<ManifestFile>>> {
         let manifests =
             self.lake.manifest_list(snapshot.manifest_list(), self.version.metadata.format_version()).await?;
         match manifests.iter().find(|m| m.content != ManifestContentType::Data) {
@@ -510,16 +516,22 @@ impl Table {
     /// All live data files of the current snapshot (an error with delete files, as [`Self::manifests`]).
     /// Shared with the table version that knows them, not copied.
     pub async fn files(&self) -> Result<Arc<Vec<LiveEntry>>> {
-        if let Some(files) = &self.version.files {
-            return Ok(Arc::clone(files));
+        match (&self.version.files, self.current_snapshot()) {
+            (Some(files), _) => Ok(Arc::clone(files)),
+            (None, Some(snapshot)) => Ok(Arc::new(self.files_at(snapshot).await?)),
+            (None, None) => Ok(Arc::default()),
         }
-        let manifests = self.manifests().await?;
+    }
+
+    /// The live data files of `snapshot`, one of this table.
+    pub(crate) async fn files_at(&self, snapshot: &SnapshotRef) -> Result<Vec<LiveEntry>> {
+        let manifests = self.manifests_at(snapshot).await?;
         let loaded = futures::future::try_join_all(manifests.iter().map(|m| self.lake.manifest(m))).await?;
         let live: Vec<LiveEntry> =
             loaded.iter().flat_map(|es| es.iter().filter(|e| e.status != ManifestStatus::Deleted).cloned()).collect();
         match live.iter().find(|e| e.data_file.content_type() != DataContentType::Data) {
             Some(e) => Err(self.has_deletes(e.data_file.file_path())),
-            None => Ok(Arc::new(live)),
+            None => Ok(live),
         }
     }
 

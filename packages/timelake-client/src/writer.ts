@@ -95,6 +95,8 @@ export interface MaintainReport {
   filesUnmatched: string[]
   partitionsDropped: number
   filesDropped: number
+  /** Always empty here: the engine finds out what Timelake 0.7.0 dropped, the WebAssembly writer doesn't. */
+  partitionsTakenForDropped: string[]
   /** Always 0 here: the engine refreshes rollups, the WebAssembly writer doesn't. */
   rollupsRefreshed: number
   /** Always 0 here, as `rollupsRefreshed`. */

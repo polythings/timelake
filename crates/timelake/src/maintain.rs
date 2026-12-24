@@ -30,7 +30,7 @@ use tokio::sync::{Semaphore, mpsc};
 use crate::TableName;
 use crate::commit::{BaseFile, Change, Found, Next, commit, find, look, publish_retrying, rebase, rows_writable};
 use crate::error::{Error, Result};
-use crate::rollup::{RollupRefresh, begin_record, lacking, refresh_all, rolled_back, rows_rollups_lack};
+use crate::rollup::{FirstRecord, RollupRefresh, begin_record, lacking, refresh_all, rolled_back, rows_rollups_lack};
 use crate::storage::{ParquetFile, Uploads};
 use crate::summary;
 use crate::table::{LiveEntry, Table};
@@ -96,15 +96,18 @@ async fn maintain_rows(
     (report.rollups_refreshed, report.rollup_rows) = (refreshed.rollups, refreshed.rows);
     report.rollup_rows_skipped += refreshed.skipped;
     behind.failed = refreshed.failed;
-    if let Some(recorded) = refreshed.recorded {
+    if let Some(FirstRecord { table: recorded, refilled }) = refreshed.recorded {
         (newest, *table) = (recorded.clone(), recorded);
+        report.partitions_taken_for_dropped = refilled;
     }
     // Always before retention: after a longer one was set, it can drop partitions older than those an earlier release
     // did, and its record would hide those. So retention waits if this fails. Else, the next run looks again.
     let refreshed = opts.rollups == RollupRefresh::Always || report.rollups_refreshed > 0;
     if !expired.is_empty() || (refreshed && behind.failed.is_empty()) {
         match begin_record(&newest).await {
-            Ok(Some(recorded)) => *table = recorded,
+            Ok(Some(recorded)) => {
+                (*table, report.partitions_taken_for_dropped) = (recorded.table, recorded.refilled);
+            }
             Ok(None) => {}
             Err(e) => behind.unlooked = (!expired.is_empty()).then_some(e),
         }

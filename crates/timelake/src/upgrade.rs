@@ -19,7 +19,7 @@ use crate::alter::write_properties;
 use crate::commit::{Outcome, back_off, commit_index, gave_up, operations_since, publish_retrying, rows_writable};
 use crate::error::{Error, Result};
 use crate::maintain::{MaintainOptions, compaction_plan};
-use crate::rollup::{RollupRefresh, rolled_back};
+use crate::rollup::{RollupRefresh, begin_record, first_record, rolled_back};
 use crate::table::Table;
 use crate::{Session, head, property, summary};
 
@@ -54,6 +54,14 @@ pub enum UpgradeStep {
         /// The format after: [`FORMAT_VERSION`].
         to: FormatVersion,
     },
+    /// Record how far retention dropped partitions of a table with rollups, by what these have, since Timelake 0.7.0
+    /// and older kept no record. Without it, a refresh could take a late reading for a bucket to compute again.
+    RecordDropped {
+        /// The partitions before this time (µs since the epoch) were dropped. `None`: none were.
+        before: Option<i64>,
+        /// Those of them that are there, since rows arrived for them later.
+        refilled: Vec<String>,
+    },
     /// Build the last-value index the table lacks (a time-series table written by another engine).
     BuildLastValueIndex,
     /// Rewrite unsorted or small files.
@@ -71,6 +79,16 @@ impl fmt::Display for UpgradeStep {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::SetFormatVersion { from, to } => write!(f, "set table format {from} → {to}"),
+            Self::RecordDropped { before: None, .. } => f.write_str("record that retention dropped nothing"),
+            Self::RecordDropped { before: Some(before), refilled } => {
+                let time = chrono::DateTime::from_timestamp_micros(*before).map(|t| t.format("%Y-%m-%dT%H:%M:%SZ"));
+                let time = time.map_or_else(|| before.to_string(), |t| t.to_string());
+                write!(f, "record that retention dropped the partitions before {time}")?;
+                if !refilled.is_empty() {
+                    write!(f, ", also {}: rows arrived there later, fewer than rollups count", refilled.join(", "))?;
+                }
+                Ok(())
+            }
             Self::BuildLastValueIndex => f.write_str("build the last-value index"),
             Self::Compact { partitions, files } => {
                 write!(f, "rewrite {files} unsorted or small files in {partitions} partitions")
@@ -127,6 +145,9 @@ impl Table {
         let mut table = write_properties(&table, &set, &[]).await?;
         for step in &report.steps {
             table = match step {
+                UpgradeStep::RecordDropped { .. } => {
+                    begin_record(&table).await?.map_or(table, |recorded| recorded.table)
+                }
                 UpgradeStep::BuildLastValueIndex => build_index(&table).await?,
                 UpgradeStep::Compact { .. } => compact(table).await?,
                 UpgradeStep::SetFormatVersion { .. } | UpgradeStep::WriteHead => table,
@@ -182,6 +203,10 @@ async fn plan(table: &Table, opts: &UpgradeOptions) -> Result<Vec<UpgradeStep>> 
     let mut steps = vec![];
     if c.format_version < FORMAT_VERSION {
         steps.push(UpgradeStep::SetFormatVersion { from: c.format_version, to: FORMAT_VERSION });
+    }
+    // Before the steps that change data: once a rollup is refreshed, it may not show any more what was dropped.
+    if let Some((before, refilled)) = first_record(table).await? {
+        steps.push(UpgradeStep::RecordDropped { before, refilled });
     }
     let has_rows = table.summary_value(summary::TOTAL_RECORDS).is_some_and(|n| n != "0");
     if c.is_time_series() && has_rows && table.last_value_index().is_none() {

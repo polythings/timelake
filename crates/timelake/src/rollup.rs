@@ -7,6 +7,7 @@
 //! then and appends them; dedup on read keeps the newest copy of each bucket.
 
 mod columns;
+mod refilled;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
@@ -35,6 +36,7 @@ use crate::write::file_partition;
 use crate::{format_duration, parse_duration, property, summary};
 
 pub(crate) use columns::field_ids;
+use refilled::Refilled;
 
 /// Rows a refresh appends per commit, at most about.
 const ROWS_PER_COMMIT: usize = 1 << 20;
@@ -205,37 +207,54 @@ pub(crate) fn changed(raw: &Table, files: &[LiveEntry], after: Option<i64>, widt
 /// The time that the partitions `files` of `table` are in cover. `None` if one of them is in none: retention drops
 /// nothing then.
 pub(crate) fn partitions(table: &Table, files: &[LiveEntry]) -> Option<Ranges> {
-    let chunk = table.contract().chunk?;
+    table.contract().chunk?;
     let partitions: Option<HashSet<i32>> = files.iter().map(|f| file_partition(&f.data_file)).collect();
-    let span = |p| Some(chunk.start_micros(p).ok()?..chunk.end_micros(p).ok()?);
-    partitions?.into_iter().map(span).collect::<Option<_>>().map(merge)
+    partitions?.into_iter().map(|p| partition_times(table, p)).collect::<Option<_>>().map(merge)
+}
+
+/// The time that a partition of `table` covers.
+fn partition_times(table: &Table, partition: i32) -> Option<Range<i64>> {
+    let chunk = table.contract().chunk?;
+    Some(chunk.start_micros(partition).ok()?..chunk.end_micros(partition).ok()?)
+}
+
+/// A partition, by when its files were committed.
+struct PartitionAge {
+    value: i32,
+    /// The sequence number of its oldest file.
+    first: i64,
+    /// That of the oldest file from this partition on.
+    later: i64,
+}
+
+/// The partitions that `files` are in, oldest time first. `None` if a file is in none.
+fn oldest_files(files: &[LiveEntry]) -> Option<Vec<PartitionAge>> {
+    let mut partitions = BTreeMap::new();
+    for f in files {
+        let first = partitions.entry(file_partition(&f.data_file)?).or_insert(f.sequence_number);
+        *first = f.sequence_number.min(*first);
+    }
+    let (mut ages, mut later) = (vec![], i64::MAX);
+    for (value, first) in partitions.into_iter().rev() {
+        later = later.min(first);
+        ages.push(PartitionAge { value, first, later });
+    }
+    ages.reverse();
+    Some(ages)
 }
 
 /// The times that `raw` may have dropped, by its live `files`: those without a partition, each up to the partition
 /// after it. Retention drops the oldest, so it dropped none after a file that is still there and that is older than all
 /// files of later times. Empty if a file is in no partition.
 fn dropped_spans(raw: &Table, files: &[LiveEntry]) -> Ranges {
-    let Some(chunk) = raw.contract().chunk else { return vec![] };
-    // The oldest file of each partition, by when it was committed.
-    let mut partitions = BTreeMap::new();
-    for f in files {
-        let Some(partition) = file_partition(&f.data_file) else { return vec![] };
-        let first = partitions.entry(partition).or_insert(f.sequence_number);
-        *first = f.sequence_number.min(*first);
-    }
-    // From the last partition back, the oldest file of all times from there on.
-    let mut later = vec![];
-    for first in partitions.values().rev() {
-        later.push(later.last().map_or(*first, |oldest| *first.min(oldest)));
-    }
     let (mut end, mut earlier) = (-FAR, i64::MAX);
     let mut spans = vec![];
-    for ((partition, first), later) in partitions.into_iter().zip(later.into_iter().rev()) {
-        let (Ok(start), Ok(next)) = (chunk.start_micros(partition), chunk.end_micros(partition)) else { return vec![] };
-        if end < start && earlier > later {
-            spans.push(end..start);
+    for PartitionAge { value, first, later } in oldest_files(files).unwrap_or_default() {
+        let Some(times) = partition_times(raw, value) else { return vec![] };
+        if end < times.start && earlier > later {
+            spans.push(end..times.start);
         }
-        (end, earlier) = (next, earlier.min(first));
+        (end, earlier) = (times.end, earlier.min(first));
     }
     spans
 }
@@ -358,8 +377,8 @@ pub(crate) struct Refreshed {
     pub skipped: u64,
     /// The rollups that couldn't be refreshed, and why.
     pub failed: Vec<(TableName, Error)>,
-    /// The raw table's version with the record of what an earlier release dropped, if the refreshes had to begin it.
-    pub recorded: Option<Table>,
+    /// The raw table with the record of what an earlier release dropped, if the refreshes had to begin it.
+    pub recorded: Option<FirstRecord>,
 }
 
 /// What refreshing one rollup did.
@@ -475,7 +494,8 @@ pub(crate) async fn refresh_all(raw: &Table, mode: RollupRefresh, expired: &[Liv
     let looked = if rollups.iter().any(|r| r.unsure) { begin_record(raw).await } else { Ok(None) };
     let failed = looked.is_err();
     done.recorded = looked.unwrap_or_default();
-    let raw = done.recorded.as_ref().unwrap_or(raw);
+    let recorded = done.recorded.as_ref().map(|r| r.table.clone());
+    let raw = recorded.as_ref().unwrap_or(raw);
     for Outdated { name, mode, unsure, .. } in rollups {
         // One that needs to know looks again if that failed: its error says why it can't be refreshed.
         match refresh(raw.lake(), &name, (!(failed && unsure)).then_some(raw), mode).await {
@@ -568,7 +588,7 @@ async fn refresh_now(lake: &Lake, name: &TableName, raw: Option<&Table>, mode: R
     } else {
         let raw = lake.load(&def.source).await?;
         let recorded = if unsure(&raw, &rollup, def.width).await? { begin_record(&raw).await? } else { None };
-        recorded.unwrap_or(raw)
+        recorded.map_or(raw, |r| r.table)
     };
     let ids = field_ids(&def, &raw, &rollup)?;
     let Some(snapshot) = raw.current_snapshot() else { return Ok(done) };
@@ -692,8 +712,8 @@ async fn write_again(rollup: &Table, rows: &[RecordBatch]) -> Result<Table> {
 }
 
 /// Whether the next refresh of `rollup` has to know what an earlier release dropped of `raw`, which has no record of
-/// it: one of the rows it would take is older than a time without a partition, or than the retention. After a rollback
-/// of `raw`, it takes all rows.
+/// it: one of the rows it would take is older than a time without a partition, or than the retention, or in a partition
+/// that can have been dropped and begun again. After a rollback of `raw`, it takes all rows.
 async fn unsure(raw: &Table, rollup: &Table, width: i64) -> Result<bool> {
     if raw.contract().dropped_before.is_some() {
         return Ok(false);
@@ -704,7 +724,9 @@ async fn unsure(raw: &Table, rollup: &Table, width: i64) -> Result<bool> {
     let oldest = if in_history(raw, rollup) { oldest_changed(raw, &files, after, width) } else { Some(i64::MIN) };
     let Some(oldest) = oldest else { return Ok(false) };
     let past = raw.contract().kept_from(chrono::Utc::now().timestamp_micros()).is_some_and(|t| oldest < t);
-    Ok(past || after.is_some() && dropped_spans(raw, &files).iter().any(|span| span.end > oldest))
+    let missing = || dropped_spans(raw, &files).iter().any(|span| span.end > oldest);
+    let refilled = || Refilled::of(raw, &files).end().is_some_and(|end| end > oldest);
+    Ok(past || after.is_some() && (missing() || refilled()))
 }
 
 /// The start of the oldest bucket of `width` that `files` of `raw` committed after sequence number `after` have rows
@@ -738,9 +760,9 @@ async fn last_dropped(
     Ok(Some(start..end))
 }
 
-/// Records that retention dropped the partitions of `raw` before `end` (`-FAR` if it dropped none), unless a record says
-/// more by now. Others can have committed since: if a partition of `raw` is gone, `end` doesn't tell all, and nothing is
-/// recorded. Returns the newest version.
+/// Records that retention dropped the partitions of `raw` before `end` (`-FAR` if it dropped none), unless a record
+/// says more by now. Others can have committed since: if a partition of `raw` is gone, `end` doesn't tell all, and
+/// nothing is recorded. Returns the newest version.
 async fn record_dropped(raw: &Table, end: i64) -> Result<Table> {
     let millis = end.div_euclid(1000).to_string();
     let published = publish_retrying(raw, |base| {
@@ -778,12 +800,12 @@ const MAX_LOOKS: usize = 4;
 /// dropped partitions, or that it dropped none. Then no refresh has to look for it. That goes by the newest version:
 /// `raw` doesn't show what was dropped after it. Returns the version with the record, or `None` if there is no new one:
 /// also if a rollup can't be read.
-pub(crate) async fn begin_record(raw: &Table) -> Result<Option<Table>> {
+pub(crate) async fn begin_record(raw: &Table) -> Result<Option<FirstRecord>> {
     let contract = raw.contract();
     if contract.dropped_before.is_some() || contract.rollups.is_empty() {
         return Ok(None);
     }
-    let (mut raw, mut looks) = (rebase(raw, None).await?, 0);
+    let (mut raw, mut looks, mut refilled) = (rebase(raw, None).await?, 0, vec![]);
     while raw.contract().dropped_before.is_none() {
         if looks == MAX_LOOKS {
             return Err(Error::Conflict(format!("{}: other writers replaced files of it each time", raw.name())));
@@ -794,9 +816,33 @@ pub(crate) async fn begin_record(raw: &Table) -> Result<Option<Table>> {
             Dropped::Nothing => -FAR,
             Dropped::Unclear => return Ok(None),
         };
+        refilled = Refilled::of(&raw, &raw.files().await?).labels(&raw, end);
         raw = record_dropped(&raw, end).await?;
     }
-    Ok(Some(raw))
+    Ok(Some(FirstRecord { table: raw, refilled }))
+}
+
+/// A raw table that has just got its first record of what retention dropped.
+#[derive(Debug)]
+pub(crate) struct FirstRecord {
+    /// Its version with the record.
+    pub table: Table,
+    /// The partitions that are there and count as dropped all the same, since rows arrived for them later.
+    pub refilled: Vec<String>,
+}
+
+/// What [`begin_record`] would write down for `raw`: up to where partitions were dropped (µs since the epoch, `None` if
+/// none were), and the partitions of [`FirstRecord::refilled`]. `None` if it would write nothing.
+pub(crate) async fn first_record(raw: &Table) -> Result<Option<(Option<i64>, Vec<String>)>> {
+    let contract = raw.contract();
+    if contract.dropped_before.is_some() || contract.rollups.is_empty() {
+        return Ok(None);
+    }
+    Ok(match Box::pin(dropped_unrecorded(raw)).await? {
+        Dropped::Until(end) => Some((Some(end), Refilled::of(raw, &raw.files().await?).labels(raw, end))),
+        Dropped::Nothing => Some((None, vec![])),
+        Dropped::Unclear => None,
+    })
 }
 
 /// What an earlier release has dropped of the rows that a table's rollups have.
@@ -849,11 +895,36 @@ async fn dropped_unrecorded(raw: &Table) -> Result<Dropped> {
             unclear = after.is_none() || crate::query::has_time_in(&rollup, merge(buckets)).await?;
         }
     }
+    let refilled = Refilled::of(raw, &files);
+    if refilled.end().is_some() {
+        dropped.extend(dropped_and_refilled(raw, &files, &refilled, drop_ended(&dropped)).await?);
+    }
     Ok(match drop_ended(&dropped) {
         Some(end) => Dropped::Until(end),
         None if unclear => Dropped::Unclear,
         None => Dropped::Nothing,
     })
+}
+
+/// What each rollup of `raw` says of the partitions that are `refilled`: the newest that was dropped before. `shown` is
+/// the end of what they show to be gone.
+async fn dropped_and_refilled(
+    raw: &Table,
+    files: &[LiveEntry],
+    refilled: &Refilled,
+    shown: Option<i64>,
+) -> Result<Ranges> {
+    let mut dropped = vec![];
+    for name in names(raw) {
+        let Some(rollup) = rollup_of(raw, raw.lake().table(&name).await)? else { continue };
+        // One of a newer release tells nothing here. One that `raw` went back from can have more rows for that reason.
+        let Ok(def) = Definition::of(&rollup) else { continue };
+        let Some(after) = Reflects::of(&rollup).and_then(Reflects::sequence) else { continue };
+        if after <= raw.metadata().last_sequence_number() && in_history(raw, &rollup) {
+            dropped.extend(refilled.dropped(raw, files, (&rollup, &def), after, shown).await?);
+        }
+    }
+    Ok(dropped)
 }
 
 /// Where a drop ended, by the newest bucket that each rollup shows it took: after the start of each, and not after the
@@ -978,8 +1049,11 @@ mod tests {
     use futures::StreamExt;
 
     use super::*;
-    use crate::testing::{Cut, FaultyStore, Op, answer, batch, faulty_lake, no_maintenance, opts, reopen, schema};
-    use crate::{MaintainOptions, MaintainReport, Session, TableOptions};
+    use crate::testing::{
+        Cut, FaultyStore, Op, answer, append_without_index, batch, change_metadata, faulty_lake, no_maintenance, opts,
+        reopen, schema,
+    };
+    use crate::{MaintainOptions, MaintainReport, Session, TableOptions, UpgradeOptions, UpgradeStep};
 
     #[test]
     fn ranges_merge_and_split_into_windows() {
@@ -1078,8 +1152,8 @@ mod tests {
         stored(&store, name).await
     }
 
-    /// The same table after the retention dropped three days, and after a rollback to before rows that the rollups have.
-    /// Also what each of [`WIDTHS`] had before those rows.
+    /// The same table after the retention dropped three days, and after a rollback to before rows that the rollups
+    /// have. Also what each of [`WIDTHS`] had before those rows.
     async fn after_rollback() -> (Arc<FaultyStore>, Vec<String>) {
         let store = before_retention(&WIDTHS, "8d", &[12, 11, 0], &[12, 10, 0]).await;
         assert_eq!(maintain(&store).await.unwrap().partitions_dropped, 3);
@@ -1130,8 +1204,8 @@ mod tests {
         }
     }
 
-    /// Any of the requests of the next maintenance of `healthy` can fail, whether that one takes effect or not, and whether
-    /// the run stops there or goes on. Returns the report of a run in which none does.
+    /// Any of the requests of the next maintenance of `healthy` can fail, whether that one takes effect or not, and
+    /// whether the run stops there or goes on. Returns the report of a run in which none does.
     async fn completes_after_any(healthy: &Arc<FaultyStore>, want: Vec<String>) -> MaintainReport {
         let (whole, want) = (healthy.fork(), Arc::new(want));
         whole.cut(None);
@@ -1337,6 +1411,191 @@ mod tests {
         let t = reopen(&store).table("iot.r").await.unwrap();
         assert_eq!(t.contract().dropped_before, Some(days_ago(week - 3)));
         check_answers(&store, "after a late reading").await;
+    }
+
+    /// Late readings for days that an earlier release dropped begin their partitions again before the first
+    /// maintenance, and the retention has been made longer or removed by then. The buckets stay, and queries on the raw
+    /// table count its rows alone. Also if a refresh of that release has put a reading into the rollups already.
+    #[tokio::test]
+    async fn late_readings_do_not_hide_which_days_were_dropped() {
+        // The day that a week begins with. It, the two before it, and the two after it are dropped.
+        let week = days_ago(0).div_euclid(DAY).rem_euclid(7) + 14;
+        let reflected: Vec<i64> = (0..=week + 2).rev().collect();
+        for (late, kept, seen) in [
+            (vec![week - 2], None, false),
+            (vec![week - 2], Some("3650d"), false),
+            (vec![week, week - 2], None, false),
+            (vec![week - 1, week - 2], None, false),
+            (vec![week - 2], None, true),
+        ] {
+            for rollups in [&WIDTHS[..1], &WIDTHS[1..2], &WIDTHS[2..], &WIDTHS[..]] {
+                let case = format!("{late:?}, {kept:?}, {seen}, {rollups:?}");
+                let store = before_retention(rollups, &format!("{}d", week - 3), &reflected, &[0]).await;
+                assert_eq!(maintain(&store).await.unwrap().partitions_dropped, 5, "{case}");
+                let t = reopen(&store).table("iot.r").await.unwrap();
+                let t = t.set_properties(&[("retention", kept)]).await.unwrap();
+                t.append(&[days(&late, 7, &[1])], no_maintenance()).await.unwrap();
+                crate::flush().await;
+                if seen {
+                    // As 0.7.0 does, without a thought for what was dropped.
+                    let t = reopen(&store).table("iot.r").await.unwrap();
+                    update_properties(&t, |_| Ok((vec![nothing_dropped()], vec![]))).await.unwrap();
+                    crate::flush().await;
+                    for (name, _) in rollups {
+                        let sql = format!("REFRESH MATERIALIZED ROLLUP iot.{name}");
+                        answer(&Session::new(reopen(&store)), &sql).await.unwrap();
+                    }
+                    crate::flush().await;
+                }
+                without_record(&store).await;
+                let mut before = vec![];
+                for (name, _) in rollups {
+                    before.push(stored(&store, name).await);
+                }
+
+                let report = maintain(&store).await.unwrap();
+                let days: Vec<_> = late.iter().map(|age| crate::Chunk::Day.label(day_number(*age))).collect();
+                // The week alone tells only that the drop ended in it.
+                let (end, days) = match rollups {
+                    [("r_week", _)] => (week - 2, &days[..days.len() - 1]),
+                    _ => (week - 3, &days[..]),
+                };
+                assert_eq!(report.partitions_taken_for_dropped, days, "{case}");
+                let t = reopen(&store).table("iot.r").await.unwrap();
+                assert_eq!(t.contract().dropped_before, Some(days_ago(end)), "{case}");
+                for ((name, _), before) in rollups.iter().zip(before) {
+                    assert_eq!(stored(&store, name).await, before, "{name}, {case}");
+                }
+                check_answers(&store, &case).await;
+                assert!(maintain(&store).await.unwrap().partitions_taken_for_dropped.is_empty(), "only once, {case}");
+                check_answers(&store, &case).await;
+            }
+        }
+    }
+
+    /// The number of the partition of the day `age` days ago.
+    fn day_number(age: i64) -> i32 {
+        i32::try_from(days_ago(age) / DAY).unwrap()
+    }
+
+    /// Another program takes the rows of the day `age` days ago out of `iot.r`, and puts `rest` there.
+    async fn rewrite_day(store: &Arc<FaultyStore>, age: i64, rest: RecordBatch) {
+        let t = reopen(store).table("iot.r").await.unwrap();
+        let files = t.files().await.unwrap();
+        let of_day = |f: &&LiveEntry| file_partition(&f.data_file) == Some(day_number(age));
+        let removed: Vec<_> = files.iter().filter(of_day).cloned().collect();
+        assert!(!removed.is_empty());
+        let change = Change::Delete { removed, lvi_cutoff: None, dropped_before: None };
+        let (t, _) = commit(&t, change, HashMap::new(), Uploads::default()).await.unwrap();
+        let t = append_without_index(&t, &[rest]).await;
+        change_metadata(&t, |metadata| {
+            let snapshots = metadata["snapshots"].as_array_mut().unwrap();
+            snapshots.sort_by_key(|s| s["sequence-number"].as_i64());
+            for snapshot in snapshots.iter_mut().rev().take(2) {
+                snapshot["summary"].as_object_mut().unwrap().retain(|key, _| !key.starts_with("timelake."));
+            }
+        })
+        .await;
+        crate::flush().await;
+    }
+
+    /// Rows that another program deleted from the oldest day look like a dropped day with late readings. As long as its
+    /// snapshot tells, the day isn't taken for one. After that, it is: the buckets stay, and queries on the raw table
+    /// count its rows alone.
+    #[tokio::test]
+    async fn a_day_with_deleted_rows_is_not_taken_for_a_dropped_one_if_a_snapshot_tells() {
+        let reflected = [14, 13, 12, 11, 0];
+        for expired in [false, true] {
+            let store = before_retention(&WIDTHS[..2], "12d", &reflected, &[0]).await;
+            assert_eq!(maintain(&store).await.unwrap().partitions_dropped, 2);
+            without_record(&store).await;
+            rewrite_day(&store, 12, days(&[12], 0, &[1])).await;
+            if expired {
+                let t = reopen(&store).table("iot.r").await.unwrap();
+                change_metadata(&t, |metadata| {
+                    let current = metadata["current-snapshot-id"].clone();
+                    metadata["snapshots"].as_array_mut().unwrap().retain(|s| s["snapshot-id"] == current);
+                })
+                .await;
+            }
+            let before = stored(&store, "r_day").await;
+            let report = maintain(&store).await.unwrap();
+            let (end, taken) = if expired { (11, vec![crate::Chunk::Day.label(day_number(12))]) } else { (12, vec![]) };
+            assert_eq!(report.partitions_taken_for_dropped, taken, "expired: {expired}");
+            let t = reopen(&store).table("iot.r").await.unwrap();
+            assert_eq!(t.contract().dropped_before, Some(days_ago(end)), "expired: {expired}");
+            if expired {
+                assert_eq!(stored(&store, "r_day").await, before);
+                check_answers(&store, "rows deleted, and the snapshots expired").await;
+            }
+        }
+    }
+
+    /// Only a table that has late readings behind missing partitions pays for the look at what rollups count: none that
+    /// has a record, or that was written in order, reads a file of a rollup.
+    #[tokio::test]
+    async fn an_ordinary_table_does_not_read_its_rollups_for_the_record() {
+        for (recorded, late) in [(true, true), (false, false)] {
+            let store = before_retention(&WIDTHS[..2], "12d", &[14, 13, 12, 11, 0], &[0]).await;
+            assert_eq!(maintain(&store).await.unwrap().partitions_dropped, 2);
+            if !recorded {
+                without_record(&store).await;
+            }
+            if late {
+                let t = reopen(&store).table("iot.r").await.unwrap();
+                t.append(&[days(&[13], 7, &[1])], no_maintenance()).await.unwrap();
+                crate::flush().await;
+            }
+            let raw = reopen(&store).table("iot.r").await.unwrap();
+            let refilled = Refilled::of(&raw, &raw.files().await.unwrap());
+            assert_eq!(refilled.end().is_some(), late);
+            let read = store.read().len();
+            begin_record(&raw).await.unwrap();
+            let read = store.read().split_off(read);
+            assert!(late || !read.iter().any(|path| path.contains("r_day/data")), "{read:?}");
+            assert!(!recorded || read.iter().all(|path| path.contains("iot/r/")), "{read:?}");
+        }
+    }
+
+    /// `timelake upgrade` writes the first record before it changes data. If it stops after that, the next run finds
+    /// the record done.
+    #[tokio::test]
+    async fn an_upgrade_records_what_was_dropped_first() {
+        let store = before_retention(&WIDTHS[..2], "12d", &[14, 13, 12, 11, 0], &[0]).await;
+        assert_eq!(maintain(&store).await.unwrap().partitions_dropped, 2);
+        let mut t = reopen(&store).table("iot.r").await.unwrap();
+        t = t.set_properties(&[("retention", None)]).await.unwrap();
+        t = t.append(&[days(&[13], 7, &[1])], no_maintenance()).await.unwrap().0;
+        for minute in 10..40 {
+            t = t.append(&[days(&[0], minute, &[1])], no_maintenance()).await.unwrap().0;
+        }
+        crate::flush().await;
+        without_record(&store).await;
+        let (before, today) = (stored(&store, "r_day").await, crate::Chunk::Day.label(day_number(0)));
+
+        let t = reopen(&store).table("iot.r").await.unwrap();
+        let dry_run = UpgradeOptions { dry_run: true, ..UpgradeOptions::default() };
+        let (_, plan) = t.upgrade(&dry_run).await.unwrap();
+        let refilled = vec![crate::Chunk::Day.label(day_number(13))];
+        let record = UpgradeStep::RecordDropped { before: Some(days_ago(12)), refilled };
+        assert_eq!(plan.steps[0], record);
+        assert!(matches!(plan.steps[1], UpgradeStep::Compact { .. }), "{:?}", plan.steps);
+        assert_eq!(reopen(&store).table("iot.r").await.unwrap().contract().dropped_before, None, "a dry run");
+
+        store.fail(Op::Put, "iot/r/data");
+        t.upgrade(&UpgradeOptions::default()).await.unwrap_err();
+        store.heal();
+        crate::flush().await;
+        let t = reopen(&store).table("iot.r").await.unwrap();
+        assert_eq!(t.contract().dropped_before, Some(days_ago(12)));
+        let (_, report) = t.upgrade(&UpgradeOptions::default()).await.unwrap();
+        assert!(!report.steps.iter().any(|s| matches!(s, UpgradeStep::RecordDropped { .. })), "{:?}", report.steps);
+        crate::flush().await;
+        maintain(&store).await.unwrap();
+        // Today's buckets have grown, the others are as they were.
+        let old = |rows: String| rows.lines().filter(|l| !l.contains(&today)).map(String::from).collect::<Vec<_>>();
+        assert_eq!(old(stored(&store, "r_day").await), old(before));
+        check_answers(&store, "after an upgrade").await;
     }
 
     /// The rows of the raw table that the buckets of rollup `iot.<name>` count.

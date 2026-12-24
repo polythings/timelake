@@ -132,12 +132,25 @@ one recomputes the same buckets.
     from after the gap too. It counts if the bucket before it was dropped as well: retention goes from the oldest on.
   - A refresh that meets a late reading before there is a record looks for partitions dropped after it, in all rollups of
     the table and before the first of them is refreshed, and records them. If the reading is older than the retention, it
-    takes the reading's own partition for dropped as well when it has no older file. It can't do that for newer readings:
-    compaction puts a late reading and older rows into one file, and nothing tells them apart.
+    takes the reading's own partition for dropped as well when it has no older file.
+  - **Late readings begin a dropped partition again** (#370), and it looks like any other then. What gives it away are
+    the rows: a rollup counts more there than the raw table has. The first record looks at this for the oldest
+    partitions, as far as each has only files from after one of a later time. It reads the rollup for them only if a
+    rollup has a bucket before that without a partition, or one that begins before the table's first partition. So a
+    table that was written in order never pays for it, nor does one with a record. For buckets wider than a partition,
+    the rows of the whole bucket are compared. Without a `count` in the rollup, each of its rows stands for one.
+  - Rows that another program deleted look the same. If a snapshot from after the rollup's last refresh is still there
+    and says so, the partition isn't taken for dropped. If none is, it is: queries on the raw table read its rows then,
+    which is right in both cases, and the bucket stays as it was. The report of the maintenance names each such
+    partition (`partitions_taken_for_dropped`), and creating the rollup again gives it buckets without the deleted rows.
+  - `timelake upgrade` writes the record as a step of its own, before the steps that change data. If it stops halfway,
+    the next run finds it done.
   - So these cases are left, each until there is a record, while the retention has been made longer or removed. In all but
     the last, a late reading replaces a bucket in a rollup, and for buckets narrower than a partition, queries on the raw
     table count what the rollup still has of that partition:
-    - A refresh takes a late reading for the last partition that 0.7.0 dropped, or for the bucket that its drop cut.
+    - At least as many rows arrived late for the last partition that 0.7.0 dropped as the rollups count there.
+    - Rows arrived late for every partition that 0.7.0 dropped, so none is missing. The look would cost a table one read
+      of the rollup if it was written from new to old and has all its partitions.
     - One append has a late reading and all rows after the gap, or compaction has merged them into its files. Nothing is
       older than the late reading then, so the gap doesn't count. A table that was loaded in one append and had a day
       deleted by another program looks the same, which is why equally old files don't count.
@@ -311,3 +324,5 @@ against 1.9 s, gaps over 30 days 0.24 s against 1.2 s. The counts come from both
 - 2026-12-24: a rollup records the field ids of the columns it names, and isn't used once they are other columns, or may
   have been in between (#292).
 - 2026-12-24: rollbacks are recorded, so that rollups notice them after expiry (#334).
+- 2026-12-24: the first record sees partitions that were dropped and have late rows again, by what rollups count, and
+  `timelake upgrade` writes it (#370).

@@ -41,7 +41,9 @@ class MaintainReport(TypedDict):
 
     ``more_to_compact`` says compaction left files a later run merges: a group of more files than one merge reads
     was merged in parts. ``files_unmatched`` has the files compaction left alone because it can't match their columns
-    with the table's for certain. ``rollup_rows_skipped`` counts rows that rollups will never have, since retention
+    with the table's for certain. ``partitions_taken_for_dropped`` names partitions that count as dropped although they
+    are there: Timelake 0.7.0 or older dropped them, by what the rollups count, and rows arrived for them later.
+    ``rollup_rows_skipped`` counts rows that rollups will never have, since retention
     dropped them or the rest of their bucket before a refresh saw them. It goes by the files, so rows that they do have
     count too once compaction has merged both. ``objects_waiting`` counts files of expired snapshots that stay for
     running queries until ``expired-file-retention`` has passed; a later run deletes them. ``objects_kept`` counts files
@@ -61,6 +63,7 @@ class MaintainReport(TypedDict):
     files_unmatched: list[str]
     partitions_dropped: int
     files_dropped: int
+    partitions_taken_for_dropped: list[str]
     rollups_refreshed: int
     rollup_rows: int
     rollup_rows_skipped: int

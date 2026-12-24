@@ -100,7 +100,7 @@ pub(crate) async fn commit_index(table: &Table, latest: RecordBatch) -> Result<O
 }
 
 /// The current snapshot and those that led to it, newest first: not the ones that a rollback left behind.
-fn history(table: &Table) -> impl Iterator<Item = &SnapshotRef> {
+pub(crate) fn history(table: &Table) -> impl Iterator<Item = &SnapshotRef> {
     let metadata = table.metadata();
     std::iter::successors(metadata.current_snapshot(), |s| {
         s.parent_snapshot_id().and_then(|parent| metadata.snapshot_by_id(parent))
