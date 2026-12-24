@@ -19,6 +19,7 @@ async fn append_query_latest_compact_expire() {
     // Expiry at the end should keep only the current snapshot.
     let mut o = opts();
     o.properties.insert(property::SNAPSHOT_RETENTION.into(), "0s".into());
+    o.properties.insert(property::EXPIRED_FILE_RETENTION.into(), "off".into());
     o.properties.insert(property::MIN_SNAPSHOTS.into(), "1".into());
     let mut t = lake.create_table("iot.readings", &schema(), o.clone()).await.unwrap();
     assert!(lake.create_table("iot.readings", &schema(), o).await.is_err());
@@ -236,6 +237,7 @@ async fn expiry_deletes_nothing_when_a_kept_snapshot_is_broken() {
     let (dir, lake) = temp_lake();
     let mut o = opts();
     o.properties.insert(property::SNAPSHOT_RETENTION.into(), "0s".into());
+    o.properties.insert(property::EXPIRED_FILE_RETENTION.into(), "off".into());
     o.properties.insert(property::MIN_SNAPSHOTS.into(), "1".into());
     let mut t = lake.create_table("iot.r", &schema(), o).await.unwrap();
     for i in 0..3 {
