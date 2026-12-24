@@ -101,6 +101,28 @@ def test_a_file_that_a_refused_maintenance_deletes_is_noticed(
     ]
 
 
+def test_a_rollup_may_go_out_of_use_after_a_drop_without_a_record_if_its_buckets_stay(
+    cases: compat.Cases, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    case = compat.Case(cases, "rewritten-history-half", "arrow", "kept-changed")
+    cases.bucket.restore({})
+    for step in ("create", "append", "maintain", "cut:medium", "append", "maintain"):
+        assert case.step("main", step)
+    assert case.step("other", "change")
+    error = {"error": f"ValueError: {compat.OUT_OF_USE}"}
+    monkeypatch.setattr(cases.process("main"), "call", lambda *_: error)
+    assert not case.unrecorded
+    assert case.step("main", "maintain")
+    assert [p.what[:43] for p in case.result.wrong] == ["out of use, although every drop is recorded"]
+    case.unrecorded, case.result.problems = True, []
+    assert case.step("main", "maintain")
+    assert case.result.problems == []
+    assert case.history
+    del case.history.buckets[min(case.history.buckets)]
+    assert case.step("main", "maintain")
+    assert [p.step for p in case.result.problems] == ["changed, rollup files after maintain"]
+
+
 def test_maintenance_that_fails_after_an_append_is_noticed(cases: compat.Cases) -> None:
     case = compat.Case(cases, "automatic", "arrow", "cached")
     cases.bucket.restore({})

@@ -291,7 +291,9 @@ Three groups of orders are about more than taking turns:
   keep the buckets of dropped days, and the table must not count them. In `kept-changed…`, another program also deletes
   readings, before or after a drop. The rollup must lose what was deleted of the days that the table still
   has, and keep the buckets of dropped days. Or it writes the rollup's own rows into new files, as its compaction
-  would. No bucket may change by that, although its snapshot doesn't say what the rollup was computed from.
+  would. No bucket may change by that, although its snapshot doesn't say what the rollup was computed from. If 0.7.0
+  may have dropped partitions, of which there is no record, this version may also refuse to use the rollup, with the
+  reason, as long as it deletes nothing.
 - **Tables that are dropped and created again** (`dropped…`) while the last release has the old one open and goes on
   writing. If this version drops the table, everything in the next one must stay right. If 0.7.0 drops it, a late
   writer with 0.7.0 can hide the next table or delete its metadata, and this version can't repair that. The orders check
