@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use arrow_array::{ArrayRef, RecordBatch, RecordBatchOptions, new_null_array};
-use arrow_cast::cast;
+use arrow_cast::{CastOptions, cast, cast_with_options};
 use arrow_schema::{DataType, Field, FieldRef, Schema, SchemaRef};
 use parquet::file::metadata::ParquetMetaData;
 use timelake_format::columns::{Fitted, NAME_MAPPING, TableColumns};
@@ -13,7 +13,7 @@ use timelake_format::metadata::{Metadata, TimelakeMetadata};
 use timelake_format::nested::{fit_column, lacks_required};
 use timelake_format::rows::rewritable;
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::output::wider;
 
 /// The columns of a table, to find in a file and to give its rows.
@@ -59,14 +59,20 @@ pub(crate) fn with_fields(batch: &RecordBatch, fields: &[FieldRef]) -> Result<Re
     Ok(RecordBatch::try_new_with_options(schema, columns, &options)?)
 }
 
-/// A file's `column` in the type of the table's `field`, if that holds the same values, else as it is.
+/// A file's `column` in the type of the table's `field`, if that holds the same values, else as it is. Times always get
+/// the table's unit, as in the engine: the digits that it can't hold are cut off, and a time out of its range is an
+/// error.
 fn promoted(column: &ArrayRef, field: &Field) -> Result<ArrayRef> {
     use DataType::{Binary, BinaryView, Dictionary, LargeBinary, LargeUtf8, Timestamp, Utf8, Utf8View};
     let (from, to) = (column.data_type(), field.data_type());
     let same_values = match (from, to) {
         _ if from == to => return Ok(column.clone()),
         // Writers name UTC differently.
-        (Timestamp(a, Some(_)), Timestamp(b, Some(_))) => a == b,
+        (Timestamp(_, one), Timestamp(_, other)) if one.is_some() == other.is_some() => {
+            let strict = CastOptions { safe: false, ..CastOptions::default() };
+            return cast_with_options(column, to, &strict)
+                .map_err(|e| Error::invalid(format!("column {:?} as {to}: {e}", field.name())));
+        }
         (LargeUtf8 | Utf8View | Dictionary(_, _), Utf8) => rewritable(from, to),
         (Binary | BinaryView, LargeBinary) => true,
         _ if from.is_nested() => {
