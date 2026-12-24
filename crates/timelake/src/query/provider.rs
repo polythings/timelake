@@ -135,8 +135,6 @@ impl TimelakeProvider {
         (source.table_provider.as_ref() as &dyn Any).downcast_ref()
     }
 
-    /// Plans the scan of `table`, the version this provider was planned with or a newer one with
-    /// the same schema, and counts what that considers and skips.
     /// Where a query's columns, those at `projection` and in `filters`, are in the newer version `current`. An error if one
     /// of them isn't the same column there: the query was planned with this version, and can mean another one by the name.
     fn columns_in(&self, current: &Table, projection: Option<&Vec<usize>>, filters: &[Expr]) -> DfResult<Vec<usize>> {
@@ -144,10 +142,7 @@ impl TimelakeProvider {
         let find = |name: &str| match current.column_with_name(name) {
             // The field id and the type are the same too.
             Some((i, field)) if planned.field_with_name(name).is_ok_and(|planned| planned == field) => Ok(i),
-            _ => Err(DataFusionError::Plan(format!(
-                "another program changed the column {name} of {}: run the query again",
-                self.table.name()
-            ))),
+            _ => Err(DataFusionError::from(Error::Outdated(format!("the column {name} of {}", self.table.name())))),
         };
         for column in filters.iter().flat_map(Expr::column_refs) {
             find(&column.name)?;
@@ -156,6 +151,8 @@ impl TimelakeProvider {
         read.into_iter().map(|i| find(planned.field(i).name())).collect()
     }
 
+    /// Plans the scan of `table`, the version this provider was planned with or a newer one that has the columns at
+    /// `projection` too, and counts what that considers and skips.
     async fn scan_version(
         &self,
         table: &Table,

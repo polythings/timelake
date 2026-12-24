@@ -134,6 +134,8 @@ impl Session {
     /// Runs one parsed statement and counts what it read: files and row groups, cache hits, and requests. Statements
     /// about rollups count no scan, though `CREATE` and `REFRESH` read the table: only the requests and cache lookups.
     ///
+    /// If another program changes a column of the query while it's planned, this plans it again ([`Error::Outdated`]).
+    ///
     /// ```no_run
     /// # async fn demo(session: timelake::Session) -> timelake::Result<()> {
     /// for statement in session.parse("SELECT count(*) FROM iot.readings")? {
@@ -143,8 +145,23 @@ impl Session {
     /// # Ok(()) }
     /// ```
     pub async fn execute_with_stats(&self, statement: Statement) -> Result<QueryResult> {
+        self.collected(|| self.execute(statement.clone())).await
+    }
+
+    /// Runs the query that `plan` makes, and once more if it was outdated.
+    async fn collected<P>(&self, plan: impl Fn() -> P) -> Result<QueryResult>
+    where
+        P: Future<Output = Result<DataFrame>>,
+    {
         let before = Shared::now(&self.lake);
-        let (mut state, plan) = self.execute(statement).await?.into_parts();
+        match self.collect(plan().await?, &before).await {
+            Err(Error::Outdated(_)) => self.collect(plan().await?, &before).await,
+            result => result,
+        }
+    }
+
+    async fn collect(&self, query: DataFrame, before: &Shared) -> Result<QueryResult> {
+        let (mut state, plan) = query.into_parts();
         let schema = Arc::new(plan.schema().as_arrow().clone());
         let planned = Arc::new(PlanCounters::default());
         state.config_mut().set_extension(planned.clone());
@@ -300,6 +317,16 @@ impl Session {
         Error: From<N::Error>,
     {
         self.limited(self.plan_latest(table.try_into()?)).await
+    }
+
+    /// The rows of [`Self::latest`], and what it took to read them (see [`Self::execute_with_stats`]).
+    pub async fn latest_with_stats<N>(&self, table: N) -> Result<QueryResult>
+    where
+        N: TryInto<TableName>,
+        Error: From<N::Error>,
+    {
+        let table = table.try_into()?;
+        self.collected(|| self.limited(self.plan_latest(table.clone()))).await
     }
 
     /// The query `plan` makes, to run within the session's limits.

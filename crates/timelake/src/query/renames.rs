@@ -14,7 +14,7 @@ use arrow::datatypes::{
     DataType, Field, Fields, Int32Type, Int64Type, Schema, SchemaRef, TimeUnit, TimestampNanosecondType,
 };
 use arrow::util::display::array_value_to_string;
-use arrow::util::pretty::pretty_format_batches;
+use arrow::util::pretty::{pretty_format_batches, pretty_format_batches_with_schema};
 use bytes::Bytes;
 use datafusion::physical_plan::displayable;
 use datafusion::prelude::{SessionContext, col};
@@ -184,7 +184,58 @@ async fn a_running_process_finds_changed_columns() {
     }
 }
 
-/// The same for a field that another program adds inside a struct, also in a list or a map.
+/// A session that has the whole query plans it again, whatever another program did to its columns: it answers as a process
+/// that has just started.
+#[tokio::test]
+async fn an_outdated_query_is_planned_again() {
+    let changes: [(&str, Change); 5] = [
+        ("renamed", |f| f[3]["name"] = json!("lower")),
+        ("swapped", |f| swap(f, 3, 4)),
+        ("dropped", |f| drop(f.remove(3))),
+        ("widened", |f| f[2]["type"] = json!("long")),
+        ("widened, and renamed", |f| (f[5]["type"], f[3]["name"]) = (json!("double"), json!("lower"))),
+    ];
+    let queries = [
+        "SELECT * FROM iot.r ORDER BY time, device",
+        "SELECT sum(slot), sum(small), min(high) FROM iot.r WHERE slot > 101",
+        "SELECT count(low), max(low) FROM iot.r WHERE low < 1000",
+        "SELECT time, small FROM iot.r ORDER BY time DESC, device LIMIT 3",
+        "",
+    ];
+    let run = async |session: &Session, query: &str| {
+        let result = if query.is_empty() {
+            session.latest_with_stats("iot.r").await
+        } else {
+            session.sql_with_stats(query).await
+        };
+        result.map(|result| pretty_format_batches_with_schema(result.schema, &result.batches).unwrap().to_string())
+    };
+    for (what, change) in changes {
+        for query in queries {
+            let what = format!("{what}: {query}");
+            let (_lake, store, table) = table(None).await;
+            let [running, planned] = [(); 2].map(|()| Session::new(reopen(&store)));
+            for session in [&running, &planned] {
+                session.sql("SET timelake.version_check_interval = '0s'").await.unwrap();
+                run(session, query).await.unwrap();
+            }
+            change_fields(&table, change).await;
+            let expected = run(&Session::new(reopen(&store)), query).await;
+            match (run(&running, query).await, expected) {
+                (Ok(answer), Ok(expected)) => assert_eq!(answer, expected, "{what}"),
+                (Err(e), Err(expected)) => assert_eq!(e.to_string(), expected.to_string(), "{what}"),
+                (answer, expected) => panic!("{what}: {answer:?}, not {expected:?}"),
+            }
+            // A plan can't be made again from itself, and says so.
+            if query.contains('*') {
+                let rows = planned.sql(query).await.unwrap().collect().await.map_err(crate::Error::from);
+                assert!(matches!(&rows, Err(crate::Error::Outdated(_))), "{what}: {rows:?}");
+            }
+        }
+    }
+}
+
+/// A process that has read a table finds a field that another program adds inside a struct, also in a list or a map.
 #[tokio::test]
 async fn a_running_process_finds_fields_added_inside_columns() {
     fn add_z(of: &mut Value) {
