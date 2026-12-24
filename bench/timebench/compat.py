@@ -248,8 +248,16 @@ ORDERS = {
         "release: open check append maintain check",
         "main: open check",
     ),
+    "dropped": (
+        "main: create append append drop create append append check",
+        "release: open check append check maintain check",
+        "main: open check append drop create append check",
+        "release: open check append check",
+        "main: check",
+    ),
 }
-"""Who does what. ``open`` is a new process; without it, a process goes on with the table and the caches it has."""
+"""Who does what. ``open`` is a new process; without it, a process goes on with the table and the caches it has. Only
+this version drops tables: the last release leaves nothing that tells its table from the next one of the name."""
 
 
 def in_ci(kind: str, head: str, order: str) -> bool:
@@ -576,6 +584,9 @@ class Case:
         elif step == "maintain":
             self.rows = [r for r in self.rows if r[self.kind.time or "temp"] != LONG_AGO]
             self.refreshed = True
+        elif step == "drop":
+            self.rows, self.written, self.refreshed = [], [], False
+            return True
         self.check_deleted(who, step, before)
         return True
 
