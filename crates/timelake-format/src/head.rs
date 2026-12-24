@@ -26,6 +26,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::FormatError;
 
+#[cfg(any(target_pointer_width = "32", test))]
+mod compress;
 #[cfg(feature = "write")]
 pub mod content;
 
@@ -147,15 +149,14 @@ impl HeadCodec for ArrowCodec {
     }
 
     fn encode(&self, doc: &HeadDoc) -> Result<Vec<u8>> {
-        let options = IpcWriteOptions::default().try_with_compression(Some(CompressionType::ZSTD))?;
         let mut out = vec![];
         let properties = Schema::empty().with_metadata(doc.properties.clone().into_iter().collect());
-        write_stream(&mut out, &properties, None, &options)?;
+        write_stream(&mut out, &properties, None)?;
         for (name, batch) in &doc.sections {
             let mut metadata = batch.schema().metadata().clone();
             metadata.insert(SECTION_KEY.into(), name.clone());
             let schema = Arc::new(batch.schema().as_ref().clone().with_metadata(metadata));
-            write_stream(&mut out, &schema, Some(&with_schema(batch, &schema)?), &options)?;
+            write_stream(&mut out, &schema, Some(&with_schema(batch, &schema)?))?;
         }
         Ok(out)
     }
@@ -189,15 +190,14 @@ fn with_schema(batch: &RecordBatch, schema: &SchemaRef) -> Result<RecordBatch> {
     Ok(RecordBatch::try_new_with_options(schema.clone(), batch.columns().to_vec(), &options)?)
 }
 
-fn write_stream(
-    out: &mut Vec<u8>,
-    schema: &Schema,
-    batch: Option<&RecordBatch>,
-    options: &IpcWriteOptions,
-) -> Result<()> {
+fn write_stream(out: &mut Vec<u8>, schema: &Schema, batch: Option<&RecordBatch>) -> Result<()> {
     let mut buf = vec![];
-    let mut w = StreamWriter::try_new_with_options(&mut buf, schema, options.clone())?;
+    let options = IpcWriteOptions::default().try_with_compression(Some(CompressionType::ZSTD))?;
+    let mut w = StreamWriter::try_new_with_options(&mut buf, schema, options)?;
     if let Some(batch) = batch {
+        #[cfg(target_pointer_width = "32")]
+        compress::write(w.get_mut(), batch)?;
+        #[cfg(not(target_pointer_width = "32"))]
         w.write(batch)?;
     }
     w.finish()?;

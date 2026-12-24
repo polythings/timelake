@@ -3,7 +3,7 @@ number: 7
 title: One-request table state and version checks
 area: Tables and storage
 status: done
-updated: 2026-12-23
+updated: 2026-12-24
 versions: [0.3.0, 0.6.0, 0.7.0, unreleased]
 related: [2, 21, 22]
 issues: [133]
@@ -11,7 +11,7 @@ issues: [133]
 
 # 7. One-request table state and version checks
 
-**Done** · updated 2026-12-23 · versions 0.3.0, 0.6.0, 0.7.0, unreleased · milestone: [Fast first queries on object storage](milestones/fast-first-queries.md)
+**Done** · updated 2026-12-24 · versions 0.3.0, 0.6.0, 0.7.0, unreleased · milestone: [Fast first queries on object storage](milestones/fast-first-queries.md)
 · related: [spec 2](0002-commits.md), [spec 21](0021-reader.md), [spec 22](0022-block-cache.md)
 
 ## Summary
@@ -78,3 +78,5 @@ single-digit-millisecond checks.
 - 2026-12-23: the engine's check for a newer version also checks that the version it has is still there, and a head
   counts only if its version is the newest one listed (#256).
 - 2026-12-23: a last-value index with NaN or infinity stays out of a `json` head (#306).
+- 2026-12-24: heads that the WebAssembly writer writes can be read. arrow-ipc 59 wrote the lengths of compressed buffers
+  with 4 bytes there, so every reader fell back to the manifests ([#327](https://github.com/polythings/timelake/issues/327)).
