@@ -125,8 +125,9 @@ impl ColumnHistory {
     ///
     /// Two places in the metadata have them: a sort order with as many columns as the properties
     /// name, the last of them the partition spec's time column, and the oldest schema that has all
-    /// the names. If they disagree, the sort order counts if its columns have the names now. If
-    /// that isn't so either, the ids can't be told.
+    /// the names. If they disagree, the sort order counts if its columns have the names now, or had
+    /// them at different times, as when only one of two properties followed a rename. If that isn't
+    /// so either, the ids can't be told.
     fn key_ids(&self, contract: &Contract) -> StdResult<Vec<i32>, String> {
         let names = contract.sort_columns();
         let property = key_property(contract);
@@ -135,7 +136,13 @@ impl ColumnHistory {
         let in_order = |ids: &&Vec<i32>| ids.len() == names.len() && ids.last().copied() == self.partition_time;
         let mut orders: Vec<&Vec<i32>> = self.sort_orders.iter().filter(in_order).collect();
         orders.dedup();
-        let agreed = [&oldest, &now].into_iter().flatten().find(|ids| orders.contains(ids));
+        let had_names = |ids: &&Vec<i32>| {
+            let columns = || self.schemas.iter().flat_map(|s| &s.columns);
+            ids.iter().zip(&names).all(|(id, name)| columns().any(|c| c.id == *id && c.name == *name))
+        };
+        let mut by_name = orders.iter().copied().filter(had_names);
+        let only = by_name.next().filter(|first| by_name.all(|ids| ids == *first));
+        let agreed = [&oldest, &now].into_iter().flatten().find(|ids| orders.contains(ids)).or(only);
         let ids = match (agreed, orders.as_slice(), oldest.as_ref()) {
             (Some(ids), _, _) | (None, [], Some(ids)) => ids.clone(),
             // The schema that had the names is gone.
@@ -333,6 +340,22 @@ mod tests {
         assert!(why.contains("first schema is gone"), "{why}");
         h.schemas = vec![schema(1, &CREATED)];
         assert_eq!(names(&h).unwrap().2, "_ingest_ts");
+    }
+
+    /// One property followed a rename and the other didn't: no schema has both names.
+    #[test]
+    fn properties_can_have_names_from_different_schemas() {
+        let renamed = history(&[(1, "ts"), (2, "dev"), (3, "slot"), (5, "_ingest_ts")]);
+        let key = |history: &ColumnHistory, key| history.key_names(&contract(key, "_ingest_ts")).map(|k| k.series_key);
+        assert_eq!(key(&renamed, "dev").unwrap(), ["dev"]);
+        assert!(key(&renamed, "slot").is_err(), "never a name of the column that the table is sorted by");
+        // Two orders whose columns have had the names: it could be either.
+        let mut both = history(&[(1, "ts"), (2, "dev"), (3, "device"), (5, "_ingest_ts")]);
+        both.schemas.push(schema(2, &[(1, "ts"), (2, "x"), (3, "dev"), (5, "_ingest_ts")]));
+        both.current = 2;
+        assert_eq!(key(&both, "dev").unwrap(), ["x"]);
+        both.sort_orders.push(vec![3, 1]);
+        assert!(key(&both, "dev").is_err());
     }
 
     /// The way out of an error: the property is set to the name that the column has now.

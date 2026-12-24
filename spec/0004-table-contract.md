@@ -67,8 +67,8 @@ duplicates, and an append would lose one of them (#295).
 Where the ids come from, in this order:
 
 1. A sort order, of all those in the metadata, whose last column is the partition spec's time column and that has as
-   many columns as the properties name. It counts if the names agree with it in the oldest schema that has them all, or
-   in the current one.
+   many columns as the properties name. It counts if the names agree with it in the oldest schema that has them all, in
+   the current one, or each in some schema, as when only one of two properties followed a rename.
 2. The oldest schema that has all the names. The insertion-time column is in no sort order and no partition spec, so
    this is its only source. If the table's first schema is gone from the metadata, the column must be `required`, as
    Timelake makes it: a nullable one may have taken over the name.
@@ -76,6 +76,10 @@ Where the ids come from, in this order:
 If they disagree, or a column was dropped, the key is unknown. Then appends and compaction stop with an error that names
 the property, the column, and the way out, which is `set_properties` for all but a dropped key column. No new property
 holds the ids: every case so far can be decided or has a way out without one.
+
+Timelake 0.7.0 and older go by the names. On a table whose key columns were swapped, their appends and compaction remove
+readings that aren't duplicates, also those that a newer version wrote. Nothing stops them: the table's format version
+stays the same ([spec 8](0008-format-versions.md)).
 
 **Not done yet:** data files are read by column name (#291). Until that is solved, queries that read files of a table
 with a renamed key column stop with an error, and compaction skips the table. The browser reader still takes the names
