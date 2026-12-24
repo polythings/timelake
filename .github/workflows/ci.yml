@@ -110,7 +110,9 @@ jobs:
           RUSTFS_ACCESS_KEY: benchkey
           RUSTFS_SECRET_KEY: benchsecret123
     env:
-      BENCH_TIMELAKE_CLI: target/release/timelake
+      BENCH_TIMELAKE_CLI: target/debug/timelake
+      CARGO_PROFILE_DEV_OPT_LEVEL: 1 # unoptimized, the run takes several times as long
+      MATURIN_PEP517_ARGS: --profile dev # the Python package from the same build
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -121,7 +123,7 @@ jobs:
           go-version-file: bench/tools/s3proxy/go.mod
       - run: rustup toolchain install   # from rust-toolchain.toml
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: cargo build --release -p timelake-cli # the same profile as the Python package: one build of what both use
+      - run: cargo build -p timelake-cli
       - run: uv sync --locked
       - name: The counting proxy
         run: |
