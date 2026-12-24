@@ -23,7 +23,7 @@ use timelake_format::merge::{Merge, MergeOptions, Step};
 use timelake_format::rows::{align_batch, stable_sort};
 use tokio::sync::{Semaphore, mpsc};
 
-use crate::commit::{BaseFile, Change, Found, Next, commit, find, look, publish_retrying, rebase};
+use crate::commit::{BaseFile, Change, Found, Next, commit, find, look, publish_retrying, unless_gone};
 use crate::error::{Error, Result};
 use crate::rollup::refresh_all;
 use crate::storage::Uploads;
@@ -46,10 +46,10 @@ const CONCURRENT_METADATA_READS: usize = 16;
 
 impl Table {
     /// Runs maintenance: retention, then compaction, then refreshing rollups, then snapshot expiry
-    /// and file cleanup, on the newest version: files that an older one uses may be gone. Returns the new
-    /// table version.
+    /// and file cleanup. Returns the new table version. A version so old that its metadata file is
+    /// gone gives way to the newest one first: files it uses may be gone too.
     pub async fn maintain(&self, opts: MaintainOptions) -> Result<(Table, MaintainReport)> {
-        rebase(self, None).await?.maintain_this(opts).await
+        unless_gone(self).await?.maintain_this(opts).await
     }
 
     /// Like [`Table::maintain`], on this version: for one that was just committed.

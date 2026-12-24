@@ -546,7 +546,6 @@ mod tests {
                 set = t.set_properties(&settings).await;
             }
             assert_eq!(set.unwrap_or_else(|e| panic!("{case}: {e}")).version(), newest + 3, "{case}");
-            assert!(t.maintain(MaintainOptions::default()).await.unwrap().0.version() >= newest + 3, "{case}");
             assert_eq!(devices(&store).await, rows((0..4).chain(100..130)), "{case}");
         }
     }
@@ -668,10 +667,10 @@ mod tests {
                 let stray = reopen(&store).load_from(t.name(), 11).await.unwrap();
                 assert_eq!((stray.version(), stray.metadata().snapshots().count()), (11, 10));
                 let compact = MaintainOptions { expire: false, ..MaintainOptions::default() };
-                let compacted = stray.maintain_this(compact).await.map(|_| ());
+                let compacted = stray.maintain(compact).await.map(|_| ());
                 assert!(matches!(compacted, Err(Error::Conflict(_))), "{compacted:?}");
                 let only = MaintainOptions { compact: false, retention: false, ..MaintainOptions::default() };
-                match (stray.maintain_this(only).await, retention) {
+                match (stray.maintain(only).await, retention) {
                     (Ok((expired, _)), "off") => assert!(expired.version() >= theirs.version(), "{expired:?}"),
                     (expired, _) => assert!(matches!(expired, Err(Error::CommitUnknown(_))), "{retention}"),
                 }

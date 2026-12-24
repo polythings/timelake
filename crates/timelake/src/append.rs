@@ -139,6 +139,8 @@ impl Table {
 
 #[cfg(test)]
 mod tests {
+    use timelake_format::layout::metadata_uri;
+
     use super::*;
     use crate::testing::{Op, T0, batch, faulty_lake, no_maintenance, opts, schema};
 
@@ -165,6 +167,51 @@ mod tests {
         let (t3, report) = t2.maintain(MaintainOptions::default()).await.unwrap();
         assert_eq!(report.files_rewritten, 2);
         assert_eq!(t3.files().await.unwrap().len(), 1);
+    }
+
+    /// Another writer commits between an append and the commit of its inline compaction. The compaction
+    /// goes on from an append. If the other one compacted the same files, it reports a conflict and leaves
+    /// no file behind. The rows are there once either way.
+    #[tokio::test]
+    async fn inline_compaction_loses_a_race() {
+        for other_compacts in [false, true] {
+            let (lake, store) = faulty_lake();
+            let mut o = opts();
+            o.properties.insert(crate::property::COMPACT_MIN_FILES.into(), "2".into());
+            let t = lake.create_table("iot.r", &schema(), o).await.unwrap();
+            let (t, _) = t.append(&[batch(&[(T0, 1, 1.0)])], no_maintenance()).await.unwrap();
+            let made = t.version() + 1;
+            let mut held = store.hold(Op::Put, &metadata_uri("", made + 1));
+            let append =
+                tokio::spawn(async move { t.append(&[batch(&[(T0 + 1, 1, 2.0)])], AppendOptions::default()).await });
+            held.arrived().await;
+            let other = crate::testing::reopen(&store).table("iot.r").await.unwrap();
+            assert_eq!(other.version(), made);
+            let compact = MaintainOptions { retention: false, expire: false, ..MaintainOptions::default() };
+            let other = if other_compacts {
+                other.maintain(compact).await.unwrap().0
+            } else {
+                other.append(&[batch(&[(T0 + 2, 1, 3.0)])], no_maintenance()).await.unwrap().0
+            };
+            assert_eq!(other.version(), made + 1);
+            held.release();
+
+            let (t, result) = append.await.unwrap().unwrap();
+            assert_eq!((result.commit.version, result.rows), (made, 1));
+            let rows = if other_compacts {
+                assert!(matches!(result.maintenance, Some(Err(Error::Conflict(_)))), "{:?}", result.maintenance);
+                assert_eq!(t.version(), made);
+                vec![1.0, 2.0]
+            } else {
+                assert_eq!(result.maintenance.unwrap().unwrap().files_rewritten, 2);
+                assert_eq!(t.version(), made + 2);
+                vec![1.0, 2.0, 3.0]
+            };
+            assert_eq!(values(&lake, "SELECT value FROM iot.r ORDER BY time").await, rows);
+            // Two or three files of appends, and those of one compaction.
+            let written = store.paths().await.into_iter().filter(|p| p.contains("/data/")).count();
+            assert_eq!(written, rows.len() + 1, "other_compacts: {other_compacts}");
+        }
     }
 
     /// A batch id that is already committed appends nothing, and the result says so.
