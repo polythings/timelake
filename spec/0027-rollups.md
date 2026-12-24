@@ -164,6 +164,12 @@ against 1.9 s, gaps over 30 days 0.24 s against 1.2 s. The counts come from both
 (`gap_count:300s`), which answers both at that threshold. Default output names now replace `:` with `_`
 (`integral_linear_value`, `gap_count_300s`).
 
+## Decisions
+
+| ID | Decision | Status |
+|---|---|---|
+| D33 | A reading for a bucket that the raw table's retention may have dropped rows of is **left out and counted**, not merged into the stored bucket: `count`, `sum`, and `avg` could count it twice, and a stored bucket never gets worse. | Accepted |
+
 ## Open questions and issues
 
 - [#15](https://github.com/polythings/timelake/issues/15) Rollups: refresh rules (overwrite buckets, ignore compaction and retention, check lag vs retention)
@@ -181,5 +187,5 @@ against 1.9 s, gaps over 30 days 0.24 s against 1.2 s. The counts come from both
 - 2026-10-21: `rollup-routing` and `read-dedup` resolve as other settings do (the session's value, else the table's).
 - 2026-12-23: a refresh leaves buckets alone that a retention of the raw table may have dropped rows of (#282), also one
   that has been lengthened since, and neither does routing use them (#283). A retention too short for a rollup is
-  refused (#15). Issue 15 asked for recomputed buckets to overwrite the old ones in one commit; they are appended
-  instead, and dedup on read keeps the newest copy.
+  refused (#15). Leaving late readings out is decision D33. Issue 15 asked for recomputed buckets to overwrite the old
+  ones in one commit; they are appended instead, and dedup on read keeps the newest copy.

@@ -6,7 +6,7 @@ status: in-progress
 updated: 2026-12-23
 versions: [0.1.0, 0.5.0, unreleased]
 related: [7, 12, 21]
-issues: [57, 119, 120]
+issues: [57, 119, 120, 290]
 ---
 
 # 6. Last-value index
@@ -54,6 +54,7 @@ hundreds of thousands of series; making its cost per commit independent of the s
 - [#57](https://github.com/polythings/timelake/issues/57) Query: answer "list the series" from the last-value index
 - [#119](https://github.com/polythings/timelake/issues/119) Last-value index: deltas per commit instead of rewriting the whole index
 - [#120](https://github.com/polythings/timelake/issues/120) Last-value index for mostly idle series
+- [#290](https://github.com/polythings/timelake/issues/290) Last-value index: rebuild it in tables that lost series to retention
 
 ## History
 
