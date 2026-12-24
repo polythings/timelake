@@ -32,7 +32,7 @@ and ingestion). Its specs are theirs, so its progress is theirs.
 | 33 | [DuckDB extension](../0033-duckdb-extension.md) | Planned | – |
 | 34 | [Snowflake connection](../0034-snowflake.md) | Planned | – |
 | 35 | [Multitenancy](../0035-multitenancy.md) | Planned | – |
-| 4 | [Time-series table contract](../0004-table-contract.md) | In progress | 0.1.0, 0.5.0 |
+| 4 | [Time-series table contract](../0004-table-contract.md) | In progress | 0.1.0, 0.5.0, unreleased |
 | 10 | [Supplemental timestamps](../0010-supplemental-timestamps.md) | Planned | – |
 | 15 | [Backfill](../0015-backfill.md) | Planned | – |
 | 16 | [Import and migration](../0016-import.md) | In progress | 0.1.0 |
