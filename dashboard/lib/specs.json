@@ -269,7 +269,7 @@
     "versions": ["0.1.0", "unreleased"],
     "summary": "The Timelake reader (CLI, Rust, Python, and a WebAssembly reader for JavaScript) runs SQL on DataFusion over Timelake tables, and uses what a generic engine doesn't know: dedup on read, the last-value index, rollup routing, series-aware scans, time-series functions, and I/O tuned for object storage. Plain DuckDB still reads the same tables ([spec 1](0001-iceberg-tables.md)).",
     "related": [1, 6, 12, 22, 27, 33],
-    "issues": [17, 32, 36, 56, 62, 287, 291],
+    "issues": [17, 32, 36, 56, 62, 285, 286, 287, 291],
     "milestones": ["v0"]
   },
   {
@@ -282,7 +282,7 @@
     "versions": ["0.5.0", "0.7.0", "unreleased"],
     "summary": "A caching layer under every read: immutable objects (data files, manifests, index files) in 1 MiB blocks, in memory and optionally on local disk shared by processes, with a read's missing blocks fetched together in GETs of at most 1 MiB. Repeat queries on S3 run at local speed.",
     "related": [7, 21, 23],
-    "issues": [42, 71, 84, 85, 88, 278],
+    "issues": [42, 71, 85, 88, 278],
     "milestones": ["fast-first-queries"]
   },
   {
@@ -568,7 +568,7 @@
     "versions": [],
     "summary": "One reproducible suite run against Timelake and every alternative with each system's own tooling: TSBS IoT and DevOps plus lake-specific workloads (streaming ingest, late data, maintenance, cost), local and on object storage, every run kept with its commit, and a weekly regression run.",
     "related": [45, 46],
-    "issues": [64, 81, 90, 94, 132, 137, 138, 139, 140, 147, 148, 149, 150, 151, 152, 153],
+    "issues": [64, 81, 90, 94, 132, 137, 138, 139, 140, 147, 148, 149, 150, 151, 152, 153, 300],
     "milestones": ["v0", "benchmarks"]
   },
   {

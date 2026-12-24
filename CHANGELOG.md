@@ -10,6 +10,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Added
 
+- Benchmarks: `timebench writers` measures many writers on one table, closed loop or paced, with batches sent twice, and
+  compares every row with what was sent. One case lets a writer wait while another commits 150 times.
 - Storage option `timelake_metadata_cache_bytes` (default 256 MiB; `0` keeps nothing): one memory budget for manifest
   lists, manifests, last-value indexes, and Parquet footers, the least recently used dropped first. They were bounded by
   count, so their memory depended on the tables. A footer is kept once: queries kept it in two forms, one of them per
@@ -126,6 +128,13 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - A process that had a table open and was idle while others committed and expired kept reading its old version. It now
   finds the newest one, as it does a table that was dropped and created again.
 - `create_table` could succeed over an existing table that had lost its version hint, and its version 1 to expiry.
+- Queries lost rows with NaN in a float column when a file, a row group, or a page was skipped by its bounds, which leave
+  NaN out: `WHERE value > 7`, `value <> 5`, `value = 'NaN'`, and sorts with a limit could miss them, depending on how the
+  data was spread over files. A file that has NaN in a column, or whose manifest doesn't count them, is no longer skipped
+  by that column. With a float series key, two copies of a row whose key is NaN are now recognised when their files' key
+  ranges don't overlap (#284).
+- Timelake's writers counted no NaN in tables with a struct, list, or map column, among them the rollups that keep
+  aggregate states. They now do. In files written before, no float column skips anything until they are compacted (#284).
 - A query failed on a data file of another engine that has Parquet offset indexes for only some columns, once its footer
   came from the head or from the lake's cache. The indexes the reader drops are left out of the copy.
 - A lake at an Azure URL that names the container before the account

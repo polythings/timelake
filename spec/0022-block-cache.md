@@ -6,7 +6,7 @@ status: done
 updated: 2026-12-23
 versions: [0.5.0, 0.7.0, unreleased]
 related: [7, 21, 23]
-issues: [42, 71, 84, 85, 88, 278]
+issues: [42, 71, 85, 88, 278]
 ---
 
 # 22. Block cache

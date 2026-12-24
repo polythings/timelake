@@ -29,7 +29,7 @@ from typing import IO, TYPE_CHECKING, Any, cast
 from timebench.s3_memory import BUCKET, Bucket, Fate, Gate, Request, Server
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Sequence
+    from collections.abc import Callable, Iterable, Iterator, Sequence
 
     from timebench.s3_memory import Rule
 
@@ -64,6 +64,7 @@ SCENARIOS = {
     "dropper": "the process that drops the table is held at each request, while a writer appends",
     "stale": "two writers hold the old table, the new one is at the same version; one is held after its commit",
     "cold": "a new process opens the new table beside a version that a writer of the old one left",
+    "below": "versions of a dropped table lie below the new one's, with its hint and head, as 0.7.0 leaves them",
     "gap": "the metadata file before the newest version is missing",
     "again": "a batch is sent again after many commits by others, when the table has forgotten its id",
     "removers": "two processes remove the same leftover; the DELETE of one arrives when the other has used its number",
@@ -284,6 +285,11 @@ def held_from(number: int) -> Rule:
 def only(number: int, fate: Fate) -> Rule:
     """Does something to one request."""
     return lambda r: fate if r.number == number else Fate.SERVE
+
+
+def versions(keys: Iterable[str]) -> list[int]:
+    """The table versions whose metadata files are among these keys."""
+    return [v for key in keys if (v := Request(0, "", key).version)]
 
 
 class Orders:
@@ -675,6 +681,61 @@ class Orders:
                 self.holder.call("open", TABLE)
                 self.go_on(result, want, past=PAST)
                 yield result
+
+    def below(self) -> Iterator[Result]:
+        """Versions of a dropped table lie below the new one's.
+
+        A writer with 0.7.0 leaves them: it doesn't look whether its table is still there, and the numbers after its
+        version are free when the new table has deleted the metadata files that had them.
+        """
+        new = self.replacement(self.life.many)
+        oldest = min(versions(new.objects))
+        for top in (oldest - 1, oldest - 6):
+            left = self.old_versions(top - 1, top)
+            newest = max(versions(left))
+            self.require(newest < oldest, f"the old v{newest} isn't below the new table's oldest, v{oldest}")
+            for first in ("append", "read"):
+                yield self.beside(new, left, Result("below", f"{first}, up to v{newest} below v{oldest}"), first)
+
+    def beside(self, new: State, left: dict[str, bytes], result: Result, first: str) -> Result:
+        """A new process opens a table beside versions of a dropped one, whose are the hint and the head, too."""
+        want = dict(new.rows)
+        old = {key.removeprefix(FILES) for key in left}
+        kept = {key.removeprefix(FILES) for key in new.objects if key.startswith(FILES)} - old
+        deleted: list[set[str]] = []
+        for others in ({}, left):  # without them, to see what this append deletes anyway
+            process = self.writer()
+            self.bucket.restore(new.objects | others)
+            result.wrong.clear()
+            opened = result.expect(process.call("open", TABLE), STUCK, "open")
+            if opened and first == "read":
+                result.compare(process.call("read", TABLE, new=False), want, "its first read")
+            appended = opened and result.expect(process.call("append", "first", 0), STUCK, "append")
+            self.require(others or appended, "it can't append without the old versions either")
+            self.gate.settle()
+            deleted.append(kept - self.files())
+        want["first"] = int(appended)
+        if wrongly := deleted[1] - deleted[0]:
+            result.add(DELETED, f"deleted: {sorted(wrongly)[:4]}")
+        result.compare(self.rows(), want, "after it")
+        if result.expect(self.holder.call("open", TABLE), BLOCKED, "holder"):
+            if result.expect(self.holder.call("many", "old", 5000, self.life.many), BLOCKED, "holder"):
+                want["old"] = self.life.many  # enough for the new table to delete old versions
+            result.compare(self.rows(), want, "after many commits of others")
+        self.go_on(result, want)
+        return result
+
+    def old_versions(self, first: int, top: int) -> dict[str, bytes]:
+        """What commits of a dropped table wrote from version ``first`` or before on: the drop deleted the rest.
+
+        Up to version ``top``, or the last one before it: some commits are maintenance, and make versions too.
+        """
+        states = [self.save("old", None, first * 3 // 4)]
+        while states[-1].version < top:
+            states.append(self.save("old", "old", 1))
+        after = states[-1] if states[-1].version == top else states[-2]
+        before = next(s for s in reversed(states) if s.version < min(first, after.version))
+        return {key: data for key, data in after.objects.items() if before.objects.get(key) != data}
 
     def gap(self) -> Iterator[Result]:
         """Of the newest six versions the last but one is missing, and those before them."""
