@@ -287,9 +287,10 @@ impl CompactionPlan {
 /// rewritten whole, and a larger one has its runs of small files merged. A file whose columns don't
 /// match the table's splits its partition: the files before and after it are looked at on their own.
 ///
-/// Partitions past the retention at `now_micros` are left as they are. They are about to be dropped,
-/// or stay for a rollup that lacks rows of them: the files show which, as long as those rows aren't
-/// merged with older ones.
+/// Files past the retention at `now_micros` are left as they are. They are about to be dropped, or
+/// stay for a rollup that lacks rows of them: the files show which, as long as those rows aren't
+/// merged with older ones. A partition can have such files beside others with later rows: as with
+/// files that don't match, nothing is merged across them.
 pub fn compaction_plan(
     contract: &Contract,
     sort_order_id: Option<i32>,
@@ -301,7 +302,7 @@ pub fn compaction_plan(
     let expired = retention_plan(contract, now_micros, None, files);
     let expired: HashSet<usize> = expired.unwrap_or_default().files.into_iter().collect();
     let mut by_partition: BTreeMap<Option<i32>, Vec<usize>> = BTreeMap::new();
-    for (i, f) in files.iter().enumerate().filter(|(i, _)| !expired.contains(i)) {
+    for (i, f) in files.iter().enumerate() {
         if opts.partitions.as_ref().is_none_or(|ps| ps.contains(&f.partition)) || cold.contains(&f.partition) {
             by_partition.entry(f.partition).or_default().push(i);
         }
@@ -312,7 +313,8 @@ pub fn compaction_plan(
         let before = groups.len();
         let tiered = opts.tiered && !cold.contains(&partition);
         let min_files = if cold.contains(&partition) { 2 } else { opts.min_small_files.max(2) };
-        for run in in_order.split(|&i| !files[i].matches) {
+        // Of a key in a file that stays, one before it has an older row, and one after it a newer one.
+        for run in in_order.split(|i| !files[*i].matches || expired.contains(i)) {
             let picked = if tiered {
                 size_tiers(contract, files, run, min_files)
             } else {
@@ -698,6 +700,22 @@ mod tests {
         let mut unsorted = files;
         unsorted[4].sort_order_id = None;
         assert_eq!(groups(&compaction_plan(&c, Some(1), &unsorted, &opts, 0)), [vec![0, 1, 2, 3, 4, 5]]);
+    }
+
+    /// A partition can have files past the retention beside others with later rows. While they wait for a rollup, the
+    /// others aren't merged across them.
+    #[test]
+    fn nothing_is_merged_across_a_file_past_the_retention() {
+        let c = contract(&[(property::RETENTION, "30d")]);
+        let now = 100 * DAY + DAY / 2;
+        let mut files = [1, 2, 3, 4, 5].map(|sequence_number| file("f", 60, MB, sequence_number));
+        for later in [0, 1, 3, 4] {
+            files[later].newest_time = Some(80 * DAY);
+        }
+        let tiered = MaintainOptions { tiered: true, ..MaintainOptions::default() };
+        for opts in [MaintainOptions::default(), tiered] {
+            assert_eq!(groups(&compaction_plan(&c, Some(1), &files, &opts, now)), [vec![0, 1], vec![3, 4]]);
+        }
     }
 
     /// A key the file holds may have been written before or after it.

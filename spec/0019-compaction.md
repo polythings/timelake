@@ -36,8 +36,9 @@ one file.
 - **Cold partitions (0.5.0, setting `compact-cold-after`):** once newer data is that far (default 1 hour) past a
   partition's end, inline maintenance rewrites it into one sorted, duplicate-free file when it has more than one file.
   Dedup on read then only touches the current partitions.
-- **Not past the retention (unreleased):** partitions that retention is about to drop, or keeps for a rollup, are left as
-  they are ([spec 27](0027-rollups.md)).
+- **Not past the retention (unreleased):** files that retention is about to drop, or keeps for a rollup, are left as they
+  are ([spec 27](0027-rollups.md)). That is a whole partition, unless other files in it have later rows (#347): those
+  are merged with each other, but not across a file that is past the retention.
 - **Columns by field id (unreleased, #291):** another program may have renamed, swapped, dropped, or added columns since
   a file was written. Compaction gives the file's footer the names of today by field id (`timelake_format::columns`),
   reads the columns the table has, and leaves out dropped ones. It rewrites a file only if every value ends up in its
