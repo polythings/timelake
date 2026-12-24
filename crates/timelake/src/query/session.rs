@@ -14,6 +14,7 @@ use datafusion::sql::sqlparser::dialect::dialect_from_str;
 use super::CATALOG;
 use super::catalog::{INFORMATION_SCHEMA, LakeCatalog};
 use super::provider::TimelakeProvider;
+use super::query_stats::{PlanCounters, QueryResult, ScanStats, Shared};
 use super::rewrite::LatestRewrite;
 use super::rollup::{definition_of, refresh_session, rollup_frame};
 use super::route::{RollupRewrite, RouteMap, prepare};
@@ -103,6 +104,12 @@ impl Session {
         self.execute(statement).await
     }
 
+    /// Runs one SQL statement and counts what it read (see [`Self::execute_with_stats`]).
+    pub async fn sql_with_stats(&self, sql: &str) -> Result<QueryResult> {
+        let statement = only(self.parse(sql)?).ok_or_else(|| Error::invalid("expected one SQL statement"))?;
+        self.execute_with_stats(statement).await
+    }
+
     /// Splits SQL text into statements (so a `;` inside a string literal or comment doesn't
     /// split), for running a script one statement at a time with [`Self::execute`].
     pub fn parse(&self, sql: &str) -> Result<Vec<Statement>> {
@@ -119,6 +126,29 @@ impl Session {
             Statement::Sql(s) => self.execute_sql(*s).await,
             Statement::Rollup(r) => self.execute_rollup(r).await,
         }
+    }
+
+    /// Runs one parsed statement and counts what it read: files and row groups, cache hits, and requests. Statements
+    /// about rollups count no scan, though `CREATE` and `REFRESH` read the table: only the requests and cache lookups.
+    ///
+    /// ```no_run
+    /// # async fn demo(session: timelake::Session) -> timelake::Result<()> {
+    /// for statement in session.parse("SELECT count(*) FROM iot.readings")? {
+    ///     let result = session.execute_with_stats(statement).await?;
+    ///     println!("{} files pruned", result.stats.scan.files_pruned);
+    /// }
+    /// # Ok(()) }
+    /// ```
+    pub async fn execute_with_stats(&self, statement: Statement) -> Result<QueryResult> {
+        let before = Shared::now(&self.lake);
+        let (mut state, plan) = self.execute(statement).await?.into_parts();
+        let schema = Arc::new(plan.schema().as_arrow().clone());
+        let planned = Arc::new(PlanCounters::default());
+        state.config_mut().set_extension(planned.clone());
+        let plan = state.create_physical_plan(&plan).await?;
+        let batches = datafusion::physical_plan::collect(plan.clone(), state.task_ctx()).await?;
+        let stats = before.until_now(&self.lake, ScanStats::of(&planned, &plan));
+        Ok(QueryResult { schema, batches, stats })
     }
 
     async fn execute_sql(&self, statement: datafusion::sql::parser::Statement) -> Result<DataFrame> {

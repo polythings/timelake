@@ -28,6 +28,8 @@ Opens a warehouse. `location` is a local path or an `s3://`, `gs://`, `az://`, o
 | `sql(query, namespace="default")` | `pyarrow.Table`. Unqualified names resolve in `namespace`. Also runs `CREATE`, `DROP`, and `REFRESH MATERIALIZED ROLLUP` ([Rollups](/docs/rollups)), which return one row with the rollup and the rows it took. |
 | `latest(table)` | `pyarrow.Table` with the newest row per series, from the last-value index (or a scan when the table has none). `table` is a full name such as `"iot.readings"`. |
 | `drop_table(name)` | Deletes the table and its files. Does nothing if the table doesn't exist. |
+| `sql_with_stats(query, namespace="default")` | `(pyarrow.Table, dict)`: the result of `sql`, and [what the query read](/docs/querying#what-a-query-read). |
+| `request_stats()` | dict: requests sent to the object store since the lake was opened, by kind (`get`, `head`, `list`, `put`, `delete`, retries included), `throttled`, `bytes_read`, `bytes_written`. All zero for local files. |
 | `cache_stats()` | dict: `memory_hits`, `disk_hits`, `misses` (blocks), `bytes_fetched`, counted since the lake was opened; `None` with the [block cache](/docs/storage#block-cache) off. |
 
 ## Table

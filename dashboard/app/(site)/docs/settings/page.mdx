@@ -51,8 +51,10 @@ Durations are a number and a unit: `s`, `m` (minutes), `h`, `d`, `w` or `y`, or 
 If the table’s metadata doesn’t say which column is meant, appends and compaction stop, because Timelake could take different readings for duplicates. The error names the setting and says what to do. These are the changes to the three settings that a table takes after it was created:
 
 ```shell
-timelake alter iot.readings --set series-key=device     # the name that the same column has now
-timelake alter iot.readings --unset ingest-time-column  # only if another program dropped that column
+# The name that the same column has now
+timelake alter iot.readings --set series-key=device
+# Only if another program dropped that column
+timelake alter iot.readings --unset ingest-time-column
 ```
 
 - **The insertion-time column was dropped.** Unset the setting, or set it to another timestamp column. Without it, the later commit wins among rows with the same series and time.
