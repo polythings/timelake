@@ -1,12 +1,14 @@
 """An S3 server in memory that lets a test decide what happens to each request of a process.
 
 To hold a request back, to refuse it, or to lose its answer tries an order of events that chance would rarely bring. The
-server answers what Timelake asks for: reads with ranges and conditions, conditional writes, listings, and deletes.
+server answers what Timelake asks for: reads with ranges and conditions, conditional writes, listings, and deletes. It
+also takes uploads in parts, which is how PyArrow writes.
 """
 
 from __future__ import annotations
 
 import hashlib
+import io
 import re
 import threading
 import time
@@ -20,6 +22,7 @@ from xml.sax.saxutils import escape, unescape
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
+    from io import BufferedIOBase
 
 BUCKET = "bucket"
 MODIFIED = "Thu, 01 Jan 2026 00:00:00 GMT"
@@ -131,6 +134,8 @@ class Bucket:
 
     def __init__(self) -> None:
         self.objects: dict[str, bytes] = {}
+        self.uploads: list[dict[int, bytes]] = []
+        """The parts of each upload."""
         self.lock = threading.Lock()
 
     def restore(self, objects: Mapping[str, bytes]) -> None:
@@ -143,6 +148,8 @@ class Bucket:
         with self.lock:
             if request.listing:
                 return self.list(query)
+            if "uploads" in query or "uploadId" in query:
+                return self.upload(request, query)
             if request.method == "POST":
                 for key in request.deleted:
                     self.objects.pop(key, None)
@@ -164,6 +171,21 @@ class Bucket:
             return error(404 if old is None else 412, "NoSuchKey" if old is None else "PreconditionFailed")
         self.objects[request.key] = request.body
         return Answer(200, headers={"etag": etag(request.body)})
+
+    def upload(self, request: Request, query: Mapping[str, str]) -> Answer:
+        """Starts an upload in parts, takes a part, or makes the parts an object. One that is given up stays."""
+        if "uploads" in query:
+            self.uploads.append({})
+            return Answer(
+                200, f"<R><Key>{escape(request.key)}</Key><UploadId>{len(self.uploads)}</UploadId></R>".encode()
+            )
+        parts = self.uploads[int(query["uploadId"]) - 1]
+        if request.method == "PUT":
+            parts[int(query["partNumber"])] = request.body
+            return Answer(200, headers={"etag": etag(request.body)})
+        if request.method == "POST":
+            self.objects[request.key] = b"".join(data for _, data in sorted(parts.items()))
+        return Answer(200, b"<CompleteMultipartUploadResult><ETag/></CompleteMultipartUploadResult>")
 
     def get(self, key: str, headers: Mapping[str, str]) -> Answer:
         """An object, or a range of it."""
@@ -301,6 +323,17 @@ def carry_out(fate: Fate, serve: Callable[[], Answer]) -> Answer:
     return error(503, "SlowDown") if fate is Fate.STORED else answer
 
 
+def unchunked(stream: BufferedIOBase) -> bytes:
+    """A body that comes in chunks, each after its size, with checksums at the end. S3 has this too, inside HTTP's."""
+    data = b""
+    while size := int(stream.readline().split(b";")[0], 16):
+        data += stream.read(size)
+        stream.readline()
+    while stream.readline().strip():
+        pass
+    return data
+
+
 class Server:
     """Serves a bucket on a port of its own, through a gate if it has one."""
 
@@ -316,8 +349,20 @@ class Server:
             def log_message(self, format: str, *args: object) -> None:
                 """Prints nothing."""
 
+            @override
+            def handle_expect_100(self) -> bool:
+                """Asks for the body at once."""
+                self.wfile.write(b"HTTP/1.1 100 Continue\r\n\r\n")
+                self.wfile.flush()
+                return True
+
+            def body(self) -> bytes:
+                chunked = self.headers.get("transfer-encoding") == "chunked"
+                body = unchunked(self.rfile) if chunked else self.rfile.read(int(self.headers["content-length"] or 0))
+                return unchunked(io.BytesIO(body)) if self.headers.get("content-encoding") == "aws-chunked" else body
+
             def handle_request(self) -> None:
-                body = self.rfile.read(int(self.headers.get("content-length") or 0))
+                body = self.body()
                 parts = urlsplit(self.path)
                 key = unquote(parts.path).removeprefix(f"/{BUCKET}").removeprefix("/")
                 query = {k: v[0] for k, v in parse_qs(parts.query, keep_blank_values=True).items()}
