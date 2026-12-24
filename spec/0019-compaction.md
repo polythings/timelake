@@ -43,7 +43,12 @@ one file.
   - with a struct whose fields differ from the table's (#288), or a type that has no conversion that keeps every value.
 
   Nothing is merged across a file that stays, so the commit order of copies holds: the files before and after it are
-  merged on their own. In a table whose columns never changed, no footer is read for this while planning.
+  merged on their own. In a table whose columns never changed, no footer is read for this while planning. If a group
+  there turns out to hold such a file, the other groups are merged, and the rest is planned again with the footers.
+- **Sort order after a rename (unreleased, #291):** Timelake 0.7.0 and older sort by the names. After a swap, their files
+  are sorted by the wrong column and still name the table's sort order. So while a key column has a name it didn't always
+  have, or if the metadata no longer has every schema and can't tell, compaction reads each input whole and sorts it,
+  as for a file of another engine.
 
 ### Streaming compaction (decided 2026-10-17, built in the engine 2026-10-17)
 

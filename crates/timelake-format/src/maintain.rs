@@ -98,21 +98,44 @@ async fn compact<H: Host>(
     opts: &MaintainOptions,
     report: &mut MaintainReport,
 ) -> WriteResult<TableState> {
-    let (plan, unmatched) = plan_compaction(host, &mut table, opts).await?;
-    (report.more_to_compact, report.files_unmatched) = (plan.more_to_compact, unmatched);
-    if plan.groups.is_empty() {
-        return Ok(table);
+    let (mut opts, mut partitions) = (opts.clone(), HashSet::new());
+    // Also in a table whose columns never changed, another writer may have left a file that doesn't
+    // match. The merge finds it, and the group stays; the rest of it is planned with the footers.
+    let mut read_footers = !table.columns()?.never_changed();
+    loop {
+        let (plan, unmatched) = plan_compaction(host, &mut table, &opts, read_footers).await?;
+        (report.more_to_compact, report.files_unmatched) = (plan.more_to_compact, unmatched);
+        let (merged, matched) = merge_groups(host, table, plan.groups, &mut partitions, report).await?;
+        table = merged;
+        report.partitions_compacted = partitions.len();
+        if matched || read_footers {
+            return Ok(table);
+        }
+        read_footers = true;
+        opts.max_bytes = opts.max_bytes.map(|max| max.saturating_sub(report.bytes_rewritten));
     }
-    report.partitions_compacted += plan.groups.iter().map(|g| g.partition).collect::<HashSet<_>>().len();
+}
+
+/// Merges the files of each group and commits the result, and whether that was all of them: a group
+/// with a file whose columns can't be matched with the table's stays as it is.
+async fn merge_groups<H: Host>(
+    host: &H,
+    mut table: TableState,
+    groups: Vec<MergeGroup>,
+    partitions: &mut HashSet<Option<i32>>,
+    report: &mut MaintainReport,
+) -> WriteResult<(TableState, bool)> {
     let files = table.live_files(host).await?.to_vec();
     let (mut removed, mut added, mut sequence_numbers, mut written) = (vec![], vec![], vec![], vec![]);
-    let mut outcome = Ok(());
-    for group in plan.groups {
+    let (mut outcome, mut matched) = (Ok(()), true);
+    for group in groups {
         let files: Vec<Entry> = group.files.iter().map(|&i| files[i].clone()).collect();
         // The files are a run in commit order; the new files take the run's place in that order.
         let sequence_number = files.iter().map(|f| f.sequence_number).max().unwrap_or_default();
         match rewrite(host, &table, group.partition, &files, report).await {
-            Ok(out) => {
+            Ok(None) => matched = false,
+            Ok(Some(out)) => {
+                partitions.insert(group.partition);
                 for (file, footer) in out {
                     written.push((file.path.clone(), footer));
                     sequence_numbers.push(sequence_number);
@@ -125,6 +148,9 @@ async fn compact<H: Host>(
                 break;
             }
         }
+    }
+    if outcome.is_ok() && removed.is_empty() {
+        return Ok((table, matched));
     }
     report.files_written += added.len();
     let paths: Vec<String> = written.iter().map(|(p, _)| p.clone()).collect();
@@ -139,7 +165,7 @@ async fn compact<H: Host>(
         Ok((mut table, _)) => {
             table.footers.extend(written);
             let _ = table.write_head(host).await;
-            Ok(table)
+            Ok((table, matched))
         }
         Err(e) => {
             // Unreferenced, unless the commit's outcome is unknown: a failed cleanup only wastes space.
@@ -158,12 +184,13 @@ fn time_field_id(table: &TableState) -> Option<i32> {
     field.metadata().get(crate::metadata::FIELD_ID_KEY)?.parse().ok()
 }
 
-/// Which live files to merge ([`compaction_plan`]), and the ones that stay because their columns
-/// don't match the table's; groups index [`TableState::live_files`].
+/// Which live files to merge ([`compaction_plan`]), and, if `read_footers`, the ones that stay
+/// because their columns don't match the table's; groups index [`TableState::live_files`].
 async fn plan_compaction<H: Host>(
     host: &H,
     table: &mut TableState,
     opts: &MaintainOptions,
+    read_footers: bool,
 ) -> WriteResult<(CompactionPlan, Vec<String>)> {
     table.live_files(host).await?;
     let table = &*table;
@@ -173,8 +200,7 @@ async fn plan_compaction<H: Host>(
     let mut checked = HashSet::new();
     loop {
         let plan = compaction_plan(&table.contract, Some(table.metadata.sort_order_id()), &planned, opts);
-        // Footers are read for a table whose columns have changed only.
-        let mut new = if columns.never_changed() { vec![] } else { plan.unchecked(&mut checked) };
+        let mut new = if read_footers { plan.unchecked(&mut checked) } else { vec![] };
         for part in new.chunks(FOOTERS_AT_ONCE) {
             let read = part.iter().map(|&i| async move { input_footer(host, table, &files[i]).await });
             for (&i, footer) in part.iter().zip(futures_util::future::try_join_all(read).await?) {
@@ -216,24 +242,28 @@ fn plan_file(e: &Entry, time_id: Option<i32>) -> PlanFile<'_> {
     }
 }
 
-/// Merges the rows of `files` (oldest commit first) into sorted, deduplicated new files.
+/// Merges the rows of `files` (oldest commit first) into sorted, deduplicated new files. `None`,
+/// with nothing written, if the columns of a file can't be matched with the table's.
 async fn rewrite<H: Host>(
     host: &H,
     table: &TableState,
     partition: Option<i32>,
     files: &[Entry],
     report: &mut MaintainReport,
-) -> WriteResult<Vec<(DataFile, Vec<u8>)>> {
+) -> WriteResult<Option<Vec<(DataFile, Vec<u8>)>>> {
     let c = &table.contract;
     let order = c.write_order();
     let unique = if c.dedup { c.sort_columns().len() } else { 0 };
     let sort_order_id = Some(table.metadata.sort_order_id());
     let mut inputs = Vec::with_capacity(files.len());
     let columns = table.columns()?;
+    // Timelake 0.7.0 and older sorted by the names: after a rename perhaps by another column, though
+    // the file names the table's sort order.
+    let sorted_by_key = !c.keys_renamed && columns.has_every_name();
     for e in files {
         let footer = input_footer(host, table, e).await?;
-        let (metadata, columns) = columns.for_rewrite(&footer)?.ok_or_else(|| unmatched(&e.file.path))?;
-        let sorted = order.is_empty() || e.file.sort_order_id == sort_order_id;
+        let Some((metadata, columns)) = columns.for_rewrite(&footer)? else { return Ok(None) };
+        let sorted = order.is_empty() || (e.file.sort_order_id == sort_order_id && sorted_by_key);
         inputs.push(Input::new(e.file.path.clone(), e.file.file_size, metadata, columns, sorted));
     }
     let keys: Vec<&str> = order.iter().map(String::as_str).collect();
@@ -259,7 +289,7 @@ async fn rewrite<H: Host>(
     }
     let (rows_in, rows_out, _) = merge.stats();
     report.merged(files.len(), files.iter().map(|e| e.file.file_size).sum(), rows_in, rows_out);
-    out.finish().await
+    Ok(Some(out.finish().await?))
 }
 
 /// One input of a compaction, read a window of rows at a time: with an offset index (Timelake
@@ -457,10 +487,6 @@ impl Sparse {
             .map(|(offset, bytes)| (*offset, bytes))
             .ok_or_else(|| ParquetError::General(format!("bytes {start}+{length} were not fetched")))
     }
-}
-
-fn unmatched(path: &str) -> WriteError {
-    WriteError::invalid(format!("{path}: its columns can't be matched with the table's for certain"))
 }
 
 /// Batches decoded on demand.

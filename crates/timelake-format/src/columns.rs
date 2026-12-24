@@ -35,6 +35,8 @@ pub struct TableColumns {
     names: HashMap<String, Option<i32>>,
     /// Whether every file has the table's columns under their names: it has had one schema only.
     unchanged: bool,
+    /// Whether the metadata has every schema since the table was created.
+    complete: bool,
     /// The columns that rows have a value in even if their file lacks the column.
     never_null: Vec<Option<i32>>,
 }
@@ -116,6 +118,7 @@ impl TableColumns {
             fields: FieldIndex::new(schema.fields()),
             names,
             unchanged: complete && history.schemas.len() == 1,
+            complete: history.is_complete(),
             never_null: schema.fields().iter().filter(never_null).map(|f| field_id(f)).collect(),
         }
     }
@@ -149,6 +152,12 @@ impl TableColumns {
     /// Whether the table has had the same columns since it was created, so that every file has them.
     pub fn never_changed(&self) -> bool {
         self.unchanged
+    }
+
+    /// Whether the metadata shows every name that a column has had. If not, a file's sort order may
+    /// be that of another column, which had the name when an older version of Timelake wrote it.
+    pub fn has_every_name(&self) -> bool {
+        self.complete
     }
 
     /// How to read the file with `footer` to write its rows again with the table's columns: under

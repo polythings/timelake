@@ -310,10 +310,16 @@ async fn a_later_sort_order_does_not_change_the_key() {
                     without_key_ids(m);
                 }
             });
-            let (_, table) = reopened(&dir).await;
+            let (lake, table) = reopened(&dir).await;
             assert_eq!(table.contract().sort_columns(), ["slot", "time"], "{what}");
-            let (_, appended) = table.append(&[readings(names, 2)], no_maintenance()).await.unwrap();
+            let (table, appended) = table.append(&[readings(names, 2)], no_maintenance()).await.unwrap();
             assert_eq!(appended.rows, 2, "{what}");
+
+            // By name, the two devices of an older file would be one: they are in the same slot.
+            let (_, report) = table.maintain(MaintainOptions::default()).await.unwrap();
+            assert_eq!((report.files_rewritten, report.duplicates_removed), (3, 0), "{what}");
+            let devices = "SELECT count(DISTINCT slot) * 100 + count(*) FROM iot.r";
+            assert_eq!(scalar_i64(&Session::new(lake), devices).await, 206, "{what}");
         }
     }
 }

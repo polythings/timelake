@@ -19,7 +19,8 @@ use arrow::array::{
 use arrow::datatypes::{DataType, Field, Float64Type, Int64Type, Schema};
 use bytes::Bytes;
 use common::{
-    Change, DAY, T0, batch, change_fields, files_under, no_maintenance, opts, rows, scalar_i64, schema, temp_lake,
+    Change, DAY, T0, batch, change_fields, change_metadata, files_under, no_maintenance, opts, rows, scalar_i64,
+    schema, temp_lake,
 };
 use futures::FutureExt;
 use futures::future::BoxFuture;
@@ -2370,6 +2371,12 @@ async fn numbers_table(lake: &Lake) -> Table {
 /// The rows in the data files of `iot.r`: the values of the columns with `ids`, found the way
 /// another engine finds them. Every column has the name that `table` has for it.
 async fn stored(table: &Table, ids: &[i32]) -> Vec<Vec<Option<i64>>> {
+    let mut stored = stored_in_order(table, ids).await;
+    stored.sort();
+    stored
+}
+
+async fn stored_in_order(table: &Table, ids: &[i32]) -> Vec<Vec<Option<i64>>> {
     let id = |f: &Field| f.metadata()["PARQUET:field_id"].parse::<i32>().unwrap();
     let mut stored = vec![];
     for file in table.files().await.unwrap().iter() {
@@ -2393,7 +2400,6 @@ async fn stored(table: &Table, ids: &[i32]) -> Vec<Vec<Option<i64>>> {
             }));
         }
     }
-    stored.sort();
     stored
 }
 
@@ -2464,9 +2470,15 @@ async fn compaction_keeps_values_in_their_columns() {
     }
 }
 
-/// Adds the rows of the oldest data file of `iot.r` again, in a file without field ids, as another
-/// writer may leave them.
-async fn add_file_without_ids(dir: &tempfile::TempDir) -> String {
+/// `rows` in a file without field ids, as another writer may leave them.
+fn without_ids(rows: &RecordBatch) -> RecordBatch {
+    let plain = rows.schema_ref().fields().iter().map(|f| f.as_ref().clone().with_metadata([].into()));
+    let schema = Arc::new(Schema::new(plain.collect::<Vec<_>>()));
+    RecordBatch::try_new(schema, rows.columns().to_vec()).unwrap()
+}
+
+/// Adds the rows of the oldest data file of `iot.r` again, in a file with `change` applied to them.
+async fn add_file(dir: &tempfile::TempDir, change: fn(&RecordBatch) -> RecordBatch) -> String {
     use timelake_format::commit::{Change, commit};
 
     let lake = reopen(dir);
@@ -2477,14 +2489,11 @@ async fn add_file_without_ids(dir: &tempfile::TempDir) -> String {
     let mut file = files.iter().min_by_key(|e| e.sequence_number).unwrap().file.as_ref().clone();
     let bytes = lake.storage().read(&file.path).await.unwrap();
     let rows = ParquetRecordBatchReaderBuilder::try_new(bytes).unwrap().build().unwrap().next().unwrap().unwrap();
-    let schema = rows.schema();
-    let plain = schema.fields().iter().map(|f| f.as_ref().clone().with_metadata([].into()));
-    let schema = Arc::new(Schema::new(plain.collect::<Vec<_>>()));
-    let rows = RecordBatch::try_new(schema, rows.columns().to_vec()).unwrap();
+    let rows = change(&rows);
     let mut writer = ArrowWriter::try_new(vec![], rows.schema(), None).unwrap();
     writer.write(&rows).unwrap();
     let bytes = writer.into_inner().unwrap();
-    (file.path, file.file_size) = (format!("{location}/data/without-ids.parquet"), bytes.len() as u64);
+    (file.path, file.file_size) = (format!("{location}/data/added.parquet"), bytes.len() as u64);
     lake.storage().write(&file.path, bytes.into()).await.unwrap();
     let path = file.path.clone();
     let change = Change::Append { files: vec![file], latest: None };
@@ -2499,7 +2508,7 @@ async fn compaction_leaves_a_file_that_it_cannot_match() {
     for engine in [true, false] {
         let (dir, lake) = temp_lake();
         let table = numbers_table(&lake).await;
-        let odd = add_file_without_ids(&dir).await;
+        let odd = add_file(&dir, without_ids).await;
         let mut table = table.refresh().await.unwrap();
         for minute in 3..5 {
             let rows = two_devices(["time", "device", "a", "b"], minute..minute + 1, 1);
@@ -2542,10 +2551,85 @@ async fn compaction_merges_a_file_without_field_ids() {
     for engine in [true, false] {
         let (dir, lake) = temp_lake();
         numbers_table(&lake).await;
-        add_file_without_ids(&dir).await;
+        add_file(&dir, without_ids).await;
         let (table, report) = compacted(&dir, engine, &MaintainOptions::default()).await;
         assert_eq!((report.files_rewritten, report.files_unmatched.len()), (3, 0), "{engine}");
         assert_eq!(stored(&table, &[2, 3]).await.len(), 6, "{engine}");
+    }
+}
+
+/// Also there, another writer can leave a file with a column that the table doesn't have, and without
+/// field ids to say so. It stays, everything else is merged, and a run that may read little gets on.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_file_that_does_not_match_does_not_stop_the_others() {
+    let with_another_column = |rows: &RecordBatch| {
+        let rows = without_ids(rows);
+        let named = rows.schema_ref().fields().iter().map(|f| f.name().clone()).zip(rows.columns().iter().cloned());
+        let note: ArrayRef = Arc::new(Int32Array::from(vec![1; rows.num_rows()]));
+        RecordBatch::try_from_iter(named.chain([("note".to_string(), note)])).unwrap()
+    };
+    for (engine, max_bytes) in [(true, None), (false, None), (true, Some(1)), (false, Some(1))] {
+        let what = format!("engine: {engine}, at most {max_bytes:?} bytes");
+        let (dir, lake) = temp_lake();
+        let table = numbers_table(&lake).await;
+        let odd = add_file(&dir, with_another_column).await;
+        let mut table = table.refresh().await.unwrap();
+        // Two more files in this partition, and two in the next.
+        for minute in [3, 4, 1441, 1442] {
+            let rows = two_devices(["time", "device", "a", "b"], minute..minute + 1, 1);
+            table = table.append(&[rows], no_maintenance()).await.unwrap().0;
+        }
+        timelake::flush().await;
+        let before = lake.storage().read(&odd).await.unwrap();
+
+        let opts = MaintainOptions { expire: false, max_bytes, ..MaintainOptions::default() };
+        let (mut table, mut report) = compacted(&dir, engine, &opts).await;
+        if max_bytes.is_none() {
+            assert_eq!((report.partitions_compacted, report.files_rewritten), (2, 6), "{what}");
+            assert_eq!((report.files_written, report.duplicates_removed), (3, 2), "{what}");
+        }
+        for _ in 0..3 {
+            if !report.more_to_compact {
+                break;
+            }
+            (table, report) = compacted(&dir, engine, &opts).await;
+        }
+        let live = table.files().await.unwrap();
+        assert_eq!((live.len(), report.more_to_compact), (4, false), "{what}: {report:?}");
+        assert!(live.iter().any(|f| f.data_file.file_path() == odd), "{what}");
+        assert_eq!(report.files_unmatched, [odd.as_str()], "{what}");
+        assert_eq!(lake.storage().read(&odd).await.unwrap(), before, "{what}");
+    }
+}
+
+/// After a swap, Timelake 0.7.0 sorted by the column that has the key's name now, and still said
+/// that the file is in the table's sort order. A merge that believes it leaves duplicates.
+#[tokio::test(flavor = "multi_thread")]
+async fn compaction_sorts_a_file_that_only_claims_to_be_sorted() {
+    let sorted_by_a = |rows: &RecordBatch| {
+        let order = arrow::compute::sort_to_indices(rows.column_by_name("a").unwrap(), None, None).unwrap();
+        arrow::compute::take_record_batch(rows, &order).unwrap()
+    };
+    // Without the first schema, and with the setting at today's name, nothing shows the swap.
+    for (engine, traceless) in [(true, false), (true, true), (false, false), (false, true)] {
+        let what = format!("engine: {engine}, traceless: {traceless}");
+        let (dir, lake) = temp_lake();
+        let table = numbers_table(&lake).await;
+        change_fields(&dir, &table, |f| (f[1]["name"], f[2]["name"]) = ("a".into(), "device".into()));
+        if traceless {
+            change_metadata(&dir, &table.refresh().await.unwrap(), |m| {
+                m["schemas"].as_array_mut().unwrap().retain(|s| s["schema-id"] != 0);
+                m["properties"]["timelake.series-key"] = "a".into();
+            });
+        }
+        add_file(&dir, sorted_by_a).await;
+        let (table, report) = compacted(&dir, engine, &MaintainOptions::default()).await;
+        // Three minutes of two devices: one was written twice, and two of them again by the file.
+        assert_eq!((report.files_rewritten, report.files_written), (3, 1), "{what}");
+        assert_eq!(report.duplicates_removed, 6, "{what}");
+        let minutes = [0, 1, 2].map(|m| T0 + m * 60_000_000);
+        let key = [1, 2].into_iter().flat_map(|device| minutes.map(|time| vec![Some(device), Some(time)]));
+        assert_eq!(stored_in_order(&table, &[2, 1]).await, key.collect::<Vec<_>>(), "{what}");
     }
 }
 

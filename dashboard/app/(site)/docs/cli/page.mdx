@@ -106,7 +106,7 @@ Each table gets a line saying what each step did: partitions and files compacted
 
 ### Files that compaction leaves alone
 
-If another program changed the table’s columns, compaction finds them in older files by their Iceberg field ids. If it can’t tell for certain which column of the table a value belongs to, the file stays as it is. The line then says "left 2 files whose columns can’t be matched with the table’s", and the files are listed below it, up to 20 of them. Python’s `maintain()` returns their paths in `files_unmatched`, the TypeScript writer in `filesUnmatched`.
+If another program changed the table’s columns, compaction finds them in older files by their Iceberg field ids. If it can’t tell for certain which column of the table a value belongs to, the file stays as it is. The line then says "left 2 files whose columns can’t be matched with the table’s", and the files are listed below it, up to 20 of them. Python’s `maintain()` returns their paths in `files_unmatched`, the TypeScript writer in `filesUnmatched`. If the time column, the insertion-time column, or a column of the series key has been renamed, compaction also reads each file whole and sorts it, which takes more memory: older versions of Timelake sort by the old names.
 
 No rows are lost, but such a file stays small: later runs leave it alone too, and never merge files written before it with files written after it. For a few files that is fine. To have them merged, find out why they don’t match:
 
