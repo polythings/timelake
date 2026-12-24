@@ -51,6 +51,11 @@ impl Gauge {
         self.freed.notified()
     }
 
+    /// Lets whoever waits for a release look again.
+    pub(crate) fn wake(&self) {
+        self.freed.notify_waiters();
+    }
+
     fn lock(&self) -> MutexGuard<'_, Held> {
         self.held.lock().unwrap_or_else(PoisonError::into_inner)
     }

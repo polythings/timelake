@@ -18,7 +18,7 @@ Let only one process commit to a table for now, maintenance and rollup refreshes
 acknowledged batch can be lost ([#256](https://github.com/polythings/timelake/issues/256)).
 
 - Docs: [timelake.dev/docs/ingestion](https://timelake.dev/docs/ingestion)
-- Design: [spec 36](https://timelake.dev/spec/36)
+- Design: [spec 36](https://timelake.dev/spec/0036-ingest-and-rules)
 - Source: [github.com/polythings/timelake](https://github.com/polythings/timelake)
 
 Licensed under the Apache License 2.0.

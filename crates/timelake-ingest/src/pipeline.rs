@@ -1,13 +1,15 @@
 //! [`Pipeline`]: opened from a [`Config`], fed through its inputs.
 
+use std::any::Any;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
+use futures::future::{self, BoxFuture, FutureExt};
 use timelake::arrow::array::RecordBatch;
 use timelake::{Lake, Table};
 use tokio::sync::{mpsc, oneshot};
-use tokio::task::JoinHandle;
+use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time::Instant;
 
 use crate::commit::Committer;
@@ -18,11 +20,12 @@ use crate::destination::{Destination, LakeTable};
 use crate::error::{Error, PushError, Result, WaitError};
 use crate::gauge::Gauge;
 use crate::payload::Batch;
+use crate::prepare::{Accepted, Preparer, Source};
 use crate::receipt::{InFlight, Receipt};
 use crate::stats::{Counters, Stats, add};
 use crate::target::Target;
 use crate::transform::Transform;
-use crate::worker::{Accepted, Message, Preparer, Source, Worker};
+use crate::worker::{Message, Worker};
 
 /// A running pipeline. Cheap to clone; clones feed the same one.
 ///
@@ -38,10 +41,32 @@ struct Shared {
     inputs: Vec<Arc<str>>,
     /// `None` once the pipeline is closing.
     queue: Mutex<Option<mpsc::UnboundedSender<Message>>>,
-    worker: Mutex<Option<JoinHandle<()>>>,
+    /// Stops the worker at once.
+    worker: AbortHandle,
+    ended: Ended,
+    /// Batches held when a `close` gave up and stopped the worker.
+    abandoned: OnceLock<usize>,
     gauge: Arc<Gauge>,
     in_flight: Arc<InFlight>,
     counters: Arc<Counters>,
+}
+
+/// Resolves for everyone who waits for the worker once it ended: to the message if it panicked.
+type Ended = future::Shared<BoxFuture<'static, Result<(), Arc<str>>>>;
+
+fn ended(worker: JoinHandle<()>) -> Ended {
+    let message = |panic: Box<dyn Any + Send>| -> Arc<str> {
+        let text = panic.downcast_ref::<&str>().copied().or_else(|| panic.downcast_ref::<String>().map(String::as_str));
+        text.unwrap_or("the pipeline's task panicked").into()
+    };
+    let ended = async move {
+        match worker.await {
+            Err(e) if e.is_panic() => Err(message(e.into_panic())),
+            // Ended, or stopped by `close`, which knows what was left.
+            _ => Ok(()),
+        }
+    };
+    ended.boxed().shared()
 }
 
 impl Pipeline {
@@ -78,6 +103,7 @@ impl Pipeline {
         }
         let preparer = preparer(lake, &config, table).await?;
         let dead_letters = DeadLetters::new(lake.clone(), config.dead_letter_table()?, config.name.clone());
+        dead_letters.check().await?;
         let counters = Arc::new(Counters::default());
         let (sender, queue) = mpsc::unbounded_channel();
         let inputs = preparer.sources.iter().map(|s| s.name.clone()).collect();
@@ -95,10 +121,13 @@ impl Pipeline {
             committer: Arc::new(committer),
             queue,
         };
+        let worker = tokio::spawn(worker.run());
         let shared = Shared {
             inputs,
             queue: Mutex::new(Some(sender)),
-            worker: Mutex::new(Some(tokio::spawn(worker.run()))),
+            worker: worker.abort_handle(),
+            ended: ended(worker),
+            abandoned: OnceLock::new(),
             gauge: Gauge::new(config.limits),
             in_flight: Arc::default(),
             counters,
@@ -131,32 +160,46 @@ impl Pipeline {
     }
 
     /// Refuses new batches, commits what the pipeline holds and stops it. After `limit` it stops
-    /// at once: the batches left are not acknowledged, and the error says how many.
+    /// at once: the batches left are not acknowledged, and the error says how many. Every caller
+    /// waits for the end, whoever closed the pipeline first.
     pub async fn close(&self, limit: Duration) -> Result<()> {
         // The worker ends once it has taken everything from the queue.
-        drop(self.shared.queue.lock().unwrap_or_else(PoisonError::into_inner).take());
-        let worker = self.shared.worker.lock().unwrap_or_else(PoisonError::into_inner).take();
-        let Some(mut worker) = worker else { return Ok(()) };
+        drop(self.queue().take());
+        // Whoever waits for room learns that there won't be any.
+        self.shared.gauge.wake();
         let finish = async {
-            let ended = (&mut worker).await;
+            let ended = self.shared.ended.clone().await;
             // Commits are done; this is for readers' shortcuts.
             timelake::flush().await;
             ended
         };
         match tokio::time::timeout(limit, finish).await {
-            Ok(Ok(())) => return Ok(()),
-            Ok(Err(e)) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
-            _ => {}
+            Ok(Ok(())) => {}
+            Ok(Err(panic)) => std::panic::resume_unwind(Box::new(panic.to_string())),
+            Err(_) => {
+                // Counted before stopping, which gives the memory of what is left back.
+                self.shared.abandoned.get_or_init(|| self.shared.gauge.held().batches);
+                self.shared.worker.abort();
+            }
         }
-        let batches = self.shared.gauge.held().batches;
-        worker.abort();
-        if batches == 0 { Ok(()) } else { Err(Error::Unfinished { batches, waited: limit }) }
+        match self.shared.abandoned.get() {
+            None | Some(0) => Ok(()),
+            Some(&batches) => Err(Error::Unfinished { batches, waited: limit }),
+        }
+    }
+
+    fn queue(&self) -> MutexGuard<'_, Option<mpsc::UnboundedSender<Message>>> {
+        self.shared.queue.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn accept(&self, input: usize, batch: Batch) -> Result<Receipt, PushError> {
         let Batch { payload, id } = batch;
         if let Some(receipt) = id.as_deref().and_then(|id| self.shared.in_flight.receipt(id)) {
             return Ok(receipt);
+        }
+        // Not that it is full, which asks the sender to try again.
+        if self.queue().is_none() {
+            return Err(PushError::Closed);
         }
         // Before any work on the batch: refusing has to stay cheap when there is too much of it.
         let share = self.shared.gauge.admit(payload.size()).inspect_err(|_| add(&self.shared.counters.refused, 1))?;
@@ -172,8 +215,7 @@ impl Pipeline {
     }
 
     fn send(&self, message: Message) -> Result<(), PushError> {
-        let queue = self.shared.queue.lock().unwrap_or_else(PoisonError::into_inner);
-        queue.as_ref().ok_or(PushError::Closed)?.send(message).map_err(|_| PushError::Closed)
+        self.queue().as_ref().ok_or(PushError::Closed)?.send(message).map_err(|_| PushError::Closed)
     }
 }
 
@@ -243,14 +285,15 @@ async fn preparer(lake: &Lake, config: &Config, table: &Table) -> Result<Prepare
                 "input {name:?}: required column {column:?} has a type records can't carry"
             )));
         }
-        let mut schema = decoder.schema().clone();
+        let (mut schema, mut by_record) = (decoder.schema().clone(), true);
         if let Some(transform) = &transform {
-            schema = transform.output(schema).await.map_err(|why| Error::config(format!("input {name:?}: {why}")))?;
+            let output = transform.output(schema).await;
+            (schema, by_record) = output.map_err(|why| Error::config(format!("input {name:?}: {why}")))?;
         }
         target
             .fit(&RecordBatch::new_empty(schema), 0)
             .map_err(|why| Error::config(format!("input {name:?}: its rows don't fit {}: {why}", table.name())))?;
-        sources.push(Source { name: name.into(), decoder });
+        sources.push(Source { name: name.into(), decoder, by_record });
     }
     Ok(Preparer { sources, transform, target })
 }
