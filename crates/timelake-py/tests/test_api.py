@@ -411,13 +411,13 @@ def test_rollups_from_sql(lake: timelake.Lake, table: timelake.Table) -> None:
 
 
 def test_a_rollup_that_is_behind_answers_like_the_raw_table(lake: timelake.Lake, table: timelake.Table) -> None:
-    """The reader looks for a newer rollup every 30 s, and another lake, as in another process, refreshes it."""
+    """The reader looks for a newer rollup once an hour, and another lake, as in another process, refreshes it."""
     table.set_properties({"version_check_interval": "0s"})
     table.append(readings(minutes=120, devices=2))
     hourly = "time_bucket(INTERVAL '1 hour', time) AS hour, sum(value) AS total, count(value) AS n FROM iot.readings"
     lake.sql(
         f"CREATE MATERIALIZED ROLLUP iot.hourly AS SELECT device, {hourly} GROUP BY device, hour "
-        "WITH (version_check_interval = '30s')"
+        "WITH (version_check_interval = '1h')"
     )
     root = table.location.rsplit("/iot/", 1)[0]
     reader, unrouted = timelake.Lake(root), timelake.Lake(root, settings={"rollup_routing": "false"})

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 import threading
 import urllib.error
 import urllib.request
@@ -149,8 +150,8 @@ def test_the_last_request_holds_the_hint_and_the_head() -> None:
     for order in permutations(background):
         sent = [Request(n, method, key) for n, (method, key) in enumerate((*before, *order), 1)]
         assert orders.Steps.of(sent, 1) == orders.Steps([1, 2, 3, 4, 5], 1, last=3)
-    sent.append(Request(6, "POST", "lake"))
-    assert orders.Steps.of(sent, 1).last == 6
+    sent.append(Request(6, "POST", "lake", body=b"<Key>lake/iot/r/metadata/v1.metadata.json</Key>"))
+    assert (orders.Steps.of(sent, 1).last, orders.Steps.of(sent, 1).pruned) == (6, 6)
 
 
 def test_every_group_of_the_quick_set_exists() -> None:
@@ -169,6 +170,15 @@ def test_the_groups_of_an_open_bug(monkeypatch: pytest.MonkeyPatch) -> None:
     assert orders.Options(("expiring/drop-5",), issue=2).chosen() == ["expiring/drop-5"]
     with pytest.raises(ValueError, match="no group for #1 "):
         orders.Options(issue=1).chosen()
+    for nothing in (orders.Options(("unread",), js=True), orders.Options(("fresh", "dropper"), js=True)):
+        with pytest.raises(ValueError, match=r"no orders with these options: (unread|dropper) "):
+            nothing.chosen()
+    dropping = orders.Bug(
+        "a bug that the JavaScript writer can't meet", 3, "dropper", ".*", frozenset({orders.DELETED})
+    )
+    monkeypatch.setattr(orders, "BUGS", (dropping,))
+    with pytest.raises(ValueError, match="leave no orders for #3"):
+        orders.Options(issue=3, js=True).chosen()
 
 
 def test_an_open_bug_explains_only_what_follows_from_it() -> None:
@@ -178,9 +188,14 @@ def test_an_open_bug_explains_only_what_follows_from_it() -> None:
     assert not BUG.explains(result)
 
 
-def test_no_order_of_events_loses_or_doubles_a_row() -> None:
-    results = [result for _, group in orders.run(orders.Options(quick=True)) for result in group]
-    assert {r.group for r in results} == set(orders.QUICK)
+@pytest.mark.parametrize(
+    "js", [False, pytest.param(True, marks=pytest.mark.skipif(shutil.which("bun") is None, reason="needs Bun"))]
+)
+def test_no_order_of_events_loses_or_doubles_a_row(*, js: bool) -> None:
+    options = orders.Options(quick=True, js=js)
+    results = [result for _, group in orders.run(options) for result in group]
+    assert {r.group for r in results} == set(options.possible())
     assert not [r for r in results if r.wrong], orders.table(results)
     known = {name for r in results for name in r.known}
-    assert known >= {str(bug) for bug in orders.BUGS}, "fixed? then take it out of BUGS"
+    shown = {str(bug) for bug in orders.bugs(js=js) if set(bug.shown_by()) & set(options.possible())}
+    assert known >= shown, "fixed? then take it out of BUGS"
