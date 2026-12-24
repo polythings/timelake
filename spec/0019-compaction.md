@@ -6,7 +6,7 @@ status: done
 updated: 2026-10-20
 versions: [0.1.0, 0.5.0, 0.6.0, 0.7.0, unreleased]
 related: [5, 12, 13, 20]
-issues: [12, 49, 52, 61, 66, 68, 69, 70, 77, 135]
+issues: [12, 49, 52, 61, 66, 68, 69, 70, 77, 135, 291]
 ---
 
 # 19. Compaction
@@ -100,6 +100,7 @@ them ignore them):
 - [#70](https://github.com/polythings/timelake/issues/70) Maintenance: grow the default target file size with table size
 - [#77](https://github.com/polythings/timelake/issues/77) Research: compaction, layout and encodings: tracking issue
 - [#135](https://github.com/polythings/timelake/issues/135) Compaction: copy row groups that overlap no other input without decoding
+- [#291](https://github.com/polythings/timelake/issues/291) Older data files are read by column name: a rename gives nulls, and compaction after a swap writes values into the wrong columns
 
 ## History
 

@@ -88,6 +88,11 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Fixed
 
+- After another program changed the schema of a time-series table, every append to it failed with "input 0 has a
+  different schema". Queries for the latest row of each series failed too if a column was added, dropped, or given a
+  wider type. The last-value index still had the old columns; it is now read with the columns the table has, found by
+  their Iceberg field ids. The copy of the index in the table head is read the same way: if two columns had swapped
+  their names, queries for the latest rows could return each one's value under the other's name.
 - **Data loss with a writer that fell behind** ([#256](https://github.com/polythings/timelake/issues/256)). A writer that
   held a table's version while others committed and expiry deleted the metadata of the version after it created that
   version again, reported success, and went on beside the table: rows it reported as written were not in it, and its
