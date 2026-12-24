@@ -1,0 +1,782 @@
+//! Whole pipelines on a lake in a temporary directory. A crash is a Tokio runtime that is shut
+//! down while a commit is held at a chosen step: whatever wasn't written then never is.
+
+use std::collections::HashSet;
+use std::sync::atomic::AtomicUsize;
+
+use async_trait::async_trait;
+use tempfile::TempDir;
+use timelake::arrow::array::{ArrayRef, AsArray, Float64Array, StringArray, TimestampMicrosecondArray};
+use timelake::arrow::datatypes::{Int64Type, Schema};
+use timelake::{MaintainOptions, Session, TableOptions};
+use tokio::runtime::Runtime;
+use tokio::sync::Semaphore;
+
+use super::*;
+use crate::config::DecodeConfig;
+use crate::destination::{Appended, Part};
+use crate::payload::Payload;
+use crate::receipt::Committed;
+
+const LONG: Duration = Duration::from_secs(60);
+
+/// A pipeline that commits only when asked to, unless `more` says otherwise.
+fn config(dir: &TempDir, more: &str) -> Config {
+    let yaml = format!(
+        "name: p\nwarehouse: {}\noutputs:\n  table:\n    name: iot.r\n    create:\n      \
+         schema: 'time:timestamptz, device:string, value:double'\n      time_column: time\n      \
+         series_key: [device]\n{more}",
+        dir.path().display()
+    );
+    let mut config = Config::from_yaml_with(&yaml, |_| None).unwrap();
+    if !more.contains("buffer:") {
+        config.buffer.max_age = Duration::from_secs(3600);
+    }
+    config
+}
+
+fn lake(dir: &TempDir) -> Lake {
+    Lake::open(&dir.path().display().to_string(), std::collections::HashMap::new()).unwrap()
+}
+
+/// A record of `device` at second `s`.
+fn record(device: &str, s: u32) -> String {
+    format!(r#"{{"time": "2026-01-01T00:{:02}:{:02}Z", "device": "{device}", "value": {s}}}"#, s / 60, s % 60)
+}
+
+fn ndjson(lines: &[String]) -> Batch {
+    Payload::Ndjson(lines.join("\n").into()).into()
+}
+
+/// The first column of a query's only row, over a lake opened anew.
+async fn count(dir: &TempDir, sql: &str) -> i64 {
+    let session = Session::new(lake(dir));
+    let batches = session.sql(sql).await.unwrap().collect().await.unwrap();
+    batches[0].column(0).as_primitive::<Int64Type>().value(0)
+}
+
+/// Rows in the output table's files, copies of a row included.
+async fn stored(dir: &TempDir) -> u64 {
+    let table = lake(dir).table("iot.r").await.unwrap();
+    let snapshot = table.current_snapshot().cloned();
+    snapshot.map_or(0, |s| s.summary().additional_properties["total-records"].parse().unwrap())
+}
+
+#[tokio::test]
+async fn acknowledged_batches_are_in_the_table() {
+    let dir = TempDir::new().unwrap();
+    let pipeline = Pipeline::open(config(&dir, "")).await.unwrap();
+    let lines = [record("a", 1), "{\"device\": 1}}".into(), record("b", 2)];
+    let first = pipeline.push(ndjson(&lines).with_id("one")).unwrap();
+    let second = pipeline.push(ndjson(&[record("c", 3)])).unwrap();
+    let short = Duration::from_millis(50);
+    assert_eq!(first.committed_within(short).await.unwrap_err(), WaitError::TimedOut(short));
+    pipeline.flush().await.unwrap();
+
+    let done = first.committed().await.unwrap();
+    assert_eq!((done.rows, done.rejected, done.duplicate), (2, 1, false));
+    assert_eq!(done.rejections[0].record, Some(1));
+    assert_eq!(second.committed().await.unwrap().rows, 1);
+    assert_eq!(count(&dir, "SELECT count(*) FROM iot.r").await, 3);
+    let letters = "SELECT count(*) FROM iot.r_dead_letter WHERE pipeline = 'p' AND input = 'push' AND batch_id = 'one' \
+                   AND record = 1 AND payload = '{\"device\": 1}}' AND encoding = 'text' AND reason LIKE 'not a JSON%'";
+    assert_eq!(count(&dir, letters).await, 1);
+    let stats = pipeline.stats();
+    assert_eq!((stats.batches, stats.rows, stats.rejected, stats.held_batches, stats.held_bytes), (2, 3, 1, 0, 0));
+    pipeline.close(LONG).await.unwrap();
+    assert_eq!(pipeline.push(ndjson(&[])).unwrap_err(), PushError::Closed);
+}
+
+/// Every limit of the buffer commits by itself.
+#[tokio::test]
+async fn buffers_commit_by_rows_bytes_and_age() {
+    for buffer in ["max_rows: 2, max_age: 1h", "max_bytes: 1B, max_age: 1h", "max_age: 1s"] {
+        let dir = TempDir::new().unwrap();
+        let pipeline = Pipeline::open(config(&dir, &format!("buffer: {{{buffer}}}"))).await.unwrap();
+        let receipt = pipeline.push(ndjson(&[record("a", 1), record("a", 2)])).unwrap();
+        assert_eq!(receipt.committed_within(LONG).await.unwrap().rows, 2, "{buffer}");
+    }
+}
+
+/// Batches that add few rows or none still fill the pipeline, so they have to be committed before
+/// it refuses new ones.
+#[tokio::test]
+async fn batches_without_many_rows_are_committed_before_the_pipeline_is_full() {
+    let dir = TempDir::new().unwrap();
+    let small = "buffer: {max_age: 1h}\nlimits: {max_held_batches: 4}";
+    let bad = "buffer: {max_age: 1h, max_bytes: 100B}";
+    for (more, line) in [(small, record("a", 1)), (bad, "x".repeat(60))] {
+        let pipeline = Pipeline::open(config(&dir, more)).await.unwrap();
+        let receipts = [0, 1].map(|_| pipeline.push(ndjson(std::slice::from_ref(&line))).unwrap());
+        for receipt in receipts {
+            receipt.committed_within(LONG).await.unwrap();
+        }
+    }
+}
+
+/// Closing commits what is buffered; dropping every handle does too.
+#[tokio::test]
+async fn closing_commits_what_is_held() {
+    let dir = TempDir::new().unwrap();
+    let pipeline = Pipeline::open(config(&dir, "")).await.unwrap();
+    let receipt = pipeline.push(ndjson(&[record("a", 1)])).unwrap();
+    pipeline.close(LONG).await.unwrap();
+    assert_eq!(receipt.committed().await.unwrap().rows, 1);
+    pipeline.close(LONG).await.unwrap();
+
+    let pipeline = Pipeline::open(config(&dir, "")).await.unwrap();
+    let receipt = pipeline.push(ndjson(&[record("a", 2)])).unwrap();
+    drop(pipeline);
+    assert_eq!(receipt.committed_within(LONG).await.unwrap().rows, 1);
+}
+
+/// Batches with an id are committed once each, whether they are sent again while the first is in
+/// the pipeline, after it, or to another process.
+#[tokio::test]
+async fn a_batch_sent_again_is_written_once() {
+    let dir = TempDir::new().unwrap();
+    let pipeline = Pipeline::open(config(&dir, "")).await.unwrap();
+    let batch = ndjson(&[record("a", 1)]).with_id("one");
+    let (first, again) = (pipeline.push(batch.clone()).unwrap(), pipeline.push(batch.clone()).unwrap());
+    let other = pipeline.push(ndjson(&[record("a", 2)]).with_id("two")).unwrap();
+    pipeline.flush().await.unwrap();
+    assert!(!first.committed().await.unwrap().duplicate && !again.committed().await.unwrap().duplicate);
+    assert!(!other.committed().await.unwrap().duplicate);
+    assert_eq!(pipeline.stats().batches, 2);
+
+    let restarted = Pipeline::open(config(&dir, "")).await.unwrap();
+    let later = restarted.push(batch).unwrap();
+    // A batch without an id in the same flush isn't taken for a part of the duplicate.
+    let unnamed = restarted.push(ndjson(&[record("a", 3)])).unwrap();
+    restarted.flush().await.unwrap();
+    let later = later.committed().await.unwrap();
+    assert_eq!((later.rows, later.duplicate), (0, true));
+    assert_eq!(unnamed.committed().await.unwrap().rows, 1);
+    assert_eq!((restarted.stats().duplicates, stored(&dir).await), (1, 3));
+}
+
+/// Without a commit per id a flush is one commit, and a batch sent again is written again. Queries
+/// still return each row once.
+#[tokio::test]
+async fn a_flush_can_be_one_commit_on_a_table_with_dedup() {
+    let dir = TempDir::new().unwrap();
+    let more = "buffer: {max_age: 1h, commit_per_batch_id: false}";
+    let pipeline = Pipeline::open(config(&dir, more)).await.unwrap();
+    for commits in [1, 2] {
+        let receipts = [1, 2, 3].map(|s| {
+            let batch = ndjson(&[record("a", s)]).with_id(s.to_string());
+            pipeline.push(batch).unwrap()
+        });
+        pipeline.flush().await.unwrap();
+        for receipt in receipts {
+            let done = receipt.committed().await.unwrap();
+            assert_eq!((done.rows, done.duplicate), (1, false));
+        }
+        assert_eq!(pipeline.stats().commits, commits);
+    }
+    assert_eq!((stored(&dir).await, count(&dir, "SELECT count(*) FROM iot.r").await), (6, 3));
+
+    let mut no_dedup = config(&dir, more);
+    no_dedup.outputs.table.name = "iot.other".parse().unwrap();
+    no_dedup.outputs.table.create.as_mut().unwrap().series_key = vec![];
+    let error = Pipeline::open(no_dedup).await.unwrap_err().to_string();
+    assert!(error.contains("commit_per_batch_id") && error.contains("iot.other"), "{error}");
+}
+
+/// The engine keeps the copy of a row that arrived last. So a batch sent again after its rows were
+/// corrected undoes the correction, unless its id is known.
+#[tokio::test]
+async fn a_batch_sent_again_undoes_a_correction_only_without_its_id() {
+    for (commit_per_batch_id, expected) in [(true, 2), (false, 1)] {
+        let dir = TempDir::new().unwrap();
+        let more = format!("buffer: {{max_age: 1h, commit_per_batch_id: {commit_per_batch_id}}}");
+        let pipeline = Pipeline::open(config(&dir, &more)).await.unwrap();
+        let batch = |id: &str, value: u8| {
+            let row = format!(r#"{{"time": "2026-01-01T00:00:00Z", "device": "a", "value": {value}}}"#);
+            Batch::new(Payload::Json(row.into())).with_id(id)
+        };
+        for batch in [batch("one", 1), batch("correction", 2), batch("one", 1)] {
+            pipeline.push(batch).unwrap();
+            pipeline.flush().await.unwrap();
+        }
+        assert_eq!(count(&dir, "SELECT CAST(value AS BIGINT) FROM iot.r").await, expected, "{more}");
+    }
+}
+
+/// Two processes given the same batch at the same time, each with other work in between.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_processes_write_a_redelivered_batch_once() {
+    let dir = TempDir::new().unwrap();
+    let (a, b) = (Pipeline::open(config(&dir, "")).await.unwrap(), Pipeline::open(config(&dir, "")).await.unwrap());
+    for i in 0..5 {
+        let batch = ndjson(&[record("shared", i)]).with_id(format!("shared-{i}"));
+        let (first, second) = (a.push(batch.clone()).unwrap(), b.push(batch).unwrap());
+        let own = b.push(ndjson(&[record("own", i)])).unwrap();
+        tokio::try_join!(a.flush(), b.flush()).unwrap();
+        let duplicates = [first.committed().await.unwrap().duplicate, second.committed().await.unwrap().duplicate];
+        assert_eq!(duplicates.iter().filter(|d| **d).count(), 1, "batch {i}");
+        assert_eq!(own.committed().await.unwrap().rows, 1);
+    }
+    assert_eq!(stored(&dir).await, 10);
+}
+
+/// The other process sends the batch again after the snapshot that recorded its id expired.
+#[tokio::test]
+#[ignore = "known gap: the engine looks for a batch id only in the snapshots a table still has (#48)"]
+async fn two_processes_write_a_batch_redelivered_after_expiry_once() {
+    let dir = TempDir::new().unwrap();
+    let mut config = config(&dir, "");
+    let properties = &mut config.outputs.table.create.as_mut().unwrap().properties;
+    for name in ["timelake.min-snapshots", "timelake.max-snapshots"] {
+        properties.insert(name.into(), "1".into());
+    }
+    let batch = ndjson(&[record("a", 1)]).with_id("one");
+    let first = Pipeline::open(config.clone()).await.unwrap();
+    for batch in [batch.clone(), ndjson(&[record("a", 2)])] {
+        first.push(batch).unwrap();
+        first.flush().await.unwrap();
+    }
+    lake(&dir).table("iot.r").await.unwrap().maintain(MaintainOptions::default()).await.unwrap();
+
+    let second = Pipeline::open(config).await.unwrap();
+    let again = second.push(batch).unwrap();
+    second.flush().await.unwrap();
+    assert!(again.committed().await.unwrap().duplicate);
+    assert_eq!(stored(&dir).await, 2);
+}
+
+/// This process has nothing to write while another commits often enough, with maintenance, for the
+/// version it holds to expire.
+#[tokio::test]
+async fn a_flush_after_many_commits_by_another_writer_loses_nothing() {
+    let dir = TempDir::new().unwrap();
+    let pipeline = Pipeline::open(config(&dir, "")).await.unwrap();
+    pipeline.push(ndjson(&[record("ingest", 0)])).unwrap();
+    pipeline.flush().await.unwrap();
+
+    let mut table = lake(&dir).table("iot.r").await.unwrap();
+    let decoder = Decoder::new("other", &DecodeConfig::default(), &table.schema(), Some("_ingest_ts")).unwrap();
+    for s in 0..160 {
+        let rows = decoder.decode(&Payload::Json(record("other", s).into())).rows;
+        let options = timelake::AppendOptions { maintain: Some(true), ..Default::default() };
+        table = table.append(&rows, options).await.unwrap().0;
+    }
+
+    let receipt = pipeline.push(ndjson(&[record("ingest", 1)])).unwrap();
+    pipeline.flush().await.unwrap();
+    assert_eq!(receipt.committed().await.unwrap().rows, 1);
+    assert_eq!(count(&dir, "SELECT count(*) FROM iot.r").await, 162);
+}
+
+/// Where a commit is held for a crash, or what it does instead of committing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fault {
+    None,
+    /// The commit never starts.
+    HangBefore,
+    /// The commit lands, and its result is never seen.
+    HangAfter,
+    /// The first attempts fail without writing.
+    FailFirst(usize),
+    /// The first attempt lands, and its result isn't known.
+    UnknownOnce,
+}
+
+/// The lake's table with a fault, and permits that say when it was reached.
+#[derive(Debug)]
+struct Faulty {
+    table: LakeTable,
+    fault: Fault,
+    attempts: AtomicUsize,
+    reached: Semaphore,
+}
+
+#[async_trait]
+impl Destination for Faulty {
+    fn parts_per_append(&self) -> usize {
+        1
+    }
+
+    async fn append(&self, parts: &[Part]) -> timelake::Result<Appended> {
+        let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
+        match self.fault {
+            Fault::HangBefore => {}
+            Fault::FailFirst(n) if attempt < n => return Err(timelake::Error::Invalid("the store is down".into())),
+            Fault::UnknownOnce if attempt == 0 => {
+                self.table.append(parts).await?;
+                return Err(timelake::Error::CommitUnknown("the connection broke".into()));
+            }
+            Fault::HangAfter => drop(self.table.append(parts).await?),
+            _ => return self.table.append(parts).await,
+        }
+        self.reached.add_permits(1);
+        std::future::pending().await
+    }
+}
+
+async fn open_faulty(dir: &TempDir, more: &str, fault: Fault) -> (Pipeline, Arc<Faulty>) {
+    let (lake, config) = (lake(dir), config(dir, more));
+    let table = open_table(&lake, &config.outputs.table).await.unwrap();
+    let destination = Arc::new(Faulty {
+        table: LakeTable::new(table.clone()),
+        fault,
+        attempts: AtomicUsize::new(0),
+        reached: Semaphore::new(0),
+    });
+    (Pipeline::start(&lake, config, &table, destination.clone()).await.unwrap(), destination)
+}
+
+/// A batch of a good record and a bad one.
+fn delivery() -> Batch {
+    ndjson(&[record("a", 1), "bad".into()]).with_id("one")
+}
+
+/// One process: it pushes the delivery, gets as far as `until` waits
+/// for, and dies. Returns what the sender was told.
+fn crash<F: Future<Output = ()>>(
+    dir: &TempDir,
+    fault: Fault,
+    until: impl FnOnce(Pipeline, Arc<Faulty>, Receipt) -> F,
+) -> Result<Committed, WaitError> {
+    let process = Runtime::new().unwrap();
+    let receipt = process.block_on(async {
+        let (pipeline, table) = open_faulty(dir, "", fault).await;
+        let receipt = pipeline.push(delivery()).unwrap();
+        until(pipeline.clone(), table, receipt.clone()).await;
+        // The process is about to die, not to close its pipeline.
+        std::mem::forget(pipeline);
+        receipt
+    });
+    process.shutdown_background();
+    Runtime::new().unwrap().block_on(receipt.committed_within(LONG))
+}
+
+/// The sender sends its batch again to a new process. Returns whether it was a duplicate, and the
+/// rows and dead letters stored afterwards.
+fn redeliver(dir: &TempDir) -> (bool, u64, i64) {
+    Runtime::new().unwrap().block_on(async {
+        let pipeline = Pipeline::open(config(dir, "")).await.unwrap();
+        let receipt = pipeline.push(delivery()).unwrap();
+        pipeline.flush().await.unwrap();
+        let done = receipt.committed().await.unwrap();
+        (done.duplicate, stored(dir).await, count(dir, "SELECT count(*) FROM iot.r_dead_letter").await)
+    })
+}
+
+fn has_dead_letters(dir: &TempDir) -> bool {
+    Runtime::new().unwrap().block_on(lake(dir).table("iot.r_dead_letter")).is_ok()
+}
+
+fn stored_now(dir: &TempDir) -> u64 {
+    Runtime::new().unwrap().block_on(stored(dir))
+}
+
+#[test]
+fn a_crash_after_accepting_a_batch_loses_only_unacknowledged_ones() {
+    let dir = TempDir::new().unwrap();
+    assert_eq!(crash(&dir, Fault::None, |_, _, _| async {}), Err(WaitError::Stopped));
+    assert_eq!((stored_now(&dir), has_dead_letters(&dir)), (0, false));
+    assert_eq!(redeliver(&dir), (false, 1, 1));
+}
+
+#[test]
+fn a_crash_while_rows_are_buffered_loses_only_unacknowledged_ones() {
+    let dir = TempDir::new().unwrap();
+    let buffered = |pipeline: Pipeline, _, _| async move {
+        // Decoded, the batch takes more memory than its text.
+        let decoded = async {
+            while pipeline.stats().held_bytes == delivery().payload.size() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(LONG, decoded).await.unwrap();
+    };
+    assert_eq!(crash(&dir, Fault::None, buffered), Err(WaitError::Stopped));
+    assert_eq!((stored_now(&dir), has_dead_letters(&dir)), (0, false));
+    assert_eq!(redeliver(&dir), (false, 1, 1));
+}
+
+/// Starts a flush and waits until the commit is held at the fault.
+async fn reach(pipeline: Pipeline, table: Arc<Faulty>, _: Receipt) {
+    tokio::spawn(async move { pipeline.flush().await });
+    drop(table.reached.acquire().await.unwrap());
+}
+
+/// Dead letters are written first, so sending the batch again repeats them.
+#[test]
+fn a_crash_between_dead_letters_and_rows_repeats_the_dead_letters() {
+    let dir = TempDir::new().unwrap();
+    assert_eq!(crash(&dir, Fault::HangBefore, reach), Err(WaitError::Stopped));
+    assert_eq!((stored_now(&dir), has_dead_letters(&dir)), (0, true));
+    assert_eq!(redeliver(&dir), (false, 1, 2));
+}
+
+#[test]
+fn a_crash_between_the_commit_and_its_acknowledgement_writes_nothing_twice() {
+    let dir = TempDir::new().unwrap();
+    assert_eq!(crash(&dir, Fault::HangAfter, reach), Err(WaitError::Stopped));
+    assert_eq!(stored_now(&dir), 1);
+    assert_eq!(redeliver(&dir), (true, 1, 2));
+}
+
+#[test]
+fn a_crash_after_the_acknowledgement_loses_nothing() {
+    let dir = TempDir::new().unwrap();
+    let acknowledged = |pipeline: Pipeline, _, receipt: Receipt| async move {
+        pipeline.flush().await.unwrap();
+        receipt.committed().await.unwrap();
+    };
+    let done = crash(&dir, Fault::None, acknowledged).unwrap();
+    assert_eq!((done.rows, done.rejected), (1, 1));
+    assert_eq!(stored_now(&dir), 1);
+    assert_eq!(redeliver(&dir), (true, 1, 2));
+}
+
+/// A store that fails doesn't lose or misroute anything: the pipeline says it is failing, keeps the
+/// batches, and commits them when the store is back.
+#[tokio::test]
+async fn failed_commits_are_tried_again() {
+    let dir = TempDir::new().unwrap();
+    let (pipeline, table) = open_faulty(&dir, "", Fault::FailFirst(2)).await;
+    let receipt = pipeline.push(ndjson(&[record("a", 1)])).unwrap();
+    let flushing = pipeline.clone();
+    let flush = tokio::spawn(async move { flushing.flush().await });
+    while pipeline.stats().failing.is_none() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(pipeline.stats().failing.unwrap().contains("the store is down"));
+    flush.await.unwrap().unwrap();
+    assert_eq!(receipt.committed().await.unwrap().rows, 1);
+    let stats = pipeline.stats();
+    assert_eq!((stats.failures, stats.failing, stats.commits, stats.rejected), (2, None, 1, 0));
+    assert_eq!((table.attempts.load(Ordering::SeqCst), stored(&dir).await), (3, 1));
+}
+
+/// An attempt that landed without the pipeline learning of it is found by the next one.
+#[tokio::test]
+async fn a_commit_of_unknown_outcome_is_not_repeated() {
+    let dir = TempDir::new().unwrap();
+    for (s, id) in [(1, Some("one")), (2, None)] {
+        let (pipeline, _) = open_faulty(&dir, "", Fault::UnknownOnce).await;
+        let batch = ndjson(&[record("a", s)]);
+        let receipt = pipeline.push(id.map_or(batch.clone(), |id| batch.with_id(id))).unwrap();
+        pipeline.flush().await.unwrap();
+        // The sender's first delivery was written, so it isn't told of a duplicate.
+        let done = receipt.committed().await.unwrap();
+        assert_eq!((done.rows, done.duplicate, pipeline.stats().rows), (1, false, 1));
+        assert_eq!(stored(&dir).await, u64::from(s));
+    }
+}
+
+/// Commits hang, so the pipeline fills. It refuses at once, and closing it says what wasn't
+/// committed, and stops the commit: this test's runtime wouldn't end otherwise.
+#[tokio::test]
+async fn a_full_pipeline_refuses_batches() {
+    let dir = TempDir::new().unwrap();
+    let limits = "buffer: {max_rows: 1, max_age: 1h}\nlimits: {max_held_batches: 2}";
+    let (pipeline, table) = open_faulty(&dir, limits, Fault::HangBefore).await;
+    let first = pipeline.push(ndjson(&[record("a", 1)])).unwrap();
+    pipeline.push(ndjson(&[record("a", 2)])).unwrap();
+    let refused = pipeline.push(ndjson(&[record("a", 3)])).unwrap_err();
+    assert!(matches!(refused, PushError::Full { held_batches: 2, .. }), "{refused}");
+    let big = Payload::Json(vec![b' '; 256 * 1024 * 1024 + 1].into());
+    assert!(matches!(pipeline.push(big).unwrap_err(), PushError::TooLarge { .. }));
+    assert_eq!(pipeline.stats().refused, 2);
+    let input = pipeline.input("push").unwrap();
+    let waiting = input.push_when_ready(ndjson(&[record("a", 3)]));
+    assert!(tokio::time::timeout(Duration::from_millis(50), waiting).await.is_err());
+
+    drop(table.reached.acquire().await.unwrap());
+    let closed = pipeline.close(Duration::from_millis(50)).await.unwrap_err();
+    assert!(matches!(closed, Error::Unfinished { batches: 2, .. }), "{closed}");
+    assert_eq!(first.committed_within(LONG).await.unwrap_err(), WaitError::Stopped);
+}
+
+#[tokio::test]
+async fn a_waiting_push_gets_in_when_there_is_room() {
+    let dir = TempDir::new().unwrap();
+    let limits = "buffer: {max_rows: 1, max_age: 1h}\nlimits: {max_held_batches: 1}";
+    let pipeline = Pipeline::open(config(&dir, limits)).await.unwrap();
+    let input = pipeline.input("push").unwrap();
+    for s in 0..5 {
+        input.push_when_ready(ndjson(&[record("a", s)])).await.unwrap();
+    }
+    pipeline.close(LONG).await.unwrap();
+    assert_eq!(stored(&dir).await, 5);
+}
+
+/// A time no partition holds would fail the append of every other row with it.
+#[tokio::test]
+async fn a_row_the_table_would_refuse_is_rejected_alone() {
+    let dir = TempDir::new().unwrap();
+    let more = "inputs: [{type: push, name: a, decode: {time_unit: us}}]";
+    let pipeline = Pipeline::open(config(&dir, more)).await.unwrap();
+    let lines = [record("a", 1), format!(r#"{{"time": {}, "device": "a"}}"#, i64::MAX), r#"{"device": "a"}"#.into()];
+    let receipt = pipeline.push(ndjson(&lines)).unwrap();
+    pipeline.flush().await.unwrap();
+    let done = receipt.committed().await.unwrap();
+    assert_eq!((done.rows, done.rejected), (1, 2), "{done:?}");
+    assert_eq!(pipeline.stats().failures, 0);
+}
+
+#[tokio::test]
+async fn processors_change_and_filter_rows() {
+    let dir = TempDir::new().unwrap();
+    let more = "inputs:\n  - type: push\n    name: a\n    decode: {schema: 'ts:timestamptz, id:string, temp_f:string'}\n\
+                processors:\n  - sql: SELECT ts AS time, id AS device, CAST(temp_f AS DOUBLE) AS f FROM batch\n  \
+                - sql: SELECT time, upper(device) AS device, (f - 32) / 1.8 AS value FROM batch WHERE f > 0\n";
+    let pipeline = Pipeline::open(config(&dir, more)).await.unwrap();
+    let line = |id: &str, f: &str| format!(r#"{{"ts": "2026-01-01T00:00:00Z", "id": "{id}", "temp_f": "{f}"}}"#);
+    let lines = [line("a", "50"), line("b", "hot"), line("c", "-1"), line("d", "212")];
+    let receipt = pipeline.push(ndjson(&lines)).unwrap();
+    pipeline.flush().await.unwrap();
+    let done = receipt.committed().await.unwrap();
+    assert_eq!((done.rows, done.rejected), (2, 1), "{done:?}");
+    assert!(done.rejections[0].reason.starts_with("processor 1: "), "{done:?}");
+    let sql = "SELECT count(*) FROM iot.r WHERE (device = 'A' AND value = 10) OR (device = 'D' AND value = 100)";
+    assert_eq!(count(&dir, sql).await, 2);
+}
+
+/// Processors read the lake's tables too, here the last value of the device before.
+#[tokio::test]
+async fn processors_join_the_lakes_tables() {
+    let dir = TempDir::new().unwrap();
+    let first = Pipeline::open(config(&dir, "")).await.unwrap();
+    first.push(ndjson(&[record("a", 10)])).unwrap();
+    first.flush().await.unwrap();
+    let more = "processors:\n  - sql: SELECT b.time, b.device, b.value - r.value AS value FROM batch b \
+                JOIN timelake.iot.r r ON r.device = b.device\n";
+    let second = Pipeline::open(config(&dir, more)).await.unwrap();
+    let receipt = second.push(ndjson(&[record("a", 30), record("b", 30)])).unwrap();
+    second.flush().await.unwrap();
+    assert_eq!(receipt.committed().await.unwrap().rows, 1);
+    assert_eq!(count(&dir, "SELECT count(*) FROM iot.r WHERE device = 'a' AND value = 20").await, 1);
+}
+
+/// The total of a batch, per device.
+const TOTAL: &str = "SELECT max(time) AS time, device, sum(value) AS value FROM batch GROUP BY device";
+
+/// A query sees everything a client sent together, however many Arrow batches that is, and the
+/// next one sees everything the first returned.
+#[tokio::test]
+async fn processors_see_the_whole_client_batch() {
+    let part = |second: i64| {
+        let time = TimestampMicrosecondArray::from(vec![second * 1_000_000]).with_timezone("UTC");
+        let columns: [(&str, ArrayRef); 3] = [
+            ("time", Arc::new(time)),
+            ("device", Arc::new(StringArray::from(vec!["a"]))),
+            ("value", Arc::new(Float64Array::from(vec![1.0]))),
+        ];
+        RecordBatch::try_from_iter(columns).unwrap()
+    };
+    // More rows than DataFusion returns in one Arrow batch.
+    let line = r#"{"time": "2026-01-01T00:00:00Z", "device": "a", "value": 1}"#;
+    let many = Payload::Ndjson(vec![line; 20_000].join("\n").into());
+    for (before, payload, total) in [
+        ("", Payload::Arrow(vec![part(1), part(2)]), 2),
+        ("  - sql: SELECT * FROM batch WHERE value > 0\n", many, 20_000),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let more = format!("processors:\n{before}  - sql: {TOTAL}\n");
+        let pipeline = Pipeline::open(config(&dir, &more)).await.unwrap();
+        let receipt = pipeline.push(payload).unwrap();
+        pipeline.flush().await.unwrap();
+        assert_eq!(receipt.committed().await.unwrap().rows, 1, "{more}");
+        assert_eq!(count(&dir, "SELECT CAST(value AS BIGINT) FROM iot.r").await, total, "{more}");
+    }
+}
+
+/// A total without the record that can't be read would be wrong, so there is none.
+#[tokio::test]
+async fn a_query_over_several_records_fails_as_a_whole() {
+    let dir = TempDir::new().unwrap();
+    let more = "inputs:\n  - type: push\n    name: a\n    decode: {schema: 'time:timestamptz, device:string, v:string'}\n\
+                processors:\n  - sql: SELECT max(time) AS time, device, sum(CAST(v AS DOUBLE)) AS value FROM batch \
+                GROUP BY device\n";
+    let pipeline = Pipeline::open(config(&dir, more)).await.unwrap();
+    let line = |v: &str| format!(r#"{{"time": "2026-01-01T00:00:00Z", "device": "a", "v": "{v}"}}"#);
+    // One value the query fails on, one record that isn't JSON, and nothing but such records.
+    let bad: [String; 3] = ["{".into(), "3".into(), "}".into()];
+    for lines in [[line("1"), line("?"), line("3")], [line("1"), "{".into(), line("3")], bad] {
+        let receipt = pipeline.push(ndjson(&lines)).unwrap();
+        pipeline.flush().await.unwrap();
+        let done = receipt.committed().await.unwrap();
+        assert_eq!((done.rows, done.rejected, done.rejections.len()), (0, 3, 1), "{done:?}");
+        assert_eq!(done.rejections[0].record, None);
+        let letter = format!(
+            "SELECT count(*) FROM iot.r_dead_letter WHERE record IS NULL AND records = 3 AND payload = '{}'",
+            lines.join("\n")
+        );
+        assert_eq!(count(&dir, &letter).await, 1, "{done:?}");
+    }
+    // A body that is one dead letter already keeps its reason.
+    let receipt = pipeline.push(Payload::Json("[1, ".into())).unwrap();
+    pipeline.flush().await.unwrap();
+    let done = receipt.committed().await.unwrap();
+    assert!(done.rejections.len() == 1 && done.rejections[0].reason.starts_with("not a JSON array"), "{done:?}");
+    assert!(!done.rejections[0].reason.contains("the processors"), "{done:?}");
+}
+
+/// What can't be stored is kept as the client sent it, with its place in the batch, whichever step
+/// it failed at.
+#[tokio::test]
+async fn dead_letters_have_the_record_as_it_arrived() {
+    let bad = format!(r#"{{"time": {},  "device": "b"}}"#, i64::MAX);
+    let decode = "inputs: [{type: push, name: a, decode: {time_unit: us}}]\n";
+    for processors in ["", "processors: [{sql: 'SELECT time, upper(device) AS device, value FROM batch'}]"] {
+        let dir = TempDir::new().unwrap();
+        let pipeline = Pipeline::open(config(&dir, &format!("{decode}{processors}"))).await.unwrap();
+        let receipt = pipeline.push(ndjson(&[record("a", 1), "{".into(), bad.clone(), record("c", 2)])).unwrap();
+        pipeline.flush().await.unwrap();
+        let done = receipt.committed().await.unwrap();
+        assert_eq!((done.rows, done.rejected), (2, 2), "{processors}: {done:?}");
+        let letter = format!("SELECT count(*) FROM iot.r_dead_letter WHERE record = 2 AND payload = '{bad}'");
+        assert_eq!(count(&dir, &letter).await, 1, "{processors}: {done:?}");
+    }
+}
+
+/// With dedup, a dead-letter table would keep one of a batch's rejected records.
+#[tokio::test]
+async fn a_dead_letter_table_that_drops_records_is_refused_on_opening() {
+    let dir = TempDir::new().unwrap();
+    let schema = timelake::parse_schema(crate::dead_letter::SCHEMA).unwrap();
+    let options = TableOptions {
+        time_column: Some("received_at".into()),
+        series_key: vec!["pipeline".into(), "input".into()],
+        ..TableOptions::default()
+    };
+    lake(&dir).create_table("iot.r_dead_letter", &schema, options).await.unwrap();
+    let opened = Pipeline::open(config(&dir, "")).await.map(drop);
+    assert!(opened.as_ref().is_err_and(|e| e.to_string().contains("dedup")), "{opened:?}");
+
+    let other = timelake::parse_schema("received_at:timestamptz, reason:string").unwrap();
+    lake(&dir).create_table("iot.letters", &other, TableOptions::default()).await.unwrap();
+    let mut config = config(&dir, "");
+    config.outputs.dead_letter.table = Some("iot.letters".parse().unwrap());
+    let error = Pipeline::open(config).await.unwrap_err().to_string();
+    assert!(error.contains("iot.letters") && error.contains("pipeline"), "{error}");
+}
+
+/// A letter for a whole batch has no `record`, and one for a batch without an id no `batch_id`. The
+/// other columns always have a value.
+#[tokio::test]
+async fn a_dead_letter_table_that_needs_every_value_is_refused_on_opening() {
+    let dir = TempDir::new().unwrap();
+    let schema = timelake::parse_schema(crate::dead_letter::SCHEMA).unwrap();
+    for (required, refused) in [("record", true), ("batch_id", true), ("received_at", false), ("reason", false)] {
+        let fields = schema.fields().iter().map(|f| f.as_ref().clone().with_nullable(f.name() != required));
+        let schema = Schema::new(fields.collect::<Vec<_>>());
+        let name = format!("iot.needs_{required}");
+        lake(&dir).create_table(name.as_str(), &schema, TableOptions::default()).await.unwrap();
+        let mut config = config(&dir, "");
+        config.outputs.dead_letter.table = Some(name.parse().unwrap());
+        let opened = Pipeline::open(config).await.map(drop);
+        let named = |e: &Error| e.to_string().contains(&format!("{required:?}"));
+        assert!(if refused { opened.as_ref().is_err_and(named) } else { opened.is_ok() }, "{required}: {opened:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_decode_schema_names_a_column_once() {
+    let dir = TempDir::new().unwrap();
+    let schema = "time:timestamptz, device:string, value:double, value:double";
+    let more = format!("inputs: [{{type: push, name: a, decode: {{schema: '{schema}'}}}}]");
+    let opened = Pipeline::open(config(&dir, &more)).await;
+    let error = opened.unwrap_err().to_string();
+    assert!(error.contains("decode.schema") && error.contains("\"value\" is given twice"), "{error}");
+}
+
+/// Every caller of `close` learns whether everything was committed, also after an earlier one gave
+/// up waiting. A pipeline that is closing says so, however full it is.
+#[tokio::test]
+async fn every_close_reports_what_was_left() {
+    let dir = TempDir::new().unwrap();
+    let limits = "buffer: {max_rows: 1, max_age: 1h}\nlimits: {max_held_batches: 1}";
+    let (pipeline, table) = open_faulty(&dir, limits, Fault::HangBefore).await;
+    pipeline.push(ndjson(&[record("a", 1)])).unwrap();
+    drop(table.reached.acquire().await.unwrap());
+    let waiting = pipeline.clone();
+    let waiting =
+        tokio::spawn(async move { waiting.input("push").unwrap().push_when_ready(ndjson(&[record("a", 3)])).await });
+    let short = Duration::from_millis(50);
+    assert!(tokio::time::timeout(short, pipeline.close(LONG)).await.is_err());
+    assert_eq!(waiting.await.unwrap().unwrap_err(), PushError::Closed);
+    assert_eq!(pipeline.push(ndjson(&[record("a", 2)])).unwrap_err(), PushError::Closed);
+    for limit in [short, LONG] {
+        let closed = pipeline.close(limit).await;
+        assert!(matches!(closed, Err(Error::Unfinished { batches: 1, .. })), "{closed:?}");
+    }
+}
+
+/// A configuration that can't work is refused when the pipeline opens, with the reason.
+#[tokio::test]
+async fn mistakes_in_the_configuration_are_found_on_opening() {
+    let dir = TempDir::new().unwrap();
+    let open = async |more: &str| Pipeline::open(config(&dir, more)).await.unwrap_err().to_string();
+    assert!(open("processors: [{sql: SELECT nope FROM batch}]").await.contains("nope"));
+    assert!(open("processors: [{sql: 'DROP TABLE batch'}]").await.contains("processor 1"));
+    assert!(open("processors: [{sql: SELECT value FROM batch}]").await.contains("don't fit iot.r"));
+    // One of the two would be stored, and nothing would say which.
+    let twice = "SELECT a.*, b.value FROM batch a JOIN batch b ON a.time = b.time";
+    let twice = open(&format!("processors: [{{sql: '{twice}'}}]")).await;
+    assert!(twice.contains("processor 1") && twice.contains("\"value\" is given twice"), "{twice}");
+    let mut missing = config(&dir, "");
+    missing.outputs.table.name = "iot.other".parse().unwrap();
+    missing.outputs.table.create = None;
+    assert!(Pipeline::open(missing).await.unwrap_err().to_string().contains("iot.other doesn't exist"));
+}
+
+/// A table that takes many ids per commit and remembers them all, as the engine is to do (#48).
+#[derive(Debug, Default)]
+struct Remembering {
+    known: std::sync::Mutex<HashSet<String>>,
+    appends: AtomicUsize,
+    rows: AtomicUsize,
+}
+
+#[async_trait]
+impl Destination for Remembering {
+    fn parts_per_append(&self) -> usize {
+        100
+    }
+
+    async fn append(&self, parts: &[Part]) -> timelake::Result<Appended> {
+        self.appends.fetch_add(1, Ordering::SeqCst);
+        let mut known = self.known.lock().unwrap();
+        let found: Vec<String> = parts.iter().map(|p| p.id.clone()).filter(|id| known.contains(id)).collect();
+        if found.len() == parts.len() {
+            return Ok(Appended::AllKnown(1));
+        }
+        if !found.is_empty() {
+            return Ok(Appended::SomeKnown(found));
+        }
+        known.extend(parts.iter().map(|p| p.id.clone()));
+        let rows = parts.iter().flat_map(|p| &p.rows).map(RecordBatch::num_rows).sum();
+        self.rows.fetch_add(rows, Ordering::SeqCst);
+        Ok(Appended::Written(1))
+    }
+}
+
+/// With such a table a flush is one commit, and is sent again without the batches it knows.
+#[tokio::test]
+async fn known_batches_are_left_out_of_a_flush() {
+    let dir = TempDir::new().unwrap();
+    let (lake, config) = (lake(&dir), config(&dir, ""));
+    let table = open_table(&lake, &config.outputs.table).await.unwrap();
+    let destination = Arc::new(Remembering::default());
+    let pipeline = Pipeline::start(&lake, config, &table, destination.clone()).await.unwrap();
+    let push = |id: u32| pipeline.push(ndjson(&[record("a", id)]).with_id(id.to_string())).unwrap();
+    let first = [push(1), push(2)];
+    pipeline.flush().await.unwrap();
+    let second = [push(2), push(3), push(1), push(4)];
+    pipeline.flush().await.unwrap();
+    for receipt in first {
+        assert!(!receipt.committed().await.unwrap().duplicate);
+    }
+    let mut duplicates = vec![];
+    for receipt in second {
+        duplicates.push(receipt.committed().await.unwrap().duplicate);
+    }
+    assert_eq!(duplicates, [true, false, true, false]);
+    assert_eq!((destination.appends.load(Ordering::SeqCst), destination.rows.load(Ordering::SeqCst)), (3, 4));
+}

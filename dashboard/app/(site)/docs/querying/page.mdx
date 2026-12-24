@@ -208,11 +208,22 @@ LEFT JOIN (SELECT time_bucket(INTERVAL '1 hour', time) AS bucket, avg(temp) AS t
 Rows before the first value (and, for `backward_fill` and `interpolate`, after the last) stay null. `forward_fill` is
 DataFusion's `last_value(x) IGNORE NULLS` over the rows so far, 14 times faster (10 M rows: 0.26 s against 3.6 s).
 
+## NaN
+
+NaN is ordered by its bits, as in Arrow and in Iceberg's own sort order:
+
+- NaN is above every number, so `value > 7` returns it, `ORDER BY value DESC` puts it first (after nulls), and `max(value)` is NaN if there is one. Leave it out with `NOT isnan(value)`. This is PostgreSQL's order too.
+- A NaN with its sign bit set, which `0.0 / 0.0` gives on x86, is **below** every number: `value < 7` returns it, and `min(value)` finds it. PostgreSQL treats it like any other NaN.
+- `value = 'NaN'` finds only NaN with the same bits as `'NaN'::double`, and `GROUP BY` and `DISTINCT` keep NaN with different bits apart. `isnan(value)` finds them all.
+- `-0.0` equals `0.0` in `=`, `<`, and the other comparisons, in joins, and in `GROUP BY` and `DISTINCT`. Their bits count in `ORDER BY`, which puts `-0.0` before `0.0`, and in an `IN` list of more than three values: `value IN (0, 2, 3, 4)` doesn't find `-0.0`.
+
 ## What the reader accelerates
 
 ### Time and series filters
 
 Filters are evaluated against each file’s Iceberg column bounds before any data is read, so a time range or a series key value skips whole files. Inside the sorted Parquet files, row-group statistics and page indexes skip the rest. That includes `IN` lists longer than the 20 values DataFusion prunes with, such as `tag IN (<50 machines>)`: Timelake skips the row groups and pages whose range holds none of the values (setting `in-list-pruning`). On the IIoT benchmark's compacted readings, a 100-tag list went from 54 to 31 ms on local disk. On object storage the same applies to a join's runtime filter, the list of keys a join to a filtered dimension table (`readings JOIN tags … WHERE t.area = …`) produces as the query runs.
+
+A file with NaN in a float column is never skipped by that column, since the bounds leave NaN out. Neither is a file whose manifest entry doesn't count NaN, as with some other engines, and in files that Timelake 0.7.0 and older wrote to a table with a struct, list, or map column. Compaction adds the counts. A filter such as `value > 100` therefore reads more of such files.
 
 A query sorted by time, newest first, with a limit (`ORDER BY time DESC LIMIT 100`) reads the newest time partition
 first and older ones only while they can still hold one of the rows asked for (setting `newest-first`). On 30 days of
@@ -282,6 +293,39 @@ A `GROUP BY time_bucket(…)` query on a table with a [rollup](/docs/rollups) of
 
 Before planning, the reader loads every table a query references concurrently, each from one head object when it has one (otherwise version hint, metadata, manifests, and last-value index), and it reads each Parquet footer once, unless the head carried it. On remote stores it uses more scan partitions than cores (4× cores, at least 32) because the work is latency-bound. A table version the process loaded or checked is used without a new check for `version-check-interval` (default 1 second), so queries in that time send no request for it and can miss other processes’ commits. Raise it where dashboards can be a little behind (`SET timelake.version_check_interval = '30s'`, or the table setting), or set `0s` to check on every query. The process’s own commits are always visible immediately.
 
+## What a query read
+
+`timelake sql --stats` in the CLI, `lake.sql_with_stats(query)` in Python, and `Session::sql_with_stats` in Rust count what a query read and what it skipped:
+
+```console
+$ timelake -w s3://lake/wh sql --stats "SELECT avg(temp) FROM iot.readings WHERE time >= '2026-01-03'"
++------------------------+
+| avg(iot.readings.temp) |
++------------------------+
+| 25.75                  |
++------------------------+
+files: 3 considered, 2 pruned, 1 opened
+row groups: 1 read, 0 pruned by statistics, 0 by bloom filters
+data read: 313 bytes
+metadata cache: 2 hits, 0 misses
+block cache: 0 blocks from memory, 0 from disk, 1 fetched (2053 bytes)
+requests: 3 (2 GET, 0 HEAD, 1 LIST, 0 PUT, 0 DELETE), 0 throttled, 11512 bytes received
+```
+
+| Count | Meaning |
+| --- | --- |
+| files | Live data files of the tables scanned; those skipped by the column bounds in the table's metadata (of time, and any other filtered column); and those opened. A query can be done before it opens every file that is left: `ORDER BY time DESC LIMIT 10` opens the newest files, until it has its 10 rows. An opened file can still turn out to have nothing the query needs: then all its row groups are pruned. |
+| row groups | Parts of the remaining files left to read, and those skipped by the statistics or bloom filters in the files’ footers. Page statistics, a limit, or a filter that a join or a sort finds while it runs can still skip parts of those left to read, or all of one. |
+| data read | Bytes of data files read, from the block cache or the store. |
+| metadata cache | Lookups of manifests, last-value indexes, and Parquet footers in the process's memory. |
+| block cache | Blocks read from memory and disk, and fetched. See [Block cache](/docs/storage#block-cache). |
+| requests | HTTP requests sent to the object store, retries included. Throttled ones were answered with 429 or 503. Zero for local files. |
+
+Files, row groups, and data read are the query's own. The caches and the store are shared by everything that uses the lake object, so the other counts include what queries running at the same time did. A query answered from the last-value index alone reads no data files.
+
+- A query that scans a table twice counts its files twice. With [`read-dedup-strategy`](/docs/settings) `keys-first`, files that may share keys are read in two passes: their row groups and bytes count twice, the files once.
+- `CREATE MATERIALIZED ROLLUP` and `REFRESH MATERIALIZED ROLLUP` count requests and cache lookups, but not the files and rows they read.
+
 ## Joins with plain tables
 
 ```sql
@@ -300,6 +344,12 @@ INSTALL iceberg; LOAD iceberg;
 SELECT * FROM iceberg_scan('s3://my-bucket/lake/iot/readings');
 -- the last-value index is plain Parquet; timelake duckdb <table> prints its current location
 SELECT * FROM read_parquet('s3://my-bucket/lake/iot/readings/metadata/lvi-….parquet');
+```
+
+Given a table's directory, DuckDB looks up the newest version for every query and every reference to the table: three small requests on object storage, one after another. To save them, name a version's metadata file, for example in a view. The query then reads that version, even after newer commits, until maintenance expires its snapshot and deletes its files. `timelake duckdb <table>` prints the current one:
+
+```sql
+SELECT * FROM iceberg_scan('s3://my-bucket/lake/iot/readings/metadata/v1042.metadata.json');
 ```
 
 Duplicates written since the last compaction are visible to DuckDB until compaction removes them. The Timelake reader skips them: it merges the files that may hold the same `(series, time)` and keeps the latest write. In DuckDB, the insertion time picks the same rows:

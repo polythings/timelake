@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::str::FromStr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
@@ -20,13 +21,16 @@ use iceberg::io::{
 use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey, S3ConditionalPut};
 use object_store::azure::{AzureConfigKey, MicrosoftAzureBuilder};
 use object_store::buffered::BufWriter;
+use object_store::client::{HttpConnector, ReqwestConnector};
 use object_store::gcp::{GoogleCloudStorageBuilder, GoogleConfigKey};
 use object_store::http::HttpBuilder;
 use object_store::list::{PaginatedListOptions, PaginatedListStore};
 use object_store::local::LocalFileSystem;
 use object_store::memory::InMemory;
 use object_store::path::Path;
-use object_store::{GetOptions, GetRange, ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload, UpdateVersion};
+use object_store::{
+    GetOptions, GetRange, ObjectMeta, ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload, UpdateVersion,
+};
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::arrow::async_reader::AsyncFileReader;
 use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataReader};
@@ -37,6 +41,8 @@ use url::Url;
 pub use crate::block_cache::CacheStats;
 use crate::block_cache::{CacheConfig, Cached, CachedStore};
 use crate::error::{Error, Result};
+pub use crate::requests::RequestStats;
+use crate::requests::{CountingConnector, RequestCounters};
 
 /// A store rooted at one URL authority (`s3://bucket`, `file://`, ...). Paths handed to Timelake and
 /// written into Iceberg metadata are absolute URIs; [`Storage::path`] maps them to store paths.
@@ -57,6 +63,13 @@ pub struct Storage {
     version_lookup: VersionLookup,
     /// The block cache under `store`, if on.
     cache: Option<Arc<CachedStore>>,
+    /// The requests sent to the store.
+    requests: Arc<RequestCounters>,
+    /// How much table metadata a lake on this store keeps in memory.
+    metadata_cache_bytes: u64,
+    /// Whether conditional writes need no test: one passed, the option is `off`, or the files are on the local disk.
+    /// Clones share it.
+    conditional_writes_trusted: Arc<AtomicBool>,
     /// Bytes a file's upload buffers before it becomes a multipart upload.
     upload_buffer: usize,
 }
@@ -72,6 +85,35 @@ impl std::fmt::Debug for Lister {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Lister")
     }
+}
+
+/// An object's `ETag`, if the store gives one: the same as long as the object isn't written again.
+/// One store writes it in more than one way (Azure quotes it in a header and not in a listing, a
+/// proxy may mark it weak), so it is kept without quotes and mark. A different `ETag` is a reason
+/// to look at the object, not proof that it is another one.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ETag(Option<String>);
+
+impl ETag {
+    fn new(raw: Option<String>) -> Self {
+        Self(raw.map(|tag| tag.trim_start_matches("W/").trim_matches('"').to_string()))
+    }
+
+    /// Whether both are known and the same.
+    pub(crate) fn matches(&self, other: &Self) -> bool {
+        self.0.is_some() && self == other
+    }
+
+    pub(crate) fn is_known(&self) -> bool {
+        self.0.is_some()
+    }
+}
+
+/// An object in a listing.
+#[derive(Clone, Debug)]
+pub(crate) struct Listed {
+    pub uri: String,
+    pub e_tag: ETag,
 }
 
 /// Storage option mapping a warehouse URL onto a local directory (see [`Storage::open`]).
@@ -107,11 +149,24 @@ pub const CACHE_BLOCK_BYTES_OPTION: &str = "timelake_cache_block_bytes";
 /// parts fetched at once (default 1 MiB; 0: no limit).
 pub const CACHE_REQUEST_BYTES_OPTION: &str = "timelake_cache_request_bytes";
 
+/// Storage option: the most memory, in bytes, that a lake keeps of its tables' metadata files (manifest lists,
+/// manifests, last-value indexes, and Parquet footers), about as they take it; the least recently used are dropped
+/// first (default 256 MiB; 0: none are kept). It doesn't cover the newest version of each table a lake loaded (its
+/// metadata, and its list of data files with their column statistics), which is kept whatever the budget.
+pub const METADATA_CACHE_BYTES_OPTION: &str = "timelake_metadata_cache_bytes";
+
+/// Storage option: `on` (the default) makes the first table created through a [`Storage`] or its clones test whether
+/// the store refuses to overwrite an object that a conditional write says must be absent: it writes an object of its
+/// own twice and deletes it. `off` trusts the store. Commits rest on that refusal: without it, two writers can commit
+/// the same version and one loses its rows.
+pub const CONDITIONAL_WRITE_CHECK_OPTION: &str = "timelake_conditional_write_check";
+
 const DEFAULT_CACHE_MEMORY_BYTES: u64 = 256 << 20;
 const DEFAULT_CACHE_DISK_BYTES: u64 = 4 << 30;
 const DEFAULT_CACHE_BLOCK_BYTES: u64 = 1 << 20;
 const MIN_CACHE_BLOCK_BYTES: u64 = 4 << 10;
 const DEFAULT_CACHE_REQUEST_BYTES: u64 = 1 << 20;
+const DEFAULT_METADATA_CACHE_BYTES: u64 = 256 << 20;
 
 /// How [`Storage::check_exists`] asks whether an object exists. A HEAD request is the cheapest
 /// on most stores; on some (Tigris) a HEAD of a missing key is slow while a LIST of its exact
@@ -155,6 +210,25 @@ impl FromStr for VersionLookup {
     }
 }
 
+/// Whether creating a table tests the store's conditional writes (see [`CONDITIONAL_WRITE_CHECK_OPTION`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ConditionalWriteCheck {
+    On,
+    Off,
+}
+
+impl FromStr for ConditionalWriteCheck {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "on" => Ok(Self::On),
+            "off" => Ok(Self::Off),
+            _ => Err(Error::config(format!("{CONDITIONAL_WRITE_CHECK_OPTION} must be on or off, got {s:?}"))),
+        }
+    }
+}
+
 /// The block cache (see [`CACHE_OPTION`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CacheMode {
@@ -182,6 +256,13 @@ fn take_option<T: FromStr<Err = Error>>(options: &mut HashMap<String, String>, k
     options.remove(key).map(|v| v.parse()).transpose()
 }
 
+/// Removes option `key`, a number of bytes, from `options`.
+fn take_bytes(options: &mut HashMap<String, String>, key: &str, default: u64) -> Result<u64> {
+    options.remove(key).map_or(Ok(default), |v| {
+        v.trim().parse().map_err(|_| Error::config(format!("{key} must be a number of bytes, got {v:?}")))
+    })
+}
+
 /// An object store as [`Storage::open`] builds it for a URL.
 struct Backend {
     store: Arc<dyn ObjectStore>,
@@ -189,41 +270,53 @@ struct Backend {
     lister: Option<(Arc<dyn PaginatedListStore>, bool)>,
     /// The endpoint requests go to, where the store has one besides its URL.
     endpoint: Option<String>,
+    /// The requests the store sends (none for local files and memory).
+    requests: Arc<RequestCounters>,
 }
 
 impl Backend {
-    /// The store for `url` (`base` is its `scheme://authority`), configured by `options`.
-    fn open(url: &Url, base: &str, options: &HashMap<String, String>) -> Result<Self> {
+    /// The store for `url` (`base` is its `scheme://authority`), configured by `options`, sending its requests with
+    /// `http`.
+    fn open(url: &Url, base: &str, options: &HashMap<String, String>, http: impl HttpConnector) -> Result<Self> {
         let bucket = url.host_str().unwrap_or_default();
-        let plain = |store: Arc<dyn ObjectStore>| Self { store, lister: None, endpoint: None };
+        let requests = Arc::new(RequestCounters::default());
+        let counting = CountingConnector::new(http, requests.clone());
+        let plain =
+            |store: Arc<dyn ObjectStore>| Self { store, lister: None, endpoint: None, requests: requests.clone() };
         match url.scheme() {
             "file" => Ok(plain(Arc::new(LocalFileSystem::new()))),
             // Plain HTTPS (public buckets, Vercel Blob, CDNs): read-only, and it cannot list,
             // so table discovery uses the warehouse's `timelake-tables.json` index.
-            "https" => Ok(plain(Arc::new(HttpBuilder::new().with_url(base).build()?))),
+            "https" => Ok(plain(Arc::new(HttpBuilder::new().with_url(base).with_http_connector(counting).build()?))),
             "http" => {
                 let client = object_store::ClientOptions::new().with_allow_http(true);
-                Ok(plain(Arc::new(HttpBuilder::new().with_url(base).with_client_options(client).build()?)))
+                let http = HttpBuilder::new().with_url(base).with_client_options(client);
+                Ok(plain(Arc::new(http.with_http_connector(counting).build()?)))
             }
             "memory" => Ok(plain(Arc::new(InMemory::new()))),
-            "s3" | "s3a" => Self::s3(bucket, options),
+            "s3" | "s3a" => Self::s3(bucket, options, counting, requests),
             "gs" => {
                 let b = GoogleCloudStorageBuilder::from_env().with_bucket_name(bucket);
-                let gcs =
-                    Arc::new(configured(b, options, "GCS", |b, k: GoogleConfigKey, v| b.with_config(k, v))?.build()?);
-                Ok(Self { store: gcs.clone(), lister: Some((gcs, false)), endpoint: None })
+                let b = configured(b, options, "GCS", |b, k: GoogleConfigKey, v| b.with_config(k, v))?;
+                let gcs = Arc::new(b.with_http_connector(counting).build()?);
+                Ok(Self { store: gcs.clone(), lister: Some((gcs, false)), endpoint: None, requests })
             }
             "az" | "abfs" | "abfss" => {
                 let b = MicrosoftAzureBuilder::from_env().with_url(url.as_str());
-                let azure =
-                    Arc::new(configured(b, options, "Azure", |b, k: AzureConfigKey, v| b.with_config(k, v))?.build()?);
-                Ok(Self { store: azure.clone(), lister: Some((azure, false)), endpoint: None })
+                let b = configured(b, options, "Azure", |b, k: AzureConfigKey, v| b.with_config(k, v))?;
+                let azure = Arc::new(b.with_http_connector(counting).build()?);
+                Ok(Self { store: azure.clone(), lister: Some((azure, false)), endpoint: None, requests })
             }
             other => Err(Error::config(format!("unsupported storage scheme {other:?}"))),
         }
     }
 
-    fn s3(bucket: &str, options: &HashMap<String, String>) -> Result<Self> {
+    fn s3(
+        bucket: &str,
+        options: &HashMap<String, String>,
+        http: impl HttpConnector,
+        requests: Arc<RequestCounters>,
+    ) -> Result<Self> {
         let b = AmazonS3Builder::from_env()
             .with_bucket_name(bucket)
             // Atomic commits rely on put-if-absent (`If-None-Match: *`), supported by AWS S3 since
@@ -237,8 +330,22 @@ impl Backend {
             .or_else(|| b.get_config_value(&AmazonS3ConfigKey::Endpoint))
             .filter(|e| !e.is_empty());
         let tigris = endpoint.as_ref().is_some_and(|e| ["tigris", "storage.dev"].iter().any(|t| e.contains(t)));
-        let s3 = Arc::new(b.build()?);
-        Ok(Self { store: s3.clone(), lister: Some((s3, tigris)), endpoint })
+        let s3 = Arc::new(b.with_http_connector(http).build()?);
+        Ok(Self { store: s3.clone(), lister: Some((s3, tigris)), endpoint, requests })
+    }
+}
+
+/// What the URLs of all objects in the store of `url` start with.
+fn base_of(url: &Url) -> String {
+    let host = url.host_str().unwrap_or_default();
+    match (url.scheme(), url.username()) {
+        // Keep the port for HTTP origins (e.g. http://127.0.0.1:4000).
+        ("http" | "https", _) => url.origin().ascii_serialization(),
+        // `abfss://container@account.dfs.core.windows.net/…`
+        (scheme @ ("az" | "abfs" | "abfss"), container) if !container.is_empty() => {
+            format!("{scheme}://{container}@{host}")
+        }
+        (scheme, _) => format!("{scheme}://{host}"),
     }
 }
 
@@ -276,28 +383,35 @@ impl Storage {
     /// `timelake_freshness_check=head|list` sets how readers check for a newer table version: a
     /// HEAD request (the default) or a LIST of the exact name (the default on Tigris, where a HEAD
     /// of a missing key is slow). `list` needs S3, GCS or Azure.
+    ///
+    /// `timelake_conditional_write_check=off` skips the test of the store's conditional writes (see
+    /// [`CONDITIONAL_WRITE_CHECK_OPTION`]).
     pub fn open(url: &Url, mut options: HashMap<String, String>) -> Result<Self> {
+        let metadata_cache_bytes = take_bytes(&mut options, METADATA_CACHE_BYTES_OPTION, DEFAULT_METADATA_CACHE_BYTES)?;
+        Ok(Self { metadata_cache_bytes, ..Self::open_store(url, options)? })
+    }
+
+    fn open_store(url: &Url, mut options: HashMap<String, String>) -> Result<Self> {
         let local_root = options.remove(LOCAL_ROOT_OPTION);
+        let conditional_writes = take_option(&mut options, CONDITIONAL_WRITE_CHECK_OPTION)?;
         let read = ReadOptions::take(&mut options)?;
         let cache = cache_config(&mut options, url.scheme())?;
-        let scheme = url.scheme();
-        let authority = url.host_str().unwrap_or_default();
-        let base = match scheme {
-            // Keep the port for HTTP origins (e.g. http://127.0.0.1:4000).
-            "http" | "https" => url.origin().ascii_serialization(),
-            _ => format!("{scheme}://{authority}"),
-        };
+        let (scheme, base) = (url.scheme(), base_of(url));
         if let Some(dir) = local_root {
             std::fs::create_dir_all(&dir)?;
             let store = LocalFileSystem::new_with_prefix(&dir)?;
-            return Self::new(Arc::new(store), base, true);
+            let storage = Self::new(Arc::new(store), base, true)?;
+            storage.trust_conditional_writes();
+            return Ok(storage);
         }
-        let Backend { store, lister, endpoint } = Backend::open(url, &base, &options)?;
+        let Backend { store, lister, endpoint, requests } =
+            Backend::open(url, &base, &options, ReqwestConnector::default())?;
         let listable = !matches!(scheme, "http" | "https");
         let endpoint = endpoint.or_else(|| options.get("endpoint").cloned());
         let (store, cached) = with_cache(store, &base, endpoint.as_deref(), cache);
         let mut storage = Self::new(store, base, listable)?;
         storage.cache = cached;
+        storage.requests = requests;
         // Unset, the check is the faster one for the store.
         storage.check = match (&lister, read.freshness_check) {
             (Some(_), Some(FreshnessCheck::List)) | (Some((_, true)), None) => FreshnessCheck::List,
@@ -308,6 +422,9 @@ impl Storage {
         };
         storage.lister = lister.map(|(l, _)| Lister(l));
         storage.version_lookup = read.version_lookup;
+        if conditional_writes == Some(ConditionalWriteCheck::Off) || !storage.is_remote() {
+            storage.trust_conditional_writes();
+        }
         if scheme != "file" && scheme != "memory" {
             storage.warm_connections = read.warm_connections;
         }
@@ -326,6 +443,9 @@ impl Storage {
             warm_connections: 0,
             version_lookup: VersionLookup::List,
             cache: None,
+            requests: Arc::default(),
+            metadata_cache_bytes: DEFAULT_METADATA_CACHE_BYTES,
+            conditional_writes_trusted: Arc::default(),
             upload_buffer: UPLOAD_BUFFER,
         })
     }
@@ -335,10 +455,28 @@ impl Storage {
         self.cache.as_ref().map(|c| c.stats())
     }
 
+    /// How much table metadata a lake on this store keeps (see [`METADATA_CACHE_BYTES_OPTION`]).
+    pub(crate) fn metadata_cache_bytes(&self) -> u64 {
+        self.metadata_cache_bytes
+    }
+
+    /// The requests sent to the store since it was opened, by any query, append or maintenance: retries included, and
+    /// reads the block cache answered left out. All zero for local files.
+    pub fn request_stats(&self) -> RequestStats {
+        self.requests.stats()
+    }
+
     /// A listable store addressed as `base` (`scheme://authority`).
     #[cfg(test)]
     pub(crate) fn from_store(store: Arc<dyn ObjectStore>, base: &str) -> Self {
         Self::new(store, base.to_string(), true).unwrap()
+    }
+
+    /// This store as `timelake_metadata_cache_bytes=<bytes>` would open it.
+    #[cfg(test)]
+    pub(crate) fn cache_metadata(mut self, bytes: u64) -> Self {
+        self.metadata_cache_bytes = bytes;
+        self
     }
 
     /// This store with files uploaded in parts of `bytes`, so tests see multipart uploads.
@@ -416,6 +554,27 @@ impl Storage {
         }
     }
 
+    /// Like [`Self::read_opt`], with the object's `ETag`.
+    pub(crate) async fn read_tagged(&self, uri: &str) -> Result<Option<(Bytes, ETag)>> {
+        match self.store.get(&self.path(uri)?).await {
+            Ok(r) => {
+                let tag = ETag::new(r.meta.e_tag.clone());
+                Ok(Some((r.bytes().await?, tag)))
+            }
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// An object's `ETag`, from a HEAD request; `None` if the object doesn't exist.
+    pub(crate) async fn e_tag(&self, uri: &str) -> Result<Option<ETag>> {
+        match self.store.head(&self.path(uri)?).await {
+            Ok(meta) => Ok(Some(ETag::new(meta.e_tag))),
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// Whether an object exists.
     pub async fn exists(&self, uri: &str) -> Result<bool> {
         match self.store.head(&self.path(uri)?).await {
@@ -438,16 +597,16 @@ impl Storage {
         Ok(listed.result.objects.iter().any(|o| o.location == path))
     }
 
-    /// URIs of the objects whose URI starts with `prefix` (which need not end at a `/`), in one
-    /// request where the store lists by raw prefix. `None` if the store can't list, or the result
-    /// doesn't fit one page.
-    pub(crate) async fn list_prefix(&self, prefix: &str) -> Result<Option<Vec<String>>> {
+    /// The objects whose URI starts with `prefix` (which need not end at a `/`), in one request
+    /// where the store lists by raw prefix. `None` if the store can't list, or the result doesn't
+    /// fit one page.
+    pub(crate) async fn list_prefix(&self, prefix: &str) -> Result<Option<Vec<Listed>>> {
         self.list_prefix_pages(prefix, Some(1)).await
     }
 
-    /// URIs of every object whose URI starts with `prefix`, however many pages that takes. An
-    /// error if the store can't list.
-    pub(crate) async fn list_prefix_all(&self, prefix: &str) -> Result<Vec<String>> {
+    /// Every object whose URI starts with `prefix`, however many pages that takes. An error if the
+    /// store can't list.
+    pub(crate) async fn list_prefix_all(&self, prefix: &str) -> Result<Vec<Listed>> {
         self.list_prefix_pages(prefix, None)
             .await?
             .ok_or_else(|| Error::config(format!("{prefix}: this store can't list objects")))
@@ -455,12 +614,13 @@ impl Storage {
 
     /// Objects whose URI starts with `prefix`, in at most `max_pages` requests where the store
     /// lists by raw prefix (`None` if more are needed, or the store can't list).
-    async fn list_prefix_pages(&self, prefix: &str, max_pages: Option<usize>) -> Result<Option<Vec<String>>> {
+    async fn list_prefix_pages(&self, prefix: &str, max_pages: Option<usize>) -> Result<Option<Vec<Listed>>> {
         let rest = prefix
             .strip_prefix(&self.base)
             .ok_or_else(|| Error::config(format!("{prefix} is not under {}", self.base)))?;
         let key_prefix = rest.trim_start_matches('/');
-        let uri = |location: &Path| format!("{}/{location}", self.base);
+        let listed =
+            |o: &ObjectMeta| Listed { uri: format!("{}/{}", self.base, o.location), e_tag: ETag::new(o.e_tag.clone()) };
         if let Some(Lister(lister)) = &self.lister {
             let (mut out, mut page_token, mut pages) = (vec![], None, 0);
             loop {
@@ -468,10 +628,10 @@ impl Storage {
                     return Ok(None);
                 }
                 let opts = PaginatedListOptions { page_token, ..Default::default() };
-                let listed = lister.list_paginated(Some(key_prefix), opts).await?;
-                out.extend(listed.result.objects.iter().map(|o| uri(&o.location)));
+                let page = lister.list_paginated(Some(key_prefix), opts).await?;
+                out.extend(page.result.objects.iter().map(listed));
                 pages += 1;
-                match listed.page_token {
+                match page.page_token {
                     Some(token) => page_token = Some(token),
                     None => return Ok(Some(out)),
                 }
@@ -482,10 +642,8 @@ impl Storage {
         }
         // Local stores list by directory: list the prefix's directory and filter.
         let dir = key_prefix.rsplit_once('/').map_or("", |(dir, _)| dir);
-        let listed: Vec<_> = self.store.list(Some(&Path::parse(dir)?)).try_collect().await?;
-        Ok(Some(
-            listed.iter().filter(|o| o.location.as_ref().starts_with(key_prefix)).map(|o| uri(&o.location)).collect(),
-        ))
+        let objects: Vec<_> = self.store.list(Some(&Path::parse(dir)?)).try_collect().await?;
+        Ok(Some(objects.iter().filter(|o| o.location.as_ref().starts_with(key_prefix)).map(listed).collect()))
     }
 
     /// Opens connections ahead of the requests that will follow, by sending small HEAD requests
@@ -547,12 +705,72 @@ impl Storage {
     /// Writes only if the object doesn't exist yet. Returns `false` if it already existed.
     /// This is the commit primitive of the object-store catalog.
     pub async fn write_if_absent(&self, uri: &str, bytes: Bytes) -> Result<bool> {
+        Ok(self.create(uri, bytes).await?.is_some())
+    }
+
+    /// Like [`Self::write_if_absent`], with the new object's `ETag`; `None` if one already existed.
+    pub(crate) async fn create(&self, uri: &str, bytes: Bytes) -> Result<Option<ETag>> {
         let opts = PutOptions { mode: PutMode::Create, ..Default::default() };
         match self.store.put_opts(&self.path(uri)?, PutPayload::from_bytes(bytes), opts).await {
-            Ok(_) => Ok(true),
-            Err(object_store::Error::AlreadyExists { .. } | object_store::Error::Precondition { .. }) => Ok(false),
+            Ok(put) => Ok(Some(ETag::new(put.e_tag))),
+            Err(object_store::Error::AlreadyExists { .. } | object_store::Error::Precondition { .. }) => Ok(None),
             Err(e) => Err(e.into()),
         }
+    }
+
+    /// Makes sure, once for this storage and its clones, that the store refuses to overwrite an object that a
+    /// conditional write says must be absent (see [`CONDITIONAL_WRITE_CHECK_OPTION`]): writes `probe`, an object only
+    /// this call knows, twice, and deletes it. A store that takes the second write is an error, and so is a write that
+    /// fails, which proves nothing.
+    pub(crate) async fn test_conditional_writes(&self, probe: &str) -> Result<()> {
+        if self.conditional_writes_trusted.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        // The first write is refused too if it was a retry of one that landed.
+        let overwritten = match self.write_if_absent(probe, Bytes::from_static(b"1")).await {
+            Ok(true) => self.write_if_absent(probe, Bytes::from_static(b"2")).await,
+            refused_or_failed => refused_or_failed,
+        };
+        let deleted = self.delete(probe).await;
+        let why = match overwritten {
+            Ok(false) => {
+                // A probe that couldn't be deleted does little harm: at most, it keeps an empty namespace listed.
+                self.trust_conditional_writes();
+                return Ok(());
+            }
+            Ok(true) => "it overwrote an object that a write with `If-None-Match: *` must not".to_string(),
+            // S3's code for a request the store doesn't support, and the client's own.
+            Err(Error::ObjectStore(e))
+                if matches!(e, object_store::Error::NotImplemented { .. })
+                    || e.to_string().contains("NotImplemented") =>
+            {
+                format!("it answered {e}")
+            }
+            Err(Error::ObjectStore(object_store::Error::PermissionDenied { path, source })) => {
+                let namespace = probe.rsplit_once('/').map_or(probe, |(dir, _)| dir);
+                let source = format!(
+                    "the store answered: {source}. Before it creates its first table, a lake writes this object to test \
+                     the store's conditional writes: allow writes to {namespace}/, or skip the test with \
+                     {CONDITIONAL_WRITE_CHECK_OPTION}=off"
+                );
+                return Err(object_store::Error::PermissionDenied { path, source: source.into() }.into());
+            }
+            Err(e) => return Err(e),
+        };
+        let leftover = deleted.err().map_or_default(|e| format!(". The test object {probe} is still there: {e}"));
+        Err(self.no_conditional_writes(&format!("{why}{leftover}")))
+    }
+
+    fn trust_conditional_writes(&self) {
+        self.conditional_writes_trusted.store(true, Ordering::Relaxed);
+    }
+
+    fn no_conditional_writes(&self, why: &str) -> Error {
+        Error::config(format!(
+            "{} does not support conditional writes, which commits need so that two writers can't both write the same \
+             table version (https://timelake.dev/docs/storage#conditional-writes-are-required): {why}",
+            self.base
+        ))
     }
 
     /// Deletes an object; a missing object is not an error.
@@ -647,7 +865,15 @@ pub struct ListedObject {
 /// round per stage (spec 2, P4). A large file's earlier parts are uploaded while it is written;
 /// only its last part waits here. Cheap to clone; clones share the queue.
 #[derive(Clone, Default)]
-pub(crate) struct Uploads(Arc<Mutex<Vec<Pending>>>);
+pub(crate) struct Uploads(Arc<Mutex<Queue>>);
+
+#[derive(Default)]
+struct Queue {
+    pending: Vec<Pending>,
+    /// Whether a file taken from the queue may be missing: from the start of a [`Uploads::send`]
+    /// until all of it succeeded. Once one failed, or was stopped halfway, that stays so.
+    incomplete: bool,
+}
 
 enum Pending {
     Put {
@@ -670,17 +896,26 @@ impl Uploads {
     }
 
     fn push(&self, pending: Pending) {
-        self.queue().push(pending);
+        self.queue().pending.push(pending);
     }
 
-    fn queue(&self) -> std::sync::MutexGuard<'_, Vec<Pending>> {
+    fn queue(&self) -> std::sync::MutexGuard<'_, Queue> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Sends everything queued so far, concurrently. Every upload runs to its end even when one
-    /// fails: one dropped halfway would leave its multipart upload open.
+    /// fails: one dropped halfway would leave its multipart upload open. After a failure, sending
+    /// again is an error too: the files that failed aren't queued any more, and nothing may refer
+    /// to them.
     pub(crate) async fn send(&self) -> Result<()> {
-        let pending = std::mem::take(&mut *self.queue());
+        let pending = {
+            let mut queue = self.queue();
+            if queue.incomplete {
+                return Err(Error::Io(std::io::Error::other("files of this commit failed to upload before")));
+            }
+            queue.incomplete = !queue.pending.is_empty();
+            std::mem::take(&mut queue.pending)
+        };
         let results: Vec<Result<()>> = futures::stream::iter(pending)
             .map(|p| async move {
                 match p {
@@ -694,12 +929,19 @@ impl Uploads {
             .buffer_unordered(UPLOAD_CONCURRENCY)
             .collect()
             .await;
-        results.into_iter().collect()
+        results.into_iter().collect::<Result<()>>()?;
+        self.queue().incomplete = false;
+        Ok(())
+    }
+
+    /// Whether files sent from this queue may be missing.
+    pub(crate) fn incomplete(&self) -> bool {
+        self.queue().incomplete
     }
 
     /// Drops everything queued, aborting multipart uploads already started, concurrently.
     pub(crate) async fn abort(&self) {
-        let pending = std::mem::take(&mut *self.queue());
+        let pending = std::mem::take(&mut self.queue().pending);
         let writers = pending.into_iter().filter_map(|p| match p {
             Pending::Writer(w) => Some(w),
             Pending::Put { .. } => None,
@@ -715,7 +957,7 @@ impl Uploads {
 
 impl std::fmt::Debug for Uploads {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Uploads({} queued)", self.queue().len())
+        write!(f, "Uploads({} queued)", self.queue().pending.len())
     }
 }
 
@@ -971,18 +1213,13 @@ fn with_cache(
 
 /// The block cache's settings from the storage options (removed from `options`); `None` when off.
 fn cache_config(options: &mut HashMap<String, String>, scheme: &str) -> Result<Option<CacheConfig>> {
-    let bytes = |options: &mut HashMap<String, String>, key: &str, default: u64| -> Result<u64> {
-        options.remove(key).map_or(Ok(default), |v| {
-            v.trim().parse().map_err(|_| Error::config(format!("{key} must be a number of bytes, got {v:?}")))
-        })
-    };
-    let memory = bytes(options, CACHE_MEMORY_BYTES_OPTION, DEFAULT_CACHE_MEMORY_BYTES)?;
-    let disk_bytes = bytes(options, CACHE_DISK_BYTES_OPTION, DEFAULT_CACHE_DISK_BYTES)?;
-    let block = bytes(options, CACHE_BLOCK_BYTES_OPTION, DEFAULT_CACHE_BLOCK_BYTES)?;
+    let memory = take_bytes(options, CACHE_MEMORY_BYTES_OPTION, DEFAULT_CACHE_MEMORY_BYTES)?;
+    let disk_bytes = take_bytes(options, CACHE_DISK_BYTES_OPTION, DEFAULT_CACHE_DISK_BYTES)?;
+    let block = take_bytes(options, CACHE_BLOCK_BYTES_OPTION, DEFAULT_CACHE_BLOCK_BYTES)?;
     if block < MIN_CACHE_BLOCK_BYTES {
         return Err(Error::config(format!("{CACHE_BLOCK_BYTES_OPTION} must be at least {MIN_CACHE_BLOCK_BYTES}")));
     }
-    let request = bytes(options, CACHE_REQUEST_BYTES_OPTION, DEFAULT_CACHE_REQUEST_BYTES)?;
+    let request = take_bytes(options, CACHE_REQUEST_BYTES_OPTION, DEFAULT_CACHE_REQUEST_BYTES)?;
     let dir = options.remove(CACHE_DIR_OPTION).map(PathBuf::from);
     // On by default where each request is a round trip.
     let remote = !matches!(scheme, "file" | "memory");
@@ -1033,6 +1270,10 @@ pub fn warehouse_url(location: &str) -> Result<Url> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Lake;
+    use crate::requests::tests::server_with_credentials;
+    use crate::testing::{FaultyStore, Op, T0, answer, batch, opts, schema};
+    use std::time::Duration;
 
     /// Larger than `BufWriter`'s buffer, so the file is uploaded in parts.
     const LARGE: usize = 11 << 20;
@@ -1042,6 +1283,237 @@ mod tests {
         (Storage::from_store(store.clone(), "memory://test"), store)
     }
 
+    /// A lake on object storage, where creating a table tests the conditional writes.
+    fn remote_lake(store: &Arc<FaultyStore>) -> Lake {
+        Lake::with_storage(Storage::from_store(store.clone(), "s3://test"), "s3://test/wh")
+    }
+
+    async fn create(lake: &Lake) -> Result<crate::Table> {
+        lake.create_table("iot.r", &schema(), opts()).await
+    }
+
+    /// A store with the table that [`create`] makes, at version 1 and without its hint.
+    async fn table_without_a_hint() -> Arc<FaultyStore> {
+        let store = Arc::new(FaultyStore::default());
+        let lake = remote_lake(&store);
+        create(&lake).await.unwrap();
+        crate::flush().await; // the head is written in the background
+        lake.storage().delete("s3://test/wh/iot/r/metadata/version-hint.text").await.unwrap();
+        store
+    }
+
+    /// The objects in `store` that the test of its conditional writes left.
+    async fn probes(store: &FaultyStore) -> Vec<String> {
+        store.paths().await.into_iter().filter(|p| p.contains(".probe")).collect()
+    }
+
+    #[tokio::test]
+    async fn refuses_a_store_that_ignores_conditional_writes() {
+        let store = Arc::new(FaultyStore::default());
+        store.fail(Op::IgnoreCreate, "");
+        let lake = remote_lake(&store);
+        let error = create(&lake).await.unwrap_err().to_string();
+        assert!(error.starts_with("s3://test does not support conditional writes"), "{error}");
+        assert_eq!(store.paths().await, [""; 0], "nothing is left behind");
+
+        lake.storage().trust_conditional_writes(); // as `timelake_conditional_write_check=off` does
+        create(&lake).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn refuses_a_store_without_conditional_writes() {
+        let store = Arc::new(FaultyStore::default());
+        store.fail(Op::RejectCreate, "");
+        let error = create(&remote_lake(&store)).await.unwrap_err().to_string();
+        assert!(error.starts_with("s3://test does not support conditional writes"), "{error}");
+        assert!(error.contains("501 Not Implemented"), "{error}");
+        assert_eq!(store.paths().await, [""; 0]);
+    }
+
+    /// Credentials limited to the table's own prefix.
+    #[tokio::test]
+    async fn says_what_the_test_object_is_for_when_it_may_not_write_it() {
+        let store = Arc::new(FaultyStore::default());
+        store.fail(Op::Deny, ".probe");
+        let lake = remote_lake(&store);
+        let error = create(&lake).await.unwrap_err();
+        assert!(matches!(&error, Error::ObjectStore(object_store::Error::PermissionDenied { .. })), "{error:?}");
+        for part in ["AccessDenied", "allow writes to s3://test/wh/iot/,", "timelake_conditional_write_check=off"] {
+            assert!(error.to_string().contains(part), "{error}");
+        }
+        assert_eq!(store.paths().await, [""; 0]);
+
+        lake.storage().trust_conditional_writes(); // as `timelake_conditional_write_check=off` does
+        create(&lake).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn names_the_test_object_it_could_not_delete() {
+        let store = Arc::new(FaultyStore::default());
+        store.fail(Op::IgnoreCreate, "");
+        store.fail(Op::Delete, "");
+        let lake = remote_lake(&store);
+        let error = create(&lake).await.unwrap_err().to_string();
+        assert!(error.starts_with("s3://test does not support conditional writes"), "{error}");
+        let left = store.paths().await;
+        assert_eq!(left, probes(&store).await);
+        assert!(error.contains(&format!("The test object s3://test/{} is still there", left[0])), "{error}");
+    }
+
+    /// Without permission to delete, the test object stays and does no harm.
+    #[tokio::test]
+    async fn a_test_object_left_behind_is_not_a_table() {
+        let store = Arc::new(FaultyStore::default());
+        store.fail(Op::Delete, "");
+        let lake = remote_lake(&store);
+        create(&lake).await.unwrap();
+        assert_eq!(probes(&store).await.len(), 1);
+        store.heal();
+        lake.drop_table("iot.r").await.unwrap();
+        assert_eq!(probes(&store).await.len(), 1);
+        let other = remote_lake(&store);
+        assert_eq!(other.all_tables().await.unwrap(), [] as [crate::TableName; 0]);
+        assert_eq!(other.namespaces().await.unwrap(), ["iot"], "it keeps the namespace, though");
+        create(&other).await.unwrap();
+        assert_eq!(other.all_tables().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_test_write_creates_no_table_and_is_repeated() {
+        for op in [Op::Put, Op::LandThenFail, Op::Rewrite] {
+            let store = Arc::new(FaultyStore::default());
+            store.fail(op, ".probe");
+            let lake = remote_lake(&store);
+            let error = create(&lake).await.unwrap_err().to_string();
+            assert!(!error.contains("does not support conditional writes"), "it proves nothing: {error}");
+            assert_eq!(store.paths().await, [""; 0], "{op:?}");
+            store.heal();
+            store.fail(Op::IgnoreCreate, "");
+            let error = create(&lake).await.unwrap_err().to_string();
+            assert!(error.contains("does not support conditional writes"), "{op:?}: {error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn tests_conditional_writes_once_per_storage() {
+        let store = Arc::new(FaultyStore::default());
+        let lake = remote_lake(&store);
+        create(&lake).await.unwrap();
+        assert_eq!(store.deleted().len(), 1);
+        // Had this lake or a clone tested again, the store would fail now. Another lake does test.
+        store.fail(Op::IgnoreCreate, "");
+        lake.clone().create_table("iot.b", &schema(), opts()).await.unwrap();
+        assert!(remote_lake(&store).create_table("iot.c", &schema(), opts()).await.is_err());
+    }
+
+    /// The hint can be missing: it is written after the first version, and a drop may delete it first.
+    #[tokio::test]
+    async fn creating_a_table_that_exists_without_a_hint_changes_nothing() {
+        let store = table_without_a_hint().await;
+        let (other, before) = (remote_lake(&store), store.paths().await);
+        assert!(matches!(create(&other).await, Err(Error::AlreadyExists(_))));
+        assert_eq!(store.paths().await, before);
+        assert_eq!(remote_lake(&store).table("iot.r").await.unwrap().version(), 1);
+    }
+
+    /// Creating it anyway would overwrite its first version.
+    #[tokio::test]
+    async fn a_table_without_a_hint_survives_a_create_on_a_store_that_ignores_conditions() {
+        let store = table_without_a_hint().await;
+        let (other, before) = (remote_lake(&store), store.paths().await);
+        let first = "s3://test/wh/iot/r/metadata/v1.metadata.json";
+        let v1 = other.storage().read(first).await.unwrap();
+        store.fail(Op::IgnoreCreate, "");
+        let error = create(&other).await.unwrap_err().to_string();
+        assert!(error.starts_with("s3://test does not support conditional writes"), "{error}");
+        assert_eq!(store.paths().await, before);
+        assert_eq!(other.storage().read(first).await.unwrap(), v1);
+    }
+
+    /// A drop deletes everything under the table's prefix. Whenever it runs, it must not make a store that refuses
+    /// the second write look as if it had taken it.
+    #[tokio::test(start_paused = true)]
+    async fn a_drop_during_the_test_does_not_change_its_result() {
+        for step in 0..40 {
+            let store = Arc::new(FaultyStore::default());
+            let (creating, dropping) = (remote_lake(&store), remote_lake(&store));
+            store.set_latency(Duration::from_millis(100));
+            let drop = async {
+                tokio::time::sleep(Duration::from_millis(25 * step)).await;
+                dropping.drop_table("iot.r").await
+            };
+            let (created, dropped) = tokio::join!(create(&creating), drop);
+            created.unwrap_or_else(|e| panic!("drop at {} ms: {e}", 25 * step));
+            dropped.unwrap();
+            assert_eq!(probes(&store).await, [""; 0]);
+        }
+    }
+
+    #[test]
+    fn conditional_write_check_is_on_or_off() {
+        let trusted = |url: &str, options: &[(&str, &str)]| {
+            let options = options.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            Storage::open(&Url::parse(url).unwrap(), options)
+                .map(|s| s.conditional_writes_trusted.load(Ordering::Relaxed))
+                .map_err(|e| e.to_string())
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let local = (LOCAL_ROOT_OPTION, dir.path().to_str().unwrap());
+        assert_eq!(trusted("s3://b", &[]), Ok(false));
+        assert_eq!(trusted("s3://b", &[(CONDITIONAL_WRITE_CHECK_OPTION, "on")]), Ok(false));
+        assert_eq!(trusted("s3://b", &[(CONDITIONAL_WRITE_CHECK_OPTION, "off")]), Ok(true));
+        // The local disk needs no test, whatever the URL says.
+        assert_eq!(trusted("file:///", &[]), Ok(true));
+        assert_eq!(trusted("s3://b", &[local]), Ok(true));
+        assert_eq!(trusted("s3://b", &[local, (CONDITIONAL_WRITE_CHECK_OPTION, "off")]), Ok(true));
+        let error = "timelake_conditional_write_check must be on or off, got \"maybe\"";
+        assert_eq!(trusted("s3://b", &[(CONDITIONAL_WRITE_CHECK_OPTION, "maybe")]), Err(error.to_string()));
+    }
+
+    /// Requests are counted when the options name another bucket than the URL.
+    #[tokio::test]
+    async fn requests_are_counted_for_a_bucket_from_the_options() {
+        let s3 = [("aws_bucket", "real"), ("aws_access_key_id", "k"), ("aws_secret_access_key", "s")];
+        let gcs = [("google_bucket", "real"), ("google_skip_signature", "true")];
+        let azure = [
+            ("azure_container_name", "real"),
+            ("azure_storage_account_name", "account"),
+            ("azure_skip_signature", "true"),
+        ];
+        let stores: [(&str, &[(&str, &str)]); 3] = [("s3://alias", &s3), ("gs://alias", &gcs), ("az://alias", &azure)];
+        for (url, options) in stores {
+            let options = options.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            let backend = Backend::open(&Url::parse(url).unwrap(), url, &options, server_with_credentials()).unwrap();
+            backend.store.get(&Path::from("a.parquet")).await.unwrap();
+            assert_eq!(backend.requests.stats().get, 1, "{url}");
+        }
+    }
+
+    /// An Azure URL can name the container before the account. Both are part of every object's URL.
+    #[tokio::test]
+    async fn a_container_can_come_before_the_account() {
+        let wh = "abfss://lake@account.dfs.core.windows.net/wh";
+        for (url, base) in [
+            (wh, "abfss://lake@account.dfs.core.windows.net"),
+            ("az://lake/wh", "az://lake"),
+            ("s3://lake/wh", "s3://lake"),
+            ("https://example.com:8080/wh", "https://example.com:8080"),
+            ("memory:///wh", "memory://"),
+        ] {
+            assert_eq!(base_of(&Url::parse(url).unwrap()), base);
+        }
+        let azure = Storage::open(&Url::parse(wh).unwrap(), HashMap::new()).unwrap();
+        assert_eq!(azure.path(&format!("{wh}/iot/r/data/a.parquet")).unwrap().as_ref(), "wh/iot/r/data/a.parquet");
+
+        let dir = tempfile::tempdir().unwrap();
+        let local = HashMap::from([(LOCAL_ROOT_OPTION.to_string(), dir.path().to_str().unwrap().to_string())]);
+        let lake = Lake::open(wh, local).unwrap();
+        let table = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+        table.append(&[batch(&[(T0, 1, 1.0), (T0, 2, 2.0)])], crate::AppendOptions::default()).await.unwrap();
+        let answer = answer(&crate::Session::new(lake), "SELECT sum(value) FROM iot.r").await.unwrap();
+        assert!(answer.contains("| 3.0 "), "{answer}");
+    }
+
     async fn write_deferred(storage: &Storage, uri: &str, uploads: &Uploads, len: usize) {
         let mut w = storage.deferred_output_file(uri, uploads).writer().await.unwrap();
         w.write(Bytes::from(vec![7u8; len])).await.unwrap();
@@ -1049,6 +1521,38 @@ mod tests {
     }
 
     /// Deferred files, small and multipart, appear only when the queue is sent.
+    /// A file that failed to upload is gone from the queue, so sending again can't succeed.
+    #[tokio::test]
+    async fn uploads_remember_a_failure() {
+        use crate::testing::{Op, faulty_lake};
+
+        let (lake, store) = faulty_lake();
+        let uri = |name: &str| format!("{}/{name}", lake.location());
+        let uploads = Uploads::default();
+        uploads.put(lake.storage(), &uri("a"), Bytes::from("a")).unwrap();
+        uploads.send().await.unwrap();
+        uploads.send().await.unwrap();
+        assert!(!uploads.incomplete());
+
+        store.fail(Op::Put, "/b");
+        uploads.put(lake.storage(), &uri("b"), Bytes::from("b")).unwrap();
+        assert!(uploads.send().await.is_err());
+        store.heal();
+        uploads.put(lake.storage(), &uri("c"), Bytes::from("c")).unwrap();
+        assert!(uploads.send().await.is_err());
+        assert!(uploads.incomplete());
+
+        // So does one that was stopped halfway.
+        let uploads = Uploads::default();
+        uploads.put(lake.storage(), &uri("d"), Bytes::from("d")).unwrap();
+        let mut put = store.hold(Op::Put, "/d");
+        tokio::select! {
+            sent = uploads.send() => panic!("{sent:?}"),
+            () = put.arrived() => {}
+        }
+        assert!(uploads.send().await.is_err());
+    }
+
     #[tokio::test]
     async fn deferred_files_are_written_on_send() {
         let (storage, _) = memory();
@@ -1108,6 +1612,19 @@ mod tests {
         assert!(Storage::open(&Url::parse("memory://").unwrap(), cache).unwrap().cache.is_some());
         let cache = HashMap::from([(CACHE_OPTION.to_string(), "ssd".to_string())]);
         assert!(Storage::open(&Url::parse("memory://").unwrap(), cache).is_err());
+    }
+
+    #[test]
+    fn metadata_cache_option() {
+        let open = |bytes: &str| {
+            let options = HashMap::from([(METADATA_CACHE_BYTES_OPTION.to_string(), bytes.to_string())]);
+            Storage::open(&Url::parse("memory://").unwrap(), options).map(|s| s.metadata_cache_bytes())
+        };
+        assert_eq!((open("1048576").unwrap(), open("0").unwrap()), (1 << 20, 0));
+        let default = Storage::open(&Url::parse("memory://").unwrap(), HashMap::new()).unwrap();
+        assert_eq!(default.metadata_cache_bytes(), 256 << 20);
+        let err = open("256MB").unwrap_err().to_string();
+        assert!(err.contains(METADATA_CACHE_BYTES_OPTION), "{err}");
     }
 
     /// The disk cache's keys name the endpoint requests go to, however it was given (here as

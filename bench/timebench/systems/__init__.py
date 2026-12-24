@@ -242,6 +242,10 @@ class System(ABC):
         """
         return 0.0
 
+    def partition_files(self) -> int | None:
+        """The most live files of one time partition, for systems that can tell."""
+        return None
+
     def ingest_extras(self) -> IngestRecord:
         """System-specific fields of the ingest record."""
         return {}
@@ -314,7 +318,7 @@ def duckdb_runner(con: Any) -> Runner:  # noqa: ANN401
 
 
 def duckdb_iceberg_runner(place: Place, tables: Mapping[str, str]) -> Runner:
-    """Plain DuckDB over Iceberg tables: a view per table over its metadata file or location."""
+    """Plain DuckDB over Iceberg tables: a view per table over its metadata file."""
     con = duckdb_connection(place.s3)
     con.execute("INSTALL iceberg; LOAD iceberg")
     for t, location in tables.items():

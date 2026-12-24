@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use arrow_array::{Array, ArrayRef, Float32Array, Float64Array, RecordBatch};
 use arrow_schema::{DataType, SchemaRef};
-use lakekit_iceberg::stats::{ParquetStats, field_id};
+use lakekit_iceberg::stats::ParquetStats;
 use parquet::arrow::ArrowSchemaConverter;
 use parquet::arrow::arrow_writer::{
     ArrowColumnChunk, ArrowColumnWriter, ArrowLeafColumn, ArrowRowGroupWriterFactory, compute_leaves,
@@ -21,7 +21,7 @@ use parquet::errors::ParquetError;
 use parquet::file::metadata::{ParquetMetaData, SortingColumn};
 use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterPropertiesPtr};
 use parquet::file::writer::SerializedFileWriter;
-use parquet::schema::types::ColumnPath;
+use parquet::schema::types::{BasicTypeInfo, ColumnPath, TypePtr};
 
 use crate::error::WriteResult;
 use crate::value::{CompressionCodec, FloatEncoding};
@@ -164,6 +164,7 @@ pub struct FileWriter {
     taken: u64,
     /// NaN counts of float columns, by field id.
     nan_counts: BTreeMap<i32, u64>,
+    /// Of each column of the schema.
     field_ids: Vec<Option<i32>>,
     parallel: bool,
 }
@@ -185,7 +186,8 @@ impl FileWriter {
         parquet::arrow::add_encoded_arrow_schema_to_metadata(&schema, &mut props);
         let props: WriterPropertiesPtr = Arc::new(props);
         let parquet_schema = ArrowSchemaConverter::new().with_coerce_types(props.coerce_types()).convert(&schema)?;
-        let field_ids = parquet_schema.columns().iter().map(|c| field_id(c)).collect();
+        let id = |column: &TypePtr| Some(column.get_basic_info()).filter(|c| c.has_id()).map(BasicTypeInfo::id);
+        let field_ids = parquet_schema.root_schema().get_fields().iter().map(id).collect();
         let row_group_rows = props.max_row_group_row_count().unwrap_or(usize::MAX).max(1);
         let buffer = Buffer::default();
         let writer = SerializedFileWriter::new(buffer.clone(), parquet_schema.root_schema_ptr(), props)?;
@@ -340,17 +342,10 @@ impl FileWriter {
     fn count_nans(&mut self, batch: &RecordBatch) {
         for (i, column) in batch.columns().iter().enumerate() {
             let nans = nan_count(column);
-            if let (Some(nans), Some(id)) = (nans, self.leaf_field_id(i)) {
+            if let (Some(nans), Some(id)) = (nans, self.field_ids[i]) {
                 *self.nan_counts.entry(id).or_default() += nans;
             }
         }
-    }
-
-    /// The field id of top-level column `i`, if every column is a single leaf (so column `i` is
-    /// leaf `i`) and it has one.
-    fn leaf_field_id(&self, i: usize) -> Option<i32> {
-        let flat = self.schema.fields().iter().all(|f| !f.data_type().is_nested());
-        if flat { self.field_ids.get(i).copied().flatten() } else { None }
     }
 }
 
@@ -359,7 +354,7 @@ fn panicked() -> ParquetError {
     ParquetError::General("a column encoder panicked".into())
 }
 
-/// NaNs in a float column; `None` for other types.
+/// NaNs in a float column; `None` for other types, nested ones with float fields too.
 fn nan_count(column: &ArrayRef) -> Option<u64> {
     let count = |nans: usize| Some(nans as u64);
     match column.data_type() {
@@ -397,7 +392,7 @@ impl FileStats {
 mod tests {
     use std::collections::HashMap;
 
-    use arrow_array::{Int32Array, StringArray, TimestampMicrosecondArray};
+    use arrow_array::{Int32Array, StringArray, StructArray, TimestampMicrosecondArray};
     use arrow_schema::{Field, Schema, TimeUnit};
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
@@ -470,6 +465,28 @@ mod tests {
             (&b"n0"[..], &b"n9"[..])
         );
         assert_eq!(stats.iceberg.value_counts[&4], 90_000);
+    }
+
+    /// NaN is counted in the float columns before and after a nested one, by their own ids.
+    #[test]
+    fn nan_is_counted_beside_a_nested_column() {
+        let sum = field("sum", DataType::Float64, 3);
+        let schema = Arc::new(Schema::new(vec![
+            field("before", DataType::Float64, 1),
+            field("state", DataType::Struct(vec![sum.clone(), field("n", DataType::Int32, 4)].into()), 2),
+            field("after", DataType::Float32, 5),
+        ]));
+        let state = StructArray::from(vec![
+            (Arc::new(sum), Arc::new(Float64Array::from(vec![f64::NAN; 3])) as ArrayRef),
+            (Arc::new(field("n", DataType::Int32, 4)), Arc::new(Int32Array::from(vec![1, 2, 3]))),
+        ]);
+        let before = Float64Array::from(vec![f64::NAN, 1.0, -f64::NAN]);
+        let after = Float32Array::from(vec![None, Some(f32::NAN), Some(1.0)]);
+        let columns: Vec<ArrayRef> = vec![Arc::new(before), Arc::new(state), Arc::new(after)];
+        let mut writer = FileWriter::new(schema.clone(), WriterProperties::default()).unwrap();
+        writer.write(&RecordBatch::try_new(schema, columns).unwrap()).unwrap();
+        let (_, stats) = writer.finish().unwrap();
+        assert_eq!(stats.iceberg.nan_counts, BTreeMap::from([(1, 2), (5, 1)]));
     }
 
     /// Parallel and sequential encoding write the same bytes.

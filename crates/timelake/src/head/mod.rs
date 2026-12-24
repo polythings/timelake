@@ -12,6 +12,7 @@
 
 mod codec;
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -20,6 +21,7 @@ use iceberg::spec::TableMetadata;
 pub(crate) use self::codec::Codecs;
 use crate::TableName;
 use crate::background;
+use crate::cache::MetadataFile;
 use crate::error::Result;
 use crate::lake::Lake;
 use crate::storage::{Storage, VersionedWrite};
@@ -29,8 +31,9 @@ pub use timelake_format::FormatError;
 use timelake_format::head::content::{Contents, HeadBuilder, footer_order};
 pub use timelake_format::head::{ArrowCodec, HeadCodec, HeadDoc, JsonCodec};
 use timelake_format::head::{Header, MAX_HEADER};
+use timelake_format::iceberg::Entry;
 use timelake_format::layout::head_uri;
-use timelake_format::rows::align_batch;
+use timelake_format::lvi::fit;
 
 /// Attempts to replace a head that other writers keep changing; they write newer ones anyway.
 const WRITE_ATTEMPTS: usize = 5;
@@ -79,16 +82,50 @@ pub(crate) async fn write(table: &Table) -> Result<()> {
     if let Some(index) = table.last_value_index() {
         head.last_values(&lvi::read(table, &index).await?)?;
     }
-    // Footers this process doesn't have yet are read from the store (by this background task).
-    'footers: for chunk in footer_order(&files).chunks(FOOTER_READS) {
-        let reads = chunk.iter().map(|e| footer::read(lake, &e.file.path, e.file.file_size));
-        for (e, bytes) in chunk.iter().zip(futures::future::try_join_all(reads).await?) {
-            if !head.footer(&e.file.path, &bytes) {
-                break 'footers;
+    add_footers(table, &uri, &footer_order(&files), &mut head).await?;
+    write_if_newer(storage, &uri, table.version(), Bytes::from(head.finish()?)).await
+}
+
+/// Adds the footers of `files`, in this order, until one doesn't fit. Those that neither this process nor the stored
+/// head has are read from the store (by the background task that writes the head).
+async fn add_footers(table: &Table, uri: &str, files: &[&Entry], head: &mut HeadBuilder<'_>) -> Result<()> {
+    let stored = stored_footers(table, uri, files).await?;
+    let mut at_once = FOOTER_READS;
+    for run in files.chunk_by(|a, b| stored.contains_key(&a.file.path) == stored.contains_key(&b.file.path)) {
+        for chunk in run.chunks(at_once) {
+            let footers = chunk.iter().map(async |e| match stored.get(&e.file.path) {
+                Some(bytes) => Ok(bytes.clone()),
+                None => footer::encoded(table.lake(), &e.file.path, e.file.file_size).await,
+            });
+            for (e, bytes) in chunk.iter().zip(futures::future::try_join_all(footers).await?) {
+                if !head.footer(&e.file.path, &bytes) {
+                    return Ok(());
+                }
             }
         }
+        // The stored head ended where the next footer didn't fit, so the first one read after its own is likely the
+        // last: read no others with it.
+        if stored.contains_key(&run[0].file.path) {
+            at_once = 1;
+        }
     }
-    write_if_newer(storage, &uri, table.version(), Bytes::from(head.finish()?)).await
+    Ok(())
+}
+
+/// The footers in the head that this one is about to replace, by path, if several of the first of `files` that an earlier
+/// commit added aren't in the lake's cache, as in a process that keeps little or no metadata: one read instead of one
+/// for each file. Empty otherwise.
+async fn stored_footers(table: &Table, uri: &str, files: &[&Entry]) -> Result<HashMap<String, Bytes>> {
+    let lake = table.lake();
+    let committed = table.current_snapshot().map(|s| s.snapshot_id());
+    let missing = |e: &&&Entry| Some(e.snapshot_id) != committed && lake.caches().metadata.peek(&e.file.path).is_none();
+    if files.iter().take(FOOTER_READS).filter(missing).count() < 2 {
+        return Ok(HashMap::new());
+    }
+    let Some(bytes) = lake.storage().read_opt(uri).await? else { return Ok(HashMap::new()) };
+    // One this process can't decode is replaced all the same.
+    let footers = Contents::decode(&bytes, |codec| lake.head_codecs().get(codec)).map(|head| head.footers);
+    Ok(footers.unwrap_or_default().into_iter().map(|(path, footer)| (path, footer.into())).collect())
 }
 
 /// Writes a head unless the stored one is for `version` or newer. The write is conditional on the
@@ -120,10 +157,10 @@ fn decode(lake: &Lake, name: &TableName, location: &str, bytes: &[u8]) -> Result
     let table = Table::new(lake.clone(), name.clone(), location.to_string(), head.version, metadata)?;
     let files = head.files.iter().map(|e| LiveEntry::from_shared(e, table.metadata())).collect::<Result<Vec<_>>>()?;
     if let (Some(uri), Some(index)) = (table.last_value_index(), &head.last_values) {
-        lake.caches().last_value_indexes.insert(uri, align_batch(index, &table.schema())?);
+        lake.caches().metadata.insert(uri, MetadataFile::LastValues(fit(index, &table.schema())?));
     }
-    for (path, footer) in head.footers {
-        lake.caches().footers.insert(path, Bytes::from(footer));
+    for (path, encoded) in head.footers {
+        footer::keep_encoded(lake, path, encoded.into());
     }
     Ok(table.with_files(Arc::new(files)))
 }
@@ -138,7 +175,8 @@ mod tests {
     use super::*;
     use crate::Error;
     use crate::testing::{
-        FaultyStore, Op, T0, batch, faulty_lake, no_maintenance, opts, reopen, reopen_hint_lookup, schema,
+        FaultyStore, Op, T0, batch, faulty_lake, no_maintenance, opts, reopen, reopen_caching_metadata,
+        reopen_hint_lookup, schema,
     };
     use crate::{Session, TableOptions, property};
 
@@ -188,7 +226,7 @@ mod tests {
             assert_eq!((g.snapshot_id, g.sequence_number), (e.snapshot_id, e.sequence_number));
         }
         let index = from_head.last_value_index().unwrap();
-        assert!(cold.caches().last_value_indexes.get(&index).is_some(), "index inline");
+        assert!(cold.caches().metadata.peek(&index).is_some(), "index inline");
     }
 
     /// Round trips a cold query waits for, one after another, on a store where each request
@@ -417,6 +455,78 @@ mod tests {
         assert_eq!((without.version(), without.known_files().is_some()), (2, false));
     }
 
+    /// A new head has the footers of the one it replaces, also from a process that keeps no metadata: a commit reads the
+    /// footer of its own file, and no other, whether they all fit or not.
+    #[tokio::test]
+    async fn a_commit_without_a_cache_takes_the_footers_of_the_stored_head() {
+        let (commits, bytes) = footers_read_by_commits(1 << 20).await;
+        assert_eq!(commits, [(1, true), (1, true)]);
+        assert_eq!(footers_read_by_commits(bytes / 2).await.0, [(1, false), (1, false)]);
+    }
+
+    /// How many footers an append reads from data files, and whether the head has all of them after it, with 0 and 4,096
+    /// bytes for metadata and `inline` bytes for the head's optional sections; and how many those take at the end.
+    async fn footers_read_by_commits(inline: u64) -> ([(usize, bool); 2], u64) {
+        const DAY: i64 = 86_400_000_000;
+        let (lake, store) = faulty_lake();
+        let options = with_properties(&[(property::HEAD_INLINE_BYTES, &inline.to_string())]);
+        let mut table = lake.create_table("iot.r", &schema(), options).await.unwrap();
+        for day in 0..5 {
+            table = table.append(&[batch(&[(T0 + day * DAY, 1, 1.0)])], no_maintenance()).await.unwrap().0;
+        }
+        crate::flush().await;
+        let (mut commits, mut optional) = ([(0, false); 2], 0);
+        for (day, (bytes, commit)) in (5..).zip([0, 4096].into_iter().zip(&mut commits)) {
+            let table = reopen_caching_metadata(&store, bytes).table("iot.r").await.unwrap();
+            let before = store.gets();
+            let (table, _) = table.append(&[batch(&[(T0 + day * DAY, 1, 1.0)])], no_maintenance()).await.unwrap();
+            crate::flush().await;
+            let read = store.read()[before..].iter().filter(|path| path.contains("/data/")).count();
+            let head = lake.storage().read(&head_uri(table.location())).await.unwrap();
+            let head = Contents::decode(&head, |codec| lake.head_codecs().get(codec)).unwrap();
+            assert_eq!(head.version, table.version());
+            assert_ne!(head.footers, []);
+            *commit = (read, head.footers.len() == head.files.len());
+            let index = head.last_values.map_or(0, |rows| rows.get_array_memory_size());
+            optional = index + head.footers.iter().map(|(_, footer)| footer.len()).sum::<usize>();
+        }
+        (commits, optional as u64)
+    }
+
+    /// A process that is slow can write the head of a table that was dropped over that of the one created again under its
+    /// name. The next commit takes no footers from it, and replaces it.
+    #[tokio::test]
+    async fn a_dropped_tables_head_has_nothing_for_the_new_one() {
+        const DAY: i64 = 86_400_000_000;
+        let (lake, store) = faulty_lake();
+        let with_days = async |days| {
+            let mut table = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+            for day in 0..days {
+                table = table.append(&[batch(&[(T0 + day * DAY, 1, 1.0)])], no_maintenance()).await.unwrap().0;
+            }
+            crate::flush().await;
+            (head_uri(table.location()), lake.storage().read(&head_uri(table.location())).await.unwrap())
+        };
+        let decode = |bytes: &[u8]| Contents::decode(bytes, |codec| lake.head_codecs().get(codec)).unwrap();
+        let (_, dropped) = with_days(2).await;
+        lake.drop_table("iot.r").await.unwrap();
+        let (uri, _) = with_days(4).await;
+        lake.storage().write(&uri, dropped.clone()).await.unwrap();
+
+        let table = reopen_caching_metadata(&store, 0).table("iot.r").await.unwrap();
+        let (table, _) = table.append(&[batch(&[(T0 + 4 * DAY, 1, 1.0)])], no_maintenance()).await.unwrap();
+        crate::flush().await;
+        let head = decode(&lake.storage().read(&uri).await.unwrap());
+        assert_eq!((head.version, head.files.len(), head.footers.len()), (table.version(), 5, 5));
+        let old = decode(&dropped).footers;
+        for (path, footer) in &head.footers {
+            assert!(old.iter().all(|(dropped, _)| dropped != path), "{path}");
+            let size = head.files.iter().find(|e| e.file.path == *path).unwrap().file.file_size;
+            let read = footer::encoded(&reopen_caching_metadata(&store, 0), path, size).await.unwrap();
+            assert_eq!(*footer, read, "{path}");
+        }
+    }
+
     /// The last-value index and footers are inline only while they fit the table's budget.
     #[tokio::test]
     async fn optional_sections_fit_the_budget() {
@@ -427,9 +537,9 @@ mod tests {
         crate::flush().await;
         let cold = reopen(&store);
         let table = cold.table("iot.r").await.unwrap();
-        assert!(cold.caches().last_value_indexes.get(&table.last_value_index().unwrap()).is_none());
+        assert!(cold.caches().metadata.peek(&table.last_value_index().unwrap()).is_none());
         let file = table.files().await.unwrap()[0].data_file.file_path().to_string();
-        assert!(cold.caches().footers.get(&file).is_none());
+        assert!(cold.caches().metadata.peek(&file).is_none());
 
         // With the default budget, both come with the head.
         let t = lake.create_table("iot.d", &schema(), opts()).await.unwrap();
@@ -437,8 +547,8 @@ mod tests {
         crate::flush().await;
         let cold = reopen(&store);
         let table = cold.table("iot.d").await.unwrap();
-        assert!(cold.caches().last_value_indexes.get(&table.last_value_index().unwrap()).is_some());
+        assert!(cold.caches().metadata.peek(&table.last_value_index().unwrap()).is_some());
         let file = table.files().await.unwrap()[0].data_file.file_path().to_string();
-        assert!(cold.caches().footers.get(&file).is_some());
+        assert!(cold.caches().metadata.peek(&file).is_some());
     }
 }

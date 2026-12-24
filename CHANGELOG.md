@@ -10,6 +10,36 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Added
 
+- Benchmarks: `timebench writers` measures many writers on one table, closed loop or paced, with batches sent twice, and
+  compares every row with what was sent. One case lets a writer wait while another commits 150 times.
+- Storage option `timelake_metadata_cache_bytes` (default 256 MiB; `0` keeps nothing): one memory budget for manifest
+  lists, manifests, last-value indexes, and Parquet footers, the least recently used dropped first. They were bounded by
+  count, so their memory depended on the tables. A footer is kept once: queries kept it in two forms, one of them per
+  session.
+- Counts of what a query read: data files considered, pruned, and opened, row groups read and pruned by statistics or
+  bloom filters, bytes, metadata and block cache hits, and requests by kind. `timelake sql --stats`, `Lake.sql_with_stats()`
+  in Python, `Session::sql_with_stats` in Rust. `Lake.request_stats()` counts every request since the lake was opened.
+- `timelake duckdb <table>` also prints the query that names the current metadata file, which saves DuckDB the three
+  requests for the newest version that a query over the table's directory starts with.
+- Creating a table tests that the object store refuses to overwrite an object when a conditional write says it must not
+  exist, and fails with "does not support conditional writes" if it doesn't: on such a store, two writers could commit
+  the same version. The test runs once per opened lake, on the first table it creates, and costs two PUTs and a DELETE
+  of an object of its own, `<namespace>/<id>.probe`. So credentials limited to a table's own prefix can no longer create
+  it: allow writes to the namespace's prefix, or skip the test with `timelake_conditional_write_check=off`.
+- `timebench orders` tries every order of events around a commit, on an S3 server in memory: other writers commit while an
+  append waits at one of its requests, the process ends, an answer is lost, or the table is dropped and created again.
+  It fails if a row reported as written is missing or there twice, and names the open bugs that it runs into. The tests
+  run a small set, the release script all.
+- Benchmarks: runs report write amplification, files per partition, and requests, uploads, and dollars per GB of rows
+  appended. The industrial workload can let a share of its rows arrive late (`--param late=20:6`).
+- `timelake-ingest`, a Rust library for programs that receive records ([docs](https://timelake.dev/docs/ingestion)): a
+  pipeline from one YAML file takes JSON, newline-delimited JSON or Arrow batches, changes them with SQL if asked to,
+  and commits them by age, size or row count. Batches sent again with the same id are written once while the table's
+  history has their commit; records that can't be read or don't fit go to a dead-letter table as they were sent, with
+  the reason; a full pipeline refuses new batches at once. Let only one process commit to a table for now, maintenance
+  included: with others, an acknowledged batch can be lost (#256). In the repository, not on crates.io yet.
+- `timelake::parse_schema` reads a schema written as `name:type,…`, as `timelake create --schema` takes it. A column
+  given twice is an error that names it.
 - The website has a light theme. It follows the system's setting, and a button in the header switches between light and
   dark.
 - `ASOF [LEFT] JOIN r ON l.key = r.key AND l.time >= r.time` (DuckDB's form) and `ASOF JOIN r MATCH_CONDITION
@@ -78,6 +108,45 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   ([#256](https://github.com/polythings/timelake/issues/256)); that makes the bug unlikely here but doesn't fix it. If
   you deployed the handler, take the
   [new file](https://timelake.dev/docs/quick-start/aws/setup#the-function-code) and set `TIMELAKE_REJECTED`.
+- After another program changed the schema of a time-series table, every append to it failed with "input 0 has a
+  different schema". Queries for the latest row of each series failed too if a column was added, dropped, or given a
+  wider type. The last-value index still had the old columns; it is now read with the columns the table has, found by
+  their Iceberg field ids. The copy of the index in the table head is read the same way: if two columns had swapped
+  their names, queries for the latest rows could return each one's value under the other's name.
+- **Data loss with a writer that fell behind** ([#256](https://github.com/polythings/timelake/issues/256)). A writer that
+  held a table's version while others committed and expiry deleted the metadata of the version after it created that
+  version again, reported success, and went on beside the table: rows it reported as written were not in it, and its
+  maintenance deleted files the table uses. Every commit, from Rust, Python, the CLI, and JavaScript, is now checked
+  against the metadata files listed after its write, before it is reported or anything is deleted; a writer that fell
+  behind retries on the newest version. A commit takes one more HEAD, LIST, and round trip. **Upgrade every process that
+  writes a table:** Timelake 0.7.0 and older don't check, and can still do this to a table that newer versions write
+  too.
+- **A handle to a table that was dropped and created again** wrote the old table's metadata over the new one, which made
+  it unreadable, or added its rows to the new table, depending on how many versions that had. Writing through such a
+  handle is now always an error that says so, and leaves the new table as it is. After `refresh()`, or with a new
+  handle, writing works. Writing to a dropped table is a "not found" error and leaves no file behind. If such a writer
+  crashes in the middle of a commit, the new table skips the metadata file it leaves, and deletes it. A metadata file
+  above the newest version that can't be read is an error that names it.
+- **A commit whose metadata write was refused or failed, though it had landed,** could be taken for lost if other
+  writers committed and expired before the writer looked: its files were deleted, or its rows added twice.
+- The error "commit outcome unknown", its documentation, and that of batch ids say what to do: repeat an append with the
+  same batch id. The id is known only as long as the snapshot of the first append is kept, which the documentation left
+  out in places.
+- A process that had a table open and was idle while others committed and expired kept reading its old version. It now
+  finds the newest one, as it does a table that was dropped and created again.
+- `create_table` could succeed over an existing table that had lost its version hint, and its version 1 to expiry.
+- Queries lost rows with NaN in a float column when a file, a row group, or a page was skipped by its bounds, which leave
+  NaN out: `WHERE value > 7`, `value <> 5`, `value = 'NaN'`, and sorts with a limit could miss them, depending on how the
+  data was spread over files. A file that has NaN in a column, or whose manifest doesn't count them, is no longer skipped
+  by that column. With a float series key, two copies of a row whose key is NaN are now recognised when their files' key
+  ranges don't overlap (#284).
+- Timelake's writers counted no NaN in tables with a struct, list, or map column, among them the rollups that keep
+  aggregate states. They now do. In files written before, no float column skips anything until they are compacted (#284).
+- A query failed on a data file of another engine that has Parquet offset indexes for only some columns, once its footer
+  came from the head or from the lake's cache. The indexes the reader drops are left out of the copy.
+- A lake at an Azure URL that names the container before the account
+  (`abfss://container@account.dfs.core.windows.net/…`) couldn't read or write anything: every path failed with "is not
+  under".
 - A commit from JavaScript by a writer whose clock is behind the table's last update is dated at that update, so the
   snapshot log stays in time order; iceberg-rust refused to load such a table.
 - A table with the property `read-dedup = false` was still answered from its rollups, which count each reading once,
@@ -273,6 +342,11 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Changed
 
+- The Python wheels no longer contain symbol names, so the installed package is about 55 MB smaller (Linux on arm64: 188 →
+  133 MB), and the backtrace of a crash has no function names; its message still says where it happened. Creating
+  tables, appending, and maintenance work without pyarrow, which is now tested and documented: with `pip install
+  --no-deps timelake arro3-core arro3-io` a function that writes takes about 162 MB and fits in a zip-deployed AWS Lambda
+  function (250 MB) (#98).
 - The WASM reader and the writer for JavaScript runtimes read and write Iceberg manifests, manifest lists and table
   metadata through [lakekit](https://github.com/polythings/lakekit), a separate project for table formats without I/O of
   their own, and both writers, the engine's included, take a data file's Iceberg statistics from it. The files they

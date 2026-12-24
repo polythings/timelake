@@ -10,6 +10,8 @@ use std::time::Instant;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
+use timelake::arrow::array::RecordBatch;
+use timelake::arrow::datatypes::SchemaRef;
 use timelake::datafusion::prelude::DataFrame;
 use timelake::{Lake, MaintainOptions, MaintainReport, MaintainSteps, Session, TableName, UpgradeOptions};
 
@@ -145,6 +147,10 @@ struct SqlArgs {
     /// --set datafusion.execution.target_partitions=32.
     #[arg(long = "set", value_parser = parse_kv)]
     settings: Vec<(String, String)>,
+    /// After each statement, print to stderr what it read: files and row groups read and pruned, cache hits, and
+    /// requests by kind. As a JSON object with --format json.
+    #[arg(long)]
+    stats: bool,
     /// Benchmark mode: run 1 + N times, print {"times": [...], "rows": n} as JSON.
     #[arg(long, hide = true)]
     bench_runs: Option<usize>,
@@ -304,7 +310,16 @@ async fn sql(lake: Lake, args: SqlArgs, started: Instant) -> Result<()> {
         return bench::run(&session, &sql, runs, started.elapsed().as_secs_f64(), args.proxy_admin.as_deref()).await;
     }
     for statement in session.parse(&sql)? {
-        print_df(session.execute(statement).await?, args.format).await?;
+        if args.stats {
+            let result = session.execute_with_stats(statement).await?;
+            print_batches(result.schema, &result.batches, args.format)?;
+            match args.format {
+                Format::Json => eprintln!("{}", serde_json::to_string(&result.stats)?),
+                _ => eprintln!("{}", result.stats),
+            }
+        } else {
+            print_df(session.execute(statement).await?, args.format).await?;
+        }
     }
     Ok(())
 }
@@ -388,6 +403,8 @@ async fn duckdb(lake: &Lake, table: &str) -> Result<()> {
         );
     }
     println!("SELECT * FROM iceberg_scan('{}');", t.location());
+    println!("-- only v{}, without the requests that look up the newest version for every query:", t.version());
+    println!("SELECT * FROM iceberg_scan('{}/metadata/v{}.metadata.json');", t.location(), t.version());
     if let Some(lvi) = t.last_value_index() {
         println!("-- newest row per series (Timelake last-value index for v{}):", t.version());
         println!("SELECT * FROM read_parquet('{lvi}');");
@@ -399,22 +416,25 @@ async fn duckdb(lake: &Lake, table: &str) -> Result<()> {
 /// (`SET`) prints nothing.
 async fn print_df(df: DataFrame, format: Format) -> Result<()> {
     let schema = std::sync::Arc::new(df.schema().as_arrow().clone());
-    let batches = df.collect().await?;
+    print_batches(schema, &df.collect().await?, format)
+}
+
+fn print_batches(schema: SchemaRef, batches: &[RecordBatch], format: Format) -> Result<()> {
     let mut out = std::io::stdout().lock();
     if schema.fields().is_empty() && !matches!(format, Format::None) {
         return Ok(());
     }
     match format {
         Format::Table => {
-            let table = timelake::arrow::util::pretty::pretty_format_batches_with_schema(schema, &batches)?;
+            let table = timelake::arrow::util::pretty::pretty_format_batches_with_schema(schema, batches)?;
             writeln!(out, "{table}")?;
         }
         Format::Csv => {
             let mut w = timelake::arrow::csv::Writer::new(out);
             if batches.is_empty() {
-                w.write(&timelake::arrow::array::RecordBatch::new_empty(schema))?;
+                w.write(&RecordBatch::new_empty(schema))?;
             }
-            for b in &batches {
+            for b in batches {
                 w.write(b)?;
             }
         }
@@ -422,13 +442,13 @@ async fn print_df(df: DataFrame, format: Format) -> Result<()> {
             let mut w = timelake::arrow::json::WriterBuilder::new()
                 .with_explicit_nulls(true)
                 .build::<_, timelake::arrow::json::writer::LineDelimited>(out);
-            for b in &batches {
+            for b in batches {
                 w.write(b)?;
             }
             w.finish()?;
         }
         Format::None => {
-            writeln!(out, "{} rows", batches.iter().map(timelake::arrow::array::RecordBatch::num_rows).sum::<usize>())?;
+            writeln!(out, "{} rows", batches.iter().map(RecordBatch::num_rows).sum::<usize>())?;
         }
     }
     Ok(())
