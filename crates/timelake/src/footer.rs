@@ -42,9 +42,9 @@ pub(crate) async fn read(lake: &Lake, uri: &str, size: u64, prefetch: Option<usi
 pub(crate) async fn encoded(lake: &Lake, uri: &str, size: u64) -> Result<Bytes> {
     match lake.caches().metadata.get(uri) {
         Some(MetadataFile::EncodedFooter(bytes)) => Ok(bytes),
-        Some(MetadataFile::Footer(metadata)) => Ok(footer::encode(&metadata)?.into()),
+        Some(MetadataFile::Footer(metadata)) => encode(&metadata),
         _ => {
-            let bytes = Bytes::from(footer::encode(&fetch(lake, uri, size, None).await?)?);
+            let bytes = encode(&fetch(lake, uri, size, None).await?)?;
             keep_encoded(lake, uri.to_string(), bytes.clone());
             Ok(bytes)
         }
@@ -57,6 +57,12 @@ pub(crate) fn keep_encoded(lake: &Lake, uri: String, bytes: Bytes) {
     if cache.peek(&uri).is_none() {
         cache.insert(uri, MetadataFile::EncodedFooter(bytes));
     }
+}
+
+/// `metadata` as a head carries it, in a buffer of just its size: the one it is written to has spare capacity, which the
+/// cache would hold without counting it.
+fn encode(metadata: &ParquetMetaData) -> Result<Bytes> {
+    Ok(footer::encode(metadata)?.into_boxed_slice().into())
 }
 
 async fn fetch(lake: &Lake, uri: &str, size: u64, prefetch: Option<usize>) -> Result<ParquetMetaData> {

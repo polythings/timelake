@@ -364,7 +364,8 @@ def test_sql_with_stats(table: timelake.Table) -> None:
     query = "SELECT sum(value) AS s FROM iot.readings"
     result, stats = lake.sql_with_stats(query)
     assert result.to_pylist() == lake.sql(query).to_pylist()
-    assert (stats["scan"]["files"], stats["scan"]["files_pruned"], stats["scan"]["row_groups_read"]) == (1, 0, 1)
+    counts = ("files", "files_pruned", "files_opened", "row_groups_read")
+    assert [stats["scan"][count] for count in counts] == [1, 0, 1, 1]
     assert stats["scan"]["bytes_read"] > 0
     assert stats["block_cache"] is None, "off on local disk"
     assert set(stats["requests"].values()) == set(lake.request_stats().values()) == {0}, "local files need none"
