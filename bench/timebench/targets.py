@@ -35,6 +35,15 @@ class StorageStats(TypedDict):
     data_bytes: int
 
 
+class TableStats(TypedDict):
+    """A table's current version."""
+
+    files: int
+    """Live data files: not those of older versions that nothing has deleted yet."""
+    rows: int
+    """Rows in them; a row sent twice counts twice until maintenance drops one."""
+
+
 @dataclass(frozen=True)
 class Target:
     """Where tables live: the local disk, or S3 through ``tools/s3proxy`` (a local RustFS or a real bucket).
