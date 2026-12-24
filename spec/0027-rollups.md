@@ -87,17 +87,28 @@ one recomputes the same buckets.
 - `timelake maintain` and `REFRESH MATERIALIZED ROLLUP` refresh every time. Inline maintenance after an append
   refreshes a rollup once its last refresh is older than `timelake.rollup-refresh-interval` (default 1 minute, `off`
   for never), so a busy table doesn't commit to its rollups on every append.
-- **What the raw table dropped stays as it was computed.** Retention drops whole partitions, so a bucket that starts
-  before the partition holding the retention cutoff may have lost rows. A refresh leaves such buckets alone (except the
-  first, which takes what there is): computed again from a late reading, they would hold that reading only.
+- **What the raw table dropped stays as it was computed.** Retention drops whole partitions, and the commit that does
+  records in `timelake.dropped-before` up to where. The time only moves forward. A bucket that starts before it may have
+  lost rows, and a refresh leaves it alone (except the first refresh, which takes what there is): computed again from a
+  late reading, it would hold that reading only.
   - The late reading isn't merged into the stored bucket. `min`, `max`, and `m4` would allow it, but `count`, `sum`, and
     `avg` would count a reading twice that was sent again, and nothing tells whether the bucket has it.
   - What is left out is counted: `rows_skipped` of `REFRESH`, `rollup_rows_skipped` of the maintenance report. That
-    includes rows that retention dropped before any refresh saw them (interval `off` and no `maintain` for as long as
-    the retention, or a table that got no rows for that long after the last one).
-  - A longer retention doesn't bring dropped rows back. When the retention of a rollup or of a table with rollups is
-    lengthened or removed, `timelake.rollup-complete-from` records where buckets are complete under the old one, for
-    refreshes and for routing.
+    includes rows that retention dropped before any refresh saw them.
+  - The time doesn't depend on the retention the table has now, so one that was short for a while without dropping
+    anything changes nothing, and rows older than the retention are computed for as long as they are there.
+  - Rows written again for that time, a backfill, answer queries on the raw table, but no rollup takes them, also when
+    the retention was removed since. To have them in a rollup, create it again; it then lacks what the raw table no
+    longer has.
+- **Maintenance refreshes before it drops.** A rollup that lacks rows of a partition that is about to go is refreshed even
+  if it isn't due yet, unless it is only refreshed on request. If a refresh fails, the partitions stay for the next run,
+  and files that arrive in one meanwhile stay too. The TypeScript writer drops partitions, but doesn't refresh; it counts
+  the rows that rollups lack.
+- **Partitions dropped without a record.** 0.7.0 and older keep none. The files tell it: a rollup has buckets at a time
+  where the raw table has no partition. Routing sees that in the lists of files, which it has read anyway. A refresh that
+  meets a reading older than the retention looks for it as well, and records it before it leaves anything out. It can't
+  look at newer readings: compaction puts a late reading and older rows into one file, and nothing tells them apart. So if
+  the retention was made longer or removed since, a late reading still replaces the bucket.
 - **Settings that can't work are refused.** The raw table's retention has to cover the time from the end of a bucket's
   first partition to the refresh after the bucket's end: the refresh interval, plus the bucket without that partition
   for buckets longer than one. It is checked when the rollup is created, and when the retention or the interval changes.
@@ -114,8 +125,9 @@ Grouping columns may be filtered by another table (`tag IN (SELECT tag FROM tags
 DataFusion plans as a semi-join): the rollup's rows go through the same semi-join (built 2026-10-20). IIoT small,
 daily statistics for the tags of one line from an hourly rollup: 551 → 37 ms.
 The answer is exact, not a stale rollup:
-- Buckets that are inside the query's time range, unchanged since the refresh, and complete in both tables (no
-  retention they have or had dropped rows from there on) come from the rollup.
+- Buckets that are inside the query's time range, unchanged since the refresh, and complete in both tables come from the
+  rollup. Where the raw table has no partition any more, the rollup's history is filtered out of the answer; where the
+  rollup has none, or has lost the raw table the start of a bucket wider than a partition, the raw table answers.
 - Every other row (the changed buckets, the partial buckets at the edges of the time range) is aggregated from the raw
   table as usual. The two parts share no bucket, so they are combined with `UNION ALL`.
 - `timelake.rollup-routing` (table and session; default on) turns it off; the session's value overrides the table's.
@@ -168,7 +180,7 @@ against 1.9 s, gaps over 30 days 0.24 s against 1.2 s. The counts come from both
 
 | ID | Decision | Status |
 |---|---|---|
-| D33 | A reading for a bucket that the raw table's retention may have dropped rows of is **left out and counted**, not merged into the stored bucket: `count`, `sum`, and `avg` could count it twice, and a stored bucket never gets worse. | Accepted |
+| D33 | A reading for a bucket that the raw table's retention has dropped rows of is **left out and counted**, not merged into the stored bucket: `count`, `sum`, and `avg` could count it twice, and a stored bucket never gets worse. | Accepted |
 
 ## Open questions and issues
 
@@ -185,7 +197,8 @@ against 1.9 s, gaps over 30 days 0.24 s against 1.2 s. The counts come from both
 - 2026-10-19: time ranges without a bucket, the widest rollup first, readings per row for states, gap states.
 - 2026-10-20: grouping columns filtered by another table (`IN (SELECT …)`) route too.
 - 2026-10-21: `rollup-routing` and `read-dedup` resolve as other settings do (the session's value, else the table's).
-- 2026-12-23: a refresh leaves buckets alone that a retention of the raw table may have dropped rows of (#282), also one
-  that has been lengthened since, and neither does routing use them (#283). A retention too short for a rollup is
-  refused (#15). Leaving late readings out is decision D33. Issue 15 asked for recomputed buckets to overwrite the old
-  ones in one commit; they are appended instead, and dedup on read keeps the newest copy.
+- 2026-12-23: the commit in which retention drops partitions records up to where, and a refresh leaves the buckets before
+  that alone (#282); leaving late readings out is decision D33. Routing takes from the lists of files which rows are gone
+  (#283), whatever dropped them. Maintenance refreshes rollups before retention. A retention too short for a rollup is
+  refused (#15). Issue 15 asked for recomputed buckets to overwrite the old ones in one commit; they are appended
+  instead, and dedup on read keeps the newest copy.

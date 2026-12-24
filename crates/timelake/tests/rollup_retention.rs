@@ -9,7 +9,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use arrow::array::AsArray;
-use arrow::datatypes::{Float64Type, Int32Type, Int64Type, TimestampMicrosecondType};
+use arrow::compute::cast;
+use arrow::datatypes::{DataType, Float64Type, Int32Type, Int64Type, TimeUnit, TimestampMicrosecondType};
 use common::{DAY, batch, files_under, no_maintenance, opts, rows, scalar_i64, temp_lake};
 use lakekit_core::{Rng, SeededRng};
 use timelake::{Lake, MaintainOptions, MaintainReport, Session, Table, property};
@@ -60,8 +61,11 @@ type Buckets = BTreeMap<(i64, i32), (f64, i64)>;
 async fn buckets(s: &Session, sql: &str) -> Buckets {
     let mut out = Buckets::new();
     for b in rows(s, sql).await {
-        let (at, n) = (b.column(0).as_primitive::<TimestampMicrosecondType>(), b.column(3).as_primitive::<Int64Type>());
-        let (device, total) = (b.column(1).as_primitive::<Int32Type>(), b.column(2).as_primitive::<Float64Type>());
+        let column = |i: usize, t: DataType| cast(b.column(i), &t).unwrap();
+        let (at, n) = (column(0, DataType::Timestamp(TimeUnit::Microsecond, None)), column(3, DataType::Int64));
+        let (device, total) = (column(1, DataType::Int32), column(2, DataType::Float64));
+        let (at, n) = (at.as_primitive::<TimestampMicrosecondType>(), n.as_primitive::<Int64Type>());
+        let (device, total) = (device.as_primitive::<Int32Type>(), total.as_primitive::<Float64Type>());
         for i in 0..b.num_rows() {
             let twice = out.insert((at.value(i), device.value(i)), (total.value(i), n.value(i)));
             assert_eq!(twice, None, "one row for each bucket and device: {sql}");

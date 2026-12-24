@@ -92,14 +92,18 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   partition with that row stayed, so `latest` and latest-row queries missed a series that a scan found. The index now
   loses exactly the series whose rows are dropped. In an existing table such a series is back with its next row.
 - Rollups: a reading that arrived after the raw table's retention had dropped the rest of its bucket replaced the
-  rollup's bucket, computed from every reading, with one computed from that reading alone. Such a bucket now stays.
-  Buckets already replaced can't be computed again from the raw table. Only `timelake rollback` on the rollup brings
-  them back, while its snapshot from before that refresh exists (by default an hour).
+  rollup's bucket, computed from every reading, with one computed from that reading alone. Such a bucket now stays, and
+  the commit that drops partitions records up to where (`timelake.dropped-before`). Buckets already replaced can't be
+  computed again from the raw table. Only `timelake rollback` on the rollup brings them back, while its snapshot from
+  before that refresh exists (by default an hour). If 0.7.0 or earlier dropped the partitions, and the retention was
+  made longer or removed since, a late reading still replaces the bucket.
 - Rollups: after the retention of a raw table was lengthened or removed, queries on it counted rows it had dropped
-  before, from the rollup's history; after that of a rollup was, they missed rows the raw table still has. The table now
-  records where buckets are complete (`timelake.rollup-complete-from`). **Tables whose retention was made longer with
-  0.7.0 or earlier have no such record and still answer wrongly from their rollups; set `rollup-routing` to off for
-  right answers.**
+  before, from the rollup's history; after that of a rollup was, they missed rows the raw table still has. Queries now
+  see from the tables' files which rows are gone, so tables from earlier releases answer right as well.
+- Maintenance dropped partitions before it refreshed the rollups, so rows that no refresh had seen yet were missing from
+  the rollups for good. It now refreshes first, and if that fails, the partitions stay for the next run.
+- Settings changed by a process with an older version of the table were checked against that version, and maintenance
+  went by its retention. Both now go by the newest version.
 - A commit from JavaScript by a writer whose clock is behind the table's last update is dated at that update, so the
   snapshot log stays in time order; iceberg-rust refused to load such a table.
 - A table with the property `read-dedup = false` was still answered from its rollups, which count each reading once,
