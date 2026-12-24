@@ -20,9 +20,7 @@ use parquet::file::reader::{ChunkReader, Length};
 
 use crate::append::PartitionFiles;
 use crate::bounds::{self, Bound};
-use crate::commit::{
-    Change, Found, MAX_ATTEMPTS, backoff_millis, commit, find, is_table, publish, reload, still_there,
-};
+use crate::commit::{Change, MAX_ATTEMPTS, backoff_millis, commit, find, publish, reload, still_there};
 use crate::error::{WriteError, WriteResult};
 use crate::footer;
 use crate::iceberg::{DataFile, Entry, ManifestFile, read_manifest, read_manifest_list, time_partition};
@@ -761,11 +759,11 @@ impl<H: Host> Listed<'_, H> {
     }
 }
 
-/// Deletes the metadata files that [`pruned_metadata`] says, of the versions `listed`, from `table`,
-/// which this run committed. Each was read, and is the table's, and each request goes out right after
-/// a look at the version committed. A drop deletes that too, and only then can a new table take the
-/// names. What stays leads up to the newest version: one that can't be read or deleted keeps those
-/// above it. The error is noted in `failed`. Returns how many were deleted.
+/// Deletes the metadata files that [`Pruning`] says, of the versions `listed`, from `table`, which
+/// this run committed. Each request goes out right after a look at the version committed: a drop deletes
+/// that too, and one by Timelake 0.7.0 leaves the names to the next table. What stays leads up to the
+/// newest version: a file that can't be read or deleted keeps those above it. The error is noted in `failed`.
+/// Returns how many were deleted.
 async fn prune_metadata_files<H: Host>(
     host: &H,
     table: &TableState,
@@ -773,28 +771,22 @@ async fn prune_metadata_files<H: Host>(
     failed: &mut FirstError<WriteError>,
 ) -> usize {
     let (id, uri) = (table.id(), |version| metadata_uri(&table.location, version));
-    let (id, versions) = (&id, pruned_metadata(listed, table.version, table.metadata.metadata_log_len()));
-    let own = async |version| {
-        let file = host.get(&uri(version)).await?;
-        let own = file.is_some_and(|file| is_table(&id.table_uuid, &file) == Some(true));
-        Ok::<_, WriteError>(own.then(|| uri(version)))
-    };
-    let (mut pruned, mut others) = (vec![], 0);
-    let mut read = stream::iter(versions.into_iter().rev().map(own)).buffered(METADATA_READS);
-    while others < MAX_FOREIGN_VERSIONS
-        && let Some(own) = read.next().await
-    {
-        match own {
-            Ok(Some(file)) => pruned.push(file),
-            Ok(None) => others += 1,
+    let mut pruning = Pruning::new(listed, table.version, table.metadata.metadata_log_len());
+    let (id, read) = (&id, async |version| host.get(&uri(version)).await);
+    let mut files = stream::iter(pruning.to_read().map(read)).buffered(METADATA_READS);
+    while let Some(file) = files.next().await {
+        let more = match file {
+            Ok(file) => pruning.read(file.map(|file| Owner::of(&id.table_uuid, &file))),
             Err(e) => {
-                failed.note::<()>(Err(e));
-                pruned.clear();
-                others += 1;
+                failed.note::<()>(Err(e.into()));
+                pruning.failed()
             }
+        };
+        if !more {
+            break;
         }
     }
-    pruned.reverse();
+    let pruned: Vec<String> = pruning.finish().into_iter().map(uri).collect();
     let mut deleted = 0;
     for files in pruned.chunks(PRUNED_AT_ONCE) {
         let done = match host.get(&uri(table.version)).await {
@@ -812,13 +804,9 @@ async fn prune_metadata_files<H: Host>(
 }
 
 /// The newest version of the table `table` is a version of, and every version listed. An error if
-/// the table was dropped or replaced, or if it can't be told. `known`: this run committed `table`. One
-/// that was only loaded may be a dropped table's ([`find`]).
-async fn newest<H: Host>(host: &H, table: TableState, known: bool) -> WriteResult<(TableState, BTreeSet<u64>)> {
-    let (newest, listed) = match find(host, &table, known).await? {
-        Found::There { newest, listed, .. } => (newest, listed),
-        Found::Gone(e) => return Err(e),
-    };
+/// the table was dropped or replaced, or if it can't be told.
+async fn newest<H: Host>(host: &H, table: TableState) -> WriteResult<(TableState, BTreeSet<u64>)> {
+    let (newest, listed) = find(host, &table).await?;
     if newest == table.id() {
         return Ok((table, listed));
     }
@@ -849,7 +837,7 @@ async fn in_use<H: Host>(
 ) -> WriteResult<(InUse, BTreeSet<u64>)> {
     let (mut last, mut error) = (0, None);
     for _ in 0..MAX_ATTEMPTS {
-        let (newest, listed) = newest(host, table.clone(), published).await?;
+        let (newest, listed) = newest(host, table.clone()).await?;
         match manifests.reachable(host, &newest.metadata.snapshot_list(), Missing::Error).await {
             Ok(used) => {
                 let mut in_use = InUse { newest: used, ..InUse::default() };

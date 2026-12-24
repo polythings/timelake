@@ -24,7 +24,7 @@ def cases() -> Iterator[compat.Cases]:
 
 @pytest.mark.parametrize("kind", ["day", "duplicates", "nested", "retention", "automatic", "rollup-states"])
 def test_a_version_uses_its_own_tables(cases: compat.Cases, kind: str) -> None:
-    for result in cases.kind(kind, ["part"], ["cached", "held"]):
+    for result in cases.kind(kind, ["part"], ["cached", "held", "dropped"]):
         assert result.checks > 10
         assert result.wrong == [], (result.head, result.order)
 

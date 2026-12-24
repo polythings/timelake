@@ -161,24 +161,31 @@ def test_every_group_of_the_quick_set_exists() -> None:
     assert orders.Options(("behind",), quick=True).chosen() == [g for g in orders.QUICK if g.startswith("behind/")]
 
 
-def test_the_groups_of_an_open_bug() -> None:
-    assert orders.Options(issue=51).chosen() == ["dropper"]
-    assert orders.Options(("expiring/drop-5",), issue=274).chosen() == ["expiring/drop-5"]
+BUG = orders.Bug("a bug for the tests", 2, "expiring/drop-.*|gap", ".*", frozenset({orders.DELETED}))
+
+
+def test_the_groups_of_an_open_bug(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(orders, "BUGS", (BUG,))
+    assert orders.Options(issue=2).chosen() == ["expiring/drop-0", "expiring/drop-5", "expiring/drop-20", "gap"]
+    assert orders.Options(("expiring/drop-5",), issue=2).chosen() == ["expiring/drop-5"]
     with pytest.raises(ValueError, match="no group for #1 "):
         orders.Options(issue=1).chosen()
     for nothing in (orders.Options(("unread",), js=True), orders.Options(("fresh", "dropper"), js=True)):
         with pytest.raises(ValueError, match=r"no orders with these options: (unread|dropper) "):
             nothing.chosen()
-    with pytest.raises(ValueError, match="leave no orders for #51"):
-        orders.Options(issue=51, js=True).chosen()
+    dropping = orders.Bug(
+        "a bug that the JavaScript writer can't meet", 3, "dropper", ".*", frozenset({orders.DELETED})
+    )
+    monkeypatch.setattr(orders, "BUGS", (dropping,))
+    with pytest.raises(ValueError, match="leave no orders for #3"):
+        orders.Options(issue=3, js=True).chosen()
 
 
 def test_an_open_bug_explains_only_what_follows_from_it() -> None:
-    bug = next(b for b in orders.BUGS if "expiring" in b.groups)
     result = orders.Result("expiring/drop-5", "299", "POST (many)", wrong=[orders.DELETED, orders.UNREADABLE])
-    assert bug.explains(result)
+    assert BUG.explains(result)
     result.add(orders.MISSING, "a row that the bug doesn't take")
-    assert not bug.explains(result)
+    assert not BUG.explains(result)
 
 
 @pytest.mark.parametrize(

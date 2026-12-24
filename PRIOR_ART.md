@@ -116,8 +116,10 @@ columns such as `trace_id`, which aren't in the sort order.
 - [ ] Orphan cleanup (promised in SPEC §10): list the table prefix, delete only unreferenced files older than a grace
   period, keep anything with an unknown layout, offer a dry run. Normalise listed keys and referenced paths with the
   same function: IceGate deleted a live file over percent-escaped partition values. ([#50](https://github.com/polythings/timelake/issues/50))
-- [ ] A dropped and recreated table can receive a commit from a writer that still had the old one open. Give each
-  table creation its own location, or a table id the commit checks. ([#51](https://github.com/polythings/timelake/issues/51))
+- [x] A dropped and recreated table can receive a commit from a writer that still had the old one open. Give each
+  table creation its own location, or a table id the commit checks. Done: a drop leaves a marker as the last version,
+  the next table goes on from its number, and each commit checks what is there
+  ([spec 2](spec/0002-commits.md), [#51](https://github.com/polythings/timelake/issues/51)).
 
 *Write path and maintenance*
 - [ ] Compact with a streaming k-way merge of the already-sorted inputs, holding only overlapping groups in memory

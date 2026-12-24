@@ -223,7 +223,7 @@ async fn build_index(table: &Table) -> Result<Table> {
         table = newer;
         back_off(attempt).await;
     }
-    Err(gave_up(&table))
+    Err(gave_up(table.name()))
 }
 
 /// The newest row of every series among the files of `table`, sorted as an index is. Of a row that was written twice it

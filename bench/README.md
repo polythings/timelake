@@ -226,7 +226,7 @@ and `versions` don't: the builds were unpacked beside the installed package.
 uv run timebench orders                               # all of them: before a release (scripts/release.py runs it)
 uv run timebench orders --quick                       # the set in bench/tests, with tables that expire metadata sooner
 uv run timebench orders behind fresh/lose             # some groups; --list says what they are
-uv run timebench orders --issue 277                   # the orders that show an open bug: they fail until it is fixed
+uv run timebench orders --issue N                     # the orders that show an open bug: they fail until it is fixed
 uv run timebench orders --engine DIR --others OLD     # another build of the Python package, beside an older release
 uv run timebench orders --writer js                   # the JavaScript writer instead of the Python package; needs Bun
 ```

@@ -125,6 +125,59 @@ test("notices a version newer than the head", async () => {
   expect((await t.info()).version).toBe(Number(hint) + 1)
 })
 
+test("a table that was dropped, and the next one under its name", async () => {
+  createSmall("again", 1.5)
+  const meta = metadataDir("again")
+  const [head, hint] = [
+    readFileSync(path.join(meta, "timelake-head")),
+    readFileSync(path.join(meta, "version-hint.text")),
+  ]
+  const opened = new Lake(fx.url, { cacheMs: 0 }).table("iot.again")
+  const old = (await opened.info()).version
+  const oldFile = path.join(meta, `v${old}.metadata.json`)
+  const oldMetadata = readFileSync(oldFile)
+  fx.cli("drop", "iot.again")
+  const reopened = () => new Lake(fx.url).table("iot.again")
+  // The marker is all that is left, whatever the hint of a commit that was still on its way says.
+  for (const late of [undefined, hint]) {
+    if (late) writeFileSync(path.join(meta, "version-hint.text"), late)
+    expect(readdirSync(meta).toSorted()).toEqual([`v${old + 1}.metadata.json`, "version-hint.text"])
+    await expect(opened.info()).rejects.toThrow("iot.again")
+    await expect(reopened().info()).rejects.toThrow("iot.again")
+  }
+  writeFileSync(path.join(meta, "version-hint.text"), String(old + 1))
+  await expect(reopened().info()).rejects.toThrow("iot.again: the table was dropped")
+
+  createSmall("again", 2.5)
+  appendSmall("again", 5, 3.5)
+  const newest = Math.max(...versions("again"))
+  expect(newest).toBeGreaterThan(old + 2)
+  const expectTheNewOne = async (table: ReturnType<typeof reopened>) => {
+    expect((await table.latest()).map((r) => r.velocity)).toEqual([3.5])
+    expect((await table.info()).version).toBe(newest)
+  }
+  await expectTheNewOne(reopened())
+  await expectTheNewOne(opened)
+  // A writer that still has the dropped table finds the numbers free that the drop deleted, and ends before it
+  // sees that (#326). The hint of the drop, or of a commit before it, arrives now.
+  writeFileSync(oldFile, oldMetadata)
+  await expectTheNewOne(reopened())
+  for (const late of [String(old + 1), hint]) {
+    writeFileSync(path.join(meta, "version-hint.text"), late)
+    await expectTheNewOne(reopened())
+  }
+  // Without the first version of the new table: it has expired. Its head names a later one.
+  rmSync(path.join(meta, `v${old + 2}.metadata.json`))
+  await expectTheNewOne(reopened())
+  // The head of a commit before the drop arrives, too. Then only a listing would find the new table.
+  writeFileSync(path.join(meta, "timelake-head"), head)
+  await expect(reopened().info()).rejects.toThrow("iot.again: the table was dropped")
+  rmSync(oldFile)
+  await expect(reopened().info()).rejects.toThrow("iot.again")
+  writeFileSync(path.join(meta, "version-hint.text"), String(newest))
+  await expectTheNewOne(reopened())
+})
+
 test("a handle many versions behind reads the newest version once cacheMs is over", async () => {
   createSmall("behind", 0)
   const expiring = new Lake(fx.url, { cacheMs: 0 }).table("iot.behind")
