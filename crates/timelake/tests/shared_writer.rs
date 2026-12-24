@@ -14,8 +14,10 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering}
 use std::sync::{Arc, Mutex};
 
 use arrow::array::{
-    Array, ArrayRef, AsArray, Float64Array, Int32Array, RecordBatch, StringArray, TimestampMicrosecondArray,
+    Array, ArrayRef, AsArray, FixedSizeListArray, Float64Array, Int32Array, Int64Array, MapArray, RecordBatch,
+    StringArray, StructArray, TimestampMicrosecondArray,
 };
+use arrow::buffer::OffsetBuffer;
 use arrow::datatypes::{DataType, Field, Float64Type, Int64Type, Schema, TimestampMicrosecondType};
 use bytes::Bytes;
 use common::{
@@ -476,6 +478,93 @@ async fn shared_maintenance_compacts_and_expires() {
     let (t, _) = t.append(&[batch(T0 + DAY, 1, 1, 5, |_, _| 1.0)], AppendOptions::default()).await.unwrap();
     t.maintain(MaintainOptions::default()).await.unwrap();
     assert_eq!(scalar_i64(&Session::new(reopen(&dir)), "SELECT count(*) FROM iot.r").await, 185);
+}
+
+/// Rows whose maps and lists have other types than the table's, in the names, the kinds, and the sizes of other
+/// programs: `value` for the map `m` and the list `l` of both devices.
+fn nested_rows(second: i64, value: &ArrayRef, large: bool) -> RecordBatch {
+    let keys: ArrayRef = Arc::new(StringArray::from(vec!["k", "k"]));
+    let keys = if large { arrow::compute::cast(&keys, &DataType::LargeUtf8).unwrap() } else { keys };
+    let element = Arc::new(Field::new("item", value.data_type().clone(), true));
+    let list = FixedSizeListArray::new(element, 1, value.clone(), None);
+    let fields = [("keys", keys, false), ("values", value.clone(), true)];
+    let fields = fields.map(|(name, a, nullable)| (Arc::new(Field::new(name, a.data_type().clone(), nullable)), a));
+    let entries = StructArray::from(fields.to_vec());
+    let entry = Arc::new(Field::new("entries", entries.data_type().clone(), false));
+    let map = MapArray::new(entry, OffsetBuffer::from_lengths([1, 1]), entries, None, false);
+    let devices = batch(T0 + second * 1_000_000, 1, 1, 2, |_, _| 0.0);
+    let columns: [(&str, ArrayRef); 4] = [
+        ("time", devices.column(0).clone()),
+        ("device", devices.column(1).clone()),
+        ("m", Arc::new(map)),
+        ("l", Arc::new(list)),
+    ];
+    RecordBatch::try_from_iter(columns).unwrap()
+}
+
+/// Both writers take rows whose maps and lists have other types than the table's, as long as every value fits, and
+/// compact files from before another program gave them wider ones (#398).
+#[tokio::test(flavor = "multi_thread")]
+async fn maps_and_lists_of_other_types_are_converted() {
+    let ints = |v: i32| Arc::new(Int32Array::from(vec![v, v + 1])) as ArrayRef;
+    let longs = |v: i64| Arc::new(Int64Array::from(vec![v, v + 1])) as ArrayRef;
+    for shared in [false, true] {
+        let (dir, lake) = temp_lake();
+        let t = lake.create_table("iot.r", &nested_rows(0, &ints(0), false).schema(), opts()).await.unwrap();
+        let host = EngineHost::new(&lake);
+        let add = async |rows: RecordBatch| {
+            let table = reopen(&dir).table("iot.r").await.unwrap();
+            let added = if shared {
+                let state = TableState::load(&&host, table.location()).await.unwrap();
+                append(&&host, state, &[rows], &shared_no_maintenance()).await.map(|_| ()).map_err(|e| e.to_string())
+            } else {
+                table.append(&[rows], no_maintenance()).await.map(|_| ()).map_err(|e| e.to_string())
+            };
+            timelake::flush().await;
+            added
+        };
+        add(nested_rows(0, &ints(1), true)).await.unwrap();
+        add(nested_rows(1, &longs(3), false)).await.unwrap();
+        let too_large = add(nested_rows(2, &longs(3_000_000_000), false)).await.unwrap_err();
+        assert!(too_large.contains("can't be cast to the table's"), "{too_large}");
+
+        change_fields(&dir, &reopen(&dir).table("iot.r").await.unwrap(), |fields| {
+            fields[2]["type"]["value"] = json!("long");
+            fields[3]["type"]["element"] = json!("long");
+        });
+        add(nested_rows(2, &longs(3_000_000_000), true)).await.unwrap();
+        add(nested_rows(3, &ints(5), true)).await.unwrap();
+        let inexact: ArrayRef = Arc::new(Float64Array::from(vec![1.0, 1.5]));
+        let inexact = add(nested_rows(4, &inexact, true)).await.unwrap_err();
+        assert!(inexact.contains("are not exactly"), "{inexact}");
+
+        let sql = "SELECT m['k'], l[1] FROM iot.r ORDER BY time, device";
+        let held = [1, 2, 3, 4, 3_000_000_000, 3_000_000_001, 5, 6];
+        let mut files = vec![];
+        for compacted in [false, true] {
+            if compacted {
+                let options = MaintainOptions { expire: false, ..MaintainOptions::default() };
+                let report = if shared {
+                    let state = TableState::load(&&host, t.location()).await.unwrap();
+                    timelake_format::maintain::maintain(&&host, state, &options).await.unwrap().1
+                } else {
+                    reopen(&dir).table("iot.r").await.unwrap().maintain(options).await.unwrap().1
+                };
+                timelake::flush().await;
+                assert_eq!((report.files_rewritten, report.files_written), (4, 1), "shared: {shared}, {report:?}");
+            }
+            let session = Session::new(reopen(&dir));
+            files.push(reopen(&dir).table("iot.r").await.unwrap().files().await.unwrap().len());
+            let rows = rows(&session, sql).await;
+            for column in 0..2 {
+                let values = rows.iter().flat_map(|b| b.column(column).as_primitive::<Int64Type>().values().to_vec());
+                assert_eq!(values.collect::<Vec<_>>(), held, "shared: {shared}, compacted: {compacted}");
+            }
+            let latest = session.latest("iot.r").await.unwrap().collect().await.unwrap();
+            assert_eq!(latest.iter().map(RecordBatch::num_rows).sum::<usize>(), 2);
+        }
+        assert_eq!(files, [4, 1]);
+    }
 }
 
 /// The shared writer's maintenance leaves files to another process that replaced them first, and goes on with what is

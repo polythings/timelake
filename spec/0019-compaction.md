@@ -45,10 +45,10 @@ one file.
   a file was written. Compaction gives the file's footer the names of today by field id (`timelake_format::columns`),
   reads the columns the table has, and leaves out dropped ones. It rewrites a file only if every value ends up in its
   column for certain. These files stay, and the report lists them in `files_unmatched`:
-  - without field ids, in a table where a name has meant more than one column, unless Iceberg's name mapping tells;
-  - without field ids, with a struct, if the table's columns have changed, or if the name mapping gives the fields inside
-    other names than the table (#349);
+  - without field ids, or without any on the fields of a struct, if a name there has meant more than one column or
+    field, unless Iceberg's name mapping tells;
   - with field ids on some columns only, if a column without one has a name that a column of the table has or had;
+  - with field ids on some fields of a struct only, whatever the names of the others are;
   - without a column that isn't null in older rows (required, or with an `initial-default`);
   - with a struct whose fields differ from the table's (#288), or a type that has no conversion that keeps every value.
 

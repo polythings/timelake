@@ -18,8 +18,8 @@ use arrow::util::pretty::pretty_format_batches;
 use bytes::Bytes;
 use datafusion::physical_plan::displayable;
 use datafusion::prelude::{SessionContext, col};
-use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::arrow::{ArrowWriter, PARQUET_FIELD_ID_META_KEY};
 use serde_json::{Value, json};
 use timelake_format::Contract;
 use timelake_format::keys::ColumnHistory;
@@ -322,12 +322,33 @@ fn under_same_names(rows: &RecordBatch) -> RecordBatch {
 
 /// The Parquet file without field ids, as engines write that don't know Iceberg.
 fn without_ids(file: &Bytes) -> Bytes {
+    with_fields(file, plain)
+}
+
+/// The Parquet file with field ids for its columns only, as from DuckDB's `COPY` with `FIELD_IDS {time: 1, s: 3}`.
+fn without_ids_inside(file: &Bytes) -> Bytes {
+    with_fields(file, |f| plain(f).with_metadata(f.metadata().clone()))
+}
+
+/// `field` without field ids, also in the structs inside it.
+fn plain(field: &Field) -> Field {
+    let data_type = match field.data_type() {
+        DataType::Struct(fields) => DataType::Struct(fields.iter().map(|f| plain(f)).collect()),
+        DataType::List(element) => DataType::List(Arc::new(plain(element))),
+        other => other.clone(),
+    };
+    Field::new(field.name(), data_type, field.is_nullable())
+}
+
+/// The Parquet file with other fields, whose values are the same.
+fn with_fields(file: &Bytes, field: fn(&Field) -> Field) -> Bytes {
     let reader = ParquetRecordBatchReaderBuilder::try_new(file.clone()).unwrap().build().unwrap();
-    let fields: Vec<_> = reader.schema().fields().iter().map(|f| f.as_ref().clone().with_metadata([].into())).collect();
-    let schema = Arc::new(Schema::new(fields));
+    let schema = Arc::new(Schema::new(reader.schema().fields().iter().map(|f| field(f)).collect::<Vec<_>>()));
     let mut writer = ArrowWriter::try_new(vec![], schema.clone(), None).unwrap();
     for batch in reader {
-        writer.write(&RecordBatch::try_new(schema.clone(), batch.unwrap().columns().to_vec()).unwrap()).unwrap();
+        let batch = batch.unwrap();
+        let columns = batch.columns().iter().zip(schema.fields()).map(|(c, f)| cast(c, f.data_type()).unwrap());
+        writer.write(&RecordBatch::try_new(schema.clone(), columns.collect()).unwrap()).unwrap();
     }
     writer.into_inner().unwrap().into()
 }
@@ -431,6 +452,119 @@ async fn files_without_field_ids_are_read_by_names_with_one_meaning() {
         let is_known = |i: &usize| !unclear.contains(&known.schema().field(*i).name().as_str());
         let known = known.project(&(0..known.num_columns()).filter(is_known).collect::<Vec<_>>()).unwrap();
         assert_same_answers(&lake, known, "keys-first", what).await;
+    }
+}
+
+/// So do the names inside structs and lists, whether the columns have field ids or not. A column in which one has meant
+/// two fields is refused, unless the name mapping tells.
+#[tokio::test]
+async fn structs_without_field_ids_are_read_by_names_with_one_meaning() {
+    // The names after each change of the fields `x` and `y` in the struct `s`, and in the list `l`.
+    let changes: [(&str, Change, Option<[&str; 4]>); 4] = [
+        (
+            "another column",
+            |f| f.push(json!({"id": 99, "name": "note", "required": false, "type": "string"})),
+            Some(["x", "y", "x", "y"]),
+        ),
+        (
+            "a new name and a new field",
+            |f| {
+                let inside = f[2]["type"]["fields"].as_array_mut().unwrap();
+                inside[0]["name"] = json!("low");
+                inside.push(json!({"id": 100, "name": "z", "required": false, "type": "double"}));
+            },
+            Some(["low", "y", "x", "y"]),
+        ),
+        (
+            "a new name in a list",
+            |f| f[3]["type"]["element"]["fields"][1]["name"] = json!("high"),
+            Some(["low", "y", "x", "high"]),
+        ),
+        ("swapped", |f| swap(f[2]["type"]["fields"].as_array_mut().unwrap(), 0, 1), None),
+    ];
+    let readings = structs();
+    for rewrite in [without_ids_inside, without_ids] {
+        let (lake, store) = faulty_lake();
+        let table = lake.create_table("iot.r", &readings.schema(), opts()).await.unwrap();
+        append_rewritten(&table, Some(i32::try_from(T0 / DAY).unwrap()), readings.clone(), rewrite).await;
+        assert_structs(&store, "never changed", ["x", "y", "x", "y"]).await;
+        for (what, change, names) in changes {
+            change_fields(&reopen(&store).table("iot.r").await.unwrap(), change).await;
+            if let Some(names) = names {
+                assert_structs(&store, what, names).await;
+                continue;
+            }
+            let session = Session::new(reopen(&store));
+            let answer =
+                async { session.sql("SELECT s FROM iot.r").await?.collect().await.map_err(crate::Error::from) };
+            let error = answer.await.expect_err(what).to_string();
+            assert!(error.contains("which of its columns is \"s\""), "{what}: {error}");
+        }
+        change_metadata(&reopen(&store).table("iot.r").await.unwrap(), |metadata| {
+            let id = |field: &Value| field["id"].clone();
+            let s = &metadata["schemas"][0]["fields"][2];
+            let inside = ["x", "y"].iter().zip(s["type"]["fields"].as_array().unwrap());
+            let inside: Vec<_> = inside.map(|(name, f)| json!({"field-id": id(f), "names": [name]})).collect();
+            let mapping = json!([{"field-id": id(s), "names": ["s"], "fields": inside}]);
+            metadata["properties"]["schema.name-mapping.default"] = json!(mapping.to_string());
+        })
+        .await;
+        assert_structs(&store, "mapped", ["y", "low", "x", "high"]).await;
+    }
+}
+
+/// The name mapping gives a field inside a struct two names. By the older one it was null, without an error.
+#[tokio::test]
+async fn a_field_is_found_by_every_name_in_the_name_mapping() {
+    fn older(field: &Field) -> Field {
+        let DataType::Struct(inside) = field.data_type() else { return field.clone() };
+        let inside = inside
+            .iter()
+            .map(|f| if f.name() == "x" { f.as_ref().clone().with_name("old_x") } else { f.as_ref().clone() });
+        field.clone().with_data_type(DataType::Struct(inside.collect()))
+    }
+    let readings = structs();
+    let rewrites: [fn(&Bytes) -> Bytes; 2] =
+        [|file| with_fields(&without_ids_inside(file), older), |file| with_fields(&without_ids(file), older)];
+    for rewrite in rewrites {
+        let (lake, store) = faulty_lake();
+        let table = lake.create_table("iot.r", &readings.schema(), opts()).await.unwrap();
+        append_rewritten(&table, Some(i32::try_from(T0 / DAY).unwrap()), readings.clone(), rewrite).await;
+        change_metadata(&reopen(&store).table("iot.r").await.unwrap(), |metadata| {
+            let s = &metadata["schemas"][0]["fields"][2];
+            let x = json!({"field-id": s["type"]["fields"][0]["id"], "names": ["x", "old_x"]});
+            let mapping = json!([{"field-id": s["id"], "names": ["s"], "fields": [x]}]);
+            metadata["properties"]["schema.name-mapping.default"] = json!(mapping.to_string());
+        })
+        .await;
+        assert_structs(&store, "by its older name", ["x", "y", "x", "y"]).await;
+    }
+}
+
+/// Two readings with a struct of `x` (1 and 2) and `y` (3 and 4), and the same struct in a list.
+fn structs() -> RecordBatch {
+    let field = |name: &str, from| {
+        let numbers: ArrayRef = Arc::new(Float64Array::from(vec![from, from + 1.0]));
+        (Arc::new(Field::new(name, DataType::Float64, true)), numbers)
+    };
+    let s: ArrayRef = Arc::new(StructArray::from(vec![field("x", 1.0), field("y", 3.0)]));
+    let element = Arc::new(Field::new("element", s.data_type().clone(), true));
+    let l = ListArray::new(element, OffsetBuffer::from_lengths([1, 1]), s.clone(), None);
+    let time = TimestampMicrosecondArray::from(vec![T0, T0 + 60_000_000]).with_timezone("UTC");
+    let columns: [(&str, ArrayRef); 4] =
+        [("time", Arc::new(time)), ("device", Arc::new(Int32Array::from(vec![1, 1]))), ("s", s), ("l", Arc::new(l))];
+    RecordBatch::try_from_iter(columns).unwrap()
+}
+
+/// Queries of `iot.r` have the values of [`structs`] under these names.
+async fn assert_structs(store: &Arc<FaultyStore>, what: &str, [x, y, in_list_x, in_list_y]: [&str; 4]) {
+    let session = Session::new(reopen(store));
+    let sql =
+        format!("SELECT s['{x}'], s['{y}'], l[1]['{in_list_x}'], l[1]['{in_list_y}'], * FROM iot.r ORDER BY time");
+    let read = rows(session.context(), &sql).await;
+    for (column, from) in [(0, 1.0), (1, 3.0), (2, 1.0), (3, 3.0)] {
+        let values = Float64Array::from(vec![from, from + 1.0]);
+        assert_eq!(read.column(column).as_ref(), &values, "{what}: {}", read.schema().field(column).name());
     }
 }
 
@@ -539,9 +673,9 @@ fn limits() -> RecordBatch {
     RecordBatch::try_from_iter(columns).unwrap()
 }
 
-/// The table's name mapping swaps the fields inside a struct, and a file has no field ids. Its other columns are read.
+/// The table's name mapping swaps the fields inside a struct, and a file has no field ids. Filters follow it, too.
 #[tokio::test]
-async fn a_mapping_with_other_names_inside_a_struct_makes_only_that_unclear() {
+async fn a_mapping_with_other_names_inside_a_struct_is_followed() {
     let (lake, store) = faulty_lake();
     let table = lake.create_table("iot.r", &limits().schema(), opts()).await.unwrap();
     let without_ids: fn(&Bytes) -> Bytes = |_| {
@@ -568,14 +702,16 @@ async fn a_mapping_with_other_names_inside_a_struct_makes_only_that_unclear() {
     })
     .await;
     let session = Session::new(reopen(&store));
-    for sql in ["SELECT * FROM iot.r", "SELECT limits FROM iot.r", "SELECT device FROM iot.r WHERE limits['from'] = 1"]
-    {
-        let error = async { session.sql(sql).await?.collect().await }.await.unwrap_err().to_string();
-        assert!(error.contains("\"limits\"") && error.contains("inside the column"), "{sql}: {error}");
+    let sql = "SELECT limits['from'], limits['until'] FROM iot.r ORDER BY time";
+    let answer = rows(session.context(), sql).await;
+    for (column, expected) in [(0, [2, 20]), (1, [1, 10])] {
+        assert_eq!(answer.column(column).as_primitive::<Int32Type>().values(), &expected);
     }
-    let answer = rows(session.context(), "SELECT count(*) AS n, sum(device) AS sum FROM iot.r").await;
-    let number = |i: usize| answer.column(i).as_primitive::<Int64Type>().value(0);
-    assert_eq!((number(0), number(1)), (2, 3));
+    for (value, devices) in [(1, 0), (2, 1)] {
+        let sql = format!("SELECT count(*) FROM iot.r WHERE limits['from'] = {value}");
+        let answer = rows(session.context(), &sql).await;
+        assert_eq!(answer.column(0).as_primitive::<Int64Type>().value(0), devices, "{value}");
+    }
 }
 
 /// Fields inside a struct have field ids of their own.
@@ -806,8 +942,17 @@ fn foreign(fields: &[(&str, [Option<i32>; 2])]) -> Bytes {
     other_lists(&writer.into_inner().unwrap().into())
 }
 
-/// In a table that never changed, a file without field ids has fields inside that the table doesn't know, in the place
-/// of some or all of its own.
+/// The file with the field ids of a table of [`holders`] for its columns, and none inside them.
+fn with_column_ids(file: &Bytes) -> Bytes {
+    with_fields(file, |field| {
+        let columns = ["time", "device", "m", "l", "g", "f", "s", "_ingest_ts"];
+        let id = 1 + columns.iter().position(|name| name == field.name()).unwrap();
+        field.clone().with_metadata([(PARQUET_FIELD_ID_META_KEY.to_string(), id.to_string())].into())
+    })
+}
+
+/// In a table that never changed, a file without field ids, or without any inside its columns, has fields there that
+/// the table doesn't know, in the place of some or all of its own.
 #[tokio::test]
 async fn a_field_that_the_table_does_not_have_is_left_out() {
     const X: [Option<i32>; 2] = [Some(1), Some(20)];
@@ -815,7 +960,15 @@ async fn a_field_that_the_table_does_not_have_is_left_out() {
     let written = holders(T0, &[("x", X), ("y", [Some(30), None])]);
     let one: fn(&Bytes) -> Bytes = |_| foreign(&[("x", X), ("other", OTHER)]);
     let all: fn(&Bytes) -> Bytes = |_| foreign(&[("one", X), ("other", OTHER)]);
-    for (what, file, x) in [("one other field", one, X), ("only other fields", all, [None, None])] {
+    let one_with_ids: fn(&Bytes) -> Bytes = |_| with_column_ids(&foreign(&[("x", X), ("other", OTHER)]));
+    let all_with_ids: fn(&Bytes) -> Bytes = |_| with_column_ids(&foreign(&[("one", X), ("other", OTHER)]));
+    let files = [
+        ("one other field", one, X),
+        ("only other fields", all, [None, None]),
+        ("one, and ids for the columns", one_with_ids, X),
+        ("all, and ids for the columns", all_with_ids, [None, None]),
+    ];
+    for (what, file, x) in files {
         let (lake, store) = faulty_lake();
         let table = lake.create_table("iot.r", &written.schema(), opts()).await.unwrap();
         append_rewritten(&table, Some(i32::try_from(T0 / DAY).unwrap()), written.clone(), file).await;
@@ -1593,7 +1746,7 @@ async fn the_newest_rows_need_a_known_key() {
     }
 }
 
-/// The fields inside a column have ids, too. A cast of a struct goes by their names.
+/// The fields inside a column have ids, too. Once the footer has their names of today, casts go by those.
 #[tokio::test]
 async fn names_inside_columns_are_followed_in_the_newest_rows() {
     let values = |v: f64| Arc::new(Float64Array::from(vec![v, v + 1.0])) as ArrayRef;
