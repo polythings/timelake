@@ -135,7 +135,7 @@ Measured on S3 from an EC2 instance in the same region: TSBS IoT repeat queries 
 
 A lake object also keeps metadata files in memory, already parsed: manifest lists, manifests, last-value indexes, and the footers of Parquet files. Like data files they never change, so they are never checked again. All sessions of the lake object share them. They have one budget, `timelake_metadata_cache_bytes`, and the least recently used go first. The sizes are estimates of the memory each takes, and a file larger than the whole budget is used but not kept.
 
-The footers of files with many columns and many pages take the most: one of 200 columns can take several megabytes. If the tables you query need more than the budget, queries still give the same answers, but read some footers and manifests again, from the block cache or with a request each. Raise the budget for a process that queries many such tables; lower it, or set `0`, for a short-lived or small one. A running query keeps the footers of the files it reads until it ends, whatever the budget.
+The footers of files with many columns take the most: in a table of 300 measurement columns, each took about 0.4 MB, and more row groups and pages per file add to that. If the tables you query need more than the budget, queries still give the same answers, but read some footers and manifests again, from the block cache or with a request each. Raise the budget for a process that queries many such tables; lower it, or set `0`, for a short-lived or small one. A running query keeps the footers of the files it reads until it ends, whatever the budget.
 
 ## Conditional writes are required
 
