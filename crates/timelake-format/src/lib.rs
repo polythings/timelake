@@ -52,6 +52,8 @@ pub mod merge;
 #[cfg(feature = "write")]
 pub mod metadata;
 pub mod name;
+#[cfg(feature = "write")]
+pub mod nested;
 pub mod rollup;
 #[cfg(feature = "write")]
 pub mod rows;
@@ -125,6 +127,14 @@ pub mod property {
     pub const WINDOW_SERIES_ORDER: &str = "timelake.window-series-order";
     /// Signal aggregates of the same readings in one query compute one state (default true).
     pub const SHARED_SIGNAL_STATE: &str = "timelake.shared-signal-state";
+    /// The most memory, in bytes, a session's queries may use together (0, the default: no limit).
+    pub const MEMORY_LIMIT: &str = "timelake.memory-limit";
+    /// Queries at the memory limit write to temporary files instead of failing (default true).
+    pub const SPILL_TO_DISK: &str = "timelake.spill-to-disk";
+    /// How long a query may run, or `off` (the default).
+    pub const QUERY_TIMEOUT: &str = "timelake.query-timeout";
+    /// The most time buckets a query may group by (0: no cap).
+    pub const MAX_TIME_BUCKETS: &str = "timelake.max-time-buckets";
     /// Format of the head object (`metadata/timelake-head`): `arrow` (default), `json`, another
     /// registered codec, or `none` to not write one.
     pub const HEAD_FORMAT: &str = "timelake.head-format";

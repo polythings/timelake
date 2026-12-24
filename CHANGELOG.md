@@ -13,8 +13,13 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - `timebench compat` lets this version and the last release append to, maintain, and read the same tables in turns: many
   kinds of tables, each form of the head, and several orders of who does what. The Python package and the TypeScript
   client of both versions have to give the answers worked out from the rows. CI runs a part, the release script all.
+- Benchmarks: results say which build of Timelake they measured, by the SHA-256 of the library and the command line.
+  Until a release, all builds have one version.
 - Benchmarks: `timebench reads` sends a stream of small reads (latest values, the last hour, now and then a long range)
   to tables a run left, and reports p50, p90, and p99, requests, and the share served by each tier of the cache.
+- Limits for queries, as session settings, all off by default: `memory-limit` with `spill-to-disk` (a query that needs
+  more memory uses temporary files, or fails with an error instead of taking the process down), `query-timeout`, and
+  `max-time-buckets` (a query for more time buckets fails before it reads data). `Error::LimitExceeded` in Rust.
 - Benchmarks: `timebench writers` measures many writers on one table, closed loop or paced, with batches sent twice, and
   compares every row with what was sent. One case lets a writer wait while another commits 150 times.
 - Storage option `timelake_request_rate`: when the store throttles (429 or 503), all requests of the lake slow down, and
@@ -42,9 +47,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   appended. The industrial workload can let a share of its rows arrive late (`--param late=20:6`).
 - `timelake-ingest`, a Rust library for programs that receive records ([docs](https://timelake.dev/docs/ingestion)): a
   pipeline from one YAML file takes JSON, newline-delimited JSON or Arrow batches, changes them with SQL if asked to,
-  and commits them by age, size or row count. Batches sent again with the same id are written once while the table's
-  history has their commit; records that can't be read or don't fit go to a dead-letter table as they were sent, with
-  the reason; a full pipeline refuses new batches at once. In the repository, not on crates.io yet.
+  and commits them by age, size or row count. Batches sent again to an input with the same id are written once while
+  the table's history has their commit; records that can't be read or don't fit go to a dead-letter table as they were
+  sent, with the reason; a full pipeline refuses new batches at once, and a batch can take only so much memory. In the
+  repository, not on crates.io yet.
 - `timelake::parse_schema` reads a schema written as `name:type,…`, as `timelake create --schema` takes it. A column
   given twice is an error that names it.
 - The website has a light theme. It follows the system's setting, and a button in the header switches between light and
@@ -124,6 +130,11 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   that process returned the same error until `version-check-interval` was over, without asking the store again
   ([#351](https://github.com/polythings/timelake/issues/351)). With the default of a second it hardly showed. Now only
   the query that the look was for has the error, and the next one looks again. The TypeScript client had this too.
+- `latest` could leave out series, without an error, after another program had committed a snapshot without Iceberg's
+  optional `total-records`, or with a wrong 0: the next append took the table for empty, and started a last-value index
+  with only its own rows. Appends now count the rows from the manifest list if the snapshot doesn't say that there are
+  any. They start an index only in a table that is certainly empty, and record the right total again. `timelake upgrade`
+  builds the index of such a table, but can't tell one that an earlier version already began too late (#366).
 - Retention took a series out of the last-value index once its newest row was older than the retention, even while the
   partition with that row stayed, so `latest` and latest-row queries missed a series that a scan found. The index now
   loses exactly the series whose rows are dropped. In an existing table such a series is back with its next row.
@@ -156,6 +167,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   held the table, and the table held the lake. A process that opened a lake for each query or each event grew by the
   data each one had read, and kept 2 to 6 connections open for each. Dropping the lake and its tables now frees both. A
   table still works after the lake it came from is dropped.
+- With `head-format=json`, a series whose latest value was NaN or infinity got null for it in queries for the latest rows,
+  and the next append by another process wrote the null into the last-value index (#306). Such an index now stays out of
+  a JSON head, and one in a head of 0.7.0 or older isn't used if it has nulls in a float column. An index that already has
+  the null gets the right value with the series' next reading. Data files and other queries weren't affected.
 - Queries failed with "not found" if the warehouse's path had a space, a letter such as `ü`, or a character such as `~`,
   `%`, `#`, or `[` in it, as iCloud's folder `com~apple~CloudDocs` has (#322). Writing, `latest()`, and compaction worked.
 - The WebAssembly module in the TypeScript package contained folder names of the machine it was built on, as the places
@@ -188,6 +203,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   column has gone to another column, their last-value index can lack series or have values in the wrong column, so
   queries find the newest rows in the data files. If it was the name of a key column, their data files can be sorted by
   the wrong column and hold copies of readings, so queries also sort each file and remove the copies. Both take longer.
+  Both also happen after `timelake alter` has set `series-key` or `time-column` back that another program had changed
+  ([#342](https://github.com/polythings/timelake/issues/342)).
   The same goes for a table whose metadata has lost an old schema, whatever changed in it, since the names in it can't
   be checked any more. Some programs remove old schemas when they clean up.
 - **Values in the wrong column after compaction**, if another program had swapped the names of two columns, or dropped a
@@ -199,6 +216,27 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   merged on their own. **Upgrade every process that writes to such a table**: 0.7.0 and older go on putting values into
   the wrong column. Files that they compacted after the change stay wrong: `timelake rollback` to a snapshot from before
   that compaction brings the old files back, without the rows written since, until that snapshot expires.
+- **Wrong rows from the TypeScript client on tables with a struct, list, or map column**
+  ([#303](https://github.com/polythings/timelake/issues/303)), also in 0.7.0. `range()` and `bucket()` left out nested
+  columns or parts of them, and columns whose name is also that of a field inside an earlier struct, without an error. A
+  filter on such a column could miss rows. Nested columns now come whole, and `zodSource` gives them the type
+  `z.unknown()`, not `z.string()`.
+- **The TypeScript client finds columns by their Iceberg field ids**
+  ([#287](https://github.com/polythings/timelake/issues/287)). After another program renamed a column, `range()` and
+  `bucket()` left out its older values, and after two columns swapped their names, they returned each one's under the
+  other's name. Now every value comes under the name its column has today, and `range({ series: 1 })` works on a table
+  whose series key was renamed. If the key columns can't be told, queries stop with an error, and so does one that needs
+  a column that a file without field ids doesn't tell. After the name of any column has gone to another one, or if the
+  metadata has lost an old schema, `latest()` reads the data files, since 0.7.0 and older may have left series out of the
+  last-value index or put values into the wrong column.
+- TypeScript client: a query over a data file with its timestamps in milliseconds or nanoseconds, as other programs may
+  write them, next to one in the table's microseconds stopped with "column … is … in one file and … in another"
+  ([#368](https://github.com/polythings/timelake/issues/368)). The times are now in the table's unit, as in SQL: digits
+  that it can't hold are cut off, and a time out of its range is an error. A file that lacks a column no longer stops a
+  query, whatever type the column has in other files.
+- **The TypeScript client returns a column that a file lacks as null**, where the row didn't have it before, for example
+  in readings from before the column was added. In a Zod schema of your own, such a column needs `.nullable()`;
+  `.optional()` alone refuses the null. `zodSource` writes `.nullable()` already.
 - `timelake maintain` expires snapshots and deletes unused files also when a step before that fails, such as refreshing a
   rollup. It returned the error first, so such a table kept every snapshot.
 - `column IN (…)` with more than 20 values lost rows if a data file had its columns in another order than the table, as

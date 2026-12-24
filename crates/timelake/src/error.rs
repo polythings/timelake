@@ -34,6 +34,9 @@ pub enum Error {
     /// again is [`Error::AlreadyExists`] if the first call went through.
     #[error("commit outcome unknown: {0}. {retry}", retry = RETRY_UNKNOWN)]
     CommitUnknown(String),
+    /// A query reached one of its session's limits: `memory-limit`, `query-timeout` or `max-time-buckets`.
+    #[error("{0}")]
+    LimitExceeded(String),
     /// Maintenance that couldn't refresh a rollup, or read one before dropping partitions, and did the rest. The message
     /// says why, and which partitions past the retention stay.
     #[error("{message}")]
@@ -65,7 +68,7 @@ pub enum Error {
     Parquet(#[from] parquet::errors::ParquetError),
     /// From query planning or execution.
     #[error(transparent)]
-    DataFusion(#[from] datafusion::error::DataFusionError),
+    DataFusion(datafusion::error::DataFusionError),
     /// From local file system access.
     #[error(transparent)]
     Io(#[from] std::io::Error),
@@ -104,6 +107,19 @@ impl From<timelake_format::error::WriteError> for Error {
 impl From<Infallible> for Error {
     fn from(e: Infallible) -> Self {
         match e {}
+    }
+}
+
+/// [`Error::LimitExceeded`] stays that error when it comes through DataFusion.
+impl From<datafusion::error::DataFusionError> for Error {
+    fn from(e: datafusion::error::DataFusionError) -> Self {
+        use datafusion::error::DataFusionError as D;
+        match e {
+            D::External(e) if matches!(e.downcast_ref(), Some(Self::LimitExceeded(_))) => {
+                e.downcast().map_or_else(|e| Self::DataFusion(D::External(e)), |e| *e)
+            }
+            e => Self::DataFusion(e),
+        }
     }
 }
 

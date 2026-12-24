@@ -92,7 +92,7 @@ Milestones are done, in progress, planned, or exploring (an idea being looked in
 
 | # | Spec | Status | Versions | Updated |
 |---:|---|---|---|---|
-| 21 | [Timelake reader](0021-reader.md) | In progress | 0.1.0, unreleased | 2026-12-23 |
+| 21 | [Timelake reader](0021-reader.md) | In progress | 0.1.0, unreleased | 2026-12-24 |
 | 22 | [Block cache](0022-block-cache.md) | Done | 0.5.0, 0.7.0, unreleased | 2026-12-23 |
 | 23 | [Filter pushdown](0023-filter-pushdown.md) | Done | 0.7.0 | 2026-10-17 |
 | 24 | [Pruning with long IN lists](0024-in-list-pruning.md) | Done | 0.7.0 | 2026-10-18 |
@@ -122,7 +122,7 @@ Milestones are done, in progress, planned, or exploring (an idea being looked in
 
 | # | Spec | Status | Versions | Updated |
 |---:|---|---|---|---|
-| 36 | [Ingestion and rules](0036-ingest-and-rules.md) | In progress | unreleased | 2026-12-23 |
+| 36 | [Ingestion and rules](0036-ingest-and-rules.md) | In progress | unreleased | 2026-12-24 |
 | 37 | [Data to events](0037-data-to-events.md) | Planned | – | 2026-10-13 |
 | 38 | [Static read models](0038-read-models.md) | Planned | – | 2026-10-13 |
 | 39 | [Computed metrics](0039-computed-metrics.md) | Planned | – | 2026-11-30 |
