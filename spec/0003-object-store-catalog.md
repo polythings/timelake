@@ -46,7 +46,9 @@ concurrent writers need nothing but the bucket.
   or failed is read back. If there is a table without a hint, as after a create that crashed, `create_table` writes the
   hint and then says "already exists".
 - **Listing tables:** a directory with metadata files counts, unless the newest one is a marker. So `tables()` lists the
-  versions of each directory, and reads the newest file only if it is as small as a marker.
+  versions of each directory, and reads the newest file only if it is as small as a marker. That is one LIST for each
+  table, where it was a HEAD of the hint before. For 100 tables, with 30 ms per request (RustFS behind a proxy, a new
+  process each time), it takes 350 ms instead of 330 with 3 versions per table, and 455 ms instead of 335 with 51.
 - **Stores:** any store with conditional writes, and listings that show a file as soon as it is written: S3, GCS, Azure, R2, Tigris, MinIO, RustFS, local disk. HTTPS for
   reading only.
 - **Testing the store:** before an opened lake creates its first table in object storage, it writes an object of its
