@@ -681,6 +681,8 @@ pub(crate) async fn drop(lake: &Lake, name: &TableName) -> Result<()> {
 mod tests {
     use std::sync::Arc;
 
+    use futures::StreamExt;
+
     use super::*;
     use crate::testing::{Cut, FaultyStore, Op, answer, batch, faulty_lake, no_maintenance, opts, reopen, schema};
     use crate::{MaintainOptions, MaintainReport, Session, TableOptions};
@@ -787,38 +789,40 @@ mod tests {
         assert_eq!(answer(&routed, latest).await.unwrap(), answer(&unrouted, scanned).await.unwrap(), "latest, {case}");
     }
 
-    /// Maintenance in which any of the requests fails, whether that one takes effect or not, and whether the run stops
-    /// there or goes on, costs a rollup no row that retention drops: the next run completes it. Queries on the raw table
-    /// give what its rows give at all times.
-    #[tokio::test]
+    /// Maintenance of `store` that goes wrong as `cut` says costs a rollup no row that retention drops: the next run gives
+    /// each of [`WIDTHS`] what it is to have, `want`. Queries on the raw table give what its rows give at all times.
+    async fn completes_after(store: Arc<FaultyStore>, cut: Cut, want: Arc<Vec<String>>) {
+        let case = format!("{cut:?}");
+        store.cut(Some(cut));
+        let _ = maintain(&store).await;
+        store.cut(None);
+        check_answers(&store, &format!("failed at {case}")).await;
+        maintain(&store).await.unwrap();
+        check_answers(&store, &format!("completed after {case}")).await;
+        for ((name, _), want) in WIDTHS.iter().zip(want.iter()) {
+            assert_eq!(stored(&store, name).await, *want, "{name}, {case}");
+        }
+    }
+
+    /// Any of the requests can fail, whether that one takes effect or not, and whether the run stops there or goes on.
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_run_that_fails_on_the_way_costs_rollups_no_rows() {
         let healthy = before_retention(&WIDTHS, "8d", &[12, 11, 0], &[12, 10, 0]).await;
-        let names = WIDTHS.map(|(name, _)| name);
         let mut want = vec![];
-        for name in names {
+        for (name, _) in WIDTHS {
             want.push(complete(&healthy, name).await);
         }
-        let whole = healthy.fork();
+        let (whole, want) = (healthy.fork(), Arc::new(want));
         whole.cut(None);
         let report = maintain(&whole).await.unwrap();
         assert_eq!((report.partitions_dropped, report.rollups_refreshed, report.rollup_rows_skipped), (3, 3, 0));
-        let requests = whole.requests();
-        let cuts =
-            (1..=requests).flat_map(|n| [(n, false, true), (n, true, true), (n, false, false), (n, true, false)]);
-        for (request, takes_effect, stays_down) in cuts {
-            let case =
-                format!("request {request} of {requests}, takes effect: {takes_effect}, stays down: {stays_down}");
-            let store = healthy.fork();
-            store.cut(Some(Cut { request, takes_effect, stays_down }));
-            let _ = maintain(&store).await;
-            store.cut(None);
-            check_answers(&store, &format!("failed at {case}")).await;
-            maintain(&store).await.unwrap();
-            check_answers(&store, &format!("completed after {case}")).await;
-            for (name, want) in names.iter().zip(&want) {
-                assert_eq!(stored(&store, name).await, *want, "{name}, {case}");
-            }
-        }
+        let ways = [(false, true), (true, true), (false, false), (true, false)];
+        let cuts = (1..=whole.requests()).flat_map(|request| ways.map(|way| (request, way)));
+        let runs = futures::stream::iter(cuts).map(|(request, (takes_effect, stays_down))| {
+            let cut = Cut { request, takes_effect, stays_down };
+            tokio::spawn(completes_after(healthy.fork(), cut, Arc::clone(&want)))
+        });
+        runs.buffer_unordered(8).for_each(|run| async { run.unwrap() }).await;
     }
 
     /// The report and the message of maintenance that couldn't refresh a rollup.
