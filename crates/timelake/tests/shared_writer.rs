@@ -657,6 +657,33 @@ async fn shared_compaction_keeps_the_last_value_index() {
     assert!(state.last_value_index().is_some_and(|i| Some(&i) != index.as_ref()), "the next append extends it");
 }
 
+/// An index that `timelake upgrade` 0.7.0 built isn't sorted, and an append to it could leave a series in it twice. The
+/// shared writer's next append puts it right.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shared_append_repairs_an_index_that_an_old_upgrade_built() {
+    let (dir, lake) = temp_lake();
+    let t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+    let of = |device: usize, time: i64, value: f64| batch(T0 + time, 1, 1, 10, |_, _| value).slice(device, 1);
+    let rows = [of(4, 5, 4.0), of(3, 1, 0.0), of(2, 2, 2.0), of(3, 5, 3.0), of(1, 3, 1.0)];
+    let (t, _) = t.append(&rows, no_maintenance()).await.unwrap();
+    timelake::flush().await;
+    let index = arrow::compute::concat_batches(&rows[0].schema(), &rows).unwrap();
+    let index = timelake_format::lvi::encode(&index).unwrap();
+    lake.storage().write(&t.last_value_index().unwrap(), index.into()).await.unwrap();
+    lake.storage().delete(&timelake_format::layout::head_uri(t.location())).await.unwrap();
+    let latest = async || {
+        let rows = Session::new(reopen(&dir)).latest("iot.r").await.unwrap().collect().await.unwrap();
+        let mut values = common::f64_values(&rows);
+        values.sort_by(f64::total_cmp);
+        values
+    };
+    assert_eq!(latest().await, [0.0, 1.0, 2.0, 3.0, 4.0]);
+    let host = EngineHost::new(&lake);
+    let state = TableState::load(&&host, t.location()).await.unwrap();
+    append(&&host, state, &[of(2, 6, 5.0)], &shared_no_maintenance()).await.unwrap();
+    assert_eq!(latest().await, [1.0, 3.0, 4.0, 5.0]);
+}
+
 /// Snapshot counts and file sizes at the top of their range don't overflow the thresholds of
 /// inline maintenance or compaction, in the engine or the shared writer.
 #[tokio::test(flavor = "multi_thread")]

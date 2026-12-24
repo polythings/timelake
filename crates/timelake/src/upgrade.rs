@@ -415,6 +415,25 @@ mod tests {
         }
     }
 
+    /// Up to 0.7.0 an upgrade built an index that wasn't sorted, and an append to it could leave a series in it twice.
+    /// The next append puts it right.
+    #[tokio::test]
+    async fn an_append_repairs_an_index_that_an_old_upgrade_built() {
+        let (lake, store) = faulty_lake();
+        let t = lake.create_table("iot.r", &crate::testing::schema(), opts()).await.unwrap();
+        let rows = [(T0 + 5, 4, 4.0), (T0 + 1, 3, 0.0), (T0 + 2, 2, 2.0), (T0 + 5, 3, 3.0), (T0 + 3, 1, 3.0)];
+        let (t, _) = t.append(&[batch(&rows)], no_maintenance()).await.unwrap();
+        crate::flush().await;
+        let index = timelake_format::lvi::encode(&batch(&rows)).unwrap();
+        lake.storage().write(&t.last_value_index().unwrap(), index.into()).await.unwrap();
+        lake.storage().delete(&timelake_format::layout::head_uri(t.location())).await.unwrap();
+        let before = [(1, 3.0), (2, 2.0), (3, 0.0), (3, 3.0), (4, 4.0)];
+        assert_eq!(latest(&store).await, before);
+        let t = reopen(&store).table("iot.r").await.unwrap();
+        t.append(&[batch(&[(T0 + 6, 2, 5.0)])], no_maintenance()).await.unwrap();
+        assert_eq!(latest(&store).await, [(1, 3.0), (2, 5.0), (3, 3.0), (4, 4.0)]);
+    }
+
     /// After a rollback, a batch from the abandoned snapshots is no longer a duplicate.
     #[tokio::test]
     async fn rolled_back_batches_can_be_appended_again() {

@@ -33,7 +33,10 @@ hundreds of thousands of series; making its cost per commit independent of the s
 - **Built by `timelake upgrade`** for a table that has none: the newest row of every series, from a scan, sorted as the
   merge needs it. An index is only right for the rows it was made from. If others commit first, the upgrade adds the
   newest rows of the files appended since, or, after anything but appends and compactions, scans the table again. It
-  goes on only on top of a version with the same rows (#308).
+  goes on only on top of a version with the same rows (#308). Up to 0.7.0 the index that it built wasn't sorted, and
+  the appends after it could leave a series in it twice. So the merge looks whether an index is sorted, with the keys
+  it has encoded anyway. If not, the index and the new rows are sorted together, and the newest row of each series is
+  kept (#361). Until that append, `latest` can still give a series twice.
 - **Schema changes:** an index has the columns the table had when it was written. Reading and extending it fits it to
   the table's schema by Iceberg field id: a renamed column keeps its values, a dropped one is left out, and a new one
   is null. The same goes for the index in a head, whose metadata can be newer than its index: a Timelake up to 0.7 that
@@ -69,4 +72,5 @@ hundreds of thousands of series; making its cost per commit independent of the s
 - 2026-10-19: extended by merging sorted indexes; moved from SPEC.md (spec 6, spec 26) into this spec when the specs
   were regrouped one per feature.
 - 2026-12-23: read and extended after another program changed the table's schema
-- 2026-12-24: an upgrade's index has the rows that others append while it is built (#308), and is sorted (#361)
+- 2026-12-24: an upgrade's index has the rows that others append while it is built (#308), and is sorted. One that isn't
+  is put right by the next append (#361).
