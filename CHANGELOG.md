@@ -292,8 +292,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   This doesn't cover files that 0.7.0 and older wrote ([#360](https://github.com/polythings/timelake/issues/360)).
 - Compaction read each file that isn't in the order of the key whole, up to 24 at once, and sorted it in one piece. The
   first `maintain` after a key column was renamed meets files like that. Now it reads the key columns first and streams a
-  file that is in order after all. Any other is sorted in runs that are kept compressed, and a merge takes at most
-  `timelake.target-file-size-bytes` of them, or one.
+  file that is in order after all. Any other is sorted in runs that are kept compressed. The new setting
+  `compact-sort-memory` limits what they take together: three times `target-file-size-bytes` by default, and at most
+  24 MiB in the TypeScript writer (its option `compactSortMemory`). Files that need more are merged in parts. One that
+  needs more on its own stays, and the report names it in `files_unsorted` (`filesUnsorted`).
 - With `timelake.read_dedup_strategy = 'keys-first'`, queries left out readings that a data file holds more than once,
   every copy of them. Files that Timelake wrote don't, but those of another engine can. The strategy now tells copies
   apart by their row in the file, and files that aren't sorted by the key are read with `merge`.

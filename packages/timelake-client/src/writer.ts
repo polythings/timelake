@@ -68,6 +68,8 @@ export interface AppendRowsOptions {
   maintain?: boolean
   /** Bytes of files inline compaction may read after the append. Default 64 MiB, which keeps a Worker request well inside its CPU limit. */
   maxCompactBytes?: number
+  /** As in `maintain`. */
+  compactSortMemory?: number
 }
 
 export interface MaintainOptions {
@@ -79,6 +81,12 @@ export interface MaintainOptions {
   expire?: boolean
   /** Stop compacting once this many bytes of files were read (at least one group is compacted); the next run continues. */
   maxBytes?: number
+  /**
+   * Bytes that compaction may use for the rows of files that aren't in the order of the series key and the time, such as
+   * other engines' files. If a merge has more of them, it is done in parts; a file that doesn't fit on its own stays as it
+   * is (`filesUnsorted`). Default: the table's `compact-sort-memory`, but at most 24 MiB, which fits into a Worker.
+   */
+  compactSortMemory?: number
 }
 
 /** What maintenance did: the fields of the engine's report (and Python's), in camelCase. */
@@ -89,10 +97,12 @@ export interface MaintainReport {
   rowsRewritten: number
   bytesRewritten: number
   duplicatesRemoved: number
-  /** Compaction left files a later run merges: it stopped at `maxBytes`, or merged a large group in parts. */
+  /** Compaction left files a later run merges: it stopped at `maxBytes`, or merged a group in parts. */
   moreToCompact: boolean
   /** Files compaction left alone, because it can't match their columns with the table's for certain. */
   filesUnmatched: string[]
+  /** Files compaction left alone, because sorting one of them takes more memory than `compactSortMemory`. */
+  filesUnsorted: string[]
   partitionsDropped: number
   filesDropped: number
   /** Always 0 here: the engine refreshes rollups, the WebAssembly writer doesn't. */

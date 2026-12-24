@@ -74,6 +74,9 @@ pub struct MaintainOptions {
     /// compacted); the next run continues. Merges that were lost to another process count too, and after one of them the
     /// run only merges what still fits.
     pub max_bytes: Option<u64>,
+    /// How many bytes of sorted rows a merge may hold in memory, if it has files that aren't in the order of the key.
+    /// `None`: as the table's `compact-sort-memory` says.
+    pub sort_memory: Option<u64>,
     /// Which of the table's rollups to bring up to date, after compaction.
     pub rollups: RollupRefresh,
 }
@@ -89,6 +92,7 @@ impl Default for MaintainOptions {
             tiered: false,
             cold_after: None,
             max_bytes: None,
+            sort_memory: None,
             rollups: RollupRefresh::Always,
         }
     }
@@ -148,6 +152,7 @@ impl MaintainOptions {
             tiered: true,
             cold_after: c.compact_cold_after,
             max_bytes: None,
+            sort_memory: None,
             rollups: RollupRefresh::Due,
         }
     }
@@ -189,6 +194,9 @@ pub struct MaintainReport {
     /// The data files that compaction would have merged but left alone, because their columns can't
     /// be matched with the table's for certain. Later runs leave them alone too.
     pub files_unmatched: Vec<String>,
+    /// The files compaction left alone because they aren't in the order of the key, and sorting one of them takes more
+    /// memory than `compact-sort-memory`. Queries sort them each time.
+    pub files_unsorted: Vec<String>,
     /// Partitions dropped by retention.
     pub partitions_dropped: usize,
     /// Data files dropped by retention.
@@ -260,9 +268,6 @@ pub struct PlanFile<'a> {
     /// Whether its rows are in the order of the key, each key once if the table deduplicates
     /// ([`Contract::in_key_order`]), or are taken for it ([`MaintainOptions::takes_for_sorted`]).
     pub sorted: bool,
-    /// Whether a merge may have to sort its rows first ([`Contract::in_key_order`]). As long as the footer wasn't read,
-    /// this goes by the manifest ([`Contract::may_need_sort`]).
-    pub to_sort: bool,
     /// The lower bound of its time column (µs since the epoch), if recorded.
     pub oldest_time: Option<i64>,
     /// The upper bound of its time column (µs since the epoch), if recorded.
@@ -282,10 +287,12 @@ impl PlanFile<'_> {
         sort_order: Option<i32>,
         footer: Option<&ParquetMetaData>,
     ) -> Self {
-        let in_order = footer.is_some_and(|footer| contract.in_key_order(sort_order, footer));
-        let once = !contract.dedup || footer.is_some_and(|footer| contract.in_key_order_once(sort_order, footer));
-        let sorted = if opts.tiered { self.sorted } else { in_order && once };
-        Self { matches: footer.is_some(), sorted, to_sort: !in_order, ..self }
+        let sorted = |footer| {
+            let once = contract.in_key_order_once(sort_order, footer);
+            once || (!contract.dedup && contract.in_key_order(sort_order, footer))
+        };
+        let sorted = if opts.tiered { self.sorted } else { footer.is_some_and(sorted) };
+        Self { matches: footer.is_some(), sorted, ..self }
     }
 }
 
@@ -307,15 +314,6 @@ pub struct CompactionPlan {
     pub groups: Vec<MergeGroup>,
     /// A later run has more to merge (see [`MaintainReport::more_to_compact`]).
     pub more_to_compact: bool,
-}
-
-/// What merges found in the footers that a plan made without them didn't know. The groups with such files stay as they are.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Unplanned {
-    /// The paths of files whose columns can't be matched with the table's.
-    pub unmatched: Vec<String>,
-    /// A group had more to sort than one merge takes ([`max_to_sort`]).
-    pub too_much_to_sort: bool,
 }
 
 impl CompactionPlan {
@@ -402,16 +400,16 @@ fn is_unsorted(contract: &Contract, f: &PlanFile<'_>) -> bool {
     !contract.key_sort_orders.is_empty() && !f.sorted
 }
 
-/// Whether a file is small enough to be worth compacting.
-fn is_small(contract: &Contract, f: &PlanFile<'_>) -> bool {
-    f.size < contract.target_file_size / SMALL_FILE_DENOMINATOR * SMALL_FILE_NUMERATOR
+/// Whether a file of `size` bytes is small enough to be worth compacting.
+pub(super) fn is_small(contract: &Contract, size: u64) -> bool {
+    size < contract.target_file_size / SMALL_FILE_DENOMINATOR * SMALL_FILE_NUMERATOR
 }
 
 /// Tiered mode: runs (in commit order) of at least `min_files` small files of one size tier.
 fn size_tiers(contract: &Contract, files: &[PlanFile<'_>], run: &[usize], min_files: usize) -> Vec<Vec<usize>> {
     let tier = |&i: &usize| {
         let f = &files[i];
-        is_small(contract, f).then(|| (f.size >> TIER_BASE_SHIFT).max(1).ilog(TIER_GROWTH))
+        is_small(contract, f.size).then(|| (f.size >> TIER_BASE_SHIFT).max(1).ilog(TIER_GROWTH))
     };
     run.chunk_by(|a, b| tier(a) == tier(b))
         .filter(|r| tier(&r[0]).is_some() && r.len() >= min_files)
@@ -427,7 +425,7 @@ fn whole_or_small_runs(
     run: &[usize],
     min_files: usize,
 ) -> Vec<Vec<usize>> {
-    let small = |i: &usize| is_small(contract, &files[*i]);
+    let small = |i: &usize| is_small(contract, files[*i].size);
     let n_small = run.iter().filter(|i| small(i)).count();
     let unsorted = run.iter().any(|&i| is_unsorted(contract, &files[i]));
     if n_small < min_files && !(unsorted && min_files <= 2) {
@@ -452,9 +450,9 @@ fn cold_partitions(contract: &Contract, files: &[PlanFile<'_>], opts: &MaintainO
     files.iter().filter_map(|f| f.partition).filter(|&p| ended(p)).map(Some).collect()
 }
 
-/// Splits groups larger than a merge takes, or with too much to sort, into parts, consecutive in commit order, and
-/// keeps the groups that fit in `max_bytes` (at least one). A part that would come out as it is goes: each run with a
-/// limit would begin with it again, and never get to the others.
+/// Splits groups larger than a merge takes into balanced parts, consecutive in commit order, and
+/// keeps the groups that fit in `max_bytes` (at least one). A part that would come out as it is goes:
+/// each run with a limit would begin with it again, and never get to the others.
 fn limit(
     contract: &Contract,
     files: &[PlanFile<'_>],
@@ -463,16 +461,14 @@ fn limit(
 ) -> CompactionPlan {
     let gains = |part: &[usize]| {
         part.iter().any(|&i| is_unsorted(contract, &files[i]))
-            || part.iter().filter(|&&i| is_small(contract, &files[i])).count() >= 2
+            || part.iter().filter(|&&i| is_small(contract, files[i].size)).count() >= 2
     };
     let mut split = false;
     let mut out: Vec<MergeGroup> = vec![];
     for g in groups {
-        let parts = merge_parts(contract, files, &g.files);
-        split |= parts.first().is_none_or(|part| part.len() < g.files.len());
-        out.extend(
-            parts.into_iter().filter(|part| gains(part)).map(|files| MergeGroup { partition: g.partition, files }),
-        );
+        split |= g.files.len() > MAX_MERGE_INPUTS;
+        let parts = merge_parts(files, &g.files).into_iter().filter(|part| gains(part));
+        out.extend(parts.map(|files| MergeGroup { partition: g.partition, files }));
     }
     let mut stopped = false;
     if let Some(max) = max_bytes {
@@ -491,53 +487,23 @@ fn limit(
     CompactionPlan { more_to_compact: !out.is_empty() && (split || stopped), groups: out }
 }
 
-/// `group` (in commit order) as it is if one merge takes it: at most [`MAX_MERGE_INPUTS`] files, with at most
-/// [`max_to_sort`] bytes to sort. Else in balanced parts, cut between commits, for the reason that [`leave_cut_commit`]
-/// gives. Only the oldest commit of a part can have other files that aren't in it: they stay older than all that comes
-/// with the later commits. So files of it that have nothing to gain are left out, and a commit that is too much for one
-/// merge (another engine's) is cut itself, and its last files go on with the next commit.
-fn merge_parts(contract: &Contract, files: &[PlanFile<'_>], group: &[usize]) -> Vec<Vec<usize>> {
-    let sizes =
-        |run: &[usize]| run.iter().map(|&i| &files[i]).filter(|f| f.to_sort).map(|f| f.size).collect::<Vec<_>>();
-    let fits = |run: &[usize]| run.len() <= MAX_MERGE_INPUTS && !too_much_to_sort(contract, &sizes(run));
-    if fits(group) {
+/// `group` (in commit order) in balanced parts of at most [`MAX_MERGE_INPUTS`] files, cut between
+/// commits, for the reason that [`leave_cut_commit`] gives. Of a commit with more files than a merge
+/// takes (another engine's), one part is merged; the next run goes on.
+fn merge_parts(files: &[PlanFile<'_>], group: &[usize]) -> Vec<Vec<usize>> {
+    if group.len() <= MAX_MERGE_INPUTS {
         return vec![group.to_vec()];
     }
-    let worth_it = |i: &usize| is_small(contract, &files[*i]) || is_unsorted(contract, &files[*i]);
-    let balanced = group.len().div_ceil(group.len().div_ceil(MAX_MERGE_INPUTS));
+    let size = group.len().div_ceil(group.len().div_ceil(MAX_MERGE_INPUTS));
     let mut parts: Vec<Vec<usize>> = vec![];
-    // Whether the next commit may go into the last part.
-    let mut open = false;
     for commit in group.chunk_by(|&a, &b| files[a].sequence_number == files[b].sequence_number) {
-        if let (true, Some(part)) = (open, parts.last_mut()) {
-            let both = [part.as_slice(), commit].concat();
-            if both.len() <= balanced && fits(&both) {
-                *part = both;
-                continue;
-            }
-        }
-        open = false;
-        for i in commit.iter().copied().filter(worth_it) {
-            match parts.last_mut() {
-                Some(part) if open && fits(&[part.as_slice(), &[i]].concat()) => part.push(i),
-                _ => parts.push(vec![i]),
-            }
-            open = true;
+        let commit = &commit[..commit.len().min(MAX_MERGE_INPUTS)];
+        match parts.last_mut() {
+            Some(part) if part.len() + commit.len() <= size => part.extend(commit),
+            _ => parts.push(commit.to_vec()),
         }
     }
     parts
-}
-
-/// Whether files of `sizes`, those that a merge has to sort first, are too much for one: more than [`max_to_sort`], unless
-/// it's a single file.
-pub fn too_much_to_sort(contract: &Contract, sizes: &[u64]) -> bool {
-    sizes.len() > 1 && sizes.iter().fold(0u64, |sum, size| sum.saturating_add(*size)) > max_to_sort(contract)
-}
-
-/// How many bytes of files a merge takes that it has to sort first, one file excepted: it holds these in memory,
-/// compressed ([`crate::sort`]).
-pub fn max_to_sort(contract: &Contract) -> u64 {
-    contract.target_file_size
 }
 
 /// What retention drops: nothing, by default.
@@ -801,7 +767,6 @@ mod tests {
             size,
             sequence_number,
             sorted: true,
-            to_sort: false,
             oldest_time: Chunk::Day.start_micros(partition).ok(),
             newest_time: Chunk::Day.start_micros(partition).ok(),
             matches: true,
@@ -810,61 +775,6 @@ mod tests {
 
     fn groups(plan: &CompactionPlan) -> Vec<Vec<usize>> {
         plan.groups.iter().map(|g| g.files.clone()).collect()
-    }
-
-    /// A merge holds the files that it has to sort. The rest of a group goes to other merges, and a file that is sorted
-    /// and would be alone in one stays.
-    #[test]
-    fn a_merge_sorts_a_bounded_size_of_files() {
-        let c = contract(&[]);
-        let unsorted = |n, size| PlanFile { sorted: false, to_sort: true, ..file("a", 1, size, n) };
-        let plan = |files: &[PlanFile<'_>]| compaction_plan(&c, files, &MaintainOptions::default(), 0);
-        let sizes = [40, 40, 40, 90, 200, 5].map(|size| size * 1_000_000);
-        let files: Vec<_> = sizes.into_iter().zip(1..).map(|(size, n)| unsorted(n, size)).collect();
-        assert_eq!(groups(&plan(&files)), [vec![0, 1], vec![2], vec![3], vec![4], vec![5]]);
-        assert!(plan(&files).more_to_compact);
-        // What is already sorted isn't held, and doesn't count.
-        let mixed = [files[0], file("b", 1, 90_000_000, 2), files[2], files[3], file("c", 1, 90_000_000, 5)];
-        assert_eq!(groups(&plan(&mixed)), [vec![0, 1, 2], vec![3, 4]]);
-        let gained = [unsorted(1, 90_000_000), PlanFile { to_sort: true, ..file("d", 1, 90_000_000, 2) }];
-        assert_eq!(groups(&plan(&gained)), [vec![0]], "nothing to gain for the second");
-        assert!(!plan(&files[..2]).more_to_compact);
-        // Files of one commit are only cut if they are too much, and then no older file goes with a part of them.
-        let commit = |n, sizes: &[u64]| sizes.iter().map(|size| unsorted(n, size * 1_000_000)).collect::<Vec<_>>();
-        let files = [commit(1, &[40]), commit(2, &[40, 40]), commit(3, &[10])].concat();
-        assert_eq!(groups(&plan(&files)), [vec![0], vec![1, 2, 3]]);
-        let files = [commit(1, &[10]), commit(2, &[60, 30, 60]), commit(3, &[10])].concat();
-        assert_eq!(groups(&plan(&files)), [vec![0], vec![1, 2], vec![3, 4]]);
-        assert!(plan(&files).more_to_compact);
-        // One file is sorted however large it is, also beside files that are in order.
-        let files = [unsorted(1, 300_000_000), file("e", 1, 5_000_000, 2), file("f", 1, 5_000_000, 3)];
-        assert_eq!(groups(&plan(&files)), [vec![0, 1, 2]]);
-    }
-
-    /// Without a sort order by the key in the metadata, a merge has to sort every file, and none is rewritten for that.
-    /// What is too much for one merge must not keep small files from each other.
-    #[test]
-    fn small_files_beside_large_ones_are_merged_without_a_sort_order() {
-        let c = Contract { key_sort_orders: vec![], ..contract(&[]) };
-        let commit = |n, sizes: &[u64]| {
-            let one = |size: &u64| PlanFile { to_sort: true, sorted: false, ..file("a", 1, size * 1_000_000, n) };
-            sizes.iter().map(one).collect::<Vec<_>>()
-        };
-        for (commits, merged) in [
-            // The first part of a commit has nothing to gain, the second one does, or with the next commit.
-            (vec![vec![60, 60, 30]], vec![vec![1, 2]]),
-            (vec![vec![60, 60], vec![30]], vec![vec![1, 2]]),
-            // The large file of the older commit stays.
-            (vec![vec![90, 20], vec![15]], vec![vec![1, 2]]),
-            (vec![vec![90], vec![20], vec![15]], vec![vec![1, 2]]),
-            // The small files of two commits aren't merged across one that stays.
-            (vec![vec![20], vec![90], vec![15]], vec![]),
-            (vec![vec![90, 20]], vec![]),
-        ] {
-            let files: Vec<_> = commits.iter().zip(1..).flat_map(|(sizes, n)| commit(n, sizes)).collect();
-            let plan = compaction_plan(&c, &files, &MaintainOptions::default(), 0);
-            assert_eq!((groups(&plan), plan.more_to_compact), (merged.clone(), !merged.is_empty()), "{commits:?}");
-        }
     }
 
     /// Partitions past the retention are left alone, by a full run and by one after an append, also if they are cold.
@@ -1037,11 +947,11 @@ mod tests {
             assert_eq!(groups(&compaction_plan(&day, &files, opts, now)), [vec![0, 1]]);
         }
 
-        // More files than a merge takes: 12 commits of one file and one of 14, or a commit of all of them, which is cut.
+        // More files than a merge takes: 12 commits of one file and one of 14, or a commit of all of them.
         let files = commits(&|i| i64::try_from(i.min(12)).unwrap(), &small, 26);
         assert_eq!(planned(&files, &full), (vec![(0..12).collect(), (12..26).collect()], true));
         let files = commits(&|_| 1, &small, 26);
-        assert_eq!(planned(&files, &full), (vec![(0..24).collect(), vec![24, 25]], true));
+        assert_eq!(planned(&files, &full), (vec![(0..24).collect()], true));
         // A part of one file isn't written again.
         let files = commits(&|i| i64::from(i > 0), &small, 25);
         assert_eq!(planned(&files, &full), (vec![(1..25).collect()], true));
@@ -1060,7 +970,6 @@ mod tests {
                 size: MB,
                 sequence_number: i,
                 sorted: true,
-                to_sort: false,
                 oldest_time: None,
                 newest_time: None,
                 matches: true,
@@ -1080,8 +989,8 @@ mod tests {
         assert_eq!((plan.groups.len(), plan.more_to_compact), (1, true), "at least one group");
     }
 
-    /// Large files of another engine's sort order are rewritten in parts, which begin with one of them. A part without one
-    /// would come out as it is, so each run with a limit would start with it again, and never get to the others.
+    /// Large files of another engine's sort order are rewritten in parts. A part without one would come out as it is, so
+    /// each run with a limit would start with it again, and never get to the others.
     #[test]
     fn parts_that_gain_nothing_are_left_out() {
         let c = contract(&[]);
@@ -1092,7 +1001,7 @@ mod tests {
         for max_bytes in [None, Some(200 * MB)] {
             let opts = MaintainOptions { max_bytes, ..MaintainOptions::default() };
             let plan = compaction_plan(&c, &files, &opts, 0);
-            assert_eq!((groups(&plan), plan.more_to_compact), (vec![(20..30).collect()], true));
+            assert_eq!((groups(&plan), plan.more_to_compact), (vec![(15..30).collect()], true));
         }
         files[20].sorted = true;
         assert_eq!(compaction_plan(&c, &files, &MaintainOptions::default(), 0), CompactionPlan::default());

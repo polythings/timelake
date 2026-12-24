@@ -119,9 +119,18 @@ duplicates on its own ([spec 12](0012-late-data-and-dedup.md)). Compaction becom
   streamed like any other. Most files of a table whose key was renamed are. If not, its rows are sorted in runs of
   64 MiB in Arrow's format (16 MiB in WebAssembly), each kept as compressed Parquet in memory, and merged from there.
   Before, such a file was sorted at once, which takes three times its size in Arrow's format.
-- A merge takes at most `target-file-size-bytes` of such files, or one larger one, and the engine's merges that run at the
-  same time share that limit. The rest of a group goes to other merges, and `more_to_compact` is set. If the plan was
-  made without footers, the merge finds out, and the plan is made again with them, as for files that don't match.
+- What a merge holds of sorted rows is limited by `compact-sort-memory` (unreleased): by default three times
+  `target-file-size-bytes`, because the runs of a file take one to two and a half times its size, so one file of the
+  target size fits. The bytes that count are those that are held: the compressed runs, and what the merge has of each of
+  them in Arrow's format. The run being filled and the one being sorted come on top. The engine has one merge at a time
+  that sorts. `0` leaves files that aren't in order alone.
+- **A merge in pieces** (`timelake_format::maintain::Pieces`, both writers): nobody knows how much a file takes before it
+  is sorted, so neither the plan nor the merge can tell in advance how many fit. The files of a group are sorted one after
+  the other in commit order. When the next one doesn't fit any more, the ones so far are merged, up to the last commit that
+  is complete, and the rest goes on in the next piece. The pieces are merged one after the other and committed together.
+  If there is more than one, `more_to_compact` is set: the next run merges them as streams. A file that doesn't fit
+  on its own stays, nothing is merged across it, and it's in the report (`files_unsorted`). Each full run tries it again,
+  since its footer says that it isn't sorted.
 - The merge is a state machine with no I/O (it says which input needs its next batch, and takes batches as they come),
   so the engine (async, object store) and the WASM writer (JS store) run the same code.
 
@@ -174,6 +183,6 @@ them ignore them):
 - 2026-12-23: a file's columns are found by field id; a file that can't be matched stays (#291).
 - 2026-12-24: partitions past the retention are left as they are; a commit's files are merged with older ones all together
   or not at all (#362).
-- 2026-12-24: files that aren't in order are sorted in runs, with a limit per merge.
+- 2026-12-24: files that aren't in order are sorted in runs, within `compact-sort-memory`.
 - 2026-12-24: a file is sorted if the order it names is the key's, and, once a name of a key column has moved, if its
   footer has the key's field ids (#305).

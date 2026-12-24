@@ -1,9 +1,10 @@
 //! Sorting the rows of a data file that isn't in the order of the key, for compaction (spec 19). It does no I/O: the
 //! caller feeds batches as it reads them.
 //!
-//! A file can have many times its size in Arrow's format, and a sort needs the rows three times: as they came, in one
-//! piece, and in their new order. So [`RunSorter`] sorts runs of bounded size, keeps each compressed, and merges them.
-//! It holds about as many bytes as the file has, and one run in Arrow's format.
+//! A file can have many times its size in Arrow's format. So [`RunSorter`] sorts runs of bounded size, keeps each
+//! compressed, and merges them. It counts what it holds ([`RunSorter::held`]): the compressed runs, which are one to two
+//! and a half times as large as the file, and what the merge of the runs has of each of them in Arrow's format. The run
+//! that is being filled or sorted comes on top.
 //!
 //! Most files that have to be checked turn out to be in order, such as those from before a column was renamed.
 //! [`OrderCheck`] tells from the key columns alone, and such a file is then read as a stream.
@@ -11,7 +12,8 @@
 use arrow_array::{ArrayRef, RecordBatch};
 use arrow_row::{OwnedRow, RowConverter, SortField};
 use arrow_schema::{ArrowError, SchemaRef};
-use arrow_select::concat::concat_batches;
+use arrow_select::concat::concat;
+use arrow_select::interleave::interleave_record_batch;
 use bytes::Bytes;
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ParquetRecordBatchReaderBuilder};
 use parquet::arrow::{ArrowWriter, ProjectionMask};
@@ -19,15 +21,15 @@ use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
 
 use crate::error::WriteResult;
+use crate::maintain::MAX_MERGE_INPUTS;
 use crate::merge::{Merge, MergeOptions, Step};
-use crate::rows::{ASCENDING, stable_sort};
+use crate::rows::{ASCENDING, columns, stable_sort_indices};
 
-/// Rows of this many bytes in Arrow's format, or fewer, stay as they are instead of being compressed.
+/// Rows of this many bytes in Arrow's format, or fewer, can stay as they are instead of being compressed.
 const KEEP_BYTES: usize = 8 << 20;
-/// Rows per batch of the result, and per batch read back from a run.
+/// Rows per batch of the result, and per batch and page of a run. The merge holds a batch and a page of each column of
+/// each run.
 const BATCH_ROWS: usize = 1024;
-/// Rows per page of a run. The merge holds a page of each column of each run.
-const PAGE_ROWS: usize = 4 * 1024;
 
 /// Sorts rows in runs (see the module documentation).
 #[derive(Debug)]
@@ -35,82 +37,143 @@ pub struct RunSorter {
     schema: SchemaRef,
     order: Vec<String>,
     run_bytes: usize,
+    room: usize,
     /// The rows of the run that is being filled, and their size.
     batches: Vec<RecordBatch>,
     bytes: usize,
-    /// The runs so far: sorted rows in a Parquet file each.
-    runs: Vec<Bytes>,
+    runs: Vec<SortedRun>,
 }
 
 impl RunSorter {
     /// For rows with columns `schema`, to be sorted by the columns `order` in runs of about `run_bytes` in Arrow's
-    /// format. Rows that are equal in these columns keep the order in which they come.
-    pub fn new(schema: SchemaRef, order: Vec<String>, run_bytes: usize) -> Self {
-        Self { schema, order, run_bytes, batches: vec![], bytes: 0, runs: vec![] }
+    /// format. Rows that are equal in these columns keep the order in which they come. The result may hold `room` bytes.
+    pub fn new(schema: SchemaRef, order: Vec<String>, run_bytes: usize, room: usize) -> Self {
+        Self { schema, order, run_bytes, room, batches: vec![], bytes: 0, runs: vec![] }
     }
 
-    /// Adds rows. Returns whether the run is full: then [`Self::end_run`] has to be called before the next rows. It takes
-    /// a while, so an async caller does that elsewhere.
-    pub fn push(&mut self, batch: RecordBatch) -> bool {
+    /// Adds rows. If the run is full, it returns it: the caller sorts it, which takes a while, and gives it back to
+    /// [`Self::add`]. Runs have to come back in the order in which they were full.
+    pub fn push(&mut self, batch: RecordBatch) -> Option<UnsortedRun> {
         self.bytes += batch.get_array_memory_size();
         self.batches.push(batch);
-        self.bytes >= self.run_bytes
+        (self.bytes >= self.run_bytes).then(|| self.take())
     }
 
-    /// Sorts the rows of the run and compresses them.
-    pub fn end_run(&mut self) -> WriteResult<()> {
-        let rows = self.sorted()?;
+    /// Adds a run. Returns whether all runs so far fit in the room: if not, there is no use in going on.
+    pub fn add(&mut self, run: SortedRun) -> bool {
+        self.runs.push(run);
+        self.held() <= self.room
+    }
+
+    fn take(&mut self) -> UnsortedRun {
+        UnsortedRun {
+            schema: self.schema.clone(),
+            order: self.order.clone(),
+            batches: std::mem::take(&mut self.batches),
+            bytes: std::mem::take(&mut self.bytes),
+        }
+    }
+
+    /// The bytes that the runs so far hold, and that their merge will.
+    pub fn held(&self) -> usize {
+        self.runs.iter().map(|run| run.file.len() + run.merging).sum()
+    }
+
+    /// All rows, sorted, or `None` if they hold more than there is room for.
+    pub fn finish(mut self) -> WriteResult<Option<SortedRows>> {
+        let last = self.take();
+        // Every file of a merge can have that much.
+        if self.runs.is_empty() && last.bytes <= KEEP_BYTES.min(self.room / MAX_MERGE_INPUTS) {
+            let rows = last.sorted()?.collect::<WriteResult<Vec<_>>>()?;
+            let held = rows.iter().map(RecordBatch::get_array_memory_size).sum();
+            return Ok(Some(SortedRows { held, rows: Box::new(rows.into_iter().map(Ok)) }));
+        }
+        if !last.batches.is_empty() {
+            self.add(last.sort()?);
+        }
+        let held = self.held();
+        if held > self.room {
+            return Ok(None);
+        }
+        let files = self.runs.into_iter().map(|run| run.file).collect();
+        Ok(Some(SortedRows { held, rows: Box::new(MergedRuns::new(self.schema, &self.order, files)?) }))
+    }
+}
+
+/// The rows of a run, as they came ([`RunSorter::push`]).
+#[derive(Debug)]
+pub struct UnsortedRun {
+    schema: SchemaRef,
+    order: Vec<String>,
+    batches: Vec<RecordBatch>,
+    bytes: usize,
+}
+
+impl UnsortedRun {
+    /// Sorts the rows and compresses them.
+    pub fn sort(self) -> WriteResult<SortedRun> {
         let properties = WriterProperties::builder()
             .set_compression(Compression::ZSTD(ZstdLevel::try_new(1)?))
             // A dictionary would be held as well, for each column of each run.
             .set_dictionary_enabled(false)
             .set_statistics_enabled(EnabledStatistics::None)
-            .set_data_page_row_count_limit(PAGE_ROWS)
+            .set_offset_index_disabled(true)
+            .set_write_batch_size(BATCH_ROWS)
+            .set_data_page_row_count_limit(BATCH_ROWS)
             .set_max_row_group_row_count(None)
             .build();
+        let rows: usize = self.batches.iter().map(RecordBatch::num_rows).sum();
+        let merging = (self.bytes / rows.max(1)).saturating_mul(2 * BATCH_ROWS.min(rows));
         let mut writer = ArrowWriter::try_new(vec![], self.schema.clone(), Some(properties))?;
-        writer.write(&rows)?;
-        self.runs.push(writer.into_inner()?.into());
-        Ok(())
-    }
-
-    /// The rows of the run, sorted. The run is empty then.
-    fn sorted(&mut self) -> WriteResult<RecordBatch> {
-        self.bytes = 0;
-        let rows = concat_batches(&self.schema, &std::mem::take(&mut self.batches))?;
-        stable_sort(&rows, &self.order)
-    }
-
-    /// All rows, sorted.
-    pub fn finish(mut self) -> WriteResult<SortedRows> {
-        if self.runs.is_empty() && self.bytes <= KEEP_BYTES {
-            let rows = self.sorted()?;
-            let batches = (0..rows.num_rows()).step_by(BATCH_ROWS);
-            let batches: Vec<_> =
-                batches.map(|from| Ok(rows.slice(from, BATCH_ROWS.min(rows.num_rows() - from)))).collect();
-            return Ok(SortedRows(Box::new(batches.into_iter())));
+        for batch in self.sorted()? {
+            writer.write(&batch?)?;
         }
-        if !self.batches.is_empty() {
-            self.end_run()?;
-        }
-        Ok(SortedRows(Box::new(MergedRuns::new(self.schema, &self.order, self.runs)?)))
+        Ok(SortedRun { file: writer.into_inner()?.into(), merging })
     }
 
-    /// The bytes that the runs so far take.
-    #[cfg(test)]
-    fn held(&self) -> usize {
-        self.runs.iter().map(Bytes::len).sum()
+    /// The rows in order, in batches that are made on demand: only the columns of the key are copied before.
+    fn sorted(self) -> WriteResult<impl Iterator<Item = WriteResult<RecordBatch>>> {
+        let mut starts = vec![];
+        let mut rows = 0;
+        for batch in &self.batches {
+            starts.push(rows);
+            rows += batch.num_rows();
+        }
+        let keys = self.batches.iter().map(|batch| columns(batch, &self.order)).collect::<WriteResult<Vec<_>>>()?;
+        let key = |i: usize| concat(&keys.iter().map(|batch| batch[i].as_ref()).collect::<Vec<_>>());
+        let key: Vec<ArrayRef> =
+            if keys.is_empty() { vec![] } else { (0..self.order.len()).map(key).collect::<Result<_, _>>()? };
+        let sorted = stable_sort_indices(&key, rows)?;
+        Ok((0..rows).step_by(BATCH_ROWS).map(move |from| {
+            let of_batch = |row: &u32| {
+                let row = *row as usize;
+                let batch = starts.partition_point(|start| *start <= row) - 1;
+                (batch, row - starts[batch])
+            };
+            let rows: Vec<_> = sorted.values()[from..rows.min(from + BATCH_ROWS)].iter().map(of_batch).collect();
+            Ok(interleave_record_batch(&self.batches.iter().collect::<Vec<_>>(), &rows)?)
+        }))
     }
 }
 
-type Batches = Box<dyn Iterator<Item = WriteResult<RecordBatch>> + Send>;
+/// The rows of a run in order: a Parquet file ([`UnsortedRun::sort`]).
+#[derive(Debug)]
+pub struct SortedRun {
+    file: Bytes,
+    /// What a merge has of it in Arrow's format.
+    merging: usize,
+}
 
 /// The rows of a [`RunSorter`] in order, in batches that are made on demand.
-pub struct SortedRows(Batches);
+pub struct SortedRows {
+    /// The bytes that they take until they are read.
+    pub held: usize,
+    rows: Box<dyn Iterator<Item = WriteResult<RecordBatch>> + Send>,
+}
 
 impl std::fmt::Debug for SortedRows {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SortedRows").finish_non_exhaustive()
+        f.debug_struct("SortedRows").field("held", &self.held).finish_non_exhaustive()
     }
 }
 
@@ -118,7 +181,7 @@ impl Iterator for SortedRows {
     type Item = WriteResult<RecordBatch>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        self.0.next()
+        self.rows.next()
     }
 }
 
@@ -208,8 +271,10 @@ mod tests {
 
     use arrow_array::{Float64Array, Int32Array, Int64Array, StringArray, StructArray};
     use arrow_schema::{DataType, Field, Fields, Schema};
+    use arrow_select::concat::concat_batches;
 
     use super::*;
+    use crate::rows::stable_sort;
 
     /// Rows of every kind of column that a table can have in several forms: with field ids, nulls, NaN, and nested.
     fn rows(n: i32) -> RecordBatch {
@@ -245,18 +310,17 @@ mod tests {
 
     /// `rows` sorted in runs of `run_bytes`, and how many runs that took.
     fn in_runs(rows: &RecordBatch, run_bytes: usize) -> (RecordBatch, usize) {
-        let mut sorter = RunSorter::new(rows.schema(), order(), run_bytes);
-        let mut runs = 0;
+        let mut sorter = RunSorter::new(rows.schema(), order(), run_bytes, usize::MAX);
         for from in (0..rows.num_rows()).step_by(700) {
             // As a reader gives them: each batch with memory of its own.
             let batch = rows.slice(from, 700.min(rows.num_rows() - from));
             let batch = concat_batches(&rows.schema(), [&batch, &batch.slice(0, 0)]).unwrap();
-            if sorter.push(batch) {
-                sorter.end_run().unwrap();
-                runs += 1;
+            if let Some(run) = sorter.push(batch) {
+                assert!(sorter.add(run.sort().unwrap()));
             }
         }
-        let sorted: Vec<_> = sorter.finish().unwrap().map(Result::unwrap).collect();
+        let runs = sorter.runs.len();
+        let sorted: Vec<_> = sorter.finish().unwrap().unwrap().map(Result::unwrap).collect();
         assert!(sorted.iter().all(|b| b.num_rows() <= BATCH_ROWS && b.schema() == rows.schema()));
         (concat_batches(&rows.schema(), &sorted).unwrap(), runs)
     }
@@ -276,15 +340,45 @@ mod tests {
         }
     }
 
-    /// What the sorter holds between two runs is compressed.
+    /// What the sorter holds of a run is compressed, and it gives up as soon as the runs don't fit.
     #[test]
-    fn a_run_is_held_compressed() {
+    fn a_sorter_holds_no_more_than_it_may() {
         let rows = rows(100_000);
-        let mut sorter = RunSorter::new(rows.schema(), order(), 1);
-        assert!(sorter.push(rows.clone()));
-        sorter.end_run().unwrap();
-        assert!(sorter.batches.is_empty() && sorter.bytes == 0);
-        assert!(sorter.held() * 2 < rows.get_array_memory_size(), "{} bytes", sorter.held());
+        let size = rows.get_array_memory_size();
+        let run = |room: usize| {
+            let mut sorter = RunSorter::new(rows.schema(), order(), 1, room);
+            let run = sorter.push(rows.clone()).unwrap().sort().unwrap();
+            let fits = sorter.add(run);
+            (sorter.held(), fits, sorter.finish().unwrap().map(|rows| rows.held))
+        };
+        let (held, ..) = run(usize::MAX);
+        assert!(held * 2 < size, "{held} of {size} bytes");
+        assert_eq!(run(held), (held, true, Some(held)));
+        assert_eq!(run(held - 1), (held, false, None));
+        // Also if it only turns out at the end.
+        let all_at_once = |room: usize| {
+            let mut sorter = RunSorter::new(rows.schema(), order(), usize::MAX, room);
+            assert!(sorter.push(rows.clone()).is_none());
+            sorter.finish().unwrap().map(|rows| rows.held)
+        };
+        assert_eq!((all_at_once(held), all_at_once(held - 1)), (Some(held), None));
+    }
+
+    /// Rows that aren't compressed count with the size that they have, and there is room for as many files as a merge
+    /// takes.
+    #[test]
+    fn few_rows_stay_as_they_are() {
+        let rows = rows(1_000);
+        let size = rows.get_array_memory_size();
+        for (room, compressed) in [(size * MAX_MERGE_INPUTS, false), (size * MAX_MERGE_INPUTS - 1, true)] {
+            let mut sorter = RunSorter::new(rows.schema(), order(), usize::MAX, room);
+            assert!(sorter.push(rows.clone()).is_none());
+            let sorted = sorter.finish().unwrap().unwrap();
+            let held = sorted.held;
+            let batches: Vec<_> = sorted.map(Result::unwrap).collect();
+            let as_it_is: usize = batches.iter().map(RecordBatch::get_array_memory_size).sum();
+            assert_eq!(held != as_it_is, compressed, "{held} bytes held, {as_it_is} in Arrow's format");
+        }
     }
 
     #[test]

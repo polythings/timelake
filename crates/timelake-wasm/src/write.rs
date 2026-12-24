@@ -224,6 +224,10 @@ const JSON_BATCH_ROWS: usize = 8 * 1024;
 /// keeps an append's CPU time within what a Worker request gets (spec 13).
 const DEFAULT_MAX_COMPACT_BYTES: u64 = 64 << 20;
 
+/// Bytes of sorted rows that a compaction from JavaScript may hold, unless the call says otherwise: with what else it
+/// holds, it stays within the 128 MB of a Worker (spec 19).
+const DEFAULT_COMPACT_SORT_MEMORY: u64 = 24 << 20;
+
 /// Options of an append, from JavaScript.
 #[derive(Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
@@ -233,6 +237,7 @@ struct JsAppendOptions {
     properties: HashMap<String, String>,
     maintain: Option<bool>,
     max_compact_bytes: Option<f64>,
+    compact_sort_memory: Option<f64>,
 }
 
 /// Options of a maintenance run, from JavaScript.
@@ -243,6 +248,7 @@ struct JsMaintainOptions {
     retention: Option<bool>,
     expire: Option<bool>,
     max_bytes: Option<f64>,
+    compact_sort_memory: Option<f64>,
 }
 
 /// What maintenance did, for JavaScript: the fields of `timelake_format`'s report with camelCase
@@ -277,6 +283,13 @@ fn options_from_js<T: DeserializeOwned + Default>(options: JsValue) -> Result<T,
         return Ok(T::default());
     }
     serde_wasm_bindgen::from_value(options).map_err(|e| JsValue::from_str(&format!("bad options: {e}")))
+}
+
+/// How many bytes of sorted rows a compaction of `table` may hold. The table's setting is for the engine, which mostly
+/// has more memory, but a lower one counts here too.
+fn sort_memory(table: &TableState, option: Option<f64>) -> Option<u64> {
+    let default = || table.contract.compact_sort_memory.unwrap_or(u64::MAX).min(DEFAULT_COMPACT_SORT_MEMORY);
+    Some(option.map_or_else(default, byte_count))
 }
 
 #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "a byte count from JavaScript")]
@@ -354,9 +367,11 @@ impl Writer {
                 expire: o.expire.unwrap_or(all.expire),
                 ..all
             };
-            let opts = MaintainOptions { max_bytes: o.max_bytes.map(byte_count), ..steps.into() };
             // Maintenance works on the newest version.
             let table = TableState::load(&host, &location).await.map_err(|e| to_js_err(&e))?;
+            let max_bytes = o.max_bytes.map(byte_count);
+            let sort_memory = sort_memory(&table, o.compact_sort_memory);
+            let opts = MaintainOptions { max_bytes, sort_memory, ..steps.into() };
             let (table, report) = maintain(&host, table, &opts).await.map_err(|e| {
                 *state.borrow_mut() = None;
                 to_js_err(&e)
@@ -397,6 +412,7 @@ impl Writer {
                 properties: options.properties,
                 maintain: options.maintain,
                 max_compact_bytes: Some(options.max_compact_bytes.map_or(DEFAULT_MAX_COMPACT_BYTES, byte_count)),
+                compact_sort_memory: sort_memory(&table, options.compact_sort_memory),
             };
             let result = append(&host, table, &batches, &opts).await;
             let (table, report) = match result {

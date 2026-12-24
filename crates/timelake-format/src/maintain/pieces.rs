@@ -1,0 +1,308 @@
+//! How both writers merge a group of files in pieces if sorting all of its unsorted files would take more memory than
+//! a merge may use (spec 19). Nobody knows how much a file takes before it's sorted, so this decides as they go.
+
+use std::collections::VecDeque;
+use std::ops::Range;
+
+use super::plan::{MaintainOptions, is_small};
+use crate::Contract;
+
+/// The most memory that a merge uses for sorted rows, in target file sizes, unless `compact-sort-memory` says otherwise.
+/// Sorted, a file takes up to two and a half times its size, so one of the target size fits.
+const SORT_MEMORY_TARGETS: u64 = 3;
+
+impl MaintainOptions {
+    /// How many bytes of sorted rows a merge may hold.
+    pub fn sort_memory(&self, contract: &Contract) -> usize {
+        let default = || contract.target_file_size.saturating_mul(SORT_MEMORY_TARGETS);
+        let bytes = self.sort_memory.or(contract.compact_sort_memory).unwrap_or_else(default);
+        usize::try_from(bytes).unwrap_or(usize::MAX)
+    }
+}
+
+/// A file of a group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PieceFile {
+    /// Its data sequence number.
+    pub sequence_number: i64,
+    /// Its size in bytes.
+    pub size: u64,
+    /// Whether its rows have to be sorted before they are merged.
+    pub to_sort: bool,
+    /// Whether its footer says that the rows are in the order of the key. Then it isn't worth rewriting on its own.
+    pub known_sorted: bool,
+}
+
+/// What to do next with a group ([`Pieces::next_step`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PieceStep {
+    /// Sort the rows of this file. They may take `room` bytes. [`Pieces::sorted`] takes the result.
+    Sort {
+        /// The file's place in the group.
+        file: usize,
+        /// The bytes that are left for it.
+        room: usize,
+    },
+    /// Merge these files.
+    Merge(Range<usize>),
+    /// All files are merged, or stay as they are.
+    Done,
+}
+
+/// The pieces of a group of files, which are in commit order. Pieces are merged one after the other in that order: then
+/// the names of the new files are in it too.
+#[derive(Debug)]
+pub struct Pieces<'a> {
+    contract: &'a Contract,
+    files: Vec<PieceFile>,
+    /// How many bytes of sorted rows a merge may hold.
+    memory: usize,
+    /// The first file that is neither merged nor stays.
+    start: usize,
+    /// How many bytes each of the files from `start` on holds that are ready to be merged: 0 if it's read as it is.
+    ready: VecDeque<usize>,
+    /// The room that the last [`PieceStep::Sort`] had.
+    room: usize,
+    /// The file after those that are ready needs more room than this.
+    needs_more_than: Option<usize>,
+    /// Files that aren't sorted, because one alone takes more than `memory`.
+    too_large: Vec<usize>,
+    /// Where the last piece ended.
+    last_end: Option<usize>,
+    /// Whether a piece was merged, and whether one goes on where another ended.
+    merged: bool,
+    cut: bool,
+}
+
+impl<'a> Pieces<'a> {
+    /// For `files` in commit order, in a table with `contract`. A merge may hold `memory` bytes of sorted rows.
+    pub fn new(contract: &'a Contract, files: Vec<PieceFile>, memory: usize) -> Self {
+        Self {
+            contract,
+            files,
+            memory,
+            start: 0,
+            ready: VecDeque::new(),
+            room: 0,
+            needs_more_than: None,
+            too_large: vec![],
+            last_end: None,
+            merged: false,
+            cut: false,
+        }
+    }
+
+    /// The next step. After [`PieceStep::Sort`], [`Self::sorted`] has to be called first.
+    pub fn next_step(&mut self) -> PieceStep {
+        loop {
+            let next = self.start + self.ready.len();
+            let room = self.memory.saturating_sub(self.ready.iter().sum());
+            match self.files.get(next) {
+                Some(file) if !file.to_sort => {
+                    self.ready.push_back(0);
+                    continue;
+                }
+                Some(file) if self.is_worth_a_try(file, room) => {
+                    self.room = room;
+                    return PieceStep::Sort { file: next, room };
+                }
+                Some(_) if self.ready.is_empty() => {
+                    self.too_large.push(next);
+                    (self.start, self.needs_more_than) = (next + 1, None);
+                    continue;
+                }
+                None if self.ready.is_empty() => return PieceStep::Done,
+                _ => {}
+            }
+            let piece = self.start..self.start + self.complete_commits();
+            self.start = piece.end;
+            self.ready.drain(..piece.len());
+            // After a file that is too large, the next piece doesn't go on where the last one ended.
+            self.cut |= self.last_end == Some(piece.start);
+            self.last_end = Some(piece.end);
+            if self.is_worth_it(&piece) {
+                self.merged = true;
+                return PieceStep::Merge(piece);
+            }
+        }
+    }
+
+    /// The file of the last [`PieceStep::Sort`] is sorted and holds that many bytes, or it would take more than it had
+    /// room for (`None`).
+    pub fn sorted(&mut self, held: Option<usize>) {
+        self.needs_more_than = held.is_none().then_some(self.room);
+        self.ready.extend(held);
+    }
+
+    /// The files that stay as they are because sorting one of them alone would take too much memory.
+    pub fn too_large(&self) -> &[usize] {
+        &self.too_large
+    }
+
+    /// The files before this one are merged, or stay as they are: their rows aren't needed any more.
+    pub fn done(&self) -> usize {
+        self.start
+    }
+
+    /// Whether a later run can go on: the new files of pieces next to each other are sorted, and can be merged without
+    /// the memory that their inputs took.
+    pub fn more_to_compact(&self) -> bool {
+        self.merged && self.cut
+    }
+
+    /// Sorted rows take at least as much as the file, mostly more. With twice its size there is a fair chance.
+    fn is_worth_a_try(&self, file: &PieceFile, room: usize) -> bool {
+        let half = u64::try_from(room / 2).unwrap_or(u64::MAX);
+        file.size <= half && self.needs_more_than.is_none_or(|tried| room > tried)
+    }
+
+    /// How many of the files that are ready make the next piece. The new file takes the place of the last commit in it.
+    /// If a file of that commit is left beside it, nothing tells which of the two has the later write of a key, and the
+    /// piece may have an older one. So a piece ends with a commit, or it has files of a single one: only another engine
+    /// writes a key to several files of a commit, and there is no order between them.
+    fn complete_commits(&self) -> usize {
+        let ready = &self.files[self.start..self.start + self.ready.len()];
+        let Some(left) = self.files.get(self.start + ready.len()) else { return ready.len() };
+        let older = ready.iter().rposition(|file| file.sequence_number != left.sequence_number);
+        older.map_or(ready.len(), |last| last + 1)
+    }
+
+    /// Whether a piece is worth merging, as the planner sees it: a whole group is. A part that would come out as it is
+    /// isn't.
+    fn is_worth_it(&self, piece: &Range<usize>) -> bool {
+        let files = &self.files[piece.clone()];
+        let to_mark = !self.contract.key_sort_orders.is_empty() && files.iter().any(|file| !file.known_sorted);
+        let small = files.iter().filter(|file| is_small(self.contract, file.size)).count();
+        *piece == (0..self.files.len()) || to_mark || small >= 2
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    const LARGE: u64 = 300 << 20;
+
+    fn contract() -> Contract {
+        Contract { key_sort_orders: vec![1], ..Contract::from_properties(&HashMap::new()).unwrap() }
+    }
+
+    /// A file to sort.
+    fn unsorted(sequence_number: i64, size: u64) -> PieceFile {
+        PieceFile { sequence_number, size, to_sort: true, known_sorted: false }
+    }
+
+    fn sorted(sequence_number: i64, size: u64) -> PieceFile {
+        PieceFile { sequence_number, size, to_sort: false, known_sorted: true }
+    }
+
+    /// What became of a group.
+    #[derive(Debug, PartialEq, Eq)]
+    struct Done {
+        /// The first file of each piece, and the one after its last.
+        merged: Vec<(usize, usize)>,
+        /// How often a file was sorted.
+        sorts: usize,
+        too_large: Vec<usize>,
+        more: bool,
+    }
+
+    /// Merges `files`, if a sorted file takes `times` its size.
+    fn pieces(contract: &Contract, files: &[PieceFile], memory: usize, times: usize) -> Done {
+        let mut pieces = Pieces::new(contract, files.to_vec(), memory);
+        let (mut merged, mut sorts) = (vec![], 0);
+        loop {
+            match pieces.next_step() {
+                PieceStep::Sort { file, room } => {
+                    let held = usize::try_from(files[file].size).unwrap() * times;
+                    sorts += 1;
+                    pieces.sorted((held <= room).then_some(held));
+                }
+                PieceStep::Merge(piece) => merged.push((piece.start, piece.end)),
+                PieceStep::Done => break,
+            }
+        }
+        Done { merged, sorts, too_large: pieces.too_large().to_vec(), more: pieces.more_to_compact() }
+    }
+
+    fn done(merged: Vec<(usize, usize)>, sorts: usize, too_large: Vec<usize>, more: bool) -> Done {
+        Done { merged, sorts, too_large, more }
+    }
+
+    #[test]
+    fn a_group_is_merged_at_once_if_there_is_room() {
+        let c = contract();
+        let files = [unsorted(1, 10), sorted(2, LARGE), unsorted(3, 10)];
+        assert_eq!(pieces(&c, &files, 40, 2), done(vec![(0, 3)], 2, vec![], false));
+        assert_eq!(
+            pieces(&c, &[sorted(1, 5)], 0, 2),
+            done(vec![(0, 1)], 0, vec![], false),
+            "the planner has its reasons"
+        );
+        assert_eq!(pieces(&c, &[], 10, 1), done(vec![], 0, vec![], false));
+    }
+
+    /// Rows that were sorted for one piece are kept for the next. Each piece gets as many commits as there is room for.
+    #[test]
+    fn a_piece_has_as_many_commits_as_there_is_room_for() {
+        let c = contract();
+        let files: Vec<_> = (0..7).map(|n| unsorted(n, 10)).collect();
+        assert_eq!(pieces(&c, &files, 60, 2), done(vec![(0, 3), (3, 6), (6, 7)], 7, vec![], true));
+        assert_eq!(pieces(&c, &files, 30, 2), done((0..7).map(|n| (n, n + 1)).collect(), 7, vec![], true));
+    }
+
+    #[test]
+    fn a_piece_ends_with_a_commit() {
+        let c = contract();
+        // The second file would fit beside the first, but the third is of its commit.
+        let files = [unsorted(1, 10), unsorted(2, 10), unsorted(2, 10), unsorted(3, 10)];
+        assert_eq!(pieces(&c, &files, 50, 2).merged, [(0, 1), (1, 3), (3, 4)]);
+        // A commit that is too much for one is cut, and its rest can go with later ones.
+        let files = [unsorted(1, 10), unsorted(1, 10), unsorted(1, 10), unsorted(2, 10)];
+        assert_eq!(pieces(&c, &files, 50, 2).merged, [(0, 2), (2, 4)]);
+        // Nothing older is merged with files of a commit of which one stays.
+        let files =
+            [sorted(1, 5), sorted(1, 5), sorted(2, 5), sorted(2, 5), unsorted(2, 40), sorted(2, 5), sorted(3, 5)];
+        assert_eq!(pieces(&c, &files, 50, 1), done(vec![(0, 2), (2, 4), (5, 7)], 0, vec![4], true));
+    }
+
+    /// A file that takes too much memory on its own stays. If its size already says so, it isn't tried. The others are
+    /// merged once, and then left alone.
+    #[test]
+    fn a_file_that_does_not_fit_stays() {
+        let c = contract();
+        let files = [sorted(1, 5), sorted(2, 5), unsorted(3, 20), sorted(4, LARGE), sorted(5, 5)];
+        assert_eq!(pieces(&c, &files, 50, 3), done(vec![(0, 2)], 1, vec![2], false));
+        assert_eq!(pieces(&c, &files, 30, 3), done(vec![(0, 2)], 0, vec![2], false));
+        assert_eq!(pieces(&c, &files, 60, 3), done(vec![(0, 5)], 1, vec![], false));
+        let after = [sorted(2, 10), unsorted(3, 20), sorted(4, LARGE), sorted(5, 5)];
+        assert_eq!(pieces(&c, &after, 50, 3), done(vec![], 1, vec![1], false));
+        // With no memory at all, nothing is sorted.
+        assert_eq!(
+            pieces(&c, &[unsorted(1, 1), unsorted(2, 1), unsorted(3, 1)], 0, 1),
+            done(vec![], 0, vec![0, 1, 2], false)
+        );
+    }
+
+    /// If the metadata has no sort order by the key, a rewritten file couldn't say that it is sorted, and the next run
+    /// would sort it again.
+    #[test]
+    fn without_an_order_to_name_a_file_alone_is_not_rewritten() {
+        let c = Contract { key_sort_orders: vec![], ..contract() };
+        let files = [unsorted(1, 10), unsorted(2, 10), unsorted(3, 10)];
+        assert_eq!(pieces(&c, &files, 50, 2).merged, [(0, 2)]);
+        assert_eq!(pieces(&contract(), &files, 50, 2).merged, [(0, 2), (2, 3)]);
+    }
+
+    #[test]
+    fn the_memory_goes_by_the_call_then_the_table_then_the_target_size() {
+        let mut contract = contract();
+        contract.target_file_size = 100;
+        let call = |sort_memory| MaintainOptions { sort_memory, ..MaintainOptions::default() };
+        assert_eq!(call(None).sort_memory(&contract), 300);
+        contract.compact_sort_memory = Some(7);
+        assert_eq!((call(None).sort_memory(&contract), call(Some(0)).sort_memory(&contract)), (7, 0));
+    }
+}

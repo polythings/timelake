@@ -3447,32 +3447,6 @@ fn with_newer_copies() -> Vec<Vec<Option<i64>>> {
     rows.map(|(device, minute, a)| vec![Some(device), Some(T0 + minute * 60_000_000), Some(a)]).collect()
 }
 
-/// A merge holds the files that it has to sort, so it takes only as many as the target file size. The plan goes by the
-/// manifest, which doesn't show that another engine's files have to be sorted. The merge finds that, and leaves the rest
-/// to other merges, and to a later run.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_merge_that_finds_too_much_to_sort_leaves_some() {
-    for engine in [true, false] {
-        let (dir, lake) = temp_lake();
-        let table = numbers_table(&lake).await;
-        for _ in 0..2 {
-            add_file(&dir, newer_first).await;
-        }
-        let table = table.refresh().await.unwrap();
-        let sizes: Vec<_> = table.files().await.unwrap().iter().map(|f| f.data_file.file_size_in_bytes()).collect();
-        let target = (sizes.iter().max().unwrap() * 3 / 2).to_string();
-        table.set_properties(&[("target-file-size-bytes", Some(target.as_str()))]).await.unwrap();
-        let (mut rewritten, mut table) = (vec![], None);
-        for _ in 0..3 {
-            let (next, report) = compacted(&dir, engine, &MaintainOptions::default()).await;
-            rewritten.push((report.files_rewritten, report.files_written, report.more_to_compact));
-            table = Some(next);
-        }
-        assert_eq!(rewritten, [(4, 2, true), (2, 1, false), (0, 0, false)], "engine: {engine}, files of {sizes:?}");
-        assert_eq!(stored_in_order(&table.unwrap(), &[2, 1, 3]).await, with_newer_copies(), "engine: {engine}");
-    }
-}
-
 /// [`newer_first`], and then a reading of a third device for each of [`MORE`], not in the order of their times.
 fn newer_first_and_more(rows: &RecordBatch) -> RecordBatch {
     let more = arrow::compute::take_record_batch(rows, &Int32Array::from_value(0, MORE.len())).unwrap();
@@ -3503,27 +3477,67 @@ fn third_device(i: i32) -> Vec<Option<i64>> {
     vec![Some(3), Some(T0 + i * 7 % i64::from(MORE.end) * 1_000_000), Some(i * 7919 % 10_007)]
 }
 
-/// A single file is sorted however large it is, also in a merge with files that are in order.
+/// The rows of a batch whose columns are all `BIGINT`.
+fn numbers(batch: &RecordBatch) -> Vec<Vec<Option<i64>>> {
+    let columns: Vec<_> = batch.columns().iter().map(|c| c.as_primitive::<Int64Type>()).collect();
+    let value = |row: usize| columns.iter().map(move |c| c.is_valid(row).then(|| c.value(row))).collect();
+    (0..batch.num_rows()).map(value).collect()
+}
+
+/// A merge holds the rows of files that aren't in order, so it takes only as many of them as `compact-sort-memory` has
+/// room for. A larger file stays as it is and is in the report, and no file is merged with one on its other side. However
+/// far compaction comes, reads give the same rows.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_file_above_the_limit_is_sorted_beside_others() {
+async fn compaction_sorts_as_much_as_it_may_hold() {
     let mut expected: Vec<_> = MORE.map(third_device).collect();
     expected.sort_unstable();
     let expected = [with_newer_copies(), expected].concat();
     for engine in [true, false] {
-        let (dir, lake) = temp_lake();
-        let table = numbers_table(&lake).await;
-        add_file_in_order(&dir, newer_first_and_more, false).await;
-        let table = table.refresh().await.unwrap();
-        let sizes: Vec<_> = table.files().await.unwrap().iter().map(|f| f.data_file.file_size_in_bytes()).collect();
-        let target = (sizes.iter().max().unwrap() / 2).to_string();
-        table.set_properties(&[("target-file-size-bytes", Some(target.as_str()))]).await.unwrap();
-        let (table, report) = compacted(&dir, engine, &MaintainOptions::default()).await;
-        assert_eq!((report.files_rewritten, report.more_to_compact), (3, false), "engine: {engine}, {sizes:?}");
-        let mut stored = stored_in_order(&table, &[2, 1, 3]).await;
-        // It can be more than one file.
-        stored.sort_unstable();
-        assert_eq!(stored, expected, "engine: {engine}");
-        assert_eq!(compacted(&dir, engine, &MaintainOptions::default()).await.1.files_rewritten, 0, "engine: {engine}");
+        let mut outcomes = vec![];
+        for memory in std::iter::once(0).chain((8..21).map(|n| 1 << n)) {
+            let what = format!("engine: {engine}, memory: {memory}");
+            let (dir, lake) = temp_lake();
+            let table = numbers_table(&lake).await;
+            let small = add_file(&dir, newer_first).await;
+            // The insertion times of the second file are the same, and it was committed later.
+            let large = add_file_in_order(&dir, newer_first_and_more, false).await;
+            let last = add_file(&dir, newer_first).await;
+            table.set_properties(&[("compact-sort-memory", Some(memory.to_string().as_str()))]).await.unwrap();
+            let mut runs = vec![];
+            loop {
+                let (table, report) = compacted(&dir, engine, &MaintainOptions::default()).await;
+                let session = Session::new(reopen(&dir));
+                let sql =
+                    "SELECT CAST(device AS BIGINT), CAST(time AS BIGINT), CAST(a AS BIGINT) FROM iot.r ORDER BY 1, 2";
+                let read: Vec<_> = rows(&session, sql).await.iter().flat_map(numbers).collect();
+                assert_eq!(read, expected, "{what}");
+                let unsorted: Vec<_> = [&small, &large, &last].map(|f| report.files_unsorted.contains(f)).into();
+                assert_eq!(
+                    unsorted.iter().filter(|unsorted| **unsorted).count(),
+                    report.files_unsorted.len(),
+                    "{what}"
+                );
+                if report.files_rewritten == 0 {
+                    assert!(!report.more_to_compact, "{what}");
+                    if unsorted == [false; 3] {
+                        assert_eq!(stored_in_order(&table, &[2, 1, 3]).await, expected, "{what}");
+                    }
+                    outcomes.push((runs, unsorted));
+                    break;
+                }
+                runs.push((report.files_rewritten, report.files_written, report.more_to_compact));
+                assert!(runs.len() < 5, "{what}: {runs:?}");
+            }
+        }
+        outcomes.dedup();
+        let (sorted, stays) = (false, true);
+        let expected = [
+            // Nothing is sorted: only the files of the engine are merged.
+            (vec![(2, 1, false)], vec![stays, stays, stays]),
+            (vec![(4, 2, false)], vec![sorted, stays, sorted]),
+            (vec![(5, 1, false)], vec![sorted, sorted, sorted]),
+        ];
+        assert_eq!(outcomes, expected, "engine: {engine}");
     }
 }
 

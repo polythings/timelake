@@ -36,6 +36,8 @@ pub struct AppendOptions {
     /// Cap on the bytes inline compaction reads after this append (see
     /// [`MaintainOptions::max_bytes`]).
     pub max_compact_bytes: Option<u64>,
+    /// How many bytes of sorted rows inline compaction may hold (see [`MaintainOptions::sort_memory`]).
+    pub compact_sort_memory: Option<u64>,
 }
 
 /// What [`append`] did.
@@ -111,7 +113,7 @@ pub async fn append<H: Host>(
     }
     let snapshot_times = table.metadata.snapshot_list().into_iter().map(|s| s.timestamp_ms);
     let mut maintain_opts = MaintainOptions::inline(&table.contract, snapshot_times, touched, host.now_ms());
-    maintain_opts.max_bytes = opts.max_compact_bytes;
+    (maintain_opts.max_bytes, maintain_opts.sort_memory) = (opts.max_compact_bytes, opts.compact_sort_memory);
     // Boxed, or the future of every append has its size.
     match Box::pin(maintain(host, table.clone(), &maintain_opts)).await {
         Ok((maintained, done)) => {

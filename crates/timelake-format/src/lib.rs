@@ -109,6 +109,9 @@ pub mod property {
     /// Inline maintenance rewrites a partition whole (sorted, duplicates removed) once the table
     /// holds data newer than the partition's end by this much, or `off`.
     pub const COMPACT_COLD_AFTER: &str = "timelake.compact-cold-after";
+    /// The most memory, in bytes, that a merge uses for the rows of files that aren't in the order of the key (0: such
+    /// files stay as they are).
+    pub const COMPACT_SORT_MEMORY: &str = "timelake.compact-sort-memory";
     /// The column holding each row's insertion time (`_ingest_ts`), set by the writer; absent for
     /// tables without one. Among rows with the same `(series…, time)` the latest insertion wins.
     pub const INGEST_TIME_COLUMN: &str = "timelake.ingest-time-column";

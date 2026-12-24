@@ -353,8 +353,8 @@ async fn upgrade(lake: &Lake, tables: Vec<String>, opts: &UpgradeOptions) -> Res
 }
 
 /// The files that compaction left alone, the first [`LISTED_FILES`] of them.
-fn list_unmatched(r: &MaintainReport) {
-    for file in r.files_unmatched.iter().take(LISTED_FILES) {
+fn list_left(r: &MaintainReport) {
+    for file in r.files_unmatched.iter().chain(&r.files_unsorted).take(LISTED_FILES) {
         println!("  left {file}");
     }
 }
@@ -365,12 +365,12 @@ async fn maintain(lake: &Lake, tables: Vec<String>, opts: MaintainOptions) -> Re
         match lake.table(name).await?.maintain(opts.clone()).await {
             Ok((t, r)) => {
                 println!("{label}: {} → v{}", maintained(&r), t.version());
-                list_unmatched(&r);
+                list_left(&r);
             }
             // The rest of the run is done, and the other tables don't depend on it.
             Err(Error::RollupNotRefreshed { message, report, .. }) => {
                 println!("{label}: {}", maintained(&report));
-                list_unmatched(&report);
+                list_left(&report);
                 eprintln!("{label}: {message}");
                 failed += 1;
             }
@@ -405,12 +405,16 @@ fn maintained(r: &MaintainReport) -> String {
         0 => String::new(),
         n => format!("; left {n} files whose columns can't be matched with the table's"),
     };
+    let unsorted = match r.files_unsorted.len() {
+        0 => String::new(),
+        n => format!("; left {n} files that take too much memory to sort (compact-sort-memory)"),
+    };
     let skipped = match r.rollup_rows_skipped {
         0 => String::new(),
         n => format!(", up to {n} rows not in them: dropped, or the rest of their bucket was"),
     };
     format!(
-        "compacted {} partitions ({} → {} files, {} rows, {} duplicates removed, {:.1} MB read{more}{unmatched}), \
+        "compacted {} partitions ({} → {} files, {} rows, {} duplicates removed, {:.1} MB read{more}{unmatched}{unsorted}), \
          dropped {} partitions ({} files), refreshed {} rollups ({} rows{skipped}), expired {} snapshots, deleted {} \
          objects{waiting}{kept}{outside} in {:.2}s",
         r.partitions_compacted,
@@ -527,6 +531,8 @@ mod tests {
         assert!(line.contains("still in use, left 1 no longer used in another store in "), "{line}");
         let line = maintained(&MaintainReport { files_unmatched: vec!["a".into(), "b".into()], ..Default::default() });
         assert!(line.contains("0.0 MB read; left 2 files whose columns can't be matched"), "{line}");
+        let line = maintained(&MaintainReport { files_unsorted: vec!["a".into()], ..Default::default() });
+        assert!(line.contains("0.0 MB read; left 1 files that take too much memory to sort"), "{line}");
     }
 
     /// A cause the message before it ends with is left out; one that only appears inside it is kept.

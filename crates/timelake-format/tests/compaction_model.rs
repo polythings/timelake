@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use timelake_format::maintain::{MaintainOptions, PlanFile, compaction_plan};
+use timelake_format::maintain::{MaintainOptions, MergeGroup, PieceFile, PieceStep, Pieces, PlanFile, compaction_plan};
 use timelake_format::{Contract, property};
 
 const HISTORIES: u64 = 500;
@@ -101,58 +101,80 @@ impl Table {
         for (rows, n) in rows.into_iter().zip(1..) {
             let up_to = [1 << 16, 1 << 20, TARGET / 8, TARGET, 3 * TARGET][self.random.index(5)];
             let size = if other_engine || n == files { 1 + self.random.below(up_to) } else { TARGET };
-            let (unsorted, unmatched) = (self.random.one_in(20), self.random.one_in(20));
+            let (unsorted, unmatched) = (self.random.one_in(5), self.random.one_in(20));
             let file = self.add(size, self.commits, rows);
             (file.sorted, file.matches) = (!(other_engine && unsorted), !(other_engine && unmatched));
         }
     }
 
-    /// The options of an inline run or a full one, with or without a limit.
+    /// The options of an inline run or a full one, with or without limits.
     fn options(&mut self, tiered: bool) -> MaintainOptions {
         let max_bytes = self.random.one_in(3).then(|| self.random.below(3 * TARGET));
+        let sort_memory = self.random.one_in(3).then(|| self.random.below(3 * TARGET));
         let min_small_files = if tiered { 2 + self.random.index(9) } else { 2 };
-        MaintainOptions { tiered, min_small_files, max_bytes, ..MaintainOptions::default() }
+        MaintainOptions { tiered, min_small_files, max_bytes, sort_memory, ..MaintainOptions::default() }
     }
 
-    /// Whether a merge would have to sort the file, which nothing else than a sort order by the key can tell.
-    fn to_sort(&self, f: &File) -> bool {
-        !f.sorted || self.contract.key_sort_orders.is_empty()
-    }
-
-    fn is_too_much_to_sort<'a>(&self, files: impl IntoIterator<Item = &'a File>) -> bool {
-        let sizes: Vec<_> = files.into_iter().filter(|f| self.to_sort(f)).map(|f| f.size).collect();
-        sizes.len() > 1 && sizes.iter().sum::<u64>() > TARGET
-    }
-
-    /// The groups of files that a run would merge now.
-    fn plan(&self, opts: &MaintainOptions) -> Vec<Vec<File>> {
+    /// The files that a run would merge now, those of each merge.
+    fn plan(&mut self, opts: &MaintainOptions) -> Vec<Vec<File>> {
         let files = self.files.iter().map(|f| PlanFile {
             path: &f.path,
             partition: Some(0),
             size: f.size,
             sequence_number: f.sequence_number,
             sorted: f.sorted && !self.contract.key_sort_orders.is_empty(),
-            to_sort: self.to_sort(f),
             oldest_time: None,
             newest_time: None,
             matches: f.matches,
         });
         let plan = compaction_plan(&self.contract, &files.collect::<Vec<_>>(), opts, 0);
         assert!(!plan.groups.is_empty() || !plan.more_to_compact);
-        plan.groups.iter().map(|g| g.files.iter().map(|&i| self.files[i].clone()).collect()).collect()
+        let group = |g: &MergeGroup| g.files.iter().map(|&i| self.files[i].clone()).collect();
+        let groups: Vec<Vec<File>> = plan.groups.iter().map(group).collect();
+        groups.iter().flat_map(|group| self.pieces(group, opts)).collect()
     }
 
-    /// Merges `groups` as both writers do, unless another run was faster: then one of the files is gone.
-    fn merge(&mut self, groups: &[Vec<File>]) -> bool {
-        for group in groups {
-            assert!(!self.is_too_much_to_sort(group), "{group:?}");
+    /// The pieces that `group` is merged in. Sorted, a file takes one to three times its size.
+    fn pieces(&mut self, group: &[File], opts: &MaintainOptions) -> Vec<Vec<File>> {
+        let files = group.iter().map(|f| PieceFile {
+            sequence_number: f.sequence_number,
+            size: f.size,
+            // Without a sort order by the key, no footer counts, but most files are in order.
+            to_sort: !f.sorted,
+            known_sorted: f.sorted && !self.contract.key_sort_orders.is_empty(),
+        });
+        let memory = opts.sort_memory(&self.contract);
+        let mut pieces = Pieces::new(&self.contract, files.collect(), memory);
+        let (mut merged, mut held) = (vec![], vec![0; group.len()]);
+        loop {
+            match pieces.next_step() {
+                PieceStep::Sort { file, room } => {
+                    let bytes = usize::try_from(group[file].size * (4 + self.random.below(9)) / 4).unwrap();
+                    held[file] = bytes;
+                    assert!(held[pieces.done()..file].iter().sum::<usize>() + room <= memory);
+                    pieces.sorted((bytes <= room).then_some(bytes));
+                }
+                PieceStep::Merge(piece) => {
+                    assert!(held[piece.clone()].iter().sum::<usize>() <= memory);
+                    merged.push(group[piece].to_vec());
+                }
+                PieceStep::Done => break,
+            }
         }
-        let inputs: Vec<&str> = groups.iter().flatten().map(|f| f.path.as_str()).collect();
+        let too_large = pieces.too_large();
+        assert!(too_large.iter().all(|&i| !group[i].sorted), "{too_large:?} of {group:?}");
+        assert!(!merged.is_empty() || !pieces.more_to_compact());
+        merged
+    }
+
+    /// Does these `merges` as both writers do, unless another run was faster: then one of the files is gone.
+    fn merge(&mut self, merges: &[Vec<File>]) -> bool {
+        let inputs: Vec<&str> = merges.iter().flatten().map(|f| f.path.as_str()).collect();
         if !inputs.iter().all(|path| self.files.iter().any(|f| f.path == *path)) {
             return false;
         }
         self.files.retain(|f| !inputs.contains(&f.path.as_str()));
-        for group in groups {
+        for group in merges {
             let sequence_number = group.iter().map(|f| f.sequence_number).max().unwrap();
             let size: u64 = group.iter().map(|f| f.size).sum();
             let rows: BTreeMap<_, _> = group.iter().flat_map(|f| f.rows.clone()).collect();
@@ -189,30 +211,34 @@ impl Table {
         }
     }
 
-    /// Full maintenance until nothing is left to do. Then no two small files next to each other are left, unless the
-    /// later one is of a commit that has other files too and can't be merged with older ones, or a merge would have to
-    /// sort too much.
-    fn finish(&mut self) {
+    /// Runs with `opts` until one merges nothing.
+    fn run_until_done(&mut self, opts: &MaintainOptions) {
         for run in 0.. {
-            let opts = self.options(false);
-            let groups = self.plan(&opts);
-            if groups.is_empty() {
+            let merges = self.plan(opts);
+            if merges.is_empty() {
                 break;
             }
-            assert!(run < 200, "still merging: {groups:?}");
-            assert!(self.merge(&groups));
+            assert!(run < 200, "still merging: {merges:?}");
+            assert!(self.merge(&merges));
             self.check();
+        }
+    }
+
+    /// Full maintenance until nothing is left to do. Then no two small files next to each other are left, unless the
+    /// later one is of a commit that has other files too and can't be merged with older ones.
+    fn finish(&mut self) {
+        let opts = self.options(false);
+        self.run_until_done(&opts);
+        self.run_until_done(&MaintainOptions { sort_memory: Some(u64::MAX), ..MaintainOptions::default() });
+        if !self.contract.key_sort_orders.is_empty() {
+            assert!(self.files.iter().all(|f| f.sorted || !f.matches));
         }
         self.files.sort_by(|a, b| (a.sequence_number, &a.path).cmp(&(b.sequence_number, &b.path)));
         let small = |f: &File| f.matches && f.size < SMALL;
         for pair in self.files.windows(2) {
             let mut commit = self.files.iter().filter(|f| f.sequence_number == pair[1].sequence_number);
             let cut = pair[0].sequence_number < pair[1].sequence_number && !commit.all(small);
-            // A file of an older commit can only be merged with all files of the later one.
-            let same = |f: &&File| f.sequence_number == pair[1].sequence_number;
-            let later = self.files.iter().filter(|f| if same(&&pair[0]) { f.path == pair[1].path } else { same(f) });
-            let too_much = self.is_too_much_to_sort(later.chain([&pair[0]]));
-            assert!(!small(&pair[0]) || !small(&pair[1]) || cut || too_much, "{pair:?}");
+            assert!(!small(&pair[0]) || !small(&pair[1]) || cut, "{pair:?}");
         }
     }
 }
@@ -231,11 +257,11 @@ fn reads_get_the_last_write_after_any_runs() {
                 step => {
                     let tiered = !table.random.one_in(4);
                     let opts = table.options(tiered);
-                    let groups = table.plan(&opts);
+                    let merges = table.plan(&opts);
                     if step == 2 {
-                        others = groups;
+                        others = merges;
                     } else {
-                        assert!(table.merge(&groups));
+                        assert!(table.merge(&merges));
                     }
                 }
             }
