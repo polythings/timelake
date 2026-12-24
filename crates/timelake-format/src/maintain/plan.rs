@@ -166,6 +166,9 @@ pub struct MaintainReport {
     /// Compaction left files a later run merges: it stopped at `max_bytes`, or merged a group of
     /// more than [`MAX_MERGE_INPUTS`] files in parts.
     pub more_to_compact: bool,
+    /// The data files that compaction would have merged but left alone, because their columns can't
+    /// be matched with the table's for certain. Later runs leave them alone too.
+    pub files_unmatched: Vec<String>,
     /// Partitions dropped by retention.
     pub partitions_dropped: usize,
     /// Data files dropped by retention.
@@ -234,6 +237,9 @@ pub struct PlanFile<'a> {
     pub sort_order_id: Option<i32>,
     /// The upper bound of its time column (µs since the epoch), if recorded.
     pub newest_time: Option<i64>,
+    /// Whether its columns match the table's ([`crate::columns::TableColumns::for_rewrite`]). A
+    /// file for which they don't stays, and nothing is merged across it.
+    pub matches: bool,
 }
 
 /// Files to merge into new ones: a run of one partition's files next to each other in commit
@@ -256,13 +262,21 @@ pub struct CompactionPlan {
     pub more_to_compact: bool,
 }
 
+impl CompactionPlan {
+    /// The planned files that aren't in `checked` yet, which then has them.
+    pub fn unchecked(&self, checked: &mut HashSet<usize>) -> Vec<usize> {
+        self.groups.iter().flat_map(|g| &g.files).copied().filter(|&i| checked.insert(i)).collect()
+    }
+}
+
 /// Which of `files` (a table's live files) to merge, in a table with `contract` whose current
 /// sort order is `sort_order_id`.
 ///
 /// A partition with at least two small files (`min_small_files` in tiered mode), or any file not
 /// in the sort order, is compacted. In tiered mode, runs of small files of one size tier are
 /// merged; otherwise a partition holding an unsorted file or at most twice the target size is
-/// rewritten whole, and a larger one has its runs of small files merged.
+/// rewritten whole, and a larger one has its runs of small files merged. A file whose columns don't
+/// match the table's splits its partition: the files before and after it are looked at on their own.
 pub fn compaction_plan(
     contract: &Contract,
     sort_order_id: Option<i32>,
@@ -281,12 +295,14 @@ pub fn compaction_plan(
         run.sort_by(|&a, &b| (files[a].sequence_number, files[a].path).cmp(&(files[b].sequence_number, files[b].path)));
         let tiered = opts.tiered && !cold.contains(&partition);
         let min_files = if cold.contains(&partition) { 2 } else { opts.min_small_files.max(2) };
-        let picked = if tiered {
-            size_tiers(contract, files, &run, min_files)
-        } else {
-            whole_or_small_runs(contract, sort_order_id, files, run, min_files)
-        };
-        groups.extend(picked.into_iter().map(|files| MergeGroup { partition, files }));
+        for run in run.split(|&i| !files[i].matches) {
+            let picked = if tiered {
+                size_tiers(contract, files, run, min_files)
+            } else {
+                whole_or_small_runs(contract, sort_order_id, files, run, min_files)
+            };
+            groups.extend(picked.into_iter().map(|files| MergeGroup { partition, files }));
+        }
     }
     limit(files, groups, opts.max_bytes)
 }
@@ -314,7 +330,7 @@ fn whole_or_small_runs(
     contract: &Contract,
     sort_order_id: Option<i32>,
     files: &[PlanFile<'_>],
-    run: Vec<usize>,
+    run: &[usize],
     min_files: usize,
 ) -> Vec<Vec<usize>> {
     let small = |i: &usize| is_small(contract, &files[*i]);
@@ -325,7 +341,7 @@ fn whole_or_small_runs(
     }
     let total = run.iter().fold(0u64, |t, &i| t.saturating_add(files[i].size));
     if total <= REWRITE_WHOLE_PARTITION_TARGETS.saturating_mul(contract.target_file_size) || unsorted {
-        return vec![run];
+        return vec![run.to_vec()];
     }
     run.chunk_by(|a, b| small(a) == small(b)).filter(|r| small(&r[0]) && r.len() >= 2).map(<[usize]>::to_vec).collect()
 }
@@ -543,6 +559,7 @@ mod tests {
             sequence_number,
             sort_order_id: Some(1),
             newest_time: Chunk::Day.start_micros(partition).ok(),
+            matches: true,
         }
     }
 
@@ -575,6 +592,27 @@ mod tests {
         let mut unsorted = files;
         unsorted[4].sort_order_id = None;
         assert_eq!(groups(&compaction_plan(&c, Some(1), &unsorted, &opts)), [vec![0, 1, 2, 3, 4, 5]]);
+    }
+
+    /// A key the file holds may have been written before or after it.
+    #[test]
+    fn nothing_is_merged_across_a_file_that_stays() {
+        let c = contract(&[]);
+        let mut files = ["a", "b", "c", "d", "e"].map(|path| file(path, 1, MB, 0));
+        for (file, sequence_number) in files.iter_mut().zip(1..) {
+            file.sequence_number = sequence_number;
+        }
+        let tiered = MaintainOptions { tiered: true, ..MaintainOptions::default() };
+        for opts in [MaintainOptions::default(), tiered] {
+            files[2].matches = false;
+            assert_eq!(groups(&compaction_plan(&c, Some(1), &files, &opts)), [vec![0, 1], vec![3, 4]]);
+            // One file is left on each side: nothing to merge, also if the one that stays is unsorted.
+            (files[2].matches, files[1].matches, files[3].matches) = (true, false, false);
+            files[1].sort_order_id = None;
+            assert_eq!(compaction_plan(&c, Some(1), &files, &opts), CompactionPlan::default());
+            (files[1].matches, files[3].matches) = (true, true);
+            files[1].sort_order_id = Some(1);
+        }
     }
 
     #[test]
@@ -625,6 +663,7 @@ mod tests {
                 sequence_number: i,
                 sort_order_id: Some(1),
                 newest_time: None,
+                matches: true,
             })
             .collect();
         let plan = compaction_plan(&c, Some(1), &files, &MaintainOptions::default());
