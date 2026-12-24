@@ -114,7 +114,10 @@ No rows are lost, but such a file stays small: later runs leave it alone too, an
 
   ```bash
   timelake alter iot.readings --set 'schema.name-mapping.default=[
-    {"field-id": 1, "names": ["time"]}, {"field-id": 2, "names": ["device"]}, {"field-id": 3, "names": ["temp"]}
+    {"field-id": 1, "names": ["time"]},
+    {"field-id": 2, "names": ["device"]},
+    {"field-id": 3, "names": ["temp"]},
+    {"field-id": 4, "names": ["_ingest_ts"]}
   ]'
   ```
 - **A required column was added after the file was written.** Make the column optional, with the program that added it.

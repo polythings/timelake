@@ -1139,7 +1139,8 @@ async fn add_file_without_ids(dir: &tempfile::TempDir) -> String {
     let location = lake.table("iot.r").await.unwrap().location().to_string();
     let host = EngineHost::new(&lake);
     let mut state = TableState::load(&&host, &location).await.unwrap();
-    let mut file = state.live_files(&&host).await.unwrap()[0].file.as_ref().clone();
+    let files = state.live_files(&&host).await.unwrap();
+    let mut file = files.iter().min_by_key(|e| e.sequence_number).unwrap().file.as_ref().clone();
     let bytes = lake.storage().read(&file.path).await.unwrap();
     let rows = ParquetRecordBatchReaderBuilder::try_new(bytes).unwrap().build().unwrap().next().unwrap().unwrap();
     let schema = rows.schema();
