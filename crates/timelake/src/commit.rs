@@ -435,7 +435,9 @@ impl<'a> SnapshotWriter<'a> {
             .with_summary(Summary { operation: operation(self.change), additional_properties: summary })
             .with_schema_id(metadata.current_schema_id())
             .build();
-        let metadata = self.base.next_metadata().set_branch_snapshot(snapshot, "main")?.build()?.metadata;
+        let property = self.change.property(self.base.contract()).into_iter().collect();
+        let metadata = self.base.next_metadata().set_branch_snapshot(snapshot, "main")?;
+        let metadata = metadata.set_properties(property)?.build()?.metadata;
         Ok(Prepared { metadata, manifest_list: (list_uri, list), manifests: manifests.entries, index })
     }
 

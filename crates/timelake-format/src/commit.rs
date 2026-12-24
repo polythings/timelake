@@ -33,8 +33,8 @@ use crate::lvi;
 use crate::metadata::{NewSnapshot, TimelakeMetadata};
 use crate::rows::merge_latest;
 use crate::store::{Host, Store, uuid_v4};
-use crate::summary;
 use crate::table::TableState;
+use crate::{Contract, property, summary};
 
 mod dropped;
 mod put;
@@ -88,8 +88,11 @@ pub enum Change<D, E> {
     Delete {
         /// Files removed.
         removed: Vec<E>,
-        /// Retention cutoff for the last-value index.
+        /// Series whose newest row is older leave the last-value index.
         lvi_cutoff: Option<i64>,
+        /// Retention dropped the partitions that ended by this time (µs since the epoch): recorded in the table's
+        /// properties by the same commit ([`Change::property`]).
+        dropped_before: Option<i64>,
     },
     /// Set the last-value index of a table that has none (`timelake upgrade`); data is unchanged.
     Index {
@@ -157,6 +160,15 @@ impl<D, E> Change<D, E> {
             Self::Append { .. } => props.get(summary::BATCH_ID).map(String::as_str),
             _ => None,
         }
+    }
+
+    /// The table property a commit on a table with `contract` sets along with its snapshot: up to where retention has
+    /// dropped partitions, unless it had already dropped later ones.
+    pub fn property(&self, contract: &Contract) -> Option<(String, String)> {
+        let Self::Delete { dropped_before: Some(end), .. } = self else { return None };
+        // Partitions end at full hours.
+        let new = contract.dropped_before.is_none_or(|before| before < *end);
+        new.then(|| (property::DROPPED_BEFORE.to_string(), end.div_euclid(1000).to_string()))
     }
 
     /// What the commit does with the last-value index, given the base snapshot's summary and
@@ -674,7 +686,13 @@ async fn prepare_snapshot<H: Host, S: BuildHasher>(
         summary,
     };
     let previous = metadata_uri(&base.location, base.version);
-    let metadata = base.metadata.with_snapshot(&snapshot, &previous, now)?;
+    let mut metadata = base.metadata.with_snapshot(&snapshot, &previous, now)?;
+    // On a table with rollups, the first record of what retention dropped is the engine's: it has to say what an
+    // earlier release dropped too, which this writer doesn't look for.
+    let first_of_engine = base.contract.dropped_before.is_none() && !base.contract.rollups.is_empty();
+    if let Some((key, value)) = change.property(&base.contract).filter(|_| !first_of_engine) {
+        metadata = metadata.with_property(&key, &value)?;
+    }
     // Loaded first: metadata this Timelake can't load is never committed.
     Ok((TableState::from_metadata(&base.location, base.version + 1, metadata)?, index))
 }
@@ -821,7 +839,7 @@ mod tests {
         let without = summary(&[(summary::TOTAL_RECORDS, "5")]);
         let empty = summary(&[]);
         let append = |latest: Option<RecordBatch>| TestChange::Append { files: vec![], latest };
-        let delete = |lvi_cutoff| TestChange::Delete { removed: vec![], lvi_cutoff };
+        let delete = |lvi_cutoff| TestChange::Delete { removed: vec![], lvi_cutoff, dropped_before: None };
         let replace = TestChange::Replace { removed: vec![], added: vec![], sequence_numbers: vec![] };
 
         assert_eq!(append(Some(latest.clone())).index_action(&with_index, true), IndexAction::Extend(&latest));
@@ -844,7 +862,29 @@ mod tests {
     fn only_appends_are_checked_for_their_batch_id() {
         let props = summary(&[(summary::BATCH_ID, "b1")]);
         assert_eq!(TestChange::Append { files: vec![], latest: None }.batch_id(&props), Some("b1"));
-        assert_eq!(TestChange::Delete { removed: vec![], lvi_cutoff: None }.batch_id(&props), None);
+        let delete = TestChange::Delete { removed: vec![], lvi_cutoff: None, dropped_before: None };
+        assert_eq!(delete.batch_id(&props), None);
+    }
+
+    #[test]
+    fn what_retention_dropped_is_recorded_and_never_moves_back() {
+        let hour = 3_600_000_000;
+        let delete = |dropped_before| TestChange::Delete { removed: vec![], lvi_cutoff: None, dropped_before };
+        let recorded = |hours: Option<i64>| Contract {
+            dropped_before: hours.map(|h| h * hour),
+            ..Contract::from_properties(&HashMap::new()).unwrap()
+        };
+        let property = Some((property::DROPPED_BEFORE.to_string(), "7200000".to_string()));
+        for (before, dropped, expected) in [
+            (None, Some(2 * hour), &property),
+            (Some(1), Some(2 * hour), &property),
+            (Some(2), Some(2 * hour), &None),
+            (Some(3), Some(2 * hour), &None),
+            (Some(1), None, &None),
+        ] {
+            assert_eq!(&delete(dropped).property(&recorded(before)), expected, "{before:?}, then {dropped:?}");
+        }
+        assert_eq!(TestChange::Append { files: vec![], latest: None }.property(&recorded(None)), None);
     }
 
     #[test]

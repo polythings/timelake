@@ -3,6 +3,7 @@
 //! or [`Table::maintain`] runs it as one stateless command.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fmt::Write as _;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
@@ -18,17 +19,18 @@ use timelake_format::commit::MAX_ATTEMPTS;
 use timelake_format::layout::{expired_files_prefix, metadata_uri};
 use timelake_format::maintain::{
     CompactionPlan, ExpiredFiles, FirstError, InUse, MAX_FAILED_LISTS, MAX_MERGE_INPUTS, METADATA_READS, Missing,
-    PRUNED_AT_ONCE, PlanFile, Pruning, RunLists, SnapshotTime, compaction_plan as plan, due_lists, expired_snapshots,
-    replaced_at, retention_plan, split_expired,
+    PRUNED_AT_ONCE, PlanFile, Pruning, RetentionPlan, RunLists, SnapshotTime, compaction_plan as plan, due_lists,
+    expired_snapshots, replaced_at, retention_plan, split_expired,
 };
 pub use timelake_format::maintain::{MaintainOptions, MaintainReport, MaintainSteps};
 use timelake_format::merge::{Merge, MergeOptions, Step};
 use timelake_format::rows::{align_batch, stable_sort};
 use tokio::sync::{Semaphore, mpsc};
 
+use crate::TableName;
 use crate::commit::{BaseFile, Change, Next, commit, find, look, publish_retrying, rows_writable, unless_gone};
 use crate::error::{Error, Result};
-use crate::rollup::refresh_all;
+use crate::rollup::{RollupRefresh, begin_record, lacking, refresh_all, rows_rollups_lack};
 use crate::storage::{ParquetFile, Uploads};
 use crate::summary;
 use crate::table::{LiveEntry, Table};
@@ -48,9 +50,12 @@ const CONCURRENT_REWRITES: usize = 4;
 const CONCURRENT_METADATA_READS: usize = 16;
 
 impl Table {
-    /// Runs maintenance: retention, then compaction, then refreshing rollups, then snapshot expiry
+    /// Runs maintenance: refreshing rollups, then retention, then compaction, then snapshot expiry
     /// and file cleanup. Returns the new table version. A version so old that its metadata file is
     /// gone gives way to the newest one first: files it uses may be gone too.
+    ///
+    /// If a rollup can't be refreshed, the rest is done, and the error is [`Error::RollupNotRefreshed`]
+    /// with the report. Retention then keeps the partitions with rows that the rollup lacks.
     pub async fn maintain(&self, opts: MaintainOptions) -> Result<(Table, MaintainReport)> {
         unless_gone(self).await?.maintain_this(opts).await
     }
@@ -59,49 +64,164 @@ impl Table {
     pub(crate) async fn maintain_this(&self, opts: MaintainOptions) -> Result<(Table, MaintainReport)> {
         let started = Instant::now();
         let mut report = MaintainReport::default();
-        let mut table = self.clone();
-        let rows = maintain_rows(&mut table, &opts, &mut report).await;
+        let (mut table, mut behind) = (self.clone(), Behind::default());
+        // Boxed, or the future of every caller has their size.
+        let rows = Box::pin(maintain_rows(&mut table, &opts, &mut report, &mut behind)).await;
         // Also after an error, such as a key that can't be told: the snapshots would pile up until
         // it is solved.
-        let expired = if opts.expire { expire(&table, &mut report).await } else { Ok(table) };
-        rows?;
-        let table = expired?;
+        let expired = if opts.expire { Box::pin(expire(&table, &mut report)).await } else { Ok(table) };
+        let done = rows.and(expired);
         report.duration = started.elapsed();
-        Ok((table, report))
+        match behind.error(self.name(), &report, done.as_ref().err()) {
+            Some(error) => Err(error),
+            None => Ok((done?, report)),
+        }
     }
 }
 
-/// The steps that change rows: retention, then compaction, then refreshing rollups. `table` is the
-/// newest version they made, also after an error.
-async fn maintain_rows(table: &mut Table, opts: &MaintainOptions, report: &mut MaintainReport) -> Result<()> {
-    if opts.retention {
-        *table = retention(table, report).await?;
+/// The steps that change rows: refreshing rollups, then retention, then compaction. `table` is the
+/// newest version they made, also after an error. A rollup that can't be refreshed doesn't stop the
+/// others: it is in `behind`.
+async fn maintain_rows(
+    table: &mut Table,
+    opts: &MaintainOptions,
+    report: &mut MaintainReport,
+    behind: &mut Behind,
+) -> Result<()> {
+    // Before retention, so that the rollups have the rows it drops. And before compaction, which puts rows that a
+    // rollup has into one file with new ones, so that the refresh would compute the buckets of all of them again.
+    let (mut newest, expired) = if opts.retention { expiring(table).await? } else { (table.clone(), vec![]) };
+    let refreshed = refresh_all(&newest, opts.rollups, &expired).await;
+    (report.rollups_refreshed, report.rollup_rows) = (refreshed.rollups, refreshed.rows);
+    report.rollup_rows_skipped += refreshed.skipped;
+    behind.failed = refreshed.failed;
+    if let Some(recorded) = refreshed.recorded {
+        (newest, *table) = (recorded.clone(), recorded);
+    }
+    // Always before retention: after a longer one was set, it can drop partitions older than those an earlier release
+    // did, and its record would hide those. So retention waits if this fails. Else, the next run looks again.
+    let refreshed = opts.rollups == RollupRefresh::Always || report.rollups_refreshed > 0;
+    if !expired.is_empty() || (refreshed && behind.failed.is_empty()) {
+        match begin_record(&newest).await {
+            Ok(Some(recorded)) => *table = recorded,
+            Ok(None) => {}
+            Err(e) => behind.unlooked = (!expired.is_empty()).then_some(e),
+        }
+    }
+    if !expired.is_empty() && behind.unlooked.is_none() {
+        (*table, behind.held) = retention(table, opts.rollups, report).await?;
     }
     if opts.compact {
         // Boxed, or the future of every caller has its size.
         *table = Box::pin(compact(table, opts, report)).await?;
     }
-    let refreshed = refresh_all(table, opts.rollups).await?;
-    (report.rollups_refreshed, report.rollup_rows) = (refreshed.rollups, refreshed.rows);
     Ok(())
 }
 
-/// Drops whole time partitions that are entirely older than the retention period.
-async fn retention(table: &Table, report: &mut MaintainReport) -> Result<Table> {
+/// What the retention of `table` drops now, up to `keep_from`, and those files.
+async fn past_retention(table: &Table, keep_from: Option<i64>) -> Result<(RetentionPlan, Vec<LiveEntry>)> {
     let files = table.files().await?;
     let partitions = files.iter().map(|e| file_partition(&e.data_file));
-    let Some(plan) = retention_plan(table.contract(), chrono::Utc::now().timestamp_micros(), partitions) else {
-        return Ok(table.clone());
-    };
-    if plan.files.is_empty() {
-        return Ok(table.clone());
+    let now = chrono::Utc::now().timestamp_micros();
+    let plan = retention_plan(table.contract(), now, keep_from, partitions).unwrap_or_default();
+    let expired = plan.files.iter().map(|&i| files[i].clone()).collect();
+    Ok((plan, expired))
+}
+
+/// The files past the retention of `table`, and the version they are of: if there are any, the newest one, since
+/// `table` may be from before a longer retention was set.
+async fn expiring(table: &Table) -> Result<(Table, Vec<LiveEntry>)> {
+    if past_retention(table, None).await?.1.is_empty() {
+        return Ok((table.clone(), vec![]));
     }
-    let removed: Vec<LiveEntry> = plan.files.iter().map(|&i| files[i].clone()).collect();
-    report.partitions_dropped += plan.partitions;
+    let newest = table.refresh().await?;
+    let expired = past_retention(&newest, None).await?.1;
+    Ok((newest, expired))
+}
+
+/// Drops the time partitions that are entirely older than the retention period. If a rollup that maintenance refreshes
+/// (`mode`) still lacks rows of them, because its refresh failed or they came since, those of its first such bucket
+/// and later stay. Returns the new version, or `table` if there was nothing to drop.
+async fn retention(
+    table: &Table,
+    mode: RollupRefresh,
+    report: &mut MaintainReport,
+) -> Result<(Table, Option<HeldBack>)> {
+    // The refresh can have taken a while: the retention can have changed, and rows can have arrived.
+    let newest = table.refresh().await?;
+    let (_, expired) = past_retention(&newest, None).await?;
+    let lacking = if expired.is_empty() { None } else { lacking(&newest, mode, &expired).await };
+    let (plan, removed) = past_retention(&newest, lacking.as_ref().map(|l| l.from)).await?;
+    let held = lacking.map(|l| HeldBack { rollup: l.rollup, partitions: labels(&newest, &expired, &removed) });
+    let RetentionPlan { kept_from, dropped_before, partitions, .. } = plan;
+    if removed.is_empty() {
+        return Ok((table.clone(), held));
+    }
+    report.partitions_dropped += partitions;
     report.files_dropped += removed.len();
-    let change = Change::Delete { removed, lvi_cutoff: Some(plan.cutoff) };
-    let (table, _) = commit(table, change, HashMap::new(), Uploads::default()).await?;
-    Ok(table)
+    let change = Change::Delete { removed: removed.clone(), lvi_cutoff: Some(kept_from), dropped_before };
+    let (table, _) = commit(&newest, change, HashMap::new(), Uploads::default()).await?;
+    report.rollup_rows_skipped += rows_rollups_lack(&table, &removed).await;
+    Ok((table, held))
+}
+
+/// The names of the partitions that `expired` files are in and `removed` ones aren't, oldest first.
+fn labels(table: &Table, expired: &[LiveEntry], removed: &[LiveEntry]) -> Vec<String> {
+    let of = |files: &[LiveEntry]| files.iter().filter_map(|f| file_partition(&f.data_file)).collect::<BTreeSet<_>>();
+    let label = |p: &i32| table.contract().chunk.map_or_else(|| p.to_string(), |chunk| chunk.label(*p));
+    of(expired).difference(&of(removed)).map(label).collect()
+}
+
+/// Partitions past the retention that stay, for a rollup that lacks rows of them.
+struct HeldBack {
+    rollup: TableName,
+    /// Their names, oldest first.
+    partitions: Vec<String>,
+}
+
+/// The rollups that a run couldn't refresh, and the partitions that stay.
+#[derive(Default)]
+struct Behind {
+    /// Which, and why.
+    failed: Vec<(TableName, Error)>,
+    held: Option<HeldBack>,
+    /// Why nothing tells what an earlier release dropped. All partitions stay then.
+    unlooked: Option<Error>,
+}
+
+impl Behind {
+    /// The error of a run on table `raw` that did what `report` says and failed with `then` after the refreshes: which
+    /// rollups weren't refreshed, why, what stays, and what can be done. `None` if all were, and nothing stays.
+    fn error(self, raw: &TableName, report: &MaintainReport, then: Option<&Error>) -> Option<Error> {
+        let Self { failed, held, unlooked } = self;
+        let failures = failed.iter().map(|(name, e)| format!("rollup {name} was not refreshed: {e}"));
+        let waits = unlooked.as_ref().map(|e| {
+            format!(
+                "{raw} keeps its partitions past the retention until the next run: which ones an earlier release dropped \
+                 has to be recorded first, and that failed: {e}"
+            )
+        });
+        let mut message = failures.chain(waits).collect::<Vec<_>>().join("; ");
+        if let Some(HeldBack { rollup, partitions }) = held.filter(|h| failed.iter().any(|(name, _)| *name == h.rollup))
+        {
+            let partitions = match partitions.as_slice() {
+                [first, .., last] => format!("{} partitions past its retention ({first} to {last})", partitions.len()),
+                [one] => format!("partition {one} past its retention"),
+                [] => "all partitions past its retention".to_string(),
+            };
+            let _ = write!(
+                message,
+                ". {raw} keeps {partitions}, and more as time goes on, since {rollup} lacks rows of them. If no refresh \
+                 works, drop the rollup and create it again, which computes it from the rows {raw} still has, or run \
+                 `timelake maintain --no-rollups`, which drops the partitions, and the rollup never has those rows"
+            );
+        }
+        if let Some(then) = then {
+            let _ = write!(message, ". The rest of the run failed too: {then}");
+        }
+        let cause = failed.into_iter().map(|(_, e)| e).chain(unlooked).next()?;
+        Some(Error::RollupNotRefreshed { message, report: Box::new(report.clone()), cause: Box::new(cause) })
+    }
 }
 
 /// Rewrites partitions with many small (or unsorted) files into sorted files of the target size,
@@ -296,9 +416,10 @@ pub(crate) async fn compaction_plan(table: &Table, opts: &MaintainOptions, read_
     let (time_id, columns) = (table.time_field_id(), table.columns());
     let mut planned: Vec<PlanFile<'_>> = files.iter().map(|e| plan_file(e, time_id)).collect();
     let sort_order_id = i32::try_from(table.metadata().default_sort_order_id()).ok();
+    let now = chrono::Utc::now().timestamp_micros();
     let mut checked = HashSet::new();
     let CompactionPlan { groups, more_to_compact } = loop {
-        let plan = plan(table.contract(), sort_order_id, &planned, opts);
+        let plan = plan(table.contract(), sort_order_id, &planned, opts, now);
         let mut new = if read_footers { plan.unchecked(&mut checked) } else { vec![] };
         // The futures are created up front so the returned future stays `Send`.
         let checks: Vec<_> = new.iter().map(|&i| open(table, &columns, &files[i].data_file)).collect();
@@ -1202,8 +1323,9 @@ mod tests {
             held.arrived().await;
             let dropped = reopen(&store).drop_table("iot.r").await;
             assert_eq!(dropped.is_err(), op == Op::Delete, "{dropped:?}");
-            // The drop deletes in groups, and ends with the one that has the file. The marker is v14.
-            let left = if op == Op::Delete { vec![5, 11, 12, 13, 14] } else { vec![14] };
+            // The drop deletes in groups of ten, and ends with the one that has the file: v3 to v12, as the
+            // expiry has deleted those before. The marker is v14.
+            let left = if op == Op::Delete { vec![5, 13, 14] } else { vec![14] };
             let new = table_of(&reopen(&store), 2.0, 4).await;
             let with =
                 |versions: std::ops::RangeInclusive<u64>| left.iter().copied().chain(versions).collect::<Vec<_>>();
