@@ -195,6 +195,26 @@ async fn maintenance_from_an_outdated_version_drops_by_the_newest_retention() {
     assert_eq!(scalar_i64(&unrouted(dir.path()).await, "SELECT count(*) FROM iot.r").await, 2 * 24 * 60);
 }
 
+/// An append whose rows no rollup takes says so, though its maintenance did nothing else: no later run counts them.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_append_reports_rows_that_no_rollup_takes() {
+    let dir = lake_with_rollups("day", &["1h"]).await;
+    let dir = dir.path();
+    append(dir, today() - 60 * DAY, 60, 1.0).await;
+    let t = append(dir, today() - 2 * DAY, 60, 1.0).await;
+    let t = set_retention(&t, Some("30d")).await;
+    assert_eq!(maintain(dir).await.partitions_dropped, 1);
+    let rollup = open(dir).table("iot.r_1h").await.unwrap();
+    rollup.set_properties(&[("rollup-refresh-interval", Some("0s"))]).await.unwrap();
+    let t = set_retention(&t, None).await;
+    let late = batch(today() - 60 * DAY, 1, MINUTE, 2, |_, _| 9.0);
+    let (_, done) = t.append(&[late], timelake::AppendOptions::default()).await.unwrap();
+    timelake::flush().await;
+    let report = done.maintenance.expect("a report").unwrap();
+    assert_eq!((report.rollups_refreshed, report.rollup_rows_skipped), (0, 2), "{report:?}");
+    assert_eq!(maintain(dir).await.rollup_rows_skipped, 0, "counted once");
+}
+
 /// Rows older than the retention that are still there are computed, however late the refresh comes, and so are rows
 /// that a shorter retention would have dropped, but didn't.
 #[tokio::test(flavor = "multi_thread")]
