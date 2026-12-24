@@ -91,41 +91,67 @@ def test_a_value_is_equal_to_no_other() -> None:
     assert compat.canonical({"x": 1, "y": None}) == compat.canonical({"y": None, "x": 1.0})
 
 
+def without(*names: str) -> Callable[[compat.Row], compat.Row]:
+    return lambda row: {k: v for k, v in row.items() if k not in names}
+
+
+def has_nan(row: compat.Row) -> bool:
+    return compat.without_nan(row) != row
+
+
 @pytest.mark.parametrize(
-    ("change", "issue"),
+    ("where", "change", "issue"),
     [
-        (lambda rows: [{k: v for k, v in r.items() if k not in {"point", "samples"}} for r in rows], 303),
-        (lambda rows: [r | {"samples": [7.0]} for r in rows], 0),
-        (lambda rows: [r | {"temp": 1.5} for r in rows], 0),
-        (lambda rows: rows[1:], 0),
-        (lambda _: [], 0),
+        ("main's client: nested, arrow: check rows", without("point", "samples"), 303),
+        ("main's client: nested, arrow: check rows", without("point"), 0),
+        ("main's client: nested, arrow: check rows", without("point", "samples", "temp"), 0),
+        ("main's client: nested, arrow: check rows", lambda r: r | {"samples": [7.0]}, 0),
+        ("main's client: nested, arrow: check rows", lambda _: None, 0),
+        ("main: nested, arrow: check rows", without("point", "samples"), 0),
+        ("main: nan, json: check latest", compat.without_nan, 306),
+        ("main: nan, arrow: check latest", compat.without_nan, 0),
+        ("main: nan, json: check latest", lambda r: r | {"temp": None}, 0),
+        ("main: nan, json: check rows", compat.without_nan, 0),
+        ("release: nan, arrow: check high values", lambda r: None if has_nan(r) else r, 284),
+        ("release: nan, arrow: check high values", lambda r: r if has_nan(r) else None, 0),
+        ("release: nan, arrow: check high values", lambda _: None, 0),
+        ("release: nan, arrow: check high values", lambda r: r | {"device": "d9"}, 0),
+        ("main: nan, arrow: check high values", lambda r: None if has_nan(r) else r, 0),
     ],
 )
-def test_nested_columns_are_known_to_be_missing_and_nothing_else(
-    cases: compat.Cases, change: Callable[[list[compat.Row]], list[compat.Row]], issue: int
+def test_a_known_issue_explains_only_what_follows_from_it(
+    cases: compat.Cases, where: str, change: Callable[[compat.Row], compat.Row | None], issue: int
 ) -> None:
-    case = compat.Case(cases, "nested", "arrow", "cached")
-    rows = compat.nested(0)
-    case.compare_nested("main's client", "check rows", {"ok": rows}, rows)
+    who, table, step = where.split(": ")
+    case = compat.Case(cases, *table.split(", "), "cached")
+    rows = case.kind.rows(0)
+    case.compare(who, step, {"ok": rows}, rows)
     assert not case.result.problems
-    case.compare_nested("main's client", "check rows", {"ok": change(rows)}, rows)
-    assert {p.issue for p in case.result.problems} == {issue}
+    case.compare(who, step, {"ok": [r for row in rows if (r := change(row))]}, rows)
+    assert [p.issue for p in case.result.problems] == [issue]
 
 
-def test_an_error_of_the_client_is_not_known(cases: compat.Cases) -> None:
-    case = compat.Case(cases, "nested", "arrow", "cached")
-    case.compare_nested("main's client", "check latest", {"error": "no", "ok": []}, compat.nested(0))
-    assert [(p.what, p.issue) for p in case.result.problems] == [("no", 0)]
+def test_a_fixed_issue_explains_nothing_in_later_versions() -> None:
+    known = next(k for k in compat.KNOWN if k.release)
+    problem = compat.Problem("release", known.steps, "", answers=([], [{"temp": math.nan}]))
+    after = (*known.release[:-1], known.release[-1] + 1)
+    explained = [known.explains(compat.Result("nan", "arrow", "cached"), problem, v) for v in (known.release, after)]
+    assert explained == [True, False]
 
 
-def test_a_known_issue_explains_only_its_own_cases() -> None:
-    known = compat.Known(7, "about", "release", "nan", "check high")
-    result = compat.Result("nan", "arrow", "cached")
-    assert known.explains(result, compat.Problem("release", "check high values", "0 rows, not 7"))
-    assert not known.explains(result, compat.Problem("main", "check high values", "0 rows, not 7"))
-    assert not known.explains(result, compat.Problem("release", "check rows", "0 rows, not 7"))
-    result = compat.Result("day", "arrow", "cached")
-    assert not known.explains(result, compat.Problem("release", "check high values", "0 rows, not 7"))
+def test_an_error_is_never_known(cases: compat.Cases) -> None:
+    for known in compat.KNOWN:
+        case = compat.Case(cases, "nested", "json", "cached")
+        for who in ("main", "release", "main's client", "release's client"):
+            for step in ("check rows", "check latest", "check high values"):
+                case.compare(who, step, {"error": "no", "ok": []}, case.kind.rows(0))
+        assert not [p for p in case.result.problems if p.issue], known.about
+
+
+def test_the_summary_shows_a_problem_of_each_group() -> None:
+    result = compat.Result("nan", "json", "cached")
+    result.problems = [compat.Problem("main", "check latest", what, issue) for what, issue in (("a", 306), ("b", 0))]
+    assert [line.split(": ")[-1] for line in compat.summary([result]).splitlines()[::2]] == ["a", "b"]
 
 
 def test_the_last_release_is_one_that_pypi_has(monkeypatch: pytest.MonkeyPatch) -> None:
