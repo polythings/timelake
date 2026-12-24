@@ -239,6 +239,8 @@ pub struct PlanFile<'a> {
     pub sequence_number: i64,
     /// The table sort order it follows.
     pub sort_order_id: Option<i32>,
+    /// The lower bound of its time column (µs since the epoch), if recorded.
+    pub oldest_time: Option<i64>,
     /// The upper bound of its time column (µs since the epoch), if recorded.
     pub newest_time: Option<i64>,
 }
@@ -282,7 +284,7 @@ pub fn compaction_plan(
     now_micros: i64,
 ) -> CompactionPlan {
     let cold = cold_partitions(contract, files, opts);
-    let expired = retention_plan(contract, now_micros, None, files.iter().map(|f| f.partition));
+    let expired = retention_plan(contract, now_micros, None, files);
     let expired: HashSet<usize> = expired.unwrap_or_default().files.into_iter().collect();
     let mut by_partition: BTreeMap<Option<i32>, Vec<usize>> = BTreeMap::new();
     for (i, f) in files.iter().enumerate().filter(|(i, _)| !expired.contains(i)) {
@@ -387,39 +389,49 @@ fn limit(files: &[PlanFile<'_>], groups: Vec<MergeGroup>, max_bytes: Option<u64>
 /// What retention drops: nothing, by default.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RetentionPlan {
-    /// The start of the oldest partition kept (µs since the epoch): a series whose newest row is older has no rows
-    /// left, and leaves the last-value index.
+    /// No row older than this stays (µs since the epoch): the start of the oldest partition kept, or the oldest row of
+    /// a file that stays though its partition is older. A series whose newest row is older leaves the last-value index.
     pub kept_from: i64,
-    /// The end of the newest partition dropped (µs since the epoch), for [`Change::Delete`](crate::commit::Change);
-    /// `None` if there is nothing to drop.
+    /// Up to where rows were dropped (µs since the epoch), as the end of a partition, for
+    /// [`Change::Delete`](crate::commit::Change); `None` if there is nothing to drop.
     pub dropped_before: Option<i64>,
-    /// Indexes of the files to drop: those of time partitions that end by `kept_from`.
+    /// Indexes of the files to drop: those whose partition ended by the start of the oldest one kept, and that have no
+    /// row from later. One that doesn't record its times goes by its partition.
     pub files: Vec<usize>,
-    /// How many partitions they make.
+    /// How many partitions go with them: those that no other file is in.
     pub partitions: usize,
 }
 
-/// What retention drops at `now_micros` of files in `partitions` (each file's), or `None` if the
-/// table keeps its data (no retention, or no time partitions). The partition that `keep_from` is in
-/// stays, and so do all later ones: a series whose newest row is dropped must not have older ones left.
+/// What retention drops at `now_micros` of `files`, or `None` if the table keeps its data (no
+/// retention, or no time partitions). The partition that `keep_from` is in stays, and so do all
+/// later ones: a series whose newest row is dropped must not have older ones left. (A file with rows
+/// of a later time than its partition can have some. The index then keeps the newest row, though it
+/// is dropped: better than to miss the series.)
 pub fn retention_plan(
     contract: &Contract,
     now_micros: i64,
     keep_from: Option<i64>,
-    partitions: impl IntoIterator<Item = Option<i32>>,
+    files: &[PlanFile<'_>],
 ) -> Option<RetentionPlan> {
     let (Some(kept_from), Some(chunk)) = (contract.kept_from(now_micros), contract.chunk) else { return None };
-    let kept_from = keep_from.map_or(kept_from, |t| {
-        kept_from.min(chunk.value(t).and_then(|partition| chunk.start_micros(partition)).unwrap_or(t))
-    });
-    let (mut files, mut dropped) = (vec![], BTreeSet::new());
-    for (i, p) in partitions.into_iter().enumerate() {
-        if let Some(end) = p.and_then(|p| chunk.end_micros(p).ok()).filter(|&end| end <= kept_from) {
-            files.push(i);
-            dropped.insert(end);
-        }
-    }
-    Some(RetentionPlan { kept_from, dropped_before: dropped.last().copied(), files, partitions: dropped.len() })
+    let start = |t: i64| chunk.value(t).and_then(|partition| chunk.start_micros(partition));
+    let kept_from = keep_from.map_or(kept_from, |t| kept_from.min(start(t).unwrap_or(t)));
+    // A partition can hold rows of another time: 0.7.0 went by the name of the time column, which another program can
+    // have given to another column.
+    let end = |f: &PlanFile<'_>| f.partition.and_then(|p| chunk.end_micros(p).ok());
+    let expired = |f: &PlanFile<'_>| {
+        end(f).is_some_and(|end| end <= kept_from) && f.newest_time.is_none_or(|newest| newest < kept_from)
+    };
+    let (dropped, kept): (Vec<_>, Vec<_>) = (0..files.len()).partition(|&i| expired(&files[i]));
+    // Rows can also be from after their partition: up to the end of the one they belong in.
+    let last = |f: &PlanFile<'_>| f.newest_time.and_then(|t| chunk.end_micros(chunk.value(t).ok()?).ok()).max(end(f));
+    let partitions = |of: &[usize]| of.iter().map(|&i| files[i].partition).collect::<BTreeSet<_>>();
+    Some(RetentionPlan {
+        kept_from: kept.iter().filter_map(|&i| files[i].oldest_time).fold(kept_from, i64::min),
+        dropped_before: dropped.iter().filter_map(|&i| last(&files[i])).max(),
+        partitions: partitions(&dropped).difference(&partitions(&kept)).count(),
+        files: dropped,
+    })
 }
 
 /// A snapshot, as expiry sees it.
@@ -564,6 +576,7 @@ mod tests {
             size,
             sequence_number,
             sort_order_id: Some(1),
+            oldest_time: Chunk::Day.start_micros(partition).ok(),
             newest_time: Chunk::Day.start_micros(partition).ok(),
         }
     }
@@ -646,6 +659,7 @@ mod tests {
                 size: MB,
                 sequence_number: i,
                 sort_order_id: Some(1),
+                oldest_time: None,
                 newest_time: None,
             })
             .collect();
@@ -668,12 +682,37 @@ mod tests {
         let c = contract(&[(property::RETENTION, "2d")]);
         // The cutoff is within day 8, which stays, with the series last seen in it.
         let now = 10 * DAY + DAY / 2;
-        let plan = retention_plan(&c, now, None, [Some(6), Some(8), Some(6), Some(5), None]).unwrap();
-        assert_eq!((plan.kept_from, plan.files, plan.partitions), (8 * DAY, vec![0, 2, 3], 2));
+        let mut files = [6, 8, 6, 5, 5].map(|day| file("f", day, MB, 1));
+        files[4].partition = None;
+        let plan = retention_plan(&c, now, None, &files).unwrap();
+        assert_eq!((plan.kept_from, plan.files, plan.partitions), (5 * DAY, vec![0, 2, 3], 2));
+        files[4].oldest_time = None;
+        assert_eq!(retention_plan(&c, now, None, &files).unwrap().kept_from, 8 * DAY);
         // Nothing was in day 7, so a row for it that arrives later finds a bucket that lost none.
         assert_eq!(plan.dropped_before, Some(7 * DAY));
-        assert_eq!(retention_plan(&c, now, None, [Some(8)]).unwrap().dropped_before, None);
-        assert_eq!(retention_plan(&contract(&[]), now, None, [Some(1)]), None);
+        assert_eq!(retention_plan(&c, now, None, &files[1..2]).unwrap().dropped_before, None);
+        assert_eq!(retention_plan(&contract(&[]), now, None, &files), None);
+    }
+
+    /// A file whose rows are from another time than its partition goes when both are past the retention.
+    #[test]
+    fn retention_keeps_files_with_rows_from_after_the_cutoff() {
+        let c = contract(&[(property::RETENTION, "2d")]);
+        let now = 10 * DAY + DAY / 2;
+        let of = |day, oldest, newest| PlanFile { oldest_time: oldest, newest_time: newest, ..file("f", day, MB, 1) };
+        for (files, kept_from, dropped, dropped_before, partitions, case) in [
+            (vec![of(3, Some(8 * DAY), Some(9 * DAY))], 8 * DAY, vec![], None, 0, "recent rows"),
+            (vec![of(3, Some(4 * DAY), Some(8 * DAY))], 4 * DAY, vec![], None, 0, "old rows and a recent one"),
+            (vec![of(3, Some(4 * DAY), Some(8 * DAY - 1))], 8 * DAY, vec![0], Some(8 * DAY), 1, "rows after their day"),
+            (vec![of(3, Some(DAY), Some(DAY))], 8 * DAY, vec![0], Some(4 * DAY), 1, "rows before their day"),
+            (vec![of(3, None, None)], 8 * DAY, vec![0], Some(4 * DAY), 1, "no times recorded"),
+            (vec![of(9, Some(DAY), Some(DAY))], DAY, vec![], None, 0, "old rows in a recent day"),
+            (vec![file("f", 3, MB, 1), of(3, None, Some(9 * DAY))], 8 * DAY, vec![0], Some(4 * DAY), 0, "one of two"),
+        ] {
+            let plan = retention_plan(&c, now, None, &files).unwrap();
+            assert_eq!((plan.kept_from, plan.files), (kept_from, dropped), "{case}");
+            assert_eq!((plan.dropped_before, plan.partitions), (dropped_before, partitions), "{case}");
+        }
     }
 
     /// Partitions from `keep_from` on stay, whole, and what the plan says of the time before is about the others.
@@ -681,7 +720,8 @@ mod tests {
     fn retention_keeps_what_it_is_told_to() {
         let c = contract(&[(property::RETENTION, "2d")]);
         let now = 10 * DAY + DAY / 2;
-        let plan = |keep_from| retention_plan(&c, now, Some(keep_from), [Some(4), Some(5), Some(6), Some(8)]).unwrap();
+        let files = [4, 5, 6, 8].map(|day| file("f", day, MB, 1));
+        let plan = |keep_from| retention_plan(&c, now, Some(keep_from), &files).unwrap();
         for keep_from in [6 * DAY, 6 * DAY + 1, 7 * DAY - 1] {
             let plan = plan(keep_from);
             assert_eq!((plan.kept_from, plan.dropped_before), (6 * DAY, Some(6 * DAY)), "{keep_from}");

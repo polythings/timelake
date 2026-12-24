@@ -487,6 +487,55 @@ async fn shared_maintenance_leaves_files_to_the_one_that_came_first() {
     }
 }
 
+/// Recent rows in an old partition stay, in both writers, and so do their series in the last-value index: 0.7.0 went by
+/// the name of the time column, which another program can have given to another column. The partition's other rows go.
+#[tokio::test(flavor = "multi_thread")]
+async fn retention_keeps_recent_rows_in_an_old_partition() {
+    use timelake_format::append::write_files;
+    use timelake_format::commit::{Change, commit};
+    use timelake_format::maintain::{MaintainOptions as SharedMaintain, maintain};
+    use timelake_format::rows::{latest_of_sorted, sort_and_split};
+
+    let today = chrono::Utc::now().timestamp_micros().div_euclid(DAY) * DAY;
+    for shared in [false, true] {
+        let (dir, lake) = temp_lake();
+        let t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+        t.append(&[batch(today - 60 * DAY, 1, 1, 5, |_, _| 1.0)], no_maintenance()).await.unwrap();
+        timelake::flush().await;
+        let host = EngineHost::new(&lake);
+        let state = TableState::load(&&host, t.location()).await.unwrap();
+        let recent = batch(today - DAY, 1, 1, 3, |_, _| 2.0);
+        let split = sort_and_split(&state.schema, &state.contract, &[recent], 0).unwrap();
+        let latest = latest_of_sorted(&state.schema, &state.contract, &split).unwrap();
+        let old = state.contract.chunk.unwrap().value(today - 60 * DAY).unwrap();
+        let files = write_files(&&host, &state, Some(old), &split[0].1).await.unwrap();
+        let files = files.into_iter().map(|(file, _)| file).collect();
+        let none = std::collections::HashMap::<String, String>::new();
+        commit(&&host, state, &Change::Append { files, latest }, &none).await.unwrap();
+
+        let t = reopen(&dir).table("iot.r").await.unwrap();
+        t.set_properties(&[("retention", Some("30d"))]).await.unwrap();
+        timelake::flush().await;
+        let dropped = if shared {
+            let state = TableState::load(&&host, t.location()).await.unwrap();
+            let (_, report) = maintain(&&host, state, &SharedMaintain::default()).await.unwrap();
+            (report.files_dropped, report.partitions_dropped)
+        } else {
+            let t = reopen(&dir).table("iot.r").await.unwrap();
+            let (_, report) = t.maintain(MaintainOptions::default()).await.unwrap();
+            (report.files_dropped, report.partitions_dropped)
+        };
+        timelake::flush().await;
+        assert_eq!(dropped, (1, 0), "shared: {shared}");
+        let s = Session::new(reopen(&dir));
+        assert_eq!(scalar_i64(&s, "SELECT count(*) FROM iot.r").await, 3, "shared: {shared}");
+        let latest = s.latest("iot.r").await.unwrap().collect().await.unwrap();
+        assert_eq!(latest.iter().map(RecordBatch::num_rows).sum::<usize>(), 3, "shared: {shared}");
+        let t = reopen(&dir).table("iot.r").await.unwrap();
+        assert_eq!(t.contract().dropped_before, Some(today - 59 * DAY), "shared: {shared}");
+    }
+}
+
 /// Compaction reads its inputs a window of pages at a time: on a table without dedup (where a row
 /// read twice would show), files large enough for many windows merge to exactly their rows.
 #[tokio::test(flavor = "multi_thread")]

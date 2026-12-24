@@ -126,9 +126,10 @@ async fn after_lost_race<H: Host>(
 /// What the retention of `table` drops now, and those files.
 async fn past_retention<H: Host>(host: &H, table: &mut TableState) -> WriteResult<(RetentionPlan, Vec<Entry>)> {
     let now_micros = host.now_ms().saturating_mul(1000);
+    let time_id = time_field_id(table);
     let files = table.live_files(host).await?.to_vec();
-    let plan = retention_plan(&table.contract, now_micros, None, files.iter().map(|e| time_partition(&e.file)));
-    let plan = plan.unwrap_or_default();
+    let planned: Vec<_> = files.iter().map(|e| plan_file(e, time_id)).collect();
+    let plan = retention_plan(&table.contract, now_micros, None, &planned).unwrap_or_default();
     let removed = plan.files.iter().map(|&i| files[i].clone()).collect();
     Ok((plan, removed))
 }
@@ -270,18 +271,18 @@ async fn plan_compaction<H: Host>(
 /// A live file as compaction planning sees it; `time_id` is the time column's field id.
 fn plan_file(e: &Entry, time_id: Option<i32>) -> PlanFile<'_> {
     // Every timestamp bound is a long in Iceberg's encoding, whatever its unit.
-    let newest_time =
-        time_id.and_then(|id| match bounds::decode(&crate::IcebergType::Timestamptz, e.file.upper_bounds.get(&id)?) {
-            Some(Bound::Int(t)) => Some(t),
-            _ => None,
-        });
+    let time = |bound: Option<&Vec<u8>>| match bounds::decode(&crate::IcebergType::Timestamptz, bound?) {
+        Some(Bound::Int(t)) => Some(t),
+        _ => None,
+    };
     PlanFile {
         path: &e.file.path,
         partition: time_partition(&e.file),
         size: e.file.file_size,
         sequence_number: e.sequence_number,
         sort_order_id: e.file.sort_order_id,
-        newest_time,
+        oldest_time: time_id.and_then(|id| time(e.file.lower_bounds.get(&id))),
+        newest_time: time_id.and_then(|id| time(e.file.upper_bounds.get(&id))),
     }
 }
 

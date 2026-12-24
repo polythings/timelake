@@ -106,9 +106,10 @@ async fn maintain_rows(
 /// What the retention of `table` drops now, up to `keep_from`, and those files.
 async fn past_retention(table: &Table, keep_from: Option<i64>) -> Result<(RetentionPlan, Vec<LiveEntry>)> {
     let files = table.files().await?;
-    let partitions = files.iter().map(|e| file_partition(&e.data_file));
+    let time_id = table.time_field_id();
+    let planned: Vec<_> = files.iter().map(|e| plan_file(e, time_id)).collect();
     let now = chrono::Utc::now().timestamp_micros();
-    let plan = retention_plan(table.contract(), now, keep_from, partitions).unwrap_or_default();
+    let plan = retention_plan(table.contract(), now, keep_from, &planned).unwrap_or_default();
     let expired = plan.files.iter().map(|&i| files[i].clone()).collect();
     Ok((plan, expired))
 }
@@ -390,13 +391,14 @@ pub(crate) async fn compaction_plan(table: &Table, opts: &MaintainOptions) -> Re
 /// A live file as compaction planning sees it; `time_id` is the time column's field id.
 fn plan_file(e: &LiveEntry, time_id: Option<i32>) -> PlanFile<'_> {
     let f = &e.data_file;
-    let newest_time = time_id.and_then(|id| e.time_bounds(id).1);
+    let (oldest_time, newest_time) = time_id.map_or((None, None), |id| e.time_bounds(id));
     PlanFile {
         path: f.file_path(),
         partition: file_partition(f),
         size: f.file_size_in_bytes(),
         sequence_number: e.sequence_number,
         sort_order_id: f.sort_order_id(),
+        oldest_time,
         newest_time,
     }
 }
