@@ -27,6 +27,8 @@
 pub mod append;
 pub mod bounds;
 #[cfg(feature = "write")]
+pub mod columns;
+#[cfg(feature = "write")]
 pub mod commit;
 pub mod contract;
 #[cfg(feature = "write")]

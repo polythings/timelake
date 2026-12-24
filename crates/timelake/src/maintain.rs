@@ -8,9 +8,12 @@ use std::time::Instant;
 
 use arrow::array::RecordBatch;
 use arrow::compute::concat_batches;
+use arrow::datatypes::SchemaRef;
 use futures::{StreamExt, TryStreamExt, stream};
 use iceberg::spec::{DataFile, ManifestStatus, SnapshotRef, TableMetadata};
 use parquet::arrow::ParquetRecordBatchStreamBuilder;
+use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
+use timelake_format::columns::TableColumns;
 use timelake_format::commit::MAX_ATTEMPTS;
 use timelake_format::layout::{expired_files_prefix, metadata_uri};
 use timelake_format::maintain::{
@@ -26,7 +29,7 @@ use tokio::sync::{Semaphore, mpsc};
 use crate::commit::{BaseFile, Change, Found, Next, commit, find, look, publish_retrying, rows_writable, unless_gone};
 use crate::error::{Error, Result};
 use crate::rollup::refresh_all;
-use crate::storage::Uploads;
+use crate::storage::{ParquetFile, Uploads};
 use crate::summary;
 use crate::table::{LiveEntry, Table};
 use crate::write::{PartitionWriter, file_partition, row_groups, writer_properties};
@@ -75,7 +78,8 @@ async fn maintain_rows(table: &mut Table, opts: &MaintainOptions, report: &mut M
         *table = retention(table, report).await?;
     }
     if opts.compact {
-        *table = compact(table, opts, report).await?;
+        // Boxed, or the future of every caller has its size.
+        *table = Box::pin(compact(table, opts, report)).await?;
     }
     let refreshed = refresh_all(table, opts.rollups).await?;
     (report.rollups_refreshed, report.rollup_rows) = (refreshed.rollups, refreshed.rows);
@@ -104,29 +108,55 @@ async fn retention(table: &Table, report: &mut MaintainReport) -> Result<Table> 
 /// removing duplicate `(series_key, time)` rows (latest write wins) when dedup is on.
 async fn compact(table: &Table, opts: &MaintainOptions, report: &mut MaintainReport) -> Result<Table> {
     rows_writable(table)?;
-    if table.contract().keys_renamed {
-        // Files are read by column name: rows from before would get the wrong keys, and be taken
-        // for duplicates (#291).
-        return Ok(table.clone());
+    let (mut table, mut partitions) = (table.clone(), HashSet::new());
+    // Also in a table whose columns never changed, another writer may have left a file that doesn't
+    // match. The merge finds it, and the group stays; the rest of it is planned with the footers.
+    let mut read_footers = !table.columns().never_changed();
+    loop {
+        let plan = compaction_plan(&table, opts, read_footers).await?;
+        (report.more_to_compact, report.files_unmatched) = (plan.more_to_compact, plan.files_unmatched);
+        let (merged, unmatched) = merge_groups(&table, plan.groups, &mut partitions, report).await?;
+        table = merged;
+        report.partitions_compacted = partitions.len();
+        let matched = unmatched.is_empty();
+        report.files_unmatched.extend(unmatched);
+        if matched || read_footers {
+            return Ok(table);
+        }
+        if opts.max_bytes.is_some() && report.bytes_rewritten > 0 {
+            // A plan always has one group, which can be larger than what is left for this run.
+            report.more_to_compact = true;
+            return Ok(table);
+        }
+        read_footers = true;
     }
-    let plan = compaction_plan(table, opts).await?;
-    report.more_to_compact = plan.more_to_compact;
-    if plan.groups.is_empty() {
-        return Ok(table.clone());
-    }
-    report.partitions_compacted += plan.groups.iter().map(|(p, _)| p).collect::<HashSet<_>>().len();
+}
+
+/// Merges the files of each group and commits the result. Also returns the paths of files whose
+/// columns can't be matched with the table's: their groups stay as they are.
+async fn merge_groups(
+    table: &Table,
+    groups: Vec<(Option<i32>, Vec<LiveEntry>)>,
+    partitions: &mut HashSet<Option<i32>>,
+    report: &mut MaintainReport,
+) -> Result<(Table, Vec<String>)> {
     let uploads = Uploads::default();
-    let results = rewrite_groups(table, &plan.groups, &uploads).await?;
+    let results = rewrite_groups(table, &groups, &uploads).await?;
     let (mut removed, mut added, mut sequence_numbers) = (vec![], vec![], vec![]);
-    let mut outcome = Ok(());
-    for ((_, files), result) in plan.groups.into_iter().zip(results) {
+    let (mut outcome, mut unmatched) = (Ok(()), vec![]);
+    for ((partition, files), result) in groups.into_iter().zip(results) {
         let rewritten = match result {
-            Ok(rewritten) => rewritten,
+            Ok(Rewrite::Done(rewritten)) => rewritten,
+            Ok(Rewrite::Unmatched(paths)) => {
+                unmatched.extend(paths);
+                continue;
+            }
             Err(e) => {
                 outcome = outcome.and(Err(e));
                 continue;
             }
         };
+        partitions.insert(partition);
         let bytes = files.iter().map(|e| e.data_file.file_size_in_bytes()).sum();
         report.merged(files.len(), bytes, rewritten.rows_in, rewritten.rows_out);
         // The files are a run in commit order (older first, so "later row wins" means "latest write
@@ -135,6 +165,9 @@ async fn compact(table: &Table, opts: &MaintainOptions, report: &mut MaintainRep
         sequence_numbers.extend(std::iter::repeat_n(sequence_number, rewritten.files.len()));
         added.extend(rewritten.files);
         removed.extend(files);
+    }
+    if outcome.is_ok() && removed.is_empty() {
+        return Ok((table.clone(), unmatched));
     }
     report.files_written += added.len();
     let paths: Vec<String> = added.iter().map(|f| f.file_path().to_string()).collect();
@@ -149,7 +182,7 @@ async fn compact(table: &Table, opts: &MaintainOptions, report: &mut MaintainRep
         // Unreferenced: a failed cleanup only wastes space, and the original error matters more.
         let _ = table.lake().storage().delete_many(paths).await;
     }
-    Ok(committed?.0)
+    Ok((committed?.0, unmatched))
 }
 
 /// Rewrites each group of files of a partition, uploads queued in `uploads`. Groups are rewritten
@@ -160,7 +193,7 @@ async fn rewrite_groups(
     table: &Table,
     groups: &[(Option<i32>, Vec<LiveEntry>)],
     uploads: &Uploads,
-) -> Result<Vec<Result<Rewritten>>> {
+) -> Result<Vec<Result<Rewrite>>> {
     let props = writer_properties(table)?;
     let inputs = Semaphore::new(MAX_MERGE_INPUTS);
     // The futures are created up front so the returned future stays `Send`.
@@ -181,16 +214,30 @@ async fn rewrite_groups(
 /// Merges the rows of `files` (oldest commit first), files of one partition, into sorted,
 /// deduplicated new files that `writer` writes, as streams (spec 19): memory is a few batches per
 /// file and the row group being written, however large the partition.
-async fn rewrite_partition(table: &Table, files: &[LiveEntry], mut writer: PartitionWriter<'_>) -> Result<Rewritten> {
+async fn rewrite_partition(table: &Table, files: &[LiveEntry], mut writer: PartitionWriter<'_>) -> Result<Rewrite> {
     let contract = table.contract();
     let order = contract.write_order();
     let unique = if contract.dedup { contract.sort_columns().len() } else { 0 };
     let sort_order_id = i32::try_from(table.metadata().default_sort_order_id()).ok();
+    let columns = table.columns();
+    // Timelake 0.7.0 and older sorted by the names: after a rename perhaps by another column, though
+    // the file names the table's sort order.
+    let sorted_by_key = !contract.keys_renamed && columns.has_every_name();
+    // The futures are created up front so the returned future stays `Send`.
+    let opened: Vec<_> = files.iter().map(|e| open(table, &columns, &e.data_file)).collect();
+    let opened = futures::future::try_join_all(opened).await?;
+    let unmatched = files.iter().zip(&opened).filter(|(_, opened)| opened.is_none());
+    let unmatched: Vec<_> = unmatched.map(|(e, _)| e.data_file.file_path().to_string()).collect();
+    if !unmatched.is_empty() {
+        return Ok(Rewrite::Unmatched(unmatched));
+    }
     let mut inputs: Vec<_> = files
         .iter()
-        .map(|e| {
-            let sorted = order.is_empty() || e.data_file.sort_order_id() == sort_order_id;
-            read_ahead(table, &e.data_file, (!sorted).then(|| order.clone()))
+        .zip(opened.into_iter().flatten())
+        .map(|(e, opened)| {
+            let sorted = e.data_file.sort_order_id() == sort_order_id && sorted_by_key;
+            let sort = (!sorted && !order.is_empty()).then(|| order.clone());
+            read_ahead(table.schema(), opened, sort)
         })
         .collect();
     let keys: Vec<&str> = order.iter().map(String::as_str).collect();
@@ -214,7 +261,14 @@ async fn rewrite_partition(table: &Table, files: &[LiveEntry], mut writer: Parti
         return Err(e);
     }
     let (rows_in, rows_out, _) = merge.stats();
-    Ok(Rewritten { files: writer.finish().await?, rows_in, rows_out })
+    Ok(Rewrite::Done(Rewritten { files: writer.finish().await?, rows_in, rows_out }))
+}
+
+/// What became of a group of files.
+enum Rewrite {
+    Done(Rewritten),
+    /// Nothing was written: the columns of these files can't be matched with the table's.
+    Unmatched(Vec<String>),
 }
 
 /// What rewriting a group of files wrote, and the rows it merged.
@@ -231,17 +285,51 @@ pub(crate) struct Compaction {
     pub groups: Vec<(Option<i32>, Vec<LiveEntry>)>,
     /// A later run has more to merge.
     pub more_to_compact: bool,
+    /// The files that stay because their columns don't match the table's.
+    pub files_unmatched: Vec<String>,
 }
 
-/// Which files of which partitions to rewrite.
-pub(crate) async fn compaction_plan(table: &Table, opts: &MaintainOptions) -> Result<Compaction> {
+/// Which files of which partitions to rewrite. If `read_footers`, only files whose columns match the
+/// table's.
+pub(crate) async fn compaction_plan(table: &Table, opts: &MaintainOptions, read_footers: bool) -> Result<Compaction> {
     let files = table.files().await?;
-    let time_id = table.time_field_id();
-    let planned: Vec<PlanFile<'_>> = files.iter().map(|e| plan_file(e, time_id)).collect();
+    let (time_id, columns) = (table.time_field_id(), table.columns());
+    let mut planned: Vec<PlanFile<'_>> = files.iter().map(|e| plan_file(e, time_id)).collect();
     let sort_order_id = i32::try_from(table.metadata().default_sort_order_id()).ok();
-    let CompactionPlan { groups, more_to_compact } = plan(table.contract(), sort_order_id, &planned, opts);
+    let mut checked = HashSet::new();
+    let CompactionPlan { groups, more_to_compact } = loop {
+        let plan = plan(table.contract(), sort_order_id, &planned, opts);
+        let mut new = if read_footers { plan.unchecked(&mut checked) } else { vec![] };
+        // The futures are created up front so the returned future stays `Send`.
+        let checks: Vec<_> = new.iter().map(|&i| open(table, &columns, &files[i].data_file)).collect();
+        let mut checks = futures::stream::iter(checks).buffered(CONCURRENT_METADATA_READS).enumerate();
+        while let Some((n, opened)) = checks.next().await {
+            planned[new[n]].matches = opened?.is_some();
+        }
+        drop(checks);
+        new.retain(|&i| !planned[i].matches);
+        if new.is_empty() {
+            break plan;
+        }
+    };
+    let files_unmatched = planned.iter().filter(|f| !f.matches).map(|f| f.path.to_string()).collect();
     let groups = groups.into_iter().map(|g| (g.partition, g.files.iter().map(|&i| files[i].clone()).collect()));
-    Ok(Compaction { groups: groups.collect(), more_to_compact })
+    Ok(Compaction { groups: groups.collect(), more_to_compact, files_unmatched })
+}
+
+/// Reads a data file's footer, to read its rows with the table's `columns`: `None` if they can't be
+/// matched with the file's for certain.
+async fn open(
+    table: &Table,
+    columns: &TableColumns,
+    file: &DataFile,
+) -> Result<Option<ParquetRecordBatchStreamBuilder<ParquetFile>>> {
+    let mut reader = table.lake().storage().parquet_file(file.file_path(), file.file_size_in_bytes())?;
+    let loaded = ArrowReaderMetadata::load_async(&mut reader, ArrowReaderOptions::new()).await?;
+    let found = columns.for_rewrite(loaded.metadata())?;
+    Ok(found.map(|(metadata, mask)| {
+        ParquetRecordBatchStreamBuilder::new_with_metadata(reader, metadata).with_projection(mask)
+    }))
 }
 
 /// A live file as compaction planning sees it; `time_id` is the time column's field id.
@@ -255,26 +343,23 @@ fn plan_file(e: &LiveEntry, time_id: Option<i32>) -> PlanFile<'_> {
         sequence_number: e.sequence_number,
         sort_order_id: f.sort_order_id(),
         newest_time,
+        matches: true,
     }
 }
 
 /// Reads a data file in a task of its own, a few batches ahead of the merge, aligned to the table
-/// schema. A file not in the table's sort order is read whole and sorted by `sort` first.
-fn read_ahead(table: &Table, df: &DataFile, sort: Option<Vec<String>>) -> mpsc::Receiver<Result<RecordBatch>> {
+/// `schema`. A file not in the table's sort order is read whole and sorted by `sort` first.
+fn read_ahead(
+    schema: SchemaRef,
+    file: ParquetRecordBatchStreamBuilder<ParquetFile>,
+    sort: Option<Vec<String>>,
+) -> mpsc::Receiver<Result<RecordBatch>> {
     let (tx, rx) = mpsc::channel(READ_AHEAD);
-    let storage = table.lake().storage().clone();
-    let (schema, uri, size) = (table.schema(), df.file_path().to_string(), df.file_size_in_bytes());
     tokio::spawn(async move {
-        let read = async {
-            let reader = storage.parquet_file(&uri, size)?;
-            let stream =
-                ParquetRecordBatchStreamBuilder::new(reader).await?.with_batch_size(READ_BATCH_ROWS).build()?;
-            Ok::<_, Error>(stream.map(|b| Ok::<_, Error>(align_batch(&b?, &schema)?)))
-        };
-        let mut stream = match read.await {
-            Ok(s) => s.boxed(),
+        let mut stream = match file.with_batch_size(READ_BATCH_ROWS).build() {
+            Ok(s) => s.map(|b| Ok::<_, Error>(align_batch(&b?, &schema)?)).boxed(),
             Err(e) => {
-                let _ = tx.send(Err(e)).await;
+                let _ = tx.send(Err(e.into())).await;
                 return;
             }
         };
@@ -411,7 +496,7 @@ async fn clean_up(
         }
     }
     if prune {
-        report.objects_deleted += failed.note(prune_metadata_files(table, &listed).await);
+        report.objects_deleted += prune_metadata_files(table, &listed, &mut failed).await;
     }
     failed.into_result()
 }
@@ -439,34 +524,45 @@ async fn delete_listed(
 /// Deletes the metadata files that [`pruned_metadata`] says, of the versions `listed`, from `table`,
 /// which this run committed. Each was read, and is the table's, and each request goes out right after
 /// a look at the version committed. A drop deletes that too, and only then can a new table take the
-/// names.
-async fn prune_metadata_files(table: &Table, listed: &BTreeSet<u64>) -> Result<usize> {
+/// names. What stays leads up to the newest version: one that can't be read or deleted keeps those
+/// above it. The error is noted in `failed`. Returns how many were deleted.
+async fn prune_metadata_files(table: &Table, listed: &BTreeSet<u64>, failed: &mut FirstError<Error>) -> usize {
     let storage = table.lake().storage();
     let versions = pruned_metadata(listed, table.version(), table.metadata().metadata_log().len());
     let own = async |version| {
         let uri = metadata_uri(table.location(), version);
-        Ok::<_, Error>(table.owns_file(&uri).await?.then_some(uri))
+        table.owns_file(&uri).await.map(|own| own.then_some(uri))
     };
     let (mut pruned, mut others) = (vec![], 0);
     let mut read = stream::iter(versions.into_iter().rev().map(own)).buffered(METADATA_READS);
     while others < MAX_FOREIGN_VERSIONS
         && let Some(own) = read.next().await
     {
-        match own? {
-            Some(file) => pruned.push(file),
-            None => others += 1,
+        match own {
+            Ok(Some(file)) => pruned.push(file),
+            Ok(None) => others += 1,
+            Err(e) => {
+                failed.note::<()>(Err(e));
+                pruned.clear();
+                others += 1;
+            }
         }
     }
     pruned.reverse();
     let mut deleted = 0;
     for files in pruned.chunks(PRUNED_AT_ONCE.min(storage.deletes_at_once())) {
-        if matches!(look(table).await?, BaseFile::Gone) {
+        let done = match look(table).await {
+            Ok(BaseFile::Gone) => break,
+            Ok(BaseFile::There(_)) => storage.delete_once(files).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = done {
+            failed.note::<()>(Err(e));
             break;
         }
-        storage.delete_once(files).await?;
         deleted += files.len();
     }
-    Ok(deleted)
+    deleted
 }
 
 /// The newest version of the table `table` is a version of, and every version listed. An error if
@@ -893,9 +989,9 @@ mod tests {
                     assert_eq!(metadata_versions(&store).await.len(), 4);
                     break;
                 }
-                // Below the last four, one of the requests side by side may have failed (#313).
+                // Those left lead up to the newest version.
                 let there = metadata_versions(&store).await;
-                assert_eq!(there.last().unwrap() - there[there.len() - 4], 3, "{case}: {there:?}");
+                assert!(there.len() >= 4 && there.windows(2).all(|two| two[0] + 1 == two[1]), "{case}: {there:?}");
                 // One to commit if that failed, one for its lists.
                 for _ in 0..2 {
                     make_lists_due(&reopen(&store), t.location()).await;
@@ -1028,7 +1124,7 @@ mod tests {
     /// store that gives no `ETag`s.
     #[tokio::test]
     async fn a_drop_between_two_deletes_ends_the_pruning() {
-        for (base, at_once, e_tags) in [("s3://test", 250, true), ("s3://test", 250, false), ("gs://test", 10, true)] {
+        for (base, at_once, e_tags) in [("s3://test", 250, true), ("s3://test", 250, false), ("gs://test", 1, true)] {
             let store = Arc::new(crate::testing::FaultyStore::default());
             if !e_tags {
                 store.forget_e_tags();
@@ -1062,6 +1158,31 @@ mod tests {
                 let uri = metadata_uri(new.location(), version);
                 assert!(lake.storage().exists(&uri).await.unwrap(), "{base}, v{version}, ETags: {e_tags}");
             }
+        }
+    }
+
+    /// #313: a metadata file that can't be read or deleted, whatever the reason, keeps those above
+    /// it, so what stays leads up to the newest version. Those below it go. The run reports the
+    /// error and has done everything else, and once the file can be, the rest goes too.
+    #[tokio::test]
+    async fn a_metadata_file_that_cannot_go_keeps_those_above_it() {
+        for op in [Op::Get, Op::Delete] {
+            let (lake, store) = faulty_lake();
+            table_of(&lake, 1.0, 11).await;
+            let bad = reopen(&store).table("iot.r").await.unwrap();
+            store.fail(op, "/v5.metadata.json");
+            let error = bad.maintain(expire_only()).await.unwrap_err();
+            assert!(error.to_string().contains("/v5.metadata.json"), "{op:?}: {error}");
+            crate::flush().await;
+            assert_eq!(metadata_versions(&store).await, (5..=13).collect::<Vec<_>>(), "{op:?}");
+            let count = rows_with(&store, 1.0).await;
+            assert!(count.contains("| 11 "), "{op:?}: {count}");
+            store.heal();
+            let t = reopen(&store).table("iot.r").await.unwrap();
+            let t = t.append(&[batch(&[(T0 + 20, 1, 1.0)])], no_maintenance()).await.unwrap().0;
+            t.maintain(expire_only()).await.unwrap();
+            crate::flush().await;
+            assert_eq!(metadata_versions(&store).await, (12..=15).collect::<Vec<_>>(), "{op:?}");
         }
     }
 

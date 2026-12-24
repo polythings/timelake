@@ -27,7 +27,8 @@ fn id(value: &Value, key: &str) -> Option<i32> {
 fn past_schema(schema: &Value) -> WriteResult<PastSchema> {
     let column = |f: &Value| {
         let required = f.get("required").and_then(Value::as_bool).unwrap_or(false);
-        Some(PastColumn { id: id(f, "id")?, name: f.get("name")?.as_str()?.to_string(), required })
+        let has_default = f.get("initial-default").is_some_and(|v| !v.is_null());
+        Some(PastColumn { id: id(f, "id")?, name: f.get("name")?.as_str()?.to_string(), required, has_default })
     };
     let columns = schema.get("fields").and_then(Value::as_array);
     let columns = columns.and_then(|fields| fields.iter().map(column).collect()).ok_or_else(|| corrupt("a schema"))?;
