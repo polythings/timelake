@@ -423,7 +423,7 @@ ORDERS = {
         "main: open check append check maintain check",
     ),
     "changed-held": (
-        "main: create append append append check",
+        "main: create append append append maintain check",
         "release: open check",
         "other: change",
         "main: check append check maintain check append",
