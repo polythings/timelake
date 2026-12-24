@@ -32,8 +32,8 @@ use timelake::storage::Storage;
 use timelake::{AppendOptions, Lake, MaintainOptions, MaintainReport, Session, Table, UpgradeOptions, UpgradeStep};
 use timelake_format::append::{AppendOptions as SharedAppend, append};
 use timelake_format::error::WriteError;
-use timelake_format::head::built_in;
 use timelake_format::head::content::{Contents, HeadBuilder};
+use timelake_format::head::{Header, built_in};
 use timelake_format::layout::{head_uri, metadata_uri, metadata_version};
 use timelake_format::store::{Clock, Listed, Random, Store, Upload, WriteLimits};
 use timelake_format::table::TableState;
@@ -3642,6 +3642,62 @@ async fn shared_writer_and_a_late_head_of_the_same_version() {
     let opened = TableState::load(&&host, t.location()).await.unwrap();
     assert_eq!(shared_append(&host, &opened, 401).await.unwrap().version, 7);
     assert_eq!(values(dir.path()).await, expected((200..204).chain(300..301).chain(401..402)));
+}
+
+/// The same with a head of a higher version than the next table has, whose metadata file is gone, or still there and
+/// passed over. A writer that opened the table when the head was there already hasn't got the table's files, and
+/// deletes the head.
+#[tokio::test]
+async fn shared_writer_and_a_late_head_of_a_higher_version() {
+    for (file_left, opened_after) in [(false, false), (false, true), (true, false), (true, true)] {
+        let (dir, lake) = temp_lake();
+        let t = expiring_table(&lake, 30, 5).await;
+        timelake::flush().await;
+        let metadata = dir.path().join("iot/r/metadata");
+        let (head, file) = (metadata.join("timelake-head"), metadata.join("v6.metadata.json"));
+        let (old_head, old_file) = (std::fs::read(&head).unwrap(), std::fs::read(&file).unwrap());
+        let new = recreate_without_a_marker(dir.path(), opts(), 2).await;
+        timelake::flush().await;
+        let host = EngineHost::new(&lake);
+        let mut state = TableState::load(&&host, t.location()).await.unwrap();
+        std::fs::write(&head, &old_head).unwrap();
+        if file_left {
+            std::fs::write(&file, &old_file).unwrap();
+        }
+        if opened_after {
+            state = TableState::load(&&host, t.location()).await.unwrap();
+        }
+        assert_eq!(state.metadata.table_uuid().unwrap(), new.metadata().uuid().to_string());
+
+        let case = format!("file left: {file_left}, opened after: {opened_after}");
+        assert_eq!(shared_append(&host, &state, 300).await.unwrap().version, 4);
+        let stored = std::fs::read(&head).ok().map(|head| Header::parse(&head).unwrap().version);
+        assert_eq!(stored, (!opened_after).then_some(4), "{case}");
+        assert_eq!(values(dir.path()).await, expected((200..202).chain(300..301)), "{case}");
+    }
+}
+
+/// Expiry deletes many versions with one request, in no order that is known. So the version of a head can be gone while
+/// an older one is still there. No table was dropped then, and the slow writer of the older one leaves the head.
+#[tokio::test]
+async fn shared_writer_keeps_a_head_whose_version_has_expired() {
+    let (dir, lake) = temp_lake();
+    let t = expiring_table(&lake, 30, 4).await;
+    timelake::flush().await;
+    let host = EngineHost::new(&lake);
+    let slow = TableState::load(&&host, t.location()).await.unwrap();
+    let metadata = dir.path().join("iot/r/metadata");
+    let newer = append_values(open(dir.path()).table("iot.r").await.unwrap(), 4..8).await;
+    timelake::flush().await;
+    let head = std::fs::read(metadata.join("timelake-head")).unwrap();
+    let newest = append_values(newer.clone(), 8..11).await;
+    timelake::flush().await;
+    assert!(slow.version < newer.version() && newer.version() < newest.version());
+    std::fs::write(metadata.join("timelake-head"), &head).unwrap();
+    std::fs::remove_file(metadata.join(format!("v{}.metadata.json", newer.version()))).unwrap();
+
+    slow.write_head(&&host).await.unwrap();
+    assert!(std::fs::read(metadata.join("timelake-head")).unwrap() == head);
 }
 
 /// Drops the table, whose version 7 holds six rows, without a marker, and creates it again with values 200 to
