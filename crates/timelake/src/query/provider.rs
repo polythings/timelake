@@ -40,6 +40,7 @@ use super::dedup::{
     DedupExec, Keep, RANK, Split, SplitBy, apart_in_time, order_of_groups, overlapping_groups, series_values, time_span,
 };
 use super::in_list::{InList, SplitInLists, access_plan, long_in_lists};
+use super::nested::with_nested_casts;
 use super::newest::{Newest, NewestFirstExec};
 use super::query_stats::PlanCounters;
 use super::scan_files::ScanFiles;
@@ -451,8 +452,8 @@ impl<'a> Scan<'a> {
         {
             builder = builder.with_output_ordering(vec![order_of_groups(&schema, ordering)]);
         }
-        if !pushdown {
-            builder = builder.with_expr_adapter(self.split_adapter());
+        if !pushdown && let Some(split) = self.split_adapter() {
+            builder = builder.with_expr_adapter(with_nested_casts(&schema, Some(split)));
         }
         Ok(DataSourceExec::from_data_source(builder.build()))
     }
@@ -461,6 +462,7 @@ impl<'a> Scan<'a> {
     fn parquet(&self, source: ParquetSource, options: TableParquetOptions) -> FileScanConfigBuilder {
         let source = source.with_table_parquet_options(options).with_parquet_file_reader_factory(self.opened.clone());
         FileScanConfigBuilder::new(self.url.clone(), Arc::new(source))
+            .with_expr_adapter(with_nested_casts(&self.table.schema(), None))
     }
 
     /// `files` as `n` groups, one per partition. By size: biggest first, round-robin, for roughly
