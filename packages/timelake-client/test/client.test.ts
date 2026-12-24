@@ -158,6 +158,26 @@ test("without cacheMs, a handle reuses a version for the table's version-check-i
   expect((await new Lake(fx.url, { cacheMs: 0 }).table("iot.unchecked").latest()).map((r) => r.velocity)).toEqual([1])
 })
 
+test("a check for a newer version that failed isn't one", async () => {
+  let failing = true
+  let checks = 0
+  const flaky: Fetch = (url, init) => {
+    if (init?.method !== "HEAD") return fetch(url, init)
+    checks++
+    return failing ? Promise.resolve(new Response(null, { status: 500 })) : fetch(url, init)
+  }
+  const t = new Lake(fx.url, { fetch: flaky, cacheMs: 3_600_000 }).table("iot.readings")
+  await expect(t.latest()).rejects.toThrow("500")
+  failing = false
+  checks = 0
+  // The next query checks again, and those after it don't within cacheMs.
+  expect(await t.latest()).toHaveLength(SERIES)
+  expect(checks).toBeGreaterThan(0)
+  checks = 0
+  expect(await t.latest()).toHaveLength(SERIES)
+  expect(checks).toBe(0)
+})
+
 test("a handle behind the versions maintenance deleted reads the newest version", async () => {
   createSmall("expired", 0)
   const t = new Lake(fx.url, { cacheMs: 0 }).table("iot.expired")

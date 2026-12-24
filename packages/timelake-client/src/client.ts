@@ -392,18 +392,21 @@ export class TableHandle<T = Row> {
     return this.keep(this.newestFrom(version, requests))
   }
 
-  /** Makes `loaded` the version later calls reuse. */
+  /**
+   * Makes `loaded` the version later calls reuse, unless it can't be loaded, or its check for a newer
+   * version fails: the calls waiting for either get the error, and the next one loads the table again.
+   */
   private keep(loaded: Promise<Loaded>): Promise<Loaded> {
     this.loadedAt = Date.now()
     this.checkIntervalMs = undefined
-    loaded.then(
-      (l) => {
+    loaded
+      .then((l) => {
         if (this.loaded === loaded) this.checkIntervalMs = l.info.versionCheckIntervalMs
-      },
-      () => {
+        return l.stale
+      })
+      .catch(() => {
         if (this.loaded === loaded) this.loaded = null
-      },
-    )
+      })
     this.loaded = loaded
     return loaded
   }
