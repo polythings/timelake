@@ -1291,6 +1291,32 @@ async fn shared_writer_removes_leftovers_from_the_last_to_the_first() {
     assert_eq!(values(dir.path()).await, expected((200..203).chain(300..302)));
 }
 
+/// Several leftovers in a row, right after the newest version, don't hide the table from a writer
+/// whose version has expired, nor from a load, which has the head.
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_writer_finds_its_table_below_several_leftovers() {
+    for left in 1..=3 {
+        let (dir, lake) = temp_lake();
+        let dropped = expiring_table(&lake, 1, 2).await;
+        let file = |version| dir.path().join(format!("iot/r/metadata/v{version}.metadata.json"));
+        let old = std::fs::read(file(dropped.version())).unwrap();
+        lake.drop_table("iot.r").await.unwrap();
+        let t = expiring_table(&lake, 1, 1).await;
+        let host = EngineHost::new(&lake);
+        let idle = TableState::load(&&host, t.location()).await.unwrap();
+        thirty_more(dir.path().into()).await;
+        let newest = open(dir.path()).table("iot.r").await.unwrap().version();
+        assert!(!has_version(dir.path(), idle.version), "expired");
+        for above in 1..=left {
+            std::fs::write(file(newest + above), &old).unwrap();
+        }
+        assert_eq!(TableState::load(&&host, t.location()).await.unwrap().version, newest, "{left}");
+        assert_eq!(shared_append(&host, &idle, 1).await.unwrap().version, newest + 1, "{left}");
+        assert_eq!(metadata_versions(dir.path()).last(), Some(&(newest + 1)), "{left}");
+        assert_eq!(values(dir.path()).await, expected((0..2).chain(100..130)), "{left}");
+    }
+}
+
 /// The writer of a dropped table goes on after the new table removed its version, and has one of its
 /// own under that number.
 #[tokio::test(flavor = "multi_thread")]

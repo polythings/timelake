@@ -278,17 +278,23 @@ impl Lake {
     /// requests at once ([`freshness`]); otherwise the table comes from its head when that is
     /// current (see [`Lake::start_load`]), or through the metadata chain.
     pub(crate) async fn load(&self, name: &TableName) -> Result<Table> {
+        Ok(self.reuse(self.find_newest(name).await?))
+    }
+
+    /// [`Lake::load`], for a caller that makes sure first that it is the table it wants. No version
+    /// is recorded as seen before that: a file that a dropped table left would be the one that the
+    /// next load, or another task's, starts from.
+    pub(crate) async fn find_newest(&self, name: &TableName) -> Result<Table> {
         let Some((_, mut known)) = self.caches().tables.get(name) else { return self.load_cold(name).await };
         let freshness = freshness(&mut known).await?;
         if freshness == Freshness::Newest {
-            return Ok(self.reuse(known));
+            return Ok(known);
         }
         let table = self.load_cold(name).await?;
         // With the known version gone, the table may have been dropped, and this version of it be one
         // that another writer left, right after the newest version of the table there now.
         if freshness == Freshness::Gone && table.same_table(&known) && owns_the_one_before(&table).await? == Some(false)
         {
-            self.forget(name);
             return self.load_version(name, table.version() - 1).await;
         }
         self.not_hidden(&known, table).await
@@ -312,12 +318,12 @@ impl Lake {
         self.finish_load(name, start).await
     }
 
-    /// The rest of a cold load.
+    /// The rest of a cold load. The caller records the version as seen.
     async fn finish_load(&self, name: &TableName, start: Start) -> Result<Table> {
         match start {
-            Start::Current(table) => Ok(self.reuse(*table)),
+            Start::Current(table) => Ok(*table),
             Start::Unchecked(mut table, hint) => match freshness(&mut table).await? {
-                Freshness::Newest => Ok(self.reuse(*table)),
+                Freshness::Newest => Ok(*table),
                 Freshness::Behind => {
                     let loaded = self.load_from(name, table.version() + 1).await?;
                     self.not_hidden(&table, loaded).await
@@ -380,7 +386,7 @@ impl Lake {
         }
         match self.start_load(name).await? {
             Start::Unchecked(table, _) => Ok(self.reuse(Self::with_freshness_check(*table))),
-            start => self.finish_load(name, start).await,
+            start => Ok(self.reuse(self.finish_load(name, start).await?)),
         }
     }
 
@@ -519,7 +525,7 @@ impl Lake {
         self.load_from(name, hint).await
     }
 
-    /// Loads exactly `version`.
+    /// Loads exactly `version`, which isn't recorded as seen: it needn't be the newest.
     pub(crate) async fn load_version(&self, name: &TableName, version: u64) -> Result<Table> {
         let location = self.table_location(name);
         let file = self.storage().read_tagged(&metadata_uri(&location, version)).await?;
@@ -531,12 +537,11 @@ impl Lake {
     fn read_table(&self, name: &TableName, location: &str, version: u64, file: &[u8], e_tag: ETag) -> Result<Table> {
         let metadata: TableMetadata = serde_json::from_slice(file)
             .map_err(|e| Error::invalid(format!("{}: {e}", metadata_uri(location, version))))?;
-        let table = Table::new(self.clone(), name.clone(), location.to_string(), version, metadata)?.read_from(e_tag);
-        self.remember(&table);
-        Ok(table)
+        Ok(Table::new(self.clone(), name.clone(), location.to_string(), version, metadata)?.read_from(e_tag))
     }
 
-    /// Loads `version`, or a newer one if it exists.
+    /// Loads `version`, or a newer one if it exists. It isn't recorded as seen: the file may be one
+    /// that a dropped table left.
     pub(crate) async fn load_from(&self, name: &TableName, mut version: u64) -> Result<Table> {
         let location = self.table_location(name);
         let storage = self.storage();
@@ -586,9 +591,11 @@ impl Lake {
         }
     }
 
-    /// Whether this process has seen a version of `name` newer than `version`.
-    pub(crate) fn has_newer(&self, name: &TableName, version: u64) -> bool {
-        self.caches().tables.get(name).is_some_and(|(_, t)| t.version() > version)
+    /// Whether this process has seen a newer version of `table`. The one it has seen last can be of a
+    /// table of that name dropped since.
+    pub(crate) fn has_newer(&self, table: &Table) -> bool {
+        let seen = self.caches().tables.get(table.name());
+        seen.is_some_and(|(_, seen)| seen.same_table(table) && seen.version() > table.version())
     }
 
     /// Records a table version as recently seen, unless a newer one of the same table (not of one

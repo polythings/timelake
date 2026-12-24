@@ -100,13 +100,23 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   it unreadable, or added its rows to the new table, depending on how many versions that had. Writing through such a
   handle is now always an error that says so, and leaves the new table as it is. After `refresh()`, or with a new
   handle, writing works. Writing to a dropped table is a "not found" error and leaves no file behind. If such a writer
-  crashes in the middle of a commit, the new table skips the metadata file it leaves, and deletes it. A metadata file
-  above the newest version that can't be read is an error that names it.
+  crashes in the middle of a commit, the new table skips the metadata file it leaves, or several of them in a row (as
+  0.7.0 can leave), and deletes them. A metadata file above the newest version that can't be read is an error that names
+  it.
+- **A table dropped and created again while a process was still writing the version hint and the head of its last
+  commit** couldn't be read, not even after more commits, or was read as the old table once it had as many versions
+  ([#256](https://github.com/polythings/timelake/issues/256)). The head now names its table and the `ETag` of its
+  metadata file. Writers look whether their version is still there before they write either, and replace a head of
+  another table. The engine and the TypeScript client compare the head with the metadata file, and go on without it, and
+  without a hint that leads nowhere. Heads that Timelake 0.7.0 wrote are read as before, with one more GET.
+- The TypeScript client took a metadata file that a writer of a dropped table had left for the table's newest version,
+  and kept reading a table that was dropped and created again if both had the same number of versions.
 - **A commit whose metadata write was refused or failed, though it had landed,** could be taken for lost if other
   writers committed and expired before the writer looked: its files were deleted, or its rows added twice.
 - The error "commit outcome unknown", its documentation, and that of batch ids say what to do: repeat an append with the
   same batch id. The id is known only as long as the snapshot of the first append is kept, which the documentation left
-  out in places.
+  out in places. Before repeating a rollback, look at the current snapshot: a second rollback takes out what others
+  appended after the first.
 - A process that had a table open and was idle while others committed and expired kept reading its old version. It now
   finds the newest one, as it does a table that was dropped and created again.
 - `create_table` could succeed over an existing table that had lost its version hint, and its version 1 to expiry.

@@ -79,7 +79,7 @@ pub(crate) async fn write(table: &Table) -> Result<()> {
 async fn put(table: &Table, hint: bool) -> Result<()> {
     let lake = table.lake();
     // A newer commit from this process writes its own.
-    if lake.has_newer(table.name(), table.version()) {
+    if lake.has_newer(table) {
         return Ok(());
     }
     let uri = head_uri(table.location());
