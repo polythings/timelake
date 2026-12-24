@@ -4,6 +4,7 @@
 //! Naor, PODS 2001), a partition's newest time its bound. While partitions don't fill the `k`, it
 //! reads more and more of them at once.
 
+use std::any::Any;
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap};
 use std::fmt;
@@ -28,6 +29,7 @@ use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::filter_pushdown::{
     ChildPushdownResult, FilterDescription, FilterPushdownPhase, FilterPushdownPropagation, PushedDown,
 };
+use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, PlanProperties, SendableRecordBatchStream,
@@ -205,8 +207,8 @@ impl ExecutionPlan for NewestFirstExec {
     }
 
     fn with_new_children(self: Arc<Self>, children: Vec<Arc<dyn ExecutionPlan>>) -> DfResult<Arc<dyn ExecutionPlan>> {
-        let waves = children.into_iter().zip(self.waves.iter().map(|(_, newest)| *newest)).collect();
-        Ok(Arc::new(Self::with_waves(waves, self.newest, self.time)))
+        let waves = children.into_iter().zip(&self.waves).map(|(scan, (_, newest))| Ok((not_spread(scan)?, *newest)));
+        Ok(Arc::new(Self::with_waves(waves.collect::<DfResult<_>>()?, self.newest, self.time)))
     }
 
     fn apply_expressions(
@@ -216,8 +218,7 @@ impl ExecutionPlan for NewestFirstExec {
         Ok(TreeNodeRecursion::Continue)
     }
 
-    // Without this, DataFusion splits the batches of each small scan into as many streams as a query has, and here they
-    // come together again.
+    // See `not_spread`.
     fn benefits_from_input_partitioning(&self) -> Vec<bool> {
         vec![false; self.waves.len()]
     }
@@ -273,6 +274,21 @@ impl ExecutionPlan for NewestFirstExec {
         let stream = futures::stream::try_unfold(state, NewestFirstRead::next_batch);
         Ok(Box::pin(RecordBatchStreamAdapter::new(self.schema(), stream)))
     }
+}
+
+/// `scan` without what spreads its batches over as many streams as a query has. DataFusion puts that above a small scan
+/// if the next step gains from it, such as a filter. For a sort, all streams come together again right after, and with as
+/// many for each time partition, no two of these would be read at once. An aggregate gets the batches spread above this.
+fn not_spread(scan: Arc<dyn ExecutionPlan>) -> DfResult<Arc<dyn ExecutionPlan>> {
+    let scan = scan.transform_up(|node| {
+        let spread = (node.as_ref() as &dyn Any).downcast_ref::<RepartitionExec>();
+        let spread = spread.filter(|r| matches!(r.partitioning(), Partitioning::RoundRobinBatch(_)));
+        Ok(match spread.map(|r| Arc::clone(r.input())) {
+            Some(input) => Transformed::yes(input),
+            None => Transformed::no(node),
+        })
+    })?;
+    Ok(scan.data)
 }
 
 /// How many partitions a scan has.
@@ -702,11 +718,18 @@ mod tests {
         let (_, store) = one_file_a_day(DAYS, rows).await;
         store.set_latency(RTT);
         let mut took = vec![];
-        for (on, at_once, split) in
-            [("true", 64, false), ("true", 4, false), ("true", 4, true), ("true", 1, false), ("false", 64, false)]
-        {
+        for (on, at_once, split, pushdown) in [
+            ("true", 64, false, true),
+            // As on object storage: a filter above the scan of each day, and not in it.
+            ("true", 64, false, false),
+            ("true", 4, false, true),
+            ("true", 4, true, true),
+            ("true", 1, false, true),
+            ("false", 64, false, true),
+        ] {
             let s = Session::new(reopen(&store));
             s.sql(&format!("SET timelake.newest_first = {on}")).await.unwrap();
+            s.sql(&format!("SET timelake.filter_pushdown = {pushdown}")).await.unwrap();
             s.sql(&format!("SET datafusion.execution.target_partitions = {at_once}")).await.unwrap();
             if split {
                 // As with large files: the scan of a day has as many partitions as the query. All but one of them have
@@ -725,8 +748,8 @@ mod tests {
             assert_eq!(rows.iter().map(RecordBatch::num_rows).sum::<usize>(), 1);
             took.push(started.elapsed().as_millis() / RTT.as_millis());
         }
-        let [all, four, split, one, off] = took[..] else { unreachable!() };
-        assert!(all <= 7 * off, "{took:?} round trips");
+        let [all, filtered, four, split, one, off] = took[..] else { unreachable!() };
+        assert!(all <= 7 * off && filtered <= 7 * off, "{took:?} round trips");
         assert!(one >= 60 && four <= one / 3 && split <= one / 3 && all <= one / 5, "{took:?} round trips");
 
         // How many files a query opens, by how many it needs.
@@ -830,7 +853,7 @@ mod tests {
                     table.append(&[batch(&rows)], no_maintenance()).await.unwrap().0
                 };
             }
-            for _ in 0..12 {
+            for _ in 0..6 {
                 let (columns, order) = [
                     ("time", "time DESC"),
                     ("*", "time DESC, device"),

@@ -41,9 +41,9 @@ few buckets" stop scanning the whole table.
   2, 4, 8, and so on. All of them together are at most as many streams as a full scan has, and at most about twice as
   many partitions as needed. If the ones read so far had a part of the k rows, no more are read than are needed if the next
   ones hold as much. A partition that turns out not to be needed is given up while it is read. Partitions that the
-  filters rule out by their files' bounds don't count. DataFusion doesn't split the batches of a small partition's scan
-  into more streams any more (it did for each partition, and they came together again right away), since one partition
-  then took up all streams.
+  filters rule out by their files' bounds don't count. DataFusion spreads the batches of a small scan over
+  more streams, below a filter for example. That's left out for each partition's scan here: one partition then took up
+  all streams, and for a sort they came together again right away.
 
 ## Open questions and issues
 
