@@ -8,15 +8,23 @@ use timelake_format::footer::{self, PREFETCH};
 use crate::error::Result;
 use crate::lake::Lake;
 
+/// A footer with its page index takes up to about this share of a data file: 1/250 of the industrial benchmark's
+/// compacted files, whose million-row row groups have a hundred pages a column.
+const FOOTER_SHARE: u64 = 128;
+/// The most read from the end of a file before its footer's length is known.
+const MAX_PREFETCH: u64 = 512 << 10;
+
 /// The footer of the data file at `uri`, of `size` bytes, from the lake's cache or the store: first the file's last
-/// `prefetch` bytes ([`PREFETCH`] unless given), then the rest of a larger footer.
+/// `prefetch` bytes, then the rest of a larger footer. Unless given, `prefetch` grows with the file, so that one request
+/// is usually enough.
 pub(crate) async fn read(lake: &Lake, uri: &str, size: u64, prefetch: Option<usize>) -> Result<Bytes> {
     if let Some(bytes) = lake.caches().footers.get(uri) {
         return Ok(bytes);
     }
     let storage = lake.storage();
-    let mut reader = storage.parquet_file(uri, size)?;
-    let prefetch = prefetch.unwrap_or(usize::try_from(PREFETCH).expect("64 KiB fits a usize"));
+    let mut reader = storage.parquet_footer(uri, size)?;
+    let expected = (size / FOOTER_SHARE).clamp(PREFETCH, MAX_PREFETCH);
+    let prefetch = prefetch.unwrap_or(usize::try_from(expected).expect("512 KiB fits a usize"));
     let metadata = ParquetMetaDataReader::new()
         .with_page_index_policy(PageIndexPolicy::Optional)
         .with_prefetch_hint(Some(prefetch))

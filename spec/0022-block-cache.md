@@ -3,15 +3,15 @@ number: 22
 title: Block cache
 area: Reading
 status: done
-updated: 2026-10-18
-versions: [0.5.0, 0.7.0]
+updated: 2026-12-23
+versions: [0.5.0, 0.7.0, unreleased]
 related: [7, 21, 23]
-issues: [42, 43, 71, 84, 85, 88]
+issues: [42, 43, 71, 85, 88]
 ---
 
 # 22. Block cache
 
-**Done** · updated 2026-10-18 · versions 0.5.0, 0.7.0 · milestone: [Fast first queries on object storage](milestones/fast-first-queries.md)
+**Done** · updated 2026-12-23 · versions 0.5.0, 0.7.0, unreleased · milestone: [Fast first queries on object storage](milestones/fast-first-queries.md)
 · related: [spec 7](0007-table-head.md), [spec 21](0021-reader.md), [spec 23](0023-filter-pushdown.md)
 
 ## Summary
@@ -51,6 +51,11 @@ for a newer table version, which P6 addresses.
 - `timelake_cache = off | memory | disk`: memory by default for object stores and HTTPS, off for local disk.
 - Hits, misses and bytes fetched are counted per lake (`Storage::cache_stats`, `Lake.cache_stats()` in Python, and
   per run in the benchmark output).
+- Footers of files larger than 8 blocks are read past the cache, in one GET of a size that fits the file (1/128 of it,
+  64 to 512 KiB), unless the last block is in memory or a disk cache is on. As blocks, a footer of 100 KB took one or two
+  whole blocks, whose other bytes are the last series' rows.
+- The blocks are the read-ahead: a sorted file has a series' neighbouring times in the same block, so a read isn't
+  widened further (#84, measured: no request for the hours before and the machine's other tags).
 - Not covered: the WASM reader and the TypeScript client (the browser has its own HTTP cache).
 
 **Measure:** the S3 query-only runs and the 16-client test on the benchmark instance, and a new CLI process running
@@ -61,7 +66,6 @@ for a newer table version, which P6 addresses.
 - [#42](https://github.com/polythings/timelake/issues/42) Storage: lower the request rate when S3 throttles
 - [#43](https://github.com/polythings/timelake/issues/43) Caches: bound metadata caches by bytes, with LRU eviction
 - [#71](https://github.com/polythings/timelake/issues/71) Storage: hedge slow GETs
-- [#84](https://github.com/polythings/timelake/issues/84) Cache: on a cold miss, also fetch the series' neighbouring pages (read-ahead)
 - [#85](https://github.com/polythings/timelake/issues/85) Spike: keep cached data compressed (Parquet bytes, Arrow or Vortex)
 - [#88](https://github.com/polythings/timelake/issues/88) Spike: an optional read-through cache shared by readers in one region
 
@@ -71,3 +75,4 @@ for a newer table version, which P6 addresses.
 - 2026-10-18: concurrent run fetches and 1 MiB requests
 - 2026-10-19: moved from SPEC.md into its own spec.
 - 2026-10-19: was spec 19; specs regrouped one per feature, with milestones on the roadmap.
+- 2026-12-23: footers of large files read past the cache; read-ahead (#84) measured and dropped.

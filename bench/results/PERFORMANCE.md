@@ -3,6 +3,37 @@
 Measurements for the steps of the performance plan ([the milestone "Fast first queries on object storage"](../../spec/milestones/fast-first-queries.md)), newest first. Each step is
 measured from a laptop (M1 Pro) over the internet, against the numbers before it.
 
+## Read-ahead: nothing to add (2026-12-23, #84)
+
+Panning through one tag's history in the industrial benchmark (IIoT small, maintained, local S3), one process, requests
+per query:
+
+| Query | Requests |
+|---|---:|
+| One tag, the newest hour | 7 |
+| The hour before, and the one before that | 0 |
+| Another tag of the same machine | 0 |
+| A tag of the next machine | 1 |
+| The same tag, the day before (another file) | 4, in parallel |
+
+The block cache already reads ahead: a block is 1 MiB of a file sorted by series and time, so it holds the series'
+neighbouring times and its neighbouring series. Widening reads past the block would only add bytes. Not built.
+
+## Skipping partial aggregation earlier: no gain (2026-12-23, #34)
+
+DataFusion gives up on a partial aggregation that doesn't reduce its rows once a partition has seen 100,000 rows
+(`skip_partial_aggregation_probe_rows_threshold`). With the 32 or more partitions Timelake uses on object storage, a
+partition may never see that many. Plain DataFusion 54.1 on local files of the industrial benchmark, 32 partitions, average per tag and
+second, threshold of 100,000 against 8,192 rows, interleaved, best and median of 9 runs:
+
+| Range | Groups | 100,000 rows | 8,192 rows |
+|---|---:|---:|---:|
+| 1 hour | 0.5 M | 157 / 168 ms | 153 / 181 ms |
+| 4 hours | 2.1 M | 373 / 435 ms | 356 / 440 ms |
+| 12 hours | 6.2 M | 922 / 1,197 ms | 914 / 1,253 ms |
+
+No difference beyond noise (the laptop was busy with other builds), so the default stays.
+
 ## DataFusion 55 upgrade (2026-10-21, #184)
 
 DataFusion 55.2 and Arrow 59 against 54.1 and Arrow 58, TSBS IoT small, local, the reference checking every answer

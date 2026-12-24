@@ -85,6 +85,9 @@ struct ObjectInfo {
 /// Objects written at most this fraction of the memory budget go into the cache when written, so a
 /// writer reads its own appends without requests; compaction's large outputs don't evict the rest.
 const WRITE_THROUGH_SHARE: u64 = 8;
+/// The end of an object of more blocks than this (its Parquet footer) is read past the cache: a footer is a small part
+/// of one block, or of two, whose other bytes are the last series' rows. In a smaller file most blocks are read anyway.
+const WHOLE_READ_BLOCKS: u64 = 8;
 /// How many objects' sizes are kept in memory.
 const KNOWN_OBJECTS: usize = 1 << 16;
 /// Disk blocks used again get a new modification time (their age for eviction) at most this often.
@@ -129,6 +132,15 @@ impl CachedStore {
     #[cfg(test)]
     pub(crate) fn scope(&self) -> &str {
         &self.scope
+    }
+
+    /// The store under the cache, if the last bytes of an object of `size` bytes are better read from there than as
+    /// blocks (see [`WHOLE_READ_BLOCKS`]): not if the last block is in memory already, or kept on disk for the next
+    /// process.
+    pub(crate) fn past(&self, location: &Path, size: u64) -> Option<&Arc<dyn ObjectStore>> {
+        let last = size.saturating_sub(1) / self.config.block;
+        let large = last >= WHOLE_READ_BLOCKS && self.disk.is_none();
+        (large && self.memory().get(location, last).is_none()).then_some(&self.inner)
     }
 
     pub(crate) fn stats(&self) -> CacheStats {
@@ -881,6 +893,25 @@ mod tests {
         assert_eq!(n, 0);
         let stats = c.0.stats();
         assert_eq!((stats.misses, stats.bytes_fetched), (3, 10_000));
+    }
+
+    /// The end of a large object is read past the cache, unless its last block is there or can be kept on disk.
+    #[tokio::test]
+    async fn the_end_of_a_large_object_is_read_past_the_cache() {
+        let store = slow_store();
+        let (small, large) = (Path::from("t/data/small.parquet"), Path::from("t/data/large.parquet"));
+        let bytes = |blocks: u64| data(usize::try_from(blocks * BLOCK).unwrap() - 10);
+        let (small_bytes, large_bytes) = (bytes(WHOLE_READ_BLOCKS), bytes(WHOLE_READ_BLOCKS + 1));
+        let (small_size, large_size) = (small_bytes.len() as u64, large_bytes.len() as u64);
+        store.put(&small, small_bytes.into()).await.unwrap();
+        store.put(&large, large_bytes.into()).await.unwrap();
+        let c = cached(&store, None);
+        assert!(c.0.past(&small, small_size).is_none());
+        assert!(c.0.past(&large, large_size).is_some());
+        c.get_range(&large, large_size - 100..large_size).await.unwrap();
+        assert!(c.0.past(&large, large_size).is_none(), "the last block is in memory");
+        let dir = tempfile::tempdir().unwrap();
+        assert!(cached(&store, Some(dir.path())).0.past(&large, large_size).is_none());
     }
 
     /// Runs of missing blocks apart from each other are fetched at the same time: three runs take
