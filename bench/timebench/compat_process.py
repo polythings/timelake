@@ -80,6 +80,11 @@ class Client:
             row.update({name: dt.datetime.fromtimestamp(row[name], dt.timezone.utc) for name in times})
         return self.held.append(pa.Table.from_pylist(rows, schema=schema)).get("maintenance_error")
 
+    def set(self, properties: dict[str, str | None]) -> None:
+        """Changes settings of the table; null removes one."""
+        self.held.refresh()
+        self.held.set_properties(properties)
+
     def maintain(self) -> dict[str, Any]:
         """Compacts, applies retention, refreshes rollups, and expires snapshots."""
         self.held.refresh()
