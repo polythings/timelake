@@ -281,13 +281,8 @@ impl<'a> Scan<'a> {
             Some(order) => Reads::in_series_order(table, files, merged, order)?,
             None => Reads { plain: files, deduplicated: merged, ..Reads::default() },
         };
-        let storage = table.lake().storage();
-        let footers = reads.all().map(|f| {
-            let path = storage.path(f.data_file.file_path())?.to_string();
-            Ok(PartitionedFile::new(path, f.data_file.file_size_in_bytes()))
-        });
         let prefetch = self.state.table_options().parquet.global.metadata_size_hint;
-        self.opened.read_footers(table.lake(), &footers.collect::<DfResult<Vec<_>>>()?, prefetch).await?;
+        self.opened.read_footers(table.lake(), reads.all(), prefetch).await?;
         let mut plans = self.plans(reads, limit, series_order.is_some(), &key_filters)?;
         match plans.len() {
             0 => {

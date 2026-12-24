@@ -89,12 +89,10 @@ fn time_span(f: &LiveEntry, id: Option<i32>) -> (i64, i64) {
 /// Whether two files' bounds on a column overlap (or can't be compared).
 fn bounds_overlap(a: &LiveEntry, b: &LiveEntry, id: Option<i32>) -> bool {
     let Some(id) = id else { return true };
-    let before =
-        |x: &LiveEntry, y: &LiveEntry| match (x.data_file.upper_bounds().get(&id), y.data_file.lower_bounds().get(&id))
-        {
-            (Some(hi), Some(lo)) => hi < lo,
-            _ => false,
-        };
+    let before = |x: &LiveEntry, y: &LiveEntry| match (x.bounds(id).1, y.bounds(id).0) {
+        (Some(hi), Some(lo)) => hi < lo,
+        _ => false,
+    };
     !before(a, b) && !before(b, a)
 }
 
