@@ -254,7 +254,7 @@ SHOWN = {
     369: ("renamed", "arrow", "changed-held", compat.Problem("main", "changed, check rows", MISSING)),
     370: ("history-day", "arrow", "kept-late", shown("main", "check days", OTHER, ONE)),
     374: ("deleted-day", "arrow", "changed-maintained", shown("main", "changed, check days", OTHER, None)),
-    372: ("numbers", "arrow", "cached", compat.Problem("main's client", "check rows", NO_KEYS)),
+    372: ("numbers", "arrow", "cached", compat.Problem("release's client", "check rows", NO_KEYS)),
 }
 """How each known issue shows: the table, its head, and the order, and who does what wrong."""
 
@@ -281,7 +281,7 @@ def test_an_error_is_only_known_by_what_it_says(cases: compat.Cases) -> None:
             for step in ("check rows", "check latest", "check high values"):
                 case.compare(who, step, {"error": "no", "ok": []}, case.kind.rows(0))
         assert not [p for p in case.result.problems if p.issue]
-    numbers.compare("main's client", "check rows", {"error": NO_KEYS}, [])
+    numbers.compare("release's client", "check rows", {"error": NO_KEYS}, [])
     changed.compare("main", "check rows", {"error": MISSING}, [])
     assert [case.result.problems[-1].issue for case in (numbers, changed)] == [372, 369]
 

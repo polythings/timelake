@@ -263,6 +263,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   ([#368](https://github.com/polythings/timelake/issues/368)). The times are now in the table's unit, as in SQL: digits
   that it can't hold are cut off, and a time out of its range is an error. A file that lacks a column no longer stops a
   query, whatever type the column has in other files.
+- TypeScript client: `range()` and `latest()` stopped with "Only UTF8 keys supported by JSON MapArray Writer" on a map
+  whose keys aren't text ([#372](https://github.com/polythings/timelake/issues/372)). They return it as an object with
+  the keys as text, `{ "0": 1.5 }`.
 - **The TypeScript client returns a column that a file lacks as null**, where the row didn't have it before, for example
   in readings from before the column was added. In a Zod schema of your own, such a column needs `.nullable()`;
   `.optional()` alone refuses the null. `zodSource` writes `.nullable()` already.
