@@ -265,11 +265,11 @@
     "title": "Timelake reader",
     "area": "Reading",
     "status": "in-progress",
-    "updated": "2026-10-20",
-    "versions": ["0.1.0"],
+    "updated": "2026-12-23",
+    "versions": ["0.1.0", "unreleased"],
     "summary": "The Timelake reader (CLI, Rust, Python, and a WebAssembly reader for JavaScript) runs SQL on DataFusion over Timelake tables, and uses what a generic engine doesn't know: dedup on read, the last-value index, rollup routing, series-aware scans, time-series functions, and I/O tuned for object storage. Plain DuckDB still reads the same tables ([spec 1](0001-iceberg-tables.md)).",
     "related": [1, 6, 12, 22, 27, 33],
-    "issues": [32, 36, 56, 62, 287, 291],
+    "issues": [17, 32, 36, 56, 62, 287, 291],
     "milestones": ["v0"]
   },
   {
@@ -278,11 +278,11 @@
     "title": "Block cache",
     "area": "Reading",
     "status": "done",
-    "updated": "2026-10-18",
-    "versions": ["0.5.0", "0.7.0"],
+    "updated": "2026-12-23",
+    "versions": ["0.5.0", "0.7.0", "unreleased"],
     "summary": "A caching layer under every read: immutable objects (data files, manifests, index files) in 1 MiB blocks, in memory and optionally on local disk shared by processes, with a read's missing blocks fetched together in GETs of at most 1 MiB. Repeat queries on S3 run at local speed.",
     "related": [7, 21, 23],
-    "issues": [42, 43, 71, 84, 85, 88],
+    "issues": [42, 71, 84, 85, 88, 278],
     "milestones": ["fast-first-queries"]
   },
   {
@@ -321,7 +321,7 @@
     "versions": ["0.7.0", "unreleased"],
     "summary": "`ORDER BY time DESC LIMIT k`, and the k newest buckets of a `GROUP BY time_bucket(…)`, read time partitions newest first and stop once older partitions can't hold a row of the answer. \"The latest readings before a time\" and \"the last few buckets\" stop scanning the whole table.",
     "related": [21, 27],
-    "issues": [72],
+    "issues": [72, 279],
     "milestones": ["fast-first-queries"]
   },
   {

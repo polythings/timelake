@@ -382,6 +382,19 @@ def test_rollups_from_sql(lake: timelake.Lake, table: timelake.Table) -> None:
     assert lake.tables() == ["iot.readings"]
 
 
+def test_sql_with_stats(table: timelake.Table) -> None:
+    table.append(readings())
+    lake = timelake.Lake(table.location.rsplit("/iot/", 1)[0])
+    query = "SELECT sum(value) AS s FROM iot.readings"
+    result, stats = lake.sql_with_stats(query)
+    assert result.to_pylist() == lake.sql(query).to_pylist()
+    counts = ("files", "files_pruned", "files_opened", "row_groups_read")
+    assert [stats["scan"][count] for count in counts] == [1, 0, 1, 1]
+    assert stats["scan"]["bytes_read"] > 0
+    assert stats["block_cache"] is None, "off on local disk"
+    assert set(stats["requests"].values()) == set(lake.request_stats().values()) == {0}, "local files need none"
+
+
 def test_cache_stats(tmp_path: Path, table: timelake.Table) -> None:
     table.append(readings())
     lake = timelake.Lake(table.location.rsplit("/iot/", 1)[0], storage_options={"timelake_cache": "memory"})

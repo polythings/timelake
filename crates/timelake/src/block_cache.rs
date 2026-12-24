@@ -39,7 +39,7 @@ pub(crate) struct CacheConfig {
 }
 
 /// Counts of the cache's work since the lake was opened.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct CacheStats {
     /// Blocks read from memory.
     pub memory_hits: u64,
@@ -49,6 +49,19 @@ pub struct CacheStats {
     pub misses: u64,
     /// Bytes fetched from the store for the cache.
     pub bytes_fetched: u64,
+}
+
+impl CacheStats {
+    /// What was counted since `earlier`.
+    #[must_use]
+    pub fn since(&self, earlier: &Self) -> Self {
+        Self {
+            memory_hits: self.memory_hits.saturating_sub(earlier.memory_hits),
+            disk_hits: self.disk_hits.saturating_sub(earlier.disk_hits),
+            misses: self.misses.saturating_sub(earlier.misses),
+            bytes_fetched: self.bytes_fetched.saturating_sub(earlier.bytes_fetched),
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -73,7 +86,7 @@ struct ObjectInfo {
 /// writer reads its own appends without requests; compaction's large outputs don't evict the rest.
 const WRITE_THROUGH_SHARE: u64 = 8;
 /// How many objects' sizes are kept in memory.
-const KNOWN_OBJECTS: usize = 1 << 16;
+const KNOWN_OBJECTS: u64 = 1 << 16;
 /// Disk blocks used again get a new modification time (their age for eviction) at most this often.
 const TOUCH_AFTER: Duration = Duration::from_secs(60);
 /// Blocks read from the disk cache at once.
@@ -88,7 +101,7 @@ pub(crate) struct CachedStore {
     scope: String,
     config: CacheConfig,
     memory: Mutex<MemoryBlocks>,
-    objects: crate::cache::BoundedCache<Path, ObjectInfo>,
+    objects: crate::cache::LruCache<Path, ObjectInfo>,
     disk: Option<DiskBlocks>,
     inflight: Mutex<HashMap<(Path, u64), Fetch>>,
     counters: Counters,
@@ -104,7 +117,7 @@ impl CachedStore {
             inner,
             scope,
             memory: Mutex::new(MemoryBlocks::new(config.memory)),
-            objects: crate::cache::BoundedCache::new(KNOWN_OBJECTS),
+            objects: crate::cache::LruCache::new(KNOWN_OBJECTS),
             disk,
             config,
             inflight: Mutex::default(),
