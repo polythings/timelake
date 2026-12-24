@@ -12,6 +12,8 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from timebench.compat_changes import Readings
+
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterable
 
@@ -58,6 +60,11 @@ def readings(part: int) -> list[Row]:
     return [reading(n, 3 + part, f"d{i}", 50.0 + part + i) for n in (-15, -2) for i in range(3)]
 
 
+def from_the_halved_week(part: int) -> list[Row]:
+    """The same without the days before the week that the medium retention halves: it drops nothing else."""
+    return [row for row in readings(part) if row["time"] >= day(MEDIUM) // WEEK * WEEK]
+
+
 def late(part: int) -> list[Row]:
     """A reading of one device on the last day that the medium retention drops."""
     return [reading(-33, 2 + part, "d0", 90.0 + part)]
@@ -66,6 +73,15 @@ def late(part: int) -> list[Row]:
 def backfill(part: int) -> list[Row]:
     """A reading on each of the days that the medium retention drops."""
     return [reading(n, 2 + part, "d1", 80.0 + part) for n in DAYS if n < MEDIUM]
+
+
+def deleted(width: int) -> Readings:
+    """The readings of a device that another program deletes: on the oldest four days, or in the week that a cut halves.
+
+    A week that is halved before that can't be put right: the rows that are left don't make the bucket.
+    """
+    first, end = (-21, -14) if width == WEEK else (-47, -28)
+    return Readings(day(first), day(end), "d1")
 
 
 def buckets(rows: Iterable[Row], width: int) -> dict[Bucket, Row]:
@@ -96,13 +112,14 @@ class History:
     dropped: float = -math.inf
     """Up to when partitions were dropped: a bucket that begins before that stays as it is."""
     replaced: dict[Bucket, Row | None] = field(default_factory=dict)
-    """Buckets of that time that the last release has replaced. Nothing is left in them to keep, so what the rows in the
-    table make of them is right as well: that is here."""
+    """Buckets of that time in which nothing is left to keep: the last release has replaced them, or none of their rows
+    was dropped. What the rows in the table make of them is right as well: that is here."""
 
     def maintain(self, rows: list[Row], cut: str) -> list[Row]:
         """Refreshes the rollup, then drops the partitions before a cut; returns the rows that stay."""
         now = buckets(rows, self.width)
-        self.buckets |= {key: row for key, row in now.items() if key[0] >= self.dropped}
+        history = {key: row for key, row in self.buckets.items() if key[0] < self.dropped}
+        self.buckets = history | {key: row for key, row in now.items() if key[0] >= self.dropped}
         self.replaced = {key: now.get(key) for key in self.replaced}
         first = CUTS[cut]
         if first is None:
@@ -111,10 +128,12 @@ class History:
         self.dropped = max([self.dropped, *(row["time"] // DAY * DAY + DAY for row in gone)])
         return kept
 
-    def go_on(self, found: dict[Bucket, Row], *, damaged: bool) -> None:
+    def go_on(self, found: dict[Bucket, Row], rows: list[Row], *, damaged: bool) -> None:
         """Goes on with what the rollup has, after a release that is known to replace buckets, or this version."""
         if damaged:
-            self.replaced |= {key: None for key, row in found.items() if row != self.buckets.get(key)}
+            now = buckets(rows, self.width)
+            left = (key for key, row in found.items() if row == now.get(key) or row != self.buckets.get(key))
+            self.replaced |= {key: None for key in left if key[0] < self.dropped}
             # What no refresh saw before it was dropped is in neither table: nothing says that there was something.
             ends = [start + self.width for start, _ in found if start < self.dropped]
             self.dropped = min(self.dropped, max(ends, default=-math.inf))
