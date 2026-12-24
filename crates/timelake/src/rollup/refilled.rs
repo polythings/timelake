@@ -49,8 +49,6 @@ pub(super) struct Rows<'a> {
     files: &'a [LiveEntry],
     /// The time of the partition that each of `files` is in.
     times: Ranges,
-    /// How many rows of each of `files` are sure to be readings that no other one has.
-    sure: Vec<u64>,
     chunk: Chunk,
     /// [`kept_since`].
     kept: i64,
@@ -58,11 +56,10 @@ pub(super) struct Rows<'a> {
 
 impl<'a> Rows<'a> {
     /// Those of `raw`, whose live files are `files`. `None` if nothing can be compared: a file is in no partition.
-    pub(super) fn of(raw: &'a Table, files: &'a [LiveEntry]) -> Result<Option<Self>> {
-        let (Some(chunk), Some(kept)) = (raw.contract().chunk, kept_since(raw, files)) else { return Ok(None) };
+    pub(super) fn of(raw: &'a Table, files: &'a [LiveEntry]) -> Option<Self> {
+        let (chunk, kept) = (raw.contract().chunk?, kept_since(raw, files)?);
         let times = files.iter().map(|f| partition_times(raw, file_partition(&f.data_file)?));
-        let Some(times) = times.collect::<Option<Ranges>>() else { return Ok(None) };
-        Ok(Some(Self { raw, files, times, sure: crate::query::sure_readings(raw, files)?, chunk, kept }))
+        Some(Self { raw, files, times: times.collect::<Option<Ranges>>()?, chunk, kept })
     }
 
     /// The newest time that `rollup`, up to date with commit `after`, counts more rows of than there are: up to where
@@ -127,7 +124,11 @@ impl<'a> Rows<'a> {
         if inside().map(rows).sum::<u64>() >= counted {
             // Copies of readings count once in a rollup. There are none if its files had as many rows as it counts.
             let seen = inside().filter(|&i| self.files[i].sequence_number <= after).map(rows).sum::<u64>();
-            if seen == counted || inside().map(|i| self.sure[i]).sum::<u64>() >= counted {
+            if seen == counted {
+                return Ok(false);
+            }
+            let files: Vec<_> = inside().map(|i| self.files[i].clone()).collect();
+            if crate::query::sure_readings(self.raw, &files).await? >= counted {
                 return Ok(false);
             }
             let start = inside().map(|i| self.times[i].start).min().unwrap_or(time.start);
