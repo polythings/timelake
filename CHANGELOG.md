@@ -19,6 +19,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   to tables a run left, and reports p50, p90, and p99, requests, and the share served by each tier of the cache.
 - Benchmarks: `timebench writers` measures many writers on one table, closed loop or paced, with batches sent twice, and
   compares every row with what was sent. One case lets a writer wait while another commits 150 times.
+- Storage option `timelake_request_rate`: when the store throttles (429 or 503), all requests of the lake slow down, and
+  speed up again once it stops. Those for the metadata of tables go first, so commits don't wait behind the
+  reads of a scan. `adaptive` by default; a number is a cap, `off` turns it off.
 - Storage option `timelake_metadata_cache_bytes` (default 256 MiB; `0` keeps nothing): one memory budget for manifest
   lists, manifests, last-value indexes, and Parquet footers, the least recently used dropped first. They were bounded by
   count, so their memory depended on the tables. A footer is kept once: queries kept it in two forms, one of them per
@@ -111,6 +114,14 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Fixed
 
+- `timelake upgrade` on a table without a last-value index, such as one that another engine has written to:
+  - Rows that others appended while it read the table weren't in the index, and after a rollback it had rows that the
+    table no longer has. `latest()` answered from it until the next reading of each series. The upgrade now adds the
+    rows that came meanwhile, or reads the table again (#308).
+  - The index wasn't sorted, so the next append could leave a series in it twice, and `latest()` gave an old reading
+    beside the new one. An index that an earlier version built stays like this for now (#361).
+  - With `read-dedup` or `dedup` off, a reading that was written twice could be in the index with its earlier value,
+    which `latest()` gave until the next reading of that series. The index now has the later write (#308).
 - If the look for a newer version of a table failed, for example with expired credentials, every query of the table in
   that process returned the same error until `version-check-interval` was over, without asking the store again
   ([#351](https://github.com/polythings/timelake/issues/351)). With the default of a second it hardly showed. Now only
@@ -190,6 +201,22 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   merged on their own. **Upgrade every process that writes to such a table**: 0.7.0 and older go on putting values into
   the wrong column. Files that they compacted after the change stay wrong: `timelake rollback` to a snapshot from before
   that compaction brings the old files back, without the rows written since, until that snapshot expires.
+- **Wrong rows from the TypeScript client on tables with a struct, list, or map column**
+  ([#303](https://github.com/polythings/timelake/issues/303)), also in 0.7.0. `range()` and `bucket()` left out nested
+  columns or parts of them, and columns whose name is also that of a field inside an earlier struct, without an error. A
+  filter on such a column could miss rows. Nested columns now come whole, and `zodSource` gives them the type
+  `z.unknown()`, not `z.string()`.
+- **The TypeScript client finds columns by their Iceberg field ids**
+  ([#287](https://github.com/polythings/timelake/issues/287)). After another program renamed a column, `range()` and
+  `bucket()` left out its older values, and after two columns swapped their names, they returned each one's under the
+  other's name. Now every value comes under the name its column has today, and `range({ series: 1 })` works on a table
+  whose series key was renamed. If the key columns can't be told, queries stop with an error, and so does one that needs
+  a column that a file without field ids doesn't tell. After the name of any column has gone to another one, or if the
+  metadata has lost an old schema, `latest()` reads the data files, since 0.7.0 and older may have left series out of the
+  last-value index or put values into the wrong column.
+- **The TypeScript client returns a column that a file lacks as null**, where the row didn't have it before, for example
+  in readings from before the column was added. In a Zod schema of your own, such a column needs `.nullable()`;
+  `.optional()` alone refuses the null. `zodSource` writes `.nullable()` already.
 - `timelake maintain` expires snapshots and deletes unused files also when a step before that fails, such as refreshing a
   rollup. It returned the error first, so such a table kept every snapshot.
 - `column IN (…)` with more than 20 values lost rows if a data file had its columns in another order than the table, as
