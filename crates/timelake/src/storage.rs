@@ -82,7 +82,8 @@ const UPLOAD_BUFFER: usize = 10 << 20;
 
 /// A client that sends each request once. Others send one again that a server error or a timeout
 /// answered, though the store may have carried it out: a second DELETE then removes what another
-/// writer has put there since. It is made when it is first needed.
+/// writer has put there since, and a second put-if-absent is refused by what the first one wrote. It
+/// is made when it is first needed, and uses the other's connections.
 #[derive(Clone)]
 struct Once {
     client: Arc<OnceLock<Arc<dyn ObjectStore>>>,
@@ -342,18 +343,18 @@ impl Backend {
             "gs" => {
                 let b = GoogleCloudStorageBuilder::from_env().with_bucket_name(bucket);
                 let b = configured(b, options, "GCS", |b, k: GoogleConfigKey, v| b.with_config(k, v))?;
-                let gcs = Arc::new(b.clone().with_http_connector(counting.another()).build()?);
+                let gcs = Arc::new(b.clone().with_http_connector(counting.clone()).build()?);
                 let b = b.with_credentials(gcs.credentials().clone()).with_retry(no_retries());
-                let once = move || Ok(Arc::new(b.clone().with_http_connector(counting.another()).build()?) as _);
+                let once = move || Ok(Arc::new(b.clone().with_http_connector(counting.connected()).build()?) as _);
                 let once = Some(Once::new(once));
                 Ok(Self { store: gcs.clone(), once, lister: Some((gcs, false)), endpoint: None, requests })
             }
             "az" | "abfs" | "abfss" => {
                 let b = MicrosoftAzureBuilder::from_env().with_url(url.as_str());
                 let b = configured(b, options, "Azure", |b, k: AzureConfigKey, v| b.with_config(k, v))?;
-                let azure = Arc::new(b.clone().with_http_connector(counting.another()).build()?);
+                let azure = Arc::new(b.clone().with_http_connector(counting.clone()).build()?);
                 let b = b.with_credentials(azure.credentials().clone()).with_retry(no_retries());
-                let once = move || Ok(Arc::new(b.clone().with_http_connector(counting.another()).build()?) as _);
+                let once = move || Ok(Arc::new(b.clone().with_http_connector(counting.connected()).build()?) as _);
                 let once = Some(Once::new(once));
                 Ok(Self { store: azure.clone(), once, lister: Some((azure, false)), endpoint: None, requests })
             }
@@ -380,9 +381,9 @@ impl Backend {
             .or_else(|| b.get_config_value(&AmazonS3ConfigKey::Endpoint))
             .filter(|e| !e.is_empty());
         let tigris = endpoint.as_ref().is_some_and(|e| ["tigris", "storage.dev"].iter().any(|t| e.contains(t)));
-        let s3 = Arc::new(b.clone().with_http_connector(http.another()).build()?);
+        let s3 = Arc::new(b.clone().with_http_connector(http.clone()).build()?);
         let b = b.with_credentials(s3.credentials().clone()).with_retry(no_retries());
-        let once = Some(Once::new(move || Ok(Arc::new(b.clone().with_http_connector(http.another()).build()?))));
+        let once = Some(Once::new(move || Ok(Arc::new(b.clone().with_http_connector(http.connected()).build()?))));
         Ok(Self { store: s3.clone(), once, lister: Some((s3, tigris)), endpoint, requests })
     }
 }
@@ -443,7 +444,11 @@ impl Storage {
         Ok(Self { metadata_cache_bytes, ..Self::open_store(url, options, ReqwestConnector::default())? })
     }
 
-    fn open_store(url: &Url, mut options: HashMap<String, String>, http: impl HttpConnector) -> Result<Self> {
+    pub(crate) fn open_store(
+        url: &Url,
+        mut options: HashMap<String, String>,
+        http: impl HttpConnector,
+    ) -> Result<Self> {
         let local_root = options.remove(LOCAL_ROOT_OPTION);
         let conditional_writes = take_option(&mut options, CONDITIONAL_WRITE_CHECK_OPTION)?;
         let read = ReadOptions::take(&mut options)?;
@@ -523,6 +528,14 @@ impl Storage {
     #[cfg(test)]
     pub(crate) fn from_store(store: Arc<dyn ObjectStore>, base: &str) -> Self {
         Self::new(store, base.to_string(), true).unwrap()
+    }
+
+    /// This store as one across a network, whose client repeats requests, but not those that are sent once.
+    #[cfg(test)]
+    pub(crate) fn into_remote(mut self) -> Self {
+        let store = self.store.clone();
+        self.once = Some(Once::new(move || Ok(store.clone())));
+        self
     }
 
     /// This store as `timelake_metadata_cache_bytes=<bytes>` would open it.
@@ -767,16 +780,31 @@ impl Storage {
         Ok(())
     }
 
-    /// Writes only if the object doesn't exist yet. Returns `false` if it already existed.
-    /// This is the commit primitive of the object-store catalog.
+    /// Writes only if the object doesn't exist yet. Returns `false` if it already existed. After a
+    /// server error the request is sent again, so the object there can be the one written here.
     pub async fn write_if_absent(&self, uri: &str, bytes: Bytes) -> Result<bool> {
-        Ok(self.create(uri, bytes).await?.is_some())
+        Ok(self.create(self.store.as_ref(), uri, bytes).await?.is_some())
     }
 
-    /// Like [`Self::write_if_absent`], with the new object's `ETag`; `None` if one already existed.
-    pub(crate) async fn create(&self, uri: &str, bytes: Bytes) -> Result<Option<ETag>> {
+    /// Like [`Self::write_if_absent`], with the new object's `ETag`; `None` if one already existed. The request
+    /// is sent once from here. On an error, the object may be there, or not, or not yet.
+    /// This is the commit primitive of the object-store catalog.
+    pub(crate) async fn create_once(&self, uri: &str, bytes: Bytes) -> Result<Option<ETag>> {
+        match &self.once {
+            Some(once) => self.create(once.client()?.as_ref(), uri, bytes).await,
+            None => self.create(self.store.as_ref(), uri, bytes).await,
+        }
+    }
+
+    /// Whether the client sends requests again that have no clear answer, which [`Self::create_once`] leaves to
+    /// the caller.
+    pub(crate) fn client_repeats(&self) -> bool {
+        self.once.is_some()
+    }
+
+    async fn create(&self, store: &dyn ObjectStore, uri: &str, bytes: Bytes) -> Result<Option<ETag>> {
         let opts = PutOptions { mode: PutMode::Create, ..Default::default() };
-        match self.store.put_opts(&self.path(uri)?, PutPayload::from_bytes(bytes), opts).await {
+        match store.put_opts(&self.path(uri)?, PutPayload::from_bytes(bytes), opts).await {
             Ok(put) => Ok(Some(ETag::new(put.e_tag))),
             Err(object_store::Error::AlreadyExists { .. } | object_store::Error::Precondition { .. }) => Ok(None),
             Err(e) => Err(e.into()),
@@ -1599,6 +1627,40 @@ mod tests {
             assert!(storage.delete_many(files).await.is_err(), "{url}");
             assert!(storage.request_stats().delete > 2, "{url}: other deletes are repeated");
         }
+    }
+
+    /// The same for a PUT that writes only if nothing is there: sent again, it would be refused by what it wrote itself.
+    #[tokio::test(start_paused = true)]
+    async fn a_put_that_commits_is_sent_once() {
+        for (url, options) in stores() {
+            let server = FakeServer::new(|_| respond(503, "SlowDown"));
+            let storage = Storage::open_store(&Url::parse(url).unwrap(), options, server.clone()).unwrap();
+            let uri = format!("{url}/iot/r/metadata/v2.metadata.json");
+            let connected = server.connected();
+            let error = storage.create_once(&uri, Bytes::from_static(b"{}")).await.unwrap_err();
+            assert_eq!(storage.request_stats().put, 1, "{url}: {error}");
+            assert!(storage.client_repeats(), "{url}");
+            assert!(storage.write_if_absent(&uri, Bytes::from_static(b"{}")).await.is_err(), "{url}");
+            assert!(storage.request_stats().put > 2, "{url}: other puts are repeated");
+            assert_eq!(server.connected(), connected, "{url}: a commit's last request finds an open connection");
+        }
+    }
+
+    /// An S3 Express bucket gives out a session before any other request, and the client that commits needs one of its
+    /// own. That isn't a request for an object.
+    #[tokio::test]
+    async fn sessions_for_commits_are_not_counted() {
+        let url = "s3://latest--use2-az1--x-s3";
+        let options = [("aws_access_key_id", "k"), ("aws_secret_access_key", "s"), ("aws_s3_express", "true")];
+        let options = options.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let server = server_with_credentials();
+        let storage = Storage::open_store(&Url::parse(url).unwrap(), options, server.clone()).unwrap();
+        let uri = format!("{url}/iot/r/metadata/v2.metadata.json");
+        assert!(storage.create_once(&uri, Bytes::from_static(b"{}")).await.unwrap().is_some());
+        let seen = server.seen();
+        assert_eq!(seen.iter().filter(|request| request.contains("?session")).count(), 1, "{seen:?}");
+        let stats = storage.request_stats();
+        assert_eq!((stats.get, stats.put, stats.bytes_read), (0, 1, 0), "{seen:?}");
     }
 
     /// An Azure URL can name the container before the account. Both are part of every object's URL.
