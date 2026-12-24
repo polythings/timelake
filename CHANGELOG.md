@@ -137,6 +137,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   drops a rollup from a newer release that this one can't refresh.
 - Settings changed by a process with an older version of the table were checked against that version, and maintenance
   went by its retention. Both now go by the newest version.
+- A lake that had loaded a table was never freed ([#341](https://github.com/polythings/timelake/issues/341)): its cache
+  held the table, and the table held the lake. A process that opened a lake for each query or each event grew by the
+  data each one had read, and kept 2 to 6 connections open for each. Dropping the lake and its tables now frees both. A
+  table still works after the lake it came from is dropped.
 - Queries failed with "not found" if the warehouse's path had a space, a letter such as `ü`, or a character such as `~`,
   `%`, `#`, or `[` in it, as iCloud's folder `com~apple~CloudDocs` has (#322). Writing, `latest()`, and compaction worked.
 - The WebAssembly module in the TypeScript package contained folder names of the machine it was built on, as the places

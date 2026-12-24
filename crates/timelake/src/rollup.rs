@@ -483,7 +483,7 @@ async fn to_refresh(raw: &Table, mode: RollupRefresh, expired: &[LiveEntry]) -> 
 /// Whether a rollup may need a refresh, judged from the version this process last saw (no
 /// requests); `true` when it saw none.
 fn due(raw: &Table, name: &TableName) -> bool {
-    let Some((_, rollup)) = raw.lake().caches().tables.get(name) else { return true };
+    let Some((_, rollup)) = raw.lake().known(name) else { return true };
     let current = raw.current_snapshot().map(|s| s.sequence_number());
     if Reflects::of(&rollup).and_then(Reflects::sequence).is_some_and(|r| current.is_some_and(|c| r >= c)) {
         return false;
