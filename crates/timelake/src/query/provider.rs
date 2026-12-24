@@ -36,7 +36,7 @@ use futures::{StreamExt, TryStreamExt};
 use timelake_format::ReadDedupStrategy;
 use timelake_format::rows::ASCENDING;
 
-use super::dedup::{DedupExec, Keep, RANK, Split, SplitBy, overlapping_groups, series_values};
+use super::dedup::{DedupExec, Keep, RANK, Split, SplitBy, order_of_groups, overlapping_groups, series_values};
 use super::in_list::{InList, SplitInLists, access_plan, long_in_lists};
 use super::newest::{Newest, NewestFirstExec};
 use super::query_stats::PlanCounters;
@@ -439,7 +439,7 @@ impl<'a> Scan<'a> {
             && one_file_per_group
             && let Some(ordering) = key_ordering(&schema, &sort_columns)?
         {
-            builder = builder.with_output_ordering(vec![ordering]);
+            builder = builder.with_output_ordering(vec![order_of_groups(&schema, ordering)]);
         }
         if !pushdown {
             builder = builder.with_expr_adapter(self.split_adapter());
