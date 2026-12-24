@@ -131,7 +131,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   and the raw table grows until a refresh works; the error says which, and what to do.
 - One rollup that couldn't be refreshed kept a table's other rollups from being refreshed, and lost the report of what
   the run did. Maintenance now goes on, and reports both (`Error::RollupNotRefreshed`, `timelake.RollupError` in Python
-  with the `report`). `timelake maintain` goes on with the other tables, and `timelake upgrade` no longer refreshes
+  with the `report`). After this error, a Python `Table` goes on from what the run committed; it stayed on the version
+  from before the run. `timelake maintain` goes on with the other tables, and `timelake upgrade` no longer refreshes
   rollups. A listed name that is no rollup of the table any more is left alone. `DROP MATERIALIZED ROLLUP` now also
   drops a rollup from a newer release that this one can't refresh.
 - Settings changed by a process with an older version of the table were checked against that version, and maintenance
