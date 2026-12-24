@@ -10,6 +10,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Added
 
+- Limits for queries, as session settings: `memory-limit` with `spill-to-disk` (a query that needs more memory uses
+  temporary files, or fails with an error instead of taking the process down), `query-timeout`, and `max-time-buckets`
+  (a query for more than 10 million time buckets fails before it reads data). `Error::LimitExceeded` in Rust.
 - Storage option `timelake_metadata_cache_bytes` (default 256 MiB; `0` keeps nothing): one memory budget for manifest
   lists, manifests, last-value indexes, and Parquet footers, the least recently used dropped first. They were bounded by
   count, so their memory depended on the tables. A footer is kept once: queries kept it in two forms, one of them per

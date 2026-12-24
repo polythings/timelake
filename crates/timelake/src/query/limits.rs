@@ -1,0 +1,435 @@
+//! Limits on a session's queries (spec 21): the memory they may use, how long one may run, and how many time buckets
+//! one may group by. A query past a limit fails with [`Error::LimitExceeded`], which names the setting; it never
+//! returns a part of its answer.
+
+use std::fmt;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::config::ConfigOptions;
+use datafusion::error::{DataFusionError, Result as DfResult};
+use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
+use datafusion::execution::memory_pool::FairSpillPool;
+use datafusion::execution::runtime_env::{RuntimeEnv, RuntimeEnvBuilder};
+use datafusion::execution::{SessionStateBuilder, TaskContext};
+use datafusion::logical_expr::utils::split_conjunction;
+use datafusion::logical_expr::{Aggregate, LogicalPlan};
+use datafusion::physical_expr::PhysicalExpr;
+use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
+use datafusion::physical_plan::{
+    DisplayAs, DisplayFormatType, ExecutionPlan, PlanProperties, SendableRecordBatchStream,
+};
+use datafusion::prelude::{DataFrame, SessionConfig};
+use futures::StreamExt;
+use tokio::time::Instant;
+
+use super::provider::{Kind, TimelakeProvider, scan_under, time_bounds as file_times};
+use super::rollup::bucket_width;
+use super::route::time_bounds;
+use super::settings::session;
+use crate::error::{Error, Result};
+use crate::property;
+
+/// The default of `max-time-buckets`: a query for more is likely to have its width in the wrong unit.
+const MAX_TIME_BUCKETS: u64 = 10_000_000;
+/// With a memory limit, a query runs in at most one partition per this much of it: every partition of a sort or an
+/// aggregation needs some memory before it can spill.
+const PARTITION_MEMORY: usize = 16 << 20;
+
+/// The memory of a session's queries, which they share.
+#[derive(Clone, Default)]
+pub(super) struct SessionMemory(Arc<Mutex<Option<LimitedRuntime>>>);
+
+/// The runtime made for a limit.
+type LimitedRuntime = (MemoryLimit, Arc<RuntimeEnv>);
+
+/// The settings `memory-limit` and `spill-to-disk`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MemoryLimit {
+    bytes: usize,
+    spill: bool,
+}
+
+impl MemoryLimit {
+    fn of(options: &ConfigOptions) -> Option<Self> {
+        let bytes = session::<u64>(options, property::MEMORY_LIMIT).filter(|&b| b > 0)?;
+        let spill = session(options, property::SPILL_TO_DISK).unwrap_or(true);
+        Some(Self { bytes: usize::try_from(bytes).unwrap_or(usize::MAX), spill })
+    }
+
+    /// `config` with partitions and sort buffers that fit the limit.
+    fn fit(self, config: &mut SessionConfig) {
+        let options = &mut config.options_mut().execution;
+        options.target_partitions = options.target_partitions.min(self.bytes / PARTITION_MEMORY).max(1);
+        let per_partition = self.bytes / options.target_partitions;
+        options.sort_spill_reservation_bytes = options.sort_spill_reservation_bytes.min(per_partition / 4);
+    }
+}
+
+impl SessionMemory {
+    /// The runtime of queries under `limit`: `base` with a pool of that size, kept until the limit changes.
+    fn runtime(&self, limit: MemoryLimit, base: &RuntimeEnv) -> DfResult<Arc<RuntimeEnv>> {
+        let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, runtime)) = current.as_ref().filter(|(l, _)| *l == limit) {
+            return Ok(runtime.clone());
+        }
+        let mode = if limit.spill { DiskManagerMode::OsTmpDirectory } else { DiskManagerMode::Disabled };
+        let runtime = RuntimeEnvBuilder::from_runtime_env(base)
+            .with_memory_pool(Arc::new(FairSpillPool::new(limit.bytes)))
+            .with_disk_manager_builder(DiskManagerBuilder::default().with_mode(mode))
+            .build_arc()?;
+        *current = Some((limit, runtime.clone()));
+        Ok(runtime)
+    }
+
+    /// `query`, run within the session's memory limit and what `planning` left of its timeout.
+    pub(super) fn limited(&self, query: DataFrame, planning: Duration) -> Result<DataFrame> {
+        let (mut state, plan) = query.into_parts();
+        let options = state.config().options();
+        let (memory, timeout) = (MemoryLimit::of(options), query_timeout(options));
+        if memory.is_none() && timeout.is_none() {
+            return Ok(DataFrame::new(state, plan));
+        }
+        if let Some(limit) = memory {
+            let runtime = self.runtime(limit, state.runtime_env())?;
+            state = SessionStateBuilder::from(state).with_runtime_env(runtime).build();
+            limit.fit(state.config_mut());
+        }
+        state.config_mut().set_extension(Arc::new(QueryLimits { memory, timeout, planning }));
+        Ok(DataFrame::new(state, plan))
+    }
+}
+
+/// The setting `query-timeout`.
+pub(super) fn query_timeout(options: &ConfigOptions) -> Option<Duration> {
+    session::<Option<Duration>>(options, property::QUERY_TIMEOUT).flatten()
+}
+
+/// The result of `work`, or an error if it takes longer than `timeout`.
+pub(super) async fn within<T>(timeout: Option<Duration>, work: impl Future<Output = Result<T>>) -> Result<T> {
+    let Some(timeout) = timeout else { return work.await };
+    tokio::time::timeout(timeout, work).await.unwrap_or_else(|_| Err(timed_out(timeout)))
+}
+
+fn timed_out(timeout: Duration) -> Error {
+    Error::LimitExceeded(format!("the query ran longer than timelake.query_timeout, {timeout:?}"))
+}
+
+/// The limits one query runs under, carried by its session configuration to the planner.
+#[derive(Clone, Debug, Default)]
+pub(super) struct QueryLimits {
+    memory: Option<MemoryLimit>,
+    timeout: Option<Duration>,
+    /// What loading its tables and planning it took of the timeout.
+    planning: Duration,
+}
+
+impl QueryLimits {
+    pub(super) fn of(config: &SessionConfig) -> Self {
+        config.get_extension::<Self>().as_deref().cloned().unwrap_or_default()
+    }
+
+    /// The physical plan `plan` makes, which ends with an error at the timeout, counted from now.
+    pub(super) async fn enforce(
+        self,
+        plan: impl Future<Output = DfResult<Arc<dyn ExecutionPlan>>>,
+    ) -> DfResult<Arc<dyn ExecutionPlan>> {
+        let left = self.timeout.map(|t| t.saturating_sub(self.planning));
+        let deadline = left.map(|left| Instant::now() + left);
+        let input = match (deadline, self.timeout) {
+            (Some(deadline), Some(timeout)) => {
+                tokio::time::timeout_at(deadline, plan).await.unwrap_or_else(|_| Err(timed_out(timeout).into()))?
+            }
+            _ => plan.await?,
+        };
+        if self.memory.is_none() && deadline.is_none() {
+            return Ok(input);
+        }
+        Ok(Arc::new(LimitedExec { input, limits: self, deadline }))
+    }
+
+    /// `e`, saying which setting it comes from if memory ran out.
+    fn explain(&self, e: DataFusionError) -> DataFusionError {
+        let (Some(memory), DataFusionError::ResourcesExhausted(cause)) = (self.memory, e.find_root()) else { return e };
+        let spill = if memory.spill { "" } else { ", or allow timelake.spill_to_disk" };
+        Error::LimitExceeded(format!(
+            "the query needs more memory than timelake.memory_limit, {} bytes. Raise the limit{spill}, or read less: a \
+             shorter time range, fewer columns, or fewer groups ({cause})",
+            memory.bytes
+        ))
+        .into()
+    }
+}
+
+/// The root of a limited query's plan: ends the query at its deadline, and explains its errors.
+#[derive(Debug)]
+struct LimitedExec {
+    input: Arc<dyn ExecutionPlan>,
+    limits: QueryLimits,
+    deadline: Option<Instant>,
+}
+
+impl DisplayAs for LimitedExec {
+    fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "LimitedExec: memory={:?}, timeout={:?}", self.limits.memory.map(|m| m.bytes), self.limits.timeout)
+    }
+}
+
+impl ExecutionPlan for LimitedExec {
+    fn name(&self) -> &'static str {
+        "LimitedExec"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        self.input.properties()
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![&self.input]
+    }
+
+    fn maintains_input_order(&self) -> Vec<bool> {
+        vec![true]
+    }
+
+    fn benefits_from_input_partitioning(&self) -> Vec<bool> {
+        vec![false]
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        mut children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> DfResult<Arc<dyn ExecutionPlan>> {
+        Ok(Arc::new(Self { input: children.swap_remove(0), limits: self.limits.clone(), deadline: self.deadline }))
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DfResult<TreeNodeRecursion>,
+    ) -> DfResult<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
+
+    fn execute(&self, partition: usize, context: Arc<TaskContext>) -> DfResult<SendableRecordBatchStream> {
+        let input = self.input.execute(partition, context).map_err(|e| self.limits.explain(e))?;
+        let schema = input.schema();
+        let limits = self.limits.clone();
+        let input = input.map(move |batch| batch.map_err(|e| limits.explain(e))).boxed();
+        let (Some(deadline), Some(timeout)) = (self.deadline, self.limits.timeout) else {
+            return Ok(Box::pin(RecordBatchStreamAdapter::new(schema, input)));
+        };
+        // At the deadline the input is dropped, which cancels its requests and tasks.
+        let stream = futures::stream::unfold(Some(input), move |input| async move {
+            let mut input = input?;
+            let next = if Instant::now() < deadline {
+                tokio::time::timeout_at(deadline, input.next()).await.ok()
+            } else {
+                None
+            };
+            match next {
+                Some(batch) => batch.map(|b| (b, Some(input))),
+                None => Some((Err(timed_out(timeout).into()), None)),
+            }
+        });
+        Ok(Box::pin(RecordBatchStreamAdapter::new(schema, stream)))
+    }
+}
+
+/// The setting `max-time-buckets`; `None`: no cap.
+pub(super) fn max_time_buckets(options: &ConfigOptions) -> Option<u64> {
+    Some(session(options, property::MAX_TIME_BUCKETS).unwrap_or(MAX_TIME_BUCKETS)).filter(|&n| n > 0)
+}
+
+/// Errors if `plan` groups a table's rows by more time buckets than the setting `max-time-buckets` allows. The idea of
+/// refusing such a query before running it is from `IceGate`.
+pub(super) async fn check_time_buckets(plan: &LogicalPlan, options: &ConfigOptions) -> Result<()> {
+    let Some(max) = max_time_buckets(options) else { return Ok(()) };
+    if matches!(plan, LogicalPlan::Explain(_)) {
+        return Ok(());
+    }
+    let mut bucketed = vec![];
+    plan.apply_with_subqueries(|node| {
+        if let LogicalPlan::Aggregate(a) = node {
+            bucketed.extend(Bucketed::read(a));
+        }
+        Ok(TreeNodeRecursion::Continue)
+    })?;
+    for b in bucketed {
+        let n = b.count(max).await?;
+        if n > max {
+            return Err(Error::LimitExceeded(format!(
+                "the query groups {} into up to {n} time buckets of {:?}, more than timelake.max_time_buckets, {max}. \
+                 Use wider buckets or a shorter time range, or raise the setting (0: no cap)",
+                b.provider.table().name(),
+                Duration::from_micros(b.width.unsigned_abs())
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// An aggregation of a table's rows by time bucket.
+struct Bucketed {
+    provider: TimelakeProvider,
+    /// The buckets' width, and the inclusive bounds the query's filters put on the time, in microseconds.
+    width: i64,
+    from: i64,
+    to: i64,
+}
+
+impl Bucketed {
+    fn read(a: &Aggregate) -> Option<Self> {
+        let mut filters = vec![];
+        let scan = scan_under(&a.input, |node| match node {
+            LogicalPlan::Filter(f) => {
+                filters.extend(split_conjunction(&f.predicate));
+                Some(&f.input)
+            }
+            _ => None,
+        })?;
+        let provider = TimelakeProvider::of_scan(scan)?.clone();
+        // The newest k buckets: the scan stops after them.
+        if matches!(provider.kind(), Kind::Latest | Kind::Newest(_)) {
+            return None;
+        }
+        let time = provider.table().contract().time_column.clone()?;
+        let width = a.group_expr.iter().find_map(|e| bucket_width(e, &time))?;
+        let bounds = filters.into_iter().chain(&scan.filters).filter_map(|f| time_bounds(f, &time));
+        let (from, to) = bounds.fold((i64::MIN, i64::MAX), |(from, to), (lo, hi)| (from.max(lo), to.min(hi)));
+        Some(Self { provider, width, from, to })
+    }
+
+    /// At most how many buckets there are: those of the time the files read span, and no more than their rows. Stops
+    /// at an estimate of `enough` or less, before looking at the files if it can.
+    async fn count(&self, enough: u64) -> Result<u64> {
+        let filtered = self.buckets(self.from, self.to);
+        if filtered <= enough {
+            return Ok(filtered);
+        }
+        let table = self.provider.table();
+        let (mut first, mut last, mut rows) = (i64::MAX, i64::MIN, 0);
+        for file in table.files().await?.iter() {
+            let (lo, hi) = file_times(table, file);
+            if hi < self.from || lo > self.to {
+                continue;
+            }
+            (first, last) = (first.min(lo), last.max(hi));
+            rows += file.data_file.record_count();
+        }
+        Ok(self.buckets(first.max(self.from), last.min(self.to)).min(rows))
+    }
+
+    /// The buckets with a time in `from..=to`.
+    fn buckets(&self, from: i64, to: i64) -> u64 {
+        if to < from { 0 } else { (to.div_euclid(self.width)).abs_diff(from.div_euclid(self.width)).saturating_add(1) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use timelake_format::settings::{DefaultValue, find};
+
+    use super::*;
+    use crate::testing::{T0, answer, batch, faulty_lake, no_maintenance, opts, reopen, schema};
+    use crate::{Session, TableOptions};
+
+    /// A session with `settings` (`SET name = value`).
+    async fn session_with(session: Session, settings: &[(&str, &str)]) -> Session {
+        for (name, value) in settings {
+            session.sql(&format!("SET timelake.{name} = '{value}'")).await.unwrap();
+        }
+        session
+    }
+
+    fn limit_of(result: Result<String>) -> String {
+        match result {
+            Err(Error::LimitExceeded(m)) => m,
+            other => panic!("not stopped by a limit: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_registry_states_the_default_cap() {
+        let setting = find(property::MAX_TIME_BUCKETS).unwrap();
+        assert_eq!(setting.default.to_string(), MAX_TIME_BUCKETS.to_string());
+        assert!(matches!(setting.default, DefaultValue::Value(_)));
+    }
+
+    /// Two million groups don't fit 24 MiB: the query spills, or says what stopped it. Without a limit it answers the
+    /// same.
+    #[tokio::test]
+    async fn a_query_over_the_memory_limit_spills_or_fails() {
+        const GROUPS: &str = "SELECT count(*), sum(n) FROM (SELECT value % 2000000 AS g, count(*) AS n \
+                              FROM generate_series(1, 2500000) GROUP BY g)";
+        let lake = faulty_lake().0;
+        let unlimited = answer(&Session::new(lake.clone()), GROUPS).await.unwrap();
+        let limit = ("memory_limit", "25165824");
+        let spills = session_with(Session::new(lake.clone()), &[limit]).await;
+        assert_eq!(answer(&spills, GROUPS).await.unwrap(), unlimited);
+        let fails = session_with(Session::new(lake), &[limit, ("spill_to_disk", "false")]).await;
+        let message = limit_of(answer(&fails, GROUPS).await);
+        assert!(message.contains("timelake.memory_limit") && message.contains("spill_to_disk"), "{message}");
+        // The session goes on, and the limit can be lifted.
+        assert!(answer(&fails, "SELECT 1").await.is_ok());
+        let lifted = session_with(fails, &[("memory_limit", "0")]).await;
+        assert_eq!(answer(&lifted, GROUPS).await.unwrap(), unlimited);
+    }
+
+    #[tokio::test]
+    async fn a_query_past_its_timeout_ends() {
+        let endless =
+            "SELECT sum(a.value * b.value % 7) FROM generate_series(1, 1000000) a, generate_series(1, 1000000) b";
+        let session = session_with(Session::new(faulty_lake().0), &[("query_timeout", "1s")]).await;
+        let started = std::time::Instant::now();
+        let message = limit_of(answer(&session, endless).await);
+        assert!(message.contains("timelake.query_timeout"), "{message}");
+        assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
+        assert!(answer(&session, "SELECT 1").await.is_ok());
+    }
+
+    /// Loading a table counts toward the timeout.
+    #[tokio::test(start_paused = true)]
+    async fn a_store_that_does_not_answer_times_out() {
+        let (lake, store) = faulty_lake();
+        lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+        crate::flush().await;
+        let session = session_with(Session::new(reopen(&store)), &[("query_timeout", "5s")]).await;
+        store.set_latency(Duration::from_secs(3600));
+        assert!(limit_of(answer(&session, "SELECT count(*) FROM iot.r").await).contains("query_timeout"));
+    }
+
+    /// Ten rows a day apart: at most ten buckets of any width, and as many days as the filter leaves.
+    #[tokio::test]
+    async fn queries_for_too_many_time_buckets_are_refused() {
+        const DAY: i64 = 86_400_000_000;
+        let (lake, _store) = faulty_lake();
+        let t = lake.create_table("iot.r", &schema(), TableOptions { ..opts() }).await.unwrap();
+        let rows: Vec<_> = (0..10).map(|d| (T0 + d * DAY, 1, 1.0)).collect();
+        t.append(&[batch(&rows)], no_maintenance()).await.unwrap();
+        let session = session_with(Session::new(lake), &[("max_time_buckets", "5")]).await;
+        let grouped = |width: &str, filter: &str| {
+            format!(
+                "SELECT time_bucket(INTERVAL '{width}', time) AS b, device, count(*) FROM iot.r {filter} GROUP BY b, device"
+            )
+        };
+        let message = limit_of(answer(&session, &grouped("1 day", "")).await);
+        assert!(message.contains("iot.r into up to 10 time buckets"), "{message}");
+        let filtered = grouped("1 second", "WHERE time >= '2026-01-02' AND time < '2026-01-09'");
+        assert!(limit_of(answer(&session, &filtered).await).contains("timelake.max_time_buckets"));
+        for allowed in [
+            grouped("2 days", ""),
+            // Four rows, however fine the buckets.
+            grouped("1 second", "WHERE time >= '2026-01-07'"),
+            grouped("1 day", "WHERE time >= '2026-01-02' AND time < '2026-01-07'"),
+            format!("EXPLAIN {}", grouped("1 day", "")),
+        ] {
+            answer(&session, &allowed).await.unwrap_or_else(|e| panic!("{allowed}: {e}"));
+        }
+        let made =
+            "SELECT count(*) FROM time_buckets(INTERVAL '1 day', TIMESTAMP '2026-01-01', TIMESTAMP '2026-01-09')";
+        assert!(limit_of(answer(&session, made).await).contains("8 buckets"));
+        let uncapped = session_with(session, &[("max_time_buckets", "0")]).await;
+        assert!(answer(&uncapped, &filtered).await.is_ok());
+    }
+}

@@ -13,6 +13,7 @@ mod gaps;
 mod groups;
 mod histogram;
 mod in_list;
+mod limits;
 mod lists;
 mod lttb;
 mod m4;

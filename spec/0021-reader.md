@@ -42,6 +42,17 @@ bytes, metadata and block cache hits, and requests by kind. Files and row groups
 metrics). Caches and requests are the lake's counters, compared before and after, since a request often serves several
 queries. Requests are counted where `object_store` sends HTTP, so listings, retries and throttled answers are in.
 
+**Limits** are session settings ([spec 9](0009-settings.md)), and a query past one fails with an error that names it:
+- `memory-limit` (default none) is one DataFusion memory pool for the session's queries (`FairSpillPool`), so queries that
+  run together share it. Sorts and aggregations spill to the temporary directory (`spill-to-disk`, default on). A query
+  gets at most one partition per 16 MiB of the limit, since each needs a sort buffer before it can spill.
+- `query-timeout` (default off) counts loading tables, planning and running. At the deadline the plan's root stops
+  polling its input and drops it, which cancels requests and tasks.
+- `max-time-buckets` (default 10 million, one-second buckets over 115 days) is checked on the optimized plan: the range
+  of the time filters and of the files they leave, divided by the bucket width, and at most the files' rows. Counting
+  what can exist rather than what was asked for keeps sparse tables and open-ended filters working. The series per
+  bucket aren't counted; the memory limit covers them. Rollup refreshes have no cap.
+
 **Engine:** a DataFusion `TableProvider` per table, optimizer rules (rollup routing, latest-row rewrites, newest-first,
 series order) and the function library ([spec 28](0028-function-library.md)); why DataFusion is in
 [embedded engine](engine.md), and why the provider is ours rather than `iceberg-datafusion` in its D24. v0's reader
@@ -72,3 +83,4 @@ Results are Arrow, so Polars, pandas and DuckDB take them zero-copy.
 - 2026-10-19: moved from SPEC.md into spec 17, then into this spec when the specs were regrouped one per feature.
 - 2026-10-20: links D24, the reason the table provider is Timelake's own rather than `iceberg-datafusion`.
 - 2026-12-23: scan counters (#17).
+- 2026-12-23: limits on a query's memory, time and time buckets (#14's reader half, #59).
