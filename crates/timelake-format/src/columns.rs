@@ -93,6 +93,17 @@ pub struct Fitted {
     pub unclear: Vec<String>,
 }
 
+/// The error for a query that needs `column` from `file`, where it is [unclear](Fitted::unclear).
+pub fn unclear_column(file: &str, column: &str) -> String {
+    format!(
+        "{file} doesn't tell which of its columns is {column:?}: it lacks Iceberg field ids, and a name in it has \
+         meant other columns of the table, or an earlier schema is gone from the table's metadata, or the table property \
+         {NAME_MAPPING} (Iceberg's name mapping) gives the fields inside the column other names than the table does. If \
+         the file has no field ids at all, that property can say which columns its names are, except for the fields \
+         inside a column (issue #349). Otherwise, or if it is the reason itself, replace the file"
+    )
+}
+
 /// What a column of a file can be to the table.
 enum Meaning {
     /// The column with this field id, or none of the table's.
@@ -358,7 +369,7 @@ fn nested_names_are_current(node: &Type, table: &DataType) -> bool {
     match table {
         DataType::Struct(fields) if node.is_group() => {
             let ids: Vec<_> = node.get_fields().iter().map(|n| node_id(n)).collect();
-            FieldIndex::new(fields).names_are_current(node.get_fields(), &ids, true)
+            !ids.contains(&None) && FieldIndex::new(fields).names_are_current(node.get_fields(), &ids, true)
         }
         DataType::List(f) | DataType::LargeList(f) | DataType::Map(f, _) if holds_struct(f.data_type()) => {
             let (inner, types) = (inside(node), entry_types(table));
@@ -436,10 +447,13 @@ fn renamed_type(
         return Ok(Some((Arc::clone(node), arrow.clone())));
     }
     if let (DataType::Struct(arrow), DataType::Struct(table), true) = (arrow, table, node.is_group()) {
-        let ids: Vec<_> = node.get_fields().iter().map(|n| node_id(n)).collect();
-        let Some((nodes, fields)) = renamed(node.get_fields(), arrow, &ids, &FieldIndex::new(table), true)? else {
+        let (inner, table) = (node.get_fields(), FieldIndex::new(table));
+        let ids: Vec<_> = inner.iter().map(|n| node_id(n)).collect();
+        // A field without an id can be any of the table's.
+        if ids.contains(&None) {
             return Ok(None);
-        };
+        }
+        let Some((nodes, fields)) = renamed(inner, arrow, &ids, &table, true)? else { return Ok(None) };
         return Ok(Some((Arc::new(with_fields(node, nodes)?), DataType::Struct(fields.into()))));
     }
     let (inner, from, to) = (inside(node), entry_types(arrow), entry_types(table));
@@ -563,7 +577,10 @@ fn with_page_encodings(
 #[cfg(test)]
 mod tests {
     use arrow_array::builder::{Int32Builder, ListBuilder, StructBuilder};
-    use arrow_array::{ArrayRef, Float64Array, Int32Array, ListArray, RecordBatch, StringArray, StructArray};
+    use arrow_array::types::Int32Type;
+    use arrow_array::{
+        Array, ArrayRef, Float64Array, Int32Array, ListArray, MapArray, RecordBatch, StringArray, StructArray,
+    };
     use parquet::arrow::ArrowWriter;
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     use parquet::file::properties::{EnabledStatistics, WriterProperties};
@@ -929,6 +946,73 @@ mod tests {
         history.schemas.remove(0);
         let table = TableColumns::new(&Schema::new(vec![number(1, "a")]), &history, None);
         assert!(!table.fit(&some("z")).unwrap().certain);
+    }
+
+    /// The same inside a struct: the struct can't be told, the columns beside it can.
+    #[test]
+    fn a_field_without_an_id_makes_its_struct_unclear() {
+        let inner = |ids: [i32; 2]| Fields::from(vec![number(ids[0], "x"), number(ids[1], "y")]);
+        for ids in [[11, 0], [0, 0]] {
+            let written = StructArray::new(inner(ids), vec![numbers([1, 2]), numbers([3, 4])], None);
+            let s = field(1, "s", DataType::Struct(inner(ids)));
+            let (_, footer) = file(vec![(s, Arc::new(written)), (number(2, "a"), numbers([5, 6]))]);
+            let s = field(1, "s", DataType::Struct(inner([11, 12])));
+            let fitted = table(&[s, number(2, "b")]).fit(&footer).unwrap();
+            assert!(!fitted.certain && fitted.unclear == ["s"], "{ids:?}");
+            let fields = fitted.footer.unwrap();
+            let fields = fields.file_metadata().schema().get_fields();
+            assert_eq!(fields.iter().map(|f| f.name()).collect::<Vec<_>>(), ["s (dropped)", "b"]);
+        }
+    }
+
+    /// A list, a map, and a struct, whose fields have the ids `[element, key, value, x]`.
+    fn nested(ids: [i32; 4]) -> Vec<(Field, ArrayRef)> {
+        let one_each = ListArray::from_iter_primitive::<Int32Type, _, _>([Some([Some(0)]), Some([Some(0)])]);
+        let offsets = one_each.offsets();
+        let structs = StructArray::new(Fields::from(vec![number(ids[3], "x")]), vec![numbers([5, 6])], None);
+        let element = field(ids[0], "element", structs.data_type().clone());
+        let list = ListArray::new(Arc::new(element), offsets.clone(), Arc::new(structs.clone()), None);
+        let fields = vec![number(ids[1], "key").with_nullable(false), number(ids[2], "value")];
+        let entries = StructArray::new(fields.into(), vec![numbers([1, 2]), numbers([3, 4])], None);
+        let entry = Arc::new(field(0, "key_value", entries.data_type().clone()).with_nullable(false));
+        let map = MapArray::new(entry, offsets.clone(), entries, None, false);
+        let columns: [ArrayRef; 3] = [Arc::new(list), Arc::new(map), Arc::new(structs)];
+        let named = ["l", "m", "s"].into_iter().zip(1..).zip(columns);
+        named.map(|((name, id), c)| (field(id, name, c.data_type().clone()), c)).collect()
+    }
+
+    /// Which fields without ids matter: a list has one element, and a map a key and a value, in
+    /// this order. So only those of a struct can be mistaken.
+    #[test]
+    fn elements_keys_and_values_need_no_ids() {
+        let mut now: Vec<Field> = nested([11, 12, 13, 14]).into_iter().map(|(f, _)| f).collect();
+        now.push(number(5, "b"));
+        let written = |ids| {
+            let mut columns = nested(ids);
+            columns.push((number(5, "a"), numbers([7, 8])));
+            file(columns)
+        };
+        // As from a writer that gives ids to columns and the fields of structs only.
+        let (bytes, footer) = written([0, 0, 0, 14]);
+        let fitted = table(&now).fit(&footer).unwrap();
+        assert!(fitted.certain && fitted.unclear.is_empty());
+        let batch = read(&bytes, &fitted.footer.unwrap());
+        for (field, column) in nested([0, 0, 0, 14]) {
+            assert_eq!(&batch[field.name().as_str()], &column);
+        }
+        assert_eq!(&batch["b"], &numbers([7, 8]));
+
+        // As from DuckDB's `COPY` with `FIELD_IDS` that name the columns only.
+        let (bytes, footer) = written([0; 4]);
+        let fitted = table(&now).fit(&footer).unwrap();
+        assert!(!fitted.certain);
+        assert_eq!(fitted.unclear, ["l", "s"]);
+        let batch = read(&bytes, &fitted.footer.unwrap());
+        assert_eq!((&batch["m"], &batch["b"]), (&nested([0; 4])[1].1, &numbers([7, 8])));
+        // Nothing has to be told while the table has the columns it was created with.
+        let created =
+            TableColumns::new(&Schema::new(now), &history(&[&[(1, "l"), (2, "m"), (3, "s"), (5, "b")]]), None);
+        assert!(created.never_changed());
     }
 
     /// A struct in the file where the table has a list: the column can't be told, the others can.
