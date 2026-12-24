@@ -3,6 +3,32 @@
 Measurements for the steps of the performance plan ([the milestone "Fast first queries on object storage"](../../spec/milestones/fast-first-queries.md)), newest first. Each step is
 measured from a laptop (M1 Pro) over the internet, against the numbers before it.
 
+## A store that throttles (2026-12-24, #42)
+
+`timelake_request_rate` `off` against `adaptive`, on a laptop: RustFS behind a proxy that adds 20 ms and answers 503 to
+requests above a rate. 96 cold queries from 32 threads at once, over 30 files of 20,000 rows, in turns; medians of 3
+rounds. Every answer was compared with the one without the proxy, and none was wrong. Not measured on S3 yet.
+
+| Requests a second the store takes | Setting | Failed queries | Requests answered | Throttled | Time, all queries |
+|---|---|---:|---:|---:|---:|
+| **A lake for each query**, so 32 limits at a time | | | | | |
+| 120 | `off` | 79 of 96 | 2,596 | 16,049 | 22.4 s |
+| 120 | `adaptive` | 0 | 3,077 | 2,199 | 28.5 s |
+| 40 | `off` | 95 of 96 | 1,340 | 19,553 | 33.9 s |
+| 40 | `adaptive` | 36 of 96 | 2,972 | 8,092 | 77.4 s |
+| **One lake for all of them**, without caches | | | | | |
+| 120 | `off` | 88 of 96 | 2,035 | 17,928 | 17.3 s |
+| 120 | `adaptive` | 0 | 5,959 | 1,543 (2 rounds) | 66.9 s |
+| 40 | `off` | 92 of 96 | 955 | 21,344 | 24.7 s |
+| 40 | `adaptive` | 0 | 6,024 | 77 | 189.9 s |
+
+- Without the limit, `object_store` gives a request up after its retries, and the query with it. The times of `off` are
+  those of queries that mostly failed.
+- Lakes don't know of each other's limits. With 32 of them on a store that takes 40 requests a second, each would have to
+  go down to about one, and the lowest rate is 5.
+- One lake with the limit sent 32 requests a second to the store that takes 40, and 89 to the one that takes 120.
+- 20 queries of one lake, one after another, opened 30 connections for 1,276 requests.
+
 ## Why plain DuckDB read Timelake tables slower than PyIceberg's (2026-12-23, #134)
 
 The benchmark gave DuckDB a Timelake table's directory and a PyIceberg table's metadata file. For a directory, DuckDB
