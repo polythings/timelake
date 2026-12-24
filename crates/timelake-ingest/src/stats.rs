@@ -1,7 +1,14 @@
-//! What a pipeline has done since it was opened.
+//! What a pipeline has done since it was opened, and what it can't do now.
 
+use std::collections::BTreeMap;
+use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::Duration;
+
+/// The wait before the first retry; it doubles up to the longest.
+const FIRST_RETRY: Duration = Duration::from_millis(200);
+const LONGEST_RETRY: Duration = Duration::from_secs(30);
 
 /// Counts since the pipeline was opened, and what it holds now.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -19,9 +26,12 @@ pub struct Stats {
     pub duplicates: u64,
     /// Commits of rows to the output table.
     pub commits: u64,
-    /// Attempts to write to a table that failed and were tried again.
+    /// Attempts to write to a table, or to read one for a processor, that failed.
     pub failures: u64,
-    /// The failure being retried now, if any.
+    /// Batches whose records made the pipeline panic. They are dead letters, and each is a bug to
+    /// report.
+    pub panics: u64,
+    /// The failure being retried now, or what stopped the pipeline, if there is one.
     pub failing: Option<String>,
     /// Batches accepted and not committed yet.
     pub held_batches: usize,
@@ -31,14 +41,20 @@ pub struct Stats {
 
 #[derive(Debug, Default)]
 pub(crate) struct Counters {
+    /// The pipeline's name, for its logs.
+    pub pipeline: String,
     pub batches: AtomicU64,
     pub refused: AtomicU64,
     pub rows: AtomicU64,
     pub rejected: AtomicU64,
     pub duplicates: AtomicU64,
     pub commits: AtomicU64,
-    pub failures: AtomicU64,
-    pub failing: Mutex<Option<String>>,
+    pub panics: AtomicU64,
+    failures: AtomicU64,
+    /// What is being tried again, in the order it was started.
+    failing: Mutex<BTreeMap<u64, String>>,
+    retries: AtomicU64,
+    stopped: OnceLock<String>,
 }
 
 /// Adds `n` to a counter.
@@ -47,8 +63,25 @@ pub(crate) fn add(counter: &AtomicU64, n: usize) {
 }
 
 impl Counters {
-    pub(crate) fn set_failing(&self, failure: Option<String>) {
-        *self.failing.lock().unwrap_or_else(PoisonError::into_inner) = failure;
+    pub(crate) fn new(pipeline: String) -> Self {
+        Self { pipeline, ..Self::default() }
+    }
+
+    /// Something to be tried until it works; `what` completes "can't …".
+    pub(crate) fn retry<'c>(&'c self, what: &'c str) -> Retry<'c> {
+        Retry { counters: self, what, id: self.retries.fetch_add(1, Ordering::Relaxed), wait: FIRST_RETRY }
+    }
+
+    /// An attempt failed.
+    pub(crate) fn failed(&self) {
+        add(&self.failures, 1);
+    }
+
+    /// The pipeline can't go on, and this is why.
+    pub(crate) fn stop(&self, why: &str) {
+        tracing::error!(pipeline = %self.pipeline, "stopped: {why}");
+        // The first reason is the one the pipeline stopped for.
+        let _ = self.stopped.set(why.into());
     }
 
     pub(crate) fn snapshot(&self) -> Stats {
@@ -61,8 +94,40 @@ impl Counters {
             duplicates: get(&self.duplicates),
             commits: get(&self.commits),
             failures: get(&self.failures),
-            failing: self.failing.lock().unwrap_or_else(PoisonError::into_inner).clone(),
+            panics: get(&self.panics),
+            failing: self.stopped.get().cloned().or_else(|| self.failing().values().next().cloned()),
             ..Stats::default()
         }
+    }
+
+    fn failing(&self) -> MutexGuard<'_, BTreeMap<u64, String>> {
+        self.failing.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// Something that is tried until it works. While it doesn't, [`Stats::failing`] says so.
+#[derive(Debug)]
+pub(crate) struct Retry<'c> {
+    counters: &'c Counters,
+    what: &'c str,
+    id: u64,
+    wait: Duration,
+}
+
+impl Retry<'_> {
+    /// Reports that an attempt failed with `error`, and waits until it is time for the next one.
+    pub(crate) async fn after(&mut self, error: impl fmt::Display) {
+        let failure = format!("can't {}: {error}", self.what);
+        tracing::error!(pipeline = %self.counters.pipeline, "{failure}; trying again within {:?}", self.wait);
+        self.counters.failed();
+        self.counters.failing().insert(self.id, failure);
+        tokio::time::sleep(self.wait.mul_f64(rand::random_range(0.5..1.0))).await;
+        self.wait = (self.wait * 2).min(LONGEST_RETRY);
+    }
+}
+
+impl Drop for Retry<'_> {
+    fn drop(&mut self) {
+        self.counters.failing().remove(&self.id);
     }
 }

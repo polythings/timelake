@@ -8,23 +8,27 @@
 //! several records, one that fails, or can't be decoded, rejects the whole batch.
 
 use std::ops::Range;
-use std::sync::Arc;
-use std::time::Duration;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::{Arc, PoisonError, RwLock};
 
+use futures::FutureExt;
 use timelake::arrow::array::RecordBatch;
+use timelake::{Lake, Table};
 use tokio::time::Instant;
 
 use crate::commit::Ready;
-use crate::decode::{Decoded, Decoder, Rejected, joined};
+use crate::config::{Config, InputConfig, PushConfig};
+use crate::decode::{Decoded, Decoder, Rejected, Whole, joined, together};
+use crate::error::{Error, Result, panic_message};
 use crate::gauge::Share;
 use crate::halves::Halves;
-use crate::payload::{Payload, memory_size};
+use crate::memory::{Budget, compact, held};
+use crate::payload::Payload;
 use crate::receipt::Reply;
+use crate::slices::Slices;
+use crate::stats::{Counters, add};
 use crate::target::Target;
 use crate::transform::{Failure, Transform};
-
-/// The wait before a processor that couldn't read a lake table runs again.
-const PROCESSOR_RETRY: Duration = Duration::from_secs(1);
 
 /// An accepted batch, not decoded yet.
 #[derive(Debug)]
@@ -39,103 +43,206 @@ pub(crate) struct Accepted {
     pub reply: Reply,
 }
 
+/// The steps from a payload to rows, for the schema the output table has now. Another engine can
+/// change it while the pipeline runs.
+#[derive(Debug)]
+pub(crate) struct Steps {
+    lake: Lake,
+    config: Config,
+    counters: Arc<Counters>,
+    current: RwLock<Arc<Preparer>>,
+}
+
+impl Steps {
+    pub(crate) async fn new(lake: Lake, config: Config, counters: Arc<Counters>, table: &Table) -> Result<Self> {
+        let current = Preparer::new(&lake, &config, &counters, table).await?;
+        Ok(Self { lake, config, counters, current: RwLock::new(Arc::new(current)) })
+    }
+
+    pub(crate) fn current(&self) -> Arc<Preparer> {
+        self.current.read().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Reads batches into the schema `table` has from now on. Errs if the configuration doesn't
+    /// work with it.
+    pub(crate) async fn follow(&self, table: &Table) -> Result<(), String> {
+        if self.current().target.is_for(table) {
+            return Ok(());
+        }
+        let mut retry = self.counters.retry("read the lake for the table's new schema");
+        let preparer = loop {
+            match Preparer::new(&self.lake, &self.config, &self.counters, table).await {
+                Ok(preparer) => break preparer,
+                Err(Error::Config(why)) => return Err(format!("the schema of {} changed: {why}", table.name())),
+                Err(e) => retry.after(e).await,
+            }
+        };
+        tracing::info!(pipeline = %self.counters.pipeline, table = %table.name(), "reading records into a new schema");
+        *self.current.write().unwrap_or_else(PoisonError::into_inner) = Arc::new(preparer);
+        Ok(())
+    }
+}
+
 /// One input: its name and how its records are read.
 #[derive(Debug)]
-pub(crate) struct Source {
-    pub name: Arc<str>,
-    pub decoder: Decoder,
+struct Source {
+    name: Arc<str>,
+    decoder: Decoder,
     /// Whether the processors make rows of each of its records by itself.
-    pub by_record: bool,
+    by_record: bool,
 }
 
 /// Turns accepted batches into rows of the output table.
 #[derive(Debug)]
 pub(crate) struct Preparer {
-    pub sources: Vec<Source>,
-    pub transform: Option<Transform>,
+    sources: Vec<Source>,
+    transform: Option<Transform>,
     pub target: Target,
+    max_batch_bytes: usize,
+    max_bad_records: usize,
+    counters: Arc<Counters>,
+}
+
+/// What came of a batch's records.
+#[derive(Debug, Default)]
+struct Prepared {
+    rows: Vec<RecordBatch>,
+    rejected: Vec<Rejected>,
 }
 
 impl Preparer {
-    pub(crate) async fn prepare(&self, batch: Accepted) -> Ready {
-        let source = &self.sources[batch.input];
-        let Accepted { id, payload, received_at, mut share, reply, .. } = batch;
-        let Decoded { rows, records, mut rejected } = source.decoder.decode(&payload);
-        // Not when every record failed to decode: a batch that is needed whole is rejected as one.
-        let nothing_to_do = records.is_empty() && (source.by_record || rejected.iter().all(|r| r.record.is_none()));
-        let rows = if nothing_to_do {
-            vec![]
-        } else if source.by_record {
-            let (rows, failed) = self.each(source, &rows, records.len(), received_at).await;
-            let failed = failed.into_iter().map(|(row, reason)| (records[row], reason));
-            let (positions, reasons): (Vec<_>, Vec<_>) = failed.unzip();
-            let sent = payload.records_at(&positions);
-            for ((record, reason), payload) in positions.into_iter().zip(reasons).zip(sent) {
-                rejected.push(Rejected { record: Some(record), records: 1, reason, payload });
+    /// The steps for `table`, tried on no rows first: a missing column or a query that can't run is
+    /// a mistake in the configuration ([`Error::Config`]), not in every record.
+    async fn new(lake: &Lake, config: &Config, counters: &Arc<Counters>, table: &Table) -> Result<Self> {
+        if !config.buffer.commit_per_batch_id && !table.contract().dedup {
+            return Err(Error::config(format!(
+                "buffer.commit_per_batch_id: false needs a table with dedup on, and {} has it off: a batch sent again \
+                 would be in it twice",
+                table.name()
+            )));
+        }
+        let push = [InputConfig::Push(PushConfig::default())];
+        let inputs = if config.inputs.is_empty() { &push[..] } else { &config.inputs };
+        let transform = (!config.processors.is_empty()).then(|| Transform::new(lake, &config.processors));
+        let target = Target::new(table);
+        let mut sources = vec![];
+        for input in inputs {
+            let name = input.name();
+            let wrong = |why: String| Error::config(format!("input {name:?}: {why}"));
+            let decoder = Decoder::new(name, input.decode(), target.record_schema(), config.limits.max_bad_records)?;
+            if let Some(column) = decoder.unreadable() {
+                return Err(wrong(format!("required column {column:?} has a type records can't carry")));
             }
-            rows
-        } else {
-            match self.together(source, rows, &rejected, received_at).await {
-                Ok(rows) => rows,
-                Err(reason) => {
-                    let records = records.len() + rejected.iter().map(|r| r.records).sum::<usize>();
-                    rejected = vec![Rejected { record: None, records, reason, payload: payload.whole() }];
-                    vec![]
-                }
+            let (mut schema, mut by_record) = (decoder.schema().clone(), true);
+            if let Some(transform) = &transform {
+                (schema, by_record) = transform.output(schema).await.map_err(|failure| match failure {
+                    Failure::Rows(why) => wrong(why),
+                    Failure::Table(e) => Error::Engine((*e).into()),
+                })?;
             }
-        };
-        let letters: usize = rejected.iter().map(|r| r.payload.len()).sum();
-        share.resize(memory_size(&rows) + letters);
-        Ready { id, input: source.name.clone(), received_at, rows, rejected, share, reply }
+            target
+                .fit(&RecordBatch::new_empty(schema), 0)
+                .map_err(|why| wrong(format!("its rows don't fit {}: {why}", table.name())))?;
+            sources.push(Source { name: name.into(), decoder, by_record });
+        }
+        Ok(Self {
+            sources,
+            transform,
+            target,
+            max_batch_bytes: config.limits.max_batch_bytes(),
+            max_bad_records: config.limits.max_bad_records,
+            counters: counters.clone(),
+        })
     }
 
-    /// The table's rows made of the `count` decoded `rows`, and the rows that failed with the
-    /// reason, in order.
+    /// The inputs' names.
+    pub(crate) fn inputs(&self) -> impl Iterator<Item = Arc<str>> + '_ {
+        self.sources.iter().map(|s| s.name.clone())
+    }
+
+    /// Whatever is in the batch, something comes of it: rows, or records with the reason they are
+    /// rejected.
+    pub(crate) async fn prepare(&self, batch: Accepted) -> Ready {
+        let Accepted { input, id, payload, received_at, mut share, reply, .. } = batch;
+        let source = &self.sources[input];
+        let read = self.read(source, &payload, received_at);
+        let Prepared { rows, rejected } = self.answer(source, id.as_deref(), &payload, read).await;
+        drop(payload);
+        share.resize(held(&rows) + rejected.iter().map(Rejected::size).sum::<usize>());
+        Ready::new(id, source.name.clone(), received_at, rows, rejected, share, reply)
+    }
+
+    /// What `read` makes of `payload`. The payload is rejected as a whole if it can't be read, also
+    /// if reading it panics: that is a mistake of ours, or of a library that reads what anyone may
+    /// send. The next batch isn't affected, since nothing of this one is used again but its payload.
+    async fn answer(
+        &self,
+        source: &Source,
+        id: Option<&str>,
+        payload: &Payload,
+        read: impl Future<Output = Result<Prepared, Whole>>,
+    ) -> Prepared {
+        let read = AssertUnwindSafe(read).catch_unwind().await.unwrap_or_else(|panic| {
+            let reason = format!("reading it panicked: {}", panic_message(&*panic));
+            tracing::error!(pipeline = %self.counters.pipeline, input = %source.name, id, "{reason}");
+            add(&self.counters.panics, 1);
+            Err(Whole { records: catch_unwind(AssertUnwindSafe(|| payload.count())).unwrap_or(1), reason })
+        });
+        read.unwrap_or_else(|Whole { records, reason }| {
+            let whole = catch_unwind(AssertUnwindSafe(|| payload.whole(self.max_batch_bytes)));
+            let payload = whole.unwrap_or_else(|panic| format!("can't be written: {}", panic_message(&*panic)).into());
+            Prepared { rows: vec![], rejected: vec![Rejected::new(None, records, &reason, payload)] }
+        })
+    }
+
+    async fn read(&self, source: &Source, payload: &Payload, received_at: i64) -> Result<Prepared, Whole> {
+        let mut budget = Budget::new(self.max_batch_bytes);
+        let Decoded { rows, records, mut rejected } = source.decoder.decode(payload, &mut budget)?;
+        let count = records.len() + rejected.iter().map(|r| r.records).sum::<usize>();
+        if count == 0 {
+            return Ok(Prepared::default());
+        }
+        let whole = |reason| Whole { records: count, reason };
+        let rows = if source.by_record {
+            let (rows, failed) = self.each(source, &rows, received_at).await;
+            let groups: Vec<&[usize]> = failed.iter().map(|(range, _)| &records[range.clone()]).collect();
+            let sent = payload.records_at(&groups, self.max_batch_bytes).map_err(whole)?;
+            for ((group, (_, reason)), payload) in groups.into_iter().zip(failed).zip(sent) {
+                let reason = together(group.len(), reason);
+                rejected.push(Rejected::new(group.first().copied(), group.len(), &reason, payload));
+            }
+            rows
+        } else if let Some(Rejected { record, reason, .. }) = rejected.first() {
+            let position = record.map_or_default(|r| format!("record {r}: "));
+            return Err(whole(format!("{position}{reason}; the processors need every record of a batch")));
+        } else {
+            self.steps(source, rows, received_at).await.map_err(whole)?
+        };
+        Ok(Prepared { rows: compact(rows), rejected })
+    }
+
+    /// The table's rows made of the decoded `rows`, and the ranges that failed with the reason,
+    /// both in order.
     async fn each(
         &self,
         source: &Source,
         rows: &[RecordBatch],
-        count: usize,
         received_at: i64,
-    ) -> (Vec<RecordBatch>, Vec<(usize, String)>) {
-        let ends: Vec<usize> = rows
-            .iter()
-            .scan(0, |end, batch| {
-                *end += batch.num_rows();
-                Some(*end)
-            })
-            .collect();
+    ) -> (Vec<RecordBatch>, Vec<(Range<usize>, String)>) {
+        let rows = Slices::new(rows);
         let (mut done, mut failed) = (vec![], vec![]);
-        let mut halves = Halves::of(count);
+        let mut halves = Halves::new(rows.len(), self.max_bad_records);
         while let Some(range) = halves.pop() {
-            match self.steps(source, slice(rows, &ends, &range), received_at).await {
-                Ok(rows) => done.extend(rows),
-                Err(reason) => {
-                    if !halves.split(&range) {
-                        failed.push((range.start, reason));
-                    }
-                }
+            match self.steps(source, rows.get(range.clone()), received_at).await {
+                Ok(rows) => done.push((range.start, rows)),
+                Err(reason) if !halves.split(&range) => failed.push((range, reason)),
+                Err(_) => {}
             }
         }
+        done.sort_unstable_by_key(|(start, _)| *start);
+        failed.sort_unstable_by_key(|(range, _)| range.start);
+        let done = done.into_iter().flat_map(|(_, rows)| rows).collect();
         (if failed.is_empty() { done } else { joined(done) }, failed)
-    }
-
-    /// The table's rows made of all of a batch's records, or why there are none: one of them is
-    /// missing from `rows`, or failed.
-    async fn together(
-        &self,
-        source: &Source,
-        rows: Vec<RecordBatch>,
-        rejected: &[Rejected],
-        received_at: i64,
-    ) -> Result<Vec<RecordBatch>, String> {
-        match rejected {
-            [] => self.steps(source, rows, received_at).await,
-            [Rejected { record, reason, .. }, ..] => {
-                let position = record.map_or_default(|r| format!("record {r}: "));
-                Err(format!("{position}{reason}; the processors need every record of a batch"))
-            }
-        }
     }
 
     /// Runs the processors over `rows` and fits the result to the table. An error is about the
@@ -147,14 +254,12 @@ impl Preparer {
         received_at: i64,
     ) -> Result<Vec<RecordBatch>, String> {
         if let Some(transform) = &self.transform {
+            let mut retry = self.counters.retry("read a table for a processor");
             rows = loop {
                 match transform.apply(rows.clone()).await {
                     Ok(rows) => break rows,
                     Err(Failure::Rows(reason)) => return Err(reason),
-                    Err(Failure::Table(error)) => {
-                        tracing::error!(input = %source.name, %error, "a processor can't read a table; trying again");
-                        tokio::time::sleep(PROCESSOR_RETRY).await;
-                    }
+                    Err(Failure::Table(e)) => retry.after(format!("input {:?}: {e}", source.name)).await,
                 }
             };
         }
@@ -162,44 +267,33 @@ impl Preparer {
     }
 }
 
-/// The rows `range` of `batches` counted through; `ends` says where each batch ends.
-fn slice(batches: &[RecordBatch], ends: &[usize], range: &Range<usize>) -> Vec<RecordBatch> {
-    let first = ends.partition_point(|end| *end <= range.start);
-    let mut out = vec![];
-    for (batch, end) in batches.iter().zip(ends).skip(first) {
-        let start = end - batch.num_rows();
-        if start >= range.end {
-            break;
-        }
-        let (from, to) = (range.start.max(start), range.end.min(*end));
-        if from < to {
-            out.push(batch.slice(from - start, to - from));
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
-    use timelake::arrow::array::{AsArray, Int64Array};
-    use timelake::arrow::datatypes::Int64Type;
+    use std::collections::HashMap;
+
+    use tempfile::TempDir;
+    use timelake::TableOptions;
 
     use super::*;
 
-    #[test]
-    fn slices_rows_across_batches() {
-        let schema = timelake::parse_schema("n:long").unwrap();
-        let batch =
-            |values: Vec<i64>| RecordBatch::try_new(schema.clone(), vec![Arc::new(Int64Array::from(values))]).unwrap();
-        let batches = [batch(vec![0]), batch(vec![1, 2, 3]), batch(vec![]), batch(vec![4, 5])];
-        let ends = [1, 4, 4, 6];
-        for start in 0..=6 {
-            for end in start..=6 {
-                let rows = slice(&batches, &ends, &(start..end));
-                assert!(rows.iter().all(|b| b.num_rows() > 0), "{start}..{end}: {rows:?}");
-                let found = rows.iter().flat_map(|b| b.column(0).as_primitive::<Int64Type>().values().to_vec());
-                assert!(found.map(|n| usize::try_from(n).unwrap()).eq(start..end), "{start}..{end}: {rows:?}");
-            }
-        }
+    /// The sender can't do anything about a panic, and would get it again with the same batch.
+    #[tokio::test]
+    async fn a_batch_that_makes_reading_panic_is_a_dead_letter() {
+        let dir = TempDir::new().unwrap();
+        let warehouse = dir.path().display().to_string();
+        let lake = Lake::open(&warehouse, HashMap::new()).unwrap();
+        let schema = timelake::parse_schema("device:string").unwrap();
+        let table = lake.create_table("iot.r", &schema, TableOptions::default()).await.unwrap();
+        let yaml = format!("name: p\nwarehouse: {warehouse}\noutputs: {{table: {{name: iot.r}}}}");
+        let counters = Arc::new(Counters::new("p".into()));
+        let preparer = Preparer::new(&lake, &Config::from_yaml(&yaml).unwrap(), &counters, &table).await.unwrap();
+
+        let payload = Payload::Ndjson("{}\n{}".into());
+        let read = async { panic!("out of bounds") };
+        let Prepared { rows, rejected } = preparer.answer(&preparer.sources[0], None, &payload, read).await;
+        assert_eq!(rows.len(), 0);
+        let [Rejected { record: None, records: 2, reason, payload }] = &rejected[..] else { panic!("{rejected:?}") };
+        assert_eq!((&reason[..], &payload[..]), ("reading it panicked: out of bounds", &b"{}\n{}"[..]));
+        assert_eq!(counters.snapshot().panics, 1);
     }
 }

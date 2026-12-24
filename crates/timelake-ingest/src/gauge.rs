@@ -33,12 +33,13 @@ impl Gauge {
 
     /// Room for one more batch of `bytes`, or why there is none.
     pub(crate) fn admit(self: &Arc<Self>, bytes: usize) -> Result<Share, PushError> {
-        let limit = self.limits.max_held_bytes;
+        let limit = self.limits.max_batch_bytes();
         if bytes > limit {
             return Err(PushError::TooLarge { bytes, limit });
         }
         let mut held = self.lock();
-        if held.batches >= self.limits.max_held_batches || held.bytes.saturating_add(bytes) > limit {
+        let full = held.bytes.saturating_add(bytes) > self.limits.max_held_bytes;
+        if held.batches >= self.limits.max_held_batches || full {
             return Err(PushError::Full { held_bytes: held.bytes, held_batches: held.batches });
         }
         held.batches += 1;
@@ -73,8 +74,8 @@ impl Share {
         self.bytes
     }
 
-    /// Counts `bytes` from now on: a batch's rows in memory instead of its size as received. The
-    /// batch is already in, so this may go over the limit, which keeps later ones out.
+    /// Counts `bytes` from now on: what a batch takes once it is decoded instead of its size as
+    /// received. The batch is already in, so this may go over the limit, which keeps later ones out.
     pub(crate) fn resize(&mut self, bytes: usize) {
         let mut held = self.gauge.lock();
         held.bytes = held.bytes - self.bytes + bytes;
@@ -100,7 +101,7 @@ mod tests {
 
     #[test]
     fn counts_what_is_held() {
-        let gauge = Gauge::new(LimitsConfig { max_held_bytes: 100, max_held_batches: 2 });
+        let gauge = Gauge::new(LimitsConfig { max_held_bytes: 100, max_held_batches: 2, ..LimitsConfig::default() });
         assert_eq!(gauge.admit(101).unwrap_err(), PushError::TooLarge { bytes: 101, limit: 100 });
         let mut a = gauge.admit(60).unwrap();
         assert_eq!(gauge.admit(41).unwrap_err(), PushError::Full { held_bytes: 60, held_batches: 1 });
