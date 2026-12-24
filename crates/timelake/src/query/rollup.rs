@@ -10,6 +10,7 @@ use datafusion::functions_aggregate::expr_fn as agg;
 use datafusion::logical_expr::expr::{AggregateFunction, Sort};
 use datafusion::logical_expr::{Aggregate as AggregateNode, Expr, LogicalPlan};
 use datafusion::prelude::{DataFrame, SessionContext, ident, lit};
+use futures::StreamExt;
 
 use super::provider::{Kind, TimelakeProvider, scan_under};
 use super::session::Session;

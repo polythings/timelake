@@ -24,11 +24,13 @@ use crate::commit::{Change, MAX_ATTEMPTS, backoff_millis, commit, put_metadata};
 use crate::error::{WriteError, WriteResult};
 use crate::footer;
 use crate::iceberg::{DataFile, Entry, read_manifest, read_manifest_list, time_partition};
-use crate::layout::{hint_uri, metadata_prefix, metadata_uri};
+use crate::layout::{hint_uri, metadata_prefix, metadata_uri, table_location};
 use crate::merge::{Merge, MergeOptions, Step};
 use crate::metadata::{SnapshotRef, TimelakeMetadata};
+use crate::name::TableName;
 use crate::rows::{align_batch, stable_sort};
 use crate::store::Host;
+use crate::summary;
 use crate::table::TableState;
 
 mod plan;

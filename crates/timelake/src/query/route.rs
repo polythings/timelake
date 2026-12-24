@@ -31,6 +31,7 @@ use timelake_format::rollup::FunctionFamily;
 
 use super::PLANNING_REUSE;
 use super::gaps;
+use super::outside::outside;
 use super::provider::{Kind, TimelakeProvider, scan_under};
 use super::rollup::{aggregate_of, bucket_width, is_time, unalias};
 use super::settings::{READ_DEDUP, ROLLUP_ROUTING, VERSION_CHECK_INTERVAL};
@@ -38,8 +39,8 @@ use super::signal::{Method, Output, state_type, udaf};
 use super::time;
 use crate::TableName;
 use crate::lake::Lake;
-use crate::ranges::{FAR, Ranges, ceil, complement, contains, floor, merge, subtract};
-use crate::rollup::{Definition, Reflects, RollupFunction, changed, fits, in_history, layout};
+use crate::ranges::{FAR, Ranges, ceil, complement, floor, merge, subtract};
+use crate::rollup::{Definition, Reflects, RollupFunction, changed, in_history, layout, partitions};
 use crate::table::{LiveEntry, Table};
 
 /// The rollups that may answer queries on one version of a raw table.
@@ -57,7 +58,7 @@ struct Candidate {
     /// The buckets this version of the rollup has right: unchanged in the raw table since its
     /// refresh, and within both tables' retention. Bucket-aligned, half-open.
     clean: Ranges,
-    /// Buckets it has whose rows are gone from the raw table, as far as the files tell: not part of any answer.
+    /// Buckets it may have that the raw table has no rows of any more: not part of any answer.
     gone: Ranges,
     /// How many raw rows each rollup row stands for, on average.
     raw_rows_per_row: u64,
@@ -138,7 +139,7 @@ async fn candidate(
     }
     let mut dirty = changed(raw, files, reflects.sequence(), def.width)?;
     let rollup_files = rollup.files().await.ok()?;
-    let (gone, missing) = differences(raw, files, &rollup, &rollup_files, def.width);
+    let (gone, missing) = differences(raw, files, &rollup, &rollup_files, def.width)?;
     dirty.extend(missing);
     // Buckets from where retention has dropped nothing are complete in a table (and were when the rollup computed them).
     let now = chrono::Utc::now().timestamp_micros();
@@ -149,26 +150,40 @@ async fn candidate(
     Some(Candidate { def, rollup: rollup.without_check(), clean, gone, raw_rows_per_row })
 }
 
-/// Where the files of `raw` and `rollup` don't cover the same buckets, since retention dropped some of either table's
-/// (an earlier release kept no record of what it dropped): the buckets only the rollup has, whose raw rows are gone, and
-/// those for the raw table to answer, since the rollup hasn't got them.
+/// Where `raw` and `rollup` don't cover the same time, judged by the partitions they have files in: retention drops
+/// whole ones, and an earlier release kept no record of it. The buckets only the rollup has, whose raw rows are gone,
+/// and those for the raw table to answer: the rollup has dropped them, or the raw table their first partitions. `None`
+/// if it can't be told.
 fn differences(
     raw: &Table,
     files: &[LiveEntry],
     rollup: &Table,
     rollup_files: &[LiveEntry],
     width: i64,
-) -> (Ranges, Ranges) {
-    let buckets = |t: &Table, files: &[LiveEntry]| changed(t, files, None, width);
-    let (Some(raw_has), Some(rollup_has)) = (buckets(raw, files), buckets(rollup, rollup_files)) else {
-        return (vec![], vec![]);
+) -> Option<(Ranges, Ranges)> {
+    let (raw_partitions, rollup_partitions) = (partitions(raw, files), partitions(rollup, rollup_files));
+    let covered = |t: &Table, files: &[LiveEntry], partitions: &Option<Ranges>| match partitions {
+        Some(p) => Some(p.clone()),
+        None => changed(t, files, None, width),
     };
-    let (gone, mut missing) = (subtract(&rollup_has, &raw_has), subtract(&raw_has, &rollup_has));
-    if !fits(width, raw.contract().chunk) {
-        // The first bucket after those can have lost the rows of its first partitions.
-        missing.extend(gone.iter().map(|r| r.end..r.end.saturating_add(width)));
+    let (mut gone, mut missing) = (vec![], vec![]);
+    if let Some(kept) = &rollup_partitions {
+        // A bucket is in the partition it starts in.
+        let lacks = subtract(&covered(raw, files, &raw_partitions)?, kept).into_iter();
+        missing.extend(lacks.map(|r| ceil(r.start, width)..ceil(r.end, width)));
     }
-    (gone, missing)
+    if let Some(kept) = &raw_partitions {
+        let lacks = subtract(&covered(rollup, rollup_files, &rollup_partitions)?, kept).into_iter();
+        gone.extend(lacks.map(|r| ceil(r.start, width)..floor(r.end, width)));
+        // Buckets wider than a partition: the oldest partitions go first, so one that lost rows lost its start.
+        let gaps = complement(kept, -FAR, kept.last().map_or(-FAR, |r| r.end)).into_iter();
+        let begun = gaps.map(|gap| (gap.clone(), floor(gap.end, width)));
+        let begun = begun.filter(|(gap, bucket)| (gap.start..gap.end).contains(bucket));
+        missing.extend(begun.map(|(_, bucket)| bucket..bucket.saturating_add(width)));
+    }
+    gone.retain(|r| !r.is_empty());
+    missing.retain(|r| !r.is_empty());
+    Some((gone, missing))
 }
 
 /// The rows of `files`.
@@ -832,6 +847,11 @@ fn rollup_rows(
         .reduce(Expr::or)
         .expect("ranges");
     let mut builder = LogicalPlanBuilder::scan(reference.clone(), source, None)?.filter(inside)?;
+    let asked = |gone: &&Range<i64>| from_rollup.iter().any(|r| r.start < gone.end && gone.start < r.end);
+    let gone: Ranges = candidate.gone.iter().filter(asked).cloned().collect();
+    if !gone.is_empty() {
+        builder = builder.filter(outside(bucket, gone))?;
+    }
     for f in &q.key_filters {
         builder = builder.filter(unqualified((*f).clone())?)?;
     }

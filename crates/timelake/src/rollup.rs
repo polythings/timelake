@@ -6,7 +6,7 @@
 //! snapshot it reflects. A refresh recomputes the buckets covered by raw data files committed since
 //! then and appends them; dedup on read keeps the newest copy of each bucket.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::ops::Range;
 use std::pin::Pin;
@@ -22,8 +22,7 @@ use crate::append::AppendOptions;
 use crate::commit::{Change, commit};
 use crate::error::{Error, Result};
 use crate::lake::Lake;
-pub(crate) use crate::ranges::Ranges;
-use crate::ranges::{FAR, ceil, complement, floor, merge, subtract};
+use crate::ranges::{FAR, Ranges, ceil, complement, floor, merge};
 use crate::storage::Uploads;
 use crate::table::{LiveEntry, Table};
 use crate::write::file_partition;
@@ -153,6 +152,15 @@ pub(crate) fn changed(raw: &Table, files: &[LiveEntry], after: Option<i64>, widt
         ranges.push(floor(lo, width)..floor(hi, width).saturating_add(width));
     }
     Some(merge(ranges))
+}
+
+/// The time that the partitions `files` of `table` are in cover. `None` if one of them is in none: retention drops
+/// nothing then.
+pub(crate) fn partitions(table: &Table, files: &[LiveEntry]) -> Option<Ranges> {
+    let chunk = table.contract().chunk?;
+    let partitions: Option<HashSet<i32>> = files.iter().map(|f| file_partition(&f.data_file)).collect();
+    let span = |p| Some(chunk.start_micros(p).ok()?..chunk.end_micros(p).ok()?);
+    partitions?.into_iter().map(span).collect::<Option<_>>().map(merge)
 }
 
 /// `ranges` cut into windows of whole buckets, at least a day long where the range is.
@@ -471,10 +479,8 @@ async fn dropped_unrecorded(
     width: i64,
     kept_from: i64,
 ) -> Result<Option<i64>> {
-    let Some(chunk) = raw.contract().chunk else { return Ok(None) };
+    let Some(known) = partitions(raw, known) else { return Ok(None) };
     let Some(stored) = changed(rollup, &rollup.files().await?, None, width) else { return Ok(None) };
-    let span = |p: i32| Some(chunk.start_micros(p).ok()?..chunk.end_micros(p).ok()?);
-    let known = merge(known.iter().filter_map(|f| span(file_partition(&f.data_file)?)).collect());
     let lost = |gap: &&Range<i64>| {
         let (from, to) = (ceil(gap.start, width), floor(gap.end, width));
         stored.iter().any(|r| r.start < to && r.end > from)

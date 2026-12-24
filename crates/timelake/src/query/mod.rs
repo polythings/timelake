@@ -19,6 +19,7 @@ mod m4;
 mod moments;
 mod newest;
 mod ohlc;
+mod outside;
 mod provider;
 mod quantile;
 mod rewrite;
