@@ -12,12 +12,22 @@ import re
 import time
 from copy import deepcopy
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from itertools import count
+from typing import TYPE_CHECKING, Any, override
+
+import pyarrow as pa
+from pyiceberg.catalog.noop import NoopCatalog
+from pyiceberg.io.pyarrow import ArrowScan, PyArrowFileIO
+from pyiceberg.table import CommitTableResponse, Table
+from pyiceberg.table.metadata import TableMetadataUtil
+from pyiceberg.table.update import update_table_metadata
 
 from timebench.s3_memory import BUCKET
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator, Mapping
+
+    from pyiceberg.table.update import TableRequirement, TableUpdate
 
     from timebench.s3_memory import Bucket, Server
 
@@ -36,6 +46,12 @@ class Change:
     """The new names of columns, by the ones they were created with."""
     replaced: tuple[str, ...] = ()
     """Columns it drops, to add others with the same names and types."""
+    inside: tuple[str, str] | None = None
+    """A field that it drops in every struct, also in lists and maps, and the one it adds there."""
+    types: Mapping[str, str] = field(default_factory=dict)
+    """The new types of such columns, as ``compat_process.TYPES`` names them."""
+    appends: bool = False
+    """Whether it appends rows before that."""
     settings: Mapping[str, tuple[str, str]] = field(default_factory=dict)
     """Table properties, each with the value from before and the new one."""
     forgotten: tuple[str, ...] = ()
@@ -49,9 +65,23 @@ class Change:
         names = {new: old for old, new in self.names.items()}
         return Change(names, settings={k: (new, old) for k, (old, new) in self.settings.items()})
 
+    @property
+    def final(self) -> bool:
+        """Whether it can't be changed back."""
+        return not self.names and not self.settings
+
+    def before(self, row: Json) -> Json:
+        """A row from before the change as the table has it now: without the values of what was dropped."""
+        row = row | dict.fromkeys(self.replaced)
+        return {k: renamed(v, *self.inside, keep=False) for k, v in row.items()} if self.inside else row
+
+    def after(self, row: Json) -> Json:
+        """A row that is written after the change."""
+        return {k: renamed(v, *self.inside, keep=True) for k, v in row.items()} if self.inside else row
+
     def edit(self, metadata: Json) -> None:
         """Makes the change in a table's metadata."""
-        if self.names or self.replaced:
+        if self.names or self.replaced or self.inside:
             use_fields(metadata, [*self.fields(metadata)])
         metadata["properties"].update({name: new for name, (_, new) in self.settings.items()})
         snapshot = next(s for s in metadata["snapshots"] if s["snapshot-id"] == metadata["current-snapshot-id"])
@@ -62,11 +92,31 @@ class Change:
         """The fields of the new schema: a column that is added comes last, with an id that no other has had."""
         schema = next(s for s in metadata["schemas"] if s["schema-id"] == metadata["current-schema-id"])
         fields = deepcopy(schema["fields"])
-        yield from (
-            f | {"name": self.names.get(f["name"], f["name"])} for f in fields if f["name"] not in self.replaced
-        )
-        for id_, f in enumerate((f for f in fields if f["name"] in self.replaced), metadata["last-column-id"] + 1):
-            yield f | {"id": id_}
+        ids = count(metadata["last-column-id"] + 1)
+        for f in fields:
+            if f["name"] not in self.replaced:
+                type_ = with_field(f["type"], *self.inside, next(ids)) if self.inside else f["type"]
+                yield f | {"name": self.names.get(f["name"], f["name"]), "type": type_}
+        yield from (f | {"id": next(ids)} for f in fields if f["name"] in self.replaced)
+
+
+def renamed(value: object, old: str, new: str, *, keep: bool) -> object:
+    """A value with another field in its structs: with the values of the old one, or with null."""
+    if isinstance(value, (list, tuple)):
+        return [renamed(v, old, new, keep=keep) for v in value]
+    if not isinstance(value, dict) or old not in value:
+        return value
+    return {k: v for k, v in value.items() if k != old} | {new: value[old] if keep else None}
+
+
+def with_field(type_: str | Json, old: str, new: str, id_: int) -> str | Json:
+    """A type with another field in its structs, with an id that no other has had."""
+    if not isinstance(type_, dict):
+        return type_
+    if type_["type"] == "struct":
+        fields = [f for f in type_["fields"] if f["name"] != old]
+        return type_ | {"fields": [*fields, {"id": id_, "name": new, "required": False, "type": "double"}]}
+    return type_ | {k: with_field(type_[k], old, new, id_) for k in ("element", "value") if k in type_}
 
 
 def use_fields(metadata: Json, fields: list[Json]) -> None:
@@ -76,7 +126,8 @@ def use_fields(metadata: Json, fields: list[Json]) -> None:
     if not schema:
         schema = {"schema-id": max(s["schema-id"] for s in schemas) + 1, "type": "struct", "fields": fields}
         schemas.append(schema)
-        metadata["last-column-id"] = max(metadata["last-column-id"], *(f["id"] for f in fields))
+        ids = re.findall(r'"(?:id|key-id|value-id|element-id)": (\d+)', json.dumps(fields))
+        metadata["last-column-id"] = max(metadata["last-column-id"], *map(int, ids))
     metadata["current-schema-id"] = schema["schema-id"]
 
 
@@ -101,23 +152,56 @@ def commit(bucket: Bucket, folder: str, edit: Callable[[Json], None]) -> None:
         bucket.objects[f"{folder}/metadata/version-hint.text"] = str(version + 1).encode()
 
 
+class Folder(NoopCatalog):
+    """The table in a folder, for PyIceberg, which commits as ``commit`` does."""
+
+    def __init__(self, server: Server, bucket: Bucket, folder: str) -> None:
+        super().__init__("folder")
+        self.bucket, self.folder = bucket, folder
+        options = server.options()
+        self.io = PyArrowFileIO(
+            {
+                "s3.endpoint": options["aws_endpoint"],
+                "s3.access-key-id": options["aws_access_key_id"],
+                "s3.secret-access-key": options["aws_secret_access_key"],
+                "s3.region": options["aws_region"],
+            }
+        )
+
+    def table(self) -> Table:
+        """The newest version of the table."""
+        name = f"{self.folder}/metadata/v{newest(self.bucket, self.folder)}.metadata.json"
+        metadata = TableMetadataUtil.parse_raw(self.bucket.objects[name].decode())
+        return Table(("table",), metadata, f"s3://{BUCKET}/{name}", self.io, self)
+
+    @override
+    def commit_table(
+        self, table: Table, requirements: tuple[TableRequirement, ...], updates: tuple[TableUpdate, ...]
+    ) -> CommitTableResponse:
+        new = json.loads(update_table_metadata(table.metadata, updates).model_dump_json())
+        commit(
+            self.bucket, self.folder, lambda metadata: metadata.update(new | {"metadata-log": metadata["metadata-log"]})
+        )
+        table = self.table()
+        return CommitTableResponse(metadata=table.metadata, **{"metadata-location": table.metadata_location})
+
+
+def append(server: Server, bucket: Bucket, folder: str, rows: list[Json]) -> None:
+    """Appends rows with PyIceberg, in no order, and with each list as a ``large_list``, which is what it writes."""
+    table = Folder(server, bucket, folder).table()
+    schema = table.schema().as_arrow()
+    now = dt.datetime.now(dt.UTC)
+    times = [f.name for f in schema if pa.types.is_timestamp(f.type)]
+    whole = [{t: dt.datetime.fromtimestamp(row[t], dt.UTC) if t in row else now for t in times} for row in rows]
+    table.append(pa.Table.from_pylist([row | time for row, time in zip(rows, whole, strict=True)][::-1], schema))
+
+
 def read(server: Server, bucket: Bucket, folder: str) -> list[Json]:
     """All rows in a table's files as PyIceberg reads them: by field id, and also those that others replace.
 
     Times are in seconds. ``SEQUENCE`` has the number of the commit that wrote the row's file.
     """
-    from pyiceberg.io.pyarrow import ArrowScan
-    from pyiceberg.table import StaticTable
-
-    options = server.options()
-    properties = {
-        "s3.endpoint": options["aws_endpoint"],
-        "s3.access-key-id": options["aws_access_key_id"],
-        "s3.secret-access-key": options["aws_secret_access_key"],
-        "s3.region": options["aws_region"],
-    }
-    uri = f"s3://{BUCKET}/{folder}/metadata/v{newest(bucket, folder)}.metadata.json"
-    table = StaticTable.from_metadata(uri, properties)
+    table = Folder(server, bucket, folder).table()
     snapshot = table.current_snapshot()
     if not snapshot:
         return []

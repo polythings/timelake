@@ -118,6 +118,22 @@ def measured(part: int) -> list[Row]:
     )
 
 
+def numbers(part: int) -> list[Row]:
+    """A map whose keys aren't texts."""
+    return readings(part, by_number=lambda s, i: [(n, float(s)) for n in range(i)])
+
+
+def points(part: int) -> list[Row]:
+    """Structs with two floats, in a list and as the values of a map."""
+
+    def point(s: int, i: int) -> Row:
+        return {"x": float(s), "y": 100.0 + s + i}
+
+    return readings(
+        part, points=lambda s, i: [point(s, i)] * i, by_name=lambda s, i: [(f"p{n}", point(s, n)) for n in range(i)]
+    )
+
+
 def one_device_later(part: int) -> list[Row]:
     """Only one of the devices still sends something after the third append."""
     return one_series(part) if part > 2 else readings(part)
@@ -193,6 +209,7 @@ KINDS = {
     "no-time": Kind("no time column", time=None, series=(), dedup=False),
     "nan": Kind("NaN in one of two float columns", with_nan, READING | {"level": "double"}),
     "nested": Kind("a struct with a float, and a list", nested, READING | {"point": "point", "samples": "doubles"}),
+    "numbers": Kind("a map with numbers as keys", numbers, READING | {"by_number": "numbers"}),
     "types": Kind(
         "other column types, with nulls",
         types,
@@ -262,6 +279,17 @@ KINDS = {
         MEASURED,
         change=Change(replaced=("level",)),
     ),
+    "fields": Kind(
+        "another program appends rows, then drops a field and adds one in the structs of a list and a map",
+        points,
+        READING | {"points": "points", "by_name": "points by name"},
+        change=Change(
+            inside=("y", "z"),
+            types={"points": "changed points", "points by name": "changed points by name"},
+            appends=True,
+        ),
+    ),
+    "appended": Kind("another program appends rows", measured, MEASURED, change=Change(appends=True)),
     "rekeyed": Kind(
         "another program sets the series key to another column",
         measured,
@@ -449,7 +477,7 @@ def possible(kind: Kind, order: str) -> bool:
         return "cut" in steps and bool(kind.history)
     if "change" not in steps or not kind.change:
         return "change" not in steps and not kind.change
-    undone = "other: back" not in steps or bool(kind.change.names or kind.change.settings)
+    undone = "other: back" not in steps or not kind.change.final
     return undone and ("alter" not in steps or bool(kind.change.settings))
 
 
@@ -562,9 +590,10 @@ def newest(kind: Kind, rows: Iterable[Row]) -> list[Row]:
 
 
 def canonical(value: object) -> object:
-    """A value that is equal to the same one from elsewhere, and to no other: numbers as floats, structs by field.
+    """A value that is equal to the same one from elsewhere, and to no other: numbers as floats, and structs by field.
 
-    NaN, true, false, and null go by their names. Strings are in quotes, so that none is one of those.
+    NaN, true, false, and null go by their names. Strings are in quotes, so that none is one of those. A map is its
+    entries, also if it comes as an object, as from the TypeScript client.
     """
     if isinstance(value, bool) or value is None:
         return str(value)
@@ -573,7 +602,7 @@ def canonical(value: object) -> object:
     if isinstance(value, (int, float)):
         return "NaN" if math.isnan(value) else round(float(value), 9)
     if isinstance(value, dict):
-        return tuple(sorted((k, canonical(v)) for k, v in value.items()))
+        return tuple(sorted((canonical(k), canonical(v)) for k, v in value.items()))
     if isinstance(value, (list, tuple)):
         return tuple(canonical(v) for v in value)
     return value
@@ -717,7 +746,14 @@ class Known:
 
 
 KNOWN = (
-    Known(303, "the client has no nested columns", ".*client", "nested", "check (rows|latest)", nested_left_out),
+    Known(
+        303,
+        "the client has no nested columns",
+        ".*client",
+        "nested|fields|numbers",
+        "check (rows|latest)",
+        nested_left_out,
+    ),
     Known(306, "a JSON head has no NaN", "(main|release)$", "nan|nested", "check latest", nan_is_null, heads="json"),
     Known(284, "queries lose NaN", "release$", "nan|nested", "check high values", nan_rows_lost, release=(0, 7, 0)),
     Known(291, "columns go by name", "release", "", "(changed|altered)", anything, says=".", release=(0, 7, 0)),
@@ -726,6 +762,8 @@ KNOWN = (
     Known(342, "a key that was set back", "main", "rekeyed", "(changed back|altered), check", anything),
     Known(366, "a missing total counts as 0", "main", "no-total", "changed, check latest", fewer),
     Known(369, "a running process misses new names", "main$", "", "changed", never, says=OUTDATED),
+    Known(371, "a cast goes by position", "main$", "fields", "changed, check", anything),
+    Known(372, "a map's keys as JSON", ".*client", "numbers", "check (rows|latest)", never, says=".*Only UTF8 keys"),
     Known(370, "a late reading for a dropped day", "main$", "history", DROPPED, anything, orders=RETAINED),
 )
 """A fix gives its entry the last release that has the bug: until then, a full run fails if nothing shows it."""
@@ -852,9 +890,12 @@ class Case:
             return "set", ({name: old for name, (old, _) in self.kind.change.settings.items()},), []
         appended = {"append": self.kind.rows, "late": compat_retention.late, "backfill": compat_retention.backfill}
         rows, self.parts = appended[command](self.parts), self.parts + 1
-        names = self.held[who]
-        types = {names[column]: type_ for column, type_ in self.kind.columns.items()}
-        return "append", ([{names[column]: value for column, value in row.items()} for row in rows], types), rows
+        names, types = self.held[who], self.kind.columns
+        if self.kind.change and self.phase and names is self.names:
+            rows = [self.kind.change.after(row) for row in rows]
+            types = {column: self.kind.change.types.get(type_, type_) for column, type_ in types.items()}
+        sent = [{names[column]: value for column, value in row.items()} for row in rows]
+        return "append", (sent, {names[column]: type_ for column, type_ in types.items()}), rows
 
     def done(self, who: str, step: str, rows: list[Row]) -> None:
         """What a step that worked makes of the table."""
@@ -862,7 +903,7 @@ class Case:
         self.held[who] = self.names  # a process that has written holds the newest version
         if rows:
             if outdated and self.kind.change:  # as if it had come before the change
-                rows = [row | dict.fromkeys(self.kind.change.replaced) for row in rows]
+                rows = [self.kind.change.before(row) for row in rows]
             self.add(rows)
             self.refreshed = False
         elif step == "maintain":
@@ -895,12 +936,16 @@ class Case:
             msg = f"nothing to change in {self.result.kind}"
             raise CheckError(msg)
         back = step == "back"
+        if change.appends and not back:
+            rows, self.parts = self.kind.rows(self.parts), self.parts + 1
+            compat_changes.append(self.cases.server, self.cases.bucket, FOLDER, rows)
+            self.add(rows)
+            self.check_files("other", "append")
         compat_changes.commit(self.cases.bucket, FOLDER, (change.undone if back else change).edit)
         self.names = {c: c if back else change.names.get(c, c) for c in self.names}
         self.stops = "" if back else change.stops
         self.phase = "changed back, " if back else "changed, "
-        none = dict.fromkeys(change.replaced)
-        self.rows = [row | none for row in self.rows]
+        self.rows = [change.before(row) for row in self.rows]
         self.check_files("other", step)
 
     def check_files(self, who: str, step: str) -> None:
