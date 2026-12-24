@@ -14,13 +14,13 @@ use std::sync::Arc;
 use futures::StreamExt;
 use futures::future::{BoxFuture, FutureExt};
 use futures::stream::FuturesOrdered;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use crate::commit::{Committer, Ready, on_blocking_thread};
 use crate::config::BufferConfig;
-use crate::prepare::{Accepted, Preparer};
+use crate::prepare::{Accepted, Steps};
 
 /// Batches decoded at the same time.
 const DECODING: usize = 4;
@@ -34,7 +34,7 @@ pub(crate) enum Message {
 
 /// A message after decoding, in the same order.
 enum Step {
-    Batch(Ready, Instant),
+    Batch(Box<Ready>, Instant),
     Flush(oneshot::Sender<()>),
 }
 
@@ -42,7 +42,8 @@ enum Step {
 #[derive(Default)]
 struct Buffer {
     batches: Vec<Ready>,
-    rows: usize,
+    /// Rows and rejected records.
+    records: usize,
     bytes: usize,
     /// When the oldest batch arrived.
     oldest: Option<Instant>,
@@ -53,10 +54,10 @@ impl Buffer {
     fn add(&mut self, step: Step) {
         match step {
             Step::Batch(batch, arrived) => {
-                self.rows += batch.row_count();
+                self.records += batch.records();
                 self.bytes += batch.share.bytes();
                 self.oldest = Some(self.oldest.map_or(arrived, |o| o.min(arrived)));
-                self.batches.push(batch);
+                self.batches.push(*batch);
             }
             Step::Flush(done) => self.flushes.push(done),
         }
@@ -67,7 +68,7 @@ impl Buffer {
     }
 
     fn is_full(&self, limits: &BufferConfig, max_batches: usize) -> bool {
-        self.rows >= limits.max_rows || self.bytes >= limits.max_bytes || self.batches.len() >= max_batches
+        self.records >= limits.max_rows || self.bytes >= limits.max_bytes || self.batches.len() >= max_batches
     }
 
     /// When the buffer is committed even if it isn't full.
@@ -81,51 +82,64 @@ pub(crate) struct Worker {
     /// Batches that fill the buffer: fewer than the pipeline may hold, or it would refuse new ones
     /// while it waits for `limits`.
     pub max_batches: usize,
-    pub preparer: Arc<Preparer>,
+    pub steps: Arc<Steps>,
     pub committer: Arc<Committer>,
     pub queue: mpsc::UnboundedReceiver<Message>,
+    /// Told when a batch was refused because the pipeline is full.
+    pub wanted: Arc<Notify>,
 }
 
 impl Worker {
-    /// Runs until the pipeline is closed and everything it accepted is committed.
-    pub(crate) async fn run(self) {
-        let Self { limits, max_batches, preparer, committer, mut queue } = self;
+    /// Runs until the pipeline is closed and everything it accepted is committed. Errs with the
+    /// reason if it can't go on; what it holds is dropped then, and not acknowledged.
+    pub(crate) async fn run(self) -> Result<(), String> {
+        let Self { limits, max_batches, steps, committer, mut queue, wanted } = self;
         let mut decoding: FuturesOrdered<BoxFuture<'static, Option<Step>>> = FuturesOrdered::new();
         let mut buffer = Buffer::default();
         // At most one task; it stops with this one.
-        let mut committing: JoinSet<()> = JoinSet::new();
-        let mut open = true;
+        let mut committing: JoinSet<Result<(), String>> = JoinSet::new();
+        // `make_room` is set when what is buffered keeps a batch out.
+        let (mut open, mut make_room) = (true, false);
         loop {
             let deadline = buffer.deadline(&limits);
             let last = !open && decoding.is_empty();
             let full = buffer.is_full(&limits, max_batches);
-            let due = full || !buffer.flushes.is_empty() || deadline.is_some_and(|d| d <= Instant::now());
+            let asked = make_room || !buffer.flushes.is_empty();
+            let due = full || asked || deadline.is_some_and(|d| d <= Instant::now());
             if committing.is_empty() && !buffer.is_empty() && (due || last) {
                 let Buffer { batches, flushes, .. } = std::mem::take(&mut buffer);
+                make_room = false;
                 let committer = committer.clone();
                 committing.spawn(async move {
-                    committer.commit(batches).await;
+                    committer.commit(batches).await?;
                     for done in flushes {
                         // Whoever asked for the flush may have stopped waiting.
                         let _ = done.send(());
                     }
+                    Ok(())
                 });
                 continue;
             }
             if last && buffer.is_empty() && committing.is_empty() {
-                return;
+                return Ok(());
             }
             tokio::select! {
-                Some(_) = committing.join_next() => {}
+                Some(done) = committing.join_next() => match done {
+                    Ok(committed) => committed?,
+                    // Whoever closes the pipeline gets it.
+                    Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+                    Err(e) => return Err(e.to_string()),
+                },
+                () = wanted.notified(), if !make_room => make_room = true,
                 Some(step) = decoding.next(), if !full => {
-                    // `None` when decoding panicked: the batch's receipt says it wasn't settled.
+                    // `None` if the runtime is shutting down.
                     if let Some(step) = step { buffer.add(step) }
                 }
                 message = queue.recv(), if open && decoding.len() < DECODING => match message {
                     Some(Message::Batch(batch)) => {
-                        let (arrived, preparer) = (batch.arrived, preparer.clone());
+                        let (arrived, preparer) = (batch.arrived, steps.current());
                         let ready = on_blocking_thread(async move { preparer.prepare(batch).await });
-                        decoding.push_back(async move { Some(Step::Batch(ready.await?, arrived)) }.boxed());
+                        decoding.push_back(async move { Some(Step::Batch(ready.await?.into(), arrived)) }.boxed());
                     }
                     Some(Message::Flush(done)) => {
                         decoding.push_back(std::future::ready(Some(Step::Flush(done))).boxed());

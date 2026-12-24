@@ -24,7 +24,7 @@ def cases() -> Iterator[compat.Cases]:
 
 @pytest.mark.parametrize("kind", ["day", "duplicates", "nested", "retention", "automatic", "rollup-states"])
 def test_a_version_uses_its_own_tables(cases: compat.Cases, kind: str) -> None:
-    for result in cases.kind(kind, ["part"], ["cached", "held"]):
+    for result in cases.kind(kind, ["part"], ["cached", "held", "dropped"]):
         assert result.checks > 10
         assert result.wrong == [], (result.head, result.order)
 
@@ -108,10 +108,11 @@ def has_nan(row: compat.Row) -> bool:
         ("main's client: nested, arrow: check rows", lambda r: r | {"samples": [7.0]}, 0),
         ("main's client: nested, arrow: check rows", lambda _: None, 0),
         ("main: nested, arrow: check rows", without("point", "samples"), 0),
-        ("main: nan, json: check latest", compat.without_nan, 306),
-        ("main: nan, arrow: check latest", compat.without_nan, 0),
-        ("main: nan, json: check latest", lambda r: r | {"temp": None}, 0),
-        ("main: nan, json: check rows", compat.without_nan, 0),
+        ("release: nan, json: check latest", compat.without_nan, 306),
+        ("release: nan, arrow: check latest", compat.without_nan, 0),
+        ("release: nan, json: check latest", lambda r: r | {"temp": None}, 0),
+        ("release: nan, json: check rows", compat.without_nan, 0),
+        ("main: nan, json: check latest", compat.without_nan, 0),
         ("release: nan, arrow: check high values", lambda r: None if has_nan(r) else r, 284),
         ("release: nan, arrow: check high values", lambda r: r if has_nan(r) else None, 0),
         ("release: nan, arrow: check high values", lambda _: None, 0),
@@ -131,12 +132,26 @@ def test_a_known_issue_explains_only_what_follows_from_it(
     assert [p.issue for p in case.result.problems] == [issue]
 
 
-def test_a_fixed_issue_explains_nothing_in_later_versions() -> None:
-    known = next(k for k in compat.KNOWN if k.release)
-    problem = compat.Problem("release", known.steps, "", answers=([], [{"temp": math.nan}]))
-    after = (*known.release[:-1], known.release[-1] + 1)
-    explained = [known.explains(compat.Result("nan", "arrow", "cached"), problem, v) for v in (known.release, after)]
-    assert explained == [True, False]
+NAN, POINT = {"temp": math.nan}, {"device": "d1", "point": {"x": 1.0}}
+SHOWN = {
+    303: ("nested", "arrow", "release's client", "check rows", ([{"device": "d1"}], [POINT])),
+    306: ("nan", "json", "release", "check latest", ([{"temp": None}], [NAN])),
+    284: ("nan", "arrow", "release", "check high values", ([], [NAN])),
+}
+"""How each known issue shows: the table and its head, who gives the answer to what, and the wrong and the right one."""
+
+
+@pytest.mark.parametrize("known", compat.KNOWN, ids=lambda known: known.issue)
+def test_a_fixed_issue_explains_nothing_in_later_versions(known: compat.Known) -> None:
+    kind, head, who, step, answers = SHOWN[known.issue]
+    result = compat.Result(kind, head, "cached")
+    release = known.release or (0, 7, 0)
+    after = (*release[:-1], release[-1] + 1)
+    shown = compat.Problem(who, step, "", answers=answers)
+    assert known.explains(result, shown, release)
+    assert known.explains(result, shown, after) == (not known.release)
+    in_main = compat.Problem(who.replace("release", "main"), step, "", answers=answers)
+    assert known.explains(result, in_main, release) == (not known.release)
 
 
 def test_an_error_is_never_known(cases: compat.Cases) -> None:

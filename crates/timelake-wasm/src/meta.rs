@@ -14,10 +14,12 @@ use timelake_format::iceberg::{
     Entry, ManifestContent, ManifestFile, Status, is_deletes, read_manifest, read_manifest_list, time_partition,
 };
 use timelake_format::metadata::{Metadata, SnapshotRef, TimelakeMetadata};
-use timelake_format::{Chunk, Contract, IcebergType, LISTED_SNAPSHOTS, duration_millis, format_duration, summary};
+use timelake_format::{Chunk, IcebergType, LISTED_SNAPSHOTS, duration_millis, format_duration, summary};
 
+use crate::columns::FileColumns;
 use crate::error::{Error, Result};
 use crate::prune::scale_to_micros;
+use crate::spec::QuerySpec;
 
 /// A top-level column of the current schema.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -70,6 +72,7 @@ pub struct TableMeta {
     pub retention: Option<String>,
     pub current_snapshot: Option<SnapshotInfo>,
     pub manifest_list: Option<String>,
+    /// The last-value index, if it can be relied on ([`Contract::index_counts`](timelake_format::Contract::index_counts)).
     pub last_value_index: Option<String>,
     pub snapshot_count: usize,
     /// Newest first, at most [`LISTED_SNAPSHOTS`].
@@ -78,6 +81,12 @@ pub struct TableMeta {
     /// How long a reader uses a version it loaded before checking for a newer one: the table's
     /// `version-check-interval`.
     pub version_check_interval_ms: i64,
+    /// How the table's columns are found in its files.
+    #[serde(skip)]
+    pub columns: FileColumns,
+    /// Why it can't be told which columns the key columns are, if so.
+    #[serde(skip)]
+    unknown_keys: Option<String>,
 }
 
 impl TableMeta {
@@ -90,7 +99,7 @@ impl TableMeta {
     pub fn parse(json: &str) -> Result<Self> {
         let metadata = Metadata::parse(json.as_bytes()).map_err(WriteError::from)?;
         let properties = metadata.properties();
-        let contract = Contract::from_properties(&properties)?;
+        let contract = metadata.contract()?;
         contract.check_readable().map_err(Error::Unreadable)?;
         let schema = metadata
             .columns()?
@@ -108,7 +117,11 @@ impl TableMeta {
         let mut snapshots: Vec<SnapshotInfo> = all.iter().map(SnapshotInfo::from).collect();
         snapshots.sort_by_key(|s| Reverse(s.timestamp_ms));
         snapshots.truncate(LISTED_SNAPSHOTS);
+        let columns = FileColumns::new(&metadata)?;
+        let last_value_index = current.filter(|_| contract.index_counts()).and_then(|s| s.last_value_index.clone());
         Ok(Self {
+            columns,
+            unknown_keys: contract.unknown_keys,
             location: metadata.location().to_string(),
             format_version: u64::from(metadata.format_version()),
             schema,
@@ -121,12 +134,31 @@ impl TableMeta {
             properties,
             current_snapshot: current.map(SnapshotInfo::from),
             manifest_list: current.map(|s| s.manifest_list.clone()),
-            last_value_index: current.and_then(|s| s.last_value_index.clone()),
+            last_value_index,
             snapshot_count: all.len(),
             snapshots,
             last_updated_ms: metadata.last_updated_ms(),
             version_check_interval_ms: duration_millis(contract.version_check_interval),
         })
+    }
+
+    /// Errors when `query` can't read the table's data files: without knowing the key columns, it
+    /// could take readings of two series for copies of one.
+    pub fn check(&self, query: &QuerySpec) -> Result<()> {
+        self.unknown_keys.as_ref().map_or(Ok(()), |why| Err(Error::invalid(why.clone())))?;
+        self.check_columns(query)
+    }
+
+    /// Errors when `query` names a column that the table doesn't have, or that this reader can't
+    /// read: a filter on it would otherwise keep every row, and a projection drop it unnoticed.
+    pub fn check_columns(&self, query: &QuerySpec) -> Result<()> {
+        let Some(column) = query.named_columns().find(|c| self.columns.schema().index_of(c).is_err()) else {
+            return Ok(());
+        };
+        Err(Error::invalid(match self.schema.iter().find(|f| f.name == *column) {
+            None => format!("the table has no column {column:?}"),
+            Some(f) => format!("column {column:?} has the type {}, which this reader can't read", f.ty),
+        }))
     }
 }
 
@@ -311,6 +343,7 @@ mod tests {
         let schema = r#"{"schema-id": 0, "fields": [{"id": 1, "name": "x", "type": "int", "required": false}]}"#;
         TableMeta::parse(&format!(
             r#"{{"format-version": 2, "location": "s3://b/t", "schemas": [{schema}],
+                "partition-specs": [{{"spec-id": 0, "fields": []}}],
                 "properties": {{"timelake.format-version": "{format}"}}}}"#
         ))
     }

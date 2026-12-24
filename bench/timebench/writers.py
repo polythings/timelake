@@ -383,6 +383,7 @@ def run(target: Target, cases: Sequence[Case], config: BenchConfig, ttfb_ms: int
         "dirty": meta.dirty(),
         "machine": meta.machine(config.machine),
         "versions": package_versions("timelake"),
+        "build": meta.build(meta.library()),
         "rows_per_batch": cases[0].rows,
         "series_per_writer": cases[0].series,
         "redeliver": cases[0].redeliver,

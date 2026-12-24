@@ -4,7 +4,7 @@
 //! sets `timelake.keep-snapshots-until` so none of them expires for a while ([`DEFAULT_KEEP_SNAPSHOTS`] unless told
 //! otherwise). Within that time, [`Table::rollback`] returns the table to the snapshot it had before the upgrade.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,7 +15,7 @@ use timelake_format::commit::MAX_ATTEMPTS;
 use timelake_format::rows::{align_batch, latest_per_series, merge_latest};
 use timelake_format::{FORMAT_VERSION, FormatVersion, duration_millis};
 
-use crate::alter::write_properties;
+use crate::alter::update_properties;
 use crate::commit::{Outcome, back_off, commit_index, gave_up, operations_since, publish_retrying, rows_writable};
 use crate::error::{Error, Result};
 use crate::maintain::{MaintainOptions, compaction_plan};
@@ -119,12 +119,17 @@ impl Table {
         report.keep_snapshots_until_ms = Some(until);
 
         // Protect the snapshots before anything else commits, and record the format.
-        let mut set = vec![
-            (property::FORMAT_VERSION.into(), FORMAT_VERSION.to_string()),
-            (property::KEEP_SNAPSHOTS_UNTIL.into(), until.to_string()),
-        ];
-        set.extend(table.contract().key_ids.iter().map(|ids| (property::KEY_FIELD_IDS.into(), ids.to_string())));
-        let mut table = write_properties(&table, &set, &[]).await?;
+        let mut table = update_properties(&table, |base| {
+            // The key can have been changed, and set back, since the steps were planned.
+            rows_writable(base)?;
+            let mut set = vec![
+                (property::FORMAT_VERSION.into(), FORMAT_VERSION.to_string()),
+                (property::KEEP_SNAPSHOTS_UNTIL.into(), until.to_string()),
+            ];
+            set.extend(base.contract().key_ids.iter().map(|ids| (property::KEY_FIELD_IDS.into(), ids.to_string())));
+            Ok((set, vec![]))
+        })
+        .await?;
         for step in &report.steps {
             table = match step {
                 UpgradeStep::BuildLastValueIndex => build_index(&table).await?,
@@ -183,8 +188,8 @@ async fn plan(table: &Table, opts: &UpgradeOptions) -> Result<Vec<UpgradeStep>> 
     if c.format_version < FORMAT_VERSION {
         steps.push(UpgradeStep::SetFormatVersion { from: c.format_version, to: FORMAT_VERSION });
     }
-    let has_rows = table.summary_value(summary::TOTAL_RECORDS).is_some_and(|n| n != "0");
-    if c.is_time_series() && has_rows && table.last_value_index().is_none() {
+    let has_rows = |s: HashMap<String, String>| s.get(summary::TOTAL_RECORDS).is_none_or(|rows| rows != "0");
+    if c.is_time_series() && table.last_value_index().is_none() && table.summary().await?.is_some_and(has_rows) {
         steps.push(UpgradeStep::BuildLastValueIndex);
     }
     if opts.compact {
@@ -224,7 +229,7 @@ pub(crate) async fn build_index(table: &Table) -> Result<Table> {
         table = newer;
         back_off(attempt).await;
     }
-    Err(gave_up(&table))
+    Err(gave_up(table.name()))
 }
 
 /// The newest row of every series among the files of `table`, sorted as an index is. Of a row that was written twice it
@@ -260,7 +265,8 @@ mod tests {
 
     use super::*;
     use crate::testing::{
-        FaultyStore, Op, T0, append_inserted_at, append_without_index, batch, faulty_lake, no_maintenance, opts, reopen,
+        FaultyStore, Op, T0, append_inserted_at, append_without_index, batch, faulty_lake, no_maintenance, opts,
+        reopen, write_properties,
     };
     use crate::{AppendOptions, MaintainOptions};
 

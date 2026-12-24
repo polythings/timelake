@@ -106,7 +106,7 @@ fn conversion(from: &DataType, to: &DataType) -> Option<Conversion> {
 /// Whether a file's column of type `from` can be rewritten as the table's type `to`: there is a
 /// conversion, and the fields inside structs have the same names in the same places. A cast takes
 /// them by place where the names differ, which would put values into the wrong field for good.
-pub(crate) fn rewritable(from: &DataType, to: &DataType) -> bool {
+pub fn rewritable(from: &DataType, to: &DataType) -> bool {
     same_names(from, to) && (from == to || conversion(from, to).is_some())
 }
 
@@ -143,7 +143,7 @@ fn tick_nanos(t: &DataType) -> Option<i64> {
 }
 
 /// `column` as `field`'s type, or an error naming the column if a value would be lost.
-fn convert(column: &ArrayRef, field: &Field) -> WriteResult<ArrayRef> {
+pub(crate) fn convert(column: &ArrayRef, field: &Field) -> WriteResult<ArrayRef> {
     let (from, to) = (column.data_type(), field.data_type());
     let name = field.name();
     let Some(how) = conversion(from, to) else {

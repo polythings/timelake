@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import math
+import os
 import re
 from typing import TYPE_CHECKING
 
 import pytest
 import tomllib
 
-from timebench import BENCH, queries
+from timebench import BENCH, meta, queries
 from timebench.config import BenchConfig
 from timebench.queries import (
     CLICKBENCH_COMMIT,
@@ -176,3 +177,24 @@ def test_tsbs_iot_answers_hold_where_lag_and_lead_give_defaults_at_the_edges(que
     assert clickhouse_edges(sql) != sql
     # The queries have no ORDER BY, as in TSBS: rows come back in any order.
     assert sorted(con.execute(clickhouse_edges(sql)).fetchall()) == sorted(con.execute(sql).fetchall())
+
+
+def test_a_run_names_the_build_of_timelake(tmp_path: Path) -> None:
+    """Two builds of one version differ by their hash, and by the commit that the build's script left beside them."""
+    builds = []
+    for name, code in (("before", b"one"), ("after", b"two")):
+        library = tmp_path / name / "timelake" / "_timelake.abi3.so"
+        library.parent.mkdir(parents=True)
+        library.write_bytes(code)
+        assert meta.library(tmp_path / name) == library
+        builds.append(meta.build(library))
+    assert [set(b) for b in builds] == [{"sha256"}, {"sha256"}]
+    assert builds[0] != builds[1]
+    note, library = tmp_path / "after" / "COMMIT", tmp_path / "after" / "timelake" / "_timelake.abi3.so"
+    note.write_text("be6aec5d\n")
+    assert meta.build(library) == {**builds[1], "commit": "be6aec5d"}
+    later = note.stat().st_mtime + 1
+    os.utime(library, (later, later))
+    assert meta.build(library) == builds[1], "the note is about an older build"
+    assert meta.library(tmp_path) is None
+    assert meta.build(None) == meta.build(tmp_path / "absent") == {}

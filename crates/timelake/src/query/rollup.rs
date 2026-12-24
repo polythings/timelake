@@ -30,13 +30,18 @@ use timelake_format::rollup::{FunctionFamily, GapFunction};
 /// The width of `date_bin(width, <time>)` (`time_bucket` is its alias) in microseconds: a fixed
 /// width and the default origin. `None` for any other expression.
 pub(crate) fn bucket_width(e: &Expr, time: &str) -> Option<i64> {
+    bucket(e, time).filter(|&(_, origin)| origin == 0).map(|(width, _)| width)
+}
+
+/// The width (µs) and the origin (ns) of `date_bin(width, <time>[, origin])`, if both are fixed.
+pub(crate) fn bucket(e: &Expr, time: &str) -> Option<(i64, i128)> {
     let Expr::ScalarFunction(f) = unalias(e) else { return None };
     if f.func.name() != "date_bin" {
         return None;
     }
-    let (stride, column) = match f.args.as_slice() {
-        [stride, column] => (stride, column),
-        [stride, column, origin] if is_epoch(origin) => (stride, column),
+    let (stride, column, origin) = match f.args.as_slice() {
+        [stride, column] => (stride, column, 0),
+        [stride, column, Expr::Literal(origin, _)] => (stride, column, time::timestamp_nanos(origin)?),
         _ => return None,
     };
     if !is_time(column, time) {
@@ -48,7 +53,7 @@ pub(crate) fn bucket_width(e: &Expr, time: &str) -> Option<i64> {
         return None;
     }
     let width = time::interval_micros(stride)?;
-    (width > 0).then_some(width)
+    (width > 0).then_some((width, origin))
 }
 
 /// `e` without the aliases around it.
@@ -70,10 +75,6 @@ pub(crate) fn is_time(e: &Expr, time: &str) -> bool {
         }
         _ => false,
     }
-}
-
-fn is_epoch(e: &Expr) -> bool {
-    matches!(e, Expr::Literal(v, _) if time::timestamp_nanos(v) == Some(0))
 }
 
 /// The function and column of an aggregate a rollup can store (`None` column for `count(*)`).
@@ -148,6 +149,7 @@ fn aggregate_expr(a: &Aggregate, time: &str) -> Result<Expr> {
 /// A session for computing `rollup` from `raw`: reads with dedup on, whatever the table says, so
 /// each reading counts once, and routes to the raw table's other rollups, so a rollup is computed
 /// from a finer one where that one is up to date (hours from minutes) instead of from every row.
+/// A rollup may have any number of buckets.
 pub(crate) async fn refresh_session(
     lake: &Lake,
     raw: &crate::TableName,
@@ -155,6 +157,7 @@ pub(crate) async fn refresh_session(
 ) -> Result<SessionContext> {
     let mut config = Session::config();
     config.options_mut().set("timelake.read_dedup", "true")?;
+    config.options_mut().set("timelake.max_time_buckets", "0")?;
     let session = Session::with_config(lake.clone(), config);
     let options = session.context().state().config().options().clone();
     super::route::prepare(lake, raw, &options, &session.routes, Some(rollup)).await;
