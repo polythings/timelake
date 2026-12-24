@@ -19,7 +19,7 @@ use crate::alter::update_properties;
 use crate::commit::{Outcome, back_off, commit_index, gave_up, operations_since, publish_retrying, rows_writable};
 use crate::error::{Error, Result};
 use crate::maintain::{MaintainOptions, compaction_plan};
-use crate::rollup::RollupRefresh;
+use crate::rollup::{RollupRefresh, rolled_back};
 use crate::table::Table;
 use crate::{Session, head, property, summary};
 
@@ -153,7 +153,8 @@ impl Table {
                     return Err(Error::NotFound(format!("{}: snapshot {snapshot_id}", base.name())));
                 }
                 let reference = SnapshotReference::new(snapshot_id, SnapshotRetention::branch(None, None, None));
-                let metadata = base.next_metadata().set_ref(MAIN_BRANCH, reference)?.build()?.metadata;
+                let next = base.next_metadata().set_ref(MAIN_BRANCH, reference)?;
+                let metadata = next.set_properties(rolled_back(base, Some(snapshot_id)))?.build()?.metadata;
                 Ok(Some((metadata, None, ())))
             })
         })

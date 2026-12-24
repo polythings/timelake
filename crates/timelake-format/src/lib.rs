@@ -39,6 +39,7 @@ pub mod file;
 pub mod footer;
 #[cfg(feature = "head")]
 pub mod head;
+pub mod history;
 #[cfg(feature = "write")]
 pub mod iceberg;
 pub mod keys;
@@ -154,6 +155,9 @@ pub mod property {
     /// commit that drops them; it never moves back. A table with rollups that has dropped nothing has a time before all
     /// others.
     pub const DROPPED_BEFORE: &str = "timelake.dropped-before";
+    /// The sequence numbers of snapshots that rollbacks took out of the table's history
+    /// ([`crate::history::RolledBack`]). Set by rollbacks and expiry.
+    pub const ROLLED_BACK: &str = "timelake.rolled-back";
     /// `false` to stop the Timelake reader answering queries on this table from its rollups.
     pub const ROLLUP_ROUTING: &str = "timelake.rollup-routing";
     /// On a rollup: the raw table it summarises.
