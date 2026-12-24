@@ -37,7 +37,13 @@ export interface Store {
   get(key: string): Promise<Uint8Array | null>
   getRange(key: string, start: number, length: number): Promise<Uint8Array>
   put(key: string, body: Uint8Array): Promise<void>
-  /** Writes only if no object has the key; false if one had. */
+  /**
+   * Writes only if no object has the key; false if one had. Don't send a request again that failed or timed out, but
+   * throw: the store may have carried it out, and would refuse the second one because of what the first one wrote. If
+   * others commit before the writer looks, it could then take its own commit for another's. The writer looks for the
+   * object after an error, and tries again if there is none. `fetch` in Bun repeats a PUT by itself if the server
+   * closes a connection that was used before; with `keepalive: false` it doesn't.
+   */
   putIfAbsent(key: string, body: Uint8Array): Promise<boolean>
   list(prefix: string): Promise<StoredObject[]>
   /**
