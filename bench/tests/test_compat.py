@@ -449,6 +449,15 @@ def test_an_error_is_only_known_by_what_it_says(cases: compat.Cases) -> None:
     assert [case.result.problems[-1].issue for case in (numbers, changed)] == [372, 369]
 
 
+def test_the_client_has_the_keys_of_a_map_as_text() -> None:
+    kind = compat.KINDS["numbers"]
+    row = kind.rows(0)[0] | {"by_number": [(0, 1.5), (12, math.nan)]}
+    want = [compat.for_client(kind, row)]
+    assert compat.difference([row | {"by_number": {"12": None, "0": 1.5}}], want) == ""
+    assert compat.difference([row | {"by_number": {"12.0": None, "0": 1.5}}], want)
+    assert compat.difference([row], want)
+
+
 def test_the_summary_shows_a_problem_of_each_group() -> None:
     result = compat.Result("nan", "json", "cached")
     result.problems = [compat.Problem("main", "check", what, n) for what, n in (("a", 306), ("b", 277), ("c", 0))]

@@ -903,7 +903,7 @@ def canonical(value: object) -> object:
 
 
 def without_nan(row: Row) -> Row:
-    """A row as the TypeScript client gives it: JSON has no NaN."""
+    """A row with null where it has NaN."""
 
     def value(v: object) -> object:
         if isinstance(v, dict):
@@ -911,6 +911,12 @@ def without_nan(row: Row) -> Row:
         return None if isinstance(v, float) and math.isnan(v) else v
 
     return {k: value(v) for k, v in row.items()}
+
+
+def for_client(kind: Kind, row: Row) -> Row:
+    """A row as the TypeScript client gives it: an object has only text as keys, and JSON has no NaN."""
+    maps = [c for c, type_ in kind.columns.items() if type_ == "numbers"]
+    return without_nan(row | {c: {str(k): v for k, v in row[c]} for c in maps if row.get(c)})
 
 
 def difference(got: list[Row], want: list[Row], *, ordered: bool = False) -> str:
@@ -1617,7 +1623,7 @@ class Case:
     def check_client(self, who: str, columns: list[str]) -> None:
         """Asks the TypeScript client, whose ``range`` also returns the rows that others replace until compaction."""
         client = self.cases.processes[who]
-        want, stored = ([without_nan(r) for r in rows] for rows in (self.rows, self.stored))
+        want, stored = ([for_client(self.kind, r) for r in rows] for rows in (self.rows, self.stored))
         answer = self.times(client.call("range", TABLE, columns))
         if self.kind.dedup:
             old, new = ({repr(canonical(r)) for r in without_nested(rows)} for rows in (stored, want))
