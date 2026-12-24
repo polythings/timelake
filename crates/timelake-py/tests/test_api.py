@@ -410,6 +410,30 @@ def test_rollups_from_sql(lake: timelake.Lake, table: timelake.Table) -> None:
     assert lake.tables() == ["iot.readings"]
 
 
+def test_a_rollup_that_is_behind_answers_like_the_raw_table(lake: timelake.Lake, table: timelake.Table) -> None:
+    """The reader looks for a newer rollup every 30 s, and another lake, as in another process, refreshes it."""
+    table.set_properties({"version_check_interval": "0s"})
+    table.append(readings(minutes=120, devices=2))
+    hourly = "time_bucket(INTERVAL '1 hour', time) AS hour, sum(value) AS total, count(value) AS n FROM iot.readings"
+    lake.sql(
+        f"CREATE MATERIALIZED ROLLUP iot.hourly AS SELECT device, {hourly} GROUP BY device, hour "
+        "WITH (version_check_interval = '30s')"
+    )
+    root = table.location.rsplit("/iot/", 1)[0]
+    reader, unrouted = timelake.Lake(root), timelake.Lake(root, settings={"rollup_routing": "false"})
+    query, own = f"SELECT device, {hourly} GROUP BY 1, 2 ORDER BY 1, 2", "SELECT sum(total) AS s FROM iot.hourly"
+    before = reader.sql(own).to_pylist()
+    for value in (500.0, 900.0):
+        table.append(readings(minutes=60, devices=1, value=value), maintain=False)
+        for refreshed in (False, True):
+            if refreshed:
+                lake.sql("REFRESH MATERIALIZED ROLLUP iot.hourly")
+            assert any("hourly" in step for step in reader.sql(f"EXPLAIN {query}").column("plan").to_pylist())
+            assert reader.sql(query).to_pylist() == unrouted.sql(query).to_pylist()
+    assert reader.sql(own).to_pylist() == before, "the rollup's own table is read as it was"
+    assert lake.sql(own).to_pylist() != before
+
+
 def test_sql_with_stats(table: timelake.Table) -> None:
     table.append(readings())
     lake = timelake.Lake(table.location.rsplit("/iot/", 1)[0])

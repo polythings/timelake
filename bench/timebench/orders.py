@@ -13,24 +13,21 @@ beside processes that use an older release (``--others``).
 from __future__ import annotations
 
 import json
-import multiprocessing as mp
-import os
-import queue
 import re
-import subprocess
-import sys
 import time
 from collections import defaultdict
-from contextlib import suppress
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
+from functools import partial
 from itertools import takewhile
 from pathlib import Path
-from typing import IO, TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
+from timebench.process import CheckError, Process, python, side_by_side
 from timebench.s3_memory import BUCKET, Bucket, Fate, Gate, Request, Server
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Iterator, Sequence
+    from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
 
     from timebench.s3_memory import Rule
 
@@ -200,56 +197,6 @@ BUGS = (
 """Take an entry out when its bug is fixed: the test of the quick set fails until then."""
 
 
-class CheckError(Exception):
-    """The check itself went wrong, not Timelake."""
-
-
-class Process:
-    """A process that uses Timelake (``orders_process.py``)."""
-
-    def __init__(self, server: Server, engine: Path | None) -> None:
-        env = dict(os.environ)
-        if engine:
-            env["PYTHONPATH"] = str(engine)
-        command = [sys.executable, str(Path(__file__).with_name("orders_process.py")), ROOT]
-        self.process = subprocess.Popen(
-            [*command, json.dumps(server.options())], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=env
-        )
-        self.input, self.output = cast("IO[str]", self.process.stdin), cast("IO[str]", self.process.stdout)
-
-    def send(self, name: str, *args: object, **options: object) -> None:
-        """Sends a command without waiting for its answer."""
-        with suppress(BrokenPipeError):  # it has ended: ``answer`` says so
-            self.input.write(json.dumps([name, args, options]) + "\n")
-            self.input.flush()
-
-    def answer(self) -> dict[str, Any]:
-        """The answer to the last command."""
-        line = self.output.readline()
-        return json.loads(line) if line else {"error": f"the process ended with {self.process.wait()}"}
-
-    def call(self, name: str, *args: object, **options: object) -> dict[str, Any]:
-        """Runs a command."""
-        self.send(name, *args, **options)
-        return self.answer()
-
-    def do(self, name: str, *args: object, **options: object) -> Any:  # noqa: ANN401 (whatever the command returns)
-        """Runs a command that has to work for the check to go on."""
-        answer = self.call(name, *args, **options)
-        if "error" in answer:
-            msg = f"{name}{args}: {answer['error']}"
-            raise CheckError(msg)
-        return answer["ok"]
-
-    def kill(self) -> None:
-        """Ends the process at once."""
-        self.process.kill()
-        self.process.wait()
-        for pipe in (self.input, self.output):
-            with suppress(OSError):
-                pipe.close()
-
-
 @dataclass(frozen=True)
 class Life:
     """How long a table keeps old metadata."""
@@ -307,6 +254,11 @@ def versions(keys: Iterable[str]) -> list[int]:
     return [v for key in keys if (v := Request(0, "", key).version)]
 
 
+def client(server: Server, engine: Path | None) -> Process:
+    """A process that uses Timelake (``orders_process.py``) on a server."""
+    return python(Path(__file__).with_name("orders_process.py"), [ROOT, json.dumps(server.options())], engine)
+
+
 class Orders:
     """The server, the processes, and the states of the table that orders start from."""
 
@@ -314,8 +266,8 @@ class Orders:
         self.life = life
         self.bucket, self.gate = Bucket(), Gate()
         self.engine, self.gated, self.direct = engine, Server(self.bucket, self.gate), Server(self.bucket)
-        self.reader = Process(self.direct, engine)
-        self.holder, self.late = (Process(self.direct, others or engine) for _ in range(2))
+        self.reader = client(self.direct, engine)
+        self.holder, self.late = (client(self.direct, others or engine) for _ in range(2))
         self.writers: list[Process] = []
         self.states: dict[str, State] = {}
         self.known_steps: dict[str, Steps] = {}
@@ -426,7 +378,7 @@ class Orders:
     def writer(self) -> Process:
         """A process whose requests go through the gate."""
         self.end_writer()
-        self.writers = [Process(self.gated, self.engine)]
+        self.writers = [client(self.gated, self.engine)]
         return self.writers[0]
 
     def end_writer(self) -> None:
@@ -661,7 +613,7 @@ class Orders:
         version = self.state("fresh").version
         for ends in (False, True):
             result = Result("stale", "the first one ends" if ends else "the first one goes on")
-            second = Process(self.direct, self.engine)
+            second = client(self.direct, self.engine)
             self.start("fresh")  # its writer is replaced by the next one
             second.do("open", TABLE)
             second.do("warm")
@@ -995,36 +947,19 @@ class Options:
         return [n for n in names if not self.groups or n in self.groups or n.split("/")[0] in self.groups]
 
 
-def _work(options: Options, todo: mp.Queue[str | None], done: mp.Queue[tuple[str, list[Result]]]) -> None:
-    """Runs groups from a queue until it ends, in a process of its own."""
+@contextmanager
+def started(options: Options) -> Generator[Callable[[str], list[Result]]]:
+    """The server and the processes, and the function that runs a group of orders with them."""
     orders = Orders(options.engine, options.others, SHORT if options.quick else DEFAULT)
-    for group in iter(todo.get, None):
-        done.put((group, orders.group(group, quick=options.quick, issue=options.issue)))
-    orders.close()
+    try:
+        yield partial(orders.group, quick=options.quick, issue=options.issue)
+    finally:
+        orders.close()
 
 
 def run(options: Options) -> Iterator[tuple[str, list[Result]]]:
     """Runs groups of orders side by side; yields the results of each as it ends."""
-    waiting = options.chosen()
-    spawn = mp.get_context("spawn")
-    todo, done = spawn.Queue(), spawn.Queue()
-    workers = [spawn.Process(target=_work, args=(options, todo, done)) for _ in range(min(options.jobs, len(waiting)))]
-    for group in [*waiting, *(None for _ in workers)]:
-        todo.put(group)
-    for worker in workers:
-        worker.start()
-    while waiting:
-        try:
-            group, results = done.get(timeout=1)
-        except queue.Empty:
-            if any(worker.exitcode for worker in workers):
-                msg = f"a process of the check failed; not finished: {', '.join(waiting)}"
-                raise RuntimeError(msg) from None
-            continue
-        waiting.remove(group)
-        yield group, results
-    for worker in workers:
-        worker.join()
+    return side_by_side(partial(started, options), options.chosen(), options.jobs)
 
 
 def table(results: Sequence[Result]) -> str:

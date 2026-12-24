@@ -6,7 +6,7 @@ status: done
 updated: 2026-12-24
 versions: [0.1.0, 0.2.0, unreleased]
 related: [1, 3, 11]
-issues: [26, 39, 47, 48, 51, 274]
+issues: [26, 39, 47, 48, 51, 274, 312]
 ---
 
 # 2. Commits
@@ -153,7 +153,8 @@ removes it too, and the commit fails: a change is never rebased onto another tab
   format version.
 
 Cost per commit: one HEAD, one LIST, and one round trip. The shared writer's store interface has no `ETag`s, so it reads
-version N's metadata file twice instead of the HEAD.
+version N's metadata file twice instead of the HEAD. On S3, an append takes 77 ms at p50 instead of 57 ms, nearly all of
+it the LIST ([#312](https://github.com/polythings/timelake/issues/312), with the measurements).
 
 **Leftovers of dropped tables.** A writer of a dropped table that stops between writing a version and checking it (a
 crash, a cancelled call) leaves a metadata file above the versions of a table created again under the name. Loads skip
