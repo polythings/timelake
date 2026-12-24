@@ -27,7 +27,7 @@ use crate::footer;
 use crate::lake::Lake;
 
 /// The metric of a scan's plan that counts the files it opened, each once: the partitions that share a file each open
-/// it, as does a second pass over the files.
+/// it, as does a second pass over the files. Files that a filter found while the scan runs rules out aren't opened.
 pub(super) const FILES_OPENED: &str = "data_files_opened";
 
 /// Opens a scan's files. It keeps their footers for as long as the scan's plan exists, so a scan reads each once
@@ -36,12 +36,12 @@ pub(super) const FILES_OPENED: &str = "data_files_opened";
 pub(super) struct ScanFiles {
     files: DefaultParquetFileReaderFactory,
     footers: Mutex<HashMap<Path, Arc<ParquetMetaData>>>,
-    opened: Mutex<HashSet<Path>>,
+    opened: Arc<Mutex<HashSet<Path>>>,
 }
 
 impl ScanFiles {
     pub(super) fn new(store: Arc<dyn ObjectStore>) -> Self {
-        Self { files: DefaultParquetFileReaderFactory::new(store), footers: Mutex::default(), opened: Mutex::default() }
+        Self { files: DefaultParquetFileReaderFactory::new(store), footers: Mutex::default(), opened: Arc::default() }
     }
 
     /// Gets the footers of `files`, data files of `lake`, all at once: before planning, which prunes with them, and
@@ -82,14 +82,12 @@ impl ParquetFileReaderFactory for ScanFiles {
         prefetch: Option<usize>,
         metrics: &ExecutionPlanMetricsSet,
     ) -> DfResult<Box<dyn AsyncFileReader + Send>> {
-        let path = &file.object_meta.location;
-        if self.opened.lock().unwrap_or_else(PoisonError::into_inner).insert(path.clone()) {
-            MetricBuilder::new(metrics).counter(FILES_OPENED, partition).add(1);
-        }
-        let footer = self.footer(path);
+        let path = file.object_meta.location.clone();
+        let footer = self.footer(&path);
         let file = self.files.create_reader(partition, file, prefetch, metrics)?;
+        let (opened, metrics) = (Arc::clone(&self.opened), metrics.clone());
         Ok(match footer {
-            Some(footer) => Box::new(OpenFile { file, footer }),
+            Some(footer) => Box::new(OpenFile { file, footer, path, partition, opened, metrics }),
             None => file,
         })
     }
@@ -99,6 +97,11 @@ impl ParquetFileReaderFactory for ScanFiles {
 struct OpenFile {
     file: Box<dyn AsyncFileReader + Send>,
     footer: Arc<ParquetMetaData>,
+    path: Path,
+    partition: usize,
+    /// The files the scan opened so far.
+    opened: Arc<Mutex<HashSet<Path>>>,
+    metrics: ExecutionPlanMetricsSet,
 }
 
 impl AsyncFileReader for OpenFile {
@@ -110,10 +113,14 @@ impl AsyncFileReader for OpenFile {
         self.file.get_byte_ranges(ranges)
     }
 
+    /// The first thing `DataFusion` asks for, once it knows that it needs the file.
     fn get_metadata<'a>(
         &'a mut self,
         _: Option<&'a ArrowReaderOptions>,
     ) -> BoxFuture<'a, ParquetResult<Arc<ParquetMetaData>>> {
+        if self.opened.lock().unwrap_or_else(PoisonError::into_inner).insert(self.path.clone()) {
+            MetricBuilder::new(&self.metrics).counter(FILES_OPENED, self.partition).add(1);
+        }
         futures::future::ready(Ok(self.footer.clone())).boxed()
     }
 }

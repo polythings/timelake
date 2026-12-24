@@ -26,4 +26,4 @@ Tigris prices, as of October 2026 ([pricing](https://www.tigrisdata.com/pricing/
 | Egress | free |
 | Free each month | 5 GB storage, 10,000 Class A and 100,000 Class B requests |
 
-Each commit sends about 7 Class A and 2 Class B requests: at one commit per second about $3.10 a day, at one per minute about 5 cents. The free tier covers about 1,400 commits a month. On Tigris each freshness check is a LIST, a Class A request: a dashboard refreshing one table every 5 seconds sends about 17,000 a day, about 9 cents. Reading data out costs only the GETs, from any cloud or the internet.
+Each commit sends about 8 Class A (7 writes and a LIST) and 3 Class B requests: at one commit per second about $3.60 a day, at one per minute about 6 cents. The free tier covers about 1,250 commits a month. On Tigris each freshness check is a LIST, a Class A request, with a HEAD: a dashboard refreshing one table every 5 seconds sends about 17,000 of each a day, about 10 cents. Reading data out costs only the GETs, from any cloud or the internet.

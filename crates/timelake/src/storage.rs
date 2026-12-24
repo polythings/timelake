@@ -21,13 +21,16 @@ use iceberg::io::{
 use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey, S3ConditionalPut};
 use object_store::azure::{AzureConfigKey, MicrosoftAzureBuilder};
 use object_store::buffered::BufWriter;
+use object_store::client::{HttpConnector, ReqwestConnector};
 use object_store::gcp::{GoogleCloudStorageBuilder, GoogleConfigKey};
 use object_store::http::HttpBuilder;
 use object_store::list::{PaginatedListOptions, PaginatedListStore};
 use object_store::local::LocalFileSystem;
 use object_store::memory::InMemory;
 use object_store::path::Path;
-use object_store::{GetOptions, GetRange, ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload, UpdateVersion};
+use object_store::{
+    GetOptions, GetRange, ObjectMeta, ObjectStore, ObjectStoreExt, PutMode, PutOptions, PutPayload, UpdateVersion,
+};
 use parquet::arrow::arrow_reader::ArrowReaderOptions;
 use parquet::arrow::async_reader::AsyncFileReader;
 use parquet::file::metadata::{ParquetMetaData, ParquetMetaDataReader};
@@ -84,6 +87,35 @@ impl std::fmt::Debug for Lister {
     }
 }
 
+/// An object's `ETag`, if the store gives one: the same as long as the object isn't written again.
+/// One store writes it in more than one way (Azure quotes it in a header and not in a listing, a
+/// proxy may mark it weak), so it is kept without quotes and mark. A different `ETag` is a reason
+/// to look at the object, not proof that it is another one.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ETag(Option<String>);
+
+impl ETag {
+    fn new(raw: Option<String>) -> Self {
+        Self(raw.map(|tag| tag.trim_start_matches("W/").trim_matches('"').to_string()))
+    }
+
+    /// Whether both are known and the same.
+    pub(crate) fn matches(&self, other: &Self) -> bool {
+        self.0.is_some() && self == other
+    }
+
+    pub(crate) fn is_known(&self) -> bool {
+        self.0.is_some()
+    }
+}
+
+/// An object in a listing.
+#[derive(Clone, Debug)]
+pub(crate) struct Listed {
+    pub uri: String,
+    pub e_tag: ETag,
+}
+
 /// Storage option mapping a warehouse URL onto a local directory (see [`Storage::open`]).
 pub const LOCAL_ROOT_OPTION: &str = "timelake_local_root";
 
@@ -119,7 +151,8 @@ pub const CACHE_REQUEST_BYTES_OPTION: &str = "timelake_cache_request_bytes";
 
 /// Storage option: the most memory, in bytes, that a lake keeps of its tables' metadata files (manifest lists,
 /// manifests, last-value indexes, and Parquet footers), about as they take it; the least recently used are dropped
-/// first (default 256 MiB; 0: none are kept).
+/// first (default 256 MiB; 0: none are kept). It doesn't cover the newest version of each table a lake loaded (its
+/// metadata, and its list of data files with their column statistics), which is kept whatever the budget.
 pub const METADATA_CACHE_BYTES_OPTION: &str = "timelake_metadata_cache_bytes";
 
 /// Storage option: `on` (the default) makes the first table created through a [`Storage`] or its clones test whether
@@ -242,11 +275,12 @@ struct Backend {
 }
 
 impl Backend {
-    /// The store for `url` (`base` is its `scheme://authority`), configured by `options`.
-    fn open(url: &Url, base: &str, options: &HashMap<String, String>) -> Result<Self> {
-        let bucket = bucket_of(url);
+    /// The store for `url` (`base` is its `scheme://authority`), configured by `options`, sending its requests with
+    /// `http`.
+    fn open(url: &Url, base: &str, options: &HashMap<String, String>, http: impl HttpConnector) -> Result<Self> {
+        let bucket = url.host_str().unwrap_or_default();
         let requests = Arc::new(RequestCounters::default());
-        let counting = CountingConnector::new(bucket, requests.clone());
+        let counting = CountingConnector::new(http, requests.clone());
         let plain =
             |store: Arc<dyn ObjectStore>| Self { store, lister: None, endpoint: None, requests: requests.clone() };
         match url.scheme() {
@@ -260,7 +294,7 @@ impl Backend {
                 Ok(plain(Arc::new(http.with_http_connector(counting).build()?)))
             }
             "memory" => Ok(plain(Arc::new(InMemory::new()))),
-            "s3" | "s3a" => Self::s3(bucket, options, requests),
+            "s3" | "s3a" => Self::s3(bucket, options, counting, requests),
             "gs" => {
                 let b = GoogleCloudStorageBuilder::from_env().with_bucket_name(bucket);
                 let b = configured(b, options, "GCS", |b, k: GoogleConfigKey, v| b.with_config(k, v))?;
@@ -277,7 +311,12 @@ impl Backend {
         }
     }
 
-    fn s3(bucket: &str, options: &HashMap<String, String>, requests: Arc<RequestCounters>) -> Result<Self> {
+    fn s3(
+        bucket: &str,
+        options: &HashMap<String, String>,
+        http: impl HttpConnector,
+        requests: Arc<RequestCounters>,
+    ) -> Result<Self> {
         let b = AmazonS3Builder::from_env()
             .with_bucket_name(bucket)
             // Atomic commits rely on put-if-absent (`If-None-Match: *`), supported by AWS S3 since
@@ -291,7 +330,7 @@ impl Backend {
             .or_else(|| b.get_config_value(&AmazonS3ConfigKey::Endpoint))
             .filter(|e| !e.is_empty());
         let tigris = endpoint.as_ref().is_some_and(|e| ["tigris", "storage.dev"].iter().any(|t| e.contains(t)));
-        let s3 = Arc::new(b.with_http_connector(CountingConnector::new(bucket, requests.clone())).build()?);
+        let s3 = Arc::new(b.with_http_connector(http).build()?);
         Ok(Self { store: s3.clone(), lister: Some((s3, tigris)), endpoint, requests })
     }
 }
@@ -307,15 +346,6 @@ fn base_of(url: &Url) -> String {
             format!("{scheme}://{container}@{host}")
         }
         (scheme, _) => format!("{scheme}://{host}"),
-    }
-}
-
-/// The bucket or container of `url`, or its host over HTTP.
-fn bucket_of(url: &Url) -> &str {
-    match (url.scheme(), url.username()) {
-        // `abfss://container@account.dfs.core.windows.net/…`
-        ("az" | "abfs" | "abfss", container) if !container.is_empty() => container,
-        _ => url.host_str().unwrap_or_default(),
     }
 }
 
@@ -374,7 +404,8 @@ impl Storage {
             storage.trust_conditional_writes();
             return Ok(storage);
         }
-        let Backend { store, lister, endpoint, requests } = Backend::open(url, &base, &options)?;
+        let Backend { store, lister, endpoint, requests } =
+            Backend::open(url, &base, &options, ReqwestConnector::default())?;
         let listable = !matches!(scheme, "http" | "https");
         let endpoint = endpoint.or_else(|| options.get("endpoint").cloned());
         let (store, cached) = with_cache(store, &base, endpoint.as_deref(), cache);
@@ -532,6 +563,27 @@ impl Storage {
         }
     }
 
+    /// Like [`Self::read_opt`], with the object's `ETag`.
+    pub(crate) async fn read_tagged(&self, uri: &str) -> Result<Option<(Bytes, ETag)>> {
+        match self.store.get(&self.path(uri)?).await {
+            Ok(r) => {
+                let tag = ETag::new(r.meta.e_tag.clone());
+                Ok(Some((r.bytes().await?, tag)))
+            }
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// An object's `ETag`, from a HEAD request; `None` if the object doesn't exist.
+    pub(crate) async fn e_tag(&self, uri: &str) -> Result<Option<ETag>> {
+        match self.store.head(&self.path(uri)?).await {
+            Ok(meta) => Ok(Some(ETag::new(meta.e_tag))),
+            Err(object_store::Error::NotFound { .. }) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// Whether an object exists.
     pub async fn exists(&self, uri: &str) -> Result<bool> {
         match self.store.head(&self.path(uri)?).await {
@@ -554,16 +606,16 @@ impl Storage {
         Ok(listed.result.objects.iter().any(|o| o.location == path))
     }
 
-    /// URIs of the objects whose URI starts with `prefix` (which need not end at a `/`), in one
-    /// request where the store lists by raw prefix. `None` if the store can't list, or the result
-    /// doesn't fit one page.
-    pub(crate) async fn list_prefix(&self, prefix: &str) -> Result<Option<Vec<String>>> {
+    /// The objects whose URI starts with `prefix` (which need not end at a `/`), in one request
+    /// where the store lists by raw prefix. `None` if the store can't list, or the result doesn't
+    /// fit one page.
+    pub(crate) async fn list_prefix(&self, prefix: &str) -> Result<Option<Vec<Listed>>> {
         self.list_prefix_pages(prefix, Some(1)).await
     }
 
-    /// URIs of every object whose URI starts with `prefix`, however many pages that takes. An
-    /// error if the store can't list.
-    pub(crate) async fn list_prefix_all(&self, prefix: &str) -> Result<Vec<String>> {
+    /// Every object whose URI starts with `prefix`, however many pages that takes. An error if the
+    /// store can't list.
+    pub(crate) async fn list_prefix_all(&self, prefix: &str) -> Result<Vec<Listed>> {
         self.list_prefix_pages(prefix, None)
             .await?
             .ok_or_else(|| Error::config(format!("{prefix}: this store can't list objects")))
@@ -571,12 +623,13 @@ impl Storage {
 
     /// Objects whose URI starts with `prefix`, in at most `max_pages` requests where the store
     /// lists by raw prefix (`None` if more are needed, or the store can't list).
-    async fn list_prefix_pages(&self, prefix: &str, max_pages: Option<usize>) -> Result<Option<Vec<String>>> {
+    async fn list_prefix_pages(&self, prefix: &str, max_pages: Option<usize>) -> Result<Option<Vec<Listed>>> {
         let rest = prefix
             .strip_prefix(&self.base)
             .ok_or_else(|| Error::config(format!("{prefix} is not under {}", self.base)))?;
         let key_prefix = rest.trim_start_matches('/');
-        let uri = |location: &Path| format!("{}/{location}", self.base);
+        let listed =
+            |o: &ObjectMeta| Listed { uri: format!("{}/{}", self.base, o.location), e_tag: ETag::new(o.e_tag.clone()) };
         if let Some(Lister(lister)) = &self.lister {
             let (mut out, mut page_token, mut pages) = (vec![], None, 0);
             loop {
@@ -584,10 +637,10 @@ impl Storage {
                     return Ok(None);
                 }
                 let opts = PaginatedListOptions { page_token, ..Default::default() };
-                let listed = lister.list_paginated(Some(key_prefix), opts).await?;
-                out.extend(listed.result.objects.iter().map(|o| uri(&o.location)));
+                let page = lister.list_paginated(Some(key_prefix), opts).await?;
+                out.extend(page.result.objects.iter().map(listed));
                 pages += 1;
-                match listed.page_token {
+                match page.page_token {
                     Some(token) => page_token = Some(token),
                     None => return Ok(Some(out)),
                 }
@@ -598,10 +651,8 @@ impl Storage {
         }
         // Local stores list by directory: list the prefix's directory and filter.
         let dir = key_prefix.rsplit_once('/').map_or("", |(dir, _)| dir);
-        let listed: Vec<_> = self.store.list(Some(&Path::parse(dir)?)).try_collect().await?;
-        Ok(Some(
-            listed.iter().filter(|o| o.location.as_ref().starts_with(key_prefix)).map(|o| uri(&o.location)).collect(),
-        ))
+        let objects: Vec<_> = self.store.list(Some(&Path::parse(dir)?)).try_collect().await?;
+        Ok(Some(objects.iter().filter(|o| o.location.as_ref().starts_with(key_prefix)).map(listed).collect()))
     }
 
     /// Opens connections ahead of the requests that will follow, by sending small HEAD requests
@@ -663,10 +714,15 @@ impl Storage {
     /// Writes only if the object doesn't exist yet. Returns `false` if it already existed.
     /// This is the commit primitive of the object-store catalog.
     pub async fn write_if_absent(&self, uri: &str, bytes: Bytes) -> Result<bool> {
+        Ok(self.create(uri, bytes).await?.is_some())
+    }
+
+    /// Like [`Self::write_if_absent`], with the new object's `ETag`; `None` if one already existed.
+    pub(crate) async fn create(&self, uri: &str, bytes: Bytes) -> Result<Option<ETag>> {
         let opts = PutOptions { mode: PutMode::Create, ..Default::default() };
         match self.store.put_opts(&self.path(uri)?, PutPayload::from_bytes(bytes), opts).await {
-            Ok(_) => Ok(true),
-            Err(object_store::Error::AlreadyExists { .. } | object_store::Error::Precondition { .. }) => Ok(false),
+            Ok(put) => Ok(Some(ETag::new(put.e_tag))),
+            Err(object_store::Error::AlreadyExists { .. } | object_store::Error::Precondition { .. }) => Ok(None),
             Err(e) => Err(e.into()),
         }
     }
@@ -818,7 +874,15 @@ pub struct ListedObject {
 /// round per stage (spec 2, P4). A large file's earlier parts are uploaded while it is written;
 /// only its last part waits here. Cheap to clone; clones share the queue.
 #[derive(Clone, Default)]
-pub(crate) struct Uploads(Arc<Mutex<Vec<Pending>>>);
+pub(crate) struct Uploads(Arc<Mutex<Queue>>);
+
+#[derive(Default)]
+struct Queue {
+    pending: Vec<Pending>,
+    /// Whether a file taken from the queue may be missing: from the start of a [`Uploads::send`]
+    /// until all of it succeeded. Once one failed, or was stopped halfway, that stays so.
+    incomplete: bool,
+}
 
 enum Pending {
     Put {
@@ -841,17 +905,26 @@ impl Uploads {
     }
 
     fn push(&self, pending: Pending) {
-        self.queue().push(pending);
+        self.queue().pending.push(pending);
     }
 
-    fn queue(&self) -> std::sync::MutexGuard<'_, Vec<Pending>> {
+    fn queue(&self) -> std::sync::MutexGuard<'_, Queue> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Sends everything queued so far, concurrently. Every upload runs to its end even when one
-    /// fails: one dropped halfway would leave its multipart upload open.
+    /// fails: one dropped halfway would leave its multipart upload open. After a failure, sending
+    /// again is an error too: the files that failed aren't queued any more, and nothing may refer
+    /// to them.
     pub(crate) async fn send(&self) -> Result<()> {
-        let pending = std::mem::take(&mut *self.queue());
+        let pending = {
+            let mut queue = self.queue();
+            if queue.incomplete {
+                return Err(Error::Io(std::io::Error::other("files of this commit failed to upload before")));
+            }
+            queue.incomplete = !queue.pending.is_empty();
+            std::mem::take(&mut queue.pending)
+        };
         let results: Vec<Result<()>> = futures::stream::iter(pending)
             .map(|p| async move {
                 match p {
@@ -865,12 +938,19 @@ impl Uploads {
             .buffer_unordered(UPLOAD_CONCURRENCY)
             .collect()
             .await;
-        results.into_iter().collect()
+        results.into_iter().collect::<Result<()>>()?;
+        self.queue().incomplete = false;
+        Ok(())
+    }
+
+    /// Whether files sent from this queue may be missing.
+    pub(crate) fn incomplete(&self) -> bool {
+        self.queue().incomplete
     }
 
     /// Drops everything queued, aborting multipart uploads already started, concurrently.
     pub(crate) async fn abort(&self) {
-        let pending = std::mem::take(&mut *self.queue());
+        let pending = std::mem::take(&mut self.queue().pending);
         let writers = pending.into_iter().filter_map(|p| match p {
             Pending::Writer(w) => Some(w),
             Pending::Put { .. } => None,
@@ -886,7 +966,7 @@ impl Uploads {
 
 impl std::fmt::Debug for Uploads {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Uploads({} queued)", self.queue().len())
+        write!(f, "Uploads({} queued)", self.queue().pending.len())
     }
 }
 
@@ -1200,6 +1280,7 @@ pub fn warehouse_url(location: &str) -> Result<Url> {
 mod tests {
     use super::*;
     use crate::Lake;
+    use crate::requests::tests::server_with_credentials;
     use crate::testing::{FaultyStore, Op, T0, answer, batch, opts, schema};
     use std::time::Duration;
 
@@ -1398,19 +1479,37 @@ mod tests {
         assert_eq!(trusted("s3://b", &[(CONDITIONAL_WRITE_CHECK_OPTION, "maybe")]), Err(error.to_string()));
     }
 
+    /// Requests are counted when the options name another bucket than the URL.
+    #[tokio::test]
+    async fn requests_are_counted_for_a_bucket_from_the_options() {
+        let s3 = [("aws_bucket", "real"), ("aws_access_key_id", "k"), ("aws_secret_access_key", "s")];
+        let gcs = [("google_bucket", "real"), ("google_skip_signature", "true")];
+        let azure = [
+            ("azure_container_name", "real"),
+            ("azure_storage_account_name", "account"),
+            ("azure_skip_signature", "true"),
+        ];
+        let stores: [(&str, &[(&str, &str)]); 3] = [("s3://alias", &s3), ("gs://alias", &gcs), ("az://alias", &azure)];
+        for (url, options) in stores {
+            let options = options.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            let backend = Backend::open(&Url::parse(url).unwrap(), url, &options, server_with_credentials()).unwrap();
+            backend.store.get(&Path::from("a.parquet")).await.unwrap();
+            assert_eq!(backend.requests.stats().get, 1, "{url}");
+        }
+    }
+
     /// An Azure URL can name the container before the account. Both are part of every object's URL.
     #[tokio::test]
     async fn a_container_can_come_before_the_account() {
         let wh = "abfss://lake@account.dfs.core.windows.net/wh";
-        for (url, bucket, base) in [
-            (wh, "lake", "abfss://lake@account.dfs.core.windows.net"),
-            ("az://lake/wh", "lake", "az://lake"),
-            ("s3://lake/wh", "lake", "s3://lake"),
-            ("https://example.com:8080/wh", "example.com", "https://example.com:8080"),
-            ("memory:///wh", "", "memory://"),
+        for (url, base) in [
+            (wh, "abfss://lake@account.dfs.core.windows.net"),
+            ("az://lake/wh", "az://lake"),
+            ("s3://lake/wh", "s3://lake"),
+            ("https://example.com:8080/wh", "https://example.com:8080"),
+            ("memory:///wh", "memory://"),
         ] {
-            let url = Url::parse(url).unwrap();
-            assert_eq!((bucket_of(&url), base_of(&url).as_str()), (bucket, base));
+            assert_eq!(base_of(&Url::parse(url).unwrap()), base);
         }
         let azure = Storage::open(&Url::parse(wh).unwrap(), HashMap::new()).unwrap();
         assert_eq!(azure.path(&format!("{wh}/iot/r/data/a.parquet")).unwrap().as_ref(), "wh/iot/r/data/a.parquet");
@@ -1431,6 +1530,38 @@ mod tests {
     }
 
     /// Deferred files, small and multipart, appear only when the queue is sent.
+    /// A file that failed to upload is gone from the queue, so sending again can't succeed.
+    #[tokio::test]
+    async fn uploads_remember_a_failure() {
+        use crate::testing::{Op, faulty_lake};
+
+        let (lake, store) = faulty_lake();
+        let uri = |name: &str| format!("{}/{name}", lake.location());
+        let uploads = Uploads::default();
+        uploads.put(lake.storage(), &uri("a"), Bytes::from("a")).unwrap();
+        uploads.send().await.unwrap();
+        uploads.send().await.unwrap();
+        assert!(!uploads.incomplete());
+
+        store.fail(Op::Put, "/b");
+        uploads.put(lake.storage(), &uri("b"), Bytes::from("b")).unwrap();
+        assert!(uploads.send().await.is_err());
+        store.heal();
+        uploads.put(lake.storage(), &uri("c"), Bytes::from("c")).unwrap();
+        assert!(uploads.send().await.is_err());
+        assert!(uploads.incomplete());
+
+        // So does one that was stopped halfway.
+        let uploads = Uploads::default();
+        uploads.put(lake.storage(), &uri("d"), Bytes::from("d")).unwrap();
+        let mut put = store.hold(Op::Put, "/d");
+        tokio::select! {
+            sent = uploads.send() => panic!("{sent:?}"),
+            () = put.arrived() => {}
+        }
+        assert!(uploads.send().await.is_err());
+    }
+
     #[tokio::test]
     async fn deferred_files_are_written_on_send() {
         let (storage, _) = memory();
@@ -1490,6 +1621,19 @@ mod tests {
         assert!(Storage::open(&Url::parse("memory://").unwrap(), cache).unwrap().cache.is_some());
         let cache = HashMap::from([(CACHE_OPTION.to_string(), "ssd".to_string())]);
         assert!(Storage::open(&Url::parse("memory://").unwrap(), cache).is_err());
+    }
+
+    #[test]
+    fn metadata_cache_option() {
+        let open = |bytes: &str| {
+            let options = HashMap::from([(METADATA_CACHE_BYTES_OPTION.to_string(), bytes.to_string())]);
+            Storage::open(&Url::parse("memory://").unwrap(), options).map(|s| s.metadata_cache_bytes())
+        };
+        assert_eq!((open("1048576").unwrap(), open("0").unwrap()), (1 << 20, 0));
+        let default = Storage::open(&Url::parse("memory://").unwrap(), HashMap::new()).unwrap();
+        assert_eq!(default.metadata_cache_bytes(), 256 << 20);
+        let err = open("256MB").unwrap_err().to_string();
+        assert!(err.contains(METADATA_CACHE_BYTES_OPTION), "{err}");
     }
 
     /// The disk cache's keys name the endpoint requests go to, however it was given (here as
