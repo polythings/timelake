@@ -914,7 +914,15 @@ KNOWN = (
     Known(292, "a rollup names columns", "main$", "swapped-rollup", "changed.*(days|rollup)", anything),
     Known(369, "a running process misses new names", "main$", "", "changed", never, says=OUTDATED),
     Known(371, "a cast goes by position", "main$", "fields", "changed, check", anything),
-    Known(372, "a map's keys as JSON", ".*client", "numbers", CLIENT, never, says=".*Only UTF8 keys"),
+    Known(
+        372,
+        "a map's keys as JSON",
+        ".*client",
+        "numbers",
+        f"(hidden, |hinted, )?{CLIENT}",
+        never,
+        says=".*Only UTF8 keys",
+    ),
     Known(370, "a late reading for a dropped day", "main$", "history", DROPPED, anything, orders=RETAINED),
 )
 """A fix gives its entry the last release that has the bug: until then, a full run fails if nothing shows it."""
@@ -1079,7 +1087,8 @@ class Case:
             self.rows = [r for r in self.rows if r[self.kind.time or "temp"] != LONG_AGO]
             if self.history:
                 self.rows = self.history.maintain(self.rows, self.cut)
-            self.refreshed = who
+            if who == "main" or self.phase != "lost, ":  # it has the dropped table, and refreshes that one's rollup
+                self.refreshed = who
         elif step == "recreate":
             self.refreshed = who
         elif step == "create":
