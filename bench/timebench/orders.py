@@ -97,7 +97,7 @@ PATIENCE = 20
 PAST = 8
 """Commits by others that take a new table past the version that a writer of the old one can have left (v6)."""
 TRIES = 3
-"""An append doesn't make the same requests every time: how often to try when it made fewer."""
+"""An append doesn't make the same number of requests every time: how often to try."""
 
 CONSEQUENCES = frozenset({UNREADABLE, STUCK, BLOCKED, UNTRUE})
 """What else goes wrong with a table that can't be read."""
@@ -432,14 +432,19 @@ class Orders:
             self.require(gone, "the metadata of the writer's version is still there")
         return writer, now
 
+    def requests(self, position: str) -> list[Request]:
+        """The requests of an append in a position."""
+        writer, _ = self.start(position)
+        self.gate.reset()
+        writer.call("append", "w", 0, BATCH)
+        self.gate.settle()
+        return sorted((r for r, _ in self.gate.served), key=lambda r: r.number)
+
     def steps(self, position: str) -> Steps:
         """The requests of an append at which a writer is held, for a position."""
         if position not in self.known_steps:
-            writer, _ = self.start(position)
-            self.gate.reset()
-            writer.call("append", "w", 0, "b")
-            self.gate.settle()
-            sent = sorted((r for r, _ in self.gate.served), key=lambda r: r.number)
+            # Not every append makes the same number: the shortest, so that others come to each of its requests, too.
+            sent = min((self.requests(position) for _ in range(TRIES)), key=len)
             commit = next((r.number for r in sent if r.method == "PUT" and r.version), 0)
             self.require(commit, "an append that writes no version")
             pruned = any(r.deletes(".metadata.json") for r in sent if r.number > commit)
