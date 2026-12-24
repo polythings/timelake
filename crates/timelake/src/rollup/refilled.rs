@@ -15,7 +15,7 @@ use futures::StreamExt;
 use iceberg::spec::{Operation, SnapshotRef};
 use timelake_format::settings::PREFIX;
 
-use super::{Definition, RollupFunction, oldest_files, partition_times, partitions};
+use super::{Definition, RollupFunction, kept_since, oldest_files, partition_times, partitions};
 use crate::commit::history;
 use crate::error::Result;
 use crate::ranges::{Ranges, ceil, floor};
@@ -24,7 +24,7 @@ use crate::write::file_partition;
 
 /// The first partitions of a table, as far as each has only files from after one of a later time. Retention drops the
 /// oldest partitions, so it can have dropped these, and rows for them can have arrived since.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(super) struct Refilled {
     /// Their times, oldest first.
     partitions: Ranges,
@@ -35,14 +35,9 @@ pub(super) struct Refilled {
 impl Refilled {
     /// Those of `raw`, whose live files are `files`.
     pub(super) fn of(raw: &Table, files: &[LiveEntry]) -> Self {
-        let Some(partitions) = oldest_files(files) else { return Self::default() };
-        let young = partitions.iter().take_while(|p| p.first > p.later).count();
-        let times: Option<Ranges> = partitions.iter().take(young + 1).map(|p| partition_times(raw, p.value)).collect();
-        // The last one of a table is never among them.
-        match times.map(|mut times| (times.pop(), times)) {
-            Some((Some(next), partitions)) => Self { partitions, until: next.start },
-            _ => Self::default(),
-        }
+        let until = kept_since(raw, files);
+        let times = oldest_files(files).unwrap_or_default().into_iter().map_while(|p| partition_times(raw, p.value));
+        Self { partitions: times.take_while(|times| times.start < until).collect(), until }
     }
 
     /// Where the last of them ends, if there are any.

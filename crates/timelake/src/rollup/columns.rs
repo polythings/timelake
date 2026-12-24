@@ -6,7 +6,7 @@
 //!
 //! - Their refresh takes the values of the wrong column into the rollup, or none. It loses the ids, which are in the
 //!   summary of the rollup's snapshots for that reason. A rollup without them counts only if no column ever had another
-//!   name.
+//!   name. Other programs lose them too.
 //! - Their compaction gives each of two columns that have swapped names the values of the other one in the raw table.
 //!   (It refuses a file with a name that the table doesn't have.) The raw table's snapshots say since when all commits
 //!   went by field ids. If that isn't since the last refresh, the rollup counts only if no column ever shared a name.
@@ -14,14 +14,16 @@
 use timelake_format::keys::{ColumnHistory, OtherColumn};
 use timelake_format::rollup::{Aggregate, DefinitionIds, RollupFieldIds};
 
-use super::{Definition, Reflects};
+use super::{Definition, Reflects, in_history};
 use crate::error::{Error, Result};
 use crate::summary;
 use crate::table::{Table, column_history};
 
+/// How an error ends when nothing else helps.
+pub(super) const CREATE_AGAIN: &str = ". Drop the rollup and create it again";
+
 /// The field ids of the columns that `rollup`, defined by `def`, was computed from and stored in. An error that says
-/// which column isn't what it was, or may not have been, if there is one: nothing but creating the rollup again helps
-/// then.
+/// which column isn't what it was, or may not have been, if there is one, and what helps then.
 pub(crate) fn field_ids(def: &Definition, raw: &Table, rollup: &Table) -> Result<RollupFieldIds> {
     let stored: Option<RollupFieldIds> = rollup.summary_value(summary::ROLLUP_FIELD_IDS).map(str::parse).transpose()?;
     let reflects = Reflects::of(rollup);
@@ -35,20 +37,29 @@ pub(crate) fn field_ids(def: &Definition, raw: &Table, rollup: &Table) -> Result
     let of_raw = Names { keys: &def.keys, time, aggregates: |a| a.column.as_deref() };
     let of_rollup = Names { keys: &def.keys, time: &def.bucket, aggregates: |a| Some(&a.name) };
     let ids = of_raw.ids(def, raw, &known.map(|ids| &ids.source)).and_then(|source| {
-        let ids = RollupFieldIds { source, rollup: of_rollup.ids(def, rollup, &known.map(|ids| &ids.rollup))? };
-        let older = "and Timelake 0.7.0 or older, or another program, wrote to";
-        if matches!(known, Known::Names) {
-            let why = format!("had another name before, or another column had its name, {older} the rollup last");
-            sound(raw, &ids.source, ColumnHistory::had_other_name, &why)?;
-            sound(rollup, &ids.rollup, ColumnHistory::had_other_name, &why)?;
-        } else if reflects.and_then(Reflects::sequence).is_some_and(|last| raw.by_field_id_after() > last) {
-            let name = raw.name();
-            let why = format!("shared a name with another one before, {older} {name} after the rollup's last refresh");
-            sound(raw, &ids.source, ColumnHistory::shared_a_name, &why)?;
-        }
-        Ok(ids)
+        Ok(RollupFieldIds { source, rollup: of_rollup.ids(def, rollup, &known.map(|ids| &ids.rollup))? })
     });
-    ids.map_err(|what| Error::invalid(format!("rollup {}: {what}. Drop the rollup and create it again", rollup.name())))
+    let error = |what: String| Error::invalid(format!("rollup {}: {what}{CREATE_AGAIN}", rollup.name()));
+    let ids = ids.map_err(|what| match known {
+        // The values are still those of the columns with these ids.
+        Known::Stored(_) => error(format!("{what}. Changing the names back can be enough, and loses nothing")),
+        Known::Nothing | Known::Names => error(what),
+    })?;
+    let older = "and Timelake 0.7.0 or older, or another program, wrote to";
+    if matches!(known, Known::Names) {
+        let why = format!("had another name before, or another column had its name, {older} the rollup last");
+        sound(raw, &ids.source, ColumnHistory::had_other_name, &why)
+            .and_then(|()| sound(rollup, &ids.rollup, ColumnHistory::had_other_name, &why))
+            .map_err(error)?;
+    } else if in_history(raw, rollup)
+        // Otherwise it is started over: computed again from the rows as they are now. What it keeps is from before.
+        && reflects.and_then(Reflects::sequence).is_some_and(|last| raw.by_field_id_after() > last)
+    {
+        let name = raw.name();
+        let why = format!("shared a name with another one before, {older} {name} after the rollup's last refresh");
+        sound(raw, &ids.source, ColumnHistory::shared_a_name, &why).map_err(error)?;
+    }
+    Ok(ids)
 }
 
 /// An error that says `why` if one of the columns `ids` of `table`, or of its key, is `suspect`: a program that goes by

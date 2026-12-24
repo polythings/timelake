@@ -12,7 +12,7 @@ use std::sync::Arc;
 use arrow::array::{ArrayRef, Float64Array, Int32Array, RecordBatch, TimestampMicrosecondArray};
 use common::{Change, DAY, T0, change_fields, files_under, opts, rows, scalar_i64, temp_lake};
 use serde_json::{Value, json};
-use timelake::{AppendOptions, Lake, MaintainOptions, Session, Table};
+use timelake::{AppendOptions, Lake, MaintainOptions, RollupRefresh, Session, Table};
 
 const MINUTE: i64 = DAY / 24 / 60;
 
@@ -149,6 +149,14 @@ fn by_an_older_release(dir: &Path, table: &str) {
     });
 }
 
+/// Compacts the raw table without a refresh of its rollup.
+async fn compact(dir: &Path) {
+    let options = MaintainOptions { rollups: RollupRefresh::Never, ..MaintainOptions::default() };
+    let done = open(dir).table("iot.r").await.unwrap().maintain(options).await.unwrap().1;
+    assert_eq!(done.files_rewritten, 2);
+    timelake::flush().await;
+}
+
 /// The columns of `batch` that `table` has, under the names it has for them. One with a new name gets the values of the
 /// first of its type.
 fn common_columns(table: &Table, batch: &RecordBatch) -> RecordBatch {
@@ -205,6 +213,7 @@ async fn a_rollup_whose_columns_changed_is_not_used() {
             append(path, common_columns(&raw, &readings(T0 + DAY, 60))).await;
             let error = refresh(path).await.unwrap_err();
             assert!(error.contains(why) && error.contains("create it again"), "{case}: {error}");
+            assert_eq!(error.contains("Changing the names back can be enough"), stored, "{case}: {error}");
             let raw = open(path).table("iot.r").await.unwrap();
             let error = raw.maintain(MaintainOptions::default()).await.unwrap_err().to_string();
             assert!(error.contains(why), "{case}: {error}");
@@ -282,8 +291,8 @@ async fn an_older_rollup_gets_its_field_ids() {
 }
 
 /// The names of a rollup's columns, or of the raw table's key, changed and were changed back. If 0.7.0 or older wrote
-/// to the rollup last, or to the raw table since the last refresh while two columns shared a name, the rollup's values
-/// can be those of other columns: it isn't used until it is created again. Otherwise it is.
+/// to the rollup last, or rewrote files of the raw table since the last refresh while two columns shared a name, the
+/// rollup's values can be those of other columns: it isn't used until it is created again. Otherwise it is.
 #[tokio::test(flavor = "multi_thread")]
 async fn names_that_were_changed_back_count_if_an_older_release_wrote() {
     let changes: [(&str, Change, Change); 4] = [
@@ -293,17 +302,22 @@ async fn names_that_were_changed_back_count_if_an_older_release_wrote() {
         ("time", |f| rename(f, "time", "at"), |f| rename(f, "at", "time")),
     ];
     for (i, (column, changed, back)) in changes.into_iter().enumerate() {
-        for (written, why) in [
-            (None, None),
-            (Some("iot.r"), (i == 0).then_some("shared a name with another one before")),
-            (Some("iot.r_1h"), Some("had another name before")),
+        for (written, compacted, why) in [
+            (None, false, None),
+            (Some("iot.r"), false, None),
+            (Some("iot.r"), true, (i == 0).then_some("shared a name with another one before")),
+            (Some("iot.r_1h"), false, Some("had another name before")),
         ] {
-            let case = format!("change {i} of {column}, written: {written:?}");
+            let case = format!("change {i} of {column}, written: {written:?}, compacted: {compacted}");
             let dir = lake_with_rollup().await;
             let path = dir.path();
             change(&dir, "iot.r", changed).await;
             let raw = open(path).table("iot.r").await.unwrap();
             append(path, common_columns(&raw, &readings(T0 + DAY, 60))).await;
+            if compacted {
+                append(path, common_columns(&raw, &readings(T0 + DAY + 60 * MINUTE, 60))).await;
+                compact(path).await;
+            }
             if let Some(table) = written {
                 by_an_older_release(path, table);
             }
@@ -416,4 +430,43 @@ async fn retention_waits_for_the_rollup_that_is_created_again() {
     timelake::flush().await;
     assert_eq!(scalar_i64(&Session::new(open(path)), count).await, 60);
     assert_eq!(scalar_i64(&Session::new(open(path)), "SELECT CAST(sum(n) AS BIGINT) FROM iot.r_1h").await, 360);
+}
+
+/// The raw table goes back to before rows that the rollup has, and two of its columns have swapped names. The rollup
+/// keeps its buckets then. Once the names are changed back, it is computed again, also if 0.7.0 or older has rewritten
+/// files of the raw table since: what it had is no longer looked at.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollback_and_other_names_come_together() {
+    for older in [false, true] {
+        let dir = lake_with_rollup().await;
+        let path = dir.path();
+        let raw = open(path).table("iot.r").await.unwrap();
+        let before = raw.metadata().current_snapshot_id().unwrap();
+        append(path, readings(T0 + DAY, 60)).await;
+        refresh(path).await.unwrap();
+        let count = "SELECT CAST(sum(n) AS BIGINT) FROM iot.r_1h";
+        assert_eq!(scalar_i64(&Session::new(open(path)), count).await, 360);
+        open(path).table("iot.r").await.unwrap().rollback(before).await.unwrap();
+        timelake::flush().await;
+        change(&dir, "iot.r", |f| swap(f, "value", "extra")).await;
+        let raw = open(path).table("iot.r").await.unwrap();
+        for start in [T0 + 2 * DAY, T0 + 2 * DAY + 60 * MINUTE] {
+            append(path, common_columns(&raw, &readings(start, 60))).await;
+        }
+        compact(path).await;
+        if older {
+            by_an_older_release(path, "iot.r");
+        }
+        assert!(!routed(path, "max(value)").await);
+        let error = refresh(path).await.unwrap_err();
+        assert!(error.contains("column value of iot.r was renamed to extra"), "{error}");
+        assert_eq!(scalar_i64(&Session::new(open(path)), count).await, 360);
+
+        change(&dir, "iot.r", |f| swap(f, "value", "extra")).await;
+        assert_eq!(problem(path).await, None);
+        assert!(!routed(path, "max(value)").await);
+        refresh(path).await.unwrap();
+        assert!(routed(path, "max(value)").await);
+        assert_eq!(scalar_i64(&Session::new(open(path)), count).await, 420);
+    }
 }

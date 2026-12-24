@@ -80,7 +80,8 @@ pub struct RollupInfo {
     /// The bucket width (`1h`).
     pub bucket: String,
     /// Why no query uses the rollup and no refresh extends it: a column that it is made from, or one of its own, isn't
-    /// the one it was.
+    /// the one it was, another program wrote to it last and nothing tells which buckets it has to keep, or the raw table
+    /// can't be read.
     pub problem: Option<String>,
 }
 
