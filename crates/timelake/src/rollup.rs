@@ -1111,17 +1111,17 @@ mod tests {
             without_record(&store).await;
             let t = reopen(&store).table("iot.r").await.unwrap();
             t.set_properties(&[("retention", Some("3650d"))]).await.unwrap();
-            // Its compaction reads it too.
-            let rollup = reopen(&store).table(&format!("iot.{}", rollups[0].0)).await.unwrap();
-            rollup.set_properties(&[("compact-min-files", Some("100"))]).await.unwrap();
             for run in 1..=3 {
                 let t = reopen(&store).table("iot.r").await.unwrap();
                 t.append(&[days(&[0], 10 + run, &[1, 2])], no_maintenance()).await.unwrap();
                 crate::flush().await;
+                // Not the file that the refresh writes: its footer goes into the head.
+                let rollup = reopen(&store).table(&format!("iot.{}", rollups[0].0)).await.unwrap();
+                let history = rollup.files().await.unwrap();
                 let before = store.read().len();
                 assert_eq!(maintain(&store).await.unwrap().rollups_refreshed, 1);
                 let mut read = store.read().split_off(before);
-                read.retain(|p| p.contains("iot/r_") && p.contains("/data/"));
+                read.retain(|path| history.iter().any(|f| f.data_file.file_path().ends_with(path)));
                 assert_eq!(!read.is_empty(), finds && run == 1, "run {run} of {rollups:?} read {read:?}");
             }
             let t = reopen(&store).table("iot.r").await.unwrap();
