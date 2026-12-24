@@ -32,7 +32,8 @@ use timelake_format::head::content::{Contents, HeadBuilder, footer_order};
 pub use timelake_format::head::{ArrowCodec, HeadCodec, HeadDoc, JsonCodec};
 use timelake_format::head::{Header, MAX_HEADER};
 use timelake_format::iceberg::Entry;
-use timelake_format::layout::head_uri;
+use timelake_format::layout::{head_uri, metadata_uri};
+use timelake_format::maintain::Owner;
 
 /// Attempts to replace a head that other writers keep changing; they write newer ones anyway.
 const WRITE_ATTEMPTS: usize = 5;
@@ -129,15 +130,19 @@ async fn stored_footers(table: &Table, uri: &str, files: &[&Entry]) -> Result<Ha
 
 /// Writes the head `bytes` of `table` unless the stored one is for its version or a newer one. The write is
 /// conditional on the stored head being unchanged since it was read, so two writers can't move it backwards.
+/// One of a dropped table is replaced whatever its version is.
 async fn write_if_newer(table: &Table, uri: &str, bytes: Bytes) -> Result<()> {
     let storage = table.lake().storage();
     for _ in 0..WRITE_ATTEMPTS {
         let stored = storage.read_prefix_versioned(uri, MAX_HEADER).await?;
         let version = stored.as_ref().and_then(|(prefix, _)| Header::parse(prefix)).map(|h| h.version);
-        let keep = match version.cmp(&Some(table.version())) {
-            Ordering::Less => false,
-            Ordering::Equal => is_head_of(table).await?,
-            Ordering::Greater => true,
+        let keep = match version {
+            Some(version) => match version.cmp(&table.version()) {
+                Ordering::Less => false,
+                Ordering::Equal => is_head_of(table).await?,
+                Ordering::Greater => !is_left_over(table, version).await?,
+            },
+            None => false,
         };
         if keep {
             return Ok(());
@@ -155,6 +160,23 @@ async fn write_if_newer(table: &Table, uri: &str, bytes: Bytes) -> Result<()> {
 async fn is_head_of(table: &Table) -> Result<bool> {
     let head = read(table.lake(), table.name(), table.location()).await?;
     Ok(head.is_some_and(|head| head.same_table(table)))
+}
+
+/// Whether the stored head, of a version above `table`'s, was left by a table that was dropped without a marker, and is
+/// not of a commit after `table`'s.
+///
+/// Usually that version's metadata file is this table's. If it isn't there, it can have expired: expiry deletes many
+/// versions with one request, in no order that is known, so an older one can still be there. A listing tells, since
+/// no version is newer than `table`'s if the head was left. The file of `table`'s version has to be its own, too:
+/// if the table was dropped itself, it is gone, or the next one's, and so is the head.
+async fn is_left_over(table: &Table, version: u64) -> Result<bool> {
+    let owner = async |version| table.owner_of(&metadata_uri(table.location(), version)).await;
+    let own = Some(Owner::Table);
+    if owner(version).await? == own {
+        return Ok(false);
+    }
+    let newest = table.lake().newest_listed(table.location()).await?;
+    Ok(newest == Some(table.version()) && owner(table.version()).await? == own)
 }
 
 /// Loads a table from its head, without checking for newer versions. `None` if the table has no
