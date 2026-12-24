@@ -1,0 +1,326 @@
+//! Tests of refreshes that write several parts, and stop, or run while others change the raw table or the rollup
+//! (#405).
+
+use std::sync::Arc;
+
+use super::deleted_rows::{HOUR, change_rows, check_buckets, of_day, refresh_only, refreshed};
+use super::tests::{check_answers, create_rollup, days, days_ago, stored};
+use super::*;
+use crate::testing::{Cut, FaultyStore, Op, answer, batch, faulty_lake, no_maintenance, opts, reopen, schema};
+use crate::{MaintainOptions, Session, TableOptions};
+
+/// Refreshes `iot.r_hour`, and writes about `rows_at_once` rows at a time. A part has a day at least.
+async fn hourly_in_parts(lake: &Lake, raw: Option<&Table>, rows_at_once: usize) -> Result<Refresh> {
+    RefreshOf { lake, name: &hourly(), mode: RollupRefresh::Always, rows_at_once }.run(raw).await
+}
+
+/// The same by another process, with a part for each day.
+async fn refresh_in_parts(store: Arc<FaultyStore>) -> Result<Refresh> {
+    let done = hourly_in_parts(&reopen(&store), None, 1).await;
+    crate::flush().await;
+    done
+}
+
+/// Rollups that have to replace a day, whose rows another program deleted in part, and lack four others. Also the
+/// snapshot of `iot.r` in which only the first of those four was there, and no row was deleted.
+async fn behind() -> (Arc<FaultyStore>, i64) {
+    let store = refreshed(&[6, 5, 0]).await;
+    let raw = async || reopen(&store).table("iot.r").await.unwrap();
+    let (t, _) = raw().await.append(&[days(&[4], 0, &[1])], no_maintenance()).await.unwrap();
+    crate::flush().await;
+    change_rows(&store, |t, d| d == 1 && (days_ago(5)..days_ago(5) + 5 * HOUR).contains(&t), &[]).await;
+    raw().await.append(&[days(&[3, 2, 1], 0, &[3])], no_maintenance()).await.unwrap();
+    crate::flush().await;
+    (store, t.metadata().current_snapshot_id().unwrap())
+}
+
+async fn roll_back(store: &Arc<FaultyStore>, snapshot: i64) {
+    reopen(store).table("iot.r").await.unwrap().rollback(snapshot).await.unwrap();
+    crate::flush().await;
+}
+
+/// The files of `iot.r_hour` that were deleted.
+fn deleted(store: &FaultyStore) -> usize {
+    store.deleted().iter().filter(|path| path.starts_with("iot/r_hour/data")).count()
+}
+
+/// A refresh fails at any of its requests, whether that one takes effect or not, and whether the store works again
+/// afterwards. The rollup has all of it or nothing, also if the refresh can't tell whether its commit got through, and
+/// all files of the rollup are there. If the raw table goes back to an earlier version then, no query gets a row that
+/// is gone, and the next refresh leaves no bucket of one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refresh_that_stops_leaves_no_part() {
+    let (healthy, earlier) = behind().await;
+    let whole = healthy.fork();
+    whole.cut(None);
+    assert!(refresh_in_parts(Arc::clone(&whole)).await.unwrap().replaced);
+    let requests = whole.requests();
+    let states = Arc::new([stored(&healthy, "r_hour").await, stored(&whole, "r_hour").await]);
+    refresh_only(&whole).await;
+    check_buckets(&whole, "a refresh in parts").await;
+
+    let ways = [(false, true), (true, true), (false, false), (true, false)];
+    let cuts = (1..=requests).flat_map(|request| ways.map(|way| (request, way)));
+    let runs = futures::stream::iter(cuts).map(|(request, (takes_effect, stays_down))| {
+        let (store, states) = (healthy.fork(), Arc::clone(&states));
+        tokio::spawn(async move {
+            let cut = Cut { request, takes_effect, stays_down };
+            store.cut(Some(cut));
+            let done = refresh_in_parts(Arc::clone(&store)).await;
+            store.cut(None);
+            let state = stored(&store, "r_hour").await;
+            assert!(states.contains(&state), "{cut:?} left {state}");
+            check_answers(&store, &format!("after {cut:?}")).await;
+            roll_back(&store, earlier).await;
+            check_answers(&store, &format!("rolled back after {cut:?}")).await;
+            refresh_only(&store).await;
+            check_buckets(&store, &format!("refreshed after {cut:?}")).await;
+            matches!(done, Err(Error::CommitUnknown(_))) && state == states[1]
+        })
+    });
+    let unknown = runs.buffer_unordered(8).filter(|run| std::future::ready(*run.as_ref().unwrap())).count().await;
+    assert!(unknown > 0, "no commit got through without an answer");
+}
+
+/// A refresh from before a rollback commits after one from after it. It has to begin again, from the raw table as it is
+/// now, and finds nothing left to do.
+#[tokio::test]
+async fn a_refresh_from_before_a_rollback_gives_way() {
+    let (store, earlier) = behind().await;
+    let mut held = store.hold(Op::Put, "iot/r_hour/metadata/v");
+    let late = tokio::spawn(refresh_in_parts(Arc::clone(&store)));
+    held.arrived().await;
+    roll_back(&store, earlier).await;
+    refresh_only(&store).await;
+    let version = reopen(&store).table("iot.r_hour").await.unwrap().version();
+    held.release();
+    let late = late.await.unwrap().unwrap();
+    assert_eq!((late.rows, late.replaced), (0, false));
+    assert_eq!(reopen(&store).table("iot.r_hour").await.unwrap().version(), version);
+    assert!(deleted(&store) >= 4, "the parts that no version has: {:?}", store.deleted());
+    check_answers(&store, "after both").await;
+    check_buckets(&store, "after both").await;
+}
+
+/// Another process compacts the rollup during a refresh that replaces buckets. The computed buckets stay right, so only
+/// those from the files that go are written again.
+#[tokio::test]
+async fn a_compaction_during_a_refresh_costs_no_computation() {
+    let store = refreshed(&[6, 5, 0]).await;
+    // A second file with buckets of today, to compact.
+    reopen(&store).table("iot.r").await.unwrap().append(&[days(&[0], 30, &[1])], no_maintenance()).await.unwrap();
+    crate::flush().await;
+    refresh_only(&store).await;
+    let t = reopen(&store).table("iot.r").await.unwrap();
+    t.append(&[days(&[4, 3, 2, 1], 0, &[3])], no_maintenance()).await.unwrap();
+    crate::flush().await;
+    change_rows(&store, |t, d| d == 1 && of_day(t, 0) && t < days_ago(0) + 5 * HOUR, &[]).await;
+
+    let mut held = store.hold(Op::Put, "iot/r_hour/metadata/v");
+    let run = tokio::spawn(refresh_in_parts(Arc::clone(&store)));
+    held.arrived().await;
+    let rollup = reopen(&store).table("iot.r_hour").await.unwrap();
+    let o = MaintainOptions { retention: false, expire: false, ..MaintainOptions::default() };
+    let (rollup, report) = rollup.maintain(o).await.unwrap();
+    assert!(report.files_rewritten > 1, "{report:?}");
+    crate::flush().await;
+    held.release();
+    let done = run.await.unwrap().unwrap();
+    assert!(done.replaced);
+    // Four days that are new, and today.
+    let written_again = deleted(&store);
+    assert!(written_again < 5, "{written_again} files");
+    assert!(reopen(&store).table("iot.r_hour").await.unwrap().version() > rollup.version());
+    refresh_only(&store).await;
+    check_buckets(&store, "after a compaction").await;
+    check_answers(&store, "after a compaction").await;
+}
+
+/// A refresh gets a version of the raw table from before one that the rollup already reflects. The rollup isn't the one
+/// that is outdated, so it keeps its buckets.
+#[tokio::test]
+async fn a_refresh_with_an_older_version_of_the_raw_table_takes_nothing_out() {
+    let (store, _) = behind().await;
+    let older = reopen(&store).table("iot.r").await.unwrap();
+    older.append(&[days(&[7], 0, &[4])], no_maintenance()).await.unwrap();
+    crate::flush().await;
+    refresh_only(&store).await;
+    let lake = reopen(&store);
+    let version = lake.table("iot.r_hour").await.unwrap().version();
+    let done = refresh(&lake, &hourly(), Some(&older), RollupRefresh::Always).await.unwrap();
+    assert_eq!((done.rows, done.replaced), (0, false));
+    assert_eq!(reopen(&store).table("iot.r_hour").await.unwrap().version(), version);
+    check_buckets(&store, "after a refresh with an older version").await;
+}
+
+/// `iot.r` with three snapshots, and `iot.r_hour` as it was refreshed after `reflected` of them (1 to 3). The first
+/// has rows of the last three days, the second one more of yesterday, and the third the only ones of older days.
+async fn three_snapshots(reflected: usize) -> (Arc<FaultyStore>, Vec<i64>) {
+    let (lake, store) = faulty_lake();
+    let o = TableOptions { chunk: Some("1d".parse().unwrap()), ..opts() };
+    lake.create_table("iot.r", &schema(), o).await.unwrap();
+    answer(&Session::new(lake.clone()), &create_rollup("r_hour", "1 hour")).await.unwrap();
+    let mut snapshots = vec![];
+    for rows in [days(&[3, 2, 1], 0, &[1]), days(&[1], 1, &[1]), days(&[6, 5, 4], 0, &[1])] {
+        let raw = lake.table("iot.r").await.unwrap().append(&[rows], no_maintenance()).await.unwrap().0;
+        snapshots.push(raw.metadata().current_snapshot_id().unwrap());
+        if snapshots.len() == reflected {
+            refresh(&lake, &hourly(), Some(&raw), RollupRefresh::Always).await.unwrap();
+        }
+    }
+    crate::flush().await;
+    (store, snapshots)
+}
+
+fn hourly() -> TableName {
+    "iot.r_hour".parse().unwrap()
+}
+
+/// Queries on `iot.r` give what its rows give, and after a refresh `iot.r_hour` has nothing else either.
+async fn check_rollup(store: &Arc<FaultyStore>, case: &str) {
+    check_answers(store, case).await;
+    let session = Session::new(reopen(store));
+    answer(&session, "REFRESH MATERIALIZED ROLLUP iot.r_hour").await.unwrap();
+    crate::flush().await;
+    check_answers(store, &format!("{case}, refreshed")).await;
+    session.sql("SET timelake.rollup_routing = false").await.unwrap();
+    let from_raw = "SELECT time_bucket(INTERVAL '1 hour', time) AS bucket, device, sum(value) AS total, count(*) AS n
+         FROM iot.r GROUP BY 1, 2 ORDER BY 1, 2";
+    assert_eq!(stored(store, "r_hour").await, answer(&session, from_raw).await.unwrap(), "{case}");
+}
+
+/// A refresh that only adds buckets, in several parts, stops at any of its requests. Then `iot.r` is rolled back to a
+/// snapshot that the rollup's record fits: only the days that the third one added are gone (#405).
+#[tokio::test]
+async fn a_refresh_that_stops_leaves_no_rows_that_are_rolled_back_later() {
+    let (healthy, snapshots) = three_snapshots(1).await;
+    for request in 1.. {
+        let store = healthy.fork();
+        let lake = reopen(&store);
+        let raw = lake.table("iot.r").await.unwrap();
+        store.cut(Some(Cut { request, takes_effect: true, stays_down: true }));
+        let done = hourly_in_parts(&lake, Some(&raw), 1).await;
+        crate::flush().await;
+        let requests = store.requests();
+        store.cut(None);
+        roll_back(&store, snapshots[1]).await;
+        check_rollup(&store, &format!("stopped at request {request}")).await;
+        if requests < request {
+            assert_eq!(done.unwrap().rows, 4);
+            break;
+        }
+    }
+}
+
+/// Two refreshes at once: `late` has `iot.r` as it was before a rollback, and writes about `rows_at_once` rows at a
+/// time. The other one has it after the rollback to `back_to`, and waits before its commit number `held` while `late`
+/// runs until its second commit, or its end. Then it goes on to its end, and `late` after it. Returns whether the other
+/// one makes that many commits. For 0, it begins when `late` is at its second commit.
+async fn both_sides_of_a_rollback(store: Arc<FaultyStore>, back_to: i64, held: u64, rows_at_once: usize) -> bool {
+    let late = reopen(&store);
+    let raw = late.table("iot.r").await.unwrap();
+    roll_back(&store, back_to).await;
+    let commit_after = |version: u64| format!("iot/r_hour/metadata/v{}.metadata.json", version + 1);
+    let version = async || reopen(&store).table("iot.r_hour").await.unwrap().version();
+    let lake = reopen(&store);
+    let other = async move { hourly_in_parts(&lake, None, 1).await };
+    let mut other = Box::pin(other);
+    let mut waits = None;
+    if held > 0 {
+        let mut commit = store.hold(Op::Put, &commit_after(version().await + held - 1));
+        tokio::select! {
+            _ = commit.arrived() => waits = Some(commit),
+            done = &mut other => { done.unwrap(); return false; }
+        }
+    }
+    let mut second = store.hold(Op::Put, &commit_after(version().await + 1));
+    let mut late = tokio::spawn(async move { hourly_in_parts(&late, Some(&raw), rows_at_once).await });
+    let half_way = tokio::select! { _ = second.arrived() => true, _ = &mut late => false };
+    let mut second = Some(second);
+    if !half_way {
+        second.take().unwrap().release();
+    }
+    if let Some(commit) = waits {
+        commit.release();
+    }
+    let case = format!("back to {back_to}, held at commit {held}, {rows_at_once} rows at once");
+    // Either can find that the other one has changed what it started from.
+    let done = other.await;
+    assert!(matches!(done, Ok(_) | Err(Error::Conflict(_))), "{case}: {done:?}");
+    crate::flush().await;
+    check_answers(&store, &format!("{case}, one refresh done")).await;
+    if let Some(second) = second {
+        second.release();
+        let done = late.await.unwrap();
+        assert!(matches!(done, Ok(_) | Err(Error::Conflict(_))), "{case}: {done:?}");
+    }
+    crate::flush().await;
+    check_rollup(&store, &case).await;
+    true
+}
+
+/// Whatever the order of the commits, no bucket of rows that were rolled back stays (#405).
+#[tokio::test]
+async fn refreshes_from_before_and_after_a_rollback_leave_no_rolled_back_rows() {
+    // The rollup has rows that the rollback takes out, and starts over; or it has none of them, and goes on.
+    for (reflected, back_to) in [(2, 0), (1, 1)] {
+        let (healthy, snapshots) = three_snapshots(reflected).await;
+        for rows_at_once in [1, usize::MAX] {
+            let mut held = 0;
+            while both_sides_of_a_rollback(healthy.fork(), snapshots[back_to], held, rows_at_once).await {
+                held += 1;
+            }
+            assert!(held > 1, "{held}");
+        }
+    }
+}
+
+/// A reading of device 1 in hour `hour` of yesterday.
+fn yesterday(hour: i64) -> RecordBatch {
+    batch(&[(days_ago(1) + hour * HOUR, 1, 1.0)])
+}
+
+/// Rows are only appended, and none of the refreshes stops. One that began earlier is late with its commit: the newer
+/// one has computed the same bucket from more rows, and says so in its record (#405).
+#[tokio::test]
+async fn a_late_refresh_with_fewer_rows_gives_way() {
+    let (store, _) = three_snapshots(2).await;
+    let mut held = store.hold(Op::Put, "iot/r_hour/metadata/v");
+    let late = tokio::spawn(refresh_in_parts(Arc::clone(&store)));
+    held.arrived().await;
+    reopen(&store).table("iot.r").await.unwrap().append(&[days(&[6, 1], 2, &[1])], no_maintenance()).await.unwrap();
+    crate::flush().await;
+    refresh_in_parts(Arc::clone(&store)).await.unwrap();
+    held.release();
+    late.await.unwrap().unwrap();
+    check_rollup(&store, "a late refresh").await;
+}
+
+/// Maintenance has an outdated version of the raw table, and the refresh of an append is late with its commit. That one
+/// has only computed the hours of a reading that came late and of the newest, which end up in one file. The hours
+/// between them are in the raw table alone, unless another refresh leaves the older files where they are (#405).
+#[tokio::test]
+async fn an_outdated_maintenance_beside_a_late_refresh_hides_no_rows() {
+    let (lake, store) = faulty_lake();
+    let o = TableOptions { chunk: Some("1d".parse().unwrap()), ..opts() };
+    let t = lake.create_table("iot.r", &schema(), o).await.unwrap();
+    answer(&Session::new(lake.clone()), &create_rollup("r_hour", "1 hour")).await.unwrap();
+    let outdated = t.append(&[yesterday(2), yesterday(3)], no_maintenance()).await.unwrap().0;
+    let t = outdated.append(&[yesterday(4), yesterday(5)], no_maintenance()).await.unwrap().0;
+    crate::flush().await;
+    refresh_in_parts(Arc::clone(&store)).await.unwrap();
+    let t = t.append(&[yesterday(1)], no_maintenance()).await.unwrap().0;
+    t.append(&[yesterday(8)], no_maintenance()).await.unwrap();
+    crate::flush().await;
+
+    let mut held = store.hold(Op::Put, "iot/r_hour/metadata/v");
+    let late = tokio::spawn(refresh_in_parts(Arc::clone(&store)));
+    held.arrived().await;
+    let maintenance = outdated.maintain(MaintainOptions { expire: false, ..MaintainOptions::default() }).await;
+    assert_eq!(maintenance.unwrap().1.rollups_refreshed, 1);
+    crate::flush().await;
+    check_answers(&store, "one refresh done").await;
+    held.release();
+    late.await.unwrap().unwrap();
+    check_rollup(&store, "both done").await;
+}

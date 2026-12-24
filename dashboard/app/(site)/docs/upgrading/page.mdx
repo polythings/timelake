@@ -40,11 +40,12 @@ If the record includes a day that has rows, `upgrade` and `maintain` print its n
 
 ### Rollups and other programs
 
-This matters if another program, such as Spark or PyIceberg, deletes or overwrites rows of a table that has rollups. Timelake 0.7 and older don’t notice it: queries on the table can count the old rows, and a refresh leaves them in the rollups. Later versions [replace those buckets](/docs/rollups#after-rows-were-deleted). Their first refresh of a rollup also looks for what happened before the upgrade:
+This matters if another program, such as Spark or PyIceberg, deletes or overwrites rows of a table that has rollups, or if such a table was rolled back. Timelake 0.7 and older don’t notice a deletion: queries on the table can count the old rows, and a refresh leaves them in the rollups. Later versions [replace those buckets](/docs/rollups#after-rows-were-deleted). Their first refresh of a rollup also looks for what happened before the upgrade:
 
 - **As long as the snapshot of the change is there,** it finds the time that was changed.
-- **After that, it compares counts.** Where a rollup has `count(*)`, and counts more or fewer rows than the table has, the buckets are computed again. It can’t see a value that was overwritten, and it can’t see anything in a rollup without `count(*)`. If that may have happened before the upgrade, drop the rollup and create it again.
+- **After that, it compares counts.** Where a rollup has `count(*)`, and counts more or fewer rows than the table has, the buckets are computed again. It can’t see a value that was overwritten, and it can’t see anything in a rollup without `count(*)`. If that may have happened before the upgrade, drop the rollup and create it again. A rollup that keeps buckets longer than the table keeps its rows loses the older ones that way, for good.
 - **If retention has dropped the partitions since,** the deleted rows stay in the rollup, which has the only copy of the rest. Creating the rollup again leaves out all buckets of that time.
+- **After a rollback,** 0.7 and older can leave buckets of rows that the rollback took out: if a refresh of more than about a million rows stopped on the way, or if another refresh ran at the same time. The first refresh finds them by the counts too, with the same limits.
 
 If 0.7 or older goes on refreshing the rollups, the same can happen again, and each refresh by the later version looks again. So upgrade every program that writes to the table.
 

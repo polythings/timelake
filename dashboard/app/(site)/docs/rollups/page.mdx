@@ -138,9 +138,9 @@ Another program can delete or overwrite rows of the raw table. A rollup still ha
 - **What counts as a change:** snapshots with the operation `overwrite`, and those with `delete` that aren't from Timelake's retention. Compaction (`replace`) by another program changes no rows.
 - **Which buckets:** those of the time that the changed files cover. If a file has neither time bounds nor a partition, all buckets are computed again.
 - **Buckets of dropped partitions stay** as they are, also if some of their rows had been deleted. The same goes for a bucket that is wider than a partition and has lost only its first days: a query on the raw table reads the rows that are left, and the rollup keeps the whole bucket.
-- **After the snapshots have expired,** the table remembers which time was changed (`changed-rows` in the [settings](/docs/settings)). Another program's expiry doesn't write that down. Then all buckets are computed again. Buckets from before the raw table's first partition stay, because nothing tells whether retention dropped their rows or another program deleted them. The maintenance report names the last such partition in `partitions_taken_for_dropped`. If the rows were deleted, drop the rollup and create it again.
+- **After the snapshots have expired,** the table remembers which time was changed (`changed-rows` in the [settings](/docs/settings)). Another program's expiry doesn't write that down. Then all buckets are computed again. Buckets from before the raw table's first partition stay, because nothing tells whether retention dropped their rows or another program deleted them. The maintenance report names the last such partition in `partitions_taken_for_dropped`. If the rows were deleted, drop the rollup and create it again. It then has no bucket of a time that the raw table has no rows of any more.
 
-Each commit of such a refresh replaces the buckets of one partition of the rollup. Someone who reads the rollup table itself sees a partition's old buckets or its new ones.
+A refresh is one commit, whatever it adds or replaces. Someone who reads the rollup table itself sees it as it was before the refresh or as it is after it.
 
 Timelake 0.7.0 and older don't notice deleted rows, neither in queries nor in a refresh: see [Upgrading](/docs/upgrading#rollups-and-other-programs).
 

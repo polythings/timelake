@@ -100,6 +100,8 @@ pub enum Change<D, E> {
         added: Vec<D>,
         /// Files removed.
         removed: Vec<E>,
+        /// The newest row per series of the whole table afterwards. With `None`, it has no last-value index.
+        latest: Option<RecordBatch>,
     },
     /// Set the last-value index of a table that has none (`timelake upgrade`); data is unchanged.
     Index {
@@ -190,11 +192,11 @@ impl<D, E> Change<D, E> {
                 let empty = total(base_summary, summary::TOTAL_RECORDS) == Some(0);
                 if has_index || empty { IndexAction::Extend(latest) } else { IndexAction::Drop }
             }
-            Self::Append { latest: None, .. } | Self::Overwrite { .. } => IndexAction::Drop,
+            Self::Append { latest: None, .. } | Self::Overwrite { latest: None, .. } => IndexAction::Drop,
             Self::Delete { lvi_cutoff: Some(cutoff), .. } if has_index && time_column => IndexAction::Trim(*cutoff),
             Self::Delete { removed, lvi_cutoff: None, .. } if !removed.is_empty() => IndexAction::Drop,
             Self::Replace { .. } | Self::Delete { .. } => IndexAction::Keep,
-            Self::Index { latest } => IndexAction::Set(latest),
+            Self::Overwrite { latest: Some(latest), .. } | Self::Index { latest } => IndexAction::Set(latest),
         }
     }
 }

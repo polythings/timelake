@@ -259,7 +259,7 @@ pub(crate) async fn build_index(table: &Table) -> Result<Table> {
 
 /// The newest row of every series among the files of `table`, sorted as an index is. Of a row that was written twice it
 /// takes the later write, as appends and compaction do, also if queries on the table see both.
-async fn newest_rows(table: &Table) -> Result<RecordBatch> {
+pub(crate) async fn newest_rows(table: &Table) -> Result<RecordBatch> {
     let Some(time_column) = &table.contract().time_column else {
         return Err(Error::invalid(format!("{} has no time column", table.name())));
     };

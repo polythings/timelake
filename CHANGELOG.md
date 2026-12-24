@@ -182,6 +182,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   rollup isn't used now until its next refresh, which replaces the buckets of that time. `EXPLAIN` names the rollups that
   aren't used (`unused_rollups`), and so does `timelake info`. Expiry records which time was changed
   (`timelake.changed-rows`). For changes from before the upgrade, see the upgrade guide.
+- Rollups: a refresh is one commit now, however many buckets it computes. One of more than about a million rows took
+  several. If one stopped in between, or if two ran at the same time, and the raw table was rolled back, queries could
+  count rows that were gone, and no later refresh took them out
+  ([#405](https://github.com/polythings/timelake/issues/405)).
 - Rollups: after another program renamed or swapped columns that a rollup names, queries got the values of the wrong
   column from it, and a refresh mixed two columns in one. Such a rollup is no longer used, also after the names were
   changed back if Timelake 0.7.0 or older, or another program, wrote in between. `REFRESH` and `maintain` fail with the

@@ -103,25 +103,36 @@ impl Table {
         if !opts.maintain.unwrap_or(table.contract().auto_maintain) {
             return Ok((table, result));
         }
-        let snapshot_times = table.metadata().snapshots().map(|s| s.timestamp_ms());
+        let (table, maintenance) = table.maintain_inline(touched).await;
+        result.maintenance = maintenance;
+        Ok((table, result))
+    }
+
+    /// Maintenance right after the commit of this version, which added files to the partitions `touched`. Returns the
+    /// newest version, and what was done, if anything.
+    pub(crate) async fn maintain_inline(
+        self,
+        touched: HashSet<Option<i32>>,
+    ) -> (Table, Option<Result<MaintainReport>>) {
+        let snapshot_times = self.metadata().snapshots().map(|s| s.timestamp_ms());
         let now_ms = chrono::Utc::now().timestamp_millis();
-        let opts = MaintainOptions::inline(table.contract(), snapshot_times, touched, now_ms);
-        match table.maintain_this(opts).await {
-            Ok((maintained, report)) => {
-                result.maintenance = (!report.is_noop()).then_some(Ok(report));
-                Ok((maintained, result))
-            }
-            Err(e) => {
-                result.maintenance = Some(Err(e));
-                Ok((table, result))
-            }
+        let opts = MaintainOptions::inline(self.contract(), snapshot_times, touched, now_ms);
+        match self.maintain_this(opts).await {
+            Ok((maintained, report)) => (maintained, (!report.is_noop()).then_some(Ok(report))),
+            Err(e) => (self, Some(Err(e))),
         }
     }
 
-    /// Writes `rows` to new data files as an append does, without a commit.
-    pub(crate) async fn write_files(&self, rows: &[RecordBatch], uploads: &Uploads) -> Result<Vec<DataFile>> {
-        let now = chrono::Utc::now().timestamp_micros();
-        self.write_partitions(sort_and_split(&self.schema(), self.contract(), rows, now)?, uploads).await
+    /// Writes `rows` to new data files as an append does, without a commit. Returns the newest row per series too.
+    pub(crate) async fn write_files(
+        &self,
+        rows: &[RecordBatch],
+        uploads: &Uploads,
+    ) -> Result<(Vec<DataFile>, Option<RecordBatch>)> {
+        let (schema, now) = (self.schema(), chrono::Utc::now().timestamp_micros());
+        let partitions = sort_and_split(&schema, self.contract(), rows, now)?;
+        let latest = timelake_format::rows::latest_of_sorted(&schema, self.contract(), &partitions)?;
+        Ok((self.write_partitions(partitions, uploads).await?, latest))
     }
 
     /// Writes each partition's rows to Parquet, a few partitions at a time. Every partition's write

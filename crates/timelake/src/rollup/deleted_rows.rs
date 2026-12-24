@@ -17,20 +17,22 @@ use super::tests::{
     maintain_with, stored, without_record,
 };
 use super::*;
+use crate::commit::{Change, commit};
+use crate::storage::Uploads;
 use crate::testing::{
     FaultyStore, Op, answer, append_without_index, batch, change_metadata, faulty_lake, no_maintenance, opts, reopen,
     schema,
 };
 use crate::{MaintainOptions, MaintainReport, Session, TableOptions};
 
-const HOUR: i64 = DAY / 24;
+pub(super) const HOUR: i64 = DAY / 24;
 
 /// Time, device, and value.
 type Reading = (i64, i32, f64);
 
 /// Table `iot.r` with a reading an hour of the devices 1 and 2 for each of the days `ages`, and each of [`WIDTHS`],
 /// which have them all. A file has the readings of one day and one device.
-async fn refreshed(ages: &[i64]) -> Arc<FaultyStore> {
+pub(super) async fn refreshed(ages: &[i64]) -> Arc<FaultyStore> {
     let (lake, store) = faulty_lake();
     let o = TableOptions { chunk: Some("1d".parse().unwrap()), ..opts() };
     let mut t = lake.create_table("iot.r", &schema(), o).await.unwrap();
@@ -48,14 +50,14 @@ async fn refreshed(ages: &[i64]) -> Arc<FaultyStore> {
 }
 
 /// Refreshes the rollups. The files of `iot.r` stay as they are.
-async fn refresh_only(store: &Arc<FaultyStore>) -> MaintainReport {
+pub(super) async fn refresh_only(store: &Arc<FaultyStore>) -> MaintainReport {
     let o = MaintainOptions { compact: false, expire: false, ..MaintainOptions::default() };
     maintain_with(store, o).await.unwrap()
 }
 
 /// Another program takes the readings that `gone` picks out of `iot.r`, and adds `new` ones, in one commit. Files that
 /// lose some of their rows are written again, as Iceberg's libraries do it.
-async fn change_rows(store: &Arc<FaultyStore>, gone: impl Fn(i64, i32) -> bool, new: &[Reading]) {
+pub(super) async fn change_rows(store: &Arc<FaultyStore>, gone: impl Fn(i64, i32) -> bool, new: &[Reading]) {
     let t = reopen(store).table("iot.r").await.unwrap();
     let uploads = Uploads::default();
     let (mut removed, mut added) = (vec![], vec![]);
@@ -76,18 +78,18 @@ async fn change_rows(store: &Arc<FaultyStore>, gone: impl Fn(i64, i32) -> bool, 
             removed.push(f.clone());
             kept.retain(|rows| rows.num_rows() > 0);
             if !kept.is_empty() {
-                added.extend(t.write_files(&kept, &uploads).await.unwrap());
+                added.extend(t.write_files(&kept, &uploads).await.unwrap().0);
             }
         }
     }
     if !new.is_empty() {
-        added.extend(t.write_files(&[batch(new)], &uploads).await.unwrap());
+        added.extend(t.write_files(&[batch(new)], &uploads).await.unwrap().0);
     }
     assert!(!removed.is_empty());
     let change = if added.is_empty() {
         Change::Delete { removed, lvi_cutoff: None, dropped_before: None }
     } else {
-        Change::Overwrite { removed, added }
+        Change::Overwrite { removed, added, latest: None }
     };
     let (t, _) = commit(&t, change, HashMap::new(), uploads).await.unwrap();
     by_another_program(&t, |_| ()).await;
@@ -147,7 +149,7 @@ async fn created_now(store: &Arc<FaultyStore>, name: &str) -> String {
 }
 
 /// Each of [`WIDTHS`] has what it would have if it was created now.
-async fn check_buckets(store: &Arc<FaultyStore>, case: &str) {
+pub(super) async fn check_buckets(store: &Arc<FaultyStore>, case: &str) {
     for (name, _) in WIDTHS {
         assert_eq!(stored(store, name).await, created_now(store, name).await, "{name}, {case}");
     }
@@ -189,7 +191,7 @@ impl Edit {
     }
 }
 
-fn of_day(time: i64, age: i64) -> bool {
+pub(super) fn of_day(time: i64, age: i64) -> bool {
     (days_ago(age)..days_ago(age) + DAY).contains(&time)
 }
 

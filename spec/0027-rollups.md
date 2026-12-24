@@ -81,10 +81,16 @@ No format change: older Timelake versions read a rollup as a plain table and don
 sequence number above the recorded one. Compaction keeps the newest data sequence number of the files it merges
 ([spec 19](0019-compaction.md)), so rewritten files whose rows the rollup already reflects don't count as changed; retention's deletes don't
 either, so a rollup keeps history the raw table has dropped. The changed buckets are recomputed from the raw table
-(read with dedup on), a window of at least a day at a time, and appended to the rollup, about a million rows per
-commit, the last commit recording the new raw snapshot. Dedup on read keeps the newest copy of each bucket, and the
-rollup's own compaction removes the rest. A refresh that fails halfway leaves the old record in place, so the next
-one recomputes the same buckets.
+(read with dedup on), a window of at least a day at a time, and written to the rollup in parts of about a million rows.
+Dedup on read keeps the newest copy of each bucket, and the rollup's own compaction removes the rest.
+- **A refresh is one commit** (#405), the first build of a rollup too. It brings the files of all parts and records the
+  new raw snapshot, so readers see the rollup from before the refresh or from after it. Until 0.7.0, each part was a
+  commit, and the last one had the record. If the refresh stopped in between and the raw table was rolled back then,
+  buckets of rows that were gone stayed in the rollup: the record fitted, and nothing said which ones they were.
+  - It holds the rows of one part in memory, and the end of each of its files. The ends of earlier parts are sent first.
+  - If it fails, it deletes the files it wrote, unless it can't tell whether its commit got through. If its process ends,
+    they stay in the store until orphan files are deleted (#50). The grace period there has to be longer than the longest
+    refresh.
 - `timelake maintain` and `REFRESH MATERIALIZED ROLLUP` refresh every time. Inline maintenance after an append
   refreshes a rollup once its last refresh is older than `timelake.rollup-refresh-interval` (default 1 minute, `off`
   for never), so a busy table doesn't commit to its rollups on every append.
@@ -179,8 +185,9 @@ one recomputes the same buckets.
   for buckets longer than one. If neither divides the other, as with 7-hour buckets and day partitions, it has to cover
   the whole bucket and the refresh interval. It is checked when the rollup is created, and when the retention or the
   interval changes.
-- Two refreshes at once are safe: the later commit wins each bucket, and its record names the raw snapshot those rows
-  reflect, so any bucket changed after that snapshot counts as changed again.
+- Two refreshes at once are safe: one commits only while the record is the one it started from. The one that is too late
+  begins again at the new record, with the raw table as it is then, which may have been rolled back in between. The
+  other one has done the work up to its own version of the raw table, so usually little is left.
 - **Rows that are gone** (#374). Added rows show by their files. Rows that another program deleted or overwrote don't:
   the files that are left can all be older than the last refresh, so the rollup looked up to date, and queries on the raw
   table counted those rows. Row-level deletes and erasure ([spec 17](0017-deletes.md), [spec 18](0018-gdpr-erasure.md))
@@ -207,17 +214,14 @@ one recomputes the same buckets.
   - **Routing** uses no rollup that a change came after, whatever time it was: until the refresh, each query reads the
     raw rows. `EXPLAIN` then has a row `unused_rollups` with the reason, and `rollup.problem` in the rollup's `info`
     says the same. That costs no request.
-  - **A refresh replaces the buckets of that time.** Each commit takes one partition of the rollup: its files with such
-    buckets go, and new files come with the buckets computed from the raw table and with the other buckets of the old
-    files, as an `overwrite`. A reader sees the old buckets of a partition or the new ones, never both or neither, and a
-    rollup of any size needs the memory and the time of one partition at once. Until the last commit the rollup reflects
-    what it did before, so that a refresh that stops on the way is begun again, and no query uses it in between.
-    Who reads the rollup's own table between two of these commits sees some partitions corrected and others not yet,
-    which is no worse than before the refresh.
-    - If another process commits to the rollup meanwhile, the partition is computed again only if its files changed.
-    - These commits take the rollup's last-value index, since its newest bucket can be one that goes. The refresh builds
-      it again after the last of them.
-    - Buckets for which the rollup has no file, and those of added rows, are appended as in any refresh.
+  - **A refresh replaces the buckets of that time.** The rollup's files with such buckets go, and new files come with the
+    buckets computed from the raw table, and with the other buckets of the old files. It is one commit, an `overwrite`,
+    with those of added rows and the record. A reader never sees both copies of a bucket or neither, nor a rollup of
+    which one part is corrected and another isn't.
+    - The commit brings the last-value index of the files that are there afterwards, since a series can have lost its
+      newest bucket.
+    - If another process compacts the rollup meanwhile, other files have to go. The refresh looks them up again and
+      writes the buckets it keeps from them once more. What it computed stays right.
     - Retention of the raw table waits for it, as it does for rows that a rollup lacks.
   - **Buckets from before `timelake.dropped-before` stay,** also if some of the rows they are made from were deleted by
     another program: computed again, they would lose the rows that retention has dropped. A bucket that this time cuts
@@ -380,4 +384,5 @@ against 1.9 s, gaps over 30 days 0.24 s against 1.2 s. The counts come from both
 - 2026-12-24: the first record sees partitions that were dropped and have late rows again, by what rollups count, and
   `timelake upgrade` writes it (#370).
 - 2026-12-24: rows that another program deleted or overwrote leave the rollups: routing doesn't use one until its next
-  refresh, which replaces the buckets in one commit for each partition. Expiry records what the snapshots tell (#374).
+  refresh, which replaces the buckets. Expiry records what the snapshots tell (#374). A refresh is one commit, so that one
+  that stops leaves nothing (#405).

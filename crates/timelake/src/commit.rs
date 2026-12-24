@@ -37,6 +37,7 @@ use timelake_format::layout::{hint_uri, manifest_list_uri, manifest_uri, metadat
 use crate::TableName;
 use crate::cache::MetadataFile;
 use crate::error::{Error, Result};
+use crate::rollup::Reflects;
 use crate::storage::{ETag, Uploads};
 use crate::table::{LiveEntry, Table};
 use crate::write::file_partition;
@@ -81,46 +82,27 @@ pub(crate) async fn commit(
     props: HashMap<String, String>,
     data: Uploads,
 ) -> Result<(Table, CommitInfo)> {
-    let result = commit_with(table, &change, &props, &data).await;
+    let result = commit_if_it_holds(table, &change, &props, &data).await;
     data.abort().await;
     match result? {
         Outcome::Committed(table, info) => Ok((table, info)),
-        Outcome::Outdated(newest) => Err(Error::Conflict(format!("{}: its rows have changed", newest.name()))),
+        Outcome::Outdated(newest) => {
+            Err(Error::Conflict(format!("{}: others have changed what this change was made from", newest.name())))
+        }
     }
 }
 
 /// How a commit ended.
 pub(crate) enum Outcome {
     Committed(Table, CommitInfo),
-    /// Not at all: this is the newest version, with other rows than the one that the change was made for.
+    /// Not at all: this is the newest version, and the change isn't right on top of it.
     Outdated(Table),
 }
 
 /// Commits `latest`, the newest row of every series in `table`, as its last-value index. If another writer commits
 /// first, this is tried again only while the rows are the same, as they are after a compaction.
 pub(crate) async fn commit_index(table: &Table, latest: RecordBatch) -> Result<Outcome> {
-    commit_with(table, &Change::Index { latest }, &HashMap::new(), &Uploads::default()).await
-}
-
-/// Commits `change`, which replaces files of partitions of `table`. If another writer commits first, this is tried
-/// again only while those partitions have the same files. The caller aborts the uploads in `data`.
-pub(crate) async fn commit_if_same_files(
-    table: &Table,
-    change: &Change,
-    props: &HashMap<String, String>,
-    data: &Uploads,
-) -> Result<Outcome> {
-    commit_with(table, change, props, data).await
-}
-
-/// Whether `now` has the files that `before`, an earlier version, has in the partitions of `files`.
-async fn same_files(before: &Table, now: &Table, files: &[LiveEntry]) -> Result<bool> {
-    let partitions: HashSet<_> = files.iter().map(|f| file_partition(&f.data_file)).collect();
-    let paths = |files: &[LiveEntry]| -> HashSet<String> {
-        let inside = files.iter().filter(|f| partitions.contains(&file_partition(&f.data_file)));
-        inside.map(|f| f.data_file.file_path().to_string()).collect()
-    };
-    Ok(paths(&before.files().await?) == paths(&now.files().await?))
+    commit_if_it_holds(table, &Change::Index { latest }, &HashMap::new(), &Uploads::default()).await
 }
 
 /// The current snapshot and those that led to it, newest first: not the ones that a rollback left behind.
@@ -149,7 +131,28 @@ fn same_rows(before: &Table, now: &Table) -> bool {
     operations_since(before, now).is_some_and(|since| since.iter().all(|o| *o == Operation::Replace))
 }
 
-async fn commit_with(
+/// Whether `change` with `props`, which was made from `before`, is right on top of `now`, a newer version, too. One that
+/// says what its table has afterwards, the newest rows or what a rollup reflects, needs the same rows, as they are after
+/// a compaction, and the files that it removes. A refresh needs the record that it began at, too.
+async fn holds(change: &Change, props: &HashMap<String, String>, before: &Table, now: &Table) -> Result<bool> {
+    let refreshes = props.contains_key(summary::ROLLUP_SOURCE_SNAPSHOT);
+    if !refreshes && !matches!(change, Change::Index { .. } | Change::Overwrite { .. }) {
+        return Ok(true);
+    }
+    if !same_rows(before, now) || refreshes && !Reflects::same(before, now) {
+        return Ok(false);
+    }
+    if change.removed().is_empty() {
+        return Ok(true);
+    }
+    let files = now.files().await?;
+    let there: HashSet<&str> = files.iter().map(|f| f.data_file.file_path()).collect();
+    Ok(change.removed().iter().all(|f| there.contains(f.data_file.file_path())))
+}
+
+/// [`commit`], for a `change` that the caller can make again if what others commit first takes away what it was made
+/// from. It was made from `table`. The caller aborts the uploads in `data`.
+pub(crate) async fn commit_if_it_holds(
     table: &Table,
     change: &Change,
     props: &HashMap<String, String>,
@@ -161,12 +164,7 @@ async fn commit_with(
         if attempt > 1 {
             back_off(attempt).await;
             base = rebase(&base, newest.take()).await?;
-            let outdated = match change {
-                Change::Index { .. } => !same_rows(table, &base),
-                Change::Overwrite { removed, .. } => !same_files(table, &base, removed).await?,
-                _ => false,
-            };
-            if outdated {
+            if !holds(change, props, table, &base).await? {
                 return Ok(Outcome::Outdated(base));
             }
         }
