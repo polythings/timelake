@@ -10,6 +10,7 @@ use iceberg::spec::{
     DataContentType, DataFile, DataFileBuilder, DataFileFormat, Datum, ManifestContentType, ManifestFile,
     ManifestStatus, NestedFieldRef, PrimitiveLiteral, PrimitiveType, SnapshotRef, TableMetadata, TableMetadataBuilder,
 };
+use timelake_format::columns::{NAME_MAPPING, TableColumns};
 use timelake_format::commit::{VersionId, is_table, table_uuid_in};
 use timelake_format::iceberg as shared;
 use timelake_format::keys::{ColumnHistory, PastColumn, PastSchema};
@@ -212,7 +213,10 @@ impl LiveEntry {
 
 /// The columns of a table with `metadata`, now and in earlier schemas.
 pub(crate) fn column_history(metadata: &TableMetadata) -> ColumnHistory {
-    let column = |f: &NestedFieldRef| PastColumn { id: f.id, name: f.name.clone(), required: f.required };
+    let column = |f: &NestedFieldRef| {
+        let has_default = f.initial_default.is_some();
+        PastColumn { id: f.id, name: f.name.clone(), required: f.required, has_default }
+    };
     let schemas = metadata
         .schemas_iter()
         .map(|s| PastSchema { id: s.schema_id(), columns: s.as_struct().fields().iter().map(column).collect() });
@@ -397,6 +401,12 @@ impl Table {
     /// Arrow schema of the table (fields carry Iceberg field ids as `PARQUET:field_id` metadata).
     pub fn schema(&self) -> SchemaRef {
         self.version.schema.clone()
+    }
+
+    /// The columns, to find them in data files whatever they were called when a file was written.
+    pub(crate) fn columns(&self) -> TableColumns {
+        let mapping = self.metadata().properties().get(NAME_MAPPING);
+        TableColumns::new(&self.version.schema, &column_history(self.metadata()), mapping.map(String::as_str))
     }
 
     /// Loads the latest committed version.
