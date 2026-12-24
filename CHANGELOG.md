@@ -163,6 +163,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   ranges don't overlap (#284).
 - Timelake's writers counted no NaN in tables with a struct, list, or map column, among them the rollups that keep
   aggregate states. They now do. In files written before, no float column skips anything until they are compacted (#284).
+- `GROUP BY`, `DISTINCT`, and window functions returned a group twice if a table's series key has a float column that holds
+  both `0.0` and `-0.0` (#302). SQL takes the two for equal, but the files are in the order of their bits, so a group's rows
+  weren't next to each other as the plan assumed. Such a query on a float key now sorts or hashes its rows, which takes
+  longer.
 - A query failed on a data file of another engine that has Parquet offset indexes for only some columns, once its footer
   came from the head or from the lake's cache. The indexes the reader drops are left out of the copy.
 - A lake at an Azure URL that names the container before the account
