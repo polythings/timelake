@@ -3434,20 +3434,55 @@ async fn a_merge_that_finds_too_much_to_sort_leaves_some() {
     }
 }
 
+/// [`newer_first`], and then a reading of a third device for each of [`MORE`], not in the order of their times.
+fn newer_first_and_more(rows: &RecordBatch) -> RecordBatch {
+    let more = arrow::compute::take_record_batch(rows, &Int32Array::from_value(0, MORE.len())).unwrap();
+    let columns = more.schema().fields().iter().zip(more.columns()).map(|(field, column)| {
+        let numbers = MORE.map(|i| match field.name().as_str() {
+            "time" => third_device(i)[1],
+            "device" => third_device(i)[0],
+            "a" => third_device(i)[2],
+            _ => None,
+        });
+        let numbers = arrow::array::Int64Array::from_iter(numbers);
+        if numbers.null_count() > 0 {
+            column.clone()
+        } else {
+            arrow::compute::cast(&numbers, field.data_type()).unwrap()
+        }
+    });
+    let more = RecordBatch::try_new(more.schema(), columns.collect()).unwrap();
+    arrow::compute::concat_batches(&more.schema(), &[newer_first(rows), more]).unwrap()
+}
+
+const MORE: std::ops::Range<i32> = 0..2_000;
+
+/// The device, the time, and `a` of a reading.
+fn third_device(i: i32) -> Vec<Option<i64>> {
+    let i = i64::from(i);
+    vec![Some(3), Some(T0 + i * 7 % i64::from(MORE.end) * 1_000_000), Some(i * 7919 % 10_007)]
+}
+
 /// A single file is sorted however large it is, also in a merge with files that are in order.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_file_above_the_limit_is_sorted_beside_others() {
+    let mut expected: Vec<_> = MORE.map(third_device).collect();
+    expected.sort_unstable();
+    let expected = [with_newer_copies(), expected].concat();
     for engine in [true, false] {
         let (dir, lake) = temp_lake();
         let table = numbers_table(&lake).await;
-        add_file(&dir, newer_first).await;
+        add_file(&dir, newer_first_and_more).await;
         let table = table.refresh().await.unwrap();
         let sizes: Vec<_> = table.files().await.unwrap().iter().map(|f| f.data_file.file_size_in_bytes()).collect();
         let target = (sizes.iter().max().unwrap() / 2).to_string();
         table.set_properties(&[("target-file-size-bytes", Some(target.as_str()))]).await.unwrap();
         let (table, report) = compacted(&dir, engine, &MaintainOptions::default()).await;
         assert_eq!((report.files_rewritten, report.more_to_compact), (3, false), "engine: {engine}, {sizes:?}");
-        assert_eq!(stored_in_order(&table, &[2, 1, 3]).await, with_newer_copies(), "engine: {engine}");
+        let mut stored = stored_in_order(&table, &[2, 1, 3]).await;
+        // It can be more than one file.
+        stored.sort_unstable();
+        assert_eq!(stored, expected, "engine: {engine}");
         assert_eq!(compacted(&dir, engine, &MaintainOptions::default()).await.1.files_rewritten, 0, "engine: {engine}");
     }
 }

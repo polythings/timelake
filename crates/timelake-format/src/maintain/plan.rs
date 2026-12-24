@@ -467,7 +467,7 @@ fn limit(
     let mut split = false;
     let mut out: Vec<MergeGroup> = vec![];
     for g in groups {
-        let parts = merge_parts(contract, files, &g.files, gains);
+        let parts = merge_parts(contract, files, &g.files);
         split |= parts.first().is_none_or(|part| part.len() < g.files.len());
         out.extend(
             parts.into_iter().filter(|part| gains(part)).map(|files| MergeGroup { partition: g.partition, files }),
@@ -492,14 +492,10 @@ fn limit(
 
 /// `group` (in commit order) as it is if one merge takes it: at most [`MAX_MERGE_INPUTS`] files, with at most
 /// [`max_to_sort`] bytes to sort. Else in balanced parts, cut between commits, for the reason that [`leave_cut_commit`]
-/// gives. Of the oldest commit of a part, only the files that gain from a merge are in it. Of a commit that is too much
-/// for one merge (another engine's), one part is merged, with no other files; the next run goes on.
-fn merge_parts(
-    contract: &Contract,
-    files: &[PlanFile<'_>],
-    group: &[usize],
-    gains: impl Fn(&[usize]) -> bool,
-) -> Vec<Vec<usize>> {
+/// gives. Only the oldest commit of a part can have other files that aren't in it: they stay older than all that comes
+/// with the later commits. So files of it that have nothing to gain are left out, and a commit that is too much for one
+/// merge (another engine's) is cut itself, and its last files go on with the next commit.
+fn merge_parts(contract: &Contract, files: &[PlanFile<'_>], group: &[usize]) -> Vec<Vec<usize>> {
     let sizes =
         |run: &[usize]| run.iter().map(|&i| &files[i]).filter(|f| f.to_sort).map(|f| f.size).collect::<Vec<_>>();
     let fits = |run: &[usize]| run.len() <= MAX_MERGE_INPUTS && !too_much_to_sort(contract, &sizes(run));
@@ -519,15 +515,14 @@ fn merge_parts(
                 continue;
             }
         }
-        let mut runs: Vec<Vec<usize>> = vec![];
+        open = false;
         for i in commit.iter().copied().filter(worth_it) {
-            match runs.last_mut() {
-                Some(run) if fits(&[run.as_slice(), &[i]].concat()) => run.push(i),
-                _ => runs.push(vec![i]),
+            match parts.last_mut() {
+                Some(part) if open && fits(&[part.as_slice(), &[i]].concat()) => part.push(i),
+                _ => parts.push(vec![i]),
             }
+            open = true;
         }
-        open = runs.len() == 1;
-        parts.extend(if open { runs.pop() } else { runs.into_iter().find(|run| gains(run)) });
     }
     parts
 }
@@ -833,12 +828,12 @@ mod tests {
         let gained = [unsorted(1, 90_000_000), PlanFile { to_sort: true, ..file("d", 1, 90_000_000, 2) }];
         assert_eq!(groups(&plan(&gained)), [vec![0]], "nothing to gain for the second");
         assert!(!plan(&files[..2]).more_to_compact);
-        // Files of one commit are only cut if they are too much, and then no older or newer file goes with a part of them.
+        // Files of one commit are only cut if they are too much, and then no older file goes with a part of them.
         let commit = |n, sizes: &[u64]| sizes.iter().map(|size| unsorted(n, size * 1_000_000)).collect::<Vec<_>>();
         let files = [commit(1, &[40]), commit(2, &[40, 40]), commit(3, &[10])].concat();
         assert_eq!(groups(&plan(&files)), [vec![0], vec![1, 2, 3]]);
         let files = [commit(1, &[10]), commit(2, &[60, 30, 60]), commit(3, &[10])].concat();
-        assert_eq!(groups(&plan(&files)), [vec![0], vec![1, 2], vec![4]]);
+        assert_eq!(groups(&plan(&files)), [vec![0], vec![1, 2], vec![3, 4]]);
         assert!(plan(&files).more_to_compact);
         // One file is sorted however large it is, also beside files that are in order.
         let files = [unsorted(1, 300_000_000), file("e", 1, 5_000_000, 2), file("f", 1, 5_000_000, 3)];
@@ -855,8 +850,9 @@ mod tests {
             sizes.iter().map(one).collect::<Vec<_>>()
         };
         for (commits, merged) in [
-            // The first part of a commit has nothing to gain, the second one does.
+            // The first part of a commit has nothing to gain, the second one does, or with the next commit.
             (vec![vec![60, 60, 30]], vec![vec![1, 2]]),
+            (vec![vec![60, 60], vec![30]], vec![vec![1, 2]]),
             // The large file of the older commit stays.
             (vec![vec![90, 20], vec![15]], vec![vec![1, 2]]),
             (vec![vec![90], vec![20], vec![15]], vec![vec![1, 2]]),
