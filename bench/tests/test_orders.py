@@ -142,8 +142,8 @@ def test_the_last_request_holds_the_hint_and_the_head() -> None:
     for order in permutations(background):
         sent = [Request(n, method, key) for n, (method, key) in enumerate((*before, *order), 1)]
         assert orders.Steps.of(sent, 1) == orders.Steps([1, 2, 3, 4, 5], 1, last=3)
-    sent.append(Request(6, "POST", "lake"))
-    assert orders.Steps.of(sent, 1).last == 6
+    sent.append(Request(6, "POST", "lake", body=b"<Key>lake/iot/r/metadata/v1.metadata.json</Key>"))
+    assert (orders.Steps.of(sent, 1).last, orders.Steps.of(sent, 1).pruned) == (6, 6)
 
 
 def test_every_group_of_the_quick_set_exists() -> None:

@@ -246,6 +246,8 @@ class Steps:
     """The one that writes the table's new version."""
     last: int
     """The last one. The hint and the head are written at once: the first of their requests, so that all are held."""
+    pruned: int = 0
+    """The one that deletes old metadata, if the append does that."""
 
     @staticmethod
     def of(sent: Sequence[Request], commit: int) -> Steps:
@@ -253,7 +255,8 @@ class Steps:
         reads = {r.number for r in sent if r.method == "GET" and not r.listing}
         tried = [r.number for r in sent if len(sent) <= FEW or not {r.number - 1, r.number} <= reads]
         at_once = list(takewhile(lambda r: str(r) in {"PUT hint", "GET head", "PUT head"}, reversed(sent)))
-        return Steps(tried, commit, (at_once or sent)[-1].number)
+        pruned = next((r.number for r in sent if r.number > commit and r.deletes(".metadata.json")), 0)
+        return Steps(tried, commit, (at_once or sent)[-1].number, pruned)
 
 
 def held_from(number: int) -> Rule:
@@ -453,9 +456,9 @@ class Orders:
             sent = min((self.requests(position) for _ in range(TRIES)), key=len)
             commit = next((r.number for r in sent if r.method == "PUT" and r.version), 0)
             self.require(commit, "an append that writes no version")
-            pruned = any(r.deletes(".metadata.json") for r in sent if r.number > commit)
-            self.require(pruned or position != "expiring", "an append that deletes no old metadata")
             self.known_steps[position] = Steps.of(sent, commit)
+            pruned = self.known_steps[position].pruned
+            self.require(pruned or position != "expiring", "an append that deletes no old metadata")
         return self.known_steps[position]
 
     def rows(self) -> dict[str, Any]:
@@ -864,7 +867,7 @@ class Orders:
         position, event = name.split("/")
         steps = self.steps(position)
         for number in steps.tried:
-            if quick and number not in {1, steps.commit, steps.last}:
+            if quick and number not in {1, steps.commit, steps.pruned, steps.last}:
                 continue
             if number > steps.commit and event.startswith("left"):
                 continue  # the drop deletes the version the writer has written
