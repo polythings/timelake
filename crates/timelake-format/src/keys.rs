@@ -5,6 +5,7 @@
 //! duplicates. So a table stores the field ids too ([`KeyIds`]). For one from before that, the
 //! sort order it was created with has them.
 
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::result::Result as StdResult;
 use std::str::FromStr;
@@ -50,7 +51,7 @@ impl FromStr for KeyIds {
 }
 
 /// A column of one of a table's schemas.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PastColumn {
     /// Its field id.
     pub id: i32,
@@ -60,10 +61,12 @@ pub struct PastColumn {
     pub required: bool,
     /// Whether rows from before it was added have a value in it (Iceberg's `initial-default`).
     pub has_default: bool,
+    /// The fields inside it: those of a struct, the element of a list, or the key and value of a map.
+    pub inside: Vec<Self>,
 }
 
 /// One of the schemas in a table's metadata.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PastSchema {
     /// Its schema id; they count up from 0.
     pub id: i32,
@@ -85,7 +88,7 @@ impl PastSchema {
 /// What a table's metadata says about its columns, now and before.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ColumnHistory {
-    /// Every schema the metadata still has.
+    /// Every schema the metadata still has, by id.
     pub schemas: Vec<PastSchema>,
     /// The id of the current one.
     pub current: i32,
@@ -152,16 +155,40 @@ impl ColumnHistory {
 
     fn with_names_now(&self, contract: &Contract, ids: KeyIds) -> Contract {
         let name = |id: &i32| self.name_now(*id).cloned();
-        let of_another = |c: &PastColumn, id: i32| (c.id == id) != (Some(&c.name) == self.name_now(id));
-        let renamed = settings(contract, &ids).iter().flat_map(|s| &s.ids).any(|&id| self.has(|c| of_another(c, id)));
-        let now = Contract {
+        let key: Vec<i32> = settings(contract, &ids).iter().flat_map(|s| s.ids.iter().copied()).collect();
+        let key_names_moved = !self.is_complete() || self.share_names(|c| key.contains(&c.id));
+        let names_moved = key_names_moved || self.share_names(|_| true) || self.fields_inside_moved();
+        Contract {
             series_key: ids.series_key.iter().filter_map(name).collect(),
             time_column: name(&ids.time_column),
             ingest_time_column: ids.ingest_time_column.as_ref().and_then(name),
             key_ids: Some(ids),
+            key_names_moved,
+            names_moved,
             ..contract.clone()
-        };
-        Contract { keys_renamed: renamed || now.write_order() != contract.write_order(), ..now }
+        }
+    }
+
+    /// Whether a name of one of the columns `among` them, now or before, has also been another column's.
+    fn share_names(&self, among: impl Fn(&PastColumn) -> bool) -> bool {
+        let columns = || self.schemas.iter().flat_map(|s| &s.columns);
+        let names: HashMap<&str, i32> = columns().filter(|c| among(c)).map(|c| (c.name.as_str(), c.id)).collect();
+        columns().any(|c| names.get(c.name.as_str()).is_some_and(|id| *id != c.id))
+    }
+
+    /// Whether the fields inside a column differ between two schemas in more than some that only one of them has. A
+    /// cast from the one struct to the other, by name or by position, can then give a field the values of another.
+    fn fields_inside_moved(&self) -> bool {
+        let mut inside: HashMap<i32, Vec<HashSet<(i32, &str)>>> = HashMap::new();
+        let mut columns: Vec<_> = self.schemas.iter().flat_map(|s| &s.columns).collect();
+        while let Some(c) = columns.pop() {
+            inside.entry(c.id).or_default().push(c.inside.iter().map(|f| (f.id, f.name.as_str())).collect());
+            columns.extend(&c.inside);
+        }
+        inside.into_values().any(|mut fields| {
+            fields.sort_by_key(HashSet::len);
+            fields.windows(2).any(|pair| !pair[0].is_subset(&pair[1]))
+        })
     }
 
     /// The first sort order, if it is that of a key: Timelake creates a table sorted by its series
@@ -369,14 +396,17 @@ fn quoted(names: &[impl fmt::Debug]) -> String {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::slice::from_ref;
 
     use super::*;
 
+    fn column(id: i32, name: &str, inside: Vec<PastColumn>) -> PastColumn {
+        PastColumn { id, name: name.into(), required: id == 5, has_default: false, inside }
+    }
+
     /// A schema with columns by id and name; the insertion time is required.
     fn schema(id: i32, columns: &[(i32, &str)]) -> PastSchema {
-        let column =
-            |&(id, name): &(i32, &str)| PastColumn { id, name: name.into(), required: id == 5, has_default: false };
-        PastSchema { id, columns: columns.iter().map(column).collect() }
+        PastSchema { id, columns: columns.iter().map(|&(id, name)| column(id, name, vec![])).collect() }
     }
 
     const CREATED: [(i32, &str); 5] = [(1, "time"), (2, "device"), (3, "slot"), (4, "arrived"), (5, "_ingest_ts")];
@@ -397,14 +427,14 @@ mod tests {
         Contract::from_properties(&HashMap::from(properties.map(|(k, v)| (k.to_string(), v.to_string())))).unwrap()
     }
 
-    /// The series key, the time column, and the insertion time, with whether a name changed.
+    /// The series key, the time column, and the insertion time, with whether a name was another column's too.
     fn names(history: &ColumnHistory) -> StdResult<(String, String, String, bool), String> {
         let c = history.resolve(&contract("device", "_ingest_ts"))?;
-        Ok((c.series_key.join(","), c.time_column.unwrap(), c.ingest_time_column.unwrap(), c.keys_renamed))
+        Ok((c.series_key.join(","), c.time_column.unwrap(), c.ingest_time_column.unwrap(), c.key_names_moved))
     }
 
-    fn found(key: &str, time: &str, ingest: &str, changed: bool) -> (String, String, String, bool) {
-        (key.into(), time.into(), ingest.into(), changed)
+    fn found(key: &str, time: &str, ingest: &str, moved: bool) -> (String, String, String, bool) {
+        (key.into(), time.into(), ingest.into(), moved)
     }
 
     #[test]
@@ -414,14 +444,87 @@ mod tests {
         let more = [(1, "time"), (2, "device"), (4, "sent"), (5, "_ingest_ts"), (6, "slot")];
         assert_eq!(names(&history(&more)).unwrap(), found("device", "time", "_ingest_ts", false));
         let renamed = [(1, "ts"), (2, "dev"), (3, "slot"), (4, "arrived"), (5, "inserted")];
-        assert_eq!(names(&history(&renamed)).unwrap(), found("dev", "ts", "inserted", true));
+        assert_eq!(names(&history(&renamed)).unwrap(), found("dev", "ts", "inserted", false));
         let swapped = [(1, "arrived"), (2, "slot"), (3, "device"), (4, "time"), (5, "_ingest_ts")];
         assert_eq!(names(&history(&swapped)).unwrap(), found("slot", "arrived", "_ingest_ts", true));
+        let time = [(1, "at"), (2, "device"), (3, "slot"), (4, "time"), (5, "_ingest_ts")];
+        assert_eq!(names(&history(&time)).unwrap(), found("device", "at", "_ingest_ts", true));
         let ingest = [(1, "time"), (2, "device"), (3, "slot"), (4, "_ingest_ts"), (5, "arrived")];
         assert_eq!(names(&history(&ingest)).unwrap(), found("device", "time", "arrived", true));
-        // The old name belongs to a new column.
+        // The old name belongs to a new column, now or for a while.
         let again = [(1, "time"), (2, "dev"), (5, "_ingest_ts"), (6, "device")];
         assert_eq!(names(&history(&again)).unwrap(), found("dev", "time", "_ingest_ts", true));
+        let dropped = [(1, "time"), (2, "dev"), (5, "_ingest_ts")];
+        let schemas = vec![schema(0, &CREATED), schema(1, &again), schema(2, &dropped)];
+        let later = ColumnHistory { schemas, current: 2, ..history(&dropped) };
+        assert_eq!(names(&later).unwrap(), found("dev", "time", "_ingest_ts", true));
+    }
+
+    /// Whether the last-value index of a table with these columns, one schema after the other, can have a value of
+    /// another column.
+    fn index_may_be_wrong(schemas: &[&[PastColumn]]) -> bool {
+        let first = CREATED.map(|(id, name)| column(id, name, vec![])).to_vec();
+        let schemas = schemas.iter().zip(0..).map(|(more, id)| PastSchema { id, columns: [&first, *more].concat() });
+        let h = ColumnHistory { schemas: schemas.collect(), current: 0, ..history(&CREATED) };
+        let c = h.resolve(&contract("device", "_ingest_ts")).unwrap();
+        assert!(!c.key_names_moved && c.is_sorted(Some(1), Some(1)), "the key's names are the same");
+        assert_eq!(c.index_counts(), !c.names_moved);
+        c.names_moved
+    }
+
+    /// Any column can have its name from another one, not only one of the key.
+    #[test]
+    fn names_of_values_move_too() {
+        let c = |id: i32, name: &str| column(id, name, vec![]);
+        let created = [c(6, "low"), c(7, "high")];
+        assert!(!index_may_be_wrong(&[&created]));
+        assert!(!index_may_be_wrong(&[&created, &[c(6, "bottom"), c(7, "high")]]), "renamed");
+        assert!(!index_may_be_wrong(&[&created, &[c(7, "high")], &[c(7, "high"), c(8, "top")]]), "dropped, and added");
+        assert!(index_may_be_wrong(&[&created, &[c(6, "high"), c(7, "low")]]), "swapped");
+        assert!(index_may_be_wrong(&[&created, &[c(7, "high")], &[c(7, "high"), c(8, "low")]]), "added again");
+        let renamed = [c(6, "bottom"), c(7, "high")];
+        assert!(index_may_be_wrong(&[&created, &renamed, &[&renamed[..], &[c(8, "low")]].concat()]), "added again");
+        assert!(index_may_be_wrong(&[&created, &[c(6, "high"), c(7, "low")], &created]), "swapped, and back");
+    }
+
+    /// The key's names may have moved if the key can't be told.
+    #[test]
+    fn an_index_counts_only_with_a_known_key() {
+        let properties = [(property::TIME_COLUMN, "time"), (property::INGEST_TIME_COLUMN, "_ingest_ts")];
+        let of_table = |key: &str, now: &[(i32, &str)]| {
+            let properties = properties.into_iter().chain([(property::SERIES_KEY, key)]);
+            let properties = properties.map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            Contract::of_table(&properties, &history(now)).unwrap()
+        };
+        let known = of_table("device", &CREATED);
+        assert!(known.unknown_keys.is_none() && known.index_counts());
+        let dropped = [CREATED[0], CREATED[2], CREATED[4]];
+        for (key, now) in [("slot", &CREATED[..]), ("device", &dropped[..])] {
+            let unknown = of_table(key, now);
+            assert!(unknown.unknown_keys.is_some() && !unknown.index_counts());
+        }
+    }
+
+    /// So can a field inside one, and one that only takes the place of another.
+    #[test]
+    fn names_inside_columns_move_too() {
+        let c = |id: i32, name: &str| column(id, name, vec![]);
+        for depth in 0..3 {
+            let of = |fields: &[PastColumn]| {
+                (0..depth).fold(column(20, "s", fields.to_vec()), |s, i| column(21 + i, "list", vec![s]))
+            };
+            let created = of(&[c(10, "low"), c(11, "high")]);
+            let more = of(&[c(10, "low"), c(12, "mean"), c(11, "high")]);
+            let fewer = of(&[c(11, "high")]);
+            assert!(!index_may_be_wrong(&[&[], from_ref(&created), &[more], &[fewer]]), "added, and dropped");
+            for (what, later) in [
+                ("swapped", [c(10, "high"), c(11, "low")]),
+                ("added again", [c(12, "low"), c(11, "high")]),
+                ("another in its place", [c(12, "mean"), c(11, "high")]),
+            ] {
+                assert!(index_may_be_wrong(&[from_ref(&created), &[of(&later)]]), "{what}");
+            }
+        }
     }
 
     const SWAPPED: [(i32, &str); 4] = [(1, "time"), (2, "slot"), (3, "device"), (5, "_ingest_ts")];
@@ -469,7 +572,7 @@ mod tests {
         h.schemas.truncate(1);
         assert!(names(&h).unwrap_err().contains("timelake alter TABLE --set series-key=slot"));
         let c = h.resolve(&with_ids("device")).unwrap();
-        assert_eq!((c.series_key, c.key_ids.as_ref(), c.keys_renamed), (vec!["slot".to_string()], Some(&ids), true));
+        assert_eq!((c.series_key, c.key_ids.as_ref(), c.key_names_moved), (vec!["slot".to_string()], Some(&ids), true));
         // With a first sort order that isn't a key's, too, but not against one that is.
         h.sort_orders = vec![vec![3]];
         assert_eq!(h.resolve(&with_ids("device")).unwrap().series_key, ["slot"]);

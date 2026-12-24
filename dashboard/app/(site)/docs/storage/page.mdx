@@ -115,6 +115,7 @@ Then each query reads its data: one GET per run of missing blocks, a few per fil
 
 - Within the interval a query sends no request for the table’s version: that saves two HEADs and their round trip (about 55 ms from a laptop to S3) on each query.
 - The price is freshness: a query can miss commits other processes made in the last interval. The process’s own commits are always seen, and writers always check, since a commit is a conditional write.
+- A check that fails doesn’t count: its query returns the error, and the next one checks again.
 - **Why the default is 1 second:** results then lag other writers by at most a second, as they did before the setting existed, and the queries of one dashboard refresh share one check. Raise it for dashboards that refresh often and can be that far behind.
 
 **`timelake_warm_connections`.** Opens connections early so data reads don’t wait for TCP and TLS setup.
