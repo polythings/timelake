@@ -49,7 +49,9 @@ export interface Store {
   /**
    * Deletes objects; a missing one is no error. Don't send a request again that failed or timed out: the store may have
    * carried it out, and another writer may have put a new object at the key since. A later maintenance run deletes what
-   * is left.
+   * is left. If each object takes a request of its own, send them one after the other in the order given, and stop at
+   * the first that fails: metadata files come oldest first, and those that stay have to lead up to the newest version.
+   * If a call for data files fails, maintenance sends them again in halves, until it has the ones that can't go.
    */
   delete(keys: string[]): Promise<void>
   exists?(key: string): Promise<boolean>
@@ -89,6 +91,8 @@ export interface MaintainReport {
   duplicatesRemoved: number
   /** Compaction left files a later run merges: it stopped at `maxBytes`, or merged a large group in parts. */
   moreToCompact: boolean
+  /** Files compaction left alone, because it can't match their columns with the table's for certain. */
+  filesUnmatched: string[]
   partitionsDropped: number
   filesDropped: number
   /** Always 0 here: the engine refreshes rollups, the WebAssembly writer doesn't. */

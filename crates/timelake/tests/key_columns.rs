@@ -12,7 +12,7 @@ use common::{
     Change, T0, change_fields, change_metadata, f64_values, no_maintenance, opts, rows, scalar_i64, temp_lake,
 };
 use serde_json::{Value, json};
-use timelake::{Lake, MaintainOptions, Session, Table, UpgradeOptions, property};
+use timelake::{Error, Lake, MaintainOptions, Session, Table, UpgradeOptions, property};
 use timelake_format::metadata::{Metadata, TimelakeMetadata};
 
 /// The columns of [`readings`] when the table is created.
@@ -90,11 +90,11 @@ async fn appends_go_on_after_a_key_column_was_renamed() {
         );
         assert_eq!(f64_values(&rows(&Session::new(lake.clone()), &latest).await), [3.0, 3.5], "{what}");
 
-        // Files are read by column name, so queries stop and compaction leaves them (#291).
+        // Queries find a file's columns by name, so they stop (#291). Compaction goes by field id.
         let why = query_error(&lake).await;
         assert!(why.contains("changed the name of a key column"), "{what}: {why}");
-        let (after, report) = table.maintain(MaintainOptions::default()).await.unwrap();
-        assert_eq!((report.files_rewritten, after.files().await.unwrap().len()), (0, 4), "{what}");
+        let (_, report) = table.maintain(MaintainOptions::default()).await.unwrap();
+        assert_eq!((report.files_rewritten, report.duplicates_removed), (4, 0), "{what}");
     }
 }
 
@@ -310,10 +310,19 @@ async fn a_later_sort_order_does_not_change_the_key() {
                     without_key_ids(m);
                 }
             });
-            let (_, table) = reopened(&dir).await;
+            let (lake, table) = reopened(&dir).await;
             assert_eq!(table.contract().sort_columns(), ["slot", "time"], "{what}");
-            let (_, appended) = table.append(&[readings(names, 2)], no_maintenance()).await.unwrap();
+            let (table, appended) = table.append(&[readings(names, 2)], no_maintenance()).await.unwrap();
             assert_eq!(appended.rows, 2, "{what}");
+
+            // By name, the two devices of an older file would be one: they are in the same slot.
+            let (_, report) = table.maintain(MaintainOptions::default()).await.unwrap();
+            assert_eq!((report.files_rewritten, report.duplicates_removed), (3, 0), "{what}");
+            // Where the metadata shows the swap, queries stop (#291).
+            if first_schema_gone {
+                let devices = "SELECT count(DISTINCT slot) * 100 + count(*) FROM iot.r";
+                assert_eq!(scalar_i64(&Session::new(lake), devices).await, 206, "{what}");
+            }
         }
     }
 }
@@ -392,4 +401,35 @@ async fn snapshots_expire_although_a_rollup_cannot_be_refreshed() {
     let why = table.maintain(MaintainOptions::default()).await.unwrap_err().to_string();
     assert!(why.contains("device"), "{why}");
     assert_eq!(lake.table("iot.r").await.unwrap().metadata().snapshots().count(), 1);
+}
+
+/// After a rename, queries stop, so a rollup can't be refreshed, but compaction goes on. It leaves
+/// the partition that stays past the retention for the rows the rollup lacks.
+#[tokio::test(flavor = "multi_thread")]
+async fn compaction_after_a_rename_leaves_what_stays_for_a_rollup() {
+    let (dir, lake) = temp_lake();
+    let mut options = opts();
+    options.properties.insert(property::RETENTION.into(), "30d".into());
+    let table = lake.create_table("iot.r", &readings(NAMES, 0).schema(), options).await.unwrap();
+    table.append(&[readings(NAMES, 0)], no_maintenance()).await.unwrap();
+    let create = "CREATE MATERIALIZED ROLLUP iot.r_1h AS \
+                  SELECT device, time_bucket(INTERVAL '1 hour', time) AS bucket, max(value) FROM iot.r \
+                  GROUP BY device, bucket WITH (refresh_interval = 'off')";
+    rows(&Session::new(lake.clone()), create).await;
+    change_fields(&dir, &lake.table("iot.r").await.unwrap(), |f| f[1]["name"] = json!("dev"));
+
+    let (lake, mut table) = reopened(&dir).await;
+    let minutes_a_day = 24 * 60;
+    let days = (chrono::Utc::now().timestamp_micros() - T0) / 60_000_000 / minutes_a_day;
+    let today = i32::try_from(days * minutes_a_day).unwrap();
+    for minute in [1, 2, 3, today, today + 1] {
+        let readings = readings(["time", "dev", "slot", "value"], minute);
+        (table, _) = table.append(&[readings], no_maintenance()).await.unwrap();
+    }
+    let Err(Error::RollupNotRefreshed { report, .. }) = table.maintain(MaintainOptions::default()).await else {
+        panic!("the rollup can't be refreshed");
+    };
+    assert_eq!((report.partitions_dropped, report.files_rewritten, report.files_written), (0, 2, 1), "{report:?}");
+    // The four files of the old day, and today's one.
+    assert_eq!(lake.table("iot.r").await.unwrap().files().await.unwrap().len(), 5);
 }
