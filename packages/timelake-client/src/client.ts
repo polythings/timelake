@@ -607,7 +607,7 @@ export class TableHandle<T = Row> {
       } else end = found + step
     }
     while (end - found > 1) {
-      const mid = found + Math.floor((end - found) / 2)
+      const mid: number = found + Math.floor((end - found) / 2)
       if (await requests.exists(this.metadataUrl(mid))) found = mid
       else end = mid
     }
