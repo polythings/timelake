@@ -248,7 +248,6 @@ async fn two_processes_write_a_batch_redelivered_after_expiry_once() {
 /// This process has nothing to write while another commits often enough, with maintenance, for the
 /// version it holds to expire.
 #[tokio::test]
-#[ignore = "known gap: a commit onto a version that expiry has deleted is reported and lost (#256)"]
 async fn a_flush_after_many_commits_by_another_writer_loses_nothing() {
     let dir = TempDir::new().unwrap();
     let pipeline = Pipeline::open(config(&dir, "")).await.unwrap();

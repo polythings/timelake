@@ -6,7 +6,7 @@ status: done
 updated: 2026-12-23
 versions: [0.5.0, 0.7.0, unreleased]
 related: [7, 21, 23]
-issues: [71, 84, 85, 88]
+issues: [42, 71, 84, 85, 88, 278]
 ---
 
 # 22. Block cache
@@ -58,6 +58,7 @@ for a newer table version, which P6 addresses.
 - A footer is in that cache once: encoded, as a head carries it, until a scan needs it, and decoded from then on. All
   sessions share it; DataFusion's own cache of footers (one per session) isn't used for a lake's files. A scan holds the
   footers of its files while it runs, so it reads each at most once with any budget.
+- Not in the budget: loaded table versions with their file lists (#278), and the footers a running query holds.
 - Request rate (`timelake_request_rate = adaptive | <requests a second> | off`): when the store answers 429 or 503, the
   rate of all requests to it halves, then grows by 5% of the throttled rate a second, and the limit is lifted at twice
   that rate. `object_store` retries each throttled request by itself, which leaves the rate of the others as it was. A
@@ -74,6 +75,7 @@ for a newer table version, which P6 addresses.
 - [#84](https://github.com/polythings/timelake/issues/84) Cache: on a cold miss, also fetch the series' neighbouring pages (read-ahead)
 - [#85](https://github.com/polythings/timelake/issues/85) Spike: keep cached data compressed (Parquet bytes, Arrow or Vortex)
 - [#88](https://github.com/polythings/timelake/issues/88) Spike: an optional read-through cache shared by readers in one region
+- [#278](https://github.com/polythings/timelake/issues/278) Metadata cache: count loaded table versions in the budget
 
 ## History
 

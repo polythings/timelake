@@ -6,7 +6,7 @@ status: in-progress
 updated: 2026-12-23
 versions: [0.1.0, unreleased]
 related: [1, 6, 12, 22, 27, 33]
-issues: [17, 32, 36, 56, 62]
+issues: [17, 32, 36, 56, 62, 287, 291]
 ---
 
 # 21. Timelake reader
@@ -37,9 +37,9 @@ We don't try to beat DuckDB as a general engine. We win by using knowledge a gen
 | **Hot-tier merge** for instant freshness ([spec 14](0014-hot-tier.md)) | Planned |
 
 **Counters:** a query counts what it read (`timelake sql --stats`, `Lake.sql_with_stats()`, `Session::sql_with_stats`):
-data files considered and pruned by the metadata's bounds, row groups read and pruned by statistics and bloom filters,
-bytes, metadata and block cache hits, and requests by kind. Files and row groups are the query's own (its physical plan's
-metrics). Caches and requests are the lake's counters, compared before and after, since a request often serves several
+data files considered, pruned by the metadata's bounds, and opened, row groups read and pruned by statistics and bloom
+filters, bytes, metadata and block cache hits, and requests by kind. Files and row groups are the query's own (its
+physical plan's metrics). Caches and requests are the lake's counters, compared before and after, since a request often serves several
 queries. Requests are counted where `object_store` sends HTTP, so listings, retries and throttled answers are in.
 
 **Engine:** a DataFusion `TableProvider` per table, optimizer rules (rollup routing, latest-row rewrites, newest-first,
@@ -64,6 +64,8 @@ Results are Arrow, so Polars, pandas and DuckDB take them zero-copy.
 - [#36](https://github.com/polythings/timelake/issues/36) Reader: a series index that covers some files, with statistics pruning for the rest
 - [#56](https://github.com/polythings/timelake/issues/56) Query: load each table once when concurrent queries need it
 - [#62](https://github.com/polythings/timelake/issues/62) Permissions: re-apply row filters that the scan only uses for pruning
+- [#287](https://github.com/polythings/timelake/issues/287) Browser reader: find columns by field id, so values written before a rename aren't missing
+- [#291](https://github.com/polythings/timelake/issues/291) Older data files are read by column name: a rename gives nulls, and compaction after a swap writes values into the wrong columns
 
 ## History
 

@@ -23,7 +23,8 @@ const CONCURRENT_PARTITION_WRITES: usize = 8;
 /// Options for [`Table::append`].
 #[derive(Clone, Debug, Default)]
 pub struct AppendOptions {
-    /// Idempotency key: appending the same batch id twice commits once.
+    /// Idempotency key: appending the same batch id twice commits once, as long as the snapshot of the
+    /// first append is kept.
     pub batch_id: Option<String>,
     /// Override the table's `timelake.auto-maintain`.
     pub maintain: Option<bool>,
@@ -104,7 +105,7 @@ impl Table {
         let snapshot_times = table.metadata().snapshots().map(|s| s.timestamp_ms());
         let now_ms = chrono::Utc::now().timestamp_millis();
         let opts = MaintainOptions::inline(table.contract(), snapshot_times, touched, now_ms);
-        match table.maintain(opts).await {
+        match table.maintain_this(opts).await {
             Ok((maintained, report)) => {
                 result.maintenance = (!report.is_noop()).then_some(Ok(report));
                 Ok((maintained, result))
