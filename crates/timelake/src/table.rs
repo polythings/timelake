@@ -9,6 +9,7 @@ use iceberg::spec::{
     DataContentType, DataFile, DataFileBuilder, DataFileFormat, Datum, ManifestContentType, ManifestFile,
     ManifestStatus, NestedFieldRef, PrimitiveLiteral, SnapshotRef, TableMetadata, TableMetadataBuilder,
 };
+use timelake_format::columns::{NAME_MAPPING, TableColumns};
 use timelake_format::commit::{VersionId, is_table};
 use timelake_format::iceberg as shared;
 use timelake_format::keys::{ColumnHistory, PastColumn, PastSchema};
@@ -327,6 +328,12 @@ impl Table {
     /// Arrow schema of the table (fields carry Iceberg field ids as `PARQUET:field_id` metadata).
     pub fn schema(&self) -> SchemaRef {
         self.schema.clone()
+    }
+
+    /// The columns, to find them in data files whatever they were called when a file was written.
+    pub(crate) fn columns(&self) -> TableColumns {
+        let mapping = self.metadata().properties().get(NAME_MAPPING);
+        TableColumns::new(self.schema(), &column_history(self.metadata()), mapping.map(String::as_str))
     }
 
     /// Loads the latest committed version.

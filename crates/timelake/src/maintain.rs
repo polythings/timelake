@@ -11,6 +11,8 @@ use arrow::compute::concat_batches;
 use futures::{StreamExt, TryStreamExt};
 use iceberg::spec::{DataFile, ManifestStatus, SnapshotRef, TableMetadata};
 use parquet::arrow::ParquetRecordBatchStreamBuilder;
+use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
+use timelake_format::columns::TableColumns;
 use timelake_format::layout::metadata_prefix;
 use timelake_format::maintain::{
     CompactionPlan, MAX_MERGE_INPUTS, Missing, PlanFile, SnapshotTime, compaction_plan as plan, expired_snapshots,
@@ -24,7 +26,7 @@ use tokio::sync::{Semaphore, mpsc};
 use crate::commit::{Change, commit, publish_retrying, rows_writable, unless_gone};
 use crate::error::{Error, Result};
 use crate::rollup::refresh_all;
-use crate::storage::Uploads;
+use crate::storage::{ParquetFile, Uploads};
 use crate::summary;
 use crate::table::{LiveEntry, Table};
 use crate::write::{PartitionWriter, file_partition, row_groups, writer_properties};
@@ -93,13 +95,8 @@ async fn retention(table: &Table, report: &mut MaintainReport) -> Result<Table> 
 /// removing duplicate `(series_key, time)` rows (latest write wins) when dedup is on.
 async fn compact(table: &Table, opts: &MaintainOptions, report: &mut MaintainReport) -> Result<Table> {
     rows_writable(table)?;
-    if table.contract().keys_renamed {
-        // Files are read by column name: rows from before would get the wrong keys, and be taken
-        // for duplicates (#291).
-        return Ok(table.clone());
-    }
     let plan = compaction_plan(table, opts).await?;
-    report.more_to_compact = plan.more_to_compact;
+    (report.more_to_compact, report.files_unmatched) = (plan.more_to_compact, plan.files_unmatched);
     if plan.groups.is_empty() {
         return Ok(table.clone());
     }
@@ -175,11 +172,12 @@ async fn rewrite_partition(table: &Table, files: &[LiveEntry], mut writer: Parti
     let order = contract.write_order();
     let unique = if contract.dedup { contract.sort_columns().len() } else { 0 };
     let sort_order_id = i32::try_from(table.metadata().default_sort_order_id()).ok();
+    let columns = Arc::new(table.columns());
     let mut inputs: Vec<_> = files
         .iter()
         .map(|e| {
             let sorted = order.is_empty() || e.data_file.sort_order_id() == sort_order_id;
-            read_ahead(table, &e.data_file, (!sorted).then(|| order.clone()))
+            read_ahead(table, &columns, &e.data_file, (!sorted).then(|| order.clone()))
         })
         .collect();
     let keys: Vec<&str> = order.iter().map(String::as_str).collect();
@@ -220,17 +218,51 @@ pub(crate) struct Compaction {
     pub groups: Vec<(Option<i32>, Vec<LiveEntry>)>,
     /// A later run has more to merge.
     pub more_to_compact: bool,
+    /// How many files stay because their columns don't match the table's.
+    pub files_unmatched: usize,
 }
 
 /// Which files of which partitions to rewrite.
 pub(crate) async fn compaction_plan(table: &Table, opts: &MaintainOptions) -> Result<Compaction> {
     let files = table.files().await?;
-    let time_id = table.time_field_id();
-    let planned: Vec<PlanFile<'_>> = files.iter().map(|e| plan_file(e, time_id)).collect();
+    let (time_id, columns) = (table.time_field_id(), table.columns());
+    let mut planned: Vec<PlanFile<'_>> = files.iter().map(|e| plan_file(e, time_id)).collect();
     let sort_order_id = i32::try_from(table.metadata().default_sort_order_id()).ok();
-    let CompactionPlan { groups, more_to_compact } = plan(table.contract(), sort_order_id, &planned, opts);
+    let mut checked = HashSet::new();
+    let CompactionPlan { groups, more_to_compact } = loop {
+        let plan = plan(table.contract(), sort_order_id, &planned, opts);
+        // Footers are read for a table whose columns have changed only.
+        let mut new = if columns.never_changed() { vec![] } else { plan.unchecked(&mut checked) };
+        // The futures are created up front so the returned future stays `Send`.
+        let checks: Vec<_> = new.iter().map(|&i| open(table, &columns, &files[i].data_file)).collect();
+        let mut checks = futures::stream::iter(checks).buffered(CONCURRENT_METADATA_READS).enumerate();
+        while let Some((n, opened)) = checks.next().await {
+            planned[new[n]].matches = opened?.is_some();
+        }
+        drop(checks);
+        new.retain(|&i| !planned[i].matches);
+        if new.is_empty() {
+            break plan;
+        }
+    };
+    let files_unmatched = planned.iter().filter(|f| !f.matches).count();
     let groups = groups.into_iter().map(|g| (g.partition, g.files.iter().map(|&i| files[i].clone()).collect()));
-    Ok(Compaction { groups: groups.collect(), more_to_compact })
+    Ok(Compaction { groups: groups.collect(), more_to_compact, files_unmatched })
+}
+
+/// Reads a data file's footer, to read its rows with the table's `columns`: `None` if they can't be
+/// matched with the file's for certain.
+async fn open(
+    table: &Table,
+    columns: &TableColumns,
+    file: &DataFile,
+) -> Result<Option<ParquetRecordBatchStreamBuilder<ParquetFile>>> {
+    let mut reader = table.lake().storage().parquet_file(file.file_path(), file.file_size_in_bytes())?;
+    let loaded = ArrowReaderMetadata::load_async(&mut reader, ArrowReaderOptions::new()).await?;
+    let found = columns.for_rewrite(loaded.metadata())?;
+    Ok(found.map(|(metadata, mask)| {
+        ParquetRecordBatchStreamBuilder::new_with_metadata(reader, metadata).with_projection(mask)
+    }))
 }
 
 /// A live file as compaction planning sees it; `time_id` is the time column's field id.
@@ -244,20 +276,27 @@ fn plan_file(e: &LiveEntry, time_id: Option<i32>) -> PlanFile<'_> {
         sequence_number: e.sequence_number,
         sort_order_id: f.sort_order_id(),
         newest_time,
+        matches: true,
     }
 }
 
 /// Reads a data file in a task of its own, a few batches ahead of the merge, aligned to the table
 /// schema. A file not in the table's sort order is read whole and sorted by `sort` first.
-fn read_ahead(table: &Table, df: &DataFile, sort: Option<Vec<String>>) -> mpsc::Receiver<Result<RecordBatch>> {
+fn read_ahead(
+    table: &Table,
+    columns: &Arc<TableColumns>,
+    df: &DataFile,
+    sort: Option<Vec<String>>,
+) -> mpsc::Receiver<Result<RecordBatch>> {
     let (tx, rx) = mpsc::channel(READ_AHEAD);
-    let storage = table.lake().storage().clone();
-    let (schema, uri, size) = (table.schema(), df.file_path().to_string(), df.file_size_in_bytes());
+    let (table, schema, columns, df) = (table.clone(), table.schema(), Arc::clone(columns), df.clone());
     tokio::spawn(async move {
         let read = async {
-            let reader = storage.parquet_file(&uri, size)?;
-            let stream =
-                ParquetRecordBatchStreamBuilder::new(reader).await?.with_batch_size(READ_BATCH_ROWS).build()?;
+            let uri = df.file_path();
+            let opened = open(&table, &columns, &df).await?.ok_or_else(|| {
+                Error::invalid(format!("{uri}: its columns can't be matched with the table's for certain"))
+            })?;
+            let stream = opened.with_batch_size(READ_BATCH_ROWS).build()?;
             Ok::<_, Error>(stream.map(|b| Ok::<_, Error>(align_batch(&b?, &schema)?)))
         };
         let mut stream = match read.await {

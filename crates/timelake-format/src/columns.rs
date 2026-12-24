@@ -8,7 +8,10 @@ use std::sync::Arc;
 
 use arrow_schema::{DataType, Field, FieldRef, Fields, Schema, SchemaRef};
 use bytes::Bytes;
-use parquet::arrow::{ARROW_SCHEMA_META_KEY, PARQUET_FIELD_ID_META_KEY, encode_arrow_schema, parquet_to_arrow_schema};
+use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
+use parquet::arrow::{
+    ARROW_SCHEMA_META_KEY, PARQUET_FIELD_ID_META_KEY, ProjectionMask, encode_arrow_schema, parquet_to_arrow_schema,
+};
 use parquet::errors::ParquetError;
 use parquet::file::metadata::{
     ColumnChunkMetaData, FileMetaData, KeyValue, PageIndexPolicy, ParquetMetaData, ParquetMetaDataBuilder,
@@ -19,6 +22,7 @@ use serde_json::Value;
 
 use crate::footer;
 use crate::keys::ColumnHistory;
+use crate::rows::rewritable;
 
 /// Iceberg's table property with the names that files without field ids use.
 pub const NAME_MAPPING: &str = "schema.name-mapping.default";
@@ -97,6 +101,36 @@ impl TableColumns {
         };
         let root = Type::group_type_builder(file.schema().name()).with_fields(nodes).build()?;
         Ok(Fitted { footer: Some(with_schema(footer, root, &Schema::new(fields))?), certain })
+    }
+
+    /// Whether the table has had the same columns since it was created, so that every file has them.
+    pub fn never_changed(&self) -> bool {
+        self.unchanged && self.complete
+    }
+
+    /// How to read the file with `footer` to write its rows again with the table's columns: under
+    /// the names of today, without the columns that the table doesn't have. `None` for a file that
+    /// has to stay as it is, because a value might get into the wrong column or be lost.
+    pub fn for_rewrite(
+        &self,
+        footer: &Arc<ParquetMetaData>,
+    ) -> Result<Option<(ArrowReaderMetadata, ProjectionMask)>, ParquetError> {
+        let fitted = self.fit(footer)?;
+        if !fitted.certain {
+            return Ok(None);
+        }
+        let footer = fitted.footer.map_or_else(|| Arc::clone(footer), Arc::new);
+        let metadata = ArrowReaderMetadata::try_new(footer, ArrowReaderOptions::new())?;
+        let mut roots = vec![];
+        for (i, column) in metadata.schema().fields().iter().enumerate() {
+            match self.schema.field_with_name(column.name()) {
+                Ok(field) if rewritable(column.data_type(), field.data_type()) => roots.push(i),
+                Ok(_) => return Ok(None),
+                Err(_) => {}
+            }
+        }
+        let mask = ProjectionMask::roots(metadata.parquet_schema(), roots);
+        Ok(Some((metadata, mask)))
     }
 
     /// The field id of each of a file's top-level columns; `None` if they can't be told for certain.
@@ -378,7 +412,7 @@ mod tests {
     use arrow_array::builder::{Int32Builder, ListBuilder, StructBuilder};
     use arrow_array::{ArrayRef, Float64Array, Int32Array, ListArray, RecordBatch, StringArray, StructArray};
     use parquet::arrow::ArrowWriter;
-    use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
     use parquet::file::properties::{EnabledStatistics, WriterProperties};
 
     use super::*;
