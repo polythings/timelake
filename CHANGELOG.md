@@ -13,8 +13,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - `timebench compat` lets this version and the last release append to, maintain, and read the same tables in turns: many
   kinds of tables, each form of the head, and several orders of who does what. The Python package and the TypeScript
   client of both versions have to give the answers worked out from the rows. CI runs a part, the release script all.
-- Benchmarks: results say which build of Timelake they measured, by the SHA-256 of the library and the command line.
-  Until a release, all builds have one version.
+- Benchmarks: results say which build of Timelake they measured, by the SHA-256 of the library and the command line, and
+  by its commit if they ran on the machine of the weekly runs. Until a release, all builds have one version.
 - Benchmarks: `timebench reads` sends a stream of small reads (latest values, the last hour, now and then a long range)
   to tables a run left, and reports p50, p90, and p99, requests, and the share served by each tier of the cache.
 - Limits for queries, as session settings, all off by default: `memory-limit` with `spill-to-disk` (a query that needs
@@ -122,6 +122,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   another Iceberg catalog, lost everything in it. Now such a drop is an error and deletes nothing, and so is creating a
   table in such a directory ([#352](https://github.com/polythings/timelake/issues/352)). What Timelake itself left
   there is still deleted.
+- In a checkout, `uv sync` builds the Python package again when only `Cargo.lock`, a `Cargo.toml`, or the version of Rust
+  changed. Until now, a benchmark or a test could go on with the build from before an update of dependencies.
 - `timelake upgrade` on a table without a last-value index, such as one that another engine has written to:
   - Rows that others appended while it read the table weren't in the index, and after a rollback it had rows that the
     table no longer has. `latest()` answered from it until the next reading of each series. The upgrade now adds the
