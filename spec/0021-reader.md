@@ -3,15 +3,15 @@ number: 21
 title: Timelake reader
 area: Reading
 status: in-progress
-updated: 2026-12-23
+updated: 2026-12-24
 versions: [0.1.0, unreleased]
 related: [1, 6, 12, 22, 27, 33]
-issues: [17, 32, 36, 56, 62, 285, 286, 287, 291]
+issues: [17, 32, 36, 56, 62, 285, 286, 291]
 ---
 
 # 21. Timelake reader
 
-**In progress** · updated 2026-12-23 · versions 0.1.0, unreleased · milestone: [v0: a maintenance-free time-series table on S3](milestones/v0.md)
+**In progress** · updated 2026-12-24 · versions 0.1.0, unreleased · milestone: [v0: a maintenance-free time-series table on S3](milestones/v0.md)
 · related: [spec 1](0001-iceberg-tables.md), [spec 6](0006-last-value-index.md), [spec 12](0012-late-data-and-dedup.md), [spec 22](0022-block-cache.md), [spec 27](0027-rollups.md), [spec 33](0033-duckdb-extension.md)
 
 ## Summary
@@ -87,6 +87,15 @@ lake.latest("iot.sensor")                      # from the last-value index
 ```
 Results are Arrow, so Polars, pandas and DuckDB take them zero-copy.
 
+**In the browser** (`timelake-wasm`), a file belongs to its table: opening one takes the table's schema and history,
+gives the file's footer the names of today (`timelake_format::columns`, [spec 4](0004-table-contract.md)), and every
+batch then gets the table's columns, a missing one as nulls. A column is planned with all of its Parquet leaves, so a
+struct comes whole; only a column that is a leaf itself has statistics to skip row groups by. The rules above hold here
+too: a query that needs a column that is unclear in a file stops with an error, `latest()` reads the data files where
+the last-value index can be wrong (`Contract::index_counts`), as for a table without one, and every query stops while
+the key isn't known. The reader leaves out no copies of a reading, so it needs the key columns only for `latest()`.
+Structs, also in lists and maps, get the fields the table has now, a missing one as null (`timelake_format::nested`).
+
 ## Open questions and issues
 
 - [#17](https://github.com/polythings/timelake/issues/17) Metrics: scan counters, table health in info, last maintenance time
@@ -96,7 +105,6 @@ Results are Arrow, so Polars, pandas and DuckDB take them zero-copy.
 - [#62](https://github.com/polythings/timelake/issues/62) Permissions: re-apply row filters that the scan only uses for pruning
 - [#285](https://github.com/polythings/timelake/issues/285) Skip files at run time by bounds that cover the values, not exact ones
 - [#286](https://github.com/polythings/timelake/issues/286) NaN on write: keep, clear the sign bit, or store one NaN
-- [#287](https://github.com/polythings/timelake/issues/287) Browser reader: find columns by field id, so values written before a rename aren't missing
 - [#291](https://github.com/polythings/timelake/issues/291) Older data files are read by column name: a rename gives nulls, and compaction after a swap writes values into the wrong columns
 
 ## History
@@ -106,4 +114,5 @@ Results are Arrow, so Polars, pandas and DuckDB take them zero-copy.
 - 2026-10-19: moved from SPEC.md into spec 17, then into this spec when the specs were regrouped one per feature.
 - 2026-10-20: links D24, the reason the table provider is Timelake's own rather than `iceberg-datafusion`.
 - 2026-12-23: scan counters (#17); bounds of float columns with NaN are unknown (#284).
-- 2026-12-24: scans declare their order only up to the first float column (#302); columns are found by field id (#291).
+- 2026-12-24: scans declare their order only up to the first float column (#302); columns are found by field id, by
+  queries (#291) and by the browser reader (#287), which also reads nested columns whole (#303).

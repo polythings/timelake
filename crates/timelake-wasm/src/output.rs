@@ -33,7 +33,7 @@ pub(crate) fn to_json(batches: &[RecordBatch]) -> Result<String> {
 
 /// The wider of two types of one column in different files, as Iceberg's type promotions widen
 /// them (`int` to `long`, `float` to `double`, a decimal's precision).
-fn wider(one: &DataType, other: &DataType) -> Option<DataType> {
+pub(crate) fn wider(one: &DataType, other: &DataType) -> Option<DataType> {
     use DataType::{Decimal128, Float32, Float64, Int32, Int64};
     Some(match (one, other) {
         _ if one == other => one.clone(),

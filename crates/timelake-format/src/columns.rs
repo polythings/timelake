@@ -311,7 +311,7 @@ fn nested_names_are_current(node: &Type, table: &DataType) -> bool {
     match table {
         DataType::Struct(fields) if node.is_group() => {
             let ids: Vec<_> = node.get_fields().iter().map(|n| node_id(n)).collect();
-            FieldIndex::new(fields).names_are_current(node.get_fields(), &ids, true)
+            !ids.contains(&None) && FieldIndex::new(fields).names_are_current(node.get_fields(), &ids, true)
         }
         DataType::List(f) | DataType::LargeList(f) | DataType::Map(f, _) if holds_struct(f.data_type()) => {
             let (inner, types) = (inside(node), entry_types(table));
@@ -393,10 +393,13 @@ fn renamed_type(
         return Ok(Some((Arc::clone(node), arrow.clone())));
     }
     if let (DataType::Struct(arrow), DataType::Struct(table), true) = (arrow, table, node.is_group()) {
-        let ids: Vec<_> = node.get_fields().iter().map(|n| node_id(n)).collect();
-        let Some((nodes, fields)) = renamed(node.get_fields(), arrow, &ids, &FieldIndex::new(table), true)? else {
+        let (inner, table) = (node.get_fields(), FieldIndex::new(table));
+        let ids: Vec<_> = inner.iter().map(|n| node_id(n)).collect();
+        // A field without an id can be any of the table's.
+        if ids.contains(&None) {
             return Ok(None);
-        };
+        }
+        let Some((nodes, fields)) = renamed(inner, arrow, &ids, &table, true)? else { return Ok(None) };
         return Ok(Some((Arc::new(with_fields(node, nodes)?), DataType::Struct(fields.into()))));
     }
     let (inner, from, to) = (inside(node), entry_types(arrow), entry_types(table));
@@ -799,6 +802,23 @@ mod tests {
         history.schemas.remove(0);
         let table = TableColumns::new(&Schema::new(vec![number(1, "a")]), &history, None);
         assert!(!table.fit(&some("z")).unwrap().certain);
+    }
+
+    /// The same inside a struct: the struct can't be told, the columns beside it can.
+    #[test]
+    fn a_field_without_an_id_makes_its_struct_unclear() {
+        let inner = |ids: [i32; 2]| Fields::from(vec![number(ids[0], "x"), number(ids[1], "y")]);
+        for ids in [[11, 0], [0, 0]] {
+            let written = StructArray::new(inner(ids), vec![numbers([1, 2]), numbers([3, 4])], None);
+            let s = field(1, "s", DataType::Struct(inner(ids)));
+            let (_, footer) = file(vec![(s, Arc::new(written)), (number(2, "a"), numbers([5, 6]))]);
+            let s = field(1, "s", DataType::Struct(inner([11, 12])));
+            let fitted = table(&[s, number(2, "b")]).fit(&footer).unwrap();
+            assert!(!fitted.certain && fitted.unclear == ["s"], "{ids:?}");
+            let fields = fitted.footer.unwrap();
+            let fields = fields.file_metadata().schema().get_fields();
+            assert_eq!(fields.iter().map(|f| f.name()).collect::<Vec<_>>(), ["s (dropped)", "b"]);
+        }
     }
 
     /// A struct in the file where the table has a list: the column can't be told, the others can.

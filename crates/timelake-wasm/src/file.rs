@@ -1,19 +1,23 @@
 //! Reading a Parquet file through byte ranges the host fetched: plan the ranges, then decode.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
 use arrow_array::RecordBatch;
+use arrow_schema::{FieldRef, SchemaRef};
 use bytes::{Buf, Bytes};
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder};
 use parquet::errors::ParquetError;
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader};
 use parquet::file::reader::{ChunkReader, Length};
+use timelake_format::columns::NAME_MAPPING;
 
+use crate::columns::{FileColumns, with_fields};
 use crate::error::{Error, Result};
 use crate::filter::filter;
+use crate::meta::TableMeta;
 use crate::prune::row_group_may_match;
 use crate::spec::QuerySpec;
 
@@ -90,54 +94,83 @@ pub fn coalesce(mut ranges: Vec<Range<u64>>, gap: u64) -> Vec<Range<u64>> {
     merged
 }
 
-/// A Parquet file opened from its footer. [`plan`](Self::plan) picks row groups and columns and
-/// says which bytes to fetch; after [`add_range`](Self::add_range), [`read`](Self::read) decodes.
+/// A Parquet file of a table, opened from its footer: a data file, or the last-value index.
+/// [`plan`](Self::plan) picks row groups and columns and says which bytes to fetch; after
+/// [`add_range`](Self::add_range), [`read`](Self::read) decodes.
 #[derive(Debug)]
 pub struct FileReader {
     data: SparseFile,
     meta: Arc<ParquetMetaData>,
     reader_meta: ArrowReaderMetadata,
+    /// The table's columns.
+    schema: SchemaRef,
+    /// Those whose values in this file can't be told.
+    unclear: Vec<String>,
     row_groups: Vec<usize>,
+    /// The planned columns of the table, and where the file has them.
+    fields: Vec<FieldRef>,
     leaves: Vec<usize>,
 }
 
 impl FileReader {
-    /// Opens a file of `size` bytes; `tail` must hold at least the last [`footer_len`] bytes.
-    pub fn new(size: u64, tail: &[u8]) -> Result<Self> {
+    /// Opens a file of `table`, of `size` bytes; `tail` must hold at least the last [`footer_len`] bytes.
+    pub fn new(table: &TableMeta, size: u64, tail: &[u8]) -> Result<Self> {
         let need = footer_len(tail)?;
         let metadata = usize::try_from(need)
             .ok()
             .and_then(|need| tail.len().checked_sub(need))
             .map(|start| &tail[start..tail.len() - FOOTER_TRAILER])
             .ok_or_else(|| Error::invalid(format!("need the last {need} bytes for the footer")))?;
-        Self::with_metadata(size, Arc::new(ParquetMetaDataReader::decode_metadata(metadata)?))
+        Self::with_metadata(&table.columns, size, ParquetMetaDataReader::decode_metadata(metadata)?)
     }
 
     /// Opens a file of `size` bytes from a footer stored apart from it, as the head object carries
     /// them (written by `ParquetMetaDataWriter`: page indexes, metadata, length, magic).
-    pub fn from_footer(size: u64, footer: &Bytes) -> Result<Self> {
+    pub fn from_footer(table: &TableMeta, size: u64, footer: &Bytes) -> Result<Self> {
         let reader = ParquetMetaDataReader::new().with_page_index_policy(PageIndexPolicy::Optional);
-        Self::with_metadata(size, Arc::new(reader.parse_and_finish(footer)?))
+        Self::with_metadata(&table.columns, size, reader.parse_and_finish(footer)?)
     }
 
-    fn with_metadata(size: u64, meta: Arc<ParquetMetaData>) -> Result<Self> {
+    fn with_metadata(columns: &FileColumns, size: u64, meta: ParquetMetaData) -> Result<Self> {
+        let (meta, unclear) = columns.fit(meta)?;
+        let meta = Arc::new(meta);
         let reader_meta = ArrowReaderMetadata::try_new(meta.clone(), ArrowReaderOptions::new())?;
         Ok(Self {
             data: SparseFile { len: size, chunks: BTreeMap::new() },
             meta,
             reader_meta,
+            schema: columns.schema().clone(),
+            unclear,
             row_groups: vec![],
+            fields: vec![],
             leaves: vec![],
         })
     }
 
     /// Selects the row groups whose statistics may match and the needed columns; returns the
-    /// byte ranges of their column chunks, coalesced.
-    pub fn plan(&mut self, spec: &QuerySpec) -> Vec<Range<u64>> {
+    /// byte ranges of their column chunks, coalesced. An error if the file doesn't tell which of its
+    /// columns a needed one is.
+    pub fn plan(&mut self, spec: &QuerySpec) -> Result<Vec<Range<u64>>> {
+        let fields = spec.needed_columns(&self.schema);
+        if let Some(field) = fields.iter().find(|f| self.unclear.contains(f.name())) {
+            return Err(Error::invalid(format!(
+                "a data file doesn't tell which of its columns is {:?}: it lacks Iceberg field ids, and a name in it has \
+                 meant other columns of the table, or an earlier schema is gone from the table's metadata. Say which \
+                 columns the names in such files are, in the table property {NAME_MAPPING} (Iceberg's name mapping), or \
+                 replace the file",
+                field.name()
+            )));
+        }
+        self.fields = fields;
         let descr = self.meta.file_metadata().schema_descr();
-        // Timelake tables are flat: one leaf per top-level column.
-        let leaf = |name: &str| (0..descr.num_columns()).find(|&i| descr.column(i).name() == name);
-        self.leaves = spec.needed_columns(self.reader_meta.schema()).iter().filter_map(|c| leaf(c)).collect();
+        // A struct, list, or map has a leaf for each value inside it, whose own name can be another column's.
+        let needed: HashSet<&str> = self.fields.iter().map(|f| f.name().as_str()).collect();
+        self.leaves = (0..descr.num_columns()).filter(|&i| needed.contains(descr.get_column_root(i).name())).collect();
+        // Only a column that is a leaf itself has statistics of its values.
+        let leaf = |name: &str| {
+            (0..descr.num_columns())
+                .find(|&i| descr.get_column_root(i).is_primitive() && descr.column(i).name() == name)
+        };
         self.row_groups = (0..self.meta.num_row_groups())
             .filter(|&rg| row_group_may_match(self.meta.row_group(rg), spec, leaf))
             .collect();
@@ -148,7 +181,7 @@ impl FileReader {
                 start..start + len
             })
         });
-        coalesce(ranges.collect(), COALESCE_GAP)
+        Ok(coalesce(ranges.collect(), COALESCE_GAP))
     }
 
     /// Adds fetched bytes starting at offset `start`.
@@ -156,8 +189,8 @@ impl FileReader {
         self.data.chunks.insert(start, Bytes::from(bytes));
     }
 
-    /// Decodes the planned row groups and columns a batch at a time, with the query's filters applied; batches
-    /// without matching rows are left out.
+    /// Decodes the planned row groups and columns a batch at a time, with the query's filters applied and the table's
+    /// columns; batches without matching rows are left out.
     pub fn batches<'a>(&self, spec: &'a QuerySpec) -> Result<impl Iterator<Item = Result<RecordBatch>> + 'a> {
         let mask = ProjectionMask::leaves(self.meta.file_metadata().schema_descr(), self.leaves.iter().copied());
         let reader = (!self.row_groups.is_empty())
@@ -169,8 +202,9 @@ impl FileReader {
                     .build()
             })
             .transpose()?;
+        let fields = self.fields.clone();
         Ok(reader.into_iter().flatten().filter_map(move |batch| match batch.map_err(Error::from) {
-            Ok(batch) => match filter(&batch, spec) {
+            Ok(batch) => match with_fields(&batch, &fields).and_then(|batch| filter(&batch, spec)) {
                 Ok(batch) if batch.num_rows() == 0 => None,
                 result => Some(result),
             },

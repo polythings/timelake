@@ -13,11 +13,18 @@ use timelake_format::head::built_in;
 use timelake_format::head::content::HeadBuilder;
 use timelake_format::iceberg::{DataFile, Entry, Status};
 use timelake_format::rows::UTC;
-use timelake_wasm::{Collector, FileReader, Head, QuerySpec, plan_files};
+use timelake_wasm::{Collector, FileReader, Head, QuerySpec, TableMeta, plan_files};
 
 /// 2026-01-01T00:00:00Z in microseconds.
 const T0: i64 = 1_767_225_600_000_000;
 const HOUR: i64 = 3_600_000_000;
+
+/// The table of [`file`]; the unit in the files counts, not the type here.
+const METADATA: &str = r#"{"format-version": 2, "location": "s3://b/t", "current-schema-id": 0, "schemas": [
+    {"schema-id": 0, "fields": [{"id": 1, "name": "time", "type": "timestamptz", "required": true},
+                                {"id": 2, "name": "v", "type": "long", "required": false}]}],
+    "partition-specs": [{"spec-id": 0, "fields": []}],
+    "properties": {"timelake.time-column": "time"}}"#;
 
 /// Four hourly rows in two row groups, the time column in `unit`.
 fn file(times: ArrayRef) -> Vec<u8> {
@@ -33,8 +40,8 @@ fn file(times: ArrayRef) -> Vec<u8> {
 
 fn query(bytes: &[u8], spec: Value) -> (usize, Value) {
     let spec: QuerySpec = serde_json::from_value(spec).unwrap();
-    let mut reader = FileReader::new(bytes.len() as u64, bytes).unwrap();
-    let ranges = reader.plan(&spec);
+    let mut reader = FileReader::new(&TableMeta::parse(METADATA).unwrap(), bytes.len() as u64, bytes).unwrap();
+    let ranges = reader.plan(&spec).unwrap();
     for r in &ranges {
         let range = usize::try_from(r.start).unwrap()..usize::try_from(r.end).unwrap();
         reader.add_range(r.start, bytes[range].to_vec());
@@ -79,7 +86,7 @@ fn head_with_nanosecond_bounds(lower: i64, upper: i64) -> Vec<u8> {
     let metadata = json!({
         "format-version": 2, "location": "s3://b/t", "current-schema-id": 0,
         "schemas": [{ "schema-id": 0, "fields": [{ "id": 1, "name": "time", "type": "timestamptz_ns", "required": true }] }],
-        "properties": { "timelake.time-column": "time" },
+        "partition-specs": [{ "spec-id": 0, "fields": [] }], "properties": { "timelake.time-column": "time" },
     });
     let file = DataFile {
         path: "s3://b/t/data/a.parquet".into(),

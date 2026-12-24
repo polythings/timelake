@@ -52,6 +52,8 @@ pub mod merge;
 #[cfg(feature = "write")]
 pub mod metadata;
 pub mod name;
+#[cfg(feature = "write")]
+pub mod nested;
 pub mod rollup;
 #[cfg(feature = "write")]
 pub mod rows;
