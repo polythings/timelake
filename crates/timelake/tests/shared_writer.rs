@@ -130,6 +130,17 @@ impl Faults {
         *self.hidden.lock().unwrap() = Some((listings, part));
     }
 
+    fn before_get(&self, end: &'static str, work: impl Future<Output = ()> + Send + 'static) {
+        *self.before_get.lock().unwrap() = Some((end, work.boxed()));
+    }
+
+    async fn get(&self, uri: &str) {
+        let work = self.before_get.lock().unwrap().take_if(|(end, _)| uri.ends_with(*end));
+        if let Some((_, work)) = work {
+            work.await;
+        }
+    }
+
     fn data_write(&self, uri: &str) -> StoreResult<()> {
         let n = if uri.contains("/data/") { self.data_writes.fetch_add(1, Ordering::Relaxed) + 1 } else { 0 };
         if n > 0 && n == self.fail_data_write.load(Ordering::Relaxed) {

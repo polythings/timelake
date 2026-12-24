@@ -521,7 +521,8 @@ impl ObjectStore for FaultyStore {
                 if fate == Fate::Works { Ok(path) } else { Err(injected(path.as_ref())) }
             }
         };
-        locations.then(delete).boxed()
+        // As the `object_store` crate does it where each object takes a request of its own.
+        locations.map(delete).buffered(10).boxed()
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {

@@ -836,7 +836,13 @@ class Orders:
                 yield self.beside(new, left, Result("below", f"{first}, up to v{newest} below v{marker}"), first)
 
     def beside(self, new: State, left: dict[str, bytes], result: Result, first: str) -> Result:
-        """A new process opens a table beside versions of a dropped one, whose are the hint and the head, too."""
+        """A new process opens a table beside versions of a dropped one, whose are the hint and the head, too.
+
+        The JavaScript client can't list, so it goes by those two. Its first read may find no table (the version they
+        name is gone) or the dropped one, whose files are still there: "After a drop, readers that can't list can miss
+        the next table, or still read the old one" on the limitations page of the docs. The next commit ends that, and
+        an append looks further, so nothing is allowed after one. Rows of both tables are wrong at any time.
+        """
         want = dict(new.rows)
         old = {key.removeprefix(FILES) for key in left}
         kept = {key.removeprefix(FILES) for key in new.objects if key.startswith(FILES)} - old
@@ -849,7 +855,7 @@ class Orders:
             if opened and first == "read":
                 answer = process.call("read", TABLE, new=False)
                 if self.js and others and ("error" in answer or set(answer["ok"]) == {"old"}):
-                    result.known.append(BY_HINT)  # it finds no table, or the old one; never something of both
+                    result.known.append(BY_HINT)
                 else:
                     result.compare(answer, want, "its first read")
             appended = opened and result.expect(process.call("append", "first", 0), STUCK, "append")

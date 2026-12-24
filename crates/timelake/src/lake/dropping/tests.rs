@@ -359,6 +359,54 @@ async fn a_drop_that_was_cut_short() {
     assert!(dropped > 10, "{dropped}");
 }
 
+/// A process has one of the versions open while a drop stands at any of its requests. Up to ten versions are deleted
+/// side by side, so that one can be there without the next for a moment. The process takes it for the newest then,
+/// and reads it. But an append on it isn't confirmed, and leaves nothing.
+#[tokio::test]
+async fn a_writer_with_any_version_open_at_any_step_of_a_drop() {
+    let (_, requests) = table_to_drop().await;
+    let mut gaps = 0;
+    for (request, version) in (1..=requests).flat_map(|request| (1..=4).map(move |version| (request, version))) {
+        let case = format!("request {request} of {requests}, version {version}");
+        let (lake, store) = faulty_lake();
+        let mut t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+        let mut open = reopen(&store).table("iot.r").await.unwrap();
+        for i in 0..3 {
+            t = append(&t, i).await.unwrap();
+            if t.version() == version {
+                open = reopen(&store).table("iot.r").await.unwrap();
+            }
+        }
+        crate::flush().await;
+        assert_eq!((open.version(), t.version()), (version, 4), "{case}");
+        let dropping = reopen(&store);
+        let mut held = store.hold_request(request);
+        let (dropped, ()) = tokio::join!(dropping.drop_table("iot.r"), async {
+            held.arrived().await;
+            let marked = marker(&store, 5).await.is_some();
+            let left = versions(&store).await;
+            let gap = left.contains(&version) && !left.contains(&(version + 1));
+            let read = open.refresh().await.map(|t| t.version());
+            let appended = append(&open, 50).await.map(|t| t.version());
+            if marked {
+                gaps += usize::from(gap);
+                let none = matches!(read, Err(Error::NotFound(_)));
+                assert!(none || gap && matches!(read, Ok(v) if v == version), "{case}: {read:?}, {left:?}");
+                assert!(matches!(appended, Err(Error::NotFound(_))), "{case}: {appended:?}, {left:?}");
+                nothing_there(&store).await;
+            } else {
+                assert_eq!((read.unwrap(), appended.unwrap()), (4, 5), "{case}");
+            }
+            crate::flush().await;
+            held.release();
+        });
+        dropped.unwrap_or_else(|e| panic!("{case}: {e}"));
+        nothing_there(&store).await;
+        assert_eq!(files(&store).await.len(), 2, "{case}");
+    }
+    assert!(gaps > 2, "{gaps}");
+}
+
 /// The versions go from the oldest on. So a process that has one open doesn't take it for the newest
 /// one when the drop stops halfway.
 #[tokio::test]
