@@ -3629,7 +3629,7 @@ fn metadata_versions(dir: &Path) -> Vec<u64> {
 async fn shared_versions_of_a_dropped_table_beside_those_of_the_new_one() {
     for (below, above) in [(false, true), (true, false), (true, true)] {
         for pointers in [false, true] {
-            shared_beside(below, above, pointers).await;
+            Box::pin(shared_beside(below, above, pointers)).await;
         }
     }
 }

@@ -22,7 +22,6 @@ use iceberg::spec::TableMetadata;
 pub(crate) use self::codec::Codecs;
 use crate::TableName;
 use crate::background;
-use crate::cache::MetadataFile;
 use crate::error::Result;
 use crate::lake::Lake;
 use crate::storage::VersionedWrite;
@@ -34,7 +33,6 @@ pub use timelake_format::head::{ArrowCodec, HeadCodec, HeadDoc, JsonCodec};
 use timelake_format::head::{Header, MAX_HEADER};
 use timelake_format::iceberg::Entry;
 use timelake_format::layout::head_uri;
-use timelake_format::lvi::fit;
 
 /// Attempts to replace a head that other writers keep changing; they write newer ones anyway.
 const WRITE_ATTEMPTS: usize = 5;
@@ -172,7 +170,7 @@ fn decode(lake: &Lake, name: &TableName, location: &str, bytes: &[u8]) -> Result
     let table = Table::new(lake.clone(), name.clone(), location.to_string(), head.version, metadata)?;
     let files = head.files.iter().map(|e| LiveEntry::from_shared(e, table.metadata())).collect::<Result<Vec<_>>>()?;
     if let (Some(uri), Some(index)) = (table.last_value_index(), &head.last_values) {
-        lake.caches().metadata.insert(uri, MetadataFile::LastValues(fit(index, &table.schema())?));
+        lvi::keep(lake, uri, index.clone());
     }
     for (path, encoded) in head.footers {
         footer::keep_encoded(lake, path, encoded.into());

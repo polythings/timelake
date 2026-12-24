@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use arrow::datatypes::SchemaRef;
 use futures::future::{BoxFuture, Shared};
@@ -8,6 +8,7 @@ use iceberg::arrow::schema_to_arrow_schema;
 use iceberg::spec::{
     DataContentType, DataFile, DataFileBuilder, DataFileFormat, Datum, ManifestContentType, ManifestFile,
     ManifestStatus, NestedFieldRef, PrimitiveLiteral, PrimitiveType, SnapshotRef, TableMetadata, TableMetadataBuilder,
+    Type,
 };
 use timelake_format::columns::{NAME_MAPPING, TableColumns};
 use timelake_format::commit::{VersionId, is_table, table_uuid_in};
@@ -18,6 +19,7 @@ use timelake_format::maintain::Owner;
 use crate::TableName;
 use crate::contract::{Chunk, Contract};
 use crate::error::{Error, Result};
+use crate::footer::FileColumns;
 use crate::lake::Lake;
 use crate::storage::ETag;
 use crate::summary;
@@ -50,6 +52,8 @@ pub(crate) struct TableVersion {
     check: Option<FreshnessCheck>,
     /// The version's metadata file.
     metadata_file: MetadataFile,
+    /// How the columns are found in data files, once one is read.
+    file_columns: Arc<OnceLock<FileColumns>>,
 }
 
 impl TableVersion {
@@ -211,15 +215,29 @@ impl LiveEntry {
     }
 }
 
+fn past_column(f: &NestedFieldRef) -> PastColumn {
+    let inside = match f.field_type.as_ref() {
+        Type::Primitive(_) => vec![],
+        Type::Struct(s) => s.fields().iter().map(past_column).collect(),
+        Type::List(l) => vec![past_column(&l.element_field)],
+        Type::Map(m) => vec![past_column(&m.key_field), past_column(&m.value_field)],
+    };
+    PastColumn {
+        id: f.id,
+        name: f.name.clone(),
+        required: f.required,
+        has_default: f.initial_default.is_some(),
+        inside,
+    }
+}
+
 /// The columns of a table with `metadata`, now and in earlier schemas.
 pub(crate) fn column_history(metadata: &TableMetadata) -> ColumnHistory {
-    let column = |f: &NestedFieldRef| {
-        let has_default = f.initial_default.is_some();
-        PastColumn { id: f.id, name: f.name.clone(), required: f.required, has_default }
-    };
-    let schemas = metadata
+    let mut schemas: Vec<_> = metadata
         .schemas_iter()
-        .map(|s| PastSchema { id: s.schema_id(), columns: s.as_struct().fields().iter().map(column).collect() });
+        .map(|s| PastSchema { id: s.schema_id(), columns: s.as_struct().fields().iter().map(past_column).collect() })
+        .collect();
+    schemas.sort_by_key(|s| s.id);
     let mut orders: Vec<_> = metadata.sort_orders_iter().collect();
     orders.sort_by_key(|o| o.order_id);
     // The first one, as the first sort order: another engine may have added others.
@@ -227,7 +245,7 @@ pub(crate) fn column_history(metadata: &TableMetadata) -> ColumnHistory {
     let mut fields = partition.iter().flat_map(|s| s.fields());
     let time = fields.find(|f| Chunk::from_transform(&f.transform.to_string()).is_some());
     ColumnHistory {
-        schemas: schemas.collect(),
+        schemas,
         current: metadata.current_schema_id(),
         sort_orders: orders.iter().map(|o| o.fields.iter().map(|f| f.source_id).collect()).collect(),
         partition_time: time.map(|f| f.source_id),
@@ -255,6 +273,7 @@ impl Table {
             files: None,
             check: None,
             metadata_file: MetadataFile::default(),
+            file_columns: Arc::default(),
         };
         Ok(Self { lake, version })
     }
@@ -288,6 +307,11 @@ impl Table {
 
     pub(crate) fn metadata_file(&self) -> &MetadataFile {
         &self.version.metadata_file
+    }
+
+    /// The table's columns as they are found in its data files.
+    pub(crate) fn file_columns(&self) -> &FileColumns {
+        self.version.file_columns.get_or_init(|| FileColumns::of(self))
     }
 
     /// Whether `metadata`, a metadata file, is of this table, and not of another one created under
@@ -433,6 +457,21 @@ impl Table {
     /// Location of the last-value index for the current snapshot, if the table has one.
     pub fn last_value_index(&self) -> Option<String> {
         self.summary_value(summary::LAST_VALUE_INDEX).map(str::to_string)
+    }
+
+    /// The last-value index if it can be relied on ([`Contract::index_counts`](timelake_format::Contract::index_counts)).
+    pub(crate) fn index_by_series(&self) -> Option<String> {
+        self.last_value_index().filter(|_| self.contract().index_counts())
+    }
+
+    /// The id of the table's sort order, as data files written by Timelake carry it.
+    pub(crate) fn sort_order_id(&self) -> Option<i32> {
+        i32::try_from(self.metadata().default_sort_order_id()).ok()
+    }
+
+    /// Whether the rows of `file` are in the order of the key, each key once.
+    pub(crate) fn is_sorted(&self, file: &DataFile) -> bool {
+        self.contract().is_sorted(file.sort_order_id(), self.sort_order_id())
     }
 
     /// Manifests of the current snapshot. A table with delete files (row-level deletes another
