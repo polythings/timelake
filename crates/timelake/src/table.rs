@@ -12,7 +12,7 @@ use iceberg::spec::{
     Type,
 };
 use timelake_format::columns::{NAME_MAPPING, TableColumns};
-use timelake_format::commit::{VersionId, is_table, table_uuid_in};
+use timelake_format::commit::{ManifestCounts, VersionId, count_rows, is_table, rows_uncounted, table_uuid_in};
 use timelake_format::iceberg as shared;
 use timelake_format::keys::{ColumnHistory, PastColumn, PastSchema};
 
@@ -497,6 +497,24 @@ impl Table {
             Some(m) => Err(self.has_deletes(&m.manifest_path)),
             None => Ok(manifests),
         }
+    }
+
+    /// The summary of the current snapshot, `None` before the first one, with a `total-records` that can be relied on: its
+    /// own if it says that there are rows, and otherwise that of the manifest list, if that has one.
+    pub(crate) async fn summary(&self) -> Result<Option<HashMap<String, String>>> {
+        let Some(snapshot) = self.current_snapshot() else { return Ok(None) };
+        let mut summary = snapshot.summary().additional_properties.clone();
+        if rows_uncounted(&summary) {
+            let files = |n: Option<u32>| n.map_or(0, i64::from);
+            let rows = |n: Option<u64>| n.map_or(0, |n| i64::try_from(n).unwrap_or(i64::MAX));
+            let counts = |m: &ManifestFile| ManifestCounts {
+                added: (files(m.added_files_count), rows(m.added_rows_count)),
+                existing: (files(m.existing_files_count), rows(m.existing_rows_count)),
+                deleted_files: files(m.deleted_files_count),
+            };
+            count_rows(&mut summary, self.manifests().await?.iter().map(counts));
+        }
+        Ok(Some(summary))
     }
 
     /// All live data files of the current snapshot (an error with delete files, as [`Self::manifests`]).

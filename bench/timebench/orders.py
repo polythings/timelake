@@ -23,6 +23,7 @@ from itertools import takewhile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from timebench import meta
 from timebench.process import CheckError, Process, python, side_by_side
 from timebench.s3_memory import BUCKET, Bucket, Fate, Gate, Request, Server
 
@@ -1029,6 +1030,9 @@ def table(results: Sequence[Result]) -> str:
 def main(options: Options, out: Path | None = None) -> bool:
     """Runs the orders and prints them; returns whether all were right."""
     began, results = time.monotonic(), []
+    print(f"engine {meta.build(meta.library(options.engine))}")
+    if options.others:
+        print(f"others {meta.build(meta.library(options.others))}")
     for group, done in run(options):
         results += done
         wrong = [r for r in done if r.wrong]

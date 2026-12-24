@@ -9,7 +9,9 @@ use arrow::array::{
     TimestampMicrosecondArray, new_null_array,
 };
 use arrow::compute::{SortColumn, cast, concat_batches, lexsort_to_indices, take_record_batch};
-use arrow::datatypes::{DataType, Field, Fields, Int32Type, Int64Type, Schema, SchemaRef};
+use arrow::datatypes::{
+    DataType, Field, Fields, Int32Type, Int64Type, Schema, SchemaRef, TimeUnit, TimestampNanosecondType,
+};
 use arrow::util::display::array_value_to_string;
 use bytes::Bytes;
 use datafusion::prelude::{SessionContext, col};
@@ -24,8 +26,8 @@ use crate::footer::FileColumns;
 use crate::head;
 use crate::table::column_history;
 use crate::testing::{
-    FaultyStore, T0, answer, append_mistagged, append_rewritten, batch, change_fields, change_metadata, faulty_lake,
-    no_maintenance, opts, reopen, schema,
+    FaultyStore, Op, T0, answer, append_mistagged, append_rewritten, batch, change_fields, change_metadata,
+    faulty_lake, no_maintenance, opts, reopen, schema,
 };
 use crate::write::file_partition;
 use crate::{Lake, MaintainOptions, Session, Table, UpgradeOptions, property};
@@ -429,6 +431,42 @@ fn without_ids(file: &Bytes) -> Bytes {
     writer.into_inner().unwrap().into()
 }
 
+/// The Parquet file with its times in milliseconds, as other engines may keep them.
+fn in_millis(file: &Bytes) -> Bytes {
+    in_unit(file, TimeUnit::Millisecond)
+}
+
+/// The Parquet file with its times in nanoseconds, each 999 later than Timelake wrote it.
+fn in_nanos(file: &Bytes) -> Bytes {
+    in_unit(file, TimeUnit::Nanosecond)
+}
+
+fn in_unit(file: &Bytes, unit: TimeUnit) -> Bytes {
+    let reader = ParquetRecordBatchReaderBuilder::try_new(file.clone()).unwrap().build().unwrap();
+    let written = reader.schema();
+    let fields = written.fields().iter().map(|field| match field.data_type() {
+        DataType::Timestamp(_, zone) => field.as_ref().clone().with_data_type(DataType::Timestamp(unit, zone.clone())),
+        _ => field.as_ref().clone(),
+    });
+    let schema = Arc::new(Schema::new(fields.collect::<Vec<_>>()));
+    let column = |(column, field): (&ArrayRef, &Arc<Field>)| -> ArrayRef {
+        let column = cast(column, field.data_type()).unwrap();
+        match column.as_primitive_opt::<TimestampNanosecondType>() {
+            Some(times) => {
+                let later = times.unary::<_, TimestampNanosecondType>(|t| t + 999);
+                Arc::new(later.with_data_type(field.data_type().clone()))
+            }
+            None => column,
+        }
+    };
+    let mut writer = ArrowWriter::try_new(vec![], schema.clone(), None).unwrap();
+    for batch in reader {
+        let columns = batch.unwrap().columns().iter().zip(schema.fields()).map(column).collect();
+        writer.write(&RecordBatch::try_new(schema.clone(), columns).unwrap()).unwrap();
+    }
+    writer.into_inner().unwrap().into()
+}
+
 /// The table's columns that a file without field ids can't tell after a change of [`CHANGES`]: their names have meant
 /// other columns.
 fn unclear(change: &str) -> &'static [&'static str] {
@@ -492,6 +530,19 @@ async fn files_without_field_ids_are_read_by_names_with_one_meaning() {
         let is_known = |i: &usize| !unclear.contains(&known.schema().field(*i).name().as_str());
         let known = known.project(&(0..known.num_columns()).filter(is_known).collect::<Vec<_>>()).unwrap();
         assert_same_answers(&lake, known, "keys-first", what).await;
+    }
+}
+
+/// Whatever unit a file has its times in, a query gives and compares them in the table's, without the digits that it
+/// can't hold.
+#[tokio::test]
+async fn times_in_other_units_are_read_in_the_tables() {
+    let (lake, _, _) = table(Some(Bytes::clone)).await;
+    let expected = under_same_names(&all(&lake).await);
+    for (unit, rewrite) in [("milliseconds", in_millis as fn(&Bytes) -> Bytes), ("nanoseconds", in_nanos)] {
+        let (lake, store, _) = table(Some(rewrite)).await;
+        assert_same_answers(&lake, expected.clone(), "merge", unit).await;
+        assert_same_answers(&reopen(&store), expected.clone(), "keys-first", unit).await;
     }
 }
 
@@ -774,12 +825,21 @@ async fn files_with_field_ids_need_no_earlier_schema() {
     }
 }
 
-/// What another program does so that the name of the key column (field id 2) goes to another column, which 0.7.0 takes
-/// for the key then: the change, whether it also sets the series key to the column's new name and removes the first
-/// schema, so that nothing in the metadata says so, and the names that the key column and the other one have now.
-const MOVED_KEYS: [(&str, Change, bool, &str, &str); 3] = [
-    ("swapped", |f| swap(f, 1, 2), false, "slot", "device"),
-    ("swapped without a trace", |f| swap(f, 1, 2), true, "slot", "device"),
+/// Why 0.7.0 takes another column than the key's (field id 2) for the key, and what the metadata says about it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Moved {
+    /// The key's name has gone to the other one, as the schemas show.
+    Name,
+    /// So it has, but the series key was then set to the column's new name, and the first schema removed.
+    NameWithoutATrace,
+    /// The series key named the other one for a while, until `timelake alter` set it back.
+    Setting,
+}
+
+/// What another program does to the columns, and the names that the key column and the other one have then.
+const MOVED_KEYS: [(&str, Change, Moved, &str, &str); 4] = [
+    ("swapped", |f| swap(f, 1, 2), Moved::Name, "slot", "device"),
+    ("swapped without a trace", |f| swap(f, 1, 2), Moved::NameWithoutATrace, "slot", "device"),
     (
         "renamed, and another column added with the name",
         |f| {
@@ -787,25 +847,127 @@ const MOVED_KEYS: [(&str, Change, bool, &str, &str); 3] = [
             f[2]["required"] = json!(false); // The rows written later leave `slot` out.
             f.push(json!({"id": 9, "name": "device", "required": false, "type": "int"}));
         },
-        false,
+        Moved::Name,
         "dev",
         "device",
     ),
+    ("another key set, and set back", |_| {}, Moved::Setting, "device", "slot"),
 ];
 
 /// `iot.r` after one of [`MOVED_KEYS`].
-async fn moved(change: Change, traceless: bool, key: &str) -> (Arc<FaultyStore>, Table) {
+async fn moved(change: Change, moved: Moved, key: &str, other: &str) -> (Arc<FaultyStore>, Table) {
     let (_, store, table) = table(None).await;
     change_fields(&table, change).await;
-    if traceless {
-        change_metadata(&reopen(&store).table("iot.r").await.unwrap(), |metadata| {
-            metadata["schemas"].as_array_mut().unwrap().remove(0);
-            metadata["properties"][property::SERIES_KEY] = json!(key);
-        })
-        .await;
+    let reload = async || reopen(&store).table("iot.r").await.unwrap();
+    match moved {
+        Moved::Name => {}
+        Moved::NameWithoutATrace => {
+            change_metadata(&reload().await, |metadata| {
+                metadata["schemas"].as_array_mut().unwrap().remove(0);
+                metadata["properties"][property::SERIES_KEY] = json!(key);
+            })
+            .await;
+        }
+        Moved::Setting => {
+            change_metadata(&reload().await, |m| m["properties"][property::SERIES_KEY] = json!(other)).await;
+            reload().await.set_properties(&[("series-key", Some(key))]).await.unwrap();
+        }
     }
-    let table = reopen(&store).table("iot.r").await.unwrap();
+    let table = reload().await;
     (store, table)
+}
+
+/// Another program sets the series key of `iot.r`, or removes the setting.
+async fn set_key(store: &Arc<FaultyStore>, key: Option<&str>) {
+    change_metadata(&reopen(store).table("iot.r").await.unwrap(), |metadata| {
+        let properties = metadata["properties"].as_object_mut().unwrap();
+        match key {
+            Some(key) => properties.insert(property::SERIES_KEY.into(), json!(key)),
+            None => properties.remove(property::SERIES_KEY),
+        };
+    })
+    .await;
+}
+
+/// Whether `iot.r` has its key back, and remembers that it had another one: queries go neither by the order of files nor
+/// by the index.
+async fn assert_remembered(store: &Arc<FaultyStore>, key: &str, what: &str) {
+    let table = reopen(store).table("iot.r").await.unwrap();
+    let c = table.contract();
+    assert_eq!((c.series_key.join(","), c.unknown_keys.as_ref()), (key.to_string(), None), "{what}");
+    assert!(c.key_ids.as_ref().is_some_and(|ids| ids.settings_changed), "{what}");
+    assert!(c.key_names_moved && !c.index_counts(), "{what}");
+}
+
+/// A process that has the table open from before another program changed the key gets an error with a command, and runs
+/// it on the table that it has.
+#[tokio::test]
+async fn a_key_set_back_with_an_outdated_table_is_remembered() {
+    for (what, set, renamed) in
+        [("another column", Some("slot"), false), ("no key", None, false), ("renamed as well", Some("slot"), true)]
+    {
+        let (_, store, _) = table(None).await;
+        let old = reopen(&store).table("iot.r").await.unwrap();
+        let key = if renamed { "dev" } else { "device" };
+        change_fields(&reopen(&store).table("iot.r").await.unwrap(), |fields| fields[1]["name"] = json!(key)).await;
+        set_key(&store, set).await;
+        let command = format!("--set series-key={key}");
+        let error = reopen(&store).table("iot.r").await.unwrap().contract().check_keys().unwrap_err().to_string();
+        assert!(error.contains(&command), "{what}: {error}");
+        if !renamed {
+            let error = old.append(&[readings(6, 0.0, NAMES)], no_maintenance()).await.unwrap_err().to_string();
+            assert!(error.contains(&command), "{what}: {error}");
+        }
+        let back = old.set_properties(&[("series-key", Some(key))]).await.unwrap();
+        assert!(!back.contract().index_counts(), "{what}");
+        assert_remembered(&store, key, what).await;
+
+        // Set once more by that table, and any other setting.
+        old.set_properties(&[("series-key", Some(key))]).await.unwrap();
+        assert_remembered(&store, key, what).await;
+        old.set_properties(&[("retention", Some("9999d"))]).await.unwrap();
+        let table = reopen(&store).table("iot.r").await.unwrap();
+        let more = readings(6, 0.0, ["time", key, "slot", "low", "high", "small"]);
+        let (table, _) = table.append(&[more], no_maintenance()).await.unwrap();
+        table.upgrade(&UpgradeOptions::default()).await.unwrap();
+        assert_remembered(&store, key, what).await;
+    }
+}
+
+/// `upgrade` writes the ids of the key as well. The key is changed and set back while it runs.
+#[tokio::test]
+async fn an_upgrade_keeps_what_was_remembered_meanwhile() {
+    let (_, store, table) = table(None).await;
+    change_metadata(&table, |metadata| metadata["properties"][property::FORMAT_VERSION] = json!("0.3.0")).await;
+    let old = reopen(&store).table("iot.r").await.unwrap();
+    let mut write = store.hold(Op::Put, "iot/r/metadata/v");
+    let upgrade = tokio::spawn(async move { old.upgrade(&UpgradeOptions::default()).await });
+    write.arrived().await;
+    set_key(&store, Some("slot")).await;
+    let changed = reopen(&store).table("iot.r").await.unwrap();
+    changed.set_properties(&[("series-key", Some("device"))]).await.unwrap();
+    write.release();
+    let (upgraded, report) = upgrade.await.unwrap().unwrap();
+    assert_ne!(report.steps, []);
+    assert_eq!(upgraded.contract().format_version, timelake_format::FORMAT_VERSION);
+    assert_remembered(&store, "device", "upgraded meanwhile").await;
+}
+
+/// Nor does it record the ids of a key that can't be told any more.
+#[tokio::test]
+async fn an_upgrade_stops_if_the_key_changes_meanwhile() {
+    let (_, store, table) = table(None).await;
+    change_metadata(&table, |metadata| metadata["properties"][property::FORMAT_VERSION] = json!("0.3.0")).await;
+    let old = reopen(&store).table("iot.r").await.unwrap();
+    let mut write = store.hold(Op::Put, "iot/r/metadata/v");
+    let upgrade = tokio::spawn(async move { old.upgrade(&UpgradeOptions::default()).await });
+    write.arrived().await;
+    set_key(&store, Some("slot")).await;
+    write.release();
+    let error = upgrade.await.unwrap().unwrap_err().to_string();
+    assert!(error.contains("--set series-key=device"), "{error}");
+    let table = reopen(&store).table("iot.r").await.unwrap();
+    assert_eq!(table.metadata().properties()[property::FORMAT_VERSION], "0.3.0");
 }
 
 /// Two writes of the readings of day 5, which differ in the column `other`, as Timelake 0.7.0 writes them in one file
@@ -850,8 +1012,8 @@ fn queries_of_day_5(key: &str, other: &str) -> Vec<String> {
 #[tokio::test]
 async fn a_file_that_only_claims_to_be_sorted_is_sorted_and_deduplicated() {
     let day = i32::try_from(T0 / DAY + 5).unwrap();
-    for (what, change, traceless, key, other) in MOVED_KEYS {
-        let (store, table) = moved(change, traceless, key).await;
+    for (what, change, why, key, other) in MOVED_KEYS {
+        let (store, table) = moved(change, why, key, other).await;
         let (first, second, claims) = sorted_by_another(key, other);
         // The same rows in a table where nothing has moved.
         let mut options = opts();
@@ -923,8 +1085,8 @@ async fn compaction_goes_by_the_order_of_files_after_a_plain_rename() {
 /// 0.7.0 also goes on with the last-value index by that column, so it can lack the newest rows of some series.
 #[tokio::test]
 async fn an_index_by_another_column_is_not_read() {
-    for (what, change, traceless, key, _) in MOVED_KEYS {
-        let (store, table) = moved(change, traceless, key).await;
+    for (what, change, why, key, other) in MOVED_KEYS {
+        let (store, table) = moved(change, why, key, other).await;
         let latest = async |lake: Lake| {
             let session = Session::new(lake);
             let latest = session.latest("iot.r").await.unwrap().sort_by(vec![col(key)]).unwrap();
