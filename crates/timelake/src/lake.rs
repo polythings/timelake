@@ -284,7 +284,8 @@ impl Lake {
     /// requests at once ([`freshness`]); otherwise the table comes from its head when that is
     /// current (see [`Lake::start_load`]), or through the metadata chain.
     pub(crate) async fn load(&self, name: &TableName) -> Result<Table> {
-        if let Some((_, mut known)) = self.known(name)
+        // What an earlier check found no longer matters.
+        if let Some(mut known) = self.known(name).map(|(_, known)| known.without_check())
             && freshness(&mut known).await? == Freshness::Newest
         {
             return Ok(self.reuse(known));
@@ -338,6 +339,7 @@ impl Lake {
 
     /// `table` with a check for a newer version, started now.
     fn with_freshness_check(table: Table) -> Table {
+        let table = table.without_check();
         let mut checked = table.clone();
         let check: FreshnessCheck = tokio::spawn(async move {
             let confirmed = checked.metadata_file().confirmed;
@@ -516,21 +518,21 @@ impl Lake {
     /// checked or committed within the table's `version-check-interval` (or `interval`, a
     /// session's value), and at least within `at_least`. Query planning passes a short `at_least`
     /// after its first lookup, so one query checks each table once. A reused version may still
-    /// be checked for freshness (see `Lake::load_for_query`).
+    /// be checked for freshness (see `Lake::load_for_query`). A check that failed is one only for
+    /// `at_least`: the query it was started for returns the error, or checks again itself if its
+    /// planning takes longer. The next one checks again.
     pub(crate) async fn table_recent(
         &self,
         name: &TableName,
         interval: Option<Duration>,
         at_least: Duration,
     ) -> Result<Table> {
-        match self.known(name) {
-            Some((at, table))
-                if at.elapsed() <= interval.unwrap_or(table.contract().version_check_interval).max(at_least) =>
-            {
-                Ok(table)
-            }
-            _ => self.load_for_query(name).await,
+        let Some((at, table)) = self.known(name) else { return self.load_for_query(name).await };
+        let interval = interval.unwrap_or(table.contract().version_check_interval).max(at_least);
+        if at.elapsed() <= if table.check_failed() { at_least } else { interval } {
+            return Ok(table);
         }
+        self.load_for_query(name).await
     }
 
     /// The newest version of `name` this process has loaded or committed, and when.
@@ -766,6 +768,9 @@ fn ascending(source_id: i32) -> SortField {
 mod tests {
     use std::sync::Weak;
 
+    use arrow::array::AsArray;
+    use arrow::datatypes::Int64Type;
+
     use super::*;
     use crate::testing::{FaultyStore, Op, T0, answer, batch, faulty_lake, opts, reopen, reopen_hint_lookup, schema};
     use crate::{AppendOptions, Session};
@@ -839,6 +844,82 @@ mod tests {
         };
         tokio::time::timeout(Duration::from_secs(60), ends).await.expect("the check ends");
         assert_freed(inner, &store).await;
+    }
+
+    /// The answer of a query for the number of rows.
+    async fn rows(session: &Session) -> Result<i64> {
+        let batches = session.sql(COUNT).await?.collect().await?;
+        Ok(batches[0].column(0).as_primitive::<Int64Type>().value(0))
+    }
+
+    /// A lake whose tables are looked at for a newer version once an hour, with `iot.r` of one row, and the path of its
+    /// next version.
+    async fn looks_once_an_hour() -> (Arc<FaultyStore>, String) {
+        let (lake, store) = faulty_lake();
+        let hourly = HashMap::from([(property::VERSION_CHECK_INTERVAL.to_string(), "1h".to_string())]);
+        let table = lake.create_table("iot.r", &schema(), TableOptions { properties: hourly, ..opts() }).await.unwrap();
+        let (table, _) = table.append(&[batch(&[(T0, 1, 1.0)])], AppendOptions::default()).await.unwrap();
+        crate::flush().await;
+        (store, format!("/v{}.metadata.json", table.version() + 1))
+    }
+
+    /// The query whose look for a newer version failed has the error. The next one looks again, and those after it take
+    /// that for the rest of the interval.
+    #[tokio::test]
+    async fn a_failed_look_is_not_a_check() {
+        let (store, next) = looks_once_an_hour().await;
+        // By the hint, the first query looks. Listed, it doesn't, and one that wants a new look does.
+        for (by_hint, first) in [(true, "1h"), (false, "0s")] {
+            let session = Session::new(if by_hint { reopen_hint_lookup(&store) } else { reopen(&store) });
+            if !by_hint {
+                assert_eq!(rows(&session).await.unwrap(), 1);
+            }
+            store.fail(Op::Get, &next);
+            answer(&session, &format!("SET timelake.version_check_interval = '{first}'")).await.unwrap();
+            assert!(rows(&session).await.is_err());
+            store.heal();
+            answer(&session, "SET timelake.version_check_interval = '1h'").await.unwrap();
+            for looks in [true, false] {
+                store.cut(None);
+                assert_eq!(rows(&session).await.unwrap(), 1);
+                assert_eq!(store.requests() > 0, looks);
+            }
+        }
+    }
+
+    /// Nobody asked for the look of a cancelled query. If it fails, the next query doesn't have its error, and a version
+    /// that this process has found meanwhile stays.
+    #[tokio::test]
+    async fn a_failed_look_of_a_cancelled_query() {
+        for newer in [false, true] {
+            let (store, next) = looks_once_an_hour().await;
+            let lake = reopen_hint_lookup(&store);
+            store.fail(Op::Get, &next);
+            let mut look = store.hold(Op::Get, &next);
+            let session = Session::new(lake.clone());
+            let query = tokio::spawn({
+                let session = session.clone();
+                async move { rows(&session).await }
+            });
+            look.arrived().await;
+            let name = "iot.r".parse().unwrap();
+            let pending = lake.known(&name).unwrap().1;
+            query.abort();
+            assert!(query.await.unwrap_err().is_cancelled());
+            if newer {
+                store.heal();
+                let other = reopen(&store).table("iot.r").await.unwrap();
+                other.append(&[batch(&[(T0 + 1, 1, 2.0)])], AppendOptions::default()).await.unwrap();
+                assert_eq!(lake.table("iot.r").await.unwrap().version(), other.version() + 1);
+                store.fail(Op::Get, &next);
+            }
+            look.release();
+            assert!(pending.is_stale().await.is_err());
+            store.heal();
+            store.cut(None);
+            assert_eq!(rows(&session).await.unwrap(), if newer { 2 } else { 1 });
+            assert_eq!(lake.known(&name).unwrap().1.version(), pending.version() + u64::from(newer));
+        }
     }
 
     #[tokio::test]
