@@ -468,7 +468,8 @@ mod tests {
         let rows = [(T0 + 5, 4, 4.0), (T0 + 1, 3, 0.0), (T0 + 2, 2, 2.0), (T0 + 5, 3, 3.0), (T0 + 3, 1, 3.0)];
         let (t, _) = t.append(&[batch(&rows)], no_maintenance()).await.unwrap();
         crate::flush().await;
-        let index = timelake_format::lvi::encode(&batch(&rows)).unwrap();
+        let index = timelake_format::rows::with_ingest_time(&batch(&rows), "_ingest_ts", T0).unwrap();
+        let index = timelake_format::lvi::encode(&index).unwrap();
         lake.storage().write(&t.last_value_index().unwrap(), index.into()).await.unwrap();
         lake.storage().delete(&timelake_format::layout::head_uri(t.location())).await.unwrap();
         let before = [(1, 3.0), (2, 2.0), (3, 0.0), (3, 3.0), (4, 4.0)];

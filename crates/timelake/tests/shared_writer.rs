@@ -685,6 +685,7 @@ async fn a_shared_append_repairs_an_index_that_an_old_upgrade_built() {
     let (t, _) = t.append(&rows, no_maintenance()).await.unwrap();
     timelake::flush().await;
     let index = arrow::compute::concat_batches(&rows[0].schema(), &rows).unwrap();
+    let index = timelake_format::rows::with_ingest_time(&index, "_ingest_ts", T0).unwrap();
     let index = timelake_format::lvi::encode(&index).unwrap();
     lake.storage().write(&t.last_value_index().unwrap(), index.into()).await.unwrap();
     lake.storage().delete(&timelake_format::layout::head_uri(t.location())).await.unwrap();
