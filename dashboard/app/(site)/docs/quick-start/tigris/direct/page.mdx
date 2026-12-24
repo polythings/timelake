@@ -24,4 +24,4 @@ table = timelake.Lake("s3://my-lake/warehouse").table("iot.readings")
 table.append(batch)  # a pyarrow Table, RecordBatch, or polars DataFrame
 ```
 
-Collect readings for a few seconds and append them together, as in the [local guide](/docs/quick-start/local/python): each append is one commit, about 7 writes. Writers can run anywhere. In a single-region bucket every request goes to that region, so put the writers near it, or choose a multi-region bucket if they are spread across a continent. Several processes can append to one table; when two commit together, one retries.
+Collect readings for a few seconds and append them together, as in the [local guide](/docs/quick-start/local/python): each append is one commit, about 7 writes and a LIST. Writers can run anywhere. In a single-region bucket every request goes to that region, so put the writers near it, or choose a multi-region bucket if they are spread across a continent. Several processes can append to one table; when two commit together, one retries.

@@ -5,6 +5,10 @@ use parquet::errors::ParquetError;
 
 use crate::FormatError;
 
+/// What to do about a commit whose outcome can't be told.
+pub const RETRY_UNKNOWN: &str = "Repeat an append with the same batch id; without one, look for its rows first. \
+                                 Repeat any other change as it is";
+
 /// An error writing a table without the engine.
 #[derive(Debug, thiserror::Error)]
 pub enum WriteError {
@@ -16,8 +20,10 @@ pub enum WriteError {
     #[error("conflict: {0}")]
     Conflict(String),
     /// A commit whose outcome can't be told: its metadata may be in the table. Nothing it wrote
-    /// was deleted; load the table again to see whether it committed.
-    #[error("commit outcome unknown: {0}")]
+    /// was deleted. An append can be tried again with the same batch id, which is found as long as
+    /// its snapshot is kept; without one, the rows may then be there twice. Any other change can
+    /// just be made again.
+    #[error("commit outcome unknown: {0}. {retry}", retry = RETRY_UNKNOWN)]
     CommitUnknown(String),
     /// An object the table needs is missing.
     #[error("not found: {0}")]

@@ -5,10 +5,11 @@
 //! [`commit`] below (over a [`Host`]) each do their own I/O around it.
 //!
 //! [`commit`] uploads every file of a snapshot (manifests, manifest list, last-value index) at
-//! once, then writes `vN+1.metadata.json` only if absent. When another writer got there first, it
-//! loads the table again and tries on top of it. It writes the version hint after the commit and
-//! waits for it (the engine writes it in the background); a failure there is ignored, as readers
-//! don't rely on it.
+//! once, then writes `vN+1.metadata.json` only if absent, and lists the metadata files to make sure
+//! that the version is the table's ([`NewVersion`]). When another writer got there first, it loads
+//! the table again and tries on top of it. It writes the version hint after the commit and waits
+//! for it (the engine writes it in the background); a failure there is ignored, as readers don't
+//! rely on it.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
@@ -23,13 +24,21 @@ use crate::iceberg::{
     DataFile, Entry, ManifestContext, ManifestFile, ManifestWrite, Status, manifest_file, write_manifest,
     write_manifest_list,
 };
-use crate::layout::{hint_uri, last_value_index_uri, manifest_list_uri, manifest_uri, metadata_uri};
+use crate::layout::{
+    hint_uri, last_value_index_uri, manifest_list_uri, manifest_uri, metadata_prefix, metadata_uri, metadata_version,
+};
 use crate::lvi;
 use crate::metadata::{NewSnapshot, TimelakeMetadata};
 use crate::rows::merge_latest;
-use crate::store::{Host, uuid_v4};
+use crate::store::{Host, Store, uuid_v4};
 use crate::summary;
 use crate::table::TableState;
+
+mod verify;
+mod versions;
+
+pub use verify::{Check, Doubt, NewVersion, Outcome, Put, Step, Verdict};
+pub use versions::{Newest, VersionId, is_table, newest_version, same_table};
 
 /// Above this many manifests, an append merges the existing ones into one, keeping scan planning
 /// to a handful of reads no matter how many commits a table has seen.
@@ -339,23 +348,6 @@ pub fn rewrite_manifests<'a, E: ManifestEntry + 'a, S: BuildHasher>(
     Ok(out)
 }
 
-/// Whether a conditional PUT of new metadata that didn't report success is the commit all the
-/// same, from what reading its URI back `found` (the object, or `None` if absent): `Ok(true)` if
-/// the object is `ours`, `Ok(false)` if another writer's, or the error to report if that can't be
-/// told. `put` is the PUT's error, or `None` if it answered "already exists".
-///
-/// A retry after a first try that landed gets "already exists", and a failure or timeout says
-/// nothing. Absent after "already exists", the version was never ours (ours would still be
-/// there); absent after a failure, the PUT may still land. With an unknown outcome, the writer
-/// must not delete what the metadata references.
-pub fn read_back<E>(put: Option<E>, found: Result<Option<&[u8]>, E>, ours: &[u8]) -> Result<bool, E> {
-    match (found, put) {
-        (Ok(Some(found)), _) => Ok(found == ours),
-        (Ok(None), None) => Ok(false),
-        (Ok(None) | Err(_), Some(e)) | (Err(e), None) => Err(e),
-    }
-}
-
 /// How a commit went.
 #[derive(Clone, Debug, Default)]
 pub struct CommitInfo {
@@ -387,7 +379,7 @@ pub async fn commit<H: Host, S: BuildHasher>(
     for attempt in 1..=MAX_ATTEMPTS {
         if attempt > 1 {
             host.sleep_ms(backoff_millis(attempt, host.random_u64())).await;
-            base = TableState::load(host, &base.location).await?;
+            base = reload(host, &base).await?;
         }
         if let Some(id) = change.batch_id(props)
             && base.metadata.history_has_batch(id)
@@ -412,24 +404,188 @@ pub async fn commit<H: Host, S: BuildHasher>(
             return Ok((table, info));
         }
     }
-    Err(WriteError::Conflict(format!("{}: gave up after {MAX_ATTEMPTS} attempts", base.location)))
+    Err(gave_up(&base))
 }
 
-/// Writes table metadata `bytes` at `uri` unless a version is there; `false` if another writer's
-/// is. An outcome that can't be told ([`read_back`]) is [`WriteError::CommitUnknown`].
-pub(crate) async fn put_metadata<H: Host>(host: &H, uri: &str, bytes: Vec<u8>) -> WriteResult<bool> {
-    let put = match host.put_if_absent(uri, bytes.clone()).await {
-        Ok(true) => return Ok(true),
-        put => put.err(),
+/// The newest version of the table `base` is a version of. An error if the table was dropped, or
+/// replaced: the schema and settings of the one there now may differ.
+pub(crate) async fn reload<H: Host>(host: &H, base: &TableState) -> WriteResult<TableState> {
+    let (mut table, mut newest) = (TableState::load(host, &base.location).await?, None);
+    for _ in 0..MAX_ATTEMPTS {
+        if is_next(host, base, &table, newest.as_ref()).await? {
+            return Ok(table);
+        }
+        // The table is hidden by a file that a dropped one left, or it isn't there any more.
+        let (there, outcome) = match find(host, base).await? {
+            Found::There(there, outcome) => (there, outcome),
+            Found::Gone(e) => return Err(e),
+        };
+        remove_leftovers(host, base, &outcome).await;
+        table = TableState::load_version(host, &base.location, there.version).await?;
+        newest = Some(there);
+    }
+    Err(gave_up(base))
+}
+
+fn gave_up(base: &TableState) -> WriteError {
+    WriteError::Conflict(format!("{}: gave up after {MAX_ATTEMPTS} attempts", base.location))
+}
+
+/// What [`find`] found.
+pub(crate) enum Found {
+    /// The table's newest version, and the files above it.
+    There(VersionId, Outcome),
+    /// The table was dropped, or replaced, as this error says.
+    Gone(WriteError),
+}
+
+/// Finds the newest version of the table `base` is a version of, where a file that a writer of a
+/// dropped table left hides it from a load. An error if it can't be told.
+pub(crate) async fn find<S: Store>(host: &S, base: &TableState) -> WriteResult<Found> {
+    let outcome = settle(host, base, Check::find(base.id())).await?;
+    match (outcome.verdict, outcome.newest.clone()) {
+        (Verdict::Outdated, Some(newest)) => Ok(Found::There(newest, outcome)),
+        (Verdict::Unknown(doubt), _) => {
+            let what = "can't tell which version is the table's newest";
+            Err(WriteError::Conflict(format!("{}: {what}: {doubt}", base.location)))
+        }
+        (Verdict::Dropped, _) => Ok(Found::Gone(dropped(base))),
+        _ => Ok(Found::Gone(replaced(base))),
+    }
+}
+
+/// Whether `table`, loaded since `base`, is a version of the same table to go on from. Another writer
+/// of a dropped table may have left a file with its `table-uuid`, right after the newest version of
+/// the one created in its place. So it has to be `newest`, which a [`Check`] found, or the version
+/// before it is the table's too, once this one is loaded.
+async fn is_next<S: Store>(
+    host: &S,
+    base: &TableState,
+    table: &TableState,
+    newest: Option<&VersionId>,
+) -> WriteResult<bool> {
+    let (id, base) = (table.id(), base.id());
+    if id.table_uuid != base.table_uuid {
+        return Ok(false);
+    }
+    if newest == Some(&id) || id == base || id.version == 1 {
+        return Ok(true);
+    }
+    let before = host.get(&metadata_uri(&table.location, id.version - 1)).await?;
+    Ok(before.is_some_and(|file| is_table(&id.table_uuid, &file) == Some(true)))
+}
+
+/// The error of a writer whose table was dropped and created again.
+fn replaced(base: &TableState) -> WriteError {
+    WriteError::Conflict(format!(
+        "{}: the table was dropped and created again since version {} was loaded; load it again",
+        base.location, base.version
+    ))
+}
+
+fn dropped(base: &TableState) -> WriteError {
+    WriteError::NotFound(format!("{}: the table was dropped", base.location))
+}
+
+/// Whether the metadata file of version `base` is still there to commit on top of. If not, expiry
+/// deleted it, and newer versions exist, or the table was dropped. This only saves commits that
+/// would fail: a failed read says nothing, and [`publish`] checks again.
+pub(crate) async fn still_there<H: Host>(host: &H, base: &VersionId, uri: &str) -> bool {
+    host.get(uri).await.map_or(true, |found| found.is_some_and(|file| base.is(&file) != Some(false)))
+}
+
+/// Publishes `next`, built on `base`, unless a version with its number is there; `false` if the
+/// writer lost the race. The version counts only once a [`Check`] after the put confirms it. An
+/// outcome that can't be told is [`WriteError::CommitUnknown`]: nothing that `next` references may
+/// be deleted then.
+pub(crate) async fn publish<H: Host>(host: &H, base: &TableState, next: &TableState) -> WriteResult<bool> {
+    let uri = metadata_uri(&next.location, next.version);
+    let bytes = next.metadata.to_json().into_bytes();
+    let unknown = |e: String| WriteError::CommitUnknown(format!("{uri}: {e}"));
+    let (put, failure) = match host.put_if_absent(&uri, bytes.clone()).await {
+        Ok(true) => (Put::Landed, None),
+        answer => {
+            let found = host.get(&uri).await;
+            let content = found.as_ref().map(Option::as_deref);
+            (Put::read_back(answer.is_err(), &content, &bytes, next.version), answer.err().or(found.err()))
+        }
     };
-    let found = host.get(uri).await;
-    read_back(put.as_ref(), found.as_ref().map(Option::as_deref), &bytes)
-        .map_err(|e| WriteError::CommitUnknown(format!("{uri}: {e}")))
+    let snapshot = next.metadata.current_snapshot_id().filter(|id| !base.metadata.has_snapshot(*id));
+    let new = NewVersion { id: next.id(), snapshot: snapshot.map(|id| (id, base.metadata.next_sequence_number())) };
+    let landed = put == Put::Landed;
+    let check = Check::new(base.id(), new, put);
+    let outcome = settle(host, base, check).await.map_err(|e| unknown(e.to_string()))?;
+    let verdict = outcome.verdict;
+    if landed && matches!(verdict, Verdict::Outdated | Verdict::Replaced | Verdict::Dropped) {
+        // Beside the table, or hiding the one created in its place. Left there, it is only safe
+        // where newer versions exist.
+        let removed = remove_own(host, &uri, &bytes).await;
+        if verdict != Verdict::Outdated {
+            removed.map_err(|e| unknown(format!("the table was dropped, and removing this version failed: {e}")))?;
+        }
+    }
+    remove_leftovers(host, base, &outcome).await;
+    match verdict {
+        Verdict::Committed => Ok(true),
+        Verdict::Outdated => Ok(false),
+        Verdict::Replaced => Err(replaced(base)),
+        Verdict::Dropped => Err(dropped(base)),
+        Verdict::Unknown(doubt) => {
+            let failure = failure.map_or_default(|e| format!(" ({e})"));
+            Err(unknown(format!("can't tell whether the version is one of the table's: {doubt}{failure}")))
+        }
+    }
+}
+
+/// Does what `check` asks for, until it is settled.
+async fn settle<S: Store>(host: &S, base: &TableState, mut check: Check) -> WriteResult<Outcome> {
+    let (prefix, id) = (metadata_prefix(&base.location), base.id());
+    let base_uri = metadata_uri(&base.location, base.version);
+    loop {
+        match check.next() {
+            Step::List => {
+                let (listed, before) = futures_util::future::join(host.list(&prefix), host.get(&base_uri)).await;
+                let unchanged = before.is_ok_and(|file| file.is_some_and(|file| id.is(&file) == Some(true)));
+                check.listed(listed?.into_iter().filter_map(|o| metadata_version(&o.uri)), unchanged);
+            }
+            Step::Read(version) => {
+                check.read(host.get(&metadata_uri(&base.location, version)).await?.as_deref());
+            }
+            Step::Done(outcome) => return Ok(outcome),
+        }
+    }
+}
+
+/// Deletes the metadata files that writers of dropped tables left above the newest version of
+/// `base`'s table, as [`Outcome::above`] says. One that can't be read or deleted now stays: the next
+/// commit finds it again.
+async fn remove_leftovers<H: Host>(host: &H, base: &TableState, outcome: &Outcome) {
+    let Some(newest) = &outcome.newest else { return };
+    let read = async |version| host.get(&metadata_uri(&base.location, version)).await;
+    for &version in &outcome.above {
+        match read(version).await.map(|file| file.and_then(|file| is_table(&newest.table_uuid, &file))) {
+            Ok(Some(false)) => {}
+            Ok(None) => continue,
+            Ok(Some(true)) | Err(_) => return,
+        }
+        if !matches!(read(newest.version).await, Ok(Some(file)) if newest.is(&file) == Some(true)) {
+            return;
+        }
+        let _ = host.delete(&[metadata_uri(&base.location, version)]).await;
+    }
+}
+
+/// Deletes `uri` if it still holds the `bytes` this writer put there.
+async fn remove_own<H: Host>(host: &H, uri: &str, bytes: &[u8]) -> WriteResult<()> {
+    if host.get(uri).await?.is_some_and(|found| found == bytes) {
+        host.delete(&[uri.to_string()]).await?;
+    }
+    Ok(())
 }
 
 /// One attempt: writes the snapshot's files and publishes it. `None` if another writer committed
-/// this version first (this attempt's files are deleted). With an unknown outcome
-/// ([`put_metadata`]), nothing is deleted.
+/// this version first (this attempt's files are deleted). With an unknown outcome ([`publish`]),
+/// nothing is deleted.
 async fn attempt_commit<H: Host, S: BuildHasher>(
     host: &H,
     base: &mut TableState,
@@ -445,35 +601,16 @@ async fn attempt_commit<H: Host, S: BuildHasher>(
     let sequence_number = base.metadata.next_sequence_number();
     let mut uploads: Vec<(String, Vec<u8>)> = vec![];
     let result = async {
-        let manifests = write_manifests(host, base, change, snapshot_id, &mut uploads).await?;
-        let index = new_index(host, base, change, snapshot_id, &mut uploads).await?;
-        let list_uri = manifest_list_uri(&base.location, snapshot_id, uuid_v4(host));
-        let list = write_manifest_list(&manifests, snapshot_id, base.metadata.current_snapshot_id(), sequence_number)?;
-        uploads.push((list_uri.clone(), list));
-        let puts = uploads.iter().map(|(uri, bytes)| host.put(uri, bytes.clone()));
-        futures_util::future::try_join_all(puts).await?;
-
-        let added = FileTotals::of(change.added().iter().map(|f| (f.record_count, f.file_size)));
-        let removed = FileTotals::of(change.removed().iter().map(|e| (e.file.record_count, e.file.file_size)));
-        let summary = snapshot_summary(props, &base.metadata.summary(), index.location.as_deref(), added, removed);
-        // Snapshot and metadata logs must stay in time order, so a writer whose clock is behind the
-        // last one's dates its commit at the table's last update.
-        let now = host.now_ms().max(base.metadata.last_updated_ms());
-        let snapshot = NewSnapshot {
-            snapshot_id,
-            sequence_number,
-            timestamp_ms: now,
-            manifest_list: list_uri,
-            operation: change.operation().as_str().into(),
-            summary,
-        };
-        let previous = metadata_uri(&base.location, base.version);
-        let metadata = base.metadata.with_snapshot(&snapshot, &previous, now)?;
-        // Loaded first: metadata this Timelake can't load is never committed.
-        let next = TableState::from_metadata(&base.location, base.version + 1, metadata)?;
-        let uri = metadata_uri(&base.location, next.version);
-        let ours = put_metadata(host, &uri, next.metadata.to_json().into_bytes()).await?;
-        Ok::<_, WriteError>(ours.then_some((next, index)))
+        let (id, uri) = (base.id(), metadata_uri(&base.location, base.version));
+        let prepare = prepare_snapshot(host, base, change, props, snapshot_id, &mut uploads);
+        let (there, prepared) = futures_util::future::join(still_there(host, &id, &uri), prepare).await;
+        // First: files this attempt couldn't read may have gone with the version. Its uploads are
+        // only the attempt's own files.
+        if !there {
+            return Ok(None);
+        }
+        let (next, index) = prepared?;
+        Ok::<_, WriteError>(publish(host, base, &next).await?.then_some((next, index)))
     }
     .await;
     let Ok(Some((mut table, index))) = result else {
@@ -511,6 +648,45 @@ async fn attempt_commit<H: Host, S: BuildHasher>(
     table.footers.retain(|path, _| live.contains(path.as_str()));
     let _ = host.put(&hint_uri(&table.location), table.version.to_string().into_bytes()).await;
     Ok(Some((table, snapshot_id)))
+}
+
+/// Uploads the files of the new snapshot (recorded in `uploads` first), and makes the metadata of
+/// the version that adds it.
+async fn prepare_snapshot<H: Host, S: BuildHasher>(
+    host: &H,
+    base: &mut TableState,
+    change: &Change<DataFile, Entry>,
+    props: &HashMap<String, String, S>,
+    snapshot_id: i64,
+    uploads: &mut Vec<(String, Vec<u8>)>,
+) -> WriteResult<(TableState, NewIndex)> {
+    let sequence_number = base.metadata.next_sequence_number();
+    let manifests = write_manifests(host, base, change, snapshot_id, uploads).await?;
+    let index = new_index(host, base, change, snapshot_id, uploads).await?;
+    let list_uri = manifest_list_uri(&base.location, snapshot_id, uuid_v4(host));
+    let list = write_manifest_list(&manifests, snapshot_id, base.metadata.current_snapshot_id(), sequence_number)?;
+    uploads.push((list_uri.clone(), list));
+    let puts = uploads.iter().map(|(uri, bytes)| host.put(uri, bytes.clone()));
+    futures_util::future::try_join_all(puts).await?;
+
+    let added = FileTotals::of(change.added().iter().map(|f| (f.record_count, f.file_size)));
+    let removed = FileTotals::of(change.removed().iter().map(|e| (e.file.record_count, e.file.file_size)));
+    let summary = snapshot_summary(props, &base.metadata.summary(), index.location.as_deref(), added, removed);
+    // Snapshot and metadata logs must stay in time order, so a writer whose clock is behind the
+    // last one's dates its commit at the table's last update.
+    let now = host.now_ms().max(base.metadata.last_updated_ms());
+    let snapshot = NewSnapshot {
+        snapshot_id,
+        sequence_number,
+        timestamp_ms: now,
+        manifest_list: list_uri,
+        operation: change.operation().as_str().into(),
+        summary,
+    };
+    let previous = metadata_uri(&base.location, base.version);
+    let metadata = base.metadata.with_snapshot(&snapshot, &previous, now)?;
+    // Loaded first: metadata this Timelake can't load is never committed.
+    Ok((TableState::from_metadata(&base.location, base.version + 1, metadata)?, index))
 }
 
 /// Writes a manifest of the added files, then carries the base snapshot's manifests over or
@@ -733,19 +909,6 @@ mod tests {
         // A file another writer removed already is a conflict.
         let removed: HashSet<&str> = ["c", "gone"].into();
         assert_eq!(rewrite_manifests(slices(), &removed, false).unwrap_err(), NotInTable { missing: 1, of: 2 });
-    }
-
-    #[test]
-    fn a_metadata_put_is_judged_by_what_is_read_back() {
-        let (ours, theirs): (&[u8], &[u8]) = (b"ours", b"theirs");
-        for put in [None, Some("timeout")] {
-            assert_eq!(read_back(put, Ok(Some(ours)), ours), Ok(true));
-            assert_eq!(read_back(put, Ok(Some(theirs)), ours), Ok(false));
-        }
-        assert_eq!(read_back::<&str>(None, Ok(None), ours), Ok(false));
-        assert_eq!(read_back(Some("timeout"), Ok(None), ours), Err("timeout"));
-        assert_eq!(read_back(Some("timeout"), Err("read"), ours), Err("timeout"));
-        assert_eq!(read_back(None, Err("read"), ours), Err("read"));
     }
 
     #[test]
