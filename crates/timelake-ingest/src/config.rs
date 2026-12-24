@@ -177,8 +177,10 @@ impl EpochUnit {
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum ProcessorConfig {
-    /// A `SELECT` over the table `batch`, which holds one batch's rows; its result takes their
-    /// place. The lake's tables can be joined as `timelake.<namespace>.<table>`.
+    /// A `SELECT` over the table `batch`, which holds one client batch's rows; its result takes
+    /// their place. The lake's tables can be joined as `timelake.<namespace>.<table>`. If a value
+    /// makes it fail, the records at fault are rejected, or the whole batch if a processor looks at
+    /// several records together, such as an aggregate.
     Sql(String),
 }
 
