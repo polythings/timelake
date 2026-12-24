@@ -88,8 +88,6 @@ struct Faults {
     /// The end of URIs that no GET or no DELETE gets through to.
     unreadable: Mutex<Option<&'static str>>,
     undeletable: Mutex<Option<&'static str>>,
-    /// What others do before the next GET of a URI with this end (once).
-    before_get: Mutex<Option<(&'static str, BoxFuture<'static, ()>)>>,
 }
 
 /// Work of other writers that a test runs between two steps of a commit.
@@ -128,17 +126,6 @@ type StoreResult<T> = Result<T, StoreError>;
 impl Faults {
     fn hide(&self, listings: usize, part: &'static str) {
         *self.hidden.lock().unwrap() = Some((listings, part));
-    }
-
-    fn before_get(&self, end: &'static str, work: impl Future<Output = ()> + Send + 'static) {
-        *self.before_get.lock().unwrap() = Some((end, work.boxed()));
-    }
-
-    async fn get(&self, uri: &str) {
-        let work = self.before_get.lock().unwrap().take_if(|(end, _)| uri.ends_with(*end));
-        if let Some((_, work)) = work {
-            work.await;
-        }
     }
 
     fn data_write(&self, uri: &str) -> StoreResult<()> {
@@ -225,7 +212,6 @@ impl Store for &EngineHost {
     type Upload = BufferedUpload<'static>;
 
     async fn get(&self, uri: &str) -> StoreResult<Option<Vec<u8>>> {
-        self.faults.get(uri).await;
         refuse(&self.faults.unreadable, uri)?;
         self.faults.read.lock().unwrap().push(uri.to_string());
         let read = async { Ok(self.storage.read_opt(uri).await.map_err(|e| err(&e))?.map(|b| b.to_vec())) };
