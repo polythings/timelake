@@ -674,6 +674,140 @@ async fn shared_compaction_keeps_the_last_value_index() {
     assert!(state.last_value_index().is_some_and(|i| Some(&i) != index.as_ref()), "the next append extends it");
 }
 
+/// Commits a copy of the oldest data file of `iot.r` with Iceberg's Rust library.
+async fn append_with_the_library(dir: &tempfile::TempDir) {
+    use iceberg::io::LocalFsStorageFactory;
+    use iceberg::memory::{MEMORY_CATALOG_WAREHOUSE, MemoryCatalogBuilder};
+    use iceberg::spec::{DataContentType, DataFileBuilder, DataFileFormat};
+    use iceberg::transaction::{ApplyTransactionAction, Transaction};
+    use iceberg::{Catalog, CatalogBuilder, NamespaceIdent, TableIdent};
+
+    let table = reopen(dir).table("iot.r").await.unwrap();
+    let files = table.files().await.unwrap();
+    let oldest = &files.iter().min_by_key(|e| e.sequence_number).unwrap().data_file;
+    let copy = oldest.file_path().replace(".parquet", "-copy.parquet");
+    let storage = table.lake().storage();
+    storage.write(&copy, storage.read(oldest.file_path()).await.unwrap()).await.unwrap();
+    let file = DataFileBuilder::default()
+        .content(DataContentType::Data)
+        .file_format(DataFileFormat::Parquet)
+        .file_path(copy)
+        .partition(oldest.partition().clone())
+        .partition_spec_id(table.metadata().default_partition_spec_id())
+        .record_count(oldest.record_count())
+        .file_size_in_bytes(oldest.file_size_in_bytes())
+        .build()
+        .unwrap();
+
+    let warehouse = HashMap::from([(MEMORY_CATALOG_WAREHOUSE.into(), dir.path().to_str().unwrap().into())]);
+    let builder = MemoryCatalogBuilder::default().with_storage_factory(Arc::new(LocalFsStorageFactory));
+    let catalog = builder.load("library", warehouse).await.unwrap();
+    let id = TableIdent::new(NamespaceIdent::new("iot".into()), "r".into());
+    catalog.create_namespace(id.namespace(), HashMap::new()).await.unwrap();
+    // Its catalogs name the files of a table's metadata in another way.
+    let named = format!("{}/metadata/00000-{}.metadata.json", table.location(), uuid::Uuid::nil());
+    let metadata = storage.read(&metadata_uri(table.location(), table.version())).await.unwrap();
+    storage.write(&named, metadata).await.unwrap();
+    let registered = catalog.register_table(&id, named).await.unwrap();
+    let transaction = Transaction::new(&registered);
+    let transaction = transaction.fast_append().add_data_files([file]).apply(transaction).unwrap();
+    let committed = transaction.commit(&catalog).await.unwrap();
+    change_metadata(dir, &table, |metadata| *metadata = serde_json::to_value(committed.metadata()).unwrap());
+}
+
+/// Iceberg's `total-records` is optional, and the libraries go on without it, or count on from what is there. An append
+/// doesn't take rows for none, which would start an index without their series, and has the right total again.
+#[tokio::test(flavor = "multi_thread")]
+async fn rows_that_no_total_counts_are_not_forgotten() {
+    let totals = [None, Some("unknown"), Some("-5"), Some("0")];
+    let cases = totals.into_iter().flat_map(|total| [(total, false), (total, true)]);
+    for ((total, shared), library) in cases.map(|c| (c, false)).chain([((None, false), true), ((None, true), true)]) {
+        let what = format!("total: {total:?}, shared writer: {shared}, library: {library}");
+        let (dir, lake) = temp_lake();
+        let table = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+        let table = table.append(&[batch(T0, 1, 1, 5, |_, _| 1.0)], no_maintenance()).await.unwrap().0;
+        change_metadata(&dir, &table, |metadata| {
+            let summary = metadata["snapshots"][0]["summary"].as_object_mut().unwrap();
+            summary.retain(|key, _| !key.starts_with("total-") && !key.starts_with("timelake."));
+            summary.extend(total.map(|total| ("total-records".into(), json!(total))));
+        });
+        if library {
+            append_with_the_library(&dir).await;
+            let table = reopen(&dir).table("iot.r").await.unwrap();
+            let summary = &table.metadata().current_snapshot().unwrap().summary().additional_properties;
+            assert_eq!((summary["added-records"].as_str(), summary.get("total-records")), ("5", None), "{what}");
+        }
+
+        let lake = reopen(&dir);
+        let newer = [batch(T0 + 1, 1, 1, 2, |_, _| 2.0)];
+        if shared {
+            let host = EngineHost::new(&lake);
+            let state = TableState::load(&&host, table.location()).await.unwrap();
+            append(&&host, state, &newer, &shared_no_maintenance()).await.unwrap();
+        } else {
+            lake.table("iot.r").await.unwrap().append(&newer, no_maintenance()).await.unwrap();
+        }
+
+        let lake = reopen(&dir);
+        let latest = async || Session::new(lake.clone()).latest("iot.r").await.unwrap().count().await.unwrap();
+        assert_eq!(latest().await, 5, "{what}");
+        let table = lake.table("iot.r").await.unwrap();
+        assert_eq!(table.last_value_index(), None, "{what}");
+        let summary = &table.metadata().current_snapshot().unwrap().summary().additional_properties;
+        assert_eq!(summary["total-records"], if library { "12" } else { "7" }, "{what}");
+
+        let (table, report) = table.upgrade(&UpgradeOptions::default()).await.unwrap();
+        assert!(report.steps.contains(&UpgradeStep::BuildLastValueIndex), "{what}: {:?}", report.steps);
+        assert!(table.last_value_index().is_some(), "{what}");
+        assert_eq!(latest().await, 5, "{what}, after the upgrade");
+    }
+}
+
+/// Without a total, an append starts an index in a table that retention emptied. If rows are left, `timelake upgrade`
+/// builds it.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_index_starts_where_no_rows_are() {
+    for (shared, retained) in [(false, false), (false, true), (true, false), (true, true)] {
+        let what = format!("shared writer: {shared}, rows left: {retained}");
+        let (dir, lake) = temp_lake();
+        let mut o = opts();
+        o.properties.insert(timelake::property::RETENTION.into(), "30d".into());
+        let table = lake.create_table("iot.r", &schema(), o).await.unwrap();
+        let now = chrono::Utc::now().timestamp_micros();
+        let rows = |time, devices| batch(time, 1, 1, devices, |_, _| 1.0);
+        let old = if retained { vec![rows(now - 90 * DAY, 5), rows(now, 1)] } else { vec![rows(now - 90 * DAY, 5)] };
+        let table = table.append(&old, no_maintenance()).await.unwrap().0;
+        let expire = MaintainOptions { compact: false, expire: false, ..MaintainOptions::default() };
+        let (table, _) = table.maintain(expire).await.unwrap();
+        change_metadata(&dir, &table, |metadata| {
+            let current = metadata["current-snapshot-id"].clone();
+            let mut snapshots = metadata["snapshots"].as_array_mut().unwrap().iter_mut();
+            let snapshot = snapshots.find(|s| s["snapshot-id"] == current).unwrap();
+            let summary = snapshot["summary"].as_object_mut().unwrap();
+            assert_eq!(summary.remove("total-records"), Some(json!(if retained { "1" } else { "0" })), "{what}");
+            summary.remove("timelake.last-value-index");
+        });
+
+        let lake = reopen(&dir);
+        if retained {
+            let (table, report) = lake.table("iot.r").await.unwrap().upgrade(&UpgradeOptions::default()).await.unwrap();
+            assert!(report.steps.contains(&UpgradeStep::BuildLastValueIndex), "{what}: {:?}", report.steps);
+            assert!(table.last_value_index().is_some(), "{what}");
+        }
+        if shared {
+            let host = EngineHost::new(&lake);
+            let state = TableState::load(&&host, table.location()).await.unwrap();
+            append(&&host, state, &[rows(now, 2)], &shared_no_maintenance()).await.unwrap();
+        } else {
+            lake.table("iot.r").await.unwrap().append(&[rows(now, 2)], no_maintenance()).await.unwrap();
+        }
+        let table = reopen(&dir).table("iot.r").await.unwrap();
+        assert!(table.last_value_index().is_some(), "{what}");
+        let summary = &table.metadata().current_snapshot().unwrap().summary().additional_properties;
+        assert_eq!(summary["total-records"], if retained { "3" } else { "2" }, "{what}");
+    }
+}
+
 /// Snapshot counts and file sizes at the top of their range don't overflow the thresholds of
 /// inline maintenance or compaction, in the engine or the shared writer.
 #[tokio::test(flavor = "multi_thread")]
