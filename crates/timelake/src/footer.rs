@@ -4,7 +4,12 @@
 //! A footer comes encoded from a head, and stays so in the cache until a scan needs it: a decoded footer takes several
 //! times the memory, and most of a head's footers aren't read by a query. The decoded one then takes its place. What a scan
 //! must not trust in a file is left out of it, but not of what a head carries: that is always the file's own footer.
+//!
+//! The decoded one also has the names that the table's columns have now ([`FileColumns`]). Scans find columns, statistics,
+//! page indexes, and bloom filters by name, so all of them are the right column's.
 
+use std::collections::HashSet;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 use bytes::Bytes;
@@ -13,31 +18,84 @@ use parquet::errors::Result as ParquetResult;
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader, RowGroupMetaData};
 use parquet::file::page_index::column_index::ColumnIndexMetaData;
 use parquet::file::statistics::Statistics;
+use timelake_format::columns::{NAME_MAPPING, TableColumns};
 use timelake_format::footer::{self, PREFETCH};
 
 use crate::cache::MetadataFile;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::lake::Lake;
-use crate::table::LiveEntry;
+use crate::table::{LiveEntry, Table, column_history};
+
+/// A table's columns as scans find them in its data files: by field id, as Iceberg does. Another program can rename columns,
+/// swap their names, or give a new column the name of a dropped one. In the files from before, a name then means another
+/// column than in the table.
+#[derive(Debug)]
+pub(crate) struct FileColumns {
+    columns: TableColumns,
+    /// The same for versions of the table that find the same columns.
+    id: u64,
+}
+
+impl FileColumns {
+    pub(crate) fn of(table: &Table) -> Self {
+        let metadata = table.metadata();
+        let history = column_history(metadata);
+        let name_mapping = metadata.properties().get(NAME_MAPPING).map(String::as_str);
+        // Schema ids alone don't tell versions apart: the id of a schema that was removed can be given to another one.
+        let mut id = DefaultHasher::new();
+        (table.schema().fields(), &history.schemas, name_mapping).hash(&mut id);
+        Self { columns: TableColumns::new(&table.schema(), &history, name_mapping), id: id.finish() }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+}
 
 /// A data file's footer as scans read it.
 #[derive(Clone, Debug)]
 pub(crate) struct DecodedFooter {
-    /// Without the bounds that a scan must not prune with ([`without_bounds`]).
+    /// With the names of the table's columns, and without the bounds that a scan must not prune with ([`without_bounds`]).
     metadata: Arc<ParquetMetaData>,
-    /// The file's own footer as a head carries it, if bounds were left out: other readers go by the head.
+    /// The [`FileColumns::id`] of the names.
+    columns: u64,
+    /// The table's columns whose values in the file can't be told (`Fitted::unclear`).
+    unclear: Arc<[String]>,
+    /// The file's own footer as a head carries it, if it differs: other readers go by the head.
     own: Option<Bytes>,
 }
 
 impl DecodedFooter {
-    /// `metadata`, the footer of the data file `file`, which a head carries as `encoded`, for scans.
-    fn new(metadata: ParquetMetaData, encoded: Option<Bytes>, file: &LiveEntry) -> Result<Self> {
-        let columns = unsafe_columns(&metadata, |id| file.has_no_nan(id));
-        if columns.is_empty() {
-            return Ok(Self { metadata: Arc::new(metadata), own: None });
+    /// `metadata`, the footer of `file`, for scans of a table with `columns`. `own` is the file's own one as a head carries
+    /// it, if that is at hand; it must be if `metadata` differs from it.
+    fn new(metadata: ParquetMetaData, own: Option<Bytes>, file: &LiveEntry, columns: &FileColumns) -> Result<Self> {
+        let fitted = columns.columns.fit(&metadata)?;
+        let (footer, columns, unclear) = (fitted.footer, columns.id, fitted.unclear.into());
+        let unsafe_columns = unsafe_columns(footer.as_ref().unwrap_or(&metadata), |id| file.has_no_nan(id));
+        if footer.is_none() && unsafe_columns.is_empty() {
+            return Ok(Self { metadata: Arc::new(metadata), columns, unclear, own: None });
         }
-        let own = encoded.map_or_else(|| encode(&metadata), Ok)?;
-        Ok(Self { metadata: Arc::new(without_bounds(metadata, &columns)?), own: Some(own) })
+        let own = own.map_or_else(|| encode(&metadata), Ok)?;
+        let metadata = without_bounds(footer.unwrap_or(metadata), &unsafe_columns)?;
+        Ok(Self { metadata: Arc::new(metadata), columns, unclear, own: Some(own) })
+    }
+
+    pub(crate) fn metadata(&self) -> &Arc<ParquetMetaData> {
+        &self.metadata
+    }
+
+    /// An error if a query that uses the columns `used` can't be answered from the file at `uri`, because it doesn't tell
+    /// which of its columns one of them is.
+    pub(crate) fn check_known(&self, used: &HashSet<String>, uri: &str) -> Result<()> {
+        let Some(column) = self.unclear.iter().find(|c| used.contains(*c)) else { return Ok(()) };
+        Err(Error::invalid(format!(
+            "{uri} doesn't tell which of its columns is {column:?}: it lacks Iceberg field ids, and a name in it has meant \
+             other columns of the table, or an earlier schema is gone from the table's metadata, or the table property \
+             {NAME_MAPPING} (Iceberg's name mapping) gives the fields inside the column other names than the table \
+             does. That property can say which columns the names in such files are. If it is the reason itself, replace \
+             the file: Timelake doesn't follow other names inside a column yet (issue #349)"
+        )))
     }
 
     /// As a head carries it.
@@ -51,23 +109,26 @@ impl DecodedFooter {
     }
 }
 
-/// The footer of the data file `file` as a scan may prune with it, from the lake's cache or the store: first the file's
+/// The footer of `file`, a data file of `table`, as a scan may use it, from the lake's cache or the store: first the file's
 /// last `prefetch` bytes ([`PREFETCH`] unless given), then the rest of a larger footer.
-pub(crate) async fn read(lake: &Lake, file: &LiveEntry, prefetch: Option<usize>) -> Result<Arc<ParquetMetaData>> {
+pub(crate) async fn read(table: &Table, file: &LiveEntry, prefetch: Option<usize>) -> Result<DecodedFooter> {
+    let (cache, columns) = (&table.lake().caches().metadata, table.file_columns());
     let (uri, size) = (file.data_file.file_path(), file.data_file.file_size_in_bytes());
-    let encoded = match lake.caches().metadata.get(uri) {
-        Some(MetadataFile::Footer(footer)) => return Ok(footer.metadata),
+    let encoded = match cache.get(uri) {
+        Some(MetadataFile::Footer(footer)) if footer.columns == columns.id => return Ok(footer),
+        // Read for a version of the table with other names.
+        Some(MetadataFile::Footer(footer)) => Some(footer.encoded()?),
         Some(MetadataFile::EncodedFooter(bytes)) => Some(bytes),
         _ => None,
     };
     // One that can't be decoded is still in the file.
     let decoded = encoded.and_then(|bytes| Some((footer::decode(&bytes, PageIndexPolicy::Optional).ok()?, bytes)));
     let footer = match decoded {
-        Some((metadata, bytes)) => DecodedFooter::new(metadata, Some(bytes), file)?,
-        None => DecodedFooter::new(fetch(lake, uri, size, prefetch).await?, None, file)?,
+        Some((metadata, bytes)) => DecodedFooter::new(metadata, Some(bytes), file, columns)?,
+        None => DecodedFooter::new(fetch(table.lake(), uri, size, prefetch).await?, None, file, columns)?,
     };
-    lake.caches().metadata.insert(uri.to_string(), MetadataFile::Footer(footer.clone()));
-    Ok(footer.metadata)
+    cache.insert(uri.to_string(), MetadataFile::Footer(footer.clone()));
+    Ok(footer)
 }
 
 /// The footer of the data file at `uri`, of `size` bytes, as a head carries it.
@@ -163,7 +224,7 @@ mod tests {
 
     use super::*;
     use crate::Session;
-    use crate::testing::{T0, answer, batch, faulty_lake, no_maintenance, opts, reopen};
+    use crate::testing::{T0, answer, batch, change_fields, faulty_lake, no_maintenance, opts, reopen};
 
     /// Three readings from `start`, one of them NaN, and with `nested` the same values in a struct, where nothing counts NaN.
     fn readings(start: i64, nested: bool) -> RecordBatch {
@@ -182,19 +243,32 @@ mod tests {
     }
 
     /// Scans leave out bounds that they can't trust. A head carries each footer as its file has it, whether or not a scan
-    /// of the process that writes the head has read it: other readers go by the head.
+    /// of the process that writes the head has read it, and whether or not the table has other names for its columns by
+    /// now: other readers go by the head.
     #[tokio::test]
     async fn a_head_carries_the_files_own_footers() {
-        const ABOVE: &str = "SELECT count(*) FROM iot.r WHERE value > 2";
-        for nested in [false, true] {
+        let above = |value: &str| format!("SELECT count(*) FROM iot.r WHERE {value} > 2");
+        for (nested, renamed) in [(false, false), (true, false), (false, true)] {
             let (lake, store) = faulty_lake();
             let schema = readings(T0, nested).schema();
             let mut table = lake.create_table("iot.r", &schema, opts()).await.unwrap();
             let session = Session::new(lake.clone());
-            for i in 0..3 {
+            for i in 0..2 {
                 table = table.append(&[readings(T0 + i * 10, nested)], no_maintenance()).await.unwrap().0;
-                answer(&session, ABOVE).await.unwrap();
+                answer(&session, &above("value")).await.unwrap();
             }
+            let value = if renamed { "level" } else { "value" };
+            if renamed {
+                change_fields(&table, |fields| fields[2]["name"] = value.into()).await;
+                table = lake.table("iot.r").await.unwrap();
+                answer(&session, &above(value)).await.unwrap();
+            }
+            let last = readings(T0 + 20, nested);
+            let mut fields = last.schema().fields().to_vec();
+            fields[2] = Arc::new(fields[2].as_ref().clone().with_name(value));
+            let last = RecordBatch::try_new(Arc::new(Schema::new(fields)), last.columns().to_vec()).unwrap();
+            table = table.append(&[last], no_maintenance()).await.unwrap().0;
+            answer(&session, &above(value)).await.unwrap();
             crate::flush().await;
 
             let bytes = lake.storage().read_opt(&head_uri(table.location())).await.unwrap().unwrap();
@@ -209,12 +283,12 @@ mod tests {
                 assert_eq!(
                     carried,
                     encode(&fetch(&fresh, uri, size, None).await.unwrap()).unwrap(),
-                    "nested: {nested}"
+                    "nested: {nested}, renamed: {renamed}"
                 );
             }
-            let expected = answer(&session, ABOVE).await.unwrap();
+            let expected = answer(&session, &above(value)).await.unwrap();
             assert!(expected.contains("| 6 "), "{expected}");
-            assert_eq!(answer(&Session::new(fresh), ABOVE).await.unwrap(), expected);
+            assert_eq!(answer(&Session::new(fresh), &above(value)).await.unwrap(), expected);
         }
     }
 }

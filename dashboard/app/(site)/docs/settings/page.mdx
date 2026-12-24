@@ -46,11 +46,11 @@ Durations are a number and a unit: `s`, `m` (minutes), `h`, `d`, `w` or `y`, or 
 
 ## Key columns that another program renamed
 
-`time-column`, `series-key`, and `ingest-time-column` hold column names. If another program renames one of these columns, Timelake finds it by its Iceberg field id, which stays the same, and appends and compaction go on under the new name. `timelake info` shows the name it has now. The table stores the field ids of its key columns in `key-field-ids`. A table made by Timelake 0.7.0 or older gets them from `timelake upgrade`; without them, Timelake takes the ones in the table’s first sort order, which is the key it was created with. Queries still find a file’s columns by name, so those that read data files stop with an error on such a table ([#291](https://github.com/polythings/timelake/issues/291)).
+`time-column`, `series-key`, and `ingest-time-column` hold column names. If another program renames one of these columns, Timelake finds it by its Iceberg field id, which stays the same, and appends and compaction go on under the new name. `timelake info` shows the name it has now. The table stores the field ids of its key columns in `key-field-ids`. A table made by Timelake 0.7.0 or older gets them from `timelake upgrade`; without them, Timelake takes the ones in the table’s first sort order, which is the key it was created with. Queries and compaction find the columns of older data files by their field ids too.
 
 **Timelake 0.7.0 and older must not write to such a table.** They go by the names. After two names were swapped, their appends and compaction take different readings for duplicates and remove them, without an error. Upgrade every process that writes to the table first. The settings don’t have to change for this version, and older ones get no better with it: their queries then return nulls for the renamed column in older rows, where they stopped with an error before.
 
-If a setting names another column than the field ids do, and no rename explains that, appends, compaction, and `timelake upgrade` stop, because Timelake could take different readings for duplicates. Queries still run, but on a table with `dedup` they can leave out rows until the setting is right again. The error names the setting and says what to do. The key stays the one that the table was created with. So these are the only changes to the three settings that a table takes:
+If a setting names another column than the field ids do, and no rename explains that, queries, appends, compaction, and `timelake upgrade` stop, because Timelake could take different readings for duplicates. The error names the setting and says what to do. The key stays the one that the table was created with. So these are the only changes to the three settings that a table takes:
 
 ```shell
 # The name that the same column has now
@@ -64,6 +64,11 @@ timelake alter iot.readings --unset ingest-time-column
 - **Another program changed or removed a setting.** Set it back; the error has the command with the right names. Timelake accepts no others.
 - **Another engine created the table, sorted by other columns than the series key and time.** Copy the rows into a new table that Timelake creates.
 - **The metadata has neither the field ids nor the first sort order nor the first schema.** Then nothing says which columns the key is. Copy the rows into a new table.
+
+The error that a data file “doesn’t tell which of its columns” is one of the table’s means: another program added the file without field ids, so only its column names are known. Then one of three things is the case: one of the names has meant several columns, an earlier schema is gone from the table’s metadata, or the table’s name mapping gives the fields inside the column (a struct, list, or map) other names than the table does. A query stops if it needs that column from the file. With `read-dedup` on, it always needs the key columns. There are two ways out:
+
+- In the first two cases, set the table property `schema.name-mapping.default`, with [`timelake alter`](/docs/cli#files-that-compaction-leaves-alone) or an Iceberg library. This [name mapping](https://iceberg.apache.org/spec/#column-projection) says which columns the names in files without field ids are.
+- Replace the file, with a program that writes field ids. This is the only way in the third case, since Timelake doesn’t follow other names inside a column yet ([#349](https://github.com/polythings/timelake/issues/349)). Don’t remove these names from the mapping instead: queries would then return the values under the wrong names, and the next compaction would make that permanent.
 
 ## Filter pushdown
 

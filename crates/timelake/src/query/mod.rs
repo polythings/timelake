@@ -23,6 +23,8 @@ mod outside;
 mod provider;
 mod quantile;
 mod query_stats;
+#[cfg(test)]
+mod renames;
 mod rewrite;
 mod rolling;
 mod rollup;
