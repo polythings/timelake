@@ -70,7 +70,7 @@ SCENARIOS = {
     "undeleted": "expiry has committed, but the metadata file of the writer's version is still there",
     "unclear": "the PUT that commits gets no clear answer, or arrives twice",
     "again": "a batch is sent again after many commits by others, when the table has forgotten its id",
-    "removers": "two processes remove the same leftover; the DELETE of one arrives when the other has used its number",
+    "removers": "two processes remove the same leftover; one goes on when the other has used its number",
 }
 QUICK = (
     *(f"fresh/{e}" for e in ("many", "lose", "drop-0")),
@@ -91,6 +91,7 @@ UNTRUE = "reported as written, but the table was dropped"
 STUCK = "the writer can't go on"
 BLOCKED = "others can't go on"
 REPEATED = "the client sent the PUT again by itself"
+UNREAD = "a DELETE without a look at the file since the one before"
 BROKEN = "the check failed"
 NOTICED = "the writer noticed the drop, and left no version"
 """Not what a ``left`` order is about: it doesn't count as right, and at the commit itself it is a failure."""
@@ -612,6 +613,18 @@ class Orders:
         self.require(self.gate.reached.wait(PATIENCE), "the writer never came to its commit")
         return writer, self.replace(commits)
 
+    def unread(self, name: str) -> list[Request]:
+        """The held process's DELETEs of a file that it hasn't read since the DELETE before."""
+        found, read = [], False
+        for request, _ in self.gate.served:
+            if request.deletes(name):
+                if not read:
+                    found.append(request)
+                read = False
+            elif request.method == "GET" and request.key.endswith(name):
+                read = True
+        return found
+
     def leftover(self, commits: int) -> dict[str, int]:
         """A new table, and in it the version that a writer of the old one wrote before it ended; returns its rows."""
         _, want = self.replaced_at_commit(commits)
@@ -871,20 +884,24 @@ class Orders:
             yield result
 
     def removers(self) -> Iterator[Result]:
-        """Two processes delete a leftover, and one DELETE arrives when the other process has used its number."""
+        """Two processes delete a leftover, and the other one has used its number when the first goes on.
+
+        The first one's DELETE is on its way until then, or was answered with 503. After that it must not come again
+        before the process has looked what is there now.
+        """
         number = self.state("fresh").version + 1
         name = f"/v{number}.metadata.json"
-        for how in ("sent again after 503", "slow"):
+        for how in ("answered with 503", "slow"):
             for where, below in (("right after the newest version", 1), ("further up", 3)):
                 result = Result("removers", f"{how}, the leftover is {where}")
                 want = self.leftover(self.state("fresh").version - below)
                 seen: list[Request] = []
 
                 def late(request: Request, how: str = how, seen: list[Request] = seen) -> Fate:
-                    if not request.deletes(name):
-                        return Fate.SERVE
-                    seen.append(request)
-                    return Fate.BUSY if how != "slow" and len(seen) == 1 else Fate.HOLD
+                    if request.deletes(name):
+                        seen.append(request)
+                        return Fate.BUSY if how != "slow" and len(seen) == 1 else Fate.HOLD
+                    return Fate.HOLD if seen and how != "slow" else Fate.SERVE
 
                 first = self.writer()
                 first.call("open", TABLE)
@@ -903,6 +920,8 @@ class Orders:
                 self.gate.settle()
                 if f"metadata{name}" in before - self.files():
                     result.add(DELETED, f"the late DELETE removed {name}, written by the second one")
+                if unread := self.unread(name):
+                    result.add(UNREAD, f"{name}: {', '.join(map(str, unread))}")
                 want["second"] = seconds
                 if result.expect(answer, STUCK, "the first one"):
                     want["first"] = 4

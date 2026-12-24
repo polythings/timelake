@@ -166,10 +166,11 @@ deletes the files above its table's newest version, from the last to the first, 
 In this order: the table was there after the file was read, so the file can't be a version of a table created since. A
 file that can't be read, or has no `table-uuid`, stays, and loads and commits fail and name it. What
 such a file references isn't deleted with it: its writer may still be running and clean up itself, and the rest is for
-the orphan cleanup ([#50](https://github.com/polythings/timelake/issues/50)). Between step 2 and the delete, another
-writer can take the number, or the table can be dropped and created again. The store client also sends a DELETE again
-that the store answered with an error, by when another writer can have deleted the file and committed its own version
-under that name. Making the delete conditional is
+the orphan cleanup ([#50](https://github.com/polythings/timelake/issues/50)). The delete is sent once. If the store
+answers with an error, the file stays until the next commit, which reads both files again: repeated by the store client,
+the delete could arrive when another writer has deleted the file and committed its own version under that name. A delete
+that is only slow still can. Between step 2 and its arrival, another writer can take the number, or the table can be
+dropped and created again. Making the delete conditional is
 [#274](https://github.com/polythings/timelake/issues/274).
 
 In three cases a leftover hides the new table from a process that opens it, or that knows it by a version that has
