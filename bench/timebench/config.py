@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from timebench import DATA
+from timebench import BENCH, DATA
 from timebench.s3 import PROXY, SETUP_PROXY, S3Endpoint
 
 if TYPE_CHECKING:
@@ -36,6 +36,7 @@ INFLUXDB_DEFAULTS_ENV = "BENCH_INFLUXDB_DEFAULTS_URL"
 AWS_REGION_ENV = "AWS_REGION"
 TABLE_BUCKET_ENV = "BENCH_TABLE_BUCKET_ARN"
 S3TABLES_WAIT_ENV = "BENCH_S3TABLES_WAIT_S"
+TIMELAKE_CLI_ENV = "BENCH_TIMELAKE_CLI"
 TIMELAKE_OPTIONS_ENV = "TIMEBENCH_TIMELAKE_OPTIONS"
 TIMELAKE_SETTINGS_ENV = "TIMEBENCH_TIMELAKE_SETTINGS"
 
@@ -73,6 +74,8 @@ class BenchConfig:
     """The S3 Tables table bucket (AWS targets)."""
     s3tables_wait_s: int = 6 * 3600
     """How long S3 Tables maintenance waits for its managed compaction."""
+    timelake_cli: Path = BENCH.parent / "target" / "release" / "timelake"
+    """The CLI the ``timelake`` reader runs (``cargo build --release -p timelake-cli``)."""
     timelake_options: Mapping[str, str] = field(default_factory=dict)
     """Extra storage options for Timelake's readers, for comparing settings such as ``timelake_cache=off``."""
     timelake_settings: Mapping[str, str] = field(default_factory=dict)
@@ -100,6 +103,7 @@ class BenchConfig:
             aws_region=env.get(AWS_REGION_ENV, ""),
             table_bucket_arn=env.get(TABLE_BUCKET_ENV, ""),
             s3tables_wait_s=int(env.get(S3TABLES_WAIT_ENV) or default.s3tables_wait_s),
+            timelake_cli=Path(env.get(TIMELAKE_CLI_ENV) or default.timelake_cli),
             timelake_options=key_values(env.get(TIMELAKE_OPTIONS_ENV, "")),
             timelake_settings=key_values(env.get(TIMELAKE_SETTINGS_ENV, "")),
         )
@@ -122,6 +126,7 @@ class BenchConfig:
             AWS_REGION_ENV: self.aws_region,
             TABLE_BUCKET_ENV: self.table_bucket_arn,
             S3TABLES_WAIT_ENV: str(self.s3tables_wait_s),
+            TIMELAKE_CLI_ENV: str(self.timelake_cli),
             TIMELAKE_OPTIONS_ENV: ",".join(f"{k}={v}" for k, v in self.timelake_options.items()),
             TIMELAKE_SETTINGS_ENV: ",".join(f"{k}={v}" for k, v in self.timelake_settings.items()),
         }
