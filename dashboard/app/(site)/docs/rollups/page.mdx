@@ -117,7 +117,7 @@ Late data is handled the same way: a reading for last week makes its bucket coun
 
 ### A rollup that can't be refreshed
 
-Maintenance goes on without it: it refreshes the other rollups, compacts, expires snapshots, and then reports the error. Retention keeps the partitions whose rows the rollup lacks, and the later ones past the retention, so that a refresh that works again finds them. **The raw table grows until then.** The error names the partitions and the rollup.
+Maintenance goes on without it: it refreshes the other rollups, compacts, expires snapshots, and then reports the error. Retention keeps the partitions whose rows the rollup lacks, and the later ones past the retention, so that a refresh that works again finds them. **The raw table grows until then**, and those partitions keep their small files: compaction leaves them alone, so queries on that time get slower as late readings arrive. The error names the partitions and the rollup.
 
 If no refresh will work, as for a rollup with `time_weighted_mean` from 0.7.0, there are two ways out:
 

@@ -140,7 +140,8 @@ pub mod property {
     /// On a raw table: its rollups, comma-separated table names (spec 27).
     pub const ROLLUPS: &str = "timelake.rollups";
     /// Retention has dropped the time partitions that ended by this time (milliseconds since the epoch). Set by the
-    /// commit that drops them; it never moves back. A table gets one before all times with its first rollup.
+    /// commit that drops them; it never moves back. A table with rollups that has dropped nothing has a time before all
+    /// others.
     pub const DROPPED_BEFORE: &str = "timelake.dropped-before";
     /// The sequence numbers of snapshots that rollbacks took out of the table's history
     /// ([`crate::history::RolledBack`]). Set by rollbacks and expiry.

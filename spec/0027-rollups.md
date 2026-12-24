@@ -119,12 +119,13 @@ one recomputes the same buckets.
   - A refresh only looks while the table has no record. The first drop with one covers all before it, and to look any
     further would take a partition for dropped whose files compaction has all merged with late readings, and leave those
     out. A table gets its record with its first rollup: a time before all others, since nothing was dropped that a
-    rollup has. So only tables that have rollups from 0.7.0 or older are looked at, and there, until the first drop,
-    such late readings are left out of buckets past the retention and counted in `rows_skipped`.
+    rollup has. One with rollups from 0.7.0 or older gets that from the first maintenance that finds a partition for
+    each of their buckets, or else from the first drop. Only until then are such late readings left out of buckets past
+    the retention, and counted in `rows_skipped`.
   - A drop by 0.7.0 or older after the record, beside a newer release, isn't noticed. A late reading for that time
     replaces the bucket.
-  - For the same reason, compaction leaves partitions past the retention as they are. One that stays for a rollup keeps
-    the late readings in files of their own until the rollup has them.
+  - For the same reason, compaction leaves partitions past the retention as they are. Merging them would be wasted work
+    anyway. One that stays for a rollup keeps its small files until the rollup has their rows.
 - **Settings that can't work are refused.** The raw table's retention has to cover the time from the end of a bucket's
   first partition to the refresh after the bucket's end: the refresh interval, plus the bucket without that partition
   for buckets longer than one. It is checked when the rollup is created, and when the retention or the interval changes.

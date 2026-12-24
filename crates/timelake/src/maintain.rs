@@ -27,7 +27,7 @@ use tokio::sync::{Semaphore, mpsc};
 use crate::TableName;
 use crate::commit::{BaseFile, Change, Found, Next, commit, find, look, publish_retrying, rows_writable, unless_gone};
 use crate::error::{Error, Result};
-use crate::rollup::{RollupRefresh, lacking, refresh_all, rolled_back, rows_rollups_lack};
+use crate::rollup::{RollupRefresh, begin_record, lacking, refresh_all, rolled_back, rows_rollups_lack};
 use crate::storage::Uploads;
 use crate::summary;
 use crate::table::{LiveEntry, Table};
@@ -93,6 +93,8 @@ async fn maintain_rows(
     behind.failed = refreshed.failed;
     if !expired.is_empty() {
         (*table, behind.held) = retention(table, opts.rollups, report).await?;
+    } else if behind.failed.is_empty() && (opts.rollups == RollupRefresh::Always || report.rollups_refreshed > 0) {
+        begin_record(&newest).await?;
     }
     if opts.compact {
         *table = compact(table, opts, report).await?;
