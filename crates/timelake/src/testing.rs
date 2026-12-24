@@ -23,7 +23,9 @@ use object_store::{
 };
 use tokio::sync::oneshot;
 
-use iceberg::spec::DataFileBuilder;
+use iceberg::spec::{DataFile, DataFileBuilder};
+use serde_json::{Value, json};
+use timelake_format::layout::metadata_uri;
 use timelake_format::rows::{align_batch, sort_and_split, with_ingest_time};
 
 use crate::commit::{Change, commit};
@@ -446,6 +448,21 @@ pub(crate) async fn append_rewritten(
     batch: RecordBatch,
     rewrite: fn(&Bytes) -> Bytes,
 ) -> Table {
+    append_as(table, partition, batch, rewrite, |file| file.nan_value_counts().clone()).await
+}
+
+/// Like [`append_unsorted`], and the manifest doesn't say how many values are NaN, as those of other engines may not.
+pub(crate) async fn append_without_nan_counts(table: &Table, partition: Option<i32>, batch: RecordBatch) -> Table {
+    append_as(table, partition, batch, Bytes::clone, |_| HashMap::new()).await
+}
+
+async fn append_as(
+    table: &Table,
+    partition: Option<i32>,
+    batch: RecordBatch,
+    rewrite: fn(&Bytes) -> Bytes,
+    nan_counts: fn(&DataFile) -> HashMap<i32, u64>,
+) -> Table {
     let storage = table.lake().storage();
     let props = writer_properties(table).unwrap();
     let uploads = Uploads::default();
@@ -473,6 +490,7 @@ pub(crate) async fn append_rewritten(
             .column_sizes(f.column_sizes().clone())
             .value_counts(f.value_counts().clone())
             .null_value_counts(f.null_value_counts().clone())
+            .nan_value_counts(nan_counts(&f))
             .lower_bounds(f.lower_bounds().clone())
             .upper_bounds(f.upper_bounds().clone())
             .build()
@@ -480,6 +498,29 @@ pub(crate) async fn append_rewritten(
         files.push(file);
     }
     commit(table, Change::Append { files, latest: None }, HashMap::new(), uploads).await.unwrap().0
+}
+
+/// Commits metadata made from that of `table`, its newest version, as another engine does.
+pub(crate) async fn change_metadata(table: &Table, change: impl FnOnce(&mut Value)) {
+    let storage = table.lake().storage();
+    let uri = |version| metadata_uri(table.location(), version);
+    let mut metadata: Value = serde_json::from_slice(&storage.read(&uri(table.version())).await.unwrap()).unwrap();
+    change(&mut metadata);
+    storage.write(&uri(table.version() + 1), metadata.to_string().into()).await.unwrap();
+}
+
+/// Commits a schema made from the fields of `table`.
+pub(crate) async fn change_fields(table: &Table, change: impl FnOnce(&mut Vec<Value>)) {
+    change_metadata(table, |metadata| {
+        let mut schema = metadata["schemas"].as_array().unwrap().last().unwrap().clone();
+        let id = schema["schema-id"].as_i64().unwrap() + 1;
+        schema["schema-id"] = json!(id);
+        change(schema["fields"].as_array_mut().unwrap());
+        metadata["schemas"].as_array_mut().unwrap().push(schema);
+        metadata["current-schema-id"] = json!(id);
+        metadata["last-column-id"] = json!(100);
+    })
+    .await;
 }
 
 /// A lake on a [`FaultyStore`].

@@ -29,13 +29,11 @@ pub fn encode(batch: &RecordBatch) -> WriteResult<Vec<u8>> {
     Ok(buf)
 }
 
-/// An index file, its rows with the columns of the table's `schema` ([`fit`]).
-pub fn decode(bytes: Bytes, schema: &SchemaRef) -> WriteResult<RecordBatch> {
-    let batches = ParquetRecordBatchReaderBuilder::try_new(bytes)?
-        .build()?
-        .map(|b| fit(&b?, schema))
-        .collect::<WriteResult<Vec<_>>>()?;
-    Ok(concat_batches(schema, &batches)?)
+/// The rows of an index file, with the columns it was written with. [`fit`] gives them the table's.
+pub fn decode(bytes: Bytes) -> WriteResult<RecordBatch> {
+    let file = ParquetRecordBatchReaderBuilder::try_new(bytes)?;
+    let schema = file.schema().clone();
+    Ok(concat_batches(&schema, &file.build()?.collect::<Result<Vec<_>, _>>()?)?)
 }
 
 /// The rows of an index with the columns of the table's `schema`, which another program may have

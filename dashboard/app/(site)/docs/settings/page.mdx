@@ -50,7 +50,7 @@ Durations are a number and a unit: `s`, `m` (minutes), `h`, `d`, `w` or `y`, or 
 
 **Timelake 0.7.0 and older must not write to such a table.** They go by the names. After two names were swapped, their appends and compaction take different readings for duplicates and remove them, without an error. Upgrade every process that writes to the table first. The settings don’t have to change for this version, and older ones get no better with it: their queries then return nulls for the renamed column in older rows, where they stopped with an error before.
 
-If the table’s metadata doesn’t say which column is meant, appends and compaction stop, because Timelake could take different readings for duplicates. The error names the setting and says what to do. These are the changes to the three settings that a table takes after it was created:
+If the table’s metadata doesn’t say which column is meant, queries, appends, and compaction stop, because Timelake could take different readings for duplicates. The error names the setting and says what to do. These are the changes to the three settings that a table takes after it was created:
 
 ```shell
 # The name that the same column has now
@@ -62,7 +62,11 @@ timelake alter iot.readings --unset ingest-time-column
 - **The insertion-time column was dropped.** Unset the setting, or set it to another timestamp column. Without it, the later commit wins among rows with the same series and time.
 - **The time column or a column of the series key was dropped.** There is no way to go on with the table. Copy the rows into a new one, with a program that goes by field ids.
 - **A setting names a column that the table isn’t sorted by.** Set it to the names that the right columns have now; the error lists the columns that the table is sorted by.
-- **A data file “doesn’t tell which of its columns are the table’s key columns”.** Another program added it without field ids, so only its column names are known, and one of them has meant two columns. Queries that read the file stop. Replace it, with a program that writes field ids.
+
+The error that a data file “doesn’t tell which of its columns” is one of the table’s means: another program added the file without field ids, so only its column names are known, and one of them has meant several columns, or an earlier schema is gone from the table’s metadata. A query stops if it needs that column from the file. With `read-dedup` on, it always needs the key columns. There are two ways out:
+
+- Set the table property `schema.name-mapping.default` with an Iceberg library. This [name mapping](https://iceberg.apache.org/spec/#column-projection) says which columns the names in files without field ids are.
+- Replace the file, with a program that writes field ids.
 
 ## Filter pushdown
 

@@ -26,9 +26,10 @@ pub const NAME_MAPPING: &str = "schema.name-mapping.default";
 #[derive(Clone, Debug)]
 pub struct TableColumns {
     fields: FieldIndex,
-    /// What a name means in a file without field ids: a column's field id, or no column. Names that
-    /// may mean several columns aren't in it.
-    names: HashMap<String, Option<i32>>,
+    /// What a name can mean in a file without field ids: the field ids of columns, or no column.
+    names: HashMap<String, Vec<Option<i32>>>,
+    /// Whether a name that isn't in `names` is no column of the table. If not, it can be any of them.
+    complete: bool,
     /// Whether every file has the table's columns under their names: it has had one schema only.
     unchanged: bool,
     /// The columns that rows have a value in even if their file lacks the column.
@@ -40,13 +41,14 @@ pub struct TableColumns {
 struct FieldIndex {
     fields: Fields,
     by_id: HashMap<i32, usize>,
-    names: HashSet<String>,
+    by_name: HashMap<String, usize>,
 }
 
 impl FieldIndex {
     fn new(fields: &Fields) -> Self {
         let by_id = fields.iter().enumerate().filter_map(|(i, f)| Some((field_id(f)?, i))).collect();
-        Self { fields: fields.clone(), by_id, names: fields.iter().map(|f| f.name().clone()).collect() }
+        let by_name = fields.iter().enumerate().map(|(i, f)| (f.name().clone(), i)).collect();
+        Self { fields: fields.clone(), by_id, by_name }
     }
 
     /// The table's field that a file's column with `id` is.
@@ -59,14 +61,14 @@ impl FieldIndex {
     fn names_are_current(&self, nodes: &[TypePtr], ids: &[Option<i32>], nested: bool) -> bool {
         nodes.iter().zip(ids).all(|(node, id)| match self.find(*id) {
             Some(f) => f.name() == node.name() && (!nested || nested_names_are_current(node, f.data_type())),
-            None => !self.names.contains(node.name()),
+            None => !self.by_name.contains_key(node.name()),
         })
     }
 
     /// `name` for a column that none of the fields is: changed if one of them has it.
     fn unused_name(&self, name: &str) -> String {
         let mut name = name.to_string();
-        while self.names.contains(&name) {
+        while self.by_name.contains_key(&name) {
             name.push_str(" (dropped)");
         }
         name
@@ -81,11 +83,38 @@ pub struct Fitted {
     /// Whether the file's columns are certainly the table's columns of the same names. If not, a
     /// rewrite could put values into the wrong columns for good.
     pub certain: bool,
+    /// The table's columns, by their names of today, whose values in this file can't be told: the
+    /// file may have them, under a name that has meant several columns. In the footer, the file's
+    /// column has a name that none of the table's has.
+    pub unclear: Vec<String>,
 }
 
-impl Fitted {
-    fn unchanged(certain: bool) -> Self {
-        Self { footer: None, certain }
+/// What a column of a file can be to the table.
+enum Meaning {
+    /// The column with this field id, or none of the table's.
+    One(Option<i32>),
+    /// One of these, or none of the table's.
+    Of(Vec<i32>),
+    /// Any of the table's columns.
+    Any,
+}
+
+/// Which columns of the table a file's columns are.
+struct Matched {
+    /// For each column of the file: its field id, if it is known to be a column of the table.
+    ids: Vec<Option<i32>>,
+    /// The columns of the table that the file's other columns may be.
+    unclear: HashSet<i32>,
+    /// Whether it's known of every column of the file which one it is.
+    certain: bool,
+}
+
+impl Matched {
+    /// Takes back that the file's column `i` is the one with `id`.
+    fn retract(&mut self, i: usize, id: i32) {
+        self.ids[i] = None;
+        self.unclear.insert(id);
+        self.certain = false;
     }
 }
 
@@ -97,19 +126,20 @@ impl TableColumns {
         let past = history.schemas.iter().flat_map(|s| &s.columns).map(|c| (c.name.clone(), Some(c.id)));
         let mapping = name_mapping.map_or(Some(vec![]), mapped_names);
         let complete = mapping.is_some() && history.is_complete();
-        let mut names = if complete { with_one_meaning(past) } else { HashMap::new() };
+        let mapping = meanings(mapping.unwrap_or_default());
+        let mut names = meanings(past);
         // Iceberg lets the mapping decide, also where a name has had several meanings.
-        let mapping = mapping.unwrap_or_default();
-        for (name, _) in &mapping {
-            names.remove(name);
+        names.extend(mapping.clone());
+        if !complete {
+            names = mapping;
         }
-        names.extend(with_one_meaning(mapping));
         let columns = history.schemas.iter().flat_map(|s| &s.columns);
         let defaults: HashSet<i32> = columns.filter(|c| c.has_default).map(|c| c.id).collect();
         let never_null = |f: &&FieldRef| !f.is_nullable() || field_id(f).is_some_and(|id| defaults.contains(&id));
         Self {
             fields: FieldIndex::new(schema.fields()),
             names,
+            complete,
             unchanged: complete && history.schemas.len() == 1,
             never_null: schema.fields().iter().filter(never_null).map(|f| field_id(f)).collect(),
         }
@@ -117,7 +147,9 @@ impl TableColumns {
 
     /// The columns of the file with `footer` under the names the table has now:
     /// - A column is the table's column with its field id, also inside a struct. In a file that has
-    ///   no field ids at all, it is the column that has had its name, if there was only one.
+    ///   no field ids at all, it is the column that has had its name, if there was only one. In one
+    ///   where others have ids, it counts as none of the table's for Iceberg, and as the one with its
+    ///   name for whoever reads by name: that isn't certain.
     /// - A column that isn't in the table keeps its name unless one of the table's has it; then it
     ///   gets a name that no column has. It stays in the footer, where columns go by position.
     ///
@@ -126,42 +158,95 @@ impl TableColumns {
         let file = footer.file_metadata();
         let nodes = file.schema().get_fields();
         let by_id = nodes.iter().any(|n| has_ids(n));
-        let Some(ids) = self.file_ids(nodes, by_id) else { return Ok(Fitted::unchanged(false)) };
-        let certain = self.never_null.iter().all(|id| ids.contains(id));
-        if self.fields.names_are_current(nodes, &ids, by_id) {
-            return Ok(Fitted::unchanged(certain));
-        }
-        let arrow = parquet_to_arrow_schema(file.schema_descr(), file.key_value_metadata())?;
-        let Some((nodes, fields)) = renamed(nodes, arrow.fields(), &ids, &self.fields, by_id)? else {
-            return Ok(Fitted::unchanged(false));
+        let mut matched = self.matched(nodes, by_id);
+        let footer = if self.fields.names_are_current(nodes, &matched.ids, by_id) {
+            None
+        } else {
+            let arrow = parquet_to_arrow_schema(file.schema_descr(), file.key_value_metadata())?;
+            if by_id {
+                self.match_inside(nodes, arrow.fields(), &mut matched)?;
+            }
+            let Some((nodes, fields)) = renamed(nodes, arrow.fields(), &matched.ids, &self.fields, by_id)? else {
+                let unclear = self.fields.by_name.keys().cloned().collect();
+                return Ok(Fitted { footer: None, certain: false, unclear });
+            };
+            let root = Type::group_type_builder(file.schema().name()).with_fields(nodes).build()?;
+            Some(with_schema(footer, root, &Schema::new(fields))?)
         };
-        let root = Type::group_type_builder(file.schema().name()).with_fields(nodes).build()?;
-        Ok(Fitted { footer: Some(with_schema(footer, root, &Schema::new(fields))?), certain })
+        let certain = matched.certain && self.never_null.iter().all(|id| matched.ids.contains(id));
+        let is_unclear = |f: &&FieldRef| field_id(f).is_some_and(|id| matched.unclear.contains(&id));
+        let unclear = self.fields.fields.iter().filter(is_unclear).map(|f| f.name().clone()).collect();
+        Ok(Fitted { footer, certain, unclear })
     }
 
-    /// The field id of each of a file's top-level columns; `None` if they can't be told for certain.
-    fn file_ids(&self, nodes: &[TypePtr], by_id: bool) -> Option<Vec<Option<i32>>> {
-        let ids: Vec<Option<i32>> = if by_id {
-            nodes.iter().map(|n| node_id(n)).collect()
-        } else {
+    /// Which columns of the table a file's top-level columns are.
+    fn matched(&self, nodes: &[TypePtr], by_id: bool) -> Matched {
+        let meanings: Vec<Meaning> = nodes.iter().map(|n| self.meaning(n, by_id)).collect();
+        let mut found: HashMap<i32, usize> = HashMap::new();
+        for meaning in &meanings {
+            if let Meaning::One(Some(id)) = meaning {
+                *found.entry(*id).or_default() += 1;
+            }
+        }
+        let settled = |id: &i32| found.get(id) == Some(&1);
+        let mut matched = Matched { ids: vec![], unclear: HashSet::new(), certain: true };
+        for meaning in meanings {
+            let maybe = match meaning {
+                Meaning::One(id) if id.is_none_or(|id| settled(&id)) => {
+                    matched.ids.push(id);
+                    continue;
+                }
+                Meaning::One(id) => id.into_iter().collect(),
+                Meaning::Of(ids) => ids,
+                Meaning::Any => self.fields.by_id.keys().copied().collect(),
+            };
+            matched.ids.push(None);
+            matched.unclear.extend(maybe.into_iter().filter(|id| !settled(id)));
+            matched.certain = false;
+        }
+        matched
+    }
+
+    fn meaning(&self, node: &Type, by_id: bool) -> Meaning {
+        if by_id {
+            return match (node_id(node), self.fields.by_name.get(node.name())) {
+                (None, Some(&i)) => Meaning::Of(field_id(&self.fields.fields[i]).into_iter().collect()),
+                (id, _) => Meaning::One(id),
+            };
+        }
+        match self.names.get(node.name()).map(Vec::as_slice) {
             // What the fields inside a column were called before isn't known.
-            let known = |n: &&TypePtr| n.is_primitive() || self.unchanged;
-            let id = |n: &TypePtr| Some(n).filter(known).and_then(|n| self.names.get(n.name()).copied());
-            nodes.iter().map(id).collect::<Option<_>>()?
-        };
-        let mut seen = HashSet::new();
-        ids.iter().flatten().all(|id| seen.insert(*id)).then_some(ids)
+            Some(&[id]) if node.is_primitive() || self.unchanged => Meaning::One(id),
+            Some(ids) => Meaning::Of(ids.iter().flatten().copied().collect()),
+            None if self.complete => Meaning::Of(vec![]),
+            None => Meaning::Any,
+        }
+    }
+
+    /// Takes back the columns whose fields inside can't be matched with the table's.
+    fn match_inside(&self, nodes: &[TypePtr], arrow: &Fields, matched: &mut Matched) -> Result<(), ParquetError> {
+        for (i, (node, column)) in nodes.iter().zip(arrow).enumerate() {
+            let id = matched.ids[i];
+            if let (Some(id), Some(field)) = (id, self.fields.find(id))
+                && renamed_type(node, column.data_type(), field.data_type())?.is_none()
+            {
+                matched.retract(i, id);
+            }
+        }
+        Ok(())
     }
 }
 
-/// The names that always come with the same field id, or always with none.
-fn with_one_meaning(names: impl IntoIterator<Item = (String, Option<i32>)>) -> HashMap<String, Option<i32>> {
-    let mut meanings: HashMap<String, HashSet<Option<i32>>> = HashMap::new();
+/// The field ids that each name comes with, `None` among them if it also comes without one.
+fn meanings(names: impl IntoIterator<Item = (String, Option<i32>)>) -> HashMap<String, Vec<Option<i32>>> {
+    let mut meanings: HashMap<String, Vec<Option<i32>>> = HashMap::new();
     for (name, id) in names {
-        meanings.entry(name).or_default().insert(id);
+        let ids = meanings.entry(name).or_default();
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
     }
-    let only = |ids: HashSet<Option<i32>>| (ids.len() == 1).then(|| ids.into_iter().next()).flatten();
-    meanings.into_iter().filter_map(|(name, ids)| Some((name, only(ids)?))).collect()
+    meanings
 }
 
 /// The top-level names in a name mapping, with their field ids; `None` if it can't be read.
@@ -586,40 +671,108 @@ mod tests {
         }
     }
 
+    /// The names in the footer of a file without field ids, with one row group and columns `names`, fitted to the last of
+    /// `schemas`; whether that is certain; and the table's columns that the file can't tell.
+    fn fit_by_name(names: &[&str], schemas: &[&[(i32, &str)]], mapping: Option<&str>) -> (String, bool, String) {
+        let fields: Vec<_> = schemas.last().unwrap().iter().map(|&(id, name)| number(id, name)).collect();
+        fit_names(names, &TableColumns::new(&Schema::new(fields), &history(schemas), mapping))
+    }
+
+    fn fit_names(names: &[&str], table: &TableColumns) -> (String, bool, String) {
+        let (_, footer) = file(names.iter().map(|n| (number(0, n), numbers([1, 2]))).collect());
+        let fitted = table.fit(&footer).unwrap();
+        let footer = fitted.footer.unwrap_or(footer);
+        let names: Vec<_> = footer.file_metadata().schema().get_fields().iter().map(|f| f.name()).collect();
+        (names.join(","), fitted.certain, fitted.unclear.join(","))
+    }
+
     /// Another writer may leave out the field ids. A name tells the column only if it has always
     /// been that column's.
     #[test]
     fn without_field_ids_only_a_name_with_one_meaning_counts() {
-        let without = |names: [&str; 2]| {
-            file(names.into_iter().zip([[10, 11], [20, 21]]).map(|(n, v)| (number(0, n), numbers(v))).collect())
+        let fit = |names: [&str; 2], schemas: &[&[(i32, &str)]], mapping| {
+            let (names, certain, unclear) = fit_by_name(&names, schemas, mapping);
+            assert!(!certain || unclear.is_empty());
+            (names, if certain { None } else { Some(unclear) })
         };
-        let fit = |names, schemas: &[&[(i32, &str)]], mapping| {
-            let fields: Vec<_> = schemas.last().unwrap().iter().map(|&(id, name)| number(id, name)).collect();
-            let columns = TableColumns::new(&Schema::new(fields), &history(schemas), mapping);
-            let (_, footer) = without(names);
-            let fitted = columns.fit(&footer).unwrap();
-            let footer = fitted.footer.unwrap_or(footer);
-            let fields = footer.file_metadata().schema().get_fields();
-            (fields.iter().map(|f| f.name().to_string()).collect::<Vec<_>>().join(","), fitted.certain)
-        };
+        let unclear = |names: &str, columns: &str| (names.to_string(), Some(columns.to_string()));
         let written: &[(i32, &str)] = &[(1, "a"), (2, "b")];
-        assert_eq!(fit(["a", "b"], &[written], None), ("a,b".into(), true));
-        assert_eq!(fit(["a", "b"], &[written, &[(1, "x"), (2, "b")]], None), ("x,b".into(), true));
+        assert_eq!(fit(["a", "b"], &[written], None), ("a,b".into(), None));
+        assert_eq!(fit(["a", "b"], &[written, &[(1, "x"), (2, "b")]], None), ("x,b".into(), None));
         // After a swap, or with a name that was given away, the file may be from before or after.
-        assert_eq!(fit(["a", "b"], &[written, &[(1, "b"), (2, "a")]], None), ("a,b".into(), false));
-        assert_eq!(fit(["a", "b"], &[written, &[(2, "b"), (3, "a")]], None), ("a,b".into(), false));
-        assert_eq!(fit(["a", "z"], &[written], None), ("a,z".into(), false));
+        let swapped: &[&[_]] = &[written, &[(1, "b"), (2, "a")]];
+        assert_eq!(fit(["a", "b"], swapped, None), unclear("a (dropped),b (dropped)", "b,a"));
+        assert_eq!(fit(["a", "b"], &[written, &[(2, "b"), (3, "a")]], None), unclear("a (dropped),b", "a"));
+        // A name that the table has never had is no column of it, but the file isn't one to rewrite.
+        assert_eq!(fit(["a", "z"], &[written], None), unclear("a,z", ""));
         // Iceberg's name mapping says what the names in files like that mean, and decides.
         let mapping = r#"[{"field-id": 1, "names": ["a"]}, {"field-id": 2, "names": ["b", "z"]}]"#;
-        assert_eq!(fit(["a", "z"], &[written], Some(mapping)), ("a,b".into(), true));
-        assert_eq!(fit(["a", "b"], &[written, &[(1, "b"), (2, "a")]], Some(mapping)), ("b,a".into(), true));
-        assert_eq!(fit(["a", "b"], &[written, &[(1, "b"), (2, "a")]], Some("[]")), ("a,b".into(), false));
-        assert_eq!(fit(["a", "b"], &[written], Some("not JSON")), ("a,b".into(), false));
+        assert_eq!(fit(["a", "z"], &[written], Some(mapping)), ("a,b".into(), None));
+        assert_eq!(fit(["a", "b"], swapped, Some(mapping)), ("b,a".into(), None));
+        assert_eq!(fit(["a", "b"], swapped, Some("[]")), unclear("a (dropped),b (dropped)", "b,a"));
+        assert_eq!(fit(["a", "b"], &[written], Some("not JSON")), unclear("a (dropped),b (dropped)", "a,b"));
         let twice = r#"[{"field-id": 1, "names": ["a"]}, {"field-id": 2, "names": ["a", "b"]}]"#;
-        assert_eq!(fit(["a", "b"], &[written], Some(twice)), ("a,b".into(), false));
+        assert_eq!(fit(["a", "b"], &[written], Some(twice)), unclear("a (dropped),b", "a"));
         // A name without a field id is no column of the table.
         let none = r#"[{"names": ["a"]}, {"field-id": 2, "names": ["b"]}]"#;
-        assert_eq!(fit(["a", "b"], &[written], Some(none)), ("a (dropped),b".into(), true));
+        assert_eq!(fit(["a", "b"], &[written], Some(none)), ("a (dropped),b".into(), None));
+        // Two columns of the file that are the same one of the table.
+        assert_eq!(fit(["a", "x"], &[written, &[(1, "x"), (2, "b")]], None), unclear("a,x (dropped)", "x"));
+    }
+
+    /// Two columns are swapped, one is dropped, and another one gets its name.
+    #[test]
+    fn a_column_that_is_known_isnt_unclear_beside_others_that_are() {
+        const SCHEMAS: [&[(i32, &str)]; 2] =
+            [&[(1, "a"), (2, "b"), (3, "c"), (4, "d")], &[(1, "b"), (2, "a"), (3, "d")]];
+        let names = |s: &str| s.to_string();
+        let before = fit_by_name(&["a", "b", "c", "d"], &SCHEMAS, None);
+        assert_eq!(before, (names("a (dropped),b (dropped),d,d (dropped)"), false, names("b,a")));
+        // Without `c`, `d` can be either.
+        let after = fit_by_name(&["a", "b", "d"], &SCHEMAS, None);
+        assert_eq!(after, (names("a (dropped),b (dropped),d (dropped)"), false, names("b,a,d")));
+
+        // The first schema is lost: what a name meant there isn't known, so each may be any column.
+        let mut lost = history(&SCHEMAS);
+        lost.schemas.remove(0);
+        let fields: Vec<_> = SCHEMAS[1].iter().map(|&(id, name)| number(id, name)).collect();
+        let table = |mapping| TableColumns::new(&Schema::new(fields.clone()), &lost, mapping);
+        assert_eq!(fit_names(&["z"], &table(None)), (names("z"), false, names("b,a,d")));
+        let mapping = r#"[{"field-id": 3, "names": ["c"]}]"#;
+        assert_eq!(fit_names(&["z", "c"], &table(Some(mapping))), (names("z,d"), false, names("b,a")));
+    }
+
+    /// Field ids on some of the columns only. No writer is known to leave a file like that.
+    #[test]
+    fn a_column_without_an_id_beside_others_is_unclear() {
+        let some = |last: &str| file(vec![(number(1, "a"), numbers([10, 11])), (number(0, last), numbers([20, 21]))]).1;
+        for now in ["a", "x"] {
+            let table = table(&[number(1, now), number(2, "b")]);
+            let fitted = table.fit(&some("b")).unwrap();
+            assert!(!fitted.certain && fitted.unclear == ["b"], "{now}");
+            let fields = fitted.footer.unwrap();
+            let fields = fields.file_metadata().schema().get_fields();
+            assert_eq!(fields.iter().map(|f| f.name()).collect::<Vec<_>>(), [now, "b (dropped)"]);
+            // A name that none of the table's columns has: not a column of the table.
+            assert!(table.fit(&some("z")).unwrap().certain, "{now}");
+        }
+    }
+
+    /// A struct in the file where the table has a list: the column can't be told, the others can.
+    #[test]
+    fn a_column_of_another_shape_is_unclear() {
+        let inner = Fields::from(vec![number(11, "x")]);
+        let written = StructArray::new(inner.clone(), vec![numbers([1, 2])], None);
+        let (_, footer) = file(vec![
+            (field(1, "s", DataType::Struct(inner.clone())), Arc::new(written)),
+            (number(2, "a"), numbers([3, 4])),
+        ]);
+        let list = DataType::List(Arc::new(field(21, "element", DataType::Struct(inner))));
+        let fitted = table(&[field(1, "s", list), number(2, "b")]).fit(&footer).unwrap();
+        assert!(!fitted.certain && fitted.unclear == ["s"]);
+        let fields = fitted.footer.unwrap();
+        let fields = fields.file_metadata().schema().get_fields();
+        assert_eq!(fields.iter().map(|f| f.name()).collect::<Vec<_>>(), ["s (dropped)", "b"]);
     }
 
     /// An earlier schema that the metadata has lost may have given a name to another column.

@@ -113,7 +113,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   0.7.0 and older. The key columns are now found by their Iceberg field ids, so appends keep every reading, under the
   new names. On a table whose key columns were renamed, compaction leaves the files alone for now
   ([#291](https://github.com/polythings/timelake/issues/291)). If Timelake can't tell which columns are the key, for
-  example because one was dropped, appends and compaction stop with an error that names the setting and says what to do.
+  example because one was dropped, queries, appends, and compaction stop with an error that names the setting and says
+  what to do. Queries went on with the names, and left out readings of other devices as duplicates.
   `timelake alter` and `Table.set_properties` can now set `series-key`, `time-column`, and `ingest-time-column`, only to
   the names that the same columns have now, or to settle which columns are meant. **Upgrade every process that writes
   to a table whose key columns were renamed**: compaction by 0.7.0 or older removes readings that aren't duplicates
@@ -122,8 +123,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   Queries found the columns of a data file by name. In files written before a rename the column was null, and after two
   columns had swapped names, each had the values of the other, without an error. Filters skipped files, row groups, and
   pages by the bounds of the wrong column. Queries now go by the Iceberg field ids in the file. A file without field ids is
-  still read by name, except where that could mix up the readings of two series: then the query stops with an error that
-  names the file.
+  still read by name. If a name in it has meant several columns, queries that need one of these from it stop with an
+  error that names the file and says what to do.
 - `column IN (…)` with more than 20 values lost rows if a data file had its columns in another order than the table, as
   files of another engine can, and files from before a column in front of this one was dropped: row groups and pages were
   skipped by the bounds of the column at that position (#304).

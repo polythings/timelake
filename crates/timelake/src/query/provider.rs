@@ -1,7 +1,7 @@
 //! A Timelake table as a DataFusion table: pruned Parquet scans, or the last-value index.
 
 use std::any::Any;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
@@ -156,15 +156,10 @@ impl TimelakeProvider {
     }
 }
 
-/// Refuses to read the table's files if it can't be told which columns are its keys, and it lacks the ones named.
+/// Refuses to read the table's files if it can't be told which columns are its key: readings of two series could count as
+/// copies of one, also when the columns named exist.
 fn keys_known(table: &Table) -> DfResult<()> {
-    let contract = table.contract();
-    match &contract.unknown_keys {
-        Some(why) if contract.sort_columns().iter().any(|c| table.schema().index_of(c).is_err()) => {
-            Err(DataFusionError::Plan(format!("{}: {why}", table.name())))
-        }
-        _ => Ok(()),
-    }
+    table.contract().check_keys().map_err(|why| DataFusionError::Plan(format!("{}: {why}", table.name())))
 }
 
 async fn scan_latest(table: &Table, projection: Option<&Vec<usize>>) -> DfResult<Arc<dyn ExecutionPlan>> {
@@ -255,7 +250,8 @@ impl<'a> Scan<'a> {
         filters: &'a [Expr],
     ) -> DfResult<Self> {
         let url = ObjectStoreUrl::parse(table.lake().storage().url())?;
-        let opened = Arc::new(ScanFiles::new(state.runtime_env().object_store(&url)?));
+        let used = used_columns(table, state, projection, filters);
+        let opened = Arc::new(ScanFiles::new(state.runtime_env().object_store(&url)?, used));
         Ok(Self { table, state, projection, filters, url, opened, counters: PlanCounters::default() })
     }
 
@@ -379,10 +375,8 @@ impl<'a> Scan<'a> {
     /// filter on another column would have pruned.
     fn select_files(&self, files: &[LiveEntry]) -> DfResult<Selection> {
         let Scan { table, state, filters, .. } = *self;
-        let contract = table.contract();
-        let keys = contract.sort_columns();
-        let read_dedup = contract.dedup && READ_DEDUP.of(state.config().options(), contract);
-        if !read_dedup || keys.is_empty() {
+        let keys = table.contract().sort_columns();
+        if !deduplicates(table, state) || keys.is_empty() {
             let keep = self.prune(files, filters)?;
             return Ok((kept(files, &keep), vec![], vec![]));
         }
@@ -618,6 +612,33 @@ impl<'a> Scan<'a> {
             None => file,
         }
     }
+}
+
+/// Whether a scan of `table` leaves out older copies of a reading.
+fn deduplicates(table: &Table, state: &dyn DfSession) -> bool {
+    let contract = table.contract();
+    contract.dedup && READ_DEDUP.of(state.config().options(), contract)
+}
+
+/// The names of the columns that a scan reads: those requested, those in its filters, and those that tell copies of a
+/// reading apart.
+fn used_columns(
+    table: &Table,
+    state: &dyn DfSession,
+    projection: Option<&Vec<usize>>,
+    filters: &[Expr],
+) -> HashSet<String> {
+    let schema = table.schema();
+    let requested = |i: &usize| schema.field(*i).name().clone();
+    let mut used: HashSet<String> = match projection {
+        Some(columns) => columns.iter().map(requested).collect(),
+        None => schema.fields().iter().map(|f| f.name().clone()).collect(),
+    };
+    used.extend(filters.iter().flat_map(|e| e.column_refs()).map(|c| c.name.clone()));
+    if deduplicates(table, state) {
+        used.extend(table.contract().write_order());
+    }
+    used
 }
 
 /// The `files` that `keep` says to keep.

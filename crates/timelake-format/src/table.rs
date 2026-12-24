@@ -155,7 +155,7 @@ impl TableState {
             && let Some(uri) = self.last_value_index()
         {
             let bytes = host.get(&uri).await?.ok_or_else(|| WriteError::NotFound(uri.clone()))?;
-            self.last_values = Some(lvi::decode(Bytes::from(bytes), &self.schema)?);
+            self.last_values = Some(lvi::fit(&lvi::decode(Bytes::from(bytes))?, &self.schema)?);
         }
         Ok(self.last_values.clone())
     }

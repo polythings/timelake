@@ -46,9 +46,12 @@ of the scan. Whether to change NaN when writing is open (#286).
 **Columns by field id:** another engine can rename columns, swap their names, or give a new column the name of a dropped
 one. DataFusion finds columns, statistics, page indexes, and bloom filters by name, so a scan gives it each file's footer
 with the names that the table has now (`TableColumns::fit`, once per file and schema, kept in the metadata cache). A file
-without field ids has the columns its names have meant, also in the table's name mapping. If a name has meant two, the
-column that has it now counts, except for a key column: then the query stops, since readings of two series could be mixed
-up. Not yet: the default value of an added column for older rows, which are null instead (#291).
+without field ids has the columns its names have meant, also in the table's name mapping. If a name has meant several, or
+the metadata has lost a schema, each of the columns it may mean is unclear in the file (`Fitted::unclear`), and a query
+that uses one stops with an error; a query that doesn't goes on. The bounds in a manifest have field ids, so they can
+still rule such a file out. While the key itself isn't known (`Contract::unknown_keys`), every query of the data stops:
+going by the names could leave out readings of other series as duplicates. Not yet: the default value of an added column
+for older rows, which are null instead (#291).
 
 **Counters:** a query counts what it read (`timelake sql --stats`, `Lake.sql_with_stats()`, `Session::sql_with_stats`):
 data files considered, pruned by the metadata's bounds, and opened, row groups read and pruned by statistics and bloom

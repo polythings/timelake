@@ -12,7 +12,7 @@ use crate::contract::Contract;
 use crate::{FormatError, Result, property};
 
 /// A column of one of a table's schemas.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PastColumn {
     /// Its field id.
     pub id: i32,
@@ -25,7 +25,7 @@ pub struct PastColumn {
 }
 
 /// One of the schemas in a table's metadata.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct PastSchema {
     /// Its schema id; they count up from 0.
     pub id: i32,

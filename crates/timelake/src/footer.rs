@@ -8,6 +8,7 @@
 //! The decoded one also has the names that the table's columns have now ([`FileColumns`]). Scans find columns, statistics,
 //! page indexes, and bloom filters by name, so all of them are the right column's.
 
+use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
@@ -31,8 +32,6 @@ use crate::table::{LiveEntry, Table, column_history};
 #[derive(Debug)]
 pub(crate) struct FileColumns {
     columns: TableColumns,
-    /// The key columns with their field ids, if one of them had another name before, or another column had one of theirs.
-    renamed_keys: Vec<(String, i32)>,
     /// The same for versions of the table that find the same columns.
     id: u64,
 }
@@ -42,36 +41,15 @@ impl FileColumns {
         let metadata = table.metadata();
         let history = column_history(metadata);
         let name_mapping = metadata.properties().get(NAME_MAPPING).map(String::as_str);
-        let keys = if table.contract().keys_renamed { table.contract().write_order() } else { vec![] };
-        let ids = table.field_ids(&keys).unwrap_or_default();
-        let renamed_keys: Vec<_> = keys.into_iter().zip(ids).collect();
+        // Schema ids alone don't tell versions apart: the id of a schema that was removed can be given to another one.
         let mut id = DefaultHasher::new();
-        (metadata.current_schema_id(), history.schemas.len(), name_mapping, &renamed_keys).hash(&mut id);
-        Self { columns: TableColumns::new(&table.schema(), &history, name_mapping), renamed_keys, id: id.finish() }
+        (table.schema().fields(), &history.schemas, name_mapping).hash(&mut id);
+        Self { columns: TableColumns::new(&table.schema(), &history, name_mapping), id: id.finish() }
     }
 
-    /// `metadata`, the footer of the file at `uri`, with the names the table's columns have now; `None` if it has them.
-    ///
-    /// Some files don't tell which columns theirs are, such as one without field ids in which a name has meant two columns.
-    /// Their columns count as the ones that have their names, except where that could mix up the readings of two series.
-    fn fit(&self, uri: &str, metadata: &ParquetMetaData) -> Result<Option<ParquetMetaData>> {
-        let fitted = self.columns.fit(metadata)?;
-        if !fitted.certain && !self.has_keys(fitted.footer.as_ref().unwrap_or(metadata)) {
-            return Err(Error::invalid(format!(
-                "{uri} doesn't tell which of its columns are the table's key columns: another program has changed the \
-                 name of one, and the file has no Iceberg field ids. Replace the file, with a program that writes them"
-            )));
-        }
-        Ok(fitted.footer)
-    }
-
-    /// Whether the key columns, if one was renamed, are in the file with `metadata` under their names of today.
-    fn has_keys(&self, metadata: &ParquetMetaData) -> bool {
-        let columns = metadata.file_metadata().schema().get_fields();
-        self.renamed_keys.iter().all(|(name, id)| {
-            let mut ids = columns.iter().map(|c| c.get_basic_info()).filter(|c| c.name() == name);
-            ids.any(|c| c.has_id() && c.id() == *id)
-        })
+    #[cfg(test)]
+    pub(crate) fn id(&self) -> u64 {
+        self.id
     }
 }
 
@@ -82,6 +60,8 @@ pub(crate) struct DecodedFooter {
     metadata: Arc<ParquetMetaData>,
     /// The [`FileColumns::id`] of the names.
     columns: u64,
+    /// The table's columns whose values in the file can't be told (`Fitted::unclear`).
+    unclear: Arc<[String]>,
     /// The file's own footer as a head carries it, if it differs: other readers go by the head.
     own: Option<Bytes>,
 }
@@ -90,14 +70,30 @@ impl DecodedFooter {
     /// `metadata`, the footer of `file`, for scans of a table with `columns`. `own` is the file's own one as a head carries
     /// it, if that is at hand; it must be if `metadata` differs from it.
     fn new(metadata: ParquetMetaData, own: Option<Bytes>, file: &LiveEntry, columns: &FileColumns) -> Result<Self> {
-        let fitted = columns.fit(file.data_file.file_path(), &metadata)?;
-        let unsafe_columns = unsafe_columns(fitted.as_ref().unwrap_or(&metadata), |id| file.has_no_nan(id));
-        if fitted.is_none() && unsafe_columns.is_empty() {
-            return Ok(Self { metadata: Arc::new(metadata), columns: columns.id, own: None });
+        let fitted = columns.columns.fit(&metadata)?;
+        let (footer, columns, unclear) = (fitted.footer, columns.id, fitted.unclear.into());
+        let unsafe_columns = unsafe_columns(footer.as_ref().unwrap_or(&metadata), |id| file.has_no_nan(id));
+        if footer.is_none() && unsafe_columns.is_empty() {
+            return Ok(Self { metadata: Arc::new(metadata), columns, unclear, own: None });
         }
         let own = own.map_or_else(|| encode(&metadata), Ok)?;
-        let metadata = without_bounds(fitted.unwrap_or(metadata), &unsafe_columns)?;
-        Ok(Self { metadata: Arc::new(metadata), columns: columns.id, own: Some(own) })
+        let metadata = without_bounds(footer.unwrap_or(metadata), &unsafe_columns)?;
+        Ok(Self { metadata: Arc::new(metadata), columns, unclear, own: Some(own) })
+    }
+
+    pub(crate) fn metadata(&self) -> &Arc<ParquetMetaData> {
+        &self.metadata
+    }
+
+    /// An error if a query that uses the columns `used` can't be answered from the file at `uri`, because it doesn't tell
+    /// which of its columns one of them is.
+    pub(crate) fn check_known(&self, used: &HashSet<String>, uri: &str) -> Result<()> {
+        let Some(column) = self.unclear.iter().find(|c| used.contains(*c)) else { return Ok(()) };
+        Err(Error::invalid(format!(
+            "{uri} doesn't tell which of its columns is {column:?}: it lacks Iceberg field ids, and a name in it has meant \
+             other columns of the table, or an earlier schema is gone from the table's metadata. Say which columns the names in such files are, in the table property \
+             {NAME_MAPPING} (Iceberg's name mapping), or replace the file"
+        )))
     }
 
     /// As a head carries it.
@@ -113,11 +109,11 @@ impl DecodedFooter {
 
 /// The footer of `file`, a data file of `table`, as a scan may use it, from the lake's cache or the store: first the file's
 /// last `prefetch` bytes ([`PREFETCH`] unless given), then the rest of a larger footer.
-pub(crate) async fn read(table: &Table, file: &LiveEntry, prefetch: Option<usize>) -> Result<Arc<ParquetMetaData>> {
+pub(crate) async fn read(table: &Table, file: &LiveEntry, prefetch: Option<usize>) -> Result<DecodedFooter> {
     let (cache, columns) = (&table.lake().caches().metadata, table.file_columns());
     let (uri, size) = (file.data_file.file_path(), file.data_file.file_size_in_bytes());
     let encoded = match cache.get(uri) {
-        Some(MetadataFile::Footer(footer)) if footer.columns == columns.id => return Ok(footer.metadata),
+        Some(MetadataFile::Footer(footer)) if footer.columns == columns.id => return Ok(footer),
         // Read for a version of the table with other names.
         Some(MetadataFile::Footer(footer)) => Some(footer.encoded()?),
         Some(MetadataFile::EncodedFooter(bytes)) => Some(bytes),
@@ -130,7 +126,7 @@ pub(crate) async fn read(table: &Table, file: &LiveEntry, prefetch: Option<usize
         None => DecodedFooter::new(fetch(table.lake(), uri, size, prefetch).await?, None, file, columns)?,
     };
     cache.insert(uri.to_string(), MetadataFile::Footer(footer.clone()));
-    Ok(footer.metadata)
+    Ok(footer)
 }
 
 /// The footer of the data file at `uri`, of `size` bytes, as a head carries it.
@@ -226,7 +222,7 @@ mod tests {
 
     use super::*;
     use crate::Session;
-    use crate::testing::{T0, answer, batch, faulty_lake, no_maintenance, opts, reopen};
+    use crate::testing::{T0, answer, batch, change_fields, faulty_lake, no_maintenance, opts, reopen};
 
     /// Three readings from `start`, one of them NaN, and with `nested` the same values in a struct, where nothing counts NaN.
     fn readings(start: i64, nested: bool) -> RecordBatch {
@@ -245,19 +241,33 @@ mod tests {
     }
 
     /// Scans leave out bounds that they can't trust. A head carries each footer as its file has it, whether or not a scan
-    /// of the process that writes the head has read it: other readers go by the head.
+    /// of the process that writes the head has read it, and whether or not the table has other names for its columns by
+    /// now: other readers go by the head.
     #[tokio::test]
     async fn a_head_carries_the_files_own_footers() {
-        const ABOVE: &str = "SELECT count(*) FROM iot.r WHERE value > 2";
-        for nested in [false, true] {
+        let above = |value: &str| format!("SELECT count(*) FROM iot.r WHERE {value} > 2");
+        for (nested, renamed) in [(false, false), (true, false), (false, true)] {
             let (lake, store) = faulty_lake();
             let schema = readings(T0, nested).schema();
             let mut table = lake.create_table("iot.r", &schema, opts()).await.unwrap();
             let session = Session::new(lake.clone());
-            for i in 0..3 {
+            for i in 0..2 {
                 table = table.append(&[readings(T0 + i * 10, nested)], no_maintenance()).await.unwrap().0;
-                answer(&session, ABOVE).await.unwrap();
+                answer(&session, &above("value")).await.unwrap();
             }
+            let value = if renamed { "level" } else { "value" };
+            if renamed {
+                change_fields(&table, |fields| fields[2]["name"] = value.into()).await;
+                table = lake.table("iot.r").await.unwrap();
+                answer(&session, &above(value)).await.unwrap();
+            }
+            let last = readings(T0 + 20, nested);
+            let names =
+                last.schema().fields().iter().map(|f| if f.name() == "value" { value } else { f.name() }.to_string());
+            let last =
+                RecordBatch::try_from_iter(names.collect::<Vec<_>>().into_iter().zip(last.columns().to_vec())).unwrap();
+            table = table.append(&[last], no_maintenance()).await.unwrap().0;
+            answer(&session, &above(value)).await.unwrap();
             crate::flush().await;
 
             let bytes = lake.storage().read_opt(&head_uri(table.location())).await.unwrap().unwrap();
@@ -272,12 +282,12 @@ mod tests {
                 assert_eq!(
                     carried,
                     encode(&fetch(&fresh, uri, size, None).await.unwrap()).unwrap(),
-                    "nested: {nested}"
+                    "nested: {nested}, renamed: {renamed}"
                 );
             }
-            let expected = answer(&session, ABOVE).await.unwrap();
+            let expected = answer(&session, &above(value)).await.unwrap();
             assert!(expected.contains("| 6 "), "{expected}");
-            assert_eq!(answer(&Session::new(fresh), ABOVE).await.unwrap(), expected);
+            assert_eq!(answer(&Session::new(fresh), &above(value)).await.unwrap(), expected);
         }
     }
 }

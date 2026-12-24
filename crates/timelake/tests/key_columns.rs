@@ -184,3 +184,31 @@ async fn a_disputed_series_key_can_be_set_right() {
     let (_, appended) = table.append(&[readings(NAMES, 2)], no_maintenance()).await.unwrap();
     assert_eq!(appended.rows, 2);
 }
+
+/// Under a key that may be the wrong one, the readings of two devices would count as copies of one, and the last-value
+/// index would answer for the wrong series. So a query is refused as an append is, whether or not the columns exist.
+#[tokio::test]
+async fn a_query_is_refused_while_the_key_isnt_known() {
+    const QUERIES: [&str; 3] = [
+        "SELECT count(*) FROM iot.r",
+        "SELECT value FROM (SELECT *, row_number() OVER (PARTITION BY slot ORDER BY time DESC) AS n FROM iot.r) WHERE n = 1",
+        "SELECT value FROM iot.r WHERE slot = 7 ORDER BY time DESC LIMIT 1",
+    ];
+    for why in ["timelake.series-key", "timelake.ingest-time-column"] {
+        let (dir, table) = table().await;
+        // The same readings again, in a file that overlaps the first.
+        let (table, _) = table.append(&[readings(NAMES, 0)], no_maintenance()).await.unwrap();
+        if why == "timelake.series-key" {
+            change_metadata(&dir, &table, |m| m["properties"][why] = json!("slot"));
+        } else {
+            change_fields(&dir, &table, |f| f.retain(|f| f["name"] != "_ingest_ts"));
+        }
+        let (lake, _) = reopened(&dir).await;
+        let session = Session::new(lake);
+        for sql in QUERIES {
+            let answer = async { session.sql(sql).await?.collect().await.map_err(timelake::Error::from) };
+            let error = answer.await.expect_err(sql).to_string();
+            assert!(error.contains(why), "{sql}: {error}");
+        }
+    }
+}

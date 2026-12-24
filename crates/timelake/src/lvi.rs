@@ -12,16 +12,18 @@ use crate::cache::MetadataFile;
 use crate::error::Result;
 use crate::table::Table;
 
-/// Reads an index (from the lake's cache when possible), with the columns `table` has now.
+/// Reads an index (from the lake's cache when possible), with the columns `table` has. The cache keeps the columns that
+/// the index was written with: versions of the table with other ones share it.
 pub(crate) async fn read(table: &Table, uri: &str) -> Result<RecordBatch> {
     let cache = &table.lake().caches().metadata;
-    if let Some(MetadataFile::LastValues(batch)) = cache.get(uri) {
-        return Ok(timelake_format::lvi::fit(&batch, &table.schema())?);
-    }
-    let bytes = table.lake().storage().read(uri).await?;
-    let batch = timelake_format::lvi::decode(bytes, &table.schema())?;
-    cache.insert(uri.to_string(), MetadataFile::LastValues(batch.clone()));
-    Ok(batch)
+    let batch = if let Some(MetadataFile::LastValues(batch)) = cache.get(uri) {
+        batch
+    } else {
+        let batch = timelake_format::lvi::decode(table.lake().storage().read(uri).await?)?;
+        cache.insert(uri.to_string(), MetadataFile::LastValues(batch.clone()));
+        batch
+    };
+    Ok(timelake_format::lvi::fit(&batch, &table.schema())?)
 }
 
 /// A fresh location for the index of a new snapshot.

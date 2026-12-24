@@ -4,21 +4,23 @@
 use std::sync::Arc;
 
 use arrow::array::{
-    Array, ArrayRef, Float32Array, Float64Array, Int32Array, RecordBatch, RecordBatchReader, TimestampMicrosecondArray,
-    new_null_array,
+    Array, ArrayRef, Float32Array, Float64Array, Int32Array, RecordBatch, RecordBatchReader, StructArray,
+    TimestampMicrosecondArray, new_null_array,
 };
 use arrow::compute::{cast, concat_batches};
 use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use arrow::util::display::array_value_to_string;
 use bytes::Bytes;
-use datafusion::prelude::SessionContext;
+use datafusion::prelude::{SessionContext, col};
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde_json::{Value, json};
-use timelake_format::layout::metadata_uri;
 
-use crate::testing::{FaultyStore, T0, append_rewritten, faulty_lake, no_maintenance, opts, reopen};
-use crate::{Lake, Session, Table, UpgradeOptions, property};
+use crate::footer::FileColumns;
+use crate::testing::{
+    FaultyStore, T0, append_rewritten, change_fields, change_metadata, faulty_lake, no_maintenance, opts, reopen,
+};
+use crate::{Lake, MaintainOptions, Session, Table, UpgradeOptions, property};
 
 const DAY: i64 = 86_400_000_000;
 /// Rows of a file, a row group, and a page.
@@ -66,29 +68,6 @@ async fn table(rewrite: Option<fn(&Bytes) -> Bytes>) -> (Lake, Arc<FaultyStore>,
     (lake, store, table)
 }
 
-/// Commits metadata made from that of `table`, its newest version, as another engine does.
-async fn change_metadata(table: &Table, change: impl FnOnce(&mut Value)) {
-    let storage = table.lake().storage();
-    let uri = |version| metadata_uri(table.location(), version);
-    let mut metadata: Value = serde_json::from_slice(&storage.read(&uri(table.version())).await.unwrap()).unwrap();
-    change(&mut metadata);
-    storage.write(&uri(table.version() + 1), metadata.to_string().into()).await.unwrap();
-}
-
-/// Commits a schema made from the fields of `table`.
-async fn change_fields(table: &Table, change: Change) {
-    change_metadata(table, |metadata| {
-        let mut schema = metadata["schemas"].as_array().unwrap().last().unwrap().clone();
-        let id = schema["schema-id"].as_i64().unwrap() + 1;
-        schema["schema-id"] = json!(id);
-        change(schema["fields"].as_array_mut().unwrap());
-        metadata["schemas"].as_array_mut().unwrap().push(schema);
-        metadata["current-schema-id"] = json!(id);
-        metadata["last-column-id"] = json!(100);
-    })
-    .await;
-}
-
 /// The names of `fields` at two positions, swapped.
 fn swap(fields: &mut [Value], a: usize, b: usize) {
     let name = fields[a]["name"].take();
@@ -111,13 +90,14 @@ fn under(schema: &SchemaRef, before: &RecordBatch) -> RecordBatch {
     RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()
 }
 
-/// Queries of every column of `schema`, except the insertion time (the field id 7), that could skip files, row groups, or pages, or read columns late.
-fn queries(schema: &Schema, keys: &str) -> Vec<String> {
+/// Queries of `columns` and of every one of them, except the insertion time (the field id 7), that could skip files, row groups, or pages, or read columns late.
+fn queries(columns: &[&Field], keys: &str) -> Vec<String> {
+    let all = columns.iter().map(|f| f.name().as_str()).collect::<Vec<_>>().join(", ");
     let long_list = |from: i32| (0..30).map(|i| format!("{}", from + i)).collect::<Vec<_>>().join(", ");
-    let mut queries = vec![format!("SELECT * FROM $t ORDER BY {keys}")];
-    for field in schema.fields().iter().filter(|f| f.metadata()["PARQUET:field_id"] != "7") {
+    let mut queries = vec![format!("SELECT {all} FROM $t ORDER BY {keys}")];
+    for field in columns.iter().filter(|f| f.metadata()["PARQUET:field_id"] != "7") {
         let c = field.name();
-        let mut filters = vec![format!("{c} IS NULL")];
+        let mut filters = vec![format!("{c} IS NULL"), format!("{c} IS NOT NULL")];
         match field.data_type() {
             DataType::Timestamp(_, _) => {
                 let hour = |h: i64| format!("to_timestamp_micros({})", T0 + DAY + h * DAY / 24);
@@ -133,9 +113,9 @@ fn queries(schema: &Schema, keys: &str) -> Vec<String> {
                 }
             }
         }
-        queries.extend(filters.iter().map(|f| format!("SELECT * FROM $t WHERE {f} ORDER BY {keys}")));
+        queries.extend(filters.iter().map(|f| format!("SELECT {all} FROM $t WHERE {f} ORDER BY {keys}")));
         queries.push(format!("SELECT {c} FROM $t ORDER BY {c} DESC LIMIT 5"));
-        queries.push(format!("SELECT min({c}), max({c}), count(DISTINCT {c}) FROM $t"));
+        queries.push(format!("SELECT min({c}), max({c}), count({c}), count(DISTINCT {c}) FROM $t"));
     }
     queries
 }
@@ -166,9 +146,13 @@ fn first_difference(answer: &RecordBatch, expected: &RecordBatch) -> Option<Stri
     })
 }
 
-/// Compares the answers from `iot.r` in `lake` with those from `expected`, its rows, where nothing is skipped.
+/// Compares the answers from `iot.r` in `lake` with those from `expected`, its rows, where nothing is skipped. If
+/// `expected` lacks some of its columns, the queries leave them out.
 async fn assert_same_answers(lake: &Lake, expected: RecordBatch, strategy: &str, what: &str) {
     let table = lake.table("iot.r").await.unwrap();
+    let schema = table.schema();
+    let columns: Vec<_> =
+        expected.schema().fields().iter().map(|f| schema.field_with_name(f.name()).unwrap()).collect();
     let memory = SessionContext::new();
     memory.register_batch("r", expected).unwrap();
     let keys = table.contract().sort_columns().join(", ");
@@ -182,7 +166,7 @@ async fn assert_same_answers(lake: &Lake, expected: RecordBatch, strategy: &str,
     ] {
         session.sql(&format!("SET {setting}")).await.unwrap();
     }
-    for query in queries(&table.schema(), &keys) {
+    for query in queries(&columns, &keys) {
         let answer = rows(session.context(), &query.replace("$t", "iot.r")).await;
         let expected = rows(&memory, &query.replace("$t", "r")).await;
         assert_eq!(first_difference(&answer, &expected), None, "{what}, {strategy}: {query}");
@@ -332,36 +316,169 @@ fn without_ids(file: &Bytes) -> Bytes {
     writer.into_inner().unwrap().into()
 }
 
-/// A file without field ids has the columns that its names have meant. If a name has meant two, it is taken for the column
-/// that has it now, unless that could mix up the keys.
+/// The table's columns that a file without field ids can't tell after a change of [`CHANGES`]: their names have meant
+/// other columns.
+fn unclear(change: &str) -> &'static [&'static str] {
+    match change {
+        "swapped" => &["low", "high"],
+        "dropped, and another column added with the name" => &["low"],
+        "swapped, and one of them widened" => &["high", "small"],
+        "renamed in a circle" => &["low", "high", "small"],
+        change if change.starts_with("a key column swapped") => &["device", "slot"],
+        _ => &[],
+    }
+}
+
+/// A file without field ids has the columns that its names have meant. A query that uses one whose name has meant two is
+/// refused, unless the manifest rules the file out: its bounds have field ids.
 #[tokio::test]
-async fn files_without_field_ids_are_read_by_name() {
+async fn files_without_field_ids_are_read_by_names_with_one_meaning() {
     for (what, change, _) in CHANGES {
         let (lake, store, table) = table(Some(without_ids)).await;
         let before = all(&lake).await;
         change_fields(&table, change).await;
         let lake = reopen(&store);
         let changed = lake.table("iot.r").await.unwrap();
-        let expected = match what {
-            "renamed" | "time renamed" | "insertion time renamed" => under(&changed.schema(), &before),
-            what if what.starts_with("a key column") => {
-                let error = Session::new(lake).sql("SELECT * FROM iot.r").await.unwrap().collect().await.unwrap_err();
-                assert!(error.to_string().contains("doesn't tell which of its columns are the table's key"), "{error}");
-                continue;
-            }
-            _ => by_name(&changed.schema(), &before),
+        let unclear = unclear(what);
+        let session = Session::new(lake.clone());
+        let error = async |sql: &str| {
+            let answer = async { session.sql(sql).await?.collect().await.map_err(crate::Error::from) };
+            answer.await.expect_err(sql).to_string()
         };
-        assert_same_answers(&lake, expected, "keys-first", what).await;
+        for column in unclear {
+            let expected = format!("doesn't tell which of its columns is {column:?}");
+            for sql in [
+                format!("SELECT {column} FROM iot.r"),
+                format!("SELECT max({column}) FROM iot.r"),
+                format!("SELECT count(*) FROM iot.r WHERE {column} IS NOT NULL"),
+            ] {
+                let error = error(&sql).await;
+                assert!(error.contains(&expected) && error.contains("schema.name-mapping.default"), "{sql}: {error}");
+            }
+        }
+        // Without its key, the readings that replace others can't be told.
+        if unclear.contains(&"device") {
+            assert!(error("SELECT low FROM iot.r").await.contains("doesn't tell which"));
+            continue;
+        }
+        for column in unclear {
+            let none = rows(session.context(), &format!("SELECT {column} FROM iot.r WHERE {column} = 9000")).await;
+            assert_eq!(none.num_rows(), 0, "{what}: {column}");
+        }
+        let known = under(&changed.schema(), &before);
+        let is_known = |i: &usize| !unclear.contains(&known.schema().field(*i).name().as_str());
+        let known = known.project(&(0..known.num_columns()).filter(is_known).collect::<Vec<_>>()).unwrap();
+        assert_same_answers(&lake, known, "keys-first", what).await;
     }
 }
 
-/// The rows of `before` as a table with `schema` has them if names alone say which column is which.
-fn by_name(schema: &SchemaRef, before: &RecordBatch) -> RecordBatch {
-    let columns =
-        schema.fields().iter().map(|f| cast(before.column_by_name(f.name()).unwrap(), f.data_type()).unwrap());
-    let columns = columns.collect();
-    let fields: Vec<_> = schema.fields().iter().map(|f| Field::new(f.name(), f.data_type().clone(), true)).collect();
-    RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()
+/// Iceberg's name mapping, a table property, says which columns the names in files without field ids are.
+#[tokio::test]
+async fn a_name_mapping_settles_what_names_mean() {
+    let (lake, store, table) = table(Some(without_ids)).await;
+    let before = all(&lake).await;
+    change_fields(&table, |fields| swap(fields, 3, 4)).await;
+    let changed = reopen(&store).table("iot.r").await.unwrap();
+    change_metadata(&changed, |metadata| {
+        let mapping: Vec<_> = (1..).zip(NAMES).map(|(id, name)| json!({"field-id": id, "names": [name]})).collect();
+        let ingested = json!({"field-id": 7, "names": ["_ingest_ts"]});
+        let mapping = json!([mapping, vec![ingested]].concat()).to_string();
+        metadata["properties"]["schema.name-mapping.default"] = json!(mapping);
+    })
+    .await;
+    for (lake, strategy) in [(lake, "merge"), (reopen(&store), "keys-first")] {
+        let mapped = lake.table("iot.r").await.unwrap();
+        assert_same_answers(&lake, under(&mapped.schema(), &before), strategy, "mapped").await;
+    }
+}
+
+/// A query of the version before a change has the names of then, also after one of the newer version, which finds the
+/// files' footers in the cache, and leaves its own there.
+#[tokio::test]
+async fn an_older_version_keeps_its_names() {
+    for (what, change, _) in CHANGES {
+        let (lake, _, table) = table(None).await;
+        let before = all(&lake).await;
+        let memory = SessionContext::new();
+        memory.register_batch("r", before.clone()).unwrap();
+        let session = Session::new(lake.clone());
+        let filtered = "SELECT * FROM $t WHERE low BETWEEN 201 AND 303 ORDER BY device, time";
+        let older = session.sql(&filtered.replace("$t", "iot.r")).await.unwrap();
+
+        change_fields(&table, change).await;
+        let changed = lake.table("iot.r").await.unwrap();
+        assert_eq!(first_difference(&all(&lake).await, &under(&changed.schema(), &before)), None, "{what}");
+        let answer = older.collect().await.unwrap();
+        let answer = concat_batches(answer[0].schema_ref(), &answer).unwrap();
+        assert_eq!(answer.num_rows(), 200, "{what}");
+        let expected = rows(&memory, &filtered.replace("$t", "r")).await;
+        assert_eq!(first_difference(&answer, &expected), None, "{what}");
+    }
+}
+
+/// After a rename, a filter skips the files, row groups, and pages that it skipped before.
+#[tokio::test]
+async fn a_renamed_column_still_skips() {
+    let (lake, store, table) = table(None).await;
+    let scan = async |lake: &Lake, column: &str| {
+        let sql = format!("SELECT count(*) FROM iot.r WHERE {column} BETWEEN 1201 AND 1202");
+        Session::new(lake.clone()).sql_with_stats(&sql).await.unwrap().stats.scan
+    };
+    let before = scan(&reopen(&store), "high").await;
+    change_fields(&table, |fields| swap(fields, 3, 4)).await;
+    for lake in [lake, reopen(&store)] {
+        let after = scan(&lake, "low").await;
+        assert_eq!(after, before);
+        assert!(after.files_opened > 0 && after.row_groups_pruned_statistics > 0, "{after:?}");
+    }
+}
+
+/// `rollback` keeps the columns of today. The rows are those from before the change.
+#[tokio::test]
+async fn a_snapshot_from_before_a_change_has_the_names_of_today() {
+    let (lake, store, table) = table(None).await;
+    let before = all(&lake).await;
+    let snapshot = table.metadata().current_snapshot_id().unwrap();
+    change_fields(&table, |fields| swap(fields, 3, 4)).await;
+    let changed = lake.table("iot.r").await.unwrap();
+    let names = ["time", "device", "slot", "high", "low", "small"];
+    let appended = changed.append(&[readings(1, 400.0, names)], no_maintenance()).await.unwrap().0;
+    appended.rollback(snapshot).await.unwrap();
+    for lake in [lake, reopen(&store)] {
+        assert_same_answers(&lake, under(&changed.schema(), &before), "merge", "rolled back").await;
+    }
+}
+
+/// Fields inside a struct have field ids of their own.
+#[tokio::test]
+async fn renamed_fields_in_a_struct_are_read_by_field_id() {
+    let limits = |names: [&str; 2]| {
+        let fields = names.map(|name| Field::new(name, DataType::Int32, true));
+        let values = [1, 2].map(|v| Arc::new(Int32Array::from(vec![v, 10 * v])) as ArrayRef);
+        let limits: ArrayRef = Arc::new(StructArray::new(fields.to_vec().into(), values.to_vec(), None));
+        let time = TimestampMicrosecondArray::from(vec![T0, T0 + 1]).with_timezone("UTC");
+        let columns: [(&str, ArrayRef); 3] =
+            [("time", Arc::new(time)), ("device", Arc::new(Int32Array::from(vec![1, 2]))), ("limits", limits)];
+        RecordBatch::try_from_iter(columns).unwrap()
+    };
+    let (lake, store) = faulty_lake();
+    let batch = limits(["from", "until"]);
+    let table = lake.create_table("iot.r", &batch.schema(), opts()).await.unwrap();
+    let (table, _) = table.append(&[batch], no_maintenance()).await.unwrap();
+    crate::flush().await;
+    all(&lake).await;
+    change_fields(&table, |fields| {
+        let limits = fields[2]["type"]["fields"].as_array_mut().unwrap();
+        swap(limits, 0, 1);
+    })
+    .await;
+    for lake in [lake, reopen(&store)] {
+        let sql =
+            "SELECT limits['from'] AS a, limits['until'] AS b FROM iot.r WHERE limits['from'] > 1 ORDER BY device";
+        let answer = rows(Session::new(lake).context(), sql).await;
+        let expected: [ArrayRef; 2] = [vec![2, 20], vec![1, 10]].map(|v| Arc::new(Int32Array::from(v)) as ArrayRef);
+        assert_eq!(answer.columns(), expected);
+    }
 }
 
 /// The index that `timelake upgrade` builds for a table without one comes from the data files.
@@ -412,4 +529,47 @@ async fn a_rollup_is_refreshed_from_files_of_both_schemas() {
     }
     assert_eq!(answers[0].num_rows(), 3 * 2 * 4);
     assert_eq!(first_difference(&answers[0], &answers[1]), None);
+}
+
+/// Versions of a table that find other columns in a file don't share its footer, also if their schemas have the same ids.
+#[tokio::test]
+async fn versions_with_other_names_have_other_footers() {
+    let mut ids = vec![];
+    for (from, to) in [("low", "low"), ("low", "bottom"), ("high", "top"), ("high", "top")] {
+        let (lake, _, table) = table(None).await;
+        change_fields(&table, |fields| {
+            let field = fields.iter_mut().find(|f| f["name"] == from).unwrap();
+            field["name"] = json!(to);
+        })
+        .await;
+        let changed = lake.table("iot.r").await.unwrap();
+        assert_eq!(changed.metadata().current_schema_id(), 1);
+        ids.push(FileColumns::of(&changed).id());
+    }
+    assert_eq!(ids[2], ids[3]);
+    ids.dedup();
+    assert_eq!(ids.len(), 3);
+}
+
+/// Versions of a table share the last-value index in the cache, each with the columns it has.
+#[tokio::test]
+async fn an_older_version_keeps_the_columns_of_its_index() {
+    let (lake, store, table) = table(None).await;
+    let session = Session::new(lake.clone());
+    let older = async || session.latest("iot.r").await.unwrap().sort_by(vec![col("device")]).unwrap();
+    let expected = older().await.collect().await.unwrap();
+    assert_eq!(expected[0].column_by_name("low").unwrap().null_count(), 0);
+    let older = older().await;
+
+    // Another process compacts after another program has dropped a column. The index stays, in a new head.
+    change_fields(&table, |fields| drop(fields.remove(3))).await;
+    let other = reopen(&store).table("iot.r").await.unwrap();
+    let (compacted, report) = other.maintain(MaintainOptions::default()).await.unwrap();
+    assert!(report.files_rewritten > 0);
+    assert_eq!(compacted.last_value_index(), table.last_value_index());
+    crate::flush().await;
+
+    let newest = session.latest("iot.r").await.unwrap().collect().await.unwrap();
+    assert!(newest[0].column_by_name("low").is_none());
+    assert_eq!(older.collect().await.unwrap(), expected);
 }

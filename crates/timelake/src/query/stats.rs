@@ -146,7 +146,7 @@ mod tests {
     use arrow::datatypes::{Field, Float64Type, Int64Type, Schema};
     use datafusion::prelude::SessionContext;
 
-    use crate::testing::{T0, append_rewritten, faulty_lake, no_maintenance, opts, reopen};
+    use crate::testing::{T0, append_without_nan_counts, faulty_lake, no_maintenance, opts, reopen};
     use crate::{Lake, MaintainOptions, Session, TableOptions, property};
 
     const DAY: i64 = 86_400_000_000;
@@ -219,7 +219,7 @@ mod tests {
                 table.append(&[rows], no_maintenance()).await.unwrap().0
             } else {
                 let day = i32::try_from(T0 / DAY).unwrap() + if apart { file } else { 0 };
-                append_rewritten(&table, Some(day), rows, bytes::Bytes::clone).await
+                append_without_nan_counts(&table, Some(day), rows).await
             };
         }
         crate::flush().await;
@@ -365,7 +365,7 @@ mod tests {
         let mut table = lake.create_table("iot.r", with_state(&[]).schema().as_ref(), options).await.unwrap();
         let day = i32::try_from(T0 / DAY).unwrap();
         for values in [[1.0, f64::NAN], [2.0, 3.0]] {
-            table = append_rewritten(&table, Some(day), with_state(&values), bytes::Bytes::clone).await;
+            table = append_without_nan_counts(&table, Some(day), with_state(&values)).await;
         }
         for values in [[4.0, f64::NAN], [5.0, 6.0]] {
             table = table.append(&[with_state(&values)], no_maintenance()).await.unwrap().0;
