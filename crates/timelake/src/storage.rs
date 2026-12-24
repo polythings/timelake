@@ -176,8 +176,8 @@ pub const WARM_CONNECTIONS_OPTION: &str = "timelake_warm_connections";
 /// Storage option limiting how many requests a second go to the store (spec 22): `adaptive` (the default), `off`, or a
 /// number. `adaptive` sets no limit until the store answers a request with 429 or 503, which ask for fewer: then half
 /// the rate they went at, raised by 5% of that rate each second without another such answer, and lifted at twice that
-/// rate. A number is a cap that always holds, lowered and raised in the same way. With `off`, each throttled request is
-/// only retried after a delay.
+/// rate. A number is a cap that always holds, lowered and raised in the same way. Requests for a table's metadata go
+/// before those for its data. With `off`, each throttled request is only retried after a delay.
 pub const REQUEST_RATE_OPTION: &str = "timelake_request_rate";
 
 /// Storage option choosing the block cache (spec 22): `off`, `memory` (the default for object
@@ -1659,6 +1659,39 @@ mod tests {
             assert!(storage.write_if_absent(&uri, Bytes::from_static(b"{}")).await.is_err(), "{url}");
             assert!(storage.request_stats().put > 2, "{url}: other puts are repeated");
             assert_eq!(server.connected(), connected, "{url}: a commit's last request finds an open connection");
+        }
+    }
+
+    /// A commit looks for the newest version, writes manifests, puts the version, and may read it back. While a scan
+    /// waits for the limit, none of these wait behind it, on any store. The rate of all requests together holds.
+    #[tokio::test(start_paused = true)]
+    async fn a_commit_goes_before_a_scan_that_is_held_back() {
+        for (url, mut options) in stores() {
+            options.insert(REQUEST_RATE_OPTION.into(), "10".into());
+            options.insert(CACHE_OPTION.into(), "off".into());
+            let server = server_with_credentials();
+            let storage = Storage::open_store(&Url::parse(url).unwrap(), options, server).unwrap();
+            let start = tokio::time::Instant::now();
+            let data = |i| format!("{url}/iot/r/data/{i}.parquet");
+            let scan = futures::future::join_all((0..200).map(|i| {
+                let (storage, uri) = (storage.clone(), data(i));
+                async move { storage.read(&uri).await.map(drop) }
+            }));
+            let commit = async {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                let file = |name: &str| format!("{url}/iot/r/metadata/{name}");
+                // The answer is S3's, so not every store can read it.
+                let _ = storage.list_prefix(&file("v")).await;
+                storage.write(&file("snap-1.avro"), Bytes::from_static(b"list")).await.unwrap();
+                storage.create_once(&file("v2.metadata.json"), Bytes::from_static(b"{}")).await.unwrap();
+                storage.read(&file("v2.metadata.json")).await.unwrap();
+                start.elapsed()
+            };
+            let (read, committed) = tokio::join!(scan, commit);
+            assert!(read.iter().all(Result::is_ok), "{url}");
+            assert!(committed < Duration::from_secs(1), "{url}: {committed:?}");
+            let took = start.elapsed().as_secs_f64();
+            assert!((19.0..22.0).contains(&took), "{url}: {took}");
         }
     }
 

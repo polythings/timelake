@@ -54,6 +54,16 @@ const LIFT_AT: f64 = 2.0;
 /// Requests that may go out at once after a pause, in seconds of the rate.
 const BURST_SECONDS: f64 = 0.1;
 
+/// Which of the requests that wait for the limit goes first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Lane {
+    /// Those for the metadata of tables wait only for each other. A commit is a few of them, one after another, and
+    /// loses to another writer if they take long: behind the reads of a large scan, each would wait for seconds.
+    Metadata,
+    /// All others wait for every request before them.
+    Data,
+}
+
 /// The limit on one store's requests, shared by all of them.
 #[derive(Debug)]
 pub(crate) struct RateLimit {
@@ -65,8 +75,9 @@ pub(crate) struct RateLimit {
 struct State {
     /// Requests a second; `None`: no limit.
     rate: Option<f64>,
-    /// When the next request may go.
+    /// When the next request may go, and the next one for metadata.
     next: Instant,
+    next_metadata: Instant,
     /// The rate the store last throttled (0: none since the rate recovered), and when that last lowered `rate`.
     throttled_at: f64,
     lowered: Option<Instant>,
@@ -94,6 +105,7 @@ impl RateLimit {
         let state = State {
             rate,
             next: now,
+            next_metadata: now,
             throttled_at: 0.0,
             lowered: None,
             changed: now,
@@ -105,11 +117,11 @@ impl RateLimit {
     }
 
     /// Waits until a request may go. Returns when it went, for [`Self::throttled`].
-    pub(crate) async fn acquire(&self) -> Instant {
+    pub(crate) async fn acquire(&self, lane: Lane) -> Instant {
         if self.mode == RequestRate::Off {
             return Instant::now();
         }
-        let slot = self.lock().take_slot(Instant::now(), self.mode);
+        let slot = self.lock().take_slot(Instant::now(), self.mode, lane);
         if let Some(slot) = slot {
             tokio::time::sleep_until(slot).await;
         }
@@ -132,7 +144,7 @@ impl RateLimit {
         state.throttled_at = rate.max(MIN_RATE);
         state.rate = Some((rate * DECREASE).max(MIN_RATE));
         (state.lowered, state.changed) = (Some(now), now);
-        state.next = state.next.max(now);
+        (state.next, state.next_metadata) = (state.next.max(now), state.next_metadata.max(now));
     }
 
     /// Whether throttling has lowered the rate and it hasn't recovered.
@@ -148,14 +160,24 @@ impl RateLimit {
 
 impl State {
     /// Counts a request, and returns when it may go; `None`: now.
-    fn take_slot(&mut self, now: Instant, mode: RequestRate) -> Option<Instant> {
+    fn take_slot(&mut self, now: Instant, mode: RequestRate, lane: Lane) -> Option<Instant> {
         self.roll(now);
         self.sent += 1.0;
         self.recover(now, mode);
         let rate = self.rate?;
-        let burst = Duration::from_secs_f64(BURST_SECONDS);
-        let slot = self.next.max(now.checked_sub(burst).unwrap_or(now));
-        self.next = slot + Duration::from_secs_f64(1.0 / rate);
+        let earliest = now.checked_sub(Duration::from_secs_f64(BURST_SECONDS)).unwrap_or(now);
+        let every = Duration::from_secs_f64(1.0 / rate);
+        let next = self.next.max(earliest);
+        // One that goes first counts all the same: those that come later wait for it, too.
+        self.next = next + every;
+        let slot = match lane {
+            Lane::Data => next,
+            Lane::Metadata => {
+                let slot = self.next_metadata.max(earliest);
+                self.next_metadata = slot + every;
+                slot
+            }
+        };
         (slot > now).then_some(slot)
     }
 
@@ -240,7 +262,7 @@ mod tests {
     fn clients(limit: &Arc<RateLimit>, store: &Arc<Store>) -> Vec<tokio::task::JoinHandle<()>> {
         let client = |limit: Arc<RateLimit>, store: Arc<Store>| async move {
             loop {
-                let sent = limit.acquire().await;
+                let sent = limit.acquire(Lane::Data).await;
                 let ok = store.request();
                 tokio::time::sleep(Duration::from_millis(20)).await;
                 if !ok {
@@ -281,18 +303,18 @@ mod tests {
         let start = Instant::now();
         let mut sent = start;
         for _ in 0..1000 {
-            sent = limit.acquire().await;
+            sent = limit.acquire(Lane::Data).await;
         }
         assert_eq!(start.elapsed(), Duration::ZERO, "no limit before the store throttles");
         limit.throttled(sent);
         assert!(limit.is_lowered());
         for _ in 0..1000 {
-            limit.acquire().await;
+            limit.acquire(Lane::Data).await;
         }
         assert!(start.elapsed() > Duration::from_millis(1500), "about 500 a second: {:?}", start.elapsed());
         for _ in 0..60 {
             tokio::time::sleep(Duration::from_secs(1)).await;
-            limit.acquire().await;
+            limit.acquire(Lane::Data).await;
         }
         assert!(!limit.is_lowered());
     }
@@ -300,12 +322,16 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_cap_holds_without_throttling() {
         let limit = RateLimit::new(RequestRate::Capped(100.0));
-        let start = Instant::now();
-        for _ in 0..1000 {
-            limit.acquire().await;
+        for lanes in [[Lane::Data; 2], [Lane::Metadata; 2], [Lane::Data, Lane::Metadata]] {
+            let start = Instant::now();
+            for _ in 0..500 {
+                for lane in lanes {
+                    limit.acquire(lane).await;
+                }
+            }
+            let took = start.elapsed().as_secs_f64();
+            assert!((9.5..10.5).contains(&took), "{lanes:?}: {took}");
         }
-        let took = start.elapsed().as_secs_f64();
-        assert!((9.5..10.5).contains(&took), "{took}");
     }
 
     #[test]

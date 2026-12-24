@@ -9,7 +9,7 @@ use object_store::ClientOptions;
 use object_store::client::{HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse, HttpService};
 use serde::Serialize;
 
-use crate::rate_limit::{RateLimit, RequestRate};
+use crate::rate_limit::{Lane, RateLimit, RequestRate};
 
 /// The requests a store was sent since it was opened, retries included. Stores without requests (local files,
 /// memory) stay at zero.
@@ -139,6 +139,14 @@ impl RequestKind {
     }
 }
 
+/// Whether the request is for the metadata of a table: an object under `metadata/`, or a listing of some.
+fn lane(request: &HttpRequest) -> Lane {
+    let uri = request.uri().to_string();
+    // GCS has the slashes of a path encoded, and every store those of a listing's prefix.
+    let metadata = ["/metadata/", "%2Fmetadata%2F"].iter().any(|dir| uri.contains(dir));
+    if metadata { Lane::Metadata } else { Lane::Data }
+}
+
 /// Makes a store's HTTP client count its requests and keep to its rate.
 ///
 /// `object_store` also gets a client for each source of credentials, whose requests aren't the store's, so they
@@ -220,7 +228,7 @@ impl HttpService for Counted {
         if kind == RequestKind::Put {
             add(&counters.bytes_written, request.body().content_length() as u64);
         }
-        let sent = limit.acquire().await;
+        let sent = limit.acquire(lane(&request)).await;
         let response = self.inner.execute(request).await?;
         if matches!(response.status().as_u16(), 429 | 503) {
             add(&counters.throttled, 1);
