@@ -152,6 +152,19 @@ pub(crate) fn sorted_by_ids(footer: &ParquetMetaData) -> Option<Vec<i32>> {
     serde_json::from_str(entry(footer, SORTED_BY)?).ok()
 }
 
+/// The field ids of the columns that a file of Timelake 0.7.0 or older names as its sorting columns, in its `footer`:
+/// those it sorted or merged by. These versions number the columns of the table, not those of the file, which has one for
+/// each field of a struct.
+pub(crate) fn sorting_ids(footer: &ParquetMetaData) -> Vec<i32> {
+    let columns = footer.file_metadata().schema_descr().root_schema().get_fields();
+    let id = |sorting: &SortingColumn| {
+        let column = columns.get(usize::try_from(sorting.column_idx).ok()?)?.get_basic_info();
+        column.has_id().then(|| column.id())
+    };
+    let sorting = footer.row_groups().first().and_then(|group| group.sorting_columns());
+    sorting.into_iter().flatten().map(id).collect::<Option<_>>().unwrap_or_default()
+}
+
 /// Whether the file with `footer` says that two of its rows can have the same key. Timelake 0.7.0 and older say nothing.
 pub(crate) fn may_have_copies(footer: &ParquetMetaData) -> bool {
     entry(footer, SORTED_BY).is_some() && entry(footer, ONE_ROW_PER_KEY) != Some("true")
@@ -579,13 +592,20 @@ mod tests {
         let (schema, contract) = keyed();
         let moved = Contract { key_names_moved: true, ..contract.clone() };
         let without_dedup = Contract { dedup: false, ..contract.clone() };
-        // 0.7.0 says nothing about the key.
-        let old = Contract { key_ids: None, ..contract.clone() };
         let other =
             Contract { key_ids: Some(r#"{"series-key":[3],"time-column":6}"#.parse().unwrap()), ..moved.clone() };
         let ours = footer(&schema, &contract, |b| b);
         let with_copies = footer(&schema, &without_dedup, |b| b);
-        let by_old = footer(&schema, &old, |b| b.set_created_by("timelake 0.7.0".into()));
+        // 0.7.0 says less, and numbers the columns otherwise. The struct is the first column.
+        let old = |by: &[i32]| {
+            let by = by.iter().map(|&column_idx| SortingColumn { column_idx, descending: false, nulls_first: true });
+            footer(&schema, &contract, |b| {
+                b.set_created_by("timelake 0.7.0".into())
+                    .set_key_value_metadata(None)
+                    .set_sorting_columns(Some(by.collect()))
+            })
+        };
+        let (by_old, by_other, by_time) = (old(&[1, 2]), old(&[0, 2]), old(&[2]));
         // Another program that copies the entries of a file that it read.
         let by_spark = footer(&schema, &contract, |b| b.set_created_by("parquet-mr version 1.16.0".into()));
         let unsigned = footer(&schema, &contract, |b| b.set_created_by(String::new()));
@@ -596,6 +616,8 @@ mod tests {
             ("written without dedup", &contract, &with_copies, true, false),
             ("0.7.0's", &contract, &by_old, true, true),
             ("0.7.0's, names moved", &moved, &by_old, false, false),
+            ("0.7.0's, with another series key", &contract, &by_other, false, false),
+            ("0.7.0's, without a series key", &contract, &by_time, false, false),
             ("Spark's", &contract, &by_spark, false, false),
             ("nobody's", &contract, &unsigned, false, false),
         ] {

@@ -681,6 +681,8 @@ enum Moved {
     NameWithoutATrace,
     /// The series key named the other one for a while, until `timelake alter` set it back.
     Setting,
+    /// The other program set it back itself.
+    SettingWithoutATrace,
 }
 
 /// What another program does to the columns, and the names that the key column and the other one have then.
@@ -701,7 +703,11 @@ const MOVED_KEYS: [(&str, Change, Moved, &str, &str); 4] = [
     ("another key set, and set back", |_| {}, Moved::Setting, "device", "slot"),
 ];
 
-/// `iot.r` after one of [`MOVED_KEYS`].
+/// Nothing in the metadata of this one shows that a file can be in the order of another column. Its footer does.
+const KEY_BACK_UNSEEN: (&str, Change, Moved, &str, &str) =
+    ("another key set, and set back without a trace", |_| {}, Moved::SettingWithoutATrace, "device", "slot");
+
+/// `iot.r` after one of [`MOVED_KEYS`], or after [`KEY_BACK_UNSEEN`].
 async fn moved(change: Change, moved: Moved, key: &str, other: &str) -> (Arc<FaultyStore>, Table) {
     let (_, store, table) = table(None).await;
     change_fields(&table, change).await;
@@ -718,6 +724,11 @@ async fn moved(change: Change, moved: Moved, key: &str, other: &str) -> (Arc<Fau
         Moved::Setting => {
             change_metadata(&reload().await, |m| m["properties"][property::SERIES_KEY] = json!(other)).await;
             reload().await.set_properties(&[("series-key", Some(key))]).await.unwrap();
+        }
+        Moved::SettingWithoutATrace => {
+            for name in [other, key] {
+                change_metadata(&reload().await, |m| m["properties"][property::SERIES_KEY] = json!(name)).await;
+            }
         }
     }
     let table = reload().await;
@@ -908,7 +919,7 @@ async fn only_maintain_rewrites_the_files_of_older_versions() {
 #[tokio::test]
 async fn an_append_merges_a_file_that_only_claims_to_be_sorted() {
     let day = i32::try_from(T0 / DAY + 5).unwrap();
-    for (what, change, why, key, other) in MOVED_KEYS {
+    for (what, change, why, key, other) in MOVED_KEYS.into_iter().chain([KEY_BACK_UNSEEN]) {
         let (store, table) = moved(change, why, key, other).await;
         let (table, _) = table.maintain(MaintainOptions::default()).await.unwrap();
         let (first, second, claims) = sorted_by_another(key, other);
@@ -933,7 +944,7 @@ async fn an_append_merges_a_file_that_only_claims_to_be_sorted() {
 #[tokio::test]
 async fn a_file_that_only_claims_to_be_sorted_is_sorted_and_deduplicated() {
     let day = i32::try_from(T0 / DAY + 5).unwrap();
-    for (what, change, why, key, other) in MOVED_KEYS {
+    for (what, change, why, key, other) in MOVED_KEYS.into_iter().chain([KEY_BACK_UNSEEN]) {
         let (store, table) = moved(change, why, key, other).await;
         let (first, second, claims) = sorted_by_another(key, other);
         // The same rows in a table where nothing has moved.
@@ -947,10 +958,13 @@ async fn a_file_that_only_claims_to_be_sorted_is_sorted_and_deduplicated() {
 
         let copies = claims.num_rows() as u64 / 2;
         let table = append_mistagged(&table, Some(day), claims, other).await;
+        // Compaction only reads the footers to find such a file if the metadata says that there can be one.
+        let stays = !table.contract().key_names_moved;
+        assert_eq!(stays, what == KEY_BACK_UNSEEN.0);
         for maintained in [false, true] {
             if maintained {
                 let (table, first) = table.maintain(MaintainOptions::default()).await.unwrap();
-                assert!(first.duplicates_removed >= copies, "{what}: {first:?}");
+                assert_eq!(first.duplicates_removed >= copies, !stays, "{what}: {first:?}");
                 let (_, again) = table.maintain(MaintainOptions::default()).await.unwrap();
                 assert_eq!(again.files_rewritten, 0, "{what}: the new files are in the order of the key");
                 right.table("iot.r").await.unwrap().maintain(MaintainOptions::default()).await.unwrap();
@@ -962,6 +976,9 @@ async fn a_file_that_only_claims_to_be_sorted_is_sorted_and_deduplicated() {
                 for session in &sessions {
                     session.sql(&format!("SET timelake.{setting} = {value}")).await.unwrap();
                     session.sql("SET datafusion.execution.target_partitions = 1").await.unwrap();
+                }
+                if setting == "read_dedup" && maintained && stays {
+                    continue; // The copies are still there.
                 }
                 for sql in queries_of_day_5(key, other) {
                     if setting == "read_dedup" && sql.contains("integral") {

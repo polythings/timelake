@@ -68,9 +68,14 @@ their insertion times. An Iceberg sort order doesn't say that: it has the series
 that sorts by it, as Iceberg's Spark writer does since 1.11, can write the newer copy first. The footer is one that a
 query reads anyway.
 
-If a name of a key column has also been another column's, that isn't enough. Timelake 0.7.0 and older sort by whatever
-column has the name, and still name the key's order in the manifest and in `sorting_columns`. So in such a table, a file
-also needs the entry `timelake.sorted-by`, with exactly the key's field ids.
+Timelake 0.7.0 and older sort by whatever columns have the names in the settings, and still name the key's order in the
+manifest. So the footer also has to name the key's columns, by field id: in `timelake.sorted-by`, or, in a file without that
+entry, in the footer's own `sorting_columns`, which these versions number by the columns of the table. That shows a file
+from a time when another program had set the key to another column, also after it has set it back (#342).
+
+If a name of a key column has also been another column's, `sorting_columns` aren't enough: after a swap back, 0.7.0 merges
+files in the wrong order as if they were sorted, and names the right columns. So in such a table, a file needs the entry
+`timelake.sorted-by`.
 
 Any other file counts as unsorted: queries sort it and remove copies within it, and so does a merge
 ([spec 19](0019-compaction.md)). A sorted file with `timelake.one-row-per-key` `false` isn't sorted again, but queries

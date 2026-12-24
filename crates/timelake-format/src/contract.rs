@@ -371,14 +371,17 @@ impl Contract {
     /// A sort order of the table is only the series and the time, so another engine's file that names it can have the
     /// newer copy first (Iceberg's Spark writer names it since 1.11). Such a file doesn't count.
     ///
-    /// If a name of a key column has moved, that isn't enough. Timelake 0.7.0 and older sort and merge by the columns that
-    /// have the names in the properties, and name the key's order all the same. Newer versions also write the field ids of
-    /// the columns into the file's `footer`, which then has to say so.
+    /// Timelake 0.7.0 and older go by the names in the properties, and name the key's order even if these are other columns
+    /// by now. The sorting columns in the `footer` then show it, if the file was written so. They don't show a merge of
+    /// such files that ran after the names were right again. So if a name of a key column has moved, only the field ids
+    /// count that newer versions write into the footer as well.
     pub fn in_key_order(&self, sort_order: Option<i32>, footer: &ParquetMetaData) -> bool {
-        let sorted_by_key = || crate::file::sorted_by_ids(footer).is_some_and(|ids| ids == self.sort_ids());
-        self.names_key_order(sort_order)
-            && crate::file::written_by_timelake(footer)
-            && (!self.key_names_moved || sorted_by_key())
+        let key = self.sort_ids();
+        let by_key = || match crate::file::sorted_by_ids(footer) {
+            Some(ids) => ids == key,
+            None => !self.key_names_moved && crate::file::sorting_ids(footer) == key,
+        };
+        self.names_key_order(sort_order) && crate::file::written_by_timelake(footer) && (key.is_empty() || by_key())
     }
 
     /// Whether compaction has to sort the rows of a data file that names `sort_order` first, unless its footer says that
