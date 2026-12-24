@@ -1356,7 +1356,9 @@ async fn one_bad_list_does_not_stop_the_others() {
         let before = versions(&dir);
 
         let error = expire(&dir, shared).await.unwrap_err();
-        assert!(error.contains(&uri(1)), "the first bad list is named, shared: {shared}, {error}");
+        // The run starts at a random list, so either bad one can come first.
+        let named = error.contains(&uri(1)) || error.contains("directory.parquet");
+        assert!(named, "what the first bad list failed on, shared: {shared}, {error}");
         for name in ["a", "b", "c"] {
             assert!(!storage.exists(&unused(name)).await.unwrap(), "{name}, shared: {shared}");
         }
@@ -1704,16 +1706,17 @@ async fn an_expiry_that_starts_over_lists_its_files_once() {
 async fn a_rollback_to_a_snapshot_on_a_list_keeps_its_files() {
     use timelake_format::maintain::maintain;
 
-    for shared in [false, true] {
+    // To the oldest snapshot, whose files are due at once, and to the one after it.
+    for (shared, target) in [(false, 0), (false, 1), (true, 0), (true, 1)] {
         let (dir, lake) = temp_lake();
         let mut t = lake.create_table("iot.r", &schema(), expiring(1, "1h")).await.unwrap();
-        let mut first = 0;
+        let mut snapshots = vec![];
         for i in 0..4 {
             t = t.append(&[batch(T0 + i, 1, 1, 1, |_, _| 1.0)], no_maintenance()).await.unwrap().0;
-            first = if i == 1 { t.metadata().current_snapshot_id().unwrap() } else { first };
+            snapshots.push(t.metadata().current_snapshot_id().unwrap());
         }
         timelake::flush().await;
-        age_snapshots(&dir, 1);
+        age_snapshots(&dir, 2);
         let host = EngineHost::new(&lake);
         host.faults.metadata_put.store(METADATA_FAILS, Ordering::Relaxed);
         let state = TableState::load(&&host, t.location()).await.unwrap();
@@ -1721,15 +1724,16 @@ async fn a_rollback_to_a_snapshot_on_a_list_keeps_its_files() {
         maintain(&&host, state, &expire_only).await.unwrap_err();
         assert_eq!(lists(&lake, t.location()).await.len(), 2, "due and waiting");
 
-        let back = reopen(&dir).table("iot.r").await.unwrap().rollback(first).await.unwrap();
+        let back = reopen(&dir).table("iot.r").await.unwrap().rollback(snapshots[target]).await.unwrap();
         timelake::flush().await;
         make_lists_due(&lake, t.location()).await;
         let report = expire(&dir, shared).await.unwrap();
-        assert!(report.objects_kept > 0, "shared: {shared}, {report:?}");
+        assert!(report.objects_kept > 0, "shared: {shared}, to {target}, {report:?}");
         for uri in used_by(&back).await {
-            assert!(lake.storage().exists(&uri).await.unwrap(), "shared: {shared}, {uri}");
+            assert!(lake.storage().exists(&uri).await.unwrap(), "shared: {shared}, to {target}, {uri}");
         }
-        assert_eq!(scalar_i64(&Session::new(reopen(&dir)), "SELECT count(*) FROM iot.r").await, 2);
+        let rows = i64::try_from(target).unwrap() + 1;
+        assert_eq!(scalar_i64(&Session::new(reopen(&dir)), "SELECT count(*) FROM iot.r").await, rows);
 
         // Once the table goes on without them, they go too.
         let t = reopen(&dir).table("iot.r").await.unwrap();
@@ -1738,8 +1742,8 @@ async fn a_rollback_to_a_snapshot_on_a_list_keeps_its_files() {
         expire(&dir, shared).await.unwrap();
         make_lists_due(&lake, t.location()).await;
         expire(&dir, !shared).await.unwrap();
-        assert_eq!(leftovers(&dir).await, Vec::<String>::new(), "shared: {shared}");
-        assert_eq!(scalar_i64(&Session::new(reopen(&dir)), "SELECT count(*) FROM iot.r").await, 3);
+        assert_eq!(leftovers(&dir).await, Vec::<String>::new(), "shared: {shared}, to {target}");
+        assert_eq!(scalar_i64(&Session::new(reopen(&dir)), "SELECT count(*) FROM iot.r").await, rows + 1);
     }
 }
 
