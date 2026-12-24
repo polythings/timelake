@@ -7,7 +7,7 @@ use futures::future::{BoxFuture, Shared};
 use iceberg::arrow::schema_to_arrow_schema;
 use iceberg::spec::{
     DataContentType, DataFile, DataFileBuilder, DataFileFormat, Datum, ManifestContentType, ManifestFile,
-    ManifestStatus, PrimitiveLiteral, SnapshotRef, TableMetadata, TableMetadataBuilder,
+    ManifestStatus, PrimitiveLiteral, PrimitiveType, SnapshotRef, TableMetadata, TableMetadataBuilder,
 };
 use timelake_format::commit::{VersionId, is_table};
 use timelake_format::iceberg as shared;
@@ -71,6 +71,23 @@ pub struct LiveEntry {
 }
 
 impl LiveEntry {
+    /// The file's lowest and highest value of the column with field id `id`: `None` where the manifest entry has none, and
+    /// for a float column that may hold NaN ([`Self::has_no_nan`]).
+    pub(crate) fn bounds(&self, id: i32) -> (Option<&Datum>, Option<&Datum>) {
+        let covers = |bound: &&Datum| {
+            let float = matches!(bound.data_type(), PrimitiveType::Float | PrimitiveType::Double);
+            !float || self.has_no_nan(id)
+        };
+        let f = &self.data_file;
+        (f.lower_bounds().get(&id).filter(covers), f.upper_bounds().get(&id).filter(covers))
+    }
+
+    /// Whether the float column with field id `id` holds no NaN for sure. Bounds leave NaN out, but SQL orders it: NaN
+    /// above every number, or below them if its sign bit is set. So bounds say nothing about a column with NaN.
+    pub(crate) fn has_no_nan(&self, id: i32) -> bool {
+        self.data_file.nan_value_counts().get(&id) == Some(&0)
+    }
+
     /// The file's lowest and highest value of the time column, field `time_id`, as its manifest
     /// entry records them; `None` where it doesn't.
     pub(crate) fn time_bounds(&self, time_id: i32) -> (Option<i64>, Option<i64>) {
