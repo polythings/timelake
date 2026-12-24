@@ -405,12 +405,8 @@ def test_an_error_is_only_known_by_what_it_says(cases: compat.Cases) -> None:
 def test_the_summary_shows_a_problem_of_each_group() -> None:
     result = compat.Result("nan", "json", "cached")
     result.problems = [compat.Problem("main", "check", what, n) for what, n in (("a", 306), ("b", 277), ("c", 0))]
-    lines = compat.summary([result]).splitlines()[::2]
-    assert [line.split(" nan, main check: ") for line in lines] == [
-        ["#277 (lasting)", "b"],
-        ["#306", "a"],
-        ["WRONG", "c"],
-    ]
+    lines = [line.split(" nan, main check: ") for line in compat.summary([result]).splitlines()[::2]]
+    assert lines == [["#277 (lasting)", "b"], ["#306", "a"], ["WRONG", "c"]]
 
 
 def test_the_last_release_is_one_that_pypi_has(monkeypatch: pytest.MonkeyPatch) -> None:
