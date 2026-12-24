@@ -296,7 +296,7 @@ mod tests {
         };
         let (first, second) = (sorted.slice(0, 1_000), sorted.slice(1_000, 2_000));
         let empty = sorted.slice(0, 0);
-        assert!(in_order(&[sorted.clone()]) && in_order(&[first.clone(), empty.clone(), second.clone()]));
+        assert!(in_order(std::slice::from_ref(&sorted)) && in_order(&[first.clone(), empty.clone(), second.clone()]));
         assert!(in_order(&[]) && in_order(&[sorted.slice(5, 1), sorted.slice(5, 1)]), "equal rows are in order");
         assert!(!in_order(&[second, empty, first]));
         assert!(!in_order(&[rows(3_000).project(&[0, 1]).unwrap()]));

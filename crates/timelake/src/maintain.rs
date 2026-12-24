@@ -489,7 +489,7 @@ pub(crate) async fn compaction_plan(table: &Table, opts: &MaintainOptions, read_
         let mut checks = futures::stream::iter(checks).buffered(CONCURRENT_METADATA_READS).enumerate();
         while let Some((n, opened)) = checks.next().await {
             let (i, opened) = (new[n], opened?);
-            let footer = opened.as_ref().map(|file| file.metadata().as_ref());
+            let footer = opened.as_ref().map(|file| file.metadata.metadata().as_ref());
             let file = planned[i].with_footer(table.contract(), opts, files[i].data_file.sort_order_id(), footer);
             changed |= file != planned[i];
             planned[i] = file;
