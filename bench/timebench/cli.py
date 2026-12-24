@@ -7,6 +7,7 @@ uv run timebench run tsbs-iot --pace 1 --live-interval 15 --concurrency 1,4,16  
 uv run timebench profile weekly                                # bench/profiles/weekly.toml
 uv run timebench report latest
 uv run timebench history --workload tsbs-iot
+uv run timebench orders                                        # what a commit can meet, in every order
 """
 
 from __future__ import annotations
@@ -14,13 +15,14 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
 
 import tomllib
 
-from timebench import BENCH, RUNS
+from timebench import BENCH, RUNS, orders
 from timebench.config import BenchConfig, ConfigError
 from timebench.harness import REFERENCE, RunSpec, run
 from timebench.queries import SITE_SUITES, described_queries, site_sql
@@ -203,6 +205,36 @@ def cmd_queries(args: argparse.Namespace, _: BenchConfig) -> None:
     path.write_text(text)
 
 
+def cmd_orders(args: argparse.Namespace, _: BenchConfig) -> None:
+    """Tries every order of events around a commit; fails if a row is missing or there twice."""
+    if args.list:
+        for title, names in (("Positions", orders.POSITIONS), ("Events", orders.EVENTS), ("Orders", orders.SCENARIOS)):
+            print(f"{title}:", *(f"  {name:11} {about}" for name, about in names.items()), sep="\n")
+        print("Open bugs:", *(f"  {bug}: {', '.join(bug.shown_by())}" for bug in orders.BUGS), sep="\n")
+        return
+    options = orders.Options(tuple(args.groups), args.quick, args.jobs, args.engine, args.others, args.issue)
+    try:
+        options.chosen()
+    except ValueError as e:
+        sys.exit(f"timebench: {e}")
+    if not orders.main(options, args.out):
+        sys.exit(1)
+
+
+def add_orders(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    """Adds the ``orders`` command."""
+    o = commands.add_parser("orders", help="every order of events around a commit, on an S3 server in memory")
+    o.add_argument("groups", nargs="*", help="position/event, a position for all its events, or one of --list's orders")
+    o.add_argument("--list", action="store_true", help="what the positions, events and orders are")
+    o.add_argument("--quick", action="store_true", help="the set the tests run: a commit's first, middle and last step")
+    o.add_argument("--issue", type=int, default=0, help="only the orders that show this open bug, which then fail")
+    o.add_argument("--jobs", type=int, default=os.cpu_count() or 1, help="groups side by side (default: one per core)")
+    o.add_argument("--engine", type=Path, help="a folder with the timelake package to check (default: the installed)")
+    o.add_argument("--others", type=Path, help="the same for the processes beside the writer, e.g. an older release")
+    o.add_argument("--out", type=Path, help="a JSON Lines file for the outcome of each order")
+    o.set_defaults(func=cmd_orders)
+
+
 def main() -> None:
     """Parses the command line and runs the command."""
     p = argparse.ArgumentParser(
@@ -296,6 +328,8 @@ def main() -> None:
     h.add_argument("--label")
     h.add_argument("--checkpoint", default=MAINTAINED)
     h.set_defaults(func=cmd_history)
+
+    add_orders(commands)
 
     q = commands.add_parser("queries", help="the website's query descriptions and SQL, as JSON")
     q.add_argument("--site", required=True, help="the JSON file to write, e.g. dashboard/lib/bench-queries.json")
