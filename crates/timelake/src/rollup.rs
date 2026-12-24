@@ -1883,7 +1883,7 @@ mod tests {
         // An earlier release refreshes without a record.
         without_record(&store).await;
         let recorded = begin_record(&old).await.unwrap().unwrap();
-        assert_eq!(recorded.contract().dropped_before, nothing);
+        assert_eq!(recorded.table.contract().dropped_before, nothing);
     }
 
     /// What an earlier release dropped after an outdated version is in the first record, without a refresh in between.
@@ -1914,7 +1914,7 @@ mod tests {
                 }
                 None => begin_record(&old).await,
             };
-            records.push(recorded.unwrap().and_then(|t| t.contract().dropped_before));
+            records.push(recorded.unwrap().and_then(|t| t.table.contract().dropped_before));
         }
         assert_eq!(records, [Some(days_ago(27)); 3], "before the look, during it, and as it is recorded");
     }
