@@ -37,8 +37,9 @@ use url::Url;
 pub use crate::block_cache::CacheStats;
 use crate::block_cache::{CacheConfig, Cached, CachedStore};
 use crate::error::{Error, Result};
+use crate::rate_limit::RequestRate;
 pub use crate::requests::RequestStats;
-use crate::requests::{CountingConnector, RequestCounters};
+use crate::requests::{RequestConnector, Requests};
 
 /// A store rooted at one URL authority (`s3://bucket`, `file://`, ...). Paths handed to Timelake and
 /// written into Iceberg metadata are absolute URIs; [`Storage::path`] maps them to store paths.
@@ -60,7 +61,7 @@ pub struct Storage {
     /// The block cache under `store`, if on.
     cache: Option<Arc<CachedStore>>,
     /// The requests sent to the store.
-    requests: Arc<RequestCounters>,
+    requests: Arc<Requests>,
     /// How much table metadata a lake on this store keeps in memory.
     metadata_cache_bytes: u64,
     /// Bytes a file's upload buffers before it becomes a multipart upload.
@@ -97,6 +98,13 @@ pub const VERSION_LOOKUP_OPTION: &str = "timelake_version_lookup";
 /// with small HEAD requests (P3). Off by default: measured on S3 and Tigris it saved at most
 /// about 20 ms on cold scans and nothing on point queries.
 pub const WARM_CONNECTIONS_OPTION: &str = "timelake_warm_connections";
+
+/// Storage option limiting how many requests a second go to the store (spec 22): `adaptive` (the default), `off`, or a
+/// number. `adaptive` sets no limit until the store answers a request with 429 or 503, which ask for fewer: then half
+/// the rate they went at, raised by 5% of that rate each second without another such answer, and lifted at twice that
+/// rate. A number is a cap that always holds, lowered and raised in the same way. With `off`, each throttled request is
+/// only retried after a delay.
+pub const REQUEST_RATE_OPTION: &str = "timelake_request_rate";
 
 /// Storage option choosing the block cache (spec 22): `off`, `memory` (the default for object
 /// stores and HTTPS) or `disk` (memory and a directory shared by every process on the machine).
@@ -208,16 +216,16 @@ struct Backend {
     lister: Option<(Arc<dyn PaginatedListStore>, bool)>,
     /// The endpoint requests go to, where the store has one besides its URL.
     endpoint: Option<String>,
-    /// The requests the store sends (none for local files and memory).
-    requests: Arc<RequestCounters>,
+    /// The requests the store sends (none for local files and memory), and the limit on their rate.
+    requests: Arc<Requests>,
 }
 
 impl Backend {
     /// The store for `url` (`base` is its `scheme://authority`), configured by `options`.
-    fn open(url: &Url, base: &str, options: &HashMap<String, String>) -> Result<Self> {
+    fn open(url: &Url, base: &str, options: &HashMap<String, String>, rate: RequestRate) -> Result<Self> {
         let bucket = url.host_str().unwrap_or_default();
-        let requests = Arc::new(RequestCounters::default());
-        let counting = CountingConnector::new(bucket, requests.clone());
+        let requests = Arc::new(Requests::new(rate));
+        let counting = RequestConnector::new(bucket, requests.clone());
         let plain =
             |store: Arc<dyn ObjectStore>| Self { store, lister: None, endpoint: None, requests: requests.clone() };
         match url.scheme() {
@@ -248,7 +256,7 @@ impl Backend {
         }
     }
 
-    fn s3(bucket: &str, options: &HashMap<String, String>, requests: Arc<RequestCounters>) -> Result<Self> {
+    fn s3(bucket: &str, options: &HashMap<String, String>, requests: Arc<Requests>) -> Result<Self> {
         let b = AmazonS3Builder::from_env()
             .with_bucket_name(bucket)
             // Atomic commits rely on put-if-absent (`If-None-Match: *`), supported by AWS S3 since
@@ -262,7 +270,7 @@ impl Backend {
             .or_else(|| b.get_config_value(&AmazonS3ConfigKey::Endpoint))
             .filter(|e| !e.is_empty());
         let tigris = endpoint.as_ref().is_some_and(|e| ["tigris", "storage.dev"].iter().any(|t| e.contains(t)));
-        let s3 = Arc::new(b.with_http_connector(CountingConnector::new(bucket, requests.clone())).build()?);
+        let s3 = Arc::new(b.with_http_connector(RequestConnector::new(bucket, requests.clone())).build()?);
         Ok(Self { store: s3.clone(), lister: Some((s3, tigris)), endpoint, requests })
     }
 }
@@ -322,7 +330,7 @@ impl Storage {
             let store = LocalFileSystem::new_with_prefix(&dir)?;
             return Self::new(Arc::new(store), base, true);
         }
-        let Backend { store, lister, endpoint, requests } = Backend::open(url, &base, &options)?;
+        let Backend { store, lister, endpoint, requests } = Backend::open(url, &base, &options, read.request_rate)?;
         let listable = !matches!(scheme, "http" | "https");
         let endpoint = endpoint.or_else(|| options.get("endpoint").cloned());
         let (store, cached) = with_cache(store, &base, endpoint.as_deref(), cache);
@@ -980,13 +988,14 @@ impl DeferredWriter {
     }
 }
 
-/// The reader's storage options.
+/// How the store is asked for things.
 struct ReadOptions {
     /// `None`: the store's faster check.
     freshness_check: Option<FreshnessCheck>,
     version_lookup: VersionLookup,
     /// Connections to open ahead of a cold load.
     warm_connections: usize,
+    request_rate: RequestRate,
 }
 
 impl ReadOptions {
@@ -1002,6 +1011,7 @@ impl ReadOptions {
             freshness_check: take_option(options, FRESHNESS_CHECK_OPTION)?,
             version_lookup: take_option(options, VERSION_LOOKUP_OPTION)?.unwrap_or(VersionLookup::List),
             warm_connections,
+            request_rate: take_option(options, REQUEST_RATE_OPTION)?.unwrap_or_default(),
         })
     }
 }
@@ -1152,6 +1162,8 @@ mod tests {
         let dir = dir.path().to_string_lossy().to_string();
         let cache = HashMap::from([(CACHE_OPTION.to_string(), "Disk".to_string()), (CACHE_DIR_OPTION.into(), dir)]);
         assert!(Storage::open(&Url::parse("memory://").unwrap(), cache).unwrap().cache.is_some());
+        let rate = HashMap::from([(REQUEST_RATE_OPTION.to_string(), "fast".to_string())]);
+        assert!(Storage::open(&Url::parse("memory://").unwrap(), rate).is_err());
         let cache = HashMap::from([(CACHE_OPTION.to_string(), "ssd".to_string())]);
         assert!(Storage::open(&Url::parse("memory://").unwrap(), cache).is_err());
     }

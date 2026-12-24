@@ -10,6 +10,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Added
 
+- Storage option `timelake_request_rate`: when the store throttles (429 or 503), all of the process's requests to it slow
+  down, and speed up again once it stops. `adaptive` by default; a number is a cap, `off` turns it off.
 - Storage option `timelake_metadata_cache_bytes` (default 256 MiB; `0` keeps nothing): one memory budget for manifest
   lists, manifests, last-value indexes, and Parquet footers, the least recently used dropped first. They were bounded by
   count, so their memory depended on the tables. A footer is kept once: queries kept it in two forms, one of them per

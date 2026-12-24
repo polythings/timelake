@@ -6,7 +6,7 @@ status: done
 updated: 2026-12-23
 versions: [0.5.0, 0.7.0, unreleased]
 related: [7, 21, 23]
-issues: [42, 71, 84, 85, 88]
+issues: [71, 84, 85, 88]
 ---
 
 # 22. Block cache
@@ -58,6 +58,11 @@ for a newer table version, which P6 addresses.
 - A footer is in that cache once: encoded, as a head carries it, until a scan needs it, and decoded from then on. All
   sessions share it; DataFusion's own cache of footers (one per session) isn't used for a lake's files. A scan holds the
   footers of its files while it runs, so it reads each at most once with any budget.
+- Request rate (`timelake_request_rate = adaptive | <requests a second> | off`): when the store answers 429 or 503, the
+  rate of all requests to it halves, then grows by 5% of the throttled rate a second, and the limit is lifted at twice
+  that rate. `object_store` retries each throttled request by itself, which leaves the rate of the others as it was. A
+  throttled answer to a request sent before the rate was last lowered doesn't lower it again. The limit sits where
+  `object_store` sends HTTP, so it covers listings, writes and retries.
 - Not covered: the WASM reader and the TypeScript client (the browser has its own HTTP cache).
 
 **Measure:** the S3 query-only runs and the 16-client test on the benchmark instance, and a new CLI process running
@@ -65,7 +70,6 @@ for a newer table version, which P6 addresses.
 
 ## Open questions and issues
 
-- [#42](https://github.com/polythings/timelake/issues/42) Storage: lower the request rate when S3 throttles
 - [#71](https://github.com/polythings/timelake/issues/71) Storage: hedge slow GETs
 - [#84](https://github.com/polythings/timelake/issues/84) Cache: on a cold miss, also fetch the series' neighbouring pages (read-ahead)
 - [#85](https://github.com/polythings/timelake/issues/85) Spike: keep cached data compressed (Parquet bytes, Arrow or Vortex)
@@ -78,3 +82,4 @@ for a newer table version, which P6 addresses.
 - 2026-10-19: moved from SPEC.md into its own spec.
 - 2026-10-19: was spec 19; specs regrouped one per feature, with milestones on the roadmap.
 - 2026-12-23: metadata caches bounded by bytes, one copy of each footer (#43).
+- 2026-12-23: request rate lowered when the store throttles (#42).

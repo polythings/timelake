@@ -282,7 +282,7 @@
     "versions": ["0.5.0", "0.7.0", "unreleased"],
     "summary": "A caching layer under every read: immutable objects (data files, manifests, index files) in 1 MiB blocks, in memory and optionally on local disk shared by processes, with a read's missing blocks fetched together in GETs of at most 1 MiB. Repeat queries on S3 run at local speed.",
     "related": [7, 21, 23],
-    "issues": [42, 71, 84, 85, 88],
+    "issues": [71, 84, 85, 88],
     "milestones": ["fast-first-queries"]
   },
   {

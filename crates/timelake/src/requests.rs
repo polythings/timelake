@@ -1,5 +1,5 @@
-//! Counting the requests an object store gets (spec 21). The count is taken where `object_store` sends HTTP requests,
-//! so it includes listings, retries, and each part of a multipart upload.
+//! Counting the requests an object store gets (spec 21), and limiting their rate (spec 22). Both happen where
+//! `object_store` sends HTTP requests, so they cover listings, retries, and each part of a multipart upload.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -10,6 +10,8 @@ use object_store::client::{
     HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse, HttpService, ReqwestConnector,
 };
 use serde::Serialize;
+
+use crate::rate_limit::{RateLimit, RequestRate};
 
 /// The requests a store was sent since it was opened, retries included. Stores without requests (local files,
 /// memory) stay at zero.
@@ -57,7 +59,7 @@ impl RequestStats {
 
 /// The counters behind [`RequestStats`], shared by a store's clients.
 #[derive(Debug, Default)]
-pub(crate) struct RequestCounters {
+struct RequestCounters {
     get: AtomicU64,
     head: AtomicU64,
     list: AtomicU64,
@@ -69,7 +71,7 @@ pub(crate) struct RequestCounters {
 }
 
 impl RequestCounters {
-    pub(crate) fn stats(&self) -> RequestStats {
+    fn stats(&self) -> RequestStats {
         let load = |n: &AtomicU64| n.load(Ordering::Relaxed);
         RequestStats {
             get: load(&self.get),
@@ -91,6 +93,23 @@ impl RequestCounters {
             RequestKind::Put => &self.put,
             RequestKind::Delete => &self.delete,
         }
+    }
+}
+
+/// What a store's HTTP clients share: the counts of their requests, and the limit on their rate.
+#[derive(Debug, Default)]
+pub(crate) struct Requests {
+    counters: RequestCounters,
+    limit: RateLimit,
+}
+
+impl Requests {
+    pub(crate) fn new(rate: RequestRate) -> Self {
+        Self { counters: RequestCounters::default(), limit: RateLimit::new(rate) }
+    }
+
+    pub(crate) fn stats(&self) -> RequestStats {
+        self.counters.stats()
     }
 }
 
@@ -121,39 +140,39 @@ impl RequestKind {
     }
 }
 
-/// Makes a store's HTTP clients count their requests.
+/// Makes a store's HTTP clients count their requests and keep to its rate.
 #[derive(Debug)]
-pub(crate) struct CountingConnector<C = ReqwestConnector> {
+pub(crate) struct RequestConnector<C = ReqwestConnector> {
     inner: C,
     /// The bucket or container (for HTTPS, the host): requests naming neither fetch credentials and aren't counted.
     bucket: String,
-    counters: Arc<RequestCounters>,
+    requests: Arc<Requests>,
 }
 
-impl CountingConnector {
-    pub(crate) fn new(bucket: &str, counters: Arc<RequestCounters>) -> Self {
-        Self { inner: ReqwestConnector::default(), bucket: bucket.to_string(), counters }
+impl RequestConnector {
+    pub(crate) fn new(bucket: &str, requests: Arc<Requests>) -> Self {
+        Self { inner: ReqwestConnector::default(), bucket: bucket.to_string(), requests }
     }
 }
 
-impl<C: HttpConnector> HttpConnector for CountingConnector<C> {
+impl<C: HttpConnector> HttpConnector for RequestConnector<C> {
     fn connect(&self, options: &ClientOptions) -> object_store::Result<HttpClient> {
-        Ok(HttpClient::new(Counting {
+        Ok(HttpClient::new(Counted {
             inner: self.inner.connect(options)?,
             bucket: self.bucket.clone(),
-            counters: self.counters.clone(),
+            requests: self.requests.clone(),
         }))
     }
 }
 
 #[derive(Debug)]
-struct Counting {
+struct Counted {
     inner: HttpClient,
     bucket: String,
-    counters: Arc<RequestCounters>,
+    requests: Arc<Requests>,
 }
 
-impl Counting {
+impl Counted {
     /// Whether `request` is for the bucket, named in the host or the path.
     fn counts(&self, request: &HttpRequest) -> bool {
         let uri = request.uri();
@@ -162,24 +181,27 @@ impl Counting {
 }
 
 #[async_trait]
-impl HttpService for Counting {
+impl HttpService for Counted {
     async fn call(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
         if !self.counts(&request) {
             return self.inner.execute(request).await;
         }
         let kind = RequestKind::of(&request);
+        let Requests { counters, limit } = self.requests.as_ref();
         let add = |counter: &AtomicU64, n: u64| counter.fetch_add(n, Ordering::Relaxed);
-        add(self.counters.of(kind), 1);
+        add(counters.of(kind), 1);
         if kind == RequestKind::Put {
-            add(&self.counters.bytes_written, request.body().content_length() as u64);
+            add(&counters.bytes_written, request.body().content_length() as u64);
         }
+        let sent = limit.acquire().await;
         let response = self.inner.execute(request).await?;
         if matches!(response.status().as_u16(), 429 | 503) {
-            add(&self.counters.throttled, 1);
+            add(&counters.throttled, 1);
+            limit.throttled(sent);
         }
         if kind == RequestKind::Get && response.status().is_success() {
             let length = response.headers().get("content-length").and_then(|v| v.to_str().ok()?.parse().ok());
-            add(&self.counters.bytes_read, length.unwrap_or(0));
+            add(&counters.bytes_read, length.unwrap_or(0));
         }
         Ok(response)
     }
@@ -254,8 +276,8 @@ pub(crate) mod tests {
             RequestKind::Delete => respond(200, "<DeleteResult></DeleteResult>"),
             _ => respond(200, ""),
         });
-        let counters = Arc::new(RequestCounters::default());
-        let connector = CountingConnector { inner: server.clone(), bucket: "bench".into(), counters: counters.clone() };
+        let requests = Arc::new(Requests::default());
+        let connector = RequestConnector { inner: server.clone(), bucket: "bench".into(), requests: requests.clone() };
         let s3 = AmazonS3Builder::new()
             .with_bucket_name("bench")
             .with_region("us-east-2")
@@ -272,8 +294,9 @@ pub(crate) mod tests {
         let _ = s3.delete(&path).await;
         let expected =
             RequestStats { get: 2, head: 1, list: 1, put: 1, delete: 1, throttled: 1, bytes_read: 5, bytes_written: 3 };
-        assert_eq!(counters.stats(), expected, "{:?}", server.seen.lock().unwrap());
+        assert_eq!(requests.stats(), expected, "{:?}", server.seen.lock().unwrap());
         assert_eq!(expected.total(), 6);
-        assert_eq!(counters.stats().since(&expected), RequestStats::default());
+        assert!(requests.limit.is_lowered(), "the throttled request lowers the rate");
+        assert_eq!(requests.stats().since(&expected), RequestStats::default());
     }
 }
