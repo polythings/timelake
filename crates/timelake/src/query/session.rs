@@ -14,6 +14,7 @@ use datafusion::sql::sqlparser::dialect::dialect_from_str;
 use super::CATALOG;
 use super::catalog::{INFORMATION_SCHEMA, LakeCatalog};
 use super::limits::{QueryLimits, SessionMemory, check_time_buckets, query_timeout, within};
+use super::map_entries::split_map_entries;
 use super::provider::{TimelakeProvider, keys_known};
 use super::query_stats::{PlanCounters, QueryResult, ScanStats, Shared};
 use super::rewrite::LatestRewrite;
@@ -463,7 +464,8 @@ impl datafusion::execution::context::QueryPlanner for Planner {
         let planner = DefaultPhysicalPlanner::with_extension_planners(vec![Arc::new(super::asof::AsofPlanner)]);
         let plan = async {
             check_time_buckets(logical_plan, session.config_options()).await?;
-            planner.create_physical_plan(logical_plan, session).await
+            let plan = split_map_entries(logical_plan)?;
+            planner.create_physical_plan(&plan, session).await
         };
         QueryLimits::of(session.config()).enforce(plan).await
     }
