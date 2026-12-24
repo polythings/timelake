@@ -403,8 +403,8 @@ async fn snapshots_expire_although_a_rollup_cannot_be_refreshed() {
     assert_eq!(lake.table("iot.r").await.unwrap().metadata().snapshots().count(), 1);
 }
 
-/// After a rename, queries stop, so a rollup can't be refreshed, but compaction goes on. It leaves
-/// the partition that stays past the retention for the rows the rollup lacks.
+/// A rollup can't be refreshed once a column it needs is gone, but compaction goes on, also after a
+/// rename. It leaves the partition that stays past the retention for the rows the rollup lacks.
 #[tokio::test(flavor = "multi_thread")]
 async fn compaction_after_a_rename_leaves_what_stays_for_a_rollup() {
     let (dir, lake) = temp_lake();
@@ -416,14 +416,17 @@ async fn compaction_after_a_rename_leaves_what_stays_for_a_rollup() {
                   SELECT device, time_bucket(INTERVAL '1 hour', time) AS bucket, max(value) FROM iot.r \
                   GROUP BY device, bucket WITH (refresh_interval = 'off')";
     rows(&Session::new(lake.clone()), create).await;
-    change_fields(&dir, &lake.table("iot.r").await.unwrap(), |f| f[1]["name"] = json!("dev"));
+    change_fields(&dir, &lake.table("iot.r").await.unwrap(), |f| {
+        f[1]["name"] = json!("dev");
+        f.truncate(3);
+    });
 
     let (lake, mut table) = reopened(&dir).await;
     let minutes_a_day = 24 * 60;
     let days = (chrono::Utc::now().timestamp_micros() - T0) / 60_000_000 / minutes_a_day;
     let today = i32::try_from(days * minutes_a_day).unwrap();
     for minute in [1, 2, 3, today, today + 1] {
-        let readings = readings(["time", "dev", "slot", "value"], minute);
+        let readings = readings(["time", "dev", "slot", "value"], minute).project(&[0, 1, 2]).unwrap();
         (table, _) = table.append(&[readings], no_maintenance()).await.unwrap();
     }
     let Err(Error::RollupNotRefreshed { report, .. }) = table.maintain(MaintainOptions::default()).await else {
