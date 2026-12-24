@@ -78,7 +78,8 @@ impl LakeTable {
     }
 
     /// What an append of `parts` that failed with `error` means. The engine doesn't say whether the
-    /// table was changed meanwhile, so this looks.
+    /// table was changed meanwhile, so this looks. The next append goes on from what it finds: from
+    /// a version far behind, it could end the same way.
     async fn judge(&self, error: timelake::Error, parts: &[Part]) -> AppendError {
         let known = self.lock().clone();
         let name = known.name();
@@ -139,8 +140,10 @@ impl Destination for LakeTable {
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;
+    use std::sync::Arc;
 
     use tempfile::TempDir;
+    use timelake::arrow::array::StringArray;
     use timelake::{Lake, TableOptions};
 
     use super::*;
@@ -170,5 +173,24 @@ mod tests {
             lake.create_table("iot.r", &schema, TableOptions::default()).await.unwrap();
             assert_eq!(judge().await, replaced);
         }
+    }
+
+    /// An append whose outcome isn't known is made again on top of what others have committed since.
+    #[tokio::test]
+    async fn the_next_append_goes_on_from_the_newest_version() {
+        let dir = TempDir::new().unwrap();
+        let lake = Lake::open(&dir.path().display().to_string(), HashMap::new()).unwrap();
+        let schema = timelake::parse_schema("device:string").unwrap();
+        let table = lake.create_table("iot.r", &schema, TableOptions::default()).await.unwrap();
+        let known = LakeTable::new(table.clone(), WhenReplaced::Stop);
+        let mut newest = table;
+        for device in ["a", "b"] {
+            let rows = RecordBatch::try_new(schema.clone(), vec![Arc::new(StringArray::from(vec![device]))]).unwrap();
+            newest = newest.append(&[rows], AppendOptions::default()).await.unwrap().0;
+        }
+        let parts = [Part { id: "one".into(), rows: vec![RecordBatch::new_empty(schema)] }];
+        let error = known.judge(timelake::Error::CommitUnknown("the connection broke".into()), &parts).await;
+        assert!(matches!(error, AppendError::Retry(timelake::Error::CommitUnknown(_))), "{error:?}");
+        assert_eq!(known.table().unwrap().version(), newest.version());
     }
 }
