@@ -58,10 +58,11 @@ one file.
   schema in between was removed. Iceberg's Java library uses that schema's id again, so the history looks complete. A
   file without field ids from in between is then matched by name.
 - **Sort order after a rename (unreleased, #291):** Timelake 0.7.0 and older sort by the names. After a swap, their files
-  are sorted by the wrong column and still name the table's sort order. So while a key column has a name it didn't always
-  have, or if the metadata no longer has every schema and can't tell, compaction reads each input whole and sorts it,
-  as for a file of another engine. A merge then holds up to 24 files in memory. After the two renames that aren't
-  detected, a file from in between counts as sorted.
+  are sorted by the wrong column and still name the table's sort order. So if a name of a key column, now or before, has
+  also been another column's, or if the metadata no longer has every schema and can't tell, compaction reads each input
+  whole and sorts it, as for a file of another engine. A merge then holds up to 24 files in memory. Queries do the same
+  ([spec 21](0021-reader.md)). A plain rename isn't such a case: 0.7.0 doesn't find the column then, and stops with an
+  error. After the two renames that aren't detected, a file from in between counts as sorted.
 
 ### Streaming compaction (decided 2026-10-17, built in the engine 2026-10-17)
 
