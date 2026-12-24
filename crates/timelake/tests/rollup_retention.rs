@@ -383,6 +383,72 @@ async fn what_an_earlier_release_dropped_is_found_in_the_files() {
     }
 }
 
+/// An earlier release dropped days, and the retention was made longer or removed since. A late reading of one device for
+/// one of these days changes no bucket, and queries don't count what the rollup still has of the other device: on the
+/// last of the days once a maintenance has recorded it, and on the others at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_late_reading_of_one_device_leaves_what_an_earlier_release_dropped() {
+    for (longer, recorded) in [(Some("3650d"), true), (Some("3650d"), false), (None, true), (None, false)] {
+        let dir = lake_with_rollups("day", &["1h", "1d"]).await;
+        let dir = dir.path();
+        append(dir, today() - 60 * DAY, 5 * 24 * 60, 1.0).await;
+        let t = append(dir, today() - 2 * DAY, 60, 2.0).await;
+        set_retention(&t, Some("57d")).await;
+        assert_eq!(maintain(dir).await.partitions_dropped, 3);
+        without_record(dir);
+        set_retention(&raw(dir).await, longer).await;
+        let case = format!("retention {longer:?}, recorded: {recorded}");
+        if recorded {
+            maintain(dir).await;
+            assert_eq!(raw(dir).await.contract().dropped_before, Some(today() - 57 * DAY), "{case}");
+        }
+        let before = stored(dir, "1h").await;
+        let day = today() - if recorded { 58 } else { 59 } * DAY;
+        let late = batch(day + 5 * HOUR, 1, MINUTE, 1, |_, _| 9.0);
+        raw(dir).await.append(&[late], no_maintenance()).await.unwrap();
+        check_answers(dir, &case).await;
+        assert_eq!(maintain(dir).await.rollup_rows_skipped, 2, "once for each rollup, {case}");
+        assert_eq!(raw(dir).await.contract().dropped_before, Some(today() - 57 * DAY), "{case}");
+        check_answers(dir, &case).await;
+        assert_eq!(stored(dir, "1h").await, before, "{case}");
+    }
+}
+
+/// The first drop of this release, of a partition older than those an earlier one dropped, doesn't hide these.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_first_drop_records_what_an_earlier_release_dropped_after_it() {
+    let dir = lake_with_rollups("day", &["1h"]).await;
+    let dir = dir.path();
+    append(dir, today() - 60 * DAY, 5 * 24 * 60, 1.0).await;
+    let t = append(dir, today() - 2 * DAY, 60, 2.0).await;
+    set_retention(&t, Some("57d")).await;
+    assert_eq!(maintain(dir).await.partitions_dropped, 3);
+    without_record(dir);
+    set_retention(&raw(dir).await, Some("90d")).await;
+    append(dir, today() - 100 * DAY, 60, 3.0).await;
+    assert_eq!(maintain(dir).await.partitions_dropped, 1);
+    assert_eq!(raw(dir).await.contract().dropped_before, Some(today() - 57 * DAY));
+    check_answers(dir, "a partition older than the retention").await;
+}
+
+/// Compaction leaves partitions past the retention as they are: they are about to be dropped.
+#[tokio::test(flavor = "multi_thread")]
+async fn compaction_leaves_partitions_past_the_retention() {
+    let dir = lake_with_rollups("day", &[]).await;
+    let dir = dir.path();
+    for age in [60, 60, 2, 2] {
+        append(dir, today() - age * DAY, 60, 1.0).await;
+    }
+    set_retention(&raw(dir).await, Some("30d")).await;
+    let compaction = || MaintainOptions { retention: false, expire: false, ..MaintainOptions::default() };
+    for (retention, rewritten) in [(Some("30d"), 2), (Some("30d"), 0), (Some("90d"), 2), (None, 0)] {
+        let t = set_retention(&raw(dir).await, retention).await;
+        let (_, report) = t.maintain(compaction()).await.unwrap();
+        timelake::flush().await;
+        assert_eq!((report.files_rewritten, report.more_to_compact), (rewritten, false), "{retention:?}: {report:?}");
+    }
+}
+
 /// Appends, late rows, backfills, retentions that come and go, and maintenance by processes with old versions, in any
 /// order.
 #[tokio::test(flavor = "multi_thread")]

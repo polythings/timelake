@@ -434,6 +434,31 @@ async fn shared_maintenance_compacts_and_expires() {
     assert_eq!(scalar_i64(&Session::new(reopen(&dir)), "SELECT count(*) FROM iot.r").await, 185);
 }
 
+/// The shared writer's compaction leaves partitions past the retention as they are, until a longer one is set.
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_compaction_leaves_partitions_past_the_retention() {
+    use timelake_format::maintain::{MaintainOptions as SharedMaintain, maintain};
+
+    let (dir, lake) = temp_lake();
+    let t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+    let today = chrono::Utc::now().timestamp_micros().div_euclid(DAY) * DAY;
+    let host = EngineHost::new(&lake);
+    let mut state = TableState::load(&&host, t.location()).await.unwrap();
+    for (i, age) in [60, 60, 2, 2].into_iter().enumerate() {
+        let rows = batch(today - age * DAY + i as i64, 1, 1, 2, |_, _| 1.0);
+        state = append(&&host, state, &[rows], &shared_no_maintenance()).await.unwrap().0;
+    }
+    for (retention, rewritten) in [("30d", 2), ("30d", 0), ("90d", 2)] {
+        let t = reopen(&dir).table("iot.r").await.unwrap();
+        t.set_properties(&[("retention", Some(retention))]).await.unwrap();
+        timelake::flush().await;
+        let state = TableState::load(&&host, t.location()).await.unwrap();
+        let options = SharedMaintain { retention: false, expire: false, ..SharedMaintain::default() };
+        let (_, report) = maintain(&&host, state, &options).await.unwrap();
+        assert_eq!((report.files_rewritten, report.more_to_compact), (rewritten, false), "{retention}: {report:?}");
+    }
+}
+
 /// Compaction reads its inputs a window of pages at a time: on a table without dedup (where a row
 /// read twice would show), files large enough for many windows merge to exactly their rows.
 #[tokio::test(flavor = "multi_thread")]
