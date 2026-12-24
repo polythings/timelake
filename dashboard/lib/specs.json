@@ -22,7 +22,7 @@
     "versions": ["0.1.0", "0.2.0", "unreleased"],
     "summary": "Every append, compaction and upgrade is one atomic Iceberg commit, made by Timelake's own commit layer on iceberg-rust's public types. Concurrent writers are safe without a catalog service: a conflicting commit is rebased and retried. Commits take three steps: everything uploaded in parallel, one conditional write, and a listing that confirms it.",
     "related": [1, 3, 11],
-    "issues": [26, 39, 47, 48, 51, 274, 312],
+    "issues": [26, 39, 47, 48, 312],
     "milestones": ["v0", "fast-first-queries", "real-data", "technical-preview"]
   },
   {
@@ -31,7 +31,7 @@
     "title": "Object-store catalog",
     "area": "Tables and storage",
     "status": "done",
-    "updated": "2026-12-23",
+    "updated": "2026-12-24",
     "versions": ["0.1.0", "unreleased"],
     "summary": "Tables are committed through the object store alone: `vN.metadata.json` written with put-if-absent, plus a version hint, in the layout of Iceberg's Hadoop catalog. Plain DuckDB and Spark read the tables with no catalog service, and concurrent writers need nothing but the bucket.",
     "related": [2, 7, 32],
@@ -74,7 +74,7 @@
     "versions": ["0.1.0", "0.5.0", "unreleased"],
     "summary": "The latest row of every series, kept in a small Parquet file per snapshot, so \"the current state of every device\" is answered in a few requests instead of a scan. Latest-row queries are rewritten onto it automatically. It works at hundreds of thousands of series; making its cost per commit independent of the series count is open.",
     "related": [4, 7, 12, 19, 21],
-    "issues": [19, 57, 119, 120, 288, 290],
+    "issues": [19, 57, 119, 120, 288, 290, 361, 366],
     "milestones": ["v0", "millions-of-series"]
   },
   {
@@ -269,7 +269,7 @@
     "versions": ["0.1.0", "unreleased"],
     "summary": "The Timelake reader (CLI, Rust, Python, and a WebAssembly reader for JavaScript) runs SQL on DataFusion over Timelake tables, and uses what a generic engine doesn't know: dedup on read, the last-value index, rollup routing, series-aware scans, time-series functions, and I/O tuned for object storage. Plain DuckDB still reads the same tables ([spec 1](0001-iceberg-tables.md)).",
     "related": [1, 6, 12, 22, 27, 33],
-    "issues": [17, 32, 36, 56, 62, 285, 286, 287, 291],
+    "issues": [17, 32, 36, 56, 62, 285, 286, 291],
     "milestones": ["v0"]
   },
   {
@@ -343,7 +343,7 @@
     "title": "Materialized rollups",
     "area": "Reading",
     "status": "done",
-    "updated": "2026-12-23",
+    "updated": "2026-12-24",
     "versions": ["0.5.0", "0.7.0", "unreleased"],
     "summary": "A rollup is a Timelake table of aggregates per time bucket, defined in SQL, refreshed incrementally from the raw table's changed buckets, and used automatically by the reader with exact answers. Coarser queries and fewer keys are answered by re-aggregating a rollup, and wider rollups are computed from narrower ones.",
     "related": [12, 28, 30, 31],
@@ -460,11 +460,11 @@
     "title": "Ingestion and rules",
     "area": "Services",
     "status": "in-progress",
-    "updated": "2026-12-23",
+    "updated": "2026-12-24",
     "versions": ["unreleased"],
     "summary": "A library-first pipeline for ingestion with in-stream rules (thresholds, flatlines, heartbeats, anomalies), deployable embedded, on Lambda, as a container or at the edge, writing alarms to an events table and real-time sinks.",
     "related": [2, 11, 14, 37, 42],
-    "issues": [48, 54, 109, 110, 256, 270],
+    "issues": [48, 54, 109, 110, 270],
     "milestones": ["fresh-data", "technical-preview"]
   },
   {

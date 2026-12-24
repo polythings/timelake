@@ -1,6 +1,6 @@
 use std::fmt;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use arrow::array::{RecordBatch, StringArray, UInt64Array};
 use arrow::datatypes::{DataType, Field, Schema};
@@ -13,6 +13,7 @@ use datafusion::sql::sqlparser::dialect::dialect_from_str;
 
 use super::CATALOG;
 use super::catalog::{INFORMATION_SCHEMA, LakeCatalog};
+use super::limits::{QueryLimits, SessionMemory, check_time_buckets, query_timeout, within};
 use super::provider::{TimelakeProvider, keys_known};
 use super::query_stats::{PlanCounters, QueryResult, ScanStats, Shared};
 use super::rewrite::LatestRewrite;
@@ -24,7 +25,7 @@ use crate::error::{Error, Result};
 use crate::lake::Lake;
 use crate::rollup::{Definition, Refresh, RollupRefresh};
 use crate::{Chunk, TableOptions, parse_duration, property};
-use crate::{DEFAULT_NAMESPACE, TableName};
+use crate::{DEFAULT_NAMESPACE, Table, TableName};
 use timelake_format::rollup::FunctionFamily;
 
 /// Name of the helper column of [`Session::latest`]'s fallback query.
@@ -49,6 +50,7 @@ pub struct Session {
     catalog: Arc<LakeCatalog>,
     /// What rollup routing may use, worked out before each query is planned.
     pub(super) routes: RouteMap,
+    memory: SessionMemory,
 }
 
 impl Session {
@@ -85,7 +87,7 @@ impl Session {
         let catalog = Arc::new(LakeCatalog::new(lake.clone()));
         ctx.register_catalog(CATALOG, catalog.clone());
         register_functions(&ctx);
-        Self { lake, ctx, catalog, routes }
+        Self { lake, ctx, catalog, routes, memory: SessionMemory::default() }
     }
 
     /// The lake this session reads.
@@ -123,7 +125,7 @@ impl Session {
     /// Plans one parsed statement. Statements about rollups run here and return a summary.
     pub async fn execute(&self, statement: Statement) -> Result<DataFrame> {
         match statement {
-            Statement::Sql(s) => self.execute_sql(*s).await,
+            Statement::Sql(s) => self.limited(self.plan_sql(*s)).await,
             Statement::Rollup(r) => self.execute_rollup(r).await,
         }
     }
@@ -151,7 +153,7 @@ impl Session {
         Ok(QueryResult { schema, batches, stats })
     }
 
-    async fn execute_sql(&self, statement: datafusion::sql::parser::Statement) -> Result<DataFrame> {
+    async fn plan_sql(&self, statement: datafusion::sql::parser::Statement) -> Result<DataFrame> {
         let state = self.ctx.state();
         // DataFusion resolves tables one after another; on object storage each costs several
         // round trips (version hint, metadata, manifest list, manifests). Load every table the
@@ -238,7 +240,7 @@ impl Session {
         let Some(Statement::Sql(select)) = only(planner.parse(query)?) else {
             return Err(Error::invalid(format!("rollup {name}: AS must be followed by one SELECT")));
         };
-        let plan = planner.execute_sql(*select).await?.into_optimized_plan()?;
+        let plan = planner.plan_sql(*select).await?.into_optimized_plan()?;
         let (raw, def, order) = definition_of(&plan, name)?;
         let ctx = refresh_session(&self.lake, raw.name(), name).await?;
         let order: Vec<&str> = order.iter().map(String::as_str).collect();
@@ -282,9 +284,24 @@ impl Session {
         N: TryInto<TableName>,
         Error: From<N::Error>,
     {
+        self.limited(self.plan_latest(table.try_into()?)).await
+    }
+
+    /// The query `plan` makes, to run within the session's limits.
+    fn limited(&self, plan: impl Future<Output = Result<DataFrame>>) -> impl Future<Output = Result<DataFrame>> {
+        // On the heap: planning's future is large, and would be part of every caller's.
+        let plan = Box::pin(plan);
+        async move {
+            let started = Instant::now();
+            let timeout = query_timeout(self.ctx.state().config().options());
+            self.memory.limited(within(timeout, plan).await?, started.elapsed())
+        }
+    }
+
+    async fn plan_latest(&self, table: TableName) -> Result<DataFrame> {
         let interval = self.version_check_interval();
         self.catalog.set_interval(interval);
-        let table = self.lake.table_recent(&table.try_into()?, interval, Duration::ZERO).await?;
+        let table = self.lake.table_recent(&table, interval, Duration::ZERO).await?;
         keys_known(&table)?;
         let Some(time_column) = table.contract().time_column.clone() else {
             return Err(Error::invalid(format!("{} has no time column", table.name())));
@@ -292,14 +309,16 @@ impl Session {
         if table.index_by_series().is_some() {
             return Ok(self.ctx.read_table(Arc::new(TimelakeProvider::latest(table)))?);
         }
-        // Fallback for tables without an index: the newest row per series with a window function.
+        self.newest_rows(table, &time_column)
+    }
+
+    /// The newest row of every series among the files of `table`, which are all read.
+    pub(crate) fn newest_rows(&self, table: Table, time_column: &str) -> Result<DataFrame> {
         let keys = table.contract().series_key.iter().map(ident).collect();
         let rn = row_number().partition_by(keys).order_by(vec![ident(time_column).sort(false, true)]).build()?;
-        let name = table.name();
         let df = self
             .ctx
-            .table(TableReference::full(CATALOG, name.namespace(), name.name()))
-            .await?
+            .read_table(Arc::new(TimelakeProvider::data(table)))?
             .window(vec![rn.alias(ROW_NUMBER)])?
             .filter(ident(ROW_NUMBER).eq(lit(1u64)))?
             .drop_columns(&[ROW_NUMBER])?;
@@ -427,9 +446,12 @@ impl datafusion::execution::context::QueryPlanner for Planner {
         session: &dyn datafusion::catalog::Session,
     ) -> datafusion::error::Result<Arc<dyn datafusion::physical_plan::ExecutionPlan>> {
         use datafusion::physical_planner::{DefaultPhysicalPlanner, PhysicalPlanner};
-        DefaultPhysicalPlanner::with_extension_planners(vec![Arc::new(super::asof::AsofPlanner)])
-            .create_physical_plan(logical_plan, session)
-            .await
+        let planner = DefaultPhysicalPlanner::with_extension_planners(vec![Arc::new(super::asof::AsofPlanner)]);
+        let plan = async {
+            check_time_buckets(logical_plan, session.config_options()).await?;
+            planner.create_physical_plan(logical_plan, session).await
+        };
+        QueryLimits::of(session.config()).enforce(plan).await
     }
 }
 

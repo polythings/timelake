@@ -20,10 +20,9 @@ use timelake_format::commit::MAX_ATTEMPTS;
 use timelake_format::error::WriteResult;
 use timelake_format::layout::{expired_files_prefix, metadata_uri};
 use timelake_format::maintain::{
-    CompactionPlan, ExpiredFiles, FirstError, InUse, MAX_FAILED_LISTS, MAX_FOREIGN_VERSIONS, MAX_MERGE_INPUTS,
-    METADATA_READS, Missing, PRUNED_AT_ONCE, PlanFile, RetentionPlan, RunLists, SnapshotTime, Unplanned,
-    compaction_plan as plan, due_lists, expired_snapshots, max_to_sort, pruned_metadata, replaced_at, retention_plan,
-    split_expired,
+    CompactionPlan, ExpiredFiles, FirstError, InUse, MAX_FAILED_LISTS, MAX_MERGE_INPUTS, MAX_PLANS, METADATA_READS,
+    Missing, PRUNED_AT_ONCE, PlanFile, Pruning, RetentionPlan, RunLists, SnapshotTime, Unplanned,
+    compaction_plan as plan, due_lists, expired_snapshots, max_to_sort, replaced_at, retention_plan, split_expired,
 };
 pub use timelake_format::maintain::{MaintainOptions, MaintainReport, MaintainSteps};
 use timelake_format::merge::{Merge, MergeOptions, Step};
@@ -32,9 +31,9 @@ use timelake_format::sort::{OrderCheck, RunSorter, key_columns};
 use tokio::sync::{Semaphore, SemaphorePermit, mpsc};
 
 use crate::TableName;
-use crate::commit::{BaseFile, Change, Found, Next, commit, find, look, publish_retrying, rows_writable, unless_gone};
+use crate::commit::{BaseFile, Change, Next, commit, find, look, publish_retrying, rebase, rows_writable};
 use crate::error::{Error, Result};
-use crate::rollup::{RollupRefresh, begin_record, lacking, refresh_all, rows_rollups_lack};
+use crate::rollup::{RollupRefresh, begin_record, lacking, refresh_all, rolled_back, rows_rollups_lack};
 use crate::storage::{ParquetFile, Uploads};
 use crate::summary;
 use crate::table::{LiveEntry, Table};
@@ -59,14 +58,15 @@ const CONCURRENT_REWRITES: usize = 4;
 const CONCURRENT_METADATA_READS: usize = 16;
 
 impl Table {
-    /// Runs maintenance: refreshing rollups, then retention, then compaction, then snapshot expiry
-    /// and file cleanup. Returns the new table version. A version so old that its metadata file is
-    /// gone gives way to the newest one first: files it uses may be gone too.
+    /// Runs maintenance on the table's newest version, whichever this one is: refreshing rollups, then
+    /// retention, then compaction, then snapshot expiry and file cleanup. Returns the new table
+    /// version. If another process replaces files that a step works on, the step starts again with
+    /// what is left, and fails after [`MAX_PLANS`] times ([`Error::Conflict`]).
     ///
     /// If a rollup can't be refreshed, the rest is done, and the error is [`Error::RollupNotRefreshed`]
     /// with the report. Retention then keeps the partitions with rows that the rollup lacks.
     pub async fn maintain(&self, opts: MaintainOptions) -> Result<(Table, MaintainReport)> {
-        unless_gone(self).await?.maintain_this(opts).await
+        rebase(self, None).await?.maintain_this(opts).await
     }
 
     /// Like [`Table::maintain`], on this version: for one that was just committed.
@@ -130,9 +130,10 @@ async fn maintain_rows(
 /// What the retention of `table` drops now, up to `keep_from`, and those files.
 async fn past_retention(table: &Table, keep_from: Option<i64>) -> Result<(RetentionPlan, Vec<LiveEntry>)> {
     let files = table.files().await?;
-    let partitions = files.iter().map(|e| file_partition(&e.data_file));
+    let time_id = table.time_field_id();
+    let planned: Vec<_> = files.iter().map(|e| plan_file(e, time_id)).collect();
     let now = chrono::Utc::now().timestamp_micros();
-    let plan = retention_plan(table.contract(), now, keep_from, partitions).unwrap_or_default();
+    let plan = retention_plan(table.contract(), now, keep_from, &planned).unwrap_or_default();
     let expired = plan.files.iter().map(|&i| files[i].clone()).collect();
     Ok((plan, expired))
 }
@@ -157,21 +158,44 @@ async fn retention(
     report: &mut MaintainReport,
 ) -> Result<(Table, Option<HeldBack>)> {
     // The refresh can have taken a while: the retention can have changed, and rows can have arrived.
-    let newest = table.refresh().await?;
-    let (_, expired) = past_retention(&newest, None).await?;
-    let lacking = if expired.is_empty() { None } else { lacking(&newest, mode, &expired).await };
-    let (plan, removed) = past_retention(&newest, lacking.as_ref().map(|l| l.from)).await?;
-    let held = lacking.map(|l| HeldBack { rollup: l.rollup, partitions: labels(&newest, &expired, &removed) });
-    let RetentionPlan { kept_from, dropped_before, partitions, .. } = plan;
-    if removed.is_empty() {
-        return Ok((table.clone(), held));
+    let (mut newest, mut plans) = (table.refresh().await?, 1);
+    loop {
+        let (_, expired) = past_retention(&newest, None).await?;
+        let lacking = if expired.is_empty() { None } else { lacking(&newest, mode, &expired).await };
+        let (plan, removed) = past_retention(&newest, lacking.as_ref().map(|l| l.from)).await?;
+        let held = lacking.map(|l| HeldBack { rollup: l.rollup, partitions: labels(&newest, &expired, &removed) });
+        let RetentionPlan { kept_from, dropped_before, partitions, .. } = plan;
+        if removed.is_empty() {
+            return Ok((table.clone(), held));
+        }
+        let change = Change::Delete { removed: removed.clone(), lvi_cutoff: Some(kept_from), dropped_before };
+        match commit(&newest, change, HashMap::new(), Uploads::default()).await {
+            Ok((table, _)) => {
+                report.partitions_dropped += partitions;
+                report.files_dropped += removed.len();
+                report.rollup_rows_skipped += rows_rollups_lack(&table, &removed).await;
+                return Ok((table, held));
+            }
+            Err(e) => newest = after_lost_race(&newest, Some(&removed), plans, e).await?,
+        }
+        plans += 1;
     }
-    report.partitions_dropped += partitions;
-    report.files_dropped += removed.len();
-    let change = Change::Delete { removed: removed.clone(), lvi_cutoff: Some(kept_from), dropped_before };
-    let (table, _) = commit(&newest, change, HashMap::new(), Uploads::default()).await?;
-    report.rollup_rows_skipped += rows_rollups_lack(&table, &removed).await;
-    Ok((table, held))
+}
+
+/// The newest version of `table`, to plan a step again that failed with `error`, because another process has removed
+/// some of its `files` from the table since. The error itself if that isn't why, or if it was plan [`MAX_PLANS`].
+/// `files` is `None` if the list of them can't be read any more: then there has to be a newer version.
+async fn after_lost_race(table: &Table, files: Option<&[LiveEntry]>, plan: usize, error: Error) -> Result<Table> {
+    if plan >= MAX_PLANS || matches!(error, Error::CommitUnknown(_)) {
+        return Err(error);
+    }
+    let Ok(newest) = rebase(table, None).await else { return Err(error) };
+    let Ok(live) = newest.files().await else { return Err(error) };
+    let live: HashSet<&str> = live.iter().map(|f| f.data_file.file_path()).collect();
+    let lost = files.map_or(newest.version() > table.version(), |files| {
+        files.iter().any(|f| !live.contains(f.data_file.file_path()))
+    });
+    if lost { Ok(newest) } else { Err(error) }
 }
 
 /// The names of the partitions that `expired` files are in and `removed` ones aren't, oldest first.
@@ -234,22 +258,39 @@ impl Behind {
 }
 
 /// Rewrites partitions with many small (or unsorted) files into sorted files of the target size,
-/// removing duplicate `(series_key, time)` rows (latest write wins) when dedup is on.
+/// removing duplicate `(series_key, time)` rows (latest write wins) when dedup is on. Returns the new
+/// version, or `table` if there was nothing to rewrite, or nothing any more.
 async fn compact(table: &Table, opts: &MaintainOptions, report: &mut MaintainReport) -> Result<Table> {
-    rows_writable(table)?;
-    let (mut table, mut partitions) = (table.clone(), HashSet::new());
-    // Also in a table whose columns never changed, another writer may have left a file that doesn't
-    // match. The merge finds it, and the group stays; the rest of it is planned with the footers.
-    let mut read_footers = needs_footers(&table, opts);
+    // `table` is the version to go on with: the one given, or the one this run commits. `base` may be a newer one of
+    // others.
+    let (mut table, mut base, mut plans) = (table.clone(), table.clone(), 1);
+    let mut partitions = HashSet::new();
+    let mut read_footers = false;
     loop {
-        let plan = compaction_plan(&table, opts, read_footers).await?;
-        (report.more_to_compact, report.files_unmatched) = (plan.more_to_compact, plan.files_unmatched);
-        let (merged, unplanned) = merge_groups(&table, plan.groups, &mut partitions, report).await?;
-        table = merged;
-        report.partitions_compacted = partitions.len();
-        let as_planned = unplanned == Unplanned::default();
-        report.files_unmatched.extend(unplanned.unmatched);
-        report.more_to_compact |= unplanned.too_much_to_sort;
+        rows_writable(&base)?;
+        // Also in a table whose columns never changed, another writer may have left a file that doesn't
+        // match. The merge finds it, and the group stays; the rest of it is planned with the footers.
+        read_footers |= needs_footers(&base, opts);
+        let mut attempt = Attempt { files: None, partitions: partitions.clone(), report: report.clone() };
+        let (merged, as_planned) = match attempt.run(&base, opts, read_footers).await {
+            Ok(result) => result,
+            Err(e) => {
+                let files = match attempt.files {
+                    Some(files) => Some(files.into()),
+                    // Planning failed: perhaps on a footer, of any live file, or on the list of them.
+                    None => base.files().await.ok(),
+                };
+                base = after_lost_race(&base, files.as_ref().map(|files| files.as_slice()), plans, e).await?;
+                // The limit is for all plans together.
+                report.bytes_rewritten = attempt.report.bytes_rewritten;
+                plans += 1;
+                continue;
+            }
+        };
+        (*report, partitions) = (attempt.report, attempt.partitions);
+        if let Some(merged) = merged {
+            (table, base) = (merged.clone(), merged);
+        }
         if as_planned || read_footers {
             return Ok(table);
         }
@@ -262,18 +303,54 @@ async fn compact(table: &Table, opts: &MaintainOptions, report: &mut MaintainRep
     }
 }
 
-/// Merges the files of each group and commits the result. Also returns why some groups stay as they are.
+/// One plan of [`compact`] and what came of it, which counts once it is committed.
+struct Attempt {
+    /// The files to merge, once they are planned.
+    files: Option<Vec<LiveEntry>>,
+    partitions: HashSet<Option<i32>>,
+    report: MaintainReport,
+}
+
+impl Attempt {
+    /// Plans and merges. Returns the version it committed, if any, and whether all groups
+    /// were merged: some stay if the plan was made without the footers.
+    async fn run(&mut self, base: &Table, opts: &MaintainOptions, read_footers: bool) -> Result<(Option<Table>, bool)> {
+        let lost = self.report.bytes_rewritten;
+        let left = opts.max_bytes.map(|max| max.saturating_sub(lost));
+        let opts = MaintainOptions { max_bytes: left, ..opts.clone() };
+        let plan = compaction_plan(base, &opts, read_footers).await?;
+        let files: Vec<_> = plan.groups.iter().flat_map(|(_, files)| files.clone()).collect();
+        let bytes: u64 = files.iter().map(|f| f.data_file.file_size_in_bytes()).sum();
+        self.files = Some(files);
+        (self.report.more_to_compact, self.report.files_unmatched) = (plan.more_to_compact, plan.files_unmatched);
+        if lost > 0 && left.is_some_and(|left| bytes > left) {
+            // A plan always has one group, which can be larger than what the lost ones left of the limit.
+            self.report.more_to_compact = true;
+            return Ok((None, true));
+        }
+        let (merged, unplanned) = merge_groups(base, plan.groups, &mut self.partitions, &mut self.report).await?;
+        self.report.partitions_compacted = self.partitions.len();
+        let as_planned = unplanned == Unplanned::default();
+        self.report.files_unmatched.extend(unplanned.unmatched);
+        self.report.more_to_compact |= unplanned.too_much_to_sort;
+        Ok((merged, as_planned))
+    }
+}
+
+/// Merges the files of each group and commits the result, if there is any. Also returns why some
+/// groups stay as they are.
 async fn merge_groups(
     table: &Table,
     groups: Vec<(Option<i32>, Vec<LiveEntry>)>,
     partitions: &mut HashSet<Option<i32>>,
     report: &mut MaintainReport,
-) -> Result<(Table, Unplanned)> {
+) -> Result<(Option<Table>, Unplanned)> {
     let uploads = Uploads::default();
     let results = rewrite_groups(table, &groups, &uploads).await?;
     let (mut removed, mut added, mut sequence_numbers) = (vec![], vec![], vec![]);
     let (mut outcome, mut unplanned) = (Ok(()), Unplanned::default());
     for ((partition, files), result) in groups.into_iter().zip(results) {
+        let bytes = files.iter().map(|e| e.data_file.file_size_in_bytes()).sum();
         let rewritten = match result {
             Ok(Rewrite::Done(rewritten)) => rewritten,
             Ok(Rewrite::Unmatched(paths)) => {
@@ -285,12 +362,13 @@ async fn merge_groups(
                 continue;
             }
             Err(e) => {
+                // At most, but the limit of a run may count too much, not too little.
+                report.bytes_rewritten = report.bytes_rewritten.saturating_add(bytes);
                 outcome = outcome.and(Err(e));
                 continue;
             }
         };
         partitions.insert(partition);
-        let bytes = files.iter().map(|e| e.data_file.file_size_in_bytes()).sum();
         report.merged(files.len(), bytes, rewritten.rows_in, rewritten.rows_out);
         // The files are a run in commit order (older first, so "later row wins" means "latest write
         // wins"); the new files take the run's place in that order.
@@ -300,7 +378,7 @@ async fn merge_groups(
         removed.extend(files);
     }
     if outcome.is_ok() && removed.is_empty() {
-        return Ok((table.clone(), unplanned));
+        return Ok((None, unplanned));
     }
     report.files_written += added.len();
     let paths: Vec<String> = added.iter().map(|f| f.file_path().to_string()).collect();
@@ -315,7 +393,7 @@ async fn merge_groups(
         // Unreferenced: a failed cleanup only wastes space, and the original error matters more.
         let _ = table.lake().storage().delete_many(paths).await;
     }
-    Ok((committed?.0, unplanned))
+    Ok((Some(committed?.0), unplanned))
 }
 
 /// What the merges that run at the same time may hold in memory together.
@@ -477,7 +555,14 @@ pub(crate) fn needs_footers(table: &Table, opts: &MaintainOptions) -> bool {
 pub(crate) async fn compaction_plan(table: &Table, opts: &MaintainOptions, read_footers: bool) -> Result<Compaction> {
     let files = table.files().await?;
     let (time_id, columns) = (table.time_field_id(), table.columns());
-    let mut planned: Vec<PlanFile<'_>> = files.iter().map(|e| plan_file(e, table.contract(), opts, time_id)).collect();
+    let mut planned: Vec<PlanFile<'_>> = files
+        .iter()
+        .map(|e| PlanFile {
+            sorted: opts.takes_for_sorted(table.contract(), e.data_file.sort_order_id()),
+            to_sort: table.contract().may_need_sort(e.data_file.sort_order_id()),
+            ..plan_file(e, time_id)
+        })
+        .collect();
     let now = chrono::Utc::now().timestamp_micros();
     let mut checked = HashSet::new();
     let CompactionPlan { groups, more_to_compact } = loop {
@@ -551,17 +636,19 @@ struct Sort {
     runs: Arc<Semaphore>,
 }
 
-/// A live file as compaction planning sees it; `time_id` is the time column's field id.
-fn plan_file<'a>(e: &'a LiveEntry, contract: &Contract, opts: &MaintainOptions, time_id: Option<i32>) -> PlanFile<'a> {
+/// A live file as planning sees it, before anything looked at its columns and its order; `time_id` is the time column's
+/// field id.
+fn plan_file(e: &LiveEntry, time_id: Option<i32>) -> PlanFile<'_> {
     let f = &e.data_file;
-    let newest_time = time_id.and_then(|id| e.time_bounds(id).1);
+    let (oldest_time, newest_time) = time_id.map_or((None, None), |id| e.time_bounds(id));
     PlanFile {
         path: f.file_path(),
         partition: file_partition(f),
         size: f.file_size_in_bytes(),
         sequence_number: e.sequence_number,
-        sorted: opts.takes_for_sorted(contract, f.sort_order_id()),
-        to_sort: contract.may_need_sort(f.sort_order_id()),
+        sorted: true,
+        to_sort: false,
+        oldest_time,
         newest_time,
         matches: true,
     }
@@ -697,7 +784,10 @@ async fn without_expired(base: &Table, lists: &Mutex<RunLists>) -> Result<Option
     for (uri, bytes) in new {
         storage.write(&uri, bytes.into()).await?;
     }
-    let metadata = base.next_metadata().remove_snapshots(&ids).build()?.metadata;
+    // The snapshots to expire may be all that shows a rollback.
+    let rolled_back = rolled_back(base, base.metadata().current_snapshot_id());
+    let next = base.next_metadata().remove_snapshots(&ids).set_properties(rolled_back)?;
+    let metadata = next.build()?.metadata;
     // Expiry keeps the current snapshot, so its files stay the same.
     Ok(Some((metadata, base.known_files().cloned(), Expired { snapshots: ids.len(), outside, kept })))
 }
@@ -762,34 +852,30 @@ async fn delete_listed(
     Ok(())
 }
 
-/// Deletes the metadata files that [`pruned_metadata`] says, of the versions `listed`, from `table`,
-/// which this run committed. Each was read, and is the table's, and each request goes out right after
-/// a look at the version committed. A drop deletes that too, and only then can a new table take the
-/// names. What stays leads up to the newest version: one that can't be read or deleted keeps those
-/// above it. The error is noted in `failed`. Returns how many were deleted.
+/// Deletes the metadata files that [`Pruning`] says, of the versions `listed`, from `table`, which this run
+/// committed. Each request goes out right after a look at the version committed: a drop deletes that too,
+/// and one by Timelake 0.7.0 leaves the names to the next table. What stays leads up to the newest version: a
+/// file that can't be read or deleted keeps those above it. The error is noted in `failed`. Returns how many were
+/// deleted.
 async fn prune_metadata_files(table: &Table, listed: &BTreeSet<u64>, failed: &mut FirstError<Error>) -> usize {
     let storage = table.lake().storage();
-    let versions = pruned_metadata(listed, table.version(), table.metadata().metadata_log().len());
-    let own = async |version| {
-        let uri = metadata_uri(table.location(), version);
-        table.owns_file(&uri).await.map(|own| own.then_some(uri))
-    };
-    let (mut pruned, mut others) = (vec![], 0);
-    let mut read = stream::iter(versions.into_iter().rev().map(own)).buffered(METADATA_READS);
-    while others < MAX_FOREIGN_VERSIONS
-        && let Some(own) = read.next().await
-    {
-        match own {
-            Ok(Some(file)) => pruned.push(file),
-            Ok(None) => others += 1,
+    let uri = |version| metadata_uri(table.location(), version);
+    let mut pruning = Pruning::new(listed, table.version(), table.metadata().metadata_log().len());
+    let owner = async |version| table.owner_of(&uri(version)).await;
+    let mut owners = stream::iter(pruning.to_read().map(owner)).buffered(METADATA_READS);
+    while let Some(owner) = owners.next().await {
+        let more = match owner {
+            Ok(owner) => pruning.read(owner),
             Err(e) => {
                 failed.note::<()>(Err(e));
-                pruned.clear();
-                others += 1;
+                pruning.failed()
             }
+        };
+        if !more {
+            break;
         }
     }
-    pruned.reverse();
+    let pruned: Vec<String> = pruning.finish().into_iter().map(uri).collect();
     let mut deleted = 0;
     for files in pruned.chunks(PRUNED_AT_ONCE.min(storage.deletes_at_once())) {
         let done = match look(table).await {
@@ -809,10 +895,7 @@ async fn prune_metadata_files(table: &Table, listed: &BTreeSet<u64>, failed: &mu
 /// The newest version of the table `table` is a version of, and every version listed. An error if
 /// the table was dropped or replaced, or if it can't be told.
 async fn newest(table: &Table) -> Result<(Table, BTreeSet<u64>)> {
-    let (newest, listed) = match find(table).await? {
-        Found::There { newest, listed, .. } => (newest, listed),
-        Found::Gone(e) => return Err(e),
-    };
+    let (newest, listed) = find(table).await?;
     if newest == table.id() {
         return Ok((table.clone(), listed));
     }
@@ -951,9 +1034,11 @@ mod tests {
 
     use super::*;
     use crate::append::AppendOptions;
+    use timelake_format::maintain::MAX_FOREIGN_VERSIONS;
     use timelake_format::rows::sort_and_split;
 
-    use crate::testing::{Cut, Op, T0, batch, faulty_lake, no_maintenance, opts, reopen, schema};
+    use crate::testing::commits::drop_without_a_marker;
+    use crate::testing::{Cut, FaultyStore, Op, T0, batch, faulty_lake, no_maintenance, opts, reopen, schema};
     use crate::{Lake, Session};
 
     /// A compaction whose new file fails to upload leaves no multipart upload open.
@@ -1103,6 +1188,166 @@ mod tests {
             .collect();
         assert_eq!(devices, [1, 1, 1, 2, 2], "the merged file is sorted by series, then time");
     }
+    fn compact_only() -> MaintainOptions {
+        MaintainOptions { retention: false, expire: false, ..MaintainOptions::default() }
+    }
+
+    /// `n` more files of a row each, from `T0 + from`.
+    async fn small_files(t: &Table, from: i64, n: i64) -> Table {
+        let mut t = t.clone();
+        for i in from..from + n {
+            t = t.append(&[batch(&[(T0 + i, 1, 1.0)])], no_maintenance()).await.unwrap().0;
+        }
+        crate::flush().await;
+        t
+    }
+
+    /// Compaction planned against an old version still commits after an append: the files it
+    /// replaces are all still there.
+    #[tokio::test]
+    async fn compaction_rebases_over_a_concurrent_append() {
+        let (lake, store) = faulty_lake();
+        let stale = small_files(&lake.create_table("iot.r", &schema(), opts()).await.unwrap(), 0, 2).await;
+        let latest = small_files(&stale, 2, 1).await;
+        let (after, report) = stale.maintain_this(compact_only()).await.unwrap();
+        assert_eq!(report.files_rewritten, 2);
+        assert_eq!(after.version(), latest.version() + 1);
+        assert_eq!(after.files().await.unwrap().len(), 2);
+        assert!(rows_with(&store, 1.0).await.contains("| 3 "));
+    }
+
+    /// A compaction whose files another one has replaced deletes what it wrote, and goes on with what is left, also if
+    /// the files are gone from the store, and so is the list of them that it hasn't read (`unread`). If nothing is left,
+    /// it changes nothing and returns the version it was given.
+    #[tokio::test]
+    async fn a_compaction_leaves_files_to_the_one_that_came_first() {
+        for (kept, more, unread) in [
+            ("1h", 0, false),
+            ("1h", 2, false),
+            ("off", 0, false),
+            ("off", 2, false),
+            ("off", 0, true),
+            ("off", 2, true),
+        ] {
+            let (lake, store) = faulty_lake();
+            let mut o = short_log();
+            o.properties.insert(crate::property::EXPIRED_FILE_RETENTION.into(), kept.into());
+            let mut t = small_files(&lake.create_table("iot.r", &schema(), o).await.unwrap(), 0, 4).await;
+            if unread {
+                t = reopen(&store).load_from(t.name(), t.version()).await.unwrap();
+            }
+            let inputs: Vec<_> = store.paths().await.into_iter().filter(|p| p.contains("/data/")).collect();
+            let first = reopen(&store).table("iot.r").await.unwrap();
+            let (first, report) = first.maintain(MaintainOptions::default()).await.unwrap();
+            let left = store.paths().await.into_iter().filter(|p| inputs.contains(p)).count();
+            assert_eq!((report.files_rewritten, left), (4, if kept == "off" { 0 } else { 4 }));
+            let newest = small_files(&first, 4, more).await;
+            let before = store.paths().await;
+
+            let (after, report) = t.maintain_this(compact_only()).await.unwrap();
+            crate::flush().await;
+            if more == 0 {
+                assert_eq!((after.version(), report.is_noop(), report.partitions_compacted), (t.version(), true, 0));
+                assert_eq!(store.paths().await, before, "nothing of the lost run stays");
+            } else {
+                assert_eq!((after.version(), report.files_rewritten), (newest.version() + 1, 3), "{report:?}");
+                assert_eq!((report.partitions_compacted, report.files_written, report.rows_rewritten), (1, 1, 6));
+            }
+            let count = rows_with(&store, 1.0).await;
+            assert!(count.contains(&format!("| {} ", 4 + more)), "{count}");
+        }
+    }
+
+    /// Maintains `t`, while another process is faster `lost` times: it merges the files of the plan, and adds two.
+    async fn lose(
+        store: &Arc<FaultyStore>,
+        t: &Table,
+        opts: MaintainOptions,
+        lost: usize,
+    ) -> Result<(Table, MaintainReport)> {
+        let (t, mut held) = (t.clone(), store.hold(Op::Put, "/data/"));
+        let run = tokio::spawn(async move { t.maintain_this(opts).await });
+        for plan in 1..=lost {
+            held.arrived().await;
+            let other = reopen(store).table("iot.r").await.unwrap();
+            let (other, report) = other.maintain(compact_only()).await.unwrap();
+            assert!(report.files_rewritten > 1, "plan {plan}: {report:?}");
+            small_files(&other, 10 * i64::try_from(plan).unwrap(), 2).await;
+            if plan == lost {
+                break;
+            }
+            std::mem::replace(&mut held, store.hold(Op::Put, "/data/")).release();
+        }
+        held.release();
+        run.await.unwrap()
+    }
+
+    /// Others that replace the files of every plan end the run, after a few of them.
+    #[tokio::test]
+    async fn a_compaction_that_loses_every_race_gives_up() {
+        let (lake, store) = faulty_lake();
+        let t = small_files(&lake.create_table("iot.r", &schema(), opts()).await.unwrap(), 0, 2).await;
+        let error = lose(&store, &t, compact_only(), MAX_PLANS).await.unwrap_err();
+        assert!(matches!(&error, Error::Conflict(m) if m.contains("no longer in the table")), "{error}");
+    }
+
+    /// What a run read for plans that it lost counts for its limit, so it ends there and leaves the rest to the next one.
+    #[tokio::test]
+    async fn the_limit_of_a_run_is_for_all_its_plans() {
+        // The first plan has 2 files, and each later one 3: what the other process made of the last ones, and its new ones.
+        for (files, lost, read) in [(2, 1, 2), (4, 1, 2), (6, 2, 5), (100, 2, 8)] {
+            let (lake, store) = faulty_lake();
+            let t = small_files(&lake.create_table("iot.r", &schema(), opts()).await.unwrap(), 0, 2).await;
+            let size = t.files().await.unwrap()[0].data_file.file_size_in_bytes();
+            let limited = MaintainOptions { max_bytes: Some(files * size + size / 2), ..compact_only() };
+            let (after, report) = lose(&store, &t, limited, lost).await.unwrap();
+            let case = format!("at most {files} files, lost {lost}: {report:?}");
+            assert_eq!(report.bytes_rewritten.div_ceil(size + size / 8), read, "{case}");
+            if files == 100 {
+                assert_eq!((report.files_rewritten, report.more_to_compact), (3, false), "{case}");
+            } else {
+                assert_eq!(
+                    (after.version(), report.is_noop(), report.more_to_compact),
+                    (t.version(), true, true),
+                    "{case}"
+                );
+            }
+        }
+    }
+
+    /// Two runs that drop the same partitions: the later one finds them gone, and counts nothing.
+    #[tokio::test]
+    async fn retention_leaves_partitions_to_the_run_that_came_first() {
+        let (lake, store) = faulty_lake();
+        let mut o = opts();
+        o.properties.insert(crate::property::RETENTION.into(), "30d".into());
+        let t = small_files(&lake.create_table("iot.r", &schema(), o).await.unwrap(), 0, 2).await;
+        let options = || MaintainOptions { expire: false, ..MaintainOptions::default() };
+        let mut held = store.hold(Op::Put, &metadata_uri("", t.version() + 1));
+        let version = t.version();
+        let run = tokio::spawn(async move { t.maintain_this(options()).await });
+        held.arrived().await;
+        let (_, first) = reopen(&store).table("iot.r").await.unwrap().maintain(options()).await.unwrap();
+        assert_eq!((first.partitions_dropped, first.files_dropped), (1, 2));
+        held.release();
+        let (after, report) = run.await.unwrap().unwrap();
+        assert_eq!((report.is_noop(), after.version()), (true, version), "{report:?}");
+    }
+
+    /// Retention that finds nothing to drop on the newest version returns the version it was given: an append reports
+    /// it as its own.
+    #[tokio::test]
+    async fn retention_that_was_made_longer_returns_the_version_it_was_given() {
+        let (lake, _store) = faulty_lake();
+        let mut o = opts();
+        o.properties.insert(crate::property::RETENTION.into(), "30d".into());
+        let t = small_files(&lake.create_table("iot.r", &schema(), o).await.unwrap(), 0, 1).await;
+        t.set_properties(&[("retention", None)]).await.unwrap();
+        let options = MaintainOptions { compact: false, expire: false, ..MaintainOptions::default() };
+        let (after, report) = t.maintain_this(options).await.unwrap();
+        assert_eq!((report.is_noop(), after.version()), (true, t.version()), "{report:?}");
+    }
+
     fn expire_only() -> MaintainOptions {
         MaintainOptions { compact: false, retention: false, ..MaintainOptions::default() }
     }
@@ -1308,8 +1553,8 @@ mod tests {
 
     /// #293: an expiry is held at each of its requests in turn while the table is dropped and created
     /// again, with fewer and with more versions than the old one. The new table keeps all its files
-    /// and rows, unless the request held is the one that deletes metadata files: nothing can call
-    /// that back (#274).
+    /// and rows. Without a marker, that isn't so if the request held is the one that deletes metadata
+    /// files: nothing can call that back.
     #[tokio::test]
     async fn an_expiry_deletes_nothing_of_a_table_created_meanwhile() {
         let (lake, saved) = faulty_lake();
@@ -1321,7 +1566,7 @@ mod tests {
             old.maintain(expire_only()).await.unwrap();
             store.requests()
         };
-        for appends in [0, 3, 12] {
+        for (appends, marked) in [0, 3, 12].into_iter().flat_map(|n| [(n, true), (n, false)]) {
             let mut too_late = 0;
             for request in 1.. {
                 if request > made {
@@ -1333,7 +1578,11 @@ mod tests {
                 let mut held = store.hold_request(request);
                 let expiry = tokio::spawn(async move { old.maintain(expire_only()).await.map(|(_, report)| report) });
                 let (op, path) = held.arrived().await;
-                reopen(&store).drop_table("iot.r").await.unwrap();
+                if marked {
+                    reopen(&store).drop_table("iot.r").await.unwrap();
+                } else {
+                    drop_without_a_marker(&reopen(&store)).await;
+                }
                 let new = table_of(&reopen(&store), 2.0, appends).await;
                 let before = new.lake().storage().list(new.location()).await.unwrap();
                 held.release();
@@ -1341,9 +1590,11 @@ mod tests {
                 crate::flush().await;
                 if op == Op::Delete && timelake_format::layout::metadata_version(&path).is_some() {
                     too_late += 1;
-                    continue;
+                    if !marked {
+                        continue;
+                    }
                 }
-                let case = format!("{appends} appends, held at request {request}: {op:?} {path}");
+                let case = format!("{appends} appends, marked: {marked}, held at request {request}: {op:?} {path}");
                 let count = rows_with(&store, 2.0).await;
                 assert!(count.contains(&format!("| {appends} ")), "{case}: {count}");
                 for o in before {
@@ -1361,9 +1612,9 @@ mod tests {
         }
     }
 
-    /// Each request to delete metadata files goes out only while the table is there: one that was
-    /// dropped and created again during the first keeps the files the second would name. On S3 a
-    /// request deletes 250, and where each file takes its own, 10 go out at a time. So it is on a
+    /// Each request to delete metadata files goes out only while the table is there: one that was dropped
+    /// without a marker and created again during the first keeps the files the second would name. On S3 a
+    /// request deletes 250, and where each file takes its own, they go one after the other. So it is on a
     /// store that gives no `ETag`s.
     #[tokio::test]
     async fn a_drop_between_two_deletes_ends_the_pruning() {
@@ -1391,7 +1642,7 @@ mod tests {
                 let uri = metadata_uri(&format!("{base}/wh/iot/r"), version);
                 assert!(lake.storage().exists(&uri).await.unwrap(), "{base}, v{version}");
             }
-            lake.drop_table("iot.r").await.unwrap();
+            drop_without_a_marker(&lake).await;
             let new = table_of(&lake, 2.0, 3).await;
             let next = at_once + 1..=at_once + 10;
             copy_version(&new, 4, next.clone()).await;
@@ -1426,6 +1677,53 @@ mod tests {
             t.maintain(expire_only()).await.unwrap();
             crate::flush().await;
             assert_eq!(metadata_versions(&store).await, (12..=15).collect::<Vec<_>>(), "{op:?}");
+        }
+    }
+
+    /// The same while the table is dropped and created again. The drop can't delete the file either. What
+    /// stays of the old table is below the marker, nothing of the new one goes, and once the file can be
+    /// deleted, the new one's expiry deletes the rest.
+    #[tokio::test]
+    async fn a_metadata_file_that_cannot_go_while_the_table_is_created_again() {
+        for op in [Op::Get, Op::Delete] {
+            let (lake, store) = faulty_lake();
+            assert_eq!(table_of(&lake, 1.0, 11).await.version(), 12);
+            let old = reopen(&store).table("iot.r").await.unwrap();
+            store.fail(op, "/v5.metadata.json");
+            let mut held = store.hold(Op::Delete, "/v3.metadata.json");
+            let expiry = tokio::spawn(async move { old.maintain(expire_only()).await.map(|(_, report)| report) });
+            held.arrived().await;
+            let dropped = reopen(&store).drop_table("iot.r").await;
+            assert_eq!(dropped.is_err(), op == Op::Delete, "{dropped:?}");
+            // The drop deletes in groups of ten, and ends with the one that has the file: v3 to v12, as the
+            // expiry has deleted those before. The marker is v14.
+            let left = if op == Op::Delete { vec![5, 13, 14] } else { vec![14] };
+            let new = table_of(&reopen(&store), 2.0, 4).await;
+            let with =
+                |versions: std::ops::RangeInclusive<u64>| left.iter().copied().chain(versions).collect::<Vec<_>>();
+            assert_eq!(metadata_versions(&store).await, with(15..=19), "{op:?}");
+            let before = new.lake().storage().list(new.location()).await.unwrap();
+            held.release();
+            let error = expiry.await.unwrap().unwrap_err();
+            assert!(error.to_string().contains("/v5.metadata.json"), "{op:?}: {error}");
+            crate::flush().await;
+            for o in before {
+                assert!(new.lake().storage().exists(&o.uri).await.unwrap(), "{op:?}: {}", o.uri);
+            }
+
+            let expired = reopen(&store).table("iot.r").await.unwrap().maintain(expire_only()).await;
+            crate::flush().await;
+            assert_eq!(expired.is_err(), op == Op::Delete, "{expired:?}");
+            let kept = if op == Op::Delete { with(15..=20) } else { with(17..=20) };
+            assert_eq!(metadata_versions(&store).await, kept, "{op:?}");
+            store.heal();
+            let t = reopen(&store).table("iot.r").await.unwrap();
+            let t = t.append(&[batch(&[(T0 + 20, 1, 2.0)])], no_maintenance()).await.unwrap().0;
+            t.maintain(expire_only()).await.unwrap();
+            crate::flush().await;
+            assert_eq!(metadata_versions(&store).await, [14, 19, 20, 21, 22], "{op:?}");
+            let count = rows_with(&store, 2.0).await;
+            assert!(count.contains("| 5 "), "{op:?}: {count}");
         }
     }
 

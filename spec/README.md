@@ -58,7 +58,7 @@ Milestones are done, in progress, planned, or exploring (an idea being looked in
 |---:|---|---|---|---|
 | 1 | [Iceberg tables](0001-iceberg-tables.md) | Done | 0.1.0, unreleased | 2026-12-23 |
 | 2 | [Commits](0002-commits.md) | Done | 0.1.0, 0.2.0, unreleased | 2026-12-24 |
-| 3 | [Object-store catalog](0003-object-store-catalog.md) | Done | 0.1.0, unreleased | 2026-12-23 |
+| 3 | [Object-store catalog](0003-object-store-catalog.md) | Done | 0.1.0, unreleased | 2026-12-24 |
 | 4 | [Time-series table contract](0004-table-contract.md) | In progress | 0.1.0, 0.5.0, unreleased | 2026-12-24 |
 | 5 | [File layout and encodings](0005-file-layout.md) | In progress | 0.1.0, 0.6.0, 0.7.0, unreleased | 2026-12-24 |
 | 6 | [Last-value index](0006-last-value-index.md) | In progress | 0.1.0, 0.5.0, unreleased | 2026-12-24 |
@@ -98,7 +98,7 @@ Milestones are done, in progress, planned, or exploring (an idea being looked in
 | 24 | [Pruning with long IN lists](0024-in-list-pruning.md) | Done | 0.7.0 | 2026-10-18 |
 | 25 | [Newest-first scans](0025-newest-first.md) | Done | 0.7.0, unreleased | 2026-10-19 |
 | 26 | [Scans in series order](0026-series-order.md) | Done | 0.7.0, unreleased | 2026-10-19 |
-| 27 | [Materialized rollups](0027-rollups.md) | Done | 0.5.0, 0.7.0, unreleased | 2026-12-23 |
+| 27 | [Materialized rollups](0027-rollups.md) | Done | 0.5.0, 0.7.0, unreleased | 2026-12-24 |
 
 ### SQL functions
 
@@ -122,7 +122,7 @@ Milestones are done, in progress, planned, or exploring (an idea being looked in
 
 | # | Spec | Status | Versions | Updated |
 |---:|---|---|---|---|
-| 36 | [Ingestion and rules](0036-ingest-and-rules.md) | In progress | unreleased | 2026-12-23 |
+| 36 | [Ingestion and rules](0036-ingest-and-rules.md) | In progress | unreleased | 2026-12-24 |
 | 37 | [Data to events](0037-data-to-events.md) | Planned | – | 2026-10-13 |
 | 38 | [Static read models](0038-read-models.md) | Planned | – | 2026-10-13 |
 | 39 | [Computed metrics](0039-computed-metrics.md) | Planned | – | 2026-11-30 |

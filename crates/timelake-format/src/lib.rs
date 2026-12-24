@@ -39,6 +39,7 @@ pub mod file;
 pub mod footer;
 #[cfg(feature = "head")]
 pub mod head;
+pub mod history;
 #[cfg(feature = "write")]
 pub mod iceberg;
 pub mod keys;
@@ -52,6 +53,8 @@ pub mod merge;
 #[cfg(feature = "write")]
 pub mod metadata;
 pub mod name;
+#[cfg(feature = "write")]
+pub mod nested;
 pub mod rollup;
 #[cfg(feature = "write")]
 pub mod rows;
@@ -127,6 +130,14 @@ pub mod property {
     pub const WINDOW_SERIES_ORDER: &str = "timelake.window-series-order";
     /// Signal aggregates of the same readings in one query compute one state (default true).
     pub const SHARED_SIGNAL_STATE: &str = "timelake.shared-signal-state";
+    /// The most memory, in bytes, a session's queries may use together (0, the default: no limit).
+    pub const MEMORY_LIMIT: &str = "timelake.memory-limit";
+    /// Queries at the memory limit write to temporary files instead of failing (default true).
+    pub const SPILL_TO_DISK: &str = "timelake.spill-to-disk";
+    /// How long a query may run, or `off` (the default).
+    pub const QUERY_TIMEOUT: &str = "timelake.query-timeout";
+    /// The most time buckets a query may group by (0: no cap).
+    pub const MAX_TIME_BUCKETS: &str = "timelake.max-time-buckets";
     /// Format of the head object (`metadata/timelake-head`): `arrow` (default), `json`, another
     /// registered codec, or `none` to not write one.
     pub const HEAD_FORMAT: &str = "timelake.head-format";
@@ -146,6 +157,9 @@ pub mod property {
     /// commit that drops them; it never moves back. A table with rollups that has dropped nothing has a time before all
     /// others.
     pub const DROPPED_BEFORE: &str = "timelake.dropped-before";
+    /// The sequence numbers of snapshots that rollbacks took out of the table's history
+    /// ([`crate::history::RolledBack`]). Set by rollbacks and expiry.
+    pub const ROLLED_BACK: &str = "timelake.rolled-back";
     /// `false` to stop the Timelake reader answering queries on this table from its rollups.
     pub const ROLLUP_ROUTING: &str = "timelake.rollup-routing";
     /// On a rollup: the raw table it summarises.

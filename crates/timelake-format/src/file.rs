@@ -560,7 +560,8 @@ mod tests {
         ParquetRecordBatchReaderBuilder::try_new(file).unwrap().metadata().clone()
     }
 
-    /// A table with a struct before the key columns, whose ids are 4 and 6, and the sort order 1 by them.
+    /// A table that keeps each row once, with a struct before the key columns, whose ids are 4 and 6, and the sort order 1
+    /// by them.
     fn keyed() -> (SchemaRef, Contract) {
         let state = DataType::Struct(vec![field("a", DataType::Int32, 2), field("b", DataType::Int32, 3)].into());
         let time = DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into()));
@@ -568,7 +569,7 @@ mod tests {
         let properties = [("timelake.time-column", "time"), ("timelake.series-key", "device")];
         let names = Contract::from_properties(&properties.map(|(k, v)| (k.to_string(), v.to_string())).into()).unwrap();
         let key_ids = Some(r#"{"series-key":[4],"time-column":6}"#.parse().unwrap());
-        (Arc::new(Schema::new(fields)), Contract { key_ids, key_sort_orders: vec![1], ..names })
+        (Arc::new(Schema::new(fields)), Contract { key_ids, key_sort_orders: vec![1], dedup: true, ..names })
     }
 
     /// Parquet counts leaf columns, so the fields of a struct before the key columns move them. The field ids stay.

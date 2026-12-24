@@ -88,7 +88,8 @@ class Lake:
             properties: Extra table properties.
 
         Raises:
-            FileExistsError: The table already exists.
+            FileExistsError: The table already exists. If the call that created it stopped before it wrote the
+                version hint, which readers that can't list need, this one has written it.
             ValueError: The name, schema, chunk, retention or a property value is invalid.
             RuntimeError: "commit outcome unknown": the table may have been created or not. Create it again:
                 ``FileExistsError`` means that it is there.
@@ -102,10 +103,22 @@ class Lake:
         """
 
     def tables(self) -> list[str]:
-        """Names of all tables as ``"namespace.table"``."""
+        """Names of all tables as ``"namespace.table"``, without dropped ones."""
 
     def drop_table(self, name: str) -> None:
-        """Deletes a table and its files. Dropping a table that doesn't exist does nothing."""
+        """Deletes a table and its files. Dropping a table that doesn't exist does nothing.
+
+        A marker and the version hint stay in its directory. By them, a process that still writes to the table
+        notices the drop, and the next table created under the name goes on from the marker's version number.
+        If a drop was cut short, dropping the table again deletes the rest.
+
+        It drops the table that has the name now. Before you repeat a drop that failed, make sure that no other
+        process has created a new table under the name since: it would be dropped, with its rows.
+
+        Raises:
+            ConflictError: The table changed all the time while it was being dropped; it is still there.
+            RuntimeError: "commit outcome unknown": the table may have been dropped or not.
+        """
 
     def sql(self, query: str, namespace: str = "default") -> pa.Table:
         """Runs SQL and returns the result. Unqualified table names resolve in ``namespace``.
@@ -198,8 +211,12 @@ class Table:
     ) -> MaintainReport:
         """Compacts (sort and dedup), applies retention, refreshes the table's rollups and expires old snapshots.
 
+        Works on the newest version of the table, whichever one this handle has. Files that another process replaces
+        meanwhile are left to it, and the run goes on with the rest.
+
         Raises:
-            ConflictError: A concurrent commit could not be rebased.
+            ConflictError: Other processes replaced the files it was working on several times in a row, or kept
+                committing first. Call it again.
             RollupError: A rollup could not be refreshed or read. The rest is done, and this handle is at the newest
                 version.
             RuntimeError: "commit outcome unknown": the change may be in the table or not. Make it again.

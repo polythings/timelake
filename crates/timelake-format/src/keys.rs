@@ -39,9 +39,7 @@ impl KeyIds {
     fn sorted_by(&self) -> Self {
         Self { ingest_time_column: None, ..self.clone() }
     }
-}
 
-impl KeyIds {
     /// The columns that Timelake sorts files by.
     pub(crate) fn sort_columns(&self) -> Vec<i32> {
         self.series_key.iter().copied().chain([self.time_column]).collect()

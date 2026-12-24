@@ -9,7 +9,9 @@ use arrow::array::{
     TimestampMicrosecondArray, new_null_array,
 };
 use arrow::compute::{SortColumn, cast, concat_batches, lexsort_to_indices, take_record_batch};
-use arrow::datatypes::{DataType, Field, Fields, Int32Type, Int64Type, Schema, SchemaRef};
+use arrow::datatypes::{
+    DataType, Field, Fields, Int32Type, Int64Type, Schema, SchemaRef, TimeUnit, TimestampNanosecondType,
+};
 use arrow::util::display::array_value_to_string;
 use bytes::Bytes;
 use datafusion::prelude::{SessionContext, col};
@@ -327,6 +329,42 @@ fn without_ids(file: &Bytes) -> Bytes {
     writer.into_inner().unwrap().into()
 }
 
+/// The Parquet file with its times in milliseconds, as other engines may keep them.
+fn in_millis(file: &Bytes) -> Bytes {
+    in_unit(file, TimeUnit::Millisecond)
+}
+
+/// The Parquet file with its times in nanoseconds, each 999 later than Timelake wrote it.
+fn in_nanos(file: &Bytes) -> Bytes {
+    in_unit(file, TimeUnit::Nanosecond)
+}
+
+fn in_unit(file: &Bytes, unit: TimeUnit) -> Bytes {
+    let reader = ParquetRecordBatchReaderBuilder::try_new(file.clone()).unwrap().build().unwrap();
+    let written = reader.schema();
+    let fields = written.fields().iter().map(|field| match field.data_type() {
+        DataType::Timestamp(_, zone) => field.as_ref().clone().with_data_type(DataType::Timestamp(unit, zone.clone())),
+        _ => field.as_ref().clone(),
+    });
+    let schema = Arc::new(Schema::new(fields.collect::<Vec<_>>()));
+    let column = |(column, field): (&ArrayRef, &Arc<Field>)| -> ArrayRef {
+        let column = cast(column, field.data_type()).unwrap();
+        match column.as_primitive_opt::<TimestampNanosecondType>() {
+            Some(times) => {
+                let later = times.unary::<_, TimestampNanosecondType>(|t| t + 999);
+                Arc::new(later.with_data_type(field.data_type().clone()))
+            }
+            None => column,
+        }
+    };
+    let mut writer = ArrowWriter::try_new(vec![], schema.clone(), None).unwrap();
+    for batch in reader {
+        let columns = batch.unwrap().columns().iter().zip(schema.fields()).map(column).collect();
+        writer.write(&RecordBatch::try_new(schema.clone(), columns).unwrap()).unwrap();
+    }
+    writer.into_inner().unwrap().into()
+}
+
 /// The table's columns that a file without field ids can't tell after a change of [`CHANGES`]: their names have meant
 /// other columns.
 fn unclear(change: &str) -> &'static [&'static str] {
@@ -390,6 +428,19 @@ async fn files_without_field_ids_are_read_by_names_with_one_meaning() {
         let is_known = |i: &usize| !unclear.contains(&known.schema().field(*i).name().as_str());
         let known = known.project(&(0..known.num_columns()).filter(is_known).collect::<Vec<_>>()).unwrap();
         assert_same_answers(&lake, known, "keys-first", what).await;
+    }
+}
+
+/// Whatever unit a file has its times in, a query gives and compares them in the table's, without the digits that it
+/// can't hold.
+#[tokio::test]
+async fn times_in_other_units_are_read_in_the_tables() {
+    let (lake, _, _) = table(Some(Bytes::clone)).await;
+    let expected = under_same_names(&all(&lake).await);
+    for (unit, rewrite) in [("milliseconds", in_millis as fn(&Bytes) -> Bytes), ("nanoseconds", in_nanos)] {
+        let (lake, store, _) = table(Some(rewrite)).await;
+        assert_same_answers(&lake, expected.clone(), "merge", unit).await;
+        assert_same_answers(&reopen(&store), expected.clone(), "keys-first", unit).await;
     }
 }
 

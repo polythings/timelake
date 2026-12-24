@@ -83,22 +83,27 @@ when a run began can still be in use by the time it deletes, so expiry looks for
   that adds files to the table by their path (Spark's `add_files`) can name one that is about to go; nothing prevents
   that.
 - Of the metadata files, expiry deletes only those older than the metadata log of the version it committed
-  (`pruned_metadata`, for both writers), so the version before the newest always stays. Commits rely on both to tell
+  (`Pruning`, for both writers), so the version before the newest always stays. Commits rely on both to tell
   that they landed where a version was deleted.
 - A Timelake up to 0.7.0 on the same table does none of the checks: its expiry can still delete files in use when its
   version is outdated, also those of a commit that first landed beside the table and is about to be repeated. It writes
   no lists. It prunes metadata files by the same rule, but whatever table they are of.
 
-**Whose metadata files** (built 2026-12-23, #293). A metadata file is named by its version alone, and a table created
-under the name of a dropped one counts from 1 again. An expiry that listed the files, or was about to, when another
-process did that deleted those of the new table, and with 0 to 20 commits all of them.
+**Whose metadata files** (built 2026-12-23, #293; markers 2026-12-24). A metadata file is named by its version alone. The
+numbers of a table created under the name of a dropped one go on above the marker that the drop left
+([spec 3](0003-object-store-catalog.md)). Without a marker, as after a drop by Timelake 0.7.0, they start from 1 again.
+An expiry that listed the files, or was about to, when another process did that deleted those of the new table, and with
+0 to 20 commits all of them.
+- **The newest marker stays,** since it says that the numbers up to its own are used up. The files below it belong to no
+  table that is there, whoever wrote them, so they go without being read: what a drop that was cut short has left, what
+  a writer of the dropped table put there since, and older markers.
 - The listing has to show the table that the run committed to: its version is there with the `ETag` it was written with
   (the file is read if that says nothing), or a newer one of the same table. Otherwise nothing is deleted.
 - That isn't enough. A writer of 0.7.0 can go on beside the new table with the versions of the dropped one, and a newer
   Timelake can go on from there, so files of both tables are listed, in any arrangement. So each file is read before it
   is deleted, and one with another `table-uuid` stays. The engine reads the first KiB, where most writers put it, and
   the whole file if it isn't there; the shared writer reads the whole file. The same rule keeps the new table's files
-  where a process opens the dropped one (#297) and maintains it. Commits may count on it: a file that names another
+  where a process opens the dropped one and maintains it. Commits may count on it: a file that names another
   table stays for as long as expiry runs, whatever else it says, and the own ones on both sides of it go.
 - **Many files of other tables** cost one expiry at most about 100 reads, and don't keep the table's own from being
   deleted. The files are read from the newest down, until 100 weren't the table's. Those that a run is the first to
@@ -114,8 +119,8 @@ process did that deleted those of the new table, and with 0 to 20 commits all of
   (GCS, local files), they go one after the other, with a look before each: side by side, one could fail and those above
   it go. An expiry with the default settings deletes about 20. A request is sent once: the client would repeat one after
   a timeout, and that could arrive after the drop.
-- **Left open:** a drop and a create between the look and its DELETE, the time of one request. A DELETE that names the
-  `ETag` would close it (#274).
+- A drop and a create between the look and its DELETE can't harm the new table (#274): its numbers are above those on
+  the way. Without a marker they can.
 - Considered: reading only the lowest file of each run of consecutive versions, or its two ends, or searching it for the
   place where one table's files end. Files of another table can still lie between two of the own ones. And comparing the
   listed times of the files, which says nothing about a writer that goes on beside the new table.
@@ -132,6 +137,24 @@ process did that deleted those of the new table, and with 0 to 20 commits all of
   refreshed (`--no-rollups` to skip), retention and expiry. Stateless: a cron job, a Kubernetes CronJob, a Lambda, or
   triggered by commit events (catalog events, S3 notifications).
 - **Concurrency:** safe through Iceberg optimistic commits and conflict-aware retries ([spec 2](0002-commits.md)).
+  - A run begins with the newest version, whichever one its caller has (#337). Inline maintenance begins with the version
+    that the append has just made.
+  - If another process has removed files that retention or a compaction works on, the step is planned again on the newest
+    version, and goes on with what is left. A compaction then has done its rewrite for nothing, so a run plans a step at
+    most four times. After that it's a conflict, and the next run has fewer files to begin with.
+  - What a lost plan read counts for the limit below, and in the report's `bytes_rewritten`. The next plan only merges
+    what still fits, and if nothing does, the run ends without an error and says that there is more to do.
+  - Whether files are missing decides that, not the kind of error: they can also be gone from the store while the step
+    reads them. If all are still in the table, the error is another one and stays. If the list of the files is gone too,
+    a newer version of the table decides it.
+- **Rows of another time than their partition.** 0.7.0 chose a row's partition by the name of the time column. If another
+  program had given that name to another column, such as the time of arrival, the partition says nothing about the time
+  that the table goes by. So retention drops a file only if its partition is past it, and the upper bound of its time
+  column too. The bounds are in the manifests. A file without bounds goes by its partition.
+  - Other files of such a partition go. The partition counts as dropped only if none stays, but the time of what was
+    dropped is recorded for rollups either way.
+  - The last-value index keeps the series whose newest row is from after the oldest row of such a file, since the file can
+    have older rows of them. So `latest` can show a row that was dropped, rather than miss a series that has rows.
 - **Limits per run:** a setting caps the bytes one run rewrites (needed on Workers, where a request has at most 5
   minutes of CPU; useful anywhere inline maintenance shouldn't hold up appends). A run that stops at the cap commits
   what it rewrote; the next run continues. Built in the shared (WASM) maintenance ([spec 13](0013-wasm-writes.md)),
@@ -139,6 +162,19 @@ process did that deleted those of the new table, and with 0 to 20 commits all of
 - **One plan for both writers:** which files compaction merges, which partitions retention drops, which snapshots
   expire and which metadata files go are decided by `timelake_format::maintain` for the engine and the WASM writer
   alike, and both report the same fields. Only the engine refreshes rollups.
+- **What compaction plans guarantee,** checked on a model of a table (`crates/timelake-format/tests/compaction_model.rs`):
+  500 random histories, the same in each run, of appends of 1 to 39 files, inline and full runs with and without a byte
+  limit, and a second process that plans on an older version. In half of them, other engines write files of any size, some
+  of them unsorted or with columns that don't match. The rows have no insertion time, so only the order of the files says
+  which write is the last. After each step:
+  - A read gets the last write of each key.
+  - No two files with the same sequence number have a key in common: nothing would tell which is newer.
+  - A plan that merges nothing doesn't say that there is more to merge.
+
+  Then full runs alone come to an end. They leave no two small files next to each other, except where the later one is of a
+  commit that has other files too and so can't be merged with older ones. The model plans as the writers do and does the
+  merges itself. It doesn't cover the writers, their commits, more than one partition, or a key that one commit of another
+  engine has twice, for which Iceberg defines no order.
 
 ## Open questions and issues
 
@@ -162,3 +198,6 @@ process did that deleted those of the new table, and with 0 to 20 commits all of
   newest version (#256). Old metadata files are deleted only while the table is there, and only its own (#293).
 - 2026-12-24: a metadata file that can't be read or deleted keeps those above it (#313).
 - 2026-12-24: the engine expires snapshots also when an earlier step fails (#295).
+- 2026-12-24: expiry keeps the newest marker of a dropped table, and deletes all metadata files below it.
+- 2026-12-24: a run begins with the newest version, and plans a step again whose files others replaced (#337).
+- 2026-12-24: retention goes by the time bounds of the files as well as by their partitions (#347).

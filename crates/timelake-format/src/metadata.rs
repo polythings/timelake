@@ -5,11 +5,16 @@
 //! expiry looks at.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
+use arrow_schema::SchemaRef;
+
+use lakekit_iceberg::arrow::{data_type, schema_to_arrow};
 pub use lakekit_iceberg::metadata::{Metadata, NewSnapshot};
 use serde_json::{Map, Value};
 
 use crate::error::{WriteError, WriteResult};
+use crate::history::{Commit, RolledBack};
 use crate::iceberg::PartitionField;
 use crate::keys::{ColumnHistory, PastColumn, PastSchema, PastSortOrder};
 use crate::{Chunk, Contract, IcebergType, summary};
@@ -79,6 +84,9 @@ pub trait TimelakeMetadata {
     fn history_has_batch(&self, batch_id: &str) -> bool;
     /// The current schema's top-level columns.
     fn columns(&self) -> WriteResult<Vec<Column>>;
+    /// The current schema as Arrow's, without the columns whose type has no Arrow form (`variant`):
+    /// a reader can still read the others.
+    fn readable_schema(&self) -> WriteResult<SchemaRef>;
     /// The partition field, for tables partitioned by time. A spec of more than one field is an
     /// error: Timelake partitions by time alone.
     fn partition_field(&self) -> WriteResult<Option<PartitionField>>;
@@ -90,6 +98,8 @@ pub trait TimelakeMetadata {
     fn with_property(&self, key: &str, value: &str) -> WriteResult<Metadata>;
     /// Which snapshot became the current one when (ms since the epoch), oldest first.
     fn snapshot_log(&self) -> Vec<(i64, i64)>;
+    /// The record `known` of what rollbacks took out of the history, with what this metadata shows.
+    fn rolled_back(&self, known: &RolledBack) -> RolledBack;
 }
 
 impl TimelakeMetadata for Metadata {
@@ -152,6 +162,12 @@ impl TimelakeMetadata for Metadata {
             .collect()
     }
 
+    fn readable_schema(&self) -> WriteResult<SchemaRef> {
+        let mut schema = self.schema()?;
+        schema.fields.retain(|f| data_type(&f.ty).is_ok());
+        Ok(Arc::new(schema_to_arrow(&schema)?))
+    }
+
     fn partition_field(&self) -> WriteResult<Option<PartitionField>> {
         let (_, fields) = self.partition_spec_json()?;
         let fields = fields.as_array().map_or(&[][..], Vec::as_slice);
@@ -211,6 +227,16 @@ impl TimelakeMetadata for Metadata {
         let log = self.as_json().get("snapshot-log").and_then(Value::as_array);
         let entry = |e: &Value| Some((e.get("snapshot-id")?.as_i64()?, e.get("timestamp-ms")?.as_i64()?));
         log.map_or_default(|log| log.iter().filter_map(entry).collect())
+    }
+
+    fn rolled_back(&self, known: &RolledBack) -> RolledBack {
+        let commits: Vec<_> = self
+            .snapshots()
+            .into_iter()
+            .map(|s| Commit { id: s.snapshot_id, parent: s.parent_snapshot_id, sequence: s.sequence_number })
+            .collect();
+        let once_current: HashSet<i64> = self.snapshot_log().into_iter().map(|(id, _)| id).collect();
+        known.updated(&commits, self.current_snapshot_id(), &once_current, self.next_sequence_number() - 1)
     }
 }
 
