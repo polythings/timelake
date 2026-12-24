@@ -39,6 +39,7 @@ pub mod footer;
 pub mod head;
 #[cfg(feature = "write")]
 pub mod iceberg;
+pub mod keys;
 pub mod layout;
 #[cfg(feature = "write")]
 pub mod lvi;

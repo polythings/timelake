@@ -44,6 +44,21 @@ lake = timelake.Lake("s3://bucket/lake", settings={"read_dedup": "false"})
 
 Durations are a number and a unit: `s`, `m` (minutes), `h`, `d`, `w` or `y`, or the long forms (`90 days`, `2 weeks`). Examples: `30m`, `36h`, `90d`, `1y`.
 
+## Key columns that another program renamed
+
+`time-column`, `series-key`, and `ingest-time-column` hold column names. If another program renames one of these columns, Timelake finds it by its Iceberg field id, which stays the same, and appends go on under the new name. `timelake info` shows the name it has now. Data files are still read by column name, so queries that read them stop with an error on such a table, and compaction leaves its files alone ([#291](https://github.com/polythings/timelake/issues/291)).
+
+If the table’s metadata doesn’t say which column is meant, appends and compaction stop, because Timelake could take different readings for duplicates. The error names the setting and says what to do. These are the changes to the three settings that a table takes after it was created:
+
+```shell
+timelake alter iot.readings --set series-key=device     # the name that the same column has now
+timelake alter iot.readings --unset ingest-time-column  # only if another program dropped that column
+```
+
+- **The insertion-time column was dropped.** Unset the setting, or set it to another timestamp column. Without it, the later commit wins among rows with the same series and time.
+- **The time column or a column of the series key was dropped.** There is no way to go on with the table. Copy the rows into a new one, with a program that goes by field ids.
+- **A setting names a column that the table isn’t sorted by.** Set it to the names that the right columns have now; the error lists the columns that the table is sorted by.
+
 ## Filter pushdown
 
 With `filter-pushdown` on, a scan decodes the filter columns of a row group, evaluates the filters, and decodes the

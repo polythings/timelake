@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use chrono::Datelike;
 
+use crate::keys::ColumnHistory;
 use crate::value::{AutoBool, Choice, Compression, CompressionError, FloatEncoding, ReadDedupStrategy, SeriesOrder};
 use crate::{FORMAT_VERSION, FormatError, FormatVersion, Result, property};
 
@@ -182,6 +183,11 @@ pub struct Contract {
     pub dedup: bool,
     /// The column holding each row's insertion time, if the table has one.
     pub ingest_time_column: Option<String>,
+    /// Why Timelake can't tell which columns the key columns above are ([`Contract::check_keys`]);
+    /// they have the names in the properties then.
+    pub unknown_keys: Option<String>,
+    /// A key column had another name in an earlier schema, or its name was another column's.
+    pub keys_renamed: bool,
     /// Partitions entirely older than this are dropped by maintenance.
     pub retention: Option<Duration>,
     /// Compaction writes files of about this size.
@@ -265,6 +271,8 @@ impl Contract {
             chunk: p.get(property::CHUNK).map(str::parse).transpose()?,
             dedup: p.flag(property::DEDUP, false)?,
             ingest_time_column: p.get(property::INGEST_TIME_COLUMN).map(str::to_string),
+            unknown_keys: None,
+            keys_renamed: false,
             retention: p.duration(property::RETENTION)?,
             target_file_size: p.positive(property::TARGET_FILE_SIZE, Self::DEFAULT_TARGET_FILE_SIZE)?,
             row_group_rows: p.positive(property::ROW_GROUP_ROWS, Self::DEFAULT_ROW_GROUP_ROWS)?,
@@ -305,6 +313,28 @@ impl Contract {
             float_encoding: p.choice(property::FLOAT_ENCODING, FloatEncoding::Dictionary)?,
             compression: Compression::parse(p.get(property::COMPRESSION_CODEC), p.get(property::COMPRESSION_LEVEL)),
         })
+    }
+
+    /// The contract in the `properties` of a table with `history`: its key columns under the names
+    /// they have now, whatever the properties call them.
+    pub fn of_table(properties: &HashMap<String, String>, history: &ColumnHistory) -> Result<Self> {
+        let mut contract = Self::from_properties(properties)?;
+        match history.key_names(&contract) {
+            Ok(names) => {
+                contract.series_key = names.series_key;
+                contract.time_column = names.time_column;
+                contract.ingest_time_column = names.ingest_time_column;
+                contract.keys_renamed = names.changed;
+            }
+            Err(why) => contract.unknown_keys = Some(why),
+        }
+        Ok(contract)
+    }
+
+    /// Errors when Timelake can't tell which columns the key columns are, so must not write rows:
+    /// it could take readings of two series for duplicates. The error says what to do.
+    pub fn check_keys(&self) -> Result<()> {
+        self.unknown_keys.as_ref().map_or(Ok(()), |why| Err(FormatError::new(why.clone())))
     }
 
     /// Errors when this Timelake can't read the table correctly: its format is newer than
