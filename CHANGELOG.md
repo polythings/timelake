@@ -112,6 +112,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Fixed
 
+- `drop_table` deleted files that aren't Timelake's: a name without a table, but with a directory, such as a table of
+  another Iceberg catalog, lost everything in it. Now such a drop is an error and deletes nothing, and so is creating a
+  table in such a directory ([#352](https://github.com/polythings/timelake/issues/352)). What Timelake itself left
+  there is still deleted.
 - `timelake upgrade` on a table without a last-value index, such as one that another engine has written to:
   - Rows that others appended while it read the table weren't in the index, and after a rollback it had rows that the
     table no longer has. `latest()` answered from it until the next reading of each series. The upgrade now adds the

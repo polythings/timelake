@@ -222,6 +222,7 @@ impl Lake {
 
     /// Creates a table from an Arrow schema. Arrow types are normalized to what Iceberg supports
     /// (e.g. any timestamp → microseconds, small ints → int, dictionaries → their value type).
+    /// An error if files of another program are where the table would be.
     pub async fn create_table<N>(&self, name: N, schema: &ArrowSchema, opts: TableOptions) -> Result<Table>
     where
         N: TryInto<TableName>,

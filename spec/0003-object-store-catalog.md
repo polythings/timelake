@@ -48,6 +48,13 @@ concurrent writers need nothing but the bucket.
      on S3, 256 on Azure, and 10 side by side elsewhere. If the drop is killed while a group goes, such a process can
      read the old table until someone drops it again. Its commits fail. With one version after the other, a drop
      took 36 requests with 21 metadata files and 115 with 101, most of them in sequence. It takes 15 now with either.
+- **Whose files a drop deletes:** with a version or a marker there, the directory is Timelake's, and all files in it
+  go, also those of other engines, which write to the table under names of their own. With neither, it can be another
+  program's: a table of another Iceberg catalog, or plain Parquet files. If a file has a name that Timelake doesn't
+  give (`layout::is_timelakes`), the drop deletes nothing and is an error, and so is creating a table there, which would
+  make the directory Timelake's. Files whose names start with a dot or an underscore don't count, as file managers
+  leave some. If all are Timelake's by name, they are what a drop by 0.7.0 left, or a writer that came too late: a drop
+  deletes them, and a new table can be created beside them.
 - **Creating a table** puts version 1, or the one after the marker, and lists the versions before it says that the table
   exists, as a commit does: if the marker of a newer drop is there, it tries again above that one. A put that was refused
   or failed is read back. If there is a table without a hint, as after a create that crashed, `create_table` writes the
@@ -79,8 +86,6 @@ concurrent writers need nothing but the bucket.
 
 ## Open questions and issues
 
-- [#352](https://github.com/polythings/timelake/issues/352): `drop_table` deletes files that aren't Timelake's in a
-  directory without a table.
 - [#353](https://github.com/polythings/timelake/issues/353): every dropped name costs two requests in each `tables()`,
   `create_table`, and `drop_table`.
 
@@ -97,3 +102,5 @@ concurrent writers need nothing but the bucket.
   all look for, and the put-if-absent decides between them. The marker doesn't have the old table's id under the key
   `table-uuid`, so that a Timelake which checks its commits, but doesn't know markers, can't take it for a version of
   the table.
+- 2026-12-24: without a version or a marker, a drop deletes nothing if there are files of another program, and no table
+  is created beside them (#352).
