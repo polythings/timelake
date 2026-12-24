@@ -27,7 +27,7 @@ from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from timebench import BENCH, DATA
+from timebench import BENCH, DATA, meta
 from timebench.process import Process, python, side_by_side
 from timebench.s3_memory import BUCKET, Bucket, Gate, Server
 
@@ -481,7 +481,7 @@ class Known:
 
 KNOWN = (
     Known(303, "the client has no nested columns", ".*client", "nested", "check (rows|latest)", nested_left_out),
-    Known(306, "a JSON head has no NaN", "(main|release)$", "nan|nested", "check latest", nan_is_null, heads="json"),
+    Known(306, "a JSON head has no NaN", "release$", "nan|nested", "check latest", nan_is_null, "json", (0, 7, 0)),
     Known(284, "queries lose NaN", "release$", "nan|nested", "check high values", nan_rows_lost, release=(0, 7, 0)),
 )
 """A fix gives its entry the last release that has the bug: until then, a full run fails if nothing shows it."""
@@ -793,6 +793,9 @@ def gone(results: Iterable[Result]) -> list[Known]:
 def main(options: Options, out: Path | None = None) -> bool:
     """Runs the cases and prints them; returns whether nothing was wrong that has no issue."""
     began, results = time.monotonic(), []
+    print(f"main {meta.build(meta.library(options.engine))}")
+    if options.release:
+        print(f"release {options.version} {meta.build(meta.library(options.release / 'python'))}")
     for kind, done in run(options):
         results += done
         wrong = sum(bool(r.wrong) for r in done)

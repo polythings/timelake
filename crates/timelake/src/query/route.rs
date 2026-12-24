@@ -647,7 +647,7 @@ fn split_filters<'a>(filters: Vec<&'a Expr>, keys: &HashSet<&str>, time: &str) -
 }
 
 /// The inclusive bounds (µs) a comparison of the time column with a constant puts on it.
-fn time_bounds(e: &Expr, time: &str) -> Option<(i64, i64)> {
+pub(super) fn time_bounds(e: &Expr, time: &str) -> Option<(i64, i64)> {
     match e {
         Expr::BinaryExpr(BinaryExpr { left, op, right }) => {
             let (op, value) = match (is_time(left, time), is_time(right, time)) {

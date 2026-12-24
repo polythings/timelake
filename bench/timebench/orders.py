@@ -23,6 +23,7 @@ from itertools import takewhile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from timebench import meta
 from timebench.process import CheckError, Process, python, side_by_side
 from timebench.s3_memory import BUCKET, Bucket, Fate, Gate, Request, Server
 
@@ -71,6 +72,9 @@ SCENARIOS = {
     "again": "a batch is sent again after many commits by others, when the table has forgotten its id",
     "takeback": "a writer deletes the version it wrote after the drop, and goes on when others have written more",
 }
+LEAST = {"dropper": 40, "creator": 20, "cold": 4, "unclear": 4, "below": 4, "gap": 3}
+"""The fewest orders that these have; the others in ``SCENARIOS`` have 2. A group that runs fewer has failed: it has
+missed what it is about."""
 NOT_JS = ("dropper", "creator", "unread")
 """What the JavaScript writer is never in: it creates and drops no tables, and holds one only once it has appended."""
 QUICK = (
@@ -1058,9 +1062,20 @@ class Orders:
                     result.known.append(str(bug))
                     result.wrong.clear()
                 results.append(result)
+            least = LEAST.get(name, 2) if name in SCENARIOS else len(self.numbers(name, quick=quick))
+            self.require(results and len(results) >= least, f"{len(results)} orders ran, of at least {least}")
         except CheckError as e:
             results.append(Result(name, "", wrong=[BROKEN], notes=[str(e)[:400]]))
         return results
+
+    def numbers(self, name: str, *, quick: bool) -> list[int]:
+        """The requests at which the writer is held in the orders of ``position/event``."""
+        position, event = name.split("/")
+        steps = self.steps(position)
+        wanted = {1, steps.commit, steps.pruned, steps.last} if quick else set(steps.tried)
+        if event.startswith("left"):  # the drop deletes the version the writer has written
+            wanted = {number for number in wanted if number <= steps.commit}
+        return [number for number in steps.tried if number in wanted]
 
     def orders(self, name: str, *, quick: bool) -> Iterator[Result]:
         """Runs the orders of a group, one after the other."""
@@ -1068,17 +1083,14 @@ class Orders:
             scenario: Callable[[], Iterator[Result]] = getattr(self, name)
             yield from scenario()
             return
-        position, event = name.split("/")
-        steps = self.steps(position)
-        for number in steps.tried:
-            if quick and number not in {1, steps.commit, steps.pruned, steps.last}:
-                continue
-            if number > steps.commit and event.startswith("left"):
-                continue  # the drop deletes the version the writer has written
-            try:
-                yield self.append(position, event, number)
-            except CheckError as e:
-                yield Result(name, str(number), str(self.gate.met or ""), wrong=[BROKEN], notes=[str(e)[:400]])
+        yield from (self.order(name, number) for number in self.numbers(name, quick=quick))
+
+    def order(self, name: str, number: int) -> Result:
+        """One order of ``position/event``. If it can't be made, the ones after it still run."""
+        try:
+            return self.append(*name.split("/"), number)
+        except CheckError as e:
+            return Result(name, str(number), str(self.gate.met or ""), wrong=[BROKEN], notes=[str(e)[:400]])
 
 
 @dataclass(frozen=True)
@@ -1155,6 +1167,9 @@ def table(results: Sequence[Result]) -> str:
 def main(options: Options, out: Path | None = None) -> bool:
     """Runs the orders and prints them; returns whether all were right."""
     began, results = time.monotonic(), []
+    print(f"engine {meta.build(meta.library(options.engine))}")
+    if options.others:
+        print(f"others {meta.build(meta.library(options.others))}")
     for group, done in run(options):
         results += done
         wrong = [r for r in done if r.wrong]

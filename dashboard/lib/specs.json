@@ -73,8 +73,8 @@
     "updated": "2026-12-24",
     "versions": ["0.1.0", "0.5.0", "unreleased"],
     "summary": "The latest row of every series, kept in a small Parquet file per snapshot, so \"the current state of every device\" is answered in a few requests instead of a scan. Latest-row queries are rewritten onto it automatically. It works at hundreds of thousands of series; making its cost per commit independent of the series count is open.",
-    "related": [7, 12, 19, 21],
-    "issues": [57, 119, 120, 288, 290, 361],
+    "related": [4, 7, 12, 19, 21],
+    "issues": [19, 57, 119, 120, 288, 290, 361, 366],
     "milestones": ["v0", "millions-of-series"]
   },
   {
@@ -460,11 +460,11 @@
     "title": "Ingestion and rules",
     "area": "Services",
     "status": "in-progress",
-    "updated": "2026-12-23",
+    "updated": "2026-12-24",
     "versions": ["unreleased"],
     "summary": "A library-first pipeline for ingestion with in-stream rules (thresholds, flatlines, heartbeats, anomalies), deployable embedded, on Lambda, as a container or at the edge, writing alarms to an events table and real-time sinks.",
     "related": [2, 11, 14, 37, 42],
-    "issues": [48, 54, 109, 110, 256, 270],
+    "issues": [48, 54, 109, 110, 270],
     "milestones": ["fresh-data", "technical-preview"]
   },
   {

@@ -28,10 +28,13 @@ use datafusion::optimizer::simplify_expressions::ExprSimplifier;
 use datafusion::prelude::Expr;
 use timelake_format::rows::UTC;
 
+use super::limits::max_time_buckets;
 use super::time;
+use crate::error::Error;
 
-/// The most buckets `time_buckets` makes: a guard against a width typed in the wrong unit.
-const MAX_BUCKETS: i64 = 10_000_000;
+/// The most buckets that `time_buckets` makes without the setting `max-time-buckets`: a guard against a width typed in the
+/// wrong unit.
+const MAX_BUCKETS: u64 = 10_000_000;
 
 /// `time_buckets(width, start, end [, origin])`: one row per bucket, column `bucket`, from the
 /// bucket holding `start` (aligned like `time_bucket`, to the Unix epoch or `origin`) to the last
@@ -66,8 +69,13 @@ impl TableFunctionImpl for TimeBuckets {
         let (first, count) = buckets(width, start, end, origin).ok_or_else(|| {
             DataFusionError::Plan("time_buckets: the buckets fall outside the timestamp range".into())
         })?;
-        if count > MAX_BUCKETS {
-            return plan_err!("time_buckets would make {count} buckets, more than {MAX_BUCKETS}");
+        let max = max_time_buckets(session.config_options()).unwrap_or(MAX_BUCKETS);
+        if count.unsigned_abs() > max {
+            let msg = format!(
+                "time_buckets would make {count} buckets, more than {max}. Use wider buckets or a shorter time range, or \
+                 raise the setting timelake.max_time_buckets"
+            );
+            return Err(Error::LimitExceeded(msg).into());
         }
         let buckets =
             TimestampMicrosecondArray::from_iter_values((0..count).map(|i| first + i * width)).with_timezone(UTC);
