@@ -165,7 +165,7 @@ def test_every_group_of_the_quick_set_exists() -> None:
 def test_a_group_with_too_few_orders_fails(monkeypatch: pytest.MonkeyPatch, *, ran: int, enough: bool) -> None:
     monkeypatch.setattr(orders.Orders, "gap", lambda _: iter([orders.Result("gap", str(n)) for n in range(ran)]))
     check = orders.Orders.__new__(orders.Orders)  # without the server and the processes
-    check.bugs = ()
+    check.bugs = []
     wrong = [r for r in check.group("gap") if r.wrong]
     assert ([(r.wrong, r.notes) for r in wrong] == []) == enough, wrong
 
