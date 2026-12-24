@@ -273,6 +273,14 @@ impl Table {
         self
     }
 
+    /// This version for a read that gets each row once, the latest write of it, also if the table's settings say that
+    /// queries see all copies.
+    pub(crate) fn deduplicated(mut self) -> Self {
+        let contract = &mut self.version.contract;
+        (contract.dedup, contract.read_dedup) = (true, true);
+        self
+    }
+
     /// This version, read from or written to its metadata file with this `ETag`.
     pub(crate) fn read_from(mut self, e_tag: ETag) -> Self {
         self.version.metadata_file = MetadataFile { e_tag, confirmed: true };

@@ -116,6 +116,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   - The index wasn't sorted, so the next append could leave a series in it twice, and `latest()` gave an old reading
     beside the new one. An index that an earlier version built is put right by the next append, whichever writer
     makes it (#361).
+  - With `read-dedup` or `dedup` off, a reading that was written twice could be in the index with its earlier value,
+    which `latest()` gave until the next reading of that series. The index now has the later write (#308).
 - Retention took a series out of the last-value index once its newest row was older than the retention, even while the
   partition with that row stayed, so `latest` and latest-row queries missed a series that a scan found. The index now
   loses exactly the series whose rows are dropped. In an existing table such a series is back with its next row.

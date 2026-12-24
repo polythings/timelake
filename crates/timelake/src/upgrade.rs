@@ -226,12 +226,14 @@ async fn build_index(table: &Table) -> Result<Table> {
     Err(gave_up(&table))
 }
 
-/// The newest row of every series among the files of `table`, sorted as an index is.
+/// The newest row of every series among the files of `table`, sorted as an index is. Of a row that was written twice it
+/// takes the later write, as appends and compaction do, also if queries on the table see both.
 async fn newest_rows(table: &Table) -> Result<RecordBatch> {
     let Some(time_column) = &table.contract().time_column else {
         return Err(Error::invalid(format!("{} has no time column", table.name())));
     };
-    let rows = Session::new(table.lake().clone()).newest_rows(table.clone(), time_column)?.collect().await?;
+    let session = Session::new(table.lake().clone());
+    let rows = session.newest_rows(table.clone().deduplicated(), time_column)?.collect().await?;
     let schema = table.schema();
     let rows = rows.iter().map(|b| align_batch(b, &schema)).collect::<Result<Vec<_>, _>>()?;
     Ok(latest_per_series(&schema, table.contract(), &rows)?.unwrap_or_else(|| RecordBatch::new_empty(schema)))
@@ -256,7 +258,9 @@ mod tests {
     use arrow::datatypes::{Float64Type, Int32Type};
 
     use super::*;
-    use crate::testing::{FaultyStore, Op, T0, append_without_index, batch, faulty_lake, no_maintenance, opts, reopen};
+    use crate::testing::{
+        FaultyStore, Op, T0, append_inserted_at, append_without_index, batch, faulty_lake, no_maintenance, opts, reopen,
+    };
     use crate::{AppendOptions, MaintainOptions};
 
     fn rows(t: &Table) -> u64 {
@@ -271,9 +275,12 @@ mod tests {
     }
 
     async fn old_table_on() -> (crate::Lake, Arc<FaultyStore>, Table) {
+        old_table_with(opts()).await
+    }
+
+    async fn old_table_with(mut o: crate::TableOptions) -> (crate::Lake, Arc<FaultyStore>, Table) {
         let (lake, store) = faulty_lake();
-        let mut o = opts();
-        o.properties = HashMap::from([(property::HEAD_FORMAT.into(), timelake_format::NO_HEAD.into())]);
+        o.properties.insert(property::HEAD_FORMAT.into(), timelake_format::NO_HEAD.into());
         let t = lake.create_table("iot.r", &crate::testing::schema(), o).await.unwrap();
         let unversioned = [(property::FORMAT_VERSION.into(), FormatVersion::UNVERSIONED.to_string())];
         let t = write_properties(&t, &unversioned, &[]).await.unwrap();
@@ -409,6 +416,29 @@ mod tests {
             });
             upgraded.unwrap();
             assert_eq!(latest(&store).await, expected, "{meanwhile:?}");
+        }
+    }
+
+    /// Of a row that was written twice, the index has the later insertion, and without an insertion time the later
+    /// commit, also in a table whose queries see both. Here the later insertion is committed first.
+    #[tokio::test]
+    async fn the_index_has_the_later_write_of_a_row() {
+        for (dedup, read_dedup) in [(true, true), (true, false), (false, true)] {
+            for ingest_time in [true, false] {
+                let properties = HashMap::from([(property::READ_DEDUP.into(), read_dedup.to_string())]);
+                let o = opts();
+                let o = crate::TableOptions { dedup: Some(dedup), ingest_time: Some(ingest_time), properties, ..o };
+                let (_, store, mut t) = old_table_with(o).await;
+                for (value, inserted) in [(1.0, 2), (2.0, 1)] {
+                    let rows: Vec<_> = (100..300).map(|d| (T0 + 5, d, value)).collect();
+                    t = append_inserted_at(&t, &[batch(&rows)], inserted).await;
+                }
+                t.upgrade(&UpgradeOptions { compact: false, ..Default::default() }).await.unwrap();
+                let later = if ingest_time { 1.0 } else { 2.0 };
+                let expected: Vec<_> = [(1, 3.0), (2, 2.0)].into_iter().chain((100..300).map(|d| (d, later))).collect();
+                let case = format!("dedup: {dedup}, on read: {read_dedup}, insertion time: {ingest_time}");
+                assert_eq!(latest(&store).await, expected, "{case}");
+            }
         }
     }
 

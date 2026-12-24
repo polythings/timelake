@@ -31,7 +31,8 @@ hundreds of thousands of series; making its cost per commit independent of the s
   ([`bench/results/PERFORMANCE.md`](../bench/results/PERFORMANCE.md), P10). Among rows with the same series, the latest
   insertion time wins, then the later commit ([spec 12](0012-late-data-and-dedup.md)).
 - **Built by `timelake upgrade`** for a table that has none: the newest row of every series, from a scan, sorted as the
-  merge needs it. An index is only right for the rows it was made from. If others commit first, the upgrade adds the
+  merge needs it. Of a row written twice it has the later write, also if `read-dedup` or `dedup` is off (#308). An
+  index is only right for the rows it was made from. If others commit first, the upgrade adds the
   newest rows of the files appended since, or, after anything but appends and compactions, scans the table again. It
   goes on only on top of a version with the same rows (#308). Up to 0.7.0 the index that it built wasn't sorted, and
   the appends after it could leave a series in it twice. So the merge looks whether an index is sorted, with the keys
