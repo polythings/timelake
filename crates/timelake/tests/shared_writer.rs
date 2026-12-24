@@ -3617,10 +3617,11 @@ async fn shared_writer_and_a_late_head_of_the_same_version() {
 }
 
 /// The same with a head of a higher version than the next table has, whose metadata file is gone, or still there and
-/// passed over.
+/// passed over. A writer that opened the table when the head was there already hasn't got the table's files, and
+/// deletes the head.
 #[tokio::test]
 async fn shared_writer_and_a_late_head_of_a_higher_version() {
-    for file_left in [false, true] {
+    for (file_left, opened_after) in [(false, false), (false, true), (true, false), (true, true)] {
         let (dir, lake) = temp_lake();
         let t = expiring_table(&lake, 30, 5).await;
         timelake::flush().await;
@@ -3629,18 +3630,22 @@ async fn shared_writer_and_a_late_head_of_a_higher_version() {
         let (old_head, old_file) = (std::fs::read(&head).unwrap(), std::fs::read(&file).unwrap());
         let new = recreate_without_a_marker(dir.path(), opts(), 2).await;
         timelake::flush().await;
+        let host = EngineHost::new(&lake);
+        let mut state = TableState::load(&&host, t.location()).await.unwrap();
         std::fs::write(&head, &old_head).unwrap();
         if file_left {
             std::fs::write(&file, &old_file).unwrap();
         }
-
-        let host = EngineHost::new(&lake);
-        let state = TableState::load(&&host, t.location()).await.unwrap();
-        assert_eq!(shared_append(&host, &state, 300).await.unwrap().version, 4);
-        let stored = std::fs::read(&head).unwrap();
-        assert_eq!(Header::parse(&stored).map(|h| h.version), Some(4), "{file_left}");
-        assert_eq!(values(dir.path()).await, expected((200..202).chain(300..301)), "{file_left}");
+        if opened_after {
+            state = TableState::load(&&host, t.location()).await.unwrap();
+        }
         assert_eq!(state.metadata.table_uuid().unwrap(), new.metadata().uuid().to_string());
+
+        let case = format!("file left: {file_left}, opened after: {opened_after}");
+        assert_eq!(shared_append(&host, &state, 300).await.unwrap().version, 4);
+        let stored = std::fs::read(&head).ok().map(|head| Header::parse(&head).unwrap().version);
+        assert_eq!(stored, (!opened_after).then_some(4), "{case}");
+        assert_eq!(values(dir.path()).await, expected((200..202).chain(300..301)), "{case}");
     }
 }
 

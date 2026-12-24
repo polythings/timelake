@@ -174,7 +174,8 @@ impl TableState {
     /// Writes the head of this version unless the stored one is as new. Two writers racing can
     /// leave the older head; readers notice it is behind the listing and skip it. (The engine
     /// replaces a head with a conditional PUT instead, so it never moves back.) One of a dropped
-    /// table is replaced whatever its version is.
+    /// table is replaced whatever its version is. A writer that hasn't read the table's files
+    /// deletes a head that it would replace: readers then go by the metadata files.
     pub async fn write_head<S: Store>(&self, host: &S) -> WriteResult<()> {
         let uri = head_uri(&self.location);
         let Some(codec) = self.contract.head_format.as_deref().and_then(built_in) else {
@@ -182,7 +183,7 @@ impl TableState {
             return Ok(host.delete(&[uri]).await?);
         };
         let stored = host.get_range(&uri, 0, MAX_HEADER).await.ok();
-        let keep = match stored.and_then(|prefix| Header::parse(&prefix).map(|h| h.version)) {
+        let keep = match stored.as_ref().and_then(|prefix| Header::parse(prefix).map(|h| h.version)) {
             Some(version) => match version.cmp(&self.version) {
                 Ordering::Less => false,
                 // It can be another table's, which was dropped without a marker (spec 3).
@@ -197,7 +198,9 @@ impl TableState {
         if keep {
             return Ok(());
         }
-        let Some(files) = &self.files else { return Ok(()) };
+        let Some(files) = &self.files else {
+            return if stored.is_some() { Ok(host.delete(&[uri]).await?) } else { Ok(()) };
+        };
         let budget = self.contract.head_inline_bytes;
         let mut head = HeadBuilder::new(self.version, codec, self.metadata.to_json(), files, budget)?;
         if let Some(index) = &self.last_values {
