@@ -3,7 +3,7 @@ number: 6
 title: Last-value index
 area: Tables and storage
 status: in-progress
-updated: 2026-10-19
+updated: 2026-12-23
 versions: [0.1.0, 0.5.0, unreleased]
 related: [7, 12, 21]
 issues: [19, 57, 119, 120]
@@ -11,7 +11,7 @@ issues: [19, 57, 119, 120]
 
 # 6. Last-value index
 
-**In progress** · updated 2026-10-19 · versions 0.1.0, 0.5.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Millions of series](milestones/millions-of-series.md)
+**In progress** · updated 2026-12-23 · versions 0.1.0, 0.5.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Millions of series](milestones/millions-of-series.md)
 · related: [spec 7](0007-table-head.md), [spec 12](0012-late-data-and-dedup.md), [spec 21](0021-reader.md)
 
 ## Summary
@@ -30,6 +30,9 @@ hundreds of thousands of series; making its cost per commit independent of the s
   100,000-row append to a table of 1,000,000 series 264 → 171 ms
   ([`bench/results/PERFORMANCE.md`](../bench/results/PERFORMANCE.md), P10). Among rows with the same series, the latest
   insertion time wins, then the later commit ([spec 12](0012-late-data-and-dedup.md)).
+- **Schema changes:** an index has the columns the table had when it was written. Reading and extending it fits it to
+  the table's schema by Iceberg field id: a renamed column keeps its values, a dropped one is left out, and a new one
+  is null.
 - **Reads:** the Timelake reader rewrites latest-row queries (`ROW_NUMBER() … = 1`, `ORDER BY time DESC LIMIT 1` per
   series, `timelake latest`) onto the index. v0: 12 requests instead of 1,700–3,600 on S3; with the head, a cold
   `latest` takes one round trip.
@@ -58,3 +61,4 @@ hundreds of thousands of series; making its cost per commit independent of the s
 - 2026-10-16: insertion time decides the latest row
 - 2026-10-19: extended by merging sorted indexes; moved from SPEC.md (spec 6, spec 26) into this spec when the specs
   were regrouped one per feature.
+- 2026-12-23: read and extended after another program changed the table's schema

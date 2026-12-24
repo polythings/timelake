@@ -70,7 +70,7 @@
     "title": "Last-value index",
     "area": "Tables and storage",
     "status": "in-progress",
-    "updated": "2026-10-19",
+    "updated": "2026-12-23",
     "versions": ["0.1.0", "0.5.0", "unreleased"],
     "summary": "The latest row of every series, kept in a small Parquet file per snapshot, so \"the current state of every device\" is answered in a few requests instead of a scan. Latest-row queries are rewritten onto it automatically. It works at hundreds of thousands of series; making its cost per commit independent of the series count is open.",
     "related": [7, 12, 21],
