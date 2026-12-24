@@ -1,7 +1,8 @@
 //! `InfluxDB` line protocol: `measurement,tag=v field=1i,other="text" 1767225600000000000`.
 //!
 //! Tags are read as text and fields as their type, each into the column of its name. The
-//! measurement goes to the column `measurement`, if there is one, and the time to `time`.
+//! measurement goes to the column `measurement`, and the time to `time`. Lines of one point are
+//! joined in [`points`](super::points).
 //! Written from `InfluxDB`'s public description of the format.
 
 use std::borrow::Cow;

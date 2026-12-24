@@ -133,6 +133,20 @@ async fn no_reading_replaces_one_of_another_measurement() {
     assert_eq!(s.count("SELECT count(*) FROM iot.r").await, 0);
 }
 
+/// Nor do the lines of a point replace each other, as Telegraf writes them.
+#[tokio::test]
+async fn all_fields_of_a_point_are_there() {
+    let schema = "time:timestamptz, measurement:string, host:string, load1:double, uptime:long, uptime_format:string";
+    let s = Service::with_table(schema, "measurement, host", "", FAST).await;
+    let lines = "system,host=worker-01 load1=3.72 1748000000000000000\n\
+                 system,host=worker-01 uptime=1249632i 1748000000000000000\n\
+                 system,host=worker-01 uptime_format=\"14 days, 11:07\" 1748000000000000000\n";
+    assert_eq!(answer(s.post("/api/v2/write", "text/plain", lines)).await, (204, Value::Null));
+    let all = "SELECT count(*) FROM iot.r \
+               WHERE load1 = 3.72 AND uptime = 1249632 AND uptime_format = '14 days, 11:07'";
+    assert_eq!((s.count(all).await, s.pipeline.stats().rows), (1, 1));
+}
+
 /// Nor does a line that has nothing for the table.
 #[tokio::test]
 async fn a_line_of_ignored_fields_replaces_nothing() {
