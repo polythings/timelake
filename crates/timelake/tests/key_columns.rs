@@ -13,7 +13,7 @@ use common::{
     Change, T0, change_fields, change_metadata, f64_values, no_maintenance, opts, rows, scalar_i64, temp_lake,
 };
 use serde_json::{Value, json};
-use timelake::{Error, Lake, MaintainOptions, Session, Table, UpgradeOptions, property};
+use timelake::{Error, Lake, MaintainOptions, Session, Table, TableOptions, UpgradeOptions, property};
 use timelake_format::metadata::{Metadata, TimelakeMetadata};
 
 /// The columns of [`readings`] when the table is created.
@@ -124,6 +124,55 @@ async fn a_dropped_insertion_time_can_be_unset() {
     let (_, appended) = table.append(&[readings(NAMES, 2)], no_maintenance()).await.unwrap();
     assert_eq!(appended.rows, 2);
     assert_eq!(scalar_i64(&Session::new(lake), "SELECT count(*) FROM iot.r").await, 6);
+}
+
+/// A file that was written without `timelake.dedup` can have two copies of a reading, the later one by insertion time last.
+/// If the setting names another column by now, that can be the older one.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_latest_copy_in_a_file_goes_by_the_insertion_time_that_is_set_now() {
+    let reading = |device: i32, value: f64, arrived: i64| {
+        let time = |at: i64| Arc::new(TimestampMicrosecondArray::from(vec![at]).with_timezone("UTC"));
+        let columns: [(&str, ArrayRef); 4] = [
+            ("time", time(T0)),
+            ("device", Arc::new(Int32Array::from(vec![device]))),
+            ("value", Arc::new(Float64Array::from(vec![value]))),
+            ("arrived", time(T0 + arrived)),
+        ];
+        RecordBatch::try_from_iter(columns).unwrap()
+    };
+    let (dir, lake) = temp_lake();
+    let options = TableOptions { dedup: Some(false), ..opts() };
+    let mut table = lake.create_table("iot.r", &reading(1, 1.0, 2).schema(), options).await.unwrap();
+    for (value, arrived) in [(1.0, 2), (2.0, 1)] {
+        (table, _) = table.append(&[reading(1, value, arrived)], no_maintenance()).await.unwrap();
+    }
+    let (table, report) = table.maintain(MaintainOptions::default()).await.unwrap();
+    assert_eq!((report.files_rewritten, report.duplicates_removed), (2, 0), "one file with both copies");
+    timelake::flush().await;
+
+    // Another program switches it on, and drops the insertion time.
+    change_metadata(&dir, &table, |m| m["properties"]["timelake.dedup"] = json!("true"));
+    let values = async |what: &str, expected: &[f64]| {
+        for strategy in ["merge", "keys-first"] {
+            let session = Session::new(reopened(&dir).await.0);
+            session.sql(&format!("SET timelake.read_dedup_strategy = '{strategy}'")).await.unwrap();
+            let found = f64_values(&rows(&session, "SELECT value FROM iot.r ORDER BY device").await);
+            assert_eq!(found, expected, "{what}, {strategy}");
+        }
+    };
+    values("by the first insertion time", &[2.0]).await;
+    let (_, table) = reopened(&dir).await;
+    change_fields(&dir, &table, |f| f.retain(|f| f["name"] != "_ingest_ts"));
+    let (_, table) = reopened(&dir).await;
+    let table = table.set_properties(&[("ingest-time-column", Some("arrived"))]).await.unwrap();
+    values("by the second one", &[1.0]).await;
+
+    // A merge keeps the same copy.
+    let (table, _) = table.append(&[reading(2, 3.0, 3)], no_maintenance()).await.unwrap();
+    let (_, report) = table.maintain(MaintainOptions::default()).await.unwrap();
+    assert_eq!((report.files_rewritten, report.duplicates_removed), (2, 1));
+    timelake::flush().await;
+    values("compacted", &[1.0, 3.0]).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -59,12 +59,14 @@ hundreds of thousands of series; making its cost per commit independent of the s
   version can write the wrong values into a head, beside an index file that is still right. Nothing in either says so.
   So latest-row queries read the data files if any name has belonged to two columns, if the fields inside a column
   have changed in more than added or dropped ones, or if the metadata has lost a schema (`Contract::index_counts`). The
-  same if the key's settings named other columns for a while ([spec 4](0004-table-contract.md), #342). If
-  it can't be told which columns the key is, `latest` stops with the same error as other queries. `timelake duckdb`
-  names the index only if it counts. One history can't be seen: names are swapped, 0.7.0 appends, the names are
-  swapped back (for which Iceberg's Java library uses the first schema again), and a cleanup removes the schema in
-  between. Nothing in the metadata says then that it existed, so the wrong index counts ([spec 19](0019-compaction.md)
-  has the like for compaction). A mark that says that an index is by this key and these columns comes with #57.
+  same if the key's settings named other columns until Timelake set them back
+  ([spec 4](0004-table-contract.md), #342). If another program sets them back itself, the metadata doesn't show it, and
+  an index that Timelake 0.7.0 extended meanwhile still counts. If it can't be told which columns the key is, `latest`
+  stops with the same error as other queries. `timelake duckdb` names the index only if it counts. One more history can't
+  be seen: names are swapped, 0.7.0 appends, the names are swapped back (for which Iceberg's Java library uses the first
+  schema again), and a cleanup removes the schema in between. Nothing in the metadata says then that it existed, so the
+  wrong index counts ([spec 19](0019-compaction.md) has the like for compaction). A mark that says that an index is by
+  this key and these columns comes with #57.
 - **Reads:** the Timelake reader rewrites latest-row queries (`ROW_NUMBER() … = 1`, `ORDER BY time DESC LIMIT 1` per
   series, `timelake latest`) onto the index. v0: 12 requests instead of 1,700–3,600 on S3; with the head, a cold
   `latest` takes one round trip.
