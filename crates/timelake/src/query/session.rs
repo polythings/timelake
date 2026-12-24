@@ -125,7 +125,7 @@ impl Session {
     /// Plans one parsed statement. Statements about rollups run here and return a summary.
     pub async fn execute(&self, statement: Statement) -> Result<DataFrame> {
         match statement {
-            Statement::Sql(s) => Box::pin(self.limited(self.plan_sql(*s))).await,
+            Statement::Sql(s) => self.limited(self.plan_sql(*s)).await,
             Statement::Rollup(r) => self.execute_rollup(r).await,
         }
     }
@@ -279,10 +279,14 @@ impl Session {
     }
 
     /// The query `plan` makes, to run within the session's limits.
-    async fn limited(&self, plan: impl Future<Output = Result<DataFrame>>) -> Result<DataFrame> {
-        let started = Instant::now();
-        let timeout = query_timeout(self.ctx.state().config().options());
-        self.memory.limited(within(timeout, plan).await?, started.elapsed())
+    fn limited(&self, plan: impl Future<Output = Result<DataFrame>>) -> impl Future<Output = Result<DataFrame>> {
+        // On the heap: planning's future is large, and would be part of every caller's.
+        let plan = Box::pin(plan);
+        async move {
+            let started = Instant::now();
+            let timeout = query_timeout(self.ctx.state().config().options());
+            self.memory.limited(within(timeout, plan).await?, started.elapsed())
+        }
     }
 
     async fn plan_latest(&self, table: TableName) -> Result<DataFrame> {
