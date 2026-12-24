@@ -97,6 +97,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   of readings once. All four, hourly for 1,000 tags over 30 days: 3.5 → 2.1 s.
 - TypeScript client: `table.info()` has the table's `ingestTimeColumn` and `retention` (`90d`), as the CLI and Python
   give them.
+- Setting `expired-file-retention` (1 hour by default, `off` to delete at once): how long files stay after the last
+  snapshot using them was replaced. `maintain` reports the files that wait as `objects_waiting`.
 - `timelake create --schema` takes every Iceberg primitive type by name, such as `long`, `decimal(10,2)`,
   `timestamptz_ns` and `uuid`, besides the SQL spellings it took (`bigint`, `text`, `bool`).
 
@@ -134,6 +136,24 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - A process that had a table open and was idle while others committed and expired kept reading its old version. It now
   finds the newest one, as it does a table that was dropped and created again.
 - `create_table` could succeed over an existing table that had lost its version hint, and its version 1 to expiry.
+- With many commits a minute, snapshots beyond `max-snapshots` expired within minutes and their files were deleted at
+  once, so a query still running on one failed with missing files. Files now stay for `expired-file-retention` after
+  they were replaced; storage holds up to an hour more of replaced files by default.
+- An expiry cut short after its commit left files nothing would ever delete. It now writes down what it is going to
+  delete before it commits, and a later run finishes the work.
+- One file that could not be deleted, such as one another engine added from another bucket, kept an expiry from deleting
+  the rest. Files elsewhere are now left alone and reported as `objects_outside`; after another failure the run goes on
+  and returns the error at the end.
+- A URI in a bucket whose name starts with the lake's (`s3://lake-2/…` for `s3://lake`) was taken for an object of the
+  lake.
+- Expiry by a writer whose version of the table was outdated could delete files the table still uses. It now checks what
+  the newest version uses right before it deletes, and reports what it kept for that reason as `objects_kept`. If it
+  can't tell, it deletes nothing. ([#256](https://github.com/polythings/timelake/issues/256))
+- **A table created right after a drop could lose all its metadata.** An expiry that was still running when another
+  process dropped the table and created it again deleted old metadata files by their number, and those of the new table
+  have the same ones, so every process then got "table not found". Expiry now makes sure that the files are its own
+  table's, and that the table is still there, before it deletes any.
+  ([#293](https://github.com/polythings/timelake/issues/293))
 - Queries lost rows with NaN in a float column when a file, a row group, or a page was skipped by its bounds, which leave
   NaN out: `WHERE value > 7`, `value <> 5`, `value = 'NaN'`, and sorts with a limit could miss them, depending on how the
   data was spread over files. A file that has NaN in a column, or whose manifest doesn't count them, is no longer skipped
