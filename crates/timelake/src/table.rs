@@ -43,8 +43,8 @@ pub(crate) struct TableVersion {
     schema: SchemaRef,
     /// The live files, when known without reading manifests (from the head, or derived by a commit).
     files: Option<Arc<Vec<LiveEntry>>>,
-    /// For a version loaded from the head for a query: whether a newer version exists. The task that
-    /// finds out has the lake until it is done.
+    /// For a version loaded from the head for a query: whether a newer version exists. A spawned task
+    /// finds out. It has the lake until it is done, whether or not anybody waits for it.
     check: Option<FreshnessCheck>,
     /// The version's metadata file.
     metadata_file: MetadataFile,
