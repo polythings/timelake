@@ -26,7 +26,8 @@ pub const PART_BYTES: usize = 8 << 20;
 /// Options for [`append`].
 #[derive(Clone, Debug, Default)]
 pub struct AppendOptions {
-    /// Idempotency key: appending the same batch id twice commits once.
+    /// Idempotency key: appending the same batch id twice commits once, as long as the snapshot of the
+    /// first append is kept.
     pub batch_id: Option<String>,
     /// Extra snapshot summary properties.
     pub properties: HashMap<String, String>,

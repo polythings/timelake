@@ -8,9 +8,11 @@
 //! rewritten, retries, judging a conditional PUT) are `timelake_format::commit`'s, shared with the
 //! WebAssembly writer; this module does the engine's I/O, caching and concurrency around them.
 //!
-//! A commit takes two round trips: every new file (data, manifests, manifest list, last-value
+//! A commit takes three round trips. Every new file (data, manifests, manifest list, last-value
 //! index) is encoded locally and uploaded at once, then the new metadata is written with
-//! put-if-absent. The version hint and the head are updated in the background.
+//! put-if-absent. A third confirms it: a listing of the metadata files, since the name of a version
+//! expiry deleted can be taken too ([`verify`]). The version hint and the head are updated in the
+//! background.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -27,15 +29,20 @@ use futures::future::BoxFuture;
 
 pub use timelake_format::commit::CommitInfo;
 use timelake_format::commit::{
-    FileTotals, IndexAction, MAX_ATTEMPTS, ManifestEntry, ManifestPlan, backoff_millis, manifest_plan, read_back,
+    FileTotals, IndexAction, MAX_ATTEMPTS, ManifestEntry, ManifestPlan, Put, VersionId, backoff_millis, manifest_plan,
     rewrite_manifests, snapshot_summary,
 };
 use timelake_format::layout::{hint_uri, manifest_list_uri, manifest_uri, metadata_uri};
 
 use crate::error::{Error, Result};
-use crate::storage::Uploads;
+use crate::storage::{ETag, Uploads};
 use crate::table::{LiveEntry, Table};
 use crate::{background, head, lvi, summary};
+
+mod verify;
+
+pub(crate) use verify::{BaseFile, Found, confirm_created, find, look, owns_the_one_before};
+use verify::{Confirmed, PutResult, confirm, is_next, look_ahead, remove_leftovers};
 
 /// What a commit changes, with iceberg-rust's data files and the engine's manifest entries.
 pub(crate) type Change = timelake_format::commit::Change<DataFile, LiveEntry>;
@@ -80,11 +87,11 @@ async fn commit_with(
     data: &Uploads,
 ) -> Result<(Table, CommitInfo)> {
     let started = Instant::now();
-    let mut base = table.clone();
+    let (mut base, mut newest) = (table.clone(), None);
     for attempt in 1..=MAX_ATTEMPTS {
         if attempt > 1 {
             back_off(attempt).await;
-            base = base.refresh().await?;
+            base = rebase(&base, newest.take()).await?;
         }
         writable(&base)?;
         if is_duplicate(&base, change, props) {
@@ -112,7 +119,10 @@ async fn commit_with(
                 return Ok((table, info));
             }
             // Another writer committed first: rebase onto it.
-            Ok(Attempt::Lost) => writer.discard().await,
+            Ok(Attempt::Lost(found)) => {
+                newest = found;
+                writer.discard().await;
+            }
             // The metadata may be in the table: what it references stays.
             Err(e @ Error::CommitUnknown(_)) => return Err(e),
             Err(e) => {
@@ -122,6 +132,44 @@ async fn commit_with(
         }
     }
     Err(gave_up(table))
+}
+
+/// The newest version of the table `base` is a version of (`newest`, if a check found one, or a newer
+/// one), to try a commit on again. An error if the table was dropped, or replaced: the schema and
+/// settings of the one there now may differ.
+pub(crate) async fn rebase(base: &Table, mut newest: Option<VersionId>) -> Result<Table> {
+    let (lake, name) = (base.lake(), base.name());
+    let mut table = match &newest {
+        Some(newest) => lake.load_from(name, newest.version).await?,
+        None => base.refresh().await?,
+    };
+    for _ in 0..MAX_ATTEMPTS {
+        if is_next(base, &table, newest.as_ref()).await? {
+            return Ok(table);
+        }
+        if table.same_table(base) {
+            // Nor may the next load find it here.
+            lake.forget(name);
+        }
+        // The table is hidden by a file that a dropped one left, or it isn't there any more.
+        let (there, outcome) = match find(base).await? {
+            Found::There(there, outcome) => (there, outcome),
+            Found::Gone(e) => return Err(e),
+        };
+        remove_leftovers(base, &outcome).await;
+        table = lake.load_version(name, there.version).await?;
+        newest = Some(there);
+    }
+    Err(gave_up(base))
+}
+
+/// `table`, or the newest version if expiry deleted this one's metadata file: files of it may be
+/// gone too.
+pub(crate) async fn unless_gone(table: &Table) -> Result<Table> {
+    match look_ahead(table).await {
+        BaseFile::There(_) => Ok(table.clone()),
+        BaseFile::Gone => rebase(table, None).await,
+    }
 }
 
 /// Waits before attempt `attempt` (from 2), as [`backoff_millis`] says.
@@ -146,15 +194,22 @@ pub(crate) async fn publish_retrying<T>(
     // A boxed future rather than an async closure, so the caller's future stays `Send`.
     mut build: impl for<'a> FnMut(&'a Table) -> BoxFuture<'a, Result<Option<Next<T>>>>,
 ) -> Result<(Table, Option<T>)> {
-    let mut base = table.clone();
+    let (mut base, mut newest) = (table.clone(), None);
     for attempt in 1..=MAX_ATTEMPTS {
         if attempt > 1 {
             back_off(attempt).await;
-            base = base.refresh().await?;
+            base = rebase(&base, newest.take()).await?;
         }
-        let Some((metadata, files, then)) = build(&base).await? else { return Ok((base, None)) };
-        if let Some(published) = publish(&base, metadata, files).await? {
-            return Ok((published, Some(then)));
+        let built = build(&base).await;
+        if matches!(built, Ok(None)) {
+            return Ok((base, None));
+        }
+        // First: files `build` couldn't read may have gone with the version.
+        let BaseFile::There(e_tag) = look_ahead(&base).await else { continue };
+        let Some((metadata, files, then)) = built? else { return Ok((base, None)) };
+        match publish(&base, &e_tag, metadata, files).await? {
+            Published::Committed(published) => return Ok((*published, Some(then))),
+            Published::Lost(found) => newest = found,
         }
     }
     Err(gave_up(table))
@@ -181,43 +236,62 @@ fn is_duplicate(base: &Table, change: &Change, props: &HashMap<String, String>) 
     false
 }
 
-/// Commits new table metadata as version N+1. `Ok(None)` if another writer got there first.
-/// `files` are the new version's live files, if known without reading its manifests.
+/// How publishing a version went.
+enum Published {
+    Committed(Box<Table>),
+    /// Another writer committed this version first; with the newest version, if that is known.
+    Lost(Option<VersionId>),
+}
+
+/// Commits new table metadata as version N+1. `files` are the new version's live files, if known
+/// without reading its manifests; `base_tag` is the `ETag` of `base`'s metadata file.
 ///
 /// A conditional PUT that reports failure may have landed all the same: the version is then read
-/// back and judged by [`read_back`]. If that can't tell, the error is [`Error::CommitUnknown`], and
-/// callers must not delete what the metadata references.
-pub(crate) async fn publish(
+/// back. One that landed may have taken the name of a deleted version. [`confirm`] judges both.
+/// Until then nothing is cached, and the hint and the head stay as they are. If it can't tell, the
+/// error is [`Error::CommitUnknown`], and callers must not delete what the metadata references.
+async fn publish(
     base: &Table,
+    base_tag: &ETag,
     metadata: TableMetadata,
     files: Option<Arc<Vec<LiveEntry>>>,
-) -> Result<Option<Table>> {
+) -> Result<Published> {
     writable(base)?;
     let storage = base.lake().storage();
     let version = base.version() + 1;
     let uri = metadata_uri(base.location(), version);
     let bytes = Bytes::from(serde_json::to_vec(&metadata)?);
-    let unknown = |e: &Error| Error::CommitUnknown(format!("{} v{version}: {e}", base.name()));
     // Built first: metadata this Timelake can't load is never committed.
     let mut table =
         Table::new(base.lake().clone(), base.name().clone(), base.location().to_string(), version, metadata)?;
-    let ours = match storage.write_if_absent(&uri, bytes.clone()).await {
-        Ok(true) => true,
-        put => {
-            let found = storage.read_opt(&uri).await;
-            read_back(put.as_ref().err(), found.as_ref().map(|f| f.as_deref()), &bytes).map_err(unknown)?
+    let (put, e_tag) = match storage.create(&uri, bytes.clone()).await {
+        Ok(Some(e_tag)) => (PutResult { put: Put::Landed, failure: None }, e_tag),
+        answer => {
+            let found = storage.read_tagged(&uri).await;
+            let content = found.as_ref().map(|f| f.as_ref().map(|(bytes, _)| bytes.as_ref()));
+            let put = Put::read_back(answer.is_err(), &content, &bytes, version);
+            let (failure, found) = match found {
+                Ok(found) => (answer.err(), found),
+                Err(e) => (answer.err().or(Some(e)), None),
+            };
+            (PutResult { put, failure }, found.map_or_default(|(_, e_tag)| e_tag))
         }
     };
-    if !ours {
-        return Ok(None);
-    }
+    table = table.read_from(e_tag);
+    let newest = match confirm(base, base_tag, &table, &bytes, put).await? {
+        Confirmed::Committed { newest } => newest,
+        Confirmed::Lost { newest } => return Ok(Published::Lost(newest)),
+    };
     if let Some(files) = files {
         table = table.with_files(files);
     }
     base.lake().remember(&table);
-    update_hint(&table);
-    head::update(&table);
-    Ok(Some(table))
+    // Where newer versions exist, their writers update both, and this one may have expired.
+    if newest == version {
+        update_hint(&table);
+        head::update(&table);
+    }
+    Ok(Published::Committed(Box::new(table)))
 }
 
 /// Points the version hint at `table`'s version, in the background. The commit is done: readers
@@ -237,8 +311,8 @@ fn update_hint(table: &Table) {
 
 enum Attempt {
     Committed(Box<Table>),
-    /// Another writer committed this version first.
-    Lost,
+    /// Another writer committed this version first; with the newest version, if that is known.
+    Lost(Option<VersionId>),
 }
 
 /// One commit attempt: writes the files of a new snapshot on top of `base` and publishes it.
@@ -264,6 +338,15 @@ struct Manifests {
     entries: Vec<(String, Vec<LiveEntry>)>,
 }
 
+/// A new version whose files are uploaded, ready to publish.
+struct Prepared {
+    metadata: TableMetadata,
+    manifest_list: (String, Vec<ManifestFile>),
+    /// Entries of each manifest written, for the cache.
+    manifests: Vec<(String, Vec<LiveEntry>)>,
+    index: LastValueIndex,
+}
+
 /// The last-value index of the new snapshot.
 struct LastValueIndex {
     /// Location to record in the summary.
@@ -286,6 +369,36 @@ impl<'a> SnapshotWriter<'a> {
     }
 
     async fn commit(&self, props: &HashMap<String, String>, data: &Uploads) -> Result<Attempt> {
+        let (file, prepared) = futures::join!(look_ahead(self.base), self.prepare(props, data));
+        let e_tag = match file {
+            BaseFile::There(e_tag) => e_tag,
+            // Files this attempt couldn't read may have gone with the version, so that is no error.
+            // Data files that aren't there are one for every attempt.
+            BaseFile::Gone if !data.incomplete() => return Ok(Attempt::Lost(None)),
+            BaseFile::Gone => ETag::default(),
+        };
+        let Prepared { metadata, manifest_list, manifests, index } = prepared?;
+        let table = match publish(self.base, &e_tag, metadata, self.next_files()).await? {
+            Published::Committed(table) => table,
+            Published::Lost(newest) => return Ok(Attempt::Lost(newest)),
+        };
+
+        // Prime the caches with what this commit wrote, so the next commit and inline maintenance
+        // don't read it back from object storage.
+        let caches = self.base.lake().caches();
+        for (path, entries) in manifests {
+            caches.manifests.insert(path, Arc::new(entries));
+        }
+        let (list_uri, list) = manifest_list;
+        caches.manifest_lists.insert(list_uri, Arc::new(self.with_sequence_numbers(list)));
+        if let (Some(location), Some(batch)) = (index.location, index.written) {
+            caches.last_value_indexes.insert(location, batch);
+        }
+        Ok(Attempt::Committed(table))
+    }
+
+    /// Uploads the files of the new snapshot, and makes the metadata of the version that adds it.
+    async fn prepare(&self, props: &HashMap<String, String>, data: &Uploads) -> Result<Prepared> {
         let base_summary = self.base.current_snapshot().map_or_default(|s| s.summary().additional_properties.clone());
         // Manifests and the last-value index don't depend on each other: prepare them concurrently.
         let (manifests, index) = futures::join!(self.write_manifests(), self.write_index(&base_summary));
@@ -312,21 +425,8 @@ impl<'a> SnapshotWriter<'a> {
             .with_summary(Summary { operation: operation(self.change), additional_properties: summary })
             .with_schema_id(metadata.current_schema_id())
             .build();
-        let new_metadata = self.base.next_metadata().set_branch_snapshot(snapshot, "main")?.build()?.metadata;
-        let files = self.next_files();
-        let Some(table) = publish(self.base, new_metadata, files).await? else { return Ok(Attempt::Lost) };
-
-        // Prime the caches with what this commit wrote, so the next commit and inline maintenance
-        // don't read it back from object storage.
-        let caches = self.base.lake().caches();
-        for (path, entries) in manifests.entries {
-            caches.manifests.insert(path, Arc::new(entries));
-        }
-        caches.manifest_lists.insert(list_uri, Arc::new(self.with_sequence_numbers(list)));
-        if let (Some(location), Some(batch)) = (index.location, index.written) {
-            caches.last_value_indexes.insert(location, batch);
-        }
-        Ok(Attempt::Committed(Box::new(table)))
+        let metadata = self.base.next_metadata().set_branch_snapshot(snapshot, "main")?.build()?.metadata;
+        Ok(Prepared { metadata, manifest_list: (list_uri, list), manifests: manifests.entries, index })
     }
 
     /// Deletes everything this attempt wrote. Leftovers are unreferenced, so a failed cleanup
@@ -652,10 +752,11 @@ mod tests {
         started.elapsed().as_millis() / RTT.as_millis()
     }
 
+    /// The uploads, the metadata PUT, and the listing that confirms it.
     #[tokio::test(start_paused = true)]
-    async fn append_takes_two_round_trips() {
-        assert_eq!(append_round_trips(false).await, 2);
-        assert_eq!(append_round_trips(true).await, 2);
+    async fn append_takes_three_round_trips() {
+        assert_eq!(append_round_trips(false).await, 3);
+        assert_eq!(append_round_trips(true).await, 3);
     }
 
     /// Snapshot summaries carry Iceberg's running totals.
