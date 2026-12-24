@@ -192,9 +192,10 @@ async fn a_wrong_name_costs_one_check() {
     };
     let (right, wrong) = ("SELECT max(high) FROM iot.r", "SELECT max(hihg) FROM iot.r");
     requests("0s", right).await;
-    let (_, check) = requests("0s", right).await;
+    // The rest of the requests of a query that works read the data.
+    let ((_, checked), (_, unchecked)) = (requests("0s", right).await, requests("1h", right).await);
+    let check = checked - unchecked;
     assert!(check > 0);
-    assert_eq!(requests("1h", right).await, (true, 0));
     for interval in ["0s", "1h"] {
         assert_eq!(requests(interval, wrong).await, (false, check), "{interval}");
     }
