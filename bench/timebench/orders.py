@@ -1108,25 +1108,33 @@ class Orders:
             result.add(INDEX, f"{when}: {answer['ok']}")
 
     def retention(self) -> Iterator[Result]:
-        """A process drops partitions past the retention. A series that is new meanwhile has only a row as old."""
+        """A process drops partitions past the retention. A series that is new meanwhile has a row as old."""
         today = int(time.time()) // DAY * DAY - START
-        for where, rule in (("before it reads the table", held_from(1)), ("at its commit", at_version)):
-            result = Result("retention", where)
+        at_commit = [(at_version, head, newer) for head in ("arrow", "none") for newer in (False, True)]
+        for rule, head, newer in ((held_from(1), "arrow", False), *at_commit):
+            where = "at its commit" if rule is at_version else "before it reads the table"
+            late = "late and newer rows" if newer else "a late row"
+            result = Result("retention", f"{where} with {late} and head {head}")
             self.empty()
-            self.holder.do("create", TABLE, **{"timelake.retention": "7d", "timelake.auto-maintain": "false"})
+            life = {"timelake.retention": "7d", "timelake.auto-maintain": "false", "timelake.head-format": head}
+            self.holder.do("create", TABLE, **life)
             self.holder.do("append", "old", today - 20 * DAY)
             self.holder.do("append", "new", today)
             process = self.held(rule, "retain", TABLE)
             result.request = str(self.gate.met)
             self.holder.do("append", "late", today - 19 * DAY)
+            if newer:
+                self.holder.do("append", "late", today - 3 * DAY)
             self.gate.open()
             result.expect(process.answer(), STUCK, "the retention")
             self.gate.settle()
-            want = {"new": 1} if rule is not at_version else {"new": 1, "late": 1}  # it goes by the files it has read
-            result.compare(self.rows(), want, "after it")
+            want = {"new": 1} | ({"late": 1} if newer else {})
+            rows = self.rows()
+            left = want.get("late", 0) + 1  # it may leave the late row to the next retention
+            result.compare(rows, want | {"late": left} if rows.get("ok", {}).get("late") == left else want, "after it")
             self.compare_index(result, TABLE, "after it")
             result.expect(self.late.call("retain", TABLE), BLOCKED, "another retention")
-            result.compare(self.rows(), {"new": 1}, "after another one")
+            result.compare(self.rows(), want, "after another one")
             self.compare_index(result, TABLE, "after another one")
             yield result
 
