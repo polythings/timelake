@@ -21,12 +21,28 @@ online() {
   return 1
 }
 
+# start_instance <instance>: AWS may have no free machine of the type for hours, so ask again every START_RETRY_S
+# seconds, START_TRIES times. Any other error fails at once.
+start_instance() {
+  local tries=${START_TRIES:-20} wait=${START_RETRY_S:-900} try error
+  for try in $(seq "$tries"); do
+    if error=$(aws ec2 start-instances --instance-ids "$1" 2>&1 > /dev/null); then return 0; fi
+    echo "$error" >&2
+    [[ $error == *InsufficientInstanceCapacity* ]] || return 1
+    [ "$try" = "$tries" ] && break
+    echo "no capacity for $1 (try $try of $tries); next try in $wait s"
+    sleep "$wait"
+  done
+  echo "no capacity for $1 after $tries tries" >&2
+  return 1
+}
+
 start() {
   local ref=${1:-$(git rev-parse HEAD)} profile=${2:-weekly} id
   id=$(output InstanceId)
   # If anything below fails, the run never started: stop the instance again.
   trap 'aws ec2 stop-instances --instance-ids "$id" > /dev/null; echo "start failed; stopping $id"' ERR
-  aws ec2 start-instances --instance-ids "$id" > /dev/null
+  start_instance "$id"
   aws ec2 wait instance-running --instance-ids "$id"
   online "$id"
   echo "$id is up; running $ref"

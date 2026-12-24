@@ -60,6 +60,10 @@ REFERENCE = Reference.name
 """The system whose answers the others' are checked against (``systems/reference.py``)."""
 
 
+SAMPLE_COMMITS = 10
+"""How many commits lie between two looks at how many files a partition holds."""
+
+
 @dataclass(frozen=True)
 class At:
     """A checkpoint, and the data's present there (epoch seconds) for queries with ``@AGO``."""
@@ -425,6 +429,9 @@ def ingest(
             stages[stage.name] = {**done, **system.stats()}
             checkpoint(stage)
         out.update(ingest_summary(setup, stages, writer.latencies))
+        out["input_bytes"] = writer.input_bytes
+        if writer.partition_files:
+            out.update(partition_files=writer.partition_files[-1], partition_files_peak=max(writer.partition_files))
         out.update(system.ingest_extras())
     except Exception as e:  # noqa: BLE001 (a failing system is a result; the run goes on without it)
         out.update(status="error", error=f"{type(e).__name__}: {e}"[:300], commits=len(writer.latencies))
@@ -483,6 +490,10 @@ class Writer:
         self.requests = requests
         self.latencies: list[float] = []
         """Seconds per commit."""
+        self.input_bytes = 0
+        """Of the rows appended, as Arrow buffers."""
+        self.partition_files: list[int] = []
+        """The system's ``partition_files`` every ``SAMPLE_COMMITS`` commits, and after each stage."""
         self.prober: Prober | None = None
         self.probes: LiveRecord | None = None
 
@@ -510,6 +521,8 @@ class Writer:
             arrived = time.perf_counter()
             rows += self.commit(arrival)
             due = arrived + pace
+            if i % SAMPLE_COMMITS == SAMPLE_COMMITS - 1:
+                reading += self.sample()
             if i == 0 and stage.live:
                 self.start_probes()
             if i % 100 == 0:
@@ -518,7 +531,10 @@ class Writer:
         seconds = time.perf_counter() - start - reading
         if self.prober and self.probes is None:
             self.probes = self.prober.finish()  # before the checkpoint's queries, which would compete with them
+        self.sample()
         done: StageRecord = {"rows": rows, "commits": len(self.latencies) - commits, "seconds": round(seconds, 2)}
+        if self.partition_files:
+            done["partition_files"] = self.partition_files[-1]
         if latencies := self.latencies[commits:]:
             done["commit_ms_p50"] = round(statistics.median(latencies) * 1000, 1)
         if settle:
@@ -533,9 +549,19 @@ class Writer:
             self.system.append(table, data)
             self.latencies.append(time.perf_counter() - t)
             rows += data.num_rows
+            self.input_bytes += data.nbytes
             if self.prober and table == workload.live_table:
                 self.prober.committed(newest_second(data, workload.spec(table).time_column))
         return rows
+
+    def sample(self) -> float:
+        """Notes how many files a partition holds, uncounted; the seconds that took."""
+        start = time.perf_counter()
+        with self.requests.paused():
+            files = self.system.partition_files()
+        if files is not None:
+            self.partition_files.append(files)
+        return time.perf_counter() - start
 
     def start_probes(self) -> None:
         """Starts probing, once the tables exist (after the live stage's first arrival), if the run probes."""
@@ -643,7 +669,10 @@ class Requests:
         """The requests counted so far, with their kinds (nothing if the traffic isn't counted)."""
         if not self.spent:
             return {}
-        out: IngestRecord = {"requests": sum(r.get("requests", 0) for r in self.spent)}
+        out: IngestRecord = {
+            "requests": sum(r.get("requests", 0) for r in self.spent),
+            "uploaded_bytes": sum(r.get("uploaded_bytes", 0) for r in self.spent),
+        }
         kinds: dict[str, int] = {}
         for r in self.spent:
             for k, n in r.get("kinds", {}).items():
@@ -658,7 +687,10 @@ class Requests:
     def _close(self) -> None:
         if self.proxy and self._since is not None:
             after = self.proxy.stats()
-            spent: IngestRecord = {"requests": after["requests"] - self._since["requests"]}
+            spent: IngestRecord = {
+                "requests": after["requests"] - self._since["requests"],
+                "uploaded_bytes": after["uploaded"] - self._since["uploaded"],
+            }
             if kinds := request_kinds(self._since, after):
                 spent["kinds"] = kinds
             self.spent.append(spent)

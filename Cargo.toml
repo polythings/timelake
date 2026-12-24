@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/timelake-format", "crates/timelake", "crates/timelake-cli", "crates/timelake-py"]
+members = ["crates/timelake-format", "crates/timelake", "crates/timelake-ingest", "crates/timelake-cli", "crates/timelake-py"]
 # Built for wasm32 with its own release profile and target settings (see its .cargo/config.toml).
 exclude = ["crates/timelake-wasm"]
 
@@ -51,12 +51,17 @@ thiserror = "2"
 chrono = "0.4"
 rand = "0.10"
 tempfile = "3"
+base64 = "0.22"
+tracing = "0.1"
+# serde_yaml, maintained by the YAML organization.
+yaml_serde = "0.10"
 
 [profile.release]
 debug = "line-tables-only"
 
 # What users download (wheels, CLI binaries; .github/workflows/release.yml). Without debug info: line tables alone
-# made the Linux builds 160 MB, over PyPI's 100 MB limit. Symbol names stay, so panics still name functions.
+# made the Linux builds 160 MB, over PyPI's 100 MB limit. Symbol names stay, so panics still name functions,
+# except in the wheels, which are built with `--strip`: 55 MB less, and serverless platforms limit the size.
 [profile.dist]
 inherits = "release"
 debug = false

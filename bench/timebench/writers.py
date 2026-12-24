@@ -47,6 +47,8 @@ MAX_FAILURES = 50
 """Failed appends after which a writer stops: something else than contention is wrong."""
 GRACE_S = 300
 """How long the writers may take to start, and to finish their last append."""
+VERSION_CHECK_S = 1.0
+"""How long a lake may read the version it has without looking for a newer one (``timelake.version-check-interval``)."""
 
 
 @dataclass(frozen=True)
@@ -264,9 +266,11 @@ def write(job: Job, number: int, results: Queue[Appends]) -> None:
 def run_case(place: Place, table: str, case: Case) -> CaseRecord:
     """Runs one case on a new table and checks the table."""
     lake = open_lake(place)
-    lake.create_table(table, SCHEMA, time_column="time", series_key=["device_id"], dedup=True)
+    # Without dedup: a table with it leaves out rows written twice, and the check wouldn't find them.
+    lake.create_table(table, SCHEMA, time_column="time", series_key=["device_id"], dedup=False)
     count = f"SELECT count(*) AS n FROM {table}"
     lake.sql(count)  # from here on, this lake has a version of the table loaded, like a dashboard left open
+    looked = time.monotonic()
     context = mp.get_context("spawn")  # each writer opens its own connections and caches, as a function does
     results: Queue[Appends] = context.Queue()
     barrier = context.Barrier(case.writers + 1)
@@ -296,6 +300,7 @@ def run_case(place: Place, table: str, case: Case) -> CaseRecord:
             out["usd"] = round(requests_cost(kinds, 0, prices), 6)
     out.update(check(open_lake(place), table, case, done))  # a new lake: only that is sure to read the newest version
     rows = out["rows_expected"] - out["rows_missing"]
+    time.sleep(max(0.0, looked + VERSION_CHECK_S - time.monotonic()))
     out["reader_behind"] = rows - lake.sql(count)["n"][0].as_py()
     problems = ("rows_missing", "rows_twice", "rows_wrong", "versions_twice", "reader_behind", "error")
     out["ok"] = not any(out.get(p) for p in problems)

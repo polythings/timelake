@@ -40,6 +40,7 @@ class Timelake(System):
     def __init__(self, place: Place, namespace: str) -> None:
         super().__init__(place, namespace)
         self.inline_compactions = 0
+        self.written: IngestRecord = {"written_rows": 0, "written_bytes": 0, "rewritten_rows": 0, "rewritten_bytes": 0}
         self._lake: timelake.Lake | None = None
         self.tables: dict[str, timelake.Table] = {}
 
@@ -71,14 +72,31 @@ class Timelake(System):
 
     @override
     def append(self, table: str, data: pa.Table) -> None:
-        maintenance = self.tables[table].append(data).get("maintenance")
-        if maintenance and maintenance["partitions_compacted"] > 0:
-            self.inline_compactions += 1
+        done = self.tables[table].append(data)
+        self.written["written_rows"] += done["rows"]
+        self.written["written_bytes"] += done["bytes"]
+        if "maintenance" in done:
+            self.written["rewritten_rows"] += done["maintenance"]["rows_rewritten"]
+            self.written["rewritten_bytes"] += done["maintenance"]["bytes_rewritten"]
+            self.inline_compactions += done["maintenance"]["partitions_compacted"] > 0
+
+    @override
+    def partition_files(self) -> int | None:
+        return max((p["files"] for t in self.tables.values() for p in t.info()["partitions"]), default=0)
 
     @override
     def maintain(self) -> None:
+        self.maintained: IngestRecord = {"rewritten_rows": 0, "rewritten_bytes": 0}
         for name in self.lake.tables():
-            self.lake.table(name).maintain()
+            table = self.lake.table(name)
+            done = table.maintain()
+            self.maintained["rewritten_rows"] += done["rows_rewritten"]
+            self.maintained["rewritten_bytes"] += done["bytes_rewritten"]
+            self.tables[name.split(".", 1)[1]] = table
+
+    @override
+    def maintain_extras(self) -> IngestRecord:
+        return {**self.maintained, "partition_files": self.partition_files() or 0}
 
     @override
     def state(self) -> dict[str, Any]:
@@ -92,7 +110,7 @@ class Timelake(System):
 
     @override
     def ingest_extras(self) -> IngestRecord:
-        return {"inline_compactions": self.inline_compactions}
+        return {"inline_compactions": self.inline_compactions, **self.written}
 
     @override
     @classmethod
@@ -105,7 +123,20 @@ class Timelake(System):
             options = {**store_options(place, S3Endpoint.object_store_options), **config.timelake_options}
             lake = timelake.Lake(state["root"], storage_options=options, settings=dict(config.timelake_settings))
             return lambda sql: arrow_result(lake.sql(sql, namespace=state["namespace"]))
-        return duckdb_iceberg_runner(place, state["tables"])  # plain DuckDB over the Iceberg tables Timelake wrote
+        return duckdb_iceberg_runner(place, cls.metadata_files(place, state))  # plain DuckDB over the Iceberg tables
+
+    @classmethod
+    def metadata_files(cls, place: Place, state: dict[str, Any]) -> dict[str, str]:
+        """Each table's current metadata file, which DuckDB opens like the ones the Iceberg systems' catalogs name.
+
+        Given a table's directory instead, DuckDB looks up the current version on every query, in three requests one
+        after another for each table, which those systems' tables don't pay.
+        """
+        import timelake
+
+        lake = timelake.Lake(state["root"], storage_options=store_options(place, S3Endpoint.object_store_options))
+        versions = {t: lake.table(f"{state['namespace']}.{t}").version for t in state["tables"]}
+        return {t: f"{state['tables'][t]}/metadata/v{v}.metadata.json" for t, v in versions.items()}
 
     @override
     @classmethod

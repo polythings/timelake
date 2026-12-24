@@ -9,6 +9,7 @@ use arrow_array::RecordBatch;
 use arrow_schema::SchemaRef;
 use bytes::Bytes;
 
+use crate::commit::{Found, Newest, VersionId, find, newest_version, same_table};
 use crate::error::{WriteError, WriteResult};
 use crate::head::content::{Contents, HeadBuilder, footer_order};
 use crate::head::{Header, MAX_HEADER, built_in};
@@ -42,25 +43,50 @@ pub struct TableState {
 }
 
 impl TableState {
+    /// This version, to tell its metadata file from others.
+    pub(crate) fn id(&self) -> VersionId {
+        let metadata = &self.metadata;
+        let uuid = metadata.table_uuid().unwrap_or_default();
+        VersionId::new(self.version, uuid, metadata.last_updated_ms(), metadata.current_snapshot_id())
+    }
+
     /// The current version of the table at `location` (its root URI, without a trailing slash).
     pub async fn load<S: Store>(host: &S, location: &str) -> WriteResult<Self> {
         let (head, prefix) = (head_uri(location), metadata_prefix(location));
         let (head, listed) = futures_util::future::join(host.get(&head), host.list(&prefix)).await;
-        let newest = listed?.iter().filter_map(|o| metadata_version(&o.uri)).max();
-        let Some(newest) = newest else { return Err(WriteError::NotFound(location.to_string())) };
-        if let Some(state) = head?.and_then(|bytes| decode_head(location, &bytes).ok())
-            && state.version >= newest
-        {
-            return Ok(state);
+        let versions = listed?.iter().filter_map(|o| metadata_version(&o.uri)).collect();
+        let newest = match newest_version(&versions) {
+            Newest::None => return Err(WriteError::NotFound(location.to_string())),
+            Newest::Version(newest) => newest,
+            Newest::Unclear { sure, above } => newest_like(host, location, sure, &above).await?,
+        };
+        let Some(head) = head?.and_then(|bytes| decode_head(location, &bytes).ok()) else {
+            return Self::load_version(host, location, newest).await;
+        };
+        if head.version == newest {
+            return Ok(head);
         }
-        Self::load_version(host, location, newest).await
+        // The head is of a version committed since, or the one before, or of a dropped table. Or the
+        // newest file is what a writer of a dropped table left, right after the table's own.
+        let table = Self::load_version(host, location, newest).await?;
+        if table.id().table_uuid == head.id().table_uuid {
+            return Ok(table);
+        }
+        match find(host, &head).await? {
+            Found::There(newest, _) => Self::load_version(host, location, newest.version).await,
+            Found::Gone(_) => Ok(table),
+        }
     }
 
     /// Version `version` from its metadata file (without the head).
     pub async fn load_version<S: Store>(host: &S, location: &str, version: u64) -> WriteResult<Self> {
         let uri = metadata_uri(location, version);
         let bytes = host.get(&uri).await?.ok_or_else(|| WriteError::NotFound(uri.clone()))?;
-        Self::from_metadata(location, version, Metadata::parse(&bytes)?)
+        let metadata = Metadata::parse(&bytes).map_err(|e| match e.into() {
+            WriteError::Corrupt(e) => WriteError::Corrupt(format!("{uri}: {e}")),
+            e => e,
+        })?;
+        Self::from_metadata(location, version, metadata)
     }
 
     /// Version `version` with `metadata`: an error if the shared writer can't write it.
@@ -164,6 +190,21 @@ impl TableState {
         }
         Ok(host.put(&uri, head.finish()?).await?)
     }
+}
+
+/// The newest of the versions `above` (newest first) that is of the same table as version `sure`, or
+/// that one.
+async fn newest_like<S: Store>(host: &S, location: &str, sure: u64, above: &[u64]) -> WriteResult<u64> {
+    // Without it, the load is an error.
+    let Some(known) = host.get(&metadata_uri(location, sure)).await? else { return Ok(sure) };
+    for &version in above {
+        // One that can't be read is an error when it is loaded, and not skipped.
+        let file = host.get(&metadata_uri(location, version)).await?;
+        if file.is_some_and(|file| same_table(&known, &file) != Some(false)) {
+            return Ok(version);
+        }
+    }
+    Ok(sure)
 }
 
 fn decode_head(location: &str, bytes: &[u8]) -> WriteResult<TableState> {

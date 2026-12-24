@@ -388,6 +388,8 @@ async fn duckdb(lake: &Lake, table: &str) -> Result<()> {
         );
     }
     println!("SELECT * FROM iceberg_scan('{}');", t.location());
+    println!("-- only v{}, without the requests that look up the newest version for every query:", t.version());
+    println!("SELECT * FROM iceberg_scan('{}/metadata/v{}.metadata.json');", t.location(), t.version());
     if let Some(lvi) = t.last_value_index() {
         println!("-- newest row per series (Timelake last-value index for v{}):", t.version());
         println!("SELECT * FROM read_parquet('{lvi}');");
