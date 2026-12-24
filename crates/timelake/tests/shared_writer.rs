@@ -3920,6 +3920,7 @@ async fn shared_writer_and_a_late_head_of_the_same_version() {
     let new = recreate_without_a_marker(dir.path(), opts(), 4).await;
     let host = EngineHost::new(&lake);
     let state = TableState::load(&&host, t.location()).await.unwrap();
+    assert!(state.files.is_some(), "it has the files from the new table's head");
     std::fs::write(&head, &old).unwrap();
     let state = shared_append(&host, &state, 300).await.unwrap();
     assert_eq!(state.version, 6);
@@ -3963,6 +3964,7 @@ async fn shared_writer_and_a_late_head_of_a_higher_version() {
         assert_eq!(state.metadata.table_uuid().unwrap(), new.metadata().uuid().to_string());
 
         let case = format!("file left: {file_left}, opened after: {opened_after}");
+        assert_eq!(state.files.is_some(), !opened_after, "it has the files if it was opened by the right head, {case}");
         assert_eq!(shared_append(&host, &state, 300).await.unwrap().version, 4);
         let stored = std::fs::read(&head).ok().map(|head| Header::parse(&head).unwrap().version);
         assert_eq!(stored, (!opened_after).then_some(4), "{case}");
@@ -3983,6 +3985,7 @@ async fn shared_writer_keeps_a_head_whose_version_has_expired() {
     let newer = append_values(open(dir.path()).table("iot.r").await.unwrap(), 4..8).await;
     timelake::flush().await;
     let head = std::fs::read(metadata.join("timelake-head")).unwrap();
+    assert_eq!(Header::parse(&head).unwrap().version, newer.version());
     let newest = append_values(newer.clone(), 8..11).await;
     timelake::flush().await;
     assert!(slow.version < newer.version() && newer.version() < newest.version());

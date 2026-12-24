@@ -35,8 +35,9 @@ use timelake_format::iceberg::Entry;
 use timelake_format::layout::{head_uri, metadata_uri};
 use timelake_format::maintain::Owner;
 
-/// Attempts to replace a head that other writers keep changing; they write newer ones anyway.
-const WRITE_ATTEMPTS: usize = 5;
+/// Attempts to replace a head that other writers keep changing. Each time, one of them has written its own, which can be
+/// older than this one, but is newer than the one before. So a writer is only late as often as others write at that time.
+const WRITE_ATTEMPTS: usize = 20;
 /// Footers read from the store at once while writing a head.
 const FOOTER_READS: usize = 16;
 
