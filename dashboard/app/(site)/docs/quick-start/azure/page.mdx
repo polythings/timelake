@@ -25,4 +25,4 @@ Timelake hasn't been tested on Azure Blob Storage yet ([Limitations](/docs/limit
 
 ## Cost
 
-Each commit sends about 7 writes and 2 reads to the storage account. Blob Storage charges per 10,000 write and read operations, so the batch settings in `host.json` and the upload interval are the main cost control. [Storage & configuration](/docs/storage#requests-and-cost) lists the requests per append and per query. Event Hubs charges per throughput unit-hour and per million events, Service Bus per million operations, and IoT Hub per unit of its tier. Flex Consumption bills for executions and the memory-seconds they use.
+Each commit sends about 7 writes, a list, and 3 reads to the storage account. Blob Storage charges per 10,000 write and read operations, so the batch settings in `host.json` and the upload interval are the main cost control. [Storage & configuration](/docs/storage#requests-and-cost) lists the requests per append and per query. Event Hubs charges per throughput unit-hour and per million events, Service Bus per million operations, and IoT Hub per unit of its tier. Flex Consumption bills for executions and the memory-seconds they use.

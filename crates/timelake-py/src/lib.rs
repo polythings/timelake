@@ -252,11 +252,20 @@ impl Table {
         lock(&self.inner).clone()
     }
 
-    /// Advances the handle to `table`, unless it is already on a newer version: calls on one
-    /// handle from several threads can finish in any order.
+    /// Advances the handle to `table`, a version the handle's table committed.
     fn set(&self, table: timelake::Table) {
+        self.advance(&table.clone(), table);
+    }
+
+    /// Advances the handle to `table`, which a call that began on `from` got. Calls on one handle
+    /// from several threads can finish in any order, so a handle on a newer version stays there.
+    /// So does one that went on to another table, created in the place of a dropped one: versions
+    /// of the two don't compare.
+    fn advance(&self, from: &timelake::Table, table: timelake::Table) {
+        let same = |a: &timelake::Table, b: &timelake::Table| a.metadata().uuid() == b.metadata().uuid();
         let mut inner = lock(&self.inner);
-        if inner.version() <= table.version() {
+        let ahead = if same(&inner, &table) { inner.version() <= table.version() } else { same(&inner, from) };
+        if ahead {
             *inner = table;
         }
     }
@@ -379,11 +388,13 @@ impl Table {
         Ok(())
     }
 
-    /// Reloads the latest committed version.
+    /// Reloads the latest committed version; of the new table, if this one was dropped and created
+    /// again.
     fn refresh(&self, py: Python<'_>) -> PyResult<()> {
-        let table = self.get();
+        let from = self.get();
+        let table = from.clone();
         let table = run(py, async move { table.refresh().await })?;
-        self.set(table);
+        self.advance(&from, table);
         Ok(())
     }
 

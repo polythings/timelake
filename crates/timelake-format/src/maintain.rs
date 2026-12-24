@@ -4,7 +4,7 @@
 //! reads, so memory is a window per input and the row group being written; a cap on the bytes one
 //! run rewrites keeps a run within a request's CPU time. Rollups are left to the engine.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,11 +20,13 @@ use parquet::file::reader::{ChunkReader, Length};
 
 use crate::append::PartitionFiles;
 use crate::bounds::{self, Bound};
-use crate::commit::{Change, MAX_ATTEMPTS, backoff_millis, commit, put_metadata};
+use crate::commit::{
+    Change, Found, MAX_ATTEMPTS, backoff_millis, commit, find, is_table, publish, reload, still_there,
+};
 use crate::error::{WriteError, WriteResult};
 use crate::footer;
 use crate::iceberg::{DataFile, Entry, ManifestFile, read_manifest, read_manifest_list, time_partition};
-use crate::layout::{expired_files_prefix, hint_uri, in_store, metadata_prefix, metadata_uri};
+use crate::layout::{expired_files_prefix, hint_uri, in_store, metadata_uri};
 use crate::merge::{Merge, MergeOptions, Step};
 use crate::metadata::{SnapshotRef, TimelakeMetadata};
 use crate::rows::{align_batch, stable_sort};
@@ -56,10 +58,6 @@ pub async fn maintain<H: Host>(
     let started = host.now_ms();
     let mut report = MaintainReport::default();
     let mut table = table;
-    if opts.expire {
-        // What a run deletes is decided on the newest version there is, not on the one it was given.
-        table = newest(host, table).await?.0;
-    }
     if opts.retention {
         table = retention(host, table, &mut report).await?;
     }
@@ -462,7 +460,7 @@ async fn expire<H: Host>(host: &H, table: TableState, report: &mut MaintainRepor
     for attempt in 1..=MAX_ATTEMPTS {
         if attempt > 1 {
             host.sleep_ms(backoff_millis(attempt, host.random_u64())).await;
-            table = TableState::load(host, &table.location).await?;
+            table = reload(host, &table).await?;
         }
         match publish_expiry(host, &table, &mut run).await? {
             Expiry::Nothing => {
@@ -514,6 +512,10 @@ async fn publish_expiry<H: Host>(host: &H, table: &TableState, run: &mut ExpiryR
     if ids.is_empty() {
         return Ok(Expiry::Nothing);
     }
+    // Of an outdated version, the snapshots due and what they use are not the table's any more.
+    if !still_there(host, &table.id(), &metadata_uri(&table.location, table.version)).await {
+        return Ok(Expiry::Lost);
+    }
     let split = split_expired(&table.contract, &ids, &replaced_at(table.metadata.snapshot_log()), now_ms);
     let (expired, remaining): (Vec<_>, Vec<_>) = snapshots.into_iter().partition(|s| ids.contains(&s.id));
     // What the kept snapshots use, read in full before anything changes: a file left out would be
@@ -538,8 +540,7 @@ async fn publish_expiry<H: Host>(host: &H, table: &TableState, run: &mut ExpiryR
     let metadata = table.metadata.without_snapshots(&ids, &previous, host.now_ms())?;
     // Loaded first: metadata this Timelake can't load is never committed.
     let next = TableState::from_metadata(&table.location, table.version + 1, metadata)?;
-    let uri = metadata_uri(&table.location, next.version);
-    if !put_metadata(host, &uri, next.metadata.to_json().into_bytes()).await? {
+    if !publish(host, table, &next).await? {
         return Ok(Expiry::Lost);
     }
     // Expiry keeps the current snapshot: its files, index and footers stay.
@@ -570,7 +571,7 @@ async fn clean_up<H: Host>(
         }
     }
     // An error leaves everything: nothing is deleted unchecked, and a later run finds the lists.
-    let (mut in_use, metadata_files) = in_use(host, table, published, &mut manifests).await?;
+    let (mut in_use, versions) = in_use(host, table, published, &mut manifests).await?;
     let (due, done) = run.published(&mut in_use);
     let listed = Listed { host, location: &table.location, in_use };
     failed.note(listed.delete(due, &done, report).await);
@@ -584,9 +585,7 @@ async fn clean_up<H: Host>(
         }
     }
     if published {
-        let pruned = pruned_metadata(metadata_files, table.version, table.metadata.metadata_log_len());
-        let deleted = host.delete(&pruned).await.map(|()| pruned.len()).map_err(WriteError::from);
-        report.objects_deleted += failed.note(deleted);
+        report.objects_deleted += failed.note(prune_metadata_files(host, table, &versions).await);
     }
     failed.into_result()
 }
@@ -622,28 +621,59 @@ impl<H: Host> Listed<'_, H> {
     }
 }
 
-/// The newest version of `table` by the metadata files listed, and those. It can be far ahead of a
-/// version whose successors expiry has deleted, which looks like the newest from the version
-/// after it (#256).
-async fn newest<H: Host>(host: &H, table: TableState) -> WriteResult<(TableState, Vec<String>)> {
-    let listed: Vec<String> = host.list(&metadata_prefix(&table.location)).await?.into_iter().map(|o| o.uri).collect();
-    let version = newest_version(&table.location, table.version, &listed)?;
-    if version == table.version {
-        return Ok((table, listed));
+/// Deletes the metadata files that [`pruned_metadata`] says, of the versions `listed`, from `table`,
+/// which this run committed. What another process does to them meanwhile can't hurt: the files are
+/// the table's, and each request goes out right after a look at the version committed. A drop
+/// deletes that too, and only then can another table take the names.
+async fn prune_metadata_files<H: Host>(host: &H, table: &TableState, listed: &BTreeSet<u64>) -> WriteResult<usize> {
+    let (id, uri) = (table.id(), |version| metadata_uri(&table.location, version));
+    let mut pruned = vec![];
+    for run in pruned_metadata(listed, table.version, table.metadata.metadata_log_len()) {
+        for version in run.clone().take(MAX_FOREIGN_VERSIONS) {
+            let file = host.get(&uri(version)).await?;
+            if file.is_some_and(|file| is_table(&id.table_uuid, &file) == Some(true)) {
+                pruned.extend((version..=*run.end()).map(uri));
+                break;
+            }
+        }
     }
-    Ok((TableState::load_version(host, &table.location, version).await?, listed))
+    let mut deleted = 0;
+    for files in pruned.chunks(PRUNED_AT_ONCE) {
+        if host.get(&uri(table.version)).await?.is_none_or(|file| id.is(&file) != Some(true)) {
+            break;
+        }
+        host.delete(files).await?;
+        deleted += files.len();
+    }
+    Ok(deleted)
 }
 
-/// Every object the snapshots of `table` and of the newest version use, and the metadata files
-/// there are. Asked right before deleting: `table` may have been outdated when this run committed
+/// The newest version of the table `table` is a version of, and every version listed. An error if
+/// the table was dropped or replaced, or if it can't be told.
+async fn newest<H: Host>(host: &H, table: TableState) -> WriteResult<(TableState, BTreeSet<u64>)> {
+    let (newest, listed) = match find(host, &table).await? {
+        Found::There { newest, listed, .. } => (newest, listed),
+        Found::Gone(e) => return Err(e),
+    };
+    if newest == table.id() {
+        return Ok((table, listed));
+    }
+    let loaded = TableState::load_version(host, &table.location, newest.version).await?;
+    if loaded.id() != newest {
+        return Err(WriteError::Conflict(format!("{}: another table took its place just now", table.location)));
+    }
+    Ok((loaded, listed))
+}
+
+/// Every object the snapshots of `table` and of the newest version use, and the versions listed.
+/// Asked right before deleting: `table` may have been outdated when this run committed
 /// it (`published`). An error if it can't be told: then nothing may be deleted.
 ///
 /// A file that isn't in the answer doesn't come into use between this and its deletion:
 /// - A commit's snapshot has files of the version it is built on, which are in the answer, and
-///   files written for that commit, which no list names: they weren't in a snapshot yet. The
-///   exception is a commit repeated because it first landed on an outdated branch of versions
-///   (#256). An expiry on that branch could list its files, so they are safe only for
-///   `expired-file-retention` after they were replaced there.
+///   files written for that commit, which no list names: they weren't in a snapshot yet. Nor does
+///   one name those of a commit repeated because it first landed beside the table (#256): nothing
+///   is published on top of that. (By 0.7.0 and older it is, and their expiry can delete them.)
 /// - A rollback, a branch or a tag takes a snapshot the metadata has, and the answer covers every
 ///   one of those, not only the current. An expired snapshot isn't among them. A writer that still
 ///   has it finds the next version taken, and builds its change again on one without it.
@@ -652,7 +682,7 @@ async fn in_use<H: Host>(
     table: &TableState,
     published: bool,
     manifests: &mut Manifests,
-) -> WriteResult<(InUse, Vec<String>)> {
+) -> WriteResult<(InUse, BTreeSet<u64>)> {
     let (mut last, mut error) = (0, None);
     for _ in 0..MAX_ATTEMPTS {
         let (newest, listed) = newest(host, table.clone()).await?;

@@ -90,6 +90,28 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Fixed
 
+- **Data loss with a writer that fell behind** ([#256](https://github.com/polythings/timelake/issues/256)). A writer that
+  held a table's version while others committed and expiry deleted the metadata of the version after it created that
+  version again, reported success, and went on beside the table: rows it reported as written were not in it, and its
+  maintenance deleted files the table uses. Every commit, from Rust, Python, the CLI, and JavaScript, is now checked
+  against the metadata files listed after its write, before it is reported or anything is deleted; a writer that fell
+  behind retries on the newest version. A commit takes one more HEAD, LIST, and round trip. **Upgrade every process that
+  writes a table:** Timelake 0.7.0 and older don't check, and can still do this to a table that newer versions write
+  too.
+- **A handle to a table that was dropped and created again** wrote the old table's metadata over the new one, which made
+  it unreadable, or added its rows to the new table, depending on how many versions that had. Writing through such a
+  handle is now always an error that says so, and leaves the new table as it is. After `refresh()`, or with a new
+  handle, writing works. Writing to a dropped table is a "not found" error and leaves no file behind. If such a writer
+  crashes in the middle of a commit, the new table skips the metadata file it leaves, and deletes it. A metadata file
+  above the newest version that can't be read is an error that names it.
+- **A commit whose metadata write was refused or failed, though it had landed,** could be taken for lost if other
+  writers committed and expired before the writer looked: its files were deleted, or its rows added twice.
+- The error "commit outcome unknown", its documentation, and that of batch ids say what to do: repeat an append with the
+  same batch id. The id is known only as long as the snapshot of the first append is kept, which the documentation left
+  out in places.
+- A process that had a table open and was idle while others committed and expired kept reading its old version. It now
+  finds the newest one, as it does a table that was dropped and created again.
+- `create_table` could succeed over an existing table that had lost its version hint, and its version 1 to expiry.
 - With many commits a minute, snapshots beyond `max-snapshots` expired within minutes and their files were deleted at
   once, so a query still running on one failed with missing files. Files now stay for `expired-file-retention` after
   they were replaced; storage holds up to an hour more of replaced files by default.
@@ -100,9 +122,14 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   and returns the error at the end.
 - A URI in a bucket whose name starts with the lake's (`s3://lake-2/…` for `s3://lake`) was taken for an object of the
   lake.
-- Expiry by a writer whose version of the table was outdated could delete files the table still uses. A run that
-  expires snapshots now starts from the newest version listed, checks again what that version uses right before it
-  deletes, and reports what it kept for that reason as `objects_kept`. If it can't tell, it deletes nothing. (#256)
+- Expiry by a writer whose version of the table was outdated could delete files the table still uses. It now checks what
+  the newest version uses right before it deletes, and reports what it kept for that reason as `objects_kept`. If it
+  can't tell, it deletes nothing. ([#256](https://github.com/polythings/timelake/issues/256))
+- **A table created right after a drop could lose all its metadata.** An expiry that was still running when another
+  process dropped the table and created it again deleted old metadata files by their number, and those of the new table
+  have the same ones, so every process then got "table not found". Expiry now makes sure that the files are its own
+  table's, and that the table is still there, before it deletes any.
+  ([#293](https://github.com/polythings/timelake/issues/293))
 - A commit from JavaScript by a writer whose clock is behind the table's last update is dated at that update, so the
   snapshot log stays in time order; iceberg-rust refused to load such a table.
 - A table with the property `read-dedup = false` was still answered from its rollups, which count each reading once,

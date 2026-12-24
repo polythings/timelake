@@ -47,7 +47,7 @@ export interface Store {
 }
 
 export interface AppendRowsOptions {
-  /** Idempotency key: appending the same batch id twice commits once. */
+  /** Idempotency key: appending the same batch id twice commits once, as long as the first snapshot is kept. */
   batchId?: string
   /** Extra snapshot summary properties. */
   properties?: Record<string, string>

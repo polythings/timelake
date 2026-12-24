@@ -15,7 +15,7 @@ use std::hash::BuildHasher;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{WriteError, WriteResult};
-use crate::layout::{expired_files_due, expired_files_uri, metadata_version};
+use crate::layout::{expired_files_due, expired_files_uri};
 use crate::{Contract, duration_millis};
 
 /// Files only expired snapshots used, to delete at `delete_after_ms`. Stored as JSON at
@@ -264,18 +264,6 @@ pub fn due_lists(listed: impl IntoIterator<Item = String>, now_ms: i64, random: 
     lists.into_iter().map(|(_, uri)| uri).collect()
 }
 
-/// The newest version of the table at `location` by the metadata files `listed`, for a run that has
-/// `version`. An error if they don't go that far: then what the table uses is unknown, and nothing
-/// may be deleted.
-pub fn newest_version(location: &str, version: u64, listed: &[String]) -> WriteResult<u64> {
-    let newest = listed.iter().filter_map(|uri| metadata_version(uri)).max();
-    newest.filter(|&v| v >= version).ok_or_else(|| {
-        WriteError::NotFound(format!(
-            "{location}: the newest version isn't known (v{version} isn't listed), so nothing is deleted"
-        ))
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -323,19 +311,6 @@ mod tests {
         assert_eq!(due_lists(listed.clone(), NOW, 0), [uri(NOW - 1), uri(NOW)]);
         assert_eq!(due_lists(listed.clone(), NOW, 7), [uri(NOW), uri(NOW - 1)], "from any one on");
         assert_eq!(due_lists(listed, 0, 7), Vec::<String>::new());
-    }
-
-    #[test]
-    fn the_newest_version_is_at_least_the_one_at_hand() {
-        let listed = |versions: &[u64]| -> Vec<String> {
-            versions.iter().map(|&v| crate::layout::metadata_uri("s3://b/t", v)).collect()
-        };
-        assert_eq!(newest_version("s3://b/t", 3, &listed(&[2, 30, 9])).unwrap(), 30);
-        assert_eq!(newest_version("s3://b/t", 3, &listed(&[2, 3])).unwrap(), 3);
-        for unknown in [&[][..], &[1, 2]] {
-            let error = newest_version("s3://b/t", 3, &listed(unknown)).unwrap_err().to_string();
-            assert!(error.contains("nothing is deleted"), "{error}");
-        }
     }
 
     fn files(names: &[&str]) -> HashSet<String> {

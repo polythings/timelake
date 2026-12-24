@@ -62,11 +62,10 @@ Timelake that doesn't know them only leaves the files, so the table format versi
 - A query longer than the setting, or one on an older snapshot chosen by hand, still has to be covered by raising it.
 
 **What a run may delete** (built 2026-12-23, #256). A writer can hold a version whose successors expiry has deleted. The
-version after it doesn't exist, so it takes its own for the newest, and can commit on a branch of versions nobody else
-reads. What is unused there may be in use in the table. So:
-- A run that expires snapshots starts from the newest version by a LIST of the metadata files, not from the one the
-  process remembers.
-- Right before it deletes, it lists them again. Everything a snapshot of the newest version uses stays: the current
+version after it doesn't exist, so it takes its own for the newest. Commits no longer go on from such a version, and
+maintenance on one whose metadata file is gone starts from the newest ([spec 2](0002-commits.md)). What was unused
+when a run began can still be in use by the time it deletes, so expiry looks for itself:
+- Right before a run deletes, it lists the metadata files. Everything a snapshot of the newest version uses stays: the current
   one, those of branches and tags, and older ones. That goes for the files of the snapshots it expired and for those on
   due lists, which another writer may have made. `objects_kept` counts them, and the list is deleted: when the table
   stops using those files, an expiry of its own finds them. If another writer has committed since this run did, what
@@ -79,13 +78,32 @@ reads. What is unused there may be in use in the table. So:
   ones. A rollback, a branch or a tag, also from another Iceberg engine, takes a snapshot the metadata has. An engine
   that adds files to the table by their path (Spark's `add_files`) can name one that is about to go; nothing prevents
   that.
-- One case is open until #256 is fixed in the commit: a commit that first landed on such a branch is repeated with the
-  same data files. An expiry of that branch could have listed them. They are safe for `expired-file-retention` after
-  they were replaced there, so not with `off`.
 - Of the metadata files, expiry deletes only those older than the metadata log of the version it committed
-  (`pruned_metadata`, for both writers). Commits rely on that to tell that they landed where a version was deleted.
+  (`pruned_metadata`, for both writers), so the version before the newest always stays. Commits rely on both to tell
+  that they landed where a version was deleted.
 - A Timelake up to 0.7.0 on the same table does none of the checks: its expiry can still delete files in use when its
-  version is outdated. It writes no lists. It prunes metadata files by the same rule.
+  version is outdated, also those of a commit that first landed beside the table and is about to be repeated. It writes
+  no lists. It prunes metadata files by the same rule, but whatever table they are of.
+
+**Whose metadata files** (built 2026-12-23, #293). A metadata file is named by its version alone, and a table created
+under the name of a dropped one counts from 1 again. An expiry that listed the files, or was about to, when another
+process did that deleted those of the new table, and with 0 to 20 commits all of them.
+- The listing has to show the table that the run committed to: its version is there with the `ETag` it was written with
+  (the file is read if that says nothing), or a newer one of the same table. Otherwise nothing is deleted.
+- That isn't enough. A writer of 0.7.0 can go on beside the new table with the versions of the dropped one, and a newer
+  Timelake can go on from there, so files of both tables are listed. So of each run of consecutive versions to delete,
+  the lowest is read, and has to have the table's `table-uuid`. A file of another table at the lower end, which such a
+  writer left, stays, and the next one is read, up to 16.
+- Right before each request to delete, with at most 250 files, a look (a HEAD) shows whether the version committed is
+  still there. A drop deletes it too, before another table can take the names. The request is sent once: the client
+  would repeat one after a timeout, and that could arrive after the drop.
+- **Left open:** a drop and a create between the look and its DELETE, the time of one request. A DELETE that names the
+  `ETag` would close it (#274).
+- Considered: reading every file to delete, a GET for each and thousands at a first expiry; and comparing the listed
+  times of the files, which says nothing about a writer that goes on beside the new table.
+- Maintenance deletes nothing else by a name that can come again: data files, manifests, manifest lists, indexes, and lists of
+  expired files have a UUID in theirs.
+- Cost, once per about 20 commits: a GET and a HEAD besides the DELETE.
 
 - **Inline:** after an append, `auto-maintain` runs the tasks whose thresholds are met (`compact-min-files`,
   `compact-cold-after`, `rollup-refresh-interval`, …), so small deployments need nothing else.
@@ -120,4 +138,4 @@ reads. What is unused there may be in use in the table. So:
   the WASM writer did, and lists only `metadata/v` to prune old metadata files. The WASM writer's expiry retries
   with backoff and a limit, as commits do.
 - 2026-12-23: files of expired snapshots wait for `expired-file-retention` (#13). Deletion is checked against the
-  newest version (#256).
+  newest version (#256). Old metadata files are deleted only while the table is there, and only its own (#293).

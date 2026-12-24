@@ -47,4 +47,4 @@ Choose S3 Tables if your queries go through Athena or Redshift, your writes come
 
 ## Cost
 
-Each commit sends about 7 PUTs and 2 GETs to the lake bucket. At one commit per second that is about $3 a day in S3 requests; at one per minute, about 5 cents. So the batching settings above (upload interval, batching window, buffer interval) are the main cost control. [Storage & configuration](/docs/storage#requests-and-cost) breaks the requests down. Kinesis, SQS, IoT Core, and Firehose have their own per-message or per-GB prices. Lambda bills for the seconds each function runs.
+Each commit sends about 7 PUTs, a LIST (priced like a PUT), 2 GETs, and a HEAD to the lake bucket. At one commit per second that is about $3.50 a day in S3 requests; at one per minute, about 6 cents. So the batching settings above (upload interval, batching window, buffer interval) are the main cost control. [Storage & configuration](/docs/storage#requests-and-cost) breaks the requests down. Kinesis, SQS, IoT Core, and Firehose have their own per-message or per-GB prices. Lambda bills for the seconds each function runs.

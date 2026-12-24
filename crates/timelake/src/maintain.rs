@@ -2,7 +2,7 @@
 //! replaces the "custom Glue jobs" (spec 20): appends run it inline as thresholds are crossed,
 //! or [`Table::maintain`] runs it as one stateless command.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
@@ -12,18 +12,18 @@ use futures::{StreamExt, TryStreamExt};
 use iceberg::spec::{DataFile, ManifestStatus, SnapshotRef, TableMetadata};
 use parquet::arrow::ParquetRecordBatchStreamBuilder;
 use timelake_format::commit::MAX_ATTEMPTS;
-use timelake_format::layout::{expired_files_prefix, metadata_prefix, metadata_uri};
+use timelake_format::layout::{expired_files_prefix, metadata_uri};
 use timelake_format::maintain::{
-    CompactionPlan, ExpiredFiles, FirstError, InUse, MAX_FAILED_LISTS, MAX_MERGE_INPUTS, Missing, PlanFile, RunLists,
-    SnapshotTime, compaction_plan as plan, due_lists, expired_snapshots, newest_version, pruned_metadata, replaced_at,
-    retention_plan, split_expired,
+    CompactionPlan, ExpiredFiles, FirstError, InUse, MAX_FAILED_LISTS, MAX_FOREIGN_VERSIONS, MAX_MERGE_INPUTS, Missing,
+    PRUNED_AT_ONCE, PlanFile, RunLists, SnapshotTime, compaction_plan as plan, due_lists, expired_snapshots,
+    pruned_metadata, replaced_at, retention_plan, split_expired,
 };
 pub use timelake_format::maintain::{MaintainOptions, MaintainReport, MaintainSteps};
 use timelake_format::merge::{Merge, MergeOptions, Step};
 use timelake_format::rows::{align_batch, stable_sort};
 use tokio::sync::{Semaphore, mpsc};
 
-use crate::commit::{Change, Next, commit, publish_retrying};
+use crate::commit::{BaseFile, Change, Found, Next, commit, find, look, publish_retrying, unless_gone};
 use crate::error::{Error, Result};
 use crate::rollup::refresh_all;
 use crate::storage::Uploads;
@@ -46,16 +46,17 @@ const CONCURRENT_METADATA_READS: usize = 16;
 
 impl Table {
     /// Runs maintenance: retention, then compaction, then refreshing rollups, then snapshot expiry
-    /// and file cleanup. Returns the new table version.
+    /// and file cleanup. Returns the new table version. A version so old that its metadata file is
+    /// gone gives way to the newest one first: files it uses may be gone too.
     pub async fn maintain(&self, opts: MaintainOptions) -> Result<(Table, MaintainReport)> {
+        unless_gone(self).await?.maintain_this(opts).await
+    }
+
+    /// Like [`Table::maintain`], on this version: for one that was just committed.
+    pub(crate) async fn maintain_this(&self, opts: MaintainOptions) -> Result<(Table, MaintainReport)> {
         let started = Instant::now();
         let mut report = MaintainReport::default();
         let mut table = self.clone();
-        if opts.expire {
-            // What a run deletes is decided on the newest version there is, not on the one this
-            // process remembers.
-            table = newest(&table).await?.0;
-        }
         if opts.retention {
             table = retention(&table, &mut report).await?;
         }
@@ -380,7 +381,7 @@ async fn clean_up(
         }
     }
     // An error leaves everything: nothing is deleted unchecked, and a later run finds the lists.
-    let (mut in_use, metadata_files) = in_use(table, published).await?;
+    let (mut in_use, listed) = in_use(table, published).await?;
     let (due, done) = run.published(&mut in_use);
     failed.note(delete_listed(table, due, &done, &in_use, report).await);
     let mut failures = 0;
@@ -393,8 +394,7 @@ async fn clean_up(
         }
     }
     if prune {
-        let pruned = pruned_metadata(metadata_files, table.version(), table.metadata().metadata_log().len());
-        report.objects_deleted += failed.note(table.lake().storage().delete_many(pruned).await);
+        report.objects_deleted += failed.note(prune_metadata_files(table, &listed).await);
     }
     failed.into_result()
 }
@@ -419,39 +419,64 @@ async fn delete_listed(
     Ok(())
 }
 
-/// The newest version of `table` by the metadata files listed, and those. It can be far ahead of
-/// what [`Table::refresh`] finds: a version whose successors expiry has deleted looks like the
-/// newest from the version after it (#256).
-async fn newest(table: &Table) -> Result<(Table, Vec<String>)> {
+/// Deletes the metadata files that [`pruned_metadata`] says, of the versions `listed`, from `table`,
+/// which this run committed. What another process does to them meanwhile can't hurt: the files are
+/// the table's, and each request goes out right after a look at the version committed. A drop
+/// deletes that too, and only then can another table take the names.
+async fn prune_metadata_files(table: &Table, listed: &BTreeSet<u64>) -> Result<usize> {
     let storage = table.lake().storage();
-    let listed = storage.list_prefix_all(&metadata_prefix(table.location())).await?;
-    let version = newest_version(table.location(), table.version(), &listed)?;
-    if version == table.version() {
-        return Ok((table.clone(), listed));
+    let uri = |version| metadata_uri(table.location(), version);
+    let mut pruned = vec![];
+    for run in pruned_metadata(listed, table.version(), table.metadata().metadata_log().len()) {
+        for version in run.clone().take(MAX_FOREIGN_VERSIONS) {
+            if storage.read_opt(&uri(version)).await?.is_some_and(|file| table.owns(&file) == Some(true)) {
+                pruned.extend((version..=*run.end()).map(uri));
+                break;
+            }
+        }
     }
-    let metadata = serde_json::from_slice(&storage.read(&metadata_uri(table.location(), version)).await?)?;
-    let (lake, name) = (table.lake().clone(), table.name().clone());
-    let newest = Table::new(lake, name, table.location().to_string(), version, metadata)?;
-    // This process goes on from it too.
-    newest.lake().remember(&newest);
-    Ok((newest, listed))
+    let mut deleted = 0;
+    for files in pruned.chunks(PRUNED_AT_ONCE) {
+        if matches!(look(table).await?, BaseFile::Gone) {
+            break;
+        }
+        storage.delete_once(files).await?;
+        deleted += files.len();
+    }
+    Ok(deleted)
 }
 
-/// Every object the snapshots of `table` and of the newest version use, and the metadata files
-/// there are. Asked right before deleting: `table` may have been outdated when this run committed
+/// The newest version of the table `table` is a version of, and every version listed. An error if
+/// the table was dropped or replaced, or if it can't be told.
+async fn newest(table: &Table) -> Result<(Table, BTreeSet<u64>)> {
+    let (newest, listed) = match find(table).await? {
+        Found::There { newest, listed, .. } => (newest, listed),
+        Found::Gone(e) => return Err(e),
+    };
+    if newest == table.id() {
+        return Ok((table.clone(), listed));
+    }
+    let loaded = table.lake().load_version(table.name(), newest.version).await?;
+    if loaded.id() != newest {
+        return Err(Error::Conflict(format!("{}: another table took its place just now", table.name())));
+    }
+    Ok((loaded, listed))
+}
+
+/// Every object the snapshots of `table` and of the newest version use, and the versions listed.
+/// Asked right before deleting: `table` may have been outdated when this run committed
 /// it. `committed`: what the snapshots of `table` use, if this run committed it. An error if it
 /// can't be told: then nothing may be deleted.
 ///
 /// A file that isn't in the answer doesn't come into use between this and its deletion:
 /// - A commit's snapshot has files of the version it is built on, which are in the answer, and
-///   files written for that commit, which no list names: they weren't in a snapshot yet. The
-///   exception is a commit repeated because it first landed on an outdated branch of versions
-///   (#256). An expiry on that branch could list its files, so they are safe only for
-///   `expired-file-retention` after they were replaced there.
+///   files written for that commit, which no list names: they weren't in a snapshot yet. Nor does
+///   one name those of a commit repeated because it first landed beside the table (#256): nothing
+///   is published on top of that. (By 0.7.0 and older it is, and their expiry can delete them.)
 /// - A rollback, a branch or a tag takes a snapshot the metadata has, and the answer covers every
 ///   one of those, not only the current. An expired snapshot isn't among them. A writer that still
 ///   has it finds the next version taken, and builds its change again on one without it.
-async fn in_use(table: &Table, committed: Option<HashSet<String>>) -> Result<(InUse, Vec<String>)> {
+async fn in_use(table: &Table, committed: Option<HashSet<String>>) -> Result<(InUse, BTreeSet<u64>)> {
     let (mut last, mut error) = (0, None);
     for _ in 0..MAX_ATTEMPTS {
         let (newest, listed) = newest(table).await?;
@@ -475,6 +500,7 @@ async fn in_use(table: &Table, committed: Option<HashSet<String>>) -> Result<(In
 /// come. Asked for before [`in_use`], so the answer is newer than every list.
 async fn waiting_lists(table: &Table) -> Result<Vec<String>> {
     let listed = table.lake().storage().list_prefix_all(&expired_files_prefix(table.location())).await?;
+    let listed = listed.into_iter().map(|o| o.uri);
     Ok(due_lists(listed, chrono::Utc::now().timestamp_millis(), rand::random()))
 }
 
@@ -817,6 +843,113 @@ mod tests {
                 let count = crate::testing::answer(&Session::new(reopen(&store)), rows).await.unwrap();
                 assert!(count.contains("| 5 "), "{case}: {count}");
             }
+        }
+    }
+
+    /// A table with a metadata log of 2 entries that expires all but its newest snapshot, so that
+    /// expiry at version V deletes the metadata files below V - 3.
+    fn short_log() -> crate::TableOptions {
+        let mut o = opts();
+        o.properties.insert(crate::property::MIN_SNAPSHOTS.into(), "1".into());
+        o.properties.insert(crate::property::MAX_SNAPSHOTS.into(), "1".into());
+        o.properties.insert(crate::property::EXPIRED_FILE_RETENTION.into(), "off".into());
+        o.properties.insert("write.metadata.previous-versions-max".into(), "2".into());
+        o
+    }
+
+    /// Creates `iot.r` as [`short_log`] says, with one append of `value` per version after the first.
+    async fn table_of(lake: &Lake, value: f64, appends: i64) -> Table {
+        let mut t = lake.create_table("iot.r", &schema(), short_log()).await.unwrap();
+        for i in 0..appends {
+            t = t.append(&[batch(&[(T0 + i, 1, value)])], no_maintenance()).await.unwrap().0;
+        }
+        crate::flush().await;
+        t
+    }
+
+    async fn rows_with(store: &Arc<crate::testing::FaultyStore>, value: f64) -> String {
+        let sql = format!("SELECT count(*) AS rows FROM iot.r WHERE value = {value}");
+        crate::testing::answer(&Session::new(reopen(store)), &sql).await.unwrap_or_else(|e| e.to_string())
+    }
+
+    /// #293: an expiry is held at each of its requests in turn while the table is dropped and created
+    /// again, with fewer and with more versions than the old one. The new table keeps all its files
+    /// and rows, unless the request held is the one that deletes metadata files: nothing can call
+    /// that back (#274).
+    #[tokio::test]
+    async fn an_expiry_deletes_nothing_of_a_table_created_meanwhile() {
+        let (lake, saved) = faulty_lake();
+        table_of(&lake, 1.0, 6).await;
+        let made = {
+            let store = saved.fork();
+            let old = reopen(&store).table("iot.r").await.unwrap();
+            store.cut(None);
+            old.maintain(expire_only()).await.unwrap();
+            store.requests()
+        };
+        for appends in [0, 3, 12] {
+            let mut too_late = 0;
+            for request in 1.. {
+                if request > made {
+                    assert!(made > 15 && too_late > 0, "{made} requests, {too_late} of them delete metadata");
+                    break;
+                }
+                let store = saved.fork();
+                let old = reopen(&store).table("iot.r").await.unwrap();
+                let mut held = store.hold_request(request);
+                let expiry = tokio::spawn(async move { old.maintain(expire_only()).await.map(|(_, report)| report) });
+                let (op, path) = held.arrived().await;
+                reopen(&store).drop_table("iot.r").await.unwrap();
+                let new = table_of(&reopen(&store), 2.0, appends).await;
+                let before = new.lake().storage().list(new.location()).await.unwrap();
+                held.release();
+                let _ = expiry.await.unwrap();
+                crate::flush().await;
+                if op == Op::Delete && timelake_format::layout::metadata_version(&path).is_some() {
+                    too_late += 1;
+                    continue;
+                }
+                let case = format!("{appends} appends, held at request {request}: {op:?} {path}");
+                let count = rows_with(&store, 2.0).await;
+                assert!(count.contains(&format!("| {appends} ")), "{case}: {count}");
+                for o in before {
+                    assert!(new.lake().storage().exists(&o.uri).await.unwrap(), "{case}: {}", o.uri);
+                }
+            }
+        }
+    }
+
+    /// Each request to delete metadata files goes out only while the table is there: one that was
+    /// dropped and created again during the first keeps the files the second would name.
+    #[tokio::test]
+    async fn a_drop_between_two_deletes_ends_the_pruning() {
+        /// Writes the metadata file of version `from` as those of the versions `to`.
+        async fn copy(t: &Table, from: u64, to: std::ops::RangeInclusive<u64>) {
+            let file = t.lake().storage().read(&metadata_uri(t.location(), from)).await.unwrap();
+            for version in to {
+                t.lake().storage().write(&metadata_uri(t.location(), version), file.clone()).await.unwrap();
+            }
+        }
+
+        let (lake, store) = faulty_lake();
+        let t = table_of(&lake, 1.0, 3).await;
+        // As if it had 600 versions.
+        copy(&t, 3, 5..=599).await;
+        copy(&t, 4, 600..=600).await;
+        let old = reopen(&store).table("iot.r").await.unwrap();
+        assert_eq!(old.version(), 600);
+        let last_of_first = metadata_uri("", PRUNED_AT_ONCE as u64);
+        let mut held = store.hold(Op::Delete, &last_of_first);
+        let expiry = tokio::spawn(async move { old.maintain(expire_only()).await.map(|(_, report)| report) });
+        held.arrived().await;
+        let lake = reopen(&store);
+        lake.drop_table("iot.r").await.unwrap();
+        let new = table_of(&lake, 2.0, 3).await;
+        copy(&new, 4, 251..=260).await;
+        held.release();
+        expiry.await.unwrap().unwrap();
+        for version in 251..=260 {
+            assert!(lake.storage().exists(&metadata_uri(new.location(), version)).await.unwrap(), "v{version}");
         }
     }
 

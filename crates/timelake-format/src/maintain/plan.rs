@@ -3,14 +3,14 @@
 //! metadata files go, and what an expiry must not lose. The engine (`timelake::maintain`) and the
 //! shared writer ([`super::maintain`]) read files and commit around these.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::hash::BuildHasher;
+use std::ops::RangeInclusive;
 use std::time::Duration;
 
 use serde::{Serialize, Serializer};
 
-use crate::layout::metadata_version;
 use crate::{Contract, duration_micros};
 
 /// Files smaller than this fraction of the target size count as small (worth compacting).
@@ -480,18 +480,39 @@ impl fmt::Display for MissingObject {
     }
 }
 
-/// The metadata files (of `listed`, the URIs under `layout::metadata_prefix`) that expiry deletes
-/// from a table at `version` whose metadata log has `log_len` entries: those older than the log.
+/// The versions, of those `listed`, whose metadata files expiry deletes from a table at `version`
+/// whose metadata log has `log_len` entries: those older than the log, in runs of consecutive ones.
 ///
 /// Commits rely on this rule, in every writer (#256): the versions in a table's metadata log still
-/// have their files, so a commit can't take the place of one. One that takes the place of a deleted
-/// version is older than the log, of this version and of all after it, and the writer can tell from
-/// the newest version's log that it is on an outdated branch. Deleting a version that is in the log
-/// would break that.
-pub fn pruned_metadata(listed: impl IntoIterator<Item = String>, version: u64, log_len: usize) -> Vec<String> {
+/// have their files, and so has the one before the newest, so a commit can't take the place of one.
+/// One that takes the place of a deleted version is older than the log, of this version and of all
+/// after it, and the writer can tell from the newest version's log that it is on an outdated branch.
+/// Deleting a version that is in the log would break that.
+///
+/// The names say nothing about whose the files are: a table created under the name of one that was
+/// dropped counts from 1 again (#293). So before it deletes a run, a writer reads files from its
+/// lower end, up to [`MAX_FOREIGN_VERSIONS`], until one is of its own table, and deletes from there.
+/// Those after that one are the table's too, as versions follow each other.
+pub fn pruned_metadata(listed: &BTreeSet<u64>, version: u64, log_len: usize) -> Vec<RangeInclusive<u64>> {
     let keep_from = version.saturating_sub(u64::try_from(log_len).unwrap_or(u64::MAX).saturating_add(1));
-    listed.into_iter().filter(|uri| metadata_version(uri).is_some_and(|v| v < keep_from)).collect()
+    let mut runs: Vec<RangeInclusive<u64>> = vec![];
+    for &v in listed.range(..keep_from) {
+        match runs.last_mut() {
+            Some(run) if run.end() + 1 == v => *run = *run.start()..=v,
+            _ => runs.push(v..=v),
+        }
+    }
+    runs
 }
+
+/// How many metadata files of other tables a writer reads until it leaves a run of
+/// [`pruned_metadata`] as it is. A dropped table can leave a file below the versions of the one
+/// after it, but not many.
+pub const MAX_FOREIGN_VERSIONS: usize = 16;
+
+/// How many metadata files a writer deletes with one request. Before each it looks whether the
+/// version it committed is still there: if not, the names may be another table's by now.
+pub const PRUNED_AT_ONCE: usize = 250;
 
 #[cfg(test)]
 mod tests {
@@ -653,10 +674,9 @@ mod tests {
     #[test]
     fn old_metadata_files_beyond_the_log_are_pruned() {
         let pruned = |version: u64, log_len: usize| {
-            let listed = (1..=version).map(|v| format!("s3://b/t/metadata/v{v}.metadata.json"));
-            let listed = listed.chain(["s3://b/t/metadata/version-hint.text".to_string()]);
-            let versions = pruned_metadata(listed, version, log_len);
-            versions.iter().map(|uri| metadata_version(uri).unwrap()).collect::<Vec<_>>()
+            let runs = pruned_metadata(&(1..=version).collect(), version, log_len);
+            assert!(runs.len() <= 1, "all follow each other: {runs:?}");
+            runs.into_iter().flatten().collect::<Vec<_>>()
         };
         assert_eq!(pruned(6, 2), [1, 2], "the log holds 4 and 5; the one before it stays too");
         for version in 1..40 {
@@ -667,6 +687,8 @@ mod tests {
                 assert_eq!(gone, (1..version.saturating_sub(log_len + 1)).collect::<Vec<_>>());
             }
         }
+        let listed = BTreeSet::from([1, 2, 5, 7, 8, 9, 10, 11, 12]);
+        assert_eq!(pruned_metadata(&listed, 12, 1), [1..=2, 5..=5, 7..=9], "each run's lowest file is read");
     }
 
     #[test]
