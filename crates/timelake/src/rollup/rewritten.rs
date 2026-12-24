@@ -1,5 +1,6 @@
 //! Tests of rollups that another program wrote to last (#292), as Spark's `rewrite_data_files` does. Its commit says
-//! neither which rows of the raw table the rollup has, nor which columns they are from.
+//! neither which rows of the raw table the rollup has, nor which columns they are from. And of rollups whose raw table
+//! is another one now (#427).
 
 use std::sync::Arc;
 
@@ -11,8 +12,8 @@ use super::tests::{
     without_record,
 };
 use super::*;
-use crate::testing::{FaultyStore, answer, change_metadata, no_maintenance, reopen};
-use crate::{MaintainOptions, Session};
+use crate::testing::{FaultyStore, answer, change_metadata, no_maintenance, opts, reopen, schema};
+use crate::{MaintainOptions, Session, TableOptions};
 
 /// Another program commits to rollup `iot.<name>`, and leaves its rows as they are.
 async fn rewrite(store: &Arc<FaultyStore>, name: &str) {
@@ -378,5 +379,51 @@ async fn a_rewritten_rollup_of_a_table_that_dropped_nothing_starts_over() {
         }
         assert_eq!(maintain(&store).await.unwrap().rollups_refreshed, 3, "{age}");
         check_answers(&store, &format!("a reading from {age} days ago")).await;
+    }
+}
+
+/// `iot.r` is dropped, and another table gets its name. The rollups of the first one keep its rows, and are out of use
+/// until they are created again: also after another program wrote to them, and those from an earlier release, once this
+/// one has refreshed them.
+#[tokio::test]
+async fn a_rollup_takes_no_rows_of_another_table_with_the_name_of_its_own() {
+    for case in ["left alone", "rewritten", "from an earlier release"] {
+        let store = before_retention(&WIDTHS[..2], "30d", &[1, 0], &[3]).await;
+        for (name, _) in WIDTHS[..2].iter().filter(|_| case == "from an earlier release") {
+            let unset = [property::ROLLUP_SOURCE_UUID, property::ROLLUP_CREATED_AFTER];
+            change_properties(&store, &format!("iot.{name}"), &[], &unset).await;
+        }
+        maintain(&store).await.unwrap();
+        let want = has(&store).await;
+        reopen(&store).drop_table("iot.r").await.unwrap();
+        crate::flush().await;
+        let options = TableOptions { chunk: Some("1d".parse().unwrap()), ..opts() };
+        reopen(&store).create_table("iot.r", &schema(), options).await.unwrap();
+        crate::flush().await;
+        append(&store, &[2], 3).await;
+
+        for (name, _) in &WIDTHS[..2] {
+            if case == "rewritten" {
+                rewrite(&store, name).await;
+            }
+            let sql = format!("REFRESH MATERIALIZED ROLLUP iot.{name}");
+            let refresh = answer(&Session::new(reopen(&store)), &sql).await.unwrap_err().to_string();
+            let info = reopen(&store).table(&format!("iot.{name}")).await.unwrap().info().await.unwrap();
+            for why in [refresh, info.rollup.unwrap().problem.unwrap()] {
+                assert!(why.contains("iot.r was dropped and created again") && why.contains(CREATE_AGAIN), "{why}");
+            }
+        }
+        maintain(&store).await.unwrap();
+        assert_eq!(has(&store).await, want, "{case}");
+        check_answers(&store, case).await;
+
+        for (name, width) in &WIDTHS[..2] {
+            let session = Session::new(reopen(&store));
+            answer(&session, &format!("DROP MATERIALIZED ROLLUP iot.{name}")).await.unwrap();
+            answer(&session, &create_rollup(name, width)).await.unwrap();
+        }
+        crate::flush().await;
+        assert!(has(&store).await.iter().zip(&want).all(|(now, before)| now != before), "{case}");
+        check_answers(&store, case).await;
     }
 }

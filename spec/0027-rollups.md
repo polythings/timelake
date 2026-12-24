@@ -69,13 +69,14 @@ DROP MATERIALIZED ROLLUP [IF EXISTS] iot.readings_1m;
 - `WITH` takes the rollup table's `retention`, `chunk_interval` (default: day for buckets under an hour, else month)
   and `refresh_interval`, and any other table setting.
 
-**Storage.** A rollup is an ordinary Timelake table: time column `bucket`, series key the grouping columns, dedup on,
-no insertion-time column. Its properties hold the definition, which Timelake manages:
-`timelake.rollup-source` (the raw table), `timelake.rollup-bucket` (the width) and `timelake.rollup-aggregates`
-(JSON: output name, function, column). `timelake.rollup-created-after` says since when (below). The raw table lists its rollups in `timelake.rollups`. Every snapshot of the
-rollup records in its summary the raw table snapshot it reflects: `timelake.rollup-source-snapshot` and
-`timelake.rollup-source-sequence` (that snapshot's sequence number), carried forward by the rollup's own compaction.
-No format change: older Timelake versions read a rollup as a plain table and don't refresh it.
+**Storage.** A rollup is an ordinary Timelake table: time column `bucket`, series key the grouping columns, dedup on, no
+insertion-time column. Its properties hold the definition, which Timelake manages: `timelake.rollup-source` (the raw
+table), `timelake.rollup-bucket` (the width) and `timelake.rollup-aggregates` (JSON: output name, function, column).
+`timelake.rollup-source-uuid` says which table with the raw table's name it is, and `timelake.rollup-created-after`
+since when (both below). The raw table lists its rollups in `timelake.rollups`. Every snapshot of the rollup records in
+its summary the raw table snapshot it reflects: `timelake.rollup-source-snapshot` and `timelake.rollup-source-sequence`
+(that snapshot's sequence number), carried forward by the rollup's own compaction. No format change: older Timelake
+versions read a rollup as a plain table and don't refresh it.
 
 **Refresh.** The changed buckets are those covered by the time bounds of the raw table's live data files with a data
 sequence number above the recorded one. Compaction keeps the newest data sequence number of the files it merges
@@ -285,8 +286,13 @@ Dedup on read keeps the newest copy of each bucket, and the rollup's own compact
     same reading, can make up for those that were dropped. In a model of random orders of commits by all kinds of
     programs, each of these rules lost buckets. The one above lost none in 30,000, nor in 12,000 with rollbacks to
     snapshots of any branch.
-  - The number, and the record of a refresh, are those of one raw table. If that is dropped and created again under its
-    name, they say nothing about the new one: #427.
+- **A raw table that is dropped and created again under its name** (#427) isn't the one that the rollup has rows of. Its
+  snapshots and sequence numbers say nothing about the rollup, and a refresh took the old rows for rolled back and deleted
+  them. Dropping the raw table leaves its rollups in place, for the history they have. So a rollup has the raw table's
+  UUID (`timelake.rollup-source-uuid`), as a property, since other programs keep those. If the table has another UUID, a
+  refresh fails, and the rollup is out of use until it is created again.
+  - A rollup from 0.7.0 or older gets the property with its first refresh, in a commit of its own. If the raw table was
+    created again before that, nothing tells.
 - **Columns that are others now** (#292). A definition names columns, and Iceberg tells them apart by field id: another
   program can rename a column, or swap two names. So a refresh records the ids behind the names in the snapshot summary,
   next to `timelake.rollup-source-snapshot`, in the form of `timelake.key-field-ids` ([spec 4](0004-table-contract.md)):

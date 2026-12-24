@@ -127,6 +127,8 @@ pub enum Kind {
     SequenceRanges,
     /// What expired commits did to rows, as JSON ([`ChangedRows`]).
     ChangedRows,
+    /// The UUID of a table.
+    Uuid,
 }
 
 impl Kind {
@@ -139,7 +141,7 @@ impl Kind {
     pub fn check(self, value: &str) -> Result<()> {
         let s = value.trim();
         match self {
-            Self::Column | Self::HeadFormat => non_empty(s),
+            Self::Column | Self::HeadFormat | Self::Uuid => non_empty(s),
             Self::RollupAggregates => crate::rollup::parse_aggregates(s).map(drop),
             Self::Columns => list(s, non_empty, "must name a column"),
             Self::TableName => parses::<TableName>(s),
@@ -179,6 +181,7 @@ impl fmt::Display for Kind {
             Self::Version => "semantic version",
             Self::RollupAggregates | Self::KeyIds | Self::ChangedRows => "JSON",
             Self::SequenceRanges => "ranges",
+            Self::Uuid => "UUID",
         })
     }
 }
@@ -736,6 +739,15 @@ pub static SETTINGS: &[Setting] = &[
                       partitions that were dropped since.",
     },
     Setting {
+        name: "rollup-source-uuid",
+        kind: Kind::Uuid,
+        default: DefaultValue::Unset("none"),
+        levels: &[],
+        since: "0.8.0",
+        description: "On a rollup: the UUID of the raw table it was made from. If that is dropped, a new table with \
+                      its name isn't taken for it.",
+    },
+    Setting {
         name: "key-field-ids",
         kind: Kind::KeyIds,
         default: DefaultValue::Derived("taken from the table's first sort order if absent"),
@@ -837,6 +849,7 @@ mod tests {
             property::ROLLUP_BUCKET,
             property::ROLLUP_AGGREGATES,
             property::ROLLUP_CREATED_AFTER,
+            property::ROLLUP_SOURCE_UUID,
             property::ROLLUP_REFRESH_INTERVAL,
             property::VERSION_CHECK_INTERVAL,
             property::DATA_PAGE_ROWS,
@@ -848,7 +861,7 @@ mod tests {
         ] {
             assert_eq!(find(key).map(Setting::property).as_deref(), Some(key));
         }
-        assert_eq!(SETTINGS.len(), 44, "a new setting needs a property constant and an entry above");
+        assert_eq!(SETTINGS.len(), 46, "a new setting needs a property constant and an entry above");
     }
 
     /// A stated default is what the contract uses when the property is unset.

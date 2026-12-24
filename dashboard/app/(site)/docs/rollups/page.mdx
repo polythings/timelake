@@ -241,7 +241,7 @@ narrowest rollups are refreshed first. On the industrial benchmark (30 days, 1,0
 DROP MATERIALIZED ROLLUP [IF EXISTS] iot.readings_1h;
 ```
 
-This removes the rollup from the raw table's `rollups` setting and deletes the table. Dropping the raw table leaves its rollups in place.
+This removes the rollup from the raw table's `rollups` setting and deletes the table. Dropping the raw table leaves its rollups in place, with the rows they have. If you then create a table with the same name, the old rollups don't take its rows, and `REFRESH` on them fails. Drop them and create them again, or keep them as tables. For a rollup from Timelake 0.7.0 or older, that goes once a later version has refreshed it. Until then, a refresh deletes the old rows.
 
 ## From Python
 

@@ -683,11 +683,11 @@ impl RefreshOf<'_> {
         record.insert(summary::ROLLUP_FIELD_IDS.into(), ids.to_string());
 
         let Some(buckets) = to_write(&raw, (&rollup, &def), &mut done).await? else { return Ok((done, true)) };
-        let lowered = lower_created_after(&rollup, snapshot.sequence_number()).await?;
-        if !Reflects::same(&rollup, &lowered) {
+        let marked = with_source(&rollup, &raw, snapshot.sequence_number()).await?;
+        if !Reflects::same(&rollup, &marked) {
             return Ok((done, false));
         }
-        let rollup = lowered;
+        let rollup = marked;
         let raw = done.recorded.as_ref().map_or(raw, |r| r.table.clone());
         let session = crate::query::refresh_session(lake, raw.name(), name).await?;
         let work = Work { raw: &raw, def: &def, session, rows_at_once };
@@ -698,17 +698,29 @@ impl RefreshOf<'_> {
     }
 }
 
-/// `rollup` before a refresh from the raw table's snapshot `sequence`. If the raw table went back to before the rollup
-/// was created, the rollup can get rows that were dropped in between.
-async fn lower_created_after(rollup: &Table, sequence: i64) -> Result<Table> {
-    if created_after(rollup).is_none_or(|created| created <= sequence) {
+/// `rollup` before a refresh from the snapshot `sequence` of `raw`, with the properties that say which rows it can have.
+/// If `raw` went back to before the rollup was created, it can get rows that were dropped in between. A rollup from
+/// Timelake 0.7.0 or older doesn't say yet which table its rows are from.
+async fn with_source(rollup: &Table, raw: &Table, sequence: i64) -> Result<Table> {
+    let changes = |rollup: &Table| {
+        let lowered = created_after(rollup).filter(|created| sequence < *created);
+        let lowered = lowered.map(|_| (property::ROLLUP_CREATED_AFTER.to_string(), sequence.to_string()));
+        lowered.into_iter().chain(source_uuid(rollup).is_none().then(|| of_table(raw))).collect::<Vec<_>>()
+    };
+    if changes(rollup).is_empty() {
         return Ok(rollup.clone());
     }
-    let lower = |rollup: &Table| {
-        let created = created_after(rollup).map_or(sequence, |created| created.min(sequence));
-        Ok((vec![(property::ROLLUP_CREATED_AFTER.into(), created.to_string())], vec![]))
-    };
-    update_properties(rollup, lower).await
+    update_properties(rollup, |rollup| Ok((changes(rollup), vec![]))).await
+}
+
+/// The property of a rollup that has rows of `raw`, which can be dropped and created again under its name.
+fn of_table(raw: &Table) -> (String, String) {
+    (property::ROLLUP_SOURCE_UUID.into(), raw.metadata().uuid().to_string())
+}
+
+/// The UUID of the table that `rollup` has rows of. `None` if only Timelake 0.7.0 or older has refreshed it.
+fn source_uuid(rollup: &Table) -> Option<&str> {
+    rollup.metadata().properties().get(property::ROLLUP_SOURCE_UUID).map(String::as_str)
 }
 
 /// What a refresh of `rollup` has to write, and in `done` what it leaves out, and the version of `raw` with a record of
@@ -820,9 +832,17 @@ impl Work<'_> {
 }
 
 /// The field ids of the columns of `rollup`, defined by `def`, if it can be refreshed from `raw`. Otherwise an error
-/// that says why not. If another program wrote to the rollup last, a refresh has to start it over. So there has to be a
-/// record then of all partitions that `raw` has dropped since the rollup got its first rows.
+/// that says why not. `raw` has to be the table that the rollup was made from, not another one with its name. If another
+/// program wrote to the rollup last, a refresh has to start it over. So there has to be a record then of all partitions
+/// that `raw` has dropped since the rollup got its first rows.
 fn refreshable(def: &Definition, raw: &Table, rollup: &Table) -> Result<RollupFieldIds> {
+    if source_uuid(rollup).is_some_and(|uuid| uuid != raw.metadata().uuid().to_string()) {
+        let (name, raw) = (rollup.name(), raw.name());
+        return Err(Error::invalid(format!(
+            "rollup {name}: {raw} was dropped and created again, so the rollup has rows of another table. A refresh \
+             would delete them{CREATE_AGAIN}, and copy its rows to another table first if you need the old ones"
+        )));
+    }
     let ids = field_ids(def, raw, rollup)?;
     if Reflects::of(rollup) != Some(Reflects::Unknown) || drops_are_recorded(raw, rollup) {
         return Ok(ids);
@@ -1143,6 +1163,7 @@ pub(crate) async fn create(
     let last = raw.metadata().last_sequence_number();
     let created_after = raw.current_snapshot().map_or(last, |snapshot| snapshot.sequence_number());
     definition.insert(property::ROLLUP_CREATED_AFTER.into(), created_after.to_string());
+    definition.extend([of_table(raw)]);
     lake.create_table_with(name, schema, opts, definition).await?;
     // Compute before registering, so appends to the raw table meanwhile don't start a second full
     // refresh; what they add counts as changed until the next refresh.
