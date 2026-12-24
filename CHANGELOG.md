@@ -13,6 +13,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - `timebench compat` lets this version and the last release append to, maintain, and read the same tables in turns: many
   kinds of tables, each form of the head, and several orders of who does what. The Python package and the TypeScript
   client of both versions have to give the answers worked out from the rows. CI runs a part, the release script all.
+- Benchmarks: results say which build of Timelake they measured, by the SHA-256 of the library and the command line.
+  Until a release, all builds have one version.
 - Benchmarks: `timebench reads` sends a stream of small reads (latest values, the last hour, now and then a long range)
   to tables a run left, and reports p50, p90, and p99, requests, and the share served by each tier of the cache.
 - Benchmarks: `timebench writers` measures many writers on one table, closed loop or paced, with batches sent twice, and

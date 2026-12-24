@@ -215,3 +215,4 @@ We run the public benchmarks that fit a time-series lake, so results compare wit
 - 2026-12-23: request and byte counts compared with a baseline in CI (`timebench gate`, #140).
 - 2026-12-24: this version and the last release on the same tables (`timebench compat`, #25).
 - 2026-12-24: the orders of events with the JavaScript writer (`timebench orders --writer js`, #300).
+- 2026-12-24: results name the build of Timelake by its SHA-256: all builds between two releases have one version.
