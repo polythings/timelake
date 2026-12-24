@@ -237,12 +237,15 @@ happens around the append. The table is on an S3 server in memory (`timebench/s3
 one of its requests while something else happens: other processes commit, enough of them for the metadata file of the
 writer's version to be deleted, the writer ends, an answer is lost, or the table is dropped and created again. One order
 after the other does that at the writer's first request, its second, and so on. In the end others commit, and a new
-process reads the table. A few groups are about what a dropped table's writer has left beside the new one. Every process
-is a real one with the Python package (`timebench/orders_process.py`).
+process reads the table. A few groups are about what a dropped table's writer has left beside the new one. Two are about
+maintenance: `retention` holds a process that drops old partitions while others append a reading of a new series as old,
+and `restart` refreshes a rollup after a rollback of its table, beside a refresh that began before the rollback. These
+also compare the last-value index with the rows. Every process is a real one with the Python package
+(`timebench/orders_process.py`).
 
 With `--writer js`, the writer and a process that opens the table late are JavaScript, with `TableWriter` and `Lake` of
 the TypeScript client (`timebench/orders_process.mjs`). The others stay Python. It leaves out what that writer can't do:
-drop a table, hold a version before it has read the table's files, or send a DELETE again.
+drop a table, hold a version before it has read the table's files, send a DELETE again, or refresh a rollup.
 
 An order fails when it isn't in the situation it is about, for example when the metadata file that others should have
 deleted is still there: it would say nothing about that situation.
@@ -287,7 +290,8 @@ Three groups of orders are about more than taking turns:
   shorter, or removed, readings for dropped days arrive late, and both versions do maintenance in turn. The rollup must
   keep the buckets of dropped days, and the table must not count them. In `kept-changed…`, another program also deletes
   readings, before or after a drop. The rollup must lose what was deleted of the days that the table still
-  has, and keep the buckets of dropped days.
+  has, and keep the buckets of dropped days. Or it writes the rollup's own rows into new files, as its compaction
+  would. No bucket may change by that, although its snapshot doesn't say what the rollup was computed from.
 - **Tables that are dropped and created again** (`dropped…`) while the last release has the old one open and goes on
   writing. If this version drops the table, everything in the next one must stay right. If 0.7.0 drops it, a late
   writer with 0.7.0 can hide the next table or delete its metadata, and this version can't repair that. The orders check

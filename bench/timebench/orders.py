@@ -33,6 +33,10 @@ if TYPE_CHECKING:
     from timebench.s3_memory import Rule
 
 TABLE = "iot.r"
+ROLLUP, ROLLUP_FILES = "iot.r_daily", "lake/iot/r_daily/"
+START = 1_767_225_600
+"""2026-01-01 00:00 UTC: the processes count the times of their rows from here, in seconds."""
+DAY = 24 * 3600
 ROOT = f"s3://{BUCKET}/lake"
 FILES = "lake/iot/r/"
 MUTABLE = ("version-hint.text", "timelake-head", "timelake-tables.json")
@@ -71,12 +75,15 @@ SCENARIOS = {
     "unclear": "the PUT that commits gets no clear answer, or arrives twice",
     "again": "a batch is sent again after many commits by others, when the table has forgotten its id",
     "takeback": "a writer deletes the version it wrote after the drop, and goes on when others have written more",
+    "retention": "a process that drops old partitions is held, while others append a reading of a new series as old",
+    "restart": "a rollup is refreshed after a rollback of its table, beside a refresh that began before the rollback",
 }
 LEAST = {"dropper": 40, "creator": 20, "cold": 4, "unclear": 4, "below": 4, "gap": 3}
 """The fewest orders that these have; the others in ``SCENARIOS`` have 2. A group that runs fewer has failed: it has
 missed what it is about."""
-NOT_JS = ("dropper", "creator", "unread")
-"""What the JavaScript writer is never in: it creates and drops no tables, and holds one only once it has appended."""
+NOT_JS = ("dropper", "creator", "unread", "restart")
+"""What the JavaScript writer is never in: it creates and drops no tables, holds one only once it has appended, and
+refreshes no rollups."""
 QUICK = (
     *(f"fresh/{e}" for e in ("many", "lose", "drop-0", "used-2")),
     *(f"behind/{e}" for e in ("one", "many", "kill", "drop", "drop-5")),
@@ -99,6 +106,8 @@ BLOCKED = "others can't go on"
 LEFT = "something is left of the dropped table"
 REPEATED = "the client sent the PUT again by itself"
 UNREAD = "a DELETE without a look at the file since the one before"
+TAKEN_BACK = "rows that a rollback has taken back"
+INDEX = "the last-value index has other series or times than the rows"
 BROKEN = "the check failed"
 NOTICED = "the writer noticed the drop, and left no version"
 """Not what a ``left`` order is about: it doesn't count as right, and at the commit itself it is a failure."""
@@ -154,8 +163,8 @@ class Result:
             self.wrong.append(problem)
             self.notes.append(note)
 
-    def compare(self, answer: dict[str, Any], want: dict[str, int], when: str) -> None:
-        """Compares what a lake reads with the rows that must be there."""
+    def compare(self, answer: dict[str, Any], want: dict[str, int], when: str, others: str = DROPPED) -> None:
+        """Compares what a lake reads with the rows that must be there. ``others``: what it is if there are more."""
         if "error" in answer:
             self.add(UNREADABLE, f"{when}: {answer['error'][:200]}")
             return
@@ -166,7 +175,7 @@ class Result:
         if any(got.get(name, 0) > n for name, n in want.items()):
             self.add(TWICE, note)
         if set(got) - set(want):
-            self.add(DROPPED, note)
+            self.add(others, note)
 
     def expect(self, answer: dict[str, Any], problem: str, what: str) -> bool:
         """Notes a command that failed; returns whether it worked."""
@@ -210,7 +219,17 @@ class Bug:
         )
 
 
-BUGS: tuple[Bug, ...] = ()
+BUGS: tuple[Bug, ...] = (
+    Bug("the index loses a series that others append", 290, "retention", "PUT v.*", frozenset({INDEX})),
+    Bug(
+        "a refresh keeps what another one has computed from rows of before a rollback",
+        405,
+        "restart",
+        "PUT v.*",
+        frozenset({TAKEN_BACK, INDEX}),
+        orders="the older refresh commits first",
+    ),
+)
 """Take an entry out when its bug is fixed: the test of the quick set fails until then."""
 
 
@@ -323,6 +342,16 @@ def held_from(step: Step) -> Rule:
     return rule
 
 
+def at_any(_request: Request) -> Fate:
+    """Holds every request."""
+    return Fate.HOLD
+
+
+def at_version(request: Request) -> Fate:
+    """Holds the PUT of a table's version."""
+    return Fate.HOLD if request.method == "PUT" and request.version else Fate.SERVE
+
+
 def only(step: Step, fate: Fate) -> Rule:
     """Does something to one request."""
     is_it = step.finder()
@@ -357,14 +386,19 @@ class Orders:
         self.life, self.js = life, js
         self.bugs = bugs(js=js)
         self.bucket, self.gate = Bucket(), Gate()
-        self.engine, self.gated, self.direct = engine, Server(self.bucket, self.gate), Server(self.bucket)
-        self.reader, self.holder = client(self.direct, engine), client(self.direct, others or engine)
-        self.late = js_client(self.direct) if js else client(self.direct, others or engine)
-        self.dropping = client(self.direct, others or engine) if js else self.late  # the JavaScript client can't drop
+        self.engine, self.others = engine, others or engine
+        self.gated, self.direct = Server(self.bucket, self.gate), Server(self.bucket)
+        self.reader, self.holder, self.late, self.dropping = self.clients()
         self.writers: list[Process] = []
         self.states: dict[str, State] = {}
         self.known_steps: dict[str, Steps] = {}
         self.save("fresh", None, 4)
+
+    def clients(self) -> tuple[Process, Process, Process, Process]:
+        """The processes beside the writer: one reads, one commits, one opens late, and one drops."""
+        reader, holder = client(self.direct, self.engine), client(self.direct, self.others)
+        late = js_client(self.direct) if self.js else client(self.direct, self.others)
+        return reader, holder, late, client(self.direct, self.others) if self.js else late  # JavaScript can't drop
 
     def close(self) -> None:
         """Ends the processes and the servers."""
@@ -468,6 +502,11 @@ class Orders:
         """Whether the newest metadata still has the snapshot of a batch."""
         newest = max(self.versions().items())[1]
         return f'"{batch}"'.encode() in self.objects()[newest]
+
+    def snapshot(self) -> int:
+        """The id of the table's newest snapshot."""
+        newest = max(self.versions().items())[1]
+        return int(json.loads(self.objects()[newest])["current-snapshot-id"])
 
     def expiring(self) -> None:
         """Finds the commit after which old metadata is deleted, by trying."""
@@ -1127,6 +1166,99 @@ class Orders:
                 result.add(UNREAD, f"{name}: {', '.join(map(str, unread))}")
             result.compare(self.rows(), want, "after both")
             self.go_on(result, want, past=PAST)
+            yield result
+
+    def empty(self) -> None:
+        """Deletes everything, and starts all processes again: 0.7.0 keeps what it has read of a table's old files."""
+        self.end_writer()
+        for process in (self.reader, self.holder, self.late, self.dropping):
+            process.kill()
+        self.bucket.restore({})
+        self.reader, self.holder, self.late, self.dropping = self.clients()
+
+    def held(self, rule: Rule, command: str, *args: object) -> Process:
+        """A new process that is held by a rule while it does something."""
+        process = self.writer()
+        self.gate.reset(rule)
+        process.send(command, *args)
+        self.require(self.gate.reached.wait(PATIENCE), f"it never came to the request to hold: {command}")
+        return process
+
+    def compare_index(self, result: Result, table: str, when: str) -> None:
+        """Compares the newest rows by the last-value index with those that the table's rows have."""
+        answer = self.reader.call("latest", table)
+        if result.expect(answer, UNREADABLE, when) and answer["ok"]["index"] != answer["ok"]["rows"]:
+            result.add(INDEX, f"{when}: {answer['ok']}")
+
+    def retention(self) -> Iterator[Result]:
+        """A process drops partitions past the retention. A series that is new meanwhile has a row as old."""
+        today = int(time.time()) // DAY * DAY - START
+        at_commit = [(at_version, head, newer) for head in ("arrow", "none") for newer in (False, True)]
+        for rule, head, newer in ((at_any, "arrow", False), *at_commit):
+            where = "at its commit" if rule is at_version else "before it reads the table"
+            late = "late and newer rows" if newer else "a late row"
+            result = Result("retention", f"{where} with {late} and head {head}")
+            self.empty()
+            life = {"timelake.retention": "7d", "timelake.auto-maintain": "false", "timelake.head-format": head}
+            self.holder.do("create", TABLE, **life)
+            self.holder.do("append", "old", today - 20 * DAY)
+            self.holder.do("append", "new", today)
+            process = self.held(rule, "retain", TABLE)
+            result.request = str(self.gate.met)
+            self.holder.do("append", "late", today - 19 * DAY)
+            if newer:
+                self.holder.do("append", "late", today - 3 * DAY)
+            self.gate.open()
+            result.expect(process.answer(), STUCK, "the retention")
+            self.gate.settle()
+            want = {"new": 1} | ({"late": 1} if newer else {})
+            rows = self.rows()
+            left = want.get("late", 0) + 1  # it may leave the late row to the next retention
+            result.compare(rows, want | {"late": left} if rows.get("ok", {}).get("late") == left else want, "after it")
+            self.compare_index(result, TABLE, "after it")
+            result.expect(self.late.call("retain", TABLE), BLOCKED, "another retention")
+            result.compare(self.rows(), want, "after another one")
+            self.compare_index(result, TABLE, "after another one")
+            yield result
+
+    def restart(self) -> Iterator[Result]:
+        """A process refreshes a rollup whose table was rolled back: it removes all buckets and computes them again.
+
+        A refresh that began before the rollback adds a bucket with a row that was taken back. The first one doesn't
+        know it, whether it commits after that or before.
+        """
+        for order in ("the older refresh commits first", "the older refresh commits last"):
+            result = Result("restart", order)
+            self.empty()
+            self.holder.do("create", TABLE)
+            self.holder.do("append", "first", 0)
+            self.holder.do("rollup", TABLE, ROLLUP)
+            snapshot = self.snapshot()
+            self.holder.do("append", "known to both", 60)
+            self.holder.do("recompute", ROLLUP)
+            self.holder.do("append", "known to one", 120)
+            older, gate = self.holder, self.direct.gate
+            gate.reset(lambda r: at_version(r) if r.key.startswith(ROLLUP_FILES) else Fate.SERVE)
+            older.send("recompute", ROLLUP)
+            self.require(gate.reached.wait(PATIENCE), "the older refresh wrote no version")
+            self.reader.do("open", TABLE)
+            self.reader.do("rollback", snapshot)
+            newer = self.held(at_version, "recompute", ROLLUP)
+            result.request = str(self.gate.met)
+            both = [(gate, older), (self.gate, newer)]
+            for its, process in both if order.endswith("first") else both[::-1]:
+                its.open()
+                if "error" in (answer := process.answer()):
+                    result.notes.append(answer["error"])  # it may give up: another refresh is as good
+                its.settle()
+            gate.reset()
+            want = {"first": 1}
+            result.compare(self.reader.call("daily", TABLE), want, "after both", TAKEN_BACK)
+            self.compare_index(result, ROLLUP, "after both")
+            result.expect(self.late.call("recompute", ROLLUP), BLOCKED, "another refresh")
+            result.compare(self.reader.call("daily", TABLE), want, "after another refresh", TAKEN_BACK)
+            result.compare(self.reader.call("read", ROLLUP), want, "in the rollup", TAKEN_BACK)
+            self.compare_index(result, ROLLUP, "after another refresh")
             yield result
 
     def group(self, name: str, *, quick: bool = False, issue: int = 0) -> list[Result]:
