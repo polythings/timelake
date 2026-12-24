@@ -4,9 +4,12 @@
 use std::sync::Arc;
 
 use super::deleted_rows::{HOUR, change_rows, check_buckets, of_day, refresh_only, refreshed};
+use super::rewritten::rewrite_with;
 use super::tests::{check_answers, create_rollup, days, days_ago, stored};
 use super::*;
-use crate::testing::{Cut, FaultyStore, Op, answer, batch, faulty_lake, no_maintenance, opts, reopen, schema};
+use crate::testing::{
+    Cut, FaultyStore, Op, answer, batch, change_metadata, faulty_lake, no_maintenance, opts, reopen, schema,
+};
 use crate::{MaintainOptions, Session, TableOptions};
 
 /// Refreshes `iot.r_hour`, and writes about `rows_at_once` rows at a time. A part has a day at least.
@@ -325,4 +328,30 @@ async fn an_outdated_maintenance_beside_a_late_refresh_hides_no_rows() {
     held.release();
     late.await.unwrap().unwrap();
     check_rollup(&store, "both done").await;
+}
+
+/// During a refresh, a column of the rollup is renamed and gets its name back, and Timelake 0.7.0 compacts the rollup
+/// in between. It goes by the names, and carries over all of the record but the field ids. The refresh can't give the
+/// rollup new ones, which would say that its columns are sound: it begins again, and finds that nothing tells (#292).
+#[tokio::test]
+async fn a_refresh_leaves_a_rollup_out_of_use_that_an_earlier_release_compacts_meanwhile() {
+    let (store, _) = behind().await;
+    let mut held = store.hold(Op::Put, "iot/r_hour/metadata/v");
+    let late = tokio::spawn(refresh_in_parts(Arc::clone(&store)));
+    held.arrived().await;
+    change_metadata(&reopen(&store).table("iot.r_hour").await.unwrap(), |metadata| {
+        let mut renamed = metadata["schemas"][0].clone();
+        renamed["schema-id"] = 1.into();
+        let fields = renamed["fields"].as_array_mut().unwrap();
+        fields.iter_mut().find(|f| f["name"] == "total").unwrap()["name"] = "sum".into();
+        metadata["schemas"].as_array_mut().unwrap().push(renamed);
+    })
+    .await;
+    rewrite_with(&store, "r_hour", &[summary::ROLLUP_SOURCE_SNAPSHOT, summary::ROLLUP_SOURCE_SEQUENCE]).await;
+    held.release();
+    let error = late.await.unwrap().unwrap_err().to_string();
+    assert!(error.contains("had another name before"), "{error}");
+    let rollup = reopen(&store).table("iot.r_hour").await.unwrap();
+    assert_eq!(rollup.summary_value(summary::ROLLUP_FIELD_IDS), None);
+    check_answers(&store, "a compaction by an earlier release during a refresh").await;
 }

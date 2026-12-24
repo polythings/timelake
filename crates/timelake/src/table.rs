@@ -13,13 +13,14 @@ use iceberg::spec::{
 };
 use timelake_format::columns::{NAME_MAPPING, TableColumns};
 use timelake_format::commit::{
-    BaseSnapshot, ManifestCounts, VersionId, count_rows, is_table, rows_uncounted, table_uuid_in,
+    ManifestCounts, PastSnapshot, VersionId, by_field_id_after, count_rows, is_table, rows_uncounted, table_uuid_in,
 };
 use timelake_format::iceberg as shared;
 use timelake_format::keys::{ColumnHistory, PastColumn, PastSchema};
 use timelake_format::maintain::Owner;
 
 use crate::TableName;
+use crate::commit::history;
 use crate::contract::{Chunk, Contract};
 use crate::error::{Error, Result};
 use crate::footer::FileColumns;
@@ -470,12 +471,13 @@ impl Table {
         self.current_snapshot()?.summary().additional_properties.get(key).map(String::as_str)
     }
 
-    /// The sequence number after which all commits went by the field ids of columns, not by their names.
+    /// The sequence number after which all commits went by the field ids of columns, not by their names, or left the
+    /// rows alone that were there.
     pub(crate) fn by_field_id_after(&self) -> i64 {
-        self.current_snapshot().map_or(0, |s| {
-            let summary = &s.summary().additional_properties;
-            BaseSnapshot { summary, sequence_number: s.sequence_number() }.by_field_id_after()
-        })
+        by_field_id_after(history(self).map(|s| {
+            let (summary, first) = (s.summary(), s.parent_snapshot_id().is_none());
+            PastSnapshot::new(&summary.additional_properties, summary.operation.as_str(), s.sequence_number(), !first)
+        }))
     }
 
     /// Location of the last-value index for the current snapshot, if the table has one.
