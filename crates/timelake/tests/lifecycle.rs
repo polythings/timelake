@@ -11,7 +11,7 @@ use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use common::{
     DAY, Scan, T0, batch, f64_values, no_maintenance, opts, plan, rows, scalar_i64, schema, strings, temp_lake,
 };
-use timelake::{AppendOptions, MaintainOptions, Session, TableOptions, property};
+use timelake::{AppendOptions, Error, MaintainOptions, Session, TableOptions, property};
 
 #[tokio::test(flavor = "multi_thread")]
 async fn append_query_latest_compact_expire() {
@@ -260,4 +260,17 @@ async fn expiry_deletes_nothing_when_a_kept_snapshot_is_broken() {
     assert!(err.contains(&current.snapshot_id().to_string()), "names the broken snapshot: {err}");
     assert_eq!(data_files(), 3, "every data file is still there");
     assert_eq!(lake.table("iot.r").await.unwrap().metadata().snapshots().count(), 3, "nothing expired");
+}
+
+/// Values are matched to columns by name, so a second column of the same name would lose its own.
+#[tokio::test]
+async fn a_table_has_every_column_once() {
+    let (_dir, lake) = temp_lake();
+    let column = |name: &str| Field::new(name, DataType::Int32, true);
+    let twice = Schema::new(vec![schema().field(0).clone(), column("device"), column("x"), column("x")]);
+    for options in [opts(), TableOptions::default()] {
+        let created = lake.create_table("iot.t", &twice, options).await.map(drop);
+        assert!(created.as_ref().is_err_and(|e| e.to_string().contains("multiple fields for name x")), "{created:?}");
+        assert!(matches!(lake.table("iot.t").await, Err(Error::NotFound(_))));
+    }
 }
