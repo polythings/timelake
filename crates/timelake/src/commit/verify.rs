@@ -162,11 +162,16 @@ async fn settle(base: &Table, base_tag: &ETag, check: &mut Check) -> Result<Outc
     }
 }
 
-/// Deletes the metadata file `uri` if it still holds the `bytes` this process put there.
+/// Deletes the metadata file `uri` if it still holds the `bytes` this process put there. An error if the file
+/// may still be there.
 pub(crate) async fn remove_own(storage: &Storage, uri: &str, bytes: &Bytes) -> Result<()> {
-    if storage.read_opt(uri).await?.is_some_and(|found| found == bytes) {
-        // Sent again, it could delete what another writer has put there since.
-        storage.delete_once(&[uri.to_string()]).await?;
+    let there = async || Ok::<_, Error>(storage.read_opt(uri).await?.is_some_and(|found| found == bytes));
+    if there().await? {
+        // Sent again, it could delete what another writer has put there since. The file tells whether it worked.
+        let deleted = storage.delete_once(&[uri.to_string()]).await;
+        if deleted.is_err() && there().await? {
+            return deleted;
+        }
     }
     Ok(())
 }
@@ -174,6 +179,7 @@ pub(crate) async fn remove_own(storage: &Storage, uri: &str, bytes: &Bytes) -> R
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use timelake_format::layout::hint_uri;
     use timelake_format::property;
@@ -995,16 +1001,23 @@ mod tests {
         use crate::commit::put::tests::storage_on;
         use crate::requests::tests::{FakeServer, respond};
 
-        let server = FakeServer::new(|r| match r.method().as_str() {
-            "GET" => respond(200, "ours"),
-            _ => respond(503, "SlowDown"),
-        });
-        let uri = "s3://lake/iot/r/metadata/v2.metadata.json";
-        let removed = remove_own(&storage_on(server.clone()), uri, &Bytes::from("ours")).await;
-        assert!(removed.is_err());
-        let requests = server.seen();
-        let methods: Vec<_> = requests.iter().filter_map(|r| r.split(' ').next()).collect();
-        assert_eq!(methods, ["GET", "POST"], "{requests:?}");
+        for worked in [false, true] {
+            let sent = Arc::new(AtomicBool::new(false));
+            let server = FakeServer::new(move |r| match r.method().as_str() {
+                "GET" if worked && sent.load(Ordering::Relaxed) => respond(404, ""),
+                "GET" => respond(200, "ours"),
+                _ => {
+                    sent.store(true, Ordering::Relaxed);
+                    respond(503, "SlowDown")
+                }
+            });
+            let uri = "s3://lake/iot/r/metadata/v2.metadata.json";
+            let removed = remove_own(&storage_on(server.clone()), uri, &Bytes::from("ours")).await;
+            assert_eq!(removed.is_ok(), worked, "{removed:?}");
+            let requests = server.seen();
+            let methods: Vec<_> = requests.iter().filter_map(|r| r.split(' ').next()).collect();
+            assert_eq!(methods, ["GET", "POST", "GET"], "{requests:?}");
+        }
     }
 
     /// A table that lost its version hint, and its version 1 to expiry, still exists.

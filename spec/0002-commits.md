@@ -99,6 +99,12 @@ deleted:
   the writer's own version is there, the outcome is unknown, and its files stay.
 - A process that only then opens the table opens the old one.
 
+The head of the old table's last commit can come late, too, as it is written in the background. While it has the number of
+the new table's newest version, a process that opens the table gets the old one, and doesn't find its data files. The next
+commit replaces the head: a stored one of the same version counts as up to date only if it is of the same table. A writer
+that opened the table by such a head finds another table's file under its version's number. It ends with a conflict, and
+deletes the head, so that loading again works. With a marker, no two tables have a version of the same number.
+
 Until 2026-12-23, writers deleted such files. That was unsafe: between reading a file and deleting it, its number could
 become a version of a newer table ([#274](https://github.com/polythings/timelake/issues/274)).
 

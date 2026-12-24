@@ -3,6 +3,7 @@
 //! current, otherwise from the metadata chain. Heads are read and written with
 //! [`crate::head::content`], as the engine reads and writes them.
 
+use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
 use arrow_array::RecordBatch;
@@ -163,9 +164,17 @@ impl TableState {
             // Turned off, or a codec the shared writer doesn't have: leave no stale head behind.
             return Ok(host.delete(&[uri]).await?);
         };
-        if let Ok(prefix) = host.get_range(&uri, 0, MAX_HEADER).await
-            && Header::parse(&prefix).is_some_and(|h| h.version >= self.version)
-        {
+        let stored = host.get_range(&uri, 0, MAX_HEADER).await.ok();
+        let keep = match stored.and_then(|prefix| Header::parse(&prefix).map(|h| h.version)).cmp(&Some(self.version)) {
+            Ordering::Less => false,
+            // It can be another table's, which was dropped without a marker (spec 3).
+            Ordering::Equal => {
+                let head = host.get(&uri).await?.and_then(|bytes| decode_head(&self.location, &bytes).ok());
+                head.is_some_and(|head| head.id().table_uuid == self.id().table_uuid)
+            }
+            Ordering::Greater => true,
+        };
+        if keep {
             return Ok(());
         }
         let Some(files) = &self.files else { return Ok(()) };

@@ -26,7 +26,8 @@ use crate::iceberg::{
     write_manifest_list,
 };
 use crate::layout::{
-    hint_uri, last_value_index_uri, manifest_list_uri, manifest_uri, metadata_prefix, metadata_uri, metadata_version,
+    head_uri, hint_uri, last_value_index_uri, manifest_list_uri, manifest_uri, metadata_prefix, metadata_uri,
+    metadata_version,
 };
 use crate::lvi;
 use crate::metadata::{NewSnapshot, TimelakeMetadata};
@@ -415,7 +416,16 @@ pub async fn commit<H: Host, S: BuildHasher>(
 /// The newest version of the table `base` is a version of. An error if the table was dropped, or
 /// if another one is there: its schema and settings may differ.
 pub(crate) async fn reload<S: Store>(host: &S, base: &TableState) -> WriteResult<TableState> {
-    let table = TableState::load(host, &base.location).await?;
+    let mut table = TableState::load(host, &base.location).await?;
+    // Nothing newer, though `base` wasn't there: the head can be of a table that was dropped without a marker, and
+    // have the number of the newest version. Every load would take it again.
+    if table.id() == base.id()
+        && let Ok(there) = TableState::load_version(host, &base.location, base.version).await
+        && there.id().table_uuid != base.id().table_uuid
+    {
+        let _ = host.delete(&[head_uri(&base.location)]).await;
+        table = there;
+    }
     let newest = table.id();
     if newest.table_uuid == base.id().table_uuid { Ok(table) } else { Err(replaced(base, Some(&newest))) }
 }
@@ -543,10 +553,15 @@ async fn settle<S: Store>(host: &S, base: &TableState, check: &mut Check) -> Wri
     }
 }
 
-/// Deletes `uri` if it still holds the `bytes` this writer put there.
+/// Deletes `uri` if it still holds the `bytes` this writer put there. An error if the file may still be there.
 async fn remove_own<H: Host>(host: &H, uri: &str, bytes: &[u8]) -> WriteResult<()> {
-    if host.get(uri).await?.is_some_and(|found| found == bytes) {
-        host.delete(&[uri.to_string()]).await?;
+    let there = async || Ok::<_, WriteError>(host.get(uri).await?.is_some_and(|found| found == bytes));
+    if there().await? {
+        // Sent again, it could delete what another writer has put there since. The file tells whether it worked.
+        let deleted = host.delete(&[uri.to_string()]).await;
+        if deleted.is_err() && there().await? {
+            return Ok(deleted?);
+        }
     }
     Ok(())
 }

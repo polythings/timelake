@@ -12,6 +12,7 @@
 
 mod codec;
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -24,7 +25,7 @@ use crate::background;
 use crate::cache::MetadataFile;
 use crate::error::Result;
 use crate::lake::Lake;
-use crate::storage::{Storage, VersionedWrite};
+use crate::storage::VersionedWrite;
 use crate::table::{LiveEntry, Table};
 use crate::{footer, lvi};
 pub use timelake_format::FormatError;
@@ -83,7 +84,7 @@ pub(crate) async fn write(table: &Table) -> Result<()> {
         head.last_values(&lvi::read(table, &index).await?)?;
     }
     add_footers(table, &uri, &footer_order(&files), &mut head).await?;
-    write_if_newer(storage, &uri, table.version(), Bytes::from(head.finish()?)).await
+    write_if_newer(table, &uri, Bytes::from(head.finish()?)).await
 }
 
 /// Adds the footers of `files`, in this order, until one doesn't fit. Those that neither this process nor the stored
@@ -128,20 +129,34 @@ async fn stored_footers(table: &Table, uri: &str, files: &[&Entry]) -> Result<Ha
     Ok(footers.unwrap_or_default().into_iter().map(|(path, footer)| (path, footer.into())).collect())
 }
 
-/// Writes a head unless the stored one is for `version` or newer. The write is conditional on the
-/// stored head being unchanged since it was read, so two writers can't move it backwards.
-async fn write_if_newer(storage: &Storage, uri: &str, version: u64, bytes: Bytes) -> Result<()> {
+/// Writes the head `bytes` of `table` unless the stored one is for its version or a newer one. The write is
+/// conditional on the stored head being unchanged since it was read, so two writers can't move it backwards.
+async fn write_if_newer(table: &Table, uri: &str, bytes: Bytes) -> Result<()> {
+    let storage = table.lake().storage();
     for _ in 0..WRITE_ATTEMPTS {
-        let expected = match storage.read_prefix_versioned(uri, MAX_HEADER).await? {
-            Some((prefix, _)) if Header::parse(&prefix).is_some_and(|h| h.version >= version) => return Ok(()),
-            Some((_, stored)) => Some(stored),
-            None => None,
+        let stored = storage.read_prefix_versioned(uri, MAX_HEADER).await?;
+        let version = stored.as_ref().and_then(|(prefix, _)| Header::parse(prefix)).map(|h| h.version);
+        let keep = match version.cmp(&Some(table.version())) {
+            Ordering::Less => false,
+            Ordering::Equal => is_head_of(table).await?,
+            Ordering::Greater => true,
         };
+        if keep {
+            return Ok(());
+        }
+        let expected = stored.map(|(_, stored)| stored);
         if storage.write_versioned(uri, bytes.clone(), expected).await? == VersionedWrite::Written {
             break;
         }
     }
     Ok(())
+}
+
+/// Whether the stored head is of `table`. One of the same version can be another table's, which was dropped
+/// without a marker (spec 3).
+async fn is_head_of(table: &Table) -> Result<bool> {
+    let head = read(table.lake(), table.name(), table.location()).await?;
+    Ok(head.is_some_and(|head| head.same_table(table)))
 }
 
 /// Loads a table from its head, without checking for newer versions. `None` if the table has no
@@ -382,12 +397,16 @@ mod tests {
         let (lake, _) = faulty_lake();
         let storage = lake.storage();
         let uri = "memory://test/wh/h";
+        let v1 = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+        let (v2, _) = v1.append(&[batch(&[(T0, 1, 1.0)])], no_maintenance()).await.unwrap();
+        let (v3, _) = v2.append(&[batch(&[(T0 + 1, 1, 1.0)])], no_maintenance()).await.unwrap();
+        assert_eq!([v1.version(), v2.version(), v3.version()], [1, 2, 3]);
         let head = |v: u64| Bytes::from(encode(v, &JsonCodec, &HeadDoc::default()).unwrap());
-        write_if_newer(storage, uri, 5, head(5)).await.unwrap();
-        write_if_newer(storage, uri, 4, head(4)).await.unwrap();
-        assert_eq!(Header::parse(&storage.read(uri).await.unwrap()).unwrap().version, 5);
-        write_if_newer(storage, uri, 6, head(6)).await.unwrap();
-        assert_eq!(Header::parse(&storage.read(uri).await.unwrap()).unwrap().version, 6);
+        write_if_newer(&v2, uri, head(2)).await.unwrap();
+        write_if_newer(&v1, uri, head(1)).await.unwrap();
+        assert_eq!(Header::parse(&storage.read(uri).await.unwrap()).unwrap().version, 2);
+        write_if_newer(&v3, uri, head(3)).await.unwrap();
+        assert_eq!(Header::parse(&storage.read(uri).await.unwrap()).unwrap().version, 3);
     }
 
     #[tokio::test]

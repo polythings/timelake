@@ -597,6 +597,40 @@ async fn a_late_hint_or_head_does_not_hide_the_table() {
     }
 }
 
+/// A table was dropped without a marker, and the next one gets to the number of its last version. The head of
+/// that version, written after the files were deleted, is another table's, so the commit replaces it.
+#[tokio::test]
+async fn a_late_head_of_the_same_version() {
+    let (lake, store) = faulty_lake();
+    table_with(&lake, opts(), 0..5).await;
+    crate::flush().await;
+    let (storage, head) = (lake.storage(), head_uri(LOCATION));
+    let old_head = storage.read(&head).await.unwrap();
+    drop_without_a_marker(&reopen(&store)).await;
+    let new = table_with(&reopen(&store), opts(), 200..204).await;
+    crate::flush().await;
+    storage.write(&head, old_head.clone()).await.unwrap();
+    assert_eq!(devices(&store).await, rows(200..204), "the old version's file isn't there");
+
+    let new = append(&new, 300).await.unwrap();
+    assert_eq!(new.version(), 6);
+    crate::flush().await;
+    let stored = crate::head::read(&reopen(&store), new.name(), LOCATION).await.unwrap().unwrap();
+    assert_eq!((stored.version(), stored.metadata().uuid()), (6, new.metadata().uuid()));
+    assert_eq!(devices(&store).await, rows((200..204).chain(300..301)));
+
+    // A process that opens the table by such a head writes nothing, and then gets to the newest version.
+    storage.write(&head, old_head).await.unwrap();
+    let lake = reopen(&store);
+    let opened = lake.table("iot.r").await.unwrap();
+    assert_ne!(opened.metadata().uuid(), new.metadata().uuid());
+    let first = append(&opened, 400).await.map(|t| t.version());
+    assert!(matches!(&first, Err(Error::Conflict(e)) if e.contains("load it again")), "{first:?}");
+    assert_eq!(append(&lake.table("iot.r").await.unwrap(), 401).await.unwrap().version(), 7);
+    crate::flush().await;
+    assert_eq!(devices(&store).await, rows((200..204).chain(300..301).chain(401..402)));
+}
+
 /// A table with version 6 (rows 0 to 4) and a writer that has it open is dropped without a marker, and created
 /// again with rows 200 to 200 + `n`. The writer puts its next version, and stops before the check.
 async fn below_a_leftover(o: TableOptions, n: i32) -> (Arc<FaultyStore>, Table) {

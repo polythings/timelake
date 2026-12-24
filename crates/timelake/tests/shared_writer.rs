@@ -69,6 +69,8 @@ struct Faults {
     /// Refuses every delete, and counts them.
     refuse_deletes: AtomicBool,
     refused_deletes: AtomicUsize,
+    /// The deletes of URIs with this part fail, and take effect or not, as `takes_effect` says.
+    fail_delete_of: Mutex<Option<&'static str>>,
     /// What others do before the next metadata PUT takes effect (once).
     before_metadata_put: Meanwhile,
     /// What others do once the next metadata PUT has landed, before it answers (once).
@@ -272,7 +274,14 @@ impl Store for &EngineHost {
             self.faults.refused_deletes.fetch_add(1, Ordering::Relaxed);
             return Err(StoreError::Store("injected refusal to delete".into()));
         }
-        let delete = async { self.storage.delete_many(uris.to_vec()).await.map(drop).map_err(|e| err(&e)) };
+        let part = *self.faults.fail_delete_of.lock().unwrap();
+        let fails = part.is_some_and(|part| uris.iter().any(|uri| uri.contains(part)));
+        let delete = async {
+            if !fails || self.faults.takes_effect.load(Ordering::Relaxed) {
+                self.storage.delete_many(uris.to_vec()).await.map_err(|e| err(&e))?;
+            }
+            if fails { Err(StoreError::Store("injected failure of a delete".into())) } else { Ok(()) }
+        };
         self.faults.run(format!("delete {uris:?}"), delete).await
     }
 }
@@ -2643,6 +2652,32 @@ async fn shared_writer_leaves_recreated_and_dropped_tables_alone() {
     }
 }
 
+/// A table was dropped without a marker while a commit was on its way, and the DELETE of the version has no
+/// answer. If it worked all the same, the outcome is clear. It is sent once.
+#[tokio::test]
+async fn shared_writer_reads_back_whether_its_version_is_gone() {
+    for worked in [false, true] {
+        let (dir, lake) = temp_lake();
+        let t = expiring_table(&lake, 30, 3).await;
+        timelake::flush().await;
+        let host = EngineHost::new(&lake);
+        let state = TableState::load(&&host, t.location()).await.unwrap();
+        let table = dir.path().join("iot/r");
+        host.faults.before_metadata_put.set(async move { std::fs::remove_dir_all(table).unwrap() });
+        host.faults.fail_delete_of.lock().unwrap().replace("/v5.metadata.json");
+        host.faults.takes_effect.store(worked, Ordering::Relaxed);
+        let appended = shared_append(&host, &state, 3).await.map(|t| t.version);
+        if worked {
+            assert!(matches!(&appended, Err(WriteError::NotFound(_))), "{appended:?}");
+        } else {
+            assert!(matches!(&appended, Err(WriteError::CommitUnknown(_))), "{appended:?}");
+        }
+        assert_eq!(has_version(dir.path(), 5), !worked);
+        let names = host.faults.operation_names.lock().unwrap();
+        assert_eq!(names.iter().filter(|n| n.starts_with("delete") && n.contains("/v5.metadata")).count(), 1);
+    }
+}
+
 /// The versions right above the writer's are the last one of its table and the marker, and the drop has
 /// deleted the one of its number. The put lands, and is no commit.
 #[tokio::test(flavor = "multi_thread")]
@@ -2822,6 +2857,34 @@ async fn shared_expiry_put_twice_keeps_its_lists() {
     let objects = lake.storage().list(&format!("{}/metadata", t.location())).await.unwrap();
     let prefix = expired_files_prefix(t.location());
     assert_eq!(objects.iter().filter(|o| o.uri.starts_with(&prefix)).count(), 1);
+}
+
+/// A table was dropped without a marker, and the next one gets to the number of its last version. The head of
+/// that version, written after the files were deleted, is another table's: a commit replaces it, and a process
+/// that opened the table by it gets to the newest version.
+#[tokio::test]
+async fn shared_writer_and_a_late_head_of_the_same_version() {
+    let (dir, lake) = temp_lake();
+    let t = expiring_table(&lake, 30, 5).await;
+    timelake::flush().await;
+    let head = dir.path().join("iot/r/metadata/timelake-head");
+    let old = std::fs::read(&head).unwrap();
+    let new = recreate_without_a_marker(dir.path(), opts(), 4).await;
+    let host = EngineHost::new(&lake);
+    let state = TableState::load(&&host, t.location()).await.unwrap();
+    std::fs::write(&head, &old).unwrap();
+    let state = shared_append(&host, &state, 300).await.unwrap();
+    assert_eq!(state.version, 6);
+    assert_eq!(values(dir.path()).await, expected((200..204).chain(300..301)), "the commit replaced it");
+
+    std::fs::write(&head, &old).unwrap();
+    let opened = TableState::load(&&host, t.location()).await.unwrap();
+    assert_ne!(opened.metadata.table_uuid().unwrap(), new.metadata().uuid().to_string());
+    let first = shared_append(&host, &opened, 400).await.map(|t| t.version);
+    assert!(matches!(&first, Err(WriteError::Conflict(e)) if e.contains("load it again")), "{first:?}");
+    let opened = TableState::load(&&host, t.location()).await.unwrap();
+    assert_eq!(shared_append(&host, &opened, 401).await.unwrap().version, 7);
+    assert_eq!(values(dir.path()).await, expected((200..204).chain(300..301).chain(401..402)));
 }
 
 /// Drops the table, whose version 7 holds six rows, without a marker, and creates it again with values 200 to

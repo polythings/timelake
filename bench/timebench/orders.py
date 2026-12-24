@@ -375,7 +375,11 @@ class Orders:
         self.late.do("drop", TABLE)
 
     def erase(self) -> None:
-        """Deletes the table's files, as a drop by Timelake 0.7.0 does: nothing says that there was one."""
+        """Deletes the table's files, as a drop by Timelake 0.7.0 does: nothing says that there was one.
+
+        By then the hint and the head of the last commit are written. The engine's tests have late ones.
+        """
+        self.direct.gate.settle()
         with self.bucket.lock:
             self.bucket.objects = {k: v for k, v in self.bucket.objects.items() if not k.startswith(FILES)}
 
@@ -720,7 +724,7 @@ class Orders:
                     self.gate.settle()
                 # It is there again, if that create went on from the drop.
                 created = self.late.call("create", TABLE)
-                if "already exists" not in created.get("error", ""):
+                if not created.get("error", "").startswith("FileExistsError:"):
                     result.expect(created, STUCK, "create again")
                 result.compare(self.rows(), {}, "the new table")
                 self.holder.call("open", TABLE)
@@ -796,9 +800,9 @@ class Orders:
             self.holder.do("open", TABLE)
             self.require(self.leave(result), "no version is left behind")
             for number in range(below - 2):
-                if result.expect(self.holder.call("append", "holder", number), BLOCKED, "holder"):
-                    want["holder"] = number + 1
-                result.compare(self.rows(), want, f"after commit {number + 1} of others")
+                if result.expect(self.holder.call("append", "below", number), BLOCKED, "below the leftover"):
+                    want["below"] = number + 1
+                result.compare(self.rows(), want, f"after commit {number + 1} below the leftover")
             left = f"metadata/v{version + 1}.metadata.json"
             error = self.holder.call("append", "last", 0).get("error", "no error")
             if left not in error:

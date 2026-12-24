@@ -32,7 +32,7 @@ use timelake_format::commit::{
     FileTotals, IndexAction, MAX_ATTEMPTS, ManifestEntry, ManifestPlan, VersionId, backoff_millis, manifest_plan,
     rewrite_manifests, snapshot_summary,
 };
-use timelake_format::layout::{hint_uri, manifest_list_uri, manifest_uri, metadata_uri};
+use timelake_format::layout::{head_uri, hint_uri, manifest_list_uri, manifest_uri, metadata_uri};
 
 use crate::TableName;
 use crate::cache::MetadataFile;
@@ -143,10 +143,20 @@ async fn commit_with(
 /// schema and settings may differ.
 pub(crate) async fn rebase(base: &Table, newest: Option<VersionId>) -> Result<Table> {
     let (lake, name) = (base.lake(), base.name());
-    let table = match newest {
+    let mut table = match newest {
         Some(newest) => lake.load_from(name, newest.version).await?,
         None => lake.load(name).await?,
     };
+    // Nothing newer, though `base` wasn't there: the head can be of a table that was dropped without a marker, and
+    // have the number of the newest version. Every load would take it again.
+    if table.id() == base.id()
+        && let Ok(there) = lake.load_version(name, base.version()).await
+        && !there.same_table(base)
+    {
+        lake.forget(name);
+        let _ = lake.storage().delete(&head_uri(base.location())).await;
+        table = there;
+    }
     if !table.same_table(base) {
         return Err(replaced(base, Some(&table.id())));
     }
