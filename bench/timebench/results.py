@@ -66,6 +66,8 @@ class RunRecord(TypedDict, total=False):
     """The systems of the run -> their title and every reader they have; absent in runs before 2026-10-21."""
     versions: dict[str, str]
     """Package -> version, for Timelake and every system and reader."""
+    builds: dict[str, dict[str, str]]
+    """Timelake's ``package`` and ``cli`` -> which build each is (``meta.build``); absent in runs before 2026-12-24."""
     runs: int
     """Repeat runs per query after the first run."""
     tuning: str
