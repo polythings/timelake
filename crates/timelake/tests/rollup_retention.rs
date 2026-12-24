@@ -578,6 +578,36 @@ async fn a_rollback_takes_old_readings_out_of_rollups() {
     check_answers(dir, "old readings rolled back").await;
 }
 
+/// A table is rolled back, and forward again to a snapshot whose ancestors have expired: the record of what was rolled back
+/// has them still. A rollup that reflects one of them is computed again without need, and keeps what retention dropped.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollup_that_is_taken_for_rolled_back_keeps_its_history() {
+    let dir = lake_with_rollups("day", &["1h"]).await;
+    let dir = dir.path();
+    for day in 0..20 {
+        append(dir, today() - day * DAY, 60, 1.0 + day as f64).await;
+    }
+    refresh(dir, "1h").await;
+    let mut want = stored(dir, "1h").await;
+    set_retention(&raw(dir).await, Some("10d")).await;
+    assert_eq!(maintain(dir).await.partitions_dropped, 9);
+    let first = raw(dir).await.metadata().current_snapshot_id().unwrap();
+    append(dir, today() + DAY, 60, 2.0).await;
+    refresh(dir, "1h").await;
+    let last = append(dir, today() + DAY + HOUR, 60, 3.0).await.metadata().current_snapshot_id().unwrap();
+    commit_metadata(dir, |m| m["refs"]["keep"] = json!({ "snapshot-id": last, "type": "tag" })).await;
+
+    raw(dir).await.rollback(first).await.unwrap();
+    expire(dir).await;
+    raw(dir).await.rollback(last).await.unwrap();
+    assert!(!used(dir, "1h").await);
+    refresh(dir, "1h").await;
+    want.extend(of_raw(&unrouted(dir).await, "1h").await);
+    assert_eq!(stored(dir, "1h").await, want);
+    assert!(used(dir, "1h").await);
+    check_answers(dir, "rolled forward").await;
+}
+
 /// The newest bucket of each device in rollup `iot.r_<width>`, as its last-value index has it.
 async fn latest(dir: &Path, width: &str) -> Buckets {
     let s = Session::new(open(dir));
