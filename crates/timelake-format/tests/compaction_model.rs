@@ -13,7 +13,6 @@ const HISTORIES: u64 = 500;
 const STEPS: u64 = 40;
 const KEYS: u64 = 40;
 const TARGET: u64 = 100 << 20;
-const SMALL: u64 = TARGET / 4 * 3;
 
 /// A linear congruential generator: the same histories in each run.
 struct Random(u64);
@@ -78,6 +77,15 @@ impl Table {
         self.files.last_mut().unwrap()
     }
 
+    fn target(&self) -> u64 {
+        self.contract.target_file_size
+    }
+
+    /// Sets another target size. After a larger one, a commit can have many whole files that are small now.
+    fn change_target(&mut self) {
+        self.contract.target_file_size = if self.target() == TARGET { TARGET / 8 } else { TARGET };
+    }
+
     /// One commit of 1 to 39 files. Timelake's have the target size, but for the last one, and no two of them have the same
     /// key. Those of other engines have any size, can share keys, and can be unsorted or have columns that don't match the
     /// table's.
@@ -100,7 +108,7 @@ impl Table {
         self.commits += 1;
         for (rows, n) in rows.into_iter().zip(1..) {
             let up_to = [1 << 16, 1 << 20, TARGET / 8, TARGET, 3 * TARGET][self.random.index(5)];
-            let size = if other_engine || n == files { 1 + self.random.below(up_to) } else { TARGET };
+            let size = if other_engine || n == files { 1 + self.random.below(up_to) } else { self.target() };
             let (unsorted, unmatched) = (self.random.one_in(5), self.random.one_in(20));
             let file = self.add(size, self.commits, rows);
             (file.sorted, file.matches) = (!(other_engine && unsorted), !(other_engine && unmatched));
@@ -179,11 +187,12 @@ impl Table {
             let size: u64 = group.iter().map(|f| f.size).sum();
             let rows: BTreeMap<_, _> = group.iter().flat_map(|f| f.rows.clone()).collect();
             let rows: Vec<_> = rows.into_iter().collect();
-            let files = size.div_ceil(TARGET);
+            let target = self.target();
+            let files = size.div_ceil(target);
             let mut rows = rows.chunks((rows.len() + 1).div_ceil(usize::try_from(files).unwrap()));
             for n in 0..files {
                 let rows = rows.next().unwrap_or_default().iter().copied().collect();
-                self.add(TARGET.min(size - n * TARGET), sequence_number, rows);
+                self.add(target.min(size - n * target), sequence_number, rows);
             }
         }
         true
@@ -234,7 +243,7 @@ impl Table {
             assert!(self.files.iter().all(|f| f.sorted || !f.matches));
         }
         self.files.sort_by(|a, b| (a.sequence_number, &a.path).cmp(&(b.sequence_number, &b.path)));
-        let small = |f: &File| f.matches && f.size < SMALL;
+        let small = |f: &File| f.matches && f.size < self.target() / 4 * 3;
         for pair in self.files.windows(2) {
             let mut commit = self.files.iter().filter(|f| f.sequence_number == pair[1].sequence_number);
             let cut = pair[0].sequence_number < pair[1].sequence_number && !commit.all(small);
@@ -248,10 +257,13 @@ fn reads_get_the_last_write_after_any_runs() {
     let (mut won, mut lost) = (0, 0);
     for seed in 0..HISTORIES {
         let mut table = Table::new(seed);
-        let other_engine = table.random.one_in(2);
+        let (other_engine, new_targets) = (table.random.one_in(2), table.random.one_in(2));
         // What another process has planned, on the version of that time.
         let mut others = vec![];
         for _ in 0..STEPS {
+            if new_targets && table.random.one_in(10) {
+                table.change_target();
+            }
             match table.random.below(4) {
                 0 | 1 => table.append(other_engine),
                 step => {
