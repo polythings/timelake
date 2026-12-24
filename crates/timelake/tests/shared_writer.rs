@@ -2044,6 +2044,37 @@ async fn many_files_of_another_table_do_not_stop_the_shared_pruning() {
     assert!((MAX_FOREIGN_VERSIONS..=MAX_FOREIGN_VERSIONS + METADATA_READS).contains(&others), "{others}");
 }
 
+/// The shared writer refreshes no rollups. It reports how many of the rows that retention drops they never had, once.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_shared_retention_counts_what_rollups_lack() {
+    use timelake_format::maintain::maintain;
+
+    let (_dir, lake) = temp_lake();
+    let t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+    let (t, _) = t.append(&[batch(T0, 60, 1, 2, |_, _| 1.0)], no_maintenance()).await.unwrap();
+    let s = Session::new(lake.clone());
+    for width in ["hour", "day"] {
+        let sql = format!(
+            "CREATE MATERIALIZED ROLLUP iot.r_{width} AS SELECT device, time_bucket(INTERVAL '1 {width}', time) AS bucket,
+             count(*) AS n FROM iot.r GROUP BY device, bucket WITH (refresh_interval = 'off')"
+        );
+        rows(&s, &sql).await;
+    }
+    let (t, _) = t.append(&[batch(T0 + 100, 3, 1, 1, |_, _| 2.0)], no_maintenance()).await.unwrap();
+    s.sql("REFRESH MATERIALIZED ROLLUP iot.r_hour").await.unwrap().collect().await.unwrap();
+    // No rollup has these, and that of a day lacks the three before as well.
+    let (t, _) = t.append(&[batch(T0 + 200, 5, 1, 1, |_, _| 3.0)], no_maintenance()).await.unwrap();
+    t.set_properties(&[("retention", Some("30d"))]).await.unwrap();
+    timelake::flush().await;
+    let host = EngineHost::new(&lake);
+    for lacking in [5 + 3 + 5, 0] {
+        let state = TableState::load(&&host, t.location()).await.unwrap();
+        let (_, report) = maintain(&&host, state, &MaintainOptions::default()).await.unwrap();
+        assert_eq!(report.rollup_rows_skipped, lacking, "{report:?}");
+    }
+    assert_eq!(scalar_i64(&Session::new(lake.clone()), "SELECT count(*) FROM iot.r").await, 0);
+}
+
 /// Of two expiries that find the same snapshots, one publishes. The other leaves nothing: its lists
 /// go, and the winner's stay until their files are due, whichever writer it is.
 #[tokio::test(flavor = "multi_thread")]

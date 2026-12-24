@@ -578,7 +578,17 @@ async fn a_retention_too_short_for_a_rollup_is_refused() {
 
     // Anything goes for a rollup that is only refreshed on request, and without a rollup.
     rollup.refresh().await.unwrap().set_properties(&[("rollup-refresh-interval", Some("off"))]).await.unwrap();
-    raw.set_properties(&[("retention", Some("5h"))]).await.unwrap();
+    let raw = raw.set_properties(&[("retention", Some("5h"))]).await.unwrap();
+
+    // Nor does a table that isn't a rollup any more, or is gone, stand in the way.
+    lake.table("iot.r_1h").await.unwrap().set_properties(&[("rollup-refresh-interval", Some("4h"))]).await.unwrap();
+    let err = raw.set_properties(&[("retention", Some("3h"))]).await.unwrap_err().to_string();
+    assert!(err.contains("its rollup iot.r_1h") && err.contains("at least 4h"), "{err}");
+    lake.drop_table("iot.r_1h").await.unwrap();
+    let raw = raw.set_properties(&[("retention", Some("3h"))]).await.unwrap();
+    lake.create_table("iot.r_1h", &common::schema(), opts()).await.unwrap();
+    let raw = raw.set_properties(&[("retention", Some("2h"))]).await.unwrap();
+    assert!(raw.contract().rollups.iter().any(|name| name == "iot.r_1h"));
 }
 
 /// Compaction of the raw table changes no rows, so nothing is computed again.
