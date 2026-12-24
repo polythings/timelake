@@ -1002,7 +1002,7 @@ KNOWN = (
         "no-total",
         "changed, check latest",
         fewer,
-        orders="changed-refreshed",
+        orders="changed-(refreshed|upgraded)$",
     ),
     Known(
         400,
