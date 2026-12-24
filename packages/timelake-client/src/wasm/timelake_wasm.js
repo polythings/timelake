@@ -230,6 +230,21 @@ export class Table {
         return takeFromExternrefTable0(ret[0]);
     }
     /**
+     * Whether `metadataJson`, the content of a `vN.metadata.json`, is of the version this table is
+     * at. Throws if it can't be read.
+     * @param {string} metadata_json
+     * @returns {boolean}
+     */
+    isVersion(metadata_json) {
+        const ptr0 = passStringToWasm0(metadata_json, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+        const len0 = WASM_VECTOR_LEN;
+        const ret = wasm.table_isVersion(this.__wbg_ptr, ptr0, len0);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return ret[0] !== 0;
+    }
+    /**
      * The current snapshot's last-value index (newest row per series), if it has one.
      * @returns {string | undefined}
      */
@@ -248,6 +263,20 @@ export class Table {
      */
     get manifestList() {
         const ret = wasm.table_manifestList(this.__wbg_ptr);
+        let v1;
+        if (ret[0] !== 0) {
+            v1 = getStringFromWasm0(ret[0], ret[1]);
+            wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        }
+        return v1;
+    }
+    /**
+     * The `ETag` of the metadata file the head describes, without quotes; undefined if the head
+     * doesn't name it, and for `new Table`.
+     * @returns {string | undefined}
+     */
+    get metadataETag() {
+        const ret = wasm.table_metadataETag(this.__wbg_ptr);
         let v1;
         if (ret[0] !== 0) {
             v1 = getStringFromWasm0(ret[0], ret[1]);
@@ -308,6 +337,20 @@ export class Table {
         if (ret[3]) {
             throw takeFromExternrefTable0(ret[2]);
         }
+        let v1;
+        if (ret[0] !== 0) {
+            v1 = getStringFromWasm0(ret[0], ret[1]);
+            wasm.__wbindgen_free(ret[0], ret[1] * 1, 1);
+        }
+        return v1;
+    }
+    /**
+     * The table's id, the same in every version: a table dropped and created again has another.
+     * Undefined for Iceberg v1 tables without one.
+     * @returns {string | undefined}
+     */
+    get uuid() {
+        const ret = wasm.table_uuid(this.__wbg_ptr);
         let v1;
         if (ret[0] !== 0) {
             v1 = getStringFromWasm0(ret[0], ret[1]);
@@ -942,7 +985,7 @@ function __wbg_get_imports() {
             return ret;
         },
         __wbindgen_generic_0000000000000001: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 1419, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 1421, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen_49557497b17383af___convert__closures_____invoke___wasm_bindgen_49557497b17383af___JsValue__core_6a51abefd5362b2___result__Result_____wasm_bindgen_49557497b17383af___JsError___true_);
             return ret;
         },

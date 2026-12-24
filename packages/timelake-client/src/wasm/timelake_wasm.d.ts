@@ -73,6 +73,11 @@ export class Table {
      * Contract, schema and snapshot summary (a plain object).
      */
     info(): any;
+    /**
+     * Whether `metadataJson`, the content of a `vN.metadata.json`, is of the version this table is
+     * at. Throws if it can't be read.
+     */
+    isVersion(metadata_json: string): boolean;
     constructor(metadata_json: string);
     /**
      * Opens a data file from the footer the head carried; undefined if it didn't carry one.
@@ -96,6 +101,16 @@ export class Table {
      * The current snapshot's manifest list, if the table has a snapshot.
      */
     readonly manifestList: string | undefined;
+    /**
+     * The `ETag` of the metadata file the head describes, without quotes; undefined if the head
+     * doesn't name it, and for `new Table`.
+     */
+    readonly metadataETag: string | undefined;
+    /**
+     * The table's id, the same in every version: a table dropped and created again has another.
+     * Undefined for Iceberg v1 tables without one.
+     */
+    readonly uuid: string | undefined;
     /**
      * The table version the head describes (`vN.metadata.json`); undefined for `new Table`.
      */
@@ -226,12 +241,15 @@ export interface InitOutput {
     readonly table_files: (a: number) => [number, number, number];
     readonly table_fromHead: (a: number, b: number) => [number, number, number];
     readonly table_info: (a: number) => [number, number, number];
+    readonly table_isVersion: (a: number, b: number, c: number) => [number, number, number];
     readonly table_lastValueIndex: (a: number) => [number, number];
     readonly table_manifestList: (a: number) => [number, number];
+    readonly table_metadataETag: (a: number) => [number, number];
     readonly table_new: (a: number, b: number) => [number, number, number];
     readonly table_openFile: (a: number, b: number, c: number, d: number) => [number, number, number];
     readonly table_planFiles: (a: number, b: any) => [number, number, number];
     readonly table_queryLastValues: (a: number, b: any) => [number, number, number, number];
+    readonly table_uuid: (a: number) => [number, number];
     readonly table_version: (a: number) => [number, number];
     readonly tablesIndexUri: (a: number, b: number) => [number, number];
     readonly version: () => [number, number];
