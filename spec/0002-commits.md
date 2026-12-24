@@ -129,10 +129,14 @@ under that name. Making the delete conditional is
 A leftover *right after* the new table's newest version looks like its next version in a listing, and so do several in a
 row, which take a writer with Timelake 0.7.0 or older, which doesn't check, or more than one crash. The head tells the
 two tables apart. Without a head, or with one that a writer of the old table wrote after the drop, a leftover there still
-hides the new table from a process that loads it for the first time. That ends with the next commit by a process that has
-the table open, or by deleting the file by hand. It takes a table that grew to exactly the old one's version within one
-request of a writer that then crashed. A process records a version as seen, for its next load to start from, only once it
-has made sure that the file is the table's.
+hides the new table from a process that loads it for the first time. Timelake 0.7.0 writes the hint and the head with
+every version, so its leftovers come with a head that agrees with the listing. A process that knows the dropped table
+goes on from the last of two or more leftovers in a row, since the version before is that table's too. What such a
+process appends is acknowledged, and deleted by the new table's next commit. All of this ends with a commit by a process
+that has the new table open, or by deleting the files by hand. It takes a new table that has grown to exactly the version
+at which a writer of the old one goes on: with 0.7.0 at any time, and otherwise within one request of a writer that then
+crashed. A process records a version as seen, for its next load to start from, only once it has made sure that the file
+is the table's.
 
 **Idempotency.** A batch can carry an ID that is recorded in the snapshot summary. An append whose ID is in the history
 of the current snapshot is a no-op and reports 0 rows. The ID is known as long as that snapshot is kept: by default for

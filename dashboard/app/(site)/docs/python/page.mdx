@@ -161,7 +161,7 @@ A batch id is remembered as long as the snapshot of its commit is kept: by defau
 - **An append with a batch id:** append the batch again with the same id, soon. If the first one is in the table and its snapshot is still kept, the second one is skipped. If that snapshot has expired, the rows are written twice.
 - **An append without one:** look for its rows first. Appending again can write them twice. On a table with a series key, [deduplication](/docs/concepts) then keeps one row per series key and time.
 - **Compaction, retention, expiry, and settings:** run them again. If the first one went through, there is nothing left to do. An expiry that went through didn’t delete the files that only its snapshots used, and the second one doesn’t find them: they stay in the bucket ([#50](https://github.com/polythings/timelake/issues/50)).
-- **A rollback:** call `refresh()`, and look at `current_snapshot` in `info()` first. If it is the snapshot you rolled back to, or was committed after the rollback, the rollback went through. Rolling back again would then take out what others appended since.
+- **A rollback:** call `refresh()`, and look at `info()` first. If `current_snapshot` is the snapshot you rolled back to, the rollback went through. If it is another one, someone committed since, before or after the rollback: compare its `total_records` in `snapshots` with that of the snapshot you rolled back to. If they differ by more than what was written since, the rollback didn’t go through. Rolling back when it did takes out what others appended since.
 - **`create_table`:** call it again. `FileExistsError` means that the table is there: the first call went through, or someone else created it.
 
 ### Maintenance

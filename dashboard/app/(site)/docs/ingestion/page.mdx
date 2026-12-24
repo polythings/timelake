@@ -60,7 +60,9 @@ A payload is `Payload::Json` (one object, or an array of them), `Payload::Ndjson
 
 ## What is guaranteed
 
-Other processes can commit to the table too: a second pipeline, `timelake maintain` from a terminal or a scheduled job, or a rollup refresh. None of them may use Timelake 0.7.0 or older, which can delete what others wrote ([Limitations](/docs/limitations)).
+Other processes can commit to the table too: a second pipeline, `timelake maintain` from a terminal or a scheduled job, or a rollup refresh. All of them have to use this version of Timelake or a newer one: 0.7.0 and older can delete what others wrote ([Limitations](/docs/limitations)). Another engine that writes to the table beside a pipeline hasn’t been tested.
+
+Stop the pipeline before you drop its table, and start it again once the new table is there. Requests that are still under way can damage a table created under the same name ([Limitations](/docs/limitations)).
 
 - **A batch is acknowledged when `Receipt::committed` returns.** Its rows are then committed to the table, and its rejected records to the dead-letter table.
 - **An accepted batch that isn’t acknowledged is in memory only.** The sender has to keep it until it is acknowledged, and send it again if the pipeline stops first or the wait times out.
@@ -79,7 +81,7 @@ After the acknowledgement a crash of the pipeline loses nothing.
 
 ### Where the guarantee ends
 
-Ids are recorded in the table’s snapshots, so an id is forgotten when its snapshot expires: after 1 hour (`snapshot-retention`), or earlier, after about 100 later commits to the table (`max-snapshots`). Commits by any writer count, not only those of your batches: 100 commits of other batches, of maintenance, or of another program are enough to forget an id. Raise `max-snapshots` if senders can be away for longer; each snapshot adds to the table’s metadata.
+Ids are recorded in the table’s snapshots, so an id is forgotten when its snapshot expires: after 1 hour (`snapshot-retention`), or earlier, after about 100 later commits to the table (`max-snapshots`). Commits by any writer count, not only those of your batches: 100 commits of other batches, of maintenance, or of another program are enough to forget an id. This holds for the pipeline’s own retry too: if a commit reached the store, its answer was lost, and the pipeline then stood still during more than about 100 commits by others, it writes the batch a second time ([#48](https://github.com/polythings/timelake/issues/48)). Raise `max-snapshots` if senders can be away for longer; each snapshot adds to the table’s metadata.
 
 A batch sent again after that is written again. What queries then return depends on the table:
 
