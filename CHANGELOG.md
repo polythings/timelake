@@ -117,7 +117,12 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   before, from the rollup's history; after that of a rollup was, they missed rows the raw table still has. Queries now
   see from the tables' files which rows are gone, so tables from earlier releases answer right as well.
 - Maintenance dropped partitions before it refreshed the rollups, so rows that no refresh had seen yet were missing from
-  the rollups for good. It now refreshes first, and if that fails, the partitions stay for the next run.
+  the rollups for good. It now refreshes first. If a rollup can't be refreshed, the partitions whose rows it lacks stay,
+  and the raw table grows until a refresh works; the error says which, and what to do.
+- One rollup that couldn't be refreshed kept a table's other rollups from being refreshed, and lost the report of what
+  the run did. Maintenance now goes on, and reports both (`Error::RollupNotRefreshed`, `timelake.RollupError` in Python
+  with the `report`). `timelake maintain` goes on with the other tables, and `timelake upgrade` no longer refreshes
+  rollups. A listed name that is no rollup of the table any more is left alone.
 - Settings changed by a process with an older version of the table were checked against that version, and maintenance
   went by its retention. Both now go by the newest version.
 - After another program changed the schema of a time-series table, every append to it failed with "input 0 has a
@@ -448,7 +453,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - **Breaking:** setting `time-weighted-mean` is now `series-order` (SQL `timelake.series_order`), since it applies to
   all four aggregates over a signal. The state a rollup stores for `time_weighted_mean` gained fields: a rollup with
   `time_weighted_mean` created by 0.7.0 is no longer used to answer queries, and its refresh fails until it is dropped
-  and created again.
+  and created again. Until then, a raw table with a retention keeps the partitions whose rows the rollup lacks, and
+  grows. `timelake maintain --no-rollups` drops them, and the rollup never has those rows.
 - Planning a newest-first query (`ORDER BY time DESC LIMIT k`) reads the file footers of all time partitions at once
   instead of one partition after another: one round trip instead of one per partition, when the footers aren't in the
   table's head.

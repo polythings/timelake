@@ -101,9 +101,16 @@ one recomputes the same buckets.
     the retention was removed since. To have them in a rollup, create it again; it then lacks what the raw table no
     longer has.
 - **Maintenance refreshes before it drops.** A rollup that lacks rows of a partition that is about to go is refreshed even
-  if it isn't due yet, unless it is only refreshed on request. If a refresh fails, the partitions stay for the next run,
-  and files that arrive in one meanwhile stay too. The TypeScript writer drops partitions, but doesn't refresh; it counts
-  the rows that rollups lack.
+  if it isn't due yet, unless it is only refreshed on request.
+  - After the refresh, retention keeps the partitions from the first bucket on that one of those rollups still lacks rows
+    of and can take, because its refresh failed or the rows came meanwhile. All later partitions stay too: a series can
+    have its newest row in one of them, and the last-value index holds only that.
+  - A rollup that fails for good keeps the raw table growing. The alternative, to drop the rows after some time, would
+    lose data without being asked. The error names the partitions, the rollup, and the two ways out: create the rollup
+    again, or `--no-rollups`.
+  - A rollup that fails stops neither the refresh of the others nor compaction and expiry.
+  - A listed name that is another table by now, no rollup or one of another table, is left alone.
+  - The TypeScript writer drops partitions, but doesn't refresh; it counts the rows that rollups lack.
 - **Partitions dropped without a record.** 0.7.0 and older keep none. The files tell it: a rollup has buckets at a time
   where the raw table has no partition. Routing sees that in the lists of files, which it has read anyway. A refresh that
   meets a reading older than the retention looks for it as well, and records it before it leaves anything out. It can't

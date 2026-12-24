@@ -38,7 +38,7 @@ Properties: `name`, `location`, `version`, `schema` (pyarrow). Methods that comm
 
 | Method | Returns |
 | --- | --- |
-| `append(data, batch_id=None, maintain=None)` | dict: `rows`, `files`, `bytes`, `version`, `commit_ms`, `attempts`, `duplicate`; `maintenance` when inline maintenance did work, or `maintenance_error` if it failed after the append committed (the data is in the table: run `maintain()` later rather than retrying the append). `version` is the version after the append and its inline maintenance. A skipped duplicate batch reports 0 rows, files, and bytes. `maintain` overrides the table’s auto-maintain setting. |
+| `append(data, batch_id=None, maintain=None)` | dict: `rows`, `files`, `bytes`, `version`, `commit_ms`, `attempts`, `duplicate`; `maintenance` when inline maintenance did work, or `maintenance_error` if it failed after the append committed (the data is in the table: run `maintain()` later rather than retrying the append). Both are there if only the refresh of a rollup failed. `version` is the version after the append and its inline maintenance. A skipped duplicate batch reports 0 rows, files, and bytes. `maintain` overrides the table’s auto-maintain setting. |
 | `upgrade(dry_run=False, compact=True, keep_snapshots="7d")` | dict: `steps` (empty if the table was current), `version_before`, `snapshot_before`, `keep_snapshots_until_ms`. Brings the table to the current format; see [Upgrading](/docs/upgrading). |
 | `set_properties(properties)` | Changes table [settings](/docs/settings), such as `{"read_dedup": "false"}`; a value of `None` returns one to its default. One commit of new metadata, no new snapshot. `ValueError` for an unknown setting, a bad value, or one fixed at creation. |
 | `rollback(snapshot_id)` | Makes an earlier snapshot current again (`KeyError` if the table has none with that id). Before repeating one after an [unknown outcome](#an-unknown-outcome), look at the current snapshot. |
@@ -62,6 +62,7 @@ The package ships type information (`py.typed` and a stub), so editors complete 
 | `FileExistsError` | Creating a table that already exists. |
 | `ValueError` | Invalid input or configuration: a column not in the table, a missing required column, a value that can't be cast to the column type, an unknown storage option, a bad duration (`retention="90 parsecs"`), chunk name, or property value. |
 | `timelake.ConflictError` | Another writer kept committing first and the change could not be rebased (a subclass of `RuntimeError`). |
+| `timelake.RollupError` | `maintain()` couldn’t refresh a rollup, and did the rest (a subclass of `RuntimeError`). `report` has what it returns otherwise. The message says why, and which partitions past the retention stay: see [Rollups](/docs/rollups#a-rollup-that-cant-be-refreshed). |
 | `RuntimeError` | Storage and query failures. A commit whose outcome can't be told (its write may have landed) says “commit outcome unknown”: see [below](#an-unknown-outcome). |
 
 ## Without pyarrow
@@ -169,7 +170,7 @@ A batch id is remembered as long as the snapshot of its commit is kept: by defau
 ### Maintenance
 
 ```python
-report = t.maintain()                          # compact, apply retention, refresh rollups, expire snapshots
+report = t.maintain()                          # refresh rollups, apply retention, compact, expire snapshots
 print(report["duplicates_removed"], report["files_rewritten"])
 t.maintain(expire=False)                       # keep old snapshots this time
 ```

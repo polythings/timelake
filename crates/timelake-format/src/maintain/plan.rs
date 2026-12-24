@@ -389,13 +389,18 @@ pub struct RetentionPlan {
 }
 
 /// What retention drops at `now_micros` of files in `partitions` (each file's), or `None` if the
-/// table keeps its data (no retention, or no time partitions).
+/// table keeps its data (no retention, or no time partitions). The partition that `keep_from` is in
+/// stays, and so do all later ones: a series whose newest row is dropped must not have older ones left.
 pub fn retention_plan(
     contract: &Contract,
     now_micros: i64,
+    keep_from: Option<i64>,
     partitions: impl IntoIterator<Item = Option<i32>>,
 ) -> Option<RetentionPlan> {
     let (Some(kept_from), Some(chunk)) = (contract.kept_from(now_micros), contract.chunk) else { return None };
+    let kept_from = keep_from.map_or(kept_from, |t| {
+        kept_from.min(chunk.value(t).and_then(|partition| chunk.start_micros(partition)).unwrap_or(t))
+    });
     let (mut files, mut dropped) = (vec![], BTreeSet::new());
     for (i, p) in partitions.into_iter().enumerate() {
         if let Some(end) = p.and_then(|p| chunk.end_micros(p).ok()).filter(|&end| end <= kept_from) {
@@ -652,12 +657,27 @@ mod tests {
         let c = contract(&[(property::RETENTION, "2d")]);
         // The cutoff is within day 8, which stays, with the series last seen in it.
         let now = 10 * DAY + DAY / 2;
-        let plan = retention_plan(&c, now, [Some(6), Some(8), Some(6), Some(5), None]).unwrap();
+        let plan = retention_plan(&c, now, None, [Some(6), Some(8), Some(6), Some(5), None]).unwrap();
         assert_eq!((plan.kept_from, plan.files, plan.partitions), (8 * DAY, vec![0, 2, 3], 2));
         // Nothing was in day 7, so a row for it that arrives later finds a bucket that lost none.
         assert_eq!(plan.dropped_before, Some(7 * DAY));
-        assert_eq!(retention_plan(&c, now, [Some(8)]).unwrap().dropped_before, None);
-        assert_eq!(retention_plan(&contract(&[]), now, [Some(1)]), None);
+        assert_eq!(retention_plan(&c, now, None, [Some(8)]).unwrap().dropped_before, None);
+        assert_eq!(retention_plan(&contract(&[]), now, None, [Some(1)]), None);
+    }
+
+    /// Partitions from `keep_from` on stay, whole, and what the plan says of the time before is about the others.
+    #[test]
+    fn retention_keeps_what_it_is_told_to() {
+        let c = contract(&[(property::RETENTION, "2d")]);
+        let now = 10 * DAY + DAY / 2;
+        let plan = |keep_from| retention_plan(&c, now, Some(keep_from), [Some(4), Some(5), Some(6), Some(8)]).unwrap();
+        for keep_from in [6 * DAY, 6 * DAY + 1, 7 * DAY - 1] {
+            let plan = plan(keep_from);
+            assert_eq!((plan.kept_from, plan.dropped_before), (6 * DAY, Some(6 * DAY)), "{keep_from}");
+            assert_eq!((plan.files, plan.partitions), (vec![0, 1], 2), "{keep_from}");
+        }
+        assert_eq!(plan(20 * DAY).kept_from, 8 * DAY, "not longer than the retention says");
+        assert_eq!((plan(i64::MIN).files, plan(i64::MIN).dropped_before), (vec![], None));
     }
 
     #[test]

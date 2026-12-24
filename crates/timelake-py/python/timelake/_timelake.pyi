@@ -19,10 +19,19 @@ from timelake._types import (
     UpgradeReport,
 )
 
-__all__ = ["ConflictError", "Lake", "Table"]
+__all__ = ["ConflictError", "Lake", "RollupError", "Table"]
 
 class ConflictError(RuntimeError):
     """Another writer committed first and the operation could not be rebased onto its commit."""
+
+class RollupError(RuntimeError):
+    """Maintenance could not refresh a rollup, and did the rest: ``report`` says what.
+
+    The message says which rollup, why, and which partitions past the retention stay because the rollup lacks rows of
+    them.
+    """
+
+    report: MaintainReport
 
 @final
 class Lake:
@@ -189,6 +198,7 @@ class Table:
 
         Raises:
             ConflictError: A concurrent commit could not be rebased.
+            RollupError: A rollup could not be refreshed. The rest is done.
             RuntimeError: "commit outcome unknown": the change may be in the table or not. Make it again.
         """
 

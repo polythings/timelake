@@ -8,12 +8,12 @@ mod settings;
 use std::io::{Read, Write};
 use std::time::Instant;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use timelake::arrow::array::RecordBatch;
 use timelake::arrow::datatypes::SchemaRef;
 use timelake::datafusion::prelude::DataFrame;
-use timelake::{Lake, MaintainOptions, MaintainReport, MaintainSteps, Session, TableName, UpgradeOptions};
+use timelake::{Error, Lake, MaintainOptions, MaintainReport, MaintainSteps, Session, TableName, UpgradeOptions};
 
 use crate::load::{LoadArgs, TableDef};
 
@@ -353,9 +353,21 @@ async fn upgrade(lake: &Lake, tables: Vec<String>, opts: &UpgradeOptions) -> Res
 }
 
 async fn maintain(lake: &Lake, tables: Vec<String>, opts: MaintainOptions) -> Result<()> {
+    let mut failed = 0;
     for (name, label) in targets(lake, tables).await? {
-        let (t, r) = lake.table(name).await?.maintain(opts.clone()).await?;
-        println!("{label}: {} → v{}", maintained(&r), t.version());
+        match lake.table(name).await?.maintain(opts.clone()).await {
+            Ok((t, r)) => println!("{label}: {} → v{}", maintained(&r), t.version()),
+            // The rest of the run is done, and the other tables don't depend on it.
+            Err(Error::RollupNotRefreshed { message, report, .. }) => {
+                println!("{label}: {}", maintained(&report));
+                eprintln!("{label}: {message}");
+                failed += 1;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    if failed > 0 {
+        bail!("{failed} tables have rollups that were not refreshed");
     }
     Ok(())
 }

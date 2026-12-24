@@ -229,13 +229,13 @@ fn check_retention(
 pub(crate) async fn check_contract(table: &Table, contract: &Contract) -> Result<()> {
     let old = table.contract();
     if contract.retention != old.retention {
-        for name in contract.rollups.iter().filter_map(|n| n.parse::<TableName>().ok()) {
+        for name in names(table) {
             let rollup = match table.lake().load(&name).await {
                 Ok(rollup) => rollup,
                 Err(Error::NotFound(_)) => continue,
                 Err(e) => return Err(e),
             };
-            let Ok(def) = Definition::of(&rollup) else { continue };
+            let Some(def) = Definition::of(&rollup).ok().filter(|def| def.source == *table.name()) else { continue };
             let interval = rollup.contract().rollup_refresh_interval;
             check_retention(&name, def.width, interval, table.name(), contract)?;
         }
@@ -258,7 +258,7 @@ pub(crate) async fn check_contract(table: &Table, contract: &Contract) -> Result
 pub use timelake_format::maintain::RollupRefresh;
 
 /// What refreshing a table's rollups did.
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Debug, Default)]
 pub(crate) struct Refreshed {
     /// Rollups that took new rows.
     pub rollups: usize,
@@ -266,6 +266,8 @@ pub(crate) struct Refreshed {
     pub rows: u64,
     /// Rows of the raw table that rollups will never have ([`Refresh::skipped`]).
     pub skipped: u64,
+    /// The rollups that couldn't be refreshed, and why.
+    pub failed: Vec<(TableName, Error)>,
 }
 
 /// What refreshing one rollup did.
@@ -277,6 +279,26 @@ pub(crate) struct Refresh {
     pub skipped: u64,
 }
 
+/// The rollup that a listed name of `raw` stands for, as `loaded`, and its definition. `None` if there is no such table
+/// any more, or if it is another one by now: not a rollup, or one of another table.
+fn listed(raw: &Table, loaded: Result<Table>) -> Result<Option<(Table, Definition)>> {
+    let rollup = match loaded {
+        Ok(rollup) => rollup,
+        Err(Error::NotFound(_)) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if !rollup.metadata().properties().contains_key(property::ROLLUP_SOURCE) {
+        return Ok(None);
+    }
+    let def = Definition::of(&rollup)?;
+    Ok((def.source == *raw.name()).then_some((rollup, def)))
+}
+
+/// The names of the rollups of `raw`.
+fn names(raw: &Table) -> impl Iterator<Item = TableName> {
+    raw.contract().rollups.iter().filter_map(|n| n.parse().ok())
+}
+
 /// The rows of `files` committed after sequence number `after`: all of them for `None`.
 fn rows_after(files: &[LiveEntry], after: Option<i64>) -> u64 {
     let new = files.iter().filter(|f| after.is_none_or(|s| f.sequence_number > s));
@@ -286,31 +308,76 @@ fn rows_after(files: &[LiveEntry], after: Option<i64>) -> u64 {
 /// The rows of `dropped`, files that retention just dropped from `raw`, that its rollups don't have, counted for each.
 /// A rollup that can't be read isn't counted.
 pub(crate) async fn rows_rollups_lack(raw: &Table, dropped: &[LiveEntry]) -> u64 {
-    let names = raw.contract().rollups.iter().filter_map(|n| n.parse::<TableName>().ok());
-    let lacking = names.map(|name| async move {
-        let rollup = raw.lake().table(&name).await.ok()?;
+    let lacking = names(raw).map(|name| async move {
+        let (rollup, _) = listed(raw, raw.lake().table(&name).await).ok()??;
         Some(rows_after(dropped, Reflects::of(&rollup).and_then(Reflects::sequence)))
     });
     futures::future::join_all(lacking).await.into_iter().flatten().sum()
 }
 
-/// Refreshes the rollups of `raw` (`mode` picks which). A rollup that no longer exists is skipped. With
-/// [`RollupRefresh::Due`], one that lacks rows of `expired`, the files retention is about to drop, is due as well,
-/// unless it is only refreshed on request.
-pub(crate) async fn refresh_all(raw: &Table, mode: RollupRefresh, expired: &[LiveEntry]) -> Result<Refreshed> {
+/// The start of the first bucket that `rollup` can still take rows of `files`, a part of the files of `raw`, for. `None`
+/// if it has all of them, or has them left out for good, since `raw` has dropped other rows of their buckets.
+fn lacks_from(raw: &Table, rollup: &Table, width: i64, files: &[LiveEntry]) -> Option<i64> {
+    // After a rollback, it is computed again from all there is.
+    let after = in_history(raw, rollup).then(|| Reflects::of(rollup).and_then(Reflects::sequence)).flatten();
+    let taken_from = after.and(raw.contract().dropped_before).map_or(i64::MIN, |t| ceil(t, width));
+    let new: Vec<_> = files.iter().filter(|f| after.is_none_or(|s| f.sequence_number > s)).cloned().collect();
+    if new.is_empty() {
+        return None;
+    }
+    let Some(times) = partitions(raw, &new) else { return Some(i64::MIN) };
+    times.into_iter().find(|t| t.end > taken_from).map(|t| floor(t.start, width).max(taken_from))
+}
+
+/// A rollup that lacks rows of its raw table.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Lacking {
+    /// The raw table has to keep its rows from this time on, for the rollup to be computed from them.
+    pub from: i64,
+    /// The rollup.
+    pub rollup: TableName,
+}
+
+/// The rollup that needs the oldest rows of `expired`, files of `raw` past its retention, of those that maintenance
+/// refreshes in `mode`. `None` if they have all they can still take.
+pub(crate) async fn lacking(raw: &Table, mode: RollupRefresh, expired: &[LiveEntry]) -> Option<Lacking> {
+    if mode == RollupRefresh::Never {
+        return None;
+    }
+    let lacking = names(raw).map(|rollup| async move {
+        let from = match listed(raw, raw.lake().table(&rollup).await) {
+            Ok(Some((t, _))) if mode == RollupRefresh::Due && t.contract().rollup_refresh_interval.is_none() => None,
+            Ok(Some((t, def))) => lacks_from(raw, &t, def.width, expired),
+            Ok(None) => None,
+            Err(_) => Some(i64::MIN),
+        };
+        Some(Lacking { from: from?, rollup })
+    });
+    futures::future::join_all(lacking).await.into_iter().flatten().min()
+}
+
+/// Refreshes the rollups of `raw` (`mode` picks which), all that can be. A listed name that is no rollup of `raw` any
+/// more is skipped. With [`RollupRefresh::Due`], a rollup that lacks rows of `expired`, the files that retention is
+/// about to drop, is due as well, unless it is only refreshed on request.
+pub(crate) async fn refresh_all(raw: &Table, mode: RollupRefresh, expired: &[LiveEntry]) -> Refreshed {
     let mut done = Refreshed::default();
     if mode == RollupRefresh::Never {
-        return Ok(done);
+        return done;
     }
     // Narrowest buckets first: a wider rollup is then computed from an up-to-date narrower one.
-    let names = raw.contract().rollups.iter().filter_map(|n| n.parse::<TableName>().ok());
-    let widths = names.map(|name| async move {
-        let Ok(t) = raw.lake().table(&name).await else { return (i64::MAX, name, false) };
-        let width = Definition::of(&t).map_or(i64::MAX, |d| d.width);
-        let lacks = rows_after(expired, Reflects::of(&t).and_then(Reflects::sequence)) > 0;
-        (width, name, lacks && t.contract().rollup_refresh_interval.is_some())
+    let widths = names(raw).map(|name| async move {
+        Some(match listed(raw, raw.lake().table(&name).await) {
+            Ok(rollup) => {
+                let (t, def) = rollup?;
+                let last_chance =
+                    t.contract().rollup_refresh_interval.is_some() && lacks_from(raw, &t, def.width, expired).is_some();
+                (def.width, name, last_chance)
+            }
+            // The refresh finds out what is wrong with it.
+            Err(_) => (i64::MAX, name, !expired.is_empty()),
+        })
     });
-    let mut rollups = futures::future::join_all(widths).await;
+    let mut rollups: Vec<_> = futures::future::join_all(widths).await.into_iter().flatten().collect();
     rollups.sort();
     for (_, name, last_chance) in rollups {
         let mode = if last_chance { RollupRefresh::Always } else { mode };
@@ -323,11 +390,12 @@ pub(crate) async fn refresh_all(raw: &Table, mode: RollupRefresh, expired: &[Liv
                 done.rows += rows;
                 done.skipped += skipped;
             }
-            Err(Error::NotFound(_)) => {}
-            Err(e) => return Err(e),
+            // Dropped meanwhile.
+            Err(Error::NotFound(_)) if matches!(listed(raw, raw.lake().load(&name).await), Ok(None)) => {}
+            Err(e) => done.failed.push((name, e)),
         }
     }
-    Ok(done)
+    done
 }
 
 /// Whether a rollup may need a refresh, judged from the version this process last saw (no
@@ -591,8 +659,8 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::testing::{Cut, FaultyStore, answer, batch, faulty_lake, no_maintenance, opts, reopen, schema};
-    use crate::{MaintainOptions, Session, TableOptions};
+    use crate::testing::{Cut, FaultyStore, Op, answer, batch, faulty_lake, no_maintenance, opts, reopen, schema};
+    use crate::{MaintainOptions, MaintainReport, Session, TableOptions};
 
     #[test]
     fn ranges_merge_and_split_into_windows() {
@@ -608,32 +676,75 @@ mod tests {
         assert_eq!(floor(-1, 60), -60);
     }
 
-    /// Table `iot.r` with rollups by the hour and the day, which lack rows that its retention is about to drop.
-    async fn before_retention() -> Arc<FaultyStore> {
-        let day = MIN_WINDOW_MICROS;
-        let today = floor(chrono::Utc::now().timestamp_micros(), day);
-        let rows = |ages: &[i64], minute: i64| {
-            let at = |age: &i64| today - age * day + minute * 60_000_000;
-            batch(&ages.iter().flat_map(|age| [(at(age), 1, 1.0), (at(age), 2, 2.0)]).collect::<Vec<_>>())
-        };
+    const DAY: i64 = MIN_WINDOW_MICROS;
+
+    /// The start of the day `age` days ago.
+    fn days_ago(age: i64) -> i64 {
+        floor(chrono::Utc::now().timestamp_micros(), DAY) - age * DAY
+    }
+
+    /// A row of each of `devices` for each of the days `ages`, at a `minute`.
+    fn days(ages: &[i64], minute: i64, devices: &[i32]) -> RecordBatch {
+        let row = |(age, device): (&i64, &i32)| (days_ago(*age) + minute * 60_000_000, *device, f64::from(*device));
+        let rows: Vec<_> =
+            ages.iter().flat_map(|age| devices.iter().map(move |device| (age, device))).map(row).collect();
+        batch(&rows)
+    }
+
+    const WIDTHS: [(&str, &str); 3] = [("r_hour", "1 hour"), ("r_day", "1 day"), ("r_week", "7 days")];
+
+    /// Table `iot.r` with a `retention`, and `rollups`, which have the rows of the days `reflected` and lack those of the
+    /// days `lacking`.
+    async fn before_retention(
+        rollups: &[(&str, &str)],
+        retention: &str,
+        reflected: &[i64],
+        lacking: &[i64],
+    ) -> Arc<FaultyStore> {
         let (lake, store) = faulty_lake();
         let o = TableOptions { chunk: Some("1d".parse().unwrap()), ..opts() };
         let t = lake.create_table("iot.r", &schema(), o).await.unwrap();
         let s = Session::new(lake);
-        for (name, width) in [("r_hour", "1 hour"), ("r_day", "1 day")] {
-            let sql = format!(
-                "CREATE MATERIALIZED ROLLUP iot.{name} AS SELECT time_bucket(INTERVAL '{width}', time) AS bucket, device,
-                 sum(value) AS total, count(*) AS n FROM iot.r GROUP BY 1, device"
-            );
-            answer(&s, &sql).await.unwrap();
+        for (name, width) in rollups {
+            answer(&s, &create_rollup(name, width)).await.unwrap();
         }
-        let t = t.append(&[rows(&[6, 5, 0], 0)], no_maintenance()).await.unwrap().0;
+        let t = t.append(&[days(reflected, 0, &[1, 2])], no_maintenance()).await.unwrap().0;
         t.maintain(MaintainOptions::default()).await.unwrap();
-        // The rollups don't have these: a row for a bucket they have, and for one they don't.
-        let t = t.refresh().await.unwrap().append(&[rows(&[6, 4, 0], 1)], no_maintenance()).await.unwrap().0;
-        t.set_properties(&[("retention", Some("3d"))]).await.unwrap();
+        let t = t.refresh().await.unwrap().append(&[days(lacking, 1, &[1, 2])], no_maintenance()).await.unwrap().0;
+        t.set_properties(&[("retention", Some(retention))]).await.unwrap();
         crate::flush().await;
         store
+    }
+
+    fn create_rollup(name: &str, width: &str) -> String {
+        format!(
+            "CREATE MATERIALIZED ROLLUP iot.{name} AS SELECT time_bucket(INTERVAL '{width}', time) AS bucket, device,
+             sum(value) AS total, count(*) AS n FROM iot.r GROUP BY 1, device"
+        )
+    }
+
+    /// Maintenance of `iot.r` by another process.
+    async fn maintain(store: &Arc<FaultyStore>) -> Result<MaintainReport> {
+        let t = reopen(store).table("iot.r").await?;
+        let done = t.maintain(MaintainOptions::default()).await;
+        crate::flush().await;
+        done.map(|(_, report)| report)
+    }
+
+    /// The rows of rollup `iot.<name>`.
+    async fn stored(store: &Arc<FaultyStore>, name: &str) -> String {
+        let sql = format!("SELECT bucket, device, total, n FROM iot.{name} ORDER BY 1, 2");
+        answer(&Session::new(reopen(store)), &sql).await.unwrap()
+    }
+
+    /// What rollup `iot.<name>` gets once all its rows are there: `iot.r` without a retention, refreshed.
+    async fn complete(store: &Arc<FaultyStore>, name: &str) -> String {
+        let store = store.fork();
+        let lake = reopen(&store);
+        lake.table("iot.r").await.unwrap().set_properties(&[("retention", None)]).await.unwrap();
+        answer(&Session::new(lake), &format!("REFRESH MATERIALIZED ROLLUP iot.{name}")).await.unwrap();
+        crate::flush().await;
+        stored(&store, name).await
     }
 
     /// Queries on `iot.r` give what its rows give.
@@ -647,42 +758,149 @@ mod tests {
             );
             assert_eq!(answer(&routed, &sql).await.unwrap(), answer(&unrouted, &sql).await.unwrap(), "{width}, {case}");
         }
+        // The last-value index has the newest row of each device, no more and no less.
+        let latest = "SELECT device, last_value(time ORDER BY time) AS t FROM iot.r GROUP BY device ORDER BY device";
+        let scanned = "SELECT device, max(time + INTERVAL '0 seconds') AS t FROM iot.r GROUP BY device ORDER BY device";
+        assert_eq!(answer(&routed, latest).await.unwrap(), answer(&unrouted, scanned).await.unwrap(), "latest, {case}");
     }
 
-    /// Maintenance that stops at any of its requests, whether that one takes effect or not, costs a rollup no row that
-    /// retention drops: the next run completes it. Queries on the raw table give what its rows give at all times.
+    /// Maintenance in which any of the requests fails, whether that one takes effect or not, and whether the run stops
+    /// there or goes on, costs a rollup no row that retention drops: the next run completes it. Queries on the raw table
+    /// give what its rows give at all times.
     #[tokio::test]
-    async fn a_run_that_stops_on_the_way_costs_rollups_no_rows() {
-        let healthy = before_retention().await;
-        let stored = async |store: &Arc<FaultyStore>, name: &str| {
-            let sql = format!("SELECT bucket, device, total, n FROM iot.{name} ORDER BY 1, 2");
-            answer(&Session::new(reopen(store)), &sql).await.unwrap()
-        };
-        let maintain = async |store: &Arc<FaultyStore>| {
-            let t = reopen(store).table("iot.r").await?;
-            let done = t.maintain(MaintainOptions::default()).await;
-            crate::flush().await;
-            done.map(|(_, report)| report)
-        };
-
+    async fn a_run_that_fails_on_the_way_costs_rollups_no_rows() {
+        let healthy = before_retention(&WIDTHS, "8d", &[12, 11, 0], &[12, 10, 0]).await;
+        let names = WIDTHS.map(|(name, _)| name);
+        let mut want = vec![];
+        for name in names {
+            want.push(complete(&healthy, name).await);
+        }
         let whole = healthy.fork();
         whole.cut(None);
         let report = maintain(&whole).await.unwrap();
-        assert_eq!((report.partitions_dropped, report.rollups_refreshed, report.rollup_rows_skipped), (3, 2, 0));
+        assert_eq!((report.partitions_dropped, report.rollups_refreshed, report.rollup_rows_skipped), (3, 3, 0));
         let requests = whole.requests();
-        let want = [stored(&whole, "r_hour").await, stored(&whole, "r_day").await];
-        assert_eq!(want.each_ref().map(|t| t.lines().count() - 4), [8, 8], "{want:?}");
-        for (request, takes_effect) in (1..=requests).flat_map(|n| [(n, false), (n, true)]) {
-            let case = format!("request {request} of {requests}, which takes effect: {takes_effect}");
+        let cuts =
+            (1..=requests).flat_map(|n| [(n, false, true), (n, true, true), (n, false, false), (n, true, false)]);
+        for (request, takes_effect, stays_down) in cuts {
+            let case =
+                format!("request {request} of {requests}, takes effect: {takes_effect}, stays down: {stays_down}");
             let store = healthy.fork();
-            store.cut(Some(Cut { request, takes_effect, stays_down: true }));
+            store.cut(Some(Cut { request, takes_effect, stays_down }));
             let _ = maintain(&store).await;
             store.cut(None);
-            check_answers(&store, &format!("stopped at {case}")).await;
+            check_answers(&store, &format!("failed at {case}")).await;
             maintain(&store).await.unwrap();
-            check_answers(&store, &format!("completed after a stop at {case}")).await;
-            assert_eq!([stored(&store, "r_hour").await, stored(&store, "r_day").await], want, "{case}");
+            check_answers(&store, &format!("completed after {case}")).await;
+            for (name, want) in names.iter().zip(&want) {
+                assert_eq!(stored(&store, name).await, *want, "{name}, {case}");
+            }
         }
+    }
+
+    /// The report and the message of maintenance that couldn't refresh a rollup.
+    fn not_refreshed(result: Result<MaintainReport>) -> (MaintainReport, String) {
+        match result {
+            Err(Error::RollupNotRefreshed { report, message, .. }) => (*report, message),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A rollup that can't be refreshed keeps the partitions past the retention from the first bucket on that it lacks
+    /// rows of, and no others. The other rollups are refreshed, and once it can be, it has everything.
+    #[tokio::test]
+    async fn a_rollup_that_fails_keeps_what_it_lacks() {
+        for (name, _) in WIDTHS {
+            let store = before_retention(&WIDTHS, "8d", &[12, 11, 0], &[10, 0]).await;
+            let want = complete(&store, name).await;
+            let broken = format!("iot/{name}/metadata/v");
+            store.fail(Op::Put, &broken);
+            let first = if name == "r_week" { floor(days_ago(10), 7 * DAY) } else { days_ago(10) };
+            let dropped = [12, 11].iter().filter(|age| days_ago(**age) + DAY <= first).count();
+            for (run, dropped) in [(1, dropped), (2, 0)] {
+                let (report, message) = not_refreshed(maintain(&store).await);
+                assert_eq!(report.partitions_dropped, dropped, "{name}, run {run}");
+                assert_eq!(report.rollups_refreshed, if run == 1 { 2 } else { 0 }, "{name}, run {run}");
+                assert!(message.starts_with(&format!("rollup iot.{name} was not refreshed: ")), "{message}");
+                assert!(message.contains("past its retention") && message.contains("--no-rollups"), "{message}");
+                check_answers(&store, &format!("{name} fails, run {run}")).await;
+            }
+            store.heal();
+            let report = maintain(&store).await.unwrap();
+            assert_eq!((report.partitions_dropped, report.rollup_rows_skipped), (3 - dropped, 0), "{name}");
+            assert_eq!(stored(&store, name).await, want, "{name}");
+            check_answers(&store, &format!("{name} works again")).await;
+        }
+    }
+
+    /// A rollup that can't be refreshed doesn't keep partitions whose rows it has, nor ones whose rows it can't take any
+    /// more. The error doesn't say so then.
+    #[tokio::test]
+    async fn a_rollup_that_fails_does_not_keep_what_it_has() {
+        let store = before_retention(&WIDTHS, "8d", &[12, 11, 10, 0], &[0]).await;
+        store.fail(Op::Put, "iot/r_day/metadata/v");
+        let (report, message) = not_refreshed(maintain(&store).await);
+        assert_eq!((report.partitions_dropped, report.rollup_rows_skipped), (3, 0));
+        assert!(!message.contains("past its retention"), "{message}");
+        // Late readings for a time that has been dropped.
+        let t = reopen(&store).table("iot.r").await.unwrap();
+        t.append(&[days(&[12, 11], 5, &[1])], no_maintenance()).await.unwrap();
+        let (report, message) = not_refreshed(maintain(&store).await);
+        assert_eq!((report.partitions_dropped, report.rollup_rows_skipped), (2, 2 * 3), "{message}");
+        check_answers(&store, "late readings").await;
+    }
+
+    /// Rows that arrive while the rollups are refreshed stay, with those after them, until the next run has given them to
+    /// the rollups. The last-value index has them too.
+    #[tokio::test]
+    async fn rows_that_arrive_during_a_refresh_are_not_lost() {
+        let store = before_retention(&WIDTHS[..2], "8d", &[12, 11, 0], &[12, 10, 0]).await;
+        let mut refresh = store.hold(Op::Put, "iot/r_day/metadata/v");
+        let run = tokio::spawn({
+            let store = Arc::clone(&store);
+            async move { maintain(&store).await }
+        });
+        refresh.arrived().await;
+        // The only row of device 3.
+        let t = reopen(&store).table("iot.r").await.unwrap();
+        t.append(&[days(&[11], 7, &[3])], no_maintenance()).await.unwrap();
+        crate::flush().await;
+        let mut want = vec![];
+        for name in ["r_hour", "r_day"] {
+            want.push(complete(&store, name).await);
+        }
+        refresh.release();
+        let report = run.await.unwrap().unwrap();
+        assert_eq!((report.partitions_dropped, report.rollup_rows_skipped), (1, 0));
+        assert_eq!(reopen(&store).table("iot.r").await.unwrap().contract().dropped_before, Some(days_ago(11)));
+        check_answers(&store, "after the first run").await;
+        let report = maintain(&store).await.unwrap();
+        assert_eq!(report.partitions_dropped, 2);
+        for (name, want) in ["r_hour", "r_day"].iter().zip(want) {
+            assert_eq!(stored(&store, name).await, want, "{name}");
+        }
+        check_answers(&store, "after the second run").await;
+    }
+
+    /// A retention that another process shortens while a rollup is created, which it can't know of, is checked before the
+    /// rollup is added to the table.
+    #[tokio::test]
+    async fn a_retention_shortened_during_the_creation_of_a_rollup_is_noticed() {
+        let store = before_retention(&WIDTHS, "30d", &[12, 0], &[0]).await;
+        let mut computed = store.hold(Op::Put, "iot/r_month/data/");
+        let created = tokio::spawn({
+            let s = Session::new(reopen(&store));
+            async move { answer(&s, &create_rollup("r_month", "30 days")).await }
+        });
+        computed.arrived().await;
+        let t = reopen(&store).table("iot.r").await.unwrap();
+        t.set_properties(&[("retention", Some("8d"))]).await.unwrap();
+        computed.release();
+        let refused = created.await.unwrap().unwrap_err().to_string();
+        assert!(refused.contains("a retention of 8d is too short for buckets of 30d"), "{refused}");
+        let lake = reopen(&store);
+        assert!(matches!(lake.table("iot.r_month").await, Err(Error::NotFound(_))));
+        assert_eq!(lake.table("iot.r").await.unwrap().contract().rollups.len(), 3);
     }
 
     #[test]

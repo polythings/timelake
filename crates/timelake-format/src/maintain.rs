@@ -33,8 +33,8 @@ use crate::metadata::{SnapshotRef, TimelakeMetadata};
 use crate::name::TableName;
 use crate::rows::{align_batch, stable_sort};
 use crate::store::{Host, uuid_v4};
-use crate::summary;
 use crate::table::TableState;
+use crate::{property, summary};
 
 mod expired;
 mod plan;
@@ -82,16 +82,17 @@ async fn retention<H: Host>(host: &H, mut table: TableState, report: &mut Mainta
         return Ok(table);
     }
     // By the newest version's retention: `table` may be from before a longer one was set.
-    table = TableState::load(host, &table.location).await?;
-    let (plan, removed) = past_retention(host, &mut table).await?;
+    let mut newest = TableState::load(host, &table.location).await?;
+    let (plan, removed) = past_retention(host, &mut newest).await?;
     if removed.is_empty() {
+        // Not the newest version: this run committed nothing on it.
         return Ok(table);
     }
     report.partitions_dropped += plan.partitions;
     report.files_dropped += removed.len();
     let RetentionPlan { kept_from, dropped_before, .. } = plan;
     let change = Change::Delete { removed, lvi_cutoff: Some(kept_from), dropped_before };
-    table = commit(host, table, &change, &HashMap::<String, String>::new()).await?.0;
+    table = commit(host, newest, &change, &HashMap::<String, String>::new()).await?.0;
     report.rollup_rows_skipped += rows_rollups_lack(host, &table, change.removed()).await;
     Ok(table)
 }
@@ -100,19 +101,25 @@ async fn retention<H: Host>(host: &H, mut table: TableState, report: &mut Mainta
 async fn past_retention<H: Host>(host: &H, table: &mut TableState) -> WriteResult<(RetentionPlan, Vec<Entry>)> {
     let now_micros = host.now_ms().saturating_mul(1000);
     let files = table.live_files(host).await?.to_vec();
-    let plan = retention_plan(&table.contract, now_micros, files.iter().map(|e| time_partition(&e.file)));
+    let plan = retention_plan(&table.contract, now_micros, None, files.iter().map(|e| time_partition(&e.file)));
     let plan = plan.unwrap_or_default();
     let removed = plan.files.iter().map(|&i| files[i].clone()).collect();
     Ok((plan, removed))
 }
 
 /// The rows of `dropped` that the rollups of `table` don't have, counted for each: this writer doesn't refresh them,
-/// and the engine finds the rows gone. A rollup that can't be read isn't counted.
+/// and the engine finds the rows gone. A rollup that can't be read isn't counted, and neither is a table that isn't one
+/// of this table's rollups any more.
 async fn rows_rollups_lack<H: Host>(host: &H, table: &TableState, dropped: &[Entry]) -> u64 {
     let warehouse = table.location.rsplitn(3, '/').nth(2).unwrap_or_default();
     let mut rows = 0u64;
     for name in table.contract.rollups.iter().filter_map(|n| n.parse::<TableName>().ok()) {
         let Ok(rollup) = TableState::load(host, &table_location(warehouse, &name)).await else { continue };
+        let source =
+            rollup.metadata.properties().get(property::ROLLUP_SOURCE).and_then(|s| s.parse::<TableName>().ok());
+        if source.is_none_or(|source| table_location(warehouse, &source) != table.location) {
+            continue;
+        }
         let summary = rollup.metadata.summary();
         let reflected = summary.get(summary::ROLLUP_SOURCE_SEQUENCE).and_then(|s| s.parse::<i64>().ok()).unwrap_or(-1);
         let lacking = dropped.iter().filter(|e| e.sequence_number > reflected);

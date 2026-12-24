@@ -108,16 +108,20 @@ async fn check_answers(dir: &Path, case: &str) {
     }
 }
 
+/// The newest metadata file of the table in `folder`.
+fn newest_metadata(folder: &Path) -> std::path::PathBuf {
+    let version = |p: &Path| p.file_name()?.to_str()?.strip_prefix('v')?.strip_suffix(".metadata.json")?.parse().ok();
+    files_under(&folder.join("metadata")).into_iter().max_by_key(|p| version(p).unwrap_or(0u64)).unwrap()
+}
+
 /// Takes what 0.7.0 and older don't write out of the newest metadata: up to where retention dropped.
 fn without_record(dir: &Path) {
-    let version = |p: &Path| p.file_name()?.to_str()?.strip_prefix('v')?.strip_suffix(".metadata.json")?.parse().ok();
-    let folder = dir.join("iot/r/metadata");
-    let newest = files_under(&folder).into_iter().max_by_key(|p| version(p).unwrap_or(0u64)).unwrap();
+    let newest = newest_metadata(&dir.join("iot/r"));
     let mut metadata: serde_json::Value = serde_json::from_slice(&std::fs::read(&newest).unwrap()).unwrap();
     let removed = metadata["properties"].as_object_mut().unwrap().remove(property::DROPPED_BEFORE);
     assert!(removed.is_some(), "retention dropped something");
     std::fs::write(&newest, serde_json::to_vec(&metadata).unwrap()).unwrap();
-    let _ = std::fs::remove_file(folder.join("timelake-head"));
+    let _ = std::fs::remove_file(dir.join("iot/r/metadata/timelake-head"));
 }
 
 /// Appends `n` readings a minute apart from `start`, of two devices.
@@ -184,8 +188,10 @@ async fn maintenance_from_an_outdated_version_drops_by_the_newest_retention() {
     let t = append(dir.path(), today() - 60 * DAY, 24 * 60, 1.0).await;
     let short = set_retention(&t, Some("30d")).await;
     set_retention(&short, Some("90d")).await;
-    let (_, report) = short.maintain(MaintainOptions::default()).await.unwrap();
+    let only = MaintainOptions { compact: false, expire: false, ..MaintainOptions::default() };
+    let (t, report) = short.maintain(only).await.unwrap();
     assert_eq!(report.partitions_dropped, 0, "{report:?}");
+    assert_eq!(t.version(), short.version(), "a run that commits nothing doesn't return what others committed");
     assert_eq!(scalar_i64(&unrouted(dir.path()).await, "SELECT count(*) FROM iot.r").await, 2 * 24 * 60);
 }
 
@@ -218,6 +224,93 @@ async fn what_retention_has_not_dropped_is_computed() {
     assert_eq!((report.partitions_dropped, report.rollup_rows_skipped), (3, 0), "{report:?}");
     assert_eq!(stored(dir, "1h").await, want);
     check_answers(dir, "all dropped").await;
+}
+
+/// Inline maintenance refreshes a rollup before its interval has passed if retention is about to drop rows it lacks. One
+/// that is only refreshed on request doesn't get them: they are counted.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_append_gives_rollups_the_rows_that_its_retention_drops() {
+    for on_request in [false, true] {
+        let dir = lake_with_rollups("day", &["1h"]).await;
+        let dir = dir.path();
+        append(dir, today() - 2 * DAY, 60, 1.0).await;
+        if on_request {
+            let rollup = open(dir).table("iot.r_1h").await.unwrap();
+            rollup.set_properties(&[("rollup-refresh-interval", Some("off"))]).await.unwrap();
+        }
+        refresh(dir, "1h").await;
+        let t = append(dir, today() - 60 * DAY, 60, 2.0).await;
+        let t = set_retention(&t, Some("30d")).await;
+        let (_, done) =
+            t.append(&[batch(today(), 60, MINUTE, 2, |_, _| 3.0)], timelake::AppendOptions::default()).await.unwrap();
+        timelake::flush().await;
+        let report = done.maintenance.unwrap().unwrap();
+        let skipped = if on_request { 120 } else { 0 };
+        assert_eq!((report.partitions_dropped, report.rollup_rows_skipped), (1, skipped), "{report:?}");
+        let has = stored(dir, "1h").await.contains_key(&(today() - 60 * DAY, 0));
+        assert_eq!(has, !on_request);
+        // Nothing is past the retention any more, so the next append leaves the rollup alone.
+        let t = raw(dir).await;
+        let next = batch(today() + HOUR, 60, MINUTE, 2, |_, _| 3.0);
+        let (_, done) = t.append(&[next], timelake::AppendOptions::default()).await.unwrap();
+        assert_eq!(done.maintenance.map_or(0, |report| report.unwrap().rollups_refreshed), 0);
+        check_answers(dir, &format!("only on request: {on_request}")).await;
+    }
+}
+
+/// The rows left out of a rollup are counted by their time where a file has some of buckets that lost rows, and some of
+/// later ones: buckets needn't start with a time partition.
+#[tokio::test(flavor = "multi_thread")]
+async fn rows_left_out_are_counted_by_their_time() {
+    for days in [5, 7] {
+        let width = format!("{days}d");
+        let dir = lake_with_rollups("month", &[&width]).await;
+        let dir = dir.path();
+        append(dir, today() - 100 * DAY, 60 * 24 * 60, 1.0).await;
+        let t = append(dir, today() - 2 * DAY, 60, 2.0).await;
+        set_retention(&t, Some("50d")).await;
+        maintain(dir).await;
+        let dropped = raw(dir).await.contract().dropped_before.unwrap();
+        // The first bucket that has all its rows: a file of late readings from two hours before to an hour after.
+        let first = -(-dropped).div_euclid(days * DAY) * days * DAY;
+        append(dir, first - 2 * HOUR, 3 * 60, 9.0).await;
+        let report = maintain(dir).await;
+        assert_eq!(report.rollup_rows_skipped, 2 * 2 * 60, "buckets of {width}: {report:?}");
+        let whole = |rows: Buckets| rows.into_iter().filter(|((at, _), _)| *at >= first).collect::<Buckets>();
+        assert_eq!(whole(stored(dir, &width).await), whole(of_raw(&unrouted(dir).await, &width).await));
+        check_answers(dir, &format!("buckets of {width}")).await;
+    }
+}
+
+/// A listed name that is another table by now is no rollup: maintenance leaves the table alone, and retention goes on. A
+/// rollup whose definition can't be read is an error, and keeps the rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn maintenance_goes_on_without_what_is_no_rollup_any_more() {
+    let dir = lake_with_rollups("day", &["1h", "1d"]).await;
+    let dir = dir.path();
+    let t = append(dir, today() - 60 * DAY, 60, 1.0).await;
+    set_retention(&t, Some("30d")).await;
+    let lake = open(dir);
+    lake.drop_table("iot.r_1h").await.unwrap();
+    let plain = lake.create_table("iot.r_1h", &common::schema(), opts()).await.unwrap();
+    plain.append(&[batch(today(), 5, MINUTE, 1, |_, _| 1.0)], no_maintenance()).await.unwrap();
+    timelake::flush().await;
+
+    let metadata = newest_metadata(&dir.join("iot/r_1d"));
+    let whole = std::fs::read_to_string(&metadata).unwrap();
+    std::fs::write(&metadata, whole.replace(r#"\"function\":\"sum\""#, r#"\"function\":\"later\""#)).unwrap();
+    std::fs::remove_file(dir.join("iot/r_1d/metadata/timelake-head")).unwrap();
+    let error = raw(dir).await.maintain(MaintainOptions::default()).await.map(|(_, report)| report).unwrap_err();
+    timelake::flush().await;
+    let timelake::Error::RollupNotRefreshed { report, message, .. } = error else { panic!("{error}") };
+    assert_eq!((report.partitions_dropped, report.rollups_refreshed), (0, 0), "{report:?}");
+    assert!(message.contains("rollup iot.r_1d was not refreshed") && !message.contains("iot.r_1h"), "{message}");
+
+    std::fs::write(&metadata, whole).unwrap();
+    let report = maintain(dir).await;
+    let counts = (report.partitions_dropped, report.rollups_refreshed, report.rollup_rows_skipped);
+    assert_eq!(counts, (1, 1, 0), "{report:?}");
+    assert_eq!(scalar_i64(&unrouted(dir).await, "SELECT count(*) FROM iot.r_1h").await, 5);
 }
 
 /// Rows that come back for time that retention dropped answer queries on the raw table. The rollup keeps the buckets it

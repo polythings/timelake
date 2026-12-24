@@ -110,10 +110,21 @@ The setting `rollup-routing` turns this off for one raw table, and `SET timelake
 A refresh recomputes the buckets that the raw table's new data files cover since the last refresh, and appends them to the rollup. The rollup reads with dedup on and keeps the newest copy of each bucket; its own compaction removes the older ones.
 
 - **Inline.** After an append to the raw table, maintenance refreshes each rollup whose last refresh is older than its `refresh_interval` (setting `rollup-refresh-interval`, default 1 minute), so a busy table doesn't commit to its rollups on every append.
-- **Maintain.** `timelake maintain` and `Table.maintain()` refresh every rollup of the table, before retention drops partitions (`--no-rollups`, `rollups=False` to skip). If a refresh fails, the partitions stay for the next run.
+- **Maintain.** `timelake maintain` and `Table.maintain()` refresh every rollup of the table, before retention drops partitions (`--no-rollups`, `rollups=False` to skip).
 - **Now.** `REFRESH MATERIALIZED ROLLUP iot.readings_1h` brings one rollup up to date and returns the rows it took.
 
 Late data is handled the same way: a reading for last week makes its bucket count as changed until the next refresh recomputes it. A bucket that the raw table has dropped rows of is not recomputed: it stays as it was computed from all of them. The reading is not added to it either, because nothing tells whether the bucket has it already. The same goes for rows you write again for that time, such as a backfill after the retention was removed: queries on the raw table see them, and a rollup only has them if you create it again. `REFRESH` returns the number of such rows as `rows_skipped`, and the maintenance report as `rollup_rows_skipped`, which also counts rows that retention dropped before any refresh saw them. A refresh that stops halfway leaves the rollup's record of what it reflects where it was, so the next one recomputes the same buckets. If the raw table is rolled back to an earlier snapshot, its rollups aren't used until the next refresh, which rebuilds them.
+
+### A rollup that can't be refreshed
+
+Maintenance goes on without it: it refreshes the other rollups, compacts, expires snapshots, and then reports the error. Retention keeps the partitions whose rows the rollup lacks, and the later ones past the retention, so that a refresh that works again finds them. **The raw table grows until then.** The error names the partitions and the rollup.
+
+If no refresh will work, as for a rollup with `time_weighted_mean` from 0.7.0, there are two ways out:
+
+- **Drop the rollup and create it again.** It is computed from the rows that the raw table still has, those partitions included. Buckets from before are gone, so copy the old rollup's rows to another table first if you need them.
+- **Run `timelake maintain --no-rollups`** (`rollups=False` in Python). It drops the partitions. The rollup keeps the buckets it has, and never gets the rows it lacks; the report counts them as `rollup_rows_skipped`.
+
+A rollup that has all rows of a partition doesn't keep it, and neither does one that is only refreshed on request (`refresh_interval = 'off'`) in the maintenance after an append. If a listed name is another table by now, not a rollup of this one, maintenance leaves it alone.
 
 ## First, smallest, largest and last: `m4`
 

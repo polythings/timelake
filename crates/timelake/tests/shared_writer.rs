@@ -2071,6 +2071,9 @@ async fn the_shared_retention_counts_what_rollups_lack() {
         let state = TableState::load(&&host, t.location()).await.unwrap();
         let (_, report) = maintain(&&host, state, &MaintainOptions::default()).await.unwrap();
         assert_eq!(report.rollup_rows_skipped, lacking, "{report:?}");
+        // The engine finds up to where rows are gone, and has rollups keep their buckets from before.
+        let dropped = lake.table("iot.r").await.unwrap().refresh().await.unwrap().contract().dropped_before;
+        assert_eq!(dropped, Some(T0.div_euclid(DAY) * DAY + DAY));
     }
     assert_eq!(scalar_i64(&Session::new(reopen(&dir)), "SELECT count(*) FROM iot.r").await, 0);
 }

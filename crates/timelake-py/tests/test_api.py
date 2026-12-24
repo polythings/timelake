@@ -382,6 +382,37 @@ def test_rollups_from_sql(lake: timelake.Lake, table: timelake.Table) -> None:
     assert lake.tables() == ["iot.readings"]
 
 
+def test_a_rollup_that_cannot_be_refreshed(lake: timelake.Lake, table: timelake.Table) -> None:
+    table.append(readings())
+    lake.sql(
+        "CREATE MATERIALIZED ROLLUP iot.hourly AS SELECT time_bucket(INTERVAL '1 hour', time) AS hour, count(*) AS n "
+        "FROM iot.readings GROUP BY hour"
+    )
+    table.append(readings(minutes=1, value=100.0), maintain=False)
+    table.set_properties({"retention": "30d"})
+    warehouse = Path(urlparse(lake.location).path)
+    metadata = warehouse / "iot/hourly/metadata"
+    current = metadata / f"v{lake.table('iot.hourly').version}.metadata.json"
+    text = current.read_text()
+    changed = text.replace(r"\"function\":\"count", r"\"function\":\"later")
+    assert changed != text
+    current.write_text(changed)
+    (metadata / "timelake-head").unlink()
+
+    table = timelake.Lake(str(warehouse)).table("iot.readings")
+    with pytest.raises(
+        timelake.RollupError, match=r"iot\.hourly was not refreshed.*partition 2026-01-01 past its"
+    ) as raised:
+        table.maintain()
+    report = raised.value.report
+    assert (report["partitions_dropped"], report["partitions_compacted"], report["rollups_refreshed"]) == (0, 1, 0)
+
+    done = table.append(readings(minutes=1, value=200.0))
+    assert done["rows"] == 5
+    assert "iot.hourly was not refreshed" in done["maintenance_error"]
+    assert done["maintenance"]["partitions_dropped"] == 0
+
+
 def test_sql_with_stats(table: timelake.Table) -> None:
     table.append(readings())
     lake = timelake.Lake(table.location.rsplit("/iot/", 1)[0])

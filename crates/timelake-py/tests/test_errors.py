@@ -70,6 +70,7 @@ def test_unknown_setting_raises_value_error(tmp_path: Path) -> None:
 
 def test_conflict_error_is_a_runtime_error() -> None:
     assert issubclass(timelake.ConflictError, RuntimeError)
+    assert issubclass(timelake.RollupError, RuntimeError)
 
 
 def test_conflict_error_is_named_in_the_package() -> None:

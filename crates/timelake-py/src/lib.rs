@@ -24,6 +24,12 @@ create_exception!(
     PyRuntimeError,
     "Another writer committed first and the operation could not be rebased onto its commit."
 );
+create_exception!(
+    timelake,
+    RollupError,
+    PyRuntimeError,
+    "Maintenance could not refresh a rollup, and did the rest: `report` says what."
+);
 
 fn runtime() -> &'static tokio::runtime::Runtime {
     static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
@@ -43,10 +49,22 @@ fn to_py_err(err: Error) -> PyErr {
         Error::NotFound(msg) => PyKeyError::new_err(msg),
         Error::AlreadyExists(msg) => PyFileExistsError::new_err(msg),
         Error::Conflict(msg) => ConflictError::new_err(msg),
+        Error::RollupNotRefreshed { message, .. } => RollupError::new_err(message),
         Error::Invalid(msg) | Error::Config(msg) => PyValueError::new_err(msg),
         Error::Format(err) => PyValueError::new_err(err.to_string()),
         Error::Arrow(err) => arrow_err(err),
         err => PyRuntimeError::new_err(err.to_string()),
+    }
+}
+
+/// The exception for maintenance that failed: with what it did as `report`, if only a rollup wasn't refreshed.
+fn maintain_err(py: Python<'_>, err: Error) -> PyErr {
+    let Error::RollupNotRefreshed { report, .. } = &err else { return to_py_err(err) };
+    let report = report_dict(py, report);
+    let raised = to_py_err(err);
+    match report.and_then(|report| raised.value(py).setattr("report", report)) {
+        Ok(()) => raised,
+        Err(failed) => failed,
     }
 }
 
@@ -346,10 +364,15 @@ impl Table {
         self.set(table);
         let dict = summary.into_pyobject(py)?;
         // `maintenance` is only present when inline maintenance ran. A failed one doesn't undo the committed append:
-        // report it instead of raising.
+        // report it instead of raising, with what it did if only a rollup failed.
         match &result.maintenance {
             Some(Ok(report)) => dict.set_item("maintenance", report_dict(py, report)?)?,
-            Some(Err(err)) => dict.set_item("maintenance_error", err.to_string())?,
+            Some(Err(err)) => {
+                dict.set_item("maintenance_error", err.to_string())?;
+                if let Error::RollupNotRefreshed { report, .. } = err {
+                    dict.set_item("maintenance", report_dict(py, report)?)?;
+                }
+            }
             None => {}
         }
         Ok(dict)
@@ -369,7 +392,8 @@ impl Table {
     ) -> PyResult<Bound<'py, PyAny>> {
         let table = self.get();
         let options = MaintainSteps { compact, retention, rollups, expire }.into();
-        let (table, report) = run(py, async move { table.maintain(options).await })?;
+        let result = py.detach(|| runtime().block_on(table.maintain(options)));
+        let (table, report) = result.map_err(|err| maintain_err(py, err))?;
         self.set(table);
         report_dict(py, &report)
     }
@@ -482,6 +506,7 @@ fn timelake_module(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Lake>()?;
     m.add_class::<Table>()?;
     m.add("ConflictError", m.py().get_type::<ConflictError>())?;
+    m.add("RollupError", m.py().get_type::<RollupError>())?;
     let flush = wrap_pyfunction!(flush_background_writes, m)?;
     m.py().import("atexit")?.call_method1("register", (flush,))?;
     Ok(())

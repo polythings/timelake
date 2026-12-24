@@ -18,6 +18,7 @@ use crate::alter::write_properties;
 use crate::commit::{Change, commit, publish_retrying};
 use crate::error::{Error, Result};
 use crate::maintain::{MaintainOptions, compaction_plan};
+use crate::rollup::RollupRefresh;
 use crate::storage::Uploads;
 use crate::table::Table;
 use crate::{Session, head, property, summary};
@@ -162,7 +163,12 @@ impl Table {
 /// merged in parts).
 async fn compact(mut table: Table) -> Result<Table> {
     loop {
-        let o = MaintainOptions { retention: false, expire: false, ..Default::default() };
+        let o = MaintainOptions {
+            retention: false,
+            rollups: RollupRefresh::Never,
+            expire: false,
+            ..MaintainOptions::default()
+        };
         let (compacted, report) = table.maintain(o).await?;
         table = compacted;
         if !report.more_to_compact || report.files_rewritten == 0 {

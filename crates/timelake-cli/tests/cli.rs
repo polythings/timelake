@@ -118,11 +118,37 @@ fn rollups_from_sql() {
     let (out, _) = timelake(&warehouse, &["sql", "--format", "csv", "SELECT peak FROM iot.daily WHERE device = 1"]);
     assert_eq!(out, "peak\n9.0\n");
 
+    // A rollup that can't be refreshed keeps the rows it lacks. The line of what was done is there, and other tables get
+    // their maintenance.
+    timelake(&warehouse, &["append", "iot.readings", csv_path]);
+    timelake(&warehouse, &["import", "iot.zz", csv_path, "--time-column", "time"]);
+    timelake(&warehouse, &["alter", "iot.readings", "--set", "retention=30d"]);
+    let whole = with_unknown_aggregate(&warehouse.join("iot/daily/metadata"));
+    let (out, err) = failing(&warehouse, &["maintain"]);
+    assert!(out.contains("iot.readings: compacted") && out.contains("dropped 0 partitions"), "{out}");
+    assert!(out.contains("iot.zz: compacted"), "{out}");
+    assert!(err.contains("iot.readings: rollup iot.daily was not refreshed"), "{err}");
+    assert!(err.contains("keeps 2 partitions past its retention (2026-01-01 to 2026-01-02)"), "{err}");
+    std::fs::write(whole.0, whole.1).unwrap();
+
     let (out, _) = timelake(&warehouse, &["settings", "iot.readings"]);
     assert!(out.lines().any(|l| l.starts_with("rollups") && l.contains("iot.daily")), "{out}");
     timelake(&warehouse, &["sql", "DROP MATERIALIZED ROLLUP iot.daily"]);
     let (out, _) = timelake(&warehouse, &["ls"]);
-    assert_eq!(out.trim(), "iot.readings");
+    assert_eq!(out.trim(), "iot.readings\niot.zz");
+}
+
+/// Puts an aggregate this version doesn't know into the rollup's newest metadata, as a later version would. Returns the
+/// file and what it had.
+fn with_unknown_aggregate(metadata: &Path) -> (std::path::PathBuf, String) {
+    let version = std::fs::read_to_string(metadata.join("version-hint.text")).unwrap();
+    let current = metadata.join(format!("v{}.metadata.json", version.trim()));
+    let whole = std::fs::read_to_string(&current).unwrap();
+    let changed = whole.replace(r#"\"function\":\"max\""#, r#"\"function\":\"later\""#);
+    assert_ne!(changed, whole);
+    std::fs::write(&current, changed).unwrap();
+    std::fs::remove_file(metadata.join("timelake-head")).unwrap();
+    (current, whole)
 }
 
 /// Commits the table's metadata again without `timelake.format-version`, as Timelake 0.2 wrote it.
@@ -203,11 +229,16 @@ fn upgrade_and_rollback() {
     assert!(out.contains("is current again"), "{out}");
 }
 
-/// Runs `timelake -w <warehouse> <args…>`, expecting it to fail; returns stderr.
-fn fails(warehouse: &Path, args: &[&str]) -> String {
+/// Runs `timelake -w <warehouse> <args…>`, expecting it to fail; returns stdout and stderr.
+fn failing(warehouse: &Path, args: &[&str]) -> (String, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_timelake")).arg("-w").arg(warehouse).args(args).output().unwrap();
     assert!(!out.status.success(), "{args:?} succeeded");
-    String::from_utf8(out.stderr).unwrap()
+    (String::from_utf8(out.stdout).unwrap(), String::from_utf8(out.stderr).unwrap())
+}
+
+/// Runs `timelake -w <warehouse> <args…>`, expecting it to fail; returns stderr.
+fn fails(warehouse: &Path, args: &[&str]) -> String {
+    failing(warehouse, args).1
 }
 
 #[test]
