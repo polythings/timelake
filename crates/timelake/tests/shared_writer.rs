@@ -1193,8 +1193,8 @@ async fn compaction_leaves_a_file_that_it_cannot_match() {
         table.set_properties(&[("schema.name-mapping.default", Some(mapping.as_str()))]).await.unwrap();
         let (table, report) = compacted(&dir, engine, &MaintainOptions::default()).await;
         assert_eq!((report.files_rewritten, report.files_unmatched.len()), (3, 0), "{engine}");
-        // The odd file wrote the first two minutes again, so its values win over the second commit's.
-        let values = [(0, 1), (1, 1), (2, -1), (3, 1), (4, 1)];
+        // The odd file has the first commit's insertion times, so for minute 1 the second commit's values win.
+        let values = [(0, 1), (1, -1), (2, -1), (3, 1), (4, 1)];
         let expected = values.iter().flat_map(|&(m, sign)| [1, 2].map(|d| (d, sign * (10 * m + d))));
         let mut expected: Vec<_> = expected.map(|(d, a)| [d, a, 10 * a].map(|v| Some(i64::from(v))).to_vec()).collect();
         expected.sort();

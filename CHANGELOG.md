@@ -110,10 +110,12 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   append could take readings of two devices for duplicates and keep one, without an error. This also happened with
   0.7.0 and older. The key columns are now found by their Iceberg field ids, so appends keep every reading, under the
   new names. Reading is not solved yet: on a table whose key columns were renamed, queries that read data files stop
-  with an error ([#291](https://github.com/polythings/timelake/issues/291)). If Timelake can't tell which columns are the key, for
-  example because one was dropped, appends and compaction stop with an error that names the setting and says what to do.
-  `timelake alter` and `Table.set_properties` can now set `series-key`, `time-column`, and `ingest-time-column`, only to
-  the names that the same columns have now, or to settle which columns are meant.
+  with an error ([#291](https://github.com/polythings/timelake/issues/291)). If Timelake can't tell which columns are
+  the key, for example because one was dropped, appends and compaction stop with an error that names the setting and
+  says what to do. `timelake alter` and `Table.set_properties` can now set `series-key`, `time-column`, and `ingest-time-column`, only to
+  the names that the same columns have now, or to settle which columns are meant. **Upgrade every process that writes
+  to a table whose key columns were renamed**: compaction by 0.7.0 or older removes readings that aren't duplicates
+  there, also those that a newer version wrote.
 - **Values in the wrong column after compaction**, if another program had swapped the names of two columns
   ([#291](https://github.com/polythings/timelake/issues/291)). Compaction read files by column name, so it put older
   values of each column into the other one, without an error, and after a column was renamed or dropped it failed on
