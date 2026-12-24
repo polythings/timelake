@@ -217,11 +217,7 @@ async fn rewrite_partition(
     let contract = table.contract();
     let order = contract.write_order();
     let unique = if contract.dedup { contract.sort_columns().len() } else { 0 };
-    let sort_order_id = i32::try_from(table.metadata().default_sort_order_id()).ok();
     let columns = table.columns();
-    // Timelake 0.7.0 and older sorted by the names: after a rename perhaps by another column, though
-    // the file names the table's sort order.
-    let sorted_by_key = !contract.keys_renamed && columns.has_every_name();
     // The futures are created up front so the returned future stays `Send`.
     let opened: Vec<_> = files.iter().map(|e| open(table, &columns, &e.data_file)).collect();
     let opened = futures::future::try_join_all(opened).await?;
@@ -230,8 +226,7 @@ async fn rewrite_partition(
         .iter()
         .zip(opened)
         .map(|(e, opened)| {
-            let sorted = e.data_file.sort_order_id() == sort_order_id && sorted_by_key;
-            let sort = (!sorted && !order.is_empty()).then(|| order.clone());
+            let sort = (!table.is_sorted(&e.data_file) && !order.is_empty()).then(|| order.clone());
             read_ahead(table.schema(), opened, sort)
         })
         .collect();
@@ -283,7 +278,7 @@ pub(crate) async fn compaction_plan(table: &Table, opts: &MaintainOptions, read_
     let files = table.files().await?;
     let (time_id, columns) = (table.time_field_id(), table.columns());
     let mut planned: Vec<PlanFile<'_>> = files.iter().map(|e| plan_file(e, time_id)).collect();
-    let sort_order_id = i32::try_from(table.metadata().default_sort_order_id()).ok();
+    let sort_order_id = table.sort_order_id();
     let mut checked = HashSet::new();
     let CompactionPlan { groups, more_to_compact } = loop {
         let plan = plan(table.contract(), sort_order_id, &planned, opts);

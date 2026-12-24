@@ -569,12 +569,24 @@ pub(crate) async fn append_rewritten(
     batch: RecordBatch,
     rewrite: fn(&Bytes) -> Bytes,
 ) -> Table {
-    append_as(table, partition, batch, rewrite, |file| file.nan_value_counts().clone()).await
+    append_as(table, partition, batch, rewrite, |_, _| ()).await
+}
+
+/// Like [`append_unsorted`], and the file says that it has the table's sort order, as one of 0.7.0 does that went by a
+/// name that had moved to another column.
+pub(crate) async fn append_mistagged(table: &Table, partition: Option<i32>, batch: RecordBatch) -> Table {
+    append_as(table, partition, batch, Bytes::clone, |file, table| {
+        file.sort_order_id(table.sort_order_id().unwrap());
+    })
+    .await
 }
 
 /// Like [`append_unsorted`], and the manifest doesn't say how many values are NaN, as those of other engines may not.
 pub(crate) async fn append_without_nan_counts(table: &Table, partition: Option<i32>, batch: RecordBatch) -> Table {
-    append_as(table, partition, batch, Bytes::clone, |_| HashMap::new()).await
+    append_as(table, partition, batch, Bytes::clone, |file, _| {
+        file.nan_value_counts(HashMap::new());
+    })
+    .await
 }
 
 async fn append_as(
@@ -582,7 +594,7 @@ async fn append_as(
     partition: Option<i32>,
     batch: RecordBatch,
     rewrite: fn(&Bytes) -> Bytes,
-    nan_counts: fn(&DataFile) -> HashMap<i32, u64>,
+    change: fn(&mut DataFileBuilder, &Table),
 ) -> Table {
     let storage = table.lake().storage();
     let props = writer_properties(table).unwrap();
@@ -600,8 +612,8 @@ async fn append_as(
         let bytes = rewrite(&storage.read(f.file_path()).await.unwrap());
         let size = bytes.len() as u64;
         storage.write(f.file_path(), bytes).await.unwrap();
-        let file = DataFileBuilder::default()
-            .content(f.content_type())
+        let mut file = DataFileBuilder::default();
+        file.content(f.content_type())
             .file_path(f.file_path().to_string())
             .file_format(f.file_format())
             .partition(f.partition().clone())
@@ -611,12 +623,11 @@ async fn append_as(
             .column_sizes(f.column_sizes().clone())
             .value_counts(f.value_counts().clone())
             .null_value_counts(f.null_value_counts().clone())
-            .nan_value_counts(nan_counts(&f))
+            .nan_value_counts(f.nan_value_counts().clone())
             .lower_bounds(f.lower_bounds().clone())
-            .upper_bounds(f.upper_bounds().clone())
-            .build()
-            .unwrap();
-        files.push(file);
+            .upper_bounds(f.upper_bounds().clone());
+        change(&mut file, table);
+        files.push(file.build().unwrap());
     }
     commit(table, Change::Append { files, latest: None }, HashMap::new(), uploads).await.unwrap().0
 }

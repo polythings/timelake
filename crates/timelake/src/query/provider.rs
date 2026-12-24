@@ -393,9 +393,8 @@ impl<'a> Scan<'a> {
             grouped[i] = true;
         }
         // A file another engine wrote may be unsorted and repeat keys within itself.
-        let sort_order = table_sort_order(table);
-        let unsorted = (0..files.len()).filter(|&i| !grouped[i] && files[i].data_file.sort_order_id() != sort_order);
-        let unsorted: Vec<usize> = unsorted.collect();
+        let unsorted: Vec<usize> =
+            (0..files.len()).filter(|&i| !grouped[i] && !table.is_sorted(&files[i].data_file)).collect();
         for &i in &unsorted {
             grouped[i] = true;
             overlapping.push(vec![i]);
@@ -421,7 +420,7 @@ impl<'a> Scan<'a> {
         let n_groups = files.len().min(target);
         let total_rows: u64 = files.iter().map(|f| f.data_file.record_count()).sum();
         // Another engine's files may be unsorted.
-        let sorted = files.iter().all(|f| f.data_file.sort_order_id() == table_sort_order(table));
+        let sorted = files.iter().all(|f| table.is_sorted(&f.data_file));
         let groups = self.file_groups(files, n_groups, spread)?;
         let one_file_per_group = groups.iter().all(|g| g.len() == 1);
 
@@ -659,8 +658,7 @@ const CONCURRENT_PARTITION_SCANS: usize = 16;
 /// Which of `files` could give a series' rows out of time order: they overlap another on the series
 /// and time, or aren't sorted.
 fn out_of_order(table: &Table, files: &[LiveEntry]) -> DfResult<Vec<bool>> {
-    let sort_order = table_sort_order(table);
-    let mut merge: Vec<bool> = files.iter().map(|f| f.data_file.sort_order_id() != sort_order).collect();
+    let mut merge: Vec<bool> = files.iter().map(|f| !table.is_sorted(&f.data_file)).collect();
     let schema = table.schema();
     let keys = table.contract().sort_columns();
     let key_indices = keys.iter().map(|k| schema.index_of(k)).collect::<Result<Vec<_>, _>>()?;
@@ -762,7 +760,7 @@ impl Ranked {
         files.sort_by(|a, b| {
             (a.sequence_number, a.data_file.file_path()).cmp(&(b.sequence_number, b.data_file.file_path()))
         });
-        let sorted = files.iter().all(|f| f.data_file.sort_order_id() == table_sort_order(table));
+        let sorted = files.iter().all(|f| table.is_sorted(&f.data_file));
         let (mut groups, mut rows) = (vec![], 0u64);
         for (rank, f) in files.iter().enumerate() {
             rows += f.data_file.record_count();
@@ -824,11 +822,6 @@ impl Ranked {
         }
         Ok(plan)
     }
-}
-
-/// The table's sort order id, as data files written by Timelake carry it.
-fn table_sort_order(table: &Table) -> Option<i32> {
-    i32::try_from(table.metadata().default_sort_order_id()).ok()
 }
 
 /// Ascending order by `columns` of `schema` (`None` if `columns` is empty).

@@ -45,7 +45,7 @@ fn indexed_table(scan: &TableScan) -> Option<(Table, String)> {
     let table = p.table();
     let time_column = table.contract().time_column.clone()?;
     // Unless it's known which columns are the key, a series in the index may not be one of `table`'s series key.
-    let usable = table.last_value_index().is_some() && table.contract().check_keys().is_ok();
+    let usable = table.index_by_series().is_some() && table.contract().check_keys().is_ok();
     (p.kind() == Kind::Data && usable).then(|| (table.clone(), time_column))
 }
 

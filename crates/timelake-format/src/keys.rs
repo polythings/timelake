@@ -5,6 +5,7 @@
 //! duplicates. So a table stores the field ids too ([`KeyIds`]). For one from before that, the
 //! sort order it was created with has them.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::result::Result as StdResult;
 use std::str::FromStr;
@@ -152,16 +153,24 @@ impl ColumnHistory {
 
     fn with_names_now(&self, contract: &Contract, ids: KeyIds) -> Contract {
         let name = |id: &i32| self.name_now(*id).cloned();
-        let of_another = |c: &PastColumn, id: i32| (c.id == id) != (Some(&c.name) == self.name_now(id));
-        let renamed = settings(contract, &ids).iter().flat_map(|s| &s.ids).any(|&id| self.has(|c| of_another(c, id)));
-        let now = Contract {
+        let key: Vec<i32> = settings(contract, &ids).iter().flat_map(|s| s.ids.iter().copied()).collect();
+        let key_names_moved = !self.is_complete() || self.share_names(&key);
+        Contract {
             series_key: ids.series_key.iter().filter_map(name).collect(),
             time_column: name(&ids.time_column),
             ingest_time_column: ids.ingest_time_column.as_ref().and_then(name),
             key_ids: Some(ids),
+            key_names_moved,
             ..contract.clone()
-        };
-        Contract { keys_renamed: renamed || now.write_order() != contract.write_order(), ..now }
+        }
+    }
+
+    /// Whether a name of one of the columns `ids`, now or before, has also been another column's.
+    fn share_names(&self, ids: &[i32]) -> bool {
+        let columns = || self.schemas.iter().flat_map(|s| &s.columns);
+        let names: HashMap<&str, i32> =
+            columns().filter(|c| ids.contains(&c.id)).map(|c| (c.name.as_str(), c.id)).collect();
+        columns().any(|c| names.get(c.name.as_str()).is_some_and(|id| *id != c.id))
     }
 
     /// The first sort order, if it is that of a key: Timelake creates a table sorted by its series
@@ -397,14 +406,14 @@ mod tests {
         Contract::from_properties(&HashMap::from(properties.map(|(k, v)| (k.to_string(), v.to_string())))).unwrap()
     }
 
-    /// The series key, the time column, and the insertion time, with whether a name changed.
+    /// The series key, the time column, and the insertion time, with whether a name was another column's too.
     fn names(history: &ColumnHistory) -> StdResult<(String, String, String, bool), String> {
         let c = history.resolve(&contract("device", "_ingest_ts"))?;
-        Ok((c.series_key.join(","), c.time_column.unwrap(), c.ingest_time_column.unwrap(), c.keys_renamed))
+        Ok((c.series_key.join(","), c.time_column.unwrap(), c.ingest_time_column.unwrap(), c.key_names_moved))
     }
 
-    fn found(key: &str, time: &str, ingest: &str, changed: bool) -> (String, String, String, bool) {
-        (key.into(), time.into(), ingest.into(), changed)
+    fn found(key: &str, time: &str, ingest: &str, moved: bool) -> (String, String, String, bool) {
+        (key.into(), time.into(), ingest.into(), moved)
     }
 
     #[test]
@@ -414,7 +423,7 @@ mod tests {
         let more = [(1, "time"), (2, "device"), (4, "sent"), (5, "_ingest_ts"), (6, "slot")];
         assert_eq!(names(&history(&more)).unwrap(), found("device", "time", "_ingest_ts", false));
         let renamed = [(1, "ts"), (2, "dev"), (3, "slot"), (4, "arrived"), (5, "inserted")];
-        assert_eq!(names(&history(&renamed)).unwrap(), found("dev", "ts", "inserted", true));
+        assert_eq!(names(&history(&renamed)).unwrap(), found("dev", "ts", "inserted", false));
         let swapped = [(1, "arrived"), (2, "slot"), (3, "device"), (4, "time"), (5, "_ingest_ts")];
         assert_eq!(names(&history(&swapped)).unwrap(), found("slot", "arrived", "_ingest_ts", true));
         let ingest = [(1, "time"), (2, "device"), (3, "slot"), (4, "_ingest_ts"), (5, "arrived")];

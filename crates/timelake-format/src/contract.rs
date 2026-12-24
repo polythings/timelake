@@ -189,8 +189,10 @@ pub struct Contract {
     /// Why Timelake can't tell which columns the key columns above are ([`Contract::check_keys`]);
     /// they have the names in the properties then.
     pub unknown_keys: Option<String>,
-    /// A key column had another name in an earlier schema, or its name was another column's.
-    pub keys_renamed: bool,
+    /// Whether a name of a key column has also been another column's, or may have been, because the
+    /// metadata lacks an earlier schema. Timelake 0.7.0 and older go by the names, so what they wrote
+    /// can be by that column. (Without such a name they can't write to the table.)
+    pub key_names_moved: bool,
     /// Partitions entirely older than this are dropped by maintenance.
     pub retention: Option<Duration>,
     /// Compaction writes files of about this size.
@@ -284,7 +286,7 @@ impl Contract {
             ingest_time_column: p.get(property::INGEST_TIME_COLUMN).map(str::to_string),
             key_ids,
             unknown_keys,
-            keys_renamed: false,
+            key_names_moved: false,
             retention: p.duration(property::RETENTION)?,
             target_file_size: p.positive(property::TARGET_FILE_SIZE, Self::DEFAULT_TARGET_FILE_SIZE)?,
             row_group_rows: p.positive(property::ROW_GROUP_ROWS, Self::DEFAULT_ROW_GROUP_ROWS)?,
@@ -344,6 +346,12 @@ impl Contract {
     /// it could take readings of two series for duplicates. The error says what to do.
     pub fn check_keys(&self) -> Result<()> {
         self.unknown_keys.as_ref().map_or(Ok(()), |why| Err(FormatError::new(why.clone())))
+    }
+
+    /// Whether the rows of a data file with the sort order `file` are in the order of the key, each
+    /// key once, as Timelake writes them; `table` is the table's sort order.
+    pub fn is_sorted(&self, file: Option<i32>, table: Option<i32>) -> bool {
+        file == table && !self.key_names_moved
     }
 
     /// Errors when this Timelake can't read the table correctly: its format is newer than

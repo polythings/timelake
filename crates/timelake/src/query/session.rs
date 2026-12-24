@@ -258,7 +258,7 @@ impl Session {
     /// Errors are left for planning to report.
     async fn prefetch(&self, name: &TableName, interval: Option<Duration>) {
         let Ok(table) = self.lake.table_recent(name, interval, Duration::ZERO).await else { return };
-        let index = table.last_value_index();
+        let index = table.index_by_series();
         let read_index = async {
             if let Some(uri) = index {
                 let _ = crate::lvi::read(&table, &uri).await;
@@ -279,7 +279,7 @@ impl Session {
         let Some(time_column) = table.contract().time_column.clone() else {
             return Err(Error::invalid(format!("{} has no time column", table.name())));
         };
-        if table.last_value_index().is_some() {
+        if table.index_by_series().is_some() {
             return Ok(self.ctx.read_table(Arc::new(TimelakeProvider::latest(table)))?);
         }
         // Fallback for tables without an index: the newest row per series with a window function.

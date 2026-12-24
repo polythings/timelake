@@ -4,11 +4,11 @@
 use std::sync::Arc;
 
 use arrow::array::{
-    Array, ArrayRef, Float32Array, Float64Array, Int32Array, RecordBatch, RecordBatchReader, StructArray,
+    Array, ArrayRef, AsArray, Float32Array, Float64Array, Int32Array, RecordBatch, RecordBatchReader, StructArray,
     TimestampMicrosecondArray, new_null_array,
 };
-use arrow::compute::{cast, concat_batches};
-use arrow::datatypes::{DataType, Field, Schema, SchemaRef};
+use arrow::compute::{SortColumn, cast, concat_batches, lexsort_to_indices, take_record_batch};
+use arrow::datatypes::{DataType, Field, Int32Type, Schema, SchemaRef};
 use arrow::util::display::array_value_to_string;
 use bytes::Bytes;
 use datafusion::prelude::{SessionContext, col};
@@ -19,9 +19,10 @@ use serde_json::{Value, json};
 use crate::footer::FileColumns;
 use crate::head;
 use crate::testing::{
-    FaultyStore, T0, append_rewritten, change_fields, change_metadata, faulty_lake, no_maintenance, opts, reopen,
+    FaultyStore, T0, append_mistagged, append_rewritten, change_fields, change_metadata, faulty_lake, no_maintenance,
+    opts, reopen,
 };
-use crate::{Lake, Session, Table, UpgradeOptions, property};
+use crate::{Lake, MaintainOptions, Session, Table, UpgradeOptions, property};
 
 const DAY: i64 = 86_400_000_000;
 /// Rows of a file, a row group, and a page.
@@ -601,7 +602,6 @@ async fn files_with_field_ids_need_no_earlier_schema() {
         .await;
         for (lake, strategy) in [(lake, "merge"), (reopen(&store), "keys-first")] {
             let changed = lake.table("iot.r").await.unwrap();
-            assert!(!changed.contract().keys_renamed);
             let session = Session::new(lake.clone());
             let latest = session.latest("iot.r").await.unwrap().sort_by(vec![col("slot")]).unwrap();
             if rewrite.is_none() {
@@ -618,6 +618,138 @@ async fn files_with_field_ids_need_no_earlier_schema() {
             let error = session.sql("SELECT low FROM iot.r").await.unwrap().collect().await.unwrap_err().to_string();
             assert!(error.contains("doesn't tell which"), "{error}");
         }
+    }
+}
+
+/// `iot.r` after another program swapped `device` and `slot`. If `traceless`, it also set the series key to the new name
+/// and removed the first schema, so that nothing in the metadata says so.
+async fn swapped_table(traceless: bool) -> (Arc<FaultyStore>, Table) {
+    let (_, store, table) = table(None).await;
+    change_fields(&table, |fields| swap(fields, 1, 2)).await;
+    if traceless {
+        change_metadata(&reopen(&store).table("iot.r").await.unwrap(), |metadata| {
+            metadata["schemas"].as_array_mut().unwrap().remove(0);
+            metadata["properties"][property::SERIES_KEY] = json!("slot");
+        })
+        .await;
+    }
+    let table = reopen(&store).table("iot.r").await.unwrap();
+    (store, table)
+}
+
+/// Timelake 0.7.0 goes by the names. After a swap it sorts by the column that has the key's name now, doesn't see that a
+/// reading was written twice, and says that the file has the table's sort order. Alone in its partition, the file stays.
+#[tokio::test]
+async fn a_file_that_only_claims_to_be_sorted_is_sorted_and_deduplicated() {
+    const NOW: [&str; 6] = ["time", "slot", "device", "low", "high", "small"];
+    const DAY_5: &str = "time >= to_timestamp_micros($day)";
+    let written = |shift: i32| {
+        let rows = readings(5, f64::from(shift), NOW);
+        let other_slots = rows.column(2).as_primitive::<Int32Type>().unary::<_, Int32Type>(|slot| slot + shift);
+        let arrived =
+            TimestampMicrosecondArray::from(vec![T0 + i64::from(shift); rows.num_rows()]).with_timezone("UTC");
+        let named = NOW.into_iter().zip(rows.columns().iter().cloned()).filter(|(name, _)| *name != "device");
+        let more: [(&str, ArrayRef); 2] = [("device", Arc::new(other_slots)), ("_ingest_ts", Arc::new(arrived))];
+        RecordBatch::try_from_iter(named.chain(more)).unwrap()
+    };
+    let (first, second) = (written(0), written(1));
+    let both = concat_batches(first.schema_ref(), [&first, &second]).unwrap();
+    let by = |name| SortColumn { values: both.column_by_name(name).unwrap().clone(), options: None };
+    let claims = take_record_batch(&both, &lexsort_to_indices(&[by("device"), by("time")], None).unwrap()).unwrap();
+
+    for traceless in [false, true] {
+        let (store, table) = swapped_table(traceless).await;
+        // The same rows in a table where nothing was renamed.
+        let mut options = opts();
+        options.properties.insert(property::SERIES_KEY.into(), "slot".into());
+        let right = faulty_lake().0;
+        let same = right.create_table("iot.r", &table.schema(), options).await.unwrap();
+        let (same, _) = same.append(&[all(table.lake()).await, first.clone()], no_maintenance()).await.unwrap();
+        same.append(std::slice::from_ref(&second), no_maintenance()).await.unwrap();
+
+        let day = i32::try_from(T0 / DAY + 5).unwrap();
+        let table = append_mistagged(&table, Some(day), claims.clone()).await;
+        let is_live = async |table: &Table| {
+            let files = table.files().await.unwrap();
+            files.iter().any(|f| {
+                crate::write::file_partition(&f.data_file) == Some(day)
+                    && table.sort_order_id() == f.data_file.sort_order_id()
+            })
+        };
+        for maintained in [false, true] {
+            if maintained {
+                table.refresh().await.unwrap().maintain(MaintainOptions::default()).await.unwrap();
+            }
+            assert!(is_live(&table.refresh().await.unwrap()).await, "the file stays as it is");
+            for settings in [
+                &["timelake.read_dedup_strategy = 'merge'"][..],
+                &["timelake.read_dedup_strategy = 'keys-first'"],
+                &["timelake.read_dedup = false"],
+            ] {
+                let sessions = [reopen(&store), right.clone()].map(Session::new);
+                for session in &sessions {
+                    for setting in settings.iter().chain(&["datafusion.execution.target_partitions = 1"]) {
+                        session.sql(&format!("SET {setting}")).await.unwrap();
+                    }
+                }
+                let columns = "slot, time, device, low, high, small";
+                let day_5 = DAY_5.replace("$day", &(T0 + 5 * DAY).to_string());
+                for sql in [
+                    format!("SELECT {columns} FROM iot.r WHERE {day_5} ORDER BY slot, time, low"),
+                    format!(
+                        "SELECT slot, count(*) AS n, sum(low) AS low FROM iot.r WHERE {day_5} GROUP BY slot ORDER BY slot"
+                    ),
+                    format!(
+                        "SELECT slot, integral(time, low) AS low FROM iot.r WHERE {day_5} GROUP BY slot ORDER BY slot"
+                    ),
+                    format!("SELECT {columns} FROM iot.r WHERE {day_5} ORDER BY time DESC, slot, low LIMIT 7"),
+                    format!(
+                        "SELECT {columns} FROM (SELECT *, row_number() OVER (PARTITION BY slot ORDER BY time DESC, \
+                         _ingest_ts DESC) AS n FROM iot.r) WHERE n = 1 ORDER BY slot"
+                    ),
+                ] {
+                    // Compaction has removed the older copies that other queries leave out.
+                    if maintained && settings[0].ends_with("false") {
+                        continue;
+                    }
+                    let [answer, expected] =
+                        [rows(sessions[0].context(), &sql).await, rows(sessions[1].context(), &sql).await];
+                    let what = format!("traceless: {traceless}, maintained: {maintained}, {settings:?}: {sql}");
+                    assert!(expected.num_rows() > 0, "{what}");
+                    assert_eq!(first_difference(&answer, &expected), None, "{what}");
+                }
+            }
+        }
+    }
+}
+
+/// An append by 0.7.0 to such a table also leaves an index with the newest row by the wrong column.
+#[tokio::test]
+async fn an_index_by_another_column_is_not_read() {
+    for traceless in [false, true] {
+        let (store, table) = swapped_table(traceless).await;
+        let latest = async |lake: Lake| {
+            let session = Session::new(lake);
+            let latest = session.latest("iot.r").await.unwrap().sort_by(vec![col("slot")]).unwrap().collect().await;
+            let latest = latest.unwrap();
+            let sql = "SELECT slot, time FROM (SELECT *, row_number() OVER (PARTITION BY slot ORDER BY time DESC) AS n \
+                       FROM iot.r) WHERE n = 1 ORDER BY slot";
+            (concat_batches(latest[0].schema_ref(), &latest).unwrap(), rows(session.context(), sql).await)
+        };
+        let expected = latest(reopen(&store)).await;
+        assert_eq!((expected.0.num_rows(), expected.1.num_rows()), (3, 3));
+
+        let uri = crate::lvi::new_uri(&table, 1);
+        let one = timelake_format::lvi::encode(&expected.0.slice(0, 1)).unwrap();
+        table.lake().storage().write(&uri, one.into()).await.unwrap();
+        change_metadata(&table, |metadata| {
+            let snapshot = metadata["snapshots"].as_array_mut().unwrap().last_mut().unwrap();
+            snapshot["summary"][crate::summary::LAST_VALUE_INDEX] = json!(uri);
+        })
+        .await;
+        let lake = reopen(&store);
+        assert_eq!(lake.table("iot.r").await.unwrap().last_value_index(), Some(uri));
+        assert_eq!(latest(lake).await, expected, "traceless: {traceless}");
     }
 }
 

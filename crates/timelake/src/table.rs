@@ -404,6 +404,22 @@ impl Table {
         self.summary_value(summary::LAST_VALUE_INDEX).map(str::to_string)
     }
 
+    /// The last-value index if it has the newest row of every series. If a name of the key has moved, one that Timelake
+    /// 0.7.0 went on with has the newest rows by another column: of two devices in one slot, only one.
+    pub(crate) fn index_by_series(&self) -> Option<String> {
+        self.last_value_index().filter(|_| !self.contract().key_names_moved)
+    }
+
+    /// The id of the table's sort order, as data files written by Timelake carry it.
+    pub(crate) fn sort_order_id(&self) -> Option<i32> {
+        i32::try_from(self.metadata().default_sort_order_id()).ok()
+    }
+
+    /// Whether the rows of `file` are in the order of the key, each key once.
+    pub(crate) fn is_sorted(&self, file: &DataFile) -> bool {
+        self.contract().is_sorted(file.sort_order_id(), self.sort_order_id())
+    }
+
     /// Manifests of the current snapshot. A table with delete files (row-level deletes another
     /// engine wrote) is an error: Timelake doesn't apply them, so it would read the deleted rows
     /// back, and carry the delete files over as data when it writes.
