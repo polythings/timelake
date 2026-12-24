@@ -5,7 +5,11 @@
 //! expiry looks at.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
+use arrow_schema::SchemaRef;
+
+use lakekit_iceberg::arrow::{data_type, schema_to_arrow};
 pub use lakekit_iceberg::metadata::{Metadata, NewSnapshot};
 use serde_json::{Map, Value};
 
@@ -68,6 +72,9 @@ pub trait TimelakeMetadata {
     fn history_has_batch(&self, batch_id: &str) -> bool;
     /// The current schema's top-level columns.
     fn columns(&self) -> WriteResult<Vec<Column>>;
+    /// The current schema as Arrow's, without the columns whose type has no Arrow form (`variant`):
+    /// a reader can still read the others.
+    fn readable_schema(&self) -> WriteResult<SchemaRef>;
     /// The partition field, for tables partitioned by time. A spec of more than one field is an
     /// error: Timelake partitions by time alone.
     fn partition_field(&self) -> WriteResult<Option<PartitionField>>;
@@ -142,6 +149,12 @@ impl TimelakeMetadata for Metadata {
                 })
             })
             .collect()
+    }
+
+    fn readable_schema(&self) -> WriteResult<SchemaRef> {
+        let mut schema = self.schema()?;
+        schema.fields.retain(|f| data_type(&f.ty).is_ok());
+        Ok(Arc::new(schema_to_arrow(&schema)?))
     }
 
     fn partition_field(&self) -> WriteResult<Option<PartitionField>> {

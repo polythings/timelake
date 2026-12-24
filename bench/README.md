@@ -142,8 +142,10 @@ file and the counts are in the CI job's log and artifact, so a baseline can be u
 
 ### Results
 `results/runs/<started>-<workload>-<scale>-<target>.jsonl`, one per run: a `run` record (commit, uncommitted changes,
-machine, versions, settings), `ingest` and `maintain` records per system, a `query` record per query and reader, and
-an `end` record. Commit the runs worth keeping: they are the history the website charts (it reads a copy in
+machine, versions, builds, settings), `ingest` and `maintain` records per system, a `query` record per query and reader,
+and an `end` record. `builds` tells apart two builds of Timelake with one version: the first 12 digits of the SHA-256 of
+the Python package's library and of the command line, and their commit, if the build left it in a file `COMMIT` beside
+them. Commit the runs worth keeping: they are the history the website charts (it reads a copy in
 `dashboard/data/runs`, refreshed by `bun dashboard/scripts/sync-results.ts`). The runs before 2026-10-15 were
 converted from the v0 scripts' result files.
 
@@ -216,7 +218,7 @@ an append:
 takes about 8 commits per second, however many writers there are. The rest wait, and some give up with a conflict (36
 times with 16 writers) and send again: use few writers with larger batches. An append that failed ("commit outcome unknown", [#317](https://github.com/polythings/timelake/issues/317)) was
 sent again until it went through. The files are in `results/writers/`; there, `label` says which Timelake ran. `commit`
-and `versions` don't: the builds were unpacked beside the installed package.
+and `versions` don't: the builds were unpacked beside the installed package. Runs since 2026-12-24 say it in `build`.
 
 `TIMEBENCH_PROXY`, `TIMEBENCH_PROXY_ADMIN`, and `TIMEBENCH_S3_SETUP` (the store itself) give other addresses than
 `localhost:59100`, `localhost:59101`, and `localhost:59000`, so that runs can share a machine.
@@ -226,7 +228,7 @@ and `versions` don't: the builds were unpacked beside the installed package.
 uv run timebench orders                               # all of them: before a release (scripts/release.py runs it)
 uv run timebench orders --quick                       # the set in bench/tests, with tables that expire metadata sooner
 uv run timebench orders behind fresh/lose             # some groups; --list says what they are
-uv run timebench orders --issue 277                   # the orders that show an open bug: they fail until it is fixed
+uv run timebench orders --issue N                     # the orders that show an open bug: they fail until it is fixed
 uv run timebench orders --engine DIR --others OLD     # another build of the Python package, beside an older release
 uv run timebench orders --writer js                   # the JavaScript writer instead of the Python package; needs Bun
 ```

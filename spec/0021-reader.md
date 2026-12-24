@@ -3,15 +3,15 @@ number: 21
 title: Timelake reader
 area: Reading
 status: in-progress
-updated: 2026-12-23
+updated: 2026-12-24
 versions: [0.1.0, unreleased]
 related: [1, 6, 12, 22, 27, 33]
-issues: [17, 32, 36, 56, 62, 285, 286, 287, 291]
+issues: [17, 32, 36, 56, 62, 285, 286, 291]
 ---
 
 # 21. Timelake reader
 
-**In progress** · updated 2026-12-23 · versions 0.1.0, unreleased · milestone: [v0: a maintenance-free time-series table on S3](milestones/v0.md)
+**In progress** · updated 2026-12-24 · versions 0.1.0, unreleased · milestone: [v0: a maintenance-free time-series table on S3](milestones/v0.md)
 · related: [spec 1](0001-iceberg-tables.md), [spec 6](0006-last-value-index.md), [spec 12](0012-late-data-and-dedup.md), [spec 22](0022-block-cache.md), [spec 27](0027-rollups.md), [spec 33](0033-duckdb-extension.md)
 
 ## Summary
@@ -59,7 +59,9 @@ their files can be in the order of that one and hold copies of a reading, though
 queries on such a table sort each file and remove its copies (`Contract::is_sorted`). If a name of any column has been
 another's, their last-value index can be wrong, and queries find the newest rows in the data files
 (`Contract::index_counts`, [spec 6](0006-last-value-index.md)). Both also hold if the metadata has lost a schema and
-can't tell. Not yet: the default value of an added column for older rows, which are null instead (#291).
+can't tell, and if the settings of the key named other columns until `alter` set them back
+([spec 4](0004-table-contract.md), #342). Not yet: the default value of an added column for older rows, which are null
+instead (#291).
 
 **Two zeros in the key:** files and merges are in the order of a float's bits, `-0.0` before `0.0`, while DataFusion's
 groups and filters take the two for equal. So a scan and the dedup merge declare their order only up to the first float
@@ -72,6 +74,23 @@ data files considered, pruned by the metadata's bounds, and opened, row groups r
 filters, bytes, metadata and block cache hits, and requests by kind. Files and row groups are the query's own (its
 physical plan's metrics). Caches and requests are the lake's counters, compared before and after, since a request often serves several
 queries. Requests are counted where `object_store` sends HTTP, so listings, retries and throttled answers are in.
+
+**Limits** are session settings ([spec 9](0009-settings.md)), and a query past one fails with an error that names it:
+- `memory-limit` (default none) is one DataFusion memory pool for the session's queries (`FairSpillPool`), so queries that
+  run together share it. Sorts and aggregations spill to the temporary directory (`spill-to-disk`, default on). A query
+  gets at most one partition per 16 MiB of the limit, since each needs a sort buffer before it can spill. The ASOF join
+  counts the right side it collects, and can't spill. Not counted: the rows of the `PARTITION BY` group that a window
+  function works on, since DataFusion's window operators don't ask the pool, and what `time_buckets` makes (8 bytes per
+  bucket).
+- `query-timeout` (default off) counts loading tables, planning, optimizing, and running. At the deadline the plan's root stops
+  polling its input and drops it, which cancels requests and tasks.
+- `max-time-buckets` (default none) is checked on the optimized plan: the range of the time filters and of the files they
+  leave, divided by the bucket width, and at most the files' rows. Counting what can exist rather than what was asked for
+  keeps sparse tables and open-ended filters working. The series per bucket aren't counted; the memory limit covers them.
+  With several widths in one `GROUP BY`, the narrowest counts. A query for the newest k buckets stops reading after them,
+  so it is checked only if k is above the cap.
+  The count is an upper bound: for a filter on one of many series, the rows of all count. So a default would refuse
+  queries that return few rows. Rollup refreshes have no cap.
 
 **Engine:** a DataFusion `TableProvider` per table, optimizer rules (rollup routing, latest-row rewrites, newest-first,
 series order) and the function library ([spec 28](0028-function-library.md)); why DataFusion is in
@@ -88,6 +107,15 @@ lake.latest("iot.sensor")                      # from the last-value index
 ```
 Results are Arrow, so Polars, pandas and DuckDB take them zero-copy.
 
+**In the browser** (`timelake-wasm`), a file belongs to its table: opening one takes the table's schema and history,
+gives the file's footer the names of today (`timelake_format::columns`, [spec 4](0004-table-contract.md)), and every
+batch then gets the table's columns, a missing one as nulls. A column is planned with all of its Parquet leaves, so a
+struct comes whole; only a column that is a leaf itself has statistics to skip row groups by. The rules above hold here
+too: a query that needs a column that is unclear in a file stops with an error, `latest()` reads the data files where
+the last-value index can be wrong (`Contract::index_counts`), as for a table without one, and every query stops while
+the key isn't known. The reader leaves out no copies of a reading, so it needs the key columns only for `latest()`.
+Structs, also in lists and maps, get the fields the table has now, a missing one as null (`timelake_format::nested`).
+
 ## Open questions and issues
 
 - [#17](https://github.com/polythings/timelake/issues/17) Metrics: scan counters, table health in info, last maintenance time
@@ -97,7 +125,6 @@ Results are Arrow, so Polars, pandas and DuckDB take them zero-copy.
 - [#62](https://github.com/polythings/timelake/issues/62) Permissions: re-apply row filters that the scan only uses for pruning
 - [#285](https://github.com/polythings/timelake/issues/285) Skip files at run time by bounds that cover the values, not exact ones
 - [#286](https://github.com/polythings/timelake/issues/286) NaN on write: keep, clear the sign bit, or store one NaN
-- [#287](https://github.com/polythings/timelake/issues/287) Browser reader: find columns by field id, so values written before a rename aren't missing
 - [#291](https://github.com/polythings/timelake/issues/291) Older data files are read by column name: a rename gives nulls, and compaction after a swap writes values into the wrong columns
 
 ## History
@@ -107,4 +134,6 @@ Results are Arrow, so Polars, pandas and DuckDB take them zero-copy.
 - 2026-10-19: moved from SPEC.md into spec 17, then into this spec when the specs were regrouped one per feature.
 - 2026-10-20: links D24, the reason the table provider is Timelake's own rather than `iceberg-datafusion`.
 - 2026-12-23: scan counters (#17); bounds of float columns with NaN are unknown (#284).
-- 2026-12-24: scans declare their order only up to the first float column (#302); columns are found by field id (#291).
+- 2026-12-23: limits on a query's memory, time and time buckets (#14's reader half, #59).
+- 2026-12-24: scans declare their order only up to the first float column (#302); columns are found by field id, by
+  queries (#291) and by the browser reader (#287), which also reads nested columns whole (#303).
