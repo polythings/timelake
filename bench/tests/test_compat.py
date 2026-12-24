@@ -40,7 +40,7 @@ def cases() -> Iterator[compat.Cases]:
         *((kind, ["changed"]) for kind in ("swapped-in-key", "fields", "appended")),
         *((kind, ["changed-maintained"]) for kind in ("corrected", "deleted-expired", "rolled-back")),
         ("deleted-all", ["changed-again"]),
-        ("deleted-history-week", ["kept-changed"]),
+        *((kind, ["kept-changed"]) for kind in ("deleted-history-week", "rewritten-history-week")),
         ("renamed", ["changed-held"]),
         ("wider", ["changed-both"]),
         ("wider-value", ["changed-both"]),
@@ -273,6 +273,7 @@ def test_a_table_goes_with_the_orders_made_for_it() -> None:
         "deleted": ("changed", "changed-again"),
         "history-day": ("kept",),
         "deleted-history-day": ("kept-changed",),
+        "rewritten-history-day": ("kept-changed",),
     }
     some = (
         "cached",
@@ -417,6 +418,12 @@ SHOWN = {
     370: ("history-day", "arrow", "kept-late", shown("main", "check days", OTHER, ONE)),
     374: ("deleted-day", "arrow", "changed-maintained", shown("main", "changed, check days", OTHER, None)),
     372: ("numbers", "arrow", "cached", compat.Problem("main's client", "check rows", NO_KEYS)),
+    409: (
+        "rewritten-history-week",
+        "arrow",
+        "kept-changed",
+        shown("main", "changed, rollup files after maintain", ONE_DAY, ONE_DAY | {"n": 4}),
+    ),
 }
 """How each known issue shows: the table, its head, and the order, and who does what wrong.
 

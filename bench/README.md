@@ -290,7 +290,8 @@ Three groups of orders are about more than taking turns:
   shorter, or removed, readings for dropped days arrive late, and both versions do maintenance in turn. The rollup must
   keep the buckets of dropped days, and the table must not count them. In `kept-changed…`, another program also deletes
   readings, before or after a drop. The rollup must lose what was deleted of the days that the table still
-  has, and keep the buckets of dropped days.
+  has, and keep the buckets of dropped days. Or it writes the rollup's own rows into new files, as its compaction
+  would. No bucket may change by that, although its snapshot doesn't say what the rollup was computed from.
 - **Tables that are dropped and created again** (`dropped…`) while the last release has the old one open and goes on
   writing. If this version drops the table, everything in the next one must stay right. If 0.7.0 drops it, a late
   writer with 0.7.0 can hide the next table or delete its metadata, and this version can't repair that. The orders check

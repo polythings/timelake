@@ -449,15 +449,19 @@ KINDS = {
     ),
     **{
         f"{also}history-{name}": Kind(
-            f"a retention, and a rollup by {name} that keeps the history" + (also and "; another program deletes some"),
+            f"a retention, and a rollup by {name} that keeps the history{does}",
             compat_retention.readings,
             options={"retention": compat_retention.retention("long")},
             rollup="count(temp) AS n, sum(temp) AS total, min(temp) AS low, max(temp) AS high",
             bucket=bucket,
             history=width,
-            change=Change(deletes=compat_retention.deleted(width)) if also else None,
+            change=change(width),
         )
-        for also in ("", "deleted-")
+        for also, does, change in (
+            ("", "", lambda _: None),
+            ("deleted-", "; another program deletes rows", lambda w: Change(deletes=compat_retention.deleted(w))),
+            ("rewritten-", "; another program rewrites its files", lambda _: Change(rewrites_rollup=True)),
+        )
         for name, bucket, width in (("hour", "1 hour", HOUR), ("day", "1 day", DAY), ("week", "7 days", 7 * DAY))
     },
     "no-total": Kind(
@@ -715,6 +719,13 @@ ORDERS = {
         "release: open check append maintain check",
         "main: check maintain check",
     ),
+    "kept-changed-unrecorded": (
+        "release: create append maintain cut:medium append maintain check",
+        "other: change",
+        "main: open check maintain check append maintain check",
+        "release: open check append maintain check",
+        "main: check maintain check",
+    ),
     "kept-changed-unseen": (
         "release: create append maintain check",
         "other: change",
@@ -763,7 +774,7 @@ CI = (
     "changed-again",
     "kept",
     "kept-removed",
-    "kept-changed-first",
+    "kept-changed",
 )
 """The orders that CI runs with every kind of table: enough for each entry of ``KNOWN`` about this version to show."""
 
@@ -1022,7 +1033,7 @@ RETAINED = "kept-(late|longer|removed)"
 """The orders in which that day comes back, with a reading, before this version has maintained the table."""
 LATE = "dropped-(behind|unmarked|expired)"
 """The orders in which 0.7.0 writes to a table that was dropped."""
-ONLY_ROWS = "appended|deleted|corrected|rolled"
+ONLY_ROWS = "appended|deleted|corrected|rolled|rewritten"
 """The kinds of tables in which another program changes no column: only its files are written in another way."""
 EVOLVED = "wider|added|removed"
 """The kinds of tables whose columns PyIceberg changes."""
@@ -1130,7 +1141,7 @@ KNOWN = (
         never,
         says=REFUSED,
     ),
-    Known(282, "late readings replace buckets", "release", "(deleted-)?history", "", anything, release=(0, 7, 0)),
+    Known(282, "late readings replace buckets", "release", "(.*-)?history", "", anything, release=(0, 7, 0)),
     Known(
         291,
         "columns go by name",
@@ -1165,6 +1176,14 @@ KNOWN = (
         lasting=True,
     ),
     Known(292, "a rollup names columns", "main$", "swapped-rollup", "changed.*(days|rollup)", other_values),
+    Known(
+        409,
+        "a rewritten rollup loses what the table dropped",
+        "main$",
+        "rewritten-history-week",
+        "changed, rollup files after maintain",
+        as_many,
+    ),
     Known(369, "a running process misses new names", "main$", "", "changed", never, says=OUTDATED),
     Known(
         372,
@@ -1247,6 +1266,9 @@ class Case:
         """The names they have in the version of the table that a process holds."""
         self.history = History(self.kind.history) if self.kind.history else None
         """What the rollup has to hold, if it keeps what the table drops."""
+        self.copies: list[Row] = []
+        """The buckets that a rewrite has put into one file with newer copies of them, until the next refresh: nothing
+        tells there which is newer."""
         self.cut = "long"
         """Up to where the retention drops partitions (``compat_retention.CUTS``)."""
         self.either: dict[tuple[Any, ...], list[Row]] = {}
@@ -1361,6 +1383,7 @@ class Case:
             if self.kind.change and self.kind.change.rolls_back:
                 self.appends.append((compat_changes.snapshot(*self.table), self.rows))
         elif step == "maintain":
+            self.copies = []
             self.rows = [r for r in self.rows if r[self.kind.time or "temp"] != LONG_AGO]
             if self.history:
                 self.rows = self.history.maintain(self.rows, self.cut)
@@ -1461,6 +1484,9 @@ class Case:
         if change.rolls_back:
             snapshot, self.rows = self.appends[-2]
             compat_changes.roll_back(*table, snapshot)
+        if change.rewrites_rollup:
+            self.copies = self.rollup_files()
+            compat_changes.rewrite(self.cases.server, self.cases.bucket, ROLLUP_FOLDER)
         if change.columns:
             compat_changes.change_columns(*table, change.columns)
         if change.in_rows:
@@ -1492,15 +1518,23 @@ class Case:
 
     def check_history(self, who: str, step: str, history: History) -> None:
         """The same with the rollup's files. No column says when a row was written, but commits have numbers."""
-        rows = compat_changes.read(self.cases.server, self.cases.bucket, ROLLUP_FOLDER)
-        rows.sort(key=lambda row: row.pop(SEQUENCE))
-        buckets = {(row["day"], row["device"]): row for row in rows}
+        buckets = {(row["day"], row["device"]): row for row in self.newer(self.rollup_files(), history)}
         self.result.checks += 1
         right = history.buckets | {key: row for key, row in history.replaced.items() if row and row == buckets.get(key)}
         answers = [*buckets.values()], [*right.values()]
         if wrong := difference(*answers):
             self.problem(who, f"rollup files after {step}", wrong, answers)
         history.go_on(buckets, self.rows, damaged=bool(wrong) and who == "release")
+
+    def rollup_files(self) -> list[Row]:
+        """The buckets in the rollup's files, in the order of the commits that wrote them."""
+        rows = compat_changes.read(self.cases.server, self.cases.bucket, ROLLUP_FOLDER)
+        rows.sort(key=lambda row: row.pop(SEQUENCE))
+        return rows
+
+    def newer(self, rows: list[Row], history: History) -> list[Row]:
+        """Buckets with the right one in place of an older copy, where nothing tells which it is."""
+        return [history.buckets.get((row["day"], row["device"]), row) if row in self.copies else row for row in rows]
 
     def last_written(self, rows: list[Row], written: list[float]) -> dict[tuple[Any, ...], list[Row]]:
         """The row of each key that was written last.
@@ -1603,6 +1637,8 @@ class Case:
                 want = self.cases.process("main").do("unrouted", rollup_question(self.kind, self.names).sql)
                 want = [{c: row[c] for c in ("day", "device", *names)} for row in want]
             answer = process.call("sql", f"SELECT day, device, {', '.join(names)} FROM {ROLLUP}")
+            if self.history:
+                answer["ok"] = self.newer(answer.get("ok", []), self.history)
             self.compare(who, "check rollup table", answer, want)
         if self.kind.series:
             latest = process.call("latest", TABLE)
