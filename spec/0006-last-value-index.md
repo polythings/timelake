@@ -40,7 +40,10 @@ hundreds of thousands of series; making its cost per commit independent of the s
   merge needs it. Of a row written twice it has the later write, also if `read-dedup` or `dedup` is off (#308). An
   index is only right for the rows it was made from. If others commit first, the newest rows of the files appended since
   are added, or, after anything but appends and compactions, the table is scanned again. The commit goes on only on
-  top of a version with the same rows (#308).
+  top of a version with the same rows (#308). Up to 0.7.0 the index that `upgrade` built wasn't sorted, and
+  the appends after it could leave a series in it twice. So the merge looks whether an index is sorted, with the keys
+  it has encoded anyway. If not, the index and the new rows are sorted together, and the newest row of each series is
+  kept (#361). Until that append, `latest` can still give a series twice.
 - **Size.** The index has one row per series that has rows in the table. When retention drops partitions, the series
   whose newest row was in them leave the index in the same commit, so with a retention the index is bounded by the
   series seen within it, however many come and go. Without one it grows with every series ever seen, as the table does.
@@ -96,6 +99,7 @@ hundreds of thousands of series; making its cost per commit independent of the s
 - 2026-12-24: not read once the key was set back (#342)
 - 2026-12-23: retention takes out exactly the series whose rows it drops (#281, #19); before, also those whose newest
   row was past the retention in a partition that stayed.
-- 2026-12-24: an upgrade's index has the rows that others append while it is built (#308), and is sorted (#361)
+- 2026-12-24: an upgrade's index has the rows that others append while it is built (#308), and is sorted. One that isn't
+  is put right by the next append (#361).
 - 2026-12-24: not begun in a table whose newest snapshot has no `total-records`, or a wrong 0 (#366); before, the index
   had only the rows from then on.

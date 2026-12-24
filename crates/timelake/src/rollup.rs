@@ -1116,10 +1116,11 @@ pub(crate) async fn drop(lake: &Lake, name: &TableName) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::sync::Arc;
 
     use arrow::array::AsArray;
-    use arrow::datatypes::Int64Type;
+    use arrow::datatypes::{Int32Type, Int64Type};
     use futures::StreamExt;
 
     use super::*;
@@ -1244,6 +1245,41 @@ mod tests {
         t.rollback(snapshot).await.unwrap();
         crate::flush().await;
         (store, want)
+    }
+
+    /// Another process adds buckets to a rollup while it starts over. Its last-value index has every series that has a
+    /// bucket then.
+    #[tokio::test]
+    async fn buckets_added_while_a_rollup_starts_over_are_in_its_index() {
+        let store = before_retention(&WIDTHS[..1], "3650d", &[2, 1], &[0]).await;
+        let t = reopen(&store).table("iot.r").await.unwrap();
+        let snapshot = t.metadata().snapshots().map(|s| (s.sequence_number(), s.snapshot_id())).min().unwrap().1;
+        maintain_with(&store, MaintainOptions { expire: false, ..MaintainOptions::default() }).await.unwrap();
+        reopen(&store).table("iot.r").await.unwrap().rollback(snapshot).await.unwrap();
+        crate::flush().await;
+
+        let mut delete = store.hold(Op::Put, "iot/r_hour/metadata/v");
+        let run = tokio::spawn({
+            let store = Arc::clone(&store);
+            async move { maintain(&store).await }
+        });
+        delete.arrived().await;
+        let s = Session::new(reopen(&store));
+        let others = "SELECT bucket, arrow_cast(device + 10, 'Int32') AS device, total, n FROM iot.r_hour";
+        let others = s.sql(others).await.unwrap().collect().await.unwrap();
+        s.lake().table("iot.r_hour").await.unwrap().append(&others, no_maintenance()).await.unwrap();
+        crate::flush().await;
+        delete.release();
+        run.await.unwrap().unwrap();
+
+        let s = Session::new(reopen(&store));
+        assert!(s.lake().table("iot.r_hour").await.unwrap().last_value_index().is_some());
+        let devices = |rows: &RecordBatch| -> BTreeSet<i32> {
+            rows.column_by_name("device").unwrap().as_primitive::<Int32Type>().values().iter().copied().collect()
+        };
+        let stored = s.sql("SELECT device FROM iot.r_hour").await.unwrap().collect().await.unwrap();
+        let stored: BTreeSet<i32> = stored.iter().flat_map(devices).collect();
+        assert_eq!(devices(&s.latest("iot.r_hour").await.unwrap()), stored);
     }
 
     /// Queries on `iot.r` give what its rows give.
