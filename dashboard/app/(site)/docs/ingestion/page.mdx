@@ -172,7 +172,8 @@ The content type says how the body is read: `application/json`, `application/x-n
 |---|---|---|
 | 200 | Committed. Rejected records are counted, and the first 20 reasons listed | No |
 | 422 | Every record was rejected; they are in the dead-letter table | No |
-| 400, 401, 403, 408, 415 | The request can’t be read, isn’t allowed, or took longer than `read_timeout` | After correcting it |
+| 400, 401, 403, 415 | The request can’t be read or isn’t allowed | After correcting it |
+| 408 | The body took longer than `read_timeout` to arrive. Nothing was kept | Yes |
 | 413 | The body is over `max_body` or `limits.max_held_bytes` | In smaller parts |
 | 429 | The pipeline is full. Nothing was kept | Yes, later |
 | 503 | Not committed within `ack_timeout`, or the pipeline is stopping. The batch may still be committed | Yes, with the same key |
