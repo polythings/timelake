@@ -116,6 +116,11 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   that process returned the same error until `version-check-interval` was over, without asking the store again
   ([#351](https://github.com/polythings/timelake/issues/351)). With the default of a second it hardly showed. Now only
   the query that the look was for has the error, and the next one looks again. The TypeScript client had this too.
+- `latest` could leave out series, without an error, after another program had committed a snapshot without Iceberg's
+  optional `total-records`, or with a wrong 0: the next append took the table for empty, and started a last-value index
+  with only its own rows. Appends now count the rows from the manifest list if the snapshot doesn't say that there are
+  any. They start an index only in a table that is certainly empty, and record the right total again. `timelake upgrade`
+  builds the index of such a table, but can't tell one that an earlier version already began too late (#366).
 - Retention took a series out of the last-value index once its newest row was older than the retention, even while the
   partition with that row stayed, so `latest` and latest-row queries missed a series that a scan found. The index now
   loses exactly the series whose rows are dropped. In an existing table such a series is back with its next row.

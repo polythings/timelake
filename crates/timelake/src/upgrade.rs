@@ -181,8 +181,8 @@ async fn plan(table: &Table, opts: &UpgradeOptions) -> Result<Vec<UpgradeStep>> 
     if c.format_version < FORMAT_VERSION {
         steps.push(UpgradeStep::SetFormatVersion { from: c.format_version, to: FORMAT_VERSION });
     }
-    let has_rows = table.summary_value(summary::TOTAL_RECORDS).is_some_and(|n| n != "0");
-    if c.is_time_series() && has_rows && table.last_value_index().is_none() {
+    let has_rows = |s: HashMap<String, String>| s.get(summary::TOTAL_RECORDS).is_none_or(|rows| rows != "0");
+    if c.is_time_series() && table.last_value_index().is_none() && table.summary().await?.is_some_and(has_rows) {
         steps.push(UpgradeStep::BuildLastValueIndex);
     }
     if opts.compact {

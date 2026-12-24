@@ -3,15 +3,15 @@ number: 6
 title: Last-value index
 area: Tables and storage
 status: in-progress
-updated: 2026-12-23
+updated: 2026-12-24
 versions: [0.1.0, 0.5.0, unreleased]
 related: [7, 12, 19, 21]
-issues: [57, 119, 120, 288, 290]
+issues: [57, 119, 120, 288, 290, 366]
 ---
 
 # 6. Last-value index
 
-**In progress** · updated 2026-12-23 · versions 0.1.0, 0.5.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Millions of series](milestones/millions-of-series.md)
+**In progress** · updated 2026-12-24 · versions 0.1.0, 0.5.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Millions of series](milestones/millions-of-series.md)
 · related: [spec 7](0007-table-head.md), [spec 12](0012-late-data-and-dedup.md), [spec 19](0019-compaction.md), [spec 21](0021-reader.md)
 
 ## Summary
@@ -30,6 +30,11 @@ hundreds of thousands of series; making its cost per commit independent of the s
   100,000-row append to a table of 1,000,000 series 264 → 171 ms
   ([`bench/results/PERFORMANCE.md`](../bench/results/PERFORMANCE.md), P10). Among rows with the same series, the latest
   insertion time wins, then the later commit ([spec 12](0012-late-data-and-dedup.md)).
+- **The first index.** An append starts an index only in a table without rows, since it would lack the series of rows
+  that are there. The snapshot's `total-records` isn't enough to tell. Iceberg makes it optional, its Rust library goes
+  on without it after a snapshot that lacks it, and PyIceberg and Timelake 0.7.0 can count on from 0. So if it isn't a
+  number above 0, both writers add up the row counts of the manifest list, which a commit reads anyway. If that has files
+  without a row count, the table counts as having rows, and the new snapshot has no total (#366).
 - **Size.** The index has one row per series that has rows in the table. When retention drops partitions, the series
   whose newest row was in them leave the index in the same commit, so with a retention the index is bounded by the
   series seen within it, however many come and go. Without one it grows with every series ever seen, as the table does.
@@ -82,3 +87,5 @@ hundreds of thousands of series; making its cost per commit independent of the s
 - 2026-12-23: read and extended after another program changed the table's schema
 - 2026-12-23: retention takes out exactly the series whose rows it drops (#281, #19); before, also those whose newest
   row was past the retention in a partition that stayed.
+- 2026-12-24: not begun in a table whose newest snapshot has no `total-records`, or a wrong 0 (#366); before, the index
+  had only the rows from then on.
