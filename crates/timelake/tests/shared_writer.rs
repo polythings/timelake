@@ -3437,7 +3437,8 @@ async fn a_merge_that_finds_too_much_to_sort_leaves_some() {
 /// [`newer_first`], and then a reading of a third device for each of [`MORE`], not in the order of their times.
 fn newer_first_and_more(rows: &RecordBatch) -> RecordBatch {
     let more = arrow::compute::take_record_batch(rows, &Int32Array::from_value(0, MORE.len())).unwrap();
-    let columns = more.schema().fields().iter().zip(more.columns()).map(|(field, column)| {
+    let schema = more.schema();
+    let columns = schema.fields().iter().zip(more.columns()).map(|(field, column)| {
         let numbers = MORE.map(|i| match field.name().as_str() {
             "time" => third_device(i)[1],
             "device" => third_device(i)[0],
@@ -3451,7 +3452,7 @@ fn newer_first_and_more(rows: &RecordBatch) -> RecordBatch {
             arrow::compute::cast(&numbers, field.data_type()).unwrap()
         }
     });
-    let more = RecordBatch::try_new(more.schema(), columns.collect()).unwrap();
+    let more = RecordBatch::try_new(schema.clone(), columns.collect()).unwrap();
     arrow::compute::concat_batches(&more.schema(), &[newer_first(rows), more]).unwrap()
 }
 

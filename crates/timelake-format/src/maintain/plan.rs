@@ -1036,11 +1036,11 @@ mod tests {
             assert_eq!(groups(&compaction_plan(&day, &files, opts, now)), [vec![0, 1]]);
         }
 
-        // More files than a merge takes: 12 commits of one file and one of 14, or a commit of all of them.
+        // More files than a merge takes: 12 commits of one file and one of 14, or a commit of all of them, which is cut.
         let files = commits(&|i| i64::try_from(i.min(12)).unwrap(), &small, 26);
         assert_eq!(planned(&files, &full), (vec![(0..12).collect(), (12..26).collect()], true));
         let files = commits(&|_| 1, &small, 26);
-        assert_eq!(planned(&files, &full), (vec![(0..24).collect()], true));
+        assert_eq!(planned(&files, &full), (vec![(0..24).collect(), vec![24, 25]], true));
         // A part of one file isn't written again.
         let files = commits(&|i| i64::from(i > 0), &small, 25);
         assert_eq!(planned(&files, &full), (vec![(1..25).collect()], true));
