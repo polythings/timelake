@@ -3,8 +3,9 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::future::ready;
 use std::ops::Range;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -12,14 +13,15 @@ use arrow::array::{Float64Array, Int32Array, RecordBatch, TimestampMicrosecondAr
 use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use async_trait::async_trait;
 use bytes::Bytes;
-use futures::StreamExt;
 use futures::stream::BoxStream;
+use futures::{StreamExt, TryStreamExt};
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{
     CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreExt, PutMode,
     PutMultipartOptions, PutOptions, PutPayload, PutResult, UploadPart,
 };
+use tokio::sync::oneshot;
 
 use iceberg::spec::DataFileBuilder;
 use timelake_format::rows::{align_batch, sort_and_split, with_ingest_time};
@@ -57,6 +59,8 @@ pub(crate) enum Op {
     PutPart,
     /// Completing a multipart upload, which then stays open (as on S3).
     Complete,
+    /// Listings, by the prefix they ask for.
+    List,
 }
 
 /// Fails `op` on every path containing `pattern`.
@@ -66,16 +70,73 @@ pub(crate) struct Fault {
     pub pattern: String,
 }
 
-/// An in-memory store with switchable faults and latency, which counts the multipart uploads left
-/// open.
-#[derive(Debug, Default)]
+/// A request that waits at the store until the test lets it through (see [`FaultyStore::hold`]).
+#[derive(Debug)]
+pub(crate) struct Held {
+    arrived: Option<oneshot::Receiver<()>>,
+    release: oneshot::Sender<()>,
+}
+
+impl Held {
+    /// Waits until the request is at the store. Panics if it doesn't come.
+    pub(crate) async fn arrived(&mut self) {
+        if let Some(arrived) = self.arrived.take() {
+            let arrived = tokio::time::timeout(Duration::from_secs(60), arrived).await;
+            arrived.expect("the request comes").expect("the store keeps the gate until then");
+        }
+    }
+
+    /// Lets the request through.
+    pub(crate) fn release(self) {
+        self.release.send(()).expect("the request waits");
+    }
+}
+
+/// The store's side of a [`Held`].
+#[derive(Debug)]
+struct Gate {
+    op: Op,
+    pattern: String,
+    arrived: oneshot::Sender<()>,
+    release: oneshot::Receiver<()>,
+}
+
+/// Waits at the gate for `op` on `path`, if there is one. A gate stops one request.
+async fn pass(gates: &Mutex<Vec<Gate>>, op: Op, path: &str) {
+    let gate = {
+        let mut gates = gates.lock().unwrap_or_else(PoisonError::into_inner);
+        let found = gates.iter().position(|g| g.op == op && path.contains(&g.pattern));
+        found.map(|i| gates.remove(i))
+    };
+    if let Some(gate) = gate {
+        let _ = gate.arrived.send(());
+        let _ = gate.release.await;
+    }
+}
+
+/// Which paths a listing leaves out.
+type Hidden = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+/// An in-memory store with switchable faults, gates and latency, which counts the multipart
+/// uploads left open.
+#[derive(Default)]
 pub(crate) struct FaultyStore {
-    inner: InMemory,
+    inner: Arc<InMemory>,
     faults: Arc<Mutex<Vec<Fault>>>,
+    gates: Arc<Mutex<Vec<Gate>>>,
     latency: Arc<Mutex<Duration>>,
     open_uploads: Arc<AtomicUsize>,
     deleted: Arc<Mutex<Vec<String>>>,
-    gets: Arc<AtomicUsize>,
+    read: Arc<Mutex<Vec<String>>>,
+    /// What the next listings leave out, and how many of them.
+    hidden: Arc<Mutex<Option<(usize, Hidden)>>>,
+    no_e_tags: Arc<AtomicBool>,
+}
+
+impl fmt::Debug for FaultyStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FaultyStore").field("faults", &self.faults).finish_non_exhaustive()
+    }
 }
 
 impl FaultyStore {
@@ -84,9 +145,18 @@ impl FaultyStore {
         self.deleted.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
+    /// The path of every read request so far, in order.
+    pub(crate) fn read(&self) -> Vec<String> {
+        self.read.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
     /// Read requests so far.
     pub(crate) fn gets(&self) -> usize {
-        self.gets.load(Ordering::SeqCst)
+        self.read.lock().unwrap_or_else(PoisonError::into_inner).len()
+    }
+
+    fn count_read(&self, path: &Path) {
+        self.read.lock().unwrap_or_else(PoisonError::into_inner).push(path.to_string());
     }
 
     /// Multipart uploads started and neither completed nor aborted.
@@ -109,6 +179,30 @@ impl FaultyStore {
         self.faults().push(Fault { op, pattern: pattern.to_string() });
     }
 
+    /// Holds the next `op` on a path containing `pattern` before it takes effect, so a test can
+    /// run other work in between without a clock. [`Op::Get`], [`Op::Put`] and [`Op::List`] only.
+    pub(crate) fn hold(&self, op: Op, pattern: &str) -> Held {
+        let ((arrived, on_arrival), (release, on_release)) = (oneshot::channel(), oneshot::channel());
+        let gate = Gate { op, pattern: pattern.to_string(), arrived, release: on_release };
+        self.gates.lock().unwrap_or_else(PoisonError::into_inner).push(gate);
+        Held { arrived: Some(on_arrival), release }
+    }
+
+    /// Leaves the paths `hidden` says out of the next `listings`: with more objects than a page has,
+    /// those written while the pages are read can be missing.
+    pub(crate) fn hide(&self, listings: usize, hidden: impl Fn(&str) -> bool + Send + Sync + 'static) {
+        *self.hidden.lock().unwrap_or_else(PoisonError::into_inner) = Some((listings, Arc::new(hidden)));
+    }
+
+    /// Answers without `ETag`s from now on.
+    pub(crate) fn forget_e_tags(&self) {
+        self.no_e_tags.store(true, Ordering::SeqCst);
+    }
+
+    fn e_tag(&self, e_tag: Option<String>) -> Option<String> {
+        e_tag.filter(|_| !self.no_e_tags.load(Ordering::SeqCst))
+    }
+
     pub(crate) fn heal(&self) {
         self.faults().clear();
     }
@@ -127,6 +221,14 @@ impl FaultyStore {
     fn check(&self, op: Op, path: &Path) -> object_store::Result<()> {
         check(&self.faults, op, path)
     }
+}
+
+/// What this listing leaves out, by [`FaultyStore::hide`].
+fn hidden_from_next(hidden: &Mutex<Option<(usize, Hidden)>>) -> Option<Hidden> {
+    let mut next = hidden.lock().unwrap_or_else(PoisonError::into_inner);
+    let (listings, hidden) = next.take()?;
+    *next = (listings > 1).then(|| (listings - 1, Arc::clone(&hidden)));
+    Some(hidden)
 }
 
 async fn round_trip(latency: &Mutex<Duration>) {
@@ -212,6 +314,7 @@ impl ObjectStore for FaultyStore {
         mut opts: PutOptions,
     ) -> object_store::Result<PutResult> {
         self.round_trip().await;
+        pass(&self.gates, Op::Put, location.as_ref()).await;
         self.check(Op::Put, location)?;
         self.check(Op::Deny, location)?;
         if self.inner.head(location).await.is_ok() {
@@ -229,7 +332,8 @@ impl ObjectStore for FaultyStore {
                 opts.mode = PutMode::Overwrite;
             }
         }
-        self.inner.put_opts(location, payload, opts).await
+        let put = self.inner.put_opts(location, payload, opts).await?;
+        Ok(PutResult { e_tag: self.e_tag(put.e_tag), ..put })
     }
 
     async fn put_multipart_opts(
@@ -252,14 +356,17 @@ impl ObjectStore for FaultyStore {
     }
 
     async fn get_opts(&self, location: &Path, options: GetOptions) -> object_store::Result<GetResult> {
-        self.gets.fetch_add(1, Ordering::SeqCst);
+        self.count_read(location);
         self.round_trip().await;
+        pass(&self.gates, Op::Get, location.as_ref()).await;
         self.check(Op::Get, location)?;
-        self.inner.get_opts(location, options).await
+        let mut found = self.inner.get_opts(location, options).await?;
+        found.meta.e_tag = self.e_tag(found.meta.e_tag);
+        Ok(found)
     }
 
     async fn get_ranges(&self, location: &Path, ranges: &[Range<u64>]) -> object_store::Result<Vec<Bytes>> {
-        self.gets.fetch_add(1, Ordering::SeqCst);
+        self.count_read(location);
         self.round_trip().await;
         self.check(Op::Get, location)?;
         self.inner.get_ranges(location, ranges).await
@@ -281,13 +388,28 @@ impl ObjectStore for FaultyStore {
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        let latency = *self.latency.lock().unwrap_or_else(PoisonError::into_inner);
-        let delay = futures::stream::once(async move {
-            if !latency.is_zero() {
-                tokio::time::sleep(latency).await;
+        let (inner, latency) = (Arc::clone(&self.inner), Arc::clone(&self.latency));
+        let (faults, gates) = (Arc::clone(&self.faults), Arc::clone(&self.gates));
+        let (hidden, no_e_tags) = (Arc::clone(&self.hidden), Arc::clone(&self.no_e_tags));
+        let prefix = prefix.cloned().unwrap_or_default();
+        // Lists when the request is through, not when it is made.
+        futures::stream::once(async move {
+            round_trip(&latency).await;
+            pass(&gates, Op::List, prefix.as_ref()).await;
+            match check(&faults, Op::List, &prefix) {
+                Ok(()) => {
+                    let hidden = hidden_from_next(&hidden);
+                    let shown = move |o: &ObjectMeta| hidden.as_ref().is_none_or(|h| !h(o.location.as_ref()));
+                    let listed: Vec<_> = inner.list(Some(&prefix)).try_filter(|o| ready(shown(o))).collect().await;
+                    let no_e_tags = no_e_tags.load(Ordering::SeqCst);
+                    let e_tag = move |o: ObjectMeta| ObjectMeta { e_tag: o.e_tag.filter(|_| !no_e_tags), ..o };
+                    futures::stream::iter(listed).map_ok(e_tag).boxed()
+                }
+                Err(e) => futures::stream::once(async { Err(e) }).boxed(),
             }
-        });
-        delay.filter_map(|()| async { None }).chain(self.inner.list(prefix)).boxed()
+        })
+        .flatten()
+        .boxed()
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
@@ -314,6 +436,17 @@ pub(crate) async fn append_without_index(table: &Table, batches: &[RecordBatch])
 /// Appends rows as another Iceberg engine might: in the given order (unsorted, keys may repeat),
 /// to one partition, without a sort order id or a last-value index.
 pub(crate) async fn append_unsorted(table: &Table, partition: Option<i32>, batch: RecordBatch) -> Table {
+    append_rewritten(table, partition, batch, Bytes::clone).await
+}
+
+/// Like [`append_unsorted`], a file of the bytes `rewrite` makes of the one Timelake would write.
+pub(crate) async fn append_rewritten(
+    table: &Table,
+    partition: Option<i32>,
+    batch: RecordBatch,
+    rewrite: fn(&Bytes) -> Bytes,
+) -> Table {
+    let storage = table.lake().storage();
     let props = writer_properties(table).unwrap();
     let uploads = Uploads::default();
     let spec_id = table.metadata().default_partition_spec().spec_id();
@@ -322,24 +455,31 @@ pub(crate) async fn append_unsorted(table: &Table, partition: Option<i32>, batch
         None => batch,
     };
     let batch = align_batch(&batch, &table.schema()).unwrap();
-    let files = write_partition(table, partition, [batch], &props, &uploads).await.unwrap().into_iter().map(|f| {
-        DataFileBuilder::default()
+    let written = write_partition(table, partition, [batch], &props, &uploads).await.unwrap();
+    uploads.send().await.unwrap();
+    let mut files = vec![];
+    for f in written {
+        let bytes = rewrite(&storage.read(f.file_path()).await.unwrap());
+        let size = bytes.len() as u64;
+        storage.write(f.file_path(), bytes).await.unwrap();
+        let file = DataFileBuilder::default()
             .content(f.content_type())
             .file_path(f.file_path().to_string())
             .file_format(f.file_format())
             .partition(f.partition().clone())
             .partition_spec_id(spec_id)
             .record_count(f.record_count())
-            .file_size_in_bytes(f.file_size_in_bytes())
+            .file_size_in_bytes(size)
             .column_sizes(f.column_sizes().clone())
             .value_counts(f.value_counts().clone())
             .null_value_counts(f.null_value_counts().clone())
             .lower_bounds(f.lower_bounds().clone())
             .upper_bounds(f.upper_bounds().clone())
             .build()
-            .unwrap()
-    });
-    commit(table, Change::Append { files: files.collect(), latest: None }, HashMap::new(), uploads).await.unwrap().0
+            .unwrap();
+        files.push(file);
+    }
+    commit(table, Change::Append { files, latest: None }, HashMap::new(), uploads).await.unwrap().0
 }
 
 /// A lake on a [`FaultyStore`].
@@ -369,6 +509,12 @@ pub(crate) fn faulty_lake_multipart() -> (Lake, Arc<FaultyStore>) {
 /// Another lake on the same store, with cold caches: what a new process sees.
 pub(crate) fn reopen(store: &Arc<FaultyStore>) -> Lake {
     Lake::with_storage(Storage::from_store(store.clone(), "memory://test"), "memory://test/wh")
+}
+
+/// Like [`reopen`], with `timelake_metadata_cache_bytes=<bytes>`.
+pub(crate) fn reopen_caching_metadata(store: &Arc<FaultyStore>, bytes: u64) -> Lake {
+    let storage = Storage::from_store(store.clone(), "memory://test").cache_metadata(bytes);
+    Lake::with_storage(storage, "memory://test/wh")
 }
 
 /// Like [`reopen`], with `timelake_version_lookup=hint`.

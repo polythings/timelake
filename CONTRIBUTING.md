@@ -112,6 +112,8 @@ ideas we took and the projects we're studying.
 - **Test behaviour, not implementation**: query results, files on disk, errors. Avoid matching `EXPLAIN` strings or
   log text.
 - **Benchmarks are not tests.** They run by hand (`timebench`) or in the weekly run on AWS, never in CI.
+- **A change to commits, maintenance, or dropping a table** runs `uv run timebench orders`: every order of events around
+  a commit, on an S3 server in memory. `bench/tests` runs a small set of them.
 
 ## Checks
 
@@ -204,8 +206,10 @@ uv run python scripts/release.py 0.4.0 --push  # the same, then pushes main, wai
 ```
 
 The script runs `cargo semver-checks` on the library crates against the previous tag, so a patch release can't break the
-API, then sets the version in every package, turns `## Unreleased` into the release's section, rebuilds the WASM bundle,
-adds the release's upgrade fixture, runs the checks, commits and tags. With `--push`, it pushes `main` first and waits
+API, and `timebench orders`, which tries every order of events around a commit
+([bench/README.md](bench/README.md#orders-of-events-around-a-commit)). It then sets the version in every package, turns
+`## Unreleased` into the release's section, rebuilds the WASM bundle, adds the release's upgrade fixture, runs the
+checks, commits and tags. With `--push`, it pushes `main` first and waits
 for CI to pass on that commit; only then does it push the tag. If CI fails, the tag stays local: fix `main` and tag the
 fixed commit. `publish.yml` checks the same before it publishes anything, so a tag on a commit without a passing CI run
 publishes nothing. CI runs every commit on `main` to the end (only a pull request's older runs are cancelled), so every

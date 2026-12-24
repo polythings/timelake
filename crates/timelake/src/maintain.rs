@@ -21,7 +21,7 @@ use timelake_format::merge::{Merge, MergeOptions, Step};
 use timelake_format::rows::{align_batch, stable_sort};
 use tokio::sync::{Semaphore, mpsc};
 
-use crate::commit::{Change, commit, publish_retrying};
+use crate::commit::{Change, commit, publish_retrying, unless_gone};
 use crate::error::{Error, Result};
 use crate::rollup::{refresh_all, rows_rollups_lack};
 use crate::storage::Uploads;
@@ -44,8 +44,14 @@ const CONCURRENT_METADATA_READS: usize = 16;
 
 impl Table {
     /// Runs maintenance: refreshing rollups, then retention, then compaction, then snapshot expiry
-    /// and file cleanup. Returns the new table version.
+    /// and file cleanup. Returns the new table version. A version so old that its metadata file is
+    /// gone gives way to the newest one first: files it uses may be gone too.
     pub async fn maintain(&self, opts: MaintainOptions) -> Result<(Table, MaintainReport)> {
+        unless_gone(self).await?.maintain_this(opts).await
+    }
+
+    /// Like [`Table::maintain`], on this version: for one that was just committed.
+    pub(crate) async fn maintain_this(&self, opts: MaintainOptions) -> Result<(Table, MaintainReport)> {
         let started = Instant::now();
         let mut report = MaintainReport::default();
         let (mut table, mut expired) = (self.clone(), vec![]);
@@ -406,6 +412,7 @@ fn is_not_found(e: &Error) -> bool {
 async fn prune_metadata_files(table: &Table) -> Result<usize> {
     let storage = table.lake().storage();
     let listed = storage.list_prefix_all(&metadata_prefix(table.location())).await?;
+    let listed = listed.into_iter().map(|o| o.uri);
     let doomed = pruned_metadata(listed, table.version(), table.metadata().metadata_log().len());
     storage.delete_many(doomed).await
 }

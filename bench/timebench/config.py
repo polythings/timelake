@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from timebench import DATA
-from timebench.s3 import PROXY, S3Endpoint
+from timebench.s3 import PROXY, SETUP_PROXY, S3Endpoint
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -25,6 +25,8 @@ LAKES_ENV = "BENCH_LAKES"
 MACHINE_ENV = "BENCH_MACHINE"
 SERVERS_ENV = "BENCH_SERVERS"
 PROXY_ENV = "TIMEBENCH_PROXY"
+PROXY_ADMIN_ENV = "TIMEBENCH_PROXY_ADMIN"
+SETUP_ENV = "TIMEBENCH_S3_SETUP"
 TIMESCALEDB_ENV = "BENCH_TIMESCALEDB_DSN"
 CLICKHOUSE_ENV = "BENCH_CLICKHOUSE_URL"
 QUESTDB_HTTP_ENV = "BENCH_QUESTDB_HTTP"
@@ -53,6 +55,8 @@ class BenchConfig:
     """``infra/servers.sh``: when set, each database server runs only while its system does."""
     proxy: S3Endpoint = PROXY
     """The counting proxy S3 readers and writers go through (probes use its uncounted listener)."""
+    setup: S3Endpoint = SETUP_PROXY
+    """Where emptying and listing the tables' folder goes, uncounted."""
     timescaledb_dsn: str = ""
     """A TimescaleDB server used only for benchmarks; empty: none."""
     clickhouse_url: str = "http://default:bench@localhost:58123"
@@ -83,7 +87,10 @@ class BenchConfig:
             lakes=Path(env.get(LAKES_ENV) or default.lakes),
             machine=env.get(MACHINE_ENV, ""),
             servers=Path(env[SERVERS_ENV]) if env.get(SERVERS_ENV) else None,
-            proxy=S3Endpoint(env.get(PROXY_ENV) or default.proxy.address, admin=default.proxy.admin),
+            proxy=S3Endpoint(
+                env.get(PROXY_ENV) or default.proxy.address, admin=env.get(PROXY_ADMIN_ENV) or default.proxy.admin
+            ),
+            setup=S3Endpoint(env.get(SETUP_ENV) or default.setup.address),
             timescaledb_dsn=env.get(TIMESCALEDB_ENV, ""),
             clickhouse_url=env.get(CLICKHOUSE_ENV) or default.clickhouse_url,
             questdb_http=env.get(QUESTDB_HTTP_ENV) or default.questdb_http,
@@ -104,6 +111,8 @@ class BenchConfig:
             MACHINE_ENV: self.machine,
             SERVERS_ENV: str(self.servers or ""),
             PROXY_ENV: self.proxy.address,
+            PROXY_ADMIN_ENV: self.proxy.admin or "",
+            SETUP_ENV: self.setup.address,
             TIMESCALEDB_ENV: self.timescaledb_dsn,
             CLICKHOUSE_ENV: self.clickhouse_url,
             QUESTDB_HTTP_ENV: self.questdb_http,

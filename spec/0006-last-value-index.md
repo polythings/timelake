@@ -6,7 +6,7 @@ status: in-progress
 updated: 2026-12-23
 versions: [0.1.0, 0.5.0, unreleased]
 related: [7, 12, 21]
-issues: [57, 119, 120, 290]
+issues: [57, 119, 120, 288, 290]
 ---
 
 # 6. Last-value index
@@ -34,6 +34,10 @@ hundreds of thousands of series; making its cost per commit independent of the s
   whose newest row was in them leave the index in the same commit, so with a retention the index is bounded by the
   series seen within it, however many come and go. Without one it grows with every series ever seen, as the table does.
   A maximum age for the index alone is not built: `latest` would miss series that a scan finds.
+- **Schema changes:** an index has the columns the table had when it was written. Reading and extending it fits it to
+  the table's schema by Iceberg field id: a renamed column keeps its values, a dropped one is left out, and a new one
+  is null. The same goes for the index in a head, whose metadata can be newer than its index: a Timelake up to 0.7 that
+  commits on top of a schema change can write such heads. Only top-level columns are fitted (#288).
 - **Reads:** the Timelake reader rewrites latest-row queries (`ROW_NUMBER() … = 1`, `ORDER BY time DESC LIMIT 1` per
   series, `timelake latest`) onto the index. v0: 12 requests instead of 1,700–3,600 on S3; with the head, a cold
   `latest` takes one round trip.
@@ -54,6 +58,7 @@ hundreds of thousands of series; making its cost per commit independent of the s
 - [#57](https://github.com/polythings/timelake/issues/57) Query: answer "list the series" from the last-value index
 - [#119](https://github.com/polythings/timelake/issues/119) Last-value index: deltas per commit instead of rewriting the whole index
 - [#120](https://github.com/polythings/timelake/issues/120) Last-value index for mostly idle series
+- [#288](https://github.com/polythings/timelake/issues/288) Last-value index: fit fields added inside a struct column by another engine
 - [#290](https://github.com/polythings/timelake/issues/290) Last-value index: rebuild it in tables that lost series to retention
 
 ## History
@@ -62,5 +67,6 @@ hundreds of thousands of series; making its cost per commit independent of the s
 - 2026-10-16: insertion time decides the latest row
 - 2026-10-19: extended by merging sorted indexes; moved from SPEC.md (spec 6, spec 26) into this spec when the specs
   were regrouped one per feature.
+- 2026-12-23: read and extended after another program changed the table's schema
 - 2026-12-23: retention takes out exactly the series whose rows it drops (#281, #19); before, also those whose newest
   row was past the retention in a partition that stayed.

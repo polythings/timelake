@@ -20,7 +20,7 @@ use parquet::file::reader::{ChunkReader, Length};
 
 use crate::append::PartitionFiles;
 use crate::bounds::{self, Bound};
-use crate::commit::{Change, MAX_ATTEMPTS, backoff_millis, commit, put_metadata};
+use crate::commit::{Change, MAX_ATTEMPTS, backoff_millis, commit, publish, reload, still_there};
 use crate::error::{WriteError, WriteResult};
 use crate::footer;
 use crate::iceberg::{DataFile, Entry, read_manifest, read_manifest_list, time_partition};
@@ -484,7 +484,7 @@ async fn expire<H: Host>(host: &H, table: TableState, report: &mut MaintainRepor
     for attempt in 1..=MAX_ATTEMPTS {
         if attempt > 1 {
             host.sleep_ms(backoff_millis(attempt, host.random_u64())).await;
-            table = TableState::load(host, &table.location).await?;
+            table = reload(host, &table).await?;
         }
         let (expired_table, expired, kept) = match publish_expiry(host, &table).await? {
             Expiry::Nothing => return Ok(table),
@@ -524,6 +524,10 @@ async fn publish_expiry<H: Host>(host: &H, table: &TableState) -> WriteResult<Ex
     if ids.is_empty() {
         return Ok(Expiry::Nothing);
     }
+    // Of an outdated version, the snapshots due and what they use are not the table's any more.
+    if !still_there(host, &table.id(), &metadata_uri(&table.location, table.version)).await {
+        return Ok(Expiry::Lost);
+    }
     let (expired, remaining): (Vec<_>, Vec<_>) = snapshots.into_iter().partition(|s| ids.contains(&s.id));
     // What the kept snapshots use, read in full before anything changes: a file left out would be
     // deleted.
@@ -532,8 +536,7 @@ async fn publish_expiry<H: Host>(host: &H, table: &TableState) -> WriteResult<Ex
     let metadata = table.metadata.without_snapshots(&ids, &previous, host.now_ms())?;
     // Loaded first: metadata this Timelake can't load is never committed.
     let next = TableState::from_metadata(&table.location, table.version + 1, metadata)?;
-    let uri = metadata_uri(&table.location, next.version);
-    if !put_metadata(host, &uri, next.metadata.to_json().into_bytes()).await? {
+    if !publish(host, table, &next).await? {
         return Ok(Expiry::Lost);
     }
     // Expiry keeps the current snapshot: its files, index and footers stay.

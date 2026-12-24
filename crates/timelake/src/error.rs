@@ -1,6 +1,7 @@
 use std::convert::Infallible;
 
 use thiserror::Error as ThisError;
+use timelake_format::error::RETRY_UNKNOWN;
 
 /// `Result` with Timelake's [`Error`].
 pub type Result<T, E = Error> = std::result::Result<T, E>;
@@ -25,8 +26,10 @@ pub enum Error {
     #[error("commit conflict: {0}")]
     Conflict(String),
     /// A commit whose outcome can't be told: its metadata may be in the table. Nothing it wrote
-    /// was deleted; load the table again to see whether it committed.
-    #[error("commit outcome unknown: {0}")]
+    /// was deleted. An append can be tried again with the same batch id, which is found as long as
+    /// its snapshot is kept; without one, the rows may then be there twice. Any other change can
+    /// just be made again.
+    #[error("commit outcome unknown: {0}. {retry}", retry = RETRY_UNKNOWN)]
     CommitUnknown(String),
     /// An invalid table contract property, duration, or partition value.
     #[error(transparent)]

@@ -13,6 +13,8 @@ from timelake._types import (
     CacheStats,
     HasArrowSchema,
     MaintainReport,
+    QueryStats,
+    RequestStats,
     TableInfo,
     UpgradeReport,
 )
@@ -105,6 +107,22 @@ class Lake:
             RuntimeError: The query failed to plan or run.
         """
 
+    def sql_with_stats(self, query: str, namespace: str = "default") -> tuple[pa.Table, QueryStats]:
+        """Runs SQL like ``sql``, and also returns what the query read.
+
+        The ``scan`` counts are the query's own. The caches and the store are shared by the lake's users, so the
+        other counts include what queries running at the same time did.
+
+        Raises:
+            RuntimeError: The query failed to plan or run.
+        """
+
+    def request_stats(self) -> RequestStats:
+        """The requests sent to the object store since the lake was opened, by kind, with retries.
+
+        All zero for local files.
+        """
+
     def cache_stats(self) -> CacheStats | None:
         """What the block cache did since the lake was opened, or ``None`` with the cache off.
 
@@ -152,12 +170,14 @@ class Table:
             data: A pyarrow RecordBatch, Table or RecordBatchReader, a polars DataFrame, or anything with
                 ``__arrow_c_stream__``.
             batch_id: Idempotency key: a batch id that was already committed is skipped and reported with
-                ``duplicate=True``.
+                ``duplicate=True``, as long as the snapshot of that commit is kept.
             maintain: Overrides the table's auto-maintenance setting for this append.
 
         Raises:
             ValueError: The data doesn't fit the table schema.
             ConflictError: A concurrent commit could not be rebased.
+            RuntimeError: "commit outcome unknown": the rows may be in the table or not. Append them again with the
+                same batch id.
         """
 
     def maintain(
@@ -167,6 +187,7 @@ class Table:
 
         Raises:
             ConflictError: A concurrent commit could not be rebased.
+            RuntimeError: "commit outcome unknown": the change may be in the table or not. Make it again.
         """
 
     def upgrade(self, dry_run: bool = False, compact: bool = True, keep_snapshots: str = "7d") -> UpgradeReport:
@@ -182,6 +203,7 @@ class Table:
 
         Raises:
             ConflictError: A concurrent commit could not be rebased.
+            RuntimeError: "commit outcome unknown": the change may be in the table or not. Make it again.
         """
 
     def set_properties(self, properties: Mapping[str, str | None]) -> None:
@@ -193,6 +215,7 @@ class Table:
         Raises:
             ValueError: An unknown setting, a bad value, or one that is fixed when the table is created.
             ConflictError: A concurrent commit could not be rebased.
+            RuntimeError: "commit outcome unknown": the change may be in the table or not. Make it again.
         """
 
     def rollback(self, snapshot_id: int) -> None:
@@ -203,7 +226,7 @@ class Table:
         """
 
     def refresh(self) -> None:
-        """Reloads the latest committed version."""
+        """Reloads the latest committed version; of the new table, if this one was dropped and created again."""
 
     def info(self) -> TableInfo:
         """Contract, size and layout of the current version: the fields of ``timelake info --json``."""
