@@ -18,6 +18,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arrow_array::RecordBatch;
+use lakekit_core::StoreError;
 
 use crate::error::{WriteError, WriteResult};
 use crate::iceberg::{
@@ -34,10 +35,12 @@ use crate::store::{Host, Store, uuid_v4};
 use crate::summary;
 use crate::table::TableState;
 
+mod put;
 mod verify;
 mod versions;
 
-pub use verify::{Check, Doubt, NewVersion, Outcome, Put, Step, Verdict};
+pub use put::{MAX_SENDS, Put, Sends};
+pub use verify::{Check, Doubt, NewVersion, Outcome, Step, Verdict};
 pub use versions::{Newest, VersionId, is_table, newest_version, same_table, table_uuid_in};
 
 /// Above this many manifests, an append merges the existing ones into one, keeping scan planning
@@ -502,6 +505,18 @@ pub(crate) async fn still_there<H: Host>(host: &H, base: &VersionId, uri: &str) 
     host.get(uri).await.map_or(true, |found| found.is_some_and(|file| base.is(&file) != Some(false)))
 }
 
+/// Whether `e`, from building the next version on `base`, only says that the table has gone on: a file that
+/// `base` uses expired. The metadata file of `base` can still be there, if its delete hasn't arrived yet, or
+/// failed, or with settings that keep metadata files longer than snapshots.
+async fn has_expired<H: Host>(host: &H, base: &TableState, e: &WriteError) -> bool {
+    matches!(e, WriteError::NotFound(_))
+        && match find(host, base, true).await {
+            Ok(Found::There { newest, .. }) => newest.version > base.version,
+            Ok(Found::Gone(_)) => true,
+            Err(_) => false,
+        }
+}
+
 /// Publishes `next`, built on `base`, unless a version with its number is there; `false` if the
 /// writer lost the race. The version counts only once a [`Check`] after the put confirms it. An
 /// outcome that can't be told is [`WriteError::CommitUnknown`]: nothing that `next` references may
@@ -510,19 +525,15 @@ pub(crate) async fn publish<H: Host>(host: &H, base: &TableState, next: &TableSt
     let uri = metadata_uri(&next.location, next.version);
     let bytes = next.metadata.to_json().into_bytes();
     let unknown = |e: String| WriteError::CommitUnknown(format!("{uri}: {e}"));
-    let (put, failure) = match host.put_if_absent(&uri, bytes.clone()).await {
-        Ok(true) => (Put::Landed, None),
-        answer => {
-            let found = host.get(&uri).await;
-            let content = found.as_ref().map(Option::as_deref);
-            (Put::read_back(answer.is_err(), &content, &bytes, next.version), answer.err().or(found.err()))
-        }
-    };
+    let (put, failure) = put_version(host, &uri, next.version, &bytes).await;
     let snapshot = next.metadata.current_snapshot_id().filter(|id| !base.metadata.has_snapshot(*id));
     let new = NewVersion { id: next.id(), snapshot: snapshot.map(|id| (id, base.metadata.next_sequence_number())) };
-    let landed = put == Put::Landed;
+    let (landed, refused) = (put == Put::Landed, put == Put::Refused);
     let mut check = Check::new(base.id(), new, put);
-    let outcome = settle(host, base, true, &mut check).await.map_err(|e| unknown(e.to_string()))?;
+    let outcome = match settle(host, base, true, &mut check).await {
+        Err(_) if refused => return Ok(false),
+        outcome => outcome.map_err(|e| unknown(e.to_string()))?,
+    };
     let verdict = outcome.verdict;
     if landed && matches!(verdict, Verdict::Outdated | Verdict::Replaced | Verdict::Dropped) {
         // Beside the table, or hiding the one created in its place. Left there, it is only safe
@@ -538,10 +549,31 @@ pub(crate) async fn publish<H: Host>(host: &H, base: &TableState, next: &TableSt
         Verdict::Outdated => Ok(false),
         Verdict::Replaced => Err(replaced(base)),
         Verdict::Dropped => Err(dropped(base)),
+        // Only which version to go on from.
+        Verdict::Unknown(_) if refused => Ok(false),
         Verdict::Unknown(doubt) => {
             let failure = failure.map_or_default(|e| format!(" ({e})"));
             Err(unknown(format!("can't tell whether the version is one of the table's: {doubt}{failure}")))
         }
+    }
+}
+
+/// Sends version `version`, the file `bytes` at `uri`, until the outcome is clear, as [`Sends`] says,
+/// and returns what failed, if anything did.
+async fn put_version<H: Host>(host: &H, uri: &str, version: u64, bytes: &[u8]) -> (Put, Option<StoreError>) {
+    let (mut sends, mut failure) = (Sends::new(put::MAX_SENDS_SHARED), None);
+    loop {
+        let answer = host.put_if_absent(uri, bytes.to_vec()).await;
+        let put = sends.answered(answer.as_ref().ok().copied());
+        failure = answer.err().or(failure);
+        if let Some(put) = put {
+            return (put, failure);
+        }
+        let found = host.get(uri).await;
+        if let Some(put) = sends.read_back(&found.as_ref().map(Option::as_deref), bytes, version) {
+            return (put, failure.or(found.err()));
+        }
+        host.sleep_ms(sends.wait_millis(host.random_u64())).await;
     }
 }
 
@@ -617,7 +649,11 @@ async fn attempt_commit<H: Host, S: BuildHasher>(
         if !there {
             return Ok(None);
         }
-        let (next, index) = prepared?;
+        let (next, index) = match prepared {
+            Ok(prepared) => prepared,
+            Err(e) if has_expired(host, base, &e).await => return Ok(None),
+            Err(e) => return Err(e),
+        };
         Ok::<_, WriteError>(publish(host, base, &next).await?.then_some((next, index)))
     }
     .await;

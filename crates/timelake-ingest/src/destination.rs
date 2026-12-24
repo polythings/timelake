@@ -64,7 +64,13 @@ impl Destination for LakeTable {
         };
         let table = self.table.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let options = AppendOptions { batch_id: Some(part.id.clone()), ..AppendOptions::default() };
-        let (table, result) = table.append(&part.rows, options).await?;
+        let appended = table.append(&part.rows, options).await;
+        if matches!(appended, Err(timelake::Error::CommitUnknown(_))) {
+            // The batch is appended again, which has to end otherwise.
+            let table = table.caught_up().await;
+            *self.table.lock().unwrap_or_else(PoisonError::into_inner) = table;
+        }
+        let (table, result) = appended?;
         if let Some(Err(e)) = &result.maintenance {
             // The rows are committed; the next append's maintenance picks up what this one left.
             tracing::warn!(table = %table.name(), error = %e, "maintenance after an append failed");
