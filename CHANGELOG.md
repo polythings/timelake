@@ -194,6 +194,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   have the same ones, so every process then got "table not found". Expiry now makes sure that the files are its own
   table's, and that the table is still there, before it deletes any.
   ([#293](https://github.com/polythings/timelake/issues/293))
+- On GCS and local disk, an expiry in which one of several deletions failed could leave a gap in the table's versions.
+  A process that still had the version before the gap open then went on reading old data until the next expiry. The
+  versions that stay now have no gap there.
+  ([#313](https://github.com/polythings/timelake/issues/313))
 - Queries lost rows with NaN in a float column when a file, a row group, or a page was skipped by its bounds, which leave
   NaN out: `WHERE value > 7`, `value <> 5`, `value = 'NaN'`, and sorts with a limit could miss them, depending on how the
   data was spread over files. A file that has NaN in a column, or whose manifest doesn't count them, is no longer skipped
