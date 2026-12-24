@@ -15,6 +15,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   client of both versions have to give the answers worked out from the rows. CI runs a part, the release script all.
 - Benchmarks: `timebench reads` sends a stream of small reads (latest values, the last hour, now and then a long range)
   to tables a run left, and reports p50, p90, and p99, requests, and the share served by each tier of the cache.
+- Limits for queries, as session settings, all off by default: `memory-limit` with `spill-to-disk` (a query that needs
+  more memory uses temporary files, or fails with an error instead of taking the process down), `query-timeout`, and
+  `max-time-buckets` (a query for more time buckets fails before it reads data). `Error::LimitExceeded` in Rust.
 - Benchmarks: `timebench writers` measures many writers on one table, closed loop or paced, with batches sent twice, and
   compares every row with what was sent. One case lets a writer wait while another commits 150 times.
 - Storage option `timelake_request_rate`: when the store throttles (429 or 503), all requests of the lake slow down, and
@@ -161,6 +164,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   held the table, and the table held the lake. A process that opened a lake for each query or each event grew by the
   data each one had read, and kept 2 to 6 connections open for each. Dropping the lake and its tables now frees both. A
   table still works after the lake it came from is dropped.
+- With `head-format=json`, a series whose latest value was NaN or infinity got null for it in queries for the latest rows,
+  and the next append by another process wrote the null into the last-value index (#306). Such an index now stays out of
+  a JSON head, and one in a head of 0.7.0 or older isn't used if it has nulls in a float column. An index that already has
+  the null gets the right value with the series' next reading. Data files and other queries weren't affected.
 - Queries failed with "not found" if the warehouse's path had a space, a letter such as `ü`, or a character such as `~`,
   `%`, `#`, or `[` in it, as iCloud's folder `com~apple~CloudDocs` has (#322). Writing, `latest()`, and compaction worked.
 - The WebAssembly module in the TypeScript package contained folder names of the machine it was built on, as the places
@@ -206,6 +213,22 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   merged on their own. **Upgrade every process that writes to such a table**: 0.7.0 and older go on putting values into
   the wrong column. Files that they compacted after the change stay wrong: `timelake rollback` to a snapshot from before
   that compaction brings the old files back, without the rows written since, until that snapshot expires.
+- **Wrong rows from the TypeScript client on tables with a struct, list, or map column**
+  ([#303](https://github.com/polythings/timelake/issues/303)), also in 0.7.0. `range()` and `bucket()` left out nested
+  columns or parts of them, and columns whose name is also that of a field inside an earlier struct, without an error. A
+  filter on such a column could miss rows. Nested columns now come whole, and `zodSource` gives them the type
+  `z.unknown()`, not `z.string()`.
+- **The TypeScript client finds columns by their Iceberg field ids**
+  ([#287](https://github.com/polythings/timelake/issues/287)). After another program renamed a column, `range()` and
+  `bucket()` left out its older values, and after two columns swapped their names, they returned each one's under the
+  other's name. Now every value comes under the name its column has today, and `range({ series: 1 })` works on a table
+  whose series key was renamed. If the key columns can't be told, queries stop with an error, and so does one that needs
+  a column that a file without field ids doesn't tell. After the name of any column has gone to another one, or if the
+  metadata has lost an old schema, `latest()` reads the data files, since 0.7.0 and older may have left series out of the
+  last-value index or put values into the wrong column.
+- **The TypeScript client returns a column that a file lacks as null**, where the row didn't have it before, for example
+  in readings from before the column was added. In a Zod schema of your own, such a column needs `.nullable()`;
+  `.optional()` alone refuses the null. `zodSource` writes `.nullable()` already.
 - `timelake maintain` expires snapshots and deletes unused files also when a step before that fails, such as refreshing a
   rollup. It returned the error first, so such a table kept every snapshot.
 - `column IN (…)` with more than 20 values lost rows if a data file had its columns in another order than the table, as

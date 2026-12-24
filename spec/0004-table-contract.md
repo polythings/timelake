@@ -106,9 +106,9 @@ readings that aren't duplicates, also those that a newer version wrote. Nothing 
 version lets them read and write ([spec 8](0008-format-versions.md)).
 
 Data files are matched with the table's columns by field id as well (`timelake_format::columns`): the footer of a file
-gets the names of today, and code that goes by name reads the right columns. Queries ([spec 21](0021-reader.md)) and
-compaction ([spec 19](0019-compaction.md)) do so. **Not done yet:** the browser reader still takes the names from the
-properties (#287), and so does a rollup's definition for its raw table's columns (#292).
+gets the names of today, and code that goes by name reads the right columns. Queries and the browser reader
+([spec 21](0021-reader.md)) and compaction ([spec 19](0019-compaction.md)) do so. **Not done yet:** a rollup's
+definition still has its raw table's columns by name (#292).
 
 ### Documented schema templates (not mandatory)
 | Template | Example schema | Best for |
