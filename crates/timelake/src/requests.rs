@@ -1,5 +1,5 @@
-//! Counting the requests an object store gets (spec 21). The count is taken where `object_store` sends HTTP requests,
-//! so it includes listings, retries, and each part of a multipart upload.
+//! Counting the requests an object store gets (spec 21), and limiting their rate (spec 22). Both happen where
+//! `object_store` sends HTTP requests, so they cover listings, retries, and each part of a multipart upload.
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -8,6 +8,8 @@ use async_trait::async_trait;
 use object_store::ClientOptions;
 use object_store::client::{HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse, HttpService};
 use serde::Serialize;
+
+use crate::rate_limit::{Lane, RateLimit, RequestRate};
 
 /// The requests a store was sent since it was opened, retries included. Stores without requests (local files,
 /// memory) stay at zero.
@@ -55,7 +57,7 @@ impl RequestStats {
 
 /// The counters behind [`RequestStats`], shared by a store's clients.
 #[derive(Debug, Default)]
-pub(crate) struct RequestCounters {
+struct RequestCounters {
     get: AtomicU64,
     head: AtomicU64,
     list: AtomicU64,
@@ -67,7 +69,7 @@ pub(crate) struct RequestCounters {
 }
 
 impl RequestCounters {
-    pub(crate) fn stats(&self) -> RequestStats {
+    fn stats(&self) -> RequestStats {
         let load = |n: &AtomicU64| n.load(Ordering::Relaxed);
         RequestStats {
             get: load(&self.get),
@@ -89,6 +91,23 @@ impl RequestCounters {
             RequestKind::Put => &self.put,
             RequestKind::Delete => &self.delete,
         }
+    }
+}
+
+/// What the clients of a store share: the counts of their requests, and the limit on their rate.
+#[derive(Debug, Default)]
+pub(crate) struct Requests {
+    counters: RequestCounters,
+    limit: RateLimit,
+}
+
+impl Requests {
+    pub(crate) fn new(rate: RequestRate) -> Self {
+        Self { counters: RequestCounters::default(), limit: RateLimit::new(rate) }
+    }
+
+    pub(crate) fn stats(&self) -> RequestStats {
+        self.counters.stats()
     }
 }
 
@@ -120,42 +139,52 @@ impl RequestKind {
     }
 }
 
-/// Makes a store's HTTP client count its requests.
+/// Whether the request is for the metadata of a table: an object directly in a folder `metadata`, or a listing of some.
+/// Tables and namespaces can have that name, too.
+fn lane(request: &HttpRequest) -> Lane {
+    let uri = request.uri();
+    let prefix = uri.query().and_then(|q| q.split('&').find_map(|p| p.strip_prefix("prefix=")));
+    // GCS has the slashes of a path encoded, and every store those of a listing's prefix.
+    let path = prefix.unwrap_or(uri.path()).replace("%2F", "/");
+    if path.rsplit('/').nth(1) == Some("metadata") { Lane::Metadata } else { Lane::Data }
+}
+
+/// Makes a store's HTTP client count its requests and keep to its rate.
 ///
-/// `object_store` also gets a client for each source of credentials, whose requests aren't the store's and aren't
-/// counted. It connects them first and the client for objects last, on every store
+/// `object_store` also gets a client for each source of credentials, whose requests aren't the store's, so they
+/// aren't counted or held back. It connects them first and the client for objects last, on every store
 /// (`requests_are_counted_on_every_store` tests it).
 #[derive(Debug)]
-pub(crate) struct CountingConnector<C> {
+pub(crate) struct RequestConnector<C> {
     inner: Arc<C>,
     /// How many clients were connected.
     clients: Arc<AtomicUsize>,
     /// What the one connected last sends its requests with.
     last: Connected,
-    counters: Arc<RequestCounters>,
+    requests: Arc<Requests>,
 }
 
-impl<C> Clone for CountingConnector<C> {
+impl<C> Clone for RequestConnector<C> {
     fn clone(&self) -> Self {
-        let Self { inner, clients, last, counters } = self;
-        Self { inner: inner.clone(), clients: clients.clone(), last: last.clone(), counters: counters.clone() }
+        let Self { inner, clients, last, requests } = self;
+        Self { inner: inner.clone(), clients: clients.clone(), last: last.clone(), requests: requests.clone() }
     }
 }
 
-impl<C: HttpConnector> CountingConnector<C> {
-    pub(crate) fn new(inner: C, counters: Arc<RequestCounters>) -> Self {
-        Self { inner: Arc::new(inner), clients: Arc::default(), last: Connected::default(), counters }
+impl<C: HttpConnector> RequestConnector<C> {
+    pub(crate) fn new(inner: C, requests: Arc<Requests>) -> Self {
+        Self { inner: Arc::new(inner), clients: Arc::default(), last: Connected::default(), requests }
     }
 
     /// For a second store that differs from the one built with this connector only in how it uses the client. It
-    /// connects nothing new: both share the connections of the first one's client for objects. The second store
-    /// gets clients for its credentials, too, which aren't counted either.
-    pub(crate) fn connected(&self) -> CountingConnector<Connected> {
-        CountingConnector::new(self.last.clone(), self.counters.clone())
+    /// connects nothing new: both share the connections of the first one's client for objects, their counters, and
+    /// the limit on their rate. The second store gets clients for its credentials, too, which aren't counted either.
+    pub(crate) fn connected(&self) -> RequestConnector<Connected> {
+        RequestConnector::new(self.last.clone(), self.requests.clone())
     }
 }
 
-/// See [`CountingConnector::connected`].
+/// See [`RequestConnector::connected`].
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Connected(Arc<Mutex<Option<HttpClient>>>);
 
@@ -166,47 +195,50 @@ impl HttpConnector for Connected {
     }
 }
 
-impl<C: HttpConnector> HttpConnector for CountingConnector<C> {
+impl<C: HttpConnector> HttpConnector for RequestConnector<C> {
     fn connect(&self, options: &ClientOptions) -> object_store::Result<HttpClient> {
         let inner = self.inner.connect(options)?;
         *self.last.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(inner.clone());
-        Ok(HttpClient::new(Counting {
+        Ok(HttpClient::new(Counted {
             inner,
             number: self.clients.fetch_add(1, Ordering::Relaxed) + 1,
             clients: self.clients.clone(),
-            counters: self.counters.clone(),
+            requests: self.requests.clone(),
         }))
     }
 }
 
 #[derive(Debug)]
-struct Counting {
+struct Counted {
     inner: HttpClient,
     /// The client's place among the `clients` of its store, from 1.
     number: usize,
     clients: Arc<AtomicUsize>,
-    counters: Arc<RequestCounters>,
+    requests: Arc<Requests>,
 }
 
 #[async_trait]
-impl HttpService for Counting {
+impl HttpService for Counted {
     async fn call(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
         if self.number != self.clients.load(Ordering::Relaxed) {
             return self.inner.execute(request).await;
         }
         let kind = RequestKind::of(&request);
+        let Requests { counters, limit } = self.requests.as_ref();
         let add = |counter: &AtomicU64, n: u64| counter.fetch_add(n, Ordering::Relaxed);
-        add(self.counters.of(kind), 1);
+        add(counters.of(kind), 1);
         if kind == RequestKind::Put {
-            add(&self.counters.bytes_written, request.body().content_length() as u64);
+            add(&counters.bytes_written, request.body().content_length() as u64);
         }
+        let sent = limit.acquire(lane(&request)).await;
         let response = self.inner.execute(request).await?;
         if matches!(response.status().as_u16(), 429 | 503) {
-            add(&self.counters.throttled, 1);
+            add(&counters.throttled, 1);
+            limit.throttled(sent);
         }
         if kind == RequestKind::Get && response.status().is_success() {
             let length = response.headers().get("content-length").and_then(|v| v.to_str().ok()?.parse().ok());
-            add(&self.counters.bytes_read, length.unwrap_or(0));
+            add(&counters.bytes_read, length.unwrap_or(0));
         }
         Ok(response)
     }
@@ -220,6 +252,7 @@ pub(crate) mod tests {
     use futures::TryStreamExt;
     use object_store::aws::AmazonS3Builder;
     use object_store::azure::MicrosoftAzureBuilder;
+    use object_store::client::HttpRequestBody;
     use object_store::gcp::GoogleCloudStorageBuilder;
     use object_store::http::HttpBuilder;
     use object_store::path::Path;
@@ -309,8 +342,8 @@ pub(crate) mod tests {
             RequestKind::Delete => respond(200, "<DeleteResult></DeleteResult>"),
             _ => respond(200, ""),
         });
-        let counters = Arc::new(RequestCounters::default());
-        let connector = CountingConnector::new(server.clone(), counters.clone());
+        let requests = Arc::new(Requests::default());
+        let connector = RequestConnector::new(server.clone(), requests.clone());
         let s3 = AmazonS3Builder::new()
             .with_bucket_name("bench")
             .with_region("us-east-2")
@@ -327,9 +360,10 @@ pub(crate) mod tests {
         let _ = s3.delete(&path).await;
         let expected =
             RequestStats { get: 2, head: 1, list: 1, put: 1, delete: 1, throttled: 1, bytes_read: 5, bytes_written: 3 };
-        assert_eq!(counters.stats(), expected, "{:?}", server.seen.lock().unwrap());
+        assert_eq!(requests.stats(), expected, "{:?}", server.seen.lock().unwrap());
         assert_eq!(expected.total(), 6);
-        assert_eq!(counters.stats().since(&expected), RequestStats::default());
+        assert!(requests.limit.is_lowered(), "the throttled request lowers the rate");
+        assert_eq!(requests.stats().since(&expected), RequestStats::default());
     }
 
     /// A server that gives any credential provider a token, and any object as `12345`.
@@ -350,7 +384,7 @@ pub(crate) mod tests {
         })
     }
 
-    type Connector = CountingConnector<FakeServer>;
+    type Connector = RequestConnector<FakeServer>;
 
     /// Stores with how many requests each sends for credentials. Names don't tell the two kinds of request apart: those
     /// for credentials name the bucket or container here, and those for objects needn't (S3 by host).
@@ -398,13 +432,46 @@ pub(crate) mod tests {
         ]
     }
 
+    /// Each store writes the path of an object and the prefix of a listing in its own way. Tables and namespaces can be
+    /// named `metadata`.
+    #[tokio::test]
+    async fn requests_for_metadata_are_known_on_every_store() {
+        let server = server_with_credentials();
+        let requests = Arc::new(Requests::default());
+        for (name, _, store) in stores(|| RequestConnector::new(server.clone(), requests.clone())) {
+            for (dir, expected) in [
+                ("iot/r/metadata", Lane::Metadata),
+                ("metadata/metadata/metadata", Lane::Metadata),
+                ("iot/r/data", Lane::Data),
+                ("metadata/r/data", Lane::Data),
+                ("iot/metadata/data", Lane::Data),
+                ("iot/metadata/data/day=2026-01-01", Lane::Data),
+            ] {
+                server.seen.lock().unwrap().clear();
+                store.get(&Path::parse(format!("{dir}/v1.json")).unwrap()).await.unwrap();
+                // The listing is S3's, so not every store can read it. A server without a listing of its own gets WebDAV's.
+                if name != "HTTPS" {
+                    let _ = store.list(Some(&Path::parse(dir).unwrap())).try_collect::<Vec<_>>().await;
+                }
+                let seen = server.seen();
+                let (_credentials, seen) = seen.split_at(seen.len() - if name == "HTTPS" { 1 } else { 2 });
+                for request in seen {
+                    let (_, uri) = request.split_once(' ').unwrap();
+                    let mut sent = HttpRequest::new(HttpRequestBody::empty());
+                    *sent.uri_mut() = uri.parse().unwrap();
+                    assert_eq!(lane(&sent), expected, "{name}: {request}");
+                }
+            }
+        }
+    }
+
     /// Requests for objects are counted on every store, and those for credentials aren't, whatever the bucket's name.
     #[tokio::test]
     async fn requests_are_counted_on_every_store() {
-        let (server, counters) = (server_with_credentials(), Arc::new(RequestCounters::default()));
+        let (server, requests) = (server_with_credentials(), Arc::new(Requests::default()));
         let mut wrong = vec![];
-        for (name, credentials, store) in stores(|| CountingConnector::new(server.clone(), counters.clone())) {
-            let before = counters.stats();
+        for (name, credentials, store) in stores(|| RequestConnector::new(server.clone(), requests.clone())) {
+            let before = requests.stats();
             server.seen.lock().unwrap().clear();
             let read = store.get(&Path::from("a/b c.parquet")).await.unwrap().bytes().await.unwrap();
             assert_eq!(read, "12345", "{name}");
@@ -412,7 +479,7 @@ pub(crate) mod tests {
             let _ = store.list(None).try_collect::<Vec<_>>().await;
             let seen = server.seen.lock().unwrap();
             assert_eq!(seen.len(), 2 + credentials, "{name}: {seen:?}");
-            let counted = counters.stats().since(&before);
+            let counted = requests.stats().since(&before);
             if counted != (RequestStats { get: 1, list: 1, bytes_read: 5, ..RequestStats::default() }) {
                 wrong.push(format!("{name}: {counted:?}"));
             }

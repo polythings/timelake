@@ -42,8 +42,9 @@ use url::Url;
 pub use crate::block_cache::CacheStats;
 use crate::block_cache::{CacheConfig, Cached, CachedStore};
 use crate::error::{Error, Result};
+use crate::rate_limit::RequestRate;
 pub use crate::requests::RequestStats;
-use crate::requests::{CountingConnector, RequestCounters};
+use crate::requests::{RequestConnector, Requests};
 
 /// A store rooted at one URL authority (`s3://bucket`, `file://`, ...). Paths handed to Timelake and
 /// written into Iceberg metadata are absolute URIs; [`Storage::path`] maps them to store paths.
@@ -67,7 +68,7 @@ pub struct Storage {
     /// The block cache under `store`, if on.
     cache: Option<Arc<CachedStore>>,
     /// The requests sent to the store.
-    requests: Arc<RequestCounters>,
+    requests: Arc<Requests>,
     /// How much table metadata a lake on this store keeps in memory.
     metadata_cache_bytes: u64,
     /// Whether conditional writes need no test: one passed, the option is `off`, or the files are on the local disk.
@@ -173,6 +174,13 @@ pub const VERSION_LOOKUP_OPTION: &str = "timelake_version_lookup";
 /// with small HEAD requests (P3). Off by default: measured on S3 and Tigris it saved at most
 /// about 20 ms on cold scans and nothing on point queries.
 pub const WARM_CONNECTIONS_OPTION: &str = "timelake_warm_connections";
+
+/// Storage option limiting how many requests a second go to the store (spec 22): `adaptive` (the default), `off`, or a
+/// number. `adaptive` sets no limit until the store answers a request with 429 or 503, which ask for fewer: then half
+/// the rate they went at, raised by 5% of that rate each second without another such answer, and lifted at twice that
+/// rate. A number is a cap that always holds, lowered and raised in the same way. Requests for a table's metadata go
+/// before those for its data. With `off`, each throttled request is only retried after a delay.
+pub const REQUEST_RATE_OPTION: &str = "timelake_request_rate";
 
 /// Storage option choosing the block cache (spec 22): `off`, `memory` (the default for object
 /// stores and HTTPS) or `disk` (memory and a directory shared by every process on the machine).
@@ -312,17 +320,23 @@ struct Backend {
     lister: Option<(Arc<dyn PaginatedListStore>, bool)>,
     /// The endpoint requests go to, where the store has one besides its URL.
     endpoint: Option<String>,
-    /// The requests the store sends (none for local files and memory).
-    requests: Arc<RequestCounters>,
+    /// The requests the store sends (none for local files and memory), and the limit on their rate.
+    requests: Arc<Requests>,
 }
 
 impl Backend {
     /// The store for `url` (`base` is its `scheme://authority`), configured by `options`, sending its requests with
     /// `http`.
-    fn open(url: &Url, base: &str, options: &HashMap<String, String>, http: impl HttpConnector) -> Result<Self> {
+    fn open(
+        url: &Url,
+        base: &str,
+        options: &HashMap<String, String>,
+        http: impl HttpConnector,
+        rate: RequestRate,
+    ) -> Result<Self> {
         let bucket = url.host_str().unwrap_or_default();
-        let requests = Arc::new(RequestCounters::default());
-        let counting = CountingConnector::new(http, requests.clone());
+        let requests = Arc::new(Requests::new(rate));
+        let counting = RequestConnector::new(http, requests.clone());
         let plain = |store: Arc<dyn ObjectStore>| Self {
             store,
             once: None,
@@ -367,8 +381,8 @@ impl Backend {
     fn s3(
         bucket: &str,
         options: &HashMap<String, String>,
-        http: CountingConnector<impl HttpConnector>,
-        requests: Arc<RequestCounters>,
+        http: RequestConnector<impl HttpConnector>,
+        requests: Arc<Requests>,
     ) -> Result<Self> {
         let b = AmazonS3Builder::from_env()
             .with_bucket_name(bucket)
@@ -463,7 +477,8 @@ impl Storage {
             storage.trust_conditional_writes();
             return Ok(storage);
         }
-        let Backend { store, once, lister, endpoint, requests } = Backend::open(url, &base, &options, http)?;
+        let Backend { store, once, lister, endpoint, requests } =
+            Backend::open(url, &base, &options, http, read.request_rate)?;
         let listable = !matches!(scheme, "http" | "https");
         let endpoint = endpoint.or_else(|| options.get("endpoint").cloned());
         let (store, cached) = with_cache(store, &base, endpoint.as_deref(), cache);
@@ -1298,13 +1313,14 @@ impl DeferredWriter {
     }
 }
 
-/// The reader's storage options.
+/// How the store is asked for things.
 struct ReadOptions {
     /// `None`: the store's faster check.
     freshness_check: Option<FreshnessCheck>,
     version_lookup: VersionLookup,
     /// Connections to open ahead of a cold load.
     warm_connections: usize,
+    request_rate: RequestRate,
 }
 
 impl ReadOptions {
@@ -1320,6 +1336,7 @@ impl ReadOptions {
             freshness_check: take_option(options, FRESHNESS_CHECK_OPTION)?,
             version_lookup: take_option(options, VERSION_LOOKUP_OPTION)?.unwrap_or(VersionLookup::List),
             warm_connections,
+            request_rate: take_option(options, REQUEST_RATE_OPTION)?.unwrap_or_default(),
         })
     }
 }
@@ -1619,7 +1636,14 @@ mod tests {
     #[tokio::test]
     async fn requests_are_counted_for_a_bucket_from_the_options() {
         for (url, options) in stores() {
-            let backend = Backend::open(&Url::parse(url).unwrap(), url, &options, server_with_credentials()).unwrap();
+            let backend = Backend::open(
+                &Url::parse(url).unwrap(),
+                url,
+                &options,
+                server_with_credentials(),
+                RequestRate::default(),
+            )
+            .unwrap();
             backend.store.get(&Path::from("a.parquet")).await.unwrap();
             assert_eq!(backend.requests.stats().get, 1, "{url}");
         }
@@ -1650,11 +1674,45 @@ mod tests {
             let uri = format!("{url}/iot/r/metadata/v2.metadata.json");
             let connected = server.connected();
             let error = storage.create_once(&uri, Bytes::from_static(b"{}")).await.unwrap_err();
-            assert_eq!(storage.request_stats().put, 1, "{url}: {error}");
+            let stats = storage.request_stats();
+            assert_eq!((stats.put, stats.throttled), (1, 1), "{url}: {error}");
             assert!(storage.client_repeats(), "{url}");
             assert!(storage.write_if_absent(&uri, Bytes::from_static(b"{}")).await.is_err(), "{url}");
             assert!(storage.request_stats().put > 2, "{url}: other puts are repeated");
             assert_eq!(server.connected(), connected, "{url}: a commit's last request finds an open connection");
+        }
+    }
+
+    /// A commit looks for the newest version, writes manifests, puts the version, and may read it back. While a scan
+    /// waits for the limit, none of these wait behind it, on any store. The rate of all requests together holds.
+    #[tokio::test(start_paused = true)]
+    async fn a_commit_goes_before_a_scan_that_is_held_back() {
+        for (url, mut options) in stores() {
+            options.insert(REQUEST_RATE_OPTION.into(), "10".into());
+            options.insert(CACHE_OPTION.into(), "off".into());
+            let server = server_with_credentials();
+            let storage = Storage::open_store(&Url::parse(url).unwrap(), options, server).unwrap();
+            let start = tokio::time::Instant::now();
+            let data = |i| format!("{url}/iot/r/data/{i}.parquet");
+            let scan = futures::future::join_all((0..200).map(|i| {
+                let (storage, uri) = (storage.clone(), data(i));
+                async move { storage.read(&uri).await.map(drop) }
+            }));
+            let commit = async {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                let file = |name: &str| format!("{url}/iot/r/metadata/{name}");
+                // The answer is S3's, so not every store can read it.
+                let _ = storage.list_prefix(&file("v")).await;
+                storage.write(&file("snap-1.avro"), Bytes::from_static(b"list")).await.unwrap();
+                storage.create_once(&file("v2.metadata.json"), Bytes::from_static(b"{}")).await.unwrap();
+                storage.read(&file("v2.metadata.json")).await.unwrap();
+                start.elapsed()
+            };
+            let (read, committed) = tokio::join!(scan, commit);
+            assert!(read.iter().all(Result::is_ok), "{url}");
+            assert!(committed < Duration::from_secs(1), "{url}: {committed:?}");
+            let took = start.elapsed().as_secs_f64();
+            assert!((19.0..22.0).contains(&took), "{url}: {took}");
         }
     }
 
@@ -1822,6 +1880,8 @@ mod tests {
         let dir = dir.path().to_string_lossy().to_string();
         let cache = HashMap::from([(CACHE_OPTION.to_string(), "Disk".to_string()), (CACHE_DIR_OPTION.into(), dir)]);
         assert!(Storage::open(&Url::parse("memory://").unwrap(), cache).unwrap().cache.is_some());
+        let rate = HashMap::from([(REQUEST_RATE_OPTION.to_string(), "fast".to_string())]);
+        assert!(Storage::open(&Url::parse("memory://").unwrap(), rate).is_err());
         let cache = HashMap::from([(CACHE_OPTION.to_string(), "ssd".to_string())]);
         assert!(Storage::open(&Url::parse("memory://").unwrap(), cache).is_err());
     }
