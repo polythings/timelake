@@ -44,6 +44,9 @@ impl FromStr for RequestRate {
 const MIN_RATE: f64 = 5.0;
 /// What throttling multiplies the rate by.
 const DECREASE: f64 = 0.5;
+/// How long throttling doesn't lower the rate again: a store that counts requests by the second goes on throttling
+/// until the second is over.
+const SETTLE: Duration = Duration::from_secs(1);
 /// How much the rate grows in a second without throttling, as a share of the rate that was throttled.
 const INCREASE: f64 = 0.05;
 /// Without a cap, the limit is lifted at this many times the rate that was throttled.
@@ -64,8 +67,10 @@ struct State {
     rate: Option<f64>,
     /// When the next request may go.
     next: Instant,
-    /// The rate the store last throttled, and when `rate` last changed.
+    /// The rate the store last throttled (0: none since the rate recovered), and when that last lowered `rate`.
     throttled_at: f64,
+    lowered: Option<Instant>,
+    /// When `rate` last changed.
     changed: Instant,
     /// Requests sent in the current second and in the one before, for the rate they go at now.
     second: Instant,
@@ -86,8 +91,16 @@ impl RateLimit {
             RequestRate::Capped(cap) => Some(cap),
             RequestRate::Adaptive | RequestRate::Off => None,
         };
-        let state =
-            State { rate, next: now, throttled_at: 0.0, changed: now, second: now, sent: 0.0, sent_before: 0.0 };
+        let state = State {
+            rate,
+            next: now,
+            throttled_at: 0.0,
+            lowered: None,
+            changed: now,
+            second: now,
+            sent: 0.0,
+            sent_before: 0.0,
+        };
         Self { mode, state: Mutex::new(state) }
     }
 
@@ -103,22 +116,22 @@ impl RateLimit {
         Instant::now()
     }
 
-    /// Lowers the rate: the store throttled a request sent at `sent`. Requests sent before the rate was last lowered
-    /// say nothing about the new rate.
+    /// Lowers the rate: the store throttled a request sent at `sent`. Requests sent before the rate was last lowered,
+    /// or just after, say nothing about the new rate.
     pub(crate) fn throttled(&self, sent: Instant) {
         if self.mode == RequestRate::Off {
             return;
         }
         let now = Instant::now();
         let mut state = self.lock();
-        if state.throttled_at > 0.0 && sent <= state.changed {
+        if state.lowered.is_some_and(|at| sent < at + SETTLE) {
             return;
         }
         let going = state.going_at(now);
         let rate = state.rate.map_or(going, |r| r.min(going));
         state.throttled_at = rate.max(MIN_RATE);
         state.rate = Some((rate * DECREASE).max(MIN_RATE));
-        state.changed = now;
+        (state.lowered, state.changed) = (Some(now), now);
         state.next = state.next.max(now);
     }
 
