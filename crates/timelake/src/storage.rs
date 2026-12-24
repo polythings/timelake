@@ -21,6 +21,7 @@ use iceberg::io::{
 use object_store::aws::{AmazonS3Builder, AmazonS3ConfigKey, S3ConditionalPut};
 use object_store::azure::{AzureConfigKey, MicrosoftAzureBuilder};
 use object_store::buffered::BufWriter;
+use object_store::client::{HttpConnector, ReqwestConnector};
 use object_store::gcp::{GoogleCloudStorageBuilder, GoogleConfigKey};
 use object_store::http::HttpBuilder;
 use object_store::list::{PaginatedListOptions, PaginatedListStore};
@@ -243,11 +244,12 @@ struct Backend {
 }
 
 impl Backend {
-    /// The store for `url` (`base` is its `scheme://authority`), configured by `options`.
-    fn open(url: &Url, base: &str, options: &HashMap<String, String>) -> Result<Self> {
-        let bucket = bucket_of(url);
+    /// The store for `url` (`base` is its `scheme://authority`), configured by `options`, sending its requests with
+    /// `http`.
+    fn open(url: &Url, base: &str, options: &HashMap<String, String>, http: impl HttpConnector) -> Result<Self> {
+        let bucket = url.host_str().unwrap_or_default();
         let requests = Arc::new(RequestCounters::default());
-        let counting = CountingConnector::new(bucket, requests.clone());
+        let counting = CountingConnector::new(http, requests.clone());
         let plain =
             |store: Arc<dyn ObjectStore>| Self { store, lister: None, endpoint: None, requests: requests.clone() };
         match url.scheme() {
@@ -261,7 +263,7 @@ impl Backend {
                 Ok(plain(Arc::new(http.with_http_connector(counting).build()?)))
             }
             "memory" => Ok(plain(Arc::new(InMemory::new()))),
-            "s3" | "s3a" => Self::s3(bucket, options, requests),
+            "s3" | "s3a" => Self::s3(bucket, options, counting, requests),
             "gs" => {
                 let b = GoogleCloudStorageBuilder::from_env().with_bucket_name(bucket);
                 let b = configured(b, options, "GCS", |b, k: GoogleConfigKey, v| b.with_config(k, v))?;
@@ -278,7 +280,12 @@ impl Backend {
         }
     }
 
-    fn s3(bucket: &str, options: &HashMap<String, String>, requests: Arc<RequestCounters>) -> Result<Self> {
+    fn s3(
+        bucket: &str,
+        options: &HashMap<String, String>,
+        http: impl HttpConnector,
+        requests: Arc<RequestCounters>,
+    ) -> Result<Self> {
         let b = AmazonS3Builder::from_env()
             .with_bucket_name(bucket)
             // Atomic commits rely on put-if-absent (`If-None-Match: *`), supported by AWS S3 since
@@ -292,7 +299,7 @@ impl Backend {
             .or_else(|| b.get_config_value(&AmazonS3ConfigKey::Endpoint))
             .filter(|e| !e.is_empty());
         let tigris = endpoint.as_ref().is_some_and(|e| ["tigris", "storage.dev"].iter().any(|t| e.contains(t)));
-        let s3 = Arc::new(b.with_http_connector(CountingConnector::new(bucket, requests.clone())).build()?);
+        let s3 = Arc::new(b.with_http_connector(http).build()?);
         Ok(Self { store: s3.clone(), lister: Some((s3, tigris)), endpoint, requests })
     }
 }
@@ -308,15 +315,6 @@ fn base_of(url: &Url) -> String {
             format!("{scheme}://{container}@{host}")
         }
         (scheme, _) => format!("{scheme}://{host}"),
-    }
-}
-
-/// The bucket or container of `url`, or its host over HTTP.
-fn bucket_of(url: &Url) -> &str {
-    match (url.scheme(), url.username()) {
-        // `abfss://container@account.dfs.core.windows.net/…`
-        ("az" | "abfs" | "abfss", container) if !container.is_empty() => container,
-        _ => url.host_str().unwrap_or_default(),
     }
 }
 
@@ -375,7 +373,8 @@ impl Storage {
             storage.trust_conditional_writes();
             return Ok(storage);
         }
-        let Backend { store, lister, endpoint, requests } = Backend::open(url, &base, &options)?;
+        let Backend { store, lister, endpoint, requests } =
+            Backend::open(url, &base, &options, ReqwestConnector::default())?;
         let listable = !matches!(scheme, "http" | "https");
         let endpoint = endpoint.or_else(|| options.get("endpoint").cloned());
         let (store, cached) = with_cache(store, &base, endpoint.as_deref(), cache);
@@ -1192,6 +1191,7 @@ pub fn warehouse_url(location: &str) -> Result<Url> {
 mod tests {
     use super::*;
     use crate::Lake;
+    use crate::requests::tests::server_with_credentials;
     use crate::testing::{FaultyStore, Op, T0, answer, batch, opts, schema};
     use std::time::Duration;
 
@@ -1390,19 +1390,37 @@ mod tests {
         assert_eq!(trusted("s3://b", &[(CONDITIONAL_WRITE_CHECK_OPTION, "maybe")]), Err(error.to_string()));
     }
 
+    /// Requests are counted when the options name another bucket than the URL.
+    #[tokio::test]
+    async fn requests_are_counted_for_a_bucket_from_the_options() {
+        let s3 = [("aws_bucket", "real"), ("aws_access_key_id", "k"), ("aws_secret_access_key", "s")];
+        let gcs = [("google_bucket", "real"), ("google_skip_signature", "true")];
+        let azure = [
+            ("azure_container_name", "real"),
+            ("azure_storage_account_name", "account"),
+            ("azure_skip_signature", "true"),
+        ];
+        let stores: [(&str, &[(&str, &str)]); 3] = [("s3://alias", &s3), ("gs://alias", &gcs), ("az://alias", &azure)];
+        for (url, options) in stores {
+            let options = options.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            let backend = Backend::open(&Url::parse(url).unwrap(), url, &options, server_with_credentials()).unwrap();
+            backend.store.get(&Path::from("a.parquet")).await.unwrap();
+            assert_eq!(backend.requests.stats().get, 1, "{url}");
+        }
+    }
+
     /// An Azure URL can name the container before the account. Both are part of every object's URL.
     #[tokio::test]
     async fn a_container_can_come_before_the_account() {
         let wh = "abfss://lake@account.dfs.core.windows.net/wh";
-        for (url, bucket, base) in [
-            (wh, "lake", "abfss://lake@account.dfs.core.windows.net"),
-            ("az://lake/wh", "lake", "az://lake"),
-            ("s3://lake/wh", "lake", "s3://lake"),
-            ("https://example.com:8080/wh", "example.com", "https://example.com:8080"),
-            ("memory:///wh", "", "memory://"),
+        for (url, base) in [
+            (wh, "abfss://lake@account.dfs.core.windows.net"),
+            ("az://lake/wh", "az://lake"),
+            ("s3://lake/wh", "s3://lake"),
+            ("https://example.com:8080/wh", "https://example.com:8080"),
+            ("memory:///wh", "memory://"),
         ] {
-            let url = Url::parse(url).unwrap();
-            assert_eq!((bucket_of(&url), base_of(&url).as_str()), (bucket, base));
+            assert_eq!(base_of(&Url::parse(url).unwrap()), base);
         }
         let azure = Storage::open(&Url::parse(wh).unwrap(), HashMap::new()).unwrap();
         assert_eq!(azure.path(&format!("{wh}/iot/r/data/a.parquet")).unwrap().as_ref(), "wh/iot/r/data/a.parquet");
