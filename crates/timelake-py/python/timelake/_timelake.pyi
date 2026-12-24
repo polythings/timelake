@@ -25,10 +25,9 @@ class ConflictError(RuntimeError):
     """Another writer committed first and the operation could not be rebased onto its commit."""
 
 class RollupError(RuntimeError):
-    """Maintenance could not refresh a rollup, and did the rest: ``report`` says what.
+    """Maintenance could not refresh a rollup, or read one before dropping partitions, and did the rest.
 
-    The message says which rollup, why, and which partitions past the retention stay because the rollup lacks rows of
-    them.
+    ``report`` says what it did. The message says why, and which partitions past the retention stay.
     """
 
     report: MaintainReport
@@ -201,7 +200,8 @@ class Table:
 
         Raises:
             ConflictError: A concurrent commit could not be rebased.
-            RollupError: A rollup could not be refreshed. The rest is done, and this handle is at the newest version.
+            RollupError: A rollup could not be refreshed or read. The rest is done, and this handle is at the newest
+                version.
             RuntimeError: "commit outcome unknown": the change may be in the table or not. Make it again.
         """
 
