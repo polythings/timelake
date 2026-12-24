@@ -101,7 +101,8 @@ version lets them read and write ([spec 8](0008-format-versions.md)).
 Data files are matched with the table's columns by field id as well (`timelake_format::columns`): the footer of a file
 gets the names of today, and code that goes by name reads the right columns. Queries ([spec 21](0021-reader.md)) and
 compaction ([spec 19](0019-compaction.md)) do so. **Not done yet:** the browser reader still takes the names from the
-properties (#287), and so does a rollup's definition for its raw table's columns (#292).
+properties (#287). A rollup's definition names columns too; it goes with their field ids
+([spec 27](0027-rollups.md)).
 
 ### Documented schema templates (not mandatory)
 | Template | Example schema | Best for |
