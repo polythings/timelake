@@ -149,7 +149,10 @@ class Lake:
 
 @final
 class Table:
-    """A Timelake table. Methods that commit (``append``, ``maintain``) advance this handle to the new version."""
+    """A Timelake table. Methods that commit (``append``, ``maintain``) advance this handle to the new version.
+
+    After "commit outcome unknown" the handle is at the table's newest version.
+    """
 
     @property
     def name(self) -> str:
