@@ -199,7 +199,8 @@ pub mod summary {
     /// them: it carries over the two above and nothing else.
     pub const ROLLUP_FIELD_IDS: &str = "timelake.rollup-field-ids";
     /// All commits after this sequence number, up to the snapshot, were made by a Timelake that finds columns by their
-    /// field ids. Each such commit carries it over; one of 0.7.0 or older, or of another program, leaves it out.
+    /// field ids, or only added files. Each commit of such a Timelake carries it over; one of 0.7.0 or older, or of
+    /// another program, leaves it out.
     pub const BY_FIELD_ID_AFTER: &str = "timelake.by-field-id-after";
 
     /// Data files added by the snapshot.

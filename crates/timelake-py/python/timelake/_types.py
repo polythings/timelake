@@ -195,8 +195,9 @@ class SnapshotInfo(TypedDict):
 class RollupInfo(TypedDict):
     """What a table is a rollup of: the raw table, and the bucket width such as ``"1h"``.
 
-    ``problem`` says why no query uses the rollup and no refresh extends it: another program renamed or replaced a
-    column it is made from, or one of its own.
+    ``problem`` says why no query uses the rollup and no refresh extends it. Another program renamed or replaced a
+    column it is made from, or one of its own, or wrote to the rollup so that nothing tells which buckets it has to
+    keep. Or the raw table can't be read.
     """
 
     source: str

@@ -101,7 +101,7 @@ pub(crate) async fn commit_index(table: &Table, latest: RecordBatch) -> Result<O
 }
 
 /// The current snapshot and those that led to it, newest first: not the ones that a rollback left behind.
-fn history(table: &Table) -> impl Iterator<Item = &SnapshotRef> {
+pub(crate) fn history(table: &Table) -> impl Iterator<Item = &SnapshotRef> {
     let metadata = table.metadata();
     std::iter::successors(metadata.current_snapshot(), |s| {
         s.parent_snapshot_id().and_then(|parent| metadata.snapshot_by_id(parent))
@@ -454,10 +454,8 @@ impl<'a> SnapshotWriter<'a> {
         let removed =
             FileTotals::of(removed.iter().map(|e| (e.data_file.record_count(), e.data_file.file_size_in_bytes())));
         let metadata = self.base.metadata();
-        let current = base_summary.as_ref().map(|summary| BaseSnapshot {
-            summary,
-            sequence_number: metadata.current_snapshot().map_or(0, |s| s.sequence_number()),
-        });
+        let by_field_id_after = self.base.by_field_id_after();
+        let current = base_summary.as_ref().map(|summary| BaseSnapshot { summary, by_field_id_after });
         let summary = snapshot_summary(props, current, index.location.as_deref(), added, removed);
         let snapshot = Snapshot::builder()
             .with_snapshot_id(self.snapshot_id)
