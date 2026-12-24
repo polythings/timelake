@@ -434,7 +434,7 @@ pub(crate) async fn refresh_all(raw: &Table, mode: RollupRefresh, expired: &[Liv
     let raw = done.recorded.as_ref().unwrap_or(raw);
     for Outdated { name, mode, unsure, .. } in rollups {
         // One that needs to know looks again if that failed: its error says why it can't be refreshed.
-        match refresh(raw.lake(), &name, Some(raw).filter(|_| !(failed && unsure)), mode).await {
+        match refresh(raw.lake(), &name, (!(failed && unsure)).then_some(raw), mode).await {
             Ok(Refresh { rows, skipped }) => {
                 done.rollups += usize::from(rows > 0);
                 done.rows += rows;
@@ -519,13 +519,12 @@ async fn refresh_now(lake: &Lake, name: &TableName, raw: Option<&Table>, mode: R
         return Ok(done);
     }
     let def = Definition::of(&rollup)?;
-    let raw = match raw.filter(|t| *t.name() == def.source) {
-        Some(raw) => raw.clone(),
-        None => {
-            let raw = lake.load(&def.source).await?;
-            let recorded = if unsure(&raw, &rollup, def.width).await? { begin_record(&raw).await? } else { None };
-            recorded.unwrap_or(raw)
-        }
+    let raw = if let Some(raw) = raw.filter(|t| *t.name() == def.source) {
+        raw.clone()
+    } else {
+        let raw = lake.load(&def.source).await?;
+        let recorded = if unsure(&raw, &rollup, def.width).await? { begin_record(&raw).await? } else { None };
+        recorded.unwrap_or(raw)
     };
     let Some(snapshot) = raw.current_snapshot() else { return Ok(done) };
     let (snapshot_id, sequence) = (snapshot.snapshot_id(), snapshot.sequence_number());
@@ -625,8 +624,8 @@ async fn last_dropped(
     // The bucket that the span's end cuts has rows from after it too, so it tells nothing by itself. But retention can
     // have reached into it if it dropped the one before.
     let cut = floor(span.end, width);
-    if (cut..span.end).contains(&end) && crate::query::has_time_in(rollup, vec![cut..cut.saturating_add(width)]).await?
-    {
+    let bucket = cut..cut.saturating_add(width);
+    if (cut..span.end).contains(&end) && crate::query::has_time_in(rollup, vec![bucket]).await? {
         return Ok(Some(cut..span.end));
     }
     Ok(Some(start..end))
@@ -683,7 +682,7 @@ pub(crate) async fn begin_record(raw: &Table) -> Result<Option<Table>> {
             return Err(Error::Conflict(format!("{}: other writers replaced files of it each time", raw.name())));
         }
         looks += 1;
-        let end = match dropped_unrecorded(&raw).await? {
+        let end = match Box::pin(dropped_unrecorded(&raw)).await? {
             Dropped::Until(end) => end,
             Dropped::Nothing => -FAR,
             Dropped::Unclear => return Ok(None),

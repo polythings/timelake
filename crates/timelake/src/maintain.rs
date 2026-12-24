@@ -101,7 +101,7 @@ async fn maintain_rows(
         match begin_record(&newest).await {
             Ok(Some(recorded)) => *table = recorded,
             Ok(None) => {}
-            Err(e) => behind.unlooked = Some(e).filter(|_| !expired.is_empty()),
+            Err(e) => behind.unlooked = (!expired.is_empty()).then_some(e),
         }
     }
     if !expired.is_empty() && behind.unlooked.is_none() {
