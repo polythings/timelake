@@ -37,18 +37,9 @@ pub struct Table {
     files: Option<Arc<Vec<LiveEntry>>>,
     /// For a version loaded from the head for a query: whether a newer version exists.
     check: Option<FreshnessCheck>,
-    /// The version's metadata file.
-    metadata_file: MetadataFile,
-}
-
-/// What this process knows of a version's metadata file, to tell later whether it is still there.
-#[derive(Clone, Debug, Default)]
-pub(crate) struct MetadataFile {
-    /// Its `ETag`.
-    pub e_tag: ETag,
-    /// Whether the version was read from the file or written to it. Otherwise it came from the
-    /// head, and the `ETag` is that of the file listed with it, most likely the same version.
-    pub confirmed: bool,
+    /// The `ETag` of the version's metadata file, to tell later whether it is still there.
+    /// Unknown on a store without `ETag`s, and from a head that doesn't have it.
+    e_tag: ETag,
 }
 
 /// Resolves to whether a newer version than the table's exists. Started when the table is loaded
@@ -192,7 +183,7 @@ impl Table {
             schema,
             files: None,
             check: None,
-            metadata_file: MetadataFile::default(),
+            e_tag: ETag::default(),
         })
     }
 
@@ -201,20 +192,14 @@ impl Table {
         self
     }
 
-    /// This version, read from or written to its metadata file with this `ETag`.
+    /// This version, whose metadata file has this `ETag`.
     pub(crate) fn read_from(mut self, e_tag: ETag) -> Self {
-        self.metadata_file = MetadataFile { e_tag, confirmed: true };
+        self.e_tag = e_tag;
         self
     }
 
-    /// This version, read from the head while its metadata file was listed with this `ETag`.
-    pub(crate) fn listed_as(mut self, e_tag: ETag) -> Self {
-        self.metadata_file = MetadataFile { e_tag, confirmed: false };
-        self
-    }
-
-    pub(crate) fn metadata_file(&self) -> &MetadataFile {
-        &self.metadata_file
+    pub(crate) fn e_tag(&self) -> &ETag {
+        &self.e_tag
     }
 
     /// Whether `metadata`, a metadata file, is of this table, and not of another one created under

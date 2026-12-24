@@ -264,6 +264,8 @@ pub struct Table {
     files: Vec<DataFile>,
     /// The version, when the table came from its head.
     version: Option<u64>,
+    /// The `ETag` of that version's metadata file, when the head names it.
+    metadata_e_tag: Option<String>,
     /// The last-value index, when the head carried it.
     last_values: Option<RecordBatch>,
     /// Footers the head carried, by file path.
@@ -281,6 +283,7 @@ impl Table {
             meta,
             files: vec![],
             version: None,
+            metadata_e_tag: None,
             last_values: None,
             footers: HashMap::new(),
             manifests: VecDeque::new(),
@@ -296,6 +299,7 @@ impl Table {
             meta: head.meta,
             files: head.files,
             version: Some(head.version),
+            metadata_e_tag: head.metadata_e_tag,
             last_values: head.last_values,
             footers: head.footers,
             manifests: VecDeque::new(),
@@ -307,6 +311,27 @@ impl Table {
     pub fn version(&self) -> Option<f64> {
         #[expect(clippy::cast_precision_loss, reason = "versions are far below 2^53")]
         self.version.map(|v| v as f64)
+    }
+
+    /// The `ETag` of the metadata file the head describes, without quotes; undefined if the head
+    /// doesn't name it, and for `new Table`.
+    #[wasm_bindgen(getter, js_name = metadataETag)]
+    pub fn metadata_e_tag(&self) -> Option<String> {
+        self.metadata_e_tag.clone()
+    }
+
+    /// The table's id, the same in every version: a table dropped and created again has another.
+    /// Undefined for Iceberg v1 tables without one.
+    #[wasm_bindgen(getter)]
+    pub fn uuid(&self) -> Option<String> {
+        self.meta.uuid.clone()
+    }
+
+    /// Whether `metadataJson`, the content of a `vN.metadata.json`, is of the version this table is
+    /// at. Throws if it can't be read.
+    #[wasm_bindgen(js_name = isVersion)]
+    pub fn is_version(&self, metadata_json: &str) -> Result<bool, JsValue> {
+        Ok(self.meta.is_version(&TableMeta::parse(metadata_json)?))
     }
 
     /// Runs `query` on the last-value index the head carried; returns the result as a JSON array

@@ -44,8 +44,9 @@ use timelake_format::{CompressionCodec, INGEST_TIME_COLUMN};
 enum Start {
     /// The head, known to be the newest version.
     Current(Box<Table>),
-    /// The head, not yet checked for a newer version.
-    Unchecked(Box<Table>),
+    /// The head, not yet checked for a newer version, or for being of the table there now, and the
+    /// version hint, if there is one.
+    Unchecked(Box<Table>, Option<u64>),
     /// The metadata of this version (or a newer one), and the head, if there is one.
     Version(u64, Option<Box<Table>>),
     /// The same, by the version hint alone.
@@ -224,7 +225,10 @@ impl Lake {
         let name = name.clone();
         let location = self.table_location(&name);
         let storage = self.storage();
-        if storage.exists(&hint_uri(&location)).await? {
+        // A writer of a dropped table may have written its hint after the drop.
+        if storage.exists(&hint_uri(&location)).await?
+            && !(storage.can_list() && self.listed_versions(&location).await?.is_empty())
+        {
             return Err(Error::AlreadyExists(name.to_string()));
         }
         let metadata = new_table_metadata(&name, &location, schema, &opts, managed)?;
@@ -312,27 +316,51 @@ impl Lake {
     async fn finish_load(&self, name: &TableName, start: Start) -> Result<Table> {
         match start {
             Start::Current(table) => Ok(self.reuse(*table)),
-            Start::Unchecked(mut table) => match freshness(&mut table).await? {
+            Start::Unchecked(mut table, hint) => match freshness(&mut table).await? {
                 Freshness::Newest => Ok(self.reuse(*table)),
                 Freshness::Behind => {
                     let loaded = self.load_from(name, table.version() + 1).await?;
                     self.not_hidden(&table, loaded).await
                 }
-                Freshness::Gone => match self.load_from(name, table.version()).await {
-                    // Without a listing nothing newer can be found: the head is the newest there is.
-                    Err(Error::NotFound(_)) if !self.storage().can_list() => Ok(self.reuse(*table)),
-                    loaded => self.not_hidden(&table, loaded?).await,
-                },
+                // Without a listing, the hint may lead further, or, where the table was created again,
+                // the version it starts with.
+                Freshness::Gone if !self.storage().can_list() => {
+                    let versions = [Some(table.version()), hint, Some(1)];
+                    let loaded = self.load_first(name, versions.into_iter().flatten()).await?;
+                    loaded.ok_or_else(|| Error::NotFound(format!("{name} metadata v{}", table.version())))
+                }
+                Freshness::Gone => {
+                    let loaded = self.load_from(name, table.version()).await?;
+                    self.not_hidden(&table, loaded).await
+                }
             },
             Start::Version(version, head) => {
                 let loaded = self.load_from(name, version).await?;
                 self.not_hidden_from(head, loaded).await
             }
             Start::Hinted(version, head) => {
-                let loaded = self.load_hinted(name, version).await?;
+                let loaded = match self.load_hinted(name, version).await {
+                    // A writer of a dropped table may have written its hint after the drop.
+                    Err(e @ Error::NotFound(_)) if !self.storage().can_list() => {
+                        let versions = head.iter().map(|head| head.version()).chain([1]);
+                        self.load_first(name, versions).await?.ok_or(e)?
+                    }
+                    loaded => loaded?,
+                };
                 self.not_hidden_from(head, loaded).await
             }
         }
+    }
+
+    /// The first of `versions` there is, or a newer one ([`Lake::load_from`]).
+    async fn load_first(&self, name: &TableName, versions: impl Iterator<Item = u64>) -> Result<Option<Table>> {
+        for version in versions {
+            match self.load_from(name, version).await {
+                Err(Error::NotFound(_)) => {}
+                loaded => return loaded.map(Some),
+            }
+        }
+        Ok(None)
     }
 
     /// [`Lake::not_hidden`], by the table's head, if it has one.
@@ -351,7 +379,7 @@ impl Lake {
             return Ok(self.reuse(Self::with_freshness_check(table)));
         }
         match self.start_load(name).await? {
-            Start::Unchecked(table) => Ok(self.reuse(Self::with_freshness_check(*table))),
+            Start::Unchecked(table, _) => Ok(self.reuse(Self::with_freshness_check(*table))),
             start => self.finish_load(name, start).await,
         }
     }
@@ -366,12 +394,21 @@ impl Lake {
     fn with_freshness_check(table: Table) -> Table {
         let mut checked = table.clone();
         let check: FreshnessCheck = tokio::spawn(async move {
-            let confirmed = checked.metadata_file().confirmed;
-            let newest = freshness(&mut checked).await? == Freshness::Newest;
-            if newest && !confirmed {
-                checked.lake().remember(&checked);
+            let known = checked.e_tag().is_known();
+            match freshness(&mut checked).await? {
+                Freshness::Newest if known => Ok(false),
+                Freshness::Newest => {
+                    checked.lake().remember(&checked);
+                    Ok(false)
+                }
+                Freshness::Behind => Ok(true),
+                // Another table may be there by now, with another schema. Planning with this one's
+                // could fail before the scan asks, and so would the next query.
+                Freshness::Gone => {
+                    checked.refresh().await?;
+                    Ok(true)
+                }
             }
-            Ok(!newest)
         })
         .map(|r: Result<Result<bool>, _>| match r {
             Ok(r) => r.map_err(Arc::new),
@@ -393,15 +430,22 @@ impl Lake {
         self.storage().warm_up(&hint_uri);
         let (head, newest) = tokio::join!(head::read(self, name, &location), self.newest_version(&location, &hint_uri));
         match (head?, newest?) {
-            // A head ahead of the listing is of a version committed since, or of a table that was
-            // dropped: the newest version listed leads to the current one.
+            // The same version if its metadata file has the `ETag` the head names. Otherwise the file
+            // tells: the head may be a dropped table's, or name none (Timelake 0.7.0 and the shared
+            // writer don't write it), or the table was copied to another store.
             (Some(table), Newest::Listed(Some((newest, e_tag)))) if newest == table.version() => {
-                Ok(Start::Current(Box::new(table.listed_as(e_tag))))
+                Ok(if table.e_tag().matches(&e_tag) {
+                    Start::Current(Box::new(table))
+                } else {
+                    Start::Unchecked(Box::new(table.read_from(ETag::default())), None)
+                })
             }
             // The hint is ahead: the head is outdated.
             (Some(table), Newest::Hint(hint)) if hint.is_none_or(|hint| hint <= table.version()) => {
-                Ok(Start::Unchecked(Box::new(table)))
+                Ok(Start::Unchecked(Box::new(table), hint))
             }
+            // A head ahead of the listing is of a version committed since, or of a table that was
+            // dropped: the newest version listed leads to the current one.
             (head, Newest::Listed(Some((version, _)))) => Ok(Start::Version(version, head.map(Box::new))),
             (head, Newest::Hint(Some(version))) => Ok(Start::Hinted(version, head.map(Box::new))),
             (_, Newest::Listed(None) | Newest::Hint(None)) => Err(Error::NotFound(name.to_string())),

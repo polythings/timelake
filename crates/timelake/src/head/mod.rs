@@ -7,10 +7,15 @@
 //!
 //! The head is a cache of a commit, not part of it. `vN.metadata.json` stays the commit point, so
 //! other Iceberg engines see no change. The head is written in the background after each commit
-//! and never replaces a newer one; readers check that `vN+1.metadata.json` doesn't exist before
-//! they rely on it, and load the table the slow way when it does.
+//! and never replaces a newer one of the same table; readers check that `vN+1.metadata.json`
+//! doesn't exist, and that `vN.metadata.json` is the file the head describes, before they rely on
+//! it, and load the table the slow way when not. A table dropped and created again can find the
+//! old one's head in its place, or get it later: a head names its table and the `ETag` of its
+//! metadata file.
 
 mod codec;
+#[cfg(test)]
+mod recreated;
 
 use std::sync::Arc;
 
@@ -20,16 +25,18 @@ use iceberg::spec::TableMetadata;
 pub(crate) use self::codec::Codecs;
 use crate::TableName;
 use crate::background;
+use crate::commit::verify::{BaseFile, look};
 use crate::error::Result;
 use crate::lake::Lake;
-use crate::storage::{Storage, VersionedWrite};
+use crate::storage::{ETag, VersionedWrite};
 use crate::table::{LiveEntry, Table};
 use crate::{footer, lvi};
+use object_store::UpdateVersion;
 pub use timelake_format::FormatError;
-use timelake_format::head::content::{Contents, HeadBuilder, footer_order};
+use timelake_format::head::content::{Contents, Described, HeadBuilder, Stored, footer_order};
 pub use timelake_format::head::{ArrowCodec, HeadCodec, HeadDoc, JsonCodec};
-use timelake_format::head::{Header, MAX_HEADER};
-use timelake_format::layout::head_uri;
+use timelake_format::head::{HEAD_PREFIX, Header, MAX_HEADER};
+use timelake_format::layout::{head_uri, hint_uri};
 use timelake_format::rows::align_batch;
 
 /// Attempts to replace a head that other writers keep changing; they write newer ones anyway.
@@ -37,12 +44,22 @@ const WRITE_ATTEMPTS: usize = 5;
 /// Footers read from the store at once while writing a head.
 const FOOTER_READS: usize = 16;
 
-/// Writes `table`'s head in the background. Failures are ignored: readers fall back to the
-/// metadata chain, and the next commit writes a new head.
+/// Points readers at `table`, a version just committed: writes the version hint and the head, in the
+/// background. The commit is done: readers find a newer version than either names, and the next
+/// commit writes both, so a failure is ignored rather than turning a committed version into an error
+/// (the caller would delete files it uses).
+pub(crate) fn point_at(table: &Table) {
+    let table = table.clone();
+    background::spawn(async move {
+        let _ = put(&table, true).await;
+    });
+}
+
+/// Writes `table`'s head in the background, as [`point_at`] does.
 pub(crate) fn update(table: &Table) {
     let table = table.clone();
     background::spawn(async move {
-        let _ = write(&table).await;
+        let _ = put(&table, false).await;
     });
 }
 
@@ -54,61 +71,128 @@ pub(crate) async fn stored_version(table: &Table) -> Result<Option<u64>> {
 
 /// Writes `table`'s head now (see [`update`] for the background version).
 pub(crate) async fn write(table: &Table) -> Result<()> {
+    put(table, false).await
+}
+
+/// Writes `table`'s head, and the version hint if `hint` says so. Another process may have dropped
+/// the table since the commit, and created it again: then neither is written.
+async fn put(table: &Table, hint: bool) -> Result<()> {
     let lake = table.lake();
+    // A newer commit from this process writes its own.
     if lake.has_newer(table.name(), table.version()) {
         return Ok(());
     }
-    let storage = lake.storage();
     let uri = head_uri(table.location());
-    let contract = table.contract();
+    let codec = table.contract().head_format.as_deref().and_then(|name| lake.head_codecs().get(name));
     let deleted = &lake.caches().deleted_heads;
-    let Some(codec) = contract.head_format.as_deref().and_then(|f| lake.head_codecs().get(f)) else {
+    let Some(codec) = codec else {
+        if hint {
+            write_hint(table).await?;
+        }
         // Turned off, or a codec this process doesn't have: leave no head behind that could go
         // stale. Once is enough, not a request on every commit.
         if deleted.get(&uri).is_none() {
-            storage.delete(&uri).await?;
+            lake.storage().delete(&uri).await?;
             deleted.insert(uri, ());
         }
         return Ok(());
     };
     deleted.remove(&uri);
-    let chunk = table.contract().chunk;
-    let files = table.files().await?.iter().map(|e| e.to_shared(chunk)).collect::<Result<Vec<_>>>()?;
-    let json = serde_json::to_string(table.metadata())?;
-    let mut head = HeadBuilder::new(table.version(), codec.as_ref(), json, &files, contract.head_inline_bytes)?;
+    let place = place(table, &uri).await;
+    let hint = hint && !matches!(place, Ok(Place::Gone | Place::Taken));
+    let hint = async { if hint { write_hint(table).await } else { Ok(()) } };
+    let head = async {
+        let Ok(Place::Free(stored)) = &place else { return Ok(()) };
+        replace(table, &uri, stored.clone(), encode(table, codec.as_ref()).await?).await
+    };
+    let (hint, head) = tokio::join!(hint, head);
+    place?;
+    hint.and(head)
+}
+
+/// Points the version hint at `table`'s version.
+async fn write_hint(table: &Table) -> Result<()> {
+    let version = Bytes::from(table.version().to_string());
+    table.lake().storage().write(&hint_uri(table.location()), version).await
+}
+
+/// The head of `table`.
+async fn encode(table: &Table, codec: &dyn HeadCodec) -> Result<Bytes> {
+    let contract = table.contract();
+    let files = table.files().await?.iter().map(|e| e.to_shared(contract.chunk)).collect::<Result<Vec<_>>>()?;
+    let described = Described {
+        version: table.version(),
+        metadata_json: serde_json::to_string(table.metadata())?,
+        table_uuid: table.metadata().uuid().to_string(),
+        metadata_e_tag: table.e_tag().as_str().map(str::to_string),
+    };
+    let mut head = HeadBuilder::new(described, codec, &files, contract.head_inline_bytes)?;
     if let Some(index) = table.last_value_index() {
         head.last_values(&lvi::read(table, &index).await?)?;
     }
-    // Footers this process doesn't have yet are read from the store (by this background task).
-    'footers: for chunk in footer_order(&files).chunks(FOOTER_READS) {
-        let reads = chunk.iter().map(|e| footer::read(lake, &e.file.path, e.file.file_size));
-        for (e, bytes) in chunk.iter().zip(futures::future::try_join_all(reads).await?) {
-            if !head.footer(&e.file.path, &bytes) {
-                break 'footers;
+    // Footers fetched a few at a time; ones this process just wrote cost no request.
+    'budget: for few in footer_order(&files).chunks(FOOTER_READS) {
+        let read = few.iter().map(|e| footer::read(table.lake(), &e.file.path, e.file.file_size));
+        for (e, footer) in few.iter().zip(futures::future::try_join_all(read).await?) {
+            if !head.footer(&e.file.path, &footer) {
+                break 'budget;
             }
         }
     }
-    write_if_newer(storage, &uri, table.version(), Bytes::from(head.finish()?)).await
+    Ok(Bytes::from(head.finish()?))
 }
 
-/// Writes a head unless the stored one is for `version` or newer. The write is conditional on the
+/// What a writer finds where it is about to store its head.
+#[derive(Debug, PartialEq, Eq)]
+enum Place {
+    /// Nothing, or a head that the new one replaces if it is still this one.
+    Free(Option<UpdateVersion>),
+    /// The head of a version as new.
+    Taken,
+    /// The table was dropped, or the version has expired.
+    Gone,
+}
+
+/// Where `table`'s head goes. A stored head of another table, or none, says that this one or the
+/// other was dropped: `table`'s metadata file tells which.
+async fn place(table: &Table, uri: &str) -> Result<Place> {
+    let (storage, codecs) = (table.lake().storage(), table.lake().head_codecs());
+    let found = storage.read_prefix_versioned(uri, HEAD_PREFIX).await?;
+    let stored = found.as_ref().and_then(|(prefix, _)| Stored::read(prefix, |codec| codecs.get(codec)));
+    let free = Place::Free(found.map(|(_, version)| version));
+    let uuid = table.metadata().uuid().to_string();
+    let as_new = stored.as_ref().is_some_and(|stored| stored.version >= table.version());
+    match stored.and_then(|stored| stored.table_uuid) {
+        Some(stored) if stored == uuid => return Ok(if as_new { Place::Taken } else { free }),
+        _ if matches!(look(table).await?, BaseFile::Gone) => return Ok(Place::Gone),
+        None if as_new => {}
+        _ => return Ok(free),
+    }
+    // Its first bytes don't say which table it is of.
+    let Some(bytes) = storage.read_opt(uri).await? else { return Ok(Place::Free(None)) };
+    let head = Contents::decode(&bytes, |codec| codecs.get(codec)).ok();
+    let other = head.is_some_and(|head| table.owns(head.metadata_json.as_bytes()) == Some(false));
+    Ok(if other { free } else { Place::Taken })
+}
+
+/// Stores `bytes`, the head of `table`, in the place of `stored`. The write is conditional on the
 /// stored head being unchanged since it was read, so two writers can't move it backwards.
-async fn write_if_newer(storage: &Storage, uri: &str, version: u64, bytes: Bytes) -> Result<()> {
+async fn replace(table: &Table, uri: &str, mut stored: Option<UpdateVersion>, bytes: Bytes) -> Result<()> {
     for _ in 0..WRITE_ATTEMPTS {
-        let expected = match storage.read_prefix_versioned(uri, MAX_HEADER).await? {
-            Some((prefix, _)) if Header::parse(&prefix).is_some_and(|h| h.version >= version) => return Ok(()),
-            Some((_, stored)) => Some(stored),
-            None => None,
-        };
-        if storage.write_versioned(uri, bytes.clone(), expected).await? == VersionedWrite::Written {
+        if table.lake().storage().write_versioned(uri, bytes.clone(), stored).await? == VersionedWrite::Written {
             break;
+        }
+        match place(table, uri).await? {
+            Place::Free(found) => stored = found,
+            Place::Taken | Place::Gone => break,
         }
     }
     Ok(())
 }
 
-/// Loads a table from its head, without checking for newer versions. `None` if the table has no
-/// head, or one this process can't decode (an unknown codec or layout).
+/// Loads a table from its head, without checking for newer versions, or whether the head is of a
+/// table dropped since. `None` if the table has no head, or one this process can't decode (an
+/// unknown codec or layout).
 pub(crate) async fn read(lake: &Lake, name: &TableName, location: &str) -> Result<Option<Table>> {
     let Some(bytes) = lake.storage().read_opt(&head_uri(location)).await? else { return Ok(None) };
     Ok(decode(lake, name, location, &bytes).ok())
@@ -117,7 +201,8 @@ pub(crate) async fn read(lake: &Lake, name: &TableName, location: &str) -> Resul
 fn decode(lake: &Lake, name: &TableName, location: &str, bytes: &[u8]) -> Result<Table> {
     let head = Contents::decode(bytes, |codec| lake.head_codecs().get(codec))?;
     let metadata: TableMetadata = serde_json::from_str(&head.metadata_json)?;
-    let table = Table::new(lake.clone(), name.clone(), location.to_string(), head.version, metadata)?;
+    let table = Table::new(lake.clone(), name.clone(), location.to_string(), head.version, metadata)?
+        .read_from(ETag::new(head.metadata_e_tag));
     let files = head.files.iter().map(|e| LiveEntry::from_shared(e, table.metadata())).collect::<Result<Vec<_>>>()?;
     if let (Some(uri), Some(index)) = (table.last_value_index(), &head.last_values) {
         lake.caches().last_value_indexes.insert(uri, align_batch(index, &table.schema())?);
@@ -133,7 +218,6 @@ mod tests {
     use std::time::Duration;
 
     use arrow::array::{Int64Array, RecordBatch};
-    use timelake_format::head::encode;
 
     use super::*;
     use crate::Error;
@@ -195,13 +279,15 @@ mod tests {
     /// takes 100 ms of (paused) time: `None` runs `latest`, `Some(sql)` a query. The memory store
     /// stands in for object storage, so filter pushdown is off as `auto` would have it there.
     async fn cold_round_trips(head_format: &str, sql: Option<&str>) -> u128 {
-        cold_round_trips_with(&[(property::HEAD_FORMAT, head_format)], sql, reopen).await
+        cold_round_trips_with(&[(property::HEAD_FORMAT, head_format)], sql, reopen, async |_| {}).await
     }
 
+    /// `prepare` runs after the table is written.
     async fn cold_round_trips_with(
         properties: &[(&str, &str)],
         sql: Option<&str>,
         open: fn(&Arc<FaultyStore>) -> Lake,
+        prepare: impl AsyncFnOnce(&Arc<FaultyStore>),
     ) -> u128 {
         const RTT: Duration = Duration::from_millis(100);
         let (lake, store) = faulty_lake();
@@ -209,6 +295,7 @@ mod tests {
         let t = lake.create_table("iot.r", &schema(), o).await.unwrap();
         t.append(&[batch(&[(T0, 1, 1.0), (T0 + 1, 2, 2.0)])], no_maintenance()).await.unwrap();
         crate::flush().await;
+        prepare(&store).await;
 
         store.set_latency(RTT);
         let session = Session::new(open(&store));
@@ -230,13 +317,17 @@ mod tests {
         assert_eq!(cold_round_trips("arrow", None).await, 1);
         assert_eq!(cold_round_trips("arrow", scan).await, 2);
         // `timelake_version_lookup=hint`: the version hint instead of a listing, then the check.
-        assert_eq!(cold_round_trips_with(&[], None, reopen_hint_lookup).await, 2);
-        assert_eq!(cold_round_trips_with(&[], scan, reopen_hint_lookup).await, 3);
+        assert_eq!(cold_round_trips_with(&[], None, reopen_hint_lookup, async |_| {}).await, 2);
+        assert_eq!(cold_round_trips_with(&[], scan, reopen_hint_lookup, async |_| {}).await, 3);
         assert_eq!(cold_round_trips("none", None).await, 3);
         assert_eq!(cold_round_trips("none", scan).await, 6);
         // Filter pushdown reads the filter column, then the others.
         let pushdown = [(property::FILTER_PUSHDOWN, "true")];
-        assert_eq!(cold_round_trips_with(&pushdown, scan, reopen).await, 3);
+        assert_eq!(cold_round_trips_with(&pushdown, scan, reopen, async |_| {}).await, 3);
+        // A head that doesn't name its metadata file's `ETag`: the file is read beside the data.
+        let plain = recreated::without_identity;
+        assert_eq!(cold_round_trips_with(&[], None, reopen, plain).await, 2);
+        assert_eq!(cold_round_trips_with(&[], scan, reopen, plain).await, 2);
     }
 
     /// A head that is behind (its write failed, and so did the version hint's) is noticed, and
@@ -341,15 +432,24 @@ mod tests {
     /// Writers that finish out of order never move the head back.
     #[tokio::test]
     async fn head_never_moves_back() {
-        let (lake, _) = faulty_lake();
-        let storage = lake.storage();
-        let uri = "memory://test/wh/h";
-        let head = |v: u64| Bytes::from(encode(v, &JsonCodec, &HeadDoc::default()).unwrap());
-        write_if_newer(storage, uri, 5, head(5)).await.unwrap();
-        write_if_newer(storage, uri, 4, head(4)).await.unwrap();
-        assert_eq!(Header::parse(&storage.read(uri).await.unwrap()).unwrap().version, 5);
-        write_if_newer(storage, uri, 6, head(6)).await.unwrap();
-        assert_eq!(Header::parse(&storage.read(uri).await.unwrap()).unwrap().version, 6);
+        for format in ["arrow", "json"] {
+            let (lake, store) = faulty_lake();
+            let o = with_properties(&[(property::HEAD_FORMAT, format)]);
+            let mut t = lake.create_table("iot.r", &schema(), o).await.unwrap();
+            for i in 0..2 {
+                t = t.append(&[batch(&[(T0 + i, 1, 1.0)])], no_maintenance()).await.unwrap().0;
+            }
+            crate::flush().await;
+            // Each in a process that doesn't know of newer versions.
+            for (version, stored) in [(2, 3), (1, 3)] {
+                let old = reopen(&store).load_version(t.name(), version).await.unwrap();
+                write(&old).await.unwrap();
+                assert_eq!(stored_header(&lake, &t).await.unwrap().0, stored, "{format}: after version {version}");
+            }
+            t.append(&[batch(&[(T0 + 2, 1, 1.0)])], no_maintenance()).await.unwrap();
+            crate::flush().await;
+            assert_eq!(stored_header(&lake, &t).await.unwrap().0, 4, "{format}");
+        }
     }
 
     #[tokio::test]

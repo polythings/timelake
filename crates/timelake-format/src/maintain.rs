@@ -24,7 +24,7 @@ use crate::commit::{Change, MAX_ATTEMPTS, backoff_millis, commit, publish, reloa
 use crate::error::{WriteError, WriteResult};
 use crate::footer;
 use crate::iceberg::{DataFile, Entry, read_manifest, read_manifest_list, time_partition};
-use crate::layout::{hint_uri, metadata_prefix, metadata_uri};
+use crate::layout::{metadata_prefix, metadata_uri};
 use crate::merge::{Merge, MergeOptions, Step};
 use crate::metadata::{SnapshotRef, TimelakeMetadata};
 use crate::rows::{align_batch, stable_sort};
@@ -132,7 +132,7 @@ async fn compact<H: Host>(
     match committed {
         Ok((mut table, _)) => {
             table.footers.extend(written);
-            let _ = table.write_head(host).await;
+            table.point_at(host).await;
             Ok(table)
         }
         Err(e) => {
@@ -462,13 +462,12 @@ async fn expire<H: Host>(host: &H, table: TableState, report: &mut MaintainRepor
             Expiry::Published { table, expired, kept } => (*table, expired, kept),
         };
         report.snapshots_expired += expired.len();
-        let _ = host.put(&hint_uri(&expired_table.location), expired_table.version.to_string().into_bytes()).await;
+        expired_table.point_at(host).await;
         let gone = reachable(host, &expired, Missing::Skip).await?;
         let doomed: Vec<String> = gone.difference(&kept).cloned().collect();
         host.delete(&doomed).await?;
         report.objects_deleted += doomed.len();
         report.objects_deleted += prune_metadata_files(host, &expired_table).await?;
-        let _ = expired_table.write_head(host).await;
         return Ok(expired_table);
     }
     Err(WriteError::Conflict(format!("{}: gave up after {MAX_ATTEMPTS} attempts", table.location)))

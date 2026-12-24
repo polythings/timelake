@@ -45,7 +45,13 @@ Each commit also writes a head object with the table's metadata, live files, the
 
 **Measured round trips** (unit test `cold_queries_read_the_head_first`): cold `latest` 3 → 1, cold filtered scan 6 → 2.
 
-**Known limit:** on plain HTTPS (no listing), if an older Timelake (which writes no heads) commits more than `write.metadata.previous-versions-max` (20) times after a newer one wrote a head, and expiry deletes `vN+1.metadata.json`, a reader can trust the old head. Fix: delete `metadata/timelake-head` after writing a table with an old version, or upgrade every writer.
+**A head of a dropped table.** The hint and the head are written after a commit is acknowledged, so a process can be about to write them when another one drops the table and creates it again. Written then, they belong to no version of the new table, or to its version of the same number. So:
+- A head has the properties `table-uuid` and `metadata-etag` (the `ETag` of the metadata file it describes; the shared writer doesn't know it). Heads of Timelake 0.7.0 have neither.
+- A writer reads the first bytes of the stored head before it writes the hint or the head. If that is a newer one of its own table, it writes neither. If it is another table's, doesn't say, or isn't there, the writer looks whether its own metadata file is still there (one HEAD), and writes neither if it is gone. The conditional write covers what happens after that for the head; the hint can still land late, within one request of a drop.
+- A reader takes a head only with the metadata file of its version: listed, or asked for, with the head's `ETag`. With another one, or none, it reads the file and compares `table-uuid`, `last-updated-ms`, and current snapshot. If the file isn't there, or another table's, the listing names the version to load. Without a listing, the reader goes on from the head's number (another table can have that version), the hint, and version 1, in that order, and up from there.
+- The next commit writes both again.
+
+**Known limit:** a reader that can't list, with a late hint and head of a dropped table and version 1 expired, finds no version to start from. That is a "not found" error until the next commit.
 
 **P2, footers.** The head carries the Parquet footers (encoded with `ParquetMetaDataWriter`, page indexes included) of the newest files, newest partition first, in what the last-value index leaves of the budget. The writer reads each new file's footer once in the background (one GET) and keeps footers in memory, so later heads don't read them again. Scans put footers from the head straight into DataFusion's metadata cache.
 
@@ -77,3 +83,5 @@ single-digit-millisecond checks.
 - 2026-10-21: the TypeScript client reuses a version for the table's `version-check-interval` unless given `cacheMs`.
 - 2026-12-23: the engine's check for a newer version also checks that the version it has is still there, and a head
   counts only if its version is the newest one listed (#256).
+- 2026-12-23: heads name their table and its metadata file, and a late hint or head of a dropped table no longer hides
+  the one created in its place (#256). The TypeScript client also checks that the version it has is still there.

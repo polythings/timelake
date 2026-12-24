@@ -88,7 +88,7 @@ impl std::fmt::Debug for Lister {
 pub(crate) struct ETag(Option<String>);
 
 impl ETag {
-    fn new(raw: Option<String>) -> Self {
+    pub(crate) fn new(raw: Option<String>) -> Self {
         Self(raw.map(|tag| tag.trim_start_matches("W/").trim_matches('"').to_string()))
     }
 
@@ -99,6 +99,10 @@ impl ETag {
 
     pub(crate) fn is_known(&self) -> bool {
         self.0.is_some()
+    }
+
+    pub(crate) fn as_str(&self) -> Option<&str> {
+        self.0.as_deref()
     }
 }
 
@@ -428,6 +432,13 @@ impl Storage {
     pub(crate) fn hint_lookup(mut self) -> Self {
         self.version_lookup = VersionLookup::Hint;
         self
+    }
+
+    /// This store as one that can't list, such as plain HTTPS.
+    #[cfg(test)]
+    pub(crate) fn unlisted(mut self) -> Self {
+        self.listable = false;
+        self.hint_lookup()
     }
 
     /// Whether a cold table load lists the metadata files (see [`VERSION_LOOKUP_OPTION`]).

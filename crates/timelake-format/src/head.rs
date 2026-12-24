@@ -41,6 +41,14 @@ pub const MAX_HEADER: u64 = 4 + 1 + 8 + 1 + 255;
 pub const LAYOUT_KEY: &str = "layout";
 /// The layout this version writes.
 pub const LAYOUT: &str = "1";
+/// Property with the `table-uuid` of the table the head is of. Heads of Timelake 0.7.0 and older
+/// don't have it.
+pub const TABLE_UUID_KEY: &str = "table-uuid";
+/// Property with the `ETag` of the metadata file the head describes, if its writer knew it.
+pub const METADATA_ETAG_KEY: &str = "metadata-etag";
+/// How much of a stored head to read for its version and its table: the header and, with the
+/// built-in `arrow` codec, the properties.
+pub const HEAD_PREFIX: u64 = 2048;
 
 /// Section names.
 pub mod section {
@@ -124,6 +132,13 @@ pub trait HeadCodec: Send + Sync + Debug {
 
     /// Decodes what [`HeadCodec::encode`] wrote.
     fn decode(&self, bytes: &[u8]) -> Result<HeadDoc>;
+
+    /// The properties, if `prefix`, the first bytes of an encoded document, has all of them.
+    /// Without this, a writer that finds a head as new as its own reads the whole head to tell
+    /// which table it is of.
+    fn properties(&self, _prefix: &[u8]) -> Option<BTreeMap<String, String>> {
+        None
+    }
 }
 
 /// Schema metadata key holding a section's name in the `arrow` codec.
@@ -173,6 +188,12 @@ impl HeadCodec for ArrowCodec {
             doc.sections.insert(name, concat_batches(&schema, &batches)?);
         }
         Ok(doc)
+    }
+
+    fn properties(&self, prefix: &[u8]) -> Option<BTreeMap<String, String>> {
+        let (stream, _) = next_stream(prefix).ok()?;
+        let reader = StreamReader::try_new(Cursor::new(stream), None).ok()?;
+        Some(reader.schema().metadata().clone().into_iter().collect())
     }
 }
 
@@ -384,6 +405,23 @@ mod tests {
             let doc = doc();
             assert_eq!(codec.decode(&codec.encode(&doc).unwrap()).unwrap(), doc, "{}", codec.name());
         }
+    }
+
+    /// The first bytes of a head tell which table it is of.
+    #[test]
+    fn properties_come_first() {
+        let properties = BTreeMap::from([
+            (TABLE_UUID_KEY.to_string(), "8b0e6b1e-5a0a-4c5e-9d0c-1a2b3c4d5e6f".to_string()),
+            (METADATA_ETAG_KEY.to_string(), "d41d8cd98f00b204e9800998ecf8427e-1".to_string()),
+            (LAYOUT_KEY.to_string(), LAYOUT.to_string()),
+        ]);
+        let doc = HeadDoc { properties, ..doc() };
+        let bytes = encode(7, &ArrowCodec, &doc).unwrap();
+        let prefix = &bytes[..bytes.len().min(usize::try_from(HEAD_PREFIX).unwrap())];
+        let header = Header::parse(prefix).unwrap();
+        assert_eq!(ArrowCodec.properties(header.body).unwrap(), doc.properties);
+        assert_eq!(ArrowCodec.properties(&header.body[..100]), None);
+        assert_eq!(JsonCodec.properties(&JsonCodec.encode(&doc).unwrap()), None);
     }
 
     #[test]

@@ -25,7 +25,7 @@ use arrow_array::{
 use arrow_schema::{DataType, Field, Schema, SchemaRef};
 
 use super::section::{COLUMNS, FILES, FOOTERS, LAST_VALUES, METADATA};
-use super::{HeadCodec, HeadDoc, Header, LAYOUT, LAYOUT_KEY, Result, encode};
+use super::{HeadCodec, HeadDoc, Header, LAYOUT, LAYOUT_KEY, METADATA_ETAG_KEY, Result, TABLE_UUID_KEY, encode};
 use crate::iceberg::{DataFile, Entry, Status, time_partition};
 use crate::metadata::{Metadata, TimelakeMetadata};
 use crate::{Chunk, FormatError};
@@ -68,6 +68,19 @@ fn footers_schema() -> SchemaRef {
     ]))
 }
 
+/// The table version a head describes.
+#[derive(Clone, Debug, Default)]
+pub struct Described {
+    /// Its number.
+    pub version: u64,
+    /// The content of its `vN.metadata.json`.
+    pub metadata_json: String,
+    /// The table's `table-uuid`.
+    pub table_uuid: String,
+    /// The `ETag` of the metadata file, if it is known.
+    pub metadata_e_tag: Option<String>,
+}
+
 /// Builds a head: the required sections, then the optional ones while they fit the budget, the
 /// last-value index first and then footers, newest partitions first ([`footer_order`]).
 #[derive(Debug)]
@@ -84,17 +97,14 @@ pub struct HeadBuilder<'a> {
 }
 
 impl<'a> HeadBuilder<'a> {
-    /// A head of table `version` (its `vN.metadata.json` is `metadata_json`) whose live files are
-    /// `files`, encoded by `codec`, with `budget` bytes for the optional sections.
-    pub fn new(
-        version: u64,
-        codec: &'a dyn HeadCodec,
-        metadata_json: String,
-        files: &[Entry],
-        budget: u64,
-    ) -> Result<Self> {
+    /// A head of `table`, whose live files are `files`, encoded by `codec`, with `budget` bytes
+    /// for the optional sections.
+    pub fn new(table: Described, codec: &'a dyn HeadCodec, files: &[Entry], budget: u64) -> Result<Self> {
+        let Described { version, metadata_json, table_uuid, metadata_e_tag } = table;
         let mut doc = HeadDoc::default();
         doc.properties.insert(LAYOUT_KEY.into(), LAYOUT.into());
+        doc.properties.insert(TABLE_UUID_KEY.into(), table_uuid);
+        doc.properties.extend(metadata_e_tag.map(|e_tag| (METADATA_ETAG_KEY.into(), e_tag)));
         let json = Schema::new(vec![Field::new("json", DataType::Utf8, false)]);
         let json = RecordBatch::try_new(Arc::new(json), vec![Arc::new(StringArray::from(vec![metadata_json]))])?;
         doc.sections.insert(METADATA.into(), json);
@@ -218,6 +228,8 @@ pub struct Contents {
     pub version: u64,
     /// That version's `vN.metadata.json`.
     pub metadata_json: String,
+    /// The `ETag` of that file, if the head's writer knew it.
+    pub metadata_e_tag: Option<String>,
     /// The live data files, bounds in Iceberg's single-value encoding.
     pub files: Vec<Entry>,
     /// The last-value index, if it was inline, as the head stores it (align it to the schema).
@@ -261,9 +273,35 @@ impl Contents {
             version: header.version,
             files: decode_files(&doc, chunk)?,
             metadata_json,
+            metadata_e_tag: doc.properties.remove(METADATA_ETAG_KEY),
             last_values: doc.sections.remove(LAST_VALUES),
             footers,
         })
+    }
+}
+
+/// The table a stored head is of, and its version, from the head's first bytes
+/// ([`HEAD_PREFIX`](super::HEAD_PREFIX) of them).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stored {
+    /// The version the head describes.
+    pub version: u64,
+    /// The `table-uuid`, if those bytes say it: not with every codec, and not in a head of
+    /// Timelake 0.7.0 or older. The whole head has it in the metadata ([`Contents`]).
+    pub table_uuid: Option<String>,
+}
+
+impl Stored {
+    /// Reads `prefix`, the first bytes of a head; `None` if it isn't one. `codec` as for
+    /// [`Contents::decode`].
+    pub fn read<C: Deref<Target = dyn HeadCodec>>(
+        prefix: &[u8],
+        codec: impl FnOnce(&str) -> Option<C>,
+    ) -> Option<Self> {
+        let header = Header::parse(prefix)?;
+        let properties = codec(header.codec).and_then(|codec| codec.properties(header.body));
+        let table_uuid = properties.and_then(|mut properties| properties.remove(TABLE_UUID_KEY));
+        Some(Self { version: header.version, table_uuid })
     }
 }
 
@@ -383,21 +421,29 @@ mod tests {
         }
     }
 
+    fn table(version: u64) -> Described {
+        Described { version, metadata_json: "{}".into(), table_uuid: "aaaa".into(), metadata_e_tag: Some("e1".into()) }
+    }
+
     /// Files, statistics, the index and footers come back as they went in, with every codec.
     #[test]
     fn heads_round_trip() {
         let files = vec![entry("a", Some(1)), Entry { status: Status::Existing, ..entry("b", None) }];
         let index = RecordBatch::try_from_iter([("v", Arc::new(Int64Array::from(vec![1])) as ArrayRef)]).unwrap();
         for codec in [built_in("arrow").unwrap(), &JsonCodec] {
-            let mut head = HeadBuilder::new(5, codec, "{}".into(), &files, 1 << 20).unwrap();
+            let mut head = HeadBuilder::new(table(5), codec, &files, 1 << 20).unwrap();
             assert!(head.last_values(&index).unwrap());
             assert!(head.footer("a", b"footer"));
             let bytes = head.finish().unwrap();
             let read = Contents::decode(&bytes, built_in).unwrap();
             assert_eq!((read.version, read.metadata_json.as_str()), (5, "{}"));
+            assert_eq!(read.metadata_e_tag.as_deref(), Some("e1"));
             assert_eq!(read.files, files);
             assert_eq!(read.last_values, Some(index.clone()));
             assert_eq!(read.footers, [("a".to_string(), b"footer".to_vec())]);
+            let stored = Stored::read(&bytes, built_in).unwrap();
+            let known = (codec.name() == "arrow").then(|| "aaaa".to_string());
+            assert_eq!(stored, Stored { version: 5, table_uuid: known });
         }
     }
 
@@ -407,7 +453,7 @@ mod tests {
         let files = [entry("a", Some(1)), entry("b", Some(2))];
         let codec = built_in("arrow").unwrap();
         let index = RecordBatch::try_from_iter([("v", Arc::new(Int64Array::from(vec![1])) as ArrayRef)]).unwrap();
-        let mut head = HeadBuilder::new(1, codec, "{}".into(), &files, 0).unwrap();
+        let mut head = HeadBuilder::new(table(1), codec, &files, 0).unwrap();
         assert!(!head.last_values(&index).unwrap());
         assert!(!head.footer("b", b"x"));
         let read = Contents::decode(&head.finish().unwrap(), built_in).unwrap();
@@ -415,7 +461,7 @@ mod tests {
 
         let order: Vec<&str> = footer_order(&files).iter().map(|e| e.file.path.as_str()).collect();
         assert_eq!(order, ["b", "a"], "the newest partition first");
-        let mut head = HeadBuilder::new(1, codec, "{}".into(), &files, 6).unwrap();
+        let mut head = HeadBuilder::new(table(1), codec, &files, 6).unwrap();
         assert!(head.footer("b", b"four"));
         assert!(!head.footer("a", b"four"));
         assert_eq!(Contents::decode(&head.finish().unwrap(), built_in).unwrap().footers.len(), 1);
@@ -423,7 +469,7 @@ mod tests {
 
     #[test]
     fn unknown_codecs_and_layouts_are_errors() {
-        let bytes = HeadBuilder::new(1, &JsonCodec, "{}".into(), &[], 0).unwrap().finish().unwrap();
+        let bytes = HeadBuilder::new(table(1), &JsonCodec, &[], 0).unwrap().finish().unwrap();
         let none = |_: &str| None::<&'static dyn HeadCodec>;
         assert!(Contents::decode(&bytes, none).unwrap_err().to_string().contains("unknown head codec json"));
         let other = encode(1, &JsonCodec, &HeadDoc::default()).unwrap();

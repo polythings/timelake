@@ -57,6 +57,9 @@ impl From<&SnapshotRef> for SnapshotInfo {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TableMeta {
+    /// The table's `table-uuid`, which Iceberg requires from format version 2 on.
+    #[serde(skip)]
+    pub uuid: Option<String>,
     pub location: String,
     pub format_version: u64,
     pub schema: Vec<Field>,
@@ -109,6 +112,7 @@ impl TableMeta {
         snapshots.sort_by_key(|s| Reverse(s.timestamp_ms));
         snapshots.truncate(LISTED_SNAPSHOTS);
         Ok(Self {
+            uuid: metadata.table_uuid().map(str::to_ascii_lowercase),
             location: metadata.location().to_string(),
             format_version: u64::from(metadata.format_version()),
             schema,
@@ -127,6 +131,12 @@ impl TableMeta {
             last_updated_ms: metadata.last_updated_ms(),
             version_check_interval_ms: duration_millis(contract.version_check_interval),
         })
+    }
+
+    /// Whether `other` is the same version of the same table.
+    pub fn is_version(&self, other: &Self) -> bool {
+        let id = |meta: &Self| (meta.last_updated_ms, meta.current_snapshot.as_ref().map(|s| s.id.clone()));
+        self.uuid == other.uuid && id(self) == id(other)
     }
 }
 

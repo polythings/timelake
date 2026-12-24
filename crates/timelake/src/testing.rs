@@ -489,6 +489,11 @@ pub(crate) fn reopen_hint_lookup(store: &Arc<FaultyStore>) -> Lake {
     Lake::with_storage(Storage::from_store(store.clone(), "memory://test").hint_lookup(), "memory://test/wh")
 }
 
+/// Like [`reopen`], on a store that can't list.
+pub(crate) fn reopen_unlisted(store: &Arc<FaultyStore>) -> Lake {
+    Lake::with_storage(Storage::from_store(store.clone(), "memory://test").unlisted(), "memory://test/wh")
+}
+
 pub(crate) const T0: i64 = 1_767_225_600_000_000; // 2026-01-01T00:00:00Z
 
 pub(crate) fn schema() -> Schema {

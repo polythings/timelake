@@ -35,11 +35,10 @@ fn dropped(base: &Table) -> Error {
 /// Looks at `base`'s metadata file.
 pub(crate) async fn look(base: &Table) -> Result<BaseFile> {
     let (storage, uri) = (base.lake().storage(), metadata_uri(base.location(), base.version()));
-    let known = base.metadata_file();
-    if known.confirmed && known.e_tag.is_known() {
+    if base.e_tag().is_known() {
         match storage.e_tag(&uri).await? {
             None => return Ok(BaseFile::Gone),
-            Some(tag) if tag.matches(&known.e_tag) => return Ok(BaseFile::There(tag)),
+            Some(tag) if tag.matches(base.e_tag()) => return Ok(BaseFile::There(tag)),
             Some(_) => {}
         }
     }
@@ -47,16 +46,10 @@ pub(crate) async fn look(base: &Table) -> Result<BaseFile> {
     Ok(if base.id().is(&bytes) == Some(false) { BaseFile::Gone } else { BaseFile::There(tag) })
 }
 
-/// The `ETag` of `base`'s metadata file, if this process read or wrote that file.
-fn own_tag(base: &Table) -> ETag {
-    let known = base.metadata_file();
-    if known.confirmed { known.e_tag.clone() } else { ETag::default() }
-}
-
 /// [`look`], before or while a writer prepares the next version. This only saves commits that would
 /// fail: a failed request says nothing, and [`confirm`] checks again.
 pub(super) async fn look_ahead(base: &Table) -> BaseFile {
-    look(base).await.unwrap_or_else(|_| BaseFile::There(own_tag(base)))
+    look(base).await.unwrap_or_else(|_| BaseFile::There(base.e_tag().clone()))
 }
 
 /// How the put of a new version went.
@@ -127,7 +120,7 @@ pub(crate) enum Found {
 /// Finds the newest version of the table `base` is a version of, where a file that a writer of a
 /// dropped table left hides it from a load. An error if it can't be told.
 pub(crate) async fn find(base: &Table) -> Result<Found> {
-    let outcome = settle(base, &own_tag(base), Check::find(base.id())).await?;
+    let outcome = settle(base, base.e_tag(), Check::find(base.id())).await?;
     match (outcome.verdict, outcome.newest.clone()) {
         (Verdict::Outdated, Some(newest)) => Ok(Found::There(newest, outcome)),
         (Verdict::Unknown(doubt), _) => {

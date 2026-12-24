@@ -196,6 +196,25 @@ class Limiter {
 }
 
 /**
+ * What a response's headers tell about an object, to see whether it is still the same one: the `ETag`, without
+ * quotes, and the time and size, which a browser shows for other origins too.
+ */
+type Stamp = { etag?: string; modified?: string }
+
+function stampOf(r: Response): Stamp {
+  const etag = r.headers.get("etag")?.replace(/^W\//, "").replaceAll('"', "")
+  const time = r.headers.get("last-modified")
+  const size = r.headers.get("content-length")
+  return { etag, modified: time && size ? `${time}, ${size} bytes` : undefined }
+}
+
+/** Whether two stamps are surely of the same object. */
+function sameStamp(a: Stamp, b: Stamp): boolean {
+  if (a.etag && b.etag) return a.etag === b.etag
+  return a.modified !== undefined && a.modified === b.modified
+}
+
+/**
  * The requests of one call, loading the table included: at most `concurrency` in flight, counted
  * for `lastStats`. The limit applies to single requests only: a task waiting for its own requests
  * must never hold a slot they need.
@@ -216,12 +235,18 @@ class Requests {
     })
   }
 
-  /** Whether `url` exists (a HEAD request; HTTP 403 and 404 mean it doesn't). */
-  exists(url: string): Promise<boolean> {
+  /** The {@link Stamp} of `url` (a HEAD request), or `undefined` if it is absent (HTTP 403 or 404). */
+  look(url: string): Promise<Stamp | undefined> {
     return this.limiter.run(async () => {
       this.stats.requests++
-      return (await this.lake.get(url, { method: "HEAD" }, true)) !== undefined
+      const r = await this.lake.get(url, { method: "HEAD" }, true)
+      return r && stampOf(r)
     })
+  }
+
+  /** Whether `url` exists (a HEAD request; HTTP 403 and 404 mean it doesn't). */
+  async exists(url: string): Promise<boolean> {
+    return (await this.look(url)) !== undefined
   }
 
   /** The body of a response from {@link open}. */
@@ -325,9 +350,21 @@ type Loaded = {
   files: TableInfo["files"]
   version: number
   manifests: number | null
-  /** Resolves to true if a newer version than `version` existed when it was loaded. */
-  stale: Promise<boolean>
+  /** Of the version's metadata file; `undefined` if the version came from a head that doesn't name its `ETag`. */
+  stamp: Stamp | undefined
+  /** What became of the version, asked when it was loaded or reused. */
+  check: Promise<Check>
 }
+
+/**
+ * Whether a version is the newest, or newer ones exist. `gone`: its metadata file isn't there, or is another
+ * version's. Maintenance deletes the oldest metadata files, and a table dropped and created again starts at
+ * version 1, so newer versions may exist, or a table that has fewer.
+ */
+type Check = "newest" | "behind" | "gone"
+
+/** What a version's metadata file alone gives. */
+type Metadata = Pick<Loaded, "version" | "wasm" | "stamp">
 
 /** One table of a {@link Lake}; rows are typed `T` (validated when a Zod schema was given). */
 export class TableHandle<T = Row> {
@@ -368,28 +405,43 @@ export class TableHandle<T = Row> {
     const reuseMs = this.lake.options.cacheMs ?? this.checkIntervalMs ?? Infinity
     if (this.loaded && Date.now() - this.loadedAt < reuseMs) return this.loaded
     const previous = this.loaded
-    return this.keep(
-      previous
-        ? previous.then((l) => ({ ...l, stale: this.outdated(l.version, requests) }))
-        : this.fetchVersion(requests),
-    )
+    return this.keep(previous ? previous.then((l) => this.checked(l, requests)) : this.fetchVersion(requests))
+  }
+
+  /** `l`, compared with what is stored now ({@link Check}). */
+  private checked(l: Omit<Loaded, "check">, requests: Requests): Loaded {
+    const loaded: Loaded = { ...l, check: Promise.resolve("newest") }
+    loaded.check = this.compare(loaded, requests)
+    return loaded
+  }
+
+  private async compare(l: Loaded, requests: Requests): Promise<Check> {
+    const [next, there] = await Promise.all([
+      requests.exists(this.metadataUrl(l.version + 1)),
+      this.isThere(l, requests),
+    ])
+    if (!there) return "gone"
+    return next ? "behind" : "newest"
   }
 
   /**
-   * Whether a version after `version` exists. Maintenance deletes the oldest metadata files, so the
-   * next version's may be gone too when this one's is: then newer versions exist.
+   * Whether the metadata file of `l` is still there. A table created again may have one of the same number, so the
+   * file's headers are compared, and where they don't tell, its content.
    */
-  private async outdated(version: number, requests: Requests): Promise<boolean> {
-    const [next, self] = await Promise.all([
-      requests.exists(this.metadataUrl(version + 1)),
-      requests.exists(this.metadataUrl(version)),
-    ])
-    return next || !self
+  private async isThere(l: Loaded, requests: Requests): Promise<boolean> {
+    const url = this.metadataUrl(l.version)
+    const seen = l.stamp && (await requests.look(url))
+    if (l.stamp && !seen) return false
+    if (l.stamp && seen && sameStamp(l.stamp, seen)) return true
+    const file = await requests.open(url)
+    if (!file || !l.wasm.isVersion(new TextDecoder().decode(await requests.read(file)))) return false
+    l.stamp = seen ?? stampOf(file)
+    return true
   }
 
-  /** Loads version `version` or the newest after it, through the metadata chain. */
-  private reload(version: number, requests: Requests): Promise<Loaded> {
-    return this.keep(this.newestFrom(version, requests))
+  /** Loads the newest version instead of `l`, which `check` says is not. */
+  private reload(l: Loaded, check: Check, requests: Requests): Promise<Loaded> {
+    return this.keep(check === "gone" ? this.startAgain(requests) : this.newestAfter(l, requests))
   }
 
   /** Makes `loaded` the version later calls reuse. */
@@ -415,80 +467,85 @@ export class TableHandle<T = Row> {
    * manifest list and manifests.
    */
   private async fetchVersion(requests: Requests): Promise<Loaded> {
+    const { head, hinted } = await this.pointers(requests)
+    if (head && !(hinted !== undefined && hinted > head.version)) return this.checked(head, requests)
+    return this.newestFrom([hinted, head?.version, 1], requests)
+  }
+
+  /**
+   * Loads the current version when the one this handle had is gone: expired by maintenance while the handle was many
+   * versions behind, or the table was dropped, and maybe created again.
+   */
+  private async startAgain(requests: Requests): Promise<Loaded> {
+    const { head, hinted } = await this.pointers(requests)
+    if (head) {
+      const loaded = this.checked(head, requests)
+      const check = await loaded.check
+      if (check === "newest") return loaded
+      if (check === "behind") return this.newestAfter(loaded, requests)
+    }
+    return this.newestFrom([hinted, head?.version, 1], requests)
+  }
+
+  /**
+   * The version the head describes, if it can be read here, and the one the version hint names. Both are written after
+   * each commit, so they may lag, and those of a dropped table may land after it was created again.
+   */
+  private async pointers(requests: Requests): Promise<{ head?: Omit<Loaded, "check">; hinted?: number }> {
     ensureWasm()
     const [head, hintResponse] = await Promise.all([
       requests.open(headUri(this.location)),
       requests.open(hintUri(this.location)),
     ])
+    if (!head && !hintResponse) {
+      throw new Error(`${this.name}: table not found (no head or version hint; HTTP 403 or 404 for both)`)
+    }
     const hint = hintResponse ? new TextDecoder().decode(await requests.read(hintResponse)).trim() : undefined
     const hinted = hint === undefined ? undefined : Number(hint)
     if (hinted !== undefined && !(Number.isSafeInteger(hinted) && hinted >= 0)) {
       void head?.body?.cancel()
       throw new Error(`${this.name}: bad version hint ${JSON.stringify(hint)}`)
     }
-    if (head) {
-      const loaded = this.fromHead(await requests.read(head), hinted, requests)
+    return { head: head && this.fromHead(await requests.read(head)), hinted }
+  }
+
+  /** The newest version from the first of `versions` that exists. */
+  private async newestFrom(versions: (number | undefined)[], requests: Requests): Promise<Loaded> {
+    const from = [...new Set(versions)].filter((v) => v !== undefined)
+    for (const version of from) {
+      const loaded = await this.fromMetadata(version, requests)
       if (loaded) return loaded
     }
-    if (hinted === undefined) {
-      throw new Error(`${this.name}: table not found (no head or version hint; HTTP 403 or 404 for both)`)
-    }
-    const loaded = await this.fromMetadata(hinted, requests)
-    if (!loaded) throw new Error(`${this.name}: metadata v${hinted} not found`)
-    return loaded
+    throw new Error(`${this.name}: table not found (no metadata of version ${from.join(", ")})`)
   }
 
-  /**
-   * Version `version` or the newest after it. When the metadata of `version` is gone (expired by
-   * maintenance while this handle was many versions behind), starts again from the head and hint.
-   */
-  private async newestFrom(version: number, requests: Requests): Promise<Loaded> {
-    const loaded = await this.fromMetadata(version, requests)
-    if (loaded) return loaded
-    const fresh = await this.fetchVersion(requests)
-    if (!(await fresh.stale)) return fresh
-    return (await this.fromMetadata(fresh.version + 1, requests)) ?? fresh
-  }
-
-  /**
-   * The newest version from `known` (which exists) on. The hint and the head are written after
-   * each commit, so they may lag; a handle loaded earlier may be many commits behind. Versions are
-   * consecutive, so HEAD requests double their step from `known` until a version is absent, then
-   * halve it: a handle n versions behind needs about 2 log2(n) requests.
-   */
-  private async newestVersion(known: number, requests: Requests): Promise<number> {
-    let found = known
-    let step = 1
-    while (await requests.exists(this.metadataUrl(found + step))) {
-      found += step
-      step *= 2
-    }
-    let absent = found + step
-    while (absent - found > 1) {
-      const mid = found + Math.floor((absent - found) / 2)
-      if (await requests.exists(this.metadataUrl(mid))) found = mid
-      else absent = mid
-    }
-    return found
+  /** The newest version of the table `l` is a version of, where a next version exists. */
+  private async newestAfter(l: Loaded, requests: Requests): Promise<Loaded> {
+    const newer = await this.fromMetadata(l.version + 1, requests, l)
+    if (newer) return newer
+    // The next version is another table's: this table was dropped and created again, or a writer that didn't know of the
+    // drop of an earlier one has just committed, and takes its version back. The content of this version's file tells.
+    l.stamp = undefined
+    if (await this.isThere(l, requests)) return { ...l, check: Promise.resolve("newest") }
+    return this.startAgain(requests)
   }
 
   /**
    * Version `version`, or the newest after it, through the metadata, manifest list and manifests;
-   * `undefined` if neither exists. Looks for the next version while fetching this one.
+   * `undefined` if it doesn't exist or isn't of `of`'s table. Looks for the next version while fetching this one.
    */
-  private async fromMetadata(version: number, requests: Requests): Promise<Loaded | undefined> {
-    const [current, next] = await Promise.all([
-      requests.open(this.metadataUrl(version)),
+  private async fromMetadata(version: number, requests: Requests, of?: Loaded): Promise<Loaded | undefined> {
+    const [first, next] = await Promise.all([
+      this.metadata(version, requests),
       requests.exists(this.metadataUrl(version + 1)),
     ])
-    let response = current
-    if (next) {
-      void current?.body?.cancel()
-      version = await this.newestVersion(version + 1, requests)
-      response = await requests.open(this.metadataUrl(version))
+    if (!first) return undefined
+    if (of && first.wasm.uuid !== of.wasm.uuid) {
+      first.wasm.free()
+      return undefined
     }
-    if (!response) return undefined
-    const wasm = new WasmTable(new TextDecoder().decode(await requests.read(response)))
+    const newest = next ? await this.newestVersion(first, requests) : first
+    const { wasm } = newest
     let manifests: string[] = []
     try {
       if (wasm.manifestList) {
@@ -500,17 +557,65 @@ export class TableHandle<T = Row> {
       throw e
     }
     return {
-      wasm,
+      ...newest,
       info: wasm.info() as Loaded["info"],
       files: wasm.files() as TableInfo["files"],
-      version,
       manifests: manifests.length,
-      stale: Promise.resolve(false),
+      check: Promise.resolve("newest"),
     }
   }
 
-  /** The version a head describes; `undefined` if it can't be read here or the hint is newer. */
-  private fromHead(bytes: Uint8Array, hinted: number | undefined, requests: Requests): Loaded | undefined {
+  /** Version `version` from its metadata file alone; `undefined` if there is none. */
+  private async metadata(version: number, requests: Requests): Promise<Metadata | undefined> {
+    const file = await requests.open(this.metadataUrl(version))
+    if (!file) return undefined
+    const wasm = new WasmTable(new TextDecoder().decode(await requests.read(file)))
+    return { version, wasm, stamp: stampOf(file) }
+  }
+
+  /**
+   * The newest version of `first`'s table, where a version after `first` exists. A version of another table may lie
+   * above the newest one: a commit by a writer that didn't know the table had been dropped and created again.
+   */
+  private async newestVersion(first: Metadata, requests: Requests): Promise<Metadata> {
+    let found = await this.lastVersion(first.version + 1, undefined, requests)
+    while (found > first.version) {
+      const newest = await this.metadata(found, requests)
+      if (newest && newest.wasm.uuid === first.wasm.uuid) {
+        first.wasm.free()
+        return newest
+      }
+      newest?.wasm.free()
+      found = await this.lastVersion(first.version, found, requests)
+    }
+    return first
+  }
+
+  /**
+   * The last version from `known` (which exists) on, below `absent` if it is given. A handle loaded earlier may be many
+   * commits behind. Versions are consecutive, so HEAD requests double their step from `known` until a version is
+   * absent, then halve it: a handle n versions behind needs about 2 log2(n) requests.
+   */
+  private async lastVersion(known: number, absent: number | undefined, requests: Requests): Promise<number> {
+    let found = known
+    let end = absent
+    let step = 1
+    while (end === undefined) {
+      if (await requests.exists(this.metadataUrl(found + step))) {
+        found += step
+        step *= 2
+      } else end = found + step
+    }
+    while (end - found > 1) {
+      const mid = found + Math.floor((end - found) / 2)
+      if (await requests.exists(this.metadataUrl(mid))) found = mid
+      else end = mid
+    }
+    return found
+  }
+
+  /** The version a head describes; `undefined` if it can't be read here. */
+  private fromHead(bytes: Uint8Array): Omit<Loaded, "check"> | undefined {
     let wasm: WasmTable
     try {
       wasm = WasmTable.fromHead(bytes)
@@ -518,7 +623,7 @@ export class TableHandle<T = Row> {
       return undefined // a format or layout this reader doesn't know
     }
     const version = wasm.version
-    if (version === undefined || (hinted !== undefined && hinted > version)) {
+    if (version === undefined) {
       wasm.free()
       return undefined
     }
@@ -528,7 +633,7 @@ export class TableHandle<T = Row> {
       files: wasm.files() as TableInfo["files"],
       version,
       manifests: null,
-      stale: requests.exists(this.metadataUrl(version + 1)),
+      stamp: wasm.metadataETag === undefined ? undefined : { etag: wasm.metadataETag },
     }
   }
 
@@ -542,7 +647,8 @@ export class TableHandle<T = Row> {
   async info(): Promise<TableInfo> {
     const requests = new Requests(this.lake)
     let l = await this.load(requests)
-    if (await l.stale) l = await this.reload(l.version + 1, requests)
+    const check = await l.check
+    if (check !== "newest") l = await this.reload(l, check, requests)
     return { name: this.name, ...l.info, version: l.version, manifests: l.manifests, files: l.files }
   }
 
@@ -555,14 +661,14 @@ export class TableHandle<T = Row> {
     const t0 = performance.now()
     const requests = new Requests(this.lake)
     const l = await this.load(requests)
-    const [result, stale] = await Promise.allSettled([query(l, requests), l.stale])
-    if (stale.status === "rejected") throw stale.reason
+    const [result, check] = await Promise.allSettled([query(l, requests), l.check])
+    if (check.status === "rejected") throw check.reason
     let value: R
-    if (!stale.value) {
+    if (check.value === "newest") {
       if (result.status === "rejected") throw result.reason
       value = result.value
     } else {
-      value = await query(await this.reload(l.version + 1, requests), requests)
+      value = await query(await this.reload(l, check.value, requests), requests)
     }
     this.lastStats = { ...requests.stats, ms: performance.now() - t0 }
     return value

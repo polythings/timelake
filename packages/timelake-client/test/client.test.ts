@@ -1,13 +1,13 @@
 // Reads a generated warehouse over HTTP and checks the results against the Rust engine.
 // Needs the CLI: `cargo build -p timelake-cli` at the repo root (or set TIMELAKE_CLI).
 import { afterAll, beforeAll, expect, test } from "bun:test"
-import { readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs"
+import { mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs"
 import path from "node:path"
 
 import { z } from "zod"
 
 import { Lake, readerVersion, zodSource, type AggOp, type Fetch } from "../src/index"
-import { ParquetFile } from "../src/wasm/timelake_wasm.js"
+import { ParquetFile, WasmTable } from "../src/wasm/timelake_wasm.js"
 import { buildFixture, POINTS, SERIES, START, type Fixture } from "./fixture"
 
 let fx: Fixture
@@ -62,9 +62,9 @@ test("finds a commit the version hint doesn't mention yet", async () => {
 test("latest matches the engine", async () => {
   const t = lake.table("iot.readings", Reading)
   const rows = await t.latest()
-  // The last-value index came with the table's head: no request beyond loading the table (the
-  // head, the version hint, and a HEAD request for a newer version).
-  expect(t.lastStats.requests).toBe(3)
+  // The last-value index came with the table's head: no request beyond loading the table (the head, the version hint,
+  // and HEAD requests for a newer version and the head's own). This server sends no ETag, so the head's version is read.
+  expect(t.lastStats.requests).toBe(5)
   const expected = fx.sql(
     "SELECT tags_id, velocity FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY tags_id ORDER BY time DESC) rn FROM iot.readings) WHERE rn = 1 ORDER BY tags_id",
   )
@@ -169,6 +169,128 @@ test("a handle behind the versions maintenance deleted reads the newest version"
   }
   expect((await t.latest()).map((r) => r.velocity)).toEqual([4])
   expect((await t.info()).version).toBe(Math.max(...versions("expired")))
+})
+
+/** The head and hint a process of a dropped table may still be writing when the table is created again. */
+type Late = { head: Buffer; hint: Buffer }
+
+/** Creates `iot.<table>` with the values 0 to `last`, one per commit; its head and hint. */
+function createWith(table: string, last: number): Late {
+  createSmall(table, 0)
+  for (let i = 1; i <= last; i++) appendSmall(table, i, i)
+  const meta = metadataDir(table)
+  return {
+    head: readFileSync(path.join(meta, "timelake-head")),
+    hint: readFileSync(path.join(meta, "version-hint.text")),
+  }
+}
+
+/** How servers identify a file: a browser doesn't see another origin's `ETag`, and some send neither. */
+const headers: Record<string, Fetch> = {
+  ETag: async (url, init) => {
+    const r = await fetch(url, init)
+    const file = path.join(fx.dir, new URL(url).pathname)
+    if (r.ok) r.headers.set("ETag", `"${Bun.hash(readFileSync(file)).toString(16)}"`)
+    return r
+  },
+  "Last-Modified": (url, init) => fetch(url, init),
+  none: async (url, init) => {
+    const r = await fetch(url, init)
+    for (const name of ["ETag", "Last-Modified"]) r.headers.delete(name)
+    return r
+  },
+}
+
+for (const [kind, get] of Object.entries(headers)) {
+  test(`a table created again is found beside the old one's late head and hint (${kind})`, async () => {
+    const old = 3
+    // With fewer versions than the old table had, as many, and more.
+    for (const last of [0, 1, old, old + 3]) {
+      const table = `again_${last}_${kind.replace("-", "").toLowerCase()}`
+      const late = createWith(table, old)
+      const known = new Lake(fx.url, { fetch: get, cacheMs: 0 }).table(`iot.${table}`)
+      expect((await known.latest()).map((r) => r.velocity)).toEqual([old])
+      if (kind === "Last-Modified") await Bun.sleep(1000) // it has whole seconds
+      fx.cli("drop", `iot.${table}`)
+      createSmall(table, 100)
+      for (let i = 1; i <= last; i++) appendSmall(table, i, 100 + i)
+      const meta = metadataDir(table)
+      const own = readFileSync(path.join(meta, "version-hint.text"))
+      const newest = Math.max(...versions(table))
+      for (const [head, hint] of [
+        [late.head, own],
+        [late.head, late.hint],
+      ] as const) {
+        writeFileSync(path.join(meta, "timelake-head"), head)
+        writeFileSync(path.join(meta, "version-hint.text"), hint)
+        for (const t of [known, new Lake(fx.url, { fetch: get, cacheMs: 0 }).table(`iot.${table}`)]) {
+          for (let i = 0; i < 2; i++) expect((await t.latest()).map((r) => r.velocity)).toEqual([100 + last])
+          expect((await t.info()).version).toBe(newest)
+        }
+      }
+    }
+  }, 60_000)
+}
+
+test("a version of a dropped table above the newest one is passed over", async () => {
+  createWith("stray", 3)
+  const stray = readFileSync(path.join(metadataDir("stray"), `v${Math.max(...versions("stray"))}.metadata.json`))
+  fx.cli("drop", "iot.stray")
+  createSmall("stray", 100)
+  const known = new Lake(fx.url, { cacheMs: 0 }).table("iot.stray")
+  await known.info()
+  for (const ahead of [1, 2, 4]) {
+    const newest = Math.max(...versions("stray"))
+    const file = path.join(metadataDir("stray"), `v${newest + ahead}.metadata.json`)
+    writeFileSync(file, stray)
+    for (const t of [known, new Lake(fx.url, { cacheMs: 0 }).table("iot.stray")]) {
+      for (let i = 0; i < 2; i++) expect((await t.info()).version).toBe(newest)
+    }
+    // Without the head, and with the hint of version 1.
+    const meta = metadataDir("stray")
+    const [head, hint] = [path.join(meta, "timelake-head"), path.join(meta, "version-hint.text")]
+    const saved = [readFileSync(head), readFileSync(hint)] as const
+    rmSync(head)
+    writeFileSync(hint, "1")
+    expect((await new Lake(fx.url).table("iot.stray").info()).version).toBe(newest)
+    writeFileSync(head, saved[0])
+    writeFileSync(hint, saved[1])
+    rmSync(file)
+    appendSmall("stray", ahead, 100 + ahead)
+  }
+}, 60_000)
+
+test("a table whose versions are all gone is not found", async () => {
+  const late = createWith("gone", 1)
+  const known = new Lake(fx.url, { cacheMs: 0 }).table("iot.gone")
+  await known.info()
+  fx.cli("drop", "iot.gone")
+  await expect(known.latest()).rejects.toThrow("table not found")
+  mkdirSync(metadataDir("gone"), { recursive: true })
+  writeFileSync(path.join(metadataDir("gone"), "timelake-head"), late.head)
+  writeFileSync(path.join(metadataDir("gone"), "version-hint.text"), late.hint)
+  await expect(known.latest()).rejects.toThrow("table not found")
+  await expect(new Lake(fx.url).table("iot.gone").latest()).rejects.toThrow("table not found")
+})
+
+test("the ETag tells that a head's version is current, without reading the metadata", async () => {
+  // The store's ETag, as the head names it.
+  const etag = WasmTable.fromHead(readFileSync(path.join(metadataDir("readings"), "timelake-head"))).metadataETag
+  expect(etag).toBeString()
+  const asked: string[] = []
+  const counting: Fetch = async (url, init) => {
+    if (url.endsWith(".metadata.json")) asked.push(init?.method ?? "GET")
+    const r = await fetch(url, init)
+    if (r.ok) r.headers.set("ETag", `"${etag}"`)
+    return r
+  }
+  const t = new Lake(fx.url, { fetch: counting, cacheMs: 0 }).table("iot.readings")
+  for (const requests of [4, 2]) {
+    await t.latest()
+    // The next version and this one.
+    expect(asked.splice(0)).toEqual(["HEAD", "HEAD"])
+    expect(t.lastStats.requests).toBe(requests)
+  }
 })
 
 test("a missing object answered with 403 reads like a 404", async () => {

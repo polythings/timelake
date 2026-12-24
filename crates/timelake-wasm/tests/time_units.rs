@@ -10,7 +10,7 @@ use parquet::arrow::ArrowWriter;
 use parquet::file::properties::WriterProperties;
 use serde_json::{Value, json};
 use timelake_format::head::built_in;
-use timelake_format::head::content::HeadBuilder;
+use timelake_format::head::content::{Described, HeadBuilder};
 use timelake_format::iceberg::{DataFile, Entry, Status};
 use timelake_format::rows::UTC;
 use timelake_wasm::{Collector, FileReader, Head, QuerySpec, plan_files};
@@ -96,7 +96,8 @@ fn head_with_nanosecond_bounds(lower: i64, upper: i64) -> Vec<u8> {
         file_sequence_number: 1,
         file: Arc::new(file),
     };
-    let head = HeadBuilder::new(1, built_in("arrow").unwrap(), metadata.to_string(), &[entry], 0).unwrap();
+    let table = Described { version: 1, metadata_json: metadata.to_string(), ..Described::default() };
+    let head = HeadBuilder::new(table, built_in("arrow").unwrap(), &[entry], 0).unwrap();
     head.finish().unwrap()
 }
 

@@ -18,6 +18,8 @@ use crate::meta::{DataFile, TableMeta};
 pub struct Head {
     /// The table version (`vN.metadata.json`).
     pub version: u64,
+    /// The `ETag` of that file, if the head's writer knew it.
+    pub metadata_e_tag: Option<String>,
     pub meta: TableMeta,
     pub files: Vec<DataFile>,
     /// The last-value index, if it was inline.
@@ -34,6 +36,7 @@ impl Head {
         let by_id = meta.fields_by_id();
         let files = head.files.iter().map(|e| DataFile::from_entry(e, &by_id)).collect();
         let footers = head.footers.into_iter().map(|(path, footer)| (path, Bytes::from(footer))).collect();
-        Ok(Self { version: head.version, meta, files, last_values: head.last_values, footers })
+        let metadata_e_tag = head.metadata_e_tag;
+        Ok(Self { version: head.version, metadata_e_tag, meta, files, last_values: head.last_values, footers })
     }
 }

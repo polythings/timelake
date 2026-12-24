@@ -11,10 +11,10 @@ use bytes::Bytes;
 
 use crate::commit::{Found, Newest, VersionId, find, newest_version, same_table};
 use crate::error::{WriteError, WriteResult};
-use crate::head::content::{Contents, HeadBuilder, footer_order};
-use crate::head::{Header, MAX_HEADER, built_in};
+use crate::head::content::{Contents, Described, HeadBuilder, Stored, footer_order};
+use crate::head::{HEAD_PREFIX, HeadCodec, built_in};
 use crate::iceberg::{Entry, ManifestContent, ManifestFile, Status, read_manifest, read_manifest_list};
-use crate::layout::{head_uri, metadata_prefix, metadata_uri, metadata_version};
+use crate::layout::{head_uri, hint_uri, metadata_prefix, metadata_uri, metadata_version};
 use crate::lvi;
 use crate::metadata::{Metadata, TimelakeMetadata};
 use crate::rows::align_batch;
@@ -64,7 +64,11 @@ impl TableState {
             return Self::load_version(host, location, newest).await;
         };
         if head.version == newest {
-            return Ok(head);
+            // Or of the version of that number of a table that was dropped: the file tells.
+            return match host.get(&metadata_uri(location, newest)).await? {
+                Some(file) if head.id().is(&file) == Some(false) => Self::read_version(location, newest, &file),
+                _ => Ok(head),
+            };
         }
         // The head is of a version committed since, or the one before, or of a dropped table. Or the
         // newest file is what a writer of a dropped table left, right after the table's own.
@@ -81,9 +85,14 @@ impl TableState {
     /// Version `version` from its metadata file (without the head).
     pub async fn load_version<S: Store>(host: &S, location: &str, version: u64) -> WriteResult<Self> {
         let uri = metadata_uri(location, version);
-        let bytes = host.get(&uri).await?.ok_or_else(|| WriteError::NotFound(uri.clone()))?;
-        let metadata = Metadata::parse(&bytes).map_err(|e| match e.into() {
-            WriteError::Corrupt(e) => WriteError::Corrupt(format!("{uri}: {e}")),
+        let bytes = host.get(&uri).await?.ok_or(WriteError::NotFound(uri))?;
+        Self::read_version(location, version, &bytes)
+    }
+
+    /// Version `version` from the content of its metadata file.
+    fn read_version(location: &str, version: u64, file: &[u8]) -> WriteResult<Self> {
+        let metadata = Metadata::parse(file).map_err(|e| match e.into() {
+            WriteError::Corrupt(e) => WriteError::Corrupt(format!("{}: {e}", metadata_uri(location, version))),
             e => e,
         })?;
         Self::from_metadata(location, version, metadata)
@@ -160,23 +169,71 @@ impl TableState {
         Ok(self.last_values.clone())
     }
 
-    /// Writes the head of this version unless the stored one is as new. Two writers racing can
-    /// leave the older head; readers notice it is behind the listing and skip it. (The engine
-    /// replaces a head with a conditional PUT instead, so it never moves back.)
-    pub async fn write_head<S: Store>(&self, host: &S) -> WriteResult<()> {
-        let uri = head_uri(&self.location);
+    /// Points readers at this version, just committed: writes the version hint and the head, unless
+    /// the stored head is of a version as new, or the table was dropped since. A failure is ignored:
+    /// readers find a newer version than either names, and the next commit writes both.
+    ///
+    /// Two writers racing can leave the older head; readers notice it is behind the listing and
+    /// skip it. (The engine replaces a head with a conditional PUT instead, so it never moves back.)
+    pub async fn point_at<S: Store>(&self, host: &S) {
+        let (uri, hint_uri) = (head_uri(&self.location), hint_uri(&self.location));
+        let hint = host.put(&hint_uri, self.version.to_string().into_bytes());
         let Some(codec) = self.contract.head_format.as_deref().and_then(built_in) else {
             // Turned off, or a codec the shared writer doesn't have: leave no stale head behind.
-            return Ok(host.delete(&[uri]).await?);
+            let _ = futures_util::future::join(hint, host.delete(std::slice::from_ref(&uri))).await;
+            return;
         };
-        if let Ok(prefix) = host.get_range(&uri, 0, MAX_HEADER).await
-            && Header::parse(&prefix).is_some_and(|h| h.version >= self.version)
-        {
-            return Ok(());
+        match self.place(host, &uri).await {
+            Ok(Place::Free) => {
+                let head = async {
+                    match self.encode_head(codec) {
+                        Ok(Some(head)) => host.put(&uri, head).await.is_ok(),
+                        Ok(None) | Err(_) => false,
+                    }
+                };
+                let _ = futures_util::future::join(hint, head).await;
+            }
+            Ok(Place::Taken | Place::Gone) => {}
+            Err(_) => drop(hint.await),
         }
-        let Some(files) = &self.files else { return Ok(()) };
-        let budget = self.contract.head_inline_bytes;
-        let mut head = HeadBuilder::new(self.version, codec, self.metadata.to_json(), files, budget)?;
+    }
+
+    /// Whether this version's head goes in the place of the stored one. One of another table, or
+    /// none, says that this table or the other was dropped: this version's metadata file tells which.
+    async fn place<S: Store>(&self, host: &S, uri: &str) -> WriteResult<Place> {
+        let prefix = host.get_range(uri, 0, HEAD_PREFIX).await.ok();
+        let stored = prefix.and_then(|prefix| Stored::read(&prefix, built_in));
+        let as_new = stored.as_ref().is_some_and(|stored| stored.version >= self.version);
+        let (free, id) = (if as_new { Place::Taken } else { Place::Free }, self.id());
+        match stored.and_then(|stored| stored.table_uuid) {
+            Some(uuid) if uuid.eq_ignore_ascii_case(&id.table_uuid) => return Ok(free),
+            stored => {
+                let file = host.get(&metadata_uri(&self.location, self.version)).await?;
+                if file.is_none_or(|file| id.is(&file) != Some(true)) {
+                    return Ok(Place::Gone);
+                }
+                if stored.is_some() || !as_new {
+                    return Ok(Place::Free);
+                }
+            }
+        }
+        // Its first bytes don't say which table it is of.
+        let Some(head) = host.get(uri).await? else { return Ok(Place::Free) };
+        let other = decode_head(&self.location, &head).is_ok_and(|head| head.id().table_uuid != id.table_uuid);
+        Ok(if other { Place::Free } else { Place::Taken })
+    }
+
+    /// The head of this version, if its live files are known.
+    fn encode_head(&self, codec: &dyn HeadCodec) -> WriteResult<Option<Vec<u8>>> {
+        let Some(files) = &self.files else { return Ok(None) };
+        let described = Described {
+            version: self.version,
+            metadata_json: self.metadata.to_json(),
+            table_uuid: self.id().table_uuid,
+            // The store doesn't give it.
+            metadata_e_tag: None,
+        };
+        let mut head = HeadBuilder::new(described, codec, files, self.contract.head_inline_bytes)?;
         if let Some(index) = &self.last_values {
             head.last_values(index)?;
         }
@@ -188,8 +245,19 @@ impl TableState {
                 break;
             }
         }
-        Ok(host.put(&uri, head.finish()?).await?)
+        Ok(Some(head.finish()?))
     }
+}
+
+/// What a writer finds where it is about to store its head.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Place {
+    /// Nothing, or a head to replace.
+    Free,
+    /// The head of a version as new.
+    Taken,
+    /// The table was dropped, or the version has expired.
+    Gone,
 }
 
 /// The newest of the versions `above` (newest first) that is of the same table as version `sure`, or
