@@ -5,6 +5,7 @@ uv run timebench run tsbs-iot --scale small --systems timelake,iceberg
 uv run timebench run tsbs-iot --target s3 --ttfb-ms 20        # local RustFS behind tools/s3proxy
 uv run timebench run tsbs-iot --pace 1 --live-interval 15 --concurrency 1,4,16   # probes during ingest; dashboards
 uv run timebench profile weekly                                # bench/profiles/weekly.toml
+uv run timebench writers --target s3 --writers 1,4,16 --pace 0,5   # many writers on one table
 uv run timebench report latest
 uv run timebench history --workload tsbs-iot
 uv run timebench orders                                        # what a commit can meet, in every order
@@ -24,10 +25,10 @@ import tomllib
 
 from timebench import BENCH, RUNS, orders
 from timebench.config import BenchConfig, ConfigError
-from timebench.harness import REFERENCE, RunSpec, run
+from timebench.harness import REFERENCE, RunSpec, run, set_proxy
 from timebench.queries import SITE_SUITES, described_queries, site_sql
 from timebench.report import Run, history, markdown, runs
-from timebench.results import MAINTAINED
+from timebench.results import MAINTAINED, read_jsonl
 from timebench.systems import systems
 from timebench.targets import Target, Tuning
 from timebench.workloads import Workload, workloads
@@ -157,6 +158,27 @@ def cmd_profile(args: argparse.Namespace, config: BenchConfig) -> None:
             print(f"PROFILE ENTRY FAILED {failed}: {type(e).__name__}: {e}", flush=True)
 
 
+def cmd_writers(args: argparse.Namespace, config: BenchConfig) -> None:
+    """Many writers on one table: every writer count at every pace (``timebench.writers``)."""
+    from timebench import writers
+
+    target = Target(args.target)
+    if target.s3:
+        set_proxy(config.proxy, "ttfb", f"ms={args.ttfb_ms}")
+        set_proxy(config.proxy, "mibps", "v=0")
+    cases = [
+        writers.Case(int(n), float(pace), args.seconds, args.rows, args.series, args.redeliver)
+        for pace in args.pace.split(",")
+        for n in args.writers.split(",")
+    ]
+    if args.idle:
+        cases.append(writers.Case(2, 0, args.seconds, args.rows, args.series, args.redeliver, args.idle))
+    path = writers.run(target, cases, config, args.ttfb_ms, args.label)
+    print(path)
+    if failed := [r for r in read_jsonl(path) if r["kind"] == "writers" and not r["ok"]]:
+        sys.exit(f"{len(failed)} cases lost, doubled, or changed rows, or failed")
+
+
 def cmd_report(args: argparse.Namespace, _: BenchConfig) -> None:
     """Prints one run as Markdown."""
     if args.run == "latest":
@@ -205,6 +227,24 @@ def cmd_queries(args: argparse.Namespace, _: BenchConfig) -> None:
     path.write_text(text)
 
 
+def add_writers(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    """The ``writers`` command's options."""
+    w = commands.add_parser("writers", help="many Timelake writers on one table")
+    w.add_argument("--target", default="local", help="local, s3 (RustFS via the proxy), or an AWS target name")
+    w.add_argument("--writers", default="1,4,8,16", help="writer counts")
+    w.add_argument("--pace", default="0,5", help="seconds between a writer's appends; 0 = as fast as they commit")
+    w.add_argument("--seconds", type=float, default=20, help="how long each case runs")
+    w.add_argument("--rows", type=int, default=5000, help="rows per batch")
+    w.add_argument("--series", type=int, default=50, help="series per writer")
+    w.add_argument("--redeliver", type=float, default=0.2, help="share of batches appended a second time")
+    w.add_argument(
+        "--idle", type=int, default=150, help="commits one of two writers waits for in one more case; 0 = no such case"
+    )
+    w.add_argument("--ttfb-ms", type=int, default=0, help="latency the proxy adds per request (local object stores)")
+    w.add_argument("--label", default="", help="free text recorded with the run")
+    w.set_defaults(func=cmd_writers)
+
+
 def cmd_orders(args: argparse.Namespace, _: BenchConfig) -> None:
     """Tries every order of events around a commit; fails if a row is missing or there twice."""
     if args.list:
@@ -233,6 +273,19 @@ def add_orders(commands: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     o.add_argument("--others", type=Path, help="the same for the processes beside the writer, e.g. an older release")
     o.add_argument("--out", type=Path, help="a JSON Lines file for the outcome of each order")
     o.set_defaults(func=cmd_orders)
+
+
+def add_results(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    """The commands that read runs: ``report`` and ``history``."""
+    rep = commands.add_parser("report", help="one run as Markdown")
+    rep.add_argument("run", help="a run id, or latest")
+    rep.set_defaults(func=cmd_report)
+
+    h = commands.add_parser("history", help="first-run geometric means of every run")
+    h.add_argument("--workload")
+    h.add_argument("--label")
+    h.add_argument("--checkpoint", default=MAINTAINED)
+    h.set_defaults(func=cmd_history)
 
 
 def main() -> None:
@@ -319,16 +372,9 @@ def main() -> None:
     pr.add_argument("--target", help="only the entries with this target")
     pr.set_defaults(func=cmd_profile)
 
-    rep = commands.add_parser("report", help="one run as Markdown")
-    rep.add_argument("run", help="a run id, or latest")
-    rep.set_defaults(func=cmd_report)
+    add_writers(commands)
 
-    h = commands.add_parser("history", help="first-run geometric means of every run")
-    h.add_argument("--workload")
-    h.add_argument("--label")
-    h.add_argument("--checkpoint", default=MAINTAINED)
-    h.set_defaults(func=cmd_history)
-
+    add_results(commands)
     add_orders(commands)
 
     q = commands.add_parser("queries", help="the website's query descriptions and SQL, as JSON")
