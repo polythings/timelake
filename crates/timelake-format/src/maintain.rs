@@ -663,9 +663,10 @@ async fn prune_metadata_files<H: Host>(host: &H, table: &TableState, listed: &BT
 }
 
 /// The newest version of the table `table` is a version of, and every version listed. An error if
-/// the table was dropped or replaced, or if it can't be told.
-async fn newest<H: Host>(host: &H, table: TableState) -> WriteResult<(TableState, BTreeSet<u64>)> {
-    let (newest, listed) = match find(host, &table).await? {
+/// the table was dropped or replaced, or if it can't be told. `known`: this run committed `table`. One
+/// that was only loaded may be a dropped table's ([`find`]).
+async fn newest<H: Host>(host: &H, table: TableState, known: bool) -> WriteResult<(TableState, BTreeSet<u64>)> {
+    let (newest, listed) = match find(host, &table, known).await? {
         Found::There { newest, listed, .. } => (newest, listed),
         Found::Gone(e) => return Err(e),
     };
@@ -699,7 +700,7 @@ async fn in_use<H: Host>(
 ) -> WriteResult<(InUse, BTreeSet<u64>)> {
     let (mut last, mut error) = (0, None);
     for _ in 0..MAX_ATTEMPTS {
-        let (newest, listed) = newest(host, table.clone()).await?;
+        let (newest, listed) = newest(host, table.clone(), published).await?;
         match manifests.reachable(host, &newest.metadata.snapshot_list(), Missing::Error).await {
             Ok(used) => {
                 let mut in_use = InUse { newest: used, ..InUse::default() };

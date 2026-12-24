@@ -71,7 +71,7 @@ impl TableState {
         if table.id().table_uuid == head.id().table_uuid {
             return Ok(table);
         }
-        match find(host, &head).await? {
+        match find(host, &head, false).await? {
             Found::There { newest, .. } => Self::load_version(host, location, newest.version).await,
             Found::Gone(_) => Ok(table),
         }
