@@ -50,9 +50,10 @@ bench/infra/down.sh                             # empties the buckets and delete
 A second, long-lived stack (`timelake-bench-weekly`) holds one fixed instance, stopped between runs, plus a role that
 GitHub Actions on `main` can assume to start it, run commands on it and read its results, and nothing else.
 `.github/workflows/bench-weekly.yml` runs `weekly.sh` in two parts, so a run can take longer than a GitHub job may:
-1. **start** (Mondays and Thursdays 06:00 UTC): start the instance, mount its NVMe SSD (stopping wipes it), check out
-   the commit and start the run in the background: build, then `timebench profile weekly` (Mondays: TSBS on the local
-   disk and on S3) or `timebench profile iiot` (Thursdays: industrial IoT on the local disk, which takes longest).
+1. **start** (Mondays and Thursdays at 06:13 UTC; GitHub may be hours late, or skip it): start the instance, mount its
+   NVMe SSD (stopping wipes it), check out the commit and start the run in the background: build, then
+   `timebench profile weekly` (Mondays: TSBS on the local disk and on S3) or `timebench profile iiot` (Thursdays:
+   industrial IoT on the local disk, which takes longest).
    Each database server runs in a container (`servers.sh`) only during its own system's turn. Each target's run files
    go to the bucket as soon as they're done, and the instance stops itself at the end (or after 24 hours). When AWS
    has no free machine of the type (`InsufficientInstanceCapacity`), the job asks again every 15 minutes for up to 5
@@ -62,6 +63,8 @@ GitHub Actions on `main` can assume to start it, run commands on it and read its
    the bucket and, with the website's copy, push them to the `bench/runs` branch and keep one pull request open for
    them (`main` takes changes only through pull requests). Merging it publishes the runs. A run file already in the
    repository is never replaced.
+
+On Tuesdays and Fridays, the job "Look for a start that never came" fails if GitHub skipped the start of the day before.
 
 Same machine, workloads and pinned competitor versions every week, so the history shows Timelake's changes. Stopped,
 the instance costs only its 100 GB EBS volume.

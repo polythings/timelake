@@ -308,16 +308,13 @@ async fn rewrite<H: Host>(
     let sort_order_id = Some(table.metadata.sort_order_id());
     let (mut inputs, mut unmatched) = (Vec::with_capacity(files.len()), vec![]);
     let columns = table.columns()?;
-    // Timelake 0.7.0 and older sorted by the names: after a rename perhaps by another column, though
-    // the file names the table's sort order.
-    let sorted_by_key = !c.keys_renamed && columns.has_every_name();
     for e in files {
         let footer = input_footer(host, table, e).await?;
         let Some((metadata, columns)) = columns.for_rewrite(&footer)? else {
             unmatched.push(e.file.path.clone());
             continue;
         };
-        let sorted = order.is_empty() || (e.file.sort_order_id == sort_order_id && sorted_by_key);
+        let sorted = order.is_empty() || c.is_sorted(e.file.sort_order_id, sort_order_id);
         inputs.push(Input::new(e.file.path.clone(), e.file.file_size, metadata, columns, sorted));
     }
     if !unmatched.is_empty() {

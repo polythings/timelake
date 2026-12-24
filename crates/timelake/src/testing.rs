@@ -24,7 +24,8 @@ use object_store::{
 use tokio::sync::oneshot;
 
 use iceberg::spec::DataFileBuilder;
-use timelake_format::layout::metadata_version;
+use serde_json::{Value, json};
+use timelake_format::layout::{metadata_uri, metadata_version};
 use timelake_format::rows::{align_batch, sort_and_split, with_ingest_time};
 
 use crate::commit::{Change, commit};
@@ -617,6 +618,33 @@ pub(crate) async fn append_rewritten(
     batch: RecordBatch,
     rewrite: fn(&Bytes) -> Bytes,
 ) -> Table {
+    append_as(table, partition, batch, rewrite, |_, _| ()).await
+}
+
+/// Like [`append_unsorted`], and the file says that it has the table's sort order, as one of 0.7.0 does that went by a
+/// name that had moved to another column.
+pub(crate) async fn append_mistagged(table: &Table, partition: Option<i32>, batch: RecordBatch) -> Table {
+    append_as(table, partition, batch, Bytes::clone, |file, table| {
+        file.sort_order_id(table.sort_order_id().unwrap());
+    })
+    .await
+}
+
+/// Like [`append_unsorted`], and the manifest doesn't say how many values are NaN, as those of other engines may not.
+pub(crate) async fn append_without_nan_counts(table: &Table, partition: Option<i32>, batch: RecordBatch) -> Table {
+    append_as(table, partition, batch, Bytes::clone, |file, _| {
+        file.nan_value_counts(HashMap::new());
+    })
+    .await
+}
+
+async fn append_as(
+    table: &Table,
+    partition: Option<i32>,
+    batch: RecordBatch,
+    rewrite: fn(&Bytes) -> Bytes,
+    change: fn(&mut DataFileBuilder, &Table),
+) -> Table {
     let storage = table.lake().storage();
     let props = writer_properties(table).unwrap();
     let uploads = Uploads::default();
@@ -633,8 +661,8 @@ pub(crate) async fn append_rewritten(
         let bytes = rewrite(&storage.read(f.file_path()).await.unwrap());
         let size = bytes.len() as u64;
         storage.write(f.file_path(), bytes).await.unwrap();
-        let file = DataFileBuilder::default()
-            .content(f.content_type())
+        let mut file = DataFileBuilder::default();
+        file.content(f.content_type())
             .file_path(f.file_path().to_string())
             .file_format(f.file_format())
             .partition(f.partition().clone())
@@ -644,13 +672,36 @@ pub(crate) async fn append_rewritten(
             .column_sizes(f.column_sizes().clone())
             .value_counts(f.value_counts().clone())
             .null_value_counts(f.null_value_counts().clone())
+            .nan_value_counts(f.nan_value_counts().clone())
             .lower_bounds(f.lower_bounds().clone())
-            .upper_bounds(f.upper_bounds().clone())
-            .build()
-            .unwrap();
-        files.push(file);
+            .upper_bounds(f.upper_bounds().clone());
+        change(&mut file, table);
+        files.push(file.build().unwrap());
     }
     commit(table, Change::Append { files, latest: None }, HashMap::new(), uploads).await.unwrap().0
+}
+
+/// Commits metadata made from that of `table`, its newest version, as another engine does.
+pub(crate) async fn change_metadata(table: &Table, change: impl FnOnce(&mut Value)) {
+    let storage = table.lake().storage();
+    let uri = |version| metadata_uri(table.location(), version);
+    let mut metadata: Value = serde_json::from_slice(&storage.read(&uri(table.version())).await.unwrap()).unwrap();
+    change(&mut metadata);
+    storage.write(&uri(table.version() + 1), metadata.to_string().into()).await.unwrap();
+}
+
+/// Commits a schema made from the fields of `table`.
+pub(crate) async fn change_fields(table: &Table, change: impl FnOnce(&mut Vec<Value>)) {
+    change_metadata(table, |metadata| {
+        let mut schema = metadata["schemas"].as_array().unwrap().last().unwrap().clone();
+        let id = schema["schema-id"].as_i64().unwrap() + 1;
+        schema["schema-id"] = json!(id);
+        change(schema["fields"].as_array_mut().unwrap());
+        metadata["schemas"].as_array_mut().unwrap().push(schema);
+        metadata["current-schema-id"] = json!(id);
+        metadata["last-column-id"] = json!(100);
+    })
+    .await;
 }
 
 /// A lake on a [`FaultyStore`].
