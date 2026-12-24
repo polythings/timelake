@@ -637,7 +637,7 @@ pub(crate) fn reopen(store: &Arc<FaultyStore>) -> Lake {
 
 /// Like [`reopen`], across a network: a put of a version that has no clear answer is sent again.
 pub(crate) fn reopen_remote(store: &Arc<FaultyStore>) -> Lake {
-    Lake::with_storage(Storage::from_store(store.clone(), "memory://test").as_remote(), "memory://test/wh")
+    Lake::with_storage(Storage::from_store(store.clone(), "memory://test").into_remote(), "memory://test/wh")
 }
 
 /// Like [`reopen`], with `timelake_metadata_cache_bytes=<bytes>`.

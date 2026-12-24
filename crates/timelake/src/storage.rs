@@ -532,7 +532,7 @@ impl Storage {
 
     /// This store as one across a network, whose client repeats requests, but not those that are sent once.
     #[cfg(test)]
-    pub(crate) fn as_remote(mut self) -> Self {
+    pub(crate) fn into_remote(mut self) -> Self {
         let store = self.store.clone();
         self.once = Some(Once::new(move || Ok(store.clone())));
         self

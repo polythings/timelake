@@ -146,16 +146,19 @@ pub(crate) async fn find(base: &Table) -> Result<Found> {
     }
 }
 
-/// Whether `e`, from building the next version on `base`, only says that the table has gone on: a file that
-/// `base` uses expired. The metadata file of `base` can still be there, if its delete hasn't arrived yet, or
-/// failed, or with settings that keep metadata files longer than snapshots.
-pub(super) async fn has_expired(base: &Table, e: &Error) -> bool {
-    matches!(e, Error::ObjectStore(object_store::Error::NotFound { .. }))
-        && match find(base).await {
-            Ok(Found::There { newest, .. }) => newest.version > base.version(),
-            Ok(Found::Gone(_)) => true,
-            Err(_) => false,
-        }
+/// The version to go on from, if `e`, from building the next version on `base`, only says that the table has
+/// gone on: a file that `base` uses expired. The metadata file of `base` can still be there, if its delete
+/// hasn't arrived yet, or failed, or with settings that keep metadata files longer than snapshots. A load
+/// can then take `base` for the newest version, as the next one is gone. Any other `e` is returned.
+pub(super) async fn has_expired(base: &Table, e: Error) -> Result<Option<VersionId>> {
+    if !matches!(e, Error::ObjectStore(object_store::Error::NotFound { .. })) {
+        return Err(e);
+    }
+    match find(base).await {
+        Ok(Found::There { newest, .. }) if newest.version > base.version() => Ok(Some(newest)),
+        Ok(Found::Gone(gone)) => Err(gone),
+        _ => Err(e),
+    }
 }
 
 /// Whether `table`, loaded since `base`, is a version of the same table to go on from. Another writer
@@ -525,7 +528,7 @@ mod tests {
             let one = || AppendOptions { batch_id: Some("b".into()), ..no_maintenance() };
             let row = [batch(&[(T0 + 2, 2, 2.0)])];
             let mut appended = t.append(&row, one()).await;
-            if !next_is_there && !(only_opened && retention == "off") {
+            if !next_is_there && (!only_opened || retention == "1h") {
                 assert!(matches!(appended, Err(Error::CommitUnknown(_))), "{case}: {appended:?}");
                 assert_eq!(t.caught_up().await.version(), newest);
                 appended = t.append(&row, one()).await;
@@ -533,9 +536,16 @@ mod tests {
             let (table, _) = appended.unwrap_or_else(|e| panic!("{case}: {e}"));
             assert_eq!(table.version(), newest + 1, "{case}");
             // The version it began with is no worse than before, for other changes neither.
-            assert_eq!(append(&t, 3).await.unwrap().version(), newest + 2, "{case}");
-            let set = t.set_properties(&[("min-snapshots", Some("2"))]).await.unwrap();
-            assert_eq!(set.version(), newest + 3, "{case}");
+            let again = append(&t, 3).await.unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert_eq!(again.version(), newest + 2, "{case}");
+            let settings = [("min-snapshots", Some("2"))];
+            let mut set = t.set_properties(&settings).await;
+            if !next_is_there && only_opened && retention == "off" {
+                // The appends noticed that files of the snapshot had expired. This reads none of them.
+                assert!(matches!(set, Err(Error::CommitUnknown(_))), "{case}: {set:?}");
+                set = t.set_properties(&settings).await;
+            }
+            assert_eq!(set.unwrap_or_else(|e| panic!("{case}: {e}")).version(), newest + 3, "{case}");
             assert!(t.maintain(MaintainOptions::default()).await.unwrap().0.version() >= newest + 3, "{case}");
             assert_eq!(devices(&store).await, rows((0..4).chain(100..130)), "{case}");
         }

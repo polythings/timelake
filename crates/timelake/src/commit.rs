@@ -202,8 +202,11 @@ pub(crate) async fn publish_retrying<T>(
         // First: files `build` couldn't read may have gone with the version.
         let BaseFile::There(e_tag) = look_ahead(&base).await else { continue };
         let built = match built {
-            Err(e) if has_expired(&base, &e).await => continue,
-            built => built?,
+            Err(e) => {
+                newest = has_expired(&base, e).await?;
+                continue;
+            }
+            Ok(built) => built,
         };
         let Some((metadata, files, then)) = built else { return Ok((base, None)) };
         match publish(&base, &e_tag, metadata, files).await? {
@@ -264,9 +267,14 @@ async fn publish(
         Table::new(base.lake().clone(), base.name().clone(), base.location().to_string(), version, metadata)?;
     let sent = put_version(base.lake().storage(), &uri, version, &bytes).await;
     table = table.read_from(sent.e_tag.clone());
-    let newest = match confirm(base, base_tag, &table, &bytes, sent).await? {
-        Confirmed::Committed { newest } => newest,
-        Confirmed::Lost { newest } => return Ok(Published::Lost(newest)),
+    let newest = match confirm(base, base_tag, &table, &bytes, sent).await {
+        Ok(Confirmed::Committed { newest }) => newest,
+        Ok(Confirmed::Lost { newest }) => return Ok(Published::Lost(newest)),
+        Err(e) => {
+            // From `base`, a load could come to the version just put, though it isn't the table's.
+            base.lake().forget(base.name());
+            return Err(e);
+        }
     };
     if let Some(files) = files {
         table = table.with_files(files);
@@ -365,8 +373,8 @@ impl<'a> SnapshotWriter<'a> {
         };
         let Prepared { metadata, manifest_list, manifests, index } = match prepared {
             Ok(prepared) => prepared,
-            Err(e) if !data.incomplete() && has_expired(self.base, &e).await => return Ok(Attempt::Lost(None)),
-            Err(e) => return Err(e),
+            Err(e) if data.incomplete() => return Err(e),
+            Err(e) => return Ok(Attempt::Lost(has_expired(self.base, e).await?)),
         };
         let table = match publish(self.base, &e_tag, metadata, self.next_files()).await? {
             Published::Committed(table) => table,
