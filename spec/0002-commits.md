@@ -137,10 +137,10 @@ expired, or knows the dropped one:
 - There is no head, and the leftover comes *right after* the new table's newest version. In a listing it looks like the
   next one.
 
-What such a process appends is acknowledged, and deleted by the new table's next commit. If it expires snapshots, it can
-delete metadata files of the new table, by number ([#267](https://github.com/polythings/timelake/pull/267)). All of this
-ends with a commit by a process that has the new table open, or by deleting the files by hand. A process records a
-version as seen, for its next load to start from, only once it has made sure that the file is the table's.
+What such a process appends is acknowledged, and deleted by the new table's next commit. Its expiry leaves the new
+table's metadata files alone, as it reads whose each is ([spec 20](0020-maintenance.md)). All of this ends with a commit
+by a process that has the new table open, or by deleting the files by hand. A process records a version as seen, for its
+next load to start from, only once it has made sure that the file is the table's.
 
 Versions of a dropped table can also lie *below* the new table's: a process with Timelake 0.7.0 that goes on with the
 dropped one finds the numbers free that expiry has deleted, and writes the hint and the head with each version. The
