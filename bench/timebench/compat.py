@@ -155,6 +155,15 @@ def one_device_later(part: int) -> list[Row]:
     return one_series(part) if part > 2 else readings(part)
 
 
+def silent(part: int) -> list[Row]:
+    """A day in each part. Only the first one has alarms and readings of one of the devices.
+
+    In the files of the other days, both lie between the smallest and the largest value.
+    """
+    rows = readings(3 * part, state=lambda s, _: "alarm" if s in (1, 2) else ("active", "on")[s % 2])
+    return [row for row in rows if part == 0 or row["device"] != "d1"]
+
+
 def device_by_device(part: int) -> list[Row]:
     """The first three parts have two days of one device each, so that each has its own files."""
     if part > 2:
@@ -298,6 +307,7 @@ KINDS = {
         since=(0, 8, 0),
     ),
     "retention": Kind("a reading past the retention", with_old, options={"retention": f"{RETENTION_DAYS}d"}),
+    "silent": Kind("a device that stops sending, and alarms on the first day", silent, READING | {"state": "string"}),
     "expiring": Kind("snapshots and metadata files expire after a few commits", properties=EXPIRING),
     "automatic": Kind("maintenance after every append that needs it", properties={"timelake.auto-maintain": "true"}),
     "rollup": Kind(
@@ -837,6 +847,25 @@ def of_all(rows: Iterable[Row], statistics: Callable[[list[float]], Row]) -> lis
     return [{column: value for column, value in day.items() if column != "device"} for day in days]
 
 
+def newest_rows(kind: Kind, name: Mapping[str, str]) -> Iterator[Question]:
+    """Questions for the newest rows, all or those that meet a condition, of a table with dedup."""
+
+    def ask(about: str, where: str, limit: int, meets: Callable[[Row], bool]) -> Question:
+        time_, device = name[kind.time or ""], name["device"]
+        return Question(
+            about,
+            f"SELECT {', '.join(name.values())} FROM {TABLE} {where} ORDER BY {time_} DESC, {device} LIMIT {limit}",
+            lambda rows: sorted(filter(meets, rows), key=lambda r: (-r[kind.time or ""], r["device"]))[:limit],
+            ordered=True,
+            whole=True,
+        )
+
+    yield ask("newest", "", 4, lambda _: True)
+    if "state" in kind.columns:
+        yield ask("newest of a silent device", f"WHERE {name['device']} = 'd1'", 4, lambda r: r["device"] == "d1")
+        yield ask("newest alarms", f"WHERE {name['state']} = 'alarm'", 10, lambda r: r["state"] == "alarm")
+
+
 def questions(kind: Kind, names: Mapping[str, str]) -> Iterator[Question]:
     """What to ask about a table of this kind, whose columns have these names now."""
     name = {column: f'"{now}"' for column, now in names.items()}
@@ -867,13 +896,7 @@ def questions(kind: Kind, names: Mapping[str, str]) -> Iterator[Question]:
         lambda rows: [r for r in rows if r["device"] == "d0" and first <= r[at] < last],
     )
     if kind.dedup:
-        yield Question(
-            "newest",
-            f"SELECT {columns} FROM {TABLE} ORDER BY {time_} DESC, {device} LIMIT 4",
-            lambda rows: sorted(rows, key=lambda r: (-r[at], r["device"]))[:4],
-            ordered=True,
-            whole=True,
-        )
+        yield from newest_rows(kind, name)
     days = f"SELECT time_bucket(INTERVAL '1 day', {time_}) AS day, {device}"
     if at == "time":
         yield Question(
@@ -1124,6 +1147,15 @@ KNOWN = (
     ),
     Known(306, "no NaN in JSON", "release$", "nan|nested", "check latest", nan_is_null, "json", release=(0, 7, 0)),
     Known(284, "queries lose NaN", "release$", "nan|nested", "check high values", nan_rows_lost, release=(0, 7, 0)),
+    Known(
+        416,
+        "rows count as the newest ones before they meet the condition",
+        "release$",
+        "silent",
+        "check newest (of|alarms)",
+        fewer,
+        release=(0, 7, 0),
+    ),
     Known(
         374,
         "a rollup keeps what was deleted",
