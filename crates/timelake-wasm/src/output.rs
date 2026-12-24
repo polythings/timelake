@@ -46,32 +46,36 @@ pub(crate) fn wider(one: &DataType, other: &DataType) -> Option<DataType> {
 
 /// `batches` in one schema, columns matched by name: files written with different schemas, or
 /// projected to different columns, hold different columns or narrower types. A column a batch
-/// lacks is null there.
+/// lacks is null there. One with nulls only has any type, since it can be of a file without the
+/// column.
 pub(crate) fn unify(batches: Vec<RecordBatch>) -> Result<(SchemaRef, Vec<RecordBatch>)> {
     let Some(first) = batches.first() else { return Ok((Arc::new(Schema::empty()), vec![])) };
     let schema = first.schema();
     if batches.iter().all(|b| b.schema() == schema) {
         return Ok((schema, batches));
     }
-    let mut fields: Vec<Field> = vec![];
-    for f in batches.iter().flat_map(|b| b.schema().fields().iter().cloned().collect::<Vec<_>>()) {
-        match fields.iter_mut().find(|g| g.name() == f.name()) {
-            Some(g) => {
-                let ty = wider(g.data_type(), f.data_type()).ok_or_else(|| {
-                    Error::invalid(format!(
-                        "column {} is {} in one file and {} in another",
-                        f.name(),
-                        g.data_type(),
-                        f.data_type()
-                    ))
-                })?;
-                *g = g.clone().with_data_type(ty);
-            }
+    // Each column, and whether a batch has a value in it.
+    let mut fields: Vec<(Field, bool)> = vec![];
+    for (f, column) in batches.iter().flat_map(|b| b.schema_ref().fields().iter().zip(b.columns())) {
+        let has_values = !only_nulls(column);
+        let Some((g, had_values)) = fields.iter_mut().find(|(g, _)| g.name() == f.name()) else {
             // Nullable: a batch without the column fills it with nulls.
-            None => fields.push(f.as_ref().clone().with_nullable(true)),
-        }
+            fields.push((f.as_ref().clone().with_nullable(true), has_values));
+            continue;
+        };
+        let ty = match wider(g.data_type(), f.data_type()) {
+            Some(ty) => ty,
+            None if !has_values => g.data_type().clone(),
+            None if !*had_values => f.data_type().clone(),
+            None => {
+                let (name, one, other) = (f.name(), g.data_type(), f.data_type());
+                return Err(Error::invalid(format!("column {name} is {one} in one file and {other} in another")));
+            }
+        };
+        *g = g.clone().with_data_type(ty);
+        *had_values |= has_values;
     }
-    let schema = Arc::new(Schema::new(fields));
+    let schema = Arc::new(Schema::new(fields.into_iter().map(|(f, _)| f).collect::<Vec<_>>()));
     let aligned = batches
         .iter()
         .map(|b| {
@@ -80,8 +84,8 @@ pub(crate) fn unify(batches: Vec<RecordBatch>) -> Result<(SchemaRef, Vec<RecordB
                 .iter()
                 .map(|f| match b.column_by_name(f.name()) {
                     Some(c) if c.data_type() == f.data_type() => Ok(c.clone()),
-                    Some(c) => Ok(cast(c, f.data_type())?),
-                    None => Ok(new_null_array(f.data_type(), b.num_rows())),
+                    Some(c) if !only_nulls(c) => Ok(cast(c, f.data_type())?),
+                    _ => Ok(new_null_array(f.data_type(), b.num_rows())),
                 })
                 .collect::<Result<Vec<ArrayRef>>>()?;
             let options = RecordBatchOptions::new().with_row_count(Some(b.num_rows()));
@@ -89,6 +93,10 @@ pub(crate) fn unify(batches: Vec<RecordBatch>) -> Result<(SchemaRef, Vec<RecordB
         })
         .collect::<Result<Vec<_>>>()?;
     Ok((schema, aligned))
+}
+
+fn only_nulls(column: &ArrayRef) -> bool {
+    column.null_count() == column.len()
 }
 
 /// The rows a query returns, in its order and within its limit: by time when the batches have the time column,
