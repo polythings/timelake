@@ -165,15 +165,25 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   append could take readings of two devices for duplicates and keep one, without an error. This also happened with 0.7.0
   and older. The key columns are now found by their Iceberg field ids, so appends keep every reading, under the new
   names. New and upgraded tables store these ids (`timelake.key-field-ids`, table format 0.3.1, which 0.5 to 0.7 read
-  and write too); for others they come from the table's first sort order. Reading is not solved yet: on a table whose
-  key columns were renamed, queries that read data files stop with an error
-  ([#291](https://github.com/polythings/timelake/issues/291)). If a key column was dropped, or another program removed
-  `series-key` or `time-column` or made them name other columns than the table was created with, appends, compaction,
-  and `timelake upgrade` stop with an error that says what to do. Compaction removed other devices' readings of the same
+  and write too); for others they come from the table's first sort order. If a key column was dropped, or another program
+  removed `series-key` or `time-column` or made them name other columns than the table was created with, queries,
+  appends, compaction, and `timelake upgrade` stop with an error that says what to do. Queries went on with the names
+  before, and left out readings of other devices as duplicates. Compaction removed other devices' readings of the same
   time before if `series-key` was missing. `timelake alter` and `Table.set_properties` can now set `series-key`,
   `time-column`, and `ingest-time-column`, only to the names that the same columns have now. **Upgrade every process
   that writes to a table whose key columns were renamed**: compaction by 0.7.0 or older removes readings that aren't
   duplicates there, also those that a newer version wrote.
+- **Wrong values after another program renamed columns** ([#291](https://github.com/polythings/timelake/issues/291)).
+  Queries found the columns of a data file by name. In files written before a rename the column was null, and after two
+  columns had swapped names, each had the values of the other, without an error. Filters skipped files, row groups, and
+  pages by the bounds of the wrong column. Queries now go by the Iceberg field ids in the file. A file without field ids
+  is still read by name. If a name in it has meant several columns, queries that need one of these from it stop with an
+  error that names the file and says what to do. 0.7.0 and older also go by name when they write. If a name of any
+  column has gone to another column, their last-value index can lack series or have values in the wrong column, so
+  queries find the newest rows in the data files. If it was the name of a key column, their data files can be sorted by
+  the wrong column and hold copies of readings, so queries also sort each file and remove the copies. Both take longer.
+  The same goes for a table whose metadata has lost an old schema, whatever changed in it, since the names in it can't
+  be checked any more. Some programs remove old schemas when they clean up.
 - **Values in the wrong column after compaction**, if another program had swapped the names of two columns, or dropped a
   column and added another with its name ([#291](https://github.com/polythings/timelake/issues/291)). Compaction read
   files by column name, so it put older values into the column that has the name now, without an error, and after a
@@ -185,6 +195,12 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   that compaction brings the old files back, without the rows written since, until that snapshot expires.
 - `timelake maintain` expires snapshots and deletes unused files also when a step before that fails, such as refreshing a
   rollup. It returned the error first, so such a table kept every snapshot.
+- `column IN (…)` with more than 20 values lost rows if a data file had its columns in another order than the table, as
+  files of another engine can, and files from before a column in front of this one was dropped: row groups and pages were
+  skipped by the bounds of the column at that position (#304).
+- With `timelake.read_dedup_strategy = 'keys-first'`, queries left out readings that a data file holds more than once,
+  every copy of them. Files that Timelake wrote don't, but those of another engine can. Files that aren't sorted by the
+  key are now read with `merge`.
 - **Data loss with a writer that fell behind** ([#256](https://github.com/polythings/timelake/issues/256)). A writer that
   held a table's version while others committed and expiry deleted the metadata of the version after it created that
   version again, reported success, and went on beside the table: rows it reported as written were not in it, and its
@@ -246,7 +262,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   by that column. With a float series key, two copies of a row whose key is NaN are now recognised when their files' key
   ranges don't overlap (#284).
 - Timelake's writers counted no NaN in tables with a struct, list, or map column, among them the rollups that keep
-  aggregate states. They now do. In files written before, no float column skips anything until they are compacted (#284).
+  aggregate states. They now do. In files that 0.7.0 and older wrote to such tables, no float column skips anything, so
+  filters on one read more: on S3, a filter that had left one of 30 files to read went from 266 to 441 ms the first time,
+  and from 8 to 21 ms after that. This ends for a file when compaction writes it again, which it does with small files,
+  not with those that have reached their size (#284).
 - `GROUP BY`, `DISTINCT`, and window functions returned a group twice if a table's series key has a float column that holds
   both `0.0` and `-0.0` (#302). SQL takes the two for equal, but the files are in the order of their bits, so a group's rows
   weren't next to each other as the plan assumed. Such a query on a float key now sorts or hashes its rows, which takes

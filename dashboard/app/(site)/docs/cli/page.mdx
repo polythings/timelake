@@ -127,7 +127,7 @@ No rows are lost, but such a file stays small: later runs leave it alone too, an
 
 **Some of these tables take more memory to compact.** Usually compaction reads about one row group of each file at a time. It reads every file it merges whole, up to 24 at once, and sorts it again in two cases:
 
-- The time column, the insertion-time column, or a column of the series key has been renamed. Timelake 0.7.0 and older sort by the old names, and nothing in a file says which version wrote it.
+- A name that the time column, the insertion-time column, or a column of the series key has or had was also another column’s, for example because two columns swapped their names. Timelake 0.7.0 and older sort by the names, and nothing in a file says which version wrote it.
 - The table’s metadata has lost an older schema, so that it doesn’t show whether a name has changed. Some programs remove schemas that no snapshot uses any more.
 
 ## upgrade
@@ -189,7 +189,7 @@ List tables as `namespace.table`; `--json` prints a JSON array.
 
 ## duckdb
 
-Print the DuckDB SQL that reads a table without Timelake: the newest version, the current version by its metadata file (fewer requests per query, see [Reading with DuckDB](/docs/querying#reading-with-duckdb)), and the location of the table's last-value index.
+Print the DuckDB SQL that reads a table without Timelake: the newest version, the current version by its metadata file (fewer requests per query, see [Reading with DuckDB](/docs/querying#reading-with-duckdb)), and the location of the table's last-value index, unless Timelake doesn’t read the index either ([when](/docs/querying#reading-with-duckdb)).
 
 ## index
 
