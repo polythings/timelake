@@ -135,10 +135,12 @@ one recomputes the same buckets.
     takes the reading's own partition for dropped as well when it has no older file.
   - **Late readings begin a dropped partition again** (#370), and it looks like any other then. What gives it away are
     the rows: a rollup counts more there than the raw table has. The first record looks at this for the oldest
-    partitions, as far as each has only files from after one of a later time. It reads the rollup for them only if a
-    rollup has a bucket before that without a partition, or one that begins before the table's first partition. So a
-    table that was written in order never pays for it, nor does one with a record. For buckets wider than a partition,
-    the rows of the whole bucket are compared. Without a `count` in the rollup, each of its rows stands for one.
+    partitions, as far as each has only files from after one of a later time. Retention drops the oldest first: if no
+    rollup has a bucket before these without a partition, and the first of them has all its rows, none was dropped, and
+    the others aren't looked at. So a table that was written in order never pays for it, one that was loaded from new to
+    old pays with one read of its first partition's buckets, and one with a record doesn't pay again. For buckets wider
+    than a partition, the rows of the whole bucket are compared. Without a `count` in the rollup, each of its rows
+    stands for one.
   - Rows that another program deleted look the same. If a snapshot from after the rollup's last refresh is still there
     and says so, the partition isn't taken for dropped. If none is, it is: queries on the raw table read its rows then,
     which is right in both cases, and the bucket stays as it was. The report of the maintenance names each such
@@ -148,9 +150,8 @@ one recomputes the same buckets.
   - So these cases are left, each until there is a record, while the retention has been made longer or removed. In all but
     the last, a late reading replaces a bucket in a rollup, and for buckets narrower than a partition, queries on the raw
     table count what the rollup still has of that partition:
-    - At least as many rows arrived late for the last partition that 0.7.0 dropped as the rollups count there.
-    - Rows arrived late for every partition that 0.7.0 dropped, so none is missing. The look would cost a table one read
-      of the rollup if it was written from new to old and has all its partitions.
+    - At least as many rows arrived late for the last partition that 0.7.0 dropped as the rollups count there. If rows
+      arrived for all partitions that it dropped, the same goes for the first of them.
     - One append has a late reading and all rows after the gap, or compaction has merged them into its files. Nothing is
       older than the late reading then, so the gap doesn't count. A table that was loaded in one append and had a day
       deleted by another program looks the same, which is why equally old files don't count.

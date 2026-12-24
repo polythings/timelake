@@ -15,7 +15,7 @@ use futures::StreamExt;
 use iceberg::spec::{Operation, SnapshotRef};
 use timelake_format::settings::PREFIX;
 
-use super::{Definition, RollupFunction, cut_buckets, oldest_files, partition_times, partitions};
+use super::{Definition, RollupFunction, oldest_files, partition_times, partitions};
 use crate::commit::history;
 use crate::error::Result;
 use crate::ranges::{Ranges, ceil, floor};
@@ -58,9 +58,11 @@ impl Refilled {
     }
 
     /// The newest of these partitions that `rollup`, up to date with commit `after` of `raw`, counts more rows of than
-    /// there are: up to where the drop may have ended. For buckets wider than a partition, this goes by the bucket. The
-    /// rollup is only read if something shows that partitions are missing before: `shown` is the end of those that
-    /// rollups still have buckets of, and a wide bucket can begin where there is none.
+    /// there are: up to where the drop may have ended. For buckets wider than a partition, this goes by the bucket.
+    ///
+    /// Retention drops the oldest partitions first. So if none is missing before these, by the buckets that rollups
+    /// still have (up to `shown`), and the first of them has all its rows, none was dropped, and the others aren't
+    /// looked at.
     pub(super) async fn dropped(
         &self,
         raw: &Table,
@@ -71,14 +73,16 @@ impl Refilled {
     ) -> Result<Option<Range<i64>>> {
         let mut units: Ranges = self.partitions.iter().map(|p| unit(p, def.width)).collect();
         units.dedup();
-        let cut = cut_buckets(raw, files, def.width);
-        for unit in units.into_iter().rev() {
-            if !shown.is_some_and(|end| end < unit.end) && !cut.contains(&unit) {
-                continue;
-            }
-            if counted(rollup, def, &unit).await? > rows_in_partitions(raw, files, &unit)
-                && !deleted(raw, after, &unit).await?
-            {
+        let short = async |unit: &Range<i64>| {
+            let fewer = counted(rollup, def, unit).await? > rows_in_partitions(raw, files, unit);
+            Ok::<_, crate::Error>(fewer && !deleted(raw, after, unit).await?)
+        };
+        let Some(first) = units.first() else { return Ok(None) };
+        if shown.is_none() && !short(first).await? {
+            return Ok(None);
+        }
+        for unit in units.iter().rev().filter(|unit| shown.is_none_or(|end| end < unit.end)) {
+            if short(unit).await? {
                 return Ok(Some(unit.start..unit.end.min(self.until)));
             }
         }

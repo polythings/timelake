@@ -1473,6 +1473,52 @@ mod tests {
         }
     }
 
+    /// 0.7.0 dropped the first day or two, and readings for all of them came later, so no day is missing. The first day
+    /// has fewer rows than rollups count. A table that was loaded from new to old looks the same by its files, and has
+    /// all rows. Either way there is a record then, and the next maintenance reads no file of a rollup for it.
+    #[tokio::test]
+    async fn a_first_day_that_is_short_of_rows_was_dropped() {
+        for (dropped, late) in [(1_i64, vec![13]), (2, vec![13, 12]), (2, vec![12, 13]), (0, vec![15, 14])] {
+            for rollups in [&WIDTHS[..1], &WIDTHS[1..2], &WIDTHS[..2]] {
+                let case = format!("{dropped}, {late:?}, {rollups:?}");
+                let retention = format!("{}d", 13 - dropped);
+                let store = before_retention(rollups, &retention, &[13, 12, 11, 10, 0], &[0]).await;
+                let done = maintain(&store).await.unwrap().partitions_dropped;
+                assert_eq!(i64::try_from(done).unwrap(), dropped, "{case}");
+                let mut t = reopen(&store).table("iot.r").await.unwrap();
+                t = t.set_properties(&[("retention", None)]).await.unwrap();
+                for age in &late {
+                    t = t.append(&[days(&[*age], 7, &[1])], no_maintenance()).await.unwrap().0;
+                }
+                crate::flush().await;
+                without_record(&store).await;
+                let before = stored(&store, rollups[0].0).await;
+
+                let report = maintain(&store).await.unwrap();
+                let taken: Vec<_> = (0..dropped).map(|i| crate::Chunk::Day.label(day_number(13 - i))).collect();
+                assert_eq!(report.partitions_taken_for_dropped, taken, "{case}");
+                let t = reopen(&store).table("iot.r").await.unwrap();
+                let end = if dropped == 0 { -FAR } else { days_ago(13 - dropped) };
+                assert_eq!(t.contract().dropped_before, Some(end.div_euclid(1000) * 1000), "{case}");
+                if dropped > 0 {
+                    assert_eq!(stored(&store, rollups[0].0).await, before, "{case}");
+                }
+                check_answers(&store, &case).await;
+
+                let t = reopen(&store).table("iot.r").await.unwrap();
+                t.append(&[days(&[late[0]], 8, &[1])], no_maintenance()).await.unwrap();
+                crate::flush().await;
+                let raw = reopen(&store).table("iot.r").await.unwrap();
+                assert!(Refilled::of(&raw, &raw.files().await.unwrap()).end().is_some(), "{case}");
+                let read = store.read().len();
+                assert!(begin_record(&raw).await.unwrap().is_none(), "{case}");
+                assert!(!store.read()[read..].iter().any(|path| path.contains("/data/")), "{case}");
+                maintain(&store).await.unwrap();
+                check_answers(&store, &case).await;
+            }
+        }
+    }
+
     /// The number of the partition of the day `age` days ago.
     fn day_number(age: i64) -> i32 {
         i32::try_from(days_ago(age) / DAY).unwrap()
@@ -1531,8 +1577,8 @@ mod tests {
         }
     }
 
-    /// Only a table that has late readings behind missing partitions pays for the look at what rollups count: none that
-    /// has a record, or that was written in order, reads a file of a rollup.
+    /// Only a table whose oldest partitions have only new files pays for the look at what rollups count: none that has a
+    /// record, or that was written in order, reads a file of a rollup.
     #[tokio::test]
     async fn an_ordinary_table_does_not_read_its_rollups_for_the_record() {
         for (recorded, late) in [(true, true), (false, false)] {
