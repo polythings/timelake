@@ -649,6 +649,7 @@ class Orders:
 
     def dropper(self) -> Iterator[Result]:
         """The process that drops the table is held, while others do something with it."""
+        self.state("behind")  # made before an order needs it, as that changes the lake
         for event in ("append", "create", "drop", "many"):
             for number in range(1, 50):
                 result = Result("dropper", f"{event} at {number}")
