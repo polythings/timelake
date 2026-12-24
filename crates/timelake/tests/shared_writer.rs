@@ -1544,7 +1544,7 @@ fn restore(from: &std::path::Path, to: &std::path::Path) {
 /// An expiry can fail, or be cut short, at any operation, also when the operation took effect and
 /// only its answer was lost (an unknown commit among them). What the table uses stays, and later
 /// runs delete everything else. The files of some snapshots are due in that run, those of others
-/// wait. The engine's own test is next to its code.
+/// wait, and metadata files are old enough to go. The engine's own test is next to its code.
 #[test]
 fn a_shared_expiry_cut_short_anywhere_leaves_nothing_behind() {
     // Each on a thread of its own: compaction's futures aren't `Send`.
@@ -1563,7 +1563,9 @@ async fn cut_expiry_short(takes_effect: bool, stays_down: bool) {
     use timelake_format::maintain::maintain;
 
     let (dir, lake) = temp_lake();
-    let mut t = lake.create_table("iot.r", &schema(), expiring(1, "1h")).await.unwrap();
+    let mut o = expiring(1, "1h");
+    o.properties.insert("write.metadata.previous-versions-max".into(), "2".into());
+    let mut t = lake.create_table("iot.r", &schema(), o).await.unwrap();
     for i in 0..4 {
         t = t.append(&[batch(T0 + i, 1, 1, 1, |_, _| 1.0)], no_maintenance()).await.unwrap().0;
         if i == 1 {
@@ -1594,8 +1596,12 @@ async fn cut_expiry_short(takes_effect: bool, stays_down: bool) {
             let report = result.unwrap().1;
             assert!(report.objects_deleted > 0 && report.objects_waiting > 0, "due and waiting: {report:?}");
             assert!(n > 15, "{n} operations");
+            assert_eq!(metadata_versions(dir.path()).len(), 4);
             break;
         }
+        // Those left lead up to the newest version.
+        let there = metadata_versions(dir.path());
+        assert!(there.len() >= 4 && there.windows(2).all(|two| two[0] + 1 == two[1]), "{case}: {there:?}");
         // One to commit if that failed, one for its lists.
         for _ in 0..2 {
             make_lists_due(&lake, t.location()).await;
@@ -1866,23 +1872,34 @@ async fn an_expiry_deletes_metadata_files_of_its_own_table_only() {
     }
 }
 
-/// One file in the middle of the table's versions that says it is of another table stays, however
+/// A file in the middle of the table's versions that says it is of another table stays, however
 /// little else it says and however often expiry runs, and the table's own go on both sides of it. A
-/// version that marks where a dropped table ended can count on that.
+/// version that marks where a dropped table ended can count on that. So does a file that doesn't say
+/// whose it is: one without a `table-uuid`, one cut short, or an empty one.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_file_of_another_table_among_the_own_ones_stays() {
     for shared in [false, true] {
         let (dir, lake) = temp_lake();
         let t = append_values(lake.create_table("iot.r", &schema(), short_log()).await.unwrap(), 1..12).await;
         assert_eq!(t.version(), 12);
-        let marker = dir.path().join("iot/r/metadata/v5.metadata.json");
-        let content = r#"{"table-uuid":"0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"}"#;
-        std::fs::write(&marker, content).unwrap();
+        let others = [
+            (3, r#"{"table-uuid":"0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"}"#),
+            (5, r#"{"format-version":2,"location":"somewhere"}"#),
+            (6, r#"{"format-version":2,"table-uu"#),
+            (8, r#"{"table-uuid":"0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d","form"#),
+            (9, ""),
+        ];
+        let file = |version: u64| dir.path().join(format!("iot/r/metadata/v{version}.metadata.json"));
+        for (version, content) in others {
+            std::fs::write(file(version), content).unwrap();
+        }
         for newest in [13, 17, 21] {
             expire(&dir, shared).await.unwrap();
-            let there: Vec<u64> = std::iter::once(5).chain(newest - 3..=newest).collect();
+            let there: Vec<u64> = others.iter().map(|(version, _)| *version).chain(newest - 3..=newest).collect();
             assert_eq!(metadata_versions(dir.path()), there, "shared: {shared}");
-            assert_eq!(std::fs::read_to_string(&marker).unwrap(), content, "shared: {shared}");
+            for (version, content) in others {
+                assert_eq!(std::fs::read_to_string(file(version)).unwrap(), content, "shared: {shared}");
+            }
             append_values(reopen(&dir).table("iot.r").await.unwrap(), 20..23).await;
         }
     }

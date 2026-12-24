@@ -6,7 +6,7 @@ status: in-progress
 updated: 2026-12-23
 versions: [0.1.0, 0.3.0, 0.5.0, unreleased]
 related: [13, 19, 27]
-issues: [18, 50, 271]
+issues: [18, 50, 271, 313]
 ---
 
 # 20. Maintenance runs, retention and expiry
@@ -103,7 +103,8 @@ process did that deleted those of the new table, and with 0 to 20 commits all of
   delete were in the table's metadata log until then, so they are its own, and are read first: the files don't pile up.
   Own files below that many others stay, and so do the others: nothing but orphan cleanup (#50) could delete them.
 - The oldest are deleted first, so that the versions left still lead up to the newest. A process that sits on an old one
-  goes from each to the next.
+  goes from each to the next. Where 10 requests go out side by side (below) and one fails, there can be a gap until the
+  next expiry (#313).
 - Right before each request to delete, with at most 250 files, a look (a HEAD) shows whether the version committed is
   still there. A drop deletes it too, before another table can take the names. Where each file takes a request of its own
   (GCS, local files), 10 go out side by side, with a look before each 10. A request is sent once: the client would
