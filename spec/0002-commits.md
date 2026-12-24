@@ -6,7 +6,7 @@ status: done
 updated: 2026-12-24
 versions: [0.1.0, 0.2.0, unreleased]
 related: [1, 3, 11]
-issues: [26, 39, 47, 48]
+issues: [26, 39, 47, 48, 312]
 ---
 
 # 2. Commits
@@ -179,7 +179,9 @@ removes it too, and the commit fails: a change is never rebased onto another tab
   format version.
 
 Cost per commit: one HEAD, one LIST, and one round trip. The HEAD runs beside the uploads. The shared writer's store
-interface has no `ETag`s, so beside the LIST it also reads version N's metadata file.
+interface has no `ETag`s, so beside the LIST it also reads version N's metadata file. On S3, an append takes 77 ms at p50
+instead of 57 ms, nearly all of it the LIST ([#312](https://github.com/polythings/timelake/issues/312), with the
+measurements).
 
 **Idempotency.** A batch can carry an ID that is recorded in the snapshot summary. An append whose ID is in the history
 of the current snapshot is a no-op and reports 0 rows. The ID is known as long as that snapshot is kept: by default for
