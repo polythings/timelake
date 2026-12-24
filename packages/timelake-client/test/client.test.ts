@@ -200,6 +200,60 @@ test("a handle behind the versions maintenance deleted reads the newest version"
   expect((await t.info()).version).toBe(Math.max(...versions("expired")))
 })
 
+interface Metadata {
+  "current-schema-id": number
+  schemas: { "schema-id": number; fields: { id: number; name: string }[] }[]
+}
+
+/** Commits new `names` for columns of `iot.<table>`, as another Iceberg writer does: without a table head. */
+function renameColumns(table: string, names: Record<string, string>) {
+  const dir = metadataDir(table)
+  const version = Math.max(...versions(table))
+  const meta = JSON.parse(readFileSync(path.join(dir, `v${version}.metadata.json`), "utf8")) as Metadata
+  const current = meta.schemas.find((s) => s["schema-id"] === meta["current-schema-id"])
+  if (!current) throw new Error("no current schema")
+  const id = Math.max(...meta.schemas.map((s) => s["schema-id"])) + 1
+  const fields = current.fields.map((f) => ({ ...f, name: names[f.name] ?? f.name }))
+  meta.schemas.push({ ...current, "schema-id": id, fields })
+  meta["current-schema-id"] = id
+  writeFileSync(path.join(dir, `v${version + 1}.metadata.json`), JSON.stringify(meta))
+  writeFileSync(path.join(dir, "version-hint.text"), String(version + 1))
+  rmSync(path.join(dir, "timelake-head"), { force: true })
+}
+
+test("a renamed column keeps its values", async () => {
+  createSmall("renamed", 1.5)
+  appendSmall("renamed", 5, 2.5)
+  renameColumns("renamed", { time: "ts", tags_id: "velocity", velocity: "tags_id" })
+  const t = new Lake(fx.url).table("iot.renamed")
+  const info = await t.info()
+  expect([info.timeColumn, info.seriesKey]).toEqual(["ts", ["velocity"]])
+  const columns = ["ts", "velocity", "tags_id"]
+  const newest = { ts: "2026-01-01T00:05:00Z", velocity: 1, tags_id: 2.5 }
+  expect(await t.range({ series: 1, columns })).toEqual([
+    { ts: "2026-01-01T00:00:00Z", velocity: 1, tags_id: 1.5 },
+    newest,
+  ])
+  // An older version of Timelake could have gone on with the index by the wrong column.
+  expect(info.lastValueIndex).toBeNull()
+  expect(await t.latest({ series: 1, columns })).toEqual([newest])
+  const max = await t.bucket({ every: "1h", by: ["velocity"], agg: { tags_id: ["max"] } })
+  expect(max.map((r) => [r.velocity, r.tags_id_max])).toEqual([[1, 2.5]])
+})
+
+test("latest refuses the old name of a renamed column", async () => {
+  createSmall("old_name", 1.5)
+  renameColumns("old_name", { tags_id: "device" })
+  const t = new Lake(fx.url).table("iot.old_name")
+  // The index counts, since no name went to another column, but it didn't come with a head.
+  expect((await t.info()).lastValueIndex).not.toBeNull()
+  const old = 'the table has no column "tags_id"'
+  await expect(t.latest({ series: { tags_id: 1 } })).rejects.toThrow(old)
+  await expect(t.latest({ columns: ["tags_id", "velocity"] })).rejects.toThrow(old)
+  const newest = await t.latest({ series: { device: 1 }, columns: ["device", "velocity"] })
+  expect(newest).toEqual([{ device: 1, velocity: 1.5 }])
+})
+
 test("a missing object answered with 403 reads like a 404", async () => {
   // Public S3 buckets without s3:ListBucket answer 403 for a key that doesn't exist.
   const forbidden: Fetch = async (url, init) => {

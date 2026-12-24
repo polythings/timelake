@@ -130,7 +130,7 @@ The WASM module never makes network requests. The TypeScript client fetches byte
 1. The client fetches `version-hint.text` and `vN.metadata.json`; `new Table(json)` parses it (`meta.rs`, with lakekit's metadata reader through `timelake-format`).
 2. The client fetches the manifest list and manifests; the module parses them (Avro, with lakekit through `timelake_format::iceberg`, as the shared writer reads them) into a list of files.
 3. `planFiles(query)` drops files whose min/max values can't match (`prune.rs`).
-4. For each file, the client fetches the end of the file (the footer). `ParquetFile.plan` (`file.rs`) returns the byte ranges of the row groups and columns needed. The client fetches just those ranges.
+4. For each file, the client fetches the end of the file (the footer). `table.openFile` finds the table's columns in it by their Iceberg field ids (`columns.rs`). `ParquetFile.plan` (`file.rs`) returns the byte ranges of the row groups and columns needed. The client fetches just those ranges.
 5. `Query.push` decodes and filters each file a batch at a time (`filter.rs`) and collects rows (with a `limit`, only those that can still be returned), time buckets (`aggregate.rs`), or the newest row per series (`latest.rs`); `finish` returns JSON rows (`output.rs`). The client validates them with Zod if a schema was given.
 
 `spec.rs` describes the query a host sends; `error.rs` the errors it gets back. The crate has its own unit tests and a golden test on a small table written by the engine (`crates/timelake-wasm/tests`).
