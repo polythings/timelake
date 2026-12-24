@@ -3467,5 +3467,7 @@ async fn files_sorted_by_a_column_with_the_name_of_the_key_are_sorted_first() {
         assert_eq!(writer.compact(&dir).await, (4, 6000), "{writer:?}");
         assert_readings(&dir, [6000, 6000], "compacted").await;
         assert_eq!(writer.compact(&dir).await, (0, 0), "{writer:?}: its own files are in order");
+        writer.append(&dir, slots(["time", "slot", "device", "value"], 2, 3)).await;
+        assert_eq!(writer.compact(&dir).await, (0, 0), "{writer:?}: also those that it appends");
     }
 }
