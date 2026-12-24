@@ -14,8 +14,8 @@ use parquet::arrow::ParquetRecordBatchStreamBuilder;
 use timelake_format::commit::MAX_ATTEMPTS;
 use timelake_format::layout::{expired_files_prefix, metadata_prefix, metadata_uri};
 use timelake_format::maintain::{
-    CompactionPlan, ExpiredFiles, FirstError, InUse, MAX_MERGE_INPUTS, Missing, PlanFile, RunLists, SnapshotTime,
-    compaction_plan as plan, due_lists, expired_snapshots, newest_version, pruned_metadata, replaced_at,
+    CompactionPlan, ExpiredFiles, FirstError, InUse, MAX_FAILED_LISTS, MAX_MERGE_INPUTS, Missing, PlanFile, RunLists,
+    SnapshotTime, compaction_plan as plan, due_lists, expired_snapshots, newest_version, pruned_metadata, replaced_at,
     retention_plan, split_expired,
 };
 pub use timelake_format::maintain::{MaintainOptions, MaintainReport, MaintainSteps};
@@ -325,7 +325,7 @@ async fn without_expired(base: &Table, lists: &Mutex<RunLists>) -> Result<Option
         snapshots.iter().map(|s| SnapshotTime { id: s.snapshot_id(), timestamp_ms: s.timestamp_ms() }).collect();
     let (current, referenced) = (base.metadata().current_snapshot_id(), referenced_snapshots(base.metadata())?);
     let now_ms = chrono::Utc::now().timestamp_millis();
-    let ids = expired_snapshots(base.contract(), &times, current, &referenced, now_ms);
+    let ids = lock(lists).snapshots(expired_snapshots(base.contract(), &times, current, &referenced, now_ms));
     if ids.is_empty() {
         return Ok(None);
     }
@@ -344,10 +344,12 @@ async fn without_expired(base: &Table, lists: &Mutex<RunLists>) -> Result<Option
         outside += others.len();
         ours
     };
-    let waiting = in_store(&reachable(base, &waiting, Missing::Skip).await? - &kept);
-    let due = in_store(&(&reachable(base, &due, Missing::Skip).await? - &kept) - &waiting);
-    let new = lock(lists)
-        .add(base.location(), [due, waiting], split.delete_after_ms, now_ms, || uuid::Uuid::new_v4().to_string())?;
+    let waiting = &reachable(base, &waiting, Missing::Skip).await? - &kept;
+    let due = &(&reachable(base, &due, Missing::Skip).await? - &kept) - &waiting;
+    let (due, waiting) = (in_store(due), in_store(waiting));
+    // Reading all that can take a while, and lists are due some time after they are written.
+    let (written_ms, unique) = (chrono::Utc::now().timestamp_millis(), || uuid::Uuid::new_v4().to_string());
+    let new = lock(lists).add(base.location(), [due, waiting], split.delete_after_ms, written_ms, unique)?;
     for (uri, bytes) in new {
         storage.write(&uri, bytes.into()).await?;
     }
@@ -358,26 +360,37 @@ async fn without_expired(base: &Table, lists: &Mutex<RunLists>) -> Result<Option
 
 /// Deletes what no snapshot uses any more: the files this run took out of use (`run`), those on the
 /// lists of other runs that are due, and, if this run published `table`, whose snapshots use
-/// `published`, old metadata files. What the newest version uses stays ([`in_use`]). Something that
-/// can't be deleted doesn't keep the rest from going; the first error is returned at the end.
+/// `published`, old metadata files. What the newest version uses stays ([`in_use`]). If this run
+/// published nothing, only its lists go ([`RunLists::superseded`]). Something that can't be deleted
+/// doesn't keep the rest from going, up to [`MAX_FAILED_LISTS`]; the first error is returned at the
+/// end.
 async fn clean_up(
     table: &Table,
     published: Option<HashSet<String>>,
-    run: RunLists,
+    mut run: RunLists,
     report: &mut MaintainReport,
 ) -> Result<()> {
     let mut failed = FirstError::default();
     let lists = failed.note(waiting_lists(table).await);
     let prune = published.is_some();
-    if !prune && run.is_empty() && lists.is_empty() {
-        return failed.into_result();
+    if !prune {
+        failed.note(table.lake().storage().delete_many(std::mem::take(&mut run).superseded()).await);
+        if lists.is_empty() {
+            return failed.into_result();
+        }
     }
     // An error leaves everything: nothing is deleted unchecked, and a later run finds the lists.
     let (mut in_use, metadata_files) = in_use(table, published).await?;
     let (due, done) = run.published(&mut in_use);
     failed.note(delete_listed(table, due, &done, &in_use, report).await);
+    let mut failures = 0;
     for uri in lists {
-        failed.note(delete_waiting(table, uri, &in_use, report).await);
+        let result = delete_waiting(table, uri, &in_use, report).await;
+        failures += usize::from(result.is_err());
+        failed.note(result);
+        if failures == MAX_FAILED_LISTS {
+            break;
+        }
     }
     if prune {
         let pruned = pruned_metadata(metadata_files, table.version(), table.metadata().metadata_log().len());
@@ -462,7 +475,7 @@ async fn in_use(table: &Table, committed: Option<HashSet<String>>) -> Result<(In
 /// come. Asked for before [`in_use`], so the answer is newer than every list.
 async fn waiting_lists(table: &Table) -> Result<Vec<String>> {
     let listed = table.lake().storage().list_prefix_all(&expired_files_prefix(table.location())).await?;
-    Ok(due_lists(listed, chrono::Utc::now().timestamp_millis()))
+    Ok(due_lists(listed, chrono::Utc::now().timestamp_millis(), rand::random()))
 }
 
 /// Works through the list at `uri`, which another run left. A writer with an outdated version can
@@ -550,7 +563,7 @@ mod tests {
     use crate::append::AppendOptions;
     use timelake_format::rows::sort_and_split;
 
-    use crate::testing::{Cut, T0, batch, faulty_lake, no_maintenance, opts, reopen, schema};
+    use crate::testing::{Cut, Op, T0, batch, faulty_lake, no_maintenance, opts, reopen, schema};
     use crate::{Lake, Session};
 
     /// A compaction whose new file fails to upload leaves no multipart upload open.
@@ -867,5 +880,45 @@ mod tests {
         for uri in replaced.iter().chain([&uri]) {
             assert!(!lake.storage().exists(uri).await.unwrap(), "{uri}");
         }
+    }
+    /// Of two expiries that find the same snapshots, one publishes, and only its list is left.
+    #[tokio::test]
+    async fn an_expiry_that_loses_the_race_takes_its_lists_back() {
+        let (lake, store) = faulty_lake();
+        let t = expiring(&lake, "1h", 3).await;
+        let (a, b) = (reopen(&store).table("iot.r").await.unwrap(), reopen(&store).table("iot.r").await.unwrap());
+        store.set_latency(std::time::Duration::from_millis(1));
+        let (a, b) = tokio::join!(a.maintain(expire_only()), b.maintain(expire_only()));
+        crate::flush().await;
+        let reports = [a.unwrap().1, b.unwrap().1];
+        let mut expired = reports.each_ref().map(|r| (r.snapshots_expired, r.objects_waiting > 0));
+        expired.sort_unstable();
+        assert_eq!(expired, [(0, false), (2, true)], "{reports:?}");
+        let list = |p: &String| p.contains("/timelake-expired-");
+        assert_eq!(store.paths().await.iter().filter(|p| list(p)).count(), 1);
+        assert_eq!(store.deleted().iter().filter(|p| list(p)).count(), 1, "the loser had written one");
+        make_lists_due(&lake, t.location()).await;
+        reopen(&store).table("iot.r").await.unwrap().maintain(expire_only()).await.unwrap();
+        assert_eq!(leftovers(&reopen(&store)).await, Vec::<String>::new());
+    }
+
+    /// A writer that may not delete tries a few lists, not all there are.
+    #[tokio::test]
+    async fn a_run_stops_after_a_few_lists_it_cannot_delete() {
+        let (lake, store) = faulty_lake();
+        let t = expiring(&lake, "1h", 1).await;
+        for i in 0..10 {
+            let files = vec![format!("{}/data/unused-{i}.parquet", t.location())];
+            let list = ExpiredFiles { delete_after_ms: 1, files }.to_json().unwrap();
+            let uri = timelake_format::layout::expired_files_uri(t.location(), 1, i);
+            lake.storage().write(&uri, list.into()).await.unwrap();
+        }
+        store.fail(Op::Delete, "/data/");
+        t.maintain(expire_only()).await.unwrap_err();
+        let tried: HashSet<String> = store.deleted().into_iter().filter(|p| p.contains("/unused-")).collect();
+        assert_eq!(tried.len(), MAX_FAILED_LISTS, "{tried:?}");
+        store.heal();
+        let report = t.maintain(expire_only()).await.unwrap().1;
+        assert_eq!(report.objects_deleted, 10);
     }
 }

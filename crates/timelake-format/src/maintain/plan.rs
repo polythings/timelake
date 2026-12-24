@@ -182,8 +182,9 @@ pub struct MaintainReport {
     /// Objects only the expired snapshots used that stay for running queries: a later run deletes
     /// them (`timelake.expired-file-retention`).
     pub objects_waiting: usize,
-    /// Objects due for deletion that the newest version still uses, so they stayed: a writer with an
-    /// outdated version of the table had taken them for unused.
+    /// Objects due for deletion that the newest version still uses, so they stayed: listed by an
+    /// expiry that was cut short or gave up before it published, or by a writer with an outdated
+    /// version of the table.
     pub objects_kept: usize,
     /// Files no snapshot uses any more that aren't in the table's store, so they stayed: another
     /// engine had added them from elsewhere.

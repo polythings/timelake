@@ -42,7 +42,8 @@ class MaintainReport(TypedDict):
     ``more_to_compact`` says compaction left files a later run merges: a group of more files than one merge reads
     was merged in parts. ``objects_waiting`` counts files of expired snapshots that stay for running queries until
     ``expired-file-retention`` has passed; a later run deletes them. ``objects_kept`` counts files that were due for
-    deletion but stay because the newest version uses them: a writer with an outdated version had listed them.
+    deletion but stay because the newest version uses them: listed by an expiry that was cut short or gave up before
+    it published, or by a writer with an outdated version.
     ``objects_outside`` counts files no snapshot uses any more that are in another store than the table: they are left
     alone. ``seconds`` is the time the run took.
     """

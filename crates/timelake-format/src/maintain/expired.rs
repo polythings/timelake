@@ -47,19 +47,34 @@ impl ExpiredFiles {
 /// then cut short right after publishing, nobody knows the files.
 const LIST_DUE_AFTER_MS: i64 = 10 * 60 * 1000;
 
+/// How many lists a run fails to work through before it leaves the rest to later runs. A writer that
+/// may not delete would try more with every expiry.
+pub const MAX_FAILED_LISTS: usize = 3;
+
 /// The lists an expiry run has written, over all its attempts to publish.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RunLists {
+    /// The snapshots the first attempt expired.
+    snapshots: Option<HashSet<i64>>,
     /// Files to delete once a version without them is published, and the lists that have them.
     due: HashSet<String>,
     due_lists: Vec<String>,
-    /// Files listed for a later run, and from when it may delete them.
+    /// Files listed for a later run, and from when it may delete them, and the lists that have them.
     listed: HashMap<String, i64>,
+    later_lists: Vec<String>,
     /// Those of the last attempt.
     waiting: HashSet<String>,
 }
 
 impl RunLists {
+    /// The snapshots an attempt expires: those of `expired` that the first attempt had too. On a busy
+    /// table each attempt finds more, and would write another list for them before it can publish.
+    pub fn snapshots(&mut self, mut expired: Vec<i64>) -> Vec<i64> {
+        let first = self.snapshots.get_or_insert_with(|| expired.iter().copied().collect());
+        expired.retain(|id| first.contains(id));
+        expired
+    }
+
     /// What to write (URI and bytes) before an attempt publishes a version of the table at
     /// `location` that stops using `due`, files this run then deletes, and `waiting`, for a run
     /// after `delete_after_ms`. Files that an attempt before this one listed aren't listed again.
@@ -88,7 +103,9 @@ impl RunLists {
         self.due.extend(due);
         let now = list(now, now_ms)?;
         self.due_lists.extend(now.iter().map(|(uri, _)| uri.clone()));
-        Ok(now.into_iter().chain(list(later, delete_after_ms)?).collect())
+        let later = list(later, delete_after_ms)?;
+        self.later_lists.extend(later.iter().map(|(uri, _)| uri.clone()));
+        Ok(now.into_iter().chain(later).collect())
     }
 
     /// How many files wait for a later run.
@@ -96,9 +113,10 @@ impl RunLists {
         self.waiting.len()
     }
 
-    /// Whether this run has listed files it deletes itself.
-    pub fn is_empty(&self) -> bool {
-        self.due_lists.is_empty()
+    /// The lists to delete when an attempt finds nothing to expire any more. Other runs expired the
+    /// first attempt's snapshots, and their lists have the files, or the snapshots stay after all.
+    pub fn superseded(self) -> Vec<String> {
+        [self.due_lists, self.later_lists].concat()
     }
 
     /// Once a version is published: the files to delete now, and the lists to delete after them.
@@ -235,11 +253,14 @@ pub fn split_expired<S: BuildHasher>(
 }
 
 /// The lists of expired files (of `listed`, the URIs under `layout::expired_files_prefix`) whose
-/// files can be deleted at `now_ms`, those that have waited longest first.
-pub fn due_lists(listed: impl IntoIterator<Item = String>, now_ms: i64) -> Vec<String> {
+/// files can be deleted at `now_ms`, in the order of their times, from a `random` one on: a run stops
+/// after [`MAX_FAILED_LISTS`], which must not be the same ones every time.
+pub fn due_lists(listed: impl IntoIterator<Item = String>, now_ms: i64, random: u64) -> Vec<String> {
     let due = |uri: String| expired_files_due(&uri).filter(|due| *due <= now_ms).map(|due| (due, uri));
     let mut lists: Vec<(i64, String)> = listed.into_iter().filter_map(due).collect();
     lists.sort_unstable();
+    let start = random.checked_rem(lists.len() as u64).and_then(|i| usize::try_from(i).ok());
+    lists.rotate_left(start.unwrap_or(0));
     lists.into_iter().map(|(_, uri)| uri).collect()
 }
 
@@ -299,7 +320,9 @@ mod tests {
     fn lists_are_due_by_their_name() {
         let uri = |due: i64| crate::layout::expired_files_uri("s3://b/t", due, "u");
         let listed = [uri(NOW), uri(NOW - 1), uri(NOW + 1), "s3://b/t/metadata/timelake-expired-x.json".to_string()];
-        assert_eq!(due_lists(listed, NOW), [uri(NOW - 1), uri(NOW)]);
+        assert_eq!(due_lists(listed.clone(), NOW, 0), [uri(NOW - 1), uri(NOW)]);
+        assert_eq!(due_lists(listed.clone(), NOW, 7), [uri(NOW), uri(NOW - 1)], "from any one on");
+        assert_eq!(due_lists(listed, 0, 7), Vec::<String>::new());
     }
 
     #[test]
@@ -355,19 +378,28 @@ mod tests {
         };
         let (hour, soon) = (3_600_000, LIST_DUE_AFTER_MS);
         assert_eq!(add(&mut lists, &[], &[], NOW, NOW), []);
-        assert!(lists.is_empty() && lists.waiting() == 0);
+        assert_eq!((lists.clone().superseded(), lists.waiting()), (vec![], 0));
         let first = add(&mut lists, &["a"], &["w"], NOW + hour, NOW);
         assert_eq!(first, [(NOW + soon, files(&["a"])), (NOW + hour, files(&["w"]))]);
         // Lost: the next attempt lists only what is new, or waits longer now.
         assert_eq!(add(&mut lists, &["a"], &["w"], NOW + hour, NOW + 1), []);
         let third = add(&mut lists, &["a", "b"], &["w", "v"], NOW + hour + 5, NOW + 2);
         assert_eq!(third, [(NOW + 2 + soon, files(&["b"])), (NOW + hour + 5, files(&["w", "v"]))]);
-        assert!(!lists.is_empty() && lists.waiting() == 2);
+        assert_eq!((lists.clone().superseded().len(), lists.waiting()), (4, 2));
         // A file that has to wait by the last attempt isn't deleted, and a wait is never too short.
         assert_eq!(add(&mut lists, &["b"], &["a"], NOW + 1, NOW + 3), [(NOW + 3 + soon, files(&["a"]))]);
         let mut in_use = InUse::default();
         let (due, due_lists) = lists.published(&mut in_use);
         assert_eq!((due, due_lists.len(), in_use.newest), (vec!["b".to_string()], 2, files(&["a"])));
+    }
+
+    #[test]
+    fn every_attempt_expires_what_the_first_did() {
+        let mut lists = RunLists::default();
+        assert_eq!(lists.snapshots(vec![1, 2, 3]), [1, 2, 3]);
+        assert_eq!(lists.snapshots(vec![2, 3, 4]), [2, 3], "1 went with another run, 4 is for the next");
+        assert_eq!(lists.snapshots(vec![1, 4, 5]), [1]);
+        assert_eq!(lists.snapshots(vec![4, 5]), Vec::<i64>::new());
     }
 
     #[test]

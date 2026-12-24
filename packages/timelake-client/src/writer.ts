@@ -87,7 +87,10 @@ export interface MaintainReport {
   objectsDeleted: number
   /** Files of the expired snapshots kept for running queries (`expired-file-retention`): a later run deletes them. */
   objectsWaiting: number
-  /** Files due for deletion that the newest version still uses, so they stayed: a writer with an outdated version had listed them. */
+  /**
+   * Files due for deletion that the newest version still uses, so they stayed: listed by an expiry that was cut short or
+   * gave up before it published, or by a writer with an outdated version.
+   */
   objectsKept: number
   /** Files no snapshot uses any more in another store than the table, where another engine added them from: left alone. */
   objectsOutside: number

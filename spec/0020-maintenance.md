@@ -44,12 +44,19 @@ Timelake that doesn't know them only leaves the files, so the table format versi
   Whatever fails after that, a later run finds the files; a list whose version was never published names files in use,
   which stay. A list is due 10 minutes after it is written at the earliest: a concurrent run that found it earlier, still
   before that version, would drop it.
+- When several runs expire at once, one publishes. The others look again, find the snapshots gone, and delete their own
+  lists: the files are on the list of the run that published, or in use. A run that has to start over expires only the
+  snapshots of its first attempt, so that it doesn't write another list each time others commit.
+- A list whose version was never published can end the wait of a file early: after a rollback to a snapshot on it, and a
+  later expiry of that snapshot, the file goes when the first list is due, not the second.
 - Each list is worked through on its own. One that can't be read, or has a file that can't be deleted, stays; the run
-  goes on with the others and the metadata files, and returns the first error at the end.
+  goes on with the others and the metadata files, and returns the first error at the end. After three such lists it
+  leaves the rest, or a writer that may not delete would try more of them with every expiry. Each run starts at a random
+  list, so a few bad ones don't block the others.
 - Files outside the table's store (`add_files` can register them) are never listed or deleted. `objects_outside` counts
   them.
 - Counted from when the snapshot was replaced, not from the file's age: a large old file that compaction replaced a
-  second ago is what running queries read.
+  second ago is what running queries read. Times are those of the writers' clocks, which must roughly agree.
 - Considered: keeping the snapshots in the metadata until their files may go. At a commit a second that is 3,600
   snapshots in every `metadata.json`, which `max-snapshots` is there to prevent.
 - A query longer than the setting, or one on an older snapshot chosen by hand, still has to be covered by raising it.

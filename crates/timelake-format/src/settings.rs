@@ -522,7 +522,9 @@ pub static SETTINGS: &[Setting] = &[
         since: "0.8.0",
         description: "How long files that only expired snapshots used are kept, counted from when the last of those \
                       snapshots stopped being the current one. Set it above the longest query: one that started on \
-                      such a snapshot still reads its files. `off` deletes them as soon as the snapshots expire.",
+                      such a snapshot still reads its files. Files that have to wait stay for at least 10 minutes. \
+                      Measured with the writers' clocks, which must roughly agree. `off` deletes files as soon as \
+                      their snapshots expire.",
     },
     Setting {
         name: "head-format",

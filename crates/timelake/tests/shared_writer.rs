@@ -53,8 +53,13 @@ struct Faults {
     stays_down: AtomicBool,
     /// Every object read whole.
     read: Mutex<Vec<String>>,
-    /// What other writers do right after the next version is published.
+    /// What other writers do right after the next version is published, and right before each of the
+    /// next ones is written.
     after_publish: Mutex<Option<Meanwhile>>,
+    before_publish: Mutex<VecDeque<Meanwhile>>,
+    /// Refuses every delete, and counts them.
+    refuse_deletes: AtomicBool,
+    refused_deletes: AtomicUsize,
 }
 
 type Meanwhile = std::pin::Pin<Box<dyn Future<Output = ()> + Send>>;
@@ -168,6 +173,11 @@ impl Store for &EngineHost {
             }
             _ => {}
         }
+        let metadata = uri.ends_with(".metadata.json");
+        let first = if metadata { self.faults.before_publish.lock().unwrap().pop_front() } else { None };
+        if let Some(first) = first {
+            first.await;
+        }
         let write = async { self.storage.write_if_absent(uri, Bytes::from(bytes)).await.map_err(|e| err(&e)) };
         let written = self.faults.run(write).await?;
         let meanwhile = if written { self.faults.after_publish.lock().unwrap().take() } else { None };
@@ -203,6 +213,10 @@ impl Store for &EngineHost {
     }
 
     async fn delete(&self, uris: &[String]) -> StoreResult<()> {
+        if self.faults.refuse_deletes.load(Ordering::Relaxed) && !uris.is_empty() {
+            self.faults.refused_deletes.fetch_add(1, Ordering::Relaxed);
+            return Err(StoreError::Store("injected refusal to delete".into()));
+        }
         let delete = async { self.storage.delete_many(uris.to_vec()).await.map(drop).map_err(|e| err(&e)) };
         self.faults.run(delete).await
     }
@@ -1609,4 +1623,152 @@ async fn a_list_stays_while_the_version_just_published_uses_its_files() {
         assert!(!lake.storage().exists(uri).await.unwrap(), "{uri}");
     }
     assert_eq!(scalar_i64(&Session::new(reopen(&dir)), "SELECT count(*) FROM iot.r").await, 4);
+}
+
+/// The lists of expired files in the table at `location`.
+async fn lists(lake: &Lake, location: &str) -> Vec<String> {
+    let objects = lake.storage().list(location).await.unwrap().into_iter().map(|o| o.uri);
+    objects.filter(|uri| timelake_format::layout::expired_files_due(uri).is_some()).collect()
+}
+
+/// Of two expiries that find the same snapshots, one publishes. The other leaves nothing: its lists
+/// go, and the winner's stay until their files are due, whichever writer it is.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_expiry_that_loses_the_race_takes_its_lists_back() {
+    use timelake_format::maintain::maintain;
+
+    for shared in [false, true] {
+        let (dir, lake) = temp_lake();
+        let mut t = lake.create_table("iot.r", &schema(), expiring(1, "1h")).await.unwrap();
+        for i in 0..3 {
+            t = t.append(&[batch(T0 + i, 1, 1, 1, |_, _| 1.0)], no_maintenance()).await.unwrap().0;
+        }
+        timelake::flush().await;
+        // One snapshot's files are due at once, the others' wait.
+        age_snapshots(&dir, 2);
+        let host = EngineHost::new(&lake);
+        let state = TableState::load(&&host, t.location()).await.unwrap();
+        let (dir, winner) = (Arc::new(dir), Arc::new(Mutex::new(None)));
+        let (at, won) = (Arc::clone(&dir), Arc::clone(&winner));
+        host.faults.before_publish.lock().unwrap().push_back(Box::pin(async move {
+            // On a thread of its own: the shared writer's futures stay on theirs.
+            let run = move || tokio::runtime::Handle::current().block_on(expire(&at, shared));
+            *won.lock().unwrap() = Some(tokio::task::spawn_blocking(run).await.unwrap().unwrap());
+        }));
+        let expire_only = MaintainOptions { compact: false, retention: false, ..MaintainOptions::default() };
+        let (_, lost) = maintain(&&host, state, &expire_only).await.unwrap();
+        let won = winner.lock().unwrap().take().unwrap();
+        assert!(won.snapshots_expired == 2 && won.objects_deleted > 0 && won.objects_waiting > 0, "{won:?}");
+        assert_eq!((lost.snapshots_expired, lost.objects_deleted, lost.objects_waiting), (0, 0, 0), "{lost:?}");
+        assert_eq!(lists(&lake, t.location()).await.len(), 1, "the winner's, shared: {shared}");
+        make_lists_due(&lake, t.location()).await;
+        let last = expire(&dir, !shared).await.unwrap();
+        assert_eq!(last.objects_deleted, won.objects_waiting, "shared: {shared}, {last:?}");
+        assert_eq!(leftovers(&dir).await, Vec::<String>::new(), "shared: {shared}");
+    }
+}
+
+/// On a busy table an expiry starts over again and again. It expires what its first attempt found,
+/// and writes one list for it, not one for each attempt.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_expiry_that_starts_over_lists_its_files_once() {
+    use timelake_format::maintain::maintain;
+    use timelake_format::metadata::TimelakeMetadata;
+
+    let (dir, lake) = temp_lake();
+    let mut t = lake.create_table("iot.r", &schema(), expiring(1, "1h")).await.unwrap();
+    for i in 0..3 {
+        t = t.append(&[batch(T0 + i, 1, 1, 1, |_, _| 1.0)], no_maintenance()).await.unwrap().0;
+    }
+    timelake::flush().await;
+    let host = EngineHost::new(&lake);
+    let state = TableState::load(&&host, t.location()).await.unwrap();
+    for i in 10..13 {
+        let other = reopen(&dir);
+        host.faults.before_publish.lock().unwrap().push_back(Box::pin(async move {
+            let t = other.table("iot.r").await.unwrap();
+            t.append(&[batch(T0 + i, 1, 1, 1, |_, _| 1.0)], no_maintenance()).await.unwrap();
+            timelake::flush().await;
+        }));
+    }
+    let expire_only = MaintainOptions { compact: false, retention: false, ..MaintainOptions::default() };
+    let (published, report) = maintain(&&host, state, &expire_only).await.unwrap();
+    assert_eq!(report.snapshots_expired, 2, "those of the first attempt: {report:?}");
+    assert_eq!(published.metadata.snapshot_list().len(), 4, "the others are for the next expiry");
+    assert_eq!(lists(&lake, t.location()).await.len(), 1);
+}
+
+/// An expiry that wrote its lists and then failed to publish leaves files in use on them. After a
+/// rollback to one of those snapshots they still are, and stay when the lists are due.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rollback_to_a_snapshot_on_a_list_keeps_its_files() {
+    use timelake_format::maintain::maintain;
+
+    for shared in [false, true] {
+        let (dir, lake) = temp_lake();
+        let mut t = lake.create_table("iot.r", &schema(), expiring(1, "1h")).await.unwrap();
+        let mut first = 0;
+        for i in 0..4 {
+            t = t.append(&[batch(T0 + i, 1, 1, 1, |_, _| 1.0)], no_maintenance()).await.unwrap().0;
+            first = if i == 1 { t.metadata().current_snapshot_id().unwrap() } else { first };
+        }
+        timelake::flush().await;
+        age_snapshots(&dir, 1);
+        let host = EngineHost::new(&lake);
+        host.faults.metadata_put.store(METADATA_FAILS, Ordering::Relaxed);
+        let state = TableState::load(&&host, t.location()).await.unwrap();
+        let expire_only = MaintainOptions { compact: false, retention: false, ..MaintainOptions::default() };
+        maintain(&&host, state, &expire_only).await.unwrap_err();
+        assert_eq!(lists(&lake, t.location()).await.len(), 2, "due and waiting");
+
+        let back = reopen(&dir).table("iot.r").await.unwrap().rollback(first).await.unwrap();
+        timelake::flush().await;
+        make_lists_due(&lake, t.location()).await;
+        let report = expire(&dir, shared).await.unwrap();
+        assert!(report.objects_kept > 0, "shared: {shared}, {report:?}");
+        for uri in used_by(&back).await {
+            assert!(lake.storage().exists(&uri).await.unwrap(), "shared: {shared}, {uri}");
+        }
+        assert_eq!(scalar_i64(&Session::new(reopen(&dir)), "SELECT count(*) FROM iot.r").await, 2);
+
+        // Once the table goes on without them, they go too.
+        let t = reopen(&dir).table("iot.r").await.unwrap();
+        t.append(&[batch(T0 + 9, 1, 1, 1, |_, _| 1.0)], no_maintenance()).await.unwrap();
+        timelake::flush().await;
+        expire(&dir, shared).await.unwrap();
+        make_lists_due(&lake, t.location()).await;
+        expire(&dir, !shared).await.unwrap();
+        assert_eq!(leftovers(&dir).await, Vec::<String>::new(), "shared: {shared}");
+        assert_eq!(scalar_i64(&Session::new(reopen(&dir)), "SELECT count(*) FROM iot.r").await, 3);
+    }
+}
+
+/// A writer that may not delete tries a few lists, not all there are, and not the same ones each
+/// time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_run_stops_after_a_few_lists_it_cannot_delete() {
+    use timelake_format::layout::expired_files_uri;
+    use timelake_format::maintain::{ExpiredFiles, MAX_FAILED_LISTS, maintain};
+
+    let (_dir, lake) = temp_lake();
+    let t = lake.create_table("iot.r", &schema(), expiring(1, "1h")).await.unwrap();
+    let (t, _) = t.append(&[batch(T0, 1, 1, 1, |_, _| 1.0)], no_maintenance()).await.unwrap();
+    timelake::flush().await;
+    for i in 0..30 {
+        let files = vec![format!("{}/data/unused-{i}.parquet", t.location())];
+        let list = ExpiredFiles { delete_after_ms: 1, files }.to_json().unwrap();
+        lake.storage().write(&expired_files_uri(t.location(), 1, i), list.into()).await.unwrap();
+    }
+    let host = EngineHost::new(&lake);
+    host.faults.refuse_deletes.store(true, Ordering::Relaxed);
+    let mut tried = std::collections::HashSet::new();
+    for run in 1..=10 {
+        host.faults.read.lock().unwrap().clear();
+        let state = TableState::load(&&host, t.location()).await.unwrap();
+        maintain(&&host, state, &MaintainOptions::default()).await.unwrap_err();
+        assert_eq!(host.faults.refused_deletes.load(Ordering::Relaxed), run * MAX_FAILED_LISTS);
+        let read = host.faults.read.lock().unwrap().clone();
+        tried.extend(read.into_iter().filter(|uri| timelake_format::layout::expired_files_due(uri).is_some()));
+    }
+    assert!(tried.len() > MAX_FAILED_LISTS, "{tried:?}");
 }

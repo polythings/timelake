@@ -510,7 +510,7 @@ async fn publish_expiry<H: Host>(host: &H, table: &TableState, run: &mut ExpiryR
         snapshots.iter().map(|s| SnapshotTime { id: s.id, timestamp_ms: s.timestamp_ms }).collect();
     let (current, referenced) = (table.metadata.current_snapshot_id(), table.metadata.referenced_snapshots());
     let now_ms = host.now_ms();
-    let ids = expired_snapshots(&table.contract, &times, current, &referenced, now_ms);
+    let ids = run.lists.snapshots(expired_snapshots(&table.contract, &times, current, &referenced, now_ms));
     if ids.is_empty() {
         return Ok(Expiry::Nothing);
     }
@@ -526,10 +526,12 @@ async fn publish_expiry<H: Host>(host: &H, table: &TableState, run: &mut ExpiryR
         outside += others.len();
         ours
     };
-    let waiting = ours(&run.manifests.reachable(host, &waiting, Missing::Skip).await? - &kept);
-    let due = ours(&(&run.manifests.reachable(host, &due, Missing::Skip).await? - &kept) - &waiting);
-    let unique = || uuid_v4(host);
-    for (uri, bytes) in run.lists.add(&table.location, [due, waiting], split.delete_after_ms, now_ms, unique)? {
+    let waiting = &run.manifests.reachable(host, &waiting, Missing::Skip).await? - &kept;
+    let due = &(&run.manifests.reachable(host, &due, Missing::Skip).await? - &kept) - &waiting;
+    let (due, waiting) = (ours(due), ours(waiting));
+    // Reading all that can take a while, and lists are due some time after they are written.
+    let (written_ms, unique) = (host.now_ms(), || uuid_v4(host));
+    for (uri, bytes) in run.lists.add(&table.location, [due, waiting], split.delete_after_ms, written_ms, unique)? {
         host.put(&uri, bytes).await?;
     }
     let previous = metadata_uri(&table.location, table.version);
@@ -548,8 +550,9 @@ async fn publish_expiry<H: Host>(host: &H, table: &TableState, run: &mut ExpiryR
 
 /// Deletes what no snapshot uses any more: the files this run took out of use, those on the lists
 /// of other runs that are due, and, if this run `published` `table`, old metadata files. What the
-/// newest version uses stays ([`in_use`]). Something that can't be deleted doesn't keep the rest
-/// from going; the first error is returned at the end.
+/// newest version uses stays ([`in_use`]). If this run published nothing, only its lists go
+/// ([`RunLists::superseded`]). Something that can't be deleted doesn't keep the rest from going, up
+/// to [`MAX_FAILED_LISTS`]; the first error is returned at the end.
 async fn clean_up<H: Host>(
     host: &H,
     table: &TableState,
@@ -559,17 +562,26 @@ async fn clean_up<H: Host>(
 ) -> WriteResult<()> {
     let mut failed = FirstError::default();
     let lists = failed.note(waiting_lists(host, table).await);
-    if !published && run.lists.is_empty() && lists.is_empty() {
-        return failed.into_result();
+    let ExpiryRun { lists: mut run, mut manifests } = run;
+    if !published {
+        failed.note(host.delete(&std::mem::take(&mut run).superseded()).await.map_err(WriteError::from));
+        if lists.is_empty() {
+            return failed.into_result();
+        }
     }
-    let ExpiryRun { lists: run, mut manifests } = run;
     // An error leaves everything: nothing is deleted unchecked, and a later run finds the lists.
     let (mut in_use, metadata_files) = in_use(host, table, published, &mut manifests).await?;
     let (due, done) = run.published(&mut in_use);
     let listed = Listed { host, location: &table.location, in_use };
     failed.note(listed.delete(due, &done, report).await);
+    let mut failures = 0;
     for uri in lists {
-        failed.note(listed.delete_waiting(uri, report).await);
+        let result = listed.delete_waiting(uri, report).await;
+        failures += usize::from(result.is_err());
+        failed.note(result);
+        if failures == MAX_FAILED_LISTS {
+            break;
+        }
     }
     if published {
         let pruned = pruned_metadata(metadata_files, table.version, table.metadata.metadata_log_len());
@@ -666,7 +678,7 @@ async fn in_use<H: Host>(
 /// come. Asked for before [`in_use`], so the answer is newer than every list.
 async fn waiting_lists<H: Host>(host: &H, table: &TableState) -> WriteResult<Vec<String>> {
     let listed = host.list(&expired_files_prefix(&table.location)).await?.into_iter().map(|o| o.uri);
-    Ok(due_lists(listed, host.now_ms()))
+    Ok(due_lists(listed, host.now_ms(), host.random_u64()))
 }
 
 /// The manifest lists and manifests an expiry run has read. They never change, so each is read
