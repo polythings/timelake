@@ -117,9 +117,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   the commit that drops partitions records up to where (`timelake.dropped-before`). Buckets already replaced can't be
   computed again from the raw table. Only `timelake rollback` on the rollup brings them back, while its snapshot from
   before that refresh exists (by default an hour). For partitions that 0.7.0 or earlier dropped, the first maintenance
-  that refreshes a rollup finds out up to where, and records it. It can't if the table only has rollups with buckets
-  wider than a partition, and the drop ended inside a bucket: if the retention was made longer or removed, a late
-  reading still replaces that one.
+  that refreshes a rollup or drops partitions finds out up to where, and records it. It can't always if the table only
+  has rollups with buckets wider than a partition, and the drop ended inside a bucket: if the retention was made longer
+  or removed, a late reading can still replace that one.
 - Rollups: after the retention of a raw table was lengthened or removed, queries on it counted rows it had dropped
   before, from the rollup's history; after that of a rollup was, they missed rows the raw table still has. Queries now
   see from the tables' files which rows are gone, also in tables from earlier releases. One case is left: if 0.7.0 or

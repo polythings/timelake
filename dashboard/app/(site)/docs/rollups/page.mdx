@@ -128,6 +128,8 @@ If no refresh will work, as for a rollup with `time_weighted_mean` from 0.7.0, t
 
 A rollup that has all rows of a partition doesn't keep it, and neither does one that is only refreshed on request (`refresh_interval = 'off'`) in the maintenance after an append. If a listed name is another table by now, not a rollup of this one, maintenance leaves it alone.
 
+A table with rollups from 0.7.0 or older has no record of what its retention dropped. Before this version first drops partitions of such a table, it looks for that in the rollups, also with `--no-rollups`. If one of them can't be read, the partitions stay until the next run, and the error says so.
+
 ## First, smallest, largest and last: `m4`
 
 `m4(time, value)` is an aggregate returning a group's first, smallest, largest and last points, as a list of
