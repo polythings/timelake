@@ -1292,7 +1292,8 @@ async fn shared_writer_removes_leftovers_from_the_last_to_the_first() {
 }
 
 /// Several leftovers in a row, right after the newest version, don't hide the table from a writer
-/// whose version has expired, nor from a load, which has the head.
+/// whose version has expired, nor from a load, even if the head is of an expired version too: nobody
+/// needs to write it.
 #[tokio::test(flavor = "multi_thread")]
 async fn shared_writer_finds_its_table_below_several_leftovers() {
     for left in 1..=3 {
@@ -1304,12 +1305,18 @@ async fn shared_writer_finds_its_table_below_several_leftovers() {
         let t = expiring_table(&lake, 1, 1).await;
         let host = EngineHost::new(&lake);
         let idle = TableState::load(&&host, t.location()).await.unwrap();
+        timelake::flush().await;
+        let head = dir.path().join("iot/r/metadata/timelake-head");
+        let expired = std::fs::read(&head).unwrap();
         thirty_more(dir.path().into()).await;
+        timelake::flush().await;
         let newest = open(dir.path()).table("iot.r").await.unwrap().version();
         assert!(!has_version(dir.path(), idle.version), "expired");
         for above in 1..=left {
             std::fs::write(file(newest + above), &old).unwrap();
         }
+        assert_eq!(TableState::load(&&host, t.location()).await.unwrap().version, newest, "{left}");
+        std::fs::write(&head, expired).unwrap();
         assert_eq!(TableState::load(&&host, t.location()).await.unwrap().version, newest, "{left}");
         assert_eq!(shared_append(&host, &idle, 1).await.unwrap().version, newest + 1, "{left}");
         assert_eq!(metadata_versions(dir.path()).last(), Some(&(newest + 1)), "{left}");
