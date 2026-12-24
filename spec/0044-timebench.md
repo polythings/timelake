@@ -5,10 +5,8 @@ area: Benchmarks
 status: in-progress
 updated: 2026-12-24
 versions: []
-related: [45, 46]
-issues: [64, 81, 90, 94, 132, 137, 138, 139, 147, 148, 149, 150, 151, 152, 153, 300]
 related: [8, 45, 46]
-issues: [64, 81, 90, 94, 132, 137, 138, 139, 140, 147, 148, 149, 150, 151, 152, 153, 300]
+issues: [64, 81, 90, 94, 132, 137, 138, 139, 147, 148, 149, 150, 151, 152, 153, 300]
 ---
 
 # 44. Benchmark harness: timebench
@@ -222,5 +220,5 @@ We run the public benchmarks that fit a time-series lake, so results compare wit
 - 2026-12-23: write amplification, requests per GB, files per partition, and rows that arrive late (#64).
 - 2026-12-23: a stream of small reads with latency percentiles and shares per cache tier (`timebench reads`, #81).
 - 2026-12-23: every order of events around a commit (`timebench orders`).
-- 2026-12-24: this version and the last release on the same tables (`timebench compat`, #25).
 - 2026-12-23: request and byte counts compared with a baseline in CI (`timebench gate`, #140).
+- 2026-12-24: this version and the last release on the same tables (`timebench compat`, #25).
