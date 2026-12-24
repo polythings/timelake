@@ -116,7 +116,11 @@ impl Names<'_> {
                     Some(id) => columns.same_column(name, Some(id)),
                     None => return Err(format!("{} doesn't have the field id of {name}", summary::ROLLUP_FIELD_IDS)),
                 },
-                Known::Names => columns.same_column(name, None),
+                Known::Names => match columns.id_now(name) {
+                    // Whether it was that column all along is for `sound` to say.
+                    Some(id) => Ok(id),
+                    None => columns.same_column(name, None),
+                },
             };
             id.map_err(|column| describe(table, name, column))
         };

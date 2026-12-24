@@ -160,21 +160,30 @@ fn common_columns(table: &Table, batch: &RecordBatch) -> RecordBatch {
 }
 
 /// Columns that a rollup names stand for others, or are gone, in the raw table or in the rollup itself. With and
-/// without the field ids that 0.7.0 doesn't store.
+/// without the field ids that 0.7.0 doesn't store. Without them, nothing tells which column a name meant that another
+/// one has now.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rollup_whose_columns_changed_is_not_used() {
-    let cases: [(&str, Change, &str, &str); 8] = [
-        ("iot.r", |f| swap(f, "value", "extra"), "max(value)", "column value of iot.r was renamed to extra"),
-        ("iot.r", |f| swap(f, "extra", "note"), "max(value)", "column extra of iot.r was renamed to note"),
-        ("iot.r", |f| rename(f, "value", "reading"), "min(extra)", "column value of iot.r was renamed to reading"),
-        ("iot.r", |f| replace(f, "value"), "max(value)", "column value of iot.r was replaced by another one"),
-        ("iot.r", |f| f.retain(|f| f["name"] != "extra"), "max(value)", "iot.r has no column extra"),
-        ("iot.r_1h", |f| swap(f, "top", "low"), "max(value)", "column top of iot.r_1h was renamed to low"),
-        ("iot.r_1h", |f| rename(f, "top", "highest"), "max(value)", "column top of iot.r_1h was renamed to highest"),
-        ("iot.r_1h", |f| replace(f, "top"), "max(value)", "column top of iot.r_1h was replaced by another one"),
+    let taken = "had another name before, or another column had its name, and Timelake 0.7.0 or older";
+    let cases: [(&str, Change, &str, &str, &str); 8] = [
+        ("iot.r", |f| swap(f, "value", "extra"), "max(value)", "column value of iot.r was renamed to extra", taken),
+        ("iot.r", |f| swap(f, "extra", "note"), "max(value)", "column extra of iot.r was renamed to note", taken),
+        ("iot.r", |f| rename(f, "value", "reading"), "min(extra)", "column value of iot.r was renamed to reading", ""),
+        ("iot.r", |f| replace(f, "value"), "max(value)", "column value of iot.r was replaced by another one", taken),
+        ("iot.r", |f| f.retain(|f| f["name"] != "extra"), "max(value)", "iot.r has no column extra", ""),
+        ("iot.r_1h", |f| swap(f, "top", "low"), "max(value)", "column top of iot.r_1h was renamed to low", taken),
+        (
+            "iot.r_1h",
+            |f| rename(f, "top", "highest"),
+            "max(value)",
+            "column top of iot.r_1h was renamed to highest",
+            "",
+        ),
+        ("iot.r_1h", |f| replace(f, "top"), "max(value)", "column top of iot.r_1h was replaced by another one", taken),
     ];
-    for (table, changed, aggregate, why) in cases {
+    for (table, changed, aggregate, with_ids, without) in cases {
         for stored in [true, false] {
+            let why = if stored || without.is_empty() { with_ids } else { without };
             let dir = lake_with_rollup().await;
             let path = dir.path();
             assert!(routed(path, "max(value)").await);
@@ -184,7 +193,7 @@ async fn a_rollup_whose_columns_changed_is_not_used() {
                 assert!(routed(path, "max(value)").await, "nothing has changed");
             }
             change(&dir, table, changed).await;
-            let case = format!("{why}, stored: {stored}");
+            let case = format!("{with_ids}, stored: {stored}");
             assert!(!routed(path, aggregate).await, "{case}");
             assert!(problem(path).await.is_some_and(|p| p.contains(why)), "{case}: {:?}", problem(path).await);
 
