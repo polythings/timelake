@@ -98,12 +98,14 @@ impl From<Infallible> for Error {
     }
 }
 
-/// One of Timelake's own errors that came through DataFusion is that error again.
+/// [`Error::LimitExceeded`] stays that error when it comes through DataFusion.
 impl From<datafusion::error::DataFusionError> for Error {
     fn from(e: datafusion::error::DataFusionError) -> Self {
         use datafusion::error::DataFusionError as D;
         match e {
-            D::External(e) => e.downcast().map_or_else(|e| Self::DataFusion(D::External(e)), |e| *e),
+            D::External(e) if matches!(e.downcast_ref(), Some(Self::LimitExceeded(_))) => {
+                e.downcast().map_or_else(|e| Self::DataFusion(D::External(e)), |e| *e)
+            }
             e => Self::DataFusion(e),
         }
     }
