@@ -13,7 +13,7 @@ use crate::config::EpochUnit;
 /// newline outside a quoted field value, a comment at any.
 pub(super) fn lines(body: &[u8]) -> impl Iterator<Item = (usize, &[u8])> {
     let (mut rest, mut number) = (body, 0);
-    let newlines = |text: &[u8]| text.iter().filter(|b| **b == b'\n').count();
+    let newlines = |text: &[u8]| text.split(|b| *b == b'\n').count() - 1;
     std::iter::from_fn(move || {
         loop {
             // Also the newline of the line before.
@@ -50,20 +50,47 @@ fn line_end(rest: &[u8]) -> usize {
         ends
     });
     let Some(fields) = space else { return first };
-    let (mut escaped, mut quoted, mut begun) = (false, false, false);
+    let (mut escaped, mut at, mut begun) = (false, At::Name, false);
     for (i, b) in rest.iter().enumerate().skip(fields) {
+        let c = if escaped { ESCAPED } else { char::from(*b) };
+        escaped = c == '\\';
         match b {
-            b'\n' if !quoted => return i,
-            _ if escaped => escaped = false,
-            b'\\' => escaped = true,
-            b'"' => quoted = !quoted,
+            _ if at == At::Text => {}
+            b'\n' => return i,
             // The time follows, if anything.
-            b' ' if begun && !quoted => return i + newline(&rest[i..]),
+            b' ' if begun && c == ' ' => return i + newline(&rest[i..]),
             _ => {}
         }
         begun |= !matches!(b, b' ' | b'\t');
+        at = at.after(c);
     }
     rest.len()
+}
+
+/// A place in a set of fields. A quote begins a text only where a value begins: elsewhere it is a part of
+/// a name, or a mistake that belongs to this line alone.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum At {
+    Name,
+    ValueStart,
+    Value,
+    Text,
+}
+
+/// What an escaped character is to [`At::after`]: one without a meaning.
+const ESCAPED: char = 'x';
+
+impl At {
+    fn after(self, c: char) -> Self {
+        match (self, c) {
+            (Self::Text, '"') => Self::Value,
+            (Self::Text, _) | (Self::ValueStart, '"') => Self::Text,
+            (_, ',') => Self::Name,
+            (Self::Name, '=') => Self::ValueStart,
+            (Self::Name, _) => Self::Name,
+            _ => Self::Value,
+        }
+    }
 }
 
 /// Calls `each` with the tags, the fields, and the time of one line, as they are read: a line can have
@@ -111,28 +138,27 @@ fn bad_value(value: &str) -> String {
     format!("{why}: the quote at the end of a text is missing, or one inside has no backslash")
 }
 
-/// `text` at the first `separator` that isn't escaped, nor in quotes if `quotes` mean something.
-fn split(text: &str, separator: char, quotes: bool) -> Option<(&str, &str)> {
-    let (mut escaped, mut quoted) = (false, false);
+/// `text` at the first `separator` that isn't escaped, nor in a text if these are `fields`.
+fn split(text: &str, separator: char, fields: bool) -> Option<(&str, &str)> {
+    let (mut escaped, mut at) = (false, At::Name);
     for (i, c) in text.char_indices() {
-        match c {
-            _ if escaped => escaped = false,
-            '\\' => escaped = true,
-            '"' if quotes => quoted = !quoted,
-            c if c == separator && !quoted => return Some((&text[..i], &text[i + c.len_utf8()..])),
-            _ => {}
+        let c = if escaped { ESCAPED } else { c };
+        escaped = c == '\\';
+        if c == separator && !(fields && at == At::Text) {
+            return Some((&text[..i], &text[i + c.len_utf8()..]));
         }
+        at = at.after(c);
     }
     None
 }
 
 /// The parts of a tag set or field set.
-fn pieces(mut text: &str, quotes: bool) -> impl Iterator<Item = &str> {
+fn pieces(mut text: &str, fields: bool) -> impl Iterator<Item = &str> {
     std::iter::from_fn(move || {
         if text.is_empty() {
             return None;
         }
-        let (piece, rest) = split(text, ',', quotes).unwrap_or((text, ""));
+        let (piece, rest) = split(text, ',', fields).unwrap_or((text, ""));
         text = rest;
         Some(piece)
     })
@@ -207,6 +233,8 @@ fn without_escapes(text: &str, escapes: impl Fn(char) -> bool) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
+
     use rand::rngs::StdRng;
     use rand::seq::IndexedRandom;
     use rand::{RngExt, SeedableRng};
@@ -280,6 +308,10 @@ mod tests {
             "m v=1,dir=C:\\",
             "m v=1 5\"",
             "m  v=1 \"",
+            "m v=5\"",
+            "m v=1,5\"=2",
+            "m v=\"a\"b\"",
+            "m v=a=\"b",
             "\"",
             "m",
             "\\",
@@ -327,15 +359,15 @@ mod tests {
                     let mut pairs = vec![];
                     for i in 0..rng.random_range(0..3) {
                         let ((key, written_key), (value, written)) = (name(&mut rng), name(&mut rng));
-                        line += &format!(",{i}{written_key}={written}");
+                        write!(line, ",{i}{written_key}={written}").unwrap();
                         pairs.push((format!("{i}{key}"), format!("{:?}", Value::Text(value.into()))));
                     }
                     line += [" ", "  "].choose(&mut rng).unwrap();
                     for i in 0..rng.random_range(1..3) {
-                        // A quote in the name of a field would begin a text.
-                        let ((value, written), comma) = (text(&mut rng), if i == 0 { "" } else { "," });
-                        line += &format!("{comma}f{i}={written}");
-                        pairs.push((format!("f{i}"), format!("{:?}", Value::Text(value.into()))));
+                        let ((key, written_key), (value, written)) = (name(&mut rng), text(&mut rng));
+                        let comma = if i == 0 { "" } else { "," };
+                        write!(line, "{comma}{i}{written_key}={written}").unwrap();
+                        pairs.push((format!("{i}{key}"), format!("{:?}", Value::Text(value.into()))));
                     }
                     line += " 7";
                     pairs.push(("time".into(), format!("{:?}", Value::Time("7".into(), EpochUnit::Nanos))));
