@@ -1277,7 +1277,14 @@ mod tests {
         let (report, message) = not_refreshed(maintain_with(&store, no_refresh()).await);
         assert_eq!((report.partitions_dropped, report.partitions_compacted), (0, 1), "{message}");
         assert!(message.starts_with("iot.r keeps its partitions past the retention until the next run"), "{message}");
-        assert_eq!(reopen(&store).table("iot.r").await.unwrap().contract().dropped_before, None);
+        // An append reports it as well, and is done.
+        let t = reopen(&store).table("iot.r").await.unwrap();
+        let (t, result) = t.append(&[days(&[0], 5, &[1])], AppendOptions::default()).await.unwrap();
+        assert_eq!((result.rows, t.contract().dropped_before), (1, None));
+        let (report, message) = not_refreshed(result.maintenance.unwrap());
+        assert_eq!(report.partitions_dropped, 0, "{message}");
+        assert!(message.contains("iot.r keeps its partitions past the retention until the next run"), "{message}");
+        crate::flush().await;
         store.heal();
         assert_eq!(maintain_with(&store, no_refresh()).await.unwrap().partitions_dropped, 1);
         let t = reopen(&store).table("iot.r").await.unwrap();
