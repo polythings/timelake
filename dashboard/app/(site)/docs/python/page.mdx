@@ -169,7 +169,7 @@ A failed write alone is not an unknown outcome yet. Timelake looks whether the w
 - **Compaction, retention, expiry, and settings:** run them again. If the first one went through, there is nothing left to do. An expiry that went through didn’t delete the files that only its snapshots used, and the second one doesn’t find them: they stay in the bucket ([#50](https://github.com/polythings/timelake/issues/50)).
 - **A rollback:** call `refresh()`, and look at `info()` first. If `current_snapshot` is the snapshot you rolled back to, the rollback went through. If it is another one, someone committed since, before or after the rollback, and `info()` can’t tell which ([#314](https://github.com/polythings/timelake/issues/314)). The row counts don’t tell either, as retention may have run in between. Don’t roll back again just to be sure: if the first rollback went through, the second one takes out what others appended since.
 - **`create_table`:** call it again. `FileExistsError` means that the table is there: the first call went through, or someone else created it. If the first call stopped before it wrote the version hint, which readers that can't list need, the second one writes it.
-- **`drop_table`:** call it again. It goes on where the first call stopped.
+- **`drop_table`:** if another process may have created a table under the name since, look first whether the one that is there now is the one you want to drop. A second call drops whatever table has the name, also a new one with its rows. If there is no new one, call it again: it goes on where the first call stopped. Files that the first call left beside a new table stay until that table is dropped ([#50](https://github.com/polythings/timelake/issues/50)).
 
 ### Maintenance
 

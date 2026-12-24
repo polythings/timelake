@@ -158,15 +158,21 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   its versions ([#274](https://github.com/polythings/timelake/issues/274)). `drop_table` now leaves a marker as the
   table's last version, and the version hint: two small files. The next table goes on from the marker's number instead
   of starting at version 1 again, so nothing of the old table is ever above it. A drop that was cut short is finished
-  by the next one, also if another process has created the table again: that one stays as it is. **If you write to a
-  table from several processes, upgrade all of them before you drop it.** With Timelake 0.7.0 beside newer versions:
+  by the next one. As before, `drop_table` drops the table that has the name when it is called: if another process has
+  created a new one since, repeating the drop deletes that one. The errors say so. **If you write to a table from
+  several processes, or read the lake from them, upgrade all of them before you drop it.** With Timelake 0.7.0 beside
+  newer versions:
+  - `SHOW TABLES` and queries on `information_schema` fail in 0.7.0 for the whole lake as long as there is a name whose
+    table a newer version dropped, and its `tables()` lists that name.
   - `create_table` by 0.7.0 fails with "already exists" for a table that a newer version dropped. Create the table with
     the newer version, or delete the directory of the dropped one by hand first, once no process uses it.
   - A process with 0.7.0 that has the old table open adds what it writes to the new one, if it held the newest version,
     or reports it as written though it is lost.
   - A table dropped by 0.7.0, by another engine, or by deleting its files has no marker. A file that a process still
     writes for it can then hide the new table, or stop it from committing. The error names the file to delete. A late
-    head can make queries fail because of missing files, until the new table's next commit.
+    head can make queries fail because of missing files, until the new table's next commit. And the snapshot expiry of
+    a process with 0.7.0 that has the old table open can delete all metadata files of the new one: stop such processes
+    before you create the table again.
 - A metadata file above the newest version that can't be read is an error that names it.
 - `create_table` could say "already exists" of the table that it had just created, if the store client sent the write
   twice. It reads the file back now. If a table is there without its version hint, as after a create that crashed, it

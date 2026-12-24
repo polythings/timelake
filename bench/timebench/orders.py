@@ -848,8 +848,8 @@ class Orders:
             opened = result.expect(process.call("open", TABLE), STUCK, "open")
             if opened and first == "read":
                 answer = process.call("read", TABLE, new=False)
-                if self.js and others and "error" in answer:
-                    result.known.append(BY_HINT)
+                if self.js and others and ("error" in answer or set(answer["ok"]) == {"old"}):
+                    result.known.append(BY_HINT)  # it finds no table, or the old one; never something of both
                 else:
                     result.compare(answer, want, "its first read")
             appended = opened and result.expect(process.call("append", "first", 0), STUCK, "append")

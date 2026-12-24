@@ -42,7 +42,7 @@ pub struct TableState {
     pub footers: BTreeMap<String, Vec<u8>>,
     /// Whether the version was read from its metadata file or written to it, and not only read from
     /// the head.
-    pub(crate) confirmed: bool,
+    pub confirmed: bool,
 }
 
 impl TableState {

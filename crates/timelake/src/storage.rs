@@ -156,9 +156,6 @@ pub(crate) struct Listed {
     pub e_tag: ETag,
 }
 
-/// How many objects [`Storage::delete_in_order`] deletes one by one.
-const ONE_BY_ONE: usize = 100;
-
 /// Storage option mapping a warehouse URL onto a local directory (see [`Storage::open`]).
 pub const LOCAL_ROOT_OPTION: &str = "timelake_local_root";
 
@@ -918,13 +915,11 @@ impl Storage {
         failed.map_or(Ok(()), |e| Err(e.into()))
     }
 
-    /// Deletes objects one after the other, so that the first ones are gone if it stops halfway. Of
-    /// many, only the last [`ONE_BY_ONE`]: the ones before go as in [`Self::delete_many`].
-    pub(crate) async fn delete_in_order(&self, mut uris: Vec<String>) -> Result<()> {
-        let last = uris.split_off(uris.len().saturating_sub(ONE_BY_ONE));
-        self.delete_many(uris).await?;
-        for uri in last {
-            self.delete(&uri).await?;
+    /// Deletes objects from the first to the last, in groups: none is deleted before all of an earlier group are
+    /// gone. A group is as many as one request takes, or ten requests side by side.
+    pub(crate) async fn delete_in_order(&self, uris: &[String]) -> Result<()> {
+        for group in uris.chunks(self.deletes_at_once().max(10)) {
+            self.delete_many(group.to_vec()).await?;
         }
         Ok(())
     }

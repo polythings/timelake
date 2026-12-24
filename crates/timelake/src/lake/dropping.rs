@@ -6,7 +6,8 @@
 //!
 //! What a drop deletes is listed before it looks for versions above its marker. A file of the next
 //! table is only there once that table's first version is, so if there is none above, no such file is
-//! among those listed.
+//! among those listed. The head is the exception, since its name is the same for every table: a drop can
+//! delete the one that the next table has just written. Readers do without it until the next commit.
 
 use std::sync::Arc;
 
@@ -26,6 +27,9 @@ use crate::table::Table;
 const HINT_ATTEMPTS: usize = 5;
 /// More bytes than a version hint has.
 const MAX_HINT_BYTES: u64 = 64;
+/// What to do after a drop that failed. A second one drops whatever table has the name then.
+const AGAIN: &str = "if there is a table of this name now, make sure that it is the one to drop and not a new one, \
+                     and drop it again";
 
 /// What the newest version under a table's name is.
 pub(super) enum There {
@@ -136,6 +140,9 @@ impl Lake {
     /// (`metadata/v<N>.metadata.json`, under the number after the table's last version), and the
     /// version hint, which names it. A table that is dropped already has the rest of its files
     /// deleted, if that was cut short.
+    ///
+    /// This drops the table that has the name now. After an error, another process may have created a
+    /// new one since: calling it again drops that one.
     pub async fn drop_table<N>(&self, name: N) -> Result<()>
     where
         N: TryInto<TableName>,
@@ -160,7 +167,7 @@ impl Lake {
     /// another process, nothing, or another table, if the one there first was dropped by another process and
     /// created again. That one stays.
     async fn mark_dropped(&self, name: &TableName, location: &str) -> Result<There> {
-        let changed = || Error::Conflict(format!("{name}: the table changed while it was dropped; drop it again"));
+        let changed = || Error::Conflict(format!("{name}: the table changed while it was dropped; {AGAIN}"));
         let mut first: Option<Option<String>> = None;
         for attempt in 1..=MAX_ATTEMPTS {
             if attempt > 1 {
@@ -200,7 +207,7 @@ impl Lake {
         table: Option<String>,
     ) -> Result<bool> {
         let unknown = |e: String| {
-            Error::CommitUnknown(format!("{name}: can't tell whether the table was dropped ({e}); drop it again"))
+            Error::CommitUnknown(format!("{name}: can't tell whether the table was dropped ({e}); {AGAIN}"))
         };
         let marker = Dropped::new(table.clone(), chrono::Utc::now().timestamp_millis());
         let bytes = Bytes::from(marker.to_json());
@@ -250,8 +257,10 @@ impl Lake {
         }
         versions.sort();
         // The oldest first. A process that still has one of the versions open takes it for the newest one if
-        // it is there, and the next one isn't.
-        self.storage().delete_in_order(versions.into_iter().map(|(_, uri)| uri).collect()).await?;
+        // it is there, and the next one isn't. That can be so while a group is deleted, and stays so only if this
+        // process is killed then.
+        let versions: Vec<String> = versions.into_iter().map(|(_, uri)| uri).collect();
+        self.storage().delete_in_order(&versions).await?;
         self.storage().delete_many(others).await?;
         Ok(())
     }
