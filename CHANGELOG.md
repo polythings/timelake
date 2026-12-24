@@ -212,6 +212,11 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   a column that a file without field ids doesn't tell. After the name of any column has gone to another one, or if the
   metadata has lost an old schema, `latest()` reads the data files, since 0.7.0 and older may have left series out of the
   last-value index or put values into the wrong column.
+- TypeScript client: a query over a data file with its timestamps in milliseconds or nanoseconds, as other programs may
+  write them, next to one in the table's microseconds stopped with "column … is … in one file and … in another"
+  ([#368](https://github.com/polythings/timelake/issues/368)). The times are now in the table's unit, as in SQL: digits
+  that it can't hold are cut off, and a time out of its range is an error. A file that lacks a column no longer stops a
+  query, whatever type the column has in other files.
 - **The TypeScript client returns a column that a file lacks as null**, where the row didn't have it before, for example
   in readings from before the column was added. In a Zod schema of your own, such a column needs `.nullable()`;
   `.optional()` alone refuses the null. `zodSource` writes `.nullable()` already.
