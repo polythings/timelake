@@ -26,14 +26,35 @@ fn id(value: &Value, key: &str) -> Option<i32> {
 }
 
 fn past_schema(schema: &Value) -> WriteResult<PastSchema> {
+    let columns = past_columns(schema).ok_or_else(|| corrupt("a schema"))?;
+    Ok(PastSchema { id: id(schema, "schema-id").unwrap_or(0), columns })
+}
+
+/// The fields of a schema or of a struct.
+fn past_columns(of: &Value) -> Option<Vec<PastColumn>> {
     let column = |f: &Value| {
         let required = f.get("required").and_then(Value::as_bool).unwrap_or(false);
         let has_default = f.get("initial-default").is_some_and(|v| !v.is_null());
-        Some(PastColumn { id: id(f, "id")?, name: f.get("name")?.as_str()?.to_string(), required, has_default })
+        let (name, inside) = (f.get("name")?.as_str()?.to_string(), fields_inside(f.get("type")?)?);
+        Some(PastColumn { id: id(f, "id")?, name, required, has_default, inside })
     };
-    let columns = schema.get("fields").and_then(Value::as_array);
-    let columns = columns.and_then(|fields| fields.iter().map(column).collect()).ok_or_else(|| corrupt("a schema"))?;
-    Ok(PastSchema { id: id(schema, "schema-id").unwrap_or(0), columns })
+    of.get("fields")?.as_array()?.iter().map(column).collect()
+}
+
+/// The fields inside a column of an Iceberg type, with Iceberg's names for those of lists and maps.
+fn fields_inside(iceberg_type: &Value) -> Option<Vec<PastColumn>> {
+    let part = |name: &str| {
+        let required = iceberg_type.get(format!("{name}-required")).and_then(Value::as_bool).unwrap_or(name == "key");
+        let inside = fields_inside(iceberg_type.get(name)?)?;
+        let id = id(iceberg_type, &format!("{name}-id"))?;
+        Some(PastColumn { id, name: name.into(), required, has_default: false, inside })
+    };
+    match iceberg_type.get("type").and_then(Value::as_str) {
+        Some("struct") => past_columns(iceberg_type),
+        Some("list") => Some(vec![part("element")?]),
+        Some("map") => Some(vec![part("key")?, part("value")?]),
+        _ => Some(vec![]),
+    }
 }
 
 /// What Timelake reads from table metadata, besides what lakekit reads.

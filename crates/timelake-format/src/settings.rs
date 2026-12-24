@@ -409,7 +409,8 @@ pub static SETTINGS: &[Setting] = &[
         since: "0.5.0",
         description: "How the reader removes copies: `merge` merges the files that may share keys in key order; \
                       `keys-first` lists the older copies from the key columns, then reads the files like any scan \
-                      and leaves them out (slower on the industrial IoT benchmark).",
+                      and leaves them out (slower on the industrial IoT benchmark). Files that aren't sorted \
+                      by the key, such as another engine's, are always merged.",
     },
     Setting {
         name: "filter-pushdown",
