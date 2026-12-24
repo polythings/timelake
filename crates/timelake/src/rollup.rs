@@ -544,7 +544,7 @@ async fn dropped_before(
     let kept_from = raw.contract().kept_from(chrono::Utc::now().timestamp_micros());
     // The first drop with a record covers what was dropped before it. To look any further would take a partition for
     // dropped whose files were all merged with late readings.
-    let (None, Some(kept_from)) = (recorded, kept_from) else { return Ok(recorded) };
+    let (None, Some(kept_from)) = (recorded, kept_from) else { return Ok(recorded.filter(|end| *end > -FAR)) };
     let oldest = changed.map_or(Some(i64::MIN), |ranges| ranges.first().map(|r| r.start));
     if oldest.is_none_or(|oldest| oldest >= kept_from) {
         return Ok(None);
@@ -640,10 +640,14 @@ pub(crate) async fn create(
         // Another process can have shortened the retention meanwhile, while the table had no such rollup.
         check_retention(name, def.width, interval, raw.name(), raw.contract())?;
         let mut names = raw.contract().rollups.clone();
+        // Without rollups from before this release, none has to look for what an earlier one dropped.
+        let first = names.is_empty() && raw.contract().dropped_before.is_none();
         if !names.contains(&name.to_string()) {
             names.push(name.to_string());
         }
-        Ok((vec![(property::ROLLUPS.into(), names.join(","))], vec![]))
+        let dropped_nothing = first.then(|| (property::DROPPED_BEFORE.into(), (-FAR).div_euclid(1000).to_string()));
+        let rollups = (property::ROLLUPS.into(), names.join(","));
+        Ok((std::iter::once(rollups).chain(dropped_nothing).collect(), vec![]))
     })
     .await;
     if let Err(Error::Invalid(_)) = registered {
@@ -910,29 +914,31 @@ mod tests {
     }
 
     /// Late readings that compaction merges with the rows that a rollup has, before a refresh sees them, still get there,
-    /// also when their partition has passed the retention meanwhile.
+    /// also when their partition has passed the retention meanwhile. Whether or not retention has dropped one before.
     #[tokio::test]
     async fn late_rows_merged_before_a_refresh_are_not_lost() {
-        let store = before_retention(&WIDTHS[..2], "10d", &[12, 9, 0], &[0]).await;
-        let report = maintain(&store).await.unwrap();
-        assert_eq!((report.partitions_dropped, report.rollup_rows_skipped), (1, 0));
-        let t = reopen(&store).table("iot.r").await.unwrap();
-        let (t, _) = t.append(&[days(&[9], 7, &[1, 3])], no_maintenance()).await.unwrap();
-        let o = MaintainOptions { rollups: RollupRefresh::Never, ..MaintainOptions::default() };
-        let (t, report) = t.maintain(o).await.unwrap();
-        assert_eq!((report.files_rewritten, report.files_written), (2, 1));
-        t.set_properties(&[("retention", Some("8d"))]).await.unwrap();
-        crate::flush().await;
-        let mut want = vec![];
-        for (name, _) in &WIDTHS[..2] {
-            want.push(complete(&store, name).await);
+        for (reflected, dropped) in [(vec![9, 0], 0), (vec![12, 9, 0], 1)] {
+            let store = before_retention(&WIDTHS[..2], "10d", &reflected, &[0]).await;
+            let report = maintain(&store).await.unwrap();
+            assert_eq!((report.partitions_dropped, report.rollup_rows_skipped), (dropped, 0));
+            let t = reopen(&store).table("iot.r").await.unwrap();
+            let (t, _) = t.append(&[days(&[9], 7, &[1, 3])], no_maintenance()).await.unwrap();
+            let o = MaintainOptions { rollups: RollupRefresh::Never, ..MaintainOptions::default() };
+            let (t, report) = t.maintain(o).await.unwrap();
+            assert_eq!((report.files_rewritten, report.files_written), (2, 1));
+            t.set_properties(&[("retention", Some("8d"))]).await.unwrap();
+            crate::flush().await;
+            let mut want = vec![];
+            for (name, _) in &WIDTHS[..2] {
+                want.push(complete(&store, name).await);
+            }
+            let report = maintain(&store).await.unwrap();
+            assert_eq!((report.partitions_dropped, report.rollup_rows_skipped), (1, 0), "{reflected:?}");
+            for ((name, _), want) in WIDTHS.iter().zip(want) {
+                assert_eq!(stored(&store, name).await, want, "{name}, {reflected:?}");
+            }
+            check_answers(&store, "after the refresh").await;
         }
-        let report = maintain(&store).await.unwrap();
-        assert_eq!((report.partitions_dropped, report.rollup_rows_skipped), (1, 0));
-        for ((name, _), want) in WIDTHS.iter().zip(want) {
-            assert_eq!(stored(&store, name).await, want, "{name}");
-        }
-        check_answers(&store, "after the refresh").await;
     }
 
     /// A retention that another process shortens while a rollup is created, which it can't know of, is checked before the
