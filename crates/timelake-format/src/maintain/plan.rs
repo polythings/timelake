@@ -69,7 +69,8 @@ pub struct MaintainOptions {
     /// stops arriving there, and one sorted, duplicate-free file reads fastest.
     pub cold_after: Option<Duration>,
     /// Stop compacting once the files this run read reach this many bytes (at least one group is
-    /// compacted); the next run continues.
+    /// compacted); the next run continues. Merges that were lost to another process count too, and after one of them the
+    /// run only merges what still fits.
     pub max_bytes: Option<u64>,
     /// Which of the table's rollups to bring up to date, after compaction.
     pub rollups: RollupRefresh,
@@ -162,7 +163,7 @@ pub struct MaintainReport {
     pub files_written: usize,
     /// Rows read by compaction.
     pub rows_rewritten: u64,
-    /// Bytes of the files compaction read.
+    /// Bytes of the files compaction read, also for merges that were lost to another process.
     pub bytes_rewritten: u64,
     /// Duplicate `(series, time)` rows compaction removed.
     pub duplicates_removed: u64,
@@ -327,9 +328,16 @@ pub fn compaction_plan(
             };
             groups.extend(picked.into_iter().map(|files| MergeGroup { partition, files }));
         }
+        let mut left = vec![];
         for group in &mut groups[before..] {
+            let all = group.files.clone();
             leave_cut_commit(files, &in_order, &mut group.files);
+            // No other group takes them: the next run would form the same ones. Those of one commit can be merged.
+            let commits =
+                all[group.files.len()..].chunk_by(|&a, &b| files[a].sequence_number == files[b].sequence_number);
+            left.extend(commits.filter(|c| c.len() >= min_files).map(|c| MergeGroup { partition, files: c.to_vec() }));
         }
+        groups.extend(left);
     }
     limit(contract, sort_order_id, files, groups, opts.max_bytes)
 }
@@ -813,7 +821,11 @@ mod tests {
             );
         }
         files[1].sequence_number = 3;
-        assert_eq!(planned(&files, &full), (vec![vec![4, 5]], false), "one file is left");
+        assert_eq!(
+            planned(&files, &full),
+            (vec![vec![4, 5], vec![1, 2]], false),
+            "one file is left, and those of the commit are merged with each other"
+        );
 
         // It has one that is past the retention and waits for a rollup, while the others have later rows.
         let (now, day) = (100 * DAY + DAY / 2, contract(&[(property::RETENTION, "30d")]));
