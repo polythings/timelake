@@ -221,7 +221,8 @@ impl Pipeline {
         if self.queue().is_none() {
             return Err(PushError::Closed);
         }
-        // Before any work on the batch: refusing has to stay cheap when there is too much of it.
+        // Before any work on the batch: refusing has to stay cheap when there is too much of it. That
+        // includes copying it.
         let share = self.shared.gauge.admit(payload.size()).inspect_err(|refused| {
             add(&self.shared.counters.refused, 1);
             if matches!(refused, PushError::Full { .. }) {
@@ -232,7 +233,7 @@ impl Pipeline {
             Ok(entered) => entered,
             Err(first) => return Ok(first),
         };
-        let arrived = Instant::now();
+        let (arrived, payload) = (Instant::now(), payload.compact());
         self.send(|received_at| Message::Batch(Accepted { input, id, payload, received_at, arrived, share, reply }))?;
         self.shared.counters.batches.fetch_add(1, Ordering::Relaxed);
         Ok(receipt)

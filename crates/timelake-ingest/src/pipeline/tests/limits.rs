@@ -36,6 +36,26 @@ async fn a_batch_of_too_many_bad_records_is_one_dead_letter() {
     assert_eq!(count(&dir, letter).await, 1);
 }
 
+/// Arrow rows count with the memory that they keep, from the moment they are accepted. A few rows of
+/// a large batch are copied then, so they don't keep all of it.
+#[tokio::test]
+async fn arrow_rows_count_with_the_memory_they_keep() {
+    let dir = TempDir::new().unwrap();
+    let pipeline = Pipeline::open(config(&dir, "")).await.unwrap();
+    let values = Arc::new(Float64Array::from_iter_values((0..100_000).map(f64::from)));
+    let large = RecordBatch::try_from_iter([("value", values.clone() as ArrayRef)]).unwrap();
+    let kept = || values.values().inner().strong_count();
+    let ours = kept();
+    // Nothing here waits, so neither batch is decoded yet.
+    pipeline.push(large.slice(0, 60_000)).unwrap();
+    assert!((800_000..900_000).contains(&pipeline.stats().held_bytes), "{:?}", pipeline.stats());
+    let first = kept();
+    assert!(first > ours);
+    pipeline.push(large.slice(0, 5)).unwrap();
+    assert_eq!(kept(), first);
+    assert!(pipeline.stats().held_bytes < 900_000, "{:?}", pipeline.stats());
+}
+
 #[tokio::test]
 async fn rejected_records_fill_the_buffer() {
     let dir = TempDir::new().unwrap();

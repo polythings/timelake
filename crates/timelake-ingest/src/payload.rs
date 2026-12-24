@@ -3,7 +3,7 @@
 use bytes::Bytes;
 use timelake::arrow::array::RecordBatch;
 
-use crate::memory::used;
+use crate::memory::{compact, compacted};
 
 /// Records as they arrived.
 #[derive(Clone, Debug)]
@@ -20,12 +20,21 @@ pub enum Payload {
 }
 
 impl Payload {
-    /// Bytes the records take: the body, or what the rows of Arrow batches use of the memory they
-    /// are in.
+    /// Bytes the records take in memory while they wait: the body, or what Arrow batches hold. A few
+    /// rows of a large batch would hold all of it, so they are copied once they are accepted, and
+    /// take what the copy does.
     pub fn size(&self) -> usize {
         match self {
             Self::Json(b) | Self::Ndjson(b) | Self::ArrowIpc(b) => b.len(),
-            Self::Arrow(batches) => used(batches),
+            Self::Arrow(batches) => compacted(batches),
+        }
+    }
+
+    /// The payload in the memory that its [size](Self::size) says.
+    pub(crate) fn compact(self) -> Self {
+        match self {
+            Self::Arrow(batches) => Self::Arrow(compact(batches)),
+            text => text,
         }
     }
 }

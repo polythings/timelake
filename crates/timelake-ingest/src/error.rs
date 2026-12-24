@@ -30,7 +30,7 @@ pub enum Error {
     #[error(transparent)]
     Engine(#[from] timelake::Error),
     /// The pipeline was closed before everything in it was committed. The batches left out were
-    /// not acknowledged ([`WaitError::Stopped`]).
+    /// not acknowledged ([`WaitError::Stopped`]); one of them may still have been committed.
     #[error("closed after {waited:?} with {batches} batches not committed")]
     Unfinished {
         /// Batches that were accepted and not acknowledged.
@@ -39,7 +39,7 @@ pub enum Error {
         waited: Duration,
     },
     /// The pipeline stopped by itself, since it couldn't go on: the table was dropped, or rows no
-    /// longer fit its schema. Batches that weren't acknowledged are not committed.
+    /// longer fit its schema. A batch that wasn't acknowledged may still have been committed.
     #[error("the pipeline stopped: {0}")]
     Stopped(String),
 }
@@ -94,7 +94,8 @@ pub enum WaitError {
     /// Not committed within the time given. The pipeline still has the batch and may commit it.
     #[error("not committed after {0:?}; it may still be")]
     TimedOut(Duration),
-    /// The pipeline stopped first. A commit that was under way may have landed.
+    /// The pipeline stopped first. A commit that was under way may have landed. Why it stopped is
+    /// in [`Stats::failing`](crate::Stats::failing), and [`crate::Pipeline::close`] returns it.
     #[error("the pipeline stopped before the batch was acknowledged")]
     Stopped,
 }

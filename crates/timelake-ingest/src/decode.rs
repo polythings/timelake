@@ -17,7 +17,7 @@ use timelake::arrow::datatypes::SchemaRef;
 use crate::config::{DecodeConfig, UnknownFields};
 use crate::error::{Error, Result};
 use crate::halves::Halves;
-use crate::memory::{Budget, written_out};
+use crate::memory::{Budget, values_of};
 use crate::payload::Payload;
 use original::{items, lines, text};
 use rows::{Layout, Rows, Value, readable, shorten};
@@ -145,29 +145,31 @@ impl Decoder {
 
     fn arrow(&self, batches: &[RecordBatch], budget: &mut Budget) -> Result<Decoded, Whole> {
         let records = batches.iter().map(RecordBatch::num_rows).fold(0, usize::saturating_add);
-        let (mut out, mut first) = (Decoded::default(), 0);
+        let (mut out, mut first, mut max_bad) = (Decoded::default(), 0, self.max_bad_records);
         for batch in batches {
-            self.arrow_batch(batch, first, budget, &mut out).map_err(|reason| Whole { records, reason })?;
+            self.arrow_batch(batch, first, &mut max_bad, budget, &mut out)
+                .map_err(|reason| Whole { records, reason })?;
             first += batch.num_rows();
         }
         Ok(out)
     }
 
     /// Adds the rows of `batch` that fit to `out`, and the others as rejected. `first` is the
-    /// position of its first row in what the client sent.
+    /// position of its first row in what the client sent, and `max_bad` how many bad rows may still
+    /// be looked for in that.
     fn arrow_batch(
         &self,
         batch: &RecordBatch,
         first: usize,
+        max_bad: &mut usize,
         budget: &mut Budget,
         out: &mut Decoded,
     ) -> Result<(), String> {
         if batch.num_rows() == 0 {
             return Ok(());
         }
-        // Counted before anything is converted. A type whose size isn't known isn't converted.
-        let values = written_out([batch]).unwrap_or_default();
-        budget.take(values.max(batch.num_rows().saturating_mul(self.layout.row_width())))?;
+        // Counted before anything is converted.
+        budget.take(self.values(batch).max(batch.num_rows().saturating_mul(self.layout.row_width())))?;
         let mut reject = |rows: &RecordBatch, at: usize, reason: &str| {
             let text = text(std::slice::from_ref(rows), budget)?;
             out.rejected.push(Rejected::new(Some(at), rows.num_rows(), reason, text));
@@ -178,7 +180,7 @@ impl Decoder {
             return reject(batch, first, &reason);
         }
         let (mut fitting, mut failed) = (vec![], vec![]);
-        let mut halves = Halves::new(batch.num_rows(), self.max_bad_records);
+        let mut halves = Halves::new(batch.num_rows(), *max_bad);
         while let Some(range) = halves.pop() {
             match self.columns(&batch.slice(range.start, range.len())) {
                 Ok(rows) => fitting.push((range, rows)),
@@ -186,6 +188,7 @@ impl Decoder {
                 Err(_) => {}
             }
         }
+        *max_bad = halves.left();
         fitting.sort_unstable_by_key(|(range, _)| range.start);
         failed.sort_unstable_by_key(|(range, _)| range.start);
         for (range, reason) in failed {
@@ -194,6 +197,21 @@ impl Decoder {
         out.records.extend(fitting.iter().flat_map(|(range, _)| first + range.start..first + range.end));
         out.rows.extend(joined(fitting.into_iter().map(|(_, rows)| rows).collect()));
         Ok(())
+    }
+
+    /// Bytes the values of `batch` take in the input's schema, each written out: those of the columns
+    /// that are read, and the defaults of the others.
+    fn values(&self, batch: &RecordBatch) -> usize {
+        let default = |value: &Option<Value<'_>>| value.as_ref().map_or(0, Value::text_len);
+        let defaults = self.layout.defaults.iter().map(|d| default(d).saturating_mul(batch.num_rows()));
+        let mut columns: Vec<usize> = defaults.collect();
+        for (field, column) in batch.schema().fields().iter().zip(batch.columns()) {
+            if let Some(&c) = self.layout.fields.get(field.name()) {
+                // A type whose size isn't known isn't converted.
+                columns[c] = values_of(column).unwrap_or(0);
+            }
+        }
+        columns.into_iter().fold(0, usize::saturating_add)
     }
 
     /// `batch` with its columns renamed, defaults added and types converted to the input's schema.

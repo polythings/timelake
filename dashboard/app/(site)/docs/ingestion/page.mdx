@@ -123,17 +123,17 @@ A write that fails is tried again until it works, with waits from 0.2 to 30 seco
 
 ## When the table changes
 
-Another program can change the table while the pipeline runs. The pipeline sees a new schema when its next commit is done, and reads the batches after that into it. A record with a field that has no column any more is then a dead letter, as at any other time.
+Another program can change the table while the pipeline runs. The pipeline sees a new schema with its next commit. The batches that are sent after that commit was acknowledged are read into it, and those before may be. A record with a field that has no column any more is then a dead letter, as at any other time.
 
 The pipeline stops, instead of trying again, when what it holds can’t be committed any more:
 
 - **Rows it has read already don’t fit the new schema**, because a column they have was dropped or changed its type.
-- **The configuration doesn’t work with the new schema**, for example because a processor makes a column that is gone.
+- **The configuration doesn’t work with the new schema**, for example because a processor makes a column that is gone. What was committed before is still acknowledged.
 - **The table was dropped, or dropped and created again.** A new table of the same name can be meant for other data, and it doesn’t know the ids of earlier batches.
 
-A pipeline that stopped refuses new batches, `committed` and `close` return an error, and `stats().failing` has the reason. The batches it held aren’t acknowledged, so their senders send them again. Opened again, it reads the table as it is then, and creates it if it is missing and `outputs.table.create` is set.
+A pipeline that stopped refuses new batches, `committed` and `close` return an error, and `stats().failing` has the reason. The batches it held aren’t acknowledged, so their senders send them again. One of them can be in the table all the same, if the answer to its commit was lost. Opened again, it reads the table as it is then, and creates it if it is missing and `outputs.table.create` is set.
 
-With `when_replaced: continue` under `outputs.table`, the pipeline goes on when its table was dropped and created again: the rows it holds and all later ones go into the new table, if they fit it. The default is `stop`, because somebody made the new table, perhaps for other data. With `continue`, nothing that is in the new table is lost, but it also gets the rows that were meant for the old one. A batch that was written to the old table and is sent again is written to the new one too. While there is no table at all, the pipeline still stops.
+With `when_replaced: continue` under `outputs.table`, the pipeline goes on when its table was dropped and created again: the rows it holds and all later ones go into the new table, if they fit it and the configuration works with it. The default is `stop`, because somebody made the new table, perhaps for other data. With `continue`, nothing that is in the new table is lost, but it also gets the rows that were meant for the old one. A batch that was written to the old table and is sent again is written to the new one too. While there is no table at all, the pipeline still stops.
 
 ## Limits
 
@@ -147,7 +147,9 @@ With `when_replaced: continue` under `outputs.table`, the pipeline goes on when 
 
 `PushError::Full` means try later. `PushError::TooLarge` means the batch alone is over `max_held_bytes`, or over 1 GiB, the most one batch can have.
 
-Rows can take far more memory than the text they came from: `{}` is a row of nulls. A batch that takes more than `max_held_bytes` (or 1 GiB) once it is read is rejected as a whole, as one dead letter. Rejected records count too, with their reason and their text. Several batches are read at the same time, so the pipeline can hold more than `max_held_bytes` for a while. It then refuses new batches until it is below the limit again.
+Rows can take far more memory than the text they came from: `{}` is a row of nulls. A batch that takes more than `max_held_bytes` (or 1 GiB) once it is read is rejected as a whole, as one dead letter. Rejected records count too, with their reason and their text. Values from `set` count in each row. Arrow batches that you `push` count with all the memory that they keep; if you push a few rows of a large batch, the pipeline copies them.
+
+The pipeline can hold more than `max_held_bytes` for a while, because up to four batches are read at the same time, and because what a [processor](#processors) makes of a batch is counted only once it is there. The pipeline then refuses new batches until it is below the limit again. A query that makes many rows of a record, such as one with `unnest` or a join, therefore needs memory that the limit doesn’t cover. If the number of rows comes from the record, as in `unnest(range(0, n))`, whoever sends it decides how much: check the number in a `WHERE` first.
 
 ## Decoding
 
@@ -165,7 +167,7 @@ A value that a column can’t hold is rejected instead of being changed. `3.0` f
 
 Two kinds of values are rounded:
 
-- **Fractions in `float` and `double` columns** become the nearest value the type has, as in any program: `0.1` isn’t exact in either. Whole numbers are exact or rejected, so `9007199254740993` doesn’t fit a `double`, which has only the numbers next to it. Use a `long` or a `decimal` column for those.
+- **Fractions in `float` and `double` columns** become the nearest value the type has, as in any program: `0.1` isn’t exact in either. That goes for numbers in JSON and in text. An Arrow column that already has a type isn’t rounded: a `Float64` value goes into a `float` column only if it has the same value there, and `0.1` doesn’t. Whole numbers are exact or rejected, so `9007199254740993` doesn’t fit a `double`, which has only the numbers next to it. Use a `long` or a `decimal` column for those.
 - **Times** are stored in microseconds, and finer digits are cut off.
 
 ## Processors

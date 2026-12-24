@@ -4,6 +4,7 @@
 use std::collections::HashSet;
 use std::io;
 use std::ptr::NonNull;
+use std::sync::Arc;
 
 use timelake::arrow::array::{
     Array, ArrayData, ArrayRef, AsArray, ByteView, GenericByteArray, GenericByteViewArray, OffsetSizeTrait,
@@ -12,6 +13,7 @@ use timelake::arrow::array::{
 use timelake::arrow::buffer::NullBuffer;
 use timelake::arrow::compute::take_record_batch;
 use timelake::arrow::datatypes::{ArrowNativeType, ByteArrayType, ByteViewType, DataType, Fields};
+use timelake::arrow::downcast_dictionary_array;
 
 /// The memory a batch may take while it is decoded. Its size as received says little: a few bytes
 /// of JSON make a row of every column, and Arrow can compress values or refer to one many times.
@@ -87,25 +89,65 @@ fn allocations(data: &ArrayData, counted: &mut HashSet<NonNull<u8>>) -> usize {
     size_of::<ArrayData>() + own + children
 }
 
-/// Bytes the rows of `batches` need, whatever else is in the same memory.
+/// Bytes the rows of `batches` need, whatever else is in the same memory: what a copy of them takes.
 pub(crate) fn used(batches: &[RecordBatch]) -> usize {
-    let used = |data: ArrayData| data.get_slice_memory_size().unwrap_or_else(|_| data.get_array_memory_size());
-    columns(batches).map(used).sum()
+    let used = |column: &ArrayRef| {
+        let data = column.to_data();
+        let rows = data.get_slice_memory_size().unwrap_or_else(|_| data.get_array_memory_size());
+        // Of one row in a thousand columns, this is most.
+        let rows = rows.saturating_add(size_of::<ArrayData>().saturating_mul(arrays(&data)));
+        rows.saturating_add(match column.data_type() {
+            DataType::Utf8View => column.as_string_view().total_buffer_bytes_used(),
+            DataType::BinaryView => column.as_binary_view().total_buffer_bytes_used(),
+            _ => viewed(&data),
+        })
+    };
+    batches.iter().flat_map(RecordBatch::columns).map(used).fold(0, usize::saturating_add)
+}
+
+/// How many arrays `data` is made of.
+fn arrays(data: &ArrayData) -> usize {
+    1 + data.child_data().iter().map(arrays).sum::<usize>()
+}
+
+/// Bytes that views inside of `data` point into. A copy of such rows keeps all of them.
+fn viewed(data: &ArrayData) -> usize {
+    let views = matches!(data.data_type(), DataType::Utf8View | DataType::BinaryView);
+    let texts = data.buffers().iter().skip(1).filter(|_| views).map(|b| b.capacity().max(b.len()));
+    texts.chain(data.child_data().iter().map(viewed)).fold(0, usize::saturating_add)
 }
 
 fn columns(batches: &[RecordBatch]) -> impl Iterator<Item = ArrayData> + '_ {
     batches.iter().flat_map(RecordBatch::columns).map(Array::to_data)
 }
 
+/// Bytes of a copy of `batches`, if they keep much more than that in memory.
+fn worth_a_copy(batches: &[RecordBatch]) -> Option<usize> {
+    let used = used(batches);
+    (held(batches) > used.saturating_mul(2).saturating_add(64 << 10)).then_some(used)
+}
+
+/// Bytes `batches` keep in memory once they are [`compact`].
+pub(crate) fn compacted(batches: &[RecordBatch]) -> usize {
+    worth_a_copy(batches).unwrap_or_else(|| held(batches))
+}
+
 /// `batches`, copied if they keep much more in memory than they need: a few rows left of a large
 /// batch would keep all of it until their commit.
 pub(crate) fn compact(batches: Vec<RecordBatch>) -> Vec<RecordBatch> {
-    if held(&batches) <= used(&batches).saturating_mul(2).saturating_add(64 << 10) {
+    if worth_a_copy(&batches).is_none() {
         return batches;
     }
     let copy = |batch: &RecordBatch| {
         let rows = u32::try_from(batch.num_rows()).ok()?;
-        take_record_batch(batch, &UInt32Array::from_iter_values(0..rows)).ok()
+        let copy = take_record_batch(batch, &UInt32Array::from_iter_values(0..rows)).ok()?;
+        // Views were copied, and what they point into wasn't.
+        let own = |column: &ArrayRef| match column.data_type() {
+            DataType::Utf8View => Arc::new(column.as_string_view().gc()) as ArrayRef,
+            DataType::BinaryView => Arc::new(column.as_binary_view().gc()),
+            _ => column.clone(),
+        };
+        RecordBatch::try_new(copy.schema(), copy.columns().iter().map(own).collect()).ok()
     };
     batches.iter().map(copy).collect::<Option<_>>().unwrap_or(batches)
 }
@@ -136,7 +178,8 @@ fn values(arrays: &[ArrayRef]) -> Option<usize> {
     arrays.iter().try_fold(0_usize, |sum, array| Some(sum.saturating_add(values_of(array)?)))
 }
 
-fn values_of(array: &ArrayRef) -> Option<usize> {
+/// Like [`written_out`], for one column.
+pub(crate) fn values_of(array: &ArrayRef) -> Option<usize> {
     Some(match array.data_type() {
         DataType::Dictionary(..) => {
             let dictionary = array.as_any_dictionary();
@@ -145,9 +188,11 @@ fn values_of(array: &ArrayRef) -> Option<usize> {
             let whole = if views { values_of(dictionary.values())? } else { 0 };
             let rows = match lengths(dictionary.values())? {
                 Lengths::Same(length) => array.len().saturating_mul(length),
-                // Without values, every row is null.
-                Lengths::Each(_) if dictionary.values().is_empty() => 0,
-                Lengths::Each(length) => dictionary.normalized_keys().into_iter().map(length).sum(),
+                // The rows that are null have no key, or one of any size.
+                Lengths::Each(length) => downcast_dictionary_array!(
+                    array => array.keys_iter().flatten().map(length).sum(),
+                    _ => return None
+                ),
             };
             whole.saturating_add(rows)
         }
@@ -188,11 +233,12 @@ enum Lengths<'a> {
 /// `None` if the values have values in them.
 fn lengths(array: &ArrayRef) -> Option<Lengths<'_>> {
     fn of<T: ByteArrayType>(array: &GenericByteArray<T>) -> Lengths<'_> {
-        Lengths::Each(Box::new(|i| array.value_length(i).as_usize()))
+        Lengths::Each(Box::new(|i| if array.is_null(i) { 0 } else { array.value_length(i).as_usize() }))
     }
 
     fn of_view<T: ByteViewType>(array: &GenericByteViewArray<T>) -> Lengths<'_> {
-        Lengths::Each(Box::new(|i| ByteView::from(array.views()[i]).length as usize))
+        let length = |i| ByteView::from(array.views()[i]).length as usize;
+        Lengths::Each(Box::new(move |i| if array.is_null(i) { 0 } else { length(i) }))
     }
 
     Some(match array.data_type() {
@@ -212,9 +258,7 @@ fn lengths(array: &ArrayRef) -> Option<Lengths<'_>> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
-    use timelake::arrow::array::{Int64Array, NullArray, StringArray};
+    use timelake::arrow::array::{DictionaryArray, Int32Array, Int64Array, NullArray, StringArray, StringViewArray};
     use timelake::arrow::compute::cast;
     use timelake::arrow::datatypes::Field;
     use timelake::arrow::ipc::reader::StreamReader;
@@ -240,7 +284,7 @@ mod tests {
         for batches in [vec![wide.clone()], read, (0..10).map(|i| wide.slice(i * 100, 100)).collect()] {
             let (held, used) = (held(&batches), used(&batches));
             assert!((least..2 * least).contains(&held), "{} batches hold {held}", batches.len());
-            assert!((least..held).contains(&used), "{} batches use {used} of {held}", batches.len());
+            assert!((least..=held).contains(&used), "{} batches use {used} of {held}", batches.len());
         }
     }
 
@@ -255,6 +299,45 @@ mod tests {
         assert!(held(&copies) < 2_000, "{}", held(&copies));
         let whole = vec![large];
         assert_eq!(held(&compact(whole.clone())), held(&whole));
+        // What it counts with is what it keeps, also if there is little in many columns.
+        let wide = batch((0..1_000).map(|i| Arc::new(Int64Array::from(vec![i])) as ArrayRef));
+        assert!(used(std::slice::from_ref(&wide)) * 2 > held(&[wide]));
+    }
+
+    /// A copy of views takes the text they point to with it, and no more.
+    #[test]
+    fn small_slices_of_views_are_copied() {
+        let texts: Vec<_> = (0..10_000).map(|i| format!("a text too long for a view, number {i}")).collect();
+        let views: ArrayRef = Arc::new(StringViewArray::from(texts));
+        let large = batch([views.clone()]);
+        let few = vec![large.slice(10, 5)];
+        assert!(used(&few) < 1_000 && held(&few) > 400_000);
+        let copies = compact(few.clone());
+        assert_eq!(copies, few);
+        assert!(held(&copies) < 2_000, "{}", held(&copies));
+        // Those inside other columns can't be: such a slice counts with all of the text.
+        let dictionary = DictionaryArray::new(Int32Array::from(vec![7]), views);
+        let few = vec![batch([Arc::new(dictionary) as ArrayRef])];
+        assert!(used(&few) > 400_000 && held(&compact(few.clone())) == held(&few));
+    }
+
+    /// Rows that are null take no text, whatever value they were given.
+    #[test]
+    fn null_values_have_no_text() {
+        let long = StringArray::from(vec!["x".repeat(1_000)]);
+        let keys = Int32Array::from(vec![None, Some(0), None]);
+        let views = StringViewArray::from(vec!["x".repeat(1_000); 3]);
+        let (views, texts, _) = views.into_parts();
+        let one = NullBuffer::from(vec![false, true, false]);
+        for array in [
+            Arc::new(DictionaryArray::new(keys, Arc::new(long))) as ArrayRef,
+            Arc::new(StringViewArray::new(views, texts, Some(one))),
+        ] {
+            assert_eq!(written_out(&[batch([array.clone()])]), Some(1_000), "{}", array.data_type());
+        }
+        let none = StringArray::from(vec![None::<&str>]);
+        let nulls = DictionaryArray::new(Int32Array::from(vec![0; 3]), Arc::new(none));
+        assert_eq!(written_out(&[batch([Arc::new(nulls) as ArrayRef])]), Some(0));
     }
 
     /// Repeated values count each time, since that is what storing or printing them takes.

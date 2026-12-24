@@ -72,6 +72,11 @@ impl Counters {
         Retry { counters: self, what, id: self.retries.fetch_add(1, Ordering::Relaxed), wait: FIRST_RETRY }
     }
 
+    /// An attempt failed.
+    pub(crate) fn failed(&self) {
+        add(&self.failures, 1);
+    }
+
     /// The pipeline can't go on, and this is why.
     pub(crate) fn stop(&self, why: &str) {
         tracing::error!(pipeline = %self.pipeline, "stopped: {why}");
@@ -114,7 +119,7 @@ impl Retry<'_> {
     pub(crate) async fn after(&mut self, error: impl fmt::Display) {
         let failure = format!("can't {}: {error}", self.what);
         tracing::error!(pipeline = %self.counters.pipeline, "{failure}; trying again within {:?}", self.wait);
-        add(&self.counters.failures, 1);
+        self.counters.failed();
         self.counters.failing().insert(self.id, failure);
         tokio::time::sleep(self.wait.mul_f64(rand::random_range(0.5..1.0))).await;
         self.wait = (self.wait * 2).min(LONGEST_RETRY);

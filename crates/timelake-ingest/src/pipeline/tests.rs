@@ -373,6 +373,16 @@ async fn a_flush_after_many_commits_by_another_writer_loses_nothing() {
     assert_eq!(count(&dir, "SELECT count(*) FROM iot.r").await, 162);
 }
 
+/// Waits until `pipeline` says that something fails.
+async fn begins_to_fail(pipeline: &Pipeline) {
+    let failing = async {
+        while pipeline.stats().failing.is_none() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(SOON, failing).await.expect("stats don't say that anything fails");
+}
+
 /// Where a commit is held for a crash, or what it does instead of committing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Fault {
@@ -552,9 +562,7 @@ async fn failed_commits_are_tried_again() {
     let receipt = pipeline.push(ndjson(&[record("a", 1)])).unwrap();
     let flushing = pipeline.clone();
     let flush = tokio::spawn(async move { flushing.flush().await });
-    while pipeline.stats().failing.is_none() {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    begins_to_fail(&pipeline).await;
     assert!(pipeline.stats().failing.unwrap().contains("the store is down"));
     flush.await.unwrap().unwrap();
     assert_eq!(receipt.committed().await.unwrap().rows, 1);
@@ -570,9 +578,7 @@ async fn batches_that_arrive_during_a_failing_commit_are_committed_after_it() {
     let buffer = "buffer: {max_rows: 1, max_age: 1h}";
     let (pipeline, _) = open_faulty(&dir, buffer, Fault::FailFirst(2)).await;
     let mut receipts = vec![pipeline.push(ndjson(&[record("a", 0)])).unwrap()];
-    while pipeline.stats().failing.is_none() {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-    }
+    begins_to_fail(&pipeline).await;
     for s in 1..10 {
         receipts.push(pipeline.push(ndjson(&[record("a", s)]).with_id(s.to_string())).unwrap());
     }

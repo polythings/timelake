@@ -349,6 +349,34 @@ fn a_batch_that_takes_too_much_memory_is_rejected_whole() {
     }
 }
 
+/// What `set` gives each row counts before it is there. A column that isn't read doesn't count, and
+/// doesn't keep the others from it, whatever its type is.
+#[test]
+fn arrow_rows_count_with_their_defaults_and_without_ignored_columns() {
+    let long = "x".repeat(20_000);
+    let d = decoder(&format!("{{set: {{device: {long}}}, unknown_fields: ignore}}"));
+    let count = ("count", Arc::new(Int32Array::from(vec![1; 1_000])) as ArrayRef);
+    let device = |text: &str| ("device", Arc::new(StringArray::from(vec![text; 1_000])) as ArrayRef);
+    let ignored = |array: ArrayRef| ("nope", array);
+    let runs = cast(&StringArray::from(vec!["y"; 1_000]), &run_ends()).unwrap();
+    let batch = |columns: Vec<(&str, ArrayRef)>| Payload::Arrow(vec![RecordBatch::try_from_iter(columns).unwrap()]);
+    let decode = |columns| d.decode(&batch(columns), &mut Budget::new(LIMIT));
+    let too_much = |whole: Whole| assert!(whole.reason.contains("limits.max_held_bytes"), "{}", whole.reason);
+    too_much(decode(vec![count.clone()]).unwrap_err());
+    too_much(decode(vec![device(&long), ignored(runs.clone())]).unwrap_err());
+    let enough =
+        [vec![count, device("a")], vec![device("a"), ignored(runs)], vec![device("a"), ignored(device(&long).1)]];
+    for columns in enough {
+        assert_eq!(rows(&decode(columns).unwrap()), 1_000);
+    }
+}
+
+/// A type that no column takes.
+fn run_ends() -> DataType {
+    let field = |name: &str, data_type, nullable| Arc::new(Field::new(name, data_type, nullable));
+    DataType::RunEndEncoded(field("run_ends", DataType::Int32, false), field("values", DataType::Utf8, true))
+}
+
 /// The search for bad rows ends. What it hasn't told apart is one dead letter with all its rows.
 #[test]
 fn rows_that_were_not_told_apart_are_rejected_together() {
@@ -363,6 +391,24 @@ fn rows_that_were_not_told_apart_are_rejected_together() {
     assert_eq!(found, [(Some(4), 1), (Some(6), 2)]);
     assert!(out.rejected[1].reason.starts_with("at least one of these 2 records: "), "{:?}", out.rejected);
     assert_eq!(out.rejected[1].payload, format!("{{\"count\":6}}\n{{\"count\":{}}}\n", i64::MAX));
+}
+
+/// The limit is for what the client sent, however many record batches that is.
+#[test]
+fn bad_rows_are_counted_over_all_record_batches() {
+    let config: DecodeConfig = yaml_serde::from_str("{}").unwrap();
+    let d = Decoder::new("test", &config, timelake::parse_schema(SCHEMA).unwrap(), 2).unwrap();
+    // One bad row in each. The third one fails as a whole, and the last one has none.
+    let batches: Vec<_> = [i64::MAX, i64::MAX, i64::MAX, 4]
+        .map(|last| {
+            let counts = Int64Array::from(vec![0, last]);
+            RecordBatch::try_from_iter([("count", Arc::new(counts) as ArrayRef)]).unwrap()
+        })
+        .into();
+    let out = decode(&d, &Payload::Arrow(batches));
+    let found: Vec<_> = out.rejected.iter().map(|r| (r.record, r.records)).collect();
+    assert_eq!(found, [(Some(1), 1), (Some(3), 1), (Some(4), 2)]);
+    assert_eq!(out.records, [0, 2, 6, 7]);
 }
 
 /// A union, for which JSON has no form.

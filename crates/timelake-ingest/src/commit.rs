@@ -106,9 +106,6 @@ impl Committer {
         while !groups.is_empty() {
             let rest = groups.split_off(groups.len().min(self.destination.parts_per_append()));
             self.append(groups).await?;
-            if let Some(table) = self.destination.table() {
-                self.steps.follow(&table).await.map_err(|why| self.stop(why))?;
-            }
             groups = rest;
         }
         Ok(())
@@ -119,9 +116,8 @@ impl Committer {
     fn groups(&self, flush: &str, batches: Vec<Ready>) -> Vec<Group> {
         let is_named = |b: &Ready| self.commit_per_batch_id && b.id.is_some();
         let named = |b: Ready| {
-            // The pipeline's and the input's own, so another one can use the same id.
-            let id = format!("{}/{}/batch/{}", self.pipeline, b.input, b.id.as_deref().unwrap_or_default());
-            Group::new(id, vec![b])
+            let key = batch_key(&self.pipeline, &b.input, b.id.as_deref().unwrap_or_default());
+            Group::new(key, vec![b])
         };
         if !self.steps.current().target.last_commit_wins() {
             let (with_id, without): (Vec<_>, Vec<_>) = batches.into_iter().partition(is_named);
@@ -151,10 +147,14 @@ impl Committer {
         while !groups.is_empty() {
             let parts: Arc<[Part]> = groups.iter().map(|g| g.part.clone()).collect();
             let appended = self.persist("append rows", || {
-                let (destination, parts) = (self.destination.clone(), parts.clone());
-                async move { destination.append(&parts).await }
+                let (destination, steps, parts) = (self.destination.clone(), self.steps.clone(), parts.clone());
+                async move { append_to(&*destination, &steps, &parts).await }
             });
-            match appended.await? {
+            let appended = appended.await?;
+            // Before anyone is told: a sender may go on with records for the table's new columns.
+            // What is committed is acknowledged also if nothing can follow it.
+            let followed = follow(&*self.destination, &self.steps).await.map_err(|why| self.stop(why));
+            match appended {
                 (Appended::Written(_), _) => {
                     add(&self.counters.commits, 1);
                     groups.drain(..).for_each(|g| self.settle(g, false));
@@ -176,6 +176,7 @@ impl Committer {
                     groups = new;
                 }
             }
+            followed?;
         }
         Ok(())
     }
@@ -222,7 +223,10 @@ impl Committer {
         loop {
             match on_blocking_thread(attempt()).await {
                 Some(Ok(done)) => return Ok((done, uncertain)),
-                Some(Err(AppendError::Never(why))) => return Err(self.stop(format!("can't {what}: {why}"))),
+                Some(Err(AppendError::Never(why))) => {
+                    self.counters.failed();
+                    return Err(self.stop(format!("can't {what}: {why}")));
+                }
                 Some(Err(AppendError::Retry(e))) => {
                     uncertain |= matches!(e, timelake::Error::CommitUnknown(_));
                     retry.after(e).await;
@@ -233,6 +237,31 @@ impl Committer {
                 }
             }
         }
+    }
+}
+
+/// What the table remembers the batch `id` by: the pipeline's and the input's own, so another one can
+/// use the same id. Their names have no `/`, so two batches never share a key, and none has that of a
+/// flush. A key of another form has to begin with a character that names can't have.
+fn batch_key(pipeline: &str, input: &str, id: &str) -> String {
+    format!("{pipeline}/{input}/batch/{id}")
+}
+
+/// Appends `parts`. Another attempt may find another table than this one did, so whether the
+/// configuration works with that one is checked first.
+async fn append_to(destination: &dyn Destination, steps: &Steps, parts: &[Part]) -> Result<Appended, AppendError> {
+    let appended = destination.append(parts).await;
+    if matches!(appended, Err(AppendError::Retry(_))) {
+        follow(destination, steps).await.map_err(AppendError::Never)?;
+    }
+    appended
+}
+
+/// Reads batches into the schema that the table has now, from the next one on.
+async fn follow(destination: &dyn Destination, steps: &Steps) -> Result<(), String> {
+    match destination.table() {
+        Some(table) => steps.follow(&table).await,
+        None => Ok(()),
     }
 }
 
@@ -272,5 +301,29 @@ pub(crate) fn on_blocking_thread<T: Send + 'static>(
         let done = thread.await.ok().flatten();
         drop(waiting);
         done
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+
+    /// Two batches with one key would be one batch to the table, and the second would be lost.
+    #[test]
+    fn different_batches_have_different_keys() {
+        let names = ["p", "a", "flush", "batch", "p.a", "-"];
+        let ids = ["1", "/", "", "batch/1", "a/batch/1", "flush/1", "a/batch/batch/1"];
+        let mut keys = HashSet::new();
+        for (pipeline, input) in names.iter().flat_map(|p| names.iter().map(move |i| (p, i))) {
+            for id in ids {
+                let key = batch_key(pipeline, input, id);
+                // A flush has a random id here, which is never this word.
+                let (_, rest) = key.split_once('/').unwrap();
+                assert!(rest.strip_prefix("flush/").is_none_or(|rest| rest.starts_with("batch/")), "{key}");
+                assert!(keys.insert(key), "{pipeline} {input} {id}");
+            }
+        }
     }
 }

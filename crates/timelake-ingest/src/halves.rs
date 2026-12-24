@@ -13,7 +13,7 @@ use std::ops::Range;
 pub(crate) struct Halves {
     ranges: VecDeque<Range<usize>>,
     max_bad: usize,
-    /// How many bad rows there are at least: the ranges known to fail that don't overlap.
+    /// How many bad rows are known: the ranges that failed and don't overlap.
     bad: usize,
     /// Ranges taken so far. After the first they come in pairs, the halves of a range that failed.
     taken: usize,
@@ -24,7 +24,7 @@ pub(crate) struct Halves {
 impl Halves {
     pub(crate) fn new(rows: usize, max_bad: usize) -> Self {
         let ranges = (rows > 0).then_some(0..rows).into_iter().collect();
-        Self { ranges, max_bad, bad: 1, taken: 0, first_failed: false }
+        Self { ranges, max_bad, bad: 0, taken: 0, first_failed: false }
     }
 
     /// The next rows to try.
@@ -40,7 +40,7 @@ impl Halves {
     /// single row, or part of a batch with too many bad ones.
     pub(crate) fn split(&mut self, failed: &Range<usize>) -> bool {
         // That one half fails follows from the whole. The other means one more bad row.
-        self.bad += usize::from(self.first_failed);
+        self.bad += usize::from(self.taken == 1 || self.first_failed);
         self.first_failed = self.is_first_half();
         if failed.len() < 2 || self.bad > self.max_bad {
             return false;
@@ -48,6 +48,11 @@ impl Halves {
         let half = failed.start + failed.len() / 2;
         self.ranges.extend([failed.start..half, half..failed.end]);
         true
+    }
+
+    /// How many more bad rows may be looked for, in other rows of the same batch.
+    pub(crate) fn left(&self) -> usize {
+        self.max_bad.saturating_sub(self.bad)
     }
 
     fn is_first_half(&self) -> bool {
@@ -81,6 +86,14 @@ mod tests {
         assert_eq!(good.into_iter().flatten().collect::<Vec<_>>(), [0, 1, 4, 5, 6, 7, 8]);
         assert_eq!(failed.into_iter().flatten().collect::<Vec<_>>(), [2, 3, 9]);
         assert!(Halves::new(0, 100).pop().is_none());
+
+        let mut good = Halves::new(10, 5);
+        assert_eq!((good.pop(), good.pop(), good.left()), (Some(0..10), None, 5));
+        let mut bad = Halves::new(4, 5);
+        while let Some(range) = bad.pop() {
+            bad.split(&range);
+        }
+        assert_eq!(bad.left(), 1);
     }
 
     /// As many bad rows as the limit are found, wherever they are.

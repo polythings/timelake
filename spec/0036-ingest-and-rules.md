@@ -64,17 +64,20 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
 - **With other writers:** a process that held a table while others committed past metadata expiry could lose its next
   append and report it as committed, until the engine checked every commit after its write (#256,
   [spec 2](0002-commits.md)). The test is `a_flush_after_many_commits_by_another_writer_loses_nothing`.
-- **When the table changes** under the pipeline, it reads later batches into the new schema. If the rows it holds don't
-  fit it, or the table was dropped or replaced, it stops with the reason. A replaced table can be for other data and
-  doesn't know the earlier ids, and the senders still have what wasn't acknowledged, so stopping loses nothing.
-  `outputs.table.when_replaced: continue` goes on with it, if the rows fit (#296).
+- **When the table changes** under the pipeline, it reads later batches into the new schema: all of those that are sent
+  after the first commit to the changed table was acknowledged. If the rows it holds don't fit it, or the table was
+  dropped or replaced, it stops with the reason. A replaced table can be for other data and doesn't know the earlier
+  ids, and the senders still have what wasn't acknowledged, so stopping loses nothing.
+  `outputs.table.when_replaced: continue` goes on with it, if the rows fit and the configuration works with the new
+  table (#296).
 - **Redelivery:** a client's batch id, with the names of the pipeline and the input, is recorded in the snapshot
   summary ([spec 2](0002-commits.md)), looked up on every commit attempt, and forgotten when the snapshot expires (#48).
   So each batch with an id is an append of its own; batches without one share an append under a new id, which makes the
   pipeline's own retries safe. Where the last commit wins, on a table with dedup and without an insertion time, only
   neighbours share one, so that commits keep the order of arrival. A batch sent again while the first is still in the
   pipeline shares its receipt. Instances that share the work need the same pipeline name, and different pipelines on one
-  table different names.
+  table different names. The table knows a batch by `<pipeline>/<input>/batch/<id>`. The names can't have a slash, so two
+  batches never share a key. If the form ever changes, the new one has to begin with a character that names can't have.
   Measured on local S3 with 20 ms per request (2026-12-23): 50 batches of 1,000 records in one flush took 481 requests
   with ids and 27 without, setup included, so about nine requests per batch with an id. An id is remembered for about
   the last 100 commits to the table by any writer (`max-snapshots`).
@@ -86,7 +89,20 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
   per commit and keeps them beyond snapshot expiry, only this file changes.
 - **Memory:** every accepted batch counts against `limits` until it is committed, with its rejected records; over the
   limit `push` refuses before decoding (#54), and what is buffered is committed. Writes that fail are tried again
-  without end, so a store that is down fills the pipeline.
+  without end, so a store that is down fills the pipeline. A batch is counted at three points:
+  - When it is accepted, with what it keeps in memory as it was received. This comes before any work on it, and a batch
+    that doesn't fit is refused. A few Arrow rows of a large batch are then copied, so that they don't keep all of it.
+  - While it is decoded, before each step that makes something of what the client sent: a record's row, the values of an
+    Arrow batch written out with the defaults of its other columns, a dead letter's text. One batch may take as much as
+    all of them together, and at most 1 GiB. A batch over that is one dead letter, as it was received.
+  - When it is ready to be committed, with what its rows and dead letters keep in memory. This can go over the limit,
+    and then keeps later batches out.
+
+  Two things aren't limited beforehand. Up to four batches are decoded at the same time, each against the limit for one,
+  so together they can take more than `max_held_bytes` for a while. And what a processor makes of a batch can only be
+  counted once it is there, since nothing says how large the result of a query will be. The query is the operator's own.
+  If it makes rows by a number in the record, as `unnest(range(0, n))` does, whoever sends the records decides how many;
+  the docs say so.
 - **The place for the hot tier** ([spec 14](0014-hot-tier.md)) is between the buffer and the commit: a write-ahead log
   there would acknowledge batches earlier.
 
@@ -144,3 +160,4 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
 - 2026-12-23: other processes can commit to a pipeline's table (#256)
 - 2026-12-23: ids belong to an input, bodies are checked before they are read, the search for bad records ends, and a
   pipeline whose table changed goes on or stops (second review of #266)
+- 2026-12-24: at which points a batch is counted against the memory limits (review of #348)

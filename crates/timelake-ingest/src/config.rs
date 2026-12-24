@@ -302,8 +302,9 @@ pub struct LimitsConfig {
     /// refused at once ([`crate::PushError::Full`]).
     ///
     /// No batch may take more than this by itself, or more than 1 GiB: a larger one is refused
-    /// ([`crate::PushError::TooLarge`]), and one that turns out to be larger once it is decoded is
-    /// a dead letter as a whole.
+    /// ([`crate::PushError::TooLarge`]), and one that turns out to be larger while it is decoded is
+    /// a dead letter as a whole. What the processors make of a batch counts too, but only once it is
+    /// there, so it isn't limited: it keeps later batches out.
     #[serde(deserialize_with = "bytes")]
     pub max_held_bytes: usize,
     /// Batches held (default 10,000). Over it, new batches are refused at once.
@@ -585,7 +586,10 @@ limits: {max_held_bytes: 134217728}
         assert!(fails(&with("buffer: {max_age: 0s}")).contains("buffer.max_age"));
         assert!(fails(&with("buffer: {max_bytes: 12 parsecs}")).contains("12 parsecs"));
         assert!(fails(&with("limits: {max_held_bytes: 1MiB}")).contains("limits.max_held_bytes"));
+        // The key that the table remembers a batch by has both names, with a slash after each.
         assert!(fails("name: a b\noutputs: {table: {name: iot.r}}").contains("a b"));
+        assert!(fails("name: a/b\noutputs: {table: {name: iot.r}}").contains("a/b"));
+        assert!(fails(&with("inputs: [{type: push, name: a/b}]")).contains("a/b"));
         assert!(fails("name: p\noutputs: {table: {name: iot.r}, dead_letter: {table: iot.r}}").contains("dead_letter"));
     }
 
