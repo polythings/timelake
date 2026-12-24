@@ -767,7 +767,7 @@ mod tests {
     use std::sync::Weak;
 
     use super::*;
-    use crate::testing::{FaultyStore, T0, answer, batch, faulty_lake, opts, reopen, reopen_hint_lookup, schema};
+    use crate::testing::{FaultyStore, Op, T0, answer, batch, faulty_lake, opts, reopen, reopen_hint_lookup, schema};
     use crate::{AppendOptions, Session};
 
     const COUNT: &str = "SELECT count(*) AS n FROM iot.r";
@@ -805,7 +805,8 @@ mod tests {
     async fn a_lake_is_freed_after_a_query() {
         let (_, store) = lake_with_table().await;
         // Listed, and by the hint: that one checks for a newer version while the query is planned.
-        for lake in [reopen(&store), reopen_hint_lookup(&store)] {
+        for open in [reopen, reopen_hint_lookup] {
+            let lake = open(&store);
             let inner = Arc::downgrade(&lake.inner);
             let session = Session::new(lake);
             for _ in 0..2 {
@@ -814,6 +815,30 @@ mod tests {
             drop(session);
             assert_freed(inner, &store).await;
         }
+    }
+
+    /// A query that is dropped while it is planned leaves its check for a newer version undone, and nobody asks for the
+    /// result. The check is a task of its own: it ends all the same, and lets the lake go.
+    #[tokio::test]
+    async fn a_lake_is_freed_after_a_cancelled_query() {
+        let (_, store) = lake_with_table().await;
+        let next = reopen(&store).table("iot.r").await.unwrap().version() + 1;
+        let mut check = store.hold(Op::Get, &format!("/v{next}.metadata.json"));
+        let lake = reopen_hint_lookup(&store);
+        let inner = Arc::downgrade(&lake.inner);
+        let query = tokio::spawn(async move { answer(&Session::new(lake), COUNT).await });
+        check.arrived().await;
+        query.abort();
+        assert!(query.await.unwrap_err().is_cancelled());
+        assert!(inner.strong_count() > 0, "the check still runs");
+        check.release();
+        let ends = async {
+            while inner.strong_count() > 0 {
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(60), ends).await.expect("the check ends");
+        assert_freed(inner, &store).await;
     }
 
     #[tokio::test]
@@ -838,10 +863,10 @@ mod tests {
         let table = lake.table("iot.r").await.unwrap();
         let inner = Arc::downgrade(&lake.inner);
         drop(lake);
-        let (table, _) = table.append(&[batch(&[(T0 + 1, 1, 2.0)])], AppendOptions::default()).await.unwrap();
-        assert_eq!(table.refresh().await.unwrap().version(), table.version());
-        assert!(answer(&Session::new(table.lake().clone()), COUNT).await.unwrap().contains("| 2 |"));
-        drop(table);
+        let (next, _) = table.append(&[batch(&[(T0 + 1, 1, 2.0)])], AppendOptions::default()).await.unwrap();
+        assert_eq!(table.refresh().await.unwrap().version(), next.version());
+        assert!(answer(&Session::new(next.lake().clone()), COUNT).await.unwrap().contains("| 2 |"));
+        drop((table, next));
         assert_freed(inner, &store).await;
     }
 }
