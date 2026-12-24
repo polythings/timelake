@@ -9,6 +9,7 @@ uv run timebench writers --target s3 --writers 1,4,16 --pace 0,5   # many writer
 uv run timebench report latest
 uv run timebench history --workload tsbs-iot
 uv run timebench orders                                        # what a commit can meet, in every order
+uv run timebench compat                                        # beside the last release, on the same tables
 """
 
 from __future__ import annotations
@@ -19,11 +20,11 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import tomllib
 
-from timebench import BENCH, RUNS, orders
+from timebench import BENCH, RUNS, compat, orders
 from timebench.config import BenchConfig, ConfigError
 from timebench.harness import REFERENCE, RunSpec, run, set_proxy
 from timebench.queries import SITE_SUITES, described_queries, site_sql
@@ -32,6 +33,9 @@ from timebench.results import MAINTAINED, read_jsonl
 from timebench.systems import systems
 from timebench.targets import Target, Tuning
 from timebench.workloads import Workload, workloads
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterable
 
 PROFILES = BENCH / "profiles"
 PROFILE_SETTINGS = (
@@ -275,6 +279,60 @@ def add_orders(commands: argparse._SubParsersAction[argparse.ArgumentParser]) ->
     o.set_defaults(func=cmd_orders)
 
 
+def some_of(names: Iterable[str]) -> Callable[[str], list[str]]:
+    """An argument type: some of these names, comma-separated."""
+    known = [*names]
+
+    def parse(value: str) -> list[str]:
+        chosen = split(value) or known
+        if unknown := [name for name in chosen if name not in known]:
+            msg = f"unknown: {', '.join(unknown)} (one of {', '.join(known)})"
+            raise argparse.ArgumentTypeError(msg)
+        return chosen
+
+    return parse
+
+
+def cmd_compat(args: argparse.Namespace, _: BenchConfig) -> None:
+    """This Timelake and the last release on the same tables; fails if one can't use what the other wrote."""
+    if args.list:
+        kinds = {name: kind.about for name, kind in compat.KINDS.items()}
+        orders = {name: "; ".join(steps) for name, steps in compat.ORDERS.items()}
+        for title, names in (("Tables", kinds), ("Heads", compat.HEADS), ("Orders", orders)):
+            print(f"{title}:", *(f"  {name:14} {about}" for name, about in names.items()), sep="\n")
+        return
+    version = args.release or compat.last_release()
+    options = compat.Options(
+        tuple(args.tables),
+        tuple(args.heads),
+        tuple(args.orders),
+        args.jobs,
+        args.engine,
+        compat.install(version),
+        version,
+    )
+    if not compat.main(options, args.out):
+        sys.exit(1)
+
+
+def add_compat(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    """Adds the ``compat`` command."""
+    c = commands.add_parser("compat", help="this Timelake and the last release on the same tables")
+    c.add_argument("--tables", type=some_of(compat.KINDS), default=[*compat.KINDS], help="which, comma-separated")
+    c.add_argument("--list", action="store_true", help="what the tables, heads and orders are")
+    c.add_argument(
+        "--heads", type=some_of(compat.HEADS), default=[*compat.HEADS], help="what the head holds, comma-separated"
+    )
+    c.add_argument(
+        "--orders", type=some_of(compat.ORDERS), default=[*compat.ORDERS], help="who does what when, comma-separated"
+    )
+    c.add_argument("--release", help="another version than the last release")
+    c.add_argument("--jobs", type=int, default=os.cpu_count() or 1, help="kinds side by side (default: one per core)")
+    c.add_argument("--engine", type=Path, help="a folder with the timelake package to check (default: the installed)")
+    c.add_argument("--out", type=Path, help="a JSON Lines file for the outcome of each case")
+    c.set_defaults(func=cmd_compat)
+
+
 def add_results(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
     """The commands that read runs: ``report`` and ``history``."""
     rep = commands.add_parser("report", help="one run as Markdown")
@@ -376,6 +434,7 @@ def main() -> None:
 
     add_results(commands)
     add_orders(commands)
+    add_compat(commands)
 
     q = commands.add_parser("queries", help="the website's query descriptions and SQL, as JSON")
     q.add_argument("--site", required=True, help="the JSON file to write, e.g. dashboard/lib/bench-queries.json")
