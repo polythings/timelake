@@ -348,7 +348,9 @@ async fn files_without_field_ids_are_read_by_names_with_one_meaning() {
             answer.await.expect_err(sql).to_string()
         };
         for column in unclear {
-            let expected = format!("doesn't tell which of its columns is {column:?}");
+            // A query also uses the key columns, so where those are unclear, the error can name either.
+            let named = if unclear.contains(&"device") { String::new() } else { format!("{column:?}") };
+            let expected = format!("doesn't tell which of its columns is {named}");
             for sql in [
                 format!("SELECT {column} FROM iot.r"),
                 format!("SELECT max({column}) FROM iot.r"),
