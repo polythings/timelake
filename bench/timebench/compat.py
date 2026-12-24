@@ -818,11 +818,19 @@ KNOWN = (
     Known(
         374, "a rollup keeps what was deleted", "(main|release)$", "deleted", "changed, check (days|rollup)", anything
     ),
+    Known(
+        342,
+        "a key that was set back",
+        "release",
+        "rekeyed",
+        "(changed back|altered), check",
+        anything,
+        release=(0, 7, 0),
+    ),
+    Known(366, "a missing total counts as 0", "release", "no-total", "changed, check latest", fewer, release=(0, 7, 0)),
     Known(291, "columns go by name", "release", "", "(changed|altered)", anything, says=".", release=(0, 7, 0)),
     Known(282, "late readings replace buckets", "release", "history", "", anything, release=(0, 7, 0)),
     Known(292, "a rollup names columns", "main$", "swapped-rollup", "changed.*(days|rollup)", anything),
-    Known(342, "a key that was set back", "main", "rekeyed", "(changed back|altered), check", anything),
-    Known(366, "a missing total counts as 0", "main", "no-total", "changed, check latest", fewer),
     Known(369, "a running process misses new names", "main$", "", "changed", never, says=OUTDATED),
     Known(371, "a cast goes by position", "main$", "fields", "changed, check", anything),
     Known(372, "a map's keys as JSON", ".*client", "numbers", CLIENT, never, says=".*Only UTF8 keys"),
