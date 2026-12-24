@@ -17,10 +17,10 @@ use super::refilled::unit;
 use super::{Definition, Reflects, RollupFunction, partition_times, partitions};
 use crate::error::{Error, Result};
 use crate::maintain::is_not_found;
-use crate::property;
 use crate::ranges::{FAR, Ranges, ceil, floor, merge};
 use crate::table::{LiveEntry, Table};
 use crate::write::file_partition;
+use crate::{property, summary};
 
 /// The current snapshot of `table` and those before it, newest first, and what each did to the rows that were there.
 fn past_commits(table: &Table) -> impl Iterator<Item = (Commit, OldRows)> {
@@ -35,12 +35,11 @@ fn past_commits(table: &Table) -> impl Iterator<Item = (Commit, OldRows)> {
 
 /// What happened to the rows of `raw` that `rollup` was computed from.
 pub(crate) fn since_refresh(raw: &Table, rollup: &Table) -> Since {
-    match Reflects::of(rollup) {
-        Some(Reflects::Snapshot { sequence, .. }) => {
-            Since::commit(sequence, past_commits(raw), raw.contract().changed_rows.as_ref())
-        }
-        _ => Since::default(),
-    }
+    let Some(Reflects::Snapshot { sequence, .. }) = Reflects::of(rollup) else { return Since::default() };
+    // Timelake 0.7.0 and older write no field ids, and refresh a rollup as if all rows were still there. So whatever
+    // happened before such a refresh counts, too.
+    let checked = rollup.summary_value(summary::ROLLUP_FIELD_IDS).is_some();
+    Since::commit(if checked { sequence } else { 0 }, past_commits(raw), raw.contract().changed_rows.as_ref())
 }
 
 /// The property that records what the snapshots `expired` of `table` did to its rows, for the commit that removes them.

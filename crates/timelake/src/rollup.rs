@@ -36,7 +36,6 @@ use crate::lake::Lake;
 use crate::ranges::{FAR, Ranges, ceil, complement, floor, merge, subtract};
 use crate::storage::Uploads;
 use crate::table::{LiveEntry, Table};
-use crate::upgrade::build_index;
 use crate::write::file_partition;
 use crate::{format_duration, parse_duration, property, summary};
 
@@ -312,11 +311,6 @@ fn windows(ranges: &[Range<i64>], width: i64) -> Ranges {
         }
     }
     out
-}
-
-/// One query per range.
-fn each(ranges: Ranges) -> Vec<Option<Range<i64>>> {
-    ranges.into_iter().map(Some).collect()
 }
 
 /// The parts of `ranges` from `start` on.
@@ -616,7 +610,7 @@ pub(crate) fn refresh<'a>(
 }
 
 async fn refresh_now(lake: &Lake, name: &TableName, raw: Option<&Table>, mode: RollupRefresh) -> Result<Refresh> {
-    let mut rollup = lake.load(name).await?;
+    let rollup = lake.load(name).await?;
     let mut done = Refresh::default();
     if mode == RollupRefresh::Due && !is_due(&rollup) {
         return Ok(done);
@@ -645,7 +639,7 @@ async fn refresh_now(lake: &Lake, name: &TableName, raw: Option<&Table>, mode: R
     let files = raw.files().await?;
     // After a rollback, or a first refresh that stopped halfway, any bucket can have rows that the raw table hasn't.
     let any = rolled_back || reflected.is_none_or(|r| r == Reflects::Nothing);
-    let mut outdated = if any { None } else { outdated_buckets(&raw, &files, (&rollup, &def)).await? };
+    let outdated = if any { None } else { outdated_buckets(&raw, &files, (&rollup, &def)).await? };
     if outdated.is_none() && !any {
         done.recorded = nothing_tells(&raw, &files, (&rollup, &def)).await?;
     }
@@ -657,36 +651,31 @@ async fn refresh_now(lake: &Lake, name: &TableName, raw: Option<&Table>, mode: R
     if let (Some(from), Some(after)) = (from, after) {
         done.skipped = rows_before(&raw, &files, after, from).await?;
     }
-    let outdated = starting_at(outdated.take().unwrap_or_else(|| vec![-FAR..FAR]), kept.unwrap_or(-FAR));
+    let outdated = starting_at(outdated.unwrap_or_else(|| vec![-FAR..FAR]), kept.unwrap_or(-FAR));
     if any {
         after = None;
     }
-    let work = Work { raw: &raw, def: &def, session: refresh_session(lake, raw.name(), rollup.name()).await? };
+
+    let work = Work { raw: &raw, def: &def, session: crate::query::refresh_session(lake, raw.name(), name).await? };
     let until_done = reflected.map_or_else(HashMap::new, Reflects::record);
-    let had_rows = rollup.current_snapshot().is_some();
-    let replaced = replace::buckets(&work, rollup, &outdated, &until_done).await?;
-    (rollup, done.rows, done.replaced) = (replaced.rollup, replaced.rows, !replaced.buckets.is_empty());
-    if (any && had_rows || done.replaced) && rollup.last_value_index().is_none() {
-        // Replacing buckets took it, also in an earlier run that stopped after that.
-        rollup = build_index(&rollup).await?;
-    }
-    let windows: Vec<Option<Range<i64>>> = match to_append(&raw, &files, after, def.width, &outdated) {
-        Some(ranges) => {
-            let ranges = starting_at(subtract(&ranges, &replaced.buckets), from.unwrap_or(-FAR));
-            each(windows(&ranges, def.width))
-        }
-        // No time bounds on a file: recompute everything, in one query.
-        None => vec![from.map(|from| from..i64::MAX)],
-    };
+    let replaced = replace::buckets(&work, &rollup, &outdated, &until_done).await?;
+    (done.rows, done.replaced) = (replaced.rows, !replaced.buckets.is_empty());
+    let windows = to_append(&raw, &files, after, def.width, &outdated).map(|ranges| {
+        let ranges = starting_at(subtract(&ranges, &replaced.buckets), from.unwrap_or(-FAR));
+        windows(&ranges, def.width).into_iter().map(Some).collect()
+    });
+    // Without time bounds on each file, everything is computed again, in one query.
+    let windows: Vec<Option<Range<i64>>> = windows.unwrap_or_else(|| vec![from.map(|from| from..i64::MAX)]);
     let mut record = Reflects::Snapshot { id: snapshot_id, sequence }.record();
     record.insert(summary::ROLLUP_FIELD_IDS.into(), ids.to_string());
-    if windows.is_empty() && (done.skipped > 0 || reflected.is_some() && (unsaid || any || !outdated.is_empty())) {
+    let to_record = done.skipped > 0 || reflected.is_some() && (unsaid || any || !outdated.is_empty());
+    if !windows.is_empty() {
+        done.rows += work.append(replaced.rollup, &windows, [until_done, record]).await?;
+    } else if to_record {
         // Nothing to compute, but recorded, so that the next refresh doesn't look at these rows again.
         let nothing = Change::Delete { removed: vec![], lvi_cutoff: None, dropped_before: None };
-        commit(&rollup, nothing, record, Uploads::default()).await?;
-        return Ok(done);
+        commit(&replaced.rollup, nothing, record, Uploads::default()).await?;
     }
-    done.rows += work.append(rollup, &windows, [until_done, record]).await?;
     Ok(done)
 }
 

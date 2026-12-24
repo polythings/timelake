@@ -17,6 +17,7 @@ use crate::error::{Error, Result};
 use crate::ranges::{FAR, Ranges, ceil, complement, merge, subtract};
 use crate::storage::Uploads;
 use crate::table::{LiveEntry, Table};
+use crate::upgrade::build_index;
 use crate::write::file_partition;
 
 /// How often a partition is computed again because another process wrote to it meanwhile.
@@ -40,17 +41,20 @@ pub(super) struct Replaced {
 
 /// Computes the `outdated` buckets of `rollup` again, wherever it has files, and replaces them. Each commit has
 /// `record`, what the rollup reflects until it's all done.
+///
+/// These commits take the last-value index. It is built again at the end, also if an earlier run stopped before that.
 pub(super) async fn buckets(
     work: &Work<'_>,
-    mut rollup: Table,
+    rollup: &Table,
     outdated: &[Range<i64>],
     record: &HashMap<String, String>,
 ) -> Result<Replaced> {
     let (mut left, mut done, mut rows, mut lost) = (outdated.to_vec(), vec![], 0, 0);
+    let mut rollup = rollup.clone();
     loop {
         let files = rollup.files().await?;
         let Some(piece) = next_piece(&rollup, &files, &left, work.def.width) else {
-            return Ok(Replaced { rollup, buckets: merge(done), rows });
+            break;
         };
         match piece.replace(work, &rollup, record).await? {
             (Outcome::Committed(next, _), written) => {
@@ -70,6 +74,11 @@ pub(super) async fn buckets(
             }
         }
     }
+    let without_index = rollup.last_value_index().is_none() && rollup.current_snapshot().is_some();
+    if without_index && !outdated.is_empty() {
+        rollup = build_index(&rollup).await?;
+    }
+    Ok(Replaced { rollup, buckets: merge(done), rows })
 }
 
 /// The oldest partition of `rollup` that has files with buckets that are `left` to compute.
@@ -77,6 +86,10 @@ fn next_piece(rollup: &Table, files: &[LiveEntry], left: &[Range<i64>], width: i
     let mut partitions: BTreeMap<_, Vec<&LiveEntry>> = BTreeMap::new();
     for f in files {
         partitions.entry(file_partition(&f.data_file)).or_default().push(f);
+    }
+    if partitions.contains_key(&None) {
+        // A file that is in none can have any bucket, so all go at once.
+        partitions = BTreeMap::from([(None, files.iter().collect())]);
     }
     partitions.into_iter().find_map(|(partition, files)| {
         // A bucket is in the partition that it starts in.
