@@ -119,7 +119,8 @@ pub const CACHE_REQUEST_BYTES_OPTION: &str = "timelake_cache_request_bytes";
 
 /// Storage option: the most memory, in bytes, that a lake keeps of its tables' metadata files (manifest lists,
 /// manifests, last-value indexes, and Parquet footers), about as they take it; the least recently used are dropped
-/// first (default 256 MiB; 0: none are kept).
+/// first (default 256 MiB; 0: none are kept). It doesn't cover the newest version of each table a lake loaded (its
+/// metadata, and its list of data files with their column statistics), which is kept whatever the budget.
 pub const METADATA_CACHE_BYTES_OPTION: &str = "timelake_metadata_cache_bytes";
 
 /// Storage option: `on` (the default) makes the first table created through a [`Storage`] or its clones test whether
@@ -1481,6 +1482,19 @@ mod tests {
         assert!(Storage::open(&Url::parse("memory://").unwrap(), cache).unwrap().cache.is_some());
         let cache = HashMap::from([(CACHE_OPTION.to_string(), "ssd".to_string())]);
         assert!(Storage::open(&Url::parse("memory://").unwrap(), cache).is_err());
+    }
+
+    #[test]
+    fn metadata_cache_option() {
+        let open = |bytes: &str| {
+            let options = HashMap::from([(METADATA_CACHE_BYTES_OPTION.to_string(), bytes.to_string())]);
+            Storage::open(&Url::parse("memory://").unwrap(), options).map(|s| s.metadata_cache_bytes())
+        };
+        assert_eq!((open("1048576").unwrap(), open("0").unwrap()), (1 << 20, 0));
+        let default = Storage::open(&Url::parse("memory://").unwrap(), HashMap::new()).unwrap();
+        assert_eq!(default.metadata_cache_bytes(), 256 << 20);
+        let err = open("256MB").unwrap_err().to_string();
+        assert!(err.contains(METADATA_CACHE_BYTES_OPTION), "{err}");
     }
 
     /// The disk cache's keys name the endpoint requests go to, however it was given (here as

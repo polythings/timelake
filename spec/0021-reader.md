@@ -37,9 +37,9 @@ We don't try to beat DuckDB as a general engine. We win by using knowledge a gen
 | **Hot-tier merge** for instant freshness ([spec 14](0014-hot-tier.md)) | Planned |
 
 **Counters:** a query counts what it read (`timelake sql --stats`, `Lake.sql_with_stats()`, `Session::sql_with_stats`):
-data files considered and pruned by the metadata's bounds, row groups read and pruned by statistics and bloom filters,
-bytes, metadata and block cache hits, and requests by kind. Files and row groups are the query's own (its physical plan's
-metrics). Caches and requests are the lake's counters, compared before and after, since a request often serves several
+data files considered, pruned by the metadata's bounds, and opened, row groups read and pruned by statistics and bloom
+filters, bytes, metadata and block cache hits, and requests by kind. Files and row groups are the query's own (its
+physical plan's metrics). Caches and requests are the lake's counters, compared before and after, since a request often serves several
 queries. Requests are counted where `object_store` sends HTTP, so listings, retries and throttled answers are in.
 
 **Engine:** a DataFusion `TableProvider` per table, optimizer rules (rollup routing, latest-row rewrites, newest-first,

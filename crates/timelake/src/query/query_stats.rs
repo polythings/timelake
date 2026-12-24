@@ -53,8 +53,8 @@ pub struct ScanStats {
     pub files: u64,
     /// Files skipped by the column bounds in the table's metadata: of time, and any other filtered column.
     pub files_pruned: u64,
-    /// Files opened. The rest were pruned, or the query was done before it came to them, as `ORDER BY time DESC LIMIT`
-    /// is once it has its rows.
+    /// Files opened: the query looked at their footer, which can still rule out all their row groups. The rest were
+    /// pruned, or the query didn't need them any more when it came to them, as with `ORDER BY time DESC LIMIT`.
     pub files_opened: u64,
     /// Row groups skipped by their footer's statistics, of the row group or of its pages.
     pub row_groups_pruned_statistics: u64,
@@ -267,6 +267,29 @@ mod tests {
             let files = (stats.files, stats.files_pruned, stats.files_opened, stats.row_groups_read);
             assert_eq!(files, (3, 0, opened, opened), "{limit}");
         }
+    }
+
+    /// A sort with a limit rules out files while it runs: here, once it has a value, those with none. They aren't counted
+    /// as opened. Which file comes first is up to the scan, so the value is once in the first day and once in the last.
+    #[tokio::test]
+    async fn files_ruled_out_while_a_query_runs_are_not_opened() {
+        const DAYS: i64 = 8;
+        let mut opened = vec![];
+        for with_value in [0, DAYS - 1] {
+            let (lake, _store) = faulty_lake();
+            let mut table = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+            for day in 0..DAYS {
+                let rows = batch(&[(T0 + day * DAY, 1, 1.0)]);
+                let rows = if day == with_value { rows } else { rows.project(&[0, 1]).unwrap() };
+                table = table.append(&[rows], no_maintenance()).await.unwrap().0;
+            }
+            let session = Session::new(lake);
+            session.sql("SET datafusion.execution.target_partitions = 1").await.unwrap();
+            let stats = scan(&session, "SELECT * FROM iot.r ORDER BY value DESC NULLS LAST LIMIT 1").await;
+            assert_eq!((stats.files, stats.files_pruned), (8, 0));
+            opened.push(stats.files_opened);
+        }
+        assert!(opened.iter().all(|n| (1..=8).contains(n)) && opened.iter().any(|n| *n < 8), "{opened:?}");
     }
 
     /// A file that several partitions read parts of, or that is read twice to deduplicate it, is opened once.

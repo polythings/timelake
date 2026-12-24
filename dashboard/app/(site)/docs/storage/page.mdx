@@ -36,7 +36,7 @@ Timelake’s own options work with every backend:
 | `timelake_cache_memory_bytes`, `timelake_cache_disk_bytes` | The caches' budgets. Default 268435456 (256 MiB) and 4294967296 (4 GiB). |
 | `timelake_cache_block_bytes` | The block size. Default 1048576 (1 MiB). |
 | `timelake_cache_request_bytes` | The largest GET the cache sends: longer runs of missing blocks are split into parts fetched at once. Default 1048576 (1 MiB); `0` for no limit. More, smaller requests finish sooner when each request streams at a limited rate, as on S3 (about 50–90 MiB/s), at the price of more requests. |
-| `timelake_metadata_cache_bytes` | The most memory a lake object keeps of its tables’ [metadata](#metadata-cache). Default 268435456 (256 MiB); `0` keeps none. |
+| `timelake_metadata_cache_bytes` | The most memory a lake object keeps of its tables’ [metadata files](#metadata-cache). Default 268435456 (256 MiB); `0` keeps none. The newest version of each table it loaded, with the list of its data files, is kept in addition. |
 | `timelake_conditional_write_check` | `on` tests the store's [conditional writes](#conditional-writes-are-required) with the first table that an opened lake creates; `off` trusts the store. Default `on`; the local disk needs no test. |
 | `timelake_local_root` | Write objects under a local directory (see below). |
 
@@ -136,7 +136,14 @@ Measured on S3 from an EC2 instance in the same region: TSBS IoT repeat queries 
 
 A lake object also keeps metadata files in memory, already parsed: manifest lists, manifests, last-value indexes, and the footers of Parquet files. Like data files they never change, so they are never checked again. All sessions of the lake object share them. They have one budget, `timelake_metadata_cache_bytes`, and the least recently used go first. The sizes are estimates of the memory each takes, and a file larger than the whole budget is used but not kept.
 
-The footers of files with many columns take the most: in a table of 300 measurement columns, each took about 0.4 MB, and more row groups and pages per file add to that. If the tables you query need more than the budget, queries still give the same answers, but read some footers and manifests again, from the block cache or with a request each. Raise the budget for a process that queries many such tables; lower it, or set `0`, for a short-lived or small one. A running query keeps the footers of the files it reads until it ends, whatever the budget.
+The footers of files with many columns take the most: in a table of 300 measurement columns, each took about 0.4 MB, and more row groups and pages per file add to that. If the tables you query need more than the budget, queries still give the same answers, but read some footers and manifests again, from the block cache or with a request each. Raise the budget for a process that queries many such tables; lower it for one with little memory.
+
+Two things take memory whatever the budget:
+
+- **The newest version of each table the lake object loaded** (at most 1,024 tables), with the list of its data files and their column statistics: about 0.1 MB for a file of 300 columns.
+- **The footers of a running query.** A query gets the footers of all files left after pruning before it starts, and keeps them until it ends. That includes files it turns out not to need, such as the older ones under `ORDER BY time DESC LIMIT 10`.
+
+With `0`, or a budget much smaller than the metadata in use, a process that commits often sends more requests: each commit reads the last-value index again, and for the new head it reads the head it replaces (instead of a footer from each file) and the footers of at most one file besides those it wrote. A process that makes one commit needs none of this again, and loses nothing with `0`.
 
 ## Conditional writes are required
 
