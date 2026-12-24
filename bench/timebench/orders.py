@@ -574,8 +574,10 @@ class Orders:
         self.gate.open(lambda _: Fate.HOLD if self.gate.committed else Fate.SERVE)
         self.gate.settle(quiet=1, until=lambda: self.gate.committed)  # or until it gives up
         writer.kill()
-        result.notes.append("its version is left behind" if self.gate.committed else "it wrote no version")
-        return self.gate.committed
+        written = [r.key for r, status in self.gate.served if r.method == "PUT" and r.version and status == 200]
+        self.require(all(key in self.bucket.objects for key in written), "the writer took its version back")
+        result.notes.append("its version is left behind" if written else "it wrote no version")
+        return bool(written)
 
     # Orders with more than one held request
 

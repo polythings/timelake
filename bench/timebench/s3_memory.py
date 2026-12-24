@@ -224,10 +224,11 @@ class Gate:
             self.changed = time.monotonic()
 
     def open(self, rule: Rule = serve) -> None:
-        """Lets the held requests go on, and those that follow by this rule."""
+        """Lets the held requests go on, and those that follow by this rule, which can hold them again."""
         with self.lock:
             self.rule = rule
-        self.opened.set()
+            opened, self.opened = self.opened, threading.Event()
+        opened.set()
 
     @property
     def committed(self) -> bool:

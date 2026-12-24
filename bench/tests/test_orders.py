@@ -109,6 +109,19 @@ def test_a_held_request_reaches_the_store_when_the_gate_opens(server: Server, ga
     assert [(str(r), status) for r, status in gate.served] == [("PUT a", 200)]
 
 
+def test_an_open_gate_can_hold_what_comes_next(server: Server, gate: Gate) -> None:
+    gate.reset(orders.held_from(1))
+    gate.open(orders.held_from(2))
+    assert ask(server, "PUT", "a", b"x")[0] == 200
+    writer = threading.Thread(target=ask, args=(server, "PUT", "b", b"x"))
+    writer.start()
+    assert gate.reached.wait(5)
+    assert [str(r) for r, _ in gate.served] == ["PUT a"]
+    gate.open()
+    writer.join(5)
+    assert [str(r) for r, _ in gate.served] == ["PUT a", "PUT b"]
+
+
 def test_names_of_requests() -> None:
     names = {
         "lake/iot/r/data/x.parquet": "data",
