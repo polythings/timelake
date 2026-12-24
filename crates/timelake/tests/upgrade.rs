@@ -12,7 +12,8 @@ use arrow::array::{Float64Array, RecordBatch, StringArray, TimestampMicrosecondA
 use arrow::util::display::array_value_to_string;
 use common::{files_under, rows};
 use serde_json::{Map, Value};
-use timelake::{AppendOptions, Lake, MaintainOptions, Session, UpgradeOptions};
+use timelake::{AppendOptions, Lake, MaintainOptions, Session, Table, UpgradeOptions, property};
+use timelake_format::keys::KeyIds;
 use timelake_format::{FORMAT_VERSION, FormatVersion};
 
 fn fixtures() -> PathBuf {
@@ -124,6 +125,18 @@ async fn reads_what_every_release_wrote() {
     }
 }
 
+/// The columns that a table's stored field ids say are its key.
+fn stored_key(table: &Table) -> Vec<String> {
+    let Some(ids) = table.metadata().properties().get(property::KEY_FIELD_IDS) else { return vec![] };
+    let ids: KeyIds = ids.parse().unwrap();
+    let schema = table.schema();
+    let name = |id: i32| {
+        let mut fields = schema.fields().iter();
+        fields.find(|f| f.metadata()["PARQUET:field_id"] == id.to_string()).unwrap().name().clone()
+    };
+    ids.series_key.into_iter().chain([ids.time_column]).chain(ids.ingest_time_column).map(name).collect()
+}
+
 /// `upgrade` brings each table to the current format without changing an answer, and a table of an old release takes
 /// appends and maintenance like a new one.
 #[tokio::test(flavor = "multi_thread")]
@@ -135,6 +148,7 @@ async fn upgrades_what_every_release_wrote() {
             assert_eq!(table.contract().format_version, written, "{} {name}", f.version);
             let (table, _) = table.upgrade(&UpgradeOptions::default()).await.unwrap();
             assert_eq!(table.contract().format_version, FORMAT_VERSION, "{} {name}", f.version);
+            assert_eq!(stored_key(&table), table.contract().write_order(), "{} {name}", f.version);
         }
         check(&f, "upgraded").await;
         for name in f.expect["tables"].as_object().unwrap().keys() {

@@ -143,7 +143,7 @@ async fn the_properties_take_the_new_names() {
         [("series-key", Some("slot")), ("series-key", None), ("time-column", None), ("ingest-time-column", None)];
     for change in refused {
         let err = table.set_properties(&[change]).await.unwrap_err().to_string();
-        assert!(err.contains("(dev, time, _ingest_ts)") || err.contains("is sorted by"), "{change:?}: {err}");
+        assert!(err.contains("the same columns have now (dev, time, _ingest_ts)"), "{change:?}: {err}");
     }
     let table = table.set_properties(&[("series-key", Some("dev"))]).await.unwrap();
     assert_eq!(table.contract().series_key, ["dev"]);
@@ -175,7 +175,8 @@ async fn a_disputed_series_key_can_be_set_right() {
     change_metadata(&dir, &table, |m| m["properties"]["timelake.series-key"] = json!("slot"));
     let (_, table) = reopened(&dir).await;
     let why = table.append(&[readings(NAMES, 2)], no_maintenance()).await.unwrap_err().to_string();
-    assert!(why.contains(r#"timelake.series-key names "slot", but the table is sorted by "device", "time""#), "{why}");
+    assert!(why.contains(r#"timelake.series-key names "slot", but by the table's metadata it is "device""#), "{why}");
+    assert!(why.contains("timelake alter TABLE --set series-key=device"), "{why}");
     let table = table.set_properties(&[("series-key", Some("device"))]).await.unwrap();
     let (_, appended) = table.append(&[readings(NAMES, 2)], no_maintenance()).await.unwrap();
     assert_eq!(appended.rows, 2);
@@ -194,8 +195,8 @@ fn sorted_by(metadata: &mut Value, ids: [i32; 2]) {
     metadata["default-sort-order-id"] = json!(2);
 }
 
-/// If the columns of the key can't be told, or are gone, no setting makes others the key: readings of two devices at the
-/// same time would become duplicates.
+/// If the columns of the key can't be told, or are gone, no setting makes others the key: readings
+/// of two devices at the same time would become duplicates.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unclear_key_takes_no_other_columns() {
     let states: [(&str, fn(&mut Value)); 2] = [
@@ -235,7 +236,8 @@ async fn an_unclear_key_takes_no_other_columns() {
     }
 }
 
-/// The first sort order is the one the table was created with. Another engine can add more, for whatever has the names then.
+/// The first sort order is the one the table was created with. Another engine can add more, for
+/// whatever has the names then.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_later_sort_order_does_not_change_the_key() {
     let names = ["time", "slot", "device", "value"];
@@ -263,8 +265,8 @@ async fn a_later_sort_order_does_not_change_the_key() {
     }
 }
 
-/// The setting still has the name from before a swap, and the schema that says so is gone. Only the stored field ids can tell
-/// then that a rename is the reason.
+/// The setting still has the name from before a swap, and the schema that says so is gone. Only the
+/// stored field ids can tell then that a rename is the reason.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_swap_without_the_first_schema_needs_the_stored_ids() {
     for old in [false, true] {
@@ -291,8 +293,8 @@ async fn a_swap_without_the_first_schema_needs_the_stored_ids() {
     }
 }
 
-/// The rollup of a renamed table can't be refreshed yet. Snapshots still expire, or the table's metadata would grow with each
-/// commit.
+/// The rollup of a renamed table can't be refreshed yet. Snapshots still expire, or the table's
+/// metadata would grow with each commit.
 #[tokio::test(flavor = "multi_thread")]
 async fn snapshots_expire_although_a_rollup_cannot_be_refreshed() {
     let (dir, lake) = temp_lake();
