@@ -376,11 +376,12 @@ def test_a_known_issue_explains_only_what_follows_from_it(
         ("main: deleted-day, arrow: changed, check days", [ONE_DAY, OTHER_DAY], [ONE_DAY], 374),
         ("main: deleted-day, arrow: changed, check days", [ONE_DAY], [ONE_DAY, OTHER_DAY], 0),
         ("main: deleted-day, arrow: changed, check days", [OTHER_DAY], [ONE_DAY], 0),
-        ("main: rekeyed, arrow: changed back, check count", [{"n": 3}], [{"n": 2}], 305),
-        ("main: rekeyed, arrow: changed back, check count", [{"n": 1}], [{"n": 2}], 0),
-        ("main: rekeyed, arrow: changed back, check days", [ONE_DAY | {"n": 3}], [ONE_DAY], 305),
-        ("main: rekeyed, arrow: changed back, check days", [ONE_DAY | {"n": 1}], [ONE_DAY], 0),
-        ("main: rekeyed, arrow: changed back, check days", [OTHER_DAY | {"n": 3}], [ONE_DAY], 0),
+        ("main: rekeyed, arrow, changed-back-merged: changed back, check count", [{"n": 3}], [{"n": 2}], 407),
+        ("main: rekeyed, arrow, changed-back-merged: changed back, check count", [{"n": 1}], [{"n": 2}], 0),
+        ("main: rekeyed, arrow, changed-back: changed back, check count", [{"n": 3}], [{"n": 2}], 0),
+        ("main: rekeyed, arrow, changed-back-merged: changed back, check days", [ONE_DAY | {"n": 3}], [ONE_DAY], 407),
+        ("main: rekeyed, arrow, changed-back-merged: changed back, check days", [ONE_DAY | {"n": 1}], [ONE_DAY], 0),
+        ("main: rekeyed, arrow, changed-back-merged: changed back, check days", [OTHER_DAY | {"n": 3}], [ONE_DAY], 0),
         ("release: wider, arrow: changed, check latest", [{"temp": 0.0}], [{"temp": 1.0}], 400),
     ],
 )
@@ -388,7 +389,8 @@ def test_a_known_issue_goes_one_way(
     cases: compat.Cases, where: str, got: list[compat.Row], want: list[compat.Row], issue: int
 ) -> None:
     who, table, step = where.split(": ")
-    case = compat.Case(cases, *table.split(", "), "changed")
+    kind, head, *order = table.split(", ")
+    case = compat.Case(cases, kind, head, *(order or ["changed"]))
     case.compare(who, step, {"ok": got}, want)
     assert [p.issue for p in case.result.problems] == [issue]
 
@@ -441,7 +443,8 @@ SHOWN = {
     400: ("wider", "arrow", "changed", shown("release", "changed, check latest", OTHER, ONE)),
     288: ("added-field", "arrow", "changed", compat.Problem("main", "changed, append", CANT)),
     342: ("rekeyed", "arrow", "changed-back", shown("release", "changed back, check count", OTHER, ONE)),
-    305: ("rekeyed", "arrow", "changed-back", shown("main", "changed back, check count", OTHER, ONE)),
+    406: ("rekeyed", "arrow", "changed-back", shown("main", "changed back, check latest", OTHER, ONE)),
+    407: ("rekeyed", "arrow", "changed-back-merged", shown("main", "changed back, check count", OTHER, ONE)),
     290: ("no-total", "arrow", "changed-refreshed", shown("main", "changed, check latest", None, ONE)),
     366: ("no-total", "arrow", "changed", shown("release", "changed, check latest", None, ONE)),
     369: ("renamed", "arrow", "changed-held", compat.Problem("main", "changed, check rows", MISSING)),
