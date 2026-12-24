@@ -125,9 +125,9 @@ No rows are lost, but such a file stays small: later runs leave it alone too, an
 - **A column with a default value for older rows was added** (`initial-default`, Iceberg v3). Timelake doesn’t fill in such values. A program that does can rewrite the file.
 - **The fields inside a struct changed.** Timelake can’t rewrite these files yet ([#288](https://github.com/polythings/timelake/issues/288)).
 
-**Some of these tables take more memory to compact.** Usually compaction reads about one row group of each file at a time. It reads every file it merges whole, up to 24 at once, and sorts it again in two cases:
+**Some of these tables take more memory to compact.** Usually compaction reads about one row group of each file at a time. A file that isn’t known to be sorted by the key is read whole and sorted before the merge, up to 24 of them at once. These are files that another engine wrote, and in two cases also those of Timelake 0.7.0 and older:
 
-- A name that the time column, the insertion-time column, or a column of the series key has or had was also another column’s, for example because two columns swapped their names. Timelake 0.7.0 and older sort by the names, and nothing in a file says which version wrote it.
+- A name that the time column, the insertion-time column, or a column of the series key has or had was also another column’s, for example because two columns swapped their names. These versions sort by the names, and their files don’t say which columns that were.
 - The table’s metadata has lost an older schema, so that it doesn’t show whether a name has changed. Some programs remove schemas that no snapshot uses any more.
 
 ## upgrade

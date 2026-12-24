@@ -157,12 +157,13 @@ impl MaintainOptions {
     /// Whether planning takes a file that names `sort_order` for one in the order of the key before it has read the
     /// footer, and also after that in tiered mode.
     ///
-    /// If a name of a key column has moved, only the footer tells. An append doesn't ask: files of Timelake 0.7.0 say
-    /// nothing, so the next one would rewrite the whole table, and those after it read every footer. `timelake maintain`
-    /// rewrites such files once. When any file is merged, its footer decides whether it's sorted first.
+    /// An append takes every file for one, and rewrites none for its order alone: that could be all files of the table.
+    /// Timelake 0.7.0 names the table's default order in each file, which another program can have changed, and doesn't
+    /// say which columns it sorted by if names have moved. `timelake maintain` rewrites such files once. If a name of a
+    /// key column has moved, only the footer tells. When any file is merged, its footer decides whether it's sorted first.
     #[must_use]
     pub fn takes_for_sorted(&self, contract: &Contract, sort_order: Option<i32>) -> bool {
-        contract.names_key_order(sort_order) && (self.tiered || !contract.key_names_moved)
+        self.tiered || (contract.names_key_order(sort_order) && !contract.key_names_moved)
     }
 }
 
@@ -326,8 +327,8 @@ impl CompactionPlan {
 
 /// Which of `files` (a table's live files) to merge, in a table with `contract`.
 ///
-/// A partition with at least two small files (`min_small_files` in tiered mode), or any file not
-/// in the order of the key, is compacted. In tiered mode, runs of small files of one size tier are
+/// A partition with at least two small files (`min_small_files` in tiered mode) is compacted, and in full mode also
+/// one with any file not in the order of the key. In tiered mode, runs of small files of one size tier are
 /// merged; otherwise a partition holding an unsorted file or at most twice the target size is
 /// rewritten whole, and a larger one has its runs of small files merged. A file whose columns don't
 /// match the table's splits its partition: the files before and after it are looked at on their own.

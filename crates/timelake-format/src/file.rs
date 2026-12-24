@@ -22,9 +22,9 @@ use parquet::file::metadata::{KeyValue, ParquetMetaData, SortingColumn};
 use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterPropertiesPtr};
 use parquet::file::writer::SerializedFileWriter;
 use parquet::schema::types::{BasicTypeInfo, ColumnPath, TypePtr};
-use serde_json::json;
 
 use crate::error::WriteResult;
+use crate::keys::KeyIds;
 use crate::value::{CompressionCodec, FloatEncoding};
 use crate::{Contract, FormatError};
 
@@ -111,9 +111,10 @@ pub fn writer_properties(
     let keys = contract.sort_columns();
     if !keys.is_empty() {
         b = b.set_sorting_columns(Some(sorting_columns(schema, &keys)?));
-        let ids = contract.sort_ids();
-        if !ids.is_empty() {
-            let entries = [(SORTED_BY, json!(ids).to_string()), (ONE_ROW_PER_KEY, contract.dedup.to_string())];
+        if let Some(ids) = &contract.key_ids {
+            // The other field is about the table, not about this file.
+            let ids = KeyIds { settings_changed: false, ..ids.clone() };
+            let entries = [(SORTED_BY, ids.to_string()), (ONE_ROW_PER_KEY, contract.dedup.to_string())];
             b = b.set_key_value_metadata(Some(entries.map(|(key, value)| KeyValue::new(key.into(), value)).into()));
         }
     }
@@ -134,9 +135,11 @@ fn sorting_columns(schema: &SchemaRef, keys: &[String]) -> Result<Vec<SortingCol
     keys.iter().map(sorted_by).collect()
 }
 
-/// The entry of a footer's metadata with the Iceberg field ids of the columns that the rows are sorted by, as a JSON
-/// list. Timelake writes it since the version after 0.7.0. Parquet's own [`SortingColumn`]s can't replace it: 0.7.0
-/// records them too, by top-level instead of leaf column, and also for a file that it merged from files in another order.
+/// The entry of a footer's metadata with the Iceberg field ids of the columns that the rows are sorted by: the series key,
+/// the time, and the insertion time if the table has one. It is written as in the table property
+/// `timelake.key-field-ids` ([`KeyIds`]). Timelake writes it since the version after 0.7.0. Parquet's own
+/// [`SortingColumn`]s can't replace it: 0.7.0 records them too, by top-level instead of leaf column, and also for a file
+/// that it merged from files in another order.
 const SORTED_BY: &str = "timelake.sorted-by";
 
 /// The entry beside [`SORTED_BY`] that says whether no two rows of the file have the same key: `true` if the table had
@@ -148,8 +151,8 @@ fn entry<'a>(footer: &'a ParquetMetaData, key: &str) -> Option<&'a str> {
 }
 
 /// The field ids of the columns that the rows of the file with `footer` are sorted by, if Timelake recorded them.
-pub(crate) fn sorted_by_ids(footer: &ParquetMetaData) -> Option<Vec<i32>> {
-    serde_json::from_str(entry(footer, SORTED_BY)?).ok()
+pub(crate) fn sorted_by_ids(footer: &ParquetMetaData) -> Option<KeyIds> {
+    entry(footer, SORTED_BY)?.parse().ok()
 }
 
 /// The field ids of the columns that a file of Timelake 0.7.0 or older names as its sorting columns, in its `footer`:
@@ -576,9 +579,12 @@ mod tests {
     #[test]
     fn a_file_says_what_its_rows_are_sorted_by() {
         let (schema, contract) = keyed();
-        for (contract, recorded) in
-            [(contract.clone(), Some(vec![4, 6])), (Contract { key_ids: None, ..contract.clone() }, None)]
+        let ids = Some(r#"{"series-key":[4],"time-column":6,"ingest-time-column":7}"#.parse::<KeyIds>().unwrap());
+        // The table's metadata also says whether its settings have changed. That is no matter of the file.
+        let changed = ids.clone().map(|ids| KeyIds { settings_changed: true, ..ids });
+        for (key_ids, recorded) in [(contract.key_ids.clone(), contract.key_ids.clone()), (changed, ids), (None, None)]
         {
+            let contract = Contract { key_ids, ..contract.clone() };
             let footer = footer(&schema, &contract, |b| b);
             assert_eq!(sorted_by_ids(&footer), recorded);
             let sorting = footer.row_group(0).sorting_columns().unwrap();
@@ -595,8 +601,16 @@ mod tests {
         let without_dedup = Contract { dedup: false, ..contract.clone() };
         let other =
             Contract { key_ids: Some(r#"{"series-key":[3],"time-column":6}"#.parse().unwrap()), ..moved.clone() };
+        // The insertion time that the setting names has become another column.
+        let arrived = |id: i32| {
+            let ids = contract.key_ids.clone().map(|ids| KeyIds { ingest_time_column: Some(id), ..ids });
+            Contract { key_ids: ids, ..contract.clone() }
+        };
+        let (before, after) = (arrived(7), arrived(8));
         let ours = footer(&schema, &contract, |b| b);
         let with_copies = footer(&schema, &without_dedup, |b| b);
+        let once_before = footer(&schema, &before, |b| b);
+        let copies_before = footer(&schema, &Contract { dedup: false, ..before.clone() }, |b| b);
         // 0.7.0 says less, and numbers the columns otherwise. The struct is the first column.
         let old = |by: &[i32]| {
             let by = by.iter().map(|&column_idx| SortingColumn { column_idx, descending: false, nulls_first: true });
@@ -615,6 +629,10 @@ mod tests {
             ("ours, names moved", &moved, &ours, true, true),
             ("ours, by another column", &other, &ours, false, false),
             ("written without dedup", &contract, &with_copies, true, false),
+            ("without dedup, by its insertion time", &before, &copies_before, true, false),
+            ("without dedup, by another insertion time", &after, &copies_before, false, false),
+            ("without dedup, by one that was unset", &contract, &copies_before, false, false),
+            ("each reading once, by another insertion time", &after, &once_before, true, true),
             ("0.7.0's", &contract, &by_old, true, true),
             ("0.7.0's, names moved", &moved, &by_old, false, false),
             ("0.7.0's, with another series key", &contract, &by_other, false, false),

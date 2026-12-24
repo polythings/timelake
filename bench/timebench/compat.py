@@ -554,7 +554,16 @@ def possible(kind: Kind, order: str) -> bool:
     return undone and ("alter" not in steps or bool(kind.change.settings))
 
 
-CI = ("cached", "upgraded", "changed-held", "changed-refreshed", "changed-back", "kept", "kept-removed")
+CI = (
+    "cached",
+    "upgraded",
+    "changed-held",
+    "changed-refreshed",
+    "changed-back",
+    "changed-back-merged",
+    "kept",
+    "kept-removed",
+)
 """The orders that CI runs with every kind of table: enough for each entry of ``KNOWN`` about this version to show."""
 
 
@@ -835,6 +844,16 @@ KNOWN = (
         release=(0, 7, 0),
     ),
     Known(366, "a missing total counts as 0", "release", "no-total", "changed, check latest", fewer, release=(0, 7, 0)),
+    Known(406, "an index by a key that was set back", "main", "rekeyed", "changed back, check latest", anything),
+    Known(
+        407,
+        "files merged after the key was set back",
+        "main",
+        "rekeyed",
+        "changed back, check",
+        anything,
+        orders="changed-back-merged",
+    ),
     Known(
         290,
         "an index that 0.7.0 began too late",

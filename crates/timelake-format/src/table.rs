@@ -175,7 +175,7 @@ impl TableState {
     /// leave the older head; readers notice it is behind the listing and skip it. (The engine
     /// replaces a head with a conditional PUT instead, so it never moves back.) One of a dropped
     /// table is replaced whatever its version is. A writer that hasn't read the table's files
-    /// deletes a head that it would replace: readers then go by the metadata files.
+    /// has none to put there, and deletes the stored one if readers are better off without it.
     pub async fn write_head<S: Store>(&self, host: &S) -> WriteResult<()> {
         let uri = head_uri(&self.location);
         let Some(codec) = self.contract.head_format.as_deref().and_then(built_in) else {
@@ -183,7 +183,8 @@ impl TableState {
             return Ok(host.delete(&[uri]).await?);
         };
         let stored = host.get_range(&uri, 0, MAX_HEADER).await.ok();
-        let keep = match stored.as_ref().and_then(|prefix| Header::parse(prefix).map(|h| h.version)) {
+        let version = stored.as_ref().and_then(|prefix| Header::parse(prefix).map(|h| h.version));
+        let keep = match version {
             Some(version) => match version.cmp(&self.version) {
                 Ordering::Less => false,
                 // It can be another table's, which was dropped without a marker (spec 3).
@@ -199,7 +200,11 @@ impl TableState {
             return Ok(());
         }
         let Some(files) = &self.files else {
-            return if stored.is_some() { Ok(host.delete(&[uri]).await?) } else { Ok(()) };
+            let leads_here = match version {
+                Some(version) if version < self.version => self.is_reached_from(host, version).await?,
+                _ => false,
+            };
+            return if stored.is_some() && !leads_here { Ok(host.delete(&[uri]).await?) } else { Ok(()) };
         };
         let budget = self.contract.head_inline_bytes;
         let mut head = HeadBuilder::new(self.version, codec, self.metadata.to_json(), files, budget)?;
@@ -215,6 +220,14 @@ impl TableState {
             }
         }
         Ok(host.put(&uri, head.finish()?).await?)
+    }
+
+    /// Whether a reader gets from a head of the older `version` to this one. Readers that don't list the files (plain
+    /// HTTPS, web browsers) take the newer of the head and the hint, and go forward from there while there is a next
+    /// version. If the write of the hint has failed, an outdated head is all they have. But if the next version has
+    /// expired, they take the head for the newest one, and give outdated rows, or those of a dropped table.
+    async fn is_reached_from<S: Store>(&self, host: &S, version: u64) -> WriteResult<bool> {
+        Ok(host.exists(&metadata_uri(&self.location, version + 1)).await?)
     }
 
     /// Whether the stored head, of `version` above this one, was left by a table that was dropped without a marker, and

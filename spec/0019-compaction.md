@@ -74,18 +74,21 @@ one file.
   that is alone in its partition is rewritten by a full compaction, but not one of another engine that names the key's
   order, nor one written while `timelake.dedup` was off: only their footers would tell. Queries remove the copies in them
   each time.
+
+  **An append rewrites no file for its order alone.** Timelake 0.7.0 and older name the table's default order in every
+  file. If another program changed the default, each of them counts as unsorted, and since a cold partition is rewritten
+  whole, the first append after the upgrade would rewrite the whole table. So the compaction of an append goes by sizes
+  only, and takes every file for sorted until a merge reads its footer.
 - **Sort order after a rename (unreleased, #291, #305):** Timelake 0.7.0 and older sort by the names. After a swap, their
   files are sorted by the wrong column and still name the key's sort order. After a swap back, they merge such files as if
   they were sorted, and the result looks right in everything it records. So newer versions write the field ids of the
-  columns they sort by into the Parquet footer (`timelake.sorted-by`, a JSON list). If a name of a key column, now or
+  columns they sort by into the Parquet footer (`timelake.sorted-by`). If a name of a key column, now or
   before, has also been another column's, or if the metadata no longer has every schema and can't tell, only a file with
   the key's ids there counts as sorted. The plan of a full compaction (`maintain`, `upgrade`) then reads the footers, and
   each older file is rewritten once. Without the ids no file of such a table could count, and each run would rewrite all
-  of them. The compaction that an append brings still plans by the manifest: the first append after the upgrade would
-  otherwise rewrite the whole table, and each later one would read its footers. When it merges older files because of
-  their size, the footers say that they have to be sorted first. A plain rename isn't
-  such a case: 0.7.0 doesn't find the column then, and stops with an error. After the two renames that aren't detected, a
-  file from in between counts as sorted.
+  of them. An append reads no footers for its plan, as above. When it merges older files because of their size, their
+  footers say that they have to be sorted first. A plain rename isn't such a case: 0.7.0 doesn't find the column then,
+  and stops with an error. After the two renames that aren't detected, a file from in between counts as sorted.
 
 ### Streaming compaction (decided 2026-10-17, built in the engine 2026-10-17)
 
@@ -106,8 +109,8 @@ grew with the partition: fine on a server, too much for a 128 MB Cloudflare Work
 **Design.** Every data file Timelake writes is sorted by the write order `(series…, time, insertion time)` and free of
 duplicates on its own ([spec 12](0012-late-data-and-dedup.md)). Compaction becomes a k-way merge of its input files:
 - Each input is read as a stream of small batches; the merge keeps the next batch of each input and emits rows in
-  write order. Inputs are taken in commit order, so among rows with the same `(series…, time)` the later commit wins,
-  then the later insertion time, as before.
+  write order. Inputs are taken in commit order. Among rows with the same `(series…, time)`, the one with the
+  later insertion time wins, then the later commit, as before.
 - Duplicates are dropped as they meet: the last row of each `(series…, time)` is kept when dedup is on.
 - Memory is one batch per input, the row group being written, and one upload part, whatever the partition's size.
   Outputs larger than an upload part go up as multipart uploads.

@@ -4102,6 +4102,92 @@ async fn shared_writer_and_a_late_head_of_a_higher_version() {
     }
 }
 
+/// Serves the files in `dir` over HTTP, where a reader can't list them, and gives the lake's address.
+fn serve(dir: &Path) -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let dir = dir.to_path_buf();
+    std::thread::spawn(move || {
+        for connection in listener.incoming() {
+            let (dir, connection) = (dir.clone(), connection.unwrap());
+            std::thread::spawn(move || answer(&dir, connection));
+        }
+    });
+    address
+}
+
+/// Answers one GET or HEAD request, and closes the connection. Clients ask for the ranges `a-b`.
+fn answer(dir: &Path, mut connection: std::net::TcpStream) {
+    use std::io::{BufRead, BufReader, Write};
+
+    let lines = BufReader::new(connection.try_clone().unwrap()).lines();
+    let request: Vec<String> = lines.map_while(|line| line.ok().filter(|line| !line.is_empty())).collect();
+    let Some((method, path)) = request.first().and_then(|line| line.split_once(" /")) else { return };
+    let file = std::fs::read(dir.join(path.split(' ').next().unwrap()));
+    let range =
+        request.iter().find_map(|line| line.to_ascii_lowercase().strip_prefix("range: bytes=").map(String::from));
+    let (status, range_header, body) = match (file, range) {
+        (Err(_), _) => ("404 Not Found", String::new(), vec![]),
+        (Ok(file), None) => ("200 OK", String::new(), file),
+        (Ok(file), Some(range)) => {
+            let (start, end) = range.split_once('-').unwrap();
+            let (start, end) = (start.parse::<usize>().unwrap(), end.parse::<usize>().unwrap().min(file.len() - 1));
+            let header = format!("Content-Range: bytes {start}-{end}/{}\r\n", file.len());
+            ("206 Partial Content", header, file[start..=end].to_vec())
+        }
+    };
+    let head =
+        format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\n{range_header}Connection: close\r\n\r\n", body.len());
+    // The client may have gone away.
+    let _ = connection.write_all(head.as_bytes());
+    if method == "GET" {
+        let _ = connection.write_all(&body);
+    }
+}
+
+/// A shared writer without the table's files leaves an outdated head from which readers get to the newest version: if the
+/// hint is missing or too old, those that can't list have nothing else. It deletes a head whose next version has expired.
+/// Such a reader would take it for the newest version, and give its rows, also those of a table that was dropped.
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_writer_leaves_a_head_that_leads_to_its_version() {
+    for (dropped, leads_on) in [(false, true), (false, false), (true, true), (true, false)] {
+        let (dir, lake) = temp_lake();
+        let metadata = dir.path().join("iot/r/metadata");
+        let (head, hint) = (metadata.join("timelake-head"), metadata.join("version-hint.text"));
+        let mut t = lake.create_table("iot.r", &schema(), short_log()).await.unwrap();
+        let mut heads = HashMap::new();
+        for i in 0..10 {
+            t = append_values(t, i..i + 1).await;
+            heads.insert(t.version(), std::fs::read(&head).unwrap());
+        }
+        if dropped {
+            t = recreate_without_a_marker(dir.path(), short_log(), 10).await;
+        }
+        let newest = t.maintain(expire_only()).await.unwrap().0;
+        timelake::flush().await;
+        assert_eq!((newest.version(), metadata_versions(dir.path())), (12, vec![9, 10, 11, 12]));
+        let stored = if leads_on { 8 } else { 7 };
+        std::fs::write(&head, &heads[&stored]).unwrap();
+
+        let host = EngineHost::new(&reopen(&dir));
+        let state = TableState::load(&&host, newest.location()).await.unwrap();
+        assert_eq!(shared_append(&host, &state, 300).await.unwrap().version, 13);
+        let case = format!("of a dropped table: {dropped}, the next version is there: {leads_on}");
+        let left = std::fs::read(&head).ok().map(|head| Header::parse(&head).unwrap().version);
+        assert_eq!(left, leads_on.then_some(stored), "{case}");
+        // The writes of the hint have failed, or it never had one.
+        for old_hint in [Some("3"), None] {
+            match old_hint {
+                Some(version) => std::fs::write(&hint, version).unwrap(),
+                None => std::fs::remove_file(&hint).unwrap(),
+            }
+            let read = Lake::open(&serve(dir.path()), HashMap::new()).unwrap().table("iot.r").await;
+            let found = read.ok().map(|t| (t.version(), t.metadata().uuid() == newest.metadata().uuid()));
+            assert_eq!(found, leads_on.then_some((13, true)), "{case}, hint: {old_hint:?}");
+        }
+    }
+}
+
 /// Expiry deletes many versions with one request, in no order that is known. So the version of a head can be gone while
 /// an older one is still there. No table was dropped then, and the slow writer of the older one leaves the head.
 #[tokio::test]
@@ -4376,18 +4462,24 @@ async fn as_another(dir: &tempfile::TempDir, contract: impl FnOnce(Contract) -> 
     (host, state)
 }
 
-/// A table with the same 3,000 readings written twice (the value 1, then 2) by another program, in an order of its own: by
-/// time alone, which it has made the table's default order, with the id 2. That of the key is still there, with the id 1.
+/// Another program makes an order by time alone the table's default, with the id 2. That of the key is still there, with
+/// the id 1.
+fn change_default_order(dir: &tempfile::TempDir, table: &Table) {
+    change_metadata(dir, table, |metadata| {
+        let time = json!({"transform": "identity", "source-id": 1, "direction": "asc", "null-order": "nulls-first"});
+        metadata["sort-orders"].as_array_mut().unwrap().push(json!({"order-id": 2, "fields": [time]}));
+        metadata["default-sort-order-id"] = json!(2);
+    });
+}
+
+/// A table with the same 3,000 readings written twice (the value 1, then 2) by another program, in the order of
+/// [`change_default_order`].
 async fn sorted_by_time(copies: Copies) -> tempfile::TempDir {
     use timelake_format::maintain::{MaintainOptions as SharedMaintain, maintain};
 
     let (dir, lake) = temp_lake();
     let table = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
-    change_metadata(&dir, &table, |metadata| {
-        let time = json!({"transform": "identity", "source-id": 1, "direction": "asc", "null-order": "nulls-first"});
-        metadata["sort-orders"].as_array_mut().unwrap().push(json!({"order-id": 2, "fields": [time]}));
-        metadata["default-sort-order-id"] = json!(2);
-    });
+    change_default_order(&dir, &table);
     let by_time = |c: Contract| Contract { series_key: vec![], dedup: false, key_sort_orders: vec![2], ..c };
     let rows = [readings(0, 1.0), readings(0, 2.0)];
     for written in rows.chunks(if copies == Copies::OneAppend { 2 } else { 1 }) {
@@ -4443,6 +4535,26 @@ impl Writer {
             }
         }
         timelake::flush().await;
+    }
+
+    /// Appends with the maintenance that an append brings: how many files it merged.
+    async fn append_and_maintain(self, dir: &tempfile::TempDir, batch: RecordBatch) -> usize {
+        let lake = reopen(dir);
+        let table = lake.table("iot.r").await.unwrap();
+        let report = match self {
+            Self::Engine => {
+                let (_, result) = table.append(&[batch], AppendOptions::default()).await.unwrap();
+                result.maintenance.map(|report| report.unwrap().files_rewritten)
+            }
+            Self::Shared => {
+                let host = EngineHost::new(&lake);
+                let state = TableState::load(&&host, table.location()).await.unwrap();
+                let (_, result) = append(&&host, state, &[batch], &SharedAppend::default()).await.unwrap();
+                result.maintenance.map(|report| report.unwrap().files_rewritten)
+            }
+        };
+        timelake::flush().await;
+        report.unwrap_or_default()
     }
 
     /// Compacts everything there is to: how many files, and duplicates in them.
@@ -4507,6 +4619,33 @@ async fn a_file_with_duplicates_is_put_right() {
             assert_eq!(file_orders(&dir).await, [Some(1)], "{writer:?}, {copies:?}");
             assert_readings(&dir, [3000, 3000], "compacted").await;
         }
+    }
+}
+
+/// Timelake 0.7.0 names the table's default order in its files, also if another program has made it one that isn't the
+/// key's. That could be every file of the table, so an append rewrites none for it, however old the partition is. `maintain`
+/// does, and once.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_append_rewrites_no_file_for_its_order_alone() {
+    for writer in [Writer::Engine, Writer::Shared] {
+        let (dir, lake) = temp_lake();
+        let table = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+        change_default_order(&dir, &table);
+        for day in 0..4 {
+            let by_key = |c: Contract| Contract { key_ids: None, key_sort_orders: vec![2], ..c };
+            let (host, state) = as_another(&dir, by_key).await;
+            append(&&host, state, &[readings(day, 1.0)], &shared_no_maintenance()).await.unwrap();
+        }
+        for day in [20, 21] {
+            assert_eq!(writer.append_and_maintain(&dir, readings(day, 2.0)).await, 0, "{writer:?}, day {day}");
+        }
+        assert_eq!(file_orders(&dir).await, [Some(2), Some(2), Some(2), Some(2), Some(1), Some(1)], "{writer:?}");
+        assert_readings(&dir, [18000, 6000], "appended").await;
+
+        assert_eq!(writer.compact(&dir).await, (4, 0), "{writer:?}");
+        assert_eq!(file_orders(&dir).await, [Some(1); 6], "{writer:?}");
+        assert_eq!(writer.compact(&dir).await, (0, 0), "{writer:?}: once");
+        assert_readings(&dir, [18000, 6000], "compacted").await;
     }
 }
 

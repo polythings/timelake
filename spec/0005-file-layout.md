@@ -56,9 +56,11 @@ A data file says in two places what its rows are sorted by:
   columns are, by field id, those of the series key and the time, whichever order is the table's default. If the
   metadata has no such order, it names none.
 - **The Parquet footer** has the entry `timelake.sorted-by` in its key-value metadata: the field ids of the same
-  columns as a JSON list, such as `[2,1]`. Every Timelake writer after 0.7.0 adds it to a file that it sorted (appends,
-  compaction, and the WebAssembly writer), and leaves it out if the table's metadata doesn't tell the field ids. It takes
-  about 30 bytes. The footer's own `sorting_columns` are written as well, for other readers.
+  columns, and of the insertion time if the table has one, written as in the table property `timelake.key-field-ids`,
+  such as `{"series-key":[2],"time-column":1,"ingest-time-column":5}`. Every Timelake writer after 0.7.0 adds it to a
+  file that it sorted (appends, compaction, and the WebAssembly writer), and leaves it out if the table's metadata
+  doesn't tell the field ids. It takes about 80 bytes. The footer's own `sorting_columns` are written as well, for other
+  readers.
 - **Beside it, `timelake.one-row-per-key`** is `true` if the table had `timelake.dedup` on when the file was written, so
   that no two of its rows have the same series and time, and else `false`.
 
@@ -76,6 +78,11 @@ from a time when another program had set the key to another column, also after i
 If a name of a key column has also been another column's, `sorting_columns` aren't enough: after a swap back, 0.7.0 merges
 files in the wrong order as if they were sorted, and names the right columns. So in such a table, a file needs the entry
 `timelake.sorted-by`.
+
+**Copies of a reading go by the insertion time.** A file from a time with `timelake.dedup` off can have several, the
+latest one last. If `timelake.ingest-time-column` names another column by now, as it can after the old one was dropped, the
+last one needn't be the latest. So a file with `timelake.one-row-per-key` `false` also needs the insertion time that the
+table has now. In a file with one row per key, it doesn't matter. Files of 0.7.0 and older say neither.
 
 Any other file counts as unsorted: queries sort it and remove copies within it, and so does a merge
 ([spec 19](0019-compaction.md)). A sorted file with `timelake.one-row-per-key` `false` isn't sorted again, but queries
@@ -114,4 +121,5 @@ D16.
   spec when the specs were regrouped one per feature.
 - 2026-10-20: a compression level the codec doesn't have is an error, at creation and `alter` too
 - 2026-12-24: files record the field ids of the columns that they are sorted by (`timelake.sorted-by`, #305), and whether
-  they have one row per key (`timelake.one-row-per-key`, #360).
+  they have one row per key (`timelake.one-row-per-key`, #360). The insertion time is among them, because the setting can
+  name another column later.
