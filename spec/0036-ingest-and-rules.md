@@ -6,7 +6,7 @@ status: in-progress
 updated: 2026-12-24
 versions: [unreleased]
 related: [2, 11, 14, 37, 42]
-issues: [48, 109, 110, 270]
+issues: [48, 109, 110, 270, 424]
 ---
 
 # 36. Ingestion and rules
@@ -108,9 +108,16 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
 - **HTTP** (`http.rs`, feature `http`): a request costs its token check first, then room in the pipeline, its body,
   decompression, and decoding, each only if the one before passed (#54). It is answered after the commit, or with 503
   before the client's own timeout; an `Idempotency-Key` makes the retry safe. It listens on localhost unless told
-  otherwise, and beyond that needs a token or `allow_anonymous`. Connections have a limit in number, and in how long
-  they may take for a request: a gateway that lost its network would otherwise keep one open for good, and each takes a
-  file handle that the pipeline may need for its storage.
+  otherwise, and beyond that needs a token or `allow_anonymous`. Connections (`server.rs`) have a limit in number, in
+  how long they may take for a request, and in how long they may read nothing of an answer: a gateway that lost its
+  network would otherwise keep one open for good, and each takes a file handle that the pipeline may need for its
+  storage. An answer that needs no token ends its connection. A body takes room in the pipeline as it arrives, not when
+  it is announced.
+- **Line protocol**: the measurement is a field like the others, so without a column the line is rejected. Two
+  measurements can have the same tags, time, and field names, and would replace each other in a table that keeps one row
+  for each series key and time. For the same reason a line none of whose fields has a column makes no row with
+  `unknown_fields: ignore`. InfluxDB joins the lines of one point; that is still to do
+  ([#424](https://github.com/polythings/timelake/issues/424)).
 - **The place for the hot tier** ([spec 14](0014-hot-tier.md)) is between the buffer and the commit: a write-ahead log
   there would acknowledge batches earlier.
 
@@ -153,6 +160,7 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
 ## Open questions and issues
 
 - [#48](https://github.com/polythings/timelake/issues/48) Batch ids are forgotten when their snapshot expires
+- [#424](https://github.com/polythings/timelake/issues/424) HTTP input: join the lines of one point into one row, as InfluxDB does
 - [#270](https://github.com/polythings/timelake/issues/270) Question: which defaults and settings `timelake-ingest` should have
 - [#109](https://github.com/polythings/timelake/issues/109) Question: rule engine scope, a rules DSL or YAML presets with a SQL escape hatch
 - [#110](https://github.com/polythings/timelake/issues/110) Question: rule state on Lambda, and the sweep cadence for heartbeat rules
