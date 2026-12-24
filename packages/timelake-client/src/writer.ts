@@ -37,9 +37,18 @@ export interface Store {
   get(key: string): Promise<Uint8Array | null>
   getRange(key: string, start: number, length: number): Promise<Uint8Array>
   put(key: string, body: Uint8Array): Promise<void>
-  /** Writes only if no object has the key; false if one had. */
+  /**
+   * Writes only if no object has the key; false if one had. Don't send a request again that failed or timed out, but
+   * throw: the store may have carried it out, and would refuse the second one because of what the first one wrote. The
+   * writer would take its own commit for another's. It looks for the object, and tries again if there is none.
+   */
   putIfAbsent(key: string, body: Uint8Array): Promise<boolean>
   list(prefix: string): Promise<StoredObject[]>
+  /**
+   * Deletes objects; a missing one is no error. Don't send a request again that failed or timed out: the store may have
+   * carried it out, and another writer may have put a new object at the key since. A later maintenance run deletes what
+   * is left.
+   */
   delete(keys: string[]): Promise<void>
   exists?(key: string): Promise<boolean>
   /** Multipart uploads, for files larger than a part; without it, files are written in one put. */
@@ -85,6 +94,15 @@ export interface MaintainReport {
   rollupRows: number
   snapshotsExpired: number
   objectsDeleted: number
+  /** Files of the expired snapshots kept for running queries (`expired-file-retention`): a later run deletes them. */
+  objectsWaiting: number
+  /**
+   * Files due for deletion that the newest version still uses, so they stayed: listed by an expiry that was cut short or
+   * gave up before it published, or by a writer with an outdated version.
+   */
+  objectsKept: number
+  /** Files no snapshot uses any more in another store than the table, where another engine added them from: left alone. */
+  objectsOutside: number
   /** Time the run took. */
   seconds: number
   /** The table version after maintenance. */

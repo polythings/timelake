@@ -1,10 +1,13 @@
 //! Whether a version this process put is one of the table's, and which one is the table's newest:
 //! the requests around [`timelake_format::commit::Check`], which has the rules.
 
+use std::collections::BTreeSet;
+
 use bytes::Bytes;
 use timelake_format::commit::{Check, NewVersion, Outcome, Put, Step, Verdict, VersionId, other_table};
 use timelake_format::layout::metadata_uri;
 
+use super::PutResult;
 use crate::TableName;
 use crate::error::{Error, Result};
 use crate::storage::{ETag, Storage};
@@ -58,13 +61,6 @@ pub(super) async fn look_ahead(base: &Table) -> BaseFile {
     look(base).await.unwrap_or_else(|_| BaseFile::There(own_tag(base)))
 }
 
-/// How the put of a new version went.
-pub(super) struct PutResult {
-    pub put: Put,
-    /// What failed, if anything did.
-    pub failure: Option<Error>,
-}
-
 /// What a new version turned out to be.
 pub(super) enum Confirmed {
     /// A version of the table, and the newest one known by now.
@@ -85,13 +81,15 @@ pub(super) async fn confirm(
     put: PutResult,
 ) -> Result<Confirmed> {
     let unknown = |e: String| Error::CommitUnknown(format!("{} v{}: {e}", next.name(), next.version()));
-    let PutResult { put, failure } = put;
-    let landed = put == Put::Landed;
+    let PutResult { put, failure, .. } = put;
+    let (landed, refused) = (put == Put::Landed, put == Put::Refused);
     let snapshot = next.current_snapshot().filter(|s| base.metadata().snapshot_by_id(s.snapshot_id()).is_none());
     let new = NewVersion { id: next.id(), snapshot: snapshot.map(|s| (s.snapshot_id(), s.sequence_number())) };
-    let check = Check::new(base.id(), new, put);
-    let outcome = settle(base, base_tag, check).await.map_err(|e| unknown(e.to_string()))?;
-    let Outcome { verdict, newest } = outcome;
+    let mut check = Check::new(base.id(), new, put);
+    let Outcome { verdict, newest } = match settle(base, base_tag, &mut check).await {
+        Err(_) if refused => return Ok(Confirmed::Lost { newest: None }),
+        outcome => outcome.map_err(|e| unknown(e.to_string()))?,
+    };
     if landed && matches!(verdict, Verdict::Outdated | Verdict::Replaced | Verdict::Dropped) {
         // Nobody reads it, unless the table's files were deleted by hand: then nothing newer is there.
         let removed = remove_own(next.lake().storage(), &metadata_uri(next.location(), next.version()), bytes).await;
@@ -106,6 +104,8 @@ pub(super) async fn confirm(
         Verdict::Outdated => Ok(Confirmed::Lost { newest }),
         Verdict::Replaced => Err(replaced(base, newest.as_ref())),
         Verdict::Dropped => Err(dropped(base.name())),
+        // Only which version to go on from.
+        Verdict::Unknown(_) if refused => Ok(Confirmed::Lost { newest: None }),
         Verdict::Unknown(doubt) => {
             let failure = failure.map_or_default(|e| format!(" ({e})"));
             let other = newest
@@ -115,9 +115,37 @@ pub(super) async fn confirm(
     }
 }
 
+/// The newest version of the table `base` is a version of, and every version listed. An error if the table
+/// was dropped or replaced, or if it can't be told.
+pub(crate) async fn find(base: &Table) -> Result<(VersionId, BTreeSet<u64>)> {
+    let mut check = Check::find(base.id());
+    let Outcome { verdict, newest } = settle(base, &own_tag(base), &mut check).await?;
+    match (verdict, newest) {
+        (Verdict::Outdated, Some(newest)) => Ok((newest, check.into_listed())),
+        (Verdict::Unknown(doubt), _) => {
+            let what = "can't tell which version is the table's newest";
+            Err(Error::Conflict(format!("{}: {what}: {doubt}", base.name())))
+        }
+        (Verdict::Dropped, _) => Err(dropped(base.name())),
+        (_, newest) => Err(replaced(base, newest.as_ref())),
+    }
+}
+
+/// The version to go on from, if `e`, from building the next version on `base`, only says that the table has
+/// gone on: a file that `base` uses expired. The metadata file of `base` can still be there, if its delete
+/// hasn't arrived yet, or failed, or with settings that keep metadata files longer than snapshots. A load
+/// can then take `base` for the newest version, as the next one is gone. Any other `e` is returned.
+pub(super) async fn has_expired(base: &Table, e: Error) -> Result<Option<VersionId>> {
+    if !matches!(e, Error::ObjectStore(object_store::Error::NotFound { .. })) {
+        return Err(e);
+    }
+    let (newest, _) = find(base).await?;
+    if newest.version > base.version() { Ok(Some(newest)) } else { Err(e) }
+}
+
 /// Does what `check` asks for, until it is settled. `base_tag` is the `ETag` of `base`'s metadata
 /// file when the writer looked at it.
-async fn settle(base: &Table, base_tag: &ETag, mut check: Check) -> Result<Outcome> {
+async fn settle(base: &Table, base_tag: &ETag, check: &mut Check) -> Result<Outcome> {
     let storage = base.lake().storage();
     loop {
         match check.next() {
@@ -144,6 +172,8 @@ pub(crate) async fn remove_own(storage: &Storage, uri: &str, bytes: &Bytes) -> R
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use timelake_format::layout::hint_uri;
     use timelake_format::property;
 
@@ -152,7 +182,8 @@ mod tests {
         append, devices, expire, expiring, more, recreate, rows, stopped_append, table_with, thirty_more, versions,
     };
     use crate::testing::{
-        Held, Op, T0, answer, batch, faulty_lake, no_maintenance, opts, reopen, reopen_hint_lookup, schema,
+        FaultyStore, Held, Op, T0, answer, batch, faulty_lake, no_maintenance, opts, reopen, reopen_hint_lookup,
+        reopen_remote, schema,
     };
     use crate::{AppendOptions, MaintainOptions, Session};
 
@@ -288,6 +319,60 @@ mod tests {
         assert_eq!(devices(&store).await, rows((0..9).chain(10..11).chain(100..130)));
     }
 
+    /// Expiry has committed, and its deletes haven't arrived yet, or failed. The writer's version is still
+    /// there, and the one after it, which refuses the put: a lost race, though the newest version says
+    /// nothing about either any more. If only the writer's own version is left, the put lands. That can't be
+    /// told from a commit that expired, but the next try finds the number taken. If the manifest list of its
+    /// version is gone, too, a writer that only opened the table doesn't get that far: that says the same.
+    #[tokio::test]
+    async fn an_idle_writer_whose_version_expiry_has_not_deleted_yet() {
+        let cases = [(true, "off"), (false, "off"), (true, "1h"), (false, "1h")]
+            .into_iter()
+            .flat_map(|(next, retention)| [(next, retention, false), (next, retention, true)]);
+        for (next_is_there, retention, only_opened) in cases {
+            let case = format!("the next version is there: {next_is_there}, {retention}, only opened: {only_opened}");
+            let (lake, store) = faulty_lake();
+            let mut o = expiring(1);
+            o.properties.insert(property::EXPIRED_FILE_RETENTION.into(), retention.into());
+            let mut t = table_with(&lake, o, 0..1).await;
+            crate::flush().await;
+            if only_opened {
+                t = reopen(&store).table("iot.r").await.unwrap();
+            }
+            append(&lake.table("iot.r").await.unwrap(), 1).await.unwrap();
+            crate::flush().await;
+            let left: Vec<_> = (2..=if next_is_there { 3 } else { 2 }).map(|v| metadata_uri(t.location(), v)).collect();
+            let files = futures::future::join_all(left.iter().map(|uri| lake.storage().read(uri))).await;
+            let newest = thirty_more(&store).await.version();
+            for (uri, file) in left.iter().zip(files) {
+                lake.storage().write(uri, file.unwrap()).await.unwrap();
+            }
+            let one = || AppendOptions { batch_id: Some("b".into()), ..no_maintenance() };
+            let row = [batch(&[(T0 + 2, 2, 2.0)])];
+            let mut appended = t.append(&row, one()).await;
+            if !next_is_there && (!only_opened || retention == "1h") {
+                assert!(matches!(appended, Err(Error::CommitUnknown(_))), "{case}: {appended:?}");
+                assert_eq!(t.caught_up().await.version(), newest);
+                appended = t.append(&row, one()).await;
+            }
+            let (table, _) = appended.unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert_eq!(table.version(), newest + 1, "{case}");
+            // The version it began with is no worse than before, for other changes neither.
+            let again = append(&t, 3).await.unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert_eq!(again.version(), newest + 2, "{case}");
+            let settings = [("min-snapshots", Some("2"))];
+            let mut set = t.set_properties(&settings).await;
+            if !next_is_there && only_opened && retention == "off" {
+                // The appends noticed that files of the snapshot had expired. This reads none of them.
+                assert!(matches!(set, Err(Error::CommitUnknown(_))), "{case}: {set:?}");
+                set = t.set_properties(&settings).await;
+            }
+            assert_eq!(set.unwrap_or_else(|e| panic!("{case}: {e}")).version(), newest + 3, "{case}");
+            assert!(t.maintain(MaintainOptions::default()).await.unwrap().0.version() >= newest + 3, "{case}");
+            assert_eq!(devices(&store).await, rows((0..4).chain(100..130)), "{case}");
+        }
+    }
+
     /// A commit whose check runs only after many more commits is the table's all the same.
     #[tokio::test]
     async fn a_commit_is_found_many_versions_later() {
@@ -383,9 +468,11 @@ mod tests {
     /// version. Another writer that loaded it meanwhile can't compact and expire them away.
     #[tokio::test]
     async fn files_of_an_outdated_version_are_not_deleted_before_the_retry() {
-        for snapshots_left in ["33", "1"] {
+        for (snapshots_left, retention) in [("33", "off"), ("1", "off"), ("33", "1h"), ("1", "1h")] {
             let (lake, store) = faulty_lake();
-            let t = table_with(&lake, expiring(3), 0..9).await;
+            let mut o = expiring(3);
+            o.properties.insert(property::EXPIRED_FILE_RETENTION.into(), retention.into());
+            let t = table_with(&lake, o, 0..9).await;
             let mut put = store.hold(Op::Put, "/v11.metadata.json");
             let (appended, files) = tokio::join!(append(&t, 9), async {
                 put.arrived().await;
@@ -397,15 +484,19 @@ mod tests {
                 put.release();
                 listing.arrived().await;
 
-                // Compaction finds that the table is further; what expiry wrote can't be told.
+                // On it, compaction finds that the files are no longer the table's. Expiry goes on from the
+                // newest version if it finds files gone, and else can't tell what became of its version.
+                // Neither deletes any of its files.
                 let stray = reopen(&store).load_from(t.name(), 11).await.unwrap();
                 assert_eq!((stray.version(), stray.metadata().snapshots().count()), (11, 10));
                 let compact = MaintainOptions { expire: false, ..MaintainOptions::default() };
-                let compacted = stray.maintain(compact).await.map(|_| ());
+                let compacted = stray.maintain_this(compact).await.map(|_| ());
                 assert!(matches!(compacted, Err(Error::Conflict(_))), "{compacted:?}");
                 let only = MaintainOptions { compact: false, retention: false, ..MaintainOptions::default() };
-                let expired = stray.maintain(only).await.map(|_| ());
-                assert!(matches!(expired, Err(Error::CommitUnknown(_))), "{expired:?}");
+                match (stray.maintain_this(only).await, retention) {
+                    (Ok((expired, _)), "off") => assert!(expired.version() >= theirs.version(), "{expired:?}"),
+                    (expired, _) => assert!(matches!(expired, Err(Error::CommitUnknown(_))), "{retention}"),
+                }
 
                 expire(&theirs.set_properties(&keep(snapshots_left)).await.unwrap()).await;
                 listing.release();
@@ -422,7 +513,10 @@ mod tests {
             assert_eq!(devices(&store).await, expected);
             assert_eq!(files.len(), 10);
             for file in files.iter() {
-                assert!(lake.storage().exists(file.data_file.file_path()).await.unwrap(), "{snapshots_left} left");
+                assert!(
+                    lake.storage().exists(file.data_file.file_path()).await.unwrap(),
+                    "{snapshots_left} left, {retention}"
+                );
             }
         }
     }
@@ -472,25 +566,28 @@ mod tests {
         assert_eq!(devices(&store).await, rows((0..5).chain(100..130)));
     }
 
-    /// The version lands, the store says it was there already or fails, and by the time the writer
-    /// reads it back expiry has deleted it. Another outdated writer may have taken its name.
+    /// The version lands, and the answer is lost. By the time the writer reads it back, expiry has
+    /// deleted it. Another outdated writer may have taken its name, or the writer takes it itself when
+    /// it sends the version again.
     #[tokio::test]
     async fn a_commit_that_expired_before_it_was_read_back() {
-        for (op, snapshots, taken) in [
-            (Op::LandThenLose, 60, false),
-            (Op::LandThenLose, 60, true),
-            (Op::LandThenLose, 1, false),
-            (Op::LandThenLose, 1, true),
-            (Op::LandThenFail, 60, false),
-            (Op::LandThenFail, 60, true),
-            (Op::LandThenFail, 1, false),
+        for (snapshots, taken, remote) in [
+            (60, false, false),
+            (60, true, false),
+            (60, false, true),
+            (60, true, true),
+            (1, false, false),
+            (1, true, false),
+            (1, false, true),
+            (1, true, true),
         ] {
-            let what = format!("{op:?}, {snapshots} snapshots, taken: {taken}");
-            let (lake, store) = faulty_lake();
+            let what = format!("{snapshots} snapshots, taken: {taken}, remote: {remote}");
+            let store = Arc::new(FaultyStore::default());
+            let lake = if remote { reopen_remote(&store) } else { reopen(&store) };
             let t = table_with(&lake, expiring(snapshots), 0..4).await;
             crate::flush().await;
             let other = reopen(&store).table("iot.r").await.unwrap();
-            store.fail(op, "/v6.metadata.json");
+            store.fail(Op::LandThenFail, "/v6.metadata.json");
             let mut read = store.hold(Op::Get, "/v6.metadata.json");
             let (done, until_done) = tokio::sync::oneshot::channel();
             let ours = async {
@@ -524,6 +621,94 @@ mod tests {
             }
             let theirs = if taken && snapshots > 1 { 5..6 } else { 0..0 };
             assert_eq!(devices(&store).await, rows((0..5).chain(theirs).chain(100..130)), "{what}");
+        }
+    }
+
+    /// Whether the version landed or not, what the writer reads back tells, and it sends it again if it
+    /// isn't there. That is one commit, and the same goes for the first version of a table.
+    #[tokio::test]
+    async fn a_version_without_a_clear_answer_is_sent_again() {
+        let paused = || {
+            let store = Arc::new(FaultyStore::default());
+            (reopen_remote(&store), store)
+        };
+        for op in [Op::Put, Op::LandThenFail] {
+            let (lake, store) = paused();
+            store.fail(op, "/v1.metadata.json");
+            let mut read = store.hold(Op::Get, "/v1.metadata.json");
+            let schema = schema();
+            let (created, ()) = tokio::join!(lake.create_table("iot.r", &schema, opts()), async {
+                read.arrived().await;
+                store.heal();
+                read.release();
+            });
+            let t = created.unwrap_or_else(|e| panic!("{op:?}: {e}"));
+            let again = lake.create_table("iot.r", &schema, opts()).await;
+            assert!(matches!(again, Err(Error::AlreadyExists(_))), "{op:?}: {again:?}");
+
+            store.fail(op, "/v2.metadata.json");
+            let mut read = store.hold(Op::Get, "/v2.metadata.json");
+            let row = [batch(&[(T0, 0, 0.0)])];
+            let (appended, ()) = tokio::join!(t.append(&row, no_maintenance()), async {
+                read.arrived().await;
+                store.heal();
+                read.release();
+            });
+            let (t, report) = appended.unwrap_or_else(|e| panic!("{op:?}: {e}"));
+            assert_eq!((t.version(), report.commit.attempts), (2, 1), "{op:?}");
+            append(&t, 1).await.unwrap();
+            assert_eq!(devices(&store).await, rows(0..2), "{op:?}");
+        }
+    }
+
+    /// The first request timed out, and lands while the second is on its way, which is then refused by it.
+    #[tokio::test]
+    async fn a_version_that_lands_late_is_one_commit() {
+        for more in [0, 1] {
+            let store = Arc::new(FaultyStore::default());
+            let t = table_with(&reopen_remote(&store), opts(), 0..4).await;
+            let (uri, storage) = (metadata_uri(t.location(), 6), t.lake().storage().clone());
+            store.fail(Op::LandThenFail, "/v6.metadata.json");
+            let mut read = store.hold(Op::Get, "/v6.metadata.json");
+            let (appended, ()) = tokio::join!(append(&t, 4), async {
+                read.arrived().await;
+                store.heal();
+                // As if it hadn't arrived yet.
+                let late = storage.read(&uri).await.unwrap();
+                storage.delete(&uri).await.unwrap();
+                let mut second = store.hold(Op::Put, "/v6.metadata.json");
+                read.release();
+                second.arrived().await;
+                storage.write(&uri, late).await.unwrap();
+                for i in 100..100 + more {
+                    append(&reopen(&store).table("iot.r").await.unwrap(), i).await.unwrap();
+                }
+                second.release();
+            });
+            assert_eq!(appended.unwrap().version(), 6, "{more} more");
+            assert_eq!(devices(&store).await, rows((0..5).chain(100..100 + more)), "{more} more");
+        }
+    }
+
+    /// The writer sent its version once, but the store got it twice, and refused the second. The version
+    /// is there, or was, and its snapshot is the table's.
+    #[tokio::test]
+    async fn a_version_that_reached_the_store_twice_is_one_commit() {
+        for more in [0, 1, 30] {
+            let (lake, store) = faulty_lake();
+            let t = table_with(&lake, expiring(60), 0..4).await;
+            store.fail(Op::SendTwice, "/v6.metadata.json");
+            let mut listing = store.hold(Op::List, "iot/r/metadata");
+            let (appended, ()) = tokio::join!(append(&t, 4), async {
+                listing.arrived().await;
+                store.heal();
+                if more > 0 {
+                    self::more(&store, more).await;
+                }
+                listing.release();
+            });
+            assert_eq!(appended.unwrap().version(), 6, "{more} more");
+            assert_eq!(devices(&store).await, rows((0..5).chain(100..100 + more)), "{more} more");
         }
     }
 

@@ -71,6 +71,13 @@ pub(crate) async fn recreate_with(store: &Arc<FaultyStore>, o: TableOptions, n: 
     t
 }
 
+/// Deletes every file of `iot.r`, as Timelake 0.7.0 drops a table, or somebody does by hand.
+pub(crate) async fn drop_without_a_marker(lake: &Lake) {
+    crate::flush().await;
+    let files = lake.storage().list(&format!("{}/iot/r", lake.location())).await.unwrap();
+    lake.storage().delete_many(files.into_iter().map(|file| file.uri).collect()).await.unwrap();
+}
+
 /// The `device` of every row, as a new process reads them. The files have no row twice.
 pub(crate) async fn devices(store: &Arc<FaultyStore>) -> Vec<i32> {
     use arrow::array::AsArray;

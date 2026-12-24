@@ -6,7 +6,8 @@ use timelake_format::layout::{head_uri, hint_uri, metadata_uri, metadata_version
 
 use crate::error::Error;
 use crate::testing::commits::{
-    append, devices, expire, expiring, more, recreate, recreate_with, rows, stopped_append, table_with, versions,
+    append, devices, drop_without_a_marker, expire, expiring, more, recreate, recreate_with, rows, stopped_append,
+    table_with, versions,
 };
 use crate::testing::{Cut, FaultyStore, Op, faulty_lake, opts, reopen, reopen_hint_lookup, schema};
 use crate::{Table, TableOptions};
@@ -39,7 +40,7 @@ async fn nothing_there(store: &Arc<FaultyStore>) {
         let lake = reopen(store);
         let loaded = lake.table("iot.r").await;
         assert!(matches!(loaded, Err(Error::NotFound(_))), "{loaded:?}");
-        assert!(lake.tables("iot").await.unwrap().is_empty());
+        assert_eq!(lake.tables("iot").await.unwrap(), Vec::<crate::TableName>::new());
     }
 }
 
@@ -51,14 +52,6 @@ async fn there(store: &Arc<FaultyStore>, table: &Table, case: &str) {
         assert_eq!(loaded.id(), table.id(), "{case}");
         assert_eq!(lake.tables("iot").await.unwrap().len(), 1, "{case}");
     }
-}
-
-/// Deletes every file of `iot.r`, as Timelake 0.7.0 drops a table, or somebody does by hand.
-async fn delete_everything(store: &Arc<FaultyStore>) {
-    crate::flush().await;
-    let storage = reopen(store).storage().clone();
-    let files = storage.list(LOCATION).await.unwrap().into_iter().map(|file| file.uri).collect();
-    storage.delete_many(files).await.unwrap();
 }
 
 #[tokio::test]
@@ -96,11 +89,11 @@ async fn a_dropped_table_leaves_a_marker_and_the_next_one_goes_on_from_there() {
 async fn there_may_be_nothing_to_drop() {
     let (lake, store) = faulty_lake();
     lake.drop_table("iot.r").await.unwrap();
-    assert!(files(&store).await.is_empty());
+    assert_eq!(files(&store).await, Vec::<String>::new());
     // What an append that crashed right after somebody deleted the table left behind.
     lake.storage().write(&format!("{LOCATION}/data/a.parquet"), Bytes::from("?")).await.unwrap();
     lake.drop_table("iot.r").await.unwrap();
-    assert!(files(&store).await.is_empty());
+    assert_eq!(files(&store).await, Vec::<String>::new());
 }
 
 /// A table dropped and created again since the writer loaded it is another table: nothing is written to
@@ -513,11 +506,11 @@ async fn a_table_without_its_hint_gets_one() {
     }
 }
 
-/// The first version lands, and the store says that it was there already, or fails. The table is created. If
-/// the version isn't there, it may still arrive, so the outcome is unknown.
+/// The first version lands, but it reached the store twice, and the second one was refused, or the answer was
+/// lost. The table is created. If the version isn't there, it may still arrive, so the outcome is unknown.
 #[tokio::test]
 async fn a_create_whose_answer_was_lost() {
-    for (op, version) in [(Op::LandThenLose, 1), (Op::LandThenFail, 1), (Op::LandThenLose, 6), (Op::LandThenFail, 6)] {
+    for (op, version) in [(Op::SendTwice, 1), (Op::LandThenFail, 1), (Op::SendTwice, 6), (Op::LandThenFail, 6)] {
         let (lake, store) = faulty_lake();
         if version > 1 {
             table_with(&lake, opts(), 0..3).await;
@@ -542,7 +535,7 @@ async fn a_create_whose_answer_was_lost() {
 /// The same for the marker: a drop whose put failed deletes nothing.
 #[tokio::test]
 async fn a_drop_whose_answer_was_lost() {
-    for op in [Op::LandThenLose, Op::LandThenFail] {
+    for op in [Op::SendTwice, Op::LandThenFail] {
         let (lake, store) = faulty_lake();
         table_with(&lake, opts(), 0..3).await;
         store.fail(op, "/v5.metadata.json");
@@ -613,7 +606,7 @@ async fn below_a_leftover(o: TableOptions, n: i32) -> (Arc<FaultyStore>, Table) 
     let (mut put, mut new) = (store.hold(Op::Put, "/v7.metadata.json"), None);
     stopped_append(&old, 5, async {
         put.arrived().await;
-        delete_everything(&store).await;
+        drop_without_a_marker(&reopen(&store)).await;
         new = Some(table_with(&reopen(&store), o, 200..200 + n).await);
         crate::flush().await;
         let mut listing = store.hold(Op::List, "iot/r/metadata");
@@ -674,7 +667,7 @@ async fn a_file_right_above_such_a_table_hides_it() {
     let (lake, store) = faulty_lake();
     let old = table_with(&lake, opts(), 0..5).await;
     let old_file = lake.storage().read(&metadata_uri(LOCATION, 6)).await.unwrap();
-    delete_everything(&store).await;
+    drop_without_a_marker(&reopen(&store)).await;
     let new = table_with(&reopen(&store), opts(), 200..203).await;
     let mut listing = store.hold(Op::List, "iot/r/metadata");
     let (appended, ()) = tokio::join!(append(&new, 300), async {

@@ -134,6 +134,8 @@ test("a table that was dropped, and the next one under its name", async () => {
   ]
   const opened = new Lake(fx.url, { cacheMs: 0 }).table("iot.again")
   const old = (await opened.info()).version
+  const oldFile = path.join(meta, `v${old}.metadata.json`)
+  const oldMetadata = readFileSync(oldFile)
   fx.cli("drop", "iot.again")
   const reopened = () => new Lake(fx.url).table("iot.again")
   // The marker is all that is left, whatever the hint of a commit that was still on its way says.
@@ -156,7 +158,10 @@ test("a table that was dropped, and the next one under its name", async () => {
   }
   await expectTheNewOne(reopened())
   await expectTheNewOne(opened)
-  // The hint of the drop, or of a commit before it, arrives now.
+  // A writer that still has the dropped table finds the numbers free that the drop deleted, and ends before it
+  // sees that (#326). The hint of the drop, or of a commit before it, arrives now.
+  writeFileSync(oldFile, oldMetadata)
+  await expectTheNewOne(reopened())
   for (const late of [String(old + 1), hint]) {
     writeFileSync(path.join(meta, "version-hint.text"), late)
     await expectTheNewOne(reopened())
@@ -166,6 +171,8 @@ test("a table that was dropped, and the next one under its name", async () => {
   await expectTheNewOne(reopened())
   // The head of a commit before the drop arrives, too. Then only a listing would find the new table.
   writeFileSync(path.join(meta, "timelake-head"), head)
+  await expect(reopened().info()).rejects.toThrow("iot.again: the table was dropped")
+  rmSync(oldFile)
   await expect(reopened().info()).rejects.toThrow("iot.again")
   writeFileSync(path.join(meta, "version-hint.text"), String(newest))
   await expectTheNewOne(reopened())

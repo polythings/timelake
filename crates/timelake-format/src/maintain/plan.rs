@@ -3,14 +3,14 @@
 //! metadata files go, and what an expiry must not lose. The engine (`timelake::maintain`) and the
 //! shared writer ([`super::maintain`]) read files and commit around these.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::hash::BuildHasher;
 use std::time::Duration;
 
 use serde::{Serialize, Serializer};
 
-use crate::layout::metadata_version;
+use crate::commit::{Dropped, is_table};
 use crate::{Contract, duration_micros};
 
 /// Files smaller than this fraction of the target size count as small (worth compacting).
@@ -179,6 +179,16 @@ pub struct MaintainReport {
     pub snapshots_expired: usize,
     /// Objects deleted after expiry (data files, manifests, metadata files).
     pub objects_deleted: usize,
+    /// Objects only the expired snapshots used that stay for running queries: a later run deletes
+    /// them (`timelake.expired-file-retention`).
+    pub objects_waiting: usize,
+    /// Objects due for deletion that the newest version still uses, so they stayed: listed by an
+    /// expiry that was cut short or gave up before it published, or by a writer with an outdated
+    /// version of the table.
+    pub objects_kept: usize,
+    /// Files no snapshot uses any more that aren't in the table's store, so they stayed: another
+    /// engine had added them from elsewhere.
+    pub objects_outside: usize,
     /// Time taken.
     #[serde(rename = "seconds", serialize_with = "seconds")]
     pub duration: Duration,
@@ -195,6 +205,8 @@ impl MaintainReport {
             && self.files_dropped == 0
             && self.snapshots_expired == 0
             && self.objects_deleted == 0
+            && self.objects_kept == 0
+            && self.objects_outside == 0
             && self.rollups_refreshed == 0
     }
 
@@ -468,12 +480,96 @@ impl fmt::Display for MissingObject {
     }
 }
 
-/// The metadata files (of `listed`, the URIs under `layout::metadata_prefix`) that expiry deletes
-/// from a table at `version` whose metadata log has `log_len` entries: those older than the log.
-pub fn pruned_metadata(listed: impl IntoIterator<Item = String>, version: u64, log_len: usize) -> Vec<String> {
-    let keep_from = version.saturating_sub(u64::try_from(log_len).unwrap_or(u64::MAX).saturating_add(1));
-    listed.into_iter().filter(|uri| metadata_version(uri).is_some_and(|v| v < keep_from)).collect()
+/// Whose a metadata file is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Owner {
+    /// The table's.
+    Table,
+    /// Another table's, or it can't be read.
+    Other,
+    /// It is the marker of a table dropped before ([`Dropped`]).
+    Marker,
 }
+
+impl Owner {
+    /// Whose `metadata`, the content of a metadata file, is, for the table with `table_uuid`.
+    pub fn of(table_uuid: &str, metadata: &[u8]) -> Self {
+        match is_table(table_uuid, metadata) {
+            Some(true) => Self::Table,
+            _ if Dropped::read(metadata).is_some() => Self::Marker,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// Which metadata files expiry deletes: of the versions older than the table's metadata log, those that are
+/// the table's, and those that are dead.
+///
+/// Commits rely on this rule, in every writer (#256): the versions in a table's metadata log still
+/// have their files, and so has the one before the newest, so a commit can't take the place of one.
+/// One that takes the place of a deleted version is older than the log, of this version and of all
+/// after it, and the writer can tell from the newest version's log that it is on an outdated branch.
+/// Deleting a version that is in the log would break that.
+///
+/// The numbers say nothing about whose the files are where a table was dropped without a marker, as by
+/// Timelake 0.7.0: the next one under its name counts from 1 again (#293), and writers of both can go on
+/// side by side. So a writer reads each file before it deletes it, and leaves those of other tables. It
+/// does so:
+/// - Newest first, until [`MAX_FOREIGN_VERSIONS`] weren't its table's. The newest ones were in the
+///   table's log until now, so they are its own, and are deleted however many others are below.
+/// - Down to a marker ([`Dropped`]). It stays: it says that the numbers up to its own are used up. The files
+///   below it are of no table that is there, whoever wrote them and whenever, so all of them can go.
+/// - Deleting the oldest first, so that those left still lead up to the newest version. A process
+///   that sits on an old one goes from each to the next.
+#[derive(Clone, Debug)]
+pub struct Pruning {
+    /// The versions older than the log whose files weren't read yet, the newest last.
+    left: Vec<u64>,
+    /// Those to delete, the newest first.
+    pruned: Vec<u64>,
+    /// How many files read weren't the table's.
+    others: usize,
+}
+
+impl Pruning {
+    /// For a table at `version` whose metadata log has `log_len` entries, with the versions `listed`.
+    pub fn new(listed: &BTreeSet<u64>, version: u64, log_len: usize) -> Self {
+        let keep_from = version.saturating_sub(u64::try_from(log_len).unwrap_or(u64::MAX).saturating_add(1));
+        Self { left: listed.range(..keep_from).copied().collect(), pruned: vec![], others: 0 }
+    }
+
+    /// The versions whose files to read, in this order.
+    pub fn to_read(&self) -> impl Iterator<Item = u64> + use<> {
+        self.left.clone().into_iter().rev()
+    }
+
+    /// Takes whose the next file read is, `None` if it is gone. Returns whether to read on.
+    pub fn read(&mut self, owner: Option<Owner>) -> bool {
+        let Some(version) = self.left.pop() else { return false };
+        match owner {
+            Some(Owner::Table) => self.pruned.push(version),
+            Some(Owner::Marker) => self.pruned.extend(std::mem::take(&mut self.left).into_iter().rev()),
+            Some(Owner::Other) | None => self.others += 1,
+        }
+        !self.left.is_empty() && self.others < MAX_FOREIGN_VERSIONS
+    }
+
+    /// The versions whose metadata files to delete, in this order.
+    pub fn finish(self) -> Vec<u64> {
+        self.pruned.into_iter().rev().collect()
+    }
+}
+
+/// How many metadata files of other tables one expiry reads. They stay, so the next one reads them
+/// again.
+pub const MAX_FOREIGN_VERSIONS: usize = 100;
+
+/// How many metadata files a writer reads at a time, to see whose they are.
+pub const METADATA_READS: usize = 32;
+
+/// How many metadata files a writer deletes with one request. Before each it looks whether the
+/// version it committed is still there: if not, the names may be another table's by now.
+pub const PRUNED_AT_ONCE: usize = 250;
 
 #[cfg(test)]
 mod tests {
@@ -630,11 +726,65 @@ mod tests {
         assert_eq!(expired_snapshots(&kept, &snapshots, Some(6), &HashSet::<i64>::new(), later), Vec::<i64>::new());
     }
 
+    /// Only versions older than the metadata log go, whatever its length: commits rely on it (see
+    /// [`Pruning`]). A log of `n` entries at version `v` holds versions `v - n` to `v - 1`.
     #[test]
     fn old_metadata_files_beyond_the_log_are_pruned() {
-        let listed = (1..=6).map(|v| format!("s3://b/t/metadata/v{v}.metadata.json"));
-        let pruned = pruned_metadata(listed.chain(["s3://b/t/metadata/version-hint.text".into()]), 6, 2);
-        assert_eq!(pruned, ["s3://b/t/metadata/v1.metadata.json", "s3://b/t/metadata/v2.metadata.json"]);
+        let pruned = |version: u64, log_len: usize| {
+            pruned(Pruning::new(&(1..=version).collect(), version, log_len), |_| Some(Owner::Table))
+        };
+        assert_eq!(pruned(6, 2), [1, 2], "the log holds 4 and 5; the one before it stays too");
+        for version in 1..40 {
+            for log_len in 0..45 {
+                let gone = pruned(version, usize::try_from(log_len).unwrap());
+                let oldest_in_log = version - (version - 1).min(log_len);
+                assert!(gone.iter().all(|&v| v < oldest_in_log), "v{version}, a log of {log_len}: {gone:?}");
+                assert_eq!(gone, (1..version.saturating_sub(log_len + 1)).collect::<Vec<_>>());
+            }
+        }
+        let listed = BTreeSet::from([1, 2, 5, 7, 8, 9, 10, 11, 12]);
+        assert_eq!(Pruning::new(&listed, 12, 1).to_read().collect::<Vec<_>>(), [9, 8, 7, 5, 2, 1]);
+    }
+
+    /// What is deleted if `owner` says whose the file of each version is.
+    fn pruned(mut pruning: Pruning, owner: impl Fn(u64) -> Option<Owner>) -> Vec<u64> {
+        for version in pruning.to_read() {
+            if !pruning.read(owner(version)) {
+                break;
+            }
+        }
+        pruning.finish()
+    }
+
+    /// Below the marker of a dropped table, the numbers are dead. The marker says so, and stays.
+    #[test]
+    fn metadata_files_are_pruned_by_whose_they_are() {
+        let pruning = Pruning::new(&(1..=30).collect(), 30, 2);
+        let of = |v| match v {
+            20 => Some(Owner::Marker),
+            21.. => Some(Owner::Table),
+            _ => Some(Owner::Other),
+        };
+        let expected: Vec<u64> = (1..=19).chain(21..=26).collect();
+        assert_eq!(pruned(pruning.clone(), of), expected);
+        // An older marker goes.
+        assert_eq!(pruned(pruning.clone(), |v| if v == 10 { Some(Owner::Marker) } else { of(v) }), expected);
+        // Without one, what isn't the table's stays, or is gone already.
+        assert_eq!(pruned(pruning.clone(), |v| (v < 26).then_some(Owner::Table)), (1..=25).collect::<Vec<_>>());
+        assert_eq!(pruned(pruning, |v| of(v).filter(|&owner| owner != Owner::Marker)), (21..=26).collect::<Vec<_>>());
+        // After a limit, the rest waits for the next expiry.
+        let pruning = Pruning::new(&(1..=500).collect(), 500, 0);
+        let few = pruned(pruning, |v| Some(if (100..=450).contains(&v) { Owner::Other } else { Owner::Table }));
+        assert_eq!(few, (451..=498).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_metadata_file_says_whose_it_is() {
+        let table = br#"{"table-uuid": "aaaa"}"#;
+        assert_eq!(Owner::of("AAAA", table), Owner::Table);
+        assert_eq!(Owner::of("bbbb", table), Owner::Other);
+        assert_eq!(Owner::of("aaaa", b"?"), Owner::Other);
+        assert_eq!(Owner::of("aaaa", Dropped::new(Some("aaaa".into()), 1).to_json().as_bytes()), Owner::Marker);
     }
 
     #[test]

@@ -11,8 +11,10 @@
 //! right after it. It is of no table, so it is never passed over as another one's file.
 
 use std::collections::BTreeSet;
+use std::fmt;
 
 use serde::Deserialize;
+use serde::de::{Deserializer as _, IgnoredAny, MapAccess, Visitor};
 
 /// The newest version of the table, by the metadata files listed at its location.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -90,6 +92,37 @@ pub fn is_table(table_uuid: &str, metadata: &[u8]) -> Option<bool> {
     Facts::read(metadata).map(|facts| facts.is_table(table_uuid))
 }
 
+/// The `table-uuid` of the metadata file that begins with `start`; `None` if it comes later in the
+/// file, or not at all.
+pub fn table_uuid_in(start: &[u8]) -> Option<String> {
+    /// Puts the `table-uuid` of a JSON object where it says.
+    struct Finder<'a>(&'a mut Option<String>);
+
+    impl<'de> Visitor<'de> for Finder<'_> {
+        type Value = ();
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("table metadata")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+            while let Some(key) = map.next_key::<String>()? {
+                if key == "table-uuid" {
+                    *self.0 = Some(map.next_value()?);
+                    break;
+                }
+                map.next_value::<IgnoredAny>()?;
+            }
+            Ok(())
+        }
+    }
+
+    let mut found = None;
+    // An error, as the object doesn't end here, whether the `table-uuid` was found or not.
+    let _ = serde_json::Deserializer::from_slice(start).deserialize_map(Finder(&mut found));
+    found
+}
+
 /// Whether two metadata files are of the same table; `None` if one can't be read, or has no
 /// `table-uuid`.
 pub fn same_table(a: &[u8], b: &[u8]) -> Option<bool> {
@@ -146,6 +179,21 @@ impl Facts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_table_uuid_is_found_at_the_start_of_a_file() {
+        let file =
+            br#"{"format-version":2,"properties":{"table-uuid":"no"},"table-uuid":"a-1","location":"s3://lake"}"#;
+        assert_eq!(table_uuid_in(file).as_deref(), Some("a-1"));
+        let end = file.windows(6).position(|w| w == b"\"a-1\",").unwrap() + 5;
+        assert_eq!(table_uuid_in(&file[..end]).as_deref(), Some("a-1"), "up to the end of its value");
+        for cut in 0..end {
+            assert_eq!(table_uuid_in(&file[..cut]), None, "{cut}");
+        }
+        for other in [&b""[..], b"[1, 2]", b"{\"table-uuid\": 7}", b"no JSON"] {
+            assert_eq!(table_uuid_in(other), None);
+        }
+    }
 
     #[test]
     fn the_newest_version_comes_after_another() {

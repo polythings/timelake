@@ -29,7 +29,7 @@ from typing import IO, TYPE_CHECKING, Any, cast
 from timebench.s3_memory import BUCKET, Bucket, Fate, Gate, Request, Server
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Sequence
+    from collections.abc import Callable, Iterable, Iterator, Sequence
 
     from timebench.s3_memory import Rule
 
@@ -66,7 +66,10 @@ SCENARIOS = {
     "stale": "two writers hold the old table when it is dropped and created again; one is held after its commit",
     "cold": "a new process opens the new table beside a version that a writer of the old one left",
     "unmarked": "the same, but the table was dropped by deleting its files, so that the new one starts at version 1",
+    "below": "versions of a dropped table lie below its marker, with its hint and head, as 0.7.0 leaves them",
     "gap": "the metadata file before the newest version is missing",
+    "undeleted": "expiry has committed, but the metadata file of the writer's version is still there",
+    "unclear": "the PUT that commits gets no clear answer, or arrives twice",
     "again": "a batch is sent again after many commits by others, when the table has forgotten its id",
     "takeback": "a writer deletes the version it wrote after the drop, and the DELETE arrives when others have gone on",
 }
@@ -89,6 +92,7 @@ UNTRUE = "reported as written, but the table was dropped"
 STUCK = "the writer can't go on"
 BLOCKED = "others can't go on"
 LEFT = "something is left of the dropped table"
+REPEATED = "the client sent the PUT again by itself"
 BROKEN = "the check failed"
 NOTICED = "the writer noticed the drop, and left no version"
 """Not what a ``left`` order is about: it doesn't count as right, and at the commit itself it is a failure."""
@@ -283,6 +287,11 @@ def held_from(number: int) -> Rule:
 def only(number: int, fate: Fate) -> Rule:
     """Does something to one request."""
     return lambda r: fate if r.number == number else Fate.SERVE
+
+
+def versions(keys: Iterable[str]) -> list[int]:
+    """The table versions whose metadata files are among these keys."""
+    return [v for key in keys if (v := Request(0, "", key).version)]
 
 
 class Orders:
@@ -796,6 +805,63 @@ class Orders:
             result.known.append(BY_HAND)
             yield result
 
+    def below(self) -> Iterator[Result]:
+        """Versions of a dropped table lie below its marker.
+
+        A writer with 0.7.0 leaves them: it doesn't look whether its table is still there, and the numbers after its
+        version are free, as the drop has deleted the metadata files that had them.
+        """
+        self.bucket.restore(self.state("behind").objects)
+        self.drop()
+        marker = max(self.versions())
+        new = self.create(self.life.many)
+        for top in (marker - 1, marker - 6):
+            left = self.old_versions(top - 1, top)
+            newest = max(versions(left))
+            self.require(newest < marker, f"the old v{newest} isn't below the marker, v{marker}")
+            for first in ("append", "read"):
+                yield self.beside(new, left, Result("below", f"{first}, up to v{newest} below v{marker}"), first)
+
+    def beside(self, new: State, left: dict[str, bytes], result: Result, first: str) -> Result:
+        """A new process opens a table beside versions of a dropped one, whose are the hint and the head, too."""
+        want = dict(new.rows)
+        old = {key.removeprefix(FILES) for key in left}
+        kept = {key.removeprefix(FILES) for key in new.objects if key.startswith(FILES)} - old
+        deleted: list[set[str]] = []
+        for others in ({}, left):  # without them, to see what this append deletes anyway
+            process = self.writer()
+            self.bucket.restore(new.objects | others)
+            result.wrong.clear()
+            opened = result.expect(process.call("open", TABLE), STUCK, "open")
+            if opened and first == "read":
+                result.compare(process.call("read", TABLE, new=False), want, "its first read")
+            appended = opened and result.expect(process.call("append", "first", 0), STUCK, "append")
+            self.require(others or appended, "it can't append without the old versions either")
+            self.gate.settle()
+            deleted.append(kept - self.files())
+        want["first"] = int(appended)
+        if wrongly := deleted[1] - deleted[0]:
+            result.add(DELETED, f"deleted: {sorted(wrongly)[:4]}")
+        result.compare(self.rows(), want, "after it")
+        if result.expect(self.holder.call("open", TABLE), BLOCKED, "holder"):
+            if result.expect(self.holder.call("many", "old", 5000, self.life.many), BLOCKED, "holder"):
+                want["old"] = self.life.many  # enough for the new table to delete old versions
+            result.compare(self.rows(), want, "after many commits of others")
+        self.go_on(result, want)
+        return result
+
+    def old_versions(self, first: int, top: int) -> dict[str, bytes]:
+        """What commits of a dropped table wrote from version ``first`` or before on: the drop deleted the rest.
+
+        Up to version ``top``, or the last one before it: some commits are maintenance, and make versions too.
+        """
+        states = [self.save("old", None, first * 3 // 4)]
+        while states[-1].version < top:
+            states.append(self.save("old", "old", 1))
+        after = states[-1] if states[-1].version == top else states[-2]
+        before = next(s for s in reversed(states) if s.version < min(first, after.version))
+        return {key: data for key, data in after.objects.items() if before.objects.get(key) != data}
+
     def gap(self) -> Iterator[Result]:
         """Of the newest six versions the last but one is missing, and those before them."""
         for commits in range(5, 12):  # maintenance commits too: look for three versions in a row without it
@@ -832,6 +898,62 @@ class Orders:
                 answer = self.late.call("append", "w", 0)
             if result.expect(answer, STUCK, "append"):
                 want["w"] = 1
+            result.compare(self.rows(), want, "after the append")
+            self.holder.call("open", TABLE)
+            self.go_on(result, want)
+            yield result
+
+    def undeleted(self) -> Iterator[Result]:
+        """The writer's version has expired, and its file isn't deleted yet, or that failed; nor is the next one."""
+        version = self.state("fresh").version
+        path = f"{FILES}metadata/v{{}}.metadata.json"
+        following = self.save("one more", "fresh", 1).objects  # another writer's version of the number to write
+        for left in ("the next version is there, too", "the next version is deleted"):
+            result = Result("undeleted", left)
+            writer, state = self.start("behind")
+            with self.bucket.lock:
+                for number in (version, version + 1)[: 2 if left.endswith("too") else 1]:
+                    self.bucket.objects[path.format(number)] = following[path.format(number)]
+            want = dict(state.rows)
+            answer = writer.call("append", "w", 0, BATCH)
+            if UNKNOWN in answer.get("error", "") and left.endswith("deleted"):
+                result.notes.append("it is told that the outcome is unknown, and its row isn't there")
+                answer = writer.call("append", "w", 0, BATCH)
+            if result.expect(answer, STUCK, "append"):
+                want["w"] = 1
+            result.compare(self.rows(), want, "after the append")
+            self.holder.call("open", TABLE)
+            self.go_on(result, want)
+            yield result
+
+    def unclear(self) -> Iterator[Result]:
+        """The PUT that commits gets no clear answer, or arrives twice: one commit, and the writer says so."""
+        for how, fate in (
+            ("503, and not stored", Fate.BUSY),
+            ("503, though stored", Fate.STORED),
+            ("stored, and no answer", Fate.LOSE),
+            ("stored twice", Fate.TWICE),
+        ):
+            result = Result("unclear", how)
+            writer, state = self.start("fresh")
+            version = state.version + 1
+            seen: list[Request] = []
+
+            def first(request: Request, fate: Fate = fate, version: int = version, seen: list = seen) -> Fate:
+                if request.version != version:
+                    return Fate.SERVE
+                seen.append(request)
+                return fate if len(seen) == 1 else Fate.SERVE
+
+            self.gate.reset(first)
+            want = dict(state.rows)
+            if result.expect(writer.call("append", "w", 0, BATCH), STUCK, "append"):
+                want["w"] = 1
+            self.gate.settle()
+            self.require(seen and seen[0].method == "PUT", "the first request for the new version is its PUT")
+            result.request = str(seen[0])
+            if [r.method for r in seen[:2]] == ["PUT", "PUT"]:
+                result.add(REPEATED, "without a look whether the first one arrived")
             result.compare(self.rows(), want, "after the append")
             self.holder.call("open", TABLE)
             self.go_on(result, want)

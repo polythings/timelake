@@ -25,6 +25,7 @@ use parquet::file::metadata::ParquetMetaData;
 use crate::error::{Error, Result};
 use crate::footer;
 use crate::lake::Lake;
+use crate::table::LiveEntry;
 
 /// The metric of a scan's plan that counts the files it opened, each once: the partitions that share a file each open
 /// it, as does a second pass over the files. Files that a filter found while the scan runs rules out aren't opened.
@@ -50,14 +51,12 @@ impl ScanFiles {
     pub(super) async fn read_footers(
         &self,
         lake: &Lake,
-        files: &[PartitionedFile],
+        files: impl Iterator<Item = &LiveEntry>,
         prefetch: Option<usize>,
     ) -> Result<()> {
-        let base = lake.storage().base_url();
-        let reads = files.iter().map(|file| async move {
-            let (path, size) = (&file.object_meta.location, file.object_meta.size);
-            let footer = footer::read(lake, &format!("{base}/{path}"), size, prefetch).await?;
-            Ok::<_, Error>((path.clone(), footer))
+        let reads = files.map(|file| async move {
+            let path = lake.storage().path(file.data_file.file_path())?;
+            Ok::<_, Error>((path, footer::read(lake, file, prefetch).await?))
         });
         let read = futures::future::try_join_all(reads).await?;
         self.footers().extend(read);

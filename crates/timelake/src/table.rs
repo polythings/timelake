@@ -7,10 +7,11 @@ use futures::future::{BoxFuture, Shared};
 use iceberg::arrow::schema_to_arrow_schema;
 use iceberg::spec::{
     DataContentType, DataFile, DataFileBuilder, DataFileFormat, Datum, ManifestContentType, ManifestFile,
-    ManifestStatus, PrimitiveLiteral, SnapshotRef, TableMetadata, TableMetadataBuilder,
+    ManifestStatus, PrimitiveLiteral, PrimitiveType, SnapshotRef, TableMetadata, TableMetadataBuilder,
 };
-use timelake_format::commit::{VersionId, is_table};
+use timelake_format::commit::{VersionId, is_table, table_uuid_in};
 use timelake_format::iceberg as shared;
+use timelake_format::maintain::Owner;
 
 use crate::TableName;
 use crate::contract::Contract;
@@ -71,6 +72,23 @@ pub struct LiveEntry {
 }
 
 impl LiveEntry {
+    /// The file's lowest and highest value of the column with field id `id`: `None` where the manifest entry has none, and
+    /// for a float column that may hold NaN ([`Self::has_no_nan`]).
+    pub(crate) fn bounds(&self, id: i32) -> (Option<&Datum>, Option<&Datum>) {
+        let covers = |bound: &&Datum| {
+            let float = matches!(bound.data_type(), PrimitiveType::Float | PrimitiveType::Double);
+            !float || self.has_no_nan(id)
+        };
+        let f = &self.data_file;
+        (f.lower_bounds().get(&id).filter(covers), f.upper_bounds().get(&id).filter(covers))
+    }
+
+    /// Whether the float column with field id `id` holds no NaN for sure. Bounds leave NaN out, but SQL orders it: NaN
+    /// above every number, or below them if its sign bit is set. So bounds say nothing about a column with NaN.
+    pub(crate) fn has_no_nan(&self, id: i32) -> bool {
+        self.data_file.nan_value_counts().get(&id) == Some(&0)
+    }
+
     /// The file's lowest and highest value of the time column, field `time_id`, as its manifest
     /// entry records them; `None` where it doesn't.
     pub(crate) fn time_bounds(&self, time_id: i32) -> (Option<i64>, Option<i64>) {
@@ -223,6 +241,25 @@ impl Table {
         is_table(&self.metadata.uuid().to_string(), metadata)
     }
 
+    /// Whose the metadata file `uri` is, or `None` if it is gone. The first bytes say it in the files most
+    /// writers write, and the whole file in others.
+    pub(crate) async fn owner_of(&self, uri: &str) -> Result<Option<Owner>> {
+        const START: u64 = 1024;
+        let (storage, table_uuid) = (self.lake.storage(), self.metadata.uuid().to_string());
+        match storage.read_prefix_versioned(uri, START).await {
+            Ok(None) => return Ok(None),
+            Ok(Some((start, _))) => {
+                if let Some(uuid) = table_uuid_in(&start) {
+                    let own = uuid.eq_ignore_ascii_case(&table_uuid);
+                    return Ok(Some(if own { Owner::Table } else { Owner::Other }));
+                }
+            }
+            // An empty file has no first bytes. Other failures come again.
+            Err(_) => {}
+        }
+        Ok(storage.read_opt(uri).await?.map(|file| Owner::of(&table_uuid, &file)))
+    }
+
     /// Whether `other` is a version of the same table, and not of another one under its name.
     pub(crate) fn same_table(&self, other: &Self) -> bool {
         self.metadata.uuid() == other.metadata.uuid()
@@ -310,6 +347,16 @@ impl Table {
     /// Loads the latest committed version.
     pub async fn refresh(&self) -> Result<Table> {
         self.lake.load(&self.name).await
+    }
+
+    /// This table's newest version, to go on from after [`Error::CommitUnknown`](crate::Error::CommitUnknown):
+    /// this version may be far behind, and the next commit on it could end the same way. This version if the
+    /// newest can't be loaded, or if the table was dropped, whether or not there is another one with its name.
+    pub async fn caught_up(&self) -> Self {
+        match self.refresh().await {
+            Ok(newest) if newest.same_table(self) && newest.version() > self.version() => newest,
+            _ => self.clone(),
+        }
     }
 
     /// The current snapshot, if anything was ever committed.

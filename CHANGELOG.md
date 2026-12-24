@@ -10,6 +10,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Added
 
+- Benchmarks: `timebench writers` measures many writers on one table, closed loop or paced, with batches sent twice, and
+  compares every row with what was sent. One case lets a writer wait while another commits 150 times.
 - Storage option `timelake_metadata_cache_bytes` (default 256 MiB; `0` keeps nothing): one memory budget for manifest
   lists, manifests, last-value indexes, and Parquet footers, the least recently used dropped first. They were bounded by
   count, so their memory depended on the tables. A footer is kept once: queries kept it in two forms, one of them per
@@ -93,6 +95,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   of readings once. All four, hourly for 1,000 tags over 30 days: 3.5 → 2.1 s.
 - TypeScript client: `table.info()` has the table's `ingestTimeColumn` and `retention` (`90d`), as the CLI and Python
   give them.
+- Setting `expired-file-retention` (1 hour by default, `off` to delete at once): how long files stay after the last
+  snapshot using them was replaced. `maintain` reports the files that wait as `objects_waiting`.
 - `timelake create --schema` takes every Iceberg primitive type by name, such as `long`, `decimal(10,2)`,
   `timestamptz_ns` and `uuid`, besides the SQL spellings it took (`bigint`, `text`, `bool`).
 
@@ -135,14 +139,45 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   twice. It reads the file back now. If a table is there without its version hint, as after a create that crashed, it
   writes the hint before it says that the table exists.
 - **A commit whose metadata write was refused or failed, though it had landed,** could be taken for lost if other
-  writers committed and expired before the writer looked: its files were deleted, or its rows added twice.
+  writers committed and expired before the writer looked: its files were deleted, or its rows added twice. The store's
+  client no longer repeats this write after a server error; the writer does, after it has looked for its file. It takes
+  no longer than before to give up (3 minutes of server errors).
+- A commit whose metadata write timed out, or lost its connection, ended in "commit outcome unknown" at once. If the file
+  isn't there, the write is now sent again, for up to 30 seconds. The JavaScript writer sends it up to 5 times after any
+  error, which adds up to 1.5 seconds of waiting. A `Store` of your own for the JavaScript writer must not repeat
+  `putIfAbsent` itself (the AWS SDK does by default).
 - The error "commit outcome unknown", its documentation, and that of batch ids say what to do: repeat an append with the
   same batch id. The id is known only as long as the snapshot of the first append is kept, which the documentation left
   out in places. Before repeating a rollback, look whether the first one went through: a second rollback takes out what
-  others appended after the first.
+  others appended after the first. After this error, a Python `Table` goes on from the newest version.
 - A process that had a table open and was idle while others committed and expired kept reading its old version. It now
   finds the newest one, as it does a table that was dropped and created again.
 - `create_table` could succeed over an existing table that had lost its version hint, and its version 1 to expiry.
+- With many commits a minute, snapshots beyond `max-snapshots` expired within minutes and their files were deleted at
+  once, so a query still running on one failed with missing files. Files now stay for `expired-file-retention` after
+  they were replaced; storage holds up to an hour more of replaced files by default.
+- An expiry cut short after its commit left files nothing would ever delete. It now writes down what it is going to
+  delete before it commits, and a later run finishes the work.
+- One file that could not be deleted, such as one another engine added from another bucket, kept an expiry from deleting
+  the rest. Files elsewhere are now left alone and reported as `objects_outside`; after another failure the run goes on
+  and returns the error at the end.
+- A URI in a bucket whose name starts with the lake's (`s3://lake-2/…` for `s3://lake`) was taken for an object of the
+  lake.
+- Expiry by a writer whose version of the table was outdated could delete files the table still uses. It now checks what
+  the newest version uses right before it deletes, and reports what it kept for that reason as `objects_kept`. If it
+  can't tell, it deletes nothing. ([#256](https://github.com/polythings/timelake/issues/256))
+- **A table created right after a drop could lose all its metadata.** An expiry that was still running when another
+  process dropped the table and created it again deleted old metadata files by their number, and those of the new table
+  have the same ones, so every process then got "table not found". Expiry now makes sure that the files are its own
+  table's, and that the table is still there, before it deletes any.
+  ([#293](https://github.com/polythings/timelake/issues/293))
+- Queries lost rows with NaN in a float column when a file, a row group, or a page was skipped by its bounds, which leave
+  NaN out: `WHERE value > 7`, `value <> 5`, `value = 'NaN'`, and sorts with a limit could miss them, depending on how the
+  data was spread over files. A file that has NaN in a column, or whose manifest doesn't count them, is no longer skipped
+  by that column. With a float series key, two copies of a row whose key is NaN are now recognised when their files' key
+  ranges don't overlap (#284).
+- Timelake's writers counted no NaN in tables with a struct, list, or map column, among them the rollups that keep
+  aggregate states. They now do. In files written before, no float column skips anything until they are compacted (#284).
 - A query failed on a data file of another engine that has Parquet offset indexes for only some columns, once its footer
   came from the head or from the lake's cache. The indexes the reader drops are left out of the copy.
 - A lake at an Azure URL that names the container before the account

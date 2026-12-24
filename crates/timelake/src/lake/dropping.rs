@@ -17,7 +17,7 @@ use timelake_format::layout::{hint_uri, metadata_uri, metadata_version};
 
 use super::Lake;
 use crate::TableName;
-use crate::commit::{back_off, gave_up, remove_own};
+use crate::commit::{PutResult, back_off, gave_up, put_version, remove_own};
 use crate::error::{Error, Result};
 use crate::storage::{ETag, VersionedWrite};
 use crate::table::Table;
@@ -104,9 +104,8 @@ impl Lake {
     async fn place(&self, table: &Table, bytes: &Bytes) -> Result<Placed> {
         let (location, version) = (table.location(), table.version());
         let unknown = |e: String| Error::CommitUnknown(format!("{} v{version}: {e}", table.name()));
-        let Some(e_tag) = self.put_version(location, version, bytes).await.map_err(|e| unknown(e.to_string()))? else {
-            return Ok(Placed::Not);
-        };
+        let landed = self.put_marker_or_first(location, version, bytes).await.map_err(|e| unknown(e.to_string()))?;
+        let Some(e_tag) = landed else { return Ok(Placed::Not) };
         let newest = self.newest_file(location, |newest, _| newest != version).await;
         let ours = match newest.map_err(|e| unknown(e.to_string()))? {
             Some((newest, None)) => newest == version,
@@ -123,23 +122,17 @@ impl Lake {
     }
 
     /// Puts `bytes` as version `version` if there is none, and returns its `ETag`; `None` if another one is
-    /// there. A put that reports a failure may have landed all the same, so the file is read back. An error
-    /// if it isn't there then: it may still arrive.
-    async fn put_version(&self, location: &str, version: u64, bytes: &Bytes) -> Result<Option<ETag>> {
+    /// there. An error if that can't be told: it may still arrive.
+    async fn put_marker_or_first(&self, location: &str, version: u64, bytes: &Bytes) -> Result<Option<ETag>> {
         let uri = metadata_uri(location, version);
-        let answer = self.storage().create(&uri, bytes.clone()).await;
-        if let Ok(Some(e_tag)) = answer {
-            return Ok(Some(e_tag));
-        }
-        let found = self.storage().read_tagged(&uri).await;
-        let content = found.as_ref().map(|f| f.as_ref().map(|(bytes, _)| bytes.as_ref()));
-        match Put::read_back(answer.is_err(), &content, bytes, version) {
-            Put::Landed => Ok(Some(found?.map_or_default(|(_, e_tag)| e_tag))),
-            Put::Refused(_) => Ok(None),
-            Put::Unsure => {
-                answer?;
-                found?;
-                Ok(None)
+        match put_version(self.storage(), &uri, version, bytes).await {
+            PutResult { put: Put::Landed, e_tag, .. } => Ok(Some(e_tag)),
+            PutResult { put: Put::Unsure(None), failure: Some(e), .. } => Err(e),
+            // What sent it twice on its way to the store, such as a load balancer, passes on that the second one
+            // was refused.
+            PutResult { .. } => {
+                let found = self.storage().read_tagged(&uri).await?;
+                Ok(found.filter(|(file, _)| file == bytes).map(|(_, e_tag)| e_tag))
             }
         }
     }
@@ -216,7 +209,7 @@ impl Lake {
         };
         let marker = Dropped::new(table.clone(), chrono::Utc::now().timestamp_millis());
         let bytes = Bytes::from(marker.to_json());
-        if self.put_version(location, version, &bytes).await.map_err(|e| unknown(e.to_string()))?.is_none() {
+        if self.put_marker_or_first(location, version, &bytes).await.map_err(|e| unknown(e.to_string()))?.is_none() {
             return Ok(false);
         }
         let newest = self.newest_file(location, |newest, _| newest != version).await;

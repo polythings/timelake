@@ -1,8 +1,8 @@
 //! Counting the requests an object store gets (spec 21). The count is taken where `object_store` sends HTTP requests,
 //! so it includes listings, retries, and each part of a multipart upload.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
 use object_store::ClientOptions;
@@ -127,26 +127,54 @@ impl RequestKind {
 /// (`requests_are_counted_on_every_store` tests it).
 #[derive(Debug)]
 pub(crate) struct CountingConnector<C> {
-    inner: C,
+    inner: Arc<C>,
     /// How many clients were connected.
     clients: Arc<AtomicUsize>,
+    /// The one connected last.
+    last: Connected,
     counters: Arc<RequestCounters>,
+}
+
+impl<C> Clone for CountingConnector<C> {
+    fn clone(&self) -> Self {
+        let Self { inner, clients, last, counters } = self;
+        Self { inner: inner.clone(), clients: clients.clone(), last: last.clone(), counters: counters.clone() }
+    }
 }
 
 impl<C: HttpConnector> CountingConnector<C> {
     pub(crate) fn new(inner: C, counters: Arc<RequestCounters>) -> Self {
-        Self { inner, clients: Arc::default(), counters }
+        Self { inner: Arc::new(inner), clients: Arc::default(), last: Connected::default(), counters }
+    }
+
+    /// Connects nothing new, but gives the client for objects of the store built with this one, for a
+    /// second store that differs from it only in how it uses the client. Both then share connections.
+    pub(crate) fn connected(&self) -> Connected {
+        self.last.clone()
+    }
+}
+
+/// See [`CountingConnector::connected`].
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Connected(Arc<Mutex<Option<HttpClient>>>);
+
+impl HttpConnector for Connected {
+    fn connect(&self, _options: &ClientOptions) -> object_store::Result<HttpClient> {
+        let last = self.0.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        last.ok_or_else(|| object_store::Error::Generic { store: "HTTP", source: "no client is connected yet".into() })
     }
 }
 
 impl<C: HttpConnector> HttpConnector for CountingConnector<C> {
     fn connect(&self, options: &ClientOptions) -> object_store::Result<HttpClient> {
-        Ok(HttpClient::new(Counting {
+        let client = HttpClient::new(Counting {
             inner: self.inner.connect(options)?,
             number: self.clients.fetch_add(1, Ordering::Relaxed) + 1,
             clients: self.clients.clone(),
             counters: self.counters.clone(),
-        }))
+        });
+        *self.last.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(client.clone());
+        Ok(client)
     }
 }
 
@@ -186,7 +214,7 @@ impl HttpService for Counting {
 #[cfg(test)]
 pub(crate) mod tests {
     use std::fmt;
-    use std::sync::Mutex;
+    use std::time::Duration;
 
     use futures::TryStreamExt;
     use object_store::aws::AmazonS3Builder;
@@ -200,18 +228,38 @@ pub(crate) mod tests {
 
     const LISTING: &str = "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>";
 
-    type Answer = dyn Fn(&HttpRequest) -> HttpResponse + Send + Sync;
+    type Answer = dyn Fn(&HttpRequest) -> Result<HttpResponse, HttpError> + Send + Sync;
 
     /// An HTTP server in memory: `answer` says what each request gets.
     #[derive(Clone)]
     pub(crate) struct FakeServer {
         answer: Arc<Answer>,
+        takes: Duration,
         seen: Arc<Mutex<Vec<String>>>,
+        connected: Arc<AtomicUsize>,
     }
 
     impl FakeServer {
         pub(crate) fn new(answer: impl Fn(&HttpRequest) -> HttpResponse + Send + Sync + 'static) -> Self {
-            Self { answer: Arc::new(answer), seen: Arc::default() }
+            Self::failing(Duration::ZERO, move |r| Ok(answer(r)))
+        }
+
+        /// One that takes this long for each request, and can leave it without an answer.
+        pub(crate) fn failing(
+            takes: Duration,
+            answer: impl Fn(&HttpRequest) -> Result<HttpResponse, HttpError> + Send + Sync + 'static,
+        ) -> Self {
+            Self { answer: Arc::new(answer), takes, seen: Arc::default(), connected: Arc::default() }
+        }
+
+        /// The method and the URI of each request so far.
+        pub(crate) fn seen(&self) -> Vec<String> {
+            self.seen.lock().unwrap().clone()
+        }
+
+        /// How many clients were connected, each with connections of its own.
+        pub(crate) fn connected(&self) -> usize {
+            self.connected.load(Ordering::Relaxed)
         }
     }
 
@@ -223,6 +271,7 @@ pub(crate) mod tests {
 
     impl HttpConnector for FakeServer {
         fn connect(&self, _options: &ClientOptions) -> object_store::Result<HttpClient> {
+            self.connected.fetch_add(1, Ordering::Relaxed);
             Ok(HttpClient::new(self.clone()))
         }
     }
@@ -231,7 +280,10 @@ pub(crate) mod tests {
     impl HttpService for FakeServer {
         async fn call(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
             self.seen.lock().unwrap().push(format!("{} {}", request.method(), request.uri()));
-            Ok((self.answer)(&request))
+            if !self.takes.is_zero() {
+                tokio::time::sleep(self.takes).await;
+            }
+            (self.answer)(&request)
         }
     }
 

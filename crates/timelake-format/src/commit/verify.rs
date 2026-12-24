@@ -34,6 +34,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use super::dropped::Dropped;
+use super::put::Put;
 use super::versions::{Facts, VersionId, is_table};
 use crate::layout::{metadata_uri, metadata_version};
 
@@ -44,34 +45,6 @@ pub struct NewVersion {
     pub id: VersionId,
     /// The id and sequence number of the snapshot it adds, if it adds one.
     pub snapshot: Option<(i64, i64)>,
-}
-
-/// How the put of a version's metadata file went, as far as the file itself tells.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Put {
-    /// The writer's file is there.
-    Landed,
-    /// The store said that a file was there already: this one, which isn't the writer's, or `None`
-    /// if it is gone again, or can't be read. The writer's may still have landed at a first try,
-    /// and expired since.
-    Refused(Option<VersionId>),
-    /// The put failed, and the writer's file isn't there, or can't be read.
-    Unsure,
-}
-
-impl Put {
-    /// Judges a put of `ours`, the file of version `version`, that didn't report success by what
-    /// reading its URI back `found` (the object, or `None` if absent). `failed`: it was an error, and
-    /// not "already exists". A retry after a first try that landed gets "already exists", and a
-    /// failure or a timeout says nothing.
-    pub fn read_back<E>(failed: bool, found: &Result<Option<&[u8]>, E>, ours: &[u8], version: u64) -> Self {
-        match found {
-            Ok(Some(found)) if *found == ours => Self::Landed,
-            Ok(Some(found)) => Self::Refused(VersionId::read(version, found)),
-            Ok(None) if !failed => Self::Refused(None),
-            Ok(None) | Err(_) => Self::Unsure,
-        }
-    }
 }
 
 /// What became of a [`NewVersion`].
@@ -225,6 +198,11 @@ impl Check {
         }
     }
 
+    /// Every version in the last listing.
+    pub fn into_listed(self) -> BTreeSet<u64> {
+        self.listed.into_keys().collect()
+    }
+
     /// What the writer does now.
     pub fn next(&self) -> Step {
         self.next.clone()
@@ -282,8 +260,9 @@ impl Check {
         }
         match self.newest_listed() {
             Some(newest) if newest > own || (newest == own && !self.landed()) => match self.put() {
-                // Read when it refused the put.
-                Some(Put::Refused(Some(theirs))) if newest == own && self.base_unchanged => {
+                // Read when the put had no clear answer. Nothing was deleted that the writer could have taken
+                // the name of.
+                Some(Put::Unsure(Some(theirs))) if newest == own && self.base_unchanged => {
                     let same = theirs.table_uuid == self.base.table_uuid;
                     Self::done(if same { Verdict::Outdated } else { Verdict::Replaced }, theirs.clone())
                 }
@@ -320,7 +299,7 @@ impl Check {
             return self.look();
         }
         let theirs = facts.id(version);
-        if matches!(self.put(), None | Some(Put::Refused(Some(_)))) {
+        if matches!(self.put(), None | Some(Put::Refused)) {
             return Self::done(Verdict::Replaced, theirs);
         }
         // The version put may be the table's all the same, unless the table was dropped.
@@ -382,8 +361,8 @@ impl Check {
             // Nobody deletes the version after one that is still there.
             Some((_, Put::Landed)) if !self.listed.contains_key(&self.own()) => self.list_again(),
             Some((new, Put::Landed)) => Self::done(Verdict::Committed, new.id.clone()),
-            Some((_, Put::Refused(_))) | None => Self::done(Verdict::Outdated, self.base.clone()),
-            Some((_, Put::Unsure)) => Self::unknown(Doubt::Failed),
+            Some((_, Put::Refused)) | None => Self::done(Verdict::Outdated, self.base.clone()),
+            Some((_, Put::Unsure(_))) => Self::unknown(Doubt::Failed),
         }
     }
 
@@ -416,8 +395,12 @@ impl Check {
         match put {
             Put::Landed if next && self.listed.contains_key(&own) => Self::done(Verdict::Committed, id),
             Put::Landed if next => self.list_again(),
-            Put::Refused(_) if next => Self::done(Verdict::Outdated, id),
-            Put::Unsure if found == own && id.updated_ms != new.id.updated_ms => Self::done(Verdict::Outdated, id),
+            Put::Refused => Self::done(Verdict::Outdated, id),
+            // The table's own version was read there, and nobody has deleted one of that number.
+            Put::Unsure(Some(theirs)) if next && theirs.table_uuid == self.base.table_uuid => {
+                Self::done(Verdict::Outdated, id)
+            }
+            Put::Unsure(_) if found == own && id.updated_ms != new.id.updated_ms => Self::done(Verdict::Outdated, id),
             _ => Self::unknown(Doubt::Expired),
         }
     }
@@ -426,7 +409,7 @@ impl Check {
     /// listing takes several requests, versions committed and expired in between can hide every newer
     /// one, so a second listing and the version before have to agree.
     fn no_version(&mut self) -> Step {
-        if self.put() == Some(&Put::Unsure) {
+        if self.put() == Some(&Put::Unsure(None)) {
             return Self::unknown(Doubt::Failed);
         }
         if self.gone {
@@ -537,12 +520,12 @@ mod tests {
         run(Check::new(base(), ours(), put), std::slice::from_ref(files)).0.verdict
     }
 
-    /// The put was refused, and the version there is gone again.
-    const LOST: Put = Put::Refused(None);
+    /// The put had no clear answer, and its file isn't there.
+    const UNSURE: Put = Put::Unsure(None);
 
-    /// The put was refused, as version 8 of the table `uuid` is there.
-    fn refused(uuid: &str) -> Put {
-        Put::Refused(Some(id(uuid, 8)))
+    /// The put had no clear answer, and version 8 of the table `uuid` is there.
+    fn there(uuid: &str) -> Put {
+        Put::Unsure(Some(id(uuid, 8)))
     }
 
     fn outcome(verdict: Verdict, newest: u64) -> Outcome {
@@ -591,7 +574,7 @@ mod tests {
         for newest in [9, 12] {
             let log = version("aaaa", newest, &[], &[(8, 75)]);
             assert_eq!(judge(Put::Landed, log.clone()), gone(Verdict::Unknown(Doubt::Log)));
-            assert_eq!(judge(Put::Unsure, log), outcome(Verdict::Outdated, newest));
+            assert_eq!(judge(UNSURE, log), outcome(Verdict::Outdated, newest));
             let snapshot = version("aaaa", newest, &[(3, 5)], &[]);
             assert_eq!(judge(Put::Landed, snapshot), outcome(Verdict::Outdated, newest));
         }
@@ -613,29 +596,62 @@ mod tests {
         assert_eq!(landed(&[files]).0, outcome(Verdict::Committed, 90));
     }
 
+    /// However far the table is by now. Its newest version is only read to go on from it.
     #[test]
-    fn a_refused_put_lost_the_race_if_nothing_was_deleted() {
+    fn a_refused_put_lost_the_race() {
+        let run = |files: Files| run(Check::new(base(), ours(), Put::Refused), &[files]);
+        assert_eq!(run(versions("aaaa", 6..=8)), (outcome(Verdict::Outdated, 8), "list 8".into()));
+        assert_eq!(run(versions("aaaa", 6..=9)), (outcome(Verdict::Outdated, 9), "list 9".into()));
+        for (snapshots, log) in [(&[(3, 5)][..], &[][..]), (&[(9, 90)], &[(89, 890)]), (&[], &[(8, 80)])] {
+            for from in [6, 88] {
+                let files = versions("aaaa", from..=89).into_iter().chain([version("aaaa", 90, snapshots, log)]);
+                assert_eq!(run(files.collect()).0, outcome(Verdict::Outdated, 90), "{snapshots:?} {log:?}");
+            }
+        }
+        // The file is gone again: an outdated writer's, or a marker in the wrong place, that its writer removed.
+        assert_eq!(run(versions("aaaa", 6..=7)), (outcome(Verdict::Outdated, 7), "list".into()));
+        // It is another table's.
+        assert_eq!(run(and(versions("aaaa", 6..=7), "bbbb", [8])), (theirs(Verdict::Replaced, 8), "list 8".into()));
+        assert_eq!(run(versions("bbbb", 1..=9)).0, theirs(Verdict::Replaced, 9));
+    }
+
+    /// The request reached the store twice, though the writer sent it once.
+    #[test]
+    fn a_refused_put_whose_snapshot_is_there_is_a_commit() {
+        let run = |files: Files| run(Check::new(base(), ours(), Put::Refused), &[files]).0;
+        let with = |files: Files, v| files.into_iter().chain([version("aaaa", v, &[(8, 5)], &[])]).collect();
+        assert_eq!(run(with(versions("aaaa", 6..=7), 8)), outcome(Verdict::Committed, 8));
+        assert_eq!(run(with(versions("aaaa", [89]), 90)), outcome(Verdict::Committed, 90));
+    }
+
+    #[test]
+    fn another_version_of_that_number_settles_a_put_without_a_clear_answer() {
         let run = |put, files: Files| run(Check::new(base(), ours(), put), &[files]);
-        let theirs = Put::Refused(Some(VersionId::new(8, "aaaa", 81, Some(3))));
-        let newest = Some(VersionId::new(8, "aaaa", 81, Some(3)));
-        let lost = Outcome { newest, ..outcome(Verdict::Outdated, 8) };
-        assert_eq!(run(theirs.clone(), versions("aaaa", 6..=8)), (lost, "list".into()));
-        assert_eq!(run(theirs, versions("aaaa", 6..=9)), (outcome(Verdict::Outdated, 9), "list 9".into()));
-        // The file is gone again: an outdated writer's, which removed it.
-        assert_eq!(run(LOST, versions("aaaa", 6..=7)), (outcome(Verdict::Outdated, 7), "list".into()));
+        let newest = VersionId::new(8, "aaaa", 81, Some(3));
+        let lost = Outcome { newest: Some(newest.clone()), ..outcome(Verdict::Outdated, 8) };
+        let put = Put::Unsure(Some(newest));
+        assert_eq!(run(put.clone(), versions("aaaa", 6..=8)), (lost, "list".into()));
+        assert_eq!(run(put, versions("aaaa", 6..=9)), (outcome(Verdict::Outdated, 9), "list 9".into()));
+        // So does another table's, as long as the version before is there and nothing newer.
+        let in_the_way = and(versions("aaaa", 6..=7), "bbbb", [8]);
+        assert_eq!(run(there("bbbb"), in_the_way), (theirs(Verdict::Replaced, 8), "list".into()));
+        assert_eq!(run(there("bbbb"), versions("aaaa", 6..=7)).0, gone(Verdict::Unknown(Doubt::Failed)));
+        let doubt = Verdict::Unknown(Doubt::OtherTable);
+        assert_eq!(run(there("bbbb"), and(versions("aaaa", 6..=7), "bbbb", 8..=10)).0, theirs(doubt, 10));
+        assert_eq!(run(there("bbbb"), versions("bbbb", 1..=9)).0, theirs(doubt, 9));
     }
 
     #[test]
     fn a_put_that_failed_may_still_arrive() {
         let unsure = Verdict::Unknown(Doubt::Failed);
-        assert_eq!(verdict(Put::Unsure, &versions("aaaa", 6..=7)), unsure);
-        assert_eq!(verdict(Put::Unsure, &versions("bbbb", 1..=3)), unsure);
-        assert_eq!(verdict(Put::Unsure, &Files::new()), unsure);
+        assert_eq!(verdict(UNSURE, &versions("aaaa", 6..=7)), unsure);
+        assert_eq!(verdict(UNSURE, &versions("bbbb", 1..=3)), unsure);
+        assert_eq!(verdict(UNSURE, &Files::new()), unsure);
         // Version 8 is there now, and tells whose it is.
         let with =
             |snapshot| versions("aaaa", 6..=7).into_iter().chain([version("aaaa", 8, &[snapshot], &[])]).collect();
-        assert_eq!(verdict(Put::Unsure, &with((8, 5))), Verdict::Committed);
-        assert_eq!(verdict(Put::Unsure, &with((3, 5))), Verdict::Outdated);
+        assert_eq!(verdict(UNSURE, &with((8, 5))), Verdict::Committed);
+        assert_eq!(verdict(UNSURE, &with((3, 5))), Verdict::Outdated);
     }
 
     #[test]
@@ -647,7 +663,7 @@ mod tests {
             verdict(put, &files)
         };
         let expired = Verdict::Unknown(Doubt::Expired);
-        for put in [Put::Landed, LOST, refused("aaaa"), Put::Unsure] {
+        for put in [Put::Landed, UNSURE, there("aaaa")] {
             // It has our snapshot, or another one with our sequence number, or neither.
             assert_eq!(judge(put.clone(), &[(8, 5), (9, 90)], &[]), Verdict::Committed);
             assert_eq!(judge(put.clone(), &[(3, 5), (9, 90)], &[(70, 80)]), Verdict::Outdated);
@@ -656,11 +672,11 @@ mod tests {
         // Its log has a version 8. If ours landed, then it is ours, or else something is wrong.
         assert_eq!(judge(Put::Landed, &[], &[(8, 80), (9, 90)]), Verdict::Committed);
         assert_eq!(judge(Put::Landed, &[], &[(8, 81)]), Verdict::Unknown(Doubt::Log));
-        assert_eq!(judge(LOST, &[(8, 5)], &[(8, 81)]), Verdict::Outdated);
+        assert_eq!(judge(UNSURE, &[(8, 5)], &[(8, 81)]), Verdict::Outdated);
         // Another writer's may be of the same millisecond.
-        assert_eq!(judge(LOST, &[(8, 5)], &[(8, 80)]), Verdict::Committed);
-        assert_eq!(judge(LOST, &[(3, 5)], &[(8, 80)]), Verdict::Outdated);
-        assert_eq!(judge(LOST, &[], &[(8, 80)]), expired);
+        assert_eq!(judge(UNSURE, &[(8, 5)], &[(8, 80)]), Verdict::Committed);
+        assert_eq!(judge(UNSURE, &[(3, 5)], &[(8, 80)]), Verdict::Outdated);
+        assert_eq!(judge(UNSURE, &[], &[(8, 80)]), expired);
     }
 
     #[test]
@@ -674,8 +690,9 @@ mod tests {
         let expired = Verdict::Unknown(Doubt::Expired);
         assert_eq!(judge(setting(), Put::Landed, &[(3, 5)], &[(8, 80)]), Verdict::Committed);
         assert_eq!(judge(setting(), Put::Landed, &[(3, 5)], &[]), expired);
-        assert_eq!(judge(setting(), LOST, &[(3, 5)], &[(8, 79)]), Verdict::Outdated);
-        assert_eq!(judge(setting(), LOST, &[(3, 5)], &[(8, 80)]), expired);
+        assert_eq!(judge(setting(), UNSURE, &[(3, 5)], &[(8, 79)]), Verdict::Outdated);
+        assert_eq!(judge(setting(), UNSURE, &[(3, 5)], &[(8, 80)]), expired);
+        assert_eq!(judge(setting(), Put::Refused, &[(3, 5)], &[(8, 80)]), Verdict::Outdated);
         // Sequence number 0 (Iceberg format version 1) is every snapshot's.
         let v1 = NewVersion { snapshot: Some((8, 0)), ..ours() };
         assert_eq!(judge(v1, Put::Landed, &[(3, 0)], &[]), expired);
@@ -706,7 +723,7 @@ mod tests {
     fn a_dropped_table() {
         for left in [vec![], vec![6, 7], vec![7, 8], vec![2, 5]] {
             let files = dropped(versions("aaaa", left.clone()), "aaaa", 9);
-            for put in [Put::Landed, LOST, refused("aaaa"), Put::Unsure] {
+            for put in [Put::Landed, Put::Refused, UNSURE, there("aaaa")] {
                 assert_eq!(verdict(put.clone(), &files), Verdict::Dropped, "{left:?}, {put:?}");
             }
             assert_eq!(run(Check::find(base()), &[files]), (gone(Verdict::Dropped), "list 9".into()));
@@ -714,9 +731,9 @@ mod tests {
         // The drop took the number of the writer's version.
         let files = dropped(versions("aaaa", 6..=7), "aaaa", 8);
         let expected = (gone(Verdict::Dropped), "list 8".into());
-        assert_eq!(run(Check::new(base(), ours(), LOST), &[files.clone()]), expected);
-        let expected = (theirs(Verdict::Replaced, 11), "list 11 8 9".into());
-        assert_eq!(run(Check::new(base(), ours(), LOST), &[and(files, "bbbb", 9..=11)]), expected);
+        assert_eq!(run(Check::new(base(), ours(), Put::Refused), std::slice::from_ref(&files)), expected);
+        let expected = (theirs(Verdict::Replaced, 11), "list 11".into());
+        assert_eq!(run(Check::new(base(), ours(), Put::Refused), &[and(files, "bbbb", 9..=11)]), expected);
     }
 
     /// The table that goes on after the marker is another one. The marker says that the writer's was
@@ -726,7 +743,7 @@ mod tests {
         for (new, asked) in [(10..=10, "list 10 9"), (10..=30, "list 30 9 10"), (20..=40, "list 40 9 20")] {
             let newest = *new.end();
             let files = dropped(versions("bbbb", new), "aaaa", 9);
-            assert_eq!(run(Check::find(base()), &[files.clone()]).0, theirs(Verdict::Replaced, newest));
+            assert_eq!(run(Check::find(base()), std::slice::from_ref(&files)).0, theirs(Verdict::Replaced, newest));
             // A put that found the number free, as the drop had deleted that version.
             let files = and(files, "aaaa", [8]);
             let expected = (theirs(Verdict::Replaced, newest), asked.to_string());
@@ -735,14 +752,14 @@ mod tests {
         // Dropped twice, with and without the first marker.
         let files = dropped(versions("cccc", 31..=33), "bbbb", 30);
         assert_eq!(verdict(Put::Landed, &and(files.clone(), "aaaa", [8])), Verdict::Replaced);
-        assert_eq!(verdict(LOST, &dropped(files, "aaaa", 9)), Verdict::Replaced);
+        assert_eq!(verdict(Put::Refused, &dropped(files, "aaaa", 9)), Verdict::Replaced);
     }
 
     /// A drop that was slow puts its marker where a version of the table had expired. The table goes on above.
     #[test]
     fn a_marker_below_the_newest_version_says_nothing() {
         let files = dropped(versions("aaaa", 88..=89), "aaaa", 9);
-        assert_eq!(run(Check::find(base()), &[files.clone()]).0, outcome(Verdict::Outdated, 89));
+        assert_eq!(run(Check::find(base()), std::slice::from_ref(&files)).0, outcome(Verdict::Outdated, 89));
         let committed = files.clone().into_iter().chain([version("aaaa", 90, &[(8, 5)], &[])]).collect();
         assert_eq!(verdict(Put::Landed, &committed), Verdict::Committed);
         // Not even under the number of the version the writer built on.
@@ -773,10 +790,6 @@ mod tests {
             assert_eq!(landed(files.clone()), theirs(doubt, newest), "{left:?}");
             assert_eq!(run(Check::find(base()), &[files]).0, theirs(Verdict::Replaced, newest), "{left:?}");
         }
-        // The one that is in the way of the put: nothing of the writer's is there.
-        let files = and(versions("aaaa", 6..=7), "bbbb", [8]);
-        let refused = Check::new(base(), ours(), refused("bbbb"));
-        assert_eq!(run(refused, &[files]), (theirs(Verdict::Replaced, 8), "list".into()));
         // One where the version it built on had expired says nothing.
         let files = and(versions("aaaa", 88..=89), "bbbb", [7]);
         assert_eq!(landed(files.clone()), gone(Verdict::Unknown(Doubt::Expired)));
@@ -832,21 +845,5 @@ mod tests {
         }
         let Step::Done(outcome) = check.next() else { panic!("{check:?}") };
         assert_eq!((outcome.verdict, listings), (Verdict::Unknown(Doubt::Listings), MAX_LISTINGS));
-    }
-
-    #[test]
-    fn a_put_is_judged_by_what_is_read_back() {
-        let ours = br#"{"table-uuid": "aaaa", "last-updated-ms": 80}"#;
-        let back = |failed, found: Result<Option<&[u8]>, &str>| Put::read_back(failed, &found, ours, 8);
-        let there = |uuid| Put::Refused(Some(VersionId::new(8, uuid, 0, None)));
-        for failed in [false, true] {
-            assert_eq!(back(failed, Ok(Some(ours))), Put::Landed);
-            assert_eq!(back(failed, Ok(Some(br#"{"table-uuid": "aaaa"}"#))), there("aaaa"));
-            assert_eq!(back(failed, Ok(Some(br#"{"table-uuid": "bbbb"}"#))), there("bbbb"));
-            assert_eq!(back(failed, Ok(Some(b"?"))), LOST);
-            assert_eq!(back(failed, Err("timeout")), Put::Unsure);
-        }
-        assert_eq!(back(false, Ok(None)), LOST, "it may have expired since");
-        assert_eq!(back(true, Ok(None)), Put::Unsure);
     }
 }

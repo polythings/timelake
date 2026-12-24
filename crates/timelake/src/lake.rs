@@ -453,6 +453,14 @@ impl Lake {
         Ok(Table::new(self.clone(), name.clone(), location.to_string(), version, metadata)?.read_from(e_tag))
     }
 
+    /// Loads exactly `version`, which isn't recorded as seen: it needn't be the newest.
+    pub(crate) async fn load_version(&self, name: &TableName, version: u64) -> Result<Table> {
+        let location = self.table_location(name);
+        let file = self.storage().read_tagged(&metadata_uri(&location, version)).await?;
+        let (bytes, e_tag) = file.ok_or_else(|| Error::NotFound(format!("{name} metadata v{version}")))?;
+        self.read_table(name, &location, version, &bytes, e_tag)
+    }
+
     /// Loads `version`, or a newer one if it exists. It isn't recorded as seen.
     pub(crate) async fn load_from(&self, name: &TableName, version: u64) -> Result<Table> {
         let missing = || Error::NotFound(format!("{name} metadata v{version}"));
