@@ -112,6 +112,14 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Fixed
 
+- `timelake upgrade` on a table without a last-value index, such as one that another engine has written to:
+  - Rows that others appended while it read the table weren't in the index, and after a rollback it had rows that the
+    table no longer has. `latest()` answered from it until the next reading of each series. The upgrade now adds the
+    rows that came meanwhile, or reads the table again (#308).
+  - The index wasn't sorted, so the next append could leave a series in it twice, and `latest()` gave an old reading
+    beside the new one. An index that an earlier version built stays like this for now (#361).
+  - With `read-dedup` or `dedup` off, a reading that was written twice could be in the index with its earlier value,
+    which `latest()` gave until the next reading of that series. The index now has the later write (#308).
 - If the look for a newer version of a table failed, for example with expired credentials, every query of the table in
   that process returned the same error until `version-check-interval` was over, without asking the store again
   ([#351](https://github.com/polythings/timelake/issues/351)). With the default of a second it hardly showed. Now only
