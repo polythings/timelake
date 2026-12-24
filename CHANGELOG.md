@@ -126,14 +126,15 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   `time-column`, and `ingest-time-column`, only to the names that the same columns have now. **Upgrade every process
   that writes to a table whose key columns were renamed**: compaction by 0.7.0 or older removes readings that aren't
   duplicates there, also those that a newer version wrote.
-- **Values in the wrong column after compaction**, if another program had swapped the names of two columns
-  ([#291](https://github.com/polythings/timelake/issues/291)). Compaction read files by column name, so it put older
-  values of each column into the other one, without an error, and after a column was renamed or dropped it failed on
-  every older file. 0.7.0 and older do the same. Compaction, in the engine and in the writer for JavaScript, now finds
-  a file's columns by their Iceberg field ids. A file that it can't match for certain, for example one without field ids
-  in a table whose columns were swapped, stays as it is, and the files before and after it are merged on their own.
-  Files that an older version compacted after a swap stay wrong: `timelake rollback` to a snapshot from before that
-  compaction brings the old files back, without the rows written since, until that snapshot expires.
+- **Values in the wrong column after compaction**, if another program had swapped the names of two columns, or dropped a
+  column and added another with its name ([#291](https://github.com/polythings/timelake/issues/291)). Compaction read
+  files by column name, so it put older values into the column that has the name now, without an error, and after a
+  column was renamed or dropped it failed on every older file. Compaction, in the engine and in the writer for
+  JavaScript, now finds a file's columns by their Iceberg field ids. A file that it can't match for certain, for example
+  one without field ids in a table whose columns were swapped, stays as it is, and the files before and after it are
+  merged on their own. **Upgrade every process that writes to such a table**: 0.7.0 and older go on putting values into
+  the wrong column. Files that they compacted after the change stay wrong: `timelake rollback` to a snapshot from before
+  that compaction brings the old files back, without the rows written since, until that snapshot expires.
 - `timelake maintain` expires snapshots and deletes unused files also when a step before that fails, such as refreshing a
   rollup. It returned the error first, so such a table kept every snapshot.
 - **Data loss with a writer that fell behind** ([#256](https://github.com/polythings/timelake/issues/256)). A writer that
