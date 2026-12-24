@@ -49,7 +49,9 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
   every length in it (metadata, body, buffers, uncompressed size) is compared with the bytes that are there and with
   the memory a batch may take, `limits.max_held_bytes`, before the reader sees the stream. Decoding counts against the
   same limit as it goes. A batch over it, or one that makes reading panic, is one dead letter, and the pipeline goes
-  on. `tests/garbage.rs` sends random and damaged bodies.
+  on. The time is bounded too: a few bytes can make the reader clear 4 MiB for an LZ4 block, decompress the same buffer
+  again, copy a dictionary, or go through all columns to find one. `tests/garbage` sends random and damaged bodies, and
+  one of each of these.
 - **Processors see one client batch**, all of it. When a value makes one fail, the decoded records are halved and all
   later steps run again, until the records at fault are alone. That is only right for queries that make rows of each
   record by itself, which the pipeline reads from the query plan. With an aggregate, a window or a `LIMIT` the whole

@@ -1,10 +1,12 @@
 //! Bodies as nobody would write them: whatever is sent, the pipeline answers, doesn't panic, and
-//! takes no more memory than it may.
+//! takes no more memory or time than it may.
 #![expect(clippy::unwrap_used, reason = "test code")]
+
+mod costly;
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use peak_alloc::PeakAlloc;
 use rand::rngs::StdRng;
@@ -176,6 +178,12 @@ async fn garbage_is_answered_within_the_memory_limit() {
     let mut rng = StdRng::seed_from_u64(36);
     let mut bodies = bombs();
     bodies.extend((0..1_000).map(|_| body(&mut rng)));
+    let costly = [
+        (costly::short_frames(), "too many LZ4 buffers"),
+        (costly::one_frame_for_all(), "compressed buffers overlap"),
+        (costly::growing_dictionary(), "limits.max_held_bytes"),
+        (costly::many_dictionaries(), "too many dictionaries"),
+    ];
     let input = pipeline.input("push").unwrap();
     let (mut rows, mut rejected) = (0, 0);
     let before = MEMORY.current_usage();
@@ -192,11 +200,20 @@ async fn garbage_is_answered_within_the_memory_limit() {
             rejected += done.rejected;
         }
     }
+    for (body, reason) in &costly {
+        let started = Instant::now();
+        let receipt = input.push(Payload::ArrowIpc(body.clone().into())).unwrap();
+        pipeline.flush().await.unwrap();
+        let done = receipt.committed_within(Duration::from_secs(60)).await.unwrap();
+        let took = started.elapsed();
+        assert!(done.rejections[0].reason.contains(reason), "{reason} in {took:?}: {:?}", done.rejections);
+        assert!(took < Duration::from_secs(10), "{reason}: {took:?}");
+    }
     let most = MEMORY.peak_usage() - before;
     pipeline.close(Duration::from_secs(60)).await.unwrap();
     let stats = pipeline.stats();
     assert_eq!(stats.panics, 0, "a body made the pipeline panic: see its message above");
-    assert_eq!((stats.batches, stats.held_batches), (u64::try_from(bodies.len()).unwrap(), 0));
+    assert_eq!((stats.batches, stats.held_batches), (u64::try_from(bodies.len() + costly.len()).unwrap(), 0));
     assert!(rows > 3_000 && rejected > 3_000, "{stats:?}");
     // Several batches are decoded at the same time, each into rows of its own, and a commit has
     // copies of what it writes.

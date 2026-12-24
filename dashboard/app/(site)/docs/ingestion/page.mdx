@@ -151,6 +151,11 @@ Rows can take far more memory than the text they came from: `{}` is a row of nul
 
 The pipeline can hold more than `max_held_bytes` for a while, because up to four batches are read at the same time, and because what a [processor](#processors) makes of a batch is counted only once it is there. The pipeline then refuses new batches until it is below the limit again. A query that makes many rows of a record, such as one with `unnest` or a join, therefore needs memory that the limit doesn’t cover. If the number of rows comes from the record, as in `unnest(range(0, n))`, whoever sends it decides how much: check the number in a `WHERE` first.
 
+Of an Arrow IPC stream, the buffers count as they are once decompressed. A dictionary that grows from batch to batch counts again as a whole each time, since every batch keeps its own. Two kinds of streams are rejected because reading them would take too long:
+
+- LZ4 buffers whose blocks may add up to more than 8 GiB. The decoder clears memory for a whole block, also if the buffer is short. Arrow’s Java library allows blocks of 4 MiB, which makes 2,048 buffers, about 700 text columns of one record batch. Send fewer record batches at a time, or use zstd.
+- Dictionaries that would have to be looked for in more than 100 million columns. 10,000 columns with a dictionary each are the most.
+
 ## Decoding
 
 By default records have the table’s columns. `decode` changes how an input reads them:

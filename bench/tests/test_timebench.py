@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import os
 import re
 from typing import TYPE_CHECKING
 
@@ -189,7 +190,11 @@ def test_a_run_names_the_build_of_timelake(tmp_path: Path) -> None:
         builds.append(meta.build(library))
     assert [set(b) for b in builds] == [{"sha256"}, {"sha256"}]
     assert builds[0] != builds[1]
-    (tmp_path / "after" / "COMMIT").write_text("be6aec5d\n")
-    assert meta.build(tmp_path / "after" / "timelake" / "_timelake.abi3.so") == {**builds[1], "commit": "be6aec5d"}
+    note, library = tmp_path / "after" / "COMMIT", tmp_path / "after" / "timelake" / "_timelake.abi3.so"
+    note.write_text("be6aec5d\n")
+    assert meta.build(library) == {**builds[1], "commit": "be6aec5d"}
+    later = note.stat().st_mtime + 1
+    os.utime(library, (later, later))
+    assert meta.build(library) == builds[1], "the note is about an older build"
     assert meta.library(tmp_path) is None
     assert meta.build(None) == meta.build(tmp_path / "absent") == {}

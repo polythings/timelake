@@ -26,7 +26,8 @@ use crate::iceberg::{
     write_manifest_list,
 };
 use crate::layout::{
-    hint_uri, last_value_index_uri, manifest_list_uri, manifest_uri, metadata_prefix, metadata_uri, metadata_version,
+    head_uri, hint_uri, last_value_index_uri, manifest_list_uri, manifest_uri, metadata_prefix, metadata_uri,
+    metadata_version,
 };
 use crate::lvi;
 use crate::metadata::{NewSnapshot, TimelakeMetadata};
@@ -35,12 +36,14 @@ use crate::store::{Host, Store, uuid_v4};
 use crate::table::TableState;
 use crate::{Contract, property, summary};
 
+mod dropped;
 mod put;
 mod verify;
 mod versions;
 
+pub use dropped::Dropped;
 pub use put::{MAX_SENDS, Put, Sends};
-pub use verify::{Check, Doubt, NewVersion, Outcome, Step, Verdict};
+pub use verify::{Check, Doubt, NewVersion, Outcome, Step, Verdict, other_table};
 pub use versions::{Newest, VersionId, is_table, newest_version, same_table, table_uuid_in};
 
 /// Above this many manifests, an append merges the existing ones into one, keeping scan planning
@@ -478,91 +481,34 @@ pub async fn commit<H: Host, S: BuildHasher>(
 }
 
 /// The newest version of the table `base` is a version of. An error if the table was dropped, or
-/// replaced: the schema and settings of the one there now may differ.
-pub(crate) async fn reload<H: Host>(host: &H, base: &TableState) -> WriteResult<TableState> {
-    let (mut table, mut newest) = (TableState::load(host, &base.location).await?, None);
-    for _ in 0..MAX_ATTEMPTS {
-        if is_next(host, base, &table, newest.as_ref()).await? {
-            return Ok(table);
-        }
-        // The table is hidden by a file that a dropped one left, or it isn't there any more.
-        let (there, outcome) = match find(host, base, true).await? {
-            Found::There { newest, outcome, .. } => (newest, outcome),
-            Found::Gone(e) => return Err(e),
-        };
-        remove_leftovers(host, base, &outcome).await;
-        table = TableState::load_version(host, &base.location, there.version).await?;
-        newest = Some(there);
+/// if another one is there: its schema and settings may differ.
+pub(crate) async fn reload<S: Store>(host: &S, base: &TableState) -> WriteResult<TableState> {
+    let mut table = TableState::load(host, &base.location).await?;
+    // Nothing newer, though `base` wasn't there: the head can be of a table that was dropped without a marker, and
+    // have the number of the newest version. Every load would take it again.
+    if table.id() == base.id()
+        && let Ok(there) = TableState::load_version(host, &base.location, base.version).await
+        && there.id().table_uuid != base.id().table_uuid
+    {
+        let _ = host.delete(&[head_uri(&base.location)]).await;
+        table = there;
     }
-    Err(gave_up(base))
+    let newest = table.id();
+    if newest.table_uuid == base.id().table_uuid { Ok(table) } else { Err(replaced(base, Some(&newest))) }
 }
 
 fn gave_up(base: &TableState) -> WriteError {
     WriteError::Conflict(format!("{}: gave up after {MAX_ATTEMPTS} attempts", base.location))
 }
 
-/// What [`find`] found.
-pub(crate) enum Found {
-    /// The table's newest version, and the files above it.
-    There {
-        newest: VersionId,
-        outcome: Outcome,
-        /// Every version listed.
-        listed: BTreeSet<u64>,
-    },
-    /// The table was dropped, or replaced, as this error says.
-    Gone(WriteError),
+/// The error of a writer that finds another table's version as the `newest` one.
+fn replaced(base: &TableState, newest: Option<&VersionId>) -> WriteError {
+    WriteError::Conflict(format!("{}: {}", base.location, other_table(&base.location, &base.id(), newest)))
 }
 
-/// Finds the newest version of the table `base` is a version of, where a file that a writer of a
-/// dropped table left hides it from a load. An error if it can't be told. `known`: the writer had
-/// `base` as a version of the table. One from a head may be of a dropped table even if its file is
-/// there: a writer with Timelake 0.7.0 goes on with such a table, and writes both.
-pub(crate) async fn find<S: Store>(host: &S, base: &TableState, known: bool) -> WriteResult<Found> {
-    let mut check = Check::find(base.id());
-    let outcome = settle(host, base, known, &mut check).await?;
-    match (outcome.verdict, outcome.newest.clone()) {
-        (Verdict::Outdated, Some(newest)) => Ok(Found::There { newest, outcome, listed: check.into_listed() }),
-        (Verdict::Unknown(doubt), _) => {
-            let what = "can't tell which version is the table's newest";
-            Err(WriteError::Conflict(format!("{}: {what}: {doubt}", base.location)))
-        }
-        (Verdict::Dropped, _) => Ok(Found::Gone(dropped(base))),
-        _ => Ok(Found::Gone(replaced(base))),
-    }
-}
-
-/// Whether `table`, loaded since `base`, is a version of the same table to go on from. Another writer
-/// of a dropped table may have left a file with its `table-uuid`, right after the newest version of
-/// the one created in its place. So it has to be `newest`, which a [`Check`] found, or the version
-/// before it is the table's too, once this one is loaded.
-async fn is_next<S: Store>(
-    host: &S,
-    base: &TableState,
-    table: &TableState,
-    newest: Option<&VersionId>,
-) -> WriteResult<bool> {
-    let (id, base) = (table.id(), base.id());
-    if id.table_uuid != base.table_uuid {
-        return Ok(false);
-    }
-    if newest == Some(&id) || id == base || id.version == 1 {
-        return Ok(true);
-    }
-    let before = host.get(&metadata_uri(&table.location, id.version - 1)).await?;
-    Ok(before.is_some_and(|file| is_table(&id.table_uuid, &file) == Some(true)))
-}
-
-/// The error of a writer whose table was dropped and created again.
-fn replaced(base: &TableState) -> WriteError {
-    WriteError::Conflict(format!(
-        "{}: the table was dropped and created again since version {} was loaded; load it again",
-        base.location, base.version
-    ))
-}
-
-fn dropped(base: &TableState) -> WriteError {
-    WriteError::NotFound(format!("{}: the table was dropped", base.location))
+/// The error where the marker of the table at `location` is.
+pub(crate) fn dropped(location: &str) -> WriteError {
+    WriteError::NotFound(format!("{location}: the table was dropped"))
 }
 
 /// Whether the metadata file of version `base` is still there to commit on top of. If not, expiry
@@ -572,16 +518,28 @@ pub(crate) async fn still_there<H: Host>(host: &H, base: &VersionId, uri: &str) 
     host.get(uri).await.map_or(true, |found| found.is_some_and(|file| base.is(&file) != Some(false)))
 }
 
-/// Whether `e`, from building the next version on `base`, only says that the table has gone on: a file that
-/// `base` uses expired. The metadata file of `base` can still be there, if its delete hasn't arrived yet, or
+/// Returns `e`, from building the next version on `base`, unless it only says that the table has gone on: a
+/// file that `base` uses expired. The metadata file of `base` can still be there, if its delete hasn't arrived yet, or
 /// failed, or with settings that keep metadata files longer than snapshots.
-async fn has_expired<H: Host>(host: &H, base: &TableState, e: &WriteError) -> bool {
-    matches!(e, WriteError::NotFound(_))
-        && match find(host, base, true).await {
-            Ok(Found::There { newest, .. }) => newest.version > base.version,
-            Ok(Found::Gone(_)) => true,
-            Err(_) => false,
+async fn has_expired<S: Store>(host: &S, base: &TableState, e: WriteError) -> WriteResult<()> {
+    let expired = matches!(e, WriteError::NotFound(_)) && reload(host, base).await?.version > base.version;
+    if expired { Ok(()) } else { Err(e) }
+}
+
+/// The newest version of the table `base` is a version of, and every version listed. An error if the table
+/// was dropped or replaced, or if it can't be told.
+pub(crate) async fn find<S: Store>(host: &S, base: &TableState) -> WriteResult<(VersionId, BTreeSet<u64>)> {
+    let mut check = Check::find(base.id());
+    let Outcome { verdict, newest } = settle(host, base, &mut check).await?;
+    match (verdict, newest) {
+        (Verdict::Outdated, Some(newest)) => Ok((newest, check.into_listed())),
+        (Verdict::Unknown(doubt), _) => {
+            let what = "can't tell which version is the table's newest";
+            Err(WriteError::Conflict(format!("{}: {what}: {doubt}", base.location)))
         }
+        (Verdict::Dropped, _) => Err(dropped(&base.location)),
+        (_, newest) => Err(replaced(base, newest.as_ref())),
+    }
 }
 
 /// Publishes `next`, built on `base`, unless a version with its number is there; `false` if the
@@ -597,30 +555,29 @@ pub(crate) async fn publish<H: Host>(host: &H, base: &TableState, next: &TableSt
     let new = NewVersion { id: next.id(), snapshot: snapshot.map(|id| (id, base.metadata.next_sequence_number())) };
     let (landed, refused) = (put == Put::Landed, put == Put::Refused);
     let mut check = Check::new(base.id(), new, put);
-    let outcome = match settle(host, base, true, &mut check).await {
+    let Outcome { verdict, newest } = match settle(host, base, &mut check).await {
         Err(_) if refused => return Ok(false),
         outcome => outcome.map_err(|e| unknown(e.to_string()))?,
     };
-    let verdict = outcome.verdict;
     if landed && matches!(verdict, Verdict::Outdated | Verdict::Replaced | Verdict::Dropped) {
-        // Beside the table, or hiding the one created in its place. Left there, it is only safe
-        // where newer versions exist.
+        // Nobody reads it, unless the table's files were deleted by hand: then nothing newer is there.
         let removed = remove_own(host, &uri, &bytes).await;
         if verdict != Verdict::Outdated {
             removed.map_err(|e| unknown(format!("the table was dropped, and removing this version failed: {e}")))?;
         }
     }
-    remove_leftovers(host, base, &outcome).await;
     match verdict {
         Verdict::Committed => Ok(true),
         Verdict::Outdated => Ok(false),
-        Verdict::Replaced => Err(replaced(base)),
-        Verdict::Dropped => Err(dropped(base)),
+        Verdict::Replaced => Err(replaced(base, newest.as_ref())),
+        Verdict::Dropped => Err(dropped(&base.location)),
         // Only which version to go on from.
         Verdict::Unknown(_) if refused => Ok(false),
         Verdict::Unknown(doubt) => {
             let failure = failure.map_or_default(|e| format!(" ({e})"));
-            Err(unknown(format!("can't tell whether the version is one of the table's: {doubt}{failure}")))
+            let other =
+                newest.map_or_default(|newest| format!(". {}", other_table(&base.location, &base.id(), Some(&newest))));
+            Err(unknown(format!("can't tell whether the version is one of the table's: {doubt}{failure}{other}")))
         }
     }
 }
@@ -645,7 +602,7 @@ async fn put_version<H: Host>(host: &H, uri: &str, version: u64, bytes: &[u8]) -
 }
 
 /// Does what `check` asks for, until it is settled.
-async fn settle<S: Store>(host: &S, base: &TableState, known: bool, check: &mut Check) -> WriteResult<Outcome> {
+async fn settle<S: Store>(host: &S, base: &TableState, check: &mut Check) -> WriteResult<Outcome> {
     let (prefix, id) = (metadata_prefix(&base.location), base.id());
     let base_uri = metadata_uri(&base.location, base.version);
     loop {
@@ -653,7 +610,7 @@ async fn settle<S: Store>(host: &S, base: &TableState, known: bool, check: &mut 
             Step::List => {
                 let (listed, before) = futures_util::future::join(host.list(&prefix), host.get(&base_uri)).await;
                 let there = before.is_ok_and(|file| file.is_some_and(|file| id.is(&file) == Some(true)));
-                check.listed(listed?.into_iter().filter_map(|o| metadata_version(&o.uri)), known && there);
+                check.listed(listed?.into_iter().filter_map(|o| Some((metadata_version(&o.uri)?, o.size))), there);
             }
             Step::Read(version) => {
                 check.read(host.get(&metadata_uri(&base.location, version)).await?.as_deref());
@@ -663,29 +620,15 @@ async fn settle<S: Store>(host: &S, base: &TableState, known: bool, check: &mut 
     }
 }
 
-/// Deletes the metadata files that writers of dropped tables left above the newest version of
-/// `base`'s table, as [`Outcome::above`] says. One that can't be read or deleted now stays: the next
-/// commit finds it again.
-async fn remove_leftovers<H: Host>(host: &H, base: &TableState, outcome: &Outcome) {
-    let Some(newest) = &outcome.newest else { return };
-    let read = async |version| host.get(&metadata_uri(&base.location, version)).await;
-    for &version in &outcome.above {
-        match read(version).await.map(|file| file.and_then(|file| is_table(&newest.table_uuid, &file))) {
-            Ok(Some(false)) => {}
-            Ok(None) => continue,
-            Ok(Some(true)) | Err(_) => return,
-        }
-        if !matches!(read(newest.version).await, Ok(Some(file)) if newest.is(&file) == Some(true)) {
-            return;
-        }
-        let _ = host.delete(&[metadata_uri(&base.location, version)]).await;
-    }
-}
-
-/// Deletes `uri` if it still holds the `bytes` this writer put there.
+/// Deletes `uri` if it still holds the `bytes` this writer put there. An error if the file may still be there.
 async fn remove_own<H: Host>(host: &H, uri: &str, bytes: &[u8]) -> WriteResult<()> {
-    if host.get(uri).await?.is_some_and(|found| found == bytes) {
-        host.delete(&[uri.to_string()]).await?;
+    let there = async || Ok::<_, WriteError>(host.get(uri).await?.is_some_and(|found| found == bytes));
+    if there().await? {
+        // Sent again, it could delete what another writer has put there since. The file tells whether it worked.
+        let deleted = host.delete(&[uri.to_string()]).await;
+        if deleted.is_err() && there().await? {
+            return Ok(deleted?);
+        }
     }
     Ok(())
 }
@@ -708,18 +651,21 @@ async fn attempt_commit<H: Host, S: BuildHasher>(
     let sequence_number = base.metadata.next_sequence_number();
     let mut uploads: Vec<(String, Vec<u8>)> = vec![];
     let result = async {
-        let (id, uri) = (base.id(), metadata_uri(&base.location, base.version));
+        let (id, uri, confirmed) = (base.id(), metadata_uri(&base.location, base.version), base.confirmed);
+        // A version from a head is compared with the file, which can be another table's.
+        let look = async || {
+            if confirmed { host.exists(&uri).await.unwrap_or(true) } else { still_there(host, &id, &uri).await }
+        };
         let prepare = prepare_snapshot(host, base, change, props, snapshot_id, &mut uploads);
-        let (there, prepared) = futures_util::future::join(still_there(host, &id, &uri), prepare).await;
-        // First: files this attempt couldn't read may have gone with the version. Its uploads are
-        // only the attempt's own files.
-        if !there {
-            return Ok(None);
-        }
+        let (there, prepared) = futures_util::future::join(look(), prepare).await;
         let (next, index) = match prepared {
+            // An idle writer's version may have expired long ago.
+            _ if !there => return Ok(None),
             Ok(prepared) => prepared,
-            Err(e) if has_expired(host, base, &e).await => return Ok(None),
-            Err(e) => return Err(e),
+            Err(e) => {
+                has_expired(host, base, e).await?;
+                return Ok(None);
+            }
         };
         Ok::<_, WriteError>(publish(host, base, &next).await?.then_some((next, index)))
     }

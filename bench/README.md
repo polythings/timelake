@@ -145,7 +145,7 @@ file and the counts are in the CI job's log and artifact, so a baseline can be u
 machine, versions, builds, settings), `ingest` and `maintain` records per system, a `query` record per query and reader,
 and an `end` record. `builds` tells apart two builds of Timelake with one version: the first 12 digits of the SHA-256 of
 the Python package's library and of the command line, and their commit, if the build left it in a file `COMMIT` beside
-them. Commit the runs worth keeping: they are the history the website charts (it reads a copy in
+them, as `infra/remote.sh` does. Commit the runs worth keeping: they are the history the website charts (it reads a copy in
 `dashboard/data/runs`, refreshed by `bun dashboard/scripts/sync-results.ts`). The runs before 2026-10-15 were
 converted from the v0 scripts' result files.
 
@@ -228,7 +228,7 @@ and `versions` don't: the builds were unpacked beside the installed package. Run
 uv run timebench orders                               # all of them: before a release (scripts/release.py runs it)
 uv run timebench orders --quick                       # the set in bench/tests, with tables that expire metadata sooner
 uv run timebench orders behind fresh/lose             # some groups; --list says what they are
-uv run timebench orders --issue 277                   # the orders that show an open bug: they fail until it is fixed
+uv run timebench orders --issue N                     # the orders that show an open bug: they fail until it is fixed
 uv run timebench orders --engine DIR --others OLD     # another build of the Python package, beside an older release
 uv run timebench orders --writer js                   # the JavaScript writer instead of the Python package; needs Bun
 ```
