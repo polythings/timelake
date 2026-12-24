@@ -210,8 +210,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   Queries found the columns of a data file by name. In files written before a rename the column was null, and after two
   columns had swapped names, each had the values of the other, without an error. Filters skipped files, row groups, and
   pages by the bounds of the wrong column. Queries now go by the Iceberg field ids in the file. A file without field ids
-  is still read by name. If a name in it has meant several columns, queries that need one of these from it stop with an
-  error that names the file and says what to do. 0.7.0 and older also go by name when they write. If a name of any
+  is still read by name, and so are the fields of a struct if none of them has an id there. If a name in it
+  has meant several columns or fields, queries that need one of these from it stop with an error that names the file and
+  says what to do. 0.7.0 and older also go by name when they write. If a name of any
   column has gone to another column, their last-value index can lack series or have values in the wrong column, so
   queries find the newest rows in the data files. If it was the name of a key column, their data files can be sorted by
   the wrong column and hold copies of readings, so queries also sort each file and remove the copies. Both take longer.
