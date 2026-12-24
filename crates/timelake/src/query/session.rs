@@ -125,7 +125,7 @@ impl Session {
     /// Plans one parsed statement. Statements about rollups run here and return a summary.
     pub async fn execute(&self, statement: Statement) -> Result<DataFrame> {
         match statement {
-            Statement::Sql(s) => self.limited(self.plan_sql(*s)).await,
+            Statement::Sql(s) => Box::pin(self.limited(self.plan_sql(*s))).await,
             Statement::Rollup(r) => self.execute_rollup(r).await,
         }
     }
