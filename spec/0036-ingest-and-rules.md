@@ -53,10 +53,9 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
   client's records, a rejected row never has to be traced back through a query.
 - **Acknowledged** means committed to the table, and rejected records to the dead-letter table. Nothing is acknowledged
   from memory. Dead letters are written before the rows, so a crash can repeat them but not lose them.
-- **Only with one writer so far:** a process that holds a table while others commit past metadata expiry can lose its
-  next append and report it as committed (#256). Maintenance and rollup refreshes by another process count too. The fix
-  belongs in the engine. Until then the docs tell users to let one process commit to a table, and the test
-  `a_flush_after_many_commits_by_another_writer_loses_nothing` is ignored as a known gap.
+- **With other writers:** a process that held a table while others committed past metadata expiry could lose its next
+  append and report it as committed, until the engine checked every commit after its write (#256,
+  [spec 2](0002-commits.md)). The test is `a_flush_after_many_commits_by_another_writer_loses_nothing`.
 - **Redelivery:** a client's batch id is recorded in the snapshot summary ([spec 2](0002-commits.md)), looked up on
   every commit attempt, and forgotten when the snapshot expires (#48). So each batch with an id is an append of its own;
   batches without one share an append under a new id, which makes the pipeline's own retries safe. A batch sent again
@@ -127,3 +126,4 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
 - 2026-10-19: was spec 35; specs regrouped one per feature, with milestones on the roadmap.
 - 2026-12-23: the library: configuration, decoding, SQL processors, buffering, batch ids, dead letters, limits
 - 2026-12-23: processors see the whole client batch, and dead letters have the record as sent (review of #266)
+- 2026-12-23: other processes can commit to a pipeline's table (#256)
