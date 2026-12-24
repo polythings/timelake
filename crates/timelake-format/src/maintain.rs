@@ -5,6 +5,7 @@
 //! run rewrites keeps a run within a request's CPU time. Rollups are left to the engine.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::slice::from_ref;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -605,12 +606,33 @@ impl<H: Host> Listed<'_, H> {
         let checked = self.in_use.check(files, |uri| in_store(&self.table.location, uri));
         report.objects_kept += checked.kept;
         report.objects_outside += checked.outside;
-        self.host.delete(&checked.unused).await?;
-        report.objects_deleted += checked.unused.len();
+        self.delete_each(&checked.unused, report).await?;
         if checked.done {
             self.host.delete(lists).await?;
         }
         Ok(())
+    }
+
+    /// Deletes `files`. The store may stop at the first that fails, so each is then sent on its own: one
+    /// that can't be deleted keeps none of the others. A run gives up after [`MAX_FAILED_LISTS`].
+    async fn delete_each(&self, files: &[String], report: &mut MaintainReport) -> WriteResult<()> {
+        let mut deleted = self.host.delete(files).await;
+        if deleted.is_ok() {
+            report.objects_deleted += files.len();
+        } else if files.len() > 1 {
+            let mut failed = vec![];
+            for file in files {
+                match self.host.delete(from_ref(file)).await {
+                    Ok(()) => report.objects_deleted += 1,
+                    Err(e) => failed.push(e),
+                }
+                if failed.len() == MAX_FAILED_LISTS {
+                    break;
+                }
+            }
+            deleted = failed.into_iter().next().map_or(Ok(()), Err);
+        }
+        Ok(deleted?)
     }
 
     /// Works through the list at `uri`, which another run left. A writer with an outdated version

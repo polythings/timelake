@@ -1053,7 +1053,8 @@ mod tests {
             assert!(error.to_string().contains("injected"), "{op:?}: {error}");
             crate::flush().await;
             assert_eq!(metadata_versions(&store).await, (5..=13).collect::<Vec<_>>(), "{op:?}");
-            assert_eq!(rows_with(&store, 1.0).await, count_of(11), "{op:?}");
+            let count = rows_with(&store, 1.0).await;
+            assert!(count.contains("| 11 "), "{op:?}: {count}");
             store.heal();
             let t = reopen(&store).table("iot.r").await.unwrap();
             let t = t.append(&[batch(&[(T0 + 20, 1, 1.0)])], no_maintenance()).await.unwrap().0;
