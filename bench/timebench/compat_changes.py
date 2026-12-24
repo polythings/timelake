@@ -142,6 +142,8 @@ class Change:
     """Whether it then appends a reading, and expires all snapshots but that one."""
     rolls_back: bool = False
     """Whether it sets the table back to the snapshot before the newest append."""
+    rewrites_rollup: bool = False
+    """Whether it writes the rows of the table's rollup into new files, as a compaction does that isn't Timelake's."""
     settings: Mapping[str, tuple[str, str]] = field(default_factory=dict)
     """Table properties, each with the value from before and the new one."""
     forgotten: tuple[str, ...] = ()
@@ -343,6 +345,12 @@ def change_columns(server: Server, bucket: Bucket, folder: str, columns: Columns
 def delete(server: Server, bucket: Bucket, folder: str, readings: Readings) -> None:
     """Deletes readings with PyIceberg, which writes files without them, or drops a file that has no others."""
     Folder(server, bucket, folder).table().delete(readings.filter)
+
+
+def rewrite(server: Server, bucket: Bucket, folder: str) -> None:
+    """Writes all rows into new files with PyIceberg. The new snapshot's summary has nothing of the one before."""
+    table = Folder(server, bucket, folder).table()
+    table.overwrite(table.scan().to_arrow())
 
 
 def expire(server: Server, bucket: Bucket, folder: str) -> None:
