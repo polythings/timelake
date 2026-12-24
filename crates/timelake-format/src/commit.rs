@@ -38,7 +38,7 @@ mod verify;
 mod versions;
 
 pub use verify::{Check, Doubt, NewVersion, Outcome, Put, Step, Verdict};
-pub use versions::{Newest, VersionId, is_table, newest_version, same_table};
+pub use versions::{Newest, VersionId, is_table, newest_version, same_table, table_uuid_in};
 
 /// Above this many manifests, an append merges the existing ones into one, keeping scan planning
 /// to a handful of reads no matter how many commits a table has seen.

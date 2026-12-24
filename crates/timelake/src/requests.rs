@@ -1,0 +1,377 @@
+//! Counting the requests an object store gets (spec 21). The count is taken where `object_store` sends HTTP requests,
+//! so it includes listings, retries, and each part of a multipart upload.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+use async_trait::async_trait;
+use object_store::ClientOptions;
+use object_store::client::{HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse, HttpService};
+use serde::Serialize;
+
+/// The requests a store was sent since it was opened, retries included. Stores without requests (local files,
+/// memory) stay at zero.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct RequestStats {
+    /// Reads of an object or a range of it.
+    pub get: u64,
+    /// Checks for an object.
+    pub head: u64,
+    /// Listings: one per page.
+    pub list: u64,
+    /// Writes: whole objects, and the start, each part, and the end of a multipart upload.
+    pub put: u64,
+    /// Deletions: one per request, which can cover many objects.
+    pub delete: u64,
+    /// Requests answered with 429 or 503, which ask for fewer of them. They're counted under their kind too.
+    pub throttled: u64,
+    /// Bytes of objects received, as the responses declared them: one without a `Content-Length` adds 0.
+    pub bytes_read: u64,
+    /// Bytes of objects sent.
+    pub bytes_written: u64,
+}
+
+impl RequestStats {
+    /// Every request, of any kind.
+    pub fn total(&self) -> u64 {
+        self.get + self.head + self.list + self.put + self.delete
+    }
+
+    /// What was counted since `earlier`.
+    #[must_use]
+    pub fn since(&self, earlier: &Self) -> Self {
+        Self {
+            get: self.get.saturating_sub(earlier.get),
+            head: self.head.saturating_sub(earlier.head),
+            list: self.list.saturating_sub(earlier.list),
+            put: self.put.saturating_sub(earlier.put),
+            delete: self.delete.saturating_sub(earlier.delete),
+            throttled: self.throttled.saturating_sub(earlier.throttled),
+            bytes_read: self.bytes_read.saturating_sub(earlier.bytes_read),
+            bytes_written: self.bytes_written.saturating_sub(earlier.bytes_written),
+        }
+    }
+}
+
+/// The counters behind [`RequestStats`], shared by a store's clients.
+#[derive(Debug, Default)]
+pub(crate) struct RequestCounters {
+    get: AtomicU64,
+    head: AtomicU64,
+    list: AtomicU64,
+    put: AtomicU64,
+    delete: AtomicU64,
+    throttled: AtomicU64,
+    bytes_read: AtomicU64,
+    bytes_written: AtomicU64,
+}
+
+impl RequestCounters {
+    pub(crate) fn stats(&self) -> RequestStats {
+        let load = |n: &AtomicU64| n.load(Ordering::Relaxed);
+        RequestStats {
+            get: load(&self.get),
+            head: load(&self.head),
+            list: load(&self.list),
+            put: load(&self.put),
+            delete: load(&self.delete),
+            throttled: load(&self.throttled),
+            bytes_read: load(&self.bytes_read),
+            bytes_written: load(&self.bytes_written),
+        }
+    }
+
+    fn of(&self, kind: RequestKind) -> &AtomicU64 {
+        match kind {
+            RequestKind::Get => &self.get,
+            RequestKind::Head => &self.head,
+            RequestKind::List => &self.list,
+            RequestKind::Put => &self.put,
+            RequestKind::Delete => &self.delete,
+        }
+    }
+}
+
+/// What a request does, across the S3, GCS and Azure APIs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RequestKind {
+    Get,
+    Head,
+    List,
+    Put,
+    Delete,
+}
+
+impl RequestKind {
+    fn of(request: &HttpRequest) -> Self {
+        let query = request.uri().query().unwrap_or_default();
+        let has = |name: &str| query.split('&').any(|p| p.split('=').next() == Some(name));
+        match request.method().as_str() {
+            "HEAD" => Self::Head,
+            "DELETE" => Self::Delete,
+            // S3 and GCS list with `list-type`, Azure with `comp=list`, and HTTP servers with WebDAV's method.
+            "PROPFIND" => Self::List,
+            "GET" if has("list-type") || query.split('&').any(|p| p == "comp=list") => Self::List,
+            "GET" => Self::Get,
+            // S3 deletes many objects with one `POST ?delete`, Azure with a batch.
+            "POST" if has("delete") || query.split('&').any(|p| p == "comp=batch") => Self::Delete,
+            _ => Self::Put,
+        }
+    }
+}
+
+/// Makes a store's HTTP client count its requests.
+///
+/// `object_store` also gets a client for each source of credentials, whose requests aren't the store's and aren't
+/// counted. It connects them first and the client for objects last, on every store
+/// (`requests_are_counted_on_every_store` tests it).
+#[derive(Debug)]
+pub(crate) struct CountingConnector<C> {
+    inner: Arc<C>,
+    /// How many clients were connected.
+    clients: Arc<AtomicUsize>,
+    counters: Arc<RequestCounters>,
+}
+
+impl<C: HttpConnector> CountingConnector<C> {
+    pub(crate) fn new(inner: C, counters: Arc<RequestCounters>) -> Self {
+        Self { inner: Arc::new(inner), clients: Arc::default(), counters }
+    }
+
+    /// One for another client of the same store, with the same counters.
+    pub(crate) fn another(&self) -> Self {
+        Self { inner: self.inner.clone(), clients: Arc::default(), counters: self.counters.clone() }
+    }
+}
+
+impl<C: HttpConnector> HttpConnector for CountingConnector<C> {
+    fn connect(&self, options: &ClientOptions) -> object_store::Result<HttpClient> {
+        Ok(HttpClient::new(Counting {
+            inner: self.inner.connect(options)?,
+            number: self.clients.fetch_add(1, Ordering::Relaxed) + 1,
+            clients: self.clients.clone(),
+            counters: self.counters.clone(),
+        }))
+    }
+}
+
+#[derive(Debug)]
+struct Counting {
+    inner: HttpClient,
+    /// The client's place among the `clients` of its store, from 1.
+    number: usize,
+    clients: Arc<AtomicUsize>,
+    counters: Arc<RequestCounters>,
+}
+
+#[async_trait]
+impl HttpService for Counting {
+    async fn call(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+        if self.number != self.clients.load(Ordering::Relaxed) {
+            return self.inner.execute(request).await;
+        }
+        let kind = RequestKind::of(&request);
+        let add = |counter: &AtomicU64, n: u64| counter.fetch_add(n, Ordering::Relaxed);
+        add(self.counters.of(kind), 1);
+        if kind == RequestKind::Put {
+            add(&self.counters.bytes_written, request.body().content_length() as u64);
+        }
+        let response = self.inner.execute(request).await?;
+        if matches!(response.status().as_u16(), 429 | 503) {
+            add(&self.counters.throttled, 1);
+        }
+        if kind == RequestKind::Get && response.status().is_success() {
+            let length = response.headers().get("content-length").and_then(|v| v.to_str().ok()?.parse().ok());
+            add(&self.counters.bytes_read, length.unwrap_or(0));
+        }
+        Ok(response)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::fmt;
+    use std::sync::Mutex;
+
+    use futures::TryStreamExt;
+    use object_store::aws::AmazonS3Builder;
+    use object_store::azure::MicrosoftAzureBuilder;
+    use object_store::gcp::GoogleCloudStorageBuilder;
+    use object_store::http::HttpBuilder;
+    use object_store::path::Path;
+    use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
+
+    use super::*;
+
+    const LISTING: &str = "<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>";
+
+    type Answer = dyn Fn(&HttpRequest) -> HttpResponse + Send + Sync;
+
+    /// An HTTP server in memory: `answer` says what each request gets.
+    #[derive(Clone)]
+    pub(crate) struct FakeServer {
+        answer: Arc<Answer>,
+        seen: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl FakeServer {
+        pub(crate) fn new(answer: impl Fn(&HttpRequest) -> HttpResponse + Send + Sync + 'static) -> Self {
+            Self { answer: Arc::new(answer), seen: Arc::default() }
+        }
+    }
+
+    impl fmt::Debug for FakeServer {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("FakeServer")
+        }
+    }
+
+    impl HttpConnector for FakeServer {
+        fn connect(&self, _options: &ClientOptions) -> object_store::Result<HttpClient> {
+            Ok(HttpClient::new(self.clone()))
+        }
+    }
+
+    #[async_trait]
+    impl HttpService for FakeServer {
+        async fn call(&self, request: HttpRequest) -> Result<HttpResponse, HttpError> {
+            self.seen.lock().unwrap().push(format!("{} {}", request.method(), request.uri()));
+            Ok((self.answer)(&request))
+        }
+    }
+
+    pub(crate) fn respond(status: u16, body: &'static str) -> HttpResponse {
+        let mut response = HttpResponse::new(bytes::Bytes::from(body).into());
+        *response.status_mut() = status.try_into().unwrap();
+        let headers = response.headers_mut();
+        headers.insert("content-length", body.len().into());
+        headers.insert("last-modified", "Thu, 01 Jan 2026 00:00:00 GMT".parse().unwrap());
+        headers.insert("etag", "\"e\"".parse().unwrap());
+        response
+    }
+
+    /// Every kind of request on S3, a throttled one and its retry included.
+    #[tokio::test]
+    async fn requests_are_counted_by_kind() {
+        let throttle = std::sync::atomic::AtomicBool::new(true);
+        let server = FakeServer::new(move |r| match RequestKind::of(r) {
+            RequestKind::Get if throttle.swap(false, Ordering::Relaxed) => respond(503, "SlowDown"),
+            RequestKind::List => respond(200, LISTING),
+            RequestKind::Get => respond(200, "12345"),
+            RequestKind::Delete => respond(200, "<DeleteResult></DeleteResult>"),
+            _ => respond(200, ""),
+        });
+        let counters = Arc::new(RequestCounters::default());
+        let connector = CountingConnector::new(server.clone(), counters.clone());
+        let s3 = AmazonS3Builder::new()
+            .with_bucket_name("bench")
+            .with_region("us-east-2")
+            .with_access_key_id("k")
+            .with_secret_access_key("s")
+            .with_http_connector(connector)
+            .build()
+            .unwrap();
+        let path = Path::from("a/b.parquet");
+        s3.put(&path, PutPayload::from_static(b"123")).await.unwrap();
+        assert_eq!(s3.get(&path).await.unwrap().bytes().await.unwrap().len(), 5);
+        s3.head(&path).await.unwrap();
+        s3.list(None).try_collect::<Vec<_>>().await.unwrap();
+        let _ = s3.delete(&path).await;
+        let expected =
+            RequestStats { get: 2, head: 1, list: 1, put: 1, delete: 1, throttled: 1, bytes_read: 5, bytes_written: 3 };
+        assert_eq!(counters.stats(), expected, "{:?}", server.seen.lock().unwrap());
+        assert_eq!(expected.total(), 6);
+        assert_eq!(counters.stats().since(&expected), RequestStats::default());
+    }
+
+    /// A server that gives any credential provider a token, and any object as `12345`.
+    pub(crate) fn server_with_credentials() -> FakeServer {
+        const TOKEN: &str = r#"{"access_token": "t", "token_type": "Bearer", "expires_in": 3600,
+            "expires_on": "4102444800", "AccessKeyId": "k", "SecretAccessKey": "s", "Token": "t",
+            "Expiration": "2100-01-01T00:00:00Z"}"#;
+        const SESSION: &str = "<CreateSessionResult><Credentials><SessionToken>t</SessionToken>
+            <SecretAccessKey>s</SecretAccessKey><AccessKeyId>k</AccessKeyId>
+            <Expiration>2100-01-01T00:00:00Z</Expiration></Credentials></CreateSessionResult>";
+        FakeServer::new(|r| match r.uri().path() {
+            "/latest/api/token" => respond(200, "session"),
+            "/latest/meta-data/iam/security-credentials/" => respond(200, "role"),
+            path if path.ends_with("/token") || path.ends_with("/role") => respond(200, TOKEN),
+            _ if r.uri().query() == Some("session") => respond(200, SESSION),
+            _ if RequestKind::of(r) == RequestKind::List => respond(200, LISTING),
+            _ => respond(200, "12345"),
+        })
+    }
+
+    type Connector = CountingConnector<FakeServer>;
+
+    /// Stores with how many requests each sends for credentials. Names don't tell the two kinds of request apart: those
+    /// for credentials name the bucket or container here, and those for objects needn't (S3 by host).
+    fn stores(connector: impl Fn() -> Connector) -> Vec<(&'static str, usize, Box<dyn ObjectStore>)> {
+        let s3 = |bucket: &str| {
+            let s3 = AmazonS3Builder::new().with_bucket_name(bucket).with_region("us-east-2");
+            s3.with_http_connector(connector())
+        };
+        let express = "latest--use2-az1--x-s3";
+        let gcs_user = tempfile::NamedTempFile::new().unwrap();
+        let secret = r#"{"type": "authorized_user", "client_id": "c", "client_secret": "s", "refresh_token": "r"}"#;
+        std::fs::write(gcs_user.path(), secret).unwrap();
+        let gcs = GoogleCloudStorageBuilder::new()
+            .with_bucket_name("token")
+            .with_application_credentials(gcs_user.path().to_str().unwrap());
+        let azure = || {
+            let azure = MicrosoftAzureBuilder::new().with_account("account").with_container_name("token");
+            azure.with_http_connector(connector())
+        };
+        let http = HttpBuilder::new().with_url("https://my-host.example.com");
+        vec![
+            ("S3", 3, Box::new(s3("role").build().unwrap())),
+            ("S3 by path", 3, Box::new(s3("latest").with_endpoint("https://localhost:9000/s3").build().unwrap())),
+            (
+                "S3 by host",
+                3,
+                Box::new(
+                    s3("latest")
+                        .with_virtual_hosted_style_request(true)
+                        .with_endpoint("https://data.example.com")
+                        .build()
+                        .unwrap(),
+                ),
+            ),
+            ("S3 Express One Zone", 4, Box::new(s3(express).with_s3_express(true).build().unwrap())),
+            ("GCS", 1, Box::new(gcs.with_http_connector(connector()).build().unwrap())),
+            ("Azure", 1, Box::new(azure().build().unwrap())),
+            (
+                "Azure with a client secret",
+                1,
+                Box::new(azure().with_client_secret_authorization("c", "s", "tenant").build().unwrap()),
+            ),
+            ("Azure's emulator", 0, Box::new(azure().with_use_emulator(true).build().unwrap())),
+            ("HTTPS", 0, Box::new(http.with_http_connector(connector()).build().unwrap())),
+        ]
+    }
+
+    /// Requests for objects are counted on every store, and those for credentials aren't, whatever the bucket's name.
+    #[tokio::test]
+    async fn requests_are_counted_on_every_store() {
+        let (server, counters) = (server_with_credentials(), Arc::new(RequestCounters::default()));
+        let mut wrong = vec![];
+        for (name, credentials, store) in stores(|| CountingConnector::new(server.clone(), counters.clone())) {
+            let before = counters.stats();
+            server.seen.lock().unwrap().clear();
+            let read = store.get(&Path::from("a/b c.parquet")).await.unwrap().bytes().await.unwrap();
+            assert_eq!(read, "12345", "{name}");
+            // The listing is S3's, so not every store can read it.
+            let _ = store.list(None).try_collect::<Vec<_>>().await;
+            let seen = server.seen.lock().unwrap();
+            assert_eq!(seen.len(), 2 + credentials, "{name}: {seen:?}");
+            let counted = counters.stats().since(&before);
+            if counted != (RequestStats { get: 1, list: 1, bytes_read: 5, ..RequestStats::default() }) {
+                wrong.push(format!("{name}: {counted:?}"));
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "expected 1 GET and 1 LIST; does object_store still connect a store's own client last? {wrong:#?}"
+        );
+    }
+}

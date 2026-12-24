@@ -1750,19 +1750,20 @@ async fn a_shared_expiry_deletes_nothing_of_a_table_created_meanwhile() {
     }
 }
 
+/// Writes the metadata file of version `from` of table `iot.<table>` as those of `iot.r`'s versions `to`.
+fn copy_version(dir: &Path, table: &str, from: u64, to: std::ops::RangeInclusive<u64>) {
+    let file = |table: &str, version: u64| dir.join(format!("iot/{table}/metadata/v{version}.metadata.json"));
+    let from = std::fs::read(file(table, from)).unwrap();
+    for version in to {
+        std::fs::write(file("r", version), &from).unwrap();
+    }
+}
+
 /// Each request to delete metadata files goes out only while the table is there: one that was dropped
 /// and created again after the first keeps the files the second would name.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_drop_between_two_shared_deletes_ends_the_pruning() {
     use timelake_format::maintain::maintain;
-
-    /// Writes the metadata file of version `from` as those of the versions `to`.
-    fn copy(dir: &Path, from: u64, to: std::ops::RangeInclusive<u64>) {
-        let file = |version: u64| dir.join(format!("iot/r/metadata/v{version}.metadata.json"));
-        for version in to {
-            std::fs::copy(file(from), file(version)).unwrap();
-        }
-    }
 
     let is_prune = |name: &String| name.starts_with("delete") && name.contains(".metadata.json");
     let mut after_first = None;
@@ -1770,8 +1771,8 @@ async fn a_drop_between_two_shared_deletes_ends_the_pruning() {
         let (dir, lake) = temp_lake();
         let t = append_values(lake.create_table("iot.r", &schema(), short_log()).await.unwrap(), 0..3).await;
         // As if it had 600 versions.
-        copy(dir.path(), 3, 5..=599);
-        copy(dir.path(), 4, 600..=600);
+        copy_version(dir.path(), "r", 3, 5..=599);
+        copy_version(dir.path(), "r", 4, 600..=600);
         let host = EngineHost::new(&lake);
         let state = TableState::load(&&host, t.location()).await.unwrap();
         assert_eq!(state.version, 600);
@@ -1781,7 +1782,7 @@ async fn a_drop_between_two_shared_deletes_ends_the_pruning() {
             let path = dir.path().to_path_buf();
             let work = async move {
                 recreate(path.clone(), 3).await;
-                copy(&path, 4, 251..=260);
+                copy_version(&path, "r", 4, 251..=260);
             };
             *host.faults.before_operation.lock().unwrap() = Some((after_first.unwrap(), work.boxed()));
         }
@@ -1823,36 +1824,151 @@ async fn a_list_of_another_table_stays() {
 
 /// Files of two tables can be at one place: a writer of 0.7.0 goes on beside a new table with the
 /// versions of the dropped one, and a newer Timelake from there (#256). Expiry deletes those of its
-/// own table only, whether the others are next to them or not. It reads up to 16 of the others.
+/// own table only, wherever the others are, and goes on doing so.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_expiry_deletes_metadata_files_of_its_own_table_only() {
-    // The newest version, how many of the first ones are another table's, which one after them isn't
-    // there, and the first of its own that are left after an expiry.
-    let cases = [(12, 0, None, 10), (12, 6, None, 10), (12, 4, Some(5), 10), (12, 1, None, 10), (22, 16, None, 17)];
-    for (shared, (newest, others, missing, left)) in [false, true].into_iter().flat_map(|s| cases.map(|c| (s, c))) {
+    // The versions that another table has, and one that isn't there.
+    let cases: [(&[u64], Option<u64>); 7] = [
+        (&[], None),
+        (&[1], None),
+        (&[1, 2, 3, 4], Some(5)),
+        (&[1, 2, 3, 4, 5, 6, 7, 8, 9], None),
+        (&[4, 5, 6], None),
+        (&[1, 2, 5, 9], None),
+        (&[3, 4, 8, 9], Some(6)),
+    ];
+    for (shared, (others, missing)) in [false, true].into_iter().flat_map(|s| cases.map(|c| (s, c))) {
         let (dir, lake) = temp_lake();
         let other = lake.create_table("iot.other", &schema(), opts()).await.unwrap();
         let t = lake.create_table("iot.r", &schema(), short_log()).await.unwrap();
-        let t = append_values(t, 1..i32::try_from(newest).unwrap()).await;
-        assert_eq!(t.version(), newest);
-        let file =
-            |table: &str, version: u64| dir.path().join(format!("iot/{table}/metadata/v{version}.metadata.json"));
-        let foreign = std::fs::read(file("other", other.version())).unwrap();
+        assert_eq!(append_values(t, 1..12).await.version(), 12);
+        let file = |version: u64| dir.path().join(format!("iot/r/metadata/v{version}.metadata.json"));
         // The appends expired nothing yet, so every version is there.
-        for version in 1..=others {
-            std::fs::write(file("r", version), &foreign).unwrap();
+        for &version in others {
+            copy_version(dir.path(), "other", other.version(), version..=version);
         }
         if let Some(version) = missing {
-            std::fs::remove_file(file("r", version)).unwrap();
+            std::fs::remove_file(file(version)).unwrap();
         }
-        let report = expire(&dir, shared).await.unwrap();
-        let case = format!("v{newest}, {others} of another table, without {missing:?}, shared: {shared}, {report:?}");
-        assert!(report.snapshots_expired > 0, "{case}");
-        let there: Vec<u64> = (1..=newest + 1).filter(|v| file("r", *v).exists()).collect();
-        assert_eq!(there, (1..=others).chain(left..=newest + 1).collect::<Vec<_>>(), "{case}");
-        assert!((1..=others).all(|v| std::fs::read(file("r", v)).unwrap() == foreign), "{case}");
-        assert_eq!(values(dir.path()).await.len() as u64, newest - 1, "{case}");
+        // The second time, the files of the other table are still there, and more of its own to delete.
+        for (newest, rows) in [(13, 11), (17, 14)] {
+            let report = expire(&dir, shared).await.unwrap();
+            let case = format!("{others:?} of another table, without {missing:?}, shared: {shared}, {report:?}");
+            assert!(report.snapshots_expired > 0, "{case}");
+            let there: Vec<u64> = (1..=newest).filter(|v| file(*v).exists()).collect();
+            assert_eq!(there, others.iter().copied().chain(newest - 3..=newest).collect::<Vec<_>>(), "{case}");
+            assert_eq!(values(dir.path()).await.len(), rows, "{case}");
+            append_values(reopen(&dir).table("iot.r").await.unwrap(), 20..23).await;
+        }
     }
+}
+
+/// Processes with Timelake 0.7.0 go on with a table that was dropped and created again, and leave
+/// versions of it below and above the new table's, with its hint and head. A process that opens the old
+/// table there (#297) and maintains it, on its own or after an append, deletes nothing of the new one.
+#[tokio::test(flavor = "multi_thread")]
+async fn maintenance_of_a_dropped_table_deletes_nothing_of_the_new_one() {
+    for (shared, inline) in [(false, false), (false, true), (true, false), (true, true)] {
+        let case = format!("shared: {shared}, inline: {inline}");
+        let (dir, lake) = temp_lake();
+        let old = append_values(lake.create_table("iot.r", &schema(), short_log()).await.unwrap(), 0..41).await;
+        assert_eq!(old.version(), 42);
+        let left: Vec<_> = files_under(dir.path())
+            .into_iter()
+            .filter(|f| metadata_version(f.to_str().unwrap()).is_none_or(|v| matches!(v, 5..=7 | 40..=42)))
+            .map(|f| (std::fs::read(&f).unwrap(), f))
+            .collect();
+        lake.drop_table("iot.r").await.unwrap();
+        let mut o = short_log();
+        o.properties.insert("write.metadata.previous-versions-max".into(), "20".into());
+        let new = append_values(lake.create_table("iot.r", &schema(), o).await.unwrap(), 200..227).await;
+        let new = new.maintain(expire_only()).await.unwrap().0;
+        timelake::flush().await;
+        assert_eq!(metadata_versions(dir.path()), (8..=29).collect::<Vec<_>>(), "{case}");
+        let own = files_under(dir.path());
+        for (content, file) in left {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, content).unwrap();
+        }
+
+        let (version, report) = maintain_as_another_process(&dir, shared, inline).await;
+        assert!(version > 42 && report.snapshots_expired > 0, "{case}: v{version}, {report:?}");
+        let there = metadata_versions(dir.path());
+        let kept = [8..=29, version - 3..=version].into_iter().flatten().collect::<Vec<_>>();
+        assert_eq!(there, kept, "{case}: the old table's own files go");
+        let pointers = ["version-hint.text", "timelake-head"];
+        let gone = own.iter().filter(|f| !f.exists() && !pointers.iter().any(|p| f.ends_with(p)));
+        assert_eq!(gone.collect::<Vec<_>>(), Vec::<&PathBuf>::new(), "{case}");
+
+        // The process that has the new table goes on.
+        let (t, report) = append_values(new, 227..228).await.maintain(expire_only()).await.unwrap();
+        assert!(report.snapshots_expired > 0, "{case}: {report:?}");
+        let (ours, others): (Vec<u64>, _) = metadata_versions(dir.path()).into_iter().partition(|v| *v <= t.version());
+        assert_eq!(ours, (t.version() - 21..=t.version()).collect::<Vec<_>>(), "{case}");
+        // Without versions of the old one above it, the new table is found again, with all its rows.
+        for version in others {
+            std::fs::remove_file(dir.path().join(format!("iot/r/metadata/v{version}.metadata.json"))).unwrap();
+        }
+        assert_eq!(values(dir.path()).await, expected(200..228), "{case}");
+    }
+}
+
+/// Opens `iot.r` as another process would, and expires its snapshots, after an append if `inline`.
+/// Returns the version it is at then.
+async fn maintain_as_another_process(dir: &tempfile::TempDir, shared: bool, inline: bool) -> (u64, MaintainReport) {
+    use timelake_format::maintain::maintain;
+
+    let lake = reopen(dir);
+    let t = lake.table("iot.r").await.unwrap();
+    let host = EngineHost::new(&lake);
+    let done = match (shared, inline) {
+        (false, false) => t.maintain(expire_only()).await.map(|(t, report)| (t.version(), report)).unwrap(),
+        (false, true) => {
+            let (t, result) = t.append(&[value(300)], AppendOptions::default()).await.unwrap();
+            (t.version(), result.maintenance.unwrap().unwrap())
+        }
+        (true, _) => {
+            let state = TableState::load(&&host, t.location()).await.unwrap();
+            if inline {
+                let (state, result) = append(&&host, state, &[value(300)], &SharedAppend::default()).await.unwrap();
+                (state.version, result.maintenance.unwrap().unwrap())
+            } else {
+                let (state, report) = maintain(&&host, state, &expire_only()).await.unwrap();
+                (state.version, report)
+            }
+        }
+    };
+    timelake::flush().await;
+    done
+}
+
+/// An expiry of the shared writer reads a number of other tables' files, and leaves the rest of
+/// them. They don't keep it from deleting its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn many_files_of_another_table_do_not_stop_the_shared_pruning() {
+    use timelake_format::maintain::{MAX_FOREIGN_VERSIONS, METADATA_READS, maintain};
+
+    let (dir, lake) = temp_lake();
+    lake.create_table("iot.other", &schema(), opts()).await.unwrap();
+    let t = append_values(lake.create_table("iot.r", &schema(), short_log()).await.unwrap(), 0..3).await;
+    copy_version(dir.path(), "r", 3, 5..=399);
+    copy_version(dir.path(), "r", 4, 400..=400);
+    copy_version(dir.path(), "other", 1, 1..=250);
+    let host = EngineHost::new(&lake);
+    let state = TableState::load(&&host, t.location()).await.unwrap();
+    host.faults.operation_names.lock().unwrap().clear();
+    maintain(&&host, state, &expire_only()).await.unwrap();
+    let file = |version: u64| dir.path().join(format!("iot/r/metadata/v{version}.metadata.json"));
+    let there: Vec<u64> = (1..=401).filter(|v| file(*v).exists()).collect();
+    assert_eq!(there, (1..=250).chain(398..=401).collect::<Vec<_>>());
+    let names = host.faults.operation_names.lock().unwrap().clone();
+    let read = |version: u64| {
+        let file = format!("/v{version}.metadata.json");
+        names.iter().any(|name| name.starts_with("get") && name.contains(&file))
+    };
+    assert!((251..398).all(read), "{names:?}");
+    let others = (1..=250).filter(|v| read(*v)).count();
+    assert!((MAX_FOREIGN_VERSIONS..=MAX_FOREIGN_VERSIONS + METADATA_READS).contains(&others), "{others}");
 }
 
 /// Of two expiries that find the same snapshots, one publishes. The other leaves nothing: its lists

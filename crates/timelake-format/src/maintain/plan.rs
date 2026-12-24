@@ -6,7 +6,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::hash::BuildHasher;
-use std::ops::RangeInclusive;
 use std::time::Duration;
 
 use serde::{Serialize, Serializer};
@@ -481,7 +480,7 @@ impl fmt::Display for MissingObject {
 }
 
 /// The versions, of those `listed`, whose metadata files expiry deletes from a table at `version`
-/// whose metadata log has `log_len` entries: those older than the log, in runs of consecutive ones.
+/// whose metadata log has `log_len` entries: those older than the log, oldest first.
 ///
 /// Commits rely on this rule, in every writer (#256): the versions in a table's metadata log still
 /// have their files, and so has the one before the newest, so a commit can't take the place of one.
@@ -490,25 +489,23 @@ impl fmt::Display for MissingObject {
 /// Deleting a version that is in the log would break that.
 ///
 /// The names say nothing about whose the files are: a table created under the name of one that was
-/// dropped counts from 1 again (#293). So before it deletes a run, a writer reads files from its
-/// lower end, up to [`MAX_FOREIGN_VERSIONS`], until one is of its own table, and deletes from there.
-/// Those after that one are the table's too, as versions follow each other.
-pub fn pruned_metadata(listed: &BTreeSet<u64>, version: u64, log_len: usize) -> Vec<RangeInclusive<u64>> {
+/// dropped counts from 1 again (#293), and writers of both can go on side by side. So a writer reads
+/// each file before it deletes it, and leaves those of other tables. It does so:
+/// - Newest first, until [`MAX_FOREIGN_VERSIONS`] weren't its table's. The newest ones were in the
+///   table's log until now, so they are its own, and are deleted however many others are below.
+/// - Deleting the oldest first, so that those left still lead up to the newest version. A process
+///   that sits on an old one goes from each to the next.
+pub fn pruned_metadata(listed: &BTreeSet<u64>, version: u64, log_len: usize) -> Vec<u64> {
     let keep_from = version.saturating_sub(u64::try_from(log_len).unwrap_or(u64::MAX).saturating_add(1));
-    let mut runs: Vec<RangeInclusive<u64>> = vec![];
-    for &v in listed.range(..keep_from) {
-        match runs.last_mut() {
-            Some(run) if run.end() + 1 == v => *run = *run.start()..=v,
-            _ => runs.push(v..=v),
-        }
-    }
-    runs
+    listed.range(..keep_from).copied().collect()
 }
 
-/// How many metadata files of other tables a writer reads until it leaves a run of
-/// [`pruned_metadata`] as it is. A dropped table can leave a file below the versions of the one
-/// after it, but not many.
-pub const MAX_FOREIGN_VERSIONS: usize = 16;
+/// How many metadata files of other tables one expiry reads. They stay, so the next one reads them
+/// again.
+pub const MAX_FOREIGN_VERSIONS: usize = 100;
+
+/// How many metadata files a writer reads at a time, to see whose they are.
+pub const METADATA_READS: usize = 32;
 
 /// How many metadata files a writer deletes with one request. Before each it looks whether the
 /// version it committed is still there: if not, the names may be another table's by now.
@@ -673,11 +670,7 @@ mod tests {
     /// [`pruned_metadata`]). A log of `n` entries at version `v` holds versions `v - n` to `v - 1`.
     #[test]
     fn old_metadata_files_beyond_the_log_are_pruned() {
-        let pruned = |version: u64, log_len: usize| {
-            let runs = pruned_metadata(&(1..=version).collect(), version, log_len);
-            assert!(runs.len() <= 1, "all follow each other: {runs:?}");
-            runs.into_iter().flatten().collect::<Vec<_>>()
-        };
+        let pruned = |version: u64, log_len: usize| pruned_metadata(&(1..=version).collect(), version, log_len);
         assert_eq!(pruned(6, 2), [1, 2], "the log holds 4 and 5; the one before it stays too");
         for version in 1..40 {
             for log_len in 0..45 {
@@ -688,7 +681,7 @@ mod tests {
             }
         }
         let listed = BTreeSet::from([1, 2, 5, 7, 8, 9, 10, 11, 12]);
-        assert_eq!(pruned_metadata(&listed, 12, 1), [1..=2, 5..=5, 7..=9], "each run's lowest file is read");
+        assert_eq!(pruned_metadata(&listed, 12, 1), [1, 2, 5, 7, 8, 9]);
     }
 
     #[test]

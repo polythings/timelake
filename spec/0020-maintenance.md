@@ -93,19 +93,31 @@ process did that deleted those of the new table, and with 0 to 20 commits all of
 - The listing has to show the table that the run committed to: its version is there with the `ETag` it was written with
   (the file is read if that says nothing), or a newer one of the same table. Otherwise nothing is deleted.
 - That isn't enough. A writer of 0.7.0 can go on beside the new table with the versions of the dropped one, and a newer
-  Timelake can go on from there, so files of both tables are listed. So of each run of consecutive versions to delete,
-  the lowest is read, and has to have the table's `table-uuid`. A file of another table at the lower end, which such a
-  writer left, stays, and the next one is read, up to 16.
+  Timelake can go on from there, so files of both tables are listed, in any arrangement. So each file is read before it
+  is deleted, and one with another `table-uuid` stays. The engine reads the first KiB, where most writers put it, and
+  the whole file if it isn't there; the shared writer reads the whole file. The same rule keeps the new table's files
+  where a process opens the dropped one (#297) and maintains it.
+- **Many files of other tables** cost one expiry at most about 100 reads, and don't keep the table's own from being
+  deleted. The files are read from the newest down, until 100 weren't the table's. Those that a run is the first to
+  delete were in the table's metadata log until then, so they are its own, and are read first: the files don't pile up.
+  Own files below that many others stay, and so do the others: nothing but orphan cleanup (#50) could delete them.
+- The oldest are deleted first, so that the versions left still lead up to the newest. A process that sits on an old one
+  goes from each to the next.
 - Right before each request to delete, with at most 250 files, a look (a HEAD) shows whether the version committed is
-  still there. A drop deletes it too, before another table can take the names. The request is sent once: the client
-  would repeat one after a timeout, and that could arrive after the drop.
+  still there. A drop deletes it too, before another table can take the names. Where each file takes a request of its own
+  (GCS, local files), 10 go out side by side, with a look before each 10. A request is sent once: the client would
+  repeat one after a timeout, and that could arrive after the drop.
 - **Left open:** a drop and a create between the look and its DELETE, the time of one request. A DELETE that names the
   `ETag` would close it (#274).
-- Considered: reading every file to delete, a GET for each and thousands at a first expiry; and comparing the listed
-  times of the files, which says nothing about a writer that goes on beside the new table.
+- Considered: reading only the lowest file of each run of consecutive versions, or its two ends, or searching it for the
+  place where one table's files end. Files of another table can still lie between two of the own ones. And comparing the
+  listed times of the files, which says nothing about a writer that goes on beside the new table.
 - Maintenance deletes nothing else by a name that can come again: data files, manifests, manifest lists, indexes, and lists of
   expired files have a UUID in theirs.
-- Cost, once per about 20 commits: a GET and a HEAD besides the DELETE.
+- Cost: a GET for each metadata file deleted, so about one per commit, and a HEAD for each DELETE. An expiry already
+  reads a manifest list for each snapshot that expires, unless this process wrote it.
+- A list of expired files names its table, and a run leaves a list of another one, with its files: a writer of a dropped
+  table can still write one, and this run can't tell what of it is in use.
 
 - **Inline:** after an append, `auto-maintain` runs the tasks whose thresholds are met (`compact-min-files`,
   `compact-cold-after`, `rollup-refresh-interval`, …), so small deployments need nothing else.

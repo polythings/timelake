@@ -8,15 +8,15 @@ use std::time::Instant;
 
 use arrow::array::RecordBatch;
 use arrow::compute::concat_batches;
-use futures::{StreamExt, TryStreamExt};
+use futures::{StreamExt, TryStreamExt, stream};
 use iceberg::spec::{DataFile, ManifestStatus, SnapshotRef, TableMetadata};
 use parquet::arrow::ParquetRecordBatchStreamBuilder;
 use timelake_format::commit::MAX_ATTEMPTS;
 use timelake_format::layout::{expired_files_prefix, metadata_uri};
 use timelake_format::maintain::{
-    CompactionPlan, ExpiredFiles, FirstError, InUse, MAX_FAILED_LISTS, MAX_FOREIGN_VERSIONS, MAX_MERGE_INPUTS, Missing,
-    PRUNED_AT_ONCE, PlanFile, RunLists, SnapshotTime, compaction_plan as plan, due_lists, expired_snapshots,
-    pruned_metadata, replaced_at, retention_plan, split_expired,
+    CompactionPlan, ExpiredFiles, FirstError, InUse, MAX_FAILED_LISTS, MAX_FOREIGN_VERSIONS, MAX_MERGE_INPUTS,
+    METADATA_READS, Missing, PRUNED_AT_ONCE, PlanFile, RunLists, SnapshotTime, compaction_plan as plan, due_lists,
+    expired_snapshots, pruned_metadata, replaced_at, retention_plan, split_expired,
 };
 pub use timelake_format::maintain::{MaintainOptions, MaintainReport, MaintainSteps};
 use timelake_format::merge::{Merge, MergeOptions, Step};
@@ -420,23 +420,29 @@ async fn delete_listed(
 }
 
 /// Deletes the metadata files that [`pruned_metadata`] says, of the versions `listed`, from `table`,
-/// which this run committed. What another process does to them meanwhile can't hurt: the files are
-/// the table's, and each request goes out right after a look at the version committed. A drop
-/// deletes that too, and only then can another table take the names.
+/// which this run committed. Each was read, and is the table's, and each request goes out right after
+/// a look at the version committed. A drop deletes that too, and only then can a new table take the
+/// names.
 async fn prune_metadata_files(table: &Table, listed: &BTreeSet<u64>) -> Result<usize> {
     let storage = table.lake().storage();
-    let uri = |version| metadata_uri(table.location(), version);
-    let mut pruned = vec![];
-    for run in pruned_metadata(listed, table.version(), table.metadata().metadata_log().len()) {
-        for version in run.clone().take(MAX_FOREIGN_VERSIONS) {
-            if storage.read_opt(&uri(version)).await?.is_some_and(|file| table.owns(&file) == Some(true)) {
-                pruned.extend((version..=*run.end()).map(uri));
-                break;
-            }
+    let versions = pruned_metadata(listed, table.version(), table.metadata().metadata_log().len());
+    let own = async |version| {
+        let uri = metadata_uri(table.location(), version);
+        Ok::<_, Error>(table.owns_file(&uri).await?.then_some(uri))
+    };
+    let (mut pruned, mut others) = (vec![], 0);
+    let mut read = stream::iter(versions.into_iter().rev().map(own)).buffered(METADATA_READS);
+    while others < MAX_FOREIGN_VERSIONS
+        && let Some(own) = read.next().await
+    {
+        match own? {
+            Some(file) => pruned.push(file),
+            None => others += 1,
         }
     }
+    pruned.reverse();
     let mut deleted = 0;
-    for files in pruned.chunks(PRUNED_AT_ONCE) {
+    for files in pruned.chunks(PRUNED_AT_ONCE.min(storage.deletes_at_once())) {
         if matches!(look(table).await?, BaseFile::Gone) {
             break;
         }
@@ -928,37 +934,92 @@ mod tests {
         }
     }
 
+    /// Writes the metadata file of version `from` as those of the versions `to`.
+    async fn copy_version(t: &Table, from: u64, to: std::ops::RangeInclusive<u64>) {
+        let file = t.lake().storage().read(&metadata_uri(t.location(), from)).await.unwrap();
+        for version in to {
+            t.lake().storage().write(&metadata_uri(t.location(), version), file.clone()).await.unwrap();
+        }
+    }
+
     /// Each request to delete metadata files goes out only while the table is there: one that was
-    /// dropped and created again during the first keeps the files the second would name.
+    /// dropped and created again during the first keeps the files the second would name. On S3 a
+    /// request deletes 250, and where each file takes its own, 10 go out at a time. So it is on a
+    /// store that gives no `ETag`s.
     #[tokio::test]
     async fn a_drop_between_two_deletes_ends_the_pruning() {
-        /// Writes the metadata file of version `from` as those of the versions `to`.
-        async fn copy(t: &Table, from: u64, to: std::ops::RangeInclusive<u64>) {
-            let file = t.lake().storage().read(&metadata_uri(t.location(), from)).await.unwrap();
-            for version in to {
-                t.lake().storage().write(&metadata_uri(t.location(), version), file.clone()).await.unwrap();
+        for (base, at_once, e_tags) in [("s3://test", 250, true), ("s3://test", 250, false), ("gs://test", 10, true)] {
+            let store = Arc::new(crate::testing::FaultyStore::default());
+            if !e_tags {
+                store.forget_e_tags();
+            }
+            let open = || {
+                let storage = crate::storage::Storage::from_store(store.clone(), base);
+                Lake::with_storage(storage, &format!("{base}/wh"))
+            };
+            let t = table_of(&open(), 1.0, 3).await;
+            // As if it had 600 versions.
+            copy_version(&t, 3, 5..=599).await;
+            copy_version(&t, 4, 600..=600).await;
+            let old = open().table("iot.r").await.unwrap();
+            assert_eq!(old.version(), 600);
+            let mut held = store.hold(Op::Delete, &metadata_uri("", at_once));
+            let expiry = tokio::spawn(async move { old.maintain(expire_only()).await.map(|(_, report)| report) });
+            held.arrived().await;
+            let lake = open();
+            lake.drop_table("iot.r").await.unwrap();
+            let new = table_of(&lake, 2.0, 3).await;
+            let next = at_once + 1..=at_once + 10;
+            copy_version(&new, 4, next.clone()).await;
+            held.release();
+            expiry.await.unwrap().unwrap();
+            for version in next {
+                let uri = metadata_uri(new.location(), version);
+                assert!(lake.storage().exists(&uri).await.unwrap(), "{base}, v{version}, ETags: {e_tags}");
             }
         }
+    }
 
-        let (lake, store) = faulty_lake();
-        let t = table_of(&lake, 1.0, 3).await;
-        // As if it had 600 versions.
-        copy(&t, 3, 5..=599).await;
-        copy(&t, 4, 600..=600).await;
-        let old = reopen(&store).table("iot.r").await.unwrap();
-        assert_eq!(old.version(), 600);
-        let last_of_first = metadata_uri("", PRUNED_AT_ONCE as u64);
-        let mut held = store.hold(Op::Delete, &last_of_first);
-        let expiry = tokio::spawn(async move { old.maintain(expire_only()).await.map(|(_, report)| report) });
-        held.arrived().await;
-        let lake = reopen(&store);
-        lake.drop_table("iot.r").await.unwrap();
-        let new = table_of(&lake, 2.0, 3).await;
-        copy(&new, 4, 251..=260).await;
-        held.release();
-        expiry.await.unwrap().unwrap();
-        for version in 251..=260 {
-            assert!(lake.storage().exists(&metadata_uri(new.location(), version)).await.unwrap(), "v{version}");
+    /// Expiry reads the start of each metadata file it deletes, and the whole of one that doesn't
+    /// say whose it is there. A store without `ETag`s makes no difference. It reads a number of
+    /// other tables' files and leaves the rest of them, and deletes its own above them.
+    #[tokio::test]
+    async fn every_metadata_file_is_read_before_it_is_deleted() {
+        for e_tags in [true, false] {
+            let (lake, store) = faulty_lake();
+            let other = lake.create_table("iot.other", &schema(), opts()).await.unwrap();
+            let t = table_of(&lake, 1.0, 3).await;
+            copy_version(&t, 3, 5..=399).await;
+            copy_version(&t, 4, 400..=400).await;
+            // One with its keys in another order, as the shared writer writes them.
+            let uri = |version| metadata_uri(t.location(), version);
+            let sorted: std::collections::BTreeMap<String, serde_json::Value> =
+                serde_json::from_slice(&lake.storage().read(&uri(3)).await.unwrap()).unwrap();
+            let sorted = serde_json::to_vec(&sorted).unwrap();
+            assert_eq!(timelake_format::commit::table_uuid_in(&sorted[..1024]), None);
+            lake.storage().write(&uri(390), sorted.into()).await.unwrap();
+            let foreign = lake.storage().read(&metadata_uri(other.location(), 1)).await.unwrap();
+            for version in 1..=250 {
+                lake.storage().write(&uri(version), foreign.clone()).await.unwrap();
+            }
+            if !e_tags {
+                store.forget_e_tags();
+            }
+            let t = reopen(&store).table("iot.r").await.unwrap();
+            let before = store.read().len();
+            t.maintain(expire_only()).await.unwrap();
+            let versions = |paths: Vec<String>| -> Vec<u64> {
+                paths.iter().filter_map(|path| timelake_format::layout::metadata_version(path)).collect()
+            };
+            let paths = store.paths().await.into_iter().filter(|path| path.contains("/iot/r/"));
+            let mut there = versions(paths.collect());
+            there.sort_unstable();
+            assert_eq!(there, (1..=250).chain(398..=401).collect::<Vec<_>>(), "ETags: {e_tags}");
+            let read = versions(store.read()[before..].to_vec());
+            assert!((251..398).all(|v| read.contains(&v)), "{read:?}");
+            assert_eq!(read.iter().filter(|&&v| v == 390).count(), 2, "its start, then all of it");
+            let others = read.iter().filter(|&&v| v <= 250).count();
+            assert!(others < 2 * (MAX_FOREIGN_VERSIONS + METADATA_READS), "{others} files of the other table");
         }
     }
 

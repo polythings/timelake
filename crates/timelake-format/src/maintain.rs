@@ -11,6 +11,7 @@ use std::time::Duration;
 use arrow_array::RecordBatch;
 use arrow_select::concat::concat_batches;
 use bytes::Bytes;
+use futures_util::stream::{self, StreamExt};
 use parquet::arrow::arrow_reader::{
     ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder, RowSelection, RowSelector,
 };
@@ -627,21 +628,29 @@ impl<H: Host> Listed<'_, H> {
 }
 
 /// Deletes the metadata files that [`pruned_metadata`] says, of the versions `listed`, from `table`,
-/// which this run committed. What another process does to them meanwhile can't hurt: the files are
-/// the table's, and each request goes out right after a look at the version committed. A drop
-/// deletes that too, and only then can another table take the names.
+/// which this run committed. Each was read, and is the table's, and each request goes out right after
+/// a look at the version committed. A drop deletes that too, and only then can a new table take the
+/// names.
 async fn prune_metadata_files<H: Host>(host: &H, table: &TableState, listed: &BTreeSet<u64>) -> WriteResult<usize> {
     let (id, uri) = (table.id(), |version| metadata_uri(&table.location, version));
-    let mut pruned = vec![];
-    for run in pruned_metadata(listed, table.version, table.metadata.metadata_log_len()) {
-        for version in run.clone().take(MAX_FOREIGN_VERSIONS) {
-            let file = host.get(&uri(version)).await?;
-            if file.is_some_and(|file| is_table(&id.table_uuid, &file) == Some(true)) {
-                pruned.extend((version..=*run.end()).map(uri));
-                break;
-            }
+    let (id, versions) = (&id, pruned_metadata(listed, table.version, table.metadata.metadata_log_len()));
+    let own = async |version| {
+        let file = host.get(&uri(version)).await?;
+        Ok::<_, WriteError>(
+            file.is_some_and(|file| is_table(&id.table_uuid, &file) == Some(true)).then(|| uri(version)),
+        )
+    };
+    let (mut pruned, mut others) = (vec![], 0);
+    let mut read = stream::iter(versions.into_iter().rev().map(own)).buffered(METADATA_READS);
+    while others < MAX_FOREIGN_VERSIONS
+        && let Some(own) = read.next().await
+    {
+        match own? {
+            Some(file) => pruned.push(file),
+            None => others += 1,
         }
     }
+    pruned.reverse();
     let mut deleted = 0;
     for files in pruned.chunks(PRUNED_AT_ONCE) {
         if host.get(&uri(table.version)).await?.is_none_or(|file| id.is(&file) != Some(true)) {
