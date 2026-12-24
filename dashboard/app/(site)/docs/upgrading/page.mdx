@@ -73,7 +73,9 @@ The same goes for the settings that name the key columns, on a table with [dedup
 
 In a test with 12 readings of four devices, compaction removed 3 of them in the first case and 8 in the second. Newer versions stop with an error that has the command to [set them back](/docs/settings#key-columns-that-another-program-renamed).
 
-So upgrade every reader and writer of a table before another program changes its columns or these settings. The table format doesn’t keep older versions out.
+If another program changed the default sort order of the table and wrote files in it, 0.7.0 merges them as if they were sorted by the key. Its queries can then return duplicates, and its compaction can write them into new files. A newer version sorts such files first, and its first `timelake maintain` removes the duplicates. That run [rewrites every file of 0.7.0 and older](/docs/settings#key-columns-that-another-program-renamed), as it does if the name of a key column has gone to another column.
+
+So upgrade every reader and writer of a table before another program changes its columns, these settings, or its sort order. The table format doesn’t keep older versions out.
 
 ## Upgrading tables
 
