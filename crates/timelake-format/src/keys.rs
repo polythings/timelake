@@ -313,7 +313,7 @@ fn dropped_column(key: &str, name: Option<&String>, id: i32) -> String {
     } else {
         "Without it, Timelake can't tell the table's series and their rows apart: copy the rows into a new table"
     };
-    let name = name.map(|n| format!(" {n:?}")).unwrap_or_default();
+    let name = name.map_or_default(|n| format!(" {n:?}"));
     format!("{key} names the column{name} (field id {id}), which another program has dropped. {what_now}")
 }
 
@@ -448,7 +448,7 @@ mod tests {
         let settle = |old: &Contract, key: &str, time: &str, ingest: Option<&str>| {
             let new = Contract {
                 series_key: key.split(',').filter(|s| !s.is_empty()).map(str::to_string).collect(),
-                time_column: Some(time.into()).filter(|_| !time.is_empty()),
+                time_column: (!time.is_empty()).then(|| time.into()),
                 ingest_time_column: ingest.map(str::to_string),
                 ..old.clone()
             };

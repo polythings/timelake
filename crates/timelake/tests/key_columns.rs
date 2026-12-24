@@ -205,16 +205,13 @@ fn sorted_by(metadata: &mut Value, ids: [i32; 2]) {
 /// of two devices at the same time would become duplicates.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unclear_key_takes_no_other_columns() {
-    let states: [(&str, fn(&mut Value)); 2] = [
-        ("disputed", |m| m["properties"]["timelake.series-key"] = json!("slot")),
-        ("dropped", |m| {
-            let mut schema = m["schemas"][0].clone();
-            schema["schema-id"] = json!(1);
-            schema["fields"].as_array_mut().unwrap().retain(|f| f["name"] != "device");
-            m["schemas"].as_array_mut().unwrap().push(schema);
-            m["current-schema-id"] = json!(1);
-        }),
-    ];
+    let drop_device = |m: &mut Value| {
+        let mut schema = m["schemas"][0].clone();
+        schema["schema-id"] = json!(1);
+        schema["fields"].as_array_mut().unwrap().retain(|f| f["name"] != "device");
+        m["schemas"].as_array_mut().unwrap().push(schema);
+        m["current-schema-id"] = json!(1);
+    };
     let commands: [&[(&str, Option<&str>)]; 5] = [
         &[("series-key", None)],
         &[("series-key", Some("slot"))],
@@ -222,11 +219,14 @@ async fn an_unclear_key_takes_no_other_columns() {
         &[("series-key", None), ("time-column", Some("_ingest_ts"))],
         &[("time-column", Some("_ingest_ts"))],
     ];
-    for (state, change) in states {
+    for state in ["disputed", "dropped"] {
         for old in [false, true] {
             let (dir, table) = table().await;
             change_metadata(&dir, &table, |m| {
-                change(m);
+                match state {
+                    "disputed" => m["properties"]["timelake.series-key"] = json!("slot"),
+                    _ => drop_device(m),
+                }
                 if old {
                     without_key_ids(m);
                 }
