@@ -209,21 +209,45 @@ pub(crate) async fn rows_older_than(table: &Table, until: i64) -> Result<u64> {
 
 /// The newest time of `table` that is in the sorted `ranges`.
 pub(crate) async fn last_time_in(table: &Table, ranges: Ranges) -> Result<Option<i64>> {
-    let (Some(first), Some(last)) = (ranges.first(), ranges.last()) else { return Ok(None) };
-    let (first, end) = (first.start, last.end);
-    let others = complement(&ranges, -FAR, FAR);
-    let inside = |time: Expr, tz: Option<Arc<str>>| {
-        let from = time.clone().gt_eq(time::timestamp_literal(first, tz.clone()));
-        let until = time.clone().lt(time::timestamp_literal(end, tz));
-        from.and(until).and(outside(time, others))
-    };
+    if ranges.is_empty() {
+        return Ok(None);
+    }
     let mut newest = None;
-    let mut times = times(table, inside).await?;
+    let mut times = times(table, |time, tz| inside(time, tz, &ranges)).await?;
     while let Some(batch) = times.next().await {
         let batch = batch?;
         newest = newest.max(max(batch.column(0).as_primitive::<TimestampMicrosecondType>()));
     }
     Ok(newest)
+}
+
+/// Whether `table`, one that Timelake writes, has a row in the sorted `ranges`. Most often the time bounds of its files,
+/// which are times of rows, are enough to tell. Otherwise it reads up to the first such row.
+pub(crate) async fn has_time_in(table: &Table, ranges: Ranges) -> Result<bool> {
+    if ranges.is_empty() {
+        return Ok(false);
+    }
+    if let Some(id) = table.time_field_id() {
+        let inside = |t: Option<i64>| t.is_some_and(|t| ranges.iter().any(|r| r.contains(&t)));
+        if table.files().await?.iter().map(|f| f.time_bounds(id)).any(|(lo, hi)| inside(lo) || inside(hi)) {
+            return Ok(true);
+        }
+    }
+    let mut times = times(table, |time, tz| inside(time, tz, &ranges)).await?;
+    while let Some(batch) = times.next().await {
+        if batch?.num_rows() > 0 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether `time` is in one of the sorted `ranges`.
+fn inside(time: Expr, tz: Option<Arc<str>>, ranges: &[Range<i64>]) -> Expr {
+    let (first, end) = (ranges.first().map_or(FAR, |r| r.start), ranges.last().map_or(FAR, |r| r.end));
+    let from = time.clone().gt_eq(time::timestamp_literal(first, tz.clone()));
+    let until = time.clone().lt(time::timestamp_literal(end, tz));
+    from.and(until).and(outside(time, complement(ranges, -FAR, FAR)))
 }
 
 /// The times of the rows of `table` that `filter` keeps: in no order, and not deduplicated. Read here, since an
