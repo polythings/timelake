@@ -57,9 +57,8 @@ series as duplicates, and the last-value index can lack series.
 Timelake 0.7.0 and older go by the names. If a name of a key column, now or before, has also been another column's,
 their files can be in the order of that one and hold copies of a reading, though they name the key's sort order. So
 queries on such a table sort each file and remove its copies, except those whose footer has the key's field ids
-(`Contract::in_key_order`, [spec 19](0019-compaction.md)). They read the footers of the files that the filters on the key
-leave before they choose how to read them. If a name of any column has been
-another's, their last-value index can be wrong, and queries find the newest rows in the data files
+(`Contract::in_key_order`, [spec 19](0019-compaction.md)). If a name of any column has been another's, their last-value
+index can be wrong, and queries find the newest rows in the data files
 (`Contract::index_counts`, [spec 6](0006-last-value-index.md)). Both also hold if the metadata has lost a schema and
 can't tell, and if the settings of the key named other columns until `alter` set them back
 ([spec 4](0004-table-contract.md), #342). Not yet: the default value of an added column for older rows, which are null

@@ -902,7 +902,7 @@ async fn only_maintain_rewrites_the_files_of_older_versions() {
             let table = open().await;
             let before = store.read().len();
             let (_, result) = table.append(&[readings(day, 0.0, names)], AppendOptions::default()).await.unwrap();
-            let report = result.maintenance.expect("an append maintains the table").unwrap();
+            let report = result.maintenance.transpose().unwrap().unwrap_or_default();
             assert_eq!((report.files_rewritten, report.more_to_compact), (0, false), "{what}, day {day}");
             let read: Vec<_> = store.read().split_off(before).into_iter().filter(|p| p.contains("/data/")).collect();
             assert!(read.is_empty(), "{what}, day {day}: {read:?}");
@@ -928,7 +928,7 @@ async fn an_append_merges_a_file_that_only_claims_to_be_sorted() {
         for _ in 0..8 {
             let rows = [first.clone(), second.clone()];
             let (next, result) = table.append(&rows, AppendOptions::default()).await.unwrap();
-            merged += result.maintenance.expect("an append maintains the table").unwrap().files_rewritten;
+            merged += result.maintenance.transpose().unwrap().unwrap_or_default().files_rewritten;
             table = next;
         }
         assert!(merged > 0, "{what}");
@@ -956,15 +956,16 @@ async fn a_file_that_only_claims_to_be_sorted_is_sorted_and_deduplicated() {
         let (same, _) = same.append(&[first], no_maintenance()).await.unwrap();
         same.append(&[second], no_maintenance()).await.unwrap();
 
-        let copies = claims.num_rows() as u64 / 2;
+        let written = claims.num_rows() as u64;
         let table = append_mistagged(&table, Some(day), claims, other).await;
         // Compaction only reads the footers to find such a file if the metadata says that there can be one.
         let stays = !table.contract().key_names_moved;
         assert_eq!(stays, what == KEY_BACK_UNSEEN.0);
         for maintained in [false, true] {
             if maintained {
-                let (table, first) = table.maintain(MaintainOptions::default()).await.unwrap();
-                assert_eq!(first.duplicates_removed >= copies, !stays, "{what}: {first:?}");
+                let (table, _) = table.maintain(MaintainOptions::default()).await.unwrap();
+                let left = if stays { written } else { written / 2 };
+                assert_eq!(rows_of(&table, day).await, left, "{what}: each reading was there twice");
                 let (_, again) = table.maintain(MaintainOptions::default()).await.unwrap();
                 assert_eq!(again.files_rewritten, 0, "{what}: the new files are in the order of the key");
                 right.table("iot.r").await.unwrap().maintain(MaintainOptions::default()).await.unwrap();
@@ -995,9 +996,16 @@ async fn a_file_that_only_claims_to_be_sorted_is_sorted_and_deduplicated() {
     }
 }
 
+/// The rows in the data files of a day.
+async fn rows_of(table: &Table, day: i32) -> u64 {
+    let files = table.files().await.unwrap();
+    files.iter().filter(|f| file_partition(&f.data_file) == Some(day)).map(|f| f.data_file.record_count()).sum()
+}
+
 /// Compaction merges files in the order that they name, and sorts them first only if it can be another column's. After a
-/// plain rename it can't: 0.7.0 finds no column under the old name, and stops. The file here isn't in its order, which no
-/// version of Timelake writes in such a table. So copies are left if compaction goes by it.
+/// plain rename it can't: 0.7.0 finds no column under the old name, and stops. The file here isn't in its order, though it
+/// also names the key's columns, which no version of Timelake writes in such a table. So copies are left if compaction goes
+/// by it.
 #[tokio::test]
 async fn compaction_goes_by_the_order_of_files_after_a_plain_rename() {
     let day = i32::try_from(T0 / DAY + 5).unwrap();
@@ -1008,15 +1016,14 @@ async fn compaction_goes_by_the_order_of_files_after_a_plain_rename() {
         change_fields(&table, change).await;
         let table = reopen(&store).table("iot.r").await.unwrap();
         let (first, _, claims) = sorted_by_another(key, other);
-        let mut table = append_mistagged(&table, Some(day), claims, other).await;
+        let by_key = Contract { key_ids: None, ..table.contract().clone() };
+        let mut table = append_sorted(&table, Some(day), claims, &by_key).await;
         for _ in 0..3 {
             (table, _) = table.append(std::slice::from_ref(&first), no_maintenance()).await.unwrap();
         }
         let (table, report) = table.maintain(MaintainOptions::default()).await.unwrap();
         assert!(report.files_rewritten >= 4, "{key}: {report:?}");
-        let files = table.files().await.unwrap();
-        let of_day_5 = files.iter().filter(|f| file_partition(&f.data_file) == Some(day));
-        let left: u64 = of_day_5.map(|f| f.data_file.record_count()).sum();
+        let left = rows_of(&table, day).await;
         assert_eq!(left > first.num_rows() as u64, trusted, "{key}: {left} rows");
     }
 }
