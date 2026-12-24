@@ -1399,6 +1399,58 @@ async fn shared_writer_removes_leftovers_from_the_last_to_the_first() {
     assert_eq!(values(dir.path()).await, expected((200..203).chain(300..302)));
 }
 
+/// A process with Timelake 0.7.0 doesn't notice that its table was dropped and created again. Its
+/// versions, here 5 to 7, end up right above the new table's, or below them, under numbers that expiry
+/// has freed, and with each it writes the hint and the head. Two such processes can leave some below
+/// and some above, here 40 to 42. Whichever table the shared writer opens then, its append deletes no
+/// version of the new one, and that one goes on.
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_versions_of_a_dropped_table_beside_those_of_the_new_one() {
+    for (below, above) in [(false, true), (true, false), (true, true)] {
+        for pointers in [false, true] {
+            shared_beside(below, above, pointers).await;
+        }
+    }
+}
+
+async fn shared_beside(below: bool, above: bool, pointers: bool) {
+    let left = |v: u64| (5..=7).contains(&v) || below && above && (40..=42).contains(&v);
+    let case = format!("below: {below}, above: {above}, with its hint and head: {pointers}");
+    let (dir, lake) = temp_lake();
+    expiring_table(&lake, 60, if below && above { 41 } else { 6 }).await;
+    let files: Vec<_> = files_under(dir.path()).into_iter().map(|f| (std::fs::read(&f).unwrap(), f)).collect();
+    lake.drop_table("iot.r").await.unwrap();
+    let mut new = expiring_table(&lake, 1, if below { 27 } else { 3 }).await;
+    if below {
+        new = new.maintain(expire_only()).await.unwrap().0;
+        timelake::flush().await;
+    }
+    let own = metadata_versions(dir.path());
+    assert_eq!(own, if below { 8..=29 } else { 1..=4 }.collect::<Vec<_>>(), "{case}");
+    for (content, file) in files {
+        let pointer = file.ends_with("timelake-head") || file.ends_with("version-hint.text");
+        let version = timelake_format::layout::metadata_version(file.to_str().unwrap());
+        if version.map_or(pointers || !pointer, left) {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, content).unwrap();
+        }
+    }
+
+    let host = EngineHost::new(&lake);
+    let found = TableState::load(&&host, new.location()).await.unwrap();
+    // Several versions right above the new table's look like the table that is there (#51).
+    let misled = above;
+    let new_uuid = new.metadata().uuid().to_string();
+    assert_eq!(found.metadata.table_uuid() == Some(new_uuid.as_str()), !misled, "{case}");
+    let _ = shared_append(&host, &found, 300).await;
+    let there = metadata_versions(dir.path());
+    assert!(own.iter().all(|version| there.contains(version)), "{case}: {there:?}");
+
+    let n = if below { 27 } else { 3 };
+    append_values(new, 301..302).await;
+    assert_eq!(values(dir.path()).await, expected((0..n).chain((!misled).then_some(300)).chain([301])), "{case}");
+}
+
 /// The writer of a dropped table goes on after the new table removed its version, and has one of its
 /// own under that number.
 #[tokio::test(flavor = "multi_thread")]

@@ -416,7 +416,7 @@ pub(crate) async fn reload<H: Host>(host: &H, base: &TableState) -> WriteResult<
             return Ok(table);
         }
         // The table is hidden by a file that a dropped one left, or it isn't there any more.
-        let (there, outcome) = match find(host, base).await? {
+        let (there, outcome) = match find(host, base, true).await? {
             Found::There(there, outcome) => (there, outcome),
             Found::Gone(e) => return Err(e),
         };
@@ -440,9 +440,11 @@ pub(crate) enum Found {
 }
 
 /// Finds the newest version of the table `base` is a version of, where a file that a writer of a
-/// dropped table left hides it from a load. An error if it can't be told.
-pub(crate) async fn find<S: Store>(host: &S, base: &TableState) -> WriteResult<Found> {
-    let outcome = settle(host, base, Check::find(base.id())).await?;
+/// dropped table left hides it from a load. An error if it can't be told. `known`: the writer had
+/// `base` as a version of the table. One from a head may be of a dropped table even if its file is
+/// there: a writer with Timelake 0.7.0 goes on with such a table, and writes both.
+pub(crate) async fn find<S: Store>(host: &S, base: &TableState, known: bool) -> WriteResult<Found> {
+    let outcome = settle(host, base, known, Check::find(base.id())).await?;
     match (outcome.verdict, outcome.newest.clone()) {
         (Verdict::Outdated, Some(newest)) => Ok(Found::There(newest, outcome)),
         (Verdict::Unknown(doubt), _) => {
@@ -514,7 +516,7 @@ pub(crate) async fn publish<H: Host>(host: &H, base: &TableState, next: &TableSt
     let new = NewVersion { id: next.id(), snapshot: snapshot.map(|id| (id, base.metadata.next_sequence_number())) };
     let landed = put == Put::Landed;
     let check = Check::new(base.id(), new, put);
-    let outcome = settle(host, base, check).await.map_err(|e| unknown(e.to_string()))?;
+    let outcome = settle(host, base, true, check).await.map_err(|e| unknown(e.to_string()))?;
     let verdict = outcome.verdict;
     if landed && matches!(verdict, Verdict::Outdated | Verdict::Replaced | Verdict::Dropped) {
         // Beside the table, or hiding the one created in its place. Left there, it is only safe
@@ -538,15 +540,15 @@ pub(crate) async fn publish<H: Host>(host: &H, base: &TableState, next: &TableSt
 }
 
 /// Does what `check` asks for, until it is settled.
-async fn settle<S: Store>(host: &S, base: &TableState, mut check: Check) -> WriteResult<Outcome> {
+async fn settle<S: Store>(host: &S, base: &TableState, known: bool, mut check: Check) -> WriteResult<Outcome> {
     let (prefix, id) = (metadata_prefix(&base.location), base.id());
     let base_uri = metadata_uri(&base.location, base.version);
     loop {
         match check.next() {
             Step::List => {
                 let (listed, before) = futures_util::future::join(host.list(&prefix), host.get(&base_uri)).await;
-                let unchanged = before.is_ok_and(|file| file.is_some_and(|file| id.is(&file) == Some(true)));
-                check.listed(listed?.into_iter().filter_map(|o| metadata_version(&o.uri)), unchanged);
+                let there = before.is_ok_and(|file| file.is_some_and(|file| id.is(&file) == Some(true)));
+                check.listed(listed?.into_iter().filter_map(|o| metadata_version(&o.uri)), known && there);
             }
             Step::Read(version) => {
                 check.read(host.get(&metadata_uri(&base.location, version)).await?.as_deref());
