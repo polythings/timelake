@@ -11,7 +11,7 @@ use parquet::file::properties::WriterProperties;
 use timelake_format::file::{FileStats, FileWriter};
 use timelake_format::layout::{data_file_uri, partition_dir};
 
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::storage::{DeferredWriter, Uploads};
 use crate::table::Table;
 
@@ -163,9 +163,7 @@ fn data_file(table: &Table, uri: String, partition: Option<i32>, stats: &FileSta
         .lower_bounds(datums(&stats.iceberg.lower_bounds)?)
         .upper_bounds(datums(&stats.iceberg.upper_bounds)?)
         .split_offsets(Some(stats.iceberg.split_offsets.clone()));
-    if !table.contract().sort_columns().is_empty() {
-        let id = i32::try_from(metadata.default_sort_order_id())
-            .map_err(|_| Error::invalid("sort order id out of range"))?;
+    if let Some(id) = table.contract().written_sort_order() {
         b.sort_order_id(id);
     }
     b.build()

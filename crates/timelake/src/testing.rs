@@ -24,14 +24,16 @@ use object_store::{
 use tokio::sync::oneshot;
 
 use iceberg::spec::DataFileBuilder;
+use parquet::file::properties::WriterProperties;
 use serde_json::{Value, json};
+use timelake_format::file;
 use timelake_format::layout::{metadata_uri, metadata_version};
 use timelake_format::rows::{align_batch, sort_and_split, with_ingest_time};
 
 use crate::commit::{Change, commit};
 use crate::storage::{Storage, Uploads};
 use crate::write::{write_partition, writer_properties};
-use crate::{AppendOptions, Lake, Result, Session, Table, TableOptions};
+use crate::{AppendOptions, Contract, Lake, Result, Session, Table, TableOptions};
 
 pub(crate) mod commits;
 
@@ -623,35 +625,63 @@ pub(crate) async fn append_rewritten(
     batch: RecordBatch,
     rewrite: fn(&Bytes) -> Bytes,
 ) -> Table {
-    append_as(table, partition, batch, rewrite, |_, _| ()).await
+    append_as(table, partition, batch, Another { rewrite, ..Another::like(table) }).await
 }
 
-/// Like [`append_unsorted`], and the file says that it has the table's sort order, as one of 0.7.0 does that went by a
-/// name that had moved to another column.
-pub(crate) async fn append_mistagged(table: &Table, partition: Option<i32>, batch: RecordBatch) -> Table {
-    append_as(table, partition, batch, Bytes::clone, |file, table| {
-        file.sort_order_id(table.sort_order_id().unwrap());
-    })
-    .await
+/// Like [`append_unsorted`], a file of rows in the order of the column `by` and the time, which says that it has the
+/// table's sort order. Timelake 0.7.0 writes such files once the key's name is that of `by`.
+pub(crate) async fn append_mistagged(table: &Table, partition: Option<i32>, batch: RecordBatch, by: &str) -> Table {
+    let contract = Contract { series_key: vec![by.into()], key_ids: None, ..table.contract().clone() };
+    append_sorted(table, partition, batch, &contract).await
+}
+
+/// Like [`append_unsorted`], a file that says that it has the table's sort order, by a writer that goes by `contract`.
+/// Without its `key_ids`, the footer doesn't say which columns that are, as in files of Timelake 0.7.0.
+pub(crate) async fn append_sorted(
+    table: &Table,
+    partition: Option<i32>,
+    batch: RecordBatch,
+    contract: &Contract,
+) -> Table {
+    let props = file::writer_properties(&table.schema(), contract, file::DATA_PAGE_ROWS).unwrap();
+    append_as(table, partition, batch, Another { props, change: name_sort_order, ..Another::like(table) }).await
+}
+
+/// Like [`append_unsorted`], a file of another engine that says that it has the table's sort order, as Iceberg's Spark
+/// writer does since 1.11. That order is the series and the time, so copies of a reading can come in any order.
+pub(crate) async fn append_by_sort_order(table: &Table, partition: Option<i32>, batch: RecordBatch) -> Table {
+    let props = WriterProperties::builder().set_created_by("parquet-mr version 1.16.0".into()).build();
+    append_as(table, partition, batch, Another { props, change: name_sort_order, ..Another::like(table) }).await
+}
+
+fn name_sort_order(file: &mut DataFileBuilder, table: &Table) {
+    file.sort_order_id(table.contract().written_sort_order().unwrap());
 }
 
 /// Like [`append_unsorted`], and the manifest doesn't say how many values are NaN, as those of other engines may not.
 pub(crate) async fn append_without_nan_counts(table: &Table, partition: Option<i32>, batch: RecordBatch) -> Table {
-    append_as(table, partition, batch, Bytes::clone, |file, _| {
+    let change = |file: &mut DataFileBuilder, _: &Table| {
         file.nan_value_counts(HashMap::new());
-    })
-    .await
+    };
+    append_as(table, partition, batch, Another { change, ..Another::like(table) }).await
 }
 
-async fn append_as(
-    table: &Table,
-    partition: Option<i32>,
-    batch: RecordBatch,
+/// How another program writes a file.
+struct Another {
+    props: WriterProperties,
     rewrite: fn(&Bytes) -> Bytes,
     change: fn(&mut DataFileBuilder, &Table),
-) -> Table {
+}
+
+impl Another {
+    fn like(table: &Table) -> Self {
+        Self { props: writer_properties(table).unwrap(), rewrite: Bytes::clone, change: |_, _| () }
+    }
+}
+
+async fn append_as(table: &Table, partition: Option<i32>, batch: RecordBatch, another: Another) -> Table {
+    let Another { props, rewrite, change } = another;
     let storage = table.lake().storage();
-    let props = writer_properties(table).unwrap();
     let uploads = Uploads::default();
     let spec_id = table.metadata().default_partition_spec().spec_id();
     let batch = match &table.contract().ingest_time_column {
