@@ -13,9 +13,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - `timebench compat` lets this version and the last release append to, maintain, and read the same tables in turns: many
   kinds of tables, each form of the head, and several orders of who does what. The Python package and the TypeScript
   client of both versions have to give the answers worked out from the rows. CI runs a part, the release script all.
-  Among the tables are some that another program changes in between (columns renamed, swapped, or replaced, and rows
-  appended, deleted, or overwritten by PyIceberg) and rollups that keep what a retention drops. PyIceberg reads the
-  files after each write.
+  Among the tables are some that another program changes in between (columns renamed, swapped, or replaced, rows
+  appended, deleted, or overwritten by PyIceberg, and a rollup's files written again) and rollups that keep what a
+  retention drops. PyIceberg reads the files after each write.
 - Benchmarks: results say which build of Timelake they measured, by the SHA-256 of the library and the command line, and
   by its commit if they ran on the machine of the weekly runs. Until a release, all builds have one version.
 - Benchmarks: `timebench reads` sends a stream of small reads (latest values, the last hour, now and then a long range)
@@ -44,6 +44,7 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   it: allow writes to the namespace's prefix, or skip the test with `timelake_conditional_write_check=off`.
 - `timebench orders` tries every order of events around a commit, on an S3 server in memory: other writers commit while an
   append waits at one of its requests, the process ends, an answer is lost, or the table is dropped and created again.
+  Others append while a retention drops partitions, or a rollup is refreshed after a rollback beside an older refresh.
   It fails if a row reported as written is missing or there twice, and names the open bugs that it runs into. With
   `--writer js`, the writer is JavaScript. The tests run a small set, the release script all.
 - Benchmarks: runs report write amplification, files per partition, and requests, uploads, and dollars per GB of rows
