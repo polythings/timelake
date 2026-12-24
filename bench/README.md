@@ -292,9 +292,10 @@ The last release is the newest one with a lake in `fixtures/upgrade` that is on 
 `scripts/release.py` adds the lake. Its Python package and TypeScript client are downloaded once, into
 `bench/data/releases`; the clients need Bun. A computer whose uv leaves out new packages (`exclude-newer`) can't install
 a release in its first days: `--release` takes the one before. What is known to go wrong is in `KNOWN`
-(`timebench/compat.py`), each with its issue, and doesn't fail the command. A change that fixes one of them gives its
-entry the last release that has the bug: a full run, and the one in CI, fails while an entry about this version no
-longer shows.
+(`timebench/compat.py`), each with its issue, and doesn't fail the command. A change that fixes one of them takes out
+its entry and the line in `SHOWN` (`tests/test_compat.py`). If the entry is about the last release as well, it stays,
+with `release=` that version, and the line in `SHOWN` then shows the problem with that release. A full run, and the one
+in CI, fails while an entry about this version no longer shows.
 
 ## Local S3 (RustFS + 20 ms per request)
 On macOS, run RustFS natively (the `rustfs-macos-aarch64` build from its GitHub releases): behind Docker Desktop's

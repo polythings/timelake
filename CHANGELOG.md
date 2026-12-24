@@ -212,6 +212,22 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   ([#342](https://github.com/polythings/timelake/issues/342)).
   The same goes for a table whose metadata has lost an old schema, whatever changed in it, since the names in it can't
   be checked any more. Some programs remove old schemas when they clean up.
+- **Queries gave a field inside a map, or a large list, the values of another field**
+  ([#371](https://github.com/polythings/timelake/issues/371)), also in 0.7.0. It happened where another program had
+  dropped a field there and added a new one: in older files, the new field had the dropped one's values, without an
+  error. The same in a file without field ids that has another field in the place of one of the table's. If a field was
+  only added or only dropped there, queries of the column stopped with an error for each older file. Fields inside a
+  column now go by their names at every depth, and one that a file lacks is null, also if it lacks them all, which was
+  an error everywhere. Otherwise structs were right, and lists that aren't large ones or of a fixed size. The stored
+  data is right: compaction leaves such files as they are.
+- **Conditions on what is inside a struct were left out**, so that queries returned rows that don't meet them, without
+  an error ([#377](https://github.com/polythings/timelake/issues/377)). It happened with `filter-pushdown` on, the
+  default for local files, in each file whose struct has other fields than the table's, such as those from before a field
+  was added. In 0.7.0 it concerned every condition on a field of the struct (`s['a'] >= 20`), and since DataFusion 55
+  those on an entry of a map in it (`s['m']['k'] >= 20`). Until you have this version, turn `filter-pushdown` off for
+  such tables.
+- **An entry of a map inside a struct** (`s['m']['k']`) couldn't be read in most queries, also in 0.7.0: they stopped
+  with "Column references column 's' at index …" (#377). `map_extract(s['m'], 'k')[1]` works there.
 - **Values in the wrong column after compaction**, if another program had swapped the names of two columns, or dropped a
   column and added another with its name ([#291](https://github.com/polythings/timelake/issues/291)). Compaction read
   files by column name, so it put older values into the column that has the name now, without an error, and after a

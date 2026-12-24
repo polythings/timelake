@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import math
-import re
 from dataclasses import replace
 from itertools import combinations
 from typing import TYPE_CHECKING, Any
@@ -290,39 +289,34 @@ def shown(who: str, step: str, got: compat.Row | None, want: compat.Row | None) 
 
 NAN, POINT = {"temp": math.nan}, {"device": "d1", "point": {"x": 1.0}}
 ONE, OTHER = {"n": 1}, {"n": 2}
-SHOWN: list[tuple[int, str, str, str, compat.Problem]] = [
-    (303, "nested", "arrow", "cached", shown("release's client", "check rows", {"device": "d1"}, POINT)),
-    (306, "nan", "json", "cached", shown("release", "check latest", {"temp": None}, NAN)),
-    (284, "nan", "arrow", "cached", shown("release", "check high values", None, NAN)),
-    (288, "removed", "arrow", "changed", shown("release", "changed, check latest", OTHER, ONE)),
-    (288, "added-field", "arrow", "changed", compat.Problem("main", "changed, append", CANT)),
-    (398, "wider-value", "arrow", "changed-held", compat.Problem("main", "changed, append:before", CANT)),
-    (291, "swapped", "arrow", "changed", shown("release", "changed, check rows", ONE, OTHER)),
-    (282, "history-day", "arrow", "kept", shown("release", "rollup files after maintain", ONE, OTHER)),
-    (51, "day", "arrow", "dropped-behind", shown("release", "lost, files after append", None, ONE)),
-    (277, "day", "arrow", "dropped-unmarked", shown("main", "hidden, check latest", OTHER, ONE)),
-    (397, "day", "arrow", "dropped-unmarked", shown("main's client", "hinted, check latest", OTHER, ONE)),
-    (292, "swapped-rollup", "arrow", "changed", shown("main", "changed, check rollup table", ONE, OTHER)),
-    (342, "rekeyed", "arrow", "changed-back", shown("release", "changed back, check count", OTHER, ONE)),
-    (305, "rekeyed", "arrow", "changed-back", shown("main", "changed back, check count", OTHER, ONE)),
-    (290, "no-total", "arrow", "changed-refreshed", shown("main", "changed, check latest", None, ONE)),
-    (366, "no-total", "arrow", "changed", shown("release", "changed, check latest", None, ONE)),
-    (369, "renamed", "arrow", "changed-held", compat.Problem("main", "changed, check rows", MISSING)),
-    (370, "history-day", "arrow", "kept-late", shown("main", "check days", OTHER, ONE)),
-    (371, "fields", "arrow", "changed", shown("main", "changed, check rows", OTHER, ONE)),
-    (374, "deleted-day", "arrow", "changed-maintained", shown("main", "changed, check days", OTHER, None)),
-    (372, "numbers", "arrow", "cached", compat.Problem("main's client", "check rows", NO_KEYS)),
-]
-"""How each known issue shows: its number, the table, its head, and the order, and who does what wrong."""
+SHOWN = {
+    303: ("nested", "arrow", "cached", shown("release's client", "check rows", {"device": "d1"}, POINT)),
+    306: ("nan", "json", "cached", shown("release", "check latest", {"temp": None}, NAN)),
+    284: ("nan", "arrow", "cached", shown("release", "check high values", None, NAN)),
+    291: ("swapped", "arrow", "changed", shown("release", "changed, check rows", ONE, OTHER)),
+    282: ("history-day", "arrow", "kept", shown("release", "rollup files after maintain", ONE, OTHER)),
+    51: ("day", "arrow", "dropped-behind", shown("release", "lost, files after append", None, ONE)),
+    277: ("day", "arrow", "dropped-unmarked", shown("main", "hidden, check latest", OTHER, ONE)),
+    397: ("day", "arrow", "dropped-unmarked", shown("main's client", "hinted, check latest", OTHER, ONE)),
+    400: ("wider", "arrow", "changed", shown("release", "changed, check latest", OTHER, ONE)),
+    288: ("added-field", "arrow", "changed", compat.Problem("main", "changed, append", CANT)),
+    398: ("wider-value", "arrow", "changed-held", compat.Problem("main", "changed, append:before", CANT)),
+    292: ("swapped-rollup", "arrow", "changed", shown("main", "changed, check rollup table", ONE, OTHER)),
+    342: ("rekeyed", "arrow", "changed-back", shown("release", "changed back, check count", OTHER, ONE)),
+    305: ("rekeyed", "arrow", "changed-back", shown("main", "changed back, check count", OTHER, ONE)),
+    290: ("no-total", "arrow", "changed-refreshed", shown("main", "changed, check latest", None, ONE)),
+    366: ("no-total", "arrow", "changed", shown("release", "changed, check latest", None, ONE)),
+    369: ("renamed", "arrow", "changed-held", compat.Problem("main", "changed, check rows", MISSING)),
+    370: ("history-day", "arrow", "kept-late", shown("main", "check days", OTHER, ONE)),
+    374: ("deleted-day", "arrow", "changed-maintained", shown("main", "changed, check days", OTHER, None)),
+    372: ("numbers", "arrow", "cached", compat.Problem("main's client", "check rows", NO_KEYS)),
+}
+"""How each known issue shows: the table, its head, and the order, and who does what wrong."""
 
 
 @pytest.mark.parametrize("known", compat.KNOWN, ids=lambda known: known.issue)
 def test_a_fixed_issue_explains_nothing_in_later_versions(known: compat.Known) -> None:
-    kind, head, order, problem = next(
-        (kind, head, order, problem)
-        for issue, kind, head, order, problem in SHOWN
-        if issue == known.issue and re.match(known.who, problem.who)
-    )
+    kind, head, order, problem = SHOWN[known.issue]
     result = compat.Result(kind, head, order)
     release = known.release or (0, 7, 0)
     after = (*release[:-1], release[-1] + 1)
