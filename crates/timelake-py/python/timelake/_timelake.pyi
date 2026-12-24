@@ -190,8 +190,6 @@ class Table:
     ) -> MaintainReport:
         """Compacts (sort and dedup), applies retention, refreshes the table's rollups and expires old snapshots.
 
-        Begins with the table's newest version, also if this handle is at an older one.
-
         Raises:
             ConflictError: A concurrent commit could not be rebased.
             RuntimeError: "commit outcome unknown": the change may be in the table or not. Make it again.
