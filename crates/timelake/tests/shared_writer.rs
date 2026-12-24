@@ -4005,6 +4005,92 @@ async fn shared_writer_and_a_late_head_of_a_higher_version() {
     }
 }
 
+/// Serves the files in `dir` over HTTP, where a reader can't list them, and gives the lake's address.
+fn serve(dir: &Path) -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let dir = dir.to_path_buf();
+    std::thread::spawn(move || {
+        for connection in listener.incoming() {
+            let (dir, connection) = (dir.clone(), connection.unwrap());
+            std::thread::spawn(move || answer(&dir, connection));
+        }
+    });
+    address
+}
+
+/// Answers one GET or HEAD request, and closes the connection. Clients ask for the ranges `a-b`.
+fn answer(dir: &Path, mut connection: std::net::TcpStream) {
+    use std::io::{BufRead, BufReader, Write};
+
+    let lines = BufReader::new(connection.try_clone().unwrap()).lines();
+    let request: Vec<String> = lines.map_while(|line| line.ok().filter(|line| !line.is_empty())).collect();
+    let Some((method, path)) = request.first().and_then(|line| line.split_once(" /")) else { return };
+    let file = std::fs::read(dir.join(path.split(' ').next().unwrap()));
+    let range =
+        request.iter().find_map(|line| line.to_ascii_lowercase().strip_prefix("range: bytes=").map(String::from));
+    let (status, range_header, body) = match (file, range) {
+        (Err(_), _) => ("404 Not Found", String::new(), vec![]),
+        (Ok(file), None) => ("200 OK", String::new(), file),
+        (Ok(file), Some(range)) => {
+            let (start, end) = range.split_once('-').unwrap();
+            let (start, end) = (start.parse::<usize>().unwrap(), end.parse::<usize>().unwrap().min(file.len() - 1));
+            let header = format!("Content-Range: bytes {start}-{end}/{}\r\n", file.len());
+            ("206 Partial Content", header, file[start..=end].to_vec())
+        }
+    };
+    let head =
+        format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\n{range_header}Connection: close\r\n\r\n", body.len());
+    // The client may have gone away.
+    let _ = connection.write_all(head.as_bytes());
+    if method == "GET" {
+        let _ = connection.write_all(&body);
+    }
+}
+
+/// A shared writer without the table's files leaves an outdated head from which readers get to the newest version: if the
+/// hint is missing or too old, those that can't list have nothing else. It deletes a head whose next version has expired.
+/// Such a reader would take it for the newest version, and give its rows, also those of a table that was dropped.
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_writer_leaves_a_head_that_leads_to_its_version() {
+    for (dropped, leads_on) in [(false, true), (false, false), (true, true), (true, false)] {
+        let (dir, lake) = temp_lake();
+        let metadata = dir.path().join("iot/r/metadata");
+        let (head, hint) = (metadata.join("timelake-head"), metadata.join("version-hint.text"));
+        let mut t = lake.create_table("iot.r", &schema(), short_log()).await.unwrap();
+        let mut heads = HashMap::new();
+        for i in 0..10 {
+            t = append_values(t, i..i + 1).await;
+            heads.insert(t.version(), std::fs::read(&head).unwrap());
+        }
+        if dropped {
+            t = recreate_without_a_marker(dir.path(), short_log(), 10).await;
+        }
+        let newest = t.maintain(expire_only()).await.unwrap().0;
+        timelake::flush().await;
+        assert_eq!((newest.version(), metadata_versions(dir.path())), (12, vec![9, 10, 11, 12]));
+        let stored = if leads_on { 8 } else { 7 };
+        std::fs::write(&head, &heads[&stored]).unwrap();
+
+        let host = EngineHost::new(&reopen(&dir));
+        let state = TableState::load(&&host, newest.location()).await.unwrap();
+        assert_eq!(shared_append(&host, &state, 300).await.unwrap().version, 13);
+        let case = format!("of a dropped table: {dropped}, the next version is there: {leads_on}");
+        let left = std::fs::read(&head).ok().map(|head| Header::parse(&head).unwrap().version);
+        assert_eq!(left, leads_on.then_some(stored), "{case}");
+        // The writes of the hint have failed, or it never had one.
+        for old_hint in [Some("3"), None] {
+            match old_hint {
+                Some(version) => std::fs::write(&hint, version).unwrap(),
+                None => std::fs::remove_file(&hint).unwrap(),
+            }
+            let read = Lake::open(&serve(dir.path()), HashMap::new()).unwrap().table("iot.r").await;
+            let found = read.ok().map(|t| (t.version(), t.metadata().uuid() == newest.metadata().uuid()));
+            assert_eq!(found, leads_on.then_some((13, true)), "{case}, hint: {old_hint:?}");
+        }
+    }
+}
+
 /// Expiry deletes many versions with one request, in no order that is known. So the version of a head can be gone while
 /// an older one is still there. No table was dropped then, and the slow writer of the older one leaves the head.
 #[tokio::test]
