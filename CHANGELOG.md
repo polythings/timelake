@@ -127,6 +127,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   there is still deleted.
 - In a checkout, `uv sync` builds the Python package again when only `Cargo.lock`, a `Cargo.toml`, or the version of Rust
   changed. Until now, a benchmark or a test could go on with the build from before an update of dependencies.
+- Python: a query whose rows don't have the types of its result is a `RuntimeError` that names the column. pyarrow would
+  read them as other numbers without an error, as `Lake.latest` in 0.7.0 does after another program gave a column a wider
+  type or dropped one ([#400](https://github.com/polythings/timelake/issues/400)).
 - `timelake upgrade` on a table without a last-value index, such as one that another engine has written to:
   - Rows that others appended while it read the table weren't in the index, and after a rollback it had rows that the
     table no longer has. `latest()` answered from it until the next reading of each series. The upgrade now adds the
