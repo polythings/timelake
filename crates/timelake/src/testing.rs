@@ -216,7 +216,7 @@ pub(crate) struct FaultyStore {
     requests: Arc<Mutex<Requests>>,
     faults: Arc<Mutex<Vec<Fault>>>,
     gates: Arc<Mutex<Vec<Gate>>>,
-    latency: Arc<Mutex<Latency>>,
+    latency: Arc<Latency>,
     open_uploads: Arc<AtomicUsize>,
     deleted: Arc<Mutex<Vec<String>>>,
     read: Arc<Mutex<Vec<String>>>,
@@ -288,18 +288,32 @@ impl FaultyStore {
     /// paused, a test's elapsed time divided by `latency` is the number of requests made one after
     /// another.
     pub(crate) fn set_latency(&self, latency: Duration) {
-        *self.latency.lock().unwrap_or_else(PoisonError::into_inner) = Latency { most: latency, random: None };
+        *self.latency.each.lock().unwrap_or_else(PoisonError::into_inner) = latency;
+        *self.latency.random.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    /// Like [`Self::set_latency`], with between half and one and a half times `latency` for each request, and
+    /// with one round trip for a batch of deletes, as on S3.
+    pub(crate) fn set_uneven_latency(&self, latency: Duration) {
+        self.set_latency(latency);
+        self.latency.uneven.store(true, Ordering::SeqCst);
     }
 
     /// Delays every request by a time of its own below `most`, and one in ten by up to ten times as much: with Tokio's
     /// clock paused, requests made at once get through in an order that `seed` decides.
     pub(crate) fn set_random_latency(&self, most: Duration, seed: u64) {
+        self.set_latency(most);
         let random = Some(StdRng::seed_from_u64(seed));
-        *self.latency.lock().unwrap_or_else(PoisonError::into_inner) = Latency { most, random };
+        *self.latency.random.lock().unwrap_or_else(PoisonError::into_inner) = random;
+    }
+
+    /// Requests so far, where a batch of deletes is one.
+    pub(crate) fn round_trips(&self) -> usize {
+        self.latency.round_trips.load(Ordering::SeqCst)
     }
 
     async fn round_trip(&self) {
-        round_trip(&self.latency).await;
+        self.latency.round_trip().await;
     }
 
     pub(crate) fn fail(&self, op: Op, pattern: &str) {
@@ -408,26 +422,47 @@ impl FaultyStore {
     }
 }
 
-/// How long a request takes.
+/// How long requests take.
 #[derive(Debug, Default)]
 struct Latency {
-    most: Duration,
-    /// Where the part of it that a request takes comes from. `None`: all take as long.
-    random: Option<StdRng>,
+    each: Mutex<Duration>,
+    uneven: AtomicBool,
+    /// Where the part of it that a request takes comes from, if not all take as long.
+    random: Mutex<Option<StdRng>>,
+    round_trips: AtomicUsize,
 }
 
 impl Latency {
-    fn next(&mut self) -> Duration {
-        let Some(random) = &mut self.random else { return self.most };
-        let most = if random.random_bool(0.1) { self.most * 10 } else { self.most };
-        random.random_range(Duration::ZERO..most)
+    async fn round_trip(&self) {
+        self.round_trips.fetch_add(1, Ordering::SeqCst);
+        let latency = self.next();
+        if !latency.is_zero() {
+            tokio::time::sleep(latency).await;
+        }
     }
-}
 
-async fn round_trip(latency: &Mutex<Latency>) {
-    let latency = latency.lock().unwrap_or_else(PoisonError::into_inner).next();
-    if !latency.is_zero() {
-        tokio::time::sleep(latency).await;
+    fn next(&self) -> Duration {
+        let latency = *self.each.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(random) = &mut *self.random.lock().unwrap_or_else(PoisonError::into_inner) {
+            let most = if random.random_bool(0.1) { latency * 10 } else { latency };
+            return random.random_range(Duration::ZERO..most);
+        }
+        if self.uneven.load(Ordering::SeqCst) { latency.mul_f64(0.5 + rand::random::<f64>()) } else { latency }
+    }
+
+    /// The round trip of a batch of deletes. Tests that count with an even latency leave it out.
+    async fn deletes(&self) {
+        if self.uneven.load(Ordering::SeqCst) {
+            self.round_trip().await;
+        }
+    }
+
+    /// The time of a delete in a batch. With a random latency, each takes its own, so that others can come between them.
+    async fn delete(&self) {
+        let is_random = self.random.lock().unwrap_or_else(PoisonError::into_inner).is_some();
+        if is_random {
+            self.round_trip().await;
+        }
     }
 }
 
@@ -455,7 +490,7 @@ struct FaultyUpload {
     inner: Box<dyn MultipartUpload>,
     path: Path,
     faults: Arc<Mutex<Vec<Fault>>>,
-    latency: Arc<Mutex<Latency>>,
+    latency: Arc<Latency>,
     open_uploads: Arc<AtomicUsize>,
     open: bool,
 }
@@ -478,7 +513,7 @@ impl MultipartUpload for FaultyUpload {
     }
 
     async fn complete(&mut self) -> object_store::Result<PutResult> {
-        round_trip(&self.latency).await;
+        self.latency.round_trip().await;
         check(&self.faults, Op::Complete, &self.path)?;
         let result = self.inner.complete().await?;
         self.close();
@@ -596,7 +631,7 @@ impl ObjectStore for FaultyStore {
             let (requests, inner, gates) = (Arc::clone(&requests), Arc::clone(&inner), Arc::clone(&gates));
             async move {
                 let path = path?;
-                round_trip(&latency).await;
+                latency.delete().await;
                 pass(&gates, Op::Delete, path.as_ref()).await;
                 deleted.lock().unwrap_or_else(PoisonError::into_inner).push(path.to_string());
                 let fate = Requests::next(&requests, Op::Delete, path.as_ref()).await;
@@ -607,8 +642,10 @@ impl ObjectStore for FaultyStore {
                 if fate == Fate::Works { Ok(path) } else { Err(injected(path.as_ref())) }
             }
         };
+        let latency = Arc::clone(&self.latency);
+        let request = futures::stream::once(async move { latency.deletes().await });
         // As the `object_store` crate does it where each object takes a request of its own.
-        locations.map(delete).buffered(10).boxed()
+        request.filter_map(|()| async { None }).chain(locations.map(delete).buffered(10)).boxed()
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
@@ -619,7 +656,7 @@ impl ObjectStore for FaultyStore {
         let prefix = prefix.cloned().unwrap_or_default();
         // Lists when the request is through, not when it is made.
         futures::stream::once(async move {
-            round_trip(&latency).await;
+            latency.round_trip().await;
             pass(&gates, Op::List, prefix.as_ref()).await;
             if Requests::next(&requests, Op::List, prefix.as_ref()).await != Fate::Works {
                 return futures::stream::once(async { Err(injected("a listing")) }).boxed();
@@ -968,6 +1005,12 @@ pub(crate) fn reopen(store: &Arc<FaultyStore>) -> Lake {
 /// Like [`reopen`], across a network: a put of a version that has no clear answer is sent again.
 pub(crate) fn reopen_remote(store: &Arc<FaultyStore>) -> Lake {
     Lake::with_storage(Storage::from_store(store.clone(), "memory://test").into_remote(), "memory://test/wh")
+}
+
+/// Like [`reopen`], with `timelake_commit_queue=off`.
+pub(crate) fn reopen_without_queue(store: &Arc<FaultyStore>) -> Lake {
+    let storage = Storage::from_store(store.clone(), "memory://test").without_commit_queue();
+    Lake::with_storage(storage, "memory://test/wh")
 }
 
 /// Like [`reopen`], with `timelake_metadata_cache_bytes=<bytes>`.
