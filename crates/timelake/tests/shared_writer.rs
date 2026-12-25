@@ -3879,6 +3879,9 @@ async fn compaction_leaves_a_file_that_it_cannot_match() {
             let (table, report) = compacted(&dir, engine, &little).await;
             let live = table.files().await.unwrap();
             assert_eq!((live.len(), report.more_to_compact), (files, more), "{engine}: {report:?}");
+            // The snapshot says so too: with it, the rest is the turn of the next append.
+            let summary = &table.current_snapshot().unwrap().summary().additional_properties;
+            assert_eq!(summary.contains_key(summary::MORE_TO_COMPACT), more, "{engine}: {summary:?}");
             assert!(live.iter().any(|f| f.data_file.file_path() == odd), "{engine}");
             assert_eq!(report.files_unmatched, [odd.as_str()], "{engine}");
         }
@@ -4604,8 +4607,7 @@ async fn shared_version_put_twice_whose_name_another_one_has_is_a_commit() {
 fn others_after(dir: &Path, version: u64) -> impl Future<Output = ()> + Send + use<> {
     let (dir, file) = (dir.to_path_buf(), metadata_file(dir, version));
     async move {
-        let mut behind: serde_json::Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
-        behind["last-updated-ms"] = (behind["last-updated-ms"].as_i64().unwrap() + 7).into();
+        let behind = change_of(&file);
         let mut t = append_values(open(&dir).table("iot.r").await.unwrap(), 100..101).await;
         for retention in ["1000d", "2000d", "3000d"] {
             t = t.set_properties(&[("retention", Some(retention))]).await.unwrap();
@@ -4614,8 +4616,15 @@ fn others_after(dir: &Path, version: u64) -> impl Future<Output = ()> + Send + u
         timelake::flush().await;
         let own = metadata_file(&dir, version + 1);
         assert!(!own.exists());
-        std::fs::write(own, serde_json::to_vec(&behind).unwrap()).unwrap();
+        std::fs::write(own, behind).unwrap();
     }
+}
+
+/// What another writer makes of the version in `file`.
+fn change_of(file: &Path) -> Vec<u8> {
+    let mut metadata: serde_json::Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    metadata["last-updated-ms"] = (metadata["last-updated-ms"].as_i64().unwrap() + 7).into();
+    serde_json::to_vec(&metadata).unwrap()
 }
 
 /// The metadata file of version `version` of `iot.r`.
@@ -5380,16 +5389,18 @@ async fn a_shared_commit_that_lost_a_race_leaves_the_next_table_alone() {
 }
 
 /// The writer's append has the eighth small file, so the merge is its turn. The store says that the append was refused,
-/// though it wasn't, and others append before the writer finds it. The turn goes by its own commit, not by the newest.
+/// though it wasn't, and others append before the writer finds it. If another writer's file has the number of its version
+/// by then, it goes on with the newest version. The turn goes by its own commit, not by the newest.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_shared_append_that_is_found_later_still_has_its_turn() {
-    for others in [0, 3, 7] {
+    for (others, renumbered) in [(0, false), (3, false), (7, false), (3, true), (7, true)] {
+        let what = format!("{others} others, another file: {renumbered}");
         let (dir, lake) = temp_lake();
         let t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
         let t = append_values(t, 0..7).await;
         let host = EngineHost::new(&lake);
         let state = TableState::load(&&host, t.location()).await.unwrap();
-        let path = dir.path().to_path_buf();
+        let (path, version) = (dir.path().to_path_buf(), state.version);
         let after = async move {
             for i in 100..100 + others {
                 let t = open(&path).table("iot.r").await.unwrap();
@@ -5397,13 +5408,17 @@ async fn a_shared_append_that_is_found_later_still_has_its_turn() {
                 assert!(report.maintenance.is_none(), "{others} others: {i} merged");
             }
             timelake::flush().await;
+            if renumbered {
+                let behind = change_of(&metadata_file(&path, version));
+                std::fs::write(metadata_file(&path, version + 1), behind).unwrap();
+            }
         };
         host.faults.fail_metadata_put(0, METADATA_LANDS_THEN_LOSES, after.boxed());
         let (after, report) = append(&&host, state, &[value(7)], &SharedAppend::default()).await.unwrap();
         let merged = report.maintenance.map_or(0, |done| done.unwrap().files_rewritten);
-        assert!(merged >= 8, "{others} others: merged {merged}");
-        assert!(after.version > t.version() + 1 + u64::try_from(others).unwrap(), "{others}");
-        assert_eq!(values(dir.path()).await, expected((0..8).chain(100..100 + others)), "{others}");
+        assert!(merged >= 8, "{what}: merged {merged}");
+        assert!(after.version > t.version() + 1 + u64::try_from(others).unwrap(), "{what}");
+        assert_eq!(values(dir.path()).await, expected((0..8).chain(100..100 + others)), "{what}");
     }
 }
 
