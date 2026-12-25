@@ -1,11 +1,11 @@
 //! How a writer finds the live files of the version it has.
 //!
 //! The table's manifests name them all, so reading them costs more the larger the table is. A writer that found an
-//! outdated head knows the files of that version, though, and the snapshots since then say what they changed. If every
-//! manifest of that version is still in use, its files are too, and only the manifests added since are read: one for each
-//! append. If a commit has merged or rewritten some, the manifests that the snapshots in between added or removed files
-//! with are read, each found by the snapshot's manifest list. The counters of the manifest lists have to agree with the
-//! result, or all manifests are read.
+//! outdated head knows the files of that version, though, and so does one that lost a race. The snapshots since then
+//! say what they changed. If every manifest of that version is still in use, its files are too, and only the manifests
+//! added since are read: one for each append. If a commit has merged or rewritten some, the manifests that the snapshots
+//! in between added or removed files with are read, each found by the snapshot's manifest list. The counters of the
+//! current manifest list have to agree with the result, or all manifests are read.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -16,8 +16,9 @@ use crate::iceberg::{Entry, ManifestContent, ManifestFile, Status, read_manifest
 use crate::store::Store;
 use crate::table::TableState;
 
-/// The most manifest lists that are read, of snapshots between an outdated head's and the current one. With more, reading all manifests of the
-/// table takes fewer requests: Timelake merges them above [`crate::commit::MERGE_MANIFESTS_AT`].
+/// The most manifest lists that are read, of snapshots between an earlier version's and the current one. With more,
+/// reading all manifests of the table takes fewer requests: Timelake merges them above
+/// [`crate::commit::MERGE_MANIFESTS_AT`].
 const MAX_LISTS: usize = 4;
 
 /// The live files of an earlier version of a table.
