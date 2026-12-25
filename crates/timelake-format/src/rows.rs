@@ -81,7 +81,7 @@ fn converts(from: &DataType, to: &DataType) -> bool {
         (Dictionary(_, values), _) => converts(values, to),
         // Nested field names and metadata (Parquet field ids) don't matter.
         _ if from.equals_datatype(to) => true,
-        (List(a) | LargeList(a) | FixedSizeList(a, _) | ListView(a) | LargeListView(a), List(b) | LargeList(b)) => {
+        (List(a) | LargeList(a) | FixedSizeList(a, _) | ListView(a) | LargeListView(a), List(b)) => {
             converts(a.data_type(), b.data_type())
         }
         (Struct(a), Struct(b)) => {
@@ -190,7 +190,7 @@ fn tick_nanos(t: &DataType) -> Option<i64> {
 }
 
 /// `column` as `field`'s type, or an error naming the column if a value would be lost.
-pub(crate) fn convert(column: &ArrayRef, field: &Field) -> WriteResult<ArrayRef> {
+pub fn convert(column: &ArrayRef, field: &Field) -> WriteResult<ArrayRef> {
     let (from, to) = (column.data_type(), field.data_type());
     let name = field.name();
     if !converts(from, to) {
