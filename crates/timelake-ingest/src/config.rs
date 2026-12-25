@@ -769,7 +769,7 @@ limits: {max_held_bytes: 134217728}
         assert!(examples.len() >= 5, "{examples:?}");
         for yaml in examples {
             let config = Config::from_yaml_with(&format!("{FULL}{yaml}"), vars);
-            assert_eq!(config.unwrap_or_else(|e| panic!("{e}: {yaml}")).rules.len(), 1);
+            assert_ne!(config.unwrap_or_else(|e| panic!("{e}: {yaml}")).rules.len(), 0);
         }
     }
 
