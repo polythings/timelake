@@ -6,7 +6,7 @@ status: in-progress
 updated: 2026-12-25
 versions: [0.1.0, 0.5.0, unreleased]
 related: [5, 9, 10, 12]
-issues: [130, 291, 295, 318]
+issues: [130, 291, 295, 318, 528]
 ---
 
 # 4. Time-series table contract
@@ -64,7 +64,8 @@ both writers (`Contract::check_partitioning`, #318). It means one field, the chu
 none without a time column. In any other spec, Timelake would write a file with a value that isn't its own there, such as
 a day as the number of a bucket, and readers that skip files by partition would leave out its rows. The same goes for a
 manifest of another spec, whatever the current one is: merged with others, its files would be listed in the current one.
-Reading isn't stopped, and neither are changes of settings.
+Reading isn't stopped, and neither are changes of settings. But the engine looks for older versions of a row only among
+files with the same partition value, so it returns both if they are in files of two partitionings (#528).
 
 ### Key columns another program renamed
 
@@ -147,6 +148,7 @@ supported by the function library.
 - [#291](https://github.com/polythings/timelake/issues/291) Older data files are read by column name: a rename gives nulls, and compaction after a swap writes values into the wrong columns
 - [#295](https://github.com/polythings/timelake/issues/295) Key columns are found by name: after another program swaps two names, an append loses readings without an error
 - [#318](https://github.com/polythings/timelake/issues/318) The engine panics or writes a wrong partition value after another program changed the partition spec
+- [#528](https://github.com/polythings/timelake/issues/528) Reading a table that another program partitioned in another way returns replaced rows, too
 
 ## History
 
