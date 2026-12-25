@@ -3,13 +3,14 @@
 //! Every call that does I/O runs on one shared Tokio runtime with the GIL released.
 
 use std::collections::HashMap;
+use std::ffi::CString;
 use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use arrow_array::ffi_stream::ArrowArrayStreamReader;
 use arrow_pyarrow::{FromPyArrow, IntoPyArrow};
 use pyo3::create_exception;
-use pyo3::exceptions::{PyFileExistsError, PyKeyError, PyRuntimeError, PyValueError};
+use pyo3::exceptions::{PyFileExistsError, PyKeyError, PyRuntimeError, PyUserWarning, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyMapping};
 use timelake::arrow::array::{RecordBatch, RecordBatchIterator, RecordBatchReader};
@@ -200,6 +201,7 @@ impl Lake {
     #[new]
     #[pyo3(signature = (location, storage_options=None, settings=None))]
     fn new(
+        py: Python<'_>,
         location: &str,
         storage_options: Option<&Bound<'_, PyMapping>>,
         settings: Option<&Bound<'_, PyMapping>>,
@@ -214,10 +216,13 @@ impl Lake {
         // Opening an object store may spawn tasks, so it needs a runtime context.
         let _guard = runtime().enter();
         let inner = timelake::Lake::open(location, mapping(storage_options)?).map_err(to_py_err)?;
+        if let Some(warning) = inner.warning() {
+            PyErr::warn(py, &py.get_type::<PyUserWarning>(), &CString::new(warning)?, 1)?;
+        }
         Ok(Self { inner, config, sessions: Mutex::default() })
     }
 
-    /// The warehouse URL.
+    /// The warehouse URL, with its path as it is, not percent-encoded.
     #[getter]
     fn location(&self) -> &str {
         self.inner.location()
@@ -479,7 +484,7 @@ impl Table {
         report_dict(py, &report)
     }
 
-    /// Brings the table to the current format; returns the steps and how to undo them.
+    /// Brings the table to the current format; returns the steps, and the snapshot from before.
     #[pyo3(signature = (dry_run=false, compact=true, keep_snapshots="7d"))]
     fn upgrade(&self, py: Python<'_>, dry_run: bool, compact: bool, keep_snapshots: &str) -> PyResult<UpgradeSummary> {
         let keep_snapshots = timelake::parse_duration(keep_snapshots).map_err(|err| to_py_err(err.into()))?;

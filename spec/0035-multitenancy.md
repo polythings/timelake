@@ -6,7 +6,7 @@ status: planned
 updated: 2026-12-25
 versions: []
 related: [18, 32, 40]
-issues: [142]
+issues: []
 ---
 
 # 35. Multitenancy
@@ -35,7 +35,7 @@ clients that may see all of them, until those are built.
 
 ## Open questions and issues
 
-- [#142](https://github.com/polythings/timelake/issues/142) Docs: recipes for common deployments
+None open.
 
 ## History
 
@@ -43,4 +43,5 @@ clients that may see all of them, until those are built.
 - 2026-10-19: moved from SPEC.md into its own spec.
 - 2026-10-19: was spec 29; specs regrouped one per feature, with milestones on the roadmap.
 - 2026-12-24: what the REST catalog's first versions leave to the bucket's policies (spec 32).
-- 2026-12-25: [a guide per object store](https://timelake.dev/docs/storage/stores) in the docs (#141).
+- 2026-12-25: [a guide per object store](https://timelake.dev/docs/storage/stores) (#141) and
+  [recipes](https://timelake.dev/docs/recipes) for common kinds of data (#142) in the docs.

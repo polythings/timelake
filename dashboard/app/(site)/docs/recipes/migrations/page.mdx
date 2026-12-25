@@ -1,0 +1,186 @@
+import { Until } from "@/components/docs/release"
+
+export const metadata = { title: "Recipe: moving from another database" }
+
+# Moving from TimescaleDB, InfluxDB, or S3 Tables
+
+<Until version="0.8.0">
+
+This page needs 0.8.0, which isn’t released yet.
+
+</Until>
+
+The way is the same for all of them: export the history to files, load the files, let the new readings go to both places for a while, and compare. Export in the order of time. Then each commit fills whole days, and doesn’t add a small file to every day of the history.
+
+Timelake isn’t a server, and it has no `UPDATE` or `DELETE`. Read the [limitations](/docs/limitations) first, and leave the tables that people edit, such as users and settings, where they are.
+
+## From TimescaleDB
+
+`\copy` writes the file on the machine where `psql` runs. A hypertable has to be exported with a `SELECT`, since `\copy readings` alone finds no rows in it:
+
+```sh
+psql "$DATABASE_URL" -c "\copy (SELECT time, device, temp, state FROM readings WHERE time >= '2026-01-01' AND time < '2026-02-01' ORDER BY time) TO '2026-01.csv' CSV HEADER"
+```
+
+One file per month keeps the files manageable, and their names are in the order of time. The file looks like this:
+
+```bash
+cat > 2026-01.csv <<'EOF'
+time,device,temp,state
+2026-01-05 00:00:00+00,0012,20.5,on
+2026-01-05 00:00:00.25+00,0013,21,on
+2026-01-05 00:05:00+00,0012,,off
+2026-01-05 00:05:00.25+00,0013,22.5,"on, slow"
+EOF
+```
+
+`--schema` gives the columns the types that they had. Without it, they are guessed:
+
+```bash
+export TIMELAKE_WAREHOUSE=./warehouse
+
+timelake import plant.readings '20*.csv' --time-column time --series-key device --batch-id history \
+  --schema "time:timestamptz,device:string,temp:double,state:string"
+```
+
+```console
+$ timelake sql "SELECT time, device, temp, state FROM plant.readings ORDER BY device, time"
++--------------------------+--------+------+----------+
+| time                     | device | temp | state    |
++--------------------------+--------+------+----------+
+| 2026-01-05T00:00:00Z     | 0012   | 20.5 | on       |
+| 2026-01-05T00:05:00Z     | 0012   |      | off      |
+| 2026-01-05T00:00:00.250Z | 0013   | 21.0 | on       |
+| 2026-01-05T00:05:00.250Z | 0013   | 22.5 | on, slow |
++--------------------------+--------+------+----------+
+```
+
+With `--batch-id`, a load that was cut short goes on where it stopped if you start it again.
+
+## From InfluxDB 3
+
+`influxdb3 query` writes Parquet files, which have the types already:
+
+```sh
+influxdb3 query --database plant --token "$TOKEN" --format parquet --output 2026-01.parquet \
+  "SELECT date_trunc('microsecond', time) AS time, device, temp, state FROM readings
+   WHERE time >= '2026-01-01' AND time < '2026-02-01' ORDER BY time"
+
+timelake import plant.readings 2026-01.parquet --time-column time --series-key device \
+  --schema "time:timestamptz,device:string,temp:double,state:string"
+```
+
+InfluxDB’s times have nanoseconds, and Timelake’s have microseconds. `date_trunc` cuts the rest off. Without it, the load stops at the first time that has any.
+
+The tags together are the series key, and each field is a column.
+
+## From InfluxDB 2
+
+`pivot` makes a column of each field, as in a table:
+
+```sh
+influx query --raw '
+  from(bucket: "plant")
+    |> range(start: 2026-01-01T00:00:00Z, stop: 2026-02-01T00:00:00Z)
+    |> filter(fn: (r) => r._measurement == "readings")
+    |> pivot(rowKey: ["_time"], columnKey: ["_field"], valueColumn: "_value")
+    |> keep(columns: ["_time", "device", "temp", "state"])' > influx.csv
+```
+
+The result is [annotated CSV](https://docs.influxdata.com/influxdb/v2/reference/syntax/annotated-csv/). It has a table per series, each with lines about the types before its header:
+
+```bash
+cat > influx.csv <<'EOF'
+#group,false,false,false,true,false,false
+#datatype,string,long,dateTime:RFC3339,string,string,double
+#default,_result,,,,,
+,result,table,_time,device,state,temp
+,,0,2026-01-05T00:00:00Z,0012,on,20.5
+,,0,2026-01-05T00:05:00Z,0012,off,
+
+#group,false,false,false,true,false,false
+#datatype,string,long,dateTime:RFC3339,string,string,double
+#default,_result,,,,,
+,result,table,_time,device,state,temp
+,,1,2026-01-05T00:00:00.25Z,0013,on,21
+EOF
+```
+
+The first command makes a CSV file with one header of it. It keeps the first header, drops the other ones, the lines with `#`, and the empty lines, and cuts off the first three columns:
+
+```bash
+tr -d '\r' < influx.csv | grep -v '^#' | awk 'NF && !(/^,result,table,/ && seen++)' | cut -d, -f4- |
+  sed '1s/^_time,/time,/' > influx-clean.csv
+
+timelake import influx.readings influx-clean.csv --time-column time --series-key device \
+  --schema "time:timestamptz,device:string,state:string,temp:double"
+```
+
+```console
+$ timelake sql "SELECT time, device, temp, state FROM influx.readings ORDER BY device, time"
++--------------------------+--------+------+-------+
+| time                     | device | temp | state |
++--------------------------+--------+------+-------+
+| 2026-01-05T00:00:00Z     | 0012   | 20.5 | on    |
+| 2026-01-05T00:05:00Z     | 0012   |      | off   |
+| 2026-01-05T00:00:00.250Z | 0013   | 21.0 | on    |
++--------------------------+--------+------+-------+
+```
+
+All tables of the file must have the same columns, so export the measurements one by one.
+
+InfluxDB 1 has an [`influx` command](https://docs.influxdata.com/influxdb/v1/tools/influx-cli/use-influx-cli/) of its own. `influx -database plant -precision rfc3339 -format csv -execute 'SELECT …'` writes a CSV file that needs only its first column, `name`, cut off.
+
+## From S3 Tables or tables in Glue
+
+S3 Tables, and the Iceberg tables of the Glue Data Catalog, can be read by DuckDB, which writes Parquet files in the order of time ([DuckDB’s documentation](https://duckdb.org/docs/2.0/core_extensions/iceberg/catalogs.html)):
+
+```sql
+CREATE SECRET (TYPE s3, PROVIDER credential_chain);
+ATTACH 'arn:aws:s3tables:us-east-1:123456789012:bucket/plant' AS source (TYPE iceberg, ENDPOINT_TYPE s3_tables);
+-- for Glue: ATTACH '123456789012' AS source (TYPE iceberg, ENDPOINT_TYPE 'glue');
+
+COPY (SELECT time, device, temp, state FROM source.plant.readings
+      WHERE time >= '2026-01-01' AND time < '2026-02-01' ORDER BY time)
+TO '2026-01.parquet' (FORMAT parquet);
+```
+
+Then load the files as above. They have their types, so `--schema` isn’t needed. Timelake’s tables are Iceberg tables as well, but its commits don’t go through a catalog, so it can’t continue a table that S3 Tables or Glue manages.
+
+Athena and Redshift find their tables through Glue. They can’t query a Timelake table yet, so keep them in mind before you switch off the old tables ([S3 or S3 Tables](/docs/quick-start/aws#s3-or-s3-tables)).
+
+## Compare
+
+Count the rows and add up a column per day, in both databases, and compare the two results:
+
+```console
+$ timelake sql "
+    SELECT time_bucket(INTERVAL '1 day', time) AS day, count(*) AS n, count(DISTINCT device) AS devices, round(sum(temp), 3) AS temps
+    FROM plant.readings GROUP BY day ORDER BY day"
++----------------------+---+---------+-------+
+| day                  | n | devices | temps |
++----------------------+---+---------+-------+
+| 2026-01-05T00:00:00Z | 4 | 2       | 64.0  |
++----------------------+---+---------+-------+
+```
+
+If Timelake has fewer rows, the old table has readings with the same series and time. TimescaleDB keeps them unless there is a unique index, and Timelake keeps the last one.
+
+## Queries
+
+| TimescaleDB, InfluxDB | Timelake |
+| --- | --- |
+| `time_bucket('5 minutes', time)`, `date_bin(…)`, `aggregateWindow(every: 5m, …)` | `time_bucket(INTERVAL '5 minutes', time)`. For weeks that begin on Monday, as in TimescaleDB, add the origin `TIMESTAMP '2000-01-03'` |
+| `first(value, time)`, `last(value, time)` | `first(time, value)`, `last(time, value)`: the time comes first |
+| `DISTINCT ON (device) … ORDER BY device, time DESC`, `last()` | `timelake latest`, or `QUALIFY row_number() OVER (PARTITION BY device ORDER BY time DESC) = 1` |
+| `time_bucket_gapfill` with `locf` or `interpolate` | [`time_buckets`](/docs/querying#gap-filling) with `forward_fill` or `interpolate` |
+| `delta(counter_agg(time, value))`, `increase()` | `counter_diff(time, value)` |
+| `average(time_weight('LOCF', time, value))`, `timeWeightedAvg()` | `time_weighted_mean(time, value)` |
+| Continuous aggregates, tasks that downsample | [Rollups](/docs/rollups) |
+| Retention policies, the retention of a bucket | The setting [`retention`](/docs/settings#retention) |
+
+## What to watch
+
+- **Old data and retention.** Set the retention after you have looked at the loaded data. Maintenance deletes what is older, also right after a load.
+- **The change to the new table.** Let the new readings go to both places, then load the history up to that moment. Where the two overlap, a reading is there once, since it has the same series and time.
+- **Many small answers.** Timelake runs inside your program. If browsers or many machines sent their queries to the old database, put a small server in between that keeps the lake open, since each new process begins with an empty cache.

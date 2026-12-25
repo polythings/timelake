@@ -104,19 +104,25 @@ impl Signals {
     }
 }
 
-/// What the rules found in the rows of a flush.
+/// What the rules found in the rows of a flush, or in the newest ones of all series.
 #[derive(Debug, Default)]
 pub(super) struct Found {
     pub located: Located,
     /// In the order of their times.
     pub events: Vec<Event>,
-    /// Rows that weren't looked at.
+    /// Rows that weren't gone by: late ones, and those from the future.
     pub skipped: usize,
     /// How often a condition failed on a row.
     pub failed: usize,
 }
 
 impl Rules {
+    /// Whether the rules would look at one of `rows`, going on from `state`.
+    pub(super) fn is_new(&self, rows: &[RecordBatch], state: &State, now: i64) -> Result<bool, ArrowError> {
+        let rows = rows.iter().map(|rows| self.in_schema(rows)).collect::<Result<Vec<_>, _>>()?;
+        Ok(!in_order(&Located::new(&rows, &self.keys, self.time)?, state, now).is_empty())
+    }
+
     /// What the rules find in `rows`, in the order they arrived, and remember of them in `state`.
     /// `now` is the time of the clock (µs).
     pub(super) fn look_at(&self, rows: &[RecordBatch], state: &mut State, now: i64) -> Result<Found, ArrowError> {
@@ -155,7 +161,7 @@ impl Rules {
     }
 
     /// `rows`, which may be from before a change of the table's schema, in the one it has now.
-    fn in_schema(&self, rows: &RecordBatch) -> Result<RecordBatch, ArrowError> {
+    pub(super) fn in_schema(&self, rows: &RecordBatch) -> Result<RecordBatch, ArrowError> {
         let schema = rows.schema();
         let there = (0..schema.fields().len()).filter(|i| self.schema.field_with_name(schema.field(*i).name()).is_ok());
         let there: Vec<usize> = there.collect();

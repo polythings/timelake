@@ -19,6 +19,7 @@ use object_store::ObjectStore;
 use object_store::path::Path;
 use timelake::Table;
 use timelake::arrow::array::RecordBatch;
+use timelake_format::layout::ingest_dir;
 
 use super::events::batch_id;
 use super::state::State;
@@ -67,7 +68,8 @@ impl Journal {
         Self { objects, folder, table, log, counters, known: Mutex::default() }
     }
 
-    /// The states of `pipeline` for `table`, in `<table>/ingest/<pipeline>/rules`.
+    /// The states of `pipeline` for `table`, in `<table>/ingest/<pipeline>/rules/<table id>`. With the id, a
+    /// process that still runs for a table that was dropped and created again leaves the new one's alone.
     pub(super) fn of(
         table: &Table,
         pipeline: &str,
@@ -75,8 +77,9 @@ impl Journal {
         counters: Arc<Counters>,
     ) -> timelake::Result<Self> {
         let storage = table.lake().storage();
-        let folder = storage.path(&format!("{}/ingest/{pipeline}/rules", table.location()))?;
-        Ok(Self::new(storage.object_store(), folder, table.metadata().uuid().to_string(), log, counters))
+        let id = table.metadata().uuid().to_string();
+        let folder = storage.path(&ingest_dir(table.location(), pipeline, "rules", &id))?;
+        Ok(Self::new(storage.object_store(), folder, id, log, counters))
     }
 
     /// Whether this is the journal for `table`, and not for one that had its name before.

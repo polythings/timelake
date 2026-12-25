@@ -45,18 +45,23 @@ class Lake:
         """Opens a warehouse.
 
         Args:
-            location: A local path, or an ``s3://``, ``gs://``, ``az://`` or ``file://`` URL.
+            location: A local path, or an ``s3://``, ``gs://``, ``az://`` or ``file://`` URL. A ``file://`` URL can be
+                percent-encoded. A prefix in a bucket is taken as it is.
             storage_options: Object store options, such as ``{"aws_region": "us-east-1"}``.
             settings: Session settings for every query, such as ``{"read_dedup": "false"}``; they override the
                 tables' own. ``datafusion.*`` keys set DataFusion options.
 
         Raises:
             ValueError: The location, an option or a setting is invalid.
+
+        Warns:
+            UserWarning: The tables aren't in the folder ``location``, but in the one with the percent-encoded name,
+                where Timelake 0.7.0 and older put them. The lake is the one there.
         """
 
     @property
     def location(self) -> str:
-        """The warehouse URL."""
+        """The warehouse URL, with its path as it is, not percent-encoded."""
 
     def create_table(
         self,
@@ -90,7 +95,8 @@ class Lake:
         Raises:
             FileExistsError: The table already exists. If the call that created it stopped before it wrote the
                 version hint, which readers that can't list need, this one has written it.
-            ValueError: The name, schema, chunk, retention or a property value is invalid.
+            ValueError: The name, schema, chunk, retention or a property value is invalid, or there is no table, but
+                files of another program where it would be.
             RuntimeError: "commit outcome unknown": the table may have been created or not. Create it again:
                 ``FileExistsError`` means that it is there.
         """
@@ -116,6 +122,7 @@ class Lake:
         process has created a new table under the name since: it would be dropped, with its rows.
 
         Raises:
+            ValueError: There is no such table, but files of another program where it would be. They stay.
             ConflictError: The table changed all the time while it was being dropped; it is still there.
             RuntimeError: "commit outcome unknown": the table may have been dropped or not.
         """
@@ -226,7 +233,8 @@ class Table:
         """Brings the table to the current format: format version, last-value index, sorted and compacted files, head.
 
         Each step is a commit, and no snapshot expires for ``keep_snapshots`` (a duration such as ``"7d"``), so
-        ``rollback(report["snapshot_before"])`` undoes it.
+        ``rollback(report["snapshot_before"])`` brings back the rows and files from before. The properties
+        that it set stay.
 
         Args:
             dry_run: Only report what would change.

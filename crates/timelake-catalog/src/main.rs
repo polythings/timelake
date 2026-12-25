@@ -102,6 +102,9 @@ async fn main() -> Result<()> {
         stop_timeout: args.stop_timeout,
     };
     let lake = Lake::open(&args.warehouse, args.options.into_iter().collect())?;
+    if let Some(warning) = lake.warning() {
+        tracing::warn!("{warning}");
+    }
     let listener = TcpListener::bind(args.listen).await.with_context(|| format!("can't listen at {}", args.listen))?;
     println!("Serving {} at http://{} {who}", lake.location(), listener.local_addr()?);
     let stop = async {
