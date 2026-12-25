@@ -266,7 +266,7 @@ impl Preparer {
                 }
             };
         }
-        rows.iter().filter(|b| b.num_rows() > 0).map(|b| self.target.fit(b, received_at)).collect()
+        rows.iter().filter(|b| b.num_rows() > 0).map(|b| self.target.take(b, received_at)).collect()
     }
 }
 

@@ -73,7 +73,8 @@ impl SideTable {
             Some(table) => table,
             None => self.open().await?,
         };
-        let options = AppendOptions { batch_id: Some(id.into()), ..AppendOptions::default() };
+        // The pipeline has decided what goes in here: nothing is left to refuse.
+        let options = AppendOptions { batch_id: Some(id.into()), times_checked: true, ..AppendOptions::default() };
         let (table, appended) = table.append(rows, options).await?;
         *self.table.lock().unwrap_or_else(PoisonError::into_inner) = Some(table);
         Ok(!appended.commit.duplicate)

@@ -706,8 +706,9 @@ async fn compute(
             properties.extend(Reflects::Nothing.record());
             properties.retain(|_, _| rollup.current_snapshot().is_none());
         }
-        let (next, result) =
-            rollup.append(&std::mem::take(&mut pending), AppendOptions { properties, ..Default::default() }).await?;
+        // The raw table has taken the rows, so their buckets have to go in.
+        let options = AppendOptions { properties, times_checked: true, ..Default::default() };
+        let (next, result) = rollup.append(&std::mem::take(&mut pending), options).await?;
         rollup = next;
         rows += u64::try_from(result.rows).unwrap_or(u64::MAX);
     }
@@ -748,7 +749,8 @@ async fn start_over(rollup: &Table, from: Option<i64>) -> Result<Table> {
 
 /// Appends rows that `rollup` already has, without maintenance: it would merge them into the files they are from.
 async fn write_again(rollup: &Table, rows: &[RecordBatch]) -> Result<Table> {
-    Ok(rollup.append(rows, AppendOptions { maintain: Some(false), ..Default::default() }).await?.0)
+    let options = AppendOptions { maintain: Some(false), times_checked: true, ..Default::default() };
+    Ok(rollup.append(rows, options).await?.0)
 }
 
 /// The field ids of the columns of `rollup`, defined by `def`, if it can be refreshed from `raw`. Otherwise an error
@@ -2237,6 +2239,21 @@ mod tests {
             let t = reopen(&store).table("iot.r").await.unwrap();
             assert_eq!(t.contract().dropped_before, Some(days_ago(end)));
         }
+    }
+
+    /// A rollup refuses no bucket for being ahead of the clock: the raw table has taken its rows (#532).
+    #[tokio::test]
+    async fn a_rollup_has_the_buckets_of_rows_from_the_future() {
+        let store = before_retention(&WIDTHS[..2], "3650d", &[2, 0], &[0]).await;
+        let rollup = reopen(&store).table("iot.r_hour").await.unwrap();
+        rollup.set_properties(&[("max-time-ahead", Some("1h"))]).await.unwrap();
+        let t = reopen(&store).table("iot.r").await.unwrap();
+        t.append(&[days(&[-400], 7, &[1])], no_maintenance()).await.unwrap();
+        crate::flush().await;
+        let want = complete(&store, "r_hour").await;
+        maintain(&store).await.unwrap();
+        assert_eq!(stored(&store, "r_hour").await, want);
+        check_answers(&store, "a row from the future").await;
     }
 
     /// A day that another program deleted between others isn't what a retention drops: the days before it still take

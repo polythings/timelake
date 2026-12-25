@@ -606,5 +606,6 @@ batch. Its tests run offline on recorded events; `bench/e2e/kinesis.py` runs it 
 - 2026-12-25: a sweep goes by the table's newest version, and not by rows from the future; a batch sent again is looked
   at as the table has it; the events table is created at the start (review of #473)
 - 2026-12-25: the batches of a flush are one commit with their ids, and ids are known for 7 days (#48)
+- 2026-12-25: a record that is further ahead of the clock than the table's `max-time-ahead` is a dead letter (#532)
 - 2026-12-25: a batch that is sent again is read from the table also if its processors make other rows of it, or none
   (#521)

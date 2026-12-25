@@ -242,6 +242,57 @@ async fn a_row_without_a_time_is_rejected_alone() {
     }
 }
 
+/// Sets how far ahead of the clock a row of the output table may be.
+async fn set_max_time_ahead(dir: &TempDir, value: Option<&str>) {
+    let table = lake(dir).table("iot.r").await.unwrap();
+    table.set_properties(&[("max-time-ahead", value)]).await.unwrap();
+}
+
+/// A record of `device` that is a hundred years ahead.
+fn from_the_future(device: &str) -> String {
+    record(device, 1).replace("2026-", "2126-")
+}
+
+/// One record with a time from a wrong clock is a dead letter, and the others of its batch are stored (#532).
+#[tokio::test]
+async fn a_record_too_far_ahead_of_the_clock_is_rejected_alone() {
+    let query = "processors: [{sql: 'SELECT time, device, value FROM batch'}]";
+    for more in ["", query] {
+        let dir = TempDir::new().unwrap();
+        drop(Pipeline::open(config(&dir, "")).await.unwrap());
+        set_max_time_ahead(&dir, Some("1h")).await;
+        let pipeline = Pipeline::open(config(&dir, more)).await.unwrap();
+        let done = commit(&pipeline, ndjson(&[record("a", 1), from_the_future("b"), record("c", 1)])).await;
+        assert_eq!((done.rows, done.rejected), (2, 1), "{more}: {done:?}");
+        assert_eq!(done.rejections[0].record, Some(1), "{more}");
+        let letters = "SELECT count(*) FROM iot.r_dead_letter WHERE record = 1 AND reason LIKE '%2126-01-01T00:00:01Z, \
+                       more than 1h ahead of%max-time-ahead%'";
+        assert_eq!(count(&dir, letters).await, 1, "{more}: {done:?}");
+    }
+}
+
+/// The setting counts for records that are read after the pipeline has seen it. A row that is buffered by then is
+/// stored: an append that refused it would fail each time, and with it all other rows.
+#[tokio::test]
+async fn a_new_limit_for_times_refuses_no_row_that_was_read_before() {
+    let dir = TempDir::new().unwrap();
+    let pipeline = Pipeline::open(config(&dir, "")).await.unwrap();
+    commit(&pipeline, ndjson(&[from_the_future("a")])).await;
+    let buffered = pipeline.push(ndjson(&[from_the_future("b")])).unwrap();
+    set_max_time_ahead(&dir, Some("1h")).await;
+    pipeline.flush().await.unwrap();
+    assert_eq!(buffered.committed().await.unwrap().rows, 1);
+
+    let done = commit(&pipeline, ndjson(&[from_the_future("c"), record("d", 1)])).await;
+    assert_eq!((done.rows, done.rejected), (1, 1), "{done:?}");
+    set_max_time_ahead(&dir, None).await;
+    commit(&pipeline, ndjson(&[record("d", 2)])).await;
+    let done = commit(&pipeline, ndjson(&[from_the_future("c")])).await;
+    assert_eq!((done.rows, done.rejected), (1, 0), "{done:?}");
+    assert_eq!(count(&dir, "SELECT count(*) FROM iot.r").await, 5);
+    pipeline.close(LONG).await.unwrap();
+}
+
 /// Opens a pipeline whose processor joins `iot.site`, whose data files `harm` damages afterwards.
 pub(super) async fn open_with_broken_join(dir: &TempDir, harm: impl Fn(&Path)) -> Pipeline {
     let mut site = config(dir, "");

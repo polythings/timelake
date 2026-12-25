@@ -592,6 +592,17 @@ pub static SETTINGS: &[Setting] = &[
                       their snapshots expire.",
     },
     Setting {
+        name: "max-time-ahead",
+        kind: Kind::DurationOrOff,
+        default: DefaultValue::Value("off"),
+        levels: &[Level::Table],
+        since: "0.8.0",
+        description: "How far ahead of the writer's clock the time of an appended row may be. An append with a later \
+                      row writes nothing and ends with an error that names the row's time; an ingest pipeline puts such \
+                      a record into its dead-letter table and stores the others. `off` takes every time, as tables of \
+                      forecasts need it. Rows that are in the table stay.",
+    },
+    Setting {
         name: "batch-id-retention",
         kind: Kind::DurationOrOff,
         default: DefaultValue::Value("7d"),
@@ -879,6 +890,7 @@ mod tests {
             property::HEAD_INLINE_BYTES,
             property::HEAD_READ_BYTES,
             property::KEEP_SNAPSHOTS_UNTIL,
+            property::MAX_TIME_AHEAD,
             property::BATCH_ID_RETENTION,
             property::MAX_BATCH_IDS,
             property::BATCH_ID_RECORD,
@@ -904,7 +916,7 @@ mod tests {
         ] {
             assert_eq!(find(key).map(Setting::property).as_deref(), Some(key));
         }
-        assert_eq!(SETTINGS.len(), 50, "a new setting needs a property constant and an entry above");
+        assert_eq!(SETTINGS.len(), 51, "a new setting needs a property constant and an entry above");
     }
 
     /// A stated default is what the contract uses when the property is unset.

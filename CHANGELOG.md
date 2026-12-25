@@ -17,6 +17,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - A table knows a batch id for 7 days after its commit, no longer only while the snapshot is kept, which was an hour, or
   100 commits by any writer. The settings `batch-id-retention` and `max-batch-ids` change that. The ids of expired
   snapshots are in one file that writers read and queries don't.
+- The table setting `max-time-ahead` says how far ahead of the clock the time of a row may be, such as `1h`, against
+  devices with a wrong clock. An append with a later row writes nothing, and its error names the time. An ingest
+  pipeline puts only that record into the dead-letter table. Off by default, so forecasts can be written as before
+  ([#532](https://github.com/polythings/timelake/issues/532)).
 - Snapshot summary properties that start with `timelake.ingest.` go on to every later snapshot, through compaction,
   retention, and other writers' appends: for programs that keep their position in a stream in the table.
 - `timebench compat` lets this version and the last release append to, maintain, and read the same tables in turns: many

@@ -644,12 +644,26 @@ pub fn latest_of_sorted(
     latest_per_series(schema, contract, &lasts)
 }
 
-/// The newest time in an append (µs since the epoch), of which `latest` has the newest row per series.
+/// The newest time in an append (µs since the epoch), of which `latest` has the newest row per series, or all rows.
 pub fn newest_time(contract: &Contract, latest: Option<&RecordBatch>) -> WriteResult<Option<i64>> {
     let time = latest.zip(contract.time_column.as_ref()).and_then(|(rows, name)| rows.column_by_name(name));
     let Some(time) = time else { return Ok(None) };
     let times = cast(time, &DataType::Timestamp(TimeUnit::Microsecond, None))?;
     Ok(arrow_arith::aggregate::max(times.as_primitive::<TimestampMicrosecondType>()))
+}
+
+/// An error if a row of an append is too far ahead of the clock for the table ([`Contract::check_ahead`]). `partitions`
+/// is what [`sort_and_split`] returned at `now`.
+pub fn check_ahead(contract: &Contract, partitions: &[PartitionRows], now: i64) -> WriteResult<()> {
+    if contract.max_time_ahead.is_none() {
+        return Ok(());
+    }
+    for rows in partitions.iter().flat_map(|(_, batches)| batches) {
+        if let Some(newest) = newest_time(contract, Some(rows))? {
+            contract.check_ahead(newest, now)?;
+        }
+    }
+    Ok(())
 }
 
 fn too_many_rows(rows: usize) -> WriteError {

@@ -7,7 +7,7 @@ use timelake::arrow::array::{Array, RecordBatch, TimestampMicrosecondArray};
 use timelake::arrow::compute::{max, min};
 use timelake::arrow::datatypes::{FieldRef, Schema, SchemaRef};
 use timelake::{Contract, Table, align_batch};
-use timelake_format::rows::with_ingest_time;
+use timelake_format::rows::{newest_time, with_ingest_time};
 
 /// What the output table takes.
 #[derive(Clone, Debug)]
@@ -23,7 +23,8 @@ impl Target {
 
     /// Whether this is still what `table` takes.
     pub(crate) fn is_for(&self, table: &Table) -> bool {
-        let rules = |c: &Contract| (c.time_column.clone(), c.chunk, c.ingest_time_column.clone(), c.dedup);
+        let rules =
+            |c: &Contract| (c.time_column.clone(), c.chunk, c.ingest_time_column.clone(), c.dedup, c.max_time_ahead);
         self.schema == table.schema() && rules(&self.contract) == rules(table.contract())
     }
 
@@ -42,6 +43,16 @@ impl Target {
     /// The time column, if the table is partitioned by it.
     fn partitioned_by(&self) -> Option<&String> {
         self.contract.time_column.as_ref().filter(|_| self.contract.chunk.is_some())
+    }
+
+    /// [`fit`](Self::fit) for rows that were just read, which refuses those that are too far ahead of the time they
+    /// arrived (`max-time-ahead`). Nothing checks that again: the answer is the same whenever they are committed.
+    pub(crate) fn take(&self, batch: &RecordBatch, received_at: i64) -> Result<RecordBatch, String> {
+        let rows = self.fit(batch, received_at)?;
+        if let Some(newest) = newest_time(&self.contract, Some(&rows)).map_err(|e| e.to_string())? {
+            self.contract.check_ahead(newest, received_at).map_err(|e| e.to_string())?;
+        }
+        Ok(rows)
     }
 
     /// `batch` in the table's schema, its insertion time `received_at` (µs) where it brings none.

@@ -261,9 +261,19 @@ The service closes its ports as soon as it is told to stop, but a load balancer 
 
 If the pipeline can’t go on, for example because [the table was dropped](#when-the-table-changes), the service exits with the reason. Let the platform start it again.
 
+## Times ahead of the clock
+
+A device with a wrong clock can send a time that is years ahead. By default its rows are stored, since the readings of a forecast are ahead of the clock, too. If your table has no such rows, give it a limit, here with the command line:
+
+```bash
+timelake alter iot.readings --set max-time-ahead=1h
+```
+
+A record with a later time is then a dead letter whose reason has its time, and the other records of its batch are stored. The pipeline compares the time with the clock at the moment at which the batch arrived, not at its commit. So a new limit doesn’t apply to rows that the pipeline has read already. Rows in the table stay. Programs that write to the table without a pipeline get an error for the whole append, and nothing of it is written.
+
 ## When the table changes
 
-Another program can change the table while the pipeline runs. The pipeline sees a new schema with its next commit. The batches that are sent after that commit was acknowledged are read into it, and those before may be. A record with a field that has no column any more is then a dead letter, as at any other time.
+Another program can change the table while the pipeline runs. The pipeline sees a new schema with its next commit. The batches that are sent after that commit was acknowledged are read into it, and those before may be. A record with a field that has no column any more is then a dead letter, as at any other time. The table’s limit for times (`max-time-ahead`, [below](#times-ahead-of-the-clock)) is followed the same way.
 
 The pipeline stops, instead of trying again, when what it holds can’t be committed any more:
 
@@ -429,7 +439,7 @@ No row shows that rows are missing, so the pipeline compares the newest row of e
 
 A series that is no longer in the table, for example because of its retention, is forgotten, and its event isn’t cleared.
 
-**A row from the future hides the other rows of its series.** The index has only the newest row of each series. If that one is more than an hour ahead of the clock, it doesn’t say when the device was last heard of, so it raises nothing and clears nothing. An event that is open stays open, and rules with a longer `after` go by the last row before it. The log says how many series this is about when there are more of them. It lasts until the time of the row has come: Timelake [can’t delete rows yet](/docs/limitations). A processor keeps such rows out of the table: `SELECT * FROM batch WHERE time < now() + INTERVAL '1 hour'`.
+**A row from the future hides the other rows of its series.** The index has only the newest row of each series. If that one is more than an hour ahead of the clock, it doesn’t say when the device was last heard of, so it raises nothing and clears nothing. An event that is open stays open, and rules with a longer `after` go by the last row before it. The log says how many series this is about when there are more of them. It lasts until the time of the row has come: Timelake [can’t delete rows yet](/docs/limitations). The table’s [`max-time-ahead`](#times-ahead-of-the-clock) keeps such rows out.
 
 ### What the rules remember
 

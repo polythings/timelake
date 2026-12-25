@@ -124,7 +124,9 @@ impl Destination for LakeTable {
     async fn append(&self, parts: &[Part]) -> Result<Appended, AppendError> {
         let table = self.lock().clone();
         let batch_ids = parts.iter().map(|part| part.id.clone()).collect();
-        let options = AppendOptions { batch_ids, ..AppendOptions::default() };
+        // Checked when they were read. Since then the setting can be another one, or the clock was set back, and one row
+        // would fail this append for good.
+        let options = AppendOptions { batch_ids, times_checked: true, ..AppendOptions::default() };
         let rows: Vec<RecordBatch> = parts.iter().flat_map(|part| part.rows.iter().cloned()).collect();
         let (table, result) = match table.append(&rows, options).await {
             Ok(done) => done,

@@ -159,6 +159,8 @@ pub mod property {
     pub const KEY_FIELD_IDS: &str = "timelake.key-field-ids";
     /// The table format version (see [`crate::FORMAT_VERSION`]); absent means 0.1.0.
     pub const FORMAT_VERSION: &str = "timelake.format-version";
+    /// How far ahead of the clock the time of an appended row may be, or `off`.
+    pub const MAX_TIME_AHEAD: &str = "timelake.max-time-ahead";
     /// How long the table knows a batch id after its commit, or `off` for as long as its snapshot is kept.
     pub const BATCH_ID_RETENTION: &str = "timelake.batch-id-retention";
     /// Batch ids of expired snapshots kept at most.
