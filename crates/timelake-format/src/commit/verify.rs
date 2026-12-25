@@ -840,7 +840,9 @@ mod tests {
             numbered(90, &[], &[(89, 890)], 4),
             numbered(90, &[(9, 90)], &[(89, 890)], 90),
         ] {
-            for next in [None, Some(next(&[(8, 75)])), Some(next(&[(7, 70)]))] {
+            // Version 9, if there is one between them.
+            let between = [None, Some(next(&[(8, 75)])), Some(next(&[(7, 70)]))];
+            for next in between.into_iter().filter(|next| v > 9 || next.is_none()) {
                 let files: Files = next.into_iter().chain([(v, newest.clone())]).collect();
                 let (expected, asked) = run(Check::new(base(), ours(), Put::Refused), std::slice::from_ref(&files));
                 let check = Check::refused(base(), ours(), v, &loaded(&newest));
