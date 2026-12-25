@@ -170,6 +170,13 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   another Iceberg catalog, lost everything in it. Now such a drop is an error and deletes nothing, and so is creating a
   table in such a directory ([#352](https://github.com/polythings/timelake/issues/352)). What Timelake itself left
   there is still deleted.
+- A process that had read a table never found a column that another program renamed or added since, if all its queries
+  named that column: each stopped with "No field named …" until the process was restarted
+  ([#369](https://github.com/polythings/timelake/issues/369)). If a query can't be planned, the reader now looks for a
+  newer version of its tables, and plans it again if there is one. A query that names other columns also works at once
+  after such a change, and Python and the CLI plan it again if it names one that changed. Until now, it stopped with
+  "changed while the query was planned; run it again" the first time. Rust: `Session::sql` returns a plan, whose error is
+  now `Error::Outdated`. `Session::sql_with_stats` and the new `latest_with_stats` plan again.
 - `ORDER BY time DESC LIMIT k` left out rows without a time, which come first in that order, if another program had written
   them into a file with other rows, and the k newest rows were in a newer partition.
 - On object storage, as many partitions as the machine has cores (`datafusion.execution.target_partitions`) counted as not
@@ -434,6 +441,13 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   writers committed and expired before the writer looked: its files were deleted, or its rows added twice. The store's
   client no longer repeats this write after a server error; the writer does, after it has looked for its file. It sends
   none later than 3 minutes after the first, as before.
+- **A commit whose metadata write arrived twice** was also taken for lost if other writers had built on it, expiry had
+  deleted that version and its snapshot, and another writer as far behind had put its own file under the number, all
+  before the first one looked ([#518](https://github.com/polythings/timelake/issues/518)). Its files were then deleted
+  while the table used them: queries failed with a missing file, and what a compaction had merged was gone. An append
+  also wrote its rows a second time. The writer now goes by sequence numbers, which a table gives only once, and by the
+  version after its own. If neither tells, the commit ends in "commit outcome unknown", and nothing is deleted. That can
+  also happen now to a writer that was idle while an expiry was cut short halfway through its deletes.
 - A commit whose metadata write timed out, or lost its connection, ended in "commit outcome unknown" at once. If the file
   isn't there, the write is now sent again, for up to 30 seconds. The JavaScript writer sends it up to 5 times after any
   error, which adds up to 1.5 seconds of waiting. A `Store` of your own for the JavaScript writer must not repeat
