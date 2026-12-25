@@ -762,6 +762,18 @@ limits: {max_held_bytes: 134217728}
     }
 
     #[test]
+    fn the_rules_in_the_docs_are_read() {
+        let docs = include_str!("../../../dashboard/app/(site)/docs/ingestion/page.mdx");
+        let examples = docs.split("```yaml\n").skip(1).map(|rest| rest.split("```").next().unwrap());
+        let examples: Vec<_> = examples.filter(|yaml| yaml.starts_with("rules:")).collect();
+        assert!(examples.len() >= 5, "{examples:?}");
+        for yaml in examples {
+            let config = Config::from_yaml_with(&format!("{FULL}{yaml}"), vars);
+            assert_eq!(config.unwrap_or_else(|e| panic!("{e}: {yaml}")).rules.len(), 1);
+        }
+    }
+
+    #[test]
     fn reads_every_section() {
         let c = Config::from_yaml_with(FULL, vars).unwrap();
         assert_eq!(c.warehouse.as_deref(), Some("s3://b/lake"));

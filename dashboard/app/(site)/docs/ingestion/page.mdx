@@ -410,7 +410,10 @@ rules:
   - name: pump-overheated
     per: [site, pump]
     where: sensor LIKE 'temperature%'
-    range: { column: value, max: 80, count: 3 }
+    range:
+      column: value
+      max: 80
+      count: 3
 ```
 
 `per: []` is about the whole table. In the events, the other columns of the key are null.
@@ -428,7 +431,10 @@ A device that connects again and again:
 rules:
   - name: reconnects
     late_rows: count
-    too_often: { when: "event = 'connected'", count: 5, within: 10m }
+    too_often:
+      when: event = 'connected'
+      count: 5
+      within: 10m
 ```
 
 The event is raised with the time of the fifth of such rows. It is cleared 10 minutes after the first of the last five that were that close together. No row shows that, so the clock does, after [`settle`](#a-row-that-is-expected). `rows` is how many there were. Without `when`, every row counts.
@@ -445,7 +451,11 @@ A valve that has to confirm each command:
 ```yaml
 rules:
   - name: no-confirmation
-    expected: { start: "event = 'open'", expect: "event = 'opened'", abort: "event = 'fault'", within: 30s }
+    expected:
+      start: event = 'open'
+      expect: event = 'opened'
+      abort: event = 'fault'
+      within: 30s
 ```
 
 The event is raised when 30 seconds have passed since `open`, by the times of the rows, and no `opened` came. It is raised at once by a row with `abort`, which can be left out. The next `opened` clears it. Another `open` before the time is over begins the 30 seconds again.

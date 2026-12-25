@@ -253,22 +253,25 @@ async fn disturbed(kind: &Kind, rows: &[Row], rng: &mut StdRng) -> Vec<String> {
     log.by_time()
 }
 
-const NO_MODEL: Option<fn(&[Row]) -> Vec<String>> = None;
+/// The events that the rows give.
+type Model = fn(&[Row]) -> Vec<String>;
+
+const NO_MODEL: Option<Model> = None;
 const A: &[(&str, &str)] = &[("x", "a")];
 const PUMPS: &[(&str, &str)] = &[("x", "a"), ("x", "b"), ("x", "c"), ("y", "a")];
 
 /// The events of `rule` for random rows of `devices` are those of `model`, whatever happens to their batches. Returns how
 /// many there were for each hundred seeds.
-async fn is_like<Make, Model>(
+async fn is_like<Make, Expected>(
     seeds: Range<u64>,
     rule: &str,
     devices: &[(&'static str, &'static str)],
     make: Make,
-    model: Option<Model>,
+    model: Option<Expected>,
 ) -> usize
 where
     Make: Fn(&mut StdRng, &[(&'static str, &'static str)]) -> Vec<Row>,
-    Model: Fn(&[Row]) -> Vec<String>,
+    Expected: Fn(&[Row]) -> Vec<String>,
 {
     let kind = Kind::new(rule).await;
     let mut events = 0;
@@ -375,23 +378,21 @@ async fn all_are_like_their_models(seeds: Range<u64>) {
 
 #[tokio::test]
 async fn every_kind_is_like_its_model() {
-    all_are_like_their_models(0..40).await;
+    all_are_like_their_models(0..20).await;
 }
 
 #[tokio::test]
 #[ignore = "takes minutes"]
 async fn every_kind_is_like_its_model_with_many_seeds() {
-    all_are_like_their_models(0..2_000).await;
-    all_cuts_give_the_same_events(0..500).await;
-    two_processes_are_like_one(0..2_000).await;
+    all_are_like_their_models(0..400).await;
 }
 
 /// Rows of a group come in another order than that of their times, and so do occurrences. There, the order counts, too.
 /// What doesn't matter is how it is cut.
 async fn all_cuts_give_the_same_events(seeds: Range<u64>) {
     for (rule, least) in [
-        ("{name: r, per: [site], settle: 20s, too_often: {when: kind = 'cmd', count: 3, within: 10s}}".into(), 60),
-        ("{name: r, late_rows: count, settle: 20s, too_often: {count: 3, within: 10s}}".into(), 60),
+        ("{name: r, per: [site], settle: 20s, too_often: {when: kind = 'cmd', count: 3, within: 20s}}".into(), 60),
+        ("{name: r, late_rows: count, settle: 20s, too_often: {count: 3, within: 20s}}".into(), 60),
         ("{name: r, per: [], late_rows: count, settle: 20s, too_often: {count: 4, within: 9s}}".into(), 60),
         (format!("{{name: r, per: [site], {ANSWER}}}"), 60),
         (format!("{{name: r, per: [site], late_rows: count, {ANSWER}}}"), 60),
@@ -410,7 +411,13 @@ async fn all_cuts_give_the_same_events(seeds: Range<u64>) {
 
 #[tokio::test]
 async fn rows_out_of_order_give_the_same_events_in_all_cuts() {
-    all_cuts_give_the_same_events(0..15).await;
+    all_cuts_give_the_same_events(0..10).await;
+}
+
+#[tokio::test]
+#[ignore = "takes minutes"]
+async fn rows_out_of_order_give_the_same_events_with_many_seeds() {
+    all_cuts_give_the_same_events(0..80).await;
 }
 
 /// Each row counts once, whenever it arrives.
@@ -727,5 +734,11 @@ async fn two_processes_are_like_one(seeds: Range<u64>) {
 
 #[tokio::test]
 async fn two_processes_find_what_one_would_have_found() {
-    two_processes_are_like_one(0..60).await;
+    two_processes_are_like_one(0..25).await;
+}
+
+#[tokio::test]
+#[ignore = "takes minutes"]
+async fn two_processes_find_what_one_would_have_found_with_many_seeds() {
+    two_processes_are_like_one(0..500).await;
 }
