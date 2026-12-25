@@ -670,16 +670,11 @@ pub struct BufferConfig {
     pub max_bytes: usize,
     /// Buffered rows and rejected records (default 1,000,000).
     pub max_rows: usize,
-    /// Commit each batch that has an id by itself, and record the id, so that the batch sent again
-    /// isn't written again (the default). With `false` a flush is one commit and ids aren't
-    /// recorded: a batch sent again is written again, reported as written, and its rows count as
-    /// the newest copies of theirs. That needs a table with `dedup` on.
-    pub commit_per_batch_id: bool,
 }
 
 impl Default for BufferConfig {
     fn default() -> Self {
-        Self { max_age: Duration::from_secs(10), max_bytes: 128 * MIB, max_rows: 1_000_000, commit_per_batch_id: true }
+        Self { max_age: Duration::from_secs(10), max_bytes: 128 * MIB, max_rows: 1_000_000 }
     }
 }
 

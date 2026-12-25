@@ -29,7 +29,7 @@ Open a lake once, and keep it for the life of the process. It holds the connecti
 | `tables()` | `list[str]` of `namespace.table`, without dropped tables. |
 | `sql(query, namespace="default")` | `pyarrow.Table`. Unqualified names resolve in `namespace`. Also runs `CREATE`, `DROP`, and `REFRESH MATERIALIZED ROLLUP` ([Rollups](/docs/rollups)), which return one row with the rollup and the rows it took. |
 | `latest(table)` | `pyarrow.Table` with the newest row per series, from the last-value index (or a scan when the table has none). `table` is a full name such as `"iot.readings"`. |
-| `drop_table(name)` | Deletes the table and its files. [A marker and the version hint stay](/docs/architecture#dropping-a-table), so that a process that still writes to the table notices, and doesn't get in the way of the next one with that name. Does nothing if the table doesn't exist, except a `ValueError` if another program's files are there, which stay. If a drop was cut short, a second one deletes the rest. |
+| `drop_table(name, keep_files=False)` | Deletes the table and its files. [A marker and the version hint stay](/docs/architecture#dropping-a-table), so that a process that still writes to the table notices, and doesn't get in the way of the next one with that name. Does nothing if the table doesn't exist, except a `ValueError` if another program's files are there, which stay. If a drop was cut short, a second one deletes the rest. With `keep_files=True`, the table is gone, and [its files stay](/docs/architecture#drops-that-leave-the-files). |
 | `sql_with_stats(query, namespace="default")` | `(pyarrow.Table, dict)`: the result of `sql`, and [what the query read](/docs/querying#what-a-query-read). |
 | `request_stats()` | dict: requests sent to the object store since the lake was opened, by kind (`get`, `head`, `list`, `put`, `delete`, retries included), `throttled`, `bytes_read`, `bytes_written`. All zero for local files. |
 | `cache_stats()` | dict: `memory_hits`, `disk_hits`, `misses` (blocks), `bytes_fetched`, counted since the lake was opened; `None` with the [block cache](/docs/storage#block-cache) off. |
@@ -40,11 +40,12 @@ Properties: `name`, `location`, `version`, `schema` (pyarrow). Methods that comm
 
 | Method | Returns |
 | --- | --- |
-| `append(data, batch_id=None, maintain=None)` | dict: `rows`, `files`, `bytes`, `version`, `commit_ms`, `attempts`, `duplicate`; `maintenance` when inline maintenance did work, or `maintenance_error` if it failed after the append committed (the data is in the table: run `maintain()` later rather than retrying the append). Both are there if only the refresh of a rollup failed. `version` is the version after the append and its inline maintenance, or the append's if that failed. A skipped duplicate batch reports 0 rows, files, and bytes. `maintain` overrides the table’s auto-maintain setting. |
+| `append(data, batch_id=None, maintain=None, batch_ids=None, batch_number=None)` | dict: `rows`, `files`, `bytes`, `version`, `commit_ms`, `attempts`, `duplicate`; `maintenance` when inline maintenance did work, or `maintenance_error` if it failed after the append committed (the data is in the table: run `maintain()` later rather than retrying the append). Both are there if only the refresh of a rollup failed. `version` is the version after the append and its inline maintenance, or the append's if that failed. A skipped duplicate batch reports 0 rows, files, and bytes. `maintain` overrides the table’s auto-maintain setting. |
+| `batch_number(input)` | The number of the last batch of `input` that this version of the table has, or `None` ([details](/docs/architecture#batch-numbers)). |
 | `upgrade(dry_run=False, compact=True, keep_snapshots="7d")` | dict: `steps` (empty if the table was current), `version_before`, `snapshot_before`, `keep_snapshots_until_ms`. Brings the table to the current format; see [Upgrading](/docs/upgrading). |
 | `set_properties(properties)` | Changes table [settings](/docs/settings), such as `{"read_dedup": "false"}`; a value of `None` returns one to its default. One commit of new metadata, no new snapshot. `ValueError` for an unknown setting, a bad value, or one fixed at creation. |
 | `rollback(snapshot_id)` | Makes an earlier snapshot current again (`KeyError` if the table has none with that id). Before repeating one after an [unknown outcome](#an-unknown-outcome), look at the current snapshot. |
-| `maintain(compact=True, retention=True, expire=True, rollups=True)` | dict: `partitions_compacted`, `files_rewritten`, `files_written`, `rows_rewritten`, `bytes_rewritten`, `duplicates_removed`, `more_to_compact` (a group of more than 24 files was merged in parts: run again to finish), `files_unmatched` (paths of the [files that compaction leaves alone](/docs/cli#files-that-compaction-leaves-alone)), `partitions_dropped`, `files_dropped`, `rows_dropped`, `partitions_taken_for_dropped`, `rollups_refreshed`, `rollup_rows`, `rollup_rows_skipped` (rows rollups will never have, at most: they are [counted by file](/docs/rollups#refresh)), `snapshots_expired`, `objects_deleted`, `objects_waiting` (files of expired snapshots kept for running queries, see [`expired-file-retention`](/docs/settings)), `objects_kept` (files due for deletion that the newest version still uses: listed by an expiry that was cut short or gave up before it published, or by a writer with an outdated version), `objects_outside` (files no snapshot uses in another bucket, left alone), `seconds`. `rollups=False` skips refreshing the table's [rollups](/docs/rollups). |
+| `maintain(compact=True, retention=True, expire=True, rollups=True)` | dict: `partitions_compacted`, `files_rewritten`, `files_written`, `rows_rewritten`, `bytes_rewritten`, `duplicates_removed`, `more_to_compact` (a group of more than 24 files was merged in parts: run again to finish), `files_unmatched` (paths of the [files that compaction leaves alone](/docs/cli#files-that-compaction-leaves-alone)), `partitions_dropped`, `files_dropped`, `rows_dropped`, `partitions_taken_for_dropped`, `rollups_refreshed`, `rollup_rows`, `rollup_rows_skipped` (rows rollups will never have, at most: they are [counted by file](/docs/rollups#refresh)), `snapshots_expired`, `objects_deleted`, `objects_waiting` (files of expired snapshots kept for running queries, see [`expired-file-retention`](/docs/settings)), `objects_kept` (files due for deletion that the newest version still uses: listed by an expiry that was cut short or gave up before it published, or by a writer with an outdated version), `objects_outside` (files no snapshot uses in another bucket, left alone), `batch_id_files_lost` (files with [batch ids](/docs/architecture#batch-ids) that another program had deleted, now replaced by empty ones: the batches in them count as new), `seconds`. `rollups=False` skips refreshing the table's [rollups](/docs/rollups). |
 | `info()` | dict, as `timelake info --json`: `name`, `version`, `location`, contract (`time_column`, `series_key`, `chunk`, `dedup`, `ingest_time_column`, `retention`), `schema`, size (`rows`, `files`, `bytes`, `partitions`), `snapshot_count` and the newest 50 `snapshots`, `manifests`, `last_value_index`, `rollup` (for a rollup: its `source` table, its `bucket`, and the `problem` that keeps it from being used, or `None`). |
 | `refresh()` | Reloads the latest committed version; of the new table, if this one was dropped and created again. |
 
@@ -157,7 +158,28 @@ r = t.append(batch, batch_id="kinesis-shard-7-seq-1234")
 r["duplicate"]                                 # True: nothing was written the second time
 ```
 
-A batch id is remembered as long as the snapshot of its commit is kept: by default the last hour, and at most 100 commits, by any writer (the `snapshot-retention` and `max-snapshots` [settings](/docs/settings)). A batch repeated after that is written again.
+Many small batches are faster in one commit. Pass the ids of all of them, and append the rows of those that the table doesn’t have yet if it has some:
+
+```python
+batches = {"msg-1": first, "msg-2": second, "msg-3": third}    # pyarrow tables
+
+while batches:
+    try:
+        t.append(pa.concat_tables(batches.values()), batch_ids=list(batches))
+        break                                  # written, or all of them were in the table
+    except timelake.BatchesKnownError as e:    # nothing was written
+        batches = {id: rows for id, rows in batches.items() if id not in e.known}
+```
+
+A table knows a batch id for 7 days after its commit, or for a shorter time if there are more than 100,000 (the `batch-id-retention` and `max-batch-ids` [settings](/docs/settings)). A batch repeated after that is written again.
+
+A sender that numbers its batches, and appends them in that order, can pass the number too. The table keeps the last number of each input without a time limit. That number and every lower one are duplicates ([details](/docs/architecture#batch-numbers)):
+
+```python
+t.refresh()                                    # another process may have gone on with this input
+number = (t.batch_number("line 1") or 0) + 1
+t.append(batch, batch_id=f"line-1-{number}", batch_number=("line 1", number))
+```
 
 ### An unknown outcome
 
@@ -165,7 +187,7 @@ A batch id is remembered as long as the snapshot of its commit is kept: by defau
 
 A failed write alone is not an unknown outcome yet. Timelake looks whether the write arrived, and sends it again if not: up to 10 times, for up to 3 minutes while the store answers with server errors, and for up to 30 seconds if a request got no answer. With a store that stays down, an append can thus take several minutes before it fails, as other requests are repeated for up to 3 minutes, too. A function with a time limit, such as on AWS Lambda, may be stopped before that. Then the outcome is unknown as well, so do the same as after the error. (The [JavaScript writer](/docs/typescript) sends the write up to 4 more times, with waits that add up to 1.5 seconds at most.)
 
-- **An append with a batch id:** append the batch again with the same id, soon. If the first one is in the table and its snapshot is still kept, the second one is skipped. If that snapshot has expired, the rows are written twice.
+- **An append with a batch id:** append the batch again with the same id. If the first one is in the table, the second one is skipped.
 - **An append without one:** look for its rows first. Appending again can write them twice. On a table with a series key, [deduplication](/docs/concepts) then keeps one row per series key and time.
 - **Compaction, retention, expiry, and settings:** run them again. If the first one went through, there is nothing left to do. If an expiry went through, it hasn’t deleted the files that only its snapshots used yet. They are on a list in the bucket, and a later expiry deletes them.
 - **A rollback:** call `refresh()`, and look at `info()` first. If `current_snapshot` is the snapshot you rolled back to, the rollback went through. If it is another one, someone committed since, before or after the rollback, and `info()` can’t tell which ([#314](https://github.com/polythings/timelake/issues/314)). The row counts don’t tell either, as retention may have run in between. Don’t roll back again just to be sure: if the first rollback went through, the second one takes out what others appended since.

@@ -242,8 +242,10 @@ impl ExecutionPlan for InTimeOrderExec {
         vec![true]
     }
 
+    /// DataFusion has a file below read in parts by several partitions, whatever this says. It brings the groups together
+    /// again only if this is true.
     fn benefits_from_input_partitioning(&self) -> Vec<bool> {
-        vec![false]
+        vec![!self.as_read && !self.needs.groups.is_empty()]
     }
 
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
@@ -292,5 +294,27 @@ impl ExecutionPlan for InTimeOrderExec {
         _config: &ConfigOptions,
     ) -> DfResult<FilterDescription> {
         FilterDescription::from_children(parent_filters, &self.children())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use datafusion::physical_expr::expressions::col;
+
+    use super::*;
+    use crate::testing::{assert_rows_once, in_partitions, readings};
+
+    #[tokio::test]
+    async fn rows_come_once_from_an_input_with_other_partitions() {
+        let rows = readings(200);
+        let column = |name| col(name, &rows.schema()).unwrap();
+        let needs = Needs {
+            time: column("time"),
+            groups: vec![column("value")],
+            series: vec![],
+            over_scan: false,
+            partitions: 4,
+        };
+        assert_rows_once(Arc::new(InTimeOrderExec::new(in_partitions(&rows, 3), needs)), &rows).await;
     }
 }

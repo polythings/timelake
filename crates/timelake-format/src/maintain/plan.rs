@@ -220,6 +220,9 @@ pub struct MaintainReport {
     /// Files no snapshot uses any more that aren't in the table's store, so they stayed: another
     /// engine had added them from elsewhere.
     pub objects_outside: usize,
+    /// Files with batch ids that another program had deleted, now replaced by empty ones. The batches that were in them
+    /// count as new. Only a run by itself looks for them, not the maintenance after an append.
+    pub batch_id_files_lost: usize,
     /// Time taken.
     #[serde(rename = "seconds", serialize_with = "seconds")]
     pub duration: Duration,
@@ -238,6 +241,7 @@ impl MaintainReport {
             && self.objects_deleted == 0
             && self.objects_kept == 0
             && self.objects_outside == 0
+            && self.batch_id_files_lost == 0
             && self.partitions_taken_for_dropped.is_empty()
             && self.rollups_refreshed == 0
             && self.rollup_rows_skipped == 0
@@ -641,6 +645,8 @@ pub enum Owner {
     Other,
     /// It is the marker of a table dropped before ([`Dropped`]).
     Marker,
+    /// The same, and that table's files are kept.
+    KeepingMarker,
 }
 
 impl Owner {
@@ -648,8 +654,11 @@ impl Owner {
     pub fn of(table_uuid: &str, metadata: &[u8]) -> Self {
         match is_table(table_uuid, metadata) {
             Some(true) => Self::Table,
-            _ if Dropped::read(metadata).is_some() => Self::Marker,
-            _ => Self::Other,
+            _ => match Dropped::read(metadata) {
+                Some(marker) if marker.files_kept => Self::KeepingMarker,
+                Some(_) => Self::Marker,
+                None => Self::Other,
+            },
         }
     }
 }
@@ -670,7 +679,8 @@ impl Owner {
 /// - Newest first, until [`MAX_FOREIGN_VERSIONS`] weren't its table's. The newest ones were in the
 ///   table's log until now, so they are its own, and are deleted however many others are below.
 /// - Down to a marker ([`Dropped`]). It stays: it says that the numbers up to its own are used up. The files
-///   below it are of no table that is there, whoever wrote them and whenever, so all of them can go.
+///   below it are of no table that is there, whoever wrote them and whenever, so all of them can go. If it says that
+///   the files of the table are kept, all of them stay.
 /// - Deleting the oldest first, so that those left still lead up to the newest version. A process
 ///   that sits on an old one goes from each to the next. So a file that can't be read keeps those above it.
 #[derive(Clone, Debug)]
@@ -701,6 +711,7 @@ impl Pruning {
         match owner {
             Some(Owner::Table) => self.pruned.push(version),
             Some(Owner::Marker) => self.pruned.extend(std::mem::take(&mut self.left).into_iter().rev()),
+            Some(Owner::KeepingMarker) => self.left.clear(),
             Some(Owner::Other) | None => self.others += 1,
         }
         self.reads_on()
@@ -1123,6 +1134,15 @@ mod tests {
         };
         let expected: Vec<u64> = (1..=19).chain(21..=26).collect();
         assert_eq!(pruned(pruning.clone(), of), expected);
+        // Those of a table that was dropped without its files stay, whatever is below it.
+        let kept = |v| if v == 20 { Some(Owner::KeepingMarker) } else { of(v) };
+        assert_eq!(pruned(pruning.clone(), kept), (21..=26).collect::<Vec<_>>());
+        assert_eq!(
+            pruned(pruning.clone(), |v| if v == 10 { Some(Owner::Marker) } else { kept(v) }),
+            (21..=26).collect::<Vec<_>>()
+        );
+        // Once the next table is dropped with its files, they go, too.
+        assert_eq!(pruned(pruning.clone(), |v| if v == 10 { Some(Owner::KeepingMarker) } else { of(v) }), expected);
         // An older marker goes.
         assert_eq!(pruned(pruning.clone(), |v| if v == 10 { Some(Owner::Marker) } else { of(v) }), expected);
         // Without one, what isn't the table's stays, or is gone already.
@@ -1159,7 +1179,9 @@ mod tests {
         assert_eq!(Owner::of("AAAA", table), Owner::Table);
         assert_eq!(Owner::of("bbbb", table), Owner::Other);
         assert_eq!(Owner::of("aaaa", b"?"), Owner::Other);
-        assert_eq!(Owner::of("aaaa", Dropped::new(Some("aaaa".into()), 1).to_json().as_bytes()), Owner::Marker);
+        let marker = Dropped::new(Some("aaaa".into()), 1);
+        assert_eq!(Owner::of("aaaa", marker.to_json().as_bytes()), Owner::Marker);
+        assert_eq!(Owner::of("aaaa", marker.keeping_files().to_json().as_bytes()), Owner::KeepingMarker);
     }
 
     #[test]

@@ -82,17 +82,17 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
   ids, and the senders still have what wasn't acknowledged, so stopping loses nothing.
   `outputs.table.when_replaced: continue` goes on with it, if the rows fit and the configuration works with the new
   table (#296).
-- **Redelivery:** a client's batch id, with the names of the pipeline and the input, is recorded in the snapshot
-  summary ([spec 2](0002-commits.md)), looked up on every commit attempt, and forgotten when the snapshot expires (#48).
-  So each batch with an id is an append of its own; batches without one share an append under a new id, which makes the
-  pipeline's own retries safe. Only neighbours share one, so that commits keep the order of arrival (below). A batch
-  sent again while the first is still in the pipeline shares its receipt. Instances that share the work need the same
-  pipeline name, and different pipelines on one table different names. The table knows a batch by
+- **Redelivery:** a client's batch id, with the names of the pipeline and the input, is committed with the batch's rows
+  ([spec 2](0002-commits.md)), looked up on every commit attempt, and known for `batch-id-retention` after that (#48).
+  The batches of a flush are one append with all their ids, 1,000 at most. Those without one share a new id, which makes
+  the pipeline's own retries safe; only neighbours share one, so that the append has the rows in the order of arrival
+  (below). A batch sent again while the first is still in the pipeline shares its receipt. Instances that share the work
+  need the same pipeline name, and different pipelines on one table different names. The table knows a batch by
   `<pipeline>/<input>/batch/<id>`. The names can't have a slash, so two batches never share a key. If the form ever
   changes, the new one has to begin with a character that names can't have.
   Measured on local S3 with 20 ms per request (2026-12-23): 50 batches of 1,000 records in one flush took 481 requests
-  with ids and 27 without, setup included, so about nine requests per batch with an id. An id is remembered for about
-  the last 100 commits to the table by any writer (`max-snapshots`).
+  with ids, one commit each, and 27 without, setup included. In Python (2026-12-25), 50 appends of 1,000 rows with an
+  id each take 576 requests, one append of all rows with the 50 ids 11, and one without ids 10.
 - **Of two copies of a row, the one accepted later counts**, and in one batch the later record. Batches are decoded a
   few at a time and taken over in the order they arrived, each gets a later insertion time than the one before, and
   commits follow that order too: it decides on a table without an insertion time, and when records bring the same one.
@@ -100,12 +100,11 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
   record's number goes through the query as a column that the query doesn't see, and the result is sorted by it where the
   plan lost the order. That works for rows made of one record each. For others, as after a `GROUP BY`, the query
   decides: refusing two rows for one reading would reject the whole batch over a copy that may not matter.
-- **`commit_per_batch_id: false`** makes a flush one commit without ids, on tables with dedup only. The sender isn't told
-  of duplicates, and since the copy that arrived last wins ([spec 12](0012-late-data-and-dedup.md)), a batch sent again
-  after a correction undoes it. The default stays exact.
+- **Without an id** a batch sent again is written again, and since the copy that arrived last wins
+  ([spec 12](0012-late-data-and-dedup.md)), it can undo a correction. A setting that made one commit of a flush by not
+  recording ids (`commit_per_batch_id`) is gone, since the ids no longer cost a commit each.
 - **One interface for that check** (`destination.rs`): an append of several batches answers *written*, *all known* or
-  *some known*, and in the last case the flush is sent again without the known ones. When the engine takes several ids
-  per commit and keeps them beyond snapshot expiry, only this file changes.
+  *some known*, and in the last case the flush is sent again without the known ones.
 - **Memory:** every accepted batch counts against `limits` until it is committed, with its rejected records; over the
   limit `push` refuses before decoding (#54), and what is buffered is committed. Writes that fail are tried again
   without end, so a store that is down fills the pipeline. A batch is counted at three points:
@@ -261,7 +260,8 @@ What is built, in `crates/timelake-ingest/src/rules` ([docs](https://timelake.de
   id (`Table::rows_of_batch`), in the order in which they were sent: files are sorted by time. Rows that aren't among
   those sent this time come before the first later one of their series.
   - They come from the files that the commit wrote, not from the table as it is now. Those are there as long as the
-    commit's snapshot, also after a compaction, and have no rows of other batches.
+    commit's snapshot, also after a compaction, and have no rows of other batches: if the rules look at rows, each batch
+    with an id is an append of its own.
   - Only the table can tell whether the rules have seen a batch: neither the rows that are made of it now nor the state
     say what was stored. So a process reads each batch that comes again, but only once: it keeps the ids of the last
     10,000 that it has shown to the rules. A source that sends thousands of batches again after a restart costs a few
@@ -273,10 +273,9 @@ What is built, in `crates/timelake-ingest/src/rules` ([docs](https://timelake.de
   - If the snapshot has expired, or its files are gone, nobody can tell the batch's rows from others. The rules then
     look at the rows that were sent, without those that have the time of their arrival, because nobody can tell any
     more which time these have in the table. They have a counter of their own, since an event may be missing. Leaving
-    out the whole batch would lose events, if it comes again long after a process ended. Today this takes a snapshot
-    that expires between two steps of a commit, since a batch that the history doesn't have is written again. With ids
-    that are kept for longer than snapshots ([#48](https://github.com/polythings/timelake/issues/48)), it can happen
-    to every batch that comes late.
+    out the whole batch would lose events, if it comes again long after a process ended. The table knows ids for
+    longer than it keeps snapshots ([#48](https://github.com/polythings/timelake/issues/48)), so this can happen to
+    every batch that comes late.
   - A read that fails is repeated until it works, as an append is, and the batch isn't acknowledged before.
 - **Every incident is raised once and cleared once,** also with several processes on one state, of which any can end or be
   held up at any step (`journal.rs`; `rules/tests.rs` tries it out).
@@ -684,7 +683,6 @@ batch. Its tests run offline on recorded events; `bench/e2e/kinesis.py` runs it 
 
 ## Open questions and issues
 
-- [#48](https://github.com/polythings/timelake/issues/48) Batch ids are forgotten when their snapshot expires
 - [#426](https://github.com/polythings/timelake/issues/426) Line protocol: fields of one point in different requests replace each other
 - [#270](https://github.com/polythings/timelake/issues/270) Question: which defaults and settings `timelake-ingest` should have
 - [#446](https://github.com/polythings/timelake/issues/446) Acknowledge after the commit, not after the compaction that follows it
@@ -729,6 +727,7 @@ batch. Its tests run offline on recorded events; `bench/e2e/kinesis.py` runs it 
 - 2026-12-25: a sweep goes by the table's newest version, and not by rows from the future; a batch sent again is looked
   at as the table has it; the events table is created at the start (review of #473)
 - 2026-12-25: the Kinesis input, with its positions next to the table (#450)
+- 2026-12-25: the batches of a flush are one commit with their ids, and ids are known for 7 days (#48)
 - 2026-12-25: a batch that is sent again is read from the table also if its processors make other rows of it, or none
   (#521)
 - 2026-12-25: a rule whose column is gone is left out, and the events table follows a wider series key (#522)

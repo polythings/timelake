@@ -129,13 +129,6 @@ impl Preparer {
     /// The steps for `table`, tried on no rows first: a missing column or a query that can't run is
     /// a mistake in the configuration ([`Error::Config`]), not in every record.
     async fn new(lake: &Lake, config: &Config, counters: &Arc<Counters>, table: &Table) -> Result<Self> {
-        if !config.buffer.commit_per_batch_id && !table.contract().dedup {
-            return Err(Error::config(format!(
-                "buffer.commit_per_batch_id: false needs a table with dedup on, and {} has it off: a batch sent again \
-                 would be in it twice",
-                table.name()
-            )));
-        }
         let push = [InputConfig::Push(PushConfig::default())];
         let inputs = if config.inputs.is_empty() { &push[..] } else { &config.inputs };
         let transform = (!config.processors.is_empty()).then(|| Transform::new(lake, &config.processors));

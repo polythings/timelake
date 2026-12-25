@@ -3,7 +3,7 @@ number: 44
 title: Benchmark harness: timebench
 area: Benchmarks
 status: in-progress
-updated: 2026-12-24
+updated: 2026-12-25
 versions: []
 related: [8, 45, 46]
 issues: [64, 81, 90, 94, 132, 137, 138, 139, 147, 148, 149, 150, 151, 152, 153, 326, 436]
@@ -11,7 +11,7 @@ issues: [64, 81, 90, 94, 132, 137, 138, 139, 147, 148, 149, 150, 151, 152, 153, 
 
 # 44. Benchmark harness: timebench
 
-**In progress** · updated 2026-12-24 · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Benchmarks against every alternative](milestones/benchmarks.md)
+**In progress** · updated 2026-12-25 · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Benchmarks against every alternative](milestones/benchmarks.md)
 · related: [spec 8](0008-format-versions.md), [spec 45](0045-iiot-benchmark.md), [spec 46](0046-agent-benchmark.md)
 
 ## Summary
@@ -232,3 +232,4 @@ We run the public benchmarks that fit a time-series lake, so results compare wit
 - 2026-12-25: a scheduled run that fails or breaks off is noticed: the workflow looks for the mark that it leaves at its
   end, and warns about run files without an end record.
 - 2026-12-25: the Kinesis quick start lost nothing on AWS with main, in two runs (`bench/results/e2e/`).
+- 2026-12-25: all cases of `timebench compat` run once a week, not only those that CI runs for each pull request.
