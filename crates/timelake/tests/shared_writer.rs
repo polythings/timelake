@@ -211,6 +211,7 @@ impl Faults {
 
     /// Carries out an operation, unless it is one that fails.
     async fn run<T>(&self, name: String, operation: impl Future<Output = StoreResult<T>>) -> StoreResult<T> {
+        let operation = Box::pin(operation);
         let n = self.operations.fetch_add(1, Ordering::Relaxed) + 1;
         self.operation_names.lock().unwrap().push(name);
         let work = self.before_operation.lock().unwrap().take_if(|(at, _)| *at == n);
@@ -221,6 +222,8 @@ impl Faults {
         if fails == 0 || n < fails || (n > fails && !self.stays_down.load(Ordering::Relaxed)) {
             return operation.await;
         }
+        // Those that began at the same time are on their way by then.
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         if n == fails && self.takes_effect.load(Ordering::Relaxed) {
             operation.await?;
         }
@@ -2236,13 +2239,13 @@ async fn an_expiry_that_loaded_a_dropped_table_leaves_its_lists() {
 /// #293 for the shared writer: right before each operation of an expiry in turn, the table is dropped
 /// and created again, with fewer and with more versions than the old one. The new one keeps its rows, and all
 /// its files. Without a marker, that isn't so if the operation is the one that deletes metadata files: nothing
-/// can call that back.
+/// can call that back. The expiry reads manifests several at a time, so the others go on meanwhile.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_shared_expiry_deletes_nothing_of_a_table_created_meanwhile() {
     use timelake_format::maintain::maintain;
 
     for (appends, marked) in [0, 3, 12].into_iter().flat_map(|n| [(n, true), (n, false)]) {
-        let mut too_late = 0;
+        let (mut too_late, mut manifests, mut while_reading) = (0, 0, 0);
         for operation in 1.. {
             let (dir, lake) = temp_lake();
             let t = append_values(lake.create_table("iot.r", &schema(), short_log()).await.unwrap(), 0..6).await;
@@ -2251,7 +2254,8 @@ async fn a_shared_expiry_deletes_nothing_of_a_table_created_meanwhile() {
             host.faults.operation_names.lock().unwrap().clear();
             host.faults.operations.store(0, Ordering::Relaxed);
             let (path, there) = (dir.path().to_path_buf(), Arc::<Mutex<Vec<_>>>::default());
-            let files = there.clone();
+            let (files, recreated) = (there.clone(), Arc::new(AtomicBool::new(false)));
+            let done = recreated.clone();
             let recreate = async move {
                 if marked {
                     recreate(path.clone(), appends).await;
@@ -2260,16 +2264,25 @@ async fn a_shared_expiry_deletes_nothing_of_a_table_created_meanwhile() {
                 }
                 timelake::flush().await;
                 files.lock().unwrap().extend(files_under(&path));
+                done.store(true, Ordering::Relaxed);
             };
-            let recreate = recreate.boxed();
-            *host.faults.before_operation.lock().unwrap() = Some((operation, recreate));
+            let recreate = recreate.boxed().shared();
+            *host.faults.before_operation.lock().unwrap() = Some((operation, recreate.clone().boxed()));
             let result = maintain(&&host, state, &expire_only()).await;
             let names = host.faults.operation_names.lock().unwrap().clone();
             let Some(name) = names.get(operation - 1) else {
                 result.unwrap();
                 assert!(names.len() > 15 && too_late == 1, "{names:?}");
+                assert!(manifests > 5 && while_reading * 2 > manifests, "{while_reading} of {manifests}");
                 break;
             };
+            if name.starts_with("get") && name.contains(".avro") {
+                manifests += 1;
+                while_reading += usize::from(recreated.load(Ordering::Relaxed));
+            }
+            // An expiry that fails drops the reads that it has started beside the one that failed. If the operation was
+            // among them, the other process is only half done here.
+            recreate.await;
             if name.starts_with("delete") && name.contains(".metadata.json") {
                 too_late += 1;
                 if !marked {
@@ -2283,6 +2296,47 @@ async fn a_shared_expiry_deletes_nothing_of_a_table_created_meanwhile() {
             assert_eq!(gone, Vec::<PathBuf>::new(), "{case}");
         }
     }
+}
+
+/// A manifest list or manifest that can't be read ends a shared expiry before it deletes anything, though others are
+/// being read at the same time: those of its own version before it commits, and, if another writer has committed since,
+/// those of the newest version after.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shared_expiry_that_fails_to_read_deletes_nothing() {
+    use timelake_format::maintain::maintain;
+
+    let (mut before, mut after) = (0, 0);
+    for operation in 1.. {
+        let (dir, lake) = temp_lake();
+        let t = append_values(lake.create_table("iot.r", &schema(), short_log()).await.unwrap(), 0..6).await;
+        let host = EngineHost::new(&lake);
+        let state = TableState::load(&&host, t.location()).await.unwrap();
+        host.faults.operation_names.lock().unwrap().clear();
+        host.faults.operations.store(0, Ordering::Relaxed);
+        host.faults.fail_operation.store(operation, Ordering::Relaxed);
+        let path = dir.path().to_path_buf();
+        // Two versions, as many as the newest one says it goes back to.
+        host.faults.after_metadata_put.set(async move {
+            append_values(open(&path).table("iot.r").await.unwrap(), 6..8).await;
+        });
+        let result = maintain(&&host, state, &expire_only()).await.map(|(_, report)| report);
+        let names = host.faults.operation_names.lock().unwrap().clone();
+        let deletes = names.iter().filter(|name| name.starts_with("delete")).count();
+        let Some(name) = names.get(operation - 1) else {
+            assert!(result.unwrap().objects_deleted > 0 && deletes > 0, "{names:?}");
+            break;
+        };
+        if !(name.starts_with("get") && name.contains(".avro")) {
+            continue;
+        }
+        assert!(result.as_ref().is_err_and(|e| e.to_string().contains("injected failure")), "{name}: {result:?}");
+        assert_eq!(deletes, 0, "{name}: {names:?}");
+        let committed =
+            names[..operation].iter().any(|name| name.starts_with("put") && name.ends_with(".metadata.json"));
+        let others = usize::from(names.len() > operation);
+        if committed { after += others } else { before += others }
+    }
+    assert!(before > 5 && after > 1, "failed while others were read: {before} before the commit, {after} after");
 }
 
 /// Writes the metadata file of version `from` of table `iot.<table>` as those of `iot.r`'s versions `to`.

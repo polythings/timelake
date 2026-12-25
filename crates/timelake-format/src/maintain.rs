@@ -888,8 +888,9 @@ impl<H: Host> Listed<'_, H> {
 /// Deletes the metadata files that [`Pruning`] says, of the versions `listed`, from `table`, which
 /// this run committed. Each request goes out right after a look at the version committed: a drop deletes
 /// that too, and one by Timelake 0.7.0 leaves the names to the next table. What stays leads up to the
-/// newest version: a file that can't be read or deleted keeps those above it. The error is noted in `failed`.
-/// Returns how many were deleted.
+/// newest version: a file that can't be read or deleted keeps those above it. The ones below still go, unlike after
+/// a manifest that can't be read, since no other file depends on them. The error is noted in `failed`. Returns how
+/// many were deleted.
 async fn prune_metadata_files<H: Host>(
     host: &H,
     table: &TableState,

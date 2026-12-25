@@ -78,7 +78,8 @@ when a run began can still be in use by the time it deletes, so expiry looks for
   the run's own version uses stays too. The list then stays as well when a file on it is used by that version only,
   because nothing else may know the file any more.
 - If the newest version isn't known, or a manifest it needs can't be read, nothing is deleted and the run fails. Its
-  lists are there, so a later run checks the files again.
+  lists are there, so a later run checks the files again. Several manifests are read at a time, but all of them before
+  the first delete.
 - A manifest list or manifest is read once per run, however often it has to start over because others commit.
 - Between the check and the delete no file comes back into use. A commit has files of the version it is built on and new
   ones. A rollback, a branch or a tag, also from another Iceberg engine, takes a snapshot the metadata has. An engine
@@ -86,7 +87,8 @@ when a run began can still be in use by the time it deletes, so expiry looks for
   that.
 - Of the metadata files, expiry deletes only those older than the metadata log of the version it committed
   (`Pruning`, for both writers), so the version before the newest always stays. Commits rely on both to tell
-  that they landed where a version was deleted.
+  that they landed where a version was deleted. One that can't be read doesn't end the run: it stays, with all above
+  it up to the newest version. The ones below it go, since no other file depends on them.
 - A Timelake up to 0.7.0 on the same table does none of the checks: its expiry can still delete files in use when its
   version is outdated, also those of a commit that first landed beside the table and is about to be repeated. It writes
   no lists. It prunes metadata files by the same rule, but whatever table they are of.
