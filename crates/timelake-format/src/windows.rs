@@ -43,7 +43,12 @@ impl WindowSize {
     /// The rows of a window if a row takes `row_bytes`.
     pub fn rows_of(self, row_bytes: usize) -> usize {
         let fits = |rows: &usize| rows.saturating_mul(row_bytes) <= self.bytes;
-        (0..3).map(|halved| self.rows >> halved).find(fits).unwrap_or(self.rows >> 3).max(1)
+        (0..3).map(|halved| self.rows >> halved).find(fits).unwrap_or(self.smallest()).max(1)
+    }
+
+    /// The rows of the smallest window.
+    fn smallest(self) -> usize {
+        (self.rows >> 3).max(1)
     }
 }
 
@@ -72,7 +77,7 @@ impl Windows {
         windows.row_bytes = (0..windows.row_groups()).map(|group| windows.row_bytes_of(group)).max().unwrap_or(0);
         // Texts of unknown length can be far longer than taken here. In the smallest window, that weighs least.
         let known = windows.all_rows().is_some();
-        windows.rows = size.rows_of(if known { windows.row_bytes } else { usize::MAX });
+        windows.rows = if known { size.rows_of(windows.row_bytes) } else { size.smallest() };
         windows
     }
 
