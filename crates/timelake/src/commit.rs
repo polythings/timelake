@@ -42,6 +42,8 @@ use crate::storage::{ETag, Uploads};
 use crate::table::{LiveEntry, Table};
 use crate::{background, head, lvi, summary};
 
+#[cfg(test)]
+mod crash;
 mod put;
 mod verify;
 
@@ -294,10 +296,12 @@ pub(crate) fn rows_writable(table: &Table) -> Result<()> {
 /// Idempotency: an append whose batch id is already in the table's history (the current snapshot
 /// and its ancestors, so not snapshots a rollback left behind) is a no-op.
 fn is_duplicate(base: &Table, change: &Change, props: &HashMap<String, String>) -> bool {
-    let Some(id) = change.batch_id(props) else { return false };
-    let ids =
-        |s: &SnapshotRef| s.summary().additional_properties.get(summary::BATCH_ID).is_some_and(|known| known == id);
-    history(base).any(ids)
+    change.batch_id(props).is_some_and(|id| snapshot_of_batch(base, id).is_some())
+}
+
+/// The snapshot of the append with the batch id `id`, if the table's history has it.
+pub(crate) fn snapshot_of_batch<'t>(table: &'t Table, id: &str) -> Option<&'t SnapshotRef> {
+    history(table).find(|s| s.summary().additional_properties.get(summary::BATCH_ID).is_some_and(|known| known == id))
 }
 
 /// How publishing a version went.

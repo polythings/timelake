@@ -91,6 +91,9 @@ pub enum PushError {
         /// The id's length.
         bytes: usize,
     },
+    /// The name of the batch's part isn't one: see [`Batch::with_partition`](crate::Batch::with_partition).
+    #[error("a partition's name has 1 to 128 letters, digits, `.`, `_`, and `-`, and begins with a letter or a digit")]
+    BadPartition,
     /// The pipeline is closed or closing, or stopped by itself: [`crate::Pipeline::close`] says why.
     #[error("the pipeline is closed")]
     Closed,
