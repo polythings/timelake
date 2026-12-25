@@ -43,6 +43,7 @@
 #![warn(missing_docs)]
 
 mod commit;
+mod compression;
 pub mod config;
 mod dead_letter;
 mod decode;
@@ -58,6 +59,7 @@ mod payload;
 mod pipeline;
 mod prepare;
 mod receipt;
+mod room;
 mod rules;
 #[cfg(feature = "http")]
 mod service;
@@ -73,7 +75,7 @@ pub use config::Config;
 pub use error::{Error, PushError, Result, WaitError};
 #[cfg(feature = "http")]
 pub use http::HttpServer;
-pub use payload::{Batch, Payload};
+pub use payload::{Batch, Message, Payload};
 pub use pipeline::{Input, Pipeline, Reservation, retry_rules};
 pub use receipt::{Committed, Receipt, Rejection};
 #[cfg(feature = "http")]

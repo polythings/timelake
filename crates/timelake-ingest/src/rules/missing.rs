@@ -4,7 +4,6 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
-use std::time::Duration;
 
 use timelake::arrow::array::{Array, BooleanArray, RecordBatch};
 use timelake::arrow::datatypes::SchemaRef;
@@ -24,8 +23,6 @@ use super::telling::{Telling, Told};
 #[derive(Debug)]
 pub(super) struct Missing {
     pub rules: Vec<MissingData>,
-    /// How often to look.
-    pub every: Duration,
     /// The columns of the series key, the time, and those that the conditions use.
     pub schema: SchemaRef,
     /// The positions of the series key's columns in `schema`, and of the time.
@@ -252,7 +249,6 @@ mod tests {
         };
         Missing {
             rules: vec![rule(0, "silent", 2), rule(1, "longer", 24)],
-            every: Duration::from_secs(60),
             schema: timelake::parse_schema("time:timestamptz, device:string").unwrap(),
             keys: vec![1],
             time: 0,

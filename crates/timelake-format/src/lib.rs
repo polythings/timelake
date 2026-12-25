@@ -55,6 +55,8 @@ pub mod metadata;
 pub mod name;
 #[cfg(feature = "write")]
 pub mod nested;
+#[cfg(feature = "write")]
+pub mod order;
 pub mod rollup;
 #[cfg(feature = "write")]
 pub mod rows;
@@ -143,6 +145,8 @@ pub mod property {
     pub const HEAD_FORMAT: &str = "timelake.head-format";
     /// Bytes the head may spend on optional sections such as the last-value index.
     pub const HEAD_INLINE_BYTES: &str = "timelake.head-inline-bytes";
+    /// The most bytes of manifests the shared write path reads for a head, if it doesn't know the table's files.
+    pub const HEAD_READ_BYTES: &str = "timelake.head-read-bytes";
     /// No snapshot expires before this time (milliseconds since the epoch). Set by `timelake upgrade`
     /// so the table can be rolled back to its state before the upgrade.
     pub const KEEP_SNAPSHOTS_UNTIL: &str = "timelake.keep-snapshots-until";

@@ -40,11 +40,20 @@ All forms share a single config file (`inputs → processors → rules → outpu
 `crates/timelake-ingest` ([docs](https://timelake.dev/docs/ingestion)): `Pipeline::open(config)`, `push(batch)`, and a
 receipt that resolves once the batch is settled. One pipeline writes one table.
 
-- **Steps:** queue → decode, processors (SQL over `batch`), fit to the table (four batches at a time, results in order)
-  → buffer → dead letters → rows → acknowledgements. One flush commits at a time while the next buffer fills.
+- **Steps:** queue → decode, processors (SQL over `batch`), fit to the table (`limits.max_decoding_batches` at a time,
+  results in order) → buffer → dead letters → rows → acknowledgements. One flush commits at a time while the next buffer fills.
 - **Decoding** is per record: the JSON reader builds typed columns itself, because arrow-json fails a whole batch for
   one bad record and stores `3.7` in an int column as 3. Values a column can't hold are rejected, whole numbers in
   floats included; only fractions are rounded, and times cut to microseconds.
+- **Records inside a message** (`nested.rs`): `decode.envelope` names the field of a JSON object that has the message,
+  as base64 or text, and compressed if need be, and `decode.records` the field with an array of records. The fields
+  around a record become defaults of its row, so they cost no more than `set` does, and the nearest one counts. A dead
+  letter is the same objects with only this record in them, and is read the same way again. Both are settings and not a
+  processor's work, since the columns that records are read as have no nested types. A format that the pipeline doesn't
+  know is stored as bytes, or decoded before it.
+- **A batch can have several messages** (`payload.rs`), each with its source and fields of its own: a broker's messages
+  are small, and each batch has a cost. They are decoded together. If that fails, the halves are tried until the
+  messages at fault are alone, since they only came at the same time.
 - **Bodies are checked before they are read.** arrow-ipc trusts the lengths a stream claims, and allocates them. So
   every length in it (metadata, body, buffers, uncompressed size) is compared with the bytes that are there and with
   the memory a batch may take, `limits.max_held_bytes`, before the reader sees the stream. Decoding counts against the
@@ -58,7 +67,8 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
   batch is rejected, also for a record that can't be decoded: a total without some records would be wrong without
   anyone knowing. The halving goes level by level, and ends once a batch is known to have more bad records than
   `limits.max_bad_records`, since each part costs a query plan, and later batches wait. What still fails is rejected in
-  groups. A batch within the limit loses no good record.
+  groups, each with the records of one message, since a dead letter names where its message is from. A batch within the
+  limit loses no good record.
 - **Dead letters have the record as it was sent**, whichever step it failed at. Because the halving works on the
   client's records, a rejected row never has to be traced back through a query.
 - **Acknowledged** means committed to the table, and rejected records to the dead-letter table. Nothing is acknowledged
@@ -103,15 +113,32 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
     that doesn't fit is refused. A few Arrow rows of a large batch are then copied, so that they don't keep all of it.
   - While it is decoded, before each step that makes something of what the client sent: a record's row, the values of an
     Arrow batch written out with the defaults of its other columns, a dead letter's text. One batch may take as much as
-    all of them together, and at most 1 GiB. A batch over that is one dead letter, as it was received.
+    all of them together, and at most 1 GiB. If it takes more, its messages are read apart, and each that doesn't fit is
+    a dead letter, as it was received. What is around the records of a JSON message may take as much again while they
+    are read: the decompressed message, and each field next to them. An Arrow message has no text of its own, so the
+    texts of all that fail in a batch share the limit, and one without room is stored as Arrow.
   - When it is ready to be committed, with what its rows and dead letters keep in memory. This can go over the limit,
     and then keeps later batches out.
 
-  Two things aren't limited beforehand. Up to four batches are decoded at the same time, each against the limit for one,
-  so together they can take more than `max_held_bytes` for a while. And what a processor makes of a batch can only be
-  counted once it is there, since nothing says how large the result of a query will be. The query is the operator's own.
-  If it makes rows by a number in the record, as `unnest(range(0, n))` does, whoever sends the records decides how many;
-  the docs say so.
+  Several batches are decoded at the same time (`limits.max_decoding_batches`), and the limit is for all of them
+  (`room.rs`). Each may take an equal part of it. One that needs more waits in the middle of its records, until what
+  arrived before it is committed, and then has the whole limit. Those behind it keep their parts, so while it is read,
+  all of them can take nearly twice the limit. They can't be dropped or committed first without changing the order.
+  - So it is decoded once. Starting again would need its bytes a second time, and give it other times of arrival.
+  - What is buffered is committed at once then, not after `max_age`, since the batch waits for it. The first in line is
+    the only one that asks, so two batches can't wait for each other.
+  - It has to be this way for a stream. A message that is small as it is sent and huge as rows comes again after a
+    restart, with the same ones beside it. If the process ran out of memory over it, it would do so each time.
+
+  One thing isn't limited beforehand: what a processor makes of a batch can only be counted once it is there, since
+  nothing says how large the result of a query will be. The query is the operator's own. If it makes rows by a number
+  in the record, as `unnest(range(0, n))` does, whoever sends the records decides how many; the docs say so. Rows that
+  grow are copied to a place of twice the size, so for a moment they take three times what is counted.
+
+  The process needs more than the limit: the engine's metadata cache, sorting and encoding a commit, compaction, and
+  what the allocator keeps. That last part is the largest on Linux with glibc
+  ([#526](https://github.com/polythings/timelake/issues/526)). The commit of a dead letter takes about nine times its
+  text ([#539](https://github.com/polythings/timelake/issues/539)). The page names the measured peaks.
 - **HTTP** (`http.rs`, feature `http`): a request costs its token check first, then room in the pipeline, its body,
   decompression, and decoding, each only if the one before passed (#54). It is answered after the commit, or with 503
   before the client's own timeout; an `Idempotency-Key` makes the retry safe. It listens on localhost unless told
@@ -168,7 +195,9 @@ What is built, in `crates/timelake-ingest/src/rules` ([docs](https://timelake.de
     10,000 that it has shown to the rules. A source that sends thousands of batches again after a restart costs a few
     requests for each, eight batches at a time.
   - Of a batch without any rows this time, the table's newest version tells whether it has some of the first time. One
-    look is for all such batches of a flush.
+    look is for all such batches of a flush. If the table's history has forgotten the batch
+    ([#48](https://github.com/polythings/timelake/issues/48)), it is acknowledged like one that never had rows. The
+    rules may have missed those that the table has then, and no counter says so.
   - If the snapshot has expired, or its files are gone, nobody can tell the batch's rows from others. The rules then
     look at the rows that were sent, without those that have the time of their arrival, because nobody can tell any
     more which time these have in the table. They have a counter of their own, since an event may be missing. Leaving
@@ -223,6 +252,19 @@ What is built, in `crates/timelake-ingest/src/rules` ([docs](https://timelake.de
     ([numbers](https://github.com/polythings/timelake/issues/110#issuecomment-8052536391)). With 100,000 series, the
     default of `max_rule_series`, and three rules, a file has 0.4 to 1.8 MB, depending on the values, and the rules add
     0.2 s to a commit with a row of each series, on a laptop's disk. With a million it is 5 to 15 MB and 2 s.
+- **A rule whose column is gone is left out, and says why** (#522). Another program can drop or rename a column that only
+  a rule reads. That is no reason to refuse readings, so they are stored, the other rules go on, and
+  `stats().failing_rules`, a metric, and the log name the rule and the reason. `/ready` stays as it is: a restart
+  wouldn't help. It is the same when the pipeline opens. What tells this from a mistake in the configuration is
+  whether the rule works with a schema that the table had before (`Table::earlier_schemas`): one that never worked is an
+  error. That needs the earlier schema in the table's metadata: if another program has removed it, as Iceberg's expiry
+  can once no snapshot uses it, the rule looks like one that never worked, and the pipeline stops. The rule goes on from
+  its state when the column is back.
+  - A sweep for missing data makes its rules for the table's newest schema by itself, since the pipeline follows a new
+    one only with the next batch, and no batch may come.
+- **A series key with a wider type** (#522): the events table has the key's columns, so they get the wider type as well
+  (`Table::widen_columns`). It can be wider than the key of a second table whose events it takes. The name of a series
+  is the same in both types, so an open incident stays open.
 - **When a Kinesis shard is split**, nothing has to change for the rules if the state is about the whole stream. The
   Kinesis input (#450) reads all shards in one process and has one part, `_all`. Who gives each shard a part of its own
   (`Batch::with_partition`) begins anew in the new shards, and an event that was open is raised again under a new
@@ -656,6 +698,7 @@ batch. Its tests run offline on recorded events; `bench/e2e/kinesis.py` runs it 
 - 2026-12-24: the later of two copies of a row counts, also after a join and with an insertion time that records bring
 - 2026-12-24: rules: range, rate of change, flatline, missing data, and conditions in SQL; events table and state
 - 2026-12-25: serving HTTP is the crate `timelake-service`, shared with the REST catalog (spec 32)
+- 2026-12-25: records in an envelope and in an array, and batches of several messages
 - 2026-12-25: the quick start's Lambda handler ran end to end on AWS with main (after #276 and #294): all 1,200,000
   readings are there once, with the lake opened in each call and with it kept open.
 - 2026-12-25: D34 and D35 accepted
@@ -669,3 +712,4 @@ batch. Its tests run offline on recorded events; `bench/e2e/kinesis.py` runs it 
   (#482); D54 to D56. No `missing_data` event is raised for a series with a row from the future any more
 - 2026-12-25: after the review of #517: a rule that failed catches up in order, and a start gives rows time to come;
   D62 and D63 (D57 to D61 belong to #484)
+- 2026-12-25: a rule whose column is gone is left out, and the events table follows a wider series key (#522)

@@ -104,6 +104,7 @@ impl Events {
                 dedup: Some(true),
                 ..TableOptions::default()
             },
+            follows: true,
             dedup: "an event written again would be in it twice, or would replace another one",
         };
         let table = Arc::new(SideTable::new(lake, name, needs));

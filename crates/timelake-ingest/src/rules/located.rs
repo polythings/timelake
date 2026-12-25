@@ -149,7 +149,9 @@ fn names(rows: &RecordBatch) -> Result<Vec<Arc<str>>, ArrowError> {
 
 #[cfg(test)]
 mod tests {
-    use timelake::arrow::array::{BinaryArray, Float64Array, Int64Array, StringArray, UInt64Array};
+    use timelake::arrow::array::{
+        BinaryArray, Decimal128Array, Float32Array, Float64Array, Int32Array, Int64Array, StringArray, UInt64Array,
+    };
     use timelake::arrow::compute::take;
     use timelake::arrow::datatypes::FieldRef;
 
@@ -235,5 +237,23 @@ mod tests {
             assert_eq!(&values[0], &expected, "{field}");
             assert_eq!(values[1].null_count(), names.len());
         }
+    }
+
+    #[test]
+    fn a_wider_type_leaves_a_series_its_name() {
+        let narrow: [ArrayRef; 3] = [
+            Arc::new(Float32Array::from(vec![Some(0.1), None, Some(f32::NAN)])),
+            Arc::new(Int32Array::from(vec![7; 3])),
+            Arc::new(Decimal128Array::from(vec![15; 3]).with_precision_and_scale(4, 1).unwrap()),
+        ];
+        let wide = [DataType::Float64, DataType::Int64, DataType::Decimal128(20, 1)];
+        let wide = narrow.iter().zip(wide).map(|(column, wide)| cast(column, &wide).unwrap());
+        let [narrow, wide] = [narrow.to_vec(), wide.collect()].map(|columns| {
+            let columns: Vec<ArrayRef> = columns;
+            let rows = RecordBatch::try_from_iter(["a", "b", "c"].into_iter().zip(columns)).unwrap();
+            named(&[rows], &[0, 1, 2]).unwrap().1
+        });
+        assert_eq!(narrow, wide);
+        assert_eq!(narrow.iter().collect::<std::collections::BTreeSet<_>>().len(), 3);
     }
 }

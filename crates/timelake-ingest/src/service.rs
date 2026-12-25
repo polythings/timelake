@@ -141,6 +141,7 @@ fn render(stats: &Stats) -> String {
     let gauge = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
     let metrics = [
         ("batches_total", "counter", "Batches accepted.", stats.batches),
+        ("messages_total", "counter", "Messages in the accepted batches.", stats.messages),
         ("refused_batches_total", "counter", "Batches refused because the pipeline was full.", stats.refused),
         ("rows_total", "counter", "Rows committed to the output table.", stats.rows),
         ("rejected_records_total", "counter", "Records written to the dead-letter table.", stats.rejected),
@@ -178,6 +179,12 @@ fn render(stats: &Stats) -> String {
             "gauge",
             "Commits that a rule failed on and has to look at again.",
             gauge(stats.rule_skipped_commits),
+        ),
+        (
+            "failing_rules",
+            "gauge",
+            "Rules that can't work with the table's columns now.",
+            gauge(stats.failing_rules.len()),
         ),
         ("failures_total", "counter", "Reads and writes of tables that failed and were tried again.", stats.failures),
         ("panics_total", "counter", "Batches whose records made the pipeline panic.", stats.panics),

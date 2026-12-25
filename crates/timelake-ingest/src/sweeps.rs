@@ -6,9 +6,12 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
+use timelake::Table;
+
 use crate::commit::on_blocking_thread;
 use crate::destination::AppendError;
 use crate::prepare::Steps;
+use crate::rules::Rules;
 use crate::stats::Counters;
 
 /// What the rules do beside the commits, for as long as the pipeline runs.
@@ -102,6 +105,15 @@ pub(crate) async fn sweep_all(steps: &Steps) -> Result<(), AppendError> {
 /// Looks for missing data once. A series counts as heard of at `from` (µs) at the latest.
 pub(crate) async fn sweep(steps: &Steps, from: i64) -> Result<(), AppendError> {
     let Some(rules) = steps.current().rules.clone() else { return Ok(()) };
+    let Some(table) = with(rules, from).await? else { return Ok(()) };
+    // The pipeline follows a new schema with the next batch, and there may be none for long: that is what this looks for.
+    let Some(rules) = steps.rules_on(&table).await? else { return Ok(()) };
+    // If the schema changed once more, the next sweep sees to it.
+    with(rules, from).await.map(drop)
+}
+
+/// The table if `rules` can't be used, since it has another schema by now.
+async fn with(rules: Arc<Rules>, from: i64) -> Result<Option<Table>, AppendError> {
     let swept = on_blocking_thread(async move { rules.sweep(from).await }).await;
     swept.unwrap_or_else(|| Err(timelake::Error::Invalid("looking for missing data panicked".into()).into()))
 }

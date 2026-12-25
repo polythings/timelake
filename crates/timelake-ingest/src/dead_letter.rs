@@ -8,6 +8,7 @@ use timelake::arrow::array::{Int64Array, RecordBatch, StringArray, StringBuilder
 use timelake::arrow::error::ArrowError;
 use timelake::{Lake, TableName, TableOptions};
 
+use crate::commit::Origin;
 use crate::decode::Rejected;
 use crate::destination::AppendError;
 use crate::error::Result;
@@ -15,17 +16,23 @@ use crate::side_table::{Needs, SideTable};
 
 /// The table's columns. `encoding` says how `payload` holds the record: `text`, or `base64` for
 /// bytes that aren't UTF-8.
-pub(crate) const SCHEMA: &str = "received_at:timestamptz, pipeline:string, input:string, batch_id:string, record:long, \
-                      records:long, reason:string, payload:string, encoding:string";
+pub(crate) const SCHEMA: &str = "received_at:timestamptz, pipeline:string, input:string, source:string, \
+                      batch_id:string, record:long, records:long, reason:string, payload:string, encoding:string";
 
 /// Rejected records and where they came from.
 #[derive(Clone, Debug)]
 pub(crate) struct Letter {
-    /// When the batch arrived (µs).
-    pub received_at: i64,
-    pub input: Arc<str>,
-    pub batch_id: Option<String>,
+    pub origin: Arc<Origin>,
+    /// What the input knows of the message, such as its topic.
+    pub source: Option<Arc<str>>,
     pub rejected: Rejected,
+}
+
+impl Letter {
+    /// Bytes it takes in memory.
+    pub(crate) fn size(&self) -> usize {
+        size_of::<Self>() - size_of::<Rejected>() + self.source.as_ref().map_or(0, |s| s.len()) + self.rejected.size()
+    }
 }
 
 /// Writes dead letters to their table, created with the first one.
@@ -40,7 +47,7 @@ impl DeadLetters {
         let needs = Needs {
             key: "outputs.dead_letter.table",
             schema: timelake::parse_schema(SCHEMA)?,
-            optional: vec!["batch_id".into(), "record".into()],
+            optional: vec!["source".into(), "batch_id".into(), "record".into()],
             options: TableOptions {
                 time_column: Some("received_at".into()),
                 series_key: vec!["pipeline".into(), "input".into()],
@@ -49,6 +56,7 @@ impl DeadLetters {
                 ingest_time: Some(false),
                 ..TableOptions::default()
             },
+            follows: false,
             dedup: "it would keep one of the records rejected together",
         };
         Ok(Self { pipeline, table: SideTable::new(lake, name, needs) })
@@ -81,13 +89,14 @@ impl DeadLetters {
                 encodings.push("base64");
             }
         }
-        let times = TimestampMicrosecondArray::from_iter_values(letters.iter().map(|l| l.received_at));
+        let times = TimestampMicrosecondArray::from_iter_values(letters.iter().map(|l| l.origin.received_at));
         // The columns of `SCHEMA`, in its order.
         RecordBatch::try_from_iter_with_nullable([
             ("received_at", Arc::new(times.with_timezone("UTC")) as _, false),
             ("pipeline", Arc::new(StringArray::from_iter_values(letters.iter().map(|_| &self.pipeline))) as _, true),
-            ("input", Arc::new(text(|l| Some(&l.input))) as _, true),
-            ("batch_id", Arc::new(text(|l| l.batch_id.as_deref())) as _, true),
+            ("input", Arc::new(text(|l| Some(&l.origin.input))) as _, true),
+            ("source", Arc::new(text(|l| l.source.as_deref())) as _, true),
+            ("batch_id", Arc::new(text(|l| l.origin.id.as_deref())) as _, true),
             ("record", Arc::new(Int64Array::from_iter(letters.iter().map(|l| l.rejected.record.map(long)))) as _, true),
             (
                 "records",
@@ -101,12 +110,12 @@ impl DeadLetters {
     }
 }
 
-/// `letters` in parts of about `most` bytes, none of them split: a column of text holds 2 GiB.
+/// `letters` in parts of about `most` bytes of text, none of them split: a column of text holds 2 GiB.
 pub(crate) fn parts(letters: Vec<Letter>, most: usize) -> Vec<Vec<Letter>> {
     let (mut parts, mut bytes): (Vec<Vec<Letter>>, _) = (vec![], 0);
     for letter in letters {
-        // Base64 makes four bytes of three.
-        let more = letter.rejected.payload.len() / 3 * 4;
+        // Base64 makes four bytes of three. The source of a message is written with each of its letters.
+        let more = letter.rejected.payload.len() / 3 * 4 + letter.source.as_ref().map_or(0, |source| source.len());
         match parts.last_mut() {
             Some(part) if bytes + more <= most => part.push(letter),
             _ => {
@@ -126,18 +135,19 @@ mod tests {
     /// No part has more text than a column holds, and none is lost.
     #[test]
     fn letters_are_written_in_parts() {
-        let letter = |bytes: usize| Letter {
-            received_at: 0,
-            input: "a".into(),
-            batch_id: None,
-            rejected: Rejected::new(Some(bytes), 1, "", vec![b'x'; bytes].into()),
+        let origin = Arc::new(Origin { input: "a".into(), id: None, partition: None, received_at: 0 });
+        let letter = |bytes: usize, source: Option<&str>| Letter {
+            origin: origin.clone(),
+            source: source.map(Into::into),
+            rejected: Rejected::whole(0, 1, "", vec![b'x'; bytes].into()),
         };
-        let sizes = |letters: &[usize]| {
-            let parts = parts(letters.iter().map(|n| letter(*n)).collect(), 100);
+        let sizes = |letters: &[usize], source: Option<&str>| {
+            let parts = parts(letters.iter().map(|n| letter(*n, source)).collect(), 100);
             parts.iter().map(|p| p.iter().map(|l| l.rejected.payload.len()).collect()).collect::<Vec<Vec<_>>>()
         };
-        assert_eq!(sizes(&[30, 30, 30, 3]), [vec![30, 30], vec![30, 3]]);
-        assert_eq!(sizes(&[3, 300, 3]), [vec![3], vec![300], vec![3]]);
-        assert_eq!(sizes(&[]), Vec::<Vec<usize>>::new());
+        assert_eq!(sizes(&[30, 30, 30, 3], None), [vec![30, 30], vec![30, 3]]);
+        assert_eq!(sizes(&[3, 300, 3], None), [vec![3], vec![300], vec![3]]);
+        assert_eq!(sizes(&[], None), Vec::<Vec<usize>>::new());
+        assert_eq!(sizes(&[3, 3, 3], Some(&"a/".repeat(20))), [vec![3, 3], vec![3]]);
     }
 }

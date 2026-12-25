@@ -33,7 +33,9 @@ pub struct Committed {
 /// Why a record isn't in the table.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Rejection {
-    /// The record's position in the batch, from 0 (its line, for newline-delimited JSON), if it
+    /// The position of its message in the batch, from 0.
+    pub message: usize,
+    /// The record's position in the message, from 0 (its line, for newline-delimited JSON), if it
     /// could be told.
     pub record: Option<usize>,
     /// What is wrong with it.
