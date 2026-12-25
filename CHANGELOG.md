@@ -406,6 +406,23 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - Data files say in their Parquet footers whether they have one row per key (`timelake.one-row-per-key`). If another
   program switched `timelake.dedup` off and on again, queries remove the copies in the files that were written in between.
   This doesn't cover files that 0.7.0 and older wrote ([#360](https://github.com/polythings/timelake/issues/360)).
+- Compaction never got to some files of a commit with more than 24 files in one partition: it took the first 24, and if
+  those were sorted and large, it left all of them alone. An unsorted file, or several small ones, after them stayed for
+  good. It now takes those that are worth it. A single unsorted file also stayed if its commit had another file that can't
+  be merged, since its columns don't match the table's.
+- The memory that a merge takes for its files has a limit, the new setting `compact-memory`: three times
+  `target-file-size-bytes` by default, and at most 24 MiB in the TypeScript writer (its option `compactMemory`). Before,
+  it grew with the number of files times that of their columns, and an append to a wide table could take more than the
+  128 MB of a Cloudflare Worker ([#448](https://github.com/polythings/timelake/issues/448)). A merge now decodes one
+  column at a time, and the TypeScript writer fetches a row group with one request instead of one per page. A merge that
+  needs more is done in parts. Files that don't fit stay, the report names them in `files_too_large` (`filesTooLarge`),
+  and the append before the merge is answered.
+- Compaction read each file that isn't in the order of the key whole, up to 24 at once, and sorted it in one piece. The
+  first `maintain` after a key column was renamed meets files like that. Now it reads the key columns first and streams a
+  file that is in order after all. The rows of any other are sorted in runs. If they don't fit into `compact-memory`,
+  these are held compressed.
+- A table can have columns with the names that queries use for helper columns of their own, such as `__timelake_rank`.
+  Such queries failed, or sorted by the table's column.
 - With `timelake.read_dedup_strategy = 'keys-first'`, queries left out readings that a data file holds more than once,
   every copy of them. Files that Timelake wrote don't, but those of another engine can. The strategy now tells copies
   apart by their row in the file, and files that aren't sorted by the key are read with `merge`.

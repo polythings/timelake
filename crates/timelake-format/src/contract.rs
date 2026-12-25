@@ -9,6 +9,7 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use chrono::Datelike;
+#[cfg(feature = "write")]
 use parquet::file::metadata::ParquetMetaData;
 
 use crate::history::RolledBack;
@@ -228,6 +229,9 @@ pub struct Contract {
     /// Inline auto-maintenance rewrites a partition whole once the table holds data newer than the
     /// partition's end by this much (`None`: never).
     pub compact_cold_after: Option<Duration>,
+    /// How many bytes a merge may hold of the files that it reads: a row group of one in the order of the key, and all
+    /// rows of any other (`None`: three times the target file size).
+    pub compact_memory: Option<u64>,
     /// The Timelake reader removes copies of a `(series…, time)` when reading.
     pub read_dedup: bool,
     /// How the Timelake reader removes copies.
@@ -324,6 +328,7 @@ impl Contract {
                 .duration_or_off(property::EXPIRED_FILE_RETENTION, Self::DEFAULT_EXPIRED_FILE_RETENTION)?,
             compact_min_files: p.number(property::COMPACT_MIN_FILES, Self::DEFAULT_COMPACT_MIN_FILES)?,
             compact_cold_after: p.duration_or_off(property::COMPACT_COLD_AFTER, Self::DEFAULT_COMPACT_COLD_AFTER)?,
+            compact_memory: p.optional_number(property::COMPACT_MEMORY)?,
             read_dedup: p.flag(property::READ_DEDUP, p.flag(property::DEDUP, false)?)?,
             read_dedup_strategy: p.choice(property::READ_DEDUP_STRATEGY, ReadDedupStrategy::Merge)?,
             filter_pushdown: p.choice(property::FILTER_PUSHDOWN, AutoBool::Auto)?,
@@ -420,6 +425,7 @@ impl Contract {
     ///
     /// These have the insertion time too. The setting can name another column by now, and then the last copy of a reading
     /// needn't be the latest any more. In a file with one row per key that doesn't matter.
+    #[cfg(feature = "write")]
     pub fn in_key_order(&self, sort_order: Option<i32>, footer: &ParquetMetaData) -> bool {
         let by_key = |key: &KeyIds| match crate::file::sorted_by_ids(footer) {
             Some(ids) => {
@@ -434,6 +440,7 @@ impl Contract {
     }
 
     /// Whether the rows are in the order of the key ([`Self::in_key_order`]), and no two of them are copies of a reading.
+    #[cfg(feature = "write")]
     pub fn in_key_order_once(&self, sort_order: Option<i32>, footer: &ParquetMetaData) -> bool {
         self.in_key_order(sort_order, footer) && !crate::file::may_have_copies(footer)
     }
@@ -538,8 +545,8 @@ impl Properties<'_> {
     }
 
     /// A number that means something only when it is set.
-    fn optional_number(&self, key: &str) -> Result<Option<i64>> {
-        self.get(key).map(|_| self.number(key, 0)).transpose()
+    fn optional_number<T: FromStr + Default>(&self, key: &str) -> Result<Option<T>> {
+        self.get(key).map(|_| self.number(key, T::default())).transpose()
     }
 
     /// A count or size where 0 would mean nothing (a row group of no rows).
@@ -779,6 +786,7 @@ mod tests {
             (RETENTION, "1 day"),
             (MIN_SNAPSHOTS, "3"),
             (TARGET_FILE_SIZE, " 1024 "),
+            (COMPACT_MEMORY, "0"),
             (HEAD_FORMAT, "JSON"),
             (HEAD_INLINE_BYTES, "0"),
             (HEAD_READ_BYTES, "4096"),
@@ -789,7 +797,7 @@ mod tests {
         assert_eq!(c.chunk, Some(Chunk::Hour));
         assert!(c.dedup && !c.auto_maintain);
         assert_eq!(c.retention, Some(Duration::from_hours(24)));
-        assert_eq!((c.min_snapshots, c.target_file_size), (3, 1024));
+        assert_eq!((c.min_snapshots, c.target_file_size, c.compact_memory), (3, 1024, Some(0)));
     }
 
     #[test]
@@ -809,6 +817,7 @@ mod tests {
             (WINDOW_SERIES_ORDER, "yes"),
             (FLOAT_ENCODING, "plain"),
             (COMPACT_COLD_AFTER, "never"),
+            (COMPACT_MEMORY, "-1"),
         ] {
             assert!(Contract::from_properties(&props(&[kv])).is_err(), "{kv:?}");
         }

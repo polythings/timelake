@@ -368,7 +368,7 @@ fn list(r: &MaintainReport) {
              stay as they are"
         );
     }
-    for file in r.files_unmatched.iter().take(LISTED_FILES) {
+    for file in r.files_unmatched.iter().chain(&r.files_too_large).take(LISTED_FILES) {
         println!("  left {file}");
     }
 }
@@ -419,12 +419,16 @@ fn maintained(r: &MaintainReport) -> String {
         0 => String::new(),
         n => format!("; left {n} files whose columns can't be matched with the table's"),
     };
+    let too_large = match r.files_too_large.len() {
+        0 => String::new(),
+        n => format!("; left {n} files that take too much memory to merge (compact-memory)"),
+    };
     let skipped = match r.rollup_rows_skipped {
         0 => String::new(),
         n => format!(", up to {n} rows not in them: dropped, or the rest of their bucket was"),
     };
     format!(
-        "compacted {} partitions ({} → {} files, {} rows, {} duplicates removed, {:.1} MB read{more}{unmatched}), \
+        "compacted {} partitions ({} → {} files, {} rows, {} duplicates removed, {:.1} MB read{more}{unmatched}{too_large}), \
          dropped {} partitions ({} files, {} rows), refreshed {} rollups ({} rows{skipped}), expired {} snapshots, deleted {} \
          objects{waiting}{kept}{outside} in {:.2}s",
         r.partitions_compacted,
@@ -538,6 +542,8 @@ mod tests {
         assert!(line.contains("still in use, left 1 no longer used in another store in "), "{line}");
         let line = maintained(&MaintainReport { files_unmatched: vec!["a".into(), "b".into()], ..Default::default() });
         assert!(line.contains("0.0 MB read; left 2 files whose columns can't be matched"), "{line}");
+        let line = maintained(&MaintainReport { files_too_large: vec!["a".into()], ..Default::default() });
+        assert!(line.contains("0.0 MB read; left 1 files that take too much memory to merge"), "{line}");
     }
 
     /// A cause the message before it ends with is left out; one that only appears inside it is kept.

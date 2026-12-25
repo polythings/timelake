@@ -39,17 +39,19 @@ class ArrowStreamExportable(Protocol):
 class MaintainReport(TypedDict):
     """What a maintenance run did: the fields of the Rust ``MaintainReport``, as in the TypeScript client.
 
-    ``more_to_compact`` says compaction left files a later run merges: a group of more files than one merge reads
-    was merged in parts. ``files_unmatched`` has the files compaction left alone because it can't match their columns
-    with the table's for certain. ``partitions_taken_for_dropped`` names partitions that count as dropped although they
-    are there: Timelake 0.7.0 or older dropped them, by what the rollups count, and rows arrived for them later.
-    ``rows_dropped`` counts the rows of the files that retention dropped, also those that a later row for the same
-    series and time had replaced. ``rollup_rows_skipped`` counts rows that rollups will never have, since retention
-    dropped them or the rest of their bucket before a refresh saw them. It goes by the files, so rows that they do have
-    count too once compaction has merged both. ``objects_waiting`` counts files of expired snapshots that stay for
-    running queries until ``expired-file-retention`` has passed; a later run deletes them. ``objects_kept`` counts files
-    that were due for deletion but stay because the newest version uses them: listed by an expiry that was cut short or
-    gave up before it published, or by a writer with an outdated version.
+    ``more_to_compact`` is true if there is more to merge: a group of more files than one merge reads, or has memory
+    for, was merged in parts. If it's false, there is usually nothing, but another run can find something, since the
+    sizes of the new files are only known after the merge. ``files_unmatched`` has the files compaction left alone
+    because it can't match their columns with the table's for certain, and ``files_too_large`` those that take more
+    memory to merge than the setting ``compact-memory`` allows. ``partitions_taken_for_dropped`` names partitions that
+    count as dropped although they are there: Timelake 0.7.0 or older dropped them, by what the rollups count, and rows
+    arrived for them later. ``rows_dropped`` counts the rows of the files that retention dropped, also those that a
+    later row for the same series and time had replaced. ``rollup_rows_skipped`` counts rows that rollups will never
+    have, since retention dropped them or the rest of their bucket before a refresh saw them. It goes by the files, so
+    rows that they do have count too once compaction has merged both. ``objects_waiting`` counts files of expired
+    snapshots that stay for running queries until ``expired-file-retention`` has passed; a later run deletes them.
+    ``objects_kept`` counts files that were due for deletion but stay because the newest version uses them: listed by an
+    expiry that was cut short or gave up before it published, or by a writer with an outdated version.
     ``objects_outside`` counts files no snapshot uses any more that are in another store than the table: they are left
     alone. ``seconds`` is the time the run took.
     """
@@ -62,6 +64,7 @@ class MaintainReport(TypedDict):
     duplicates_removed: int
     more_to_compact: bool
     files_unmatched: list[str]
+    files_too_large: list[str]
     partitions_dropped: int
     files_dropped: int
     rows_dropped: int

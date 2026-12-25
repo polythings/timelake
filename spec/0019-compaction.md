@@ -33,7 +33,8 @@ one file.
   ([spec 12](0012-late-data-and-dedup.md)). For the same reason, a commit's files in a partition are merged with older
   files all together or not at all, also where a large group is cut into parts (unreleased, #362): a file left beside
   the merged one would have the same sequence number, and could have the later write of a key. Files that stay for that
-  reason are merged with each other: those of one commit have no key in common.
+  reason are merged with each other: those of one commit of Timelake have no key in common. Those of another engine can,
+  and no order is defined among such rows ([spec 12](0012-late-data-and-dedup.md)).
 - **Cold partitions (0.5.0, setting `compact-cold-after`):** once newer data is that far (default 1 hour) past a
   partition's end, inline maintenance rewrites it into one sorted, duplicate-free file when it has more than one file.
   Dedup on read then only touches the current partitions.
@@ -64,7 +65,7 @@ one file.
   program can make one the default that isn't the key's. A file is in order only if the order it names has exactly the
   key's columns, by field id, ascending with nulls first, and if Timelake wrote it (`Contract::in_key_order`,
   [spec 5](0005-file-layout.md)). A merge looks at the footer of each file that it reads, which it has anyway, and any
-  other input is read whole and sorted. A merge of such files holds up to 24 of them in memory. Queries go by the same
+  other input is checked, and sorted if it has to be (streaming compaction, below). Queries go by the same
   function ([spec 21](0021-reader.md)). Files that Timelake writes name the newest order by the key, not the table's
   default. If the metadata has none, they name none, and compaction then rewrites no file only for being unsorted: the
   new one couldn't say that it is sorted either.
@@ -111,11 +112,88 @@ duplicates on its own ([spec 12](0012-late-data-and-dedup.md)). Compaction becom
   write order. Inputs are taken in commit order. Among rows with the same `(series…, time)`, the one with the
   later insertion time wins, then the later commit, as before.
 - Duplicates are dropped as they meet: the last row of each `(series…, time)` is kept when dedup is on.
-- Memory is one batch per input, the row group being written, and one upload part, whatever the partition's size.
-  Outputs larger than an upload part go up as multipart uploads.
-- An input not sorted in the table's order (written by another engine, or before the table declared one) is sorted
-  on its own first: memory is then bounded by the largest such file, not the partition.
-- The merge is a state machine with no I/O (it says which input needs its next batch, and takes batches as they come),
+- Outputs larger than an upload part go up as multipart uploads.
+- An input that isn't known to be in the key's order (from another engine, or from an older version after a name moved)
+  is read twice (`timelake_format::sort`, unreleased). First only its key columns: if they are in order, the file is
+  streamed like any other. Most files of a table whose key was renamed are. If not, its rows are sorted: in one go if
+  they fit into memory, and otherwise in runs of 128 MiB in Arrow's format (16 MiB in WebAssembly), which are merged.
+
+**Memory (unreleased, #448).** What a merge holds of its files is counted, and limited by `compact-memory`: by default
+three times `target-file-size-bytes`. The merges of a run share the limit. What counts:
+- **Of a file in order: a compressed row group, some rows, and some open readers** (`timelake_format::windows`). Rows are
+  read in windows of 20,000 in the engine and 8,192 in WebAssembly, or a half, a quarter, or an eighth of that where rows
+  are wide. The engine holds three windows of a file, since it reads ahead, and the shared writer two. The footer tells
+  the size of all of this. Rows are counted in the types that the table's columns have in Arrow: a decimal of a few
+  digits has 16 bytes there and 4 in the file, and a column that the file lacks is as large as any other. Before, each file had a Parquet reader of all its columns, and each of these holds a
+  decompressor, a page, and a dictionary, whatever the size of the file: with 24 files of 100 columns, that is 2,400 of
+  each, and far more than the rows. Now columns are decoded one after the other. Without a reader that stays open, a page
+  that is larger than a window is decompressed again for each window, and so is the dictionary. The engine keeps up to
+  16 MiB of readers open per file, which saves that for all but very wide files; WebAssembly keeps none. The shared
+  writer also fetched each page with a request of its own, thousands for a merge of wide files; now it fetches a row
+  group with one.
+- **Of a file that has to be sorted: all its rows.** If the rows of all these files fit in Arrow's format, going by their
+  footers, they stay like that, and the engine sorts the files side by side. If not, the runs are held as compressed
+  Parquet, which mostly takes one to two times the size of the file, and files are sorted one after the other. That is
+  why the limit is three times the target size: one file of that size fits. Texts that repeat take more, up to five
+  times, since the runs have no dictionaries.
+
+What comes on top is the same for any number of files: the rows being sorted, and the row group being written. Its rows
+wait in Arrow's format, up to 16 MiB in WebAssembly, and are then encoded one column after the other, since each open
+encoder holds a compressor and a dictionary, too.
+
+**Measured** (c8gd.2xlarge, 8 cores, local disk, one full `timelake maintain`, CPU time and peak of the process):
+
+| Files, rows of each, and numbers in a row | Before | Now |
+|---|---|---|
+| 24 not in order, 160,000 × 102, 180 MB | 3.2 s, 12.9 s CPU, 5.5 GB | 4.6 s, 15.7 s CPU, 1.5 GB |
+| 24 not in order, 50,000 × 7, 5 MB | 0.18 s, 0.55 s CPU, 204 MB | 0.16 s, 0.51 s CPU, 170 MB |
+| 1 not in order, 400,000 × 102, 18 MB | 0.84 s, 1.47 s CPU, 1.1 GB | 0.79 s, 1.43 s CPU, 0.9 GB |
+| 1 not in order, 4,000,000 × 3, 4 MB | 1.43 s, 1.69 s CPU, 584 MB | 1.41 s, 1.67 s CPU, 452 MB |
+| 24 in order, 160,000 × 102, 206 MB | 2.4 s, 9.6 s CPU, 1.2 GB | 2.4 s, 10.0 s CPU, 1.0 GB |
+| 24 in order, 50,000 × 7, 16 MB | 0.14 s, 0.36 s CPU, 168 MB | 0.15 s, 0.38 s CPU, 187 MB |
+| 4 in order, 1,000,000 × 20, 60,000 different values, 164 MB | 1.02 s, 4.20 s CPU, 547 MB | 0.99 s, 4.16 s CPU, 583 MB |
+
+The first row is the case in which the rows don't fit into the limit as they are. It takes 1.2 times the CPU for less than
+a third of the memory. The codec of the runs decides both how much CPU that takes and how many files fit:
+
+| Runs of 128 MiB, first row | CPU | Peak | Size of a run, by the size of its file |
+|---|---|---|---|
+| ZSTD level 1, batches of 8,192 rows (chosen) | 1.23 × | 1.5 GB | 0.8 to 1.8 times, up to 4.8 if few texts repeat |
+| ZSTD level 1, batches of 4,096 rows | 1.32 × | 1.4 GB | the same |
+| LZ4, batches of 8,192 rows | 1.07 × | 1.4 GB | 1.0 to 3.5 times, up to 11.7 if few texts repeat |
+| LZ4, batches of 4,096 rows | 1.10 × | 1.3 GB | the same |
+
+ZSTD it is, since more files fit into a merge, and a file that fits doesn't stay behind. ZSTD with runs of 64 MiB took 1.4
+times the CPU and 1.8 GB, and with 192 MiB 1.3 times and 1.4 GB.
+
+A lower limit lowers the peak by less than the difference, since the limit is only the files' share. Most of what is left
+is memory that the process has freed: glibc keeps it for each thread. Measured with 2 cores of an m8gd.8xlarge, 24 files
+of 160,000 × 102, not in order and in order, CPU time and peak:
+
+| | Not in order | Not in order, `MALLOC_ARENA_MAX=1` | In order | In order, `MALLOC_ARENA_MAX=1` |
+|---|---|---|---|---|
+| Before | 12.7 s, 5.0 GB | 12.1 s, 2.6 GB | 9.4 s, 1.3 GB | 10.2 s, 1.1 GB |
+| Now, 768 MiB (default) | 15.6 s, 1.6 GB | 16.7 s, 0.9 GB | 10.0 s, 1.1 GB | 10.9 s, 1.0 GB |
+| Now, 128 MiB | 17.5 s, 1.4 GB | 17.8 s, 0.6 GB | 9.6 s, 1.0 GB | 10.1 s, 0.7 GB |
+
+Row groups of 131,072 instead of 1,048,576 rows made no difference.
+
+With `0`, nothing is merged. The TypeScript writer has a limit of its own, 24 MiB, since a Worker has 128 MB for
+everything.
+
+**A merge in pieces** (`timelake_format::maintain::Pieces`, both writers). Nobody knows how much a compressed run takes
+before it is there, so the plan can't tell how many files fit. Files are taken in commit order. When the next one doesn't
+fit any more, the ones so far are merged, up to the last commit that is complete, and the rest goes on in the next piece.
+The pieces are merged one after the other and committed together. If there is more than one, `more_to_compact` is set: the
+next run merges them. A file stays if it doesn't fit on its own, or if no two files next to each other fit. Nothing is
+merged across it, and the report names it (`files_too_large`), so that somebody can merge it where there is more memory.
+A merge doesn't notice that an input is out of order: it would keep older copies of readings, in a file that says that
+it's sorted. So a file that had to be sorted and comes to its merge without its sorted rows is an error, and debug builds
+check the order of every input.
+An append is answered either way. The next append looks at the footers of these files again, and reads no rows of them if
+they are in order.
+
+The merge is a state machine with no I/O (it says which input needs its next batch, and takes batches as they come),
   so the engine (async, object store) and the WASM writer (JS store) run the same code.
 
 **Optimizations to try, kept if measured faster:**
@@ -167,5 +245,7 @@ them ignore them):
 - 2026-12-23: a file's columns are found by field id; a file that can't be matched stays (#291).
 - 2026-12-24: partitions past the retention are left as they are; a commit's files are merged with older ones all together
   or not at all (#362).
+- 2026-12-25: what a merge holds of its files is limited by `compact-memory`. Files are read a row group at a time and
+  decoded column by column; those that aren't in order are sorted in runs (#448).
 - 2026-12-24: a file is sorted if the order it names is the key's, and, once a name of a key column has moved, if its
   footer has the key's field ids (#305).

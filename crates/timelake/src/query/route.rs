@@ -32,7 +32,7 @@ use timelake_format::rollup::FunctionFamily;
 use super::PLANNING_REUSE;
 use super::gaps;
 use super::outside::outside;
-use super::provider::{Kind, TimelakeProvider, scan_under};
+use super::provider::{Kind, TimelakeProvider, scan_under, unused_name};
 use super::rollup::{aggregate_of, bucket_width, is_time, unalias};
 use super::settings::{READ_DEDUP, ROLLUP_ROUTING, VERSION_CHECK_INTERVAL};
 use super::signal::{Method, Output, state_type, udaf};
@@ -275,15 +275,18 @@ impl RollupRewrite {
         let input = Arc::new(with_column(a.input.as_ref().clone(), &q.time)?);
         let (qualifier, _) = input.schema().qualified_field_with_unqualified_name(&q.time)?;
         let time = Expr::Column(Column::new(qualifier.cloned(), &q.time));
+        // Beside the query's keys, which can have any name.
+        let part = |i: usize| unused_name(a.schema.as_arrow(), &format!("__part{i}"));
         let inputs: Vec<Expr> = parts
             .iter()
             .flat_map(|(exprs, _)| exprs.iter().cloned())
             .enumerate()
-            .map(|(i, e)| e.alias(format!("__part{i}")))
+            .map(|(i, e)| e.alias(part(i)))
             .collect();
         for width in widths {
             let stride = lit(time::micros_interval(width));
-            let bucket = date_bin().call(vec![stride, time.clone()]).alias("__bucket");
+            let bucket = unused_name(a.schema.as_arrow(), "__bucket");
+            let bucket = date_bin().call(vec![stride, time.clone()]).alias(bucket);
             let groups = a.group_expr.iter().cloned().chain([bucket]).collect();
             let inner = Aggregate::try_new(input.clone(), groups, inputs.clone())?;
             let Some(routed) = self.route(&inner, options)? else { continue };
@@ -292,7 +295,7 @@ impl RollupRewrite {
             let keys = (0..a.group_expr.len()).map(|i| Expr::Column(Column::from(schema.qualified_field(i))));
             let mut next = 0;
             let merges = parts.iter().map(|(exprs, merge)| {
-                let columns: Vec<Expr> = (next..next + exprs.len()).map(|i| ident(format!("__part{i}"))).collect();
+                let columns: Vec<Expr> = (next..next + exprs.len()).map(|i| ident(part(i))).collect();
                 next += exprs.len();
                 merge.finish(&columns)
             });

@@ -62,6 +62,8 @@ pub mod rollup;
 pub mod rows;
 pub mod settings;
 #[cfg(feature = "write")]
+pub mod sort;
+#[cfg(feature = "write")]
 pub mod store;
 #[cfg(feature = "write")]
 pub mod table;
@@ -70,6 +72,8 @@ pub mod text;
 pub mod types;
 pub mod value;
 pub mod version;
+#[cfg(feature = "write")]
+pub mod windows;
 
 pub use contract::{
     Chunk, Contract, NO_HEAD, TableOptions, duration_micros, duration_millis, format_duration, parse_duration,
@@ -111,6 +115,8 @@ pub mod property {
     /// Inline maintenance rewrites a partition whole (sorted, duplicates removed) once the table
     /// holds data newer than the partition's end by this much, or `off`.
     pub const COMPACT_COLD_AFTER: &str = "timelake.compact-cold-after";
+    /// How much memory, in bytes, the files that a compaction run is merging may take, together (0: nothing is merged).
+    pub const COMPACT_MEMORY: &str = "timelake.compact-memory";
     /// The column holding each row's insertion time (`_ingest_ts`), set by the writer; absent for
     /// tables without one. Among rows with the same `(series…, time)` the latest insertion wins.
     pub const INGEST_TIME_COLUMN: &str = "timelake.ingest-time-column";

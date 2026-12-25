@@ -63,6 +63,8 @@ pub enum Step {
 struct Input {
     batch: Option<RecordBatch>,
     rows: Option<Rows>,
+    /// Whether the batch doesn't start before the end of the last one.
+    goes_on: bool,
     next: usize,
     /// No more batches.
     done: bool,
@@ -156,7 +158,11 @@ impl Merge {
                 self.rows_in += batch.num_rows() as u64;
                 let keys: Vec<ArrayRef> = self.keys.iter().map(|&k| batch.column(k).clone()).collect();
                 // Without keys, inputs follow one another in order.
-                input.rows = if keys.is_empty() { None } else { Some(self.converter.convert_columns(&keys)?) };
+                let rows = if keys.is_empty() { None } else { Some(self.converter.convert_columns(&keys)?) };
+                let last = input.rows.as_ref().and_then(|rows| rows.iter().next_back());
+                let first = rows.as_ref().and_then(|rows| rows.iter().next());
+                input.goes_on = last.zip(first).is_none_or(|(last, first)| last <= first);
+                input.rows = rows;
                 input.batch = Some(batch);
                 input.next = 0;
                 input.source = None;
@@ -184,10 +190,11 @@ impl Merge {
         }
     }
 
-    /// Whether the batch that input `i` was given last is sorted by the keys. The merge relies on that and doesn't
-    /// look, as this compares each row with the one before it.
+    /// Whether the batch that input `i` was given last is sorted by the keys, and doesn't start before the end of the
+    /// one before it. The merge relies on that and doesn't look, as this compares each row with the one before it.
     pub fn is_sorted(&self, i: usize) -> bool {
-        self.inputs[i].rows.as_ref().is_none_or(|rows| rows.iter().is_sorted())
+        let input = &self.inputs[i];
+        input.rows.as_ref().is_none_or(|rows| input.goes_on && rows.iter().is_sorted())
     }
 
     /// Rows read, rows output, and runs taken so far.
@@ -471,6 +478,21 @@ mod tests {
             let batch_rows = 1 + rand(8);
             assert_eq!(run(inputs, 2, batch_rows), expected, "case {case}");
         }
+    }
+
+    #[test]
+    fn an_input_out_of_order_is_noticed() {
+        let options = MergeOptions { inputs: 2, unique: 2, batch_rows: 10 };
+        let mut merge = Merge::new(schema(), &["s", "t"], options).unwrap();
+        let mut sorted = |rows: &[(&str, i64, &str)]| {
+            merge.push(1, Some(batch(rows))).unwrap();
+            merge.is_sorted(1)
+        };
+        assert!(sorted(&[("a", 1, ""), ("a", 1, ""), ("b", 0, "")]));
+        assert!(sorted(&[("b", 0, ""), ("b", 2, "")]), "the next batch can start where the last one ended");
+        assert!(!sorted(&[("b", 1, ""), ("b", 3, "")]), "but not before");
+        assert!(!sorted(&[("b", 4, ""), ("a", 5, "")]));
+        assert!(merge.is_sorted(0), "without rows");
     }
 
     #[test]

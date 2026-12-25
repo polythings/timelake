@@ -73,6 +73,8 @@ export interface AppendRowsOptions {
   maintain?: boolean
   /** Bytes of files inline compaction may read after the append. Default 64 MiB, which keeps a Worker request well inside its CPU limit. */
   maxCompactBytes?: number
+  /** As in `maintain`. */
+  compactMemory?: number
 }
 
 export interface MaintainOptions {
@@ -84,6 +86,12 @@ export interface MaintainOptions {
   expire?: boolean
   /** Stop compacting once this many bytes of files were read (at least one group is compacted); the next run continues. */
   maxBytes?: number
+  /**
+   * Bytes that a merge may hold of its files. If they need more, it is done in parts, and files that don't fit stay as
+   * they are (`filesTooLarge`). What it writes comes on top. Default: the table's `compact-memory`, but at most 24 MiB,
+   * which fits into a Worker.
+   */
+  compactMemory?: number
 }
 
 /** What maintenance did: the fields of the engine's report (and Python's), in camelCase. */
@@ -94,10 +102,15 @@ export interface MaintainReport {
   rowsRewritten: number
   bytesRewritten: number
   duplicatesRemoved: number
-  /** Compaction left files a later run merges: it stopped at `maxBytes`, or merged a large group in parts. */
+  /**
+   * `true`: there is more to merge. This run stopped at `maxBytes`, or merged a group in parts. `false`: usually nothing,
+   * but another run can find something, since how large the new files are is only known after the merge.
+   */
   moreToCompact: boolean
   /** Files compaction left alone, because it can't match their columns with the table's for certain. */
   filesUnmatched: string[]
+  /** Files compaction left alone, because merging them takes more memory than `compactMemory`. */
+  filesTooLarge: string[]
   partitionsDropped: number
   filesDropped: number
   /** Rows of the files that retention dropped, with those that a later row for the same series and time had replaced. */
@@ -334,7 +347,9 @@ export class TableWriter {
   /**
    * Runs maintenance on the newest version: retention, compaction of small files (up to
    * `maxBytes` read), and snapshot expiry, as the table's settings say. Appends already run it
-   * inline; call this from a scheduled Worker to catch up.
+   * inline; call this from a scheduled Worker to catch up. What a merge holds of its files stays
+   * within `compactMemory`. The file it writes comes on top: parts of 8 MiB with a store that has
+   * `upload`, or else the whole file.
    */
   async maintain(options: MaintainOptions = {}): Promise<MaintainReport> {
     return (await this.#writer.maintain(options)) as MaintainReport

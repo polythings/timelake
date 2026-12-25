@@ -18,9 +18,11 @@ Times are wall time of the request in workerd on a laptop (M1 Pro), local R2 inc
 
 Afterwards the bucket is copied to disk and the engine reads 1,371,000 rows, as written.
 
-**Other tables need more for compaction, and nothing limits it** ([#448](https://github.com/polythings/timelake/issues/448)).
-The rows above have 7 doubles, and files that are merged have at most 50,000 rows. A merge holds a part of each column of
-each file, with its dictionary, and fetches each part with a request of its own. Measured on 2026-12-24 with the client
+## Tables with more columns, and the limit for compaction (2026-12-25)
+
+**In 0.7.0, nothing limited what a merge takes** ([#448](https://github.com/polythings/timelake/issues/448)).
+The rows above have 7 doubles, and files that are merged have at most 50,000 rows. A merge held a part of each column of
+each file, with its dictionary, and fetched each part with a request of its own. Measured on 2026-12-24 with the client
 of 0.7.0: appends to one day, 100 devices, each append in a process of its own (Bun instead of workerd). The bucket is a
 folder behind `r2Store`. The memory is WebAssembly's, and JavaScript's heap comes on top. A Worker has
 [128 MB for both, and 1,000 calls to R2 per request on the Free plan or 10,000 by default on the paid one](https://developers.cloudflare.com/workers/platform/limits/).
@@ -50,6 +52,46 @@ documentation says that a request gets error 1102, and also that requests in fli
 
 With a limit of 1,000 calls, at which each further one fails, the appends of 5,000 × 50 are answered from the 8th one on
 as well, with the error in `maintenanceError`. Nothing is merged, and each of them makes 1,000 calls again.
+
+**Since then, a merge holds at most 24 MiB of its files** (`compactMemory`, unreleased), decodes one column at a time, and
+fetches a row group with one request. The same appends, each in a process that is stopped at 128 MiB (2026-12-25, commit
+a460b16c, the last three rows bb966cfa):
+
+| Rows per append | Doubles | Appends | Append | 8th append: merges 8 files | Calls | 65th: merges 8 merged files | Calls |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1,000 | 7 | 530 | 4 MiB | 5 MiB | 42 | 21 MiB | 38 |
+| 20,000 | 7 | 70 | 13 MiB | 43 MiB | 42 | 68 MiB | 57 |
+| 1,000 | 50 | 70 | 16 MiB | 17 MiB | 42 | 37 MiB | 40 |
+| 5,000 | 50 | 28 | 31 MiB | 43 MiB | 43 | | |
+| 10,000 | 50 | 28 | 51 MiB | 51 MiB | 44 | | |
+| 10,000 | 100 | 28 | 97 MiB | 98 MiB | 45 | | |
+| 48,000 | 7 | 10 | 20 MiB | 49 MiB | 46 | | |
+| 5,000 | 20 | 70 | 14 MiB | 29 MiB | 42 | 50 MiB | 41 |
+| 3,000 | 30 | 10 | 14 MiB | 24 MiB | 42 | | |
+
+Every append was answered at the first try, and every row is in the files once. An append itself takes about what it did.
+Files that don't fit into the limit are merged in parts, or stay:
+
+- With 10,000 × 50, the 13th append merged 5 files, and later ones 2 or 3 each.
+- With `compactMemory` at 2 MB, none of 12 files of 10,000 × 50 fits beside another one. All 12 appends are answered with
+  51 MiB, and `timelake maintain` elsewhere makes one file of the 12.
+- A table that was stuck in 0.7.0, with 20 files of 10,000 × 50 that no append could merge, takes appends again, with 51 to
+  52 MiB each. The first of them merges the 20 files, in 70 reads and 19 writes.
+
+In workerd, before (ece6c835) and after (bb966cfa), one after the other on an m8gd.8xlarge. The rows are those of the first
+table; the last line is one call for the day of 24 files:
+
+| Run | Rows | Before | After |
+|---|---:|---:|---:|
+| append, fresh isolate | 1,000 | 391 ms, 5 MiB | 377 ms, 4 MiB |
+| append, fresh isolate | 10,000 | 452 ms, 11 MiB | 500 ms, 11 MiB |
+| append, fresh isolate | 100,000 | 1,138 ms, 43 MiB | 1,238 ms, 37 MiB |
+| 60 appends with inline maintenance, one isolate | 1,000 each | median 44 ms, max 359 ms, 19 MiB | median 45 ms, max 478 ms, 7 MiB |
+| `maintain({ maxBytes: 64 MiB })`, fresh isolate | 171,000 | 1,753 ms, 65 MiB | 963 ms, 42 MiB |
+| `maintain()`, fresh isolate | 1,200,000 | 9,508 ms, 190 MiB | 3,772 ms, 65 MiB |
+
+The last run doesn't do the same before and after. Before, it made one file of the 24. After, it merges them in parts, as
+they don't all fit into 24 MiB, and says so with `moreToCompact`: the next run merges the parts.
 
 ## How memory came down
 

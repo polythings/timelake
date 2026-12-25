@@ -86,7 +86,11 @@ table has now. In a file with one row per key, it doesn't matter. Files of 0.7.0
 
 Any other file counts as unsorted: queries sort it and remove copies within it, and so does a merge
 ([spec 19](0019-compaction.md)). A sorted file with `timelake.one-row-per-key` `false` isn't sorted again, but queries
-remove the copies in it (#360). Nothing is lost if another program drops the entries; the file is only read more slowly.
+remove the copies in it (#360).
+
+A file that another program has written again says so in its footer (`created_by`), and counts as unsorted. If a program
+only takes the two entries out and leaves the rest of the footer as it is, the file counts as one of 0.7.0: it is still in
+order, but the copies in a file that was written with `dedup` off then stay, as with those of 0.7.0.
 
 ### Vortex (Q8, measured 2026-10-11)
 

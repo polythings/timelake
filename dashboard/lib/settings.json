@@ -109,6 +109,18 @@
   },
   {
     "default": {
+      "derived": "three times target-file-size-bytes"
+    },
+    "description": "How much memory the files that a compaction run is merging may take, together. Of a file in the order of the series key and the time, a compressed row group and some rows count. Of any other, such as another engine's, all rows do. A merge that needs more is done in parts. Files that don't fit stay as they are, and maintenance names them. Rows that are being sorted or written come on top. The TypeScript writer has a lower default of its own.",
+    "kind": "bytes",
+    "levels": ["table", "call"],
+    "name": "compact-memory",
+    "property": "timelake.compact-memory",
+    "since": "0.8.0",
+    "sql": "timelake.compact_memory"
+  },
+  {
+    "default": {
       "derived": "as dedup"
     },
     "description": "The Timelake reader returns only the latest write of each (series, time), before compaction has removed the older copies. Has no effect on tables with dedup off.",

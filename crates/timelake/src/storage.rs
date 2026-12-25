@@ -1326,7 +1326,7 @@ impl iceberg::io::Storage for IcebergStorage {
 
 /// A Parquet file in the store, read by parquet's async reader: its byte ranges, and its metadata
 /// (with the page indexes when the reader's options ask for them).
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct ParquetFile {
     store: Arc<dyn ObjectStore>,
     path: Path,

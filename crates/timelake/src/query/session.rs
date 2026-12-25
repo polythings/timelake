@@ -15,7 +15,7 @@ use super::CATALOG;
 use super::catalog::{INFORMATION_SCHEMA, LakeCatalog};
 use super::limits::{QueryLimits, SessionMemory, check_time_buckets, query_timeout, within};
 use super::map_entries::split_map_entries;
-use super::provider::{TimelakeProvider, keys_known};
+use super::provider::{TimelakeProvider, keys_known, unused_name};
 use super::query_stats::{PlanCounters, QueryResult, ScanStats, Shared};
 use super::rewrite::LatestRewrite;
 use super::rollup::{definition_of, refresh_session, rollup_frame};
@@ -29,8 +29,6 @@ use crate::{Chunk, TableOptions, parse_duration, property};
 use crate::{DEFAULT_NAMESPACE, Table, TableName};
 use timelake_format::rollup::FunctionFamily;
 
-/// Name of the helper column of [`Session::latest`]'s fallback query.
-const ROW_NUMBER: &str = "__timelake_row_number";
 /// Scan partitions per core on remote object storage, where scans wait on requests, not CPU.
 const REMOTE_PARTITIONS_PER_CORE: usize = 4;
 const MIN_REMOTE_PARTITIONS: usize = 32;
@@ -376,13 +374,14 @@ impl Session {
     /// The newest row of every series among the files of `table`, which are all read.
     pub(crate) fn newest_rows(&self, table: Table, time_column: &str) -> Result<DataFrame> {
         let keys = table.contract().series_key.iter().map(ident).collect();
+        let number = unused_name(&table.schema(), "__timelake_row_number");
         let rn = row_number().partition_by(keys).order_by(vec![ident(time_column).sort(false, true)]).build()?;
         let df = self
             .ctx
             .read_table(Arc::new(TimelakeProvider::data(table)))?
-            .window(vec![rn.alias(ROW_NUMBER)])?
-            .filter(ident(ROW_NUMBER).eq(lit(1u64)))?
-            .drop_columns(&[ROW_NUMBER])?;
+            .window(vec![rn.alias(&number)])?
+            .filter(ident(&number).eq(lit(1u64)))?
+            .drop_columns(&[&number])?;
         Ok(df)
     }
 }

@@ -52,7 +52,7 @@ Durations are a number and a unit: `s`, `m` (minutes), `h`, `d`, `w` or `y`, or 
 
 **Timelake 0.7.0 and older must not write to such a table.** They go by the names. After two names were swapped, their appends and compaction take different readings for duplicates and remove them, without an error. Upgrade every process that writes to the table first. The settings don’t have to change for this version, and older ones get no better with it: their queries then return nulls for the renamed column in older rows, where they stopped with an error before.
 
-**The first `timelake maintain` after such a change rewrites the table.** If a name of a key column has also been another column’s, a file from 0.7.0 or older doesn’t tell which of the two it is sorted by. Until it is rewritten, queries sort each such file and remove copies within it, which takes longer. `timelake maintain` reads and writes each of these files once, so for a table that only has files from older versions, that is all of its data. The files it writes say which columns they are sorted by, and later runs leave them alone. Appends don’t start this: the compaction they bring merges small files, as in any other table.
+**The first `timelake maintain` after such a change rewrites the table.** If a name of a key column has also been another column’s, a file from 0.7.0 or older doesn’t tell which of the two it is sorted by. Until it is rewritten, queries sort each such file and remove copies within it, which takes longer. `timelake maintain` reads and writes each of these files once, so for a table that only has files from older versions, that is all of its data. If it says that there is `more to compact, run again`, run it again: one run merges at most 24 files of one commit in a partition. The files it writes say which columns they are sorted by, and later runs leave them alone. Appends don’t start this: the compaction they bring merges small files, as in any other table.
 
 The same goes for two other kinds of tables:
 
@@ -103,6 +103,27 @@ costs a request round trip per row group: with 20 ms per request, first queries 
 queries served from the block cache were 5–8% faster. So `auto` turns it on
 for local files and off on object storage. Timelake's scans ignore DataFusion's own
 `datafusion.execution.parquet.pushdown_filters`; scans that remove duplicates use pushdown either way.
+
+## Memory of compaction
+
+`compact-memory` limits what the files of the merges that run at the same time take, all together. What counts:
+
+- **Of a file in the order of the key,** a compressed row group, which can be the whole file, up to 16 MiB of open Parquet readers, and up to 60,000 rows (7,500 if they are wide). The Parquet footer says how much that is.
+- **Of any other file,** such as another engine’s, all its rows. If those of all these files fit into the limit, they are held as they are, and the files are sorted side by side, on all cores. If they don’t, they are held compressed, mostly in one to two times the size of the file, and one file is sorted after the other, which takes longer.
+
+If a merge needs more, it is done in parts, and files that don’t fit [stay as they are](/docs/cli#files-that-compaction-leaves-alone). With `0`, nothing is merged.
+
+**It isn’t the peak of the process.** What comes on top doesn’t depend on the number of files: up to 256 MiB of rows that are being sorted, the rows that are being written, the files read ahead, and memory that the process has freed, and that the system’s allocator hasn’t given back. Measured with `timelake maintain` on 24 files, on Linux with 2 cores:
+
+| Files | `compact-memory` | Peak | Peak with `MALLOC_ARENA_MAX=1` |
+| --- | --- | ---: | ---: |
+| Not in the order of the key, 160,000 rows of 102 columns each, 180 MB | 768 MiB (default) | 1.6 GB | 0.9 GB |
+| | 128 MiB | 1.4 GB | 0.6 GB |
+| The same rows in order, 212 MB | 768 MiB (default) | 1.1 GB | 1.0 GB |
+| | 128 MiB | 1.0 GB | 0.7 GB |
+| Not in order, 50,000 rows of 9 columns each, 5 MB | any | 0.2 GB | |
+
+On Linux, glibc keeps freed memory for each thread. The environment variable `MALLOC_ARENA_MAX=1` limits that, and made these runs take 1 to 10% more CPU time. So for a machine with 2 GB, set the variable, and leave the setting as it is. With less memory, lower the setting, too, to `134217728` (128 MiB), for example. Merges then have more parts, and files whose rows don’t fit stay as they are.
 
 ## Iceberg properties set at creation
 

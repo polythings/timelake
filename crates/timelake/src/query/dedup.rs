@@ -48,9 +48,6 @@ use super::stats::field_id;
 use crate::table::{LiveEntry, Table};
 use crate::write::file_partition;
 
-/// The column that carries each file's commit rank in a deduplicated scan (dropped before output).
-pub(super) const RANK: &str = "__timelake_rank";
-
 /// `files` (indices) in sets that have no time in common: by partition, or by their bounds if
 /// [the partitions don't tell](Table::partitions_tell_times). Files that may have rows without a time are in one set then.
 pub(super) fn apart_in_time(table: &Table, files: &[LiveEntry]) -> Vec<Vec<usize>> {

@@ -1855,7 +1855,7 @@ async fn rows_of(table: &Table, day: i32) -> u64 {
 /// Compaction merges files in the order that they name, and sorts them first only if it can be another column's. After a
 /// plain rename it can't: 0.7.0 finds no column under the old name, and stops. The file here isn't in its order, though it
 /// also names the key's columns, which no version of Timelake writes in such a table. So copies are left if compaction goes
-/// by it.
+/// by it, and a debug build finds that the merge got rows out of order.
 #[tokio::test]
 async fn compaction_goes_by_the_order_of_files_after_a_plain_rename() {
     let day = i32::try_from(T0 / DAY + 5).unwrap();
@@ -1871,7 +1871,14 @@ async fn compaction_goes_by_the_order_of_files_after_a_plain_rename() {
         for _ in 0..3 {
             (table, _) = table.append(std::slice::from_ref(&first), no_maintenance()).await.unwrap();
         }
-        let (table, report) = table.maintain(MaintainOptions::default()).await.unwrap();
+        let maintained = tokio::spawn(async move { table.maintain(MaintainOptions::default()).await.unwrap() }).await;
+        if trusted && cfg!(debug_assertions) {
+            let panic = maintained.unwrap_err().into_panic();
+            let message = panic.downcast_ref::<String>().unwrap();
+            assert!(message.starts_with("input 0 of a merge isn't sorted"), "{key}: {message}");
+            continue;
+        }
+        let (table, report) = maintained.unwrap();
         assert!(report.files_rewritten >= 4, "{key}: {report:?}");
         let left = rows_of(&table, day).await;
         assert_eq!(left > first.num_rows() as u64, trusted, "{key}: {left} rows");

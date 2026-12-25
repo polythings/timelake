@@ -21,7 +21,7 @@ use datafusion::prelude::Expr;
 
 use super::asof::AsofJoin;
 use super::in_time_order::InTimeOrder;
-use super::provider::{Kind, TimelakeProvider};
+use super::provider::{Kind, TimelakeProvider, unused_name};
 use super::rollup::unalias;
 use super::runs::over_readings;
 use super::settings::{SERIES_ORDER, WINDOW_SERIES_ORDER};
@@ -134,8 +134,9 @@ fn with_series(plan: LogicalPlan, time: &Origin) -> DfResult<(LogicalPlan, Vec<E
             let below = Origin { children: time.children[1..].to_vec(), ..time.clone() };
             let passed: HashSet<&Column> = p.expr.iter().filter_map(|e| column_of(e, p.input.schema())).collect();
             let missing = series_columns(&p.input, &below).into_iter().filter(|column| !passed.contains(column));
+            let name = |i: usize| unused_name(p.schema.as_arrow(), &format!("__timelake_series_{i}"));
             let missing: Vec<Expr> =
-                missing.enumerate().map(|(i, column)| Expr::Column(column).alias(format!("{SERIES}{i}"))).collect();
+                missing.enumerate().map(|(i, column)| Expr::Column(column).alias(name(i))).collect();
             let plan = Projection::try_new(p.expr.into_iter().chain(missing).collect(), p.input)?;
             (LogicalPlan::Projection(plan), None)
         }
@@ -152,9 +153,6 @@ fn with_series(plan: LogicalPlan, time: &Origin) -> DfResult<(LogicalPlan, Vec<E
     let series = series.unwrap_or_else(|| series_columns(&plan, time));
     Ok((plan, series.into_iter().map(Expr::Column).collect()))
 }
-
-/// The name of a column that [`with_series`] adds, before its number.
-const SERIES: &str = "__timelake_series_";
 
 /// The columns of `plan` that are the series key of the table that `time` comes from.
 fn series_columns(plan: &LogicalPlan, time: &Origin) -> Vec<Column> {
@@ -648,6 +646,8 @@ mod tests {
                 "SELECT site, integral(time, value) FROM iot.r JOIN (VALUES (1, 'x'), (2, 'x')) t(d, site) ON device = d
                  GROUP BY site",
                 "SELECT integral(time, value) FROM (SELECT DISTINCT * FROM iot.r)",
+                "SELECT integral(time, value) FROM (SELECT time, value, value AS __timelake_series_0
+                 FROM (SELECT DISTINCT * FROM iot.r))",
                 "SELECT site, integral(time, value) FROM (SELECT DISTINCT iot.r.*, site FROM iot.r
                  JOIN (VALUES (1, 'x'), (2, 'x')) t(d, site) ON device = d) s GROUP BY site",
             ] {

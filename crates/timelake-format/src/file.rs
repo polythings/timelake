@@ -10,7 +10,7 @@ use std::io::Write;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use arrow_array::{Array, ArrayRef, Float32Array, Float64Array, RecordBatch};
-use arrow_schema::{DataType, SchemaRef};
+use arrow_schema::{DataType, FieldRef, Schema, SchemaRef};
 use lakekit_iceberg::stats::ParquetStats;
 use parquet::arrow::ArrowSchemaConverter;
 use parquet::arrow::arrow_writer::{
@@ -212,13 +212,20 @@ pub struct FileWriter {
     schema: SchemaRef,
     writer: SerializedFileWriter<Buffer>,
     buffer: Buffer,
+    props: WriterPropertiesPtr,
     factory: ArrowRowGroupWriterFactory,
     /// The current row group's column writers, one per leaf column.
     columns: Option<Vec<ArrowColumnWriter>>,
     rows_in_group: usize,
     row_group_rows: usize,
-    /// Flush a row group once its encoded columns hold this many bytes, before `row_group_rows`.
+    /// End a row group once its rows take this many bytes in Arrow's format, before `row_group_rows`, and encode its
+    /// columns only then ([`Self::with_max_row_group_bytes`]).
     max_group_bytes: Option<usize>,
+    /// The rows of the current row group, if its columns are encoded when it ends, and their bytes.
+    waiting: Vec<RecordBatch>,
+    waiting_bytes: usize,
+    /// The bytes that the ended row groups had in Arrow's format.
+    ended_bytes: usize,
     /// Bytes taken by the caller so far.
     taken: u64,
     /// NaN counts of float columns, by field id.
@@ -249,17 +256,21 @@ impl FileWriter {
         let field_ids = parquet_schema.root_schema().get_fields().iter().map(id).collect();
         let row_group_rows = props.max_row_group_row_count().unwrap_or(usize::MAX).max(1);
         let buffer = Buffer::default();
-        let writer = SerializedFileWriter::new(buffer.clone(), parquet_schema.root_schema_ptr(), props)?;
+        let writer = SerializedFileWriter::new(buffer.clone(), parquet_schema.root_schema_ptr(), props.clone())?;
         let factory = ArrowRowGroupWriterFactory::new(&writer, schema.clone());
         Ok(Self {
             schema,
             writer,
             buffer,
+            props,
             factory,
             columns: None,
             rows_in_group: 0,
             row_group_rows,
             max_group_bytes: None,
+            waiting: vec![],
+            waiting_bytes: 0,
+            ended_bytes: 0,
             taken: 0,
             nan_counts: BTreeMap::new(),
             field_ids,
@@ -267,8 +278,10 @@ impl FileWriter {
         })
     }
 
-    /// Ends row groups once their encoded columns hold `bytes`, even before the row count, to
-    /// bound memory where it is scarce (128 MB in a Cloudflare Worker).
+    /// Bounds memory where it is scarce (128 MB in a Cloudflare Worker). Row groups end once their rows take `bytes` in
+    /// Arrow's format, even before the row count, and then their columns are encoded one after the other. An encoder
+    /// holds a compressor, a decompressor, a page, and a dictionary: with 100 columns, those of all of them take far
+    /// more than the rows.
     #[must_use]
     pub fn with_max_row_group_bytes(mut self, bytes: Option<usize>) -> Self {
         self.max_group_bytes = bytes;
@@ -288,18 +301,33 @@ impl FileWriter {
             return Err(ParquetError::General("batch schema differs from the file's".into()));
         }
         self.count_nans(batch);
-        // With a byte cap, encode in slices small enough to notice when the group is full.
+        // With a byte cap, go on in slices small enough to notice when the group is full.
         let step = if self.max_group_bytes.is_some() { BYTE_CHECK_ROWS } else { usize::MAX };
         let mut offset = 0;
         while offset < batch.num_rows() {
             let n = (self.row_group_rows - self.rows_in_group).min(batch.num_rows() - offset).min(step);
-            self.encode(&batch.slice(offset, n))?;
+            let rows = batch.slice(offset, n);
             offset += n;
-            let full = self.max_group_bytes.is_some_and(|max| self.group_memory() >= max);
+            if self.max_group_bytes.is_some() {
+                self.wait(rows)?;
+            } else {
+                self.encode(&rows)?;
+            }
+            let full = self.max_group_bytes.is_some_and(|max| self.waiting_bytes >= max);
             if self.rows_in_group == self.row_group_rows || full {
                 self.flush_row_group()?;
             }
         }
+        Ok(())
+    }
+
+    /// Keeps rows until the row group ends.
+    fn wait(&mut self, rows: RecordBatch) -> Result<(), ParquetError> {
+        self.rows_in_group += rows.num_rows();
+        for column in rows.columns() {
+            self.waiting_bytes += column.to_data().get_slice_memory_size()?;
+        }
+        self.waiting.push(rows);
         Ok(())
     }
 
@@ -318,17 +346,24 @@ impl FileWriter {
     /// Bytes the file has so far, including the open row group's estimated size.
     pub fn size(&self) -> u64 {
         let open: usize = self.columns.iter().flatten().map(ArrowColumnWriter::get_estimated_total_bytes).sum();
-        self.writer.bytes_written() as u64 + open as u64
+        self.writer.bytes_written() as u64 + open as u64 + self.waiting_size()
     }
 
-    fn group_memory(&self) -> usize {
-        self.columns.iter().flatten().map(ArrowColumnWriter::memory_size).sum()
+    /// About the size that the waiting rows will have in the file: they compress as those before them did.
+    fn waiting_size(&self) -> u64 {
+        let (waiting, ended) = (self.waiting_bytes as u64, self.ended_bytes as u64);
+        waiting.saturating_mul(self.writer.bytes_written() as u64).checked_div(ended).unwrap_or(waiting)
+    }
+
+    /// Ends the open row group. After that, [`Self::size`] is exact, and a better estimate for what comes next.
+    pub fn end_row_group(&mut self) -> Result<(), ParquetError> {
+        if self.rows_in_group > 0 { self.flush_row_group() } else { Ok(()) }
     }
 
     /// Memory the writer holds: the open row group and bytes not yet taken.
     pub fn memory_size(&self) -> usize {
         let open: usize = self.columns.iter().flatten().map(ArrowColumnWriter::memory_size).sum();
-        open + self.buffer.len()
+        open + self.waiting_bytes + self.buffer.len()
     }
 
     /// Finishes the file: the last bytes to upload, and the file's statistics.
@@ -375,7 +410,25 @@ impl FileWriter {
         Ok(())
     }
 
+    /// Ends the row group of the waiting rows. They are encoded column by column.
+    fn encode_waiting(&mut self) -> Result<(), ParquetError> {
+        let mut group = self.writer.next_row_group()?;
+        for (i, field) in self.schema.fields().iter().enumerate() {
+            let parts = self.waiting.iter().map(|rows| Ok(rows.column(i).clone()));
+            for chunk in encode_column(&self.props, field, parts)? {
+                chunk.append_to_row_group(&mut group)?;
+            }
+        }
+        group.close()?;
+        self.ended_bytes += std::mem::take(&mut self.waiting_bytes);
+        (self.waiting, self.rows_in_group) = (vec![], 0);
+        Ok(())
+    }
+
     fn flush_row_group(&mut self) -> Result<(), ParquetError> {
+        if !self.waiting.is_empty() {
+            return self.encode_waiting();
+        }
         let Some(columns) = self.columns.take() else { return Ok(()) };
         let chunks = self.close_columns(columns)?;
         let mut group = self.writer.next_row_group()?;
@@ -408,8 +461,27 @@ impl FileWriter {
     }
 }
 
+/// Encodes a top-level column of a row group, with all its `parts`, into a chunk for each of its leaves. It has a file
+/// writer of its own that only ever has this column, so that there are no encoders for the others beside it.
+pub(crate) fn encode_column(
+    props: &WriterPropertiesPtr,
+    field: &FieldRef,
+    parts: impl IntoIterator<Item = Result<ArrayRef, ParquetError>>,
+) -> Result<Vec<ArrowColumnChunk>, ParquetError> {
+    let schema: SchemaRef = Arc::new(Schema::new(vec![field.clone()]));
+    let parquet_schema = ArrowSchemaConverter::new().with_coerce_types(props.coerce_types()).convert(&schema)?;
+    let alone = SerializedFileWriter::new(std::io::sink(), parquet_schema.root_schema_ptr(), props.clone())?;
+    let mut leaves = ArrowRowGroupWriterFactory::new(&alone, schema).create_column_writers(0)?;
+    for part in parts {
+        for (writer, leaf) in leaves.iter_mut().zip(compute_leaves(field, &part?)?) {
+            writer.write(&leaf)?;
+        }
+    }
+    leaves.into_iter().map(ArrowColumnWriter::close).collect()
+}
+
 #[cfg(not(target_arch = "wasm32"))]
-fn panicked() -> ParquetError {
+pub(crate) fn panicked() -> ParquetError {
     ParquetError::General("a column encoder panicked".into())
 }
 
@@ -454,6 +526,7 @@ mod tests {
     use arrow_array::{Int32Array, StringArray, StructArray, TimestampMicrosecondArray};
     use arrow_schema::{Field, Schema, TimeUnit};
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    use parquet::file::metadata::RowGroupMetaData;
     use parquet::file::properties::WriterPropertiesBuilder;
 
     use super::*;
@@ -525,6 +598,37 @@ mod tests {
             (&b"n0"[..], &b"n9"[..])
         );
         assert_eq!(stats.iceberg.value_counts[&4], 90_000);
+    }
+
+    /// Encoding the columns one after the other when the row group ends doesn't change the file.
+    #[test]
+    fn columns_encoded_one_after_the_other_make_the_same_file() {
+        let write = |cap: Option<usize>| {
+            let mut writer = FileWriter::new(schema(), props(20_000)).unwrap().with_max_row_group_bytes(cap);
+            for from in 0..6 {
+                writer.write(&batch(from * 8192, 8192)).unwrap();
+            }
+            writer.finish().unwrap()
+        };
+        let ((all_at_once, stats), (one_by_one, same)) = (write(None), write(Some(usize::MAX)));
+        assert_eq!(stats.metadata.num_row_groups(), 3);
+        assert_eq!(all_at_once, one_by_one);
+        assert_eq!(format!("{:?}", stats.iceberg), format!("{:?}", same.iceberg));
+    }
+
+    #[test]
+    fn a_row_group_ends_at_its_size_in_memory() {
+        // 20 bytes per row, and the text.
+        let mut writer = FileWriter::new(schema(), props(1_000_000)).unwrap().with_max_row_group_bytes(Some(400_000));
+        writer.write(&batch(0, 50_000)).unwrap();
+        let (estimate, waiting) = (writer.size(), writer.rows_in_group);
+        writer.end_row_group().unwrap();
+        assert!(waiting > 0 && writer.rows_in_group == 0);
+        assert!(writer.size().abs_diff(estimate) < estimate / 4, "{estimate} was close to {}", writer.size());
+        let (_, stats) = writer.finish().unwrap();
+        let rows: Vec<_> = stats.metadata.row_groups().iter().map(RowGroupMetaData::num_rows).collect();
+        assert!(rows.len() > 1 && rows.iter().all(|rows| (1..=24_576).contains(rows)), "{rows:?}");
+        assert_eq!(rows.iter().sum::<i64>(), 50_000);
     }
 
     /// NaN is counted in the float columns before and after a nested one, by their own ids.

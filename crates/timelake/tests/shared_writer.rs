@@ -7,7 +7,7 @@
 
 pub mod common;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
@@ -18,7 +18,7 @@ use arrow::array::{
     StringArray, StructArray, TimestampMicrosecondArray,
 };
 use arrow::buffer::OffsetBuffer;
-use arrow::datatypes::{DataType, Field, Float64Type, Int64Type, Schema, TimestampMicrosecondType};
+use arrow::datatypes::{DataType, Field, Float64Type, Int32Type, Int64Type, Schema, TimestampMicrosecondType};
 use bytes::Bytes;
 use common::{
     Change, DAY, T0, batch, change_fields, change_metadata, files_under, no_maintenance, opts, rows, scalar_i64,
@@ -29,6 +29,8 @@ use futures::future::BoxFuture;
 use lakekit_core::{SeededRng, StoreError};
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::basic::{Compression, ZstdLevel};
+use parquet::file::properties::WriterProperties;
 use serde_json::{Value, json};
 use timelake::storage::Storage;
 use timelake::{
@@ -76,8 +78,9 @@ struct Faults {
     /// it fails too (the run is cut short).
     takes_effect: AtomicBool,
     stays_down: AtomicBool,
-    /// Every object read whole.
+    /// Every object read whole, and every part that was read of one.
     read: Mutex<Vec<String>>,
+    read_part_of: Mutex<Vec<String>>,
     /// What others do before each of the next metadata PUTs takes effect.
     before_publish: Mutex<VecDeque<BoxFuture<'static, ()>>>,
     /// Refuses every delete, and counts them.
@@ -243,6 +246,7 @@ impl Store for &EngineHost {
     }
 
     async fn get_range(&self, uri: &str, start: u64, len: u64) -> StoreResult<Vec<u8>> {
+        self.faults.read_part_of.lock().unwrap().push(uri.to_string());
         self.faults.takes_time().await;
         let bytes = self.storage.read(uri).await.map_err(|e| err(&e))?;
         let start = usize::try_from(start).unwrap().min(bytes.len());
@@ -3590,8 +3594,18 @@ fn without_ids(rows: &RecordBatch) -> RecordBatch {
     RecordBatch::try_new(schema, rows.columns().to_vec()).unwrap()
 }
 
-/// Adds the rows of the oldest data file of `iot.r` again, in a file with `change` applied to them.
-async fn add_file(dir: &tempfile::TempDir, change: fn(&RecordBatch) -> RecordBatch) -> String {
+/// Adds the rows of the oldest data file of `iot.r` again, in a file with `change` applied to them. It names the table's
+/// sort order, whether that's true or not.
+async fn add_file(dir: &tempfile::TempDir, change: impl Fn(&RecordBatch) -> RecordBatch) -> String {
+    add_file_in_order(dir, change, true).await
+}
+
+/// [`add_file`], and whether the file names the table's sort order.
+async fn add_file_in_order(
+    dir: &tempfile::TempDir,
+    change: impl Fn(&RecordBatch) -> RecordBatch,
+    names_order: bool,
+) -> String {
     use timelake_format::commit::{Change, commit};
 
     let lake = reopen(dir);
@@ -3603,10 +3617,15 @@ async fn add_file(dir: &tempfile::TempDir, change: fn(&RecordBatch) -> RecordBat
     let bytes = lake.storage().read(&file.path).await.unwrap();
     let rows = ParquetRecordBatchReaderBuilder::try_new(bytes).unwrap().build().unwrap().next().unwrap().unwrap();
     let rows = change(&rows);
-    let mut writer = ArrowWriter::try_new(vec![], rows.schema(), None).unwrap();
+    let compressed = WriterProperties::builder().set_compression(Compression::ZSTD(ZstdLevel::default())).build();
+    let mut writer = ArrowWriter::try_new(vec![], rows.schema(), Some(compressed)).unwrap();
     writer.write(&rows).unwrap();
     let bytes = writer.into_inner().unwrap();
-    (file.path, file.file_size) = (format!("{location}/data/added.parquet"), bytes.len() as u64);
+    (file.path, file.file_size) = (format!("{location}/data/added-{}.parquet", files.len()), bytes.len() as u64);
+    file.sort_order_id = file.sort_order_id.filter(|_| names_order);
+    file.record_count = rows.num_rows() as u64;
+    // They would be those of other rows.
+    (file.lower_bounds, file.upper_bounds) = (BTreeMap::new(), BTreeMap::new());
     lake.storage().write(&file.path, bytes.into()).await.unwrap();
     let path = file.path.clone();
     let change = Change::Append { files: vec![file], latest: None };
@@ -3812,17 +3831,6 @@ async fn compaction_sorts_a_file_that_only_claims_to_be_sorted() {
 /// reading before the older one, and a merge that believes it keeps the older one.
 #[tokio::test(flavor = "multi_thread")]
 async fn compaction_keeps_the_newer_copy_of_another_engines_file() {
-    let newer_first = |rows: &RecordBatch| {
-        let i = rows.schema().index_of("_ingest_ts").unwrap();
-        let (a, mut newer) = (rows.schema().index_of("a").unwrap(), rows.columns().to_vec());
-        let at = rows.column(i).as_primitive::<TimestampMicrosecondType>();
-        let later = at.unary::<_, TimestampMicrosecondType>(|at| at + 3_600_000_000);
-        newer[i] = Arc::new(later.with_timezone_opt(at.timezone().map(Arc::from)));
-        newer[a] = Arc::new(Int32Array::from_value(7, rows.num_rows()));
-        let newer = RecordBatch::try_new(rows.schema(), newer).unwrap();
-        let order: Vec<_> = (0..rows.num_rows()).flat_map(|row| [(1, row), (0, row)]).collect();
-        arrow::compute::interleave_record_batch(&[rows, &newer], &order).unwrap()
-    };
     // After a change of another column, the plan reads the footers, and finds that the file isn't sorted.
     for (engine, changed) in [(true, false), (true, true), (false, false), (false, true)] {
         let what = format!("engine: {engine}, another column renamed: {changed}");
@@ -3834,10 +3842,323 @@ async fn compaction_keeps_the_newer_copy_of_another_engines_file() {
         add_file(&dir, newer_first).await;
         let (table, report) = compacted(&dir, engine, &MaintainOptions::default()).await;
         assert_eq!((report.files_rewritten, report.files_written), (3, 1), "{what}");
-        let rows = [1, 2].into_iter().flat_map(|device| [(device, 0, 7), (device, 1, 7), (device, 2, -20 - device)]);
-        let rows = rows.map(|(device, minute, a)| vec![Some(device), Some(T0 + minute * 60_000_000), Some(a)]);
-        assert_eq!(stored_in_order(&table, &[2, 1, 3]).await, rows.collect::<Vec<_>>(), "{what}");
+        assert_eq!(stored_in_order(&table, &[2, 1, 3]).await, with_newer_copies(), "{what}");
         assert_eq!(compacted(&dir, engine, &MaintainOptions::default()).await.1.files_rewritten, 0, "{what}");
+    }
+}
+
+/// `rows`, each with a newer copy before it, in which `a` is 7.
+fn newer_first(rows: &RecordBatch) -> RecordBatch {
+    let i = rows.schema().index_of("_ingest_ts").unwrap();
+    let (a, mut newer) = (rows.schema().index_of("a").unwrap(), rows.columns().to_vec());
+    let at = rows.column(i).as_primitive::<TimestampMicrosecondType>();
+    let later = at.unary::<_, TimestampMicrosecondType>(|at| at + 3_600_000_000);
+    newer[i] = Arc::new(later.with_timezone_opt(at.timezone().map(Arc::from)));
+    newer[a] = Arc::new(Int32Array::from_value(7, rows.num_rows()));
+    let newer = RecordBatch::try_new(rows.schema(), newer).unwrap();
+    let order: Vec<_> = (0..rows.num_rows()).flat_map(|row| [(1, row), (0, row)]).collect();
+    arrow::compute::interleave_record_batch(&[rows, &newer], &order).unwrap()
+}
+
+/// The device, the time, and `a` of the rows of [`numbers_table`] with those of [`newer_first`], in the order of the key.
+fn with_newer_copies() -> Vec<Vec<Option<i64>>> {
+    let rows = [1, 2].into_iter().flat_map(|device| [(device, 0, 7), (device, 1, 7), (device, 2, -20 - device)]);
+    rows.map(|(device, minute, a)| vec![Some(device), Some(T0 + minute * 60_000_000), Some(a)]).collect()
+}
+
+/// [`newer_first`], and then a reading of a third device for each of [`MORE`], not in the order of their times.
+fn newer_first_and_more(rows: &RecordBatch) -> RecordBatch {
+    let more = arrow::compute::take_record_batch(rows, &Int32Array::from_value(0, MORE.len())).unwrap();
+    let schema = more.schema();
+    let columns = schema.fields().iter().zip(more.columns()).map(|(field, column)| {
+        let numbers = MORE.map(|i| match field.name().as_str() {
+            "time" => third_device(i)[1],
+            "device" => third_device(i)[0],
+            "a" => third_device(i)[2],
+            _ => None,
+        });
+        let numbers = arrow::array::Int64Array::from_iter(numbers);
+        if numbers.null_count() > 0 {
+            column.clone()
+        } else {
+            arrow::compute::cast(&numbers, field.data_type()).unwrap()
+        }
+    });
+    let more = RecordBatch::try_new(schema.clone(), columns.collect()).unwrap();
+    arrow::compute::concat_batches(&more.schema(), &[newer_first(rows), more]).unwrap()
+}
+
+const MORE: std::ops::Range<i32> = 0..2_000;
+
+/// `rows` in the opposite order, of devices whose numbers are higher by 3.
+fn backwards_of_others(rows: &RecordBatch) -> RecordBatch {
+    let last = i32::try_from(rows.num_rows()).unwrap() - 1;
+    let rows = arrow::compute::take_record_batch(rows, &(0..=last).rev().collect::<Int32Array>()).unwrap();
+    let (i, mut columns) = (rows.schema().index_of("device").unwrap(), rows.columns().to_vec());
+    columns[i] = Arc::new(columns[i].as_primitive::<Int32Type>().unary::<_, Int32Type>(|device| device + 3));
+    RecordBatch::try_new(rows.schema(), columns).unwrap()
+}
+
+/// Every file that isn't from [`add_file`] has each reading once, in the order of the key.
+async fn assert_keys_in_order(table: &Table, what: &str) {
+    for file in table.files().await.unwrap().iter() {
+        let path = file.data_file.file_path();
+        if path.contains("/added-") {
+            continue;
+        }
+        let bytes = table.lake().storage().read(path).await.unwrap();
+        let mut keys = vec![];
+        for rows in ParquetRecordBatchReaderBuilder::try_new(bytes).unwrap().build().unwrap() {
+            let rows = rows.unwrap();
+            let device = rows.column_by_name("device").unwrap().as_primitive::<Int32Type>().values().to_vec();
+            let time = rows.column_by_name("time").unwrap().as_primitive::<TimestampMicrosecondType>().values();
+            keys.extend(device.into_iter().zip(time.iter().copied()));
+        }
+        assert!(keys.is_sorted_by(|a, b| a < b), "{what}: {path}");
+    }
+}
+
+/// A copy of a reading: the device, the second, the insertion time, and the value.
+type ReadingCopy = (i32, i32, i64, i32);
+
+/// Files of other engines, with several copies of a reading in them, mostly in any order. Two copies in a file have
+/// different insertion times, or nothing says which one is later.
+fn random_files(rng: &mut rand::rngs::StdRng) -> Vec<Vec<ReadingCopy>> {
+    use rand::RngExt;
+    use rand::seq::SliceRandom;
+
+    const DEVICES: i32 = 5;
+    let seconds = [40, 200, 1000][rng.random_range(0..3)];
+    let mut files = vec![];
+    for _ in 0..rng.random_range(2..8) {
+        let copies = 0..rng.random_range(1..3 * DEVICES * seconds);
+        let copies =
+            copies.map(|_| (rng.random_range(0..DEVICES), rng.random_range(0..seconds), rng.random_range(0..4)));
+        let mut copies: Vec<_> = copies.collect::<BTreeSet<_>>().into_iter().collect();
+        if rng.random_range(0..3) > 0 {
+            copies.shuffle(rng);
+        }
+        let copies = copies.into_iter().map(|(device, second, at)| (device, second, at, rng.random_range(0..i32::MAX)));
+        files.push(copies.collect());
+    }
+    files
+}
+
+/// The device, the time, and the value of the last copy of every reading in `files`: that with the latest insertion time,
+/// and among those the one in the latest file.
+fn last_copies(files: &[Vec<ReadingCopy>]) -> Vec<Vec<Option<i64>>> {
+    let mut last = BTreeMap::new();
+    for (file, copies) in files.iter().enumerate() {
+        for &(device, second, at, value) in copies {
+            let copy = last.entry((device, second)).or_insert((at, file, value));
+            *copy = (*copy).max((at, file, value));
+        }
+    }
+    let reading = |((device, second), (_, _, value))| {
+        [i64::from(device), T0 + i64::from(second) * 1_000_000, i64::from(value)].map(Some).to_vec()
+    };
+    last.into_iter().map(reading).collect()
+}
+
+/// `copies` in the schema of `rows`, each with another text.
+fn copies_of(rows: &RecordBatch, copies: &[ReadingCopy]) -> RecordBatch {
+    let numbers = |number: fn(&ReadingCopy) -> i64| -> ArrayRef {
+        Arc::new(Int64Array::from_iter_values(copies.iter().map(number)))
+    };
+    let text = |value: i32| (value % 7 > 0).then(|| format!("{value:x}").repeat(value.unsigned_abs() as usize % 9));
+    let column = |field: &Arc<Field>| {
+        let column = match field.name().as_str() {
+            "time" => numbers(|copy| T0 + i64::from(copy.1) * 1_000_000),
+            "device" => numbers(|copy| i64::from(copy.0)),
+            "site" => Arc::new(copies.iter().map(|copy| text(copy.3)).collect::<StringArray>()),
+            "value" => numbers(|copy| i64::from(copy.3)),
+            _ => numbers(|copy| copy.2),
+        };
+        arrow::compute::cast(&column, field.data_type()).unwrap()
+    };
+    RecordBatch::try_new(rows.schema(), rows.schema().fields().iter().map(column).collect()).unwrap()
+}
+
+/// Both writers compact files of other engines in as much memory as there happens to be, until nothing is left to do.
+/// After each run, reads give the last copy of every reading, and the new files have it once, in the order of the key.
+#[tokio::test(flavor = "multi_thread")]
+async fn compaction_in_any_memory_keeps_the_last_copies() {
+    use rand::rngs::StdRng;
+    use rand::{RngExt, SeedableRng};
+
+    let (mut in_pieces, mut left) = ([0, 0], [0, 0]);
+    for seed in 0..30 {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let files = random_files(&mut rng);
+        let expected = last_copies(&files);
+        // From all rows to a sixteenth of them: a row takes about 50 bytes in Arrow's format.
+        let all: usize = files.iter().map(|copies| 50 * copies.len()).sum();
+        let memory = (all >> rng.random_range(0..5)) as u64;
+        for (n, engine) in [true, false].into_iter().enumerate() {
+            let (dir, lake) = temp_lake();
+            let table = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+            // Its file tells the others their partition.
+            table.append(&[batch(T0, 1, 1, 100, |_, _| 0.0).slice(99, 1)], no_maintenance()).await.unwrap();
+            timelake::flush().await;
+            for (i, copies) in files.iter().enumerate() {
+                add_file_in_order(&dir, |rows| copies_of(rows, copies), i % 2 == 0).await;
+            }
+            let options = MaintainOptions { memory: Some(memory), expire: false, ..MaintainOptions::default() };
+            for run in 0.. {
+                let what = format!("seed {seed}, {memory} bytes, engine: {engine}, run {run}");
+                assert!(run < 8, "{what}");
+                let (table, report) = compacted(&dir, engine, &options).await;
+                assert_keys_in_order(&table, &what).await;
+                let sql = "SELECT CAST(device AS BIGINT), CAST(time AS BIGINT), CAST(value AS BIGINT) FROM iot.r \
+                           WHERE device < 99 ORDER BY 1, 2";
+                let read: Vec<_> = rows(&Session::new(reopen(&dir)), sql).await.iter().flat_map(numbers).collect();
+                assert!(read == expected, "{what}: {} rows of {}", read.len(), expected.len());
+                in_pieces[n] += usize::from(report.files_written > 1);
+                left[n] += usize::from(!report.files_too_large.is_empty());
+                if report.files_rewritten == 0 {
+                    break;
+                }
+            }
+        }
+    }
+    let enough = in_pieces.into_iter().chain(left).all(|runs| runs >= 10);
+    assert!(enough, "{in_pieces:?} runs in pieces, {left:?} with files too large");
+}
+
+/// The device, the time, and `a` of a reading.
+fn third_device(i: i32) -> Vec<Option<i64>> {
+    let i = i64::from(i);
+    vec![Some(3), Some(T0 + i * 7 % i64::from(MORE.end) * 1_000_000), Some(i * 7919 % 10_007)]
+}
+
+/// The rows of a batch whose columns are all `BIGINT`.
+fn numbers(batch: &RecordBatch) -> Vec<Vec<Option<i64>>> {
+    let columns: Vec<_> = batch.columns().iter().map(AsArray::as_primitive::<Int64Type>).collect();
+    let value = |row: usize| columns.iter().map(move |c| c.is_valid(row).then(|| c.value(row))).collect();
+    (0..batch.num_rows()).map(value).collect()
+}
+
+/// A merge takes only as many files as `compact-memory` has room for: of one in order a part of the rows, and of any other
+/// all of them. A larger file stays as it is and is in the report, and no file is merged with one on its other side.
+/// However far compaction comes, reads give the same rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn compaction_sorts_as_much_as_it_may_hold() {
+    let mut expected: Vec<_> = MORE.map(third_device).collect();
+    expected.sort_unstable();
+    let others = [4, 5].into_iter().flat_map(|device| [(device, 0), (device, 1)]);
+    let others = others.map(|(device, minute)| vec![Some(device), Some(T0 + minute * 60_000_000), Some(7)]).collect();
+    let expected = [with_newer_copies(), expected, others].concat();
+    for engine in [true, false] {
+        let mut outcomes = vec![];
+        // Each limit is by a fifth higher than the last one.
+        let limits =
+            std::iter::successors(Some(500_u64), |limit| Some(limit * 6 / 5)).take_while(|&limit| limit < 1 << 20);
+        for memory in std::iter::once(0).chain(limits) {
+            let what = format!("engine: {engine}, memory: {memory}");
+            let (dir, lake) = temp_lake();
+            let table = numbers_table(&lake).await;
+            // No later file has these readings, so nothing would hide wrong ones.
+            let small = add_file(&dir, |rows| newer_first(&backwards_of_others(rows))).await;
+            // The insertion times of the second file are the same, and it was committed later.
+            let large = add_file_in_order(&dir, newer_first_and_more, false).await;
+            let last = add_file(&dir, newer_first).await;
+            table.set_properties(&[("compact-memory", Some(memory.to_string().as_str()))]).await.unwrap();
+            let mut runs = vec![];
+            loop {
+                let (table, report) = compacted(&dir, engine, &MaintainOptions::default()).await;
+                let session = Session::new(reopen(&dir));
+                let sql =
+                    "SELECT CAST(device AS BIGINT), CAST(time AS BIGINT), CAST(a AS BIGINT) FROM iot.r ORDER BY 1, 2";
+                let read: Vec<_> = rows(&session, sql).await.iter().flat_map(numbers).collect();
+                assert_eq!(read, expected, "{what}");
+                assert_keys_in_order(&table, &what).await;
+                let unsorted: Vec<_> = [&small, &large, &last].map(|f| report.files_too_large.contains(f)).into();
+                if report.files_rewritten == 0 {
+                    assert!(!report.more_to_compact, "{what}");
+                    if unsorted == [false; 3] {
+                        assert_eq!(stored_in_order(&table, &[2, 1, 3]).await, expected, "{what}");
+                    }
+                    outcomes.push((runs, unsorted, report.files_too_large.len()));
+                    break;
+                }
+                runs.push((report.files_rewritten, report.files_written, report.more_to_compact));
+                assert!(runs.len() < 5, "{what}: {runs:?}");
+            }
+        }
+        outcomes.dedup();
+        let (sorted, stays) = (false, true);
+        // Without memory, nothing is merged, and the report names all files.
+        assert_eq!(outcomes.first(), Some(&(vec![], vec![stays, stays, stays], 5)), "engine: {engine}: {outcomes:?}");
+        // The large file stays by itself.
+        let without_it = (vec![(4, 2, false)], vec![sorted, stays, sorted], 1);
+        assert!(outcomes.contains(&without_it), "engine: {engine}: {outcomes:?}");
+        assert_eq!(outcomes.last(), Some(&(vec![(5, 1, false)], vec![sorted, sorted, sorted], 0)), "engine: {engine}");
+        // More memory never leaves more files.
+        assert!(outcomes.is_sorted_by(|less, more| less.2 >= more.2), "engine: {engine}: {outcomes:?}");
+    }
+}
+
+/// The shared writer reads nothing but the footer of a file whose key columns alone don't fit into the memory of a merge.
+#[tokio::test(flavor = "multi_thread")]
+async fn key_columns_that_do_not_fit_are_not_read() {
+    let mut reads = vec![];
+    for memory in [100, 1 << 20] {
+        let (dir, lake) = temp_lake();
+        numbers_table(&lake).await;
+        let unsorted = add_file(&dir, newer_first).await;
+        let lake = reopen(&dir);
+        let host = EngineHost::new(&lake);
+        let location = lake.table("iot.r").await.unwrap().location().to_string();
+        let state = TableState::load(&&host, &location).await.unwrap();
+        let options = MaintainOptions { memory: Some(memory), ..MaintainOptions::default() };
+        let (_, report) = timelake_format::maintain::maintain(&&host, state, &options).await.unwrap();
+        assert_eq!(report.files_too_large.contains(&unsorted), memory == 100);
+        let read = std::mem::take(&mut *host.faults.read_part_of.lock().unwrap());
+        reads.push(read.iter().filter(|uri| **uri == unsorted).count());
+    }
+    // The footer, and otherwise also the key columns, and all rows.
+    assert_eq!(reads, [1, 3]);
+}
+
+/// An append counts even if the merge after it would take more memory than `compact-memory` allows: the merge is left out,
+/// and the report names its files. The next append reads their footers and none of their rows. Where there is more memory,
+/// they are merged.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_append_is_answered_if_its_merge_takes_too_much_memory() {
+    const APPENDS: i64 = 12;
+    for engine in [true, false] {
+        let (dir, lake) = temp_lake();
+        let mut o = opts();
+        o.properties.insert(property::COMPACT_MEMORY.into(), "1000".into());
+        let mut table = lake.create_table("iot.r", &schema(), o).await.unwrap();
+        let host = EngineHost::new(&lake);
+        let mut state = TableState::load(&&host, table.location()).await.unwrap();
+        for n in 1..=APPENDS {
+            let new = [batch(T0 + n * 60_000_000, 50, 1_000_000, 10, |_, _| 1.0)];
+            let maintenance = if engine {
+                let (newer, report) = table.append(&new, AppendOptions::default()).await.unwrap();
+                table = newer;
+                report.maintenance.map(Result::unwrap)
+            } else {
+                let (newer, report) = append(&&host, state, &new, &SharedAppend::default()).await.unwrap();
+                state = newer;
+                report.maintenance.map(Result::unwrap)
+            };
+            let left = maintenance.map_or_else(Vec::new, |report| report.files_too_large);
+            // Eight files are enough for a merge.
+            let what = format!("engine: {engine}, append {n}");
+            assert_eq!(left.len(), if n < 8 { 0 } else { usize::try_from(n).unwrap() }, "{what}");
+            let mut read = std::mem::take(&mut *host.faults.read_part_of.lock().unwrap());
+            read.retain(|uri| uri.contains("/data/"));
+            let files: HashSet<_> = read.iter().collect();
+            assert!(read.len() == files.len() && files.len() <= left.len(), "{what}: {read:?}");
+        }
+        timelake::flush().await;
+        let enough = MaintainOptions { memory: Some(1 << 30), ..MaintainOptions::default() };
+        let (_, report) = compacted(&dir, engine, &enough).await;
+        assert_eq!((report.files_rewritten, report.files_written, report.files_too_large), (12, 1, vec![]));
+        let count = rows(&Session::new(reopen(&dir)), "SELECT value FROM iot.r").await;
+        assert_eq!(common::f64_values(&count).len(), 500 * usize::try_from(APPENDS).unwrap());
     }
 }
 

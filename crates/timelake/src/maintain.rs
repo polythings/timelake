@@ -4,28 +4,32 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use arrow::array::RecordBatch;
-use arrow::compute::concat_batches;
 use arrow::datatypes::SchemaRef;
 use futures::{StreamExt, TryStreamExt, stream};
 use iceberg::spec::{DataFile, ManifestStatus, SnapshotRef, TableMetadata};
-use parquet::arrow::ParquetRecordBatchStreamBuilder;
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
+use parquet::arrow::async_reader::AsyncFileReader;
 use timelake_format::columns::TableColumns;
 use timelake_format::commit::MAX_ATTEMPTS;
+use timelake_format::error::WriteResult;
 use timelake_format::layout::{expired_files_prefix, metadata_uri};
 use timelake_format::maintain::{
-    CompactionPlan, ExpiredFiles, FirstError, InUse, MAX_FAILED_LISTS, MAX_MERGE_INPUTS, MAX_PLANS, METADATA_READS,
-    Missing, PRUNED_AT_ONCE, PlanFile, Pruning, RetentionPlan, RunLists, SnapshotTime, compaction_plan as plan,
-    due_lists, expired_snapshots, replaced_at, retention_plan, split_expired,
+    CompactionPlan, ExpiredFiles, FirstError, Footers, InUse, MAX_FAILED_LISTS, MAX_MERGE_INPUTS, MAX_PLANS,
+    METADATA_READS, Missing, PRUNED_AT_ONCE, PieceFile, PieceStep, Pieces, PlanFile, Pruning, RetentionPlan, RunLists,
+    SnapshotTime, compaction_plan as plan, due_lists, expired_snapshots, replaced_at, retention_plan, split_expired,
 };
 pub use timelake_format::maintain::{MaintainOptions, MaintainReport, MaintainSteps};
 use timelake_format::merge::{Merge, MergeOptions, Step};
-use timelake_format::rows::{align_batch, stable_sort};
-use tokio::sync::{Semaphore, mpsc};
+use timelake_format::rows::align_batch;
+use timelake_format::sort::{Hold, OrderCheck, RunSorter, Runs, SortedRows, key_columns};
+use timelake_format::windows::{Reading, RowGroupReader, WindowSize, Windows};
+use tokio::sync::{Semaphore, SemaphorePermit, mpsc};
+use tokio::task::JoinSet;
 
 use crate::TableName;
 use crate::commit::{BaseFile, Change, Next, commit, find, look, publish_retrying, rebase, rows_writable};
@@ -34,16 +38,28 @@ use crate::rollup::{FirstRecord, RollupRefresh, begin_record, lacking, refresh_a
 use crate::storage::{ParquetFile, Uploads};
 use crate::summary;
 use crate::table::{LiveEntry, Table};
-use crate::write::{PartitionWriter, file_partition, row_groups, writer_properties};
+use crate::write::{PartitionWriter, file_partition, writer_properties};
 
-/// Rows per batch when reading a data file back for compaction. Batches of 1,024 to 16,384 rows
-/// measured the same time and memory on a server (spec 19); the WebAssembly writer reads smaller
-/// ones for its memory limit.
-const READ_BATCH_ROWS: usize = 4 * 1024;
+/// What is decoded of a data file at once for compaction: a page of the files that the engine writes, or less if rows
+/// are wide. The merge has a window, the next one waits, and the one after that is being decoded ([`READ_AHEAD`]).
+const WINDOW: Reading = Reading {
+    window: WindowSize { rows: timelake_format::file::DATA_PAGE_ROWS, bytes: 4 << 20 },
+    open: 16 << 20,
+    at_once: 3,
+};
+/// The same for a file that is sorted, which holds its rows anyway: the fewer windows, the less a sort has to do.
+const WINDOW_TO_SORT: Reading =
+    Reading { window: WindowSize { rows: timelake_format::file::DATA_PAGE_ROWS, bytes: 16 << 20 }, ..WINDOW };
 /// Batches each input of a compaction reads ahead of the merge (decoding overlaps merging).
 const READ_AHEAD: usize = 1;
 /// Rows per batch the merge hands the writer.
 const MERGED_BATCH_ROWS: usize = 64 * 1024;
+/// How a file that isn't in order is sorted. The next run is read while one is sorted.
+const RUNS: Runs = Runs { bytes: 128 << 20, batch_rows: 8192, open: 2 << 20 };
+/// How many bytes of rows are sorted at once if there is room for the rows of all files of a merge, or how many files, if
+/// that is more: sorting takes a copy of a column at a time.
+const SORTING_BYTES: usize = 256 << 20;
+const CONCURRENT_SORTS: usize = 4;
 /// Groups compaction rewrites at once, at most: each holds the row group it is writing.
 const CONCURRENT_REWRITES: usize = 4;
 /// How many manifest lists or manifests expiry reads at once.
@@ -319,6 +335,7 @@ impl Attempt {
         let lost = self.report.bytes_rewritten;
         let left = opts.max_bytes.map(|max| max.saturating_sub(lost));
         let opts = MaintainOptions { max_bytes: left, ..opts.clone() };
+        self.report.files_too_large.clear();
         let plan = compaction_plan(base, &opts, read_footers).await?;
         let files: Vec<_> = plan.groups.iter().flat_map(|(_, files)| files.clone()).collect();
         let bytes: u64 = files.iter().map(|f| f.data_file.file_size_in_bytes()).sum();
@@ -329,7 +346,8 @@ impl Attempt {
             self.report.more_to_compact = true;
             return Ok((None, true));
         }
-        let (merged, unmatched) = merge_groups(base, plan.groups, &mut self.partitions, &mut self.report).await?;
+        let memory = Memory::new(opts.memory_limit(base.contract()));
+        let (merged, unmatched) = merge_groups(base, plan.groups, &memory, self).await?;
         self.report.partitions_compacted = self.partitions.len();
         let matched = unmatched.is_empty();
         self.report.files_unmatched.extend(unmatched);
@@ -342,15 +360,16 @@ impl Attempt {
 async fn merge_groups(
     table: &Table,
     groups: Vec<(Option<i32>, Vec<LiveEntry>)>,
-    partitions: &mut HashSet<Option<i32>>,
-    report: &mut MaintainReport,
+    memory: &Memory,
+    attempt: &mut Attempt,
 ) -> Result<(Option<Table>, Vec<String>)> {
     let uploads = Uploads::default();
-    let results = rewrite_groups(table, &groups, &uploads).await?;
+    let results = rewrite_groups(table, &groups, memory, &uploads).await?;
     let (mut removed, mut added, mut sequence_numbers) = (vec![], vec![], vec![]);
     let (mut outcome, mut unmatched) = (Ok(()), vec![]);
+    let report = &mut attempt.report;
     for ((partition, files), result) in groups.into_iter().zip(results) {
-        let bytes = files.iter().map(|e| e.data_file.file_size_in_bytes()).sum();
+        let bytes = |files: &[LiveEntry]| files.iter().map(|e| e.data_file.file_size_in_bytes()).sum();
         let rewritten = match result {
             Ok(Rewrite::Done(rewritten)) => rewritten,
             Ok(Rewrite::Unmatched(paths)) => {
@@ -359,19 +378,24 @@ async fn merge_groups(
             }
             Err(e) => {
                 // At most, but the limit of a run may count too much, not too little.
-                report.bytes_rewritten = report.bytes_rewritten.saturating_add(bytes);
+                report.bytes_rewritten = report.bytes_rewritten.saturating_add(bytes(&files));
                 outcome = outcome.and(Err(e));
                 continue;
             }
         };
-        partitions.insert(partition);
-        report.merged(files.len(), bytes, rewritten.rows_in, rewritten.rows_out);
-        // The files are a run in commit order (older first, so "later row wins" means "latest write
-        // wins"); the new files take the run's place in that order.
-        let sequence_number = files.iter().map(|f| f.sequence_number).max().unwrap_or_default();
-        sequence_numbers.extend(std::iter::repeat_n(sequence_number, rewritten.files.len()));
-        added.extend(rewritten.files);
-        removed.extend(files);
+        report.files_too_large.extend(rewritten.files_too_large);
+        report.more_to_compact |= rewritten.more_to_compact;
+        for Merged { inputs, files: new, rows_in, rows_out } in rewritten.merged {
+            let files = &files[inputs];
+            attempt.partitions.insert(partition);
+            report.merged(files.len(), bytes(files), rows_in, rows_out);
+            // The files are a run in commit order (older first, so "later row wins" means "latest write
+            // wins"); the new files take the run's place in that order.
+            let sequence_number = files.iter().map(|f| f.sequence_number).max().unwrap_or_default();
+            sequence_numbers.extend(std::iter::repeat_n(sequence_number, new.len()));
+            added.extend(new);
+            removed.extend_from_slice(files);
+        }
     }
     if outcome.is_ok() && removed.is_empty() {
         return Ok((None, unmatched));
@@ -392,58 +416,235 @@ async fn merge_groups(
     Ok((Some(committed?.0), unmatched))
 }
 
+/// What the merges that run at the same time may hold in memory together.
+struct Memory {
+    /// A permit per file that is read: as many as one merge may read.
+    inputs: Semaphore,
+    /// A permit per [`Self::UNIT`] of `bytes`. A merge has as many as its files take, or all if it has files to sort,
+    /// since nobody knows how much those take. Before that, each check of a file's order has some while it reads.
+    rows: Semaphore,
+    /// How many bytes the files of a merge may hold.
+    bytes: usize,
+}
+
+impl Memory {
+    const UNIT: usize = 64 << 10;
+
+    fn new(bytes: usize) -> Self {
+        Self { inputs: Semaphore::new(MAX_MERGE_INPUTS), rows: Semaphore::new(Self::units(bytes)), bytes }
+    }
+
+    fn units(bytes: usize) -> usize {
+        bytes.div_ceil(Self::UNIT).min(u32::MAX as usize)
+    }
+
+    /// Waits until there is room for a merge of `files`.
+    async fn room_for(&self, files: &[PieceFile]) -> SemaphorePermit<'_> {
+        let bytes = files.iter().fold(0, |sum: usize, file| sum.saturating_add(file.memory));
+        self.room(if files.iter().any(|file| file.to_sort) { self.bytes } else { bytes }).await
+    }
+
+    /// Waits until there is room for this many `bytes`, or until nothing else has any, if they are more than there is.
+    /// Whoever has room doesn't wait for more, so one can go on.
+    async fn room(&self, bytes: usize) -> SemaphorePermit<'_> {
+        let units = u32::try_from(Self::units(bytes.min(self.bytes))).expect("there are no more than that");
+        self.rows.acquire_many(units).await.expect("the semaphore is never closed")
+    }
+}
+
+/// What the rows of files that are sorted at the same time may hold together, in Arrow's format.
+struct Together {
+    room: usize,
+    held: AtomicUsize,
+}
+
+impl Together {
+    /// Counts `bytes` more. Returns whether they still fit.
+    fn add(&self, bytes: usize) -> bool {
+        self.held.fetch_add(bytes, Ordering::Relaxed).saturating_add(bytes) <= self.room
+    }
+}
+
 /// Rewrites each group of files of a partition, uploads queued in `uploads`. Groups are rewritten
-/// at once while they read no more files together than one merge may: the memory one merge is
-/// allowed. Every rewrite runs to its end, so one that fails doesn't drop the others halfway with
-/// their uploads open.
+/// at once while they take no more `memory` together than one merge may. Every rewrite runs to its
+/// end, so one that fails doesn't drop the others halfway with their uploads open.
 async fn rewrite_groups(
     table: &Table,
     groups: &[(Option<i32>, Vec<LiveEntry>)],
+    memory: &Memory,
     uploads: &Uploads,
 ) -> Result<Vec<Result<Rewrite>>> {
     let props = writer_properties(table)?;
-    let inputs = Semaphore::new(MAX_MERGE_INPUTS);
+    let props = &props;
     // The futures are created up front so the returned future stays `Send`.
     let rewrites: Vec<_> = groups
         .iter()
-        .map(|(partition, files)| {
-            let (inputs, writer) = (&inputs, PartitionWriter::new(table, *partition, &props, uploads));
-            async move {
-                let n = u32::try_from(files.len().min(MAX_MERGE_INPUTS)).unwrap_or(u32::MAX);
-                let _permits = inputs.acquire_many(n).await.expect("the semaphore is never closed");
-                rewrite_partition(table, files, writer).await
-            }
+        .map(|(partition, files)| async move {
+            let n = u32::try_from(files.len().min(MAX_MERGE_INPUTS)).unwrap_or(u32::MAX);
+            let _permits = memory.inputs.acquire_many(n).await.expect("the semaphore is never closed");
+            let writer = || PartitionWriter::new(table, *partition, props, uploads);
+            rewrite_partition(table, files, writer, memory).await
         })
         .collect();
     Ok(futures::stream::iter(rewrites).buffered(CONCURRENT_REWRITES).collect().await)
 }
 
-/// Merges the rows of `files` (oldest commit first), files of one partition, into sorted,
-/// deduplicated new files that `writer` writes, as streams (spec 19): memory is a few batches per
-/// file and the row group being written, however large the partition.
-async fn rewrite_partition(table: &Table, files: &[LiveEntry], mut writer: PartitionWriter<'_>) -> Result<Rewrite> {
-    let contract = table.contract();
-    let order = contract.write_order();
-    let unique = if contract.dedup { contract.sort_columns().len() } else { 0 };
+/// Merges the rows of `files` (oldest commit first), files of one partition, into sorted, deduplicated new files, in as
+/// many [`Pieces`] as `memory` takes. Each is written by a `writer` of its own.
+async fn rewrite_partition<'a>(
+    table: &Table,
+    files: &[LiveEntry],
+    writer: impl Fn() -> PartitionWriter<'a>,
+    memory: &Memory,
+) -> Result<Rewrite> {
+    let order = table.contract().write_order();
+    let opened = match open_group(table, files).await? {
+        Ok(opened) => opened,
+        Err(unmatched) => return Ok(Rewrite::Unmatched(unmatched)),
+    };
+    let checked: Vec<_> =
+        files.iter().zip(&opened).map(|(e, file)| check_order(table, (e, file), &order, memory)).collect();
+    let checked = futures::future::try_join_all(checked).await?;
+    let _room = memory.room_for(&checked).await;
+    let (merged, pieces) = merge_pieces(table, (&opened, &checked), writer, memory.bytes).await?;
+    let files_too_large = pieces.too_large().iter().map(|&i| files[i].data_file.file_path().to_string()).collect();
+    Ok(Rewrite::Done(Rewritten { merged, files_too_large, more_to_compact: pieces.more_to_compact() }))
+}
+
+/// Merges a group of files, `opened` and `checked`, in as many [`Pieces`] as `memory` bytes take.
+async fn merge_pieces<'t, 'a>(
+    table: &'t Table,
+    (opened, checked): (&[Opened], &[PieceFile]),
+    writer: impl Fn() -> PartitionWriter<'a>,
+    memory: usize,
+) -> Result<(Vec<Merged>, Pieces<'t>)> {
+    let order = table.contract().write_order();
+    let mut pieces = Pieces::new(table.contract(), checked.to_vec(), memory);
+    let at_once = if pieces.have_room() { sort_at_once(table, opened, checked, memory).await? } else { None };
+    let mut sorted = at_once.unwrap_or_else(|| {
+        pieces.compress();
+        opened.iter().map(|_| None).collect()
+    });
+    let mut merged = vec![];
+    loop {
+        match pieces.next_step() {
+            PieceStep::Sort { file, room, hold } => {
+                sorted[..pieces.done()].fill_with(|| None);
+                let rows = if let Some(rows) = sorted[file].take() {
+                    Some(rows).filter(|rows| rows.held <= room)
+                } else {
+                    let sorter = RunSorter::new(table.schema(), order.clone(), hold, RUNS, room);
+                    in_task(sort(opened[file].rows_to_sort(table.schema()), sorter, None)).await?
+                };
+                pieces.sorted(rows.as_ref().map(|rows| rows.held));
+                if rows.is_none() {
+                    // Nothing counts the files after this one that were sorted at the same time. Those before it do count:
+                    // they are merged next.
+                    sorted[file..].fill_with(|| None);
+                }
+                sorted[file] = rows;
+            }
+            PieceStep::Merge(inputs) => {
+                let read = |i: usize| {
+                    let rows = sorted[i].take();
+                    pieces.check_input(i, rows.is_some())?;
+                    Ok(rows.map_or_else(|| read_ahead(opened[i].rows(table.schema())), send_sorted))
+                };
+                let rows = inputs.clone().map(read).collect::<Result<_>>()?;
+                let (files, rows_in, rows_out) = merge(table, rows, writer()).await?;
+                merged.push(Merged { inputs, files, rows_in, rows_out });
+            }
+            PieceStep::Done => return Ok((merged, pieces)),
+        }
+    }
+}
+
+/// Opens `files`. If the columns of some can't be matched with the table's, it returns their paths instead.
+async fn open_group(table: &Table, files: &[LiveEntry]) -> Result<Result<Vec<Opened>, Vec<String>>> {
     let columns = table.columns();
     // The futures are created up front so the returned future stays `Send`.
     let opened: Vec<_> = files.iter().map(|e| open(table, &columns, &e.data_file)).collect();
     let opened = futures::future::try_join_all(opened).await?;
     let unmatched = files.iter().zip(&opened).filter(|(_, opened)| opened.is_none());
     let unmatched: Vec<_> = unmatched.map(|(e, _)| e.data_file.file_path().to_string()).collect();
-    if !unmatched.is_empty() {
-        return Ok(Rewrite::Unmatched(unmatched));
-    }
-    let mut inputs: Vec<_> = files
-        .iter()
-        .zip(opened.into_iter().flatten())
-        .map(|(e, opened)| {
-            let sorted = contract.in_key_order(e.data_file.sort_order_id(), opened.metadata());
-            read_ahead(table.schema(), opened, (!sorted && !order.is_empty()).then(|| order.clone()))
+    Ok(if unmatched.is_empty() { Ok(opened.into_iter().flatten().collect()) } else { Err(unmatched) })
+}
+
+/// The rows of those of `files` that have to be sorted, held in Arrow's format, and `None` for the others. Nothing at all
+/// if they take more than `room` bytes together with what a merge holds of the others: footers can be wrong about that.
+async fn sort_at_once(
+    table: &Table,
+    files: &[Opened],
+    checked: &[PieceFile],
+    room: usize,
+) -> Result<Option<Vec<Option<SortedRows>>>> {
+    let others: usize = checked.iter().filter(|file| !file.to_sort).map(|file| file.memory).sum();
+    let room = room.saturating_sub(others);
+    let together = Arc::new(Together { room, held: AtomicUsize::new(0) });
+    let to_sort = || files.iter().zip(checked).enumerate().filter(|(_, (_, checked))| checked.to_sort);
+    let largest = to_sort().map(|(_, (_, file))| file.rows.unwrap_or(SORTING_BYTES).max(1)).max().unwrap_or(1);
+    let order = table.contract().write_order();
+    // The futures are created up front so the returned future stays `Send`.
+    let sorts: Vec<_> = to_sort()
+        .map(|(i, (file, _))| {
+            let sorter = RunSorter::new(table.schema(), order.clone(), Hold::Rows, RUNS, room);
+            let sort = sort(file.rows_to_sort(table.schema()), sorter, Some(Arc::clone(&together)));
+            async move { Ok::<_, Error>((i, in_task(sort).await?)) }
         })
         .collect();
+    let at_once = (SORTING_BYTES / largest).clamp(CONCURRENT_SORTS, MAX_MERGE_INPUTS);
+    let mut sorts = futures::stream::iter(sorts).buffered(at_once);
+    let mut sorted: Vec<_> = files.iter().map(|_| None).collect();
+    while let Some((i, rows)) = sorts.try_next().await? {
+        let Some(rows) = rows else { return Ok(None) };
+        sorted[i] = Some(rows);
+    }
+    Ok(Some(sorted))
+}
+
+/// A file that is about to be merged, with its footer. If that doesn't say that it's in the order of the columns `order`,
+/// this reads them. If they alone take more `memory` than a merge may use, the file counts as one to sort.
+async fn check_order(
+    table: &Table,
+    (e, file): (&LiveEntry, &Opened),
+    order: &[String],
+    memory: &Memory,
+) -> Result<PieceFile> {
+    let known_sorted = table.contract().in_key_order(e.data_file.sort_order_id(), file.metadata.metadata());
+    let to_sort = if known_sorted || order.is_empty() {
+        false
+    } else {
+        let keys = file.keys(&table.schema(), order)?;
+        let bytes = keys.windows.memory();
+        bytes > memory.bytes || {
+            let _room = memory.room(bytes).await;
+            !in_task(is_in_order(keys)).await?
+        }
+    };
+    let size = e.data_file.file_size_in_bytes();
+    Ok(PieceFile {
+        sequence_number: e.sequence_number,
+        size,
+        memory: file.windows.memory(),
+        rows: file.windows.all_rows(),
+        to_sort,
+        known_sorted,
+    })
+}
+
+/// Merges `inputs`, the rows of files in commit order (oldest first), each sorted, into deduplicated new files, as
+/// streams (spec 19): memory is a few batches per file and the row group being written, however large the partition.
+/// Returns the files, the rows read, and the rows written.
+async fn merge(
+    table: &Table,
+    mut inputs: Vec<mpsc::Receiver<Result<RecordBatch>>>,
+    mut writer: PartitionWriter<'_>,
+) -> Result<(Vec<DataFile>, u64, u64)> {
+    let contract = table.contract();
+    let order = contract.write_order();
+    let unique = if contract.dedup { contract.sort_columns().len() } else { 0 };
     let keys: Vec<&str> = order.iter().map(String::as_str).collect();
-    let options = MergeOptions { inputs: files.len(), unique, batch_rows: MERGED_BATCH_ROWS };
+    let options = MergeOptions { inputs: inputs.len(), unique, batch_rows: MERGED_BATCH_ROWS };
     let mut merge = Merge::new(table.schema(), &keys, options)?;
     let merged = async {
         loop {
@@ -451,6 +652,7 @@ async fn rewrite_partition(table: &Table, files: &[LiveEntry], mut writer: Parti
                 Step::Need(i) => {
                     let batch = inputs[i].recv().await.transpose()?;
                     merge.push(i, batch)?;
+                    debug_assert!(merge.is_sorted(i), "input {i} of a merge isn't sorted");
                 }
                 Step::Output(batch) => writer.write(&batch).await?,
                 Step::Done => return Ok::<_, Error>(()),
@@ -463,7 +665,7 @@ async fn rewrite_partition(table: &Table, files: &[LiveEntry], mut writer: Parti
         return Err(e);
     }
     let (rows_in, rows_out, _) = merge.stats();
-    Ok(Rewrite::Done(Rewritten { files: writer.finish().await?, rows_in, rows_out }))
+    Ok((writer.finish().await?, rows_in, rows_out))
 }
 
 /// What became of a group of files.
@@ -473,8 +675,18 @@ enum Rewrite {
     Unmatched(Vec<String>),
 }
 
-/// What rewriting a group of files wrote, and the rows it merged.
+/// What rewriting a group of files wrote.
 struct Rewritten {
+    merged: Vec<Merged>,
+    /// The files that stay because merging them takes too much memory.
+    files_too_large: Vec<String>,
+    /// A later run can merge the new files with each other.
+    more_to_compact: bool,
+}
+
+/// What is written in place of some files of a group, and the rows that were merged for it.
+struct Merged {
+    inputs: std::ops::Range<usize>,
     files: Vec<DataFile>,
     rows_in: u64,
     rows_out: u64,
@@ -509,17 +721,19 @@ pub(crate) async fn compaction_plan(table: &Table, opts: &MaintainOptions, read_
         })
         .collect();
     let now = chrono::Utc::now().timestamp_micros();
-    let mut checked = HashSet::new();
+    let mut footers = Footers::default();
+    let unlimited = MaintainOptions { max_bytes: None, ..opts.clone() };
     let CompactionPlan { groups, more_to_compact } = loop {
+        let all = || plan(table.contract(), &planned, &unlimited, now);
         let plan = plan(table.contract(), &planned, opts, now);
-        let new = if read_footers { plan.unchecked(&mut checked) } else { vec![] };
+        let new = if read_footers { footers.to_read(&plan, all) } else { vec![] };
         let mut changed = false;
         // The futures are created up front so the returned future stays `Send`.
         let checks: Vec<_> = new.iter().map(|&i| open(table, &columns, &files[i].data_file)).collect();
         let mut checks = futures::stream::iter(checks).buffered(CONCURRENT_METADATA_READS).enumerate();
         while let Some((n, opened)) = checks.next().await {
             let (i, opened) = (new[n], opened?);
-            let footer = opened.as_ref().map(|file| file.metadata().as_ref());
+            let footer = opened.as_ref().map(|file| file.metadata.metadata().as_ref());
             let file = planned[i].with_footer(table.contract(), opts, files[i].data_file.sort_order_id(), footer);
             changed |= file != planned[i];
             planned[i] = file;
@@ -535,17 +749,82 @@ pub(crate) async fn compaction_plan(table: &Table, opts: &MaintainOptions, read_
 
 /// Reads a data file's footer, to read its rows with the table's `columns`: `None` if they can't be
 /// matched with the file's for certain.
-async fn open(
-    table: &Table,
-    columns: &TableColumns,
-    file: &DataFile,
-) -> Result<Option<ParquetRecordBatchStreamBuilder<ParquetFile>>> {
+async fn open(table: &Table, columns: &TableColumns, file: &DataFile) -> Result<Option<Opened>> {
     let mut reader = table.lake().storage().parquet_file(file.file_path(), file.file_size_in_bytes())?;
     let loaded = ArrowReaderMetadata::load_async(&mut reader, ArrowReaderOptions::new()).await?;
     let found = columns.for_rewrite(loaded.metadata())?;
-    Ok(found.map(|(metadata, mask)| {
-        ParquetRecordBatchStreamBuilder::new_with_metadata(reader, metadata).with_projection(mask)
+    Ok(found.map(|(metadata, columns)| {
+        let windows = Windows::new(metadata.clone(), &columns, &table.schema(), WINDOW);
+        Opened { reader, metadata, windows }
     }))
+}
+
+/// A data file whose footer was read.
+#[derive(Clone)]
+struct Opened {
+    reader: ParquetFile,
+    metadata: ArrowReaderMetadata,
+    /// Reads the columns that the table has.
+    windows: Windows,
+}
+
+impl Opened {
+    /// The rows in the order of the file, in batches aligned to `schema`, the table's.
+    fn rows(&self, schema: SchemaRef) -> FileRows {
+        FileRows { reader: self.reader.clone(), windows: self.windows.clone(), schema, rows: None, next_group: 0 }
+    }
+
+    /// Like [`Self::rows`], in larger batches.
+    fn rows_to_sort(&self, schema: SchemaRef) -> FileRows {
+        FileRows { windows: self.windows.clone().read_as(WINDOW_TO_SORT), ..self.rows(schema) }
+    }
+
+    /// Like [`Self::rows`], but only the columns `order`.
+    fn keys(&self, schema: &SchemaRef, order: &[String]) -> Result<FileRows> {
+        let indices = order.iter().map(|name| schema.index_of(name)).collect::<Result<Vec<_>, _>>()?;
+        let schema = Arc::new(schema.project(&indices)?);
+        let windows = Windows::new(self.metadata.clone(), &key_columns(&self.metadata, order), &schema, WINDOW);
+        Ok(FileRows { windows, ..self.rows(schema) })
+    }
+}
+
+/// Whether the rows with these `keys` are in their order.
+async fn is_in_order(mut keys: FileRows) -> Result<bool> {
+    let mut check = OrderCheck::new(&keys.schema)?;
+    while let Some(batch) = keys.next().await? {
+        if !check.goes_on(batch.columns())? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The rows of a data file. It has a row group at a time, compressed, and decodes it in [`Windows`].
+struct FileRows {
+    reader: ParquetFile,
+    windows: Windows,
+    schema: SchemaRef,
+    /// The row group being read, and the next one.
+    rows: Option<RowGroupReader>,
+    next_group: usize,
+}
+
+impl FileRows {
+    async fn next(&mut self) -> Result<Option<RecordBatch>> {
+        loop {
+            if let Some(batch) = self.rows.as_mut().and_then(Iterator::next) {
+                return Ok(Some(align_batch(&batch?, &self.schema)?));
+            }
+            // Before the next one is fetched.
+            self.rows = None;
+            if self.next_group == self.windows.row_groups() {
+                return Ok(None);
+            }
+            let bytes = self.reader.get_byte_ranges(self.windows.ranges(self.next_group)).await?;
+            self.rows = Some(self.windows.read(self.next_group, bytes));
+            self.next_group += 1;
+        }
+    }
 }
 
 /// A live file as planning sees it, before anything looked at its columns and its order; `time_id` is the time column's
@@ -565,43 +844,75 @@ fn plan_file(e: &LiveEntry, time_id: Option<i32>) -> PlanFile<'_> {
     }
 }
 
-/// Reads a data file in a task of its own, a few batches ahead of the merge, aligned to the table
-/// `schema`. A file that isn't in the order of the key is read whole and sorted by `sort` first.
-fn read_ahead(
-    schema: SchemaRef,
-    file: ParquetRecordBatchStreamBuilder<ParquetFile>,
-    sort: Option<Vec<String>>,
-) -> mpsc::Receiver<Result<RecordBatch>> {
+/// The rows of a file in the order of the `sorter`. `None` if they hold more than there is room for, on their own or
+/// with the files that are sorted `together` with this one.
+async fn sort(
+    mut rows: FileRows,
+    mut sorter: RunSorter,
+    together: Option<Arc<Together>>,
+) -> Result<Option<SortedRows>> {
+    // The next run is read while this one is sorted.
+    let mut sorting = JoinSet::new();
+    while let Some(batch) = rows.next().await? {
+        if together.as_ref().is_some_and(|together| !together.add(batch.get_array_memory_size())) {
+            return Ok(None);
+        }
+        if let Some(run) = sorter.push(batch) {
+            if let Some(last) = sorting.join_next().await
+                && !sorter.add(last.map_err(std::io::Error::other)??)
+            {
+                return Ok(None);
+            }
+            sorting.spawn_blocking(move || run.sort());
+        }
+    }
+    if let Some(last) = sorting.join_next().await
+        && !sorter.add(last.map_err(std::io::Error::other)??)
+    {
+        return Ok(None);
+    }
+    blocking(move || sorter.finish()).await
+}
+
+/// Reads the rows of a data file in a task of its own, a batch ahead of the merge.
+fn read_ahead(mut rows: FileRows) -> mpsc::Receiver<Result<RecordBatch>> {
     let (tx, rx) = mpsc::channel(READ_AHEAD);
     tokio::spawn(async move {
-        let mut stream = match file.with_batch_size(READ_BATCH_ROWS).build() {
-            Ok(s) => s.map(|b| Ok::<_, Error>(align_batch(&b?, &schema)?)).boxed(),
-            Err(e) => {
-                let _ = tx.send(Err(e.into())).await;
-                return;
-            }
-        };
-        if let Some(order) = sort {
-            let sorted = async {
-                let batches: Vec<RecordBatch> = stream.try_collect().await?;
-                // A whole file's sort is CPU work: off the async workers.
-                let schema = Arc::clone(&schema);
-                let sort = move || Ok::<_, Error>(stable_sort(&concat_batches(&schema, &batches)?, &order)?);
-                tokio::task::spawn_blocking(sort).await.map_err(std::io::Error::other)?
-            };
-            stream = match sorted.await {
-                Ok(b) => futures::stream::iter(row_groups(b, READ_BATCH_ROWS).map(Ok).collect::<Vec<_>>()).boxed(),
-                Err(e) => futures::stream::iter([Err(e)]).boxed(),
-            };
-        }
-        while let Some(batch) = stream.next().await {
-            // The merge stopped (an error elsewhere): stop reading.
-            if tx.send(batch).await.is_err() {
-                return;
+        // The next batch is decoded once there is a place for it, or there would be one more. Without a receiver, the
+        // merge has stopped because of an error elsewhere.
+        while let Ok(place) = tx.reserve().await {
+            match rows.next().await.transpose() {
+                Some(batch) => place.send(batch),
+                None => break,
             }
         }
     });
     rx
+}
+
+/// Like [`read_ahead`], for rows that were sorted: getting them takes a CPU.
+fn send_sorted(rows: SortedRows) -> mpsc::Receiver<Result<RecordBatch>> {
+    let (tx, rx) = mpsc::channel(READ_AHEAD);
+    tokio::task::spawn_blocking(move || {
+        for batch in rows {
+            if tx.blocking_send(batch.map_err(Error::from)).is_err() {
+                break;
+            }
+        }
+    });
+    rx
+}
+
+/// Runs `work` in a task of its own, which stops when the caller does.
+async fn in_task<T: Send + 'static>(work: impl Future<Output = Result<T>> + Send + 'static) -> Result<T> {
+    let mut tasks = JoinSet::new();
+    tasks.spawn(work);
+    tasks.join_next().await.expect("there is one task").map_err(std::io::Error::other)?
+}
+
+/// `work` that keeps a CPU busy, off the async workers.
+async fn blocking<T: Send + 'static>(work: impl FnOnce() -> WriteResult<T> + Send + 'static) -> Result<T> {
+    Ok(tokio::task::spawn_blocking(work).await.map_err(std::io::Error::other)??)
 }
 
 /// Expires old snapshots and deletes the files only they referenced. What it deletes, now or in a
@@ -935,7 +1246,9 @@ pub(crate) fn is_not_found(e: &Error) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use arrow::array::Float64Array;
+    use arrow::array::{ArrayRef, AsArray, Float64Array, TimestampMicrosecondArray};
+    use arrow::datatypes::{Float64Type, Int32Type, TimestampMicrosecondType};
+    use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
     use super::*;
     use crate::append::AppendOptions;
@@ -945,6 +1258,175 @@ mod tests {
     use crate::testing::commits::{devices, drop_without_a_marker, recreate_with};
     use crate::testing::{Cut, FaultyStore, Op, T0, batch, faulty_lake, no_maintenance, opts, reopen, schema};
     use crate::{Lake, Session};
+
+    /// Files that aren't in the order of the key, opened and checked for a merge.
+    async fn to_sort(files: i64) -> (Table, Vec<Opened>, Vec<PieceFile>) {
+        let (lake, _) = faulty_lake();
+        let mut table = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+        for n in 0..files {
+            let rows: Vec<_> = (0..5000).map(|i: i32| (T0 + n, -i, f64::from(i))).collect();
+            let day = sort_and_split(&table.schema(), table.contract(), &[batch(&rows)], 0).unwrap()[0].0;
+            table = crate::testing::append_unsorted(&table, day, batch(&rows)).await;
+        }
+        let (columns, order) = (table.columns(), table.contract().write_order());
+        let (mut opened, mut checked) = (vec![], vec![]);
+        for e in table.files().await.unwrap().iter() {
+            let file = open(&table, &columns, &e.data_file).await.unwrap().unwrap();
+            checked.push(check_order(&table, (e, &file), &order, &Memory::new(1 << 30)).await.unwrap());
+            opened.push(file);
+        }
+        assert!(checked.iter().all(|file| file.to_sort && !file.known_sorted));
+        (table, opened, checked)
+    }
+
+    /// Files that are sorted at the same time have one limit together, whatever their footers say.
+    #[tokio::test]
+    async fn files_that_are_sorted_at_once_share_the_room() {
+        let (table, opened, mut checked) = to_sort(4).await;
+        let one = checked[0].rows.unwrap();
+        for said in [checked[0].rows, Some(1), None] {
+            for file in &mut checked {
+                file.rows = said;
+            }
+            let sorted =
+                async |checked: &[PieceFile], room| sort_at_once(&table, &opened, checked, room).await.unwrap();
+            let held: usize = sorted(&checked, 5 * one).await.unwrap().iter().flatten().map(|rows| rows.held).sum();
+            assert!(held > 3 * one, "{held} of {one} each");
+            assert!(sorted(&checked, 3 * one).await.is_none());
+            // One that is read as it is takes its part of the room.
+            let mut read = checked.clone();
+            read[1] = PieceFile { to_sort: false, memory: one, ..read[1] };
+            let some = sorted(&read, 5 * one).await.unwrap();
+            assert_eq!(some.iter().map(Option::is_some).collect::<Vec<_>>(), [true, false, true, true]);
+            read[1].memory = 3 * one;
+            assert!(sorted(&read, 5 * one).await.is_none());
+        }
+    }
+
+    /// The rows of a device in a file of another engine, the newest time first, and `copies` of each, the newest first.
+    /// The value is the time from `T0` on, and the number of the copy, but null in the first row.
+    fn backwards(device: i32, times: i32, copies: i32) -> RecordBatch {
+        let rows = (0..times).rev().flat_map(|time| (0..copies).rev().map(move |copy| (time, copy)));
+        let (times, copies): (Vec<_>, Vec<_>) = rows.unzip();
+        let of: Vec<_> = times.iter().map(|time| (T0 + i64::from(*time), device, 0.0)).collect();
+        let values = times.iter().zip(&copies).enumerate();
+        let values = values.map(|(i, (time, copy))| (i > 0).then(|| f64::from(*time) + f64::from(*copy) / 10.0));
+        let written = TimestampMicrosecondArray::from_iter_values(copies.iter().map(|copy| i64::from(*copy)));
+        let of = batch(&of);
+        let columns = of.columns()[..2].iter().cloned();
+        let more: [ArrayRef; 2] = [Arc::new(values.collect::<Float64Array>()), Arc::new(written.with_timezone("UTC"))];
+        let names = [("time", false), ("device", true), ("value", true), ("_ingest_ts", false)];
+        let columns = names.into_iter().zip(columns.chain(more));
+        RecordBatch::try_from_iter_with_nullable(columns.map(|((name, nulls), column)| (name, column, nulls))).unwrap()
+    }
+
+    /// The device, the time from `T0` on, and the value of all rows in new files, as they are in them.
+    async fn rows_of(table: &Table, files: &[DataFile]) -> Vec<(i32, i64, Option<f64>)> {
+        let mut found = vec![];
+        for file in files {
+            let bytes = table.lake().storage().read(file.file_path()).await.unwrap();
+            for rows in ParquetRecordBatchReaderBuilder::try_new(bytes).unwrap().build().unwrap() {
+                let rows = rows.unwrap();
+                let column = |name| rows.column_by_name(name).unwrap();
+                let times = column("time").as_primitive::<TimestampMicrosecondType>().values();
+                let devices = column("device").as_primitive::<Int32Type>().values();
+                let values = column("value").as_primitive::<Float64Type>();
+                let rows = devices.iter().zip(times).zip(values);
+                found.extend(rows.map(|((device, time), value)| (*device, time - T0, value)));
+            }
+        }
+        found
+    }
+
+    /// A file that is sorted and waits for the next one stays sorted if that one doesn't fit: because it was sorted at the
+    /// same time and holds more than is left, or because its compressed runs do.
+    #[tokio::test]
+    async fn a_file_that_is_ready_stays_sorted_if_the_next_one_does_not_fit() {
+        const FEW: i32 = 50;
+        const MANY: i32 = 60_000;
+        let (lake, _) = faulty_lake();
+        let table = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+        let day = sort_and_split(&table.schema(), table.contract(), &[backwards(1, 1, 1)], 0).unwrap()[0].0;
+        let table = crate::testing::append_unsorted(&table, day, backwards(1, FEW, 2)).await;
+        let table = crate::testing::append_unsorted(&table, day, backwards(2, MANY, 1)).await;
+        let (mut files, order) = (table.files().await.unwrap().to_vec(), table.contract().write_order());
+        files.sort_by_key(|e| e.sequence_number);
+        let opened = open_group(&table, &files).await.unwrap().unwrap();
+        let mut checked = vec![];
+        for (e, file) in files.iter().zip(&opened) {
+            checked.push(check_order(&table, (e, file), &order, &Memory::new(1 << 30)).await.unwrap());
+        }
+        assert!(checked.iter().all(|file| file.to_sort));
+        let held = async |file: &Opened, hold, room| {
+            let sorter = RunSorter::new(table.schema(), order.clone(), hold, RUNS, room);
+            sort(file.rows_to_sort(table.schema()), sorter, None).await.unwrap().unwrap().held
+        };
+        let rows = [0, 1].map(|i| held(&opened[i], Hold::Rows, usize::MAX));
+        let rows: usize = futures::future::join_all(rows).await.into_iter().sum();
+        let runs = held(&opened[1], Hold::Compressed, rows).await;
+        let value = |time: i32, times, copy| (time < times - 1).then(|| f64::from(time) + copy);
+        let last_copies = (0..FEW).map(|time| (1, i64::from(time), value(time, FEW, 0.1)));
+        let expected = last_copies.chain((0..MANY).map(|time| (2, i64::from(time), value(time, MANY, 0.0))));
+        let expected: Vec<_> = expected.collect();
+        // First, both are sorted at the same time, and there is a byte too little for the second one: each of its rows has
+        // a bit that says whether the value is null, and before, only those of the first batch had it. Then its runs have
+        // just enough room without the first file.
+        for (memory, at_once) in [(rows - 1, true), (runs, false)] {
+            // Whatever the footers say.
+            for file in &mut checked {
+                file.rows = at_once.then_some(1);
+            }
+            assert!(!at_once || sort_at_once(&table, &opened, &checked, memory).await.unwrap().is_some());
+            let uploads = Uploads::default();
+            let props = writer_properties(&table).unwrap();
+            let writer = || PartitionWriter::new(&table, day, &props, &uploads);
+            let (merged, pieces) = merge_pieces(&table, (&opened, &checked), writer, memory).await.unwrap();
+            uploads.send().await.unwrap();
+            assert_eq!(pieces.too_large(), [0; 0]);
+            let files: Vec<_> = merged.into_iter().flat_map(|merged| merged.files).collect();
+            let rows = rows_of(&table, &files).await;
+            let first = rows.iter().zip(&expected).position(|(row, expected)| row != expected);
+            assert!(rows == expected, "sorted at once: {at_once}, {} rows, others from {first:?} on", rows.len());
+        }
+    }
+
+    /// Merges run at the same time as long as their files fit in the memory of one. If files have to be sorted, a merge
+    /// has all of it, since it isn't known what they take.
+    #[tokio::test]
+    async fn a_merge_that_sorts_has_all_the_room() {
+        let (_, _, mut unsorted) = to_sort(2).await;
+        // Both kinds of files say that they take as much, and that two merges of them fit.
+        for file in &mut unsorted {
+            file.memory = Memory::UNIT;
+        }
+        let sorted: Vec<_> = unsorted.iter().map(|file| PieceFile { to_sort: false, ..*file }).collect();
+        let memory = Memory::new(4 * Memory::UNIT);
+        let first = memory.room_for(&sorted).await;
+        assert!(futures::poll!(std::pin::pin!(memory.room_for(&unsorted))).is_pending());
+        let second = memory.room_for(&sorted).await;
+        assert!(futures::poll!(std::pin::pin!(memory.room_for(&sorted))).is_pending());
+        drop((first, second));
+        let _all = memory.room_for(&unsorted).await;
+        assert!(futures::poll!(std::pin::pin!(memory.room_for(&sorted))).is_pending());
+    }
+
+    /// A check of a file's order takes room for the key columns while it reads them.
+    #[tokio::test]
+    async fn a_check_of_the_order_waits_for_room() {
+        let (table, opened, _) = to_sort(1).await;
+        let (files, order) = (table.files().await.unwrap(), table.contract().write_order());
+        let memory = Memory::new(1 << 20);
+        let taken = memory.room(usize::MAX).await;
+        let mut check = std::pin::pin!(check_order(&table, (&files[0], &opened[0]), &order, &memory));
+        assert!(futures::poll!(&mut check).is_pending());
+        tokio::time::timeout(std::time::Duration::from_millis(50), &mut check).await.expect_err("there is no room");
+        drop(taken);
+        assert!(check.await.unwrap().to_sort);
+        // Without enough memory for the columns, it doesn't read them.
+        let little = Memory::new(100);
+        let _taken = little.room(usize::MAX).await;
+        assert!(check_order(&table, (&files[0], &opened[0]), &order, &little).await.unwrap().to_sort);
+    }
 
     /// A compaction whose new file fails to upload leaves no multipart upload open.
     #[tokio::test]

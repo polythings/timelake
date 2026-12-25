@@ -390,6 +390,18 @@ pub static SETTINGS: &[Setting] = &[
                       whether the append touched it or not. `off` leaves it to the size tiers.",
     },
     Setting {
+        name: "compact-memory",
+        kind: Kind::Bytes,
+        default: DefaultValue::Derived("three times target-file-size-bytes"),
+        levels: &[Level::Table, Level::Call],
+        since: "0.8.0",
+        description: "How much memory the files that a compaction run is merging may take, together. Of a file in the \
+                      order of the series key and the time, a compressed row group and some rows count. Of any other, \
+                      such as another engine's, all rows do. A merge that needs more is done in parts. Files that \
+                      don't fit stay as they are, and maintenance names them. Rows that are being sorted or written \
+                      come on top. The TypeScript writer has a lower default of its own.",
+    },
+    Setting {
         name: "read-dedup",
         kind: Kind::Boolean,
         default: DefaultValue::Derived("as dedup"),
@@ -824,6 +836,7 @@ mod tests {
             property::EXPIRED_FILE_RETENTION,
             property::COMPACT_MIN_FILES,
             property::COMPACT_COLD_AFTER,
+            property::COMPACT_MEMORY,
             property::INGEST_TIME_COLUMN,
             property::READ_DEDUP,
             property::READ_DEDUP_STRATEGY,
@@ -859,7 +872,7 @@ mod tests {
         ] {
             assert_eq!(find(key).map(Setting::property).as_deref(), Some(key));
         }
-        assert_eq!(SETTINGS.len(), 46, "a new setting needs a property constant and an entry above");
+        assert_eq!(SETTINGS.len(), 47, "a new setting needs a property constant and an entry above");
     }
 
     /// A stated default is what the contract uses when the property is unset.
