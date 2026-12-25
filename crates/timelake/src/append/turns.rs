@@ -115,7 +115,9 @@ async fn count(lake: &Lake) -> String {
 }
 
 /// Eight processes append at the same time, and the first of them makes something due. It does it, whenever its turn
-/// comes. The others leave it, and read no file of the table for that. With `every-append`, the second does it as well.
+/// comes. The others leave it, and read only which versions are the newest: of the table (whether their own version is
+/// still there, whether there is a later one, and the head), and of its rollup (the head), since another process may have
+/// refreshed that. With `every-append`, the second does it as well.
 #[tokio::test]
 async fn one_of_the_appends_does_what_all_find_due() {
     for what in ALL {
@@ -129,7 +131,11 @@ async fn one_of_the_appends_does_what_all_find_due() {
             assert!(!what.done(&report), "{what:?}: {report:?}");
             assert_eq!(after.version(), appends.last().unwrap().0.version());
         }
-        assert!(store.gets() - read <= 3 * appends.len(), "{what:?}: {}", store.gets() - read);
+        let heads = if what == What::Rollup { 2 } else { 1 };
+        let read = &store.read()[read..];
+        let versions = |path: &String| path.ends_with(".metadata.json") || path.ends_with("/timelake-head");
+        assert!(read.iter().all(versions), "{what:?}: {read:?}");
+        assert!(read.len() <= (2 + heads) * appends.len(), "{what:?}: {read:?}");
         let report = first.0.maintain_after(&first.1).await.unwrap().1;
         assert!(what.done(&report), "{what:?}: {report:?}");
 
