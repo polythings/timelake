@@ -732,6 +732,19 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Changed
 
+- **An append keeps the values of its rows as they are, or is an error.** Text and rows from JavaScript could change on
+  the way without one. These now fail, with the column and the value in the message, and nothing is written
+  ([#464](https://github.com/polythings/timelake/issues/464)):
+  - Text with more digits than the column has: `"1.239"` for a `decimal(10,2)` (was stored as 1.24), a time with
+    nanoseconds (cut off), a time of day for a `date` (left out), and a whole number that a `double` or `float` can't
+    hold, such as `"9007199254740993"`. Fractions still become the nearest `double` or `float`.
+  - Numbers in JavaScript objects: `1.7` for a `bigint` (was stored as 1) and `1.239` for a `decimal(10,2)` (1.23).
+  - Insertion times that you give in `_ingest_ts` with nanoseconds.
+
+  Text may now write a whole number as `1.0` or `2e3`. In JavaScript objects, ISO strings keep their microseconds instead
+  of milliseconds only, and a number or a boolean for a `string` column is stored as its text instead of being an error.
+  A number for a `date` column is an error now; it was read as days since 1970, not as milliseconds as in a time column.
+  A number for a time inside of a struct, a list, or a map is milliseconds, too; it was read as microseconds.
 - Queries that start together on a table that nothing has loaded yet, such as the panels of a dashboard, load it once,
   with its manifests, last-value index, and Parquet footers. Each query sent these requests itself ([#56](https://github.com/polythings/timelake/issues/56)).
 - An append no longer fails because other writers committed first ten times in a row, which with several busy writers can

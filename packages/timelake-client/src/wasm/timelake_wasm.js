@@ -345,7 +345,7 @@ export class Writer {
     }
     /**
      * Appends rows given as newline-delimited JSON objects. Timestamps are epoch milliseconds or
-     * ISO strings (millisecond precision; use `appendIpc` for microseconds).
+     * ISO strings (up to microseconds).
      * @param {string} rows_json
      * @param {any} options
      * @returns {Promise<any>}
@@ -945,7 +945,7 @@ function __wbg_get_imports() {
             return ret;
         },
         __wbindgen_generic_0000000000000001: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 1445, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 1474, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
             const ret = makeMutClosure(arg0, arg1, wasm_bindgen_49557497b17383af___convert__closures_____invoke___wasm_bindgen_49557497b17383af___JsValue__core_6a51abefd5362b2___result__Result_____wasm_bindgen_49557497b17383af___JsError___true_);
             return ret;
         },
