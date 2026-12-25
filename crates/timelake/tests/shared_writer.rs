@@ -1767,6 +1767,80 @@ async fn shared_maintenance_leaves_files_that_a_drop_kept() {
     }
 }
 
+/// The values in the table that was dropped with a marker as version `marker`, and whose files were kept, after it is
+/// taken back.
+async fn taken_back(dir: &Path, marker: u64) -> Vec<f64> {
+    let file = |version: u64| dir.join(format!("iot/r/metadata/v{version}.metadata.json"));
+    let newest = files_under(dir).iter().filter_map(|path| metadata_version(path.to_str().unwrap())).max().unwrap();
+    std::fs::copy(file(marker - 1), file(newest + 1)).unwrap();
+    values(dir).await
+}
+
+/// A writer stands at any of its requests while another process appends value 50, or doesn't, drops the table without its
+/// files, and creates the next one, or doesn't. If the writer's version was the table's by then, the files kept have
+/// what it added, and it says so. If not, it says that the table is gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_writer_leaves_what_a_drop_keeps() {
+    use timelake_format::maintain::maintain;
+
+    let compact = || MaintainOptions { retention: false, expire: false, ..MaintainOptions::default() };
+    for compacts in [false, true] {
+        let (mut kept, mut lost) = ([0; 4], [0; 4]);
+        for (request, case) in (1..).flat_map(|request| (0..4).map(move |case| (request, case))) {
+            let (appends, creates) = (case & 1 == 1, case & 2 == 2);
+            let (dir, lake) = temp_lake();
+            let mut o = opts();
+            o.properties.insert(timelake::property::COMPACT_MIN_FILES.into(), "2".into());
+            let t = append_values(lake.create_table("iot.r", &schema(), o).await.unwrap(), 0..3).await;
+            let host = EngineHost::new(&lake);
+            let state = TableState::load(&&host, t.location()).await.unwrap();
+            host.faults.operations.store(0, Ordering::Relaxed);
+            let (path, marker) = (dir.path().to_path_buf(), Arc::new(AtomicUsize::new(0)));
+            let dropped = marker.clone();
+            let beside = async move {
+                let other = open(&path);
+                let t = append_values(other.table("iot.r").await.unwrap(), 50..50 + i32::from(appends)).await;
+                dropped.store(usize::try_from(t.version()).unwrap() + 1, Ordering::Relaxed);
+                other.drop_table_keeping_files("iot.r").await.unwrap();
+                if creates {
+                    append_values(other.create_table("iot.r", &schema(), opts()).await.unwrap(), 200..202).await;
+                }
+            };
+            *host.faults.before_operation.lock().unwrap() = Some((request, Box::pin(beside)));
+            let result = if compacts {
+                maintain(&&host, state, &compact()).await.map(drop)
+            } else {
+                shared_append(&host, &state, 3).await.map(drop)
+            };
+            let marker = u64::try_from(marker.load(Ordering::Relaxed)).unwrap();
+            if marker == 0 {
+                result.unwrap();
+                break;
+            }
+            let what = format!("request {request}, compacts: {compacts}, appends: {appends}, creates: {creates}");
+            let is_there = match &result {
+                Ok(()) => true,
+                Err(WriteError::CommitUnknown(e)) => {
+                    assert!(e.contains("its files were kept. This version is one of them"), "{what}: {e}");
+                    kept[case] += 1;
+                    true
+                }
+                Err(WriteError::NotFound(_)) if !creates => false,
+                Err(WriteError::Conflict(_)) if creates => false,
+                Err(e) => panic!("{what}: {e}"),
+            };
+            lost[case] += usize::from(!is_there);
+            if creates {
+                assert_eq!(values(dir.path()).await, expected(200..202), "{what}");
+            }
+            let added = (is_there && !compacts).then_some(3);
+            let left = expected((0..3).chain(added).chain(appends.then_some(50)));
+            assert_eq!(taken_back(dir.path(), marker).await, left, "{what}: {result:?}");
+        }
+        assert!(kept.iter().chain(&lost).all(|&n| n > 0), "{kept:?}, {lost:?}");
+    }
+}
+
 /// Every object the current snapshot of `t` uses.
 async fn used_by(t: &timelake::Table) -> Vec<String> {
     let mut used = vec![t.current_snapshot().unwrap().manifest_list().to_string()];

@@ -82,7 +82,8 @@ concurrent writers need nothing but the bucket.
   | Expiry of snapshots, after a compaction or retention took files out of them | Deletes what only its own table's expired snapshots used: none of them |
   | Lists of files that wait to be deleted (`timelake-expired-*`, [spec 20](0020-compaction.md)) | Each names its table's `table-uuid`. Those of another table stay, and so do their files. Each is read at every maintenance to see that ([#504](https://github.com/polythings/timelake/issues/504)) |
   | Expiry of old metadata files | Goes down to the newest marker. If that one says that files are kept, all below it stay |
-  | A commit or an append that failed | Deletes the files it wrote itself |
+  | A commit or an append that failed | Deletes the files it wrote itself, unless its version was the table's before the drop, or may have been ([spec 2](0002-commits.md)) |
+  | A create that finds the table dropped already | Leaves its first version |
   | The hint and the head | The next table replaces them: every table has them under the same names |
   | A pipeline that saves the state of its rules (`ingest/<pipeline>/rules/<table-uuid>/`, [spec 36](0036-ingest-and-rules.md)) | Each table's is under its own `table-uuid`. The next table's pipeline neither reads nor deletes that of the old one |
   | A drop with files | Deletes everything in the directory |

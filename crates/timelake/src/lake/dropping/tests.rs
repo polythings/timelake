@@ -12,7 +12,7 @@ use crate::testing::commits::{
     append, devices, drop_without_a_marker, expire, expiring, make_lists_due, more, recreate, recreate_with, rows,
     stopped_append, table_with, versions,
 };
-use crate::testing::{Cut, FaultyStore, Op, faulty_lake, opts, reopen, reopen_hint_lookup, schema};
+use crate::testing::{Cut, FaultyStore, Held, Op, faulty_lake, opts, reopen, reopen_hint_lookup, schema, waits};
 use crate::{MaintainOptions, Table, TableOptions};
 
 const LOCATION: &str = "memory://test/wh/iot/r";
@@ -360,6 +360,169 @@ async fn a_drop_without_files_that_was_cut_short() {
         all_there(&store, &kept, &case).await;
     }
     assert!(dropped > 3, "{dropped}");
+}
+
+/// The rows of the table `iot.r` that was dropped without its files, taken back in a copy of the store.
+async fn taken_back(store: &Arc<FaultyStore>, table: &Table) -> Vec<i32> {
+    crate::flush().await;
+    let copy = store.fork();
+    let versions = versions(&copy).await;
+    let mut last = None;
+    for &version in &versions {
+        if marker(&copy, version).await.is_some_and(|m| m.files_kept && m.table_uuid == Some(uuid(table))) {
+            last = Some(version - 1);
+        }
+    }
+    let storage = reopen(&copy).storage().clone();
+    let last = storage.read(&metadata_uri(LOCATION, last.expect("a marker"))).await.unwrap();
+    let next = versions.last().unwrap() + 1;
+    assert!(storage.write_if_absent(&metadata_uri(LOCATION, next), last).await.unwrap());
+    devices(&copy).await
+}
+
+/// What another process does while a writer stands still: appends row 50 to the table, or doesn't, drops it without its
+/// files, and creates the next one, or doesn't.
+async fn drop_beside(store: &Arc<FaultyStore>, appends: bool, creates: bool) {
+    let other = reopen(store);
+    if appends {
+        append(&other.table("iot.r").await.unwrap(), 50).await.unwrap();
+    }
+    other.drop_table_keeping_files("iot.r").await.unwrap();
+    if creates {
+        table_with(&other, opts(), 200..202).await;
+    }
+}
+
+/// Waits until the request is at the store. `false` if the writer updates the hint or the head by then: a drop waits
+/// for the background writes of its own process, which is the writer's here. Other tests have those come after a drop.
+async fn can_drop_beside(held: &mut Held) -> bool {
+    held.arrived().await;
+    !waits::writes_in_background()
+}
+
+/// A writer stands at any of its requests while the table is dropped without its files. If its version was the table's by
+/// then, the files kept have its rows, and it says so. If not, it says that the table is gone.
+#[tokio::test]
+async fn a_writer_leaves_what_a_drop_keeps() {
+    let (before, _) = table_to_drop().await;
+    let copy = before.fork();
+    let table = reopen(&copy).table("iot.r").await.unwrap();
+    copy.cut(None);
+    append(&table, 3).await.unwrap();
+    crate::flush().await;
+    let (requests, mut kept, mut lost) = (copy.requests(), [0; 4], [0; 4]);
+    for (request, case) in (1..=requests).flat_map(|request| (0..4).map(move |case| (request, case))) {
+        let (appends, creates) = (case & 1 == 1, case & 2 == 2);
+        let what = format!("request {request} of {requests}, another appends: {appends}, creates: {creates}");
+        let store = before.fork();
+        let table = reopen(&store).table("iot.r").await.unwrap();
+        crate::flush().await; // what the case before writes in the background
+        let mut held = store.hold_request(request);
+        let (appended, dropped) = tokio::join!(append(&table, 3), async {
+            let drops = can_drop_beside(&mut held).await;
+            if drops {
+                drop_beside(&store, appends, creates).await;
+            }
+            held.release();
+            drops
+        });
+        if !dropped {
+            continue;
+        }
+        let is_there = match &appended {
+            Ok(_) => true,
+            Err(Error::CommitUnknown(e)) => {
+                assert!(e.contains("its files were kept. This version is one of them"), "{what}: {e}");
+                kept[case] += 1;
+                true
+            }
+            Err(Error::NotFound(_)) if !creates => false,
+            Err(Error::Conflict(_)) if creates => false,
+            Err(e) => panic!("{what}: {e}"),
+        };
+        lost[case] += usize::from(!is_there);
+        let expected = (0..3).chain(is_there.then_some(3)).chain(appends.then_some(50));
+        assert_eq!(taken_back(&store, &table).await, rows(expected), "{what}: {appended:?}");
+        if creates {
+            assert_eq!(devices(&store).await, rows(200..202), "{what}");
+        } else {
+            nothing_there(&store).await;
+        }
+    }
+    assert!(kept.iter().chain(&lost).all(|&n| n > 0), "{kept:?}, {lost:?}");
+}
+
+/// The same for a compaction, whose files replace others.
+#[tokio::test]
+async fn a_compaction_leaves_what_a_drop_keeps() {
+    let (lake, before) = faulty_lake();
+    let mut o = opts();
+    o.properties.insert(property::COMPACT_MIN_FILES.into(), "2".into());
+    table_with(&lake, o, 0..3).await;
+    crate::flush().await;
+    let compact = async |table: &Table| {
+        let only = MaintainOptions { retention: false, expire: false, ..MaintainOptions::default() };
+        table.maintain(only).await.map(|(_, report)| report.files_rewritten)
+    };
+    let copy = before.fork();
+    let table = reopen(&copy).table("iot.r").await.unwrap();
+    copy.cut(None);
+    assert_eq!(compact(&table).await.unwrap(), 3);
+    crate::flush().await;
+    let (requests, mut kept, mut lost) = (copy.requests(), 0, 0);
+    for (request, case) in (1..=requests).flat_map(|request| (0..4).map(move |case| (request, case))) {
+        let (appends, creates) = (case & 1 == 1, case & 2 == 2);
+        let store = before.fork();
+        let table = reopen(&store).table("iot.r").await.unwrap();
+        crate::flush().await; // what the case before writes in the background
+        let mut held = store.hold_request(request);
+        let (compacted, dropped) = tokio::join!(compact(&table), async {
+            let drops = can_drop_beside(&mut held).await;
+            if drops {
+                drop_beside(&store, appends, creates).await;
+            }
+            held.release();
+            drops
+        });
+        if !dropped {
+            continue;
+        }
+        kept += usize::from(matches!(compacted, Err(Error::CommitUnknown(_))));
+        lost += usize::from(matches!(compacted, Err(Error::NotFound(_) | Error::Conflict(_))));
+        let what = format!("request {request} of {requests}, another appends: {appends}, creates: {creates}");
+        let expected = rows((0..3).chain(appends.then_some(50)));
+        assert_eq!(taken_back(&store, &table).await, expected, "{what}: {compacted:?}");
+    }
+    assert!(kept > 0 && lost > 0, "{kept}, {lost}");
+}
+
+/// The same for the first version of a table.
+#[tokio::test]
+async fn a_create_leaves_what_a_drop_keeps() {
+    let (lake, copy) = faulty_lake();
+    copy.cut(None);
+    lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+    crate::flush().await;
+    let (requests, mut dropped) = (copy.requests(), 0);
+    for (request, creates) in (1..=requests).flat_map(|request| [(request, false), (request, true)]) {
+        let case = format!("request {request} of {requests}, creates: {creates}");
+        let (lake, store) = faulty_lake();
+        crate::flush().await; // what the case before writes in the background
+        let mut held = store.hold_request(request);
+        let (schema, options) = (schema(), opts());
+        let (_, kept) = tokio::join!(lake.create_table("iot.r", &schema, options), async {
+            let mut kept = BTreeMap::new();
+            if can_drop_beside(&mut held).await && reopen(&store).table("iot.r").await.is_ok() {
+                drop_beside(&store, true, creates).await;
+                kept = contents(&store).await;
+            }
+            held.release();
+            kept
+        });
+        dropped += usize::from(!kept.is_empty());
+        all_there(&store, &kept, &case).await;
+    }
+    assert!(dropped > 0);
 }
 
 /// Another process creates the next table, or drops this one, while a drop that keeps the files stands at any of its
@@ -1136,51 +1299,6 @@ async fn a_late_create_does_not_bring_a_dropped_table_back() {
         reopen(&store).drop_table("iot.r").await.unwrap();
         assert_eq!(files(&store).await.len(), 2);
     }
-}
-
-/// A create stands at any of its requests while another process opens the table, or creates it, appends, and drops it
-/// without its files. The create goes on from there with a new table, and all files of the dropped one stay, also the
-/// first version, which the create may have put itself.
-#[tokio::test]
-async fn a_create_beside_a_drop_that_keeps_the_files() {
-    let (lake, store) = faulty_lake();
-    store.cut(None);
-    lake.create_table("iot.r", &schema(), opts()).await.unwrap();
-    let (requests, mut own) = (store.requests(), 0);
-    for request in 1..=requests {
-        let case = format!("request {request} of {requests}");
-        let (lake, store) = faulty_lake();
-        let mut held = store.hold_request(request);
-        let (arrow, options) = (schema(), opts());
-        let (created, kept) = tokio::join!(lake.create_table("iot.r", &arrow, options), async {
-            held.arrived().await;
-            let other = reopen(&store);
-            let mut table = match other.table("iot.r").await {
-                Ok(table) => {
-                    own += 1;
-                    table
-                }
-                Err(_) => other.create_table("iot.r", &arrow, opts()).await.unwrap(),
-            };
-            for i in 0..2 {
-                table = append(&table, i).await.unwrap();
-            }
-            other.drop_table_keeping_files("iot.r").await.unwrap();
-            crate::flush().await;
-            let kept = contents(&store).await;
-            held.release();
-            kept
-        });
-        crate::flush().await;
-        all_there(&store, &kept, &case).await;
-        match created {
-            Ok(created) if created.version() > 1 => there(&store, &created, &case).await,
-            // It had seen that it is the newest version before the others came.
-            Ok(_) => nothing_there(&store).await,
-            Err(e) => panic!("{case}: {e}"),
-        }
-    }
-    assert!(own > 0, "it never stood after its put");
 }
 
 /// While a drop stands before its put, the table goes on, and expiry frees the number. The marker is then

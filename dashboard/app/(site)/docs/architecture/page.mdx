@@ -50,7 +50,7 @@ This is Iceberg’s Hadoop-catalog convention, which is why DuckDB’s `iceberg_
 
    - Its metadata log or its snapshots have this commit: the commit is done, and others have built on it.
    - They have another version N+1: the writer lost the race. It removes its metadata file and retries on the newest version.
-   - It is a marker, or another table’s: the table was dropped, or dropped and created again. The writer removes its metadata file, and the commit fails. Nothing of the old table is written to the new one until the writer loads the table again.
+   - It is a marker, or another table’s: the table was dropped, or dropped and created again. The writer removes its metadata file, and the commit fails. If the drop [left the files](#drops-that-leave-the-files), and the commit was made before it, the files of the commit stay, and the error says so. Nothing of the old table is written to the new one until the writer loads the table again.
    - They don’t have this commit, and no snapshot of the table has had its sequence number yet: the race is lost, too.
    - Nothing tells, because the commits and snapshots of that time have expired. The writer then reads version N+2, which was built on the table’s N+1. If that is gone, too: “commit outcome unknown”, as above, and nothing is deleted.
 
