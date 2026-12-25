@@ -1,0 +1,105 @@
+{
+  "note": "Failed: 378,840 readings are missing because of #256. One function copy had been idle for two minutes and went on from an old version: 174 commits on versions 3 to 177 while the table reached 338, 148 versions made twice. The handler still kept the lake open between calls. The script's file was not committed yet: `commit` names another branch.",
+  "started": "2026-12-23T19:52:49+00:00",
+  "timelake": "PyPI 0.7.0",
+  "commit": "a197df87690c2bc5cac58bc7fe6e902b42f82aae",
+  "settings": {
+    "Shards": 4,
+    "WindowSeconds": 5,
+    "MemorySize": 1024,
+    "devices": 2000,
+    "minutes": 10,
+    "fail_every": 8
+  },
+  "passed": false,
+  "sent": {
+    "records": 61484,
+    "readings": 1223700,
+    "bytes": 108311196,
+    "put_units": 61484,
+    "producer_retries": 0,
+    "behind_s": 0.73
+  },
+  "check": {
+    "expected": 1200000,
+    "rows": 821160,
+    "missing": 378840,
+    "more_than_once": 0,
+    "not_sent": 0,
+    "wrong_values": 0,
+    "stored_before_dedup": 821440,
+    "unreadable_sent": 299,
+    "unreadable_kept": 299,
+    "rejected_lines": 299,
+    "batches_given_up": 0,
+    "append_lag_s": {
+      "p50": 4.0,
+      "p95": 54.0,
+      "max": 75.0
+    },
+    "append_lag_second_half_s": {
+      "p50": 3.0,
+      "p95": 5.0,
+      "max": 35.0
+    },
+    "table": {
+      "version": 338,
+      "files": 6,
+      "bytes": 468869,
+      "manifests": 7
+    }
+  },
+  "function": {
+    "calls": 503,
+    "cold_starts": 4,
+    "init_timeouts": 0,
+    "billed_s": 240.2,
+    "call_ms": {
+      "p50": 216.7,
+      "p95": 1084.0,
+      "max": 10244.4
+    },
+    "init_ms": {
+      "p50": 1031.7,
+      "p95": 1140.6,
+      "max": 1151.6
+    },
+    "max_memory_mb": 526.0,
+    "commits": 458,
+    "rows_per_commit": 2756,
+    "commit_ms": {
+      "p50": 66.6,
+      "p95": 304.6,
+      "max": 758.4
+    },
+    "attempts": {
+      "1": 425,
+      "2": 26,
+      "3": 7
+    },
+    "duplicate_batches_skipped": 45,
+    "maintenance_errors": [
+      "External: Generic cache error: Object at location warehouse/iot/readings/data/time_day=2026-12-23/01a2a477-d937-7319-8c95-43d8a39753b1.parquet not found: Error performing GET https://s3.us-east-2.amaz"
+    ],
+    "injected_failures": 61,
+    "other_errors": 0,
+    "first_errors": []
+  },
+  "commits_per_s": 0.37,
+  "s3_requests": {
+    "AllRequests": 11735.0,
+    "GetRequests": 7593.0,
+    "PutRequests": 3827.0,
+    "HeadRequests": 91.0,
+    "ListRequests": 115.0,
+    "DeleteRequests": 109.0,
+    "PostRequests": 0
+  },
+  "usd": {
+    "kinesis": 0.02148,
+    "lambda": 0.0033,
+    "s3_requests": 0.02278,
+    "total": 0.04757,
+    "per_million_readings": 0.0389
+  }
+}
