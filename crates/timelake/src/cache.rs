@@ -17,7 +17,7 @@ use serde::Serialize;
 use crate::TableName;
 use crate::flights::Flights;
 use crate::footer::DecodedFooter;
-use crate::table::{LiveEntry, TableVersion};
+use crate::table::{LiveEntry, Table, TableVersion};
 
 /// The caches of one [`Lake`](crate::Lake).
 #[derive(Debug)]
@@ -32,6 +32,7 @@ pub(crate) struct Caches {
 }
 
 /// What is being loaded into the [`Caches`]: tables that aren't there by name, and metadata files by path.
+/// It holds a load, and with it the lake, only as long as somebody waits for it.
 #[derive(Debug, Default)]
 pub(crate) struct Loading {
     pub(crate) tables: Flights<TableName, Table>,
