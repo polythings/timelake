@@ -602,6 +602,24 @@ def test_ingest_requests_leave_out_the_checkpoint_queries(monkeypatch: pytest.Mo
     assert done["uploaded_bytes"] == 490
 
 
+def test_a_query_notes_the_requests_made_before_its_first_run(
+    monkeypatch: pytest.MonkeyPatch, config: BenchConfig
+) -> None:
+    """Some readers list files or read metadata when they open, which isn't part of a query's time."""
+    proxy = FakeProxy("fake")
+    config = dataclasses.replace(config, proxy=proxy)
+    monkeypatch.setattr(harness, "counted", lambda _: True)
+    spec = harness.RunSpec(config=config, workload=Tiny(), target=Target("local"), systems=["parquet"])
+
+    def worker(*_: object, **__: object) -> subprocess.CompletedProcess[str]:
+        proxy.bump(12)
+        return subprocess.CompletedProcess([], 0, json.dumps({"times": [0.2, 0.1], "rows": 1, "requests": [5, 1]}), "")
+
+    monkeypatch.setattr(subprocess, "run", worker)
+    record = harness.measure(spec, spec.system("parquet"), "duckdb", Tiny().queries()[0], harness.At("ingested", None))
+    assert (record["status"], record["requests"], record["setup_requests"]) == ("ok", [5, 1], 6)
+
+
 def test_maintenance_requests_leave_out_reading_the_state_and_storage(
     monkeypatch: pytest.MonkeyPatch, config: BenchConfig
 ) -> None:

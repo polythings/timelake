@@ -777,6 +777,8 @@ def measure(spec: RunSpec, system: System, reader: str, query: Query, at: At) ->
         out.update(cast("QueryRecord", measurements(proc.returncode, proc.stdout, proc.stderr)), status="ok")
     except WorkerError as e:
         return {**out, "status": "error", "error": str(e)[:300]}
+    if proxy and before and "requests" in out:
+        out["setup_requests"] = proxy.stats()["requests"] - before["requests"] - sum(out["requests"])
     # Requests by kind over all runs, for readers that don't report them per run (the Timelake CLI).
     if proxy and before and "kinds" not in out and (total := request_kinds(before, proxy.stats())):
         out["kinds_total"] = total

@@ -130,6 +130,10 @@ class QueryRecord(TypedDict, total=False):
     """Seconds per run: the first run, then the repeats."""
     rows: int | None
     setup_s: float
+    """Opening the reader before the first run, not part of its time: connecting, and what the reader does to know its
+    tables."""
+    setup_requests: int
+    """S3 requests of the process outside its runs: what opening the reader took."""
     requests: list[int]
     """S3 requests per run (through the counting proxy)."""
     bytes: list[int]
