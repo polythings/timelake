@@ -16,8 +16,8 @@ use pyo3::types::{PyDict, PyMapping};
 use timelake::arrow::array::{RecordBatch, RecordBatchIterator, RecordBatchReader};
 use timelake::arrow::datatypes::{DataType, FieldRef, Fields, Schema, SchemaRef};
 use timelake::arrow::error::ArrowError;
-use timelake::datafusion::prelude::{DataFrame, SessionConfig};
-use timelake::{AppendOptions, Chunk, Error, MaintainSteps, Session, TableOptions, UpgradeOptions};
+use timelake::datafusion::prelude::SessionConfig;
+use timelake::{AppendOptions, Chunk, Error, MaintainSteps, QueryResult, Session, TableOptions, UpgradeOptions};
 
 create_exception!(
     timelake,
@@ -110,12 +110,8 @@ fn read_schema(schema: &Bound<'_, PyAny>) -> PyResult<Schema> {
 }
 
 /// Runs a query and returns its result as a `pyarrow.Table`.
-fn collect(py: Python<'_>, query: impl Future<Output = timelake::Result<DataFrame>> + Send) -> PyResult<Py<PyAny>> {
-    let (schema, batches) = run(py, async move {
-        let df = query.await?;
-        let schema = Arc::new(df.schema().as_arrow().clone());
-        Ok((schema, df.collect().await?))
-    })?;
+fn collect(py: Python<'_>, query: impl Future<Output = timelake::Result<QueryResult>> + Send) -> PyResult<Py<PyAny>> {
+    let QueryResult { schema, batches, .. } = run(py, query)?;
     into_table(py, schema, batches)
 }
 
@@ -296,7 +292,7 @@ impl Lake {
     #[pyo3(signature = (query, namespace="default"))]
     fn sql(&self, py: Python<'_>, query: String, namespace: &str) -> PyResult<Py<PyAny>> {
         let session = self.session(namespace);
-        collect(py, async move { session.sql(&query).await })
+        collect(py, async move { session.sql_with_stats(&query).await })
     }
 
     /// Runs SQL like `sql`, and returns the pyarrow Table with what the query read.
@@ -331,7 +327,7 @@ impl Lake {
     /// The newest row of every series of a table, as a pyarrow Table.
     fn latest(&self, py: Python<'_>, table: String) -> PyResult<Py<PyAny>> {
         let session = self.session(timelake::DEFAULT_NAMESPACE);
-        collect(py, async move { session.latest(&table).await })
+        collect(py, async move { session.latest_with_stats(&table).await })
     }
 
     fn __repr__(&self, py: Python<'_>) -> PyResult<String> {

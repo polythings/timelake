@@ -15,7 +15,6 @@ use anyhow::{Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
 use timelake::arrow::array::RecordBatch;
 use timelake::arrow::datatypes::SchemaRef;
-use timelake::datafusion::prelude::DataFrame;
 use timelake::{Error, Lake, MaintainOptions, MaintainReport, MaintainSteps, Session, TableName, UpgradeOptions};
 
 use crate::load::{Destination, LoadArgs, TableDef};
@@ -224,7 +223,10 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Import { table, files, def, load } => import(&lake, &table, &files, &def, &load).await,
         Cmd::Sql(args) => sql(lake, args, started).await,
-        Cmd::Latest { table, format } => print_df(Session::new(lake).latest(&table).await?, format).await,
+        Cmd::Latest { table, format } => {
+            let result = Session::new(lake).latest_with_stats(&table).await?;
+            print_batches(result.schema, &result.batches, format)
+        }
         Cmd::Maintain { tables, no_compact, no_retention, no_expire, no_rollups } => {
             let steps = MaintainSteps {
                 compact: !no_compact,
@@ -333,15 +335,13 @@ async fn sql(lake: Lake, args: SqlArgs, started: Instant) -> Result<()> {
         return bench::run(&session, &sql, runs, started.elapsed().as_secs_f64(), args.proxy_admin.as_deref()).await;
     }
     for statement in session.parse(&sql)? {
+        let result = session.execute_with_stats(statement).await?;
+        print_batches(result.schema, &result.batches, args.format)?;
         if args.stats {
-            let result = session.execute_with_stats(statement).await?;
-            print_batches(result.schema, &result.batches, args.format)?;
             match args.format {
                 Format::Json => eprintln!("{}", serde_json::to_string(&result.stats)?),
                 _ => eprintln!("{}", result.stats),
             }
-        } else {
-            print_df(session.execute(statement).await?, args.format).await?;
         }
     }
     Ok(())
@@ -492,11 +492,6 @@ async fn duckdb(lake: &Lake, table: &str) -> Result<()> {
 
 /// Prints a result. A result without rows keeps its columns (a header, an empty table); a statement without columns
 /// (`SET`) prints nothing.
-async fn print_df(df: DataFrame, format: Format) -> Result<()> {
-    let schema = std::sync::Arc::new(df.schema().as_arrow().clone());
-    print_batches(schema, &df.collect().await?, format)
-}
-
 fn print_batches(schema: SchemaRef, batches: &[RecordBatch], format: Format) -> Result<()> {
     let mut out = std::io::stdout().lock();
     if schema.fields().is_empty() && !matches!(format, Format::None) {

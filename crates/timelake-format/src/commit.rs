@@ -629,12 +629,9 @@ pub(crate) async fn publish<H: Host>(host: &H, base: &TableState, next: &TableSt
     let (put, failure) = put_version(host, &uri, next.version, &bytes).await;
     let snapshot = next.metadata.current_snapshot_id().filter(|id| !base.metadata.has_snapshot(*id));
     let new = NewVersion { id: next.id(), snapshot: snapshot.map(|id| (id, base.metadata.next_sequence_number())) };
-    let (landed, refused) = (put == Put::Landed, put == Put::Refused);
+    let landed = put == Put::Landed;
     let mut check = Check::new(base.id(), new, put);
-    let Outcome { verdict, newest } = match settle(host, base, &mut check).await {
-        Err(_) if refused => return Ok(false),
-        outcome => outcome.map_err(|e| unknown(e.to_string()))?,
-    };
+    let Outcome { verdict, newest } = settle(host, base, &mut check).await.map_err(|e| unknown(e.to_string()))?;
     if landed && matches!(verdict, Verdict::Outdated | Verdict::Replaced | Verdict::Dropped) {
         // Nobody reads it, unless the table's files were deleted by hand: then nothing newer is there.
         let removed = remove_own(host, &uri, &bytes).await;
@@ -647,8 +644,6 @@ pub(crate) async fn publish<H: Host>(host: &H, base: &TableState, next: &TableSt
         Verdict::Outdated => Ok(false),
         Verdict::Replaced => Err(replaced(base, newest.as_ref())),
         Verdict::Dropped => Err(dropped(&base.location)),
-        // Only which version to go on from.
-        Verdict::Unknown(_) if refused => Ok(false),
         Verdict::Unknown(doubt) => {
             let failure = failure.map_or_default(|e| format!(" ({e})"));
             let other =
@@ -878,6 +873,8 @@ async fn write_manifests<H: Host>(
     }
 
     let current = base.manifests(host).await?;
+    let partitioned = current.iter().try_for_each(|m| base.contract.check_manifest_partitioning(m.partition_spec_id));
+    partitioned.map_err(|e| WriteError::invalid(format!("{}: {e}", base.location)))?;
     let removed: HashSet<&str> = change.removed().iter().map(|e| e.file.path.as_str()).collect();
     let ManifestPlan::Rewrite { merge } = manifest_plan(removed.len(), current.len(), new.len()) else {
         new.extend(current);
