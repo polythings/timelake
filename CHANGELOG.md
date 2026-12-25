@@ -71,9 +71,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   such as one with row-level deletes. The program listens on this machine only unless told otherwise, and needs a token
   (`TIMELAKE_CATALOG_TOKEN` or `--token-file`) or `--allow-anonymous` where other machines reach it. In the repository,
   not on crates.io yet ([spec 32](https://timelake.dev/spec/0032-rest-catalog)).
-- `Lake::drop_table_keeping_files` (Rust) drops a table and leaves its files, as `DROP TABLE` in most engines does, and
-  they ask the REST catalog for it. A new table under the name has nothing to do with them, and `timelake drop` deletes
-  them, before or after ([Dropping a table](https://timelake.dev/docs/architecture#dropping-a-table)).
+- A table can be dropped without its files, as `DROP TABLE` in most engines does, and they ask the REST catalog for it:
+  `timelake drop --keep-files`, `drop_table(…, keep_files=True)` in Python, and `Lake::drop_table_keeping_files` in Rust.
+  A new table under the name has nothing to do with the files, and `timelake drop` deletes them, before or after
+  ([Dropping a table](https://timelake.dev/docs/architecture#dropping-a-table)).
 - For programs that commit what another engine wrote (Rust): `Table::commit_metadata` publishes metadata made of a table's
   newest version as an append is published, and refuses settings and columns that Timelake can't go on with.
   `Lake::on_store` opens a warehouse on an `ObjectStore` that the program made.

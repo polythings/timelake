@@ -92,6 +92,21 @@ def test_drop_table_removes_it(lake: timelake.Lake, table: timelake.Table) -> No
     assert lake.tables() == []
 
 
+def test_drop_table_can_keep_the_files(lake: timelake.Lake, table: timelake.Table, tmp_path: Path) -> None:
+    table.append(readings())
+    folder = tmp_path / "warehouse" / "iot" / "readings"
+    files = {file: file.read_bytes() for file in folder.rglob("*.parquet")}
+    lake.drop_table(table.name, keep_files=True)
+    assert lake.tables() == []
+    lake.drop_table(table.name, keep_files=True)  # there is none any more
+    new = lake.create_table(table.name, SCHEMA, time_column="time", series_key=["device"])
+    assert lake.sql("SELECT count(*) AS n FROM iot.readings").to_pylist() == [{"n": 0}]
+    assert files
+    assert {file: file.read_bytes() for file in files} == files
+    lake.drop_table(new.name)
+    assert not list(folder.rglob("*.parquet"))
+
+
 def test_files_of_another_program_are_not_dropped(lake: timelake.Lake, tmp_path: Path) -> None:
     file = tmp_path / "warehouse" / "iot" / "exports" / "readings.parquet"
     file.parent.mkdir(parents=True)
