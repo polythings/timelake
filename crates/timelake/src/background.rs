@@ -23,26 +23,37 @@ fn writes() -> MutexGuard<'static, Writes> {
 }
 
 /// A write that is open until it completes or is dropped with its runtime.
-struct Open(u64);
+struct Open {
+    number: u64,
+    /// For the message of a test's flush that waits for this one too long.
+    #[cfg(test)]
+    _open: crate::testing::waits::Open,
+}
 
 impl Open {
+    #[track_caller]
     fn start() -> Self {
         let mut writes = writes();
         let number = writes.started;
         writes.started += 1;
         writes.open.insert(number);
-        Self(number)
+        Self {
+            number,
+            #[cfg(test)]
+            _open: crate::testing::waits::Open::write(std::panic::Location::caller()),
+        }
     }
 }
 
 impl Drop for Open {
     fn drop(&mut self) {
-        writes().open.remove(&self.0);
+        writes().open.remove(&self.number);
         FINISHED.notify_waiters();
     }
 }
 
 /// Runs `task` on the current Tokio runtime without waiting for it.
+#[track_caller]
 pub(crate) fn spawn(task: impl Future<Output = ()> + Send + 'static) {
     let open = Open::start();
     tokio::spawn(async move {
@@ -51,17 +62,22 @@ pub(crate) fn spawn(task: impl Future<Output = ()> + Send + 'static) {
     });
 }
 
-/// Waits for the background writes that this process has started so far, but not for those of commits
-/// that come later. Call it before the process exits, or the last commit's version hint and head may
-/// not be updated: readers still find the newest version, but need extra requests to do so. The CLI
-/// and the Python package call it for you.
+/// Waits for the background writes that this process has started so far, but not for those of commits that
+/// come later. Call it after the last commit and before the process exits, or that commit's version hint and
+/// head may not be updated: readers still find the newest version, but need extra requests to do so. After an
+/// earlier commit, they may not be either, since a write leaves its work to a newer commit of the same table.
+/// The CLI and the Python package call it for you.
 pub async fn flush() {
     let started = writes().started;
+    #[cfg(test)]
+    let watch = crate::testing::waits::Watch::new(|| FINISHED.notify_waiters());
     loop {
         let finished = FINISHED.notified();
         if writes().open.first().is_none_or(|&oldest| oldest >= started) {
             return;
         }
+        #[cfg(test)]
+        watch.check();
         finished.await;
     }
 }
