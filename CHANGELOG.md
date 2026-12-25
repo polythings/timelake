@@ -154,6 +154,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Fixed
 
+- Appends and compaction on a table that another program partitioned, or whose partitioning or `chunk-interval` it
+  changed, are an error that says so, in the engine and in the TypeScript client
+  ([#318](https://github.com/polythings/timelake/issues/318)). They panicked, or wrote files with a partition value by
+  which other engines skip them, such as the day as the number of a bucket. Queries read such a table as before.
 - A warehouse is in the folder that you name ([#323](https://github.com/polythings/timelake/issues/323)). If the path had
   a space, `%`, `#`, `?`, `{`, `}`, or a letter such as `ü`, Timelake wrote to another folder beside it, whose name had
   the encoded character: `/data/my lake` became `/data/my%20lake`. The tables' metadata has the path as it is now, too,
