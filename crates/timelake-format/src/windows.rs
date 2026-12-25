@@ -385,11 +385,8 @@ mod tests {
     #[test]
     fn columns_far_apart_are_fetched_on_their_own() {
         const ROWS: usize = 3000;
-        let mixed = |i: usize| (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
         let first: ArrayRef = Arc::new(Int32Array::from_iter_values((0..ROWS).map(|i| i32::try_from(i).unwrap())));
-        let wide: ArrayRef = Arc::new(StringArray::from_iter_values(
-            (0..ROWS).map(|i| (0..50).map(|j| format!("{:016x}", mixed(i * 50 + j))).collect::<String>()),
-        ));
+        let wide: ArrayRef = Arc::new(StringArray::from_iter_values((0..ROWS).map(|i| format!("{i:04}").repeat(300))));
         let last: ArrayRef = Arc::new(Float64Array::from_iter_values((0..ROWS).map(|i| i as f64)));
         let rows =
             RecordBatch::try_from_iter([("first", first), ("wide", wide), ("near", last.clone()), ("last", last)]);
