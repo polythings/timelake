@@ -107,6 +107,9 @@ impl Pipeline {
             return Err(Error::config("warehouse: the pipeline needs one"));
         };
         let lake = Lake::open(warehouse, config.storage.0.clone())?;
+        if let Some(warning) = lake.warning() {
+            tracing::warn!("{warning}");
+        }
         Self::open_in(&lake, config).await
     }
 

@@ -63,7 +63,7 @@ pub fn temp_lake() -> (tempfile::TempDir, Lake) {
 }
 
 /// Writes to a new table of `lake`, and reads it: files on their own, files that share readings, the latest rows, and a
-/// compacted table.
+/// compacted table. Then it drops another one.
 pub async fn assert_usable(lake: &Lake) {
     let session = Session::new(lake.clone());
     let sum = "SELECT CAST(sum(value) AS BIGINT) FROM iot.readings";
@@ -75,6 +75,12 @@ pub async fn assert_usable(lake: &Lake) {
     assert_eq!(session.latest("iot.readings").await.unwrap().count().await.unwrap(), 3);
     table.maintain(MaintainOptions::default()).await.unwrap();
     assert_eq!(scalar_i64(&session, sum).await, 60);
+    // A file that Timelake wrote is known by its name in a listing, and goes with a drop.
+    let place = table.location().replace("/readings", "/left");
+    let file = format!("{place}/data/time_day=2026-01-01/01941f29-7c00-7000-8000-0123456789ab.parquet");
+    lake.storage().write(&file, "?".into()).await.unwrap();
+    lake.drop_table("iot.left").await.unwrap();
+    assert!(lake.storage().list(&place).await.unwrap().iter().all(|left| left.uri != file));
 }
 
 /// What another engine does to a table's columns, as they are in its metadata.
