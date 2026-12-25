@@ -154,7 +154,8 @@ one recomputes the same buckets.
     refresh is still there and says so, the partition isn't taken for dropped. If none is, it is: queries on the raw
     table read its rows then, which is right in both cases, and the bucket stays as it was. The report of the
     maintenance names each such partition (`partitions_taken_for_dropped`), and creating the rollup again gives it
-    buckets without the deleted rows.
+    buckets without the deleted rows. A value that a newer copy of its reading doesn't have looks like a deleted one,
+    too, if compaction merged the two before the rollup's refresh.
   - `timelake upgrade` writes the record as a step of its own, before the steps that change data. If it stops halfway,
     the next run finds it done.
   - So these cases are left, each until there is a record, while the retention has been made longer or removed. In the
