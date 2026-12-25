@@ -174,7 +174,7 @@ one recomputes the same buckets.
   - `timelake upgrade` writes the record as a step of its own, before the steps that change data. If it stops halfway,
     the next run finds it done.
   - So these cases are left, each until there is a record, while the retention has been made longer or removed. In the
-    first four, a late reading replaces a bucket in a rollup, and for buckets narrower than a partition, queries on the
+    first five, a late reading replaces a bucket in a rollup, and for buckets narrower than a partition, queries on the
     raw table count what the rollup still has of that partition:
     - Rows arrived late for the first partition that 0.7.0 dropped, or for one from before all others, such as a reading
       of a device with a wrong clock, and 0.7.0 refreshed the rollup with them. The rollup counts no more rows there than
@@ -183,6 +183,8 @@ one recomputes the same buckets.
       for the rest of its bucket if buckets are longer. The record ends before it.
     - Another program deleted late readings of a partition that 0.7.0 had dropped, at least as many as the rollup counts,
       and the drop's snapshot has expired. Then the partition seems to have been whole before that delete.
+    - Another program deleted a part of a partition, and that delete was rolled back after 0.7.0 had planned to drop the
+      partition, and before its commit. The files that came back are left, and look like ones that a delete didn't take.
     - No rollup has a `count(*)`, and a few rows arrived late for the first partition that was dropped. They are as many
       as the rollup shows: one for each of its rows, or the values that it counts of a column that is often null.
     - The other way round, readings stay out of the rollups that could take them: an outage began right after the
