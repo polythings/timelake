@@ -2,6 +2,7 @@
 
 use super::kinds::{Kind, Log, Row};
 use super::*;
+use object_store::ObjectStoreExt;
 
 fn row(time: i64, device: &'static str, value: f64) -> Row {
     Row { time, arrives: time, site: "x", device, kind: "cmd", value }
@@ -144,6 +145,21 @@ async fn too_many_occurrences_are_forgotten_beside_a_rule_that_remembers_none() 
     let remembered: usize = all.map(|waits| waits.hashes.len()).sum();
     assert!((1..=20).contains(&remembered), "{remembered}");
     assert_eq!(log.keys().len(), 4);
+}
+
+#[tokio::test]
+async fn a_rule_for_missing_data_that_fails_keeps_no_other_from_looking() {
+    let rules = "{name: fails, missing_data: {after: 1h}}, {name: silent, missing_data: {after: 1h}}";
+    let (mut kind, _, log) = alone(rules, "{}").await;
+    // There is no such column, so it panics.
+    kind.rules.missing.as_mut().unwrap().rules[0].per = Some(vec![99]);
+    let options = AppendOptions { batch_id: Some("one".into()), ..AppendOptions::default() };
+    kind.table.append(&kind.batch(&[row(1, "a", 0.0)]), options).await.unwrap();
+    for _ in 0..2 {
+        let Err(AppendError::Retry(error)) = kind.rules.sweep(i64::MIN).await else { panic!("no error") };
+        assert!(error.to_string().contains("\"fails\""), "{error}");
+        assert_eq!(log.keys(), ["silent x/a raised"]);
+    }
 }
 
 /// The incident of a series that is forgotten would never end, and be raised again with its next row.

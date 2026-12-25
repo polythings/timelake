@@ -14,6 +14,7 @@ use timelake::{Session, TableName, align_batch};
 use super::check::{Change, Memory, Reason};
 use super::condition::Condition;
 use super::events::Event;
+use super::guarded;
 use super::located::{Located, named};
 use super::readings::{AHEAD, joined};
 use super::state::State;
@@ -65,13 +66,15 @@ struct Look<'a> {
 }
 
 /// What a look at the newest rows finds.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct Silent {
     pub events: Vec<Event>,
     /// Series that have a row from the future as their newest one.
     pub unclear: usize,
     /// Series and groups that are silent and have no place in the state, by rule.
     pub unwatched: usize,
+    /// The rules that couldn't look, and why.
+    pub failed: Vec<String>,
 }
 
 /// The newest rows of a series or group (µs).
@@ -115,12 +118,17 @@ impl Missing {
         let mut silent = Silent { unclear, ..Silent::default() };
         let look = Look { rows: newest, times, from, now, most: self.most };
         for rule in &self.rules {
-            match &rule.per {
-                None => rule.look_at(&look, &located.series, &located.names, state, &mut silent)?,
+            let before = (state.clone(), silent.clone());
+            let looked = guarded(|| match &rule.per {
+                None => rule.look_at(&look, &located.series, &located.names, state, &mut silent),
                 Some(per) => {
                     let (of_rows, names) = named(newest, per)?;
-                    rule.look_at(&look, &of_rows, &names, state, &mut silent)?;
+                    rule.look_at(&look, &of_rows, &names, state, &mut silent)
                 }
+            });
+            if let Err(why) = looked {
+                (*state, silent) = before;
+                silent.failed.push(format!("rule {:?}: {why}", rule.name));
             }
         }
         state.series.retain(|_, series| !series.rules.is_empty());

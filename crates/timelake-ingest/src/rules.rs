@@ -560,17 +560,19 @@ impl Rules {
             known.state.keep_rules(&self.names);
             let before = known.state.clone();
             let silent = missing.look_at(&newest, &mut known.state, from, Utc::now().timestamp_micros());
-            let Silent { events, unclear, unwatched } = silent.map_err(timelake::Error::from)?;
+            let Silent { events, unclear, unwatched, failed } = silent.map_err(timelake::Error::from)?;
             self.say_unclear(missing, unclear, unwatched);
             let events = self.finish(MISSING, &mut known.state, events).map_err(timelake::Error::from)?;
             if events.is_empty() && known.state == before {
                 self.journal.keep(MISSING, known);
-                return Ok(());
+            } else if self.journal.write(MISSING, known, events).await? {
+                self.publish(MISSING).await?;
+            } else {
+                again(MISSING, &mut refused).await?;
+                continue;
             }
-            if self.journal.write(MISSING, known, events).await? {
-                return self.publish(MISSING).await;
-            }
-            again(MISSING, &mut refused).await?;
+            // Only now, since the other rules have looked.
+            return if failed.is_empty() { Ok(()) } else { Err(timelake::Error::Invalid(failed.join("; ")).into()) };
         }
     }
 
