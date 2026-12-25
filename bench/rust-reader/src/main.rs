@@ -6,7 +6,7 @@
 //! proxy's request counters are read from `--proxy-admin`, as the `timelake` CLI's benchmark mode does.
 //!
 //!   bench-reader --suite tsbs_iot --format vortex --storage s3 --layout sorted --runs 3 \
-//!     --bucket bench --proxy-admin localhost:59101 < query.sql
+//!     --bucket bench --proxy-admin localhost:29101 < query.sql
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
