@@ -13,7 +13,7 @@ use uuid::Uuid;
 use super::check::{Check, Memory, Seen};
 use super::condition::Condition;
 use super::events::{Event, NAMESPACE};
-use super::located::{Located, named};
+use super::located::{Located, named, without_numbers};
 use super::state::{Skipped, State};
 use super::telling::{Telling, Told};
 use super::waits::Waits;
@@ -318,7 +318,7 @@ impl Rules {
             let before = known.get(name);
             let old = before.and_then(|series| series.rules.get(&rule.name));
             let mut memory = old.cloned().unwrap_or_default();
-            rule.adopt(&mut memory, border);
+            rule.adopt(&mut memory, border, before.map(|series| series.last));
             let mut last = before.map_or(i64::MIN, |series| series.last);
             for &row in of_group {
                 let Some(time) = flush.located.times[row] else { continue };
@@ -366,7 +366,15 @@ impl Rules {
             let says = &says[first..first + rows.num_rows()];
             let which = (0..says.len()).filter(|row| says[*row]);
             let rows = filter_record_batch(&rows.project(&self.values)?, &BooleanArray::from(says.to_vec()))?;
-            for (row, line) in which.zip(json_lines(&rows)?.lines()) {
+            let without_numbers = without_numbers(&rows)?;
+            for (at, (row, line)) in which.zip(json_lines(&rows)?.lines()).enumerate() {
+                let mut line = std::borrow::Cow::from(line);
+                // They are null in the JSON, like a value that is missing.
+                for position in without_numbers.get(&at).into_iter().flatten() {
+                    let value = cast(&rows.column(*position).slice(at, 1), &DataType::Utf8)?;
+                    line.to_mut()
+                        .push_str(&[" ", &position.to_string(), "=", value.as_string::<i32>().value(0)].concat());
+                }
                 let (hash, _) = Uuid::new_v5(&NAMESPACE, line.as_bytes()).as_u64_pair();
                 hashes[first + row] = Some(hash);
             }
@@ -481,22 +489,25 @@ impl ReadingRule {
     }
 
     /// Makes `memory` fit the rule, which can have been another one when it was stored, or be new.
-    fn adopt(&self, memory: &mut Memory, border: Option<i64>) {
+    /// It is about rows up to `last`.
+    fn adopt(&self, memory: &mut Memory, border: Option<i64>, last: Option<i64>) {
         if !self.counts_late_rows {
             memory.waits.iter_mut().for_each(|waits| waits.hashes.clear());
             return;
         }
         let waits = memory.waits.get_or_insert_with(|| Box::new(Waits { border, ..Waits::default() }));
         if waits.hashes.len() != waits.times.len() {
+            // It has counted rows without `late_rows: count`. They may come again, and nothing tells them from others.
             waits.times.clear();
             waits.hashes.clear();
+            waits.border = waits.border.max(last);
         }
     }
 
     /// Whether `memory` is that of a series or group of which the rule knows nothing.
     fn is_new(&self, memory: &Memory, border: Option<i64>) -> bool {
         let mut new = Memory::default();
-        self.adopt(&mut new, border);
+        self.adopt(&mut new, border, None);
         *memory == new
     }
 

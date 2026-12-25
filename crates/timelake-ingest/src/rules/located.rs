@@ -118,10 +118,8 @@ pub(super) fn values_of<'a>(
     Ok(rows.columns().to_vec())
 }
 
-/// A name for each of `rows`. NaN and infinite numbers are strings in it. JSON has no numbers for them, so they would be
-/// missing, and the series would have the name of the one whose values are null.
-fn names(rows: &RecordBatch) -> Result<Vec<Arc<str>>, ArrowError> {
-    let mut names: Vec<Arc<str>> = json_lines(rows)?.lines().map(Arc::from).collect();
+/// The columns of each of `rows` that have a number which JSON doesn't have: NaN, or an infinite one.
+pub(super) fn without_numbers(rows: &RecordBatch) -> Result<BTreeMap<usize, Vec<usize>>, ArrowError> {
     let mut without_numbers: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for (position, column) in rows.columns().iter().enumerate().filter(|(_, column)| column.data_type().is_floating()) {
         for (row, value) in cast(column, &DataType::Float64)?.as_primitive::<Float64Type>().iter().enumerate() {
@@ -130,7 +128,14 @@ fn names(rows: &RecordBatch) -> Result<Vec<Arc<str>>, ArrowError> {
             }
         }
     }
-    for (row, positions) in without_numbers {
+    Ok(without_numbers)
+}
+
+/// A name for each of `rows`. NaN and infinite numbers are strings in it. JSON has no numbers for them, so they would be
+/// missing, and the series would have the name of the one whose values are null.
+fn names(rows: &RecordBatch) -> Result<Vec<Arc<str>>, ArrowError> {
+    let mut names: Vec<Arc<str>> = json_lines(rows)?.lines().map(Arc::from).collect();
+    for (row, positions) in without_numbers(rows)? {
         let mut columns = rows.slice(row, 1).columns().to_vec();
         for position in positions {
             columns[position] = cast(&columns[position], &DataType::Utf8)?;

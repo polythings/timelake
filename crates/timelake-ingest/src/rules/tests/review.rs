@@ -96,6 +96,16 @@ async fn finding_8_a_deadline_that_another_process_left_is_missed() {
 }
 
 #[tokio::test]
+async fn finding_10_numbers_that_json_does_not_have_are_one_occurrence() {
+    let kind = Kind::new("{name: r, late_rows: count, too_often: {count: 2, within: 1h}}").await;
+    let (objects, log) = log();
+    let journal = kind.journal(&objects, &log);
+    kind.look(&journal, &[row(1, "a", "", f64::INFINITY), row(1, "a", "", f64::NEG_INFINITY)], 1).await;
+    journal.publish(WHOLE).await.unwrap();
+    assert_eq!(log.lines().len(), 1);
+}
+
+#[tokio::test]
 async fn finding_11_a_count_that_is_never_reached_is_an_error() {
     let open = |rule: &str| {
         let output = "name: p\nwarehouse: /tmp/w\noutputs: {table: {name: iot.r}}";
@@ -121,4 +131,19 @@ async fn finding_14_a_pipeline_that_starts_gives_no_time_to_rows_that_waited_for
     kind.rules.publish_left().await.unwrap();
     kind.commit("late", &[row(5, "a", "ok", 0.0)]).await;
     assert_eq!(log.lines(), [""; 0]);
+}
+
+/// The setting `late_rows` changes while a batch waits for its acknowledgement.
+#[tokio::test]
+async fn finding_13_rows_count_again_after_a_change_of_late_rows() {
+    let of = |late| format!("{{name: r, late_rows: {late}, settle: 20s, too_often: {{count: 2, within: 10s}}}}");
+    let (before, after) = (Kind::new(&of("ignore")).await, Kind::new(&of("count")).await);
+    let (objects, log) = log();
+    let rows = [row(1, "a", "", 0.0), row(2, "a", "", 0.0)];
+    before.look(&before.journal(&objects, &log), &rows, 2).await;
+    let journal = before.journal(&objects, &log);
+    after.look(&journal, &rows, 3).await;
+    after.look(&journal, &[], 1_000).await;
+    journal.publish(WHOLE).await.unwrap();
+    assert_eq!(log.lines()[1], "11 cleared x/a 1-11 2 x1 overdue", "{:?}", log.lines());
 }
