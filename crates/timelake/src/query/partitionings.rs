@@ -2,7 +2,7 @@
 //! them newer versions of rows that are there. Two versions of a row are then in partitions that have nothing to do with
 //! each other. Every query must answer as it does for the same rows in a table that only Timelake wrote.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use arrow::array::RecordBatch;
@@ -13,8 +13,8 @@ use timelake_format::rows::{align_batch, with_ingest_time};
 
 use crate::storage::Uploads;
 use crate::testing::{
-    FaultyStore, T0, answer, batch, builder_of, change_metadata, faulty_lake, no_maintenance, opts, reopen, schema,
-    write_properties,
+    FaultyStore, T0, answer, batch, builder_of, change_metadata, faulty_lake, no_maintenance, opts, reopen,
+    reopen_remote, schema, write_properties,
 };
 use crate::write::{write_partition, writer_properties};
 use crate::{Session, Table, property};
@@ -30,27 +30,49 @@ struct By {
     fields: &'static [(i32, &'static str, &'static str)],
     /// The partition of a row with this time and device.
     partition: fn(i64, i32) -> Vec<i32>,
+    /// Whether its manifests have the lowest and highest values of the columns, which are optional.
+    bounds: bool,
 }
 
 /// The first is the table's own partitioning.
-const PARTITIONINGS: [By; 7] = [
-    By { what: "day", fields: &[(1, "time_day", "day")], partition: |time, _| vec![number(time, DAY)] },
-    // All rows are of January 2026.
-    By { what: "month", fields: &[(1, "time_month", "month")], partition: |_, _| vec![56 * 12] },
-    By { what: "hour", fields: &[(1, "time_hour", "hour")], partition: |time, _| vec![number(time, HOUR)] },
-    By { what: "device", fields: &[(2, "device", "identity")], partition: |_, device| vec![device] },
-    By { what: "nothing", fields: &[], partition: |_, _| vec![] },
+const PARTITIONINGS: [By; 10] = [
+    By { what: "day", fields: &[(1, "time_day", "day")], partition: |time, _| vec![number(time, DAY)], bounds: true },
+    BY_MONTH,
+    By {
+        what: "hour",
+        fields: &[(1, "time_hour", "hour")],
+        partition: |time, _| vec![number(time, HOUR)],
+        bounds: true,
+    },
+    By { what: "device", fields: &[(2, "device", "identity")], partition: |_, device| vec![device], bounds: true },
+    By { what: "nothing", fields: &[], partition: |_, _| vec![], bounds: true },
     By {
         what: "day and device",
         fields: &[(1, "time_day", "day"), (2, "device", "identity")],
         partition: |time, device| vec![number(time, DAY), device],
+        bounds: true,
     },
+    BY_DEVICE_AND_DAY,
     By {
-        what: "device and day",
-        fields: &[(2, "device", "identity"), (1, "time_day", "day")],
-        partition: |time, device| vec![device, number(time, DAY)],
+        what: "day, without bounds",
+        fields: &[(1, "time_day", "day")],
+        partition: |time, _| vec![number(time, DAY)],
+        bounds: false,
     },
+    By { what: "month, without bounds", bounds: false, ..BY_MONTH },
+    By { what: "device and day, without bounds", bounds: false, ..BY_DEVICE_AND_DAY },
 ];
+
+/// All rows are of January 2026.
+const BY_MONTH: By =
+    By { what: "month", fields: &[(1, "time_month", "month")], partition: |_, _| vec![56 * 12], bounds: true };
+
+const BY_DEVICE_AND_DAY: By = By {
+    what: "device and day",
+    fields: &[(2, "device", "identity"), (1, "time_day", "day")],
+    partition: |time, device| vec![device, number(time, DAY)],
+    bounds: true,
+};
 
 const fn number(time: i64, width: i64) -> i32 {
     #[expect(clippy::cast_possible_truncation, reason = "the times are of 2026")]
@@ -113,6 +135,9 @@ async fn commit_by_another(store: &Arc<FaultyStore>, by: By, operation: &str, ro
         let values = partition.into_iter().map(|value| Some(Literal::int(value)));
         for file in write(&table, batch(&rows)).await {
             let mut entry = builder_of(&file);
+            if !by.bounds {
+                entry.lower_bounds(HashMap::new()).upper_bounds(HashMap::new());
+            }
             files.push(entry.partition(Struct::from_iter(values.clone())).partition_spec_id(spec).build().unwrap());
         }
     }
@@ -322,5 +347,17 @@ async fn info_lists_files_by_the_partitions_of_the_table() {
         let (none, own): (Vec<_>, Vec<_>) = info.partitions.iter().partition(|p| p.label == "-");
         assert_eq!((own.len(), none.iter().map(|p| p.files).sum::<usize>()), (days, others), "{}", by.what);
         assert_eq!(info.partitions.iter().map(|p| p.rows).sum::<u64>(), 63, "{}", by.what);
+    }
+}
+
+/// A time range leaves out files by their bounds, whatever partition they are in. A file without bounds is always read.
+#[tokio::test]
+async fn a_time_range_opens_the_files_that_may_have_it() {
+    let opened = [("day", 1), ("month", 3), ("hour", 1), ("device", 3), ("day, without bounds", 6)];
+    for (by, files) in opened {
+        let by = *PARTITIONINGS.iter().find(|p| p.what == by).unwrap();
+        let sql = "SELECT count(*) FROM iot.r WHERE time >= '2026-01-03T00:00:00Z' AND time < '2026-01-04T00:00:00Z'";
+        let result = Session::new(reopen(&repartitioned(by).await)).sql_with_stats(sql).await.unwrap();
+        assert_eq!(result.stats.scan.files_opened, files, "by {}", by.what);
     }
 }
