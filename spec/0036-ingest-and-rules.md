@@ -6,7 +6,7 @@ status: in-progress
 updated: 2026-12-24
 versions: [unreleased]
 related: [2, 11, 14, 37, 42]
-issues: [48, 109, 110, 270, 426]
+issues: [48, 109, 110, 270, 426, 446, 450]
 ---
 
 # 36. Ingestion and rules
@@ -123,9 +123,10 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
   ([#426](https://github.com/polythings/timelake/issues/426)).
 - **As a service** (`service.rs`, `main.rs`, feature `service`): the program `timelake-ingest FILE` opens the inputs
   and answers `/health`, `/ready`, and `/metrics` at an address of its own, whose connections have limits too
-  (`server.rs`). On SIGTERM it takes no more requests, commits, answers those that wait, and exits. It exits with the
-  reason if the pipeline stops by itself. It is a binary of its own, not a command of `timelake`: nothing published may
-  depend on this crate yet, and whether it joins the CLI is decided at release time.
+  (`server.rs`). On SIGTERM it takes no more requests, commits, answers those that wait, and exits. A second signal, or
+  one while it opens the table, ends it at once. It exits with the reason if the pipeline stops by itself. It is a
+  binary of its own, not a command of `timelake`: nothing published may depend on this crate yet, and whether it joins
+  the CLI is decided at release time.
 - **The place for the hot tier** ([spec 14](0014-hot-tier.md)) is between the buffer and the commit: a write-ahead log
   there would acknowledge batches earlier.
 
@@ -170,6 +171,8 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
 - [#48](https://github.com/polythings/timelake/issues/48) Batch ids are forgotten when their snapshot expires
 - [#426](https://github.com/polythings/timelake/issues/426) Line protocol: fields of one point in different requests replace each other
 - [#270](https://github.com/polythings/timelake/issues/270) Question: which defaults and settings `timelake-ingest` should have
+- [#446](https://github.com/polythings/timelake/issues/446) Acknowledge after the commit, not after the compaction that follows it
+- [#450](https://github.com/polythings/timelake/issues/450) Question: where the Kinesis input keeps how far it has read
 - [#109](https://github.com/polythings/timelake/issues/109) Question: rule engine scope, a rules DSL or YAML presets with a SQL escape hatch
 - [#110](https://github.com/polythings/timelake/issues/110) Question: rule state on Lambda, and the sweep cadence for heartbeat rules
 

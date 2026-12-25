@@ -254,7 +254,9 @@ At `service.listen`, `127.0.0.1:9464` by default, it answers:
 
 These paths need no token, and show no data and nothing of the configuration.
 
-**Stopping:** on SIGTERM or Ctrl-C the service takes no new requests, commits what it holds, and answers the requests that wait for it. That takes `shutdown_timeout` at most, and a second more for the last answers. If batches are left then, they weren’t acknowledged, and the service exits with an error. Keep the timeout below the time that the platform waits before it kills the process, 30 s by default in Kubernetes and 10 s for `docker stop`.
+**Stopping:** on SIGTERM or Ctrl-C the service takes no new requests, commits what it holds, and answers the requests that wait for it. That takes `shutdown_timeout` at most, and a second more for the last answers. If batches are left then, they weren’t acknowledged, and the service exits with an error. Keep the timeout below the time that the platform waits before it kills the process, 30 s by default in Kubernetes and 10 s for `docker stop`. A second signal ends the service at once, and so does a signal while it is still opening the table.
+
+The service closes its ports as soon as it is told to stop, but a load balancer can go on sending requests there for a few seconds. With several replicas in Kubernetes, give the container a `preStop` pause of about 5 s, and lower `shutdown_timeout` by as much, since the pause counts towards the 30 s.
 
 If the pipeline can’t go on, for example because [the table was dropped](#when-the-table-changes), the service exits with the reason. Let the platform start it again.
 

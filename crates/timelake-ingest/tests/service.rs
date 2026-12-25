@@ -48,6 +48,23 @@ async fn start(more: &str) -> Running {
     Running { dir, input, status, pipeline, stop, done }
 }
 
+/// Far longer than what is waited for takes, and far shorter than the service would wait for a request.
+const SOON: Duration = Duration::from_secs(60);
+
+async fn soon<T>(work: impl Future<Output = T>) -> T {
+    tokio::time::timeout(SOON, work).await.expect("it takes too long")
+}
+
+/// Waits until the metrics have the line `text`.
+async fn metric(status: &str, text: &str) {
+    let shown = async {
+        while !get(format!("{status}/metrics")).await.1.lines().any(|line| line == text) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    soon(shown).await;
+}
+
 async fn get(url: String) -> (u16, String) {
     let response = reqwest::get(url).await.unwrap();
     (response.status().as_u16(), response.text().await.unwrap())
@@ -66,15 +83,13 @@ async fn a_stop_commits_and_answers_what_is_buffered() {
     let s = start("").await;
     let post = reqwest::Client::new().post(&s.input).header("content-type", "application/json").body(RECORD);
     let waiting = tokio::spawn(post.send());
-    while !get(format!("{}/metrics", s.status)).await.1.contains("timelake_ingest_batches_total 1\n") {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    metric(&s.status, "timelake_ingest_batches_total 1").await;
     assert_eq!(get(format!("{}/health", s.status)).await.0, 200);
     assert_eq!(get(format!("{}/ready", s.status)).await.0, 200);
     s.stop.send(()).unwrap();
-    let answer = waiting.await.unwrap().unwrap();
+    let answer = soon(waiting).await.unwrap().unwrap();
     assert_eq!((answer.status().as_u16(), rows(&s.dir).await), (200, 1));
-    s.done.await.unwrap().unwrap();
+    soon(s.done).await.unwrap().unwrap();
 }
 
 /// A client that never finishes its request doesn't keep the service from stopping, although it has
@@ -91,7 +106,7 @@ async fn an_unfinished_request_does_not_hold_up_a_stop() {
     let (_client, answer) = answer.await.unwrap().unwrap();
     assert_eq!(&answer, b"HTTP/1.1 100");
     s.stop.send(()).unwrap();
-    tokio::time::timeout(Duration::from_secs(60), s.done).await.expect("it waits for the request").unwrap().unwrap();
+    soon(s.done).await.unwrap().unwrap();
 }
 
 /// When the pipeline can't go on, the service ends and says why, and a new one starts over.
@@ -102,12 +117,10 @@ async fn a_pipeline_that_stops_ends_the_service() {
     lake.drop_table("iot.r").await.unwrap();
     let post = reqwest::Client::new().post(&s.input).header("content-type", "application/json").body(RECORD);
     let waiting = tokio::spawn(post.send());
-    while !get(format!("{}/metrics", s.status)).await.1.contains("timelake_ingest_held_batches 1\n") {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    metric(&s.status, "timelake_ingest_held_batches 1").await;
     s.pipeline.flush().await.unwrap_err();
-    assert_eq!(waiting.await.unwrap().unwrap().status().as_u16(), 503);
-    let why = s.done.await.unwrap().unwrap_err();
+    assert_eq!(soon(waiting).await.unwrap().unwrap().status().as_u16(), 503);
+    let why = soon(s.done).await.unwrap().unwrap_err();
     assert!(matches!(&why, Error::Stopped(why) if why.contains("iot.r was dropped")), "{why}");
 }
 
@@ -126,7 +139,7 @@ async fn metrics_are_in_prometheus_text_format() {
     assert_eq!(names("# TYPE "), values);
     assert!(values.len() >= 10 && !text.contains("iot"));
     s.stop.send(()).unwrap();
-    s.done.await.unwrap().unwrap();
+    soon(s.done).await.unwrap().unwrap();
 }
 
 /// A port that is taken is an error at the start, before anything is written.
