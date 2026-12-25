@@ -27,6 +27,8 @@ concurrent writers need nothing but the bucket.
 - **Readers:** plain DuckDB `iceberg_scan('<table dir>')` and Spark's HadoopCatalog read the newest version through
   the hint. The Timelake reader finds it with a listing or the head ([spec 7](0007-table-head.md)).
 - **Lake:** a lake is a prefix in a bucket; `timelake-tables.json` lists its tables.
+- **Namespaces** are the lake's directories. `<namespace>/timelake-namespace.json` is there for one that was created or
+  dropped through the REST catalog, which alone reads it ([spec 32](0032-rest-catalog.md)).
 - **Locations (2026-12-25)** have the path as it is, not percent-encoded: `file:///data/a b`. PyIceberg 0.12 and DuckDB 2.0
   write them like that, and take an encoded one for a folder with `%20` in its name. So a local path, or a prefix in a
   bucket, goes into the metadata as it was given, and a `file://` or `http(s)://` URL without its encoding. Timelake 0.7.0

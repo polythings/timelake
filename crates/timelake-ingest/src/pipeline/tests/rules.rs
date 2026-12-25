@@ -1159,6 +1159,37 @@ async fn review_a_batch_that_comes_again_after_a_failure_counts_once() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// The batches of a flush are appended one by one, and the rules look at them together. A rule that failed on them looks
+/// at all of them again, also if they come again meanwhile.
+#[tokio::test]
+async fn a_retry_has_the_rows_of_all_batches_of_a_flush() {
+    let rule = "rules: [{name: r, range: {column: value, max: 80, count: 4}}]\n";
+    for comes_again in [false, true] {
+        let dir = TempDir::new().unwrap();
+        let flush = async |pipeline: &Pipeline| {
+            // With and without an id.
+            for (minute, id) in [(1, Some("one")), (2, None), (3, Some("three")), (4, Some("four"))] {
+                let batch = ndjson(&[reading("a", minute, 90.0)]);
+                pipeline.push(if let Some(id) = id { batch.with_id(id) } else { batch }).unwrap();
+            }
+            pipeline.flush().await.unwrap();
+        };
+        let pipeline = Pipeline::open(config(&dir, rule)).await.unwrap();
+        rules_of(&pipeline).fail(u32::MAX);
+        flush(&pipeline).await;
+        assert_eq!((pipeline.stats().commits, events(&dir).await.len()), (4, 0));
+        let pipeline = Pipeline::open(config(&dir, rule)).await.unwrap();
+        if comes_again {
+            rules_of(&pipeline).fail(u32::MAX);
+            flush(&pipeline).await;
+            rules_of(&pipeline).fail(0);
+        }
+        let left = rules_of(&pipeline).retry_all(Otherwise::Keep).await.unwrap();
+        rules_of(&pipeline).publish(WHOLE).await.unwrap();
+        assert_eq!((left, events(&dir).await.len()), (0, 1), "comes again: {comes_again}");
+    }
+}
+
 /// Two processes, failures, restarts, and batches that come again, with and without ids. Each row counts once.
 #[tokio::test]
 async fn review_each_row_counts_once_in_any_order_of_failures() {

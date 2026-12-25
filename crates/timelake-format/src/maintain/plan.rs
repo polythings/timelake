@@ -220,6 +220,9 @@ pub struct MaintainReport {
     /// Files no snapshot uses any more that aren't in the table's store, so they stayed: another
     /// engine had added them from elsewhere.
     pub objects_outside: usize,
+    /// Files with batch ids that another program had deleted, now replaced by empty ones. The batches that were in them
+    /// count as new. Only a run by itself looks for them, not the maintenance after an append.
+    pub batch_id_files_lost: usize,
     /// Time taken.
     #[serde(rename = "seconds", serialize_with = "seconds")]
     pub duration: Duration,
@@ -238,6 +241,7 @@ impl MaintainReport {
             && self.objects_deleted == 0
             && self.objects_kept == 0
             && self.objects_outside == 0
+            && self.batch_id_files_lost == 0
             && self.partitions_taken_for_dropped.is_empty()
             && self.rollups_refreshed == 0
             && self.rollup_rows_skipped == 0

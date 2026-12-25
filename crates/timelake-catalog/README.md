@@ -1,9 +1,9 @@
 # timelake-catalog
 
-An [Iceberg REST catalog](https://iceberg.apache.org/rest-catalog-spec/) for [Timelake](https://timelake.dev) tables, for
-engines that find tables through a catalog and not by a path. It is optional: Timelake reads and writes the same tables
-without it, at the same time. So far it serves the configuration, namespaces, tables, commits to a table, and drops.
-Creating tables is for Timelake itself.
+An [Iceberg REST catalog](https://iceberg.apache.org/rest-catalog-spec/) for [Timelake](https://timelake.dev) tables,
+for engines that find tables through a catalog and not by a path. It is optional: Timelake reads and writes the same
+tables without it, at the same time. It serves namespaces and tables: listing, loading, creating, and dropping them, and
+commits.
 
 It keeps no state. Object storage holds everything, so any number of catalogs can serve one warehouse.
 
@@ -49,6 +49,33 @@ time of the insert, by which the latest version of a row is told.
 
 Another engine's commit has no last-value index, so queries for the newest row of each series read the data files after
 it, until `timelake upgrade` builds an index again ([#481](https://github.com/polythings/timelake/issues/481)).
+
+## Creating tables
+
+With Timelake's settings among its properties, a new table is a Timelake table, as `timelake create` makes one:
+
+```sql
+-- In DuckDB, attach the catalog with STAGE_CREATE_TABLES false for this.
+CREATE SCHEMA lake.iot;
+CREATE TABLE lake.iot.readings (time TIMESTAMPTZ, device BIGINT, value DOUBLE)
+  WITH ('timelake.time-column' = 'time', 'timelake.series-key' = 'device');
+```
+
+```python
+catalog.create_table("iot.readings", schema, properties={"timelake.time-column": "time", "timelake.series-key": "device"})
+```
+
+- The partitioning and the sort order follow from the settings. A `PARTITIONED BY` that says something else is an error.
+- The time column becomes a required one.
+- Add a column `_ingest_ts` (a timestamp with a time zone) if every engine that writes to the table fills it: then the
+  latest insertion of a row wins, and otherwise the latest commit.
+
+Without a setting it is a plain Iceberg table, partitioned and sorted as the engine says. Timelake reads it, and writes
+to it if it has no partitions. There is no last-value index, dedup, or retention, and settings can't make a Timelake
+table of it later. `timelake info` says which kind a table is.
+
+A namespace has to be there before a table can be created in it through the catalog. Each directory of the warehouse is
+one, and `CREATE SCHEMA` makes one without tables.
 
 ## Dropping tables
 
