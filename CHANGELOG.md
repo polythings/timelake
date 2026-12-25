@@ -127,6 +127,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Fixed
 
+- Benchmarks: on Linux, an outgoing connection could hold one of the benchmark's ports by chance, and the S3 proxy didn't
+  start. CI and the runs on AWS reserve these ports now, and if a proxy can't start, they stop with its message
+  (`run_aws.sh` waited without end).
 - On the local disk, opening a table looked at every file in its `metadata/` directory, which took longer the more files
   there were. Only the files of its versions are looked at now
   ([#433](https://github.com/polythings/timelake/issues/433)).
