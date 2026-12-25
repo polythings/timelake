@@ -283,11 +283,14 @@ pub(crate) fn writable(table: &Table) -> Result<()> {
     table.contract().check_writable().map_err(|e| Error::invalid(format!("{}: {e}", table.name())))
 }
 
-/// Refuses to write rows, or to rewrite them, if [`writable`] does, or if Timelake can't tell which
-/// columns make two rows duplicates. The table's properties can still change: the way out.
+/// Refuses to write rows, or to rewrite them, if [`writable`] does, if Timelake can't tell which columns make two rows
+/// duplicates, or if the table is partitioned in another way than its settings say. The table's properties can still
+/// change: the way out.
 pub(crate) fn rows_writable(table: &Table) -> Result<()> {
     writable(table)?;
-    table.contract().check_keys().map_err(|e| Error::invalid(format!("{}: {e}", table.name())))
+    let (contract, spec) = (table.contract(), table.metadata().default_partition_spec_id());
+    let writable = contract.check_keys().and_then(|()| contract.check_partitioning(spec));
+    writable.map_err(|e| Error::invalid(format!("{}: {e}", table.name())))
 }
 
 /// Idempotency: an append whose batch id is already in the table's history (the current snapshot
@@ -556,6 +559,9 @@ impl<'a> SnapshotWriter<'a> {
         }
 
         let current = self.base.manifests().await?;
+        let contract = self.base.contract();
+        let partitioned = current.iter().try_for_each(|m| contract.check_manifest_partitioning(m.partition_spec_id));
+        partitioned.map_err(|e| Error::invalid(format!("{}: {e}", self.base.name())))?;
         let removed: HashSet<&str> = self.change.removed().iter().map(ManifestEntry::path).collect();
         let ManifestPlan::Rewrite { merge } = manifest_plan(removed.len(), current.len(), out.new.len()) else {
             out.carried = current.to_vec();
