@@ -157,11 +157,16 @@ one recomputes the same buckets.
       files anew without them, and delete files take effect in a compaction that says it changes no row.
     - A commit from before the rollup's last refresh counts, too, since 0.7.0 doesn't notice that rows are gone. Only
       files from up to that refresh count as those of the partition, since the rollup has no others.
-    - A commit can be a drop if it says that it only deletes, and took out the oldest partitions as a whole. It isn't
-      one if the snapshot before has a last-value index and its own doesn't, since 0.7.0 keeps that.
+    - A commit can be a drop by 0.7.0 if it says that it only deletes, unless one of two things shows another program.
+      It lost the last-value index, which 0.7.0 keeps. Or it left a file that is as old as one it took, by their
+      sequence numbers, in the same partition or an older one. A drop takes all files that are there when it begins, but
+      if another commit comes first, it leaves that one's. Many tables have no index to lose: compaction by the shared
+      writer of 0.7.0 loses it, and later appends make no new one.
+    - A snapshot whose list of manifests is gone, or a data file that only it has, tells nothing.
     - The look reads the manifest list of each snapshot back to the oldest such commit, and each manifest once. Without
       a commit of another program that can have taken rows out, it reads nothing.
-  - If no snapshot tells, as after they have expired, the partition counts as dropped. No row is lost then: queries on
+  - If no snapshot tells, as after they have expired, or if a delete took out all files of the partition and of older
+    ones in a table without a last-value index, the partition counts as dropped. No row is lost then: queries on
     the raw table read its rows, which is right in both cases, and the bucket stays as it was, so late readings aren't
     in it. The report of the maintenance names each such partition (`partitions_taken_for_dropped`), and creating the
     rollup again gives it buckets without the deleted rows. A value that a newer copy of its reading doesn't have looks
@@ -187,10 +192,12 @@ one recomputes the same buckets.
   - In a model of 54,000 random histories of 0.7.0 followed by this version, with 12 readings a day and one to four late
     ones, refreshes took readings of dropped partitions out of a rollup in 813 without this look, and in 49 with it.
   - The rule for deletes has a model of its own, `crates/timelake/src/rollup/histories.rs`: random histories of one old
-    day, with late readings, copies, deletes, files written anew, refreshes and drops by 0.7.0, and expiry. Of 300,000,
-    81,707 had readings that 0.7.0 had dropped and that only the rollup had left. The rule took 4 of those days for ones
-    with deletes. In 110,752, nothing was dropped, but the rollup had deleted readings. It took 18,837 of those days for
-    dropped ones. The tests run some of each kind through the engine, which has to decide as the model does.
+    day, with late readings, copies, deletes, files written anew, expiry, and refreshes, compactions, and drops by
+    0.7.0, some of them with late readings committed meanwhile. Of 300,000, 64,390 had readings that 0.7.0 had dropped
+    and that only the rollup had left. The rule took 13 of those days for ones with deletes, all by the third case
+    above. It would be 2,894 if any file left behind showed another program. In 107,220, nothing was dropped, but the
+    rollup had deleted readings. It took 19,298 of those days for dropped ones. The tests run a history of each kind
+    through the engine, which has to decide as the model does.
   - A table gets its record with its first rollup: nothing was dropped that a rollup has. Only until a table with rollups
     from 0.7.0 or older has one are late readings that compaction merged with older rows left out of buckets past the
     retention, and counted in `rows_skipped`.
