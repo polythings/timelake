@@ -169,13 +169,15 @@ one recomputes the same buckets.
   - `timelake upgrade` writes the record as a step of its own, before the steps that change data. If it stops halfway,
     the next run finds it done.
   - So these cases are left, each until there is a record, while the retention has been made longer or removed. In the
-    first three, a late reading replaces a bucket in a rollup, and for buckets narrower than a partition, queries on the
+    first four, a late reading replaces a bucket in a rollup, and for buckets narrower than a partition, queries on the
     raw table count what the rollup still has of that partition:
     - Rows arrived late for the first partition that 0.7.0 dropped, or for one from before all others, such as a reading
       of a device with a wrong clock, and 0.7.0 refreshed the rollup with them. The rollup counts no more rows there than
       there are. So nothing seems to be dropped, unless a partition is missing.
     - At least as many rows arrived since the last refresh as were dropped, for the last partition that 0.7.0 dropped, or
       for the rest of its bucket if buckets are longer. The record ends before it.
+    - Another program deleted late readings of a partition that 0.7.0 had dropped, at least as many as the rollup counts,
+      and the drop's snapshot has expired. Then the partition seems to have been whole before that delete.
     - No rollup has a `count(*)`, and a few rows arrived late for the first partition that was dropped. They are as many
       as the rollup shows: one for each of its rows, or the values that it counts of a column that is often null.
     - The other way round, readings stay out of the rollups that could take them: an outage began right after the
@@ -184,6 +186,11 @@ one recomputes the same buckets.
       inside of one, the record ends with that bucket, or with the first row after it that came in time.
   - In a model of 54,000 random histories of 0.7.0 followed by this version, with 12 readings a day and one to four late
     ones, refreshes took readings of dropped partitions out of a rollup in 813 without this look, and in 49 with it.
+  - The rule for deletes has a model of its own, `crates/timelake/src/rollup/histories.rs`: random histories of one old
+    day, with late readings, copies, deletes, files written anew, refreshes and drops by 0.7.0, and expiry. Of 300,000,
+    81,707 had readings that 0.7.0 had dropped and that only the rollup had left. The rule took 4 of those days for ones
+    with deletes. In 110,752, nothing was dropped, but the rollup had deleted readings. It took 18,837 of those days for
+    dropped ones. The tests run some of each kind through the engine, which has to decide as the model does.
   - A table gets its record with its first rollup: nothing was dropped that a rollup has. Only until a table with rollups
     from 0.7.0 or older has one are late readings that compaction merged with older rows left out of buckets past the
     retention, and counted in `rows_skipped`.

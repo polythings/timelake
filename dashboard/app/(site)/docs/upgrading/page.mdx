@@ -49,6 +49,7 @@ It can still miss days that were dropped, if no day is missing in the table by t
 
 - Rows arrived again for the first dropped day, or for an even older one, and 0.7.0 refreshed the rollup with them. The rollup then counts no more rows for its first day than the table has, so it looks as if nothing was dropped.
 - At least as many rows arrived again for the last dropped day as it had.
+- Rows arrived again for a dropped day, and another program deleted some of them. That matters if there had been at least as many as the day had before, and the snapshot of the drop has expired.
 - None of the table’s rollups has a `count(*)`, and a few rows arrived again for the first dropped day. A rollup without any `count` only shows that a bucket had a row, and one with `count(temperature)` only how many rows had a temperature. So these few can be as many as it shows.
 
 Later readings for such a day then replace its buckets.

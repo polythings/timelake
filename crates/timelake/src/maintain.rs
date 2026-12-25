@@ -913,7 +913,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Whether `e` says an object isn't there.
-fn is_not_found(e: &Error) -> bool {
+pub(crate) fn is_not_found(e: &Error) -> bool {
     matches!(e, Error::ObjectStore(object_store::Error::NotFound { .. }))
 }
 

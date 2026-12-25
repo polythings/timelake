@@ -7,6 +7,8 @@
 //! then and appends them; dedup on read keeps the newest copy of each bucket.
 
 mod columns;
+#[cfg(test)]
+mod histories;
 mod refilled;
 #[cfg(test)]
 mod rewritten;

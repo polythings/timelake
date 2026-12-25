@@ -17,7 +17,8 @@ use tokio::sync::OnceCell;
 
 use super::partition_times;
 use crate::commit::history;
-use crate::error::{Error, Result};
+use crate::error::Result;
+use crate::maintain::is_not_found;
 use crate::ranges::Ranges;
 use crate::table::{LiveEntry, Table};
 use crate::write::file_partition;
@@ -89,7 +90,7 @@ impl<'a> Taken<'a> {
         for pair in read.windows(2) {
             let before = match self.raw.data_files_at(pair[1]).await {
                 // Nothing tells what came before.
-                Err(Error::NotFound(_) | Error::ObjectStore(object_store::Error::NotFound { .. })) => break,
+                Err(e) if is_not_found(&e) => break,
                 before => before?,
             };
             commits.extend(self.commit((pair[1], &before), (pair[0], &files)));
@@ -153,28 +154,28 @@ pub(super) async fn have(raw: &Table, files: Vec<LiveEntry>, counted: u64, colum
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::collections::HashMap;
 
     use arrow::record_batch::RecordBatch;
-    use serde_json::json;
+    use serde_json::{Value, json};
     use timelake_format::iceberg::{ManifestContent, ManifestFile, read_manifest_list, write_manifest_list};
 
     use super::super::tests::{create_rollup, day_number, days, maintain, maintain_with, stored, without_record};
     use super::*;
-    use crate::commit::{Change, Uploads, commit};
+    use crate::commit::{Change, commit};
     use crate::ranges::FAR;
+    use crate::storage::Uploads;
     use crate::testing::{
         FaultyStore, answer, away_from_midnight, change_metadata, faulty_lake, new_files, no_maintenance, opts, reopen,
         schema,
     };
     use crate::{MaintainOptions, Session, TableOptions};
 
-    const OLD: i64 = 12;
+    pub(in super::super) const OLD: i64 = 12;
 
-    /// Table `iot.r` with two rollups that are up to date, and a file for each of `rows`. No program has written what
-    /// was dropped from it.
-    async fn table(rows: &[RecordBatch]) -> Arc<FaultyStore> {
+    /// Table `iot.r` with two rollups that are up to date, and a file for each of `rows`.
+    pub(in super::super) async fn refreshed_table(rows: &[RecordBatch]) -> Arc<FaultyStore> {
         away_from_midnight().await;
         let (lake, store) = faulty_lake();
         let options = TableOptions { chunk: Some("1d".parse().unwrap()), ..opts() };
@@ -189,12 +190,18 @@ mod tests {
         }
         crate::flush().await;
         refresh(&store).await;
+        store
+    }
+
+    /// The same without a record of what was dropped.
+    async fn table(rows: &[RecordBatch]) -> Arc<FaultyStore> {
+        let store = refreshed_table(rows).await;
         without_record(&store).await;
         store
     }
 
     /// Refreshes the rollups, and leaves the files of the table as they are.
-    async fn refresh(store: &Arc<FaultyStore>) {
+    pub(in super::super) async fn refresh(store: &Arc<FaultyStore>) {
         maintain_with(store, MaintainOptions { compact: false, ..Default::default() }).await.unwrap();
     }
 
@@ -206,12 +213,17 @@ mod tests {
 
     /// A program that doesn't write Timelake's entries into its snapshots replaces those files of the day [`OLD`] days
     /// ago that `takes` says, by their number, with `rest`.
-    async fn replace(store: &Arc<FaultyStore>, operation: &str, takes: impl Fn(usize) -> bool, rest: &[RecordBatch]) {
+    pub(in super::super) async fn replace(
+        store: &Arc<FaultyStore>,
+        operation: &str,
+        takes: impl Fn(usize) -> bool,
+        rest: &[RecordBatch],
+    ) {
         replace_as(store, (operation, None), takes, rest).await;
     }
 
     /// 0.7.0 drops the oldest day. It keeps the last-value index if the snapshot before has one.
-    async fn drop_day(store: &Arc<FaultyStore>) {
+    pub(in super::super) async fn drop_day(store: &Arc<FaultyStore>) {
         replace_as(store, ("delete", Some(summary::LAST_VALUE_INDEX)), |_| true, &[]).await;
     }
 
@@ -245,7 +257,7 @@ mod tests {
     }
 
     /// Whether maintenance takes the oldest day for a dropped one. If so, the rollups' buckets stay as they were.
-    async fn is_taken_for_dropped(store: &Arc<FaultyStore>) -> bool {
+    pub(in super::super) async fn is_taken_for_dropped(store: &Arc<FaultyStore>) -> bool {
         let before = (stored(store, "r_day").await, stored(store, "r_week").await);
         let report = maintain(store).await.unwrap();
         let after = (stored(store, "r_day").await, stored(store, "r_week").await);
@@ -262,12 +274,12 @@ mod tests {
     /// many, though it reflects the delete's snapshot.
     #[tokio::test]
     async fn rows_deleted_before_the_last_refresh_are_not_taken_for_dropped() {
-        let store = table(&[days(&[OLD, 0], 0, &[1]), days(&[OLD, 0], 0, &[2, 3])]).await;
+        let store = table(&[days(&[OLD, 0], 0, &[1, 2]), days(&[OLD, 0], 0, &[3, 4])]).await;
         replace(&store, "delete", |i| i == 0, &[]).await;
-        append(&store, days(&[0], 1, &[2])).await;
+        append(&store, days(&[0], 1, &[3])).await;
         refresh(&store).await;
         without_record(&store).await;
-        append(&store, days(&[OLD], 1, &[2])).await;
+        append(&store, days(&[OLD], 1, &[9])).await;
         assert!(!is_taken_for_dropped(&store).await);
     }
 
@@ -288,7 +300,7 @@ mod tests {
             if case == "deletes, drop" {
                 drop_day(&store).await;
             }
-            append(&store, days(&[OLD], 2, &[1])).await;
+            append(&store, days(&[OLD], 2, &[9])).await;
             assert_eq!(is_taken_for_dropped(&store).await, want, "{case}");
         }
     }
@@ -301,7 +313,7 @@ mod tests {
             let store = table(&vec![days(&[OLD, 0], 0, &[1, 2, 3, 4]); 5]).await;
             if dropped {
                 drop_day(&store).await;
-                only_newest_snapshot(&store).await;
+                expire_to(&store, 1).await;
                 for _ in 0..5 {
                     append(&store, days(&[OLD], 1, &[1])).await;
                 }
@@ -309,19 +321,20 @@ mod tests {
                 refresh(&store).await;
                 without_record(&store).await;
             } else {
-                replace(&store, "overwrite", |_| true, &[day(&[2, 3, 4])]).await;
+                replace(&store, "overwrite", |_| true, &[day(&[3, 4])]).await;
             }
-            append(&store, days(&[OLD], 2, &[1])).await;
+            append(&store, days(&[OLD], 2, &[9])).await;
             assert_eq!(is_taken_for_dropped(&store).await, dropped, "dropped: {dropped}");
         }
     }
 
-    /// The other snapshots of the table expire.
-    async fn only_newest_snapshot(store: &Arc<FaultyStore>) {
+    /// All snapshots of the table expire but the newest `n`.
+    pub(in super::super) async fn expire_to(store: &Arc<FaultyStore>, n: usize) {
         let t = reopen(store).table("iot.r").await.unwrap();
+        let kept: Vec<_> = history(&t).take(n).map(|s| s.snapshot_id()).collect();
         change_metadata(&t, |metadata| {
-            let current = metadata["current-snapshot-id"].clone();
-            metadata["snapshots"].as_array_mut().unwrap().retain(|s| s["snapshot-id"] == current);
+            let kept = |s: &Value| s["snapshot-id"].as_i64().is_some_and(|id| kept.contains(&id));
+            metadata["snapshots"].as_array_mut().unwrap().retain(kept);
         })
         .await;
         crate::flush().await;
@@ -355,12 +368,12 @@ mod tests {
             manifests.push(deletes);
         };
         for change in [Some(with_deletes), None] {
-            let store = table(&[days(&[OLD, 0], 0, &[1, 2, 3])]).await;
+            let store = table(&[days(&[OLD, 0], 0, &[1, 2, 3, 4])]).await;
             // A commit that changes no rows.
-            replace(&store, "overwrite", |_| true, &[day(&[1, 2, 3])]).await;
-            replace(&store, "replace", |_| true, &[day(&[2, 3])]).await;
+            replace(&store, "overwrite", |_| true, &[day(&[1, 2, 3, 4])]).await;
+            replace(&store, "replace", |_| true, &[day(&[3, 4])]).await;
             change_list(&store, change).await;
-            append(&store, days(&[OLD], 1, &[2])).await;
+            append(&store, days(&[OLD], 1, &[9])).await;
             assert_eq!(is_taken_for_dropped(&store).await, change.is_none());
         }
     }
@@ -386,7 +399,7 @@ mod tests {
             }
             let read = store.read().split_off(read);
             let lists = read.iter().filter(|path| path.contains("/snap-")).count();
-            assert_eq!(lists, if deleted { 6 } else { 0 }, "{read:?}");
+            assert_eq!(lists, if deleted { 7 } else { 0 }, "{read:?}");
             assert_eq!(read.len(), read.iter().collect::<HashSet<_>>().len(), "{read:?}");
             assert!(read.iter().all(|path| path.contains("iot/r/metadata/")), "{read:?}");
         }
