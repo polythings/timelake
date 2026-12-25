@@ -4,6 +4,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::future::ready;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Write;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -16,6 +17,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
+use object_store::list::{PaginatedListOptions, PaginatedListResult, PaginatedListStore};
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{
@@ -568,6 +570,42 @@ impl ObjectStore for FaultyStore {
     }
 }
 
+/// Lists a [`FaultyStore`] as an S3 directory bucket does: whole directories only, in no order, and not from a given
+/// name on. A page has `page` objects. One written while the pages are read is on them or not.
+struct DirectoryLister {
+    store: Arc<FaultyStore>,
+    page: usize,
+}
+
+/// Where an object comes in the listings of a [`DirectoryLister`].
+fn place(o: &ObjectMeta) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    o.location.as_ref().hash(&mut hasher);
+    hasher.finish()
+}
+
+#[async_trait]
+impl PaginatedListStore for DirectoryLister {
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        opts: PaginatedListOptions,
+    ) -> object_store::Result<PaginatedListResult> {
+        let prefix = prefix.unwrap_or_default();
+        if !prefix.ends_with('/') || opts.offset.is_some() {
+            return Err(injected(&format!("InvalidRequest: a listing of {prefix:?} from {:?}", opts.offset)));
+        }
+        let mut objects: Vec<_> = self.store.list(Some(&Path::parse(prefix)?)).try_collect().await?;
+        let after = opts.page_token.map(|token| token.parse::<u64>().unwrap());
+        objects.retain(|o| after.is_none_or(|after| place(o) > after));
+        objects.sort_by_key(place);
+        let more = objects.len() > self.page;
+        objects.truncate(self.page);
+        let page_token = objects.last().filter(|_| more).map(|last| place(last).to_string());
+        Ok(PaginatedListResult { result: ListResult { objects, common_prefixes: vec![] }, page_token })
+    }
+}
+
 /// Appends rows the way another Iceberg writer would: without a last-value index.
 pub(crate) async fn append_without_index(table: &Table, batches: &[RecordBatch]) -> Table {
     append_inserted_at(table, batches, 0).await
@@ -798,6 +836,14 @@ pub(crate) fn reopen_caching_metadata(store: &Arc<FaultyStore>, bytes: u64) -> L
 /// Like [`reopen`], with `timelake_version_lookup=hint`.
 pub(crate) fn reopen_hint_lookup(store: &Arc<FaultyStore>) -> Lake {
     Lake::with_storage(Storage::from_store(store.clone(), "memory://test").hint_lookup(), "memory://test/wh")
+}
+
+/// Like [`reopen`], in a store that lists whole directories only, with `page` objects per request, as an S3 directory
+/// bucket does.
+pub(crate) fn reopen_directory_bucket(store: &Arc<FaultyStore>, page: usize) -> Lake {
+    let lister = Arc::new(DirectoryLister { store: store.clone(), page });
+    let storage = Storage::from_store(store.clone(), "memory://test").directory_bucket(lister);
+    Lake::with_storage(storage, "memory://test/wh")
 }
 
 pub(crate) const T0: i64 = 1_767_225_600_000_000; // 2026-01-01T00:00:00Z

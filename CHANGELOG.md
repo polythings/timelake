@@ -50,6 +50,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   `--writer js`, the writer is JavaScript. The tests run a small set, the release script all.
 - Benchmarks: runs report write amplification, files per partition, and requests, uploads, and dollars per GB of rows
   appended. The industrial workload can let a share of its rows arrive late (`--param late=20:6`).
+- Benchmarks: runs record how much of the storage a system deletes by itself later, which the monthly cost leaves out,
+  and the five slowest commits, with what they did and what the machine waited for meanwhile.
 - `timelake-ingest`, a Rust library for programs that receive records ([docs](https://timelake.dev/docs/ingestion)): a
   pipeline from one YAML file takes JSON, newline-delimited JSON or Arrow batches, changes them with SQL if asked to,
   and commits them by age, size or row count. Batches sent again to an input with the same id are written once while
@@ -60,6 +62,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   gzip or zstd. A request is answered once its rows are committed, with 429 when the pipeline is full, and with 503 when
   the commit takes too long. It listens on localhost by default, and other addresses need a bearer token. Lines of one
   request with the same measurement, tags, and time make one row, as in InfluxDB.
+- `timelake-ingest`, a program that runs a pipeline as a service, with a health check and Prometheus metrics. When it is
+  told to stop, it commits what it holds and answers the requests that wait for it.
 - `timelake::parse_schema` reads a schema written as `name:type,…`, as `timelake create --schema` takes it. A column
   given twice is an error that names it.
 - The website has a light theme. It follows the system's setting, and a button in the header switches between light and
@@ -459,6 +463,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - The TypeScript client failed to return rows or latest values from files with different columns (written before a
   column was added, or by another writer), or with a column at a narrower type (`int` before it became `long`). Rows
   now have every column of the table, with nulls where a file lacks it.
+- Benchmarks: on Linux, an outgoing connection could hold one of the benchmark's ports by chance, and the S3 proxy didn't
+  start. CI and the runs on AWS reserve these ports now, and if a proxy can't start, they stop with its message
+  (`run_aws.sh` waited without end).
 - The TypeScript client ignored a series filter or time column the table doesn't have (a typo such as `tags_Id`) and
   returned every row; such a query is now an error naming the column. A file written before a filtered column was
   added has no rows matching the filter, rather than all of them.
@@ -608,6 +615,11 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   say. The per-system storage column divided by 1,024, so it showed the same bytes as about 5% fewer MB than elsewhere.
 - The website shows a time just under a second as "1.00 s" instead of "1000 ms", and likewise at the other unit
   boundaries.
+- S3 directory buckets (S3 Express One Zone): appends, queries, and maintenance failed there, because these buckets only
+  list whole directories, and Timelake asked for the files whose names start with `metadata/v`. It now lists all of
+  `metadata/` in buckets whose names end in `--x-s3` or `--xa-s3`, which takes one request per 1,000 files. The storage
+  option `timelake_list_prefix` (`name` or `directory`) chooses it for other stores. Not tested on S3 Express itself yet
+  ([#451](https://github.com/polythings/timelake/issues/451)).
 - The website draws a system it has no color for in gray, listed after the known ones, instead of in S3 Tables' color
   and first.
 - On the website's benchmark pages, closing a query's results on a narrow screen and then widening the window no longer
@@ -715,6 +727,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   naming the column; it used to be written as NULL or truncated without a word. Conversions that are never exact, such
   as a boolean or a timestamp to an integer, are an error too. The same goes for values inside structs, lists of any
   kind, and maps, and for two keys of a map that would become the same one. The architecture page lists what converts.
+- The docs on the website say above every page which release is the latest, and that they describe the development
+  version, as long as something is unreleased. Settings that no release has yet are marked, and the Querying page says
+  which of its functions 0.7.0 has.
 - The website's Spec section opens on the first spec, with every spec in the sidebar (and in the menu on phones),
   instead of a list page. Spec pages are wider, and table cells break long words only when they don't fit.
 - The website's roadmap is a board with a column per status and a small card per milestone; a milestone's page has no

@@ -42,6 +42,8 @@ lake = timelake.Lake("s3://bucket/lake", settings={"read_dedup": "false"})
 
 <SettingsTable />
 
+For a table that a Cloudflare Worker writes to, turn `auto-maintain` off and run `timelake maintain` on another machine: with Timelake 0.7.0 and older, compaction can need more memory and requests than a Worker has ([limitations](/docs/limitations)).
+
 Durations are a number and a unit: `s`, `m` (minutes), `h`, `d`, `w` or `y`, or the long forms (`90 days`, `2 weeks`). Examples: `30m`, `36h`, `90d`, `1y`.
 
 ## Key columns that another program renamed
