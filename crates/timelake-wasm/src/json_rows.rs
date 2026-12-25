@@ -197,6 +197,16 @@ mod tests {
         let several = [row, r#"{"s":{"v":"\"v\":\"5\""},"v":null}"#, row].join("\n");
         assert_eq!(rows_from_json(&several, &schema).unwrap()[0].num_rows(), 3);
         assert!(rows_from_json(&format!("{several}\n{}", r#"{"v":"5"}"#), &schema).is_err());
+
+        // Nor is a text or a key that looks like the time.
+        let text = |name: &str| Field::new(name, DataType::Utf8, true);
+        let schema = Arc::new(Schema::new(vec![text("note"), text("a\"time"), Field::new("time", MICROS, true)]));
+        for row in [r#"{"note":"\"time\":\"1\"","time":5}"#, r#"{"a\"time":"1","time":5}"#, r#"{"note":"\\","time":5}"#]
+        {
+            assert_eq!(rows_from_json(row, &schema).unwrap()[0].num_rows(), 1, "{row}");
+            let quoted = row.replace(":5}", ":\"5\"}");
+            assert!(rows_from_json(&format!("{row}\n{quoted}"), &schema).is_err(), "{quoted}");
+        }
     }
 
     /// Whole numbers in a list are exact, too, and times in one are milliseconds.
