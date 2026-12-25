@@ -1096,7 +1096,8 @@ async fn the_next_process_goes_on_soon_after_a_stop() {
     world.stop(vec![second]).await;
 }
 
-/// What the documentation says about the cost of the files, for a stream in which something arrives all the time.
+/// What the documentation says about the cost of the files, for a stream in which something arrives all the time: a file for
+/// each batch, and a listing for each file.
 #[tokio::test(start_paused = true)]
 async fn the_files_of_a_batch_cost_as_much_as_the_documentation_says() {
     let mut world = World::new(1, Duration::from_hours(24), 1);
@@ -1111,7 +1112,10 @@ async fn the_files_of_a_batch_cost_as_much_as_the_documentation_says() {
         tokio::time::sleep(SECOND).await;
     }
     let calls: BTreeMap<_, _> = calls().into_iter().map(|(call, n)| (call, n - calls_before[call])).collect();
-    println!("{} batches in an hour: {calls:?}", batches() - before);
+    let batches = batches() - before;
+    println!("{batches} batches in an hour: {calls:?}");
+    assert!((320..=330).contains(&batches));
+    assert!(calls["PUT"].abs_diff(batches) <= 2 && calls["LIST"].abs_diff(batches) <= 2);
     world.settle().await;
     world.stop(vec![process]).await;
 }

@@ -328,6 +328,7 @@ impl<S: Stream, O: Output> Follower<S, O> {
             let waiting = later.iter().map(|taken| taken.bytes).sum();
             reading.read_ahead(self.settings.pace.ahead.saturating_sub(waiting));
             let is_new = state.shards != held.state().shards || state.kept.retention != held.state().kept.retention;
+            let renew_in = journal.renew_in(&held, state.batch.is_none() && is_new, self.settings.max_age);
             tokio::select! {
                 settled = &mut committing, if state.batch.is_some() => match settled {
                     Ok((taken, Ok(rows))) => {
@@ -360,7 +361,7 @@ impl<S: Stream, O: Output> Follower<S, O> {
                 }
                 () = tokio::time::sleep_until(due.unwrap_or_else(Instant::now)),
                     if due.is_some() && state.batch.is_none() && !stopping => {}
-                () = tokio::time::sleep(journal.renew_in(&held, state.batch.is_none() && is_new)) => {
+                () = tokio::time::sleep(renew_in) => {
                     if state.batch.is_none() && later.is_empty() {
                         // Nothing came in these, so they are as far as they were read.
                         let read = reading.positions().filter(|(.., more)| !more);

@@ -30,8 +30,9 @@ use crate::numbered::{Numbered, Version};
 
 /// The version of the file's format.
 const FORMAT: u32 = 1;
-/// How long until something new is written if there is no batch to write it with, and how often a process
-/// looks for a file by which the other gives up, if `takeover_after` doesn't say.
+/// How long until something new is written if there is no batch to write it with, or twice as long if the next batch
+/// is due by then, and how often a process looks for a file by which the other gives up, if `takeover_after` doesn't
+/// say.
 const SOON: Duration = Duration::from_secs(10);
 /// How often a file is written if nothing is new and nobody waits for one. How far a shard without
 /// records was read is known by it, too.
@@ -307,9 +308,15 @@ impl Journal {
     }
 
     /// How long until the next file has to be written, so that nobody takes over, and so that something
-    /// `new` isn't lost.
-    pub(super) fn renew_in(&self, held: &Held, new: bool) -> Duration {
-        let limit = self.takeover_after.map_or(if new { SOON } else { SELDOM }, |limit| limit / 3);
+    /// `new` isn't lost. Each batch has a file, too, and the next one is due after `max_age`. So this waits a little
+    /// longer than that, if there is time.
+    pub(super) fn renew_in(&self, held: &Held, new: bool, max_age: Duration) -> Duration {
+        let after_a_batch = max_age + max_age / 2;
+        let limit = match self.takeover_after {
+            Some(limit) => after_a_batch.clamp(limit / 3, limit / 2),
+            None if new => after_a_batch.clamp(SOON, 2 * SOON),
+            None => SELDOM,
+        };
         limit.saturating_sub(held.written.elapsed(&self.clock))
     }
 
