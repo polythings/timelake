@@ -65,6 +65,8 @@ pub mod settings;
 pub mod store;
 #[cfg(feature = "write")]
 pub mod table;
+#[cfg(feature = "write")]
+pub mod text;
 pub mod types;
 pub mod value;
 pub mod version;
@@ -215,6 +217,8 @@ pub mod summary {
     /// On an append that does the maintenance that it finds due: `all` of it, or only that of the table's own `files`
     /// ([`crate::maintain::Maintains`]).
     pub const MAINTAINS: &str = "timelake.maintains";
+    /// On such an append to a table with a time column: the newest time in its rows, in microseconds since the epoch.
+    pub const NEWEST_TIME: &str = "timelake.newest-time";
     /// On a compaction that stopped at its limit: `true`. The next append goes on with what it left.
     pub const MORE_TO_COMPACT: &str = "timelake.more-to-compact";
     /// On a rollup: the id of the raw table snapshot the rollup reflects.

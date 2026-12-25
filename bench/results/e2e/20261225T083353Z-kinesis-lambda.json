@@ -1,0 +1,134 @@
+{
+  "started": "2026-12-25T08:33:53+00:00",
+  "timelake": "image 49af0a57",
+  "commit": "49af0a579577b6fb56d1c0eb3c89b8a1e5e9bf43",
+  "settings": {
+    "Shards": 4,
+    "WindowSeconds": 5,
+    "MemorySize": 1024,
+    "devices": 2000,
+    "minutes": 10,
+    "fail_every": 8,
+    "lake": "kept"
+  },
+  "passed": true,
+  "sent": {
+    "records": 61484,
+    "readings": 1223700,
+    "bytes": 108311196,
+    "put_units": 61484,
+    "producer_retries": 0,
+    "behind_s": 448.1
+  },
+  "check": {
+    "expected": 1200000,
+    "rows": 1200000,
+    "missing": 0,
+    "more_than_once": 0,
+    "not_sent": 0,
+    "wrong_values": 0,
+    "missing_by_shard": {},
+    "stored_before_dedup": 1200620,
+    "unreadable_sent": 299,
+    "unreadable_kept": 299,
+    "rejected_lines": 299,
+    "batches_given_up": 0,
+    "append_lag_s": {
+      "p50": 212.0,
+      "p95": 358.0,
+      "max": 477.0
+    },
+    "append_lag_second_half_s": {
+      "p50": 337.0,
+      "p95": 362.0,
+      "max": 477.0
+    },
+    "table": {
+      "version": 893,
+      "files": 7,
+      "bytes": 491450,
+      "manifests": 8
+    }
+  },
+  "function": {
+    "calls": 847,
+    "cold_starts": 4,
+    "init_timeouts": 0,
+    "billed_s": 453.5,
+    "call_ms": {
+      "p50": 447.1,
+      "p95": 1388.2,
+      "max": 2178.4
+    },
+    "init_ms": {
+      "p50": 605.4,
+      "p95": 636.1,
+      "max": 640.0
+    },
+    "max_memory_mb": 372.0,
+    "commits": 743,
+    "rows_per_commit": 1645,
+    "commit_ms": {
+      "p50": 153.9,
+      "p95": 1002.6,
+      "max": 1775.4
+    },
+    "attempts": {
+      "1": 373,
+      "2": 255,
+      "3": 71,
+      "4": 39,
+      "5": 4,
+      "6": 1
+    },
+    "duplicate_batches_skipped": 104,
+    "copies": {
+      "2b5579": {
+        "commits": 127,
+        "rows": 181100,
+        "first_version": 2,
+        "last_version": 893
+      },
+      "789c1a": {
+        "commits": 200,
+        "rows": 348280,
+        "first_version": 3,
+        "last_version": 874
+      },
+      "77ff47": {
+        "commits": 201,
+        "rows": 336160,
+        "first_version": 4,
+        "last_version": 872
+      },
+      "a07b94": {
+        "commits": 215,
+        "rows": 356720,
+        "first_version": 5,
+        "last_version": 873
+      }
+    },
+    "versions_twice": 0,
+    "maintenance_errors": [],
+    "injected_failures": 104,
+    "other_errors": 0,
+    "first_errors": []
+  },
+  "commits_per_s": 0.62,
+  "s3_requests": {
+    "AllRequests": 29123.0,
+    "GetRequests": 13329.0,
+    "PutRequests": 8891.0,
+    "HeadRequests": 4162.0,
+    "ListRequests": 2007.0,
+    "DeleteRequests": 734.0,
+    "PostRequests": 0
+  },
+  "usd": {
+    "kinesis": 0.02098,
+    "lambda": 0.00622,
+    "s3_requests": 0.06149,
+    "total": 0.08868,
+    "per_million_readings": 0.0725
+  }
+}

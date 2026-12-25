@@ -14,7 +14,7 @@ use crate::footer;
 use crate::iceberg::{DataFile, partition_values};
 use crate::layout::{data_file_uri, partition_dir};
 use crate::maintain::{Appended, MaintainOptions, MaintainReport, Maintains, PastCommit, maintain};
-use crate::rows::{latest_of_sorted, sort_and_split};
+use crate::rows::{latest_of_sorted, newest_time, sort_and_split};
 use crate::store::{Host, Upload, uuid_v4, uuid_v7};
 use crate::table::TableState;
 use crate::{AutoMaintainBy, summary};
@@ -73,6 +73,7 @@ pub async fn append<H: Host>(
     let batch_ids = batch_ids::distinct(opts.batch_id.iter().chain(&opts.batch_ids).cloned());
     let named = if rows == 0 { None } else { Named::new(&batch_ids, &table.location, uuid_v4(host))? };
     let (named, ids_file) = named.map_or((None, None), |named| (Some(named.property), named.file));
+    let newest = newest_time(&table.contract, latest.as_ref())?;
     let mut files = vec![];
     let mut footers = vec![];
     let write_rows = async {
@@ -106,7 +107,7 @@ pub async fn append<H: Host>(
     props.extend(named);
     let maintains = opts.maintain.unwrap_or(table.contract.auto_maintain);
     if maintains && table.contract.auto_maintain_by == AutoMaintainBy::OneAppend {
-        props.insert(summary::MAINTAINS.into(), Maintains::Files.as_str().into());
+        props.extend(Maintains::Files.summary(newest));
     }
     let committed = commit(host, table, &Change::Append { files, latest, batch_ids }, &props).await;
     if !matches!(&committed, Ok((_, info)) if !info.duplicate)
@@ -125,9 +126,9 @@ pub async fn append<H: Host>(
     if !maintains {
         return Ok((table, report));
     }
+    // With a commit that landed though its answer was lost, the current snapshot can be another writer's.
     let snapshots = table.metadata.snapshots();
-    let own = table.metadata.current_snapshot_id();
-    let own = snapshots.iter().find(|s| Some(s.snapshot_id) == own).map_or(0, |s| s.sequence_number);
+    let own = snapshots.iter().find(|s| s.snapshot_id == report.commit.snapshot_id).map_or(0, |s| s.sequence_number);
     let commits = snapshots.iter().map(|s| PastCommit::new(s.sequence_number, s.timestamp_ms, &s.summary));
     let appended = Appended::new(own, touched);
     let mut maintain_opts = MaintainOptions::inline(&table.contract, commits, appended, host.now_ms());

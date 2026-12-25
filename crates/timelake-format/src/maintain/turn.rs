@@ -48,6 +48,12 @@ impl Maintains {
         }
     }
 
+    /// What the summary of an append with rows up to `newest_time` (µs since the epoch) says for the other writers.
+    pub fn summary(self, newest_time: Option<i64>) -> impl Iterator<Item = (String, String)> {
+        let time = newest_time.map(|time| (summary::NEWEST_TIME.into(), time.to_string()));
+        [(summary::MAINTAINS.into(), self.as_str().into())].into_iter().chain(time)
+    }
+
     fn of<S: BuildHasher>(summary: &HashMap<String, String, S>) -> Option<Self> {
         let value = summary.get(summary::MAINTAINS)?;
         [Self::All, Self::Files].into_iter().find(|m| m.as_str() == value)
@@ -97,6 +103,8 @@ pub struct PastCommit {
     pub timestamp_ms: i64,
     /// What it does of the maintenance, if it is an append that does any.
     pub maintains: Option<Maintains>,
+    /// The newest time in its rows (µs since the epoch), if it is an append that says so.
+    pub newest_time: Option<i64>,
     /// Whether it is a merge that stopped at its limit and left more to do.
     pub left_more: bool,
 }
@@ -104,8 +112,13 @@ pub struct PastCommit {
 impl PastCommit {
     /// The commit whose snapshot has this `summary`.
     pub fn new<S: BuildHasher>(sequence_number: i64, timestamp_ms: i64, summary: &HashMap<String, String, S>) -> Self {
-        let left_more = summary.contains_key(summary::MORE_TO_COMPACT);
-        Self { sequence_number, timestamp_ms, maintains: Maintains::of(summary), left_more }
+        Self {
+            sequence_number,
+            timestamp_ms,
+            maintains: Maintains::of(summary),
+            newest_time: summary.get(summary::NEWEST_TIME).and_then(|time| time.parse().ok()),
+            left_more: summary.contains_key(summary::MORE_TO_COMPACT),
+        }
     }
 }
 
@@ -179,19 +192,36 @@ impl Turns {
         since.is_some_and(|i| self.any(Since::Commit(self.commits[i].sequence_number), |_| true))
     }
 
+    /// The commit with which data moved on from a partition, so that it is cold: the first with rows of the time `from`
+    /// or later. `i64::MIN` if it isn't known. `files` are those of the table.
+    ///
+    /// Appends that do maintenance say how late their rows are. Of others, the files tell, but only until they are
+    /// merged: a merged file has the number of the newest commit in it.
+    pub(super) fn moved_on(&self, files: &[PlanFile<'_>], from: i64) -> i64 {
+        let late = |time: Option<i64>| time.is_some_and(|time| time >= from);
+        let hot = || files.iter().filter(|f| late(f.newest_time));
+        let oldest = hot().map(|f| f.sequence_number).min();
+        match self.commits.iter().position(|c| late(c.newest_time)) {
+            // Those before it aren't listed any more, and one of them can have been the first.
+            Some(0) => i64::MIN,
+            Some(first) => oldest.unwrap_or(i64::MAX).min(self.commits[first].sequence_number),
+            None if hot().any(|f| f.added_by != f.sequence_number) => i64::MIN,
+            None => oldest.unwrap_or(i64::MIN),
+        }
+    }
+
     /// Whether to merge files of a partition, the last of which the commit `ready` added. If the partition is cold,
-    /// `hot` has the files with rows late enough to make it so. `written` says whether the appends wrote to the
+    /// `cold` is the commit that made it so ([`Turns::moved_on`]). `written` says whether the appends wrote to the
     /// partition.
-    pub(super) fn merge(&self, ready: i64, hot: Option<&[&PlanFile<'_>]>, written: bool) -> bool {
+    pub(super) fn merge(&self, ready: i64, cold: Option<i64>, written: bool) -> bool {
         self.appended.0.iter().any(|append| {
             let own = append.sequence_number;
             let left = self.commits.iter().rev().find(|c| c.left_more && c.sequence_number <= own);
-            let since = ready.max(left.map_or(i64::MIN, |c| c.sequence_number));
-            let since = since.max(hot.map_or(i64::MIN, |hot| moved_on(hot, own)));
+            let since = ready.max(left.map_or(i64::MIN, |c| c.sequence_number)).max(cold.unwrap_or(i64::MIN));
             match self.turn(Since::Commit(since), own, |_| true) {
                 Turn::Other => false,
                 Turn::Own => true,
-                Turn::Every => written || hot.is_some(),
+                Turn::Every => written || cold.is_some(),
             }
         })
     }
@@ -241,15 +271,6 @@ impl Turns {
     }
 }
 
-/// The commit with which data moved on from a partition, as the append `own` sees it: that of the oldest of the `hot`
-/// files. A merged file can have rows of earlier commits than its number says. So if there are only files after `own`,
-/// one of them merged, it could be `own`. Then it is: others can take themselves for it too, but better two than none.
-fn moved_on(hot: &[&PlanFile<'_>], own: i64) -> i64 {
-    let oldest = hot.iter().map(|f| f.sequence_number).min().unwrap_or(i64::MAX);
-    let merged = hot.iter().any(|f| f.added_by != f.sequence_number);
-    if merged { oldest.min(own) } else { oldest }
-}
-
 /// Whether to expire snapshots that were made at `times` (ms since the epoch), at `now_ms`: a batch at a time.
 pub(super) fn expiry_is_due(contract: &Contract, times: impl IntoIterator<Item = i64>, now_ms: i64) -> bool {
     let (n, oldest) = times.into_iter().fold((0, i64::MAX), |(n, oldest), t| (n + 1, oldest.min(t)));
@@ -282,6 +303,7 @@ mod tests {
                 'f' => Some(Maintains::Files),
                 _ => None,
             },
+            newest_time: None,
             left_more: kind == 'm',
         };
         kinds.chars().zip(1..).map(commit).collect()
@@ -330,12 +352,53 @@ mod tests {
     fn partitions_of_others_are_left_when_it_is_everyones_turn() {
         let all = commits(&"a".repeat(52), 1);
         assert_eq!(who(&all, |t| t.merge(2, None, false)), [2, 18, 34]);
-        assert_eq!(who(&all, |t| t.merge(2, Some(&[]), true)), [0; 0], "nothing made it cold");
-        let hot = PlanFile { added_by: 2, sequence_number: 2, ..file() };
-        assert_eq!(who(&all, |t| t.merge(1, Some(&[&hot]), false)), [2, 18, 34, 50, 51, 52]);
-        // A merge took the append that data moved on with together with others: it isn't known which one that was.
-        let merged = PlanFile { added_by: 5, sequence_number: 4, ..file() };
-        assert_eq!(who(&all[..6], |t| t.merge(1, Some(&[&merged]), false)), [1, 2, 3, 4]);
+        assert_eq!(who(&all, |t| t.merge(1, Some(2), false)), [2, 18, 34, 50, 51, 52]);
+    }
+
+    #[test]
+    fn data_moves_on_with_the_first_commit_that_has_later_rows() {
+        let says = |commits: &mut Vec<PastCommit>, n: usize, time| commits[n - 1].newest_time = Some(time);
+        let hot = |sequence_number, added_by| PlanFile { sequence_number, added_by, newest_time: Some(10), ..file() };
+        let moved_on = |commits: &[PastCommit], files: &[PlanFile<'_>]| {
+            Turns::new(commits.to_vec(), Appended::default()).moved_on(files, 10)
+        };
+        let mut all = commits(&"a".repeat(30), 1);
+        for n in 1..=30 {
+            says(&mut all, n, if n == 5 || n > 7 { 10 } else { 9 });
+        }
+        // Whatever became of its file since.
+        assert_eq!(moved_on(&all, &[hot(5, 5), hot(8, 8)]), 5);
+        assert_eq!(moved_on(&all, &[file(), hot(30, 31)]), 5);
+        // It can have been one before those that the table lists.
+        assert_eq!(moved_on(&all[1..], &[hot(30, 31)]), 5);
+        assert_eq!(moved_on(&all[4..], &[hot(30, 31)]), i64::MIN);
+        // A row from far in the future, also if it was removed since.
+        let mut ahead = all.clone();
+        says(&mut ahead, 2, i64::MAX);
+        assert_eq!(moved_on(&ahead, &[hot(5, 5), hot(8, 8)]), 2);
+        // Appends that don't say it: of 0.7.0, for example. A merge hides them.
+        all[4].newest_time = None;
+        assert_eq!(moved_on(&all, &[hot(5, 5), hot(8, 8)]), 5);
+        assert_eq!(moved_on(&all, &[hot(7, 9), hot(12, 12)]), 7);
+        assert_eq!(moved_on(&all, &[hot(12, 14)]), 8);
+        let none = commits(&"a".repeat(30), 1);
+        assert_eq!(moved_on(&none, &[hot(5, 5), hot(8, 8)]), 5);
+        assert_eq!(moved_on(&none, &[hot(5, 5), hot(8, 9)]), i64::MIN);
+    }
+
+    #[test]
+    fn a_summary_says_what_the_append_does() {
+        let commit =
+            |maintains: Maintains, time| PastCommit::new(1, 2, &maintains.summary(time).collect::<HashMap<_, _>>());
+        let of = |maintains, newest_time| PastCommit {
+            sequence_number: 1,
+            timestamp_ms: 2,
+            maintains: Some(maintains),
+            newest_time,
+            left_more: false,
+        };
+        assert_eq!(commit(Maintains::All, Some(-5)), of(Maintains::All, Some(-5)));
+        assert_eq!(commit(Maintains::Files, None), of(Maintains::Files, None));
     }
 
     fn file() -> PlanFile<'static> {

@@ -5,14 +5,14 @@
 //! duplicates. So a table stores the field ids too ([`KeyIds`]). For one from before that, the
 //! sort order it was created with has them.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::result::Result as StdResult;
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
-use crate::contract::Contract;
+use crate::contract::{Chunk, Contract};
 use crate::settings::PREFIX;
 use crate::{FormatError, Result, property};
 
@@ -112,6 +112,15 @@ pub struct PastSortOrder {
     pub ascending: bool,
 }
 
+/// One of the partition specs in a table's metadata.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PastPartitionSpec {
+    /// Its spec id, which manifests name.
+    pub id: i32,
+    /// For each of its fields, the field id of the column that it is made of, and the transform that makes it.
+    pub fields: Vec<(i32, String)>,
+}
+
 /// What a table's metadata says about its columns, now and before.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ColumnHistory {
@@ -121,8 +130,8 @@ pub struct ColumnHistory {
     pub current: i32,
     /// The sort orders the table has had, oldest first.
     pub sort_orders: Vec<PastSortOrder>,
-    /// The field id of the column that the first partition spec takes the time from.
-    pub partition_time: Option<i32>,
+    /// Every partition spec the metadata still has.
+    pub partition_specs: Vec<PastPartitionSpec>,
 }
 
 /// Why a column that was stored by its name isn't the one with that name now.
@@ -169,6 +178,30 @@ impl ColumnHistory {
 
     fn current(&self) -> Option<&PastSchema> {
         self.schemas.iter().find(|s| s.id == self.current)
+    }
+
+    /// The field id of the column that the first partition spec takes the time from. Another program may have added
+    /// other specs since.
+    fn partition_time(&self) -> Option<i32> {
+        let first = self.partition_specs.iter().min_by_key(|s| s.id)?;
+        first.fields.iter().find(|(_, transform)| Chunk::from_transform(transform).is_some()).map(|(id, _)| *id)
+    }
+
+    /// The partition specs that aren't what the settings in `contract` mean, by id, with what they are by.
+    pub(crate) fn other_partitionings(&self, contract: &Contract) -> BTreeMap<i32, String> {
+        let named = || self.id_now(contract.time_column.as_deref()?);
+        let time = contract.key_ids.as_ref().map(|ids| ids.time_column).or_else(named);
+        let as_set = |spec: &PastPartitionSpec| match (contract.chunk, spec.fields.as_slice()) {
+            (None, []) => true,
+            (Some(chunk), [(id, transform)]) => Some(*id) == time && transform == chunk.transform_name(),
+            _ => false,
+        };
+        let by = |(id, transform): &(i32, String)| {
+            let name = self.name_now(*id).cloned().unwrap_or_else(|| format!("field {id}"));
+            format!("{transform}({name})")
+        };
+        let others = self.partition_specs.iter().filter(|spec| !as_set(spec));
+        others.map(|spec| (spec.id, spec.fields.iter().map(by).collect::<Vec<_>>().join(", "))).collect()
     }
 
     /// The name that the column with this field id has now.
@@ -279,7 +312,7 @@ impl ColumnHistory {
     /// key and time, and partitioned by that time.
     fn first_order(&self) -> Option<&Vec<i32>> {
         let first = self.sort_orders.iter().map(|order| &order.columns).find(|ids| !ids.is_empty())?;
-        (first.last().copied() == self.partition_time).then_some(first)
+        (first.last().copied() == self.partition_time()).then_some(first)
     }
 
     /// The field ids of the key columns, all of them still in the table: the ones that Timelake
@@ -509,7 +542,7 @@ mod tests {
             schemas: vec![schema(1, later), schema(0, &CREATED)],
             current: 1,
             sort_orders: orders(&[&[2, 1]]),
-            partition_time: Some(1),
+            partition_specs: vec![PastPartitionSpec { id: 0, fields: vec![(1, "day".into())] }],
         }
     }
 

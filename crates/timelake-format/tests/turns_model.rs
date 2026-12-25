@@ -121,10 +121,10 @@ impl Table {
         self.files.push(File { path: format!("{:06}", self.names), ..file.clone() });
     }
 
-    fn commit(&mut self, key: Option<&str>, value: &str) -> i64 {
+    fn commit(&mut self, summary: impl IntoIterator<Item = (String, String)>) -> i64 {
         self.now_ms += 100;
         let sequence_number = 1 + self.commits.last().map_or(0, |c| c.sequence_number);
-        let summary: HashMap<_, _> = key.map(|key| (key.to_string(), value.to_string())).into_iter().collect();
+        let summary = summary.into_iter().collect::<HashMap<_, _>>();
         self.commits.push(PastCommit::new(sequence_number, self.now_ms, &summary));
         self.commits.drain(..self.commits.len().saturating_sub(SNAPSHOTS));
         sequence_number
@@ -132,9 +132,10 @@ impl Table {
 
     /// An append of a few rows to `day`, and the maintenance that the writer finds to do.
     fn append(&mut self, kind: Kind, day: i32) -> Option<MaintainOptions> {
-        let key = (kind == Kind::New).then_some(summary::MAINTAINS);
-        let sequence_number = self.commit(key, Maintains::Files.as_str());
-        let (size, newest_time) = (1_000 + self.random.below(8_000), (i64::from(day) + 1) * DAY_MICROS - 1);
+        let newest_time = (i64::from(day) + 1) * DAY_MICROS - 1;
+        let summary = (kind == Kind::New).then(|| Maintains::Files.summary(Some(newest_time)));
+        let sequence_number = self.commit(summary.into_iter().flatten());
+        let size = 1_000 + self.random.below(8_000);
         let path = String::new();
         self.add(&File { path, day, size, sequence_number, added_by: sequence_number, newest_time });
         self.small.push(self.files.iter().filter(|f| f.day == day).count());
@@ -184,7 +185,7 @@ impl Table {
             return false;
         }
         let more = self.plan(&merge.opts).1;
-        let added_by = self.commit(more.then_some(summary::MORE_TO_COMPACT), "true");
+        let added_by = self.commit(more.then(|| (summary::MORE_TO_COMPACT.into(), "true".into())));
         self.files.retain(|f| !inputs.contains(f.path.as_str()));
         for group in &merge.groups {
             let size = group.iter().map(|f| f.size).sum();
@@ -275,6 +276,33 @@ fn small_files_are_merged_whoever_dies() {
                 finish(table);
             }
         }
+    }
+}
+
+/// The writer whose turn it was to merge a day that is over ends before it does. The others go on with the next day, and
+/// merge that one's files again and again. Another one still takes over in time.
+#[test]
+fn a_day_that_is_over_is_merged_while_others_append_to_the_next() {
+    for (writers, seed) in [1, 2, 8].into_iter().flat_map(|writers| (0..HISTORIES).map(move |seed| (writers, seed))) {
+        let mut table = Table::new(seed, 1);
+        let mut all: Vec<_> = (0..writers).map(|_| Writer { kind: Kind::New, merge: None }).collect();
+        let of_first = |t: &Table| t.files.iter().filter(|f| f.day == 0).count();
+        // Too few for a merge as long as the day isn't over.
+        while of_first(&table) < 4 {
+            let writer = table.random.index(writers);
+            step(&mut table, &mut all[writer], 0, 0);
+        }
+        let (mut appends, mut ended) = (0, false);
+        while of_first(&table) > 1 {
+            let writer = &mut all[table.random.index(writers)];
+            appends += usize::from(step(&mut table, writer, 0, 1));
+            assert!(appends <= 40, "{writers} writers, {seed}");
+            let first = |merge: &Merge| merge.groups.iter().flatten().any(|f| f.day == 0);
+            if !ended && writer.merge.as_ref().is_some_and(first) {
+                (writer.merge, ended) = (None, true);
+            }
+        }
+        assert!(ended && appends > 16, "{writers} writers, {seed}: {appends}");
     }
 }
 

@@ -38,7 +38,10 @@ max-complexity = 12
 
 [tool.ty.environment]
 python-version = "3.14"
-extra-paths = ["bench/v0"]                            # bench/tests import the v0 scripts (as pytest does)
+extra-paths = ["bench/v0", "bench/e2e", "examples/aws-lambda"]   # scripts that tests import (as pytest does)
+
+[tool.pytest.ini_options]
+pythonpath = ["examples/aws-lambda"]                  # the handler its tests import
 
 [tool.ty.src]
 exclude = ["bench/data", "**/target", ".claude"]

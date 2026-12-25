@@ -17,12 +17,12 @@ use timelake_format::commit::{
     ManifestCounts, PastSnapshot, VersionId, by_field_id_after, count_rows, is_table, rows_uncounted, table_uuid_in,
 };
 use timelake_format::iceberg as shared;
-use timelake_format::keys::{ColumnHistory, PastColumn, PastSchema, PastSortOrder};
+use timelake_format::keys::{ColumnHistory, PastColumn, PastPartitionSpec, PastSchema, PastSortOrder};
 use timelake_format::maintain::Owner;
 
 use crate::TableName;
 use crate::commit::history;
-use crate::contract::{Chunk, Contract};
+use crate::contract::Contract;
 use crate::error::{Error, Result};
 use crate::footer::FileColumns;
 use crate::lake::Lake;
@@ -275,15 +275,15 @@ pub(crate) fn column_history(metadata: &TableMetadata) -> ColumnHistory {
     schemas.sort_by_key(|s| s.id);
     let mut orders: Vec<_> = metadata.sort_orders_iter().collect();
     orders.sort_by_key(|o| o.order_id);
-    // The first one, as the first sort order: another engine may have added others.
-    let partition = metadata.partition_specs_iter().min_by_key(|s| s.spec_id());
-    let mut fields = partition.iter().flat_map(|s| s.fields());
-    let time = fields.find(|f| Chunk::from_transform(&f.transform.to_string()).is_some());
+    let partition_specs = metadata.partition_specs_iter().map(|spec| PastPartitionSpec {
+        id: spec.spec_id(),
+        fields: spec.fields().iter().map(|f| (f.source_id, f.transform.to_string())).collect(),
+    });
     ColumnHistory {
         schemas,
         current: metadata.current_schema_id(),
         sort_orders: orders.into_iter().filter_map(past_sort_order).collect(),
-        partition_time: time.map(|f| f.source_id),
+        partition_specs: partition_specs.collect(),
     }
 }
 

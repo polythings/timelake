@@ -173,6 +173,28 @@ async fn another_append_does_what_was_left() {
     }
 }
 
+/// The append that makes a partition cold ends before its maintenance. The others go on with the partition of now, whose
+/// files are merged again and again. The 17th append still takes over.
+#[tokio::test]
+async fn a_cold_partition_is_merged_while_others_append_to_the_newest() {
+    for (by, expected) in [(AutoMaintainBy::EveryAppend, 2), (AutoMaintainBy::OneAppend, 17)] {
+        let now = now();
+        let (store, t) = What::Cold.before(by, now).await;
+        let last = t.current_snapshot().unwrap().sequence_number();
+        let (mut t, _) = append_nth(&reopen(&store).table("iot.r").await.unwrap(), 1, now).await;
+        let (mut n, mut merges) = (1, 0);
+        while t.files().await.unwrap().iter().filter(|e| e.sequence_number <= last).count() > 1 {
+            n += 1;
+            assert!(n <= 17, "{by:?}");
+            let (next, result) = t.append(&[batch(&[(now + n, 2, 1.0)])], AppendOptions::default()).await.unwrap();
+            merges += usize::from(result.maintenance.is_some_and(|report| report.unwrap().files_rewritten > 0));
+            t = next;
+        }
+        assert_eq!(n, expected, "{by:?}");
+        assert!(by == AutoMaintainBy::EveryAppend || merges > 1, "{merges}");
+    }
+}
+
 /// One run for several appends does what each of them would have done. For none, it does nothing.
 #[tokio::test]
 async fn one_run_does_the_maintenance_after_several_appends() {

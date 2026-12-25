@@ -23,6 +23,7 @@
     "paths": {
       "@/*": ["./*"],
       "@timelake/client": ["../packages/timelake-client/src/index.ts"],
+      "@examples/*": ["../examples/*"],
       "@spec/*": ["../spec/*"]
     }
   },

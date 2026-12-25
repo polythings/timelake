@@ -38,3 +38,4 @@ timelake = { workspace = true }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = ["e2e", "../examples/aws-lambda"]        # the end-to-end run and the handler it deploys

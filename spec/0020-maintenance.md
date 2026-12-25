@@ -3,7 +3,7 @@ number: 20
 title: Maintenance runs, retention and expiry
 area: Maintenance
 status: in-progress
-updated: 2026-12-24
+updated: 2026-12-25
 versions: [0.1.0, 0.3.0, 0.5.0, unreleased]
 related: [13, 19, 27]
 issues: [18, 50, 271, 313, 433, 443]
@@ -11,7 +11,7 @@ issues: [18, 50, 271, 313, 433, 443]
 
 # 20. Maintenance runs, retention and expiry
 
-**In progress** · updated 2026-12-24 · versions 0.1.0, 0.3.0, 0.5.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Tuned on real data](milestones/real-data.md), [Technical preview](milestones/technical-preview.md)
+**In progress** · updated 2026-12-25 · versions 0.1.0, 0.3.0, 0.5.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Tuned on real data](milestones/real-data.md), [Technical preview](milestones/technical-preview.md)
 · related: [spec 13](0013-wasm-writes.md), [spec 19](0019-compaction.md), [spec 27](0027-rollups.md)
 
 ## Summary
@@ -145,8 +145,23 @@ An expiry that listed the files, or was about to, when another process did that 
   - One commit made it due: the append with the last file that a merge needs, or the first commit after a time had
     passed. That append does it. If that commit wasn't an append, or was one without maintenance, the next append does.
   - Another append takes over while it is still due, since the first one can fail or its process can end: the first one
-    after 10 minutes, and the 17th and the 33rd. From the 49th on, each one does it. So a table with one append an hour
-    waits for one append, not for 16.
+    after 10 minutes, and the 17th and the 33rd. From the 49th on, each one does it, where it wrote and in cold
+    partitions. So a table with one append an hour waits for one append, not for 16.
+  - A partition is cold since the first commit with rows that are late enough. The snapshot of an append says how late
+    its rows go (`timelake.newest-time`). The files don't: when a partition that others write to is merged, the merged
+    file has the number of the newest commit in it, so counted from there, nobody ever takes over.
+    - Appends of 0.7.0, of other programs, and those without maintenance don't say it. For them, the number of their file
+      counts. Once that is merged, and no snapshot says when data moved on, the count is from the last file of the cold
+      partition. That is earlier, so another append can take over sooner, and more than one can do it.
+    - If the first snapshot that the table lists has such rows already, an earlier one can have been the first. The count
+      is from the last file of the cold partition then, too, and if that commit isn't listed either, each append does it.
+    - Late rows in a cold partition make it due again: the count is from their commit.
+    - A row with a time far in the future makes every partition cold, as before. The count for each is from that commit
+      or from the partition's last file. If the row is removed, and a partition becomes cold later, the count is still
+      from that commit: more appends than one can do the merge, until its snapshot has expired.
+    - A table without a time column has no cold partitions, and its snapshots have no such time.
+  - The 10 minutes are by the times of the commits. After a commit by a clock that is ahead, the next ones get the same
+    time until the others have caught up. Until then, only the count of appends goes on.
   - Only appends that do maintenance count. Their snapshot says so (`timelake.maintains`): `all`, or `files` for the
     shared writer, which leaves rollups to the engine. Appends of 0.7.0 don't say it. They do all that is due, as before,
     and nobody waits for them.
@@ -261,3 +276,5 @@ An expiry that listed the files, or was about to, when another process did that 
 - 2026-12-24: retention goes by the time bounds of the files as well as by their partitions (#347).
 - 2026-12-24: files that wait don't slow down commits and loads on the local disk (#433).
 - 2026-12-24: one append does the maintenance that several find due (#443).
+- 2026-12-25: an append's snapshot says how late its rows go. A cold partition was not taken over while others appended to
+  the newest one: the merges there hid since when it was cold (#443).

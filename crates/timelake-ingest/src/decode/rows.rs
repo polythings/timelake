@@ -495,7 +495,7 @@ fn time_of_day(value: &Value<'_>) -> Result<i64, String> {
 }
 
 /// A time in units of `10^-digits` seconds: RFC 3339 text (UTC unless it says otherwise), or a
-/// number in `unit`. Digits finer than the column's are cut off, as in the engine's casts.
+/// number in `unit`. Digits finer than the column's are cut off.
 fn timestamp(value: &Value<'_>, digits: i32, unit: Option<EpochUnit>) -> Result<i64, String> {
     let out_of_range = || "is out of range for the column".to_string();
     match value {

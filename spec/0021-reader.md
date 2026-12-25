@@ -113,7 +113,8 @@ setting turns this off: it changes no answer, and leaves out only requests that 
   function works on, since DataFusion's window operators don't ask the pool, and what `time_buckets` makes (8 bytes per
   bucket).
 - `query-timeout` (default off) counts loading tables, planning, optimizing, and running. At the deadline the plan's root stops
-  polling its input and drops it, which cancels requests and tasks.
+  polling its input and drops it, which cancels requests and tasks. A query that is planned again, because another program
+  changed its columns meanwhile ([spec 7](0007-table-head.md)), has one timeout for both plans.
 - `max-time-buckets` (default none) is checked on the optimized plan: the range of the time filters and of the files they
   leave, divided by the bucket width, and at most the files' rows. Counting what can exist rather than what was asked for
   keeps sparse tables and open-ended filters working. The series per bucket aren't counted; the memory limit covers them.
