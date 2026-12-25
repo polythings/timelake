@@ -178,7 +178,7 @@ fn parse_kv(s: &str) -> Result<(String, String), String> {
 
 #[tokio::main]
 async fn main() {
-    let result = run(Cli::parse()).await;
+    let result = Box::pin(run(Cli::parse())).await;
     // Version hints are updated in the background: let them land before exiting.
     timelake::flush().await;
     if let Err(e) = result {
