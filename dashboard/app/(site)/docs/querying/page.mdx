@@ -47,7 +47,8 @@ FROM iot.readings GROUP BY 1, 2
 Each covers the group's first to last reading: nothing is assumed before the first or after the last. Readings at the
 same time count once, with the largest value. A group with one reading time gives that value as its mean, 0 as its
 integral and growth, and no rate. Group by the series key: a group that mixes series has no single signal, and the
-query says so. `forward_fill` (`ffill`) is the default method, `linear` the other.
+query fails with "runs that overlap in time". After a `UNION ALL`, a `LIMIT`, or a join of two large tables, that isn’t
+always noticed, and the number means nothing. `forward_fill` (`ffill`) is the default method, `linear` the other.
 
 Each partition of the scan reads a stretch of time and sums each series' runs of readings in order, and the runs are
 joined, so the results are exact and cost about what `avg` does: hourly values of 1,000 tags over 30 days take 2.2 s
@@ -58,6 +59,18 @@ dedup on read, together with the other files of the time they span (setting `ser
 `merge`). Several of them over the same column in one query compute the runs once (setting `shared-signal-state`):
 all four take 2.1 s in the example above, not 3.5 s. [Rollups](/docs/rollups) store the runs and answer wider
 buckets from them.
+
+### Readings from a subquery
+
+These functions, and those for [gaps](#gaps-in-the-readings) and [stuck sensors](#stuck-sensors), need the readings of
+each series in the order of their time. Rows of a table are read in that order, also below a filter, a join with a
+table of tags, and an [ASOF join](#asof-join). Other rows are sorted: those of a `DISTINCT`, a `GROUP BY`, a window, a
+`UNION ALL`, a join of two large tables, or a table that isn’t Timelake’s.
+
+`EXPLAIN` shows an `InTimeOrderExec` below the aggregate for each such query, and a `SortExec` below that if the rows
+are sorted. `InTimeOrderExec: …, as read` needs no sort. @SORT@ With a
+[`memory-limit`](#limits), the sort writes to temporary files instead. The setting `series-order` = `segments` never
+sorts, and rows in another order are an error.
 
 ### Time in a state
 

@@ -510,6 +510,13 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   conversions: a value it would change is an error. A supplied `_ingest_ts` that doesn't parse is an error too; it was
   replaced with the time of the append.
 - The CLI prints a failed query's error once: DataFusion's errors repeat their cause, and each was printed again.
+- Signal functions (`time_weighted_mean`, `integral`, `counter_diff`, `counter_rate`, and those for gaps and stuck
+  sensors) failed with "runs that overlap in time" on a table with fewer files than the machine has cores, such as one
+  small file ([#499](https://github.com/polythings/timelake/issues/499)), with a filter on few series if files had to be
+  deduplicated on read, on a table without a series key that has to be, and on readings from a `DISTINCT`, a `GROUP BY`,
+  a window, a `UNION ALL`, a join, or a table that isn't Timelake's
+  ([#459](https://github.com/polythings/timelake/issues/459)). Rows that don't come in the order of their time are now
+  sorted first; `EXPLAIN` shows it. Queries that worked before are planned as they were.
 - `time_weighted_mean` over a span of several files per scan partition, such as a month of daily files grouped by
   tag, failed with "runs that overlap in time": each partition now reads a stretch of time, kept to its files. Files
   that need merging are merged with the files of the time they span, not with the whole table.
