@@ -280,7 +280,8 @@ impl Check {
             (Some(file), Reading::Marker(newest)) => self.marker(version, file, newest),
             (Some(file), Reading::Next(newest)) => self.next_version(file, newest),
             (Some(file), Reading::AfterMarker { marker, keeps, newest }) => {
-                if is_table(&self.base.table_uuid, file) == Some(false) {
+                // What reserves the place of the next table can be right above the marker.
+                if is_table(&self.base.table_uuid, file) == Some(false) || Dropped::read(file).is_some() {
                     self.dropped(marker, keeps, newest)
                 } else {
                     Self::other_table(newest)
@@ -380,9 +381,9 @@ impl Check {
         let Some(marker) = Dropped::read(file) else { return Self::other_table(newest) };
         let uuid = marker.table_uuid.as_deref();
         let keeps = marker.files_kept && uuid.is_none_or(|uuid| uuid.eq_ignore_ascii_case(&self.base.table_uuid));
-        // A later table was dropped without its files, so those of the writer's may be there, too.
-        if marker.files_kept
-            && !keeps
+        // A later table was dropped without its files, so those of the writer's may be there, too. And what reserves a
+        // place repeats the marker below it, which is the one of the drop.
+        if (marker.files_kept && !keeps || marker.reserved_for.is_some())
             && let Some(below) = self.marker_below(version, newest.as_ref())
         {
             return below;
@@ -940,6 +941,15 @@ mod tests {
         assert_eq!(verdict(Put::Refused, &dropped(files, "aaaa", 9)), Verdict::Replaced);
     }
 
+    /// `files` with what reserves the place, once for each of these versions, above the marker before the first one.
+    fn reserved(mut files: Files, numbers: impl IntoIterator<Item = u64>) -> Files {
+        for version in numbers {
+            let below = Dropped::read(&files[&(version - 1)]).expect("a marker");
+            files.insert(version, below.reserving_for(format!("next {version}")).to_json().into_bytes());
+        }
+        files
+    }
+
     /// If a drop kept the table's files, those of its last version have to stay. So whether the writer's is part of it is
     /// judged by the versions below the marker, also if other tables had the name since.
     #[test]
@@ -964,6 +974,15 @@ mod tests {
                 (and(ours(Some("aaaa")), "bbbb", 30..=31), Some(id("bbbb", 31)), "list 31 11 30 10"),
                 (next(ours(Some("aaaa"))), None, "list 15 11 12 10"),
                 (and(next(ours(Some("aaaa"))), "cccc", [16]), Some(id("cccc", 16)), "list 16 15 11 12 10"),
+                // The place was reserved for another table, once and twice, and it was created, or not.
+                (reserved(ours(Some("aaaa")), 12..=12), None, "list 12 11 12 10"),
+                (reserved(ours(None), 12..=13), None, "list 13 12 11 12 10"),
+                (
+                    and(reserved(ours(Some("aaaa")), 12..=12), "bbbb", 13..=14),
+                    Some(id("bbbb", 14)),
+                    "list 14 12 11 12 10",
+                ),
+                (reserved(next(ours(Some("aaaa"))), 16..=16), None, "list 16 15 11 12 10"),
             ]
         };
         for put in [Put::Landed, Put::Refused, UNSURE] {
@@ -1005,7 +1024,9 @@ mod tests {
         assert_eq!(verdict(Put::Refused, &and(before, "bbbb", 9..=11)), Verdict::Replaced);
         // The files are deleted after all: by another drop of the table, or of the next one.
         let ours_kept = || kept(built_on(80), Some("aaaa"), 11);
-        assert_eq!(verdict(Put::Landed, &dropped(ours_kept(), "aaaa", 12)), Verdict::Dropped);
+        let gone_after_all = dropped(ours_kept(), "aaaa", 12);
+        assert_eq!(verdict(Put::Landed, &gone_after_all), Verdict::Dropped);
+        assert_eq!(verdict(Put::Landed, &reserved(gone_after_all, 13..=14)), Verdict::Dropped);
         let next = dropped(and(ours_kept(), "bbbb", 12..=14), "bbbb", 15);
         assert_eq!(verdict(Put::Landed, &next), Verdict::Dropped);
         assert_eq!(verdict(Put::Landed, &and(next, "cccc", [16])), Verdict::Replaced);

@@ -398,57 +398,140 @@ async fn a_reservation_that_comes_too_late() {
     }
 }
 
-/// Two engines, drops with the files and without, and `timelake create`, all at once, their requests in an order that is
-/// another one for each seed. The table that is there in the end has every file that it needs, and so has one that was
-/// dropped without its files. Nobody is told that a table isn't there that is.
+/// How often each thing happened in the random orders.
+type Seen = BTreeMap<&'static str, usize>;
+
+/// An engine that waits before each step.
+async fn slowly(engine: &Engine, store: &Arc<FaultyStore>, pauses: [Sleep; 3]) -> Result<Table, Error> {
+    let (lake, mut table) = (reopen(store), None);
+    for (step, pause) in STEPS.iter().zip(pauses) {
+        pause.await;
+        table = engine.go(&lake, std::slice::from_ref(step)).await?;
+    }
+    Ok(table.unwrap())
+}
+
+/// `timelake create`, and two appends.
+async fn created_by_timelake(store: &Arc<FaultyStore>, pause: Sleep) -> Result<Table, Error> {
+    pause.await;
+    let mut table = reopen(store).create_table("iot.r", &schema(), opts()).await?;
+    for i in 0..2 {
+        table = append(&table, i).await?;
+    }
+    Ok(table)
+}
+
+/// A writer that has the table open, and appends rows from 100 on until it can't.
+async fn append_slowly(mut table: Option<Table>, pauses: [Sleep; 3]) -> Vec<(i32, Result<(), Error>)> {
+    let mut appended = vec![];
+    for (row, pause) in (100..).zip(pauses) {
+        pause.await;
+        let Some(before) = &table else { break };
+        let after = append(before, row).await;
+        table = after.as_ref().ok().cloned();
+        appended.push((row, after.map(drop)));
+    }
+    appended
+}
+
+/// Checks what the writer of the table `old` was told, which had three rows before. It knows of each row whether that was
+/// the table's, also if the table was dropped without its files and the place reserved since. `now`: the table there is.
+async fn check_writer(
+    store: &Arc<FaultyStore>,
+    old: &Table,
+    appended: Vec<(i32, Result<(), Error>)>,
+    now: Option<&str>,
+    (seen, case): (&mut Seen, &str),
+) {
+    let mut expected: Vec<i32> = (0..3).collect();
+    for (row, result) in appended {
+        let what = match result {
+            Ok(()) => "appended",
+            Err(Error::CommitUnknown(e)) if e.contains("its files were kept. This version is one of them") => "kept",
+            Err(Error::NotFound(_) | Error::Conflict(_)) => "not appended",
+            Err(e) => panic!("{case}, row {row}: {e}"),
+        };
+        *seen.entry(what).or_default() += 1;
+        expected.extend((what != "not appended").then_some(row));
+    }
+    if now == Some(&uuid(old)) {
+        assert_eq!(devices(store).await, rows(expected), "{case}");
+    } else if is_kept(store, &uuid(old)).await {
+        assert_eq!(taken_back(store, old).await, rows(expected), "{case}");
+        *seen.entry("dropped without its files, the old table").or_default() += 1;
+    }
+}
+
+/// Checks what an engine was told of its table with these rows.
+async fn check_engine(
+    store: &Arc<FaultyStore>,
+    (engine, rows): (&Engine, Range<i32>),
+    result: Result<Table, Error>,
+    now: Option<&str>,
+    (seen, case): (&mut Seen, &str),
+) {
+    let is_kept = is_kept(store, &engine.uuid()).await;
+    if now == Some(&engine.uuid()) {
+        assert!(result.is_ok(), "{case}: {result:?}");
+        engine.is_there(store, rows, &case).await;
+        *seen.entry("there, an engine's table").or_default() += 1;
+    } else if is_kept {
+        assert!(matches!(result, Ok(_) | Err(Error::CommitUnknown(_))), "{case}: {result:?}");
+        all_there(store, &engine.files, case).await;
+        *seen.entry("dropped without its files, an engine's table").or_default() += 1;
+    }
+    let what = match result {
+        Ok(_) => "created",
+        Err(Error::NotFound(_)) => "deleted, or may be",
+        Err(Error::AlreadyExists(_)) => "came too late",
+        Err(Error::CommitUnknown(_)) if is_kept => return,
+        Err(e) => panic!("{case}: {e}"),
+    };
+    *seen.entry(what).or_default() += 1;
+}
+
+/// Two engines, drops with the files and without, `timelake create`, and a writer of the table that was there before, all
+/// at once, their requests in an order that is another one for each seed. The table that is there in the end has every
+/// file that it needs, and so has one that was dropped without its files. Nobody is told that a table isn't there that
+/// is.
 #[tokio::test]
 async fn everybody_at_once_in_any_order() {
-    const SEEDS: u64 = 400;
+    const SEEDS: u64 = 600;
     let engines = [Engine::new(200..202).await, Engine::new(300..303).await];
-    let rows_of = [200..202, 300..303];
     let places = places().await;
-    let (mut created, mut refused, mut there, mut kept) = ([0; 2], [0; 2], 0, 0);
+    let mut seen = Seen::new();
     tokio::time::pause();
     for seed in 0..SEEDS {
         let mut random = StdRng::seed_from_u64(seed);
-        let (place, before) = &places[random.random_range(0..places.len())];
+        // In half of the orders, there is a table before.
+        let place = if random.random_bool(0.5) { 1 } else { random.random_range(0..places.len()) };
+        let (place, before) = &places[place];
         let case = format!("seed {seed}, {place}");
         let store = before.fork();
+        let old = reopen(&store).table("iot.r").await.ok();
         store.set_random_latency(Duration::from_millis(100), seed);
+        let purges = [random.random_bool(0.6), random.random_bool(0.6)];
+        let keeps_within = if random.random_bool(0.5) { 1500 } else { 4000 };
         // Who waits longer finds more of what the others did.
         let mut pause = |most| tokio::time::sleep(Duration::from_millis(random.random_range(0..most)));
-        let engine = async |engine: &Engine, pauses: [Sleep; 3]| {
-            let lake = reopen(&store);
-            let mut table = None;
-            for (step, pause) in STEPS.iter().zip(pauses) {
-                pause.await;
-                table = engine.go(&lake, std::slice::from_ref(step)).await?;
-            }
-            Ok::<_, Error>(table.unwrap())
-        };
-        let purge = async |pause: Sleep| {
+        let mut pauses = || [pause(1500), pause(1500), pause(1500)];
+        let purge = async |is_part: bool, pause: Sleep| {
             pause.await;
-            reopen(&store).drop_table("iot.r").await
+            if is_part { reopen(&store).drop_table("iot.r").await } else { Ok(false) }
         };
         let keep = async |pause: Sleep| {
             pause.await;
             reopen(&store).drop_table_keeping_files("iot.r").await
         };
-        let timelake = async |pause: Sleep| {
-            pause.await;
-            let mut table = reopen(&store).create_table("iot.r", &schema(), opts()).await?;
-            for i in 0..2 {
-                table = append(&table, i).await?;
-            }
-            Ok::<_, Error>(table)
-        };
-        let (first, second, purged, purged_again, dropped, own) = tokio::join!(
-            engine(&engines[0], [pause(1500), pause(1500), pause(1500)]),
-            engine(&engines[1], [pause(1500), pause(1500), pause(1500)]),
-            purge(pause(1500)),
-            purge(pause(1500)),
-            keep(pause(4000)),
-            timelake(pause(1500)),
+        let (first, second, appended) = (pauses(), pauses(), pauses());
+        let (first, second, appended, purged, purged_again, dropped, own) = tokio::join!(
+            slowly(&engines[0], &store, first),
+            slowly(&engines[1], &store, second),
+            append_slowly(old.clone(), appended),
+            purge(purges[0], pause(1500)),
+            purge(purges[1], pause(1500)),
+            keep(pause(keeps_within)),
+            created_by_timelake(&store, pause(1500)),
         );
         store.set_latency(Duration::ZERO);
         crate::flush().await;
@@ -465,28 +548,13 @@ async fn everybody_at_once_in_any_order() {
         if own.is_ok_and(|table| Some(uuid(&table)) == now) {
             assert_eq!(devices(&store).await, rows(0..2), "{case}");
         }
-        for (n, result) in [first, second].into_iter().enumerate() {
-            let engine = &engines[n];
-            let is_kept = is_kept(&store, &engine.uuid()).await;
-            if now == Some(engine.uuid()) {
-                assert!(result.is_ok(), "{case}: {result:?}");
-                engine.is_there(&store, rows_of[n].clone(), &case).await;
-                there += 1;
-            } else if is_kept {
-                assert!(matches!(result, Ok(_) | Err(Error::CommitUnknown(_))), "{case}: {result:?}");
-                all_there(&store, &engine.files, &case).await;
-                kept += 1;
-            }
-            match result {
-                Ok(_) => created[n] += 1,
-                Err(Error::NotFound(_) | Error::AlreadyExists(_)) => refused[n] += 1,
-                Err(Error::CommitUnknown(_)) if is_kept => {}
-                Err(e) => panic!("{case}: {e}"),
-            }
+        if let Some(old) = &old {
+            check_writer(&store, old, appended, now.as_deref(), (&mut seen, &case)).await;
         }
+        check_engine(&store, (&engines[0], 200..202), first, now.as_deref(), (&mut seen, &case)).await;
+        check_engine(&store, (&engines[1], 300..303), second, now.as_deref(), (&mut seen, &case)).await;
     }
-    let seen = [created[0], created[1], refused[0], refused[1], there, kept];
-    assert!(seen.iter().all(|&times| times > 15), "{seen:?}");
+    assert!(seen.len() == 9 && seen.values().all(|&times| times > 15), "{seen:?}");
 }
 
 /// Whether the table with this `table-uuid` was dropped without its files, and nobody has deleted them since.

@@ -22,7 +22,9 @@
 
 use serde::Deserialize;
 
-/// The marker of a dropped table.
+/// The marker of a dropped table, or one that reserves the place of the next table ([`reserved_for`](Self::reserved_for)).
+/// The second says nothing of its own about a drop, and there can be several of them in a row: who wants to know what
+/// became of a table goes on to the marker below.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 pub struct Dropped {
     /// When it was dropped, in milliseconds since 1970.
