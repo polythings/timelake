@@ -54,6 +54,10 @@ pub(crate) trait Destination: fmt::Debug + Send + Sync {
     /// Appends `parts` in one commit, unless some are in the table already.
     async fn append(&self, parts: &[Part]) -> Result<Appended, AppendError>;
 
+    /// The rows of a part that is in the table, with the values they have there. `None` if they can't be told from
+    /// others any more, since the table's history doesn't have that commit.
+    async fn rows(&self, id: &str) -> Result<Option<Vec<RecordBatch>>, AppendError>;
+
     /// The table as the last append left it, if this is one.
     fn table(&self) -> Option<Table>;
 }
@@ -130,6 +134,15 @@ impl Destination for LakeTable {
         let version = table.version();
         *self.lock() = table;
         Ok(if result.commit.duplicate { Appended::AllKnown(version) } else { Appended::Written(version) })
+    }
+
+    async fn rows(&self, id: &str) -> Result<Option<Vec<RecordBatch>>, AppendError> {
+        let table = self.lock().clone();
+        match table.rows_of_batch(id).await {
+            Ok(rows) => Ok(rows),
+            // The snapshot may have expired since, with its files.
+            Err(e) => Err(self.judge(e, &[]).await),
+        }
     }
 
     fn table(&self) -> Option<Table> {

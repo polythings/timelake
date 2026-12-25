@@ -1,11 +1,11 @@
 //! Which series each row is of, and its time.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use timelake::arrow::array::{ArrayRef, AsArray, RecordBatch};
+use timelake::arrow::array::{Array, ArrayRef, AsArray, RecordBatch};
 use timelake::arrow::compute::{cast, interleave_record_batch};
-use timelake::arrow::datatypes::{DataType, Int64Type, TimeUnit};
+use timelake::arrow::datatypes::{DataType, Float64Type, Int64Type, TimeUnit};
 use timelake::arrow::error::ArrowError;
 use timelake::arrow::row::{RowConverter, SortField};
 
@@ -58,14 +58,37 @@ impl Located {
         }
         // Each series is written out once, not with every row.
         let rows = interleave_record_batch(&batches.iter().collect::<Vec<_>>(), &firsts)?;
-        let names = json_lines(&rows)?.lines().map(Arc::from).collect();
-        Ok(Self { series, names, keys: rows.columns().to_vec(), times })
+        Ok(Self { series, names: names(&rows)?, keys: rows.columns().to_vec(), times })
     }
+}
+
+/// A name for each of `rows`. NaN and infinite numbers are strings in it. JSON has no numbers for them, so they would be
+/// missing, and the series would have the name of the one whose values are null.
+fn names(rows: &RecordBatch) -> Result<Vec<Arc<str>>, ArrowError> {
+    let mut names: Vec<Arc<str>> = json_lines(rows)?.lines().map(Arc::from).collect();
+    let mut without_numbers: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for (position, column) in rows.columns().iter().enumerate().filter(|(_, column)| column.data_type().is_floating()) {
+        for (row, value) in cast(column, &DataType::Float64)?.as_primitive::<Float64Type>().iter().enumerate() {
+            if value.is_some_and(|value| !value.is_finite()) {
+                without_numbers.entry(row).or_default().push(position);
+            }
+        }
+    }
+    for (row, positions) in without_numbers {
+        let mut columns = rows.slice(row, 1).columns().to_vec();
+        for position in positions {
+            columns[position] = cast(&columns[position], &DataType::Utf8)?;
+        }
+        let schema = rows.schema();
+        let columns = schema.fields().iter().map(|field| field.name()).zip(columns);
+        names[row] = json_lines(&RecordBatch::try_from_iter(columns)?)?.trim_end().into();
+    }
+    Ok(names)
 }
 
 #[cfg(test)]
 mod tests {
-    use timelake::arrow::array::{Array, Int64Array, StringArray};
+    use timelake::arrow::array::{Float64Array, Int64Array, StringArray};
 
     use super::*;
 
@@ -90,5 +113,21 @@ mod tests {
         let one = Located::new(&batches, &[], 0).unwrap();
         assert_eq!((one.series, one.names.len()), (vec![0; 4], 1));
         assert_eq!(Located::new(&[batch(&[], &[], &[])], &[1], 0).unwrap().names.first(), None);
+    }
+
+    #[test]
+    fn values_that_json_has_no_numbers_for_are_series_of_their_own() {
+        let schema = timelake::parse_schema("time:timestamptz, site:string, channel:double").unwrap();
+        let channels = [Some(1.5), None, Some(f64::NAN), Some(f64::INFINITY), Some(f64::NEG_INFINITY), Some(1e300)];
+        let columns: Vec<ArrayRef> = vec![
+            cast(&Int64Array::from(vec![1; 6]), schema.field(0).data_type()).unwrap(),
+            Arc::new(StringArray::from(vec!["a"; 6])),
+            Arc::new(Float64Array::from(channels.to_vec())),
+        ];
+        let located = Located::new(&[RecordBatch::try_new(schema, columns).unwrap()], &[1, 2], 0).unwrap();
+        let channels: Vec<_> = located.names.iter().map(|name| name.strip_prefix(r#"{"site":"a""#).unwrap()).collect();
+        let all = [r#","channel":1.5}"#, "}", r#","channel":"NaN"}"#, r#","channel":"inf"}"#, r#","channel":"-inf"}"#];
+        assert_eq!(channels[..5], all);
+        assert_eq!(located.names.len(), 6);
     }
 }

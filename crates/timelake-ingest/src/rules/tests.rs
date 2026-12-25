@@ -24,9 +24,9 @@ use object_store::{
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use tempfile::TempDir;
-use timelake::TableOptions;
 use timelake::arrow::array::{ArrayRef, AsArray, Float64Array, StringArray, TimestampMicrosecondArray};
 use timelake::arrow::datatypes::TimestampMicrosecondType;
+use timelake::{AppendOptions, TableOptions};
 
 use super::journal::EventLog;
 use super::state::State;
@@ -77,6 +77,46 @@ impl Gate {
     }
 }
 
+/// How often a process gets no answer from the store or the events table, in a random but repeatable way.
+#[derive(Debug)]
+struct Faults(Mutex<(StdRng, f64)>);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Answer {
+    Comes,
+    /// Nothing was done.
+    Failed,
+    /// It was done, and nobody learns of it.
+    Lost,
+}
+
+impl Faults {
+    fn new(seed: u64, rate: f64) -> Arc<Self> {
+        Arc::new(Self(Mutex::new((StdRng::seed_from_u64(seed), rate))))
+    }
+
+    fn happens(&self) -> bool {
+        let (rng, rate) = &mut *self.0.lock().unwrap();
+        *rate > 0.0 && rng.random_bool(*rate)
+    }
+
+    fn next(&self) -> Answer {
+        match self.happens() {
+            false => Answer::Comes,
+            true if self.0.lock().unwrap().0.random_bool(0.5) => Answer::Failed,
+            true => Answer::Lost,
+        }
+    }
+
+    fn check(&self) -> StoreResult<()> {
+        if self.happens() { Err(no_answer()) } else { Ok(()) }
+    }
+}
+
+fn no_answer() -> object_store::Error {
+    object_store::Error::Generic { store: "faulty", source: "no answer".into() }
+}
+
 /// What a test sees of all processes.
 #[derive(Debug, Default)]
 struct Seen {
@@ -90,7 +130,10 @@ struct Seen {
 /// A process's way to the store.
 #[derive(Debug)]
 struct GatedStore {
+    /// The id of the table that the states are for.
+    table: String,
     gate: Arc<Gate>,
+    faults: Arc<Faults>,
     objects: Arc<dyn ObjectStore>,
     seen: Arc<Mutex<Seen>>,
 }
@@ -114,12 +157,16 @@ fn column<'a>(rows: &'a RecordBatch, name: &str) -> &'a StringArray {
 impl ObjectStore for GatedStore {
     async fn put_opts(&self, path: &Path, payload: PutPayload, options: PutOptions) -> StoreResult<PutResult> {
         let _step = self.gate.pass().await;
+        let answer = self.faults.next();
+        if answer == Answer::Failed {
+            return Err(no_answer());
+        }
         let (folder, _) = path.as_ref().rsplit_once('/').unwrap();
         let there = self.objects.list_with_delimiter(Some(&Path::from(folder))).await?.objects;
         let is_newest = there.iter().all(|file| number(&file.location) < number(path));
         let stored = self.objects.put_opts(path, payload.clone(), options).await?;
         if is_newest {
-            let (state, events) = State::decode(payload.into(), TABLE).unwrap().unwrap();
+            let (state, events) = State::decode(payload.into(), &self.table).unwrap().unwrap();
             let last = |(name, series): (&Arc<str>, &state::Series)| {
                 let name: HashMap<String, String> = serde_json::from_str(name).unwrap();
                 (name["device"].clone(), series.last)
@@ -127,7 +174,7 @@ impl ObjectStore for GatedStore {
             let ids = events.iter().flat_map(|rows| column(rows, "id").iter().flatten().map(String::from));
             self.seen.lock().unwrap().states.push((state.series.iter().map(last).collect(), ids.collect()));
         }
-        Ok(stored)
+        if answer == Answer::Lost { Err(no_answer()) } else { Ok(stored) }
     }
 
     async fn put_multipart_opts(
@@ -140,6 +187,7 @@ impl ObjectStore for GatedStore {
 
     async fn get_opts(&self, path: &Path, options: GetOptions) -> StoreResult<GetResult> {
         let _step = self.gate.pass().await;
+        self.faults.check()?;
         self.objects.get_opts(path, options).await
     }
 
@@ -158,6 +206,7 @@ impl ObjectStore for GatedStore {
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> StoreResult<ListResult> {
         let _step = self.gate.pass().await;
+        self.faults.check()?;
         self.objects.list_with_delimiter(prefix).await
     }
 
@@ -170,6 +219,7 @@ impl ObjectStore for GatedStore {
 #[derive(Debug)]
 struct GatedLog {
     gate: Arc<Gate>,
+    faults: Arc<Faults>,
     log: Arc<dyn EventLog>,
     seen: Arc<Mutex<Seen>>,
 }
@@ -178,7 +228,14 @@ struct GatedLog {
 impl EventLog for GatedLog {
     async fn append(&self, id: &str, rows: &[RecordBatch]) -> Result<bool, AppendError> {
         let _step = self.gate.pass().await;
+        let answer = self.faults.next();
+        if answer == Answer::Failed {
+            return Err(timelake::Error::from(no_answer()).into());
+        }
         let new = self.log.append(id, rows).await?;
+        if answer == Answer::Lost {
+            return Err(timelake::Error::from(no_answer()).into());
+        }
         let ids = rows.iter().flat_map(|rows| column(rows, "id").iter().flatten().map(String::from));
         self.seen.lock().unwrap().written.extend(ids);
         Ok(new)
@@ -224,7 +281,7 @@ const START: i64 = 1_767_225_600 * SECOND;
 /// A reading: device, second, and whether it is over the limit.
 type Reading = (&'static str, i64, bool);
 
-/// A table with a rule: a value over 80 is hot.
+/// A table with a rule. What a process knows of the table is enough for its queries for an hour.
 struct Fixture {
     _dir: TempDir,
     lake: Lake,
@@ -234,7 +291,12 @@ struct Fixture {
 }
 
 impl Fixture {
+    /// A value over 80 is hot.
     async fn new() -> Self {
+        Self::with("{name: hot, range: {column: value, max: 80}}").await
+    }
+
+    async fn with(rule: &str) -> Self {
         let dir = TempDir::new().unwrap();
         let warehouse = dir.path().display().to_string();
         let lake = Lake::open(&warehouse, HashMap::new()).unwrap();
@@ -242,12 +304,12 @@ impl Fixture {
         let options = TableOptions {
             time_column: Some("time".into()),
             series_key: vec!["device".into()],
+            properties: [("timelake.version-check-interval".to_string(), "1h".to_string())].into(),
             ..TableOptions::default()
         };
         let table = lake.create_table("iot.r", &schema, options).await.unwrap();
         let config = Config::from_yaml(&format!(
-            "name: p\nwarehouse: {warehouse}\noutputs: {{table: {{name: iot.r}}}}\nrules: [{{name: hot, range: \
-             {{column: value, max: 80}}}}]"
+            "name: p\nwarehouse: {warehouse}\noutputs: {{table: {{name: iot.r}}}}\nrules: [{rule}]"
         ))
         .unwrap();
         let rules = Self::rules(&lake, &config, &table).await;
@@ -256,6 +318,24 @@ impl Fixture {
 
     async fn rules(lake: &Lake, config: &Config, table: &Table) -> Rules {
         Rules::new(lake, config, &Arc::default(), table).await.unwrap().unwrap()
+    }
+
+    /// The rules of another process, whose way to their state has the `gate`.
+    async fn of_process(&self, gate: &Arc<Gate>) -> Rules {
+        let lake = Lake::open(self.config.warehouse.as_deref().unwrap(), HashMap::new()).unwrap();
+        let table = lake.table("iot.r").await.unwrap();
+        let mut rules = Self::rules(&lake, &self.config, &table).await;
+        let folder = lake.storage().path(&format!("{}/ingest/p/rules", table.location())).unwrap();
+        let (gate, faults) = (gate.clone(), Faults::new(0, 0.0));
+        let (id, objects) = (table.metadata().uuid().to_string(), lake.storage().object_store());
+        let objects = GatedStore { table: id.clone(), gate, faults, objects, seen: Arc::default() };
+        rules.journal = Journal::new(Arc::new(objects), folder, id, rules.events.log(), Arc::default());
+        rules
+    }
+
+    async fn append(&self, reading: Reading) {
+        let table = self.lake.table("iot.r").await.unwrap();
+        table.append(&self.rows(&[reading]), AppendOptions::default()).await.unwrap();
     }
 
     fn rows(&self, readings: &[Reading]) -> [RecordBatch; 1] {
@@ -278,6 +358,7 @@ struct World<'f> {
     objects: Arc<dyn ObjectStore>,
     folder: Path,
     seen: Arc<Mutex<Seen>>,
+    faults: Arc<Faults>,
 }
 
 /// The batches that wait for whoever takes them.
@@ -321,41 +402,55 @@ impl Process<'_> {
     }
 }
 
+/// Tries until the events of the newest state are in their table.
+async fn published(journal: &Journal) {
+    while let Err(e) = journal.publish(WHOLE).await {
+        assert!(matches!(e, AppendError::Retry(_)), "{e:?}");
+    }
+}
+
 impl<'f> World<'f> {
     fn in_memory(fixture: &'f Fixture, batches: Vec<Vec<Reading>>) -> Self {
         Self::new(fixture, batches, Arc::new(InMemory::new()), Path::from("rules"))
     }
 
     fn new(fixture: &'f Fixture, batches: Vec<Vec<Reading>>, objects: Arc<dyn ObjectStore>, folder: Path) -> Self {
-        Self { fixture, batches, objects, folder, seen: Arc::default() }
+        Self { fixture, batches, objects, folder, seen: Arc::default(), faults: Faults::new(0, 0.0) }
     }
 
     /// Starts a process that writes events to `log`, and does what a pipeline does with rules.
     fn process<'w>(&'w self, log: Arc<dyn EventLog>, queue: &'w Queue) -> Process<'w> {
         let (gate, taken) = (Arc::<Gate>::default(), Arc::<Mutex<Option<usize>>>::default());
-        let objects = GatedStore { gate: gate.clone(), objects: self.objects.clone(), seen: self.seen.clone() };
-        let log = GatedLog { gate: gate.clone(), log, seen: self.seen.clone() };
+        let (objects, faults, seen) = (self.objects.clone(), self.faults.clone(), self.seen.clone());
+        let table = TABLE.into();
+        let objects = GatedStore { table, gate: gate.clone(), faults: faults.clone(), objects, seen: seen.clone() };
+        let log = GatedLog { gate: gate.clone(), faults, log, seen };
         let journal = Journal::new(Arc::new(objects), self.folder.clone(), TABLE.into(), Arc::new(log), Arc::default());
         let work = {
             let (gate, taken) = (gate.clone(), taken.clone());
             async move {
-                journal.publish(WHOLE).await.unwrap();
+                published(&journal).await;
                 loop {
                     let Some(batch) = queue.lock().unwrap().pop_front() else { return };
                     *taken.lock().unwrap() = Some(batch);
                     let rows = self.fixture.rows(&self.batches[batch]);
                     let events = loop {
-                        match self.fixture.rules.look(&journal, WHOLE, &rows).await.unwrap() {
-                            Looked::Stored { events } => break events,
-                            Looked::Refused => {}
+                        match self.fixture.rules.look(&journal, WHOLE, &rows).await {
+                            Ok(Looked::Stored { events }) => break events,
+                            Ok(Looked::Refused) | Err(AppendError::Retry(_)) => {}
+                            Err(e) => panic!("{e:?}"),
                         }
                     };
                     if events > 0 {
-                        journal.publish(WHOLE).await.unwrap();
+                        published(&journal).await;
                     }
                     let _step = gate.pass().await;
                     self.acknowledged(batch);
                     *taken.lock().unwrap() = None;
+                    // Its sender doesn't learn of it, and sends it again.
+                    if self.faults.happens() {
+                        queue.lock().unwrap().push_back(batch);
+                    }
                 }
             }
         };
@@ -519,6 +614,22 @@ fn batches(rng: &mut StdRng) -> Vec<Vec<Reading>> {
     batches
 }
 
+/// Batches in which some readings come after later ones, of the same batch or of one before.
+fn out_of_order(rng: &mut StdRng) -> Vec<Vec<Reading>> {
+    let mut batches = batches(rng);
+    let last = batches.pop().unwrap();
+    let sizes: Vec<_> = batches.iter().map(Vec::len).collect();
+    let mut readings = batches.concat();
+    for i in 0..readings.len() {
+        if rng.random_bool(0.3) {
+            let other = (i + rng.random_range(1..5)).min(readings.len() - 1);
+            readings.swap(i, other);
+        }
+    }
+    let mut readings = readings.into_iter();
+    sizes.into_iter().map(|size| readings.by_ref().take(size).collect()).chain([last]).collect()
+}
+
 /// Two processes share the batches. At each step, one of them goes on, is held up for a while, or ends
 /// and starts anew. A batch that wasn't acknowledged comes again, or never does.
 async fn history(world: &World<'_>, rng: &mut StdRng, mut log: impl AsyncFnMut() -> Arc<dyn EventLog>) {
@@ -545,11 +656,15 @@ async fn history(world: &World<'_>, rng: &mut StdRng, mut log: impl AsyncFnMut()
     world.process(log().await, &queue).finish().await;
 }
 
+/// In every other one, readings are out of order. In two of three, the store and the events table don't always
+/// answer.
 async fn histories(seeds: std::ops::Range<u64>) {
     let fixture = Fixture::new().await;
     for seed in seeds {
         let mut rng = StdRng::seed_from_u64(seed);
-        let world = World::in_memory(&fixture, batches(&mut rng));
+        let batches = if seed % 2 == 0 { batches(&mut rng) } else { out_of_order(&mut rng) };
+        let mut world = World::in_memory(&fixture, batches);
+        world.faults = Faults::new(seed, [0.0, 0.05, 0.2][usize::try_from(seed % 3).unwrap()]);
         let log = Arc::new(Memory::default());
         history(&world, &mut rng, async || log.clone() as Arc<dyn EventLog>).await;
         world.check(&log, &format!("history {seed}"));
@@ -558,7 +673,7 @@ async fn histories(seeds: std::ops::Range<u64>) {
 
 #[tokio::test]
 async fn whatever_happens_to_two_processes_every_incident_is_raised_and_cleared_once() {
-    histories(0..300).await;
+    histories(0..600).await;
 }
 
 /// `cargo test --release -p timelake-ingest --lib -- --ignored many_histories`
@@ -589,4 +704,38 @@ async fn the_events_table_has_every_incident_once() {
         rows.sort();
         assert_eq!(rows, expected, "history {seed}");
     }
+}
+
+/// What a process has seen of the table before it reads the state can be older than what the state is about.
+/// It would raise an incident again that is over, and end it again at another time.
+#[tokio::test]
+async fn a_sweep_looks_at_the_table_after_it_has_read_the_state() {
+    let fixture = Fixture::with("{name: silent, missing_data: {after: 2h}}").await;
+    let now = (Utc::now().timestamp_micros() - START) / SECOND;
+    let minutes_ago = |minutes: i64| ("a", now - minutes * 60, false);
+    let (open, gate) = (Arc::<Gate>::default(), Arc::<Gate>::default());
+    open.permits.store(1_000, Ordering::SeqCst);
+    fixture.append(minutes_ago(300)).await;
+    let (one, two) = (fixture.of_process(&open).await, fixture.of_process(&gate).await);
+    one.sweep(0).await.unwrap();
+
+    // The second one is about to read the state while the first one learns that the device is back.
+    let mut late = std::pin::pin!(two.sweep(0));
+    tokio::select! {
+        biased;
+        _ = &mut late => panic!("nothing holds it up"),
+        () = gate.arrival() => {}
+    }
+    fixture.append(minutes_ago(60)).await;
+    one.sweep(0).await.unwrap();
+    gate.permits.store(1_000, Ordering::SeqCst);
+    late.await.unwrap();
+
+    fixture.append(minutes_ago(30)).await;
+    one.sweep(0).await.unwrap();
+    let session = Session::new(fixture.lake.clone());
+    let rows = session.sql("SELECT device, time, state, since FROM iot.r_events ORDER BY time").await.unwrap();
+    let events: Vec<_> = rows.collect().await.unwrap().iter().flat_map(told).collect();
+    let since = now - 300 * 60;
+    assert_eq!(events, [("a".into(), since + 7_200, true, since), ("a".into(), now - 3_600, false, since)]);
 }

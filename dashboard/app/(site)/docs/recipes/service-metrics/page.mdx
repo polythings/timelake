@@ -1,0 +1,121 @@
+import { Until } from "@/components/docs/release"
+
+export const metadata = { title: "Recipe: service metrics" }
+
+# Service metrics
+
+<Until version="0.8.0">
+
+This page needs 0.8.0, which isn’t released yet.
+
+</Until>
+
+Servers and services report counters, such as the requests answered so far, and gauges, such as the memory in use. The questions are about rates, shares of errors, and quantiles, over minutes for an alert and over months for a trend.
+
+## Tables
+
+One row per sample, as Prometheus has it. The series key has everything that makes a series of its own:
+
+```bash
+export TIMELAKE_WAREHOUSE=./warehouse
+
+timelake sql --format csv "
+  SELECT time, metric, service, instance, code,
+         CASE WHEN metric = 'memory_bytes' THEN 2e8 + 1000 * seconds
+              WHEN instance = 'api-2' AND seconds >= 5400 THEN (seconds - 5400) * per_second
+              ELSE seconds * per_second + CASE WHEN code = '500' AND instance = 'api-1' THEN 2.0 * least(greatest(seconds - 3600, 0), 600) ELSE 0 END
+         END AS value
+  FROM (SELECT time, date_part('epoch', time - TIMESTAMP '2026-01-05 08:00:00') AS seconds
+        FROM generate_series(TIMESTAMP '2026-01-05 08:00:00', TIMESTAMP '2026-01-05 10:00:00', INTERVAL '15 seconds') AS t(time))
+  CROSS JOIN (VALUES ('http_requests_total', 'api', 'api-1', '200', 40.0), ('http_requests_total', 'api', 'api-1', '500', 0.2),
+                     ('http_requests_total', 'api', 'api-2', '200', 20.0), ('http_requests_total', 'api', 'api-2', '500', 0.2),
+                     ('memory_bytes', 'api', 'api-1', '', 0.0), ('memory_bytes', 'api', 'api-2', '', 0.0))
+       AS s(metric, service, instance, code, per_second)" > samples.csv
+
+timelake import ops.samples samples.csv --time-column time --series-key metric,service,instance,code \
+  --schema "time:timestamptz,metric:string,service:string,instance:string,code:string,value:double"
+```
+
+The first command makes two hours of samples of two instances. `api-1` answers with more errors for ten minutes from 09:00 on, and `api-2` is started again at 09:30, so its counters begin at zero.
+
+Put `metric` first in the series key: files are sorted by it, and nearly every query asks for one metric. An id that is new with each request, such as a trace or a session, doesn’t belong in the key, or each request becomes a series.
+
+`--schema` says that `code` is text. Without it, `200` would be guessed as a number.
+
+## Questions
+
+Requests per second for every half hour. `counter_diff` counts the growth of each series, also across the restart of `api-2`, and the sum over the series comes after that:
+
+```console
+$ timelake sql "
+    WITH growth AS (
+      SELECT time_bucket(INTERVAL '30 minutes', time) AS bucket, instance, code, counter_diff(time, value) AS requests
+      FROM ops.samples WHERE metric = 'http_requests_total'
+      GROUP BY bucket, instance, code)
+    SELECT bucket, round(sum(requests) / 1800, 1) AS per_second,
+           round(100 * sum(requests) FILTER (WHERE code >= '500') / sum(requests), 2) AS error_percent
+    FROM growth GROUP BY bucket HAVING count(*) > 1 AND sum(requests) > 0 ORDER BY bucket"
++----------------------+------------+---------------+
+| bucket               | per_second | error_percent |
++----------------------+------------+---------------+
+| 2026-01-05T08:00:00Z | 59.9       | 0.66          |
+| 2026-01-05T08:30:00Z | 59.9       | 0.66          |
+| 2026-01-05T09:00:00Z | 60.6       | 1.76          |
+| 2026-01-05T09:30:00Z | 59.9       | 0.66          |
++----------------------+------------+---------------+
+```
+
+A bucket covers its first to its last sample, so the growth between the last sample of one bucket and the first of the next is in neither: with a sample every 15 seconds, that’s 15 seconds of 30 minutes.
+
+The error rate of the last five minutes, for an alert:
+
+```console
+$ timelake sql "
+    WITH growth AS (
+      SELECT service, code, counter_diff(time, value) AS requests
+      FROM ops.samples
+      WHERE metric = 'http_requests_total' AND time > TIMESTAMP '2026-01-05 09:05:00' AND time <= TIMESTAMP '2026-01-05 09:10:00'
+      GROUP BY service, instance, code)
+    SELECT service, round(100 * sum(requests) FILTER (WHERE code >= '500') / sum(requests), 2) AS error_percent
+    FROM growth GROUP BY service"
++---------+---------------+
+| service | error_percent |
++---------+---------------+
+| api     | 3.85          |
++---------+---------------+
+```
+
+In a check that runs on a schedule, the range is `time > now() - INTERVAL '5 minutes'` ([Scheduled checks](/docs/quick-start/local/checks)).
+
+The newest value of a gauge per instance:
+
+```console
+$ timelake sql "
+    SELECT instance, time, round(value / 1e6, 1) AS megabytes FROM ops.samples WHERE metric = 'memory_bytes'
+    QUALIFY row_number() OVER (PARTITION BY metric, service, instance, code ORDER BY time DESC) = 1 ORDER BY instance"
++----------+----------------------+-----------+
+| instance | time                 | megabytes |
++----------+----------------------+-----------+
+| api-1    | 2026-01-05T10:00:00Z | 207.2     |
+| api-2    | 2026-01-05T10:00:00Z | 207.2     |
++----------+----------------------+-----------+
+```
+
+## A year of minutes
+
+A rollup keeps the values per minute, and can stay for longer than the samples. It stores the growth of the counters in a form that can be added up to wider buckets, resets included:
+
+```bash
+timelake sql "
+  CREATE MATERIALIZED ROLLUP ops.samples_1m AS
+  SELECT metric, service, instance, code, time_bucket(INTERVAL '1 minute', time) AS bucket,
+         counter_diff(time, value) AS growth, avg(value) AS avg_value, max(value) AS max_value
+  FROM ops.samples GROUP BY metric, service, instance, code, bucket"
+```
+
+## What to watch
+
+- **How long to keep the data.** The sample data is from January 2026, and a retention deletes what is older, so the commands above set none. For your own table: `timelake alter ops.samples --set retention=30d`. The rollup has a [retention of its own](/docs/rollups).
+- **Many series.** A few hundred thousand series are fine. If their number grows by thousands an hour, because containers get new names, leave the name out of the key and out of the table, unless you ask for single containers.
+- **Many senders.** Let one process collect the samples of all of them, and commit every few seconds ([Ingestion](/docs/ingestion)). A commit per sender and scrape makes many small files.
+- **Quantiles of durations** can’t be calculated from the quantiles of each instance. Store the counts of a histogram as counters, one series per bucket, or the durations themselves in a table of their own, and use [`quantile`](/docs/querying#changes-rolling-windows-and-statistics).
