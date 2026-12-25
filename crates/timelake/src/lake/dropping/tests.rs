@@ -105,11 +105,11 @@ async fn there_may_be_nothing_to_drop() {
 /// A data file of Timelake's.
 const LEFT: &str = "data/time_day=2026-01-01/01941f29-7c00-7000-8000-0123456789ab.parquet";
 
-/// Puts files at the table's location; returns their names, sorted.
+/// Puts files at the table's location, with a number in each, as a version hint has; returns their names, sorted.
 async fn put_files(store: &Arc<FaultyStore>, names: &[&str]) -> Vec<String> {
     let lake = reopen(store);
     for name in names {
-        lake.storage().write(&format!("{LOCATION}/{name}"), Bytes::from("?")).await.unwrap();
+        lake.storage().write(&format!("{LOCATION}/{name}"), Bytes::from("5")).await.unwrap();
     }
     files(store).await
 }
