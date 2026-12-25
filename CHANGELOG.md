@@ -18,8 +18,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   retention drops. PyIceberg reads the files after each write.
 - Benchmarks: results say which build of Timelake they measured, by the SHA-256 of the library and the command line, and
   by its commit if they ran on the machine of the weekly runs. Until a release, all builds have one version.
-- Benchmarks: `timebench reads` sends a stream of small reads (latest values, the last hour, now and then a long range)
-  to tables a run left, and reports p50, p90, and p99, requests, and the share served by each tier of the cache.
+- Benchmarks: `timebench reads` sends a stream of small reads (latest values, a machine's last alarms, the last hour, now
+  and then a long range) to tables a run left, and reports p50, p90, and p99, requests, and the share served by each
+  tier of the cache.
 - Limits for queries, as session settings, all off by default: `memory-limit` with `spill-to-disk` (a query that needs
   more memory uses temporary files, or fails with an error instead of taking the process down), `query-timeout`, and
   `max-time-buckets` (a query for more time buckets fails before it reads data). `Error::LimitExceeded` in Rust.
@@ -55,6 +56,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   the table's history has their commit; records that can't be read or don't fit go to a dead-letter table as they were
   sent, with the reason; a full pipeline refuses new batches at once, and a batch can take only so much memory. In the
   repository, not on crates.io yet.
+- `timelake-ingest` takes batches by HTTP too: JSON, newline-delimited JSON, Arrow IPC, and InfluxDB line protocol, with
+  gzip or zstd. A request is answered once its rows are committed, with 429 when the pipeline is full, and with 503 when
+  the commit takes too long. It listens on localhost by default, and other addresses need a bearer token.
 - `timelake::parse_schema` reads a schema written as `name:type,…`, as `timelake create --schema` takes it. A column
   given twice is an error that names it.
 - The website has a light theme. It follows the system's setting, and a button in the header switches between light and
@@ -163,10 +167,11 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   before, from the rollup's history; after that of a rollup was, they missed rows the raw table still has. Queries now
   see from the tables' files which rows are gone, also in tables from earlier releases. Late readings can hide what
   0.7.0 or earlier dropped, if the retention was made longer or removed before the first maintenance with this version
-  ([#370](https://github.com/polythings/timelake/issues/370)). So that maintenance reads the rollups once: a partition
-  that only has rows from after its end, and fewer than they count, was dropped, and its buckets stay. The report names it in
-  `partitions_taken_for_dropped`. `timelake upgrade` records what was dropped, too. Run one of the two before you change
-  the retention, since a partition with as many late rows as the rollups count isn't found.
+  ([#370](https://github.com/polythings/timelake/issues/370)). So that maintenance compares the rows with what the
+  rollups count: a partition that only has rows from after its end, and fewer than they count, was dropped, and its
+  buckets stay. The report names it in `partitions_taken_for_dropped`. `timelake upgrade` records what was dropped, too.
+  Run one of the two before you change the retention: a dropped partition still isn't found if 0.7.0 has refreshed a
+  rollup with the late readings, if there are as many as were dropped, or if no rollup has a `count(*)`.
 - Maintenance dropped partitions before it refreshed the rollups, so rows that no refresh had seen yet were missing from
   the rollups for good. It now refreshes first. If a rollup can't be refreshed, the partitions whose rows it lacks stay,
   and the raw table grows until a refresh works; the error says which, and what to do.
@@ -258,9 +263,11 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   dropped a field there and added a new one: in older files, the new field had the dropped one's values, without an
   error. The same in a file without field ids that has another field in the place of one of the table's. If a field was
   only added or only dropped there, queries of the column stopped with an error for each older file. Fields inside a
-  column now go by their names at every depth, and one that a file lacks is null, also if it lacks them all, which was
-  an error everywhere. Otherwise structs were right, and lists that aren't large ones or of a fixed size. The stored
-  data is right: compaction leaves such files as they are.
+  column now go by their field ids at every depth, and one that a file lacks is null, also if it lacks them all, which
+  was an error everywhere. Otherwise, queries were right for structs, and for lists that aren't large ones or of a fixed
+  size. **0.7.0 and older also store the wrong values:** their last-value index and their compaction give the new field
+  the dropped one's values, in structs, lists, and maps alike. Compacted files stay wrong. This version's compaction
+  leaves files from before such a change as they are. **Upgrade every process that writes to such a table.**
 - **Conditions on what is inside a struct were left out**, so that queries returned rows that don't meet them, without
   an error ([#377](https://github.com/polythings/timelake/issues/377)). It happened with `filter-pushdown` on, the
   default for local files, in each file whose struct has other fields than the table's, such as those from before a field
@@ -452,7 +459,7 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   first, so the newer write wins, as in the engine.
 - The TypeScript client failed to return rows or latest values from files with different columns (written before a
   column was added, or by another writer), or with a column at a narrower type (`int` before it became `long`). Rows
-  are now matched by column name, with nulls where a file lacks a column.
+  now have every column of the table, with nulls where a file lacks it.
 - The TypeScript client ignored a series filter or time column the table doesn't have (a typo such as `tags_Id`) and
   returned every row; such a query is now an error naming the column. A file written before a filtered column was
   added has no rows matching the filter, rather than all of them.
@@ -498,6 +505,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   float. Where `JSON.rawJSON` is missing (runtimes before ES2025), such a value is an error.
 - Settings given at creation by their short names (`--prop retention=90d`, `properties={"read-dedup": "false"}`) were
   stored under that name and ignored. They are now read as `alter` reads them, and an unknown setting is an error.
+  A table that 0.7.0 or older created this way still doesn't have the setting, a retention for example, and nothing says
+  so ([#415](https://github.com/polythings/timelake/issues/415)). Set it with `timelake alter`.
 - `timelake info` showed a retention shorter than a day as `0d`. It shows the duration as set (`12h`), and the JSON's
   `retention_days` is now `retention`, the same string.
 - Python: `Lake(storage_options=…, settings=…)`, `create_table(properties=…)` and `set_properties` take any mapping, as
@@ -542,9 +551,13 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   now also knows the tables the process has created or read.
 - A latest-row query written `WHERE code = 1 AND rn = 1` (another column compared with 1 before `rn`) read every row
   instead of the last-value index.
-- With `SET timelake.filter_pushdown = false`, a newest-first query (`ORDER BY time DESC LIMIT k`, or the newest `k`
-  buckets) with a filter that file statistics can't rule out returned too few rows, often none: it stopped after the
-  newest partition's unfiltered rows. Each partition's rows are now filtered before they count.
+- **The newest rows with a condition came back too few, or not at all, on object storage**
+  ([#416](https://github.com/polythings/timelake/issues/416)). In 0.7.0, `WHERE … ORDER BY time DESC LIMIT k` stopped
+  after the newest time partitions once they had `k` rows, whether these met the condition or not. It happened with
+  `filter-pushdown` off, which is the default on object storage, and if the bounds of the files don't rule the condition
+  out. So the last 10 readings of a device that has stopped sending could be none, without an error. Each partition's
+  rows are now filtered before they count. Until you have this version, turn `newest-first` off
+  (`timelake alter iot.readings --set newest-first=false`).
 - A failed append or compaction could leave multipart uploads open on object storage, billed until a lifecycle rule
   removes them: the upload of the file being written, those of the other partitions' files, and uploads cut off when
   another one failed. They are now aborted, or run to their end and deleted. (A part that fails only once the file is
@@ -714,8 +727,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - When several rollups could answer a query, the widest is used. A rollup answers time-weighted averages, integrals
   and counters only where it holds 32 readings or more per row, `m4` and gaps at 4: daily time-weighted means from a
   1-minute rollup of one-second readings took 3.6 s, against 2.0 s from the readings, and now read the readings.
-- **Breaking:** default names of rollup columns use `_` where they had `:` (`integral_linear_value`, not
-  `integral:linear_value`). Existing rollups keep their names.
+- **Breaking:** default names of rollup columns use `_` where they had `:` (`time_weighted_mean_linear_value`, not
+  `time_weighted_mean:linear_value`). Existing rollups keep their names, but those with `time_weighted_mean` have to be
+  created again (see below). To keep the old name then, write it in the definition: `AS "time_weighted_mean:linear_value"`.
 - Float columns are written with a dictionary, falling back to byte-stream-split once it outgrows its page, instead
   of byte-stream-split alone (setting `float-encoding`). IIoT readings take a third of the space (5 days: 366 → 119
   MB) and TSBS DevOps scans run up to twice as fast (`high-cpu-all` 274 → 136 ms, 38% more space); random doubles cost
@@ -724,7 +738,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   all four aggregates over a signal. The state a rollup stores for `time_weighted_mean` gained fields: a rollup with
   `time_weighted_mean` created by 0.7.0 is no longer used to answer queries, and its refresh fails until it is dropped
   and created again. Until then, a raw table with a retention keeps the partitions whose rows the rollup lacks, and
-  grows. `timelake maintain --no-rollups` drops them, and the rollup never has those rows.
+  grows. `timelake maintain --no-rollups` drops them, and the rollup never has those rows. On a table that has the old
+  setting, it no longer does anything, without a message: set `series-order` with `timelake alter`.
 - Planning a newest-first query (`ORDER BY time DESC LIMIT k`) reads the file footers of all time partitions at once
   instead of one partition after another: one round trip instead of one per partition, when the footers aren't in the
   table's head.

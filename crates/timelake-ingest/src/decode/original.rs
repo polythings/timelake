@@ -11,7 +11,7 @@ use timelake::arrow::error::ArrowError;
 use timelake::arrow::ipc::writer::StreamWriter;
 use timelake::arrow::json::LineDelimitedWriter;
 
-use super::ipc;
+use super::{ipc, line_protocol};
 use crate::memory::{Budget, Limited, written_out};
 use crate::payload::Payload;
 use crate::slices::Slices;
@@ -27,6 +27,7 @@ impl Payload {
                 }
             }
             Self::Ndjson(body) => count = lines(body).count(),
+            Self::LineProtocol { lines, .. } => count = line_protocol::lines(lines).count(),
             Self::ArrowIpc(_) => return 1,
             Self::Arrow(batches) => count = batches.iter().map(RecordBatch::num_rows).sum(),
         }
@@ -56,6 +57,7 @@ impl Payload {
         match self {
             Self::Json(body) => items(body, copy)?,
             Self::Ndjson(body) => lines(body).for_each(|(position, line)| copy(position, line)),
+            Self::LineProtocol { lines, .. } => line_protocol::lines(lines).for_each(|(n, line)| copy(n, line)),
             Self::ArrowIpc(body) => return rows_at(&ipc::read(body, &mut Budget::new(limit))?, groups, limit),
             Self::Arrow(batches) => return rows_at(batches, groups, limit),
         }
@@ -66,7 +68,9 @@ impl Payload {
     /// can make a text far larger than the batches; those are kept as Arrow.
     pub(crate) fn whole(&self, limit: usize) -> Bytes {
         match self {
-            Self::Json(body) | Self::Ndjson(body) | Self::ArrowIpc(body) => body.clone(),
+            Self::Json(body) | Self::Ndjson(body) | Self::ArrowIpc(body) | Self::LineProtocol { lines: body, .. } => {
+                body.clone()
+            }
             Self::Arrow(batches) => text(batches, &mut Budget::new(limit)).unwrap_or_else(|_| {
                 write_ipc(batches, vec![]).map_or_else(|e| format!("can't be written: {e}").into(), Bytes::from)
             }),
