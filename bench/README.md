@@ -148,9 +148,12 @@ uv run timebench history --workload tsbs-iot                  # one line per run
 How many requests and bytes an append, a merge, or a query takes doesn't depend on the machine, so a small run catches
 an extra metadata read or a lost pruning step. CI compares every change with `baselines/`:
 ```bash
+export TIMEBENCH_TIMELAKE_SETTINGS=timelake.version_check_interval=1h
 uv run timebench run iiot --scale tiny --target s3 --systems timelake --readers timelake --runs 1
 uv run timebench gate latest             # fails if a count differs; --update makes the run the baseline
 ```
+The setting makes that true for a query's second run, too: if the first one took longer than `version-check-interval`
+(1 s by default), the second one would look for a newer version of each table.
 Queries must take exactly the baseline's requests; other counts may be 2% off, or 3 requests or 4 KB where that is more.
 In four CI runs of one commit, the requests of ingest differed by 0.3%. Fewer than that fails too: commit the new baseline with the change that explains it. The run
 file and the counts are in the CI job's log and artifact, so a baseline can be updated without running it here.
