@@ -65,7 +65,7 @@ for a newer table version, which P6 addresses.
   rate of all requests to it halves, then grows by 5% of the throttled rate a second, and the limit is lifted at twice
   that rate. `object_store` retries each throttled request by itself, which leaves the rate of the others as it was. A
   throttled answer to a request sent before the rate was last lowered doesn't lower it again. Nor does a 429 to a write
-  of a version hint or a head: some stores take one write a second to the same object
+  of a version hint, a head, or a new version's metadata file: some stores take one write a second to the same object
   ([spec 3](0003-object-store-catalog.md)). The limit sits where
   `object_store` sends HTTP, so it covers listings, writes and retries. Requests that wait are let go one after another,
   each when it's due, those for a table's metadata first. Otherwise a commit, which is a few such requests in a row,
@@ -93,4 +93,4 @@ for a newer table version, which P6 addresses.
 - 2026-12-23: read-ahead (#84) measured and dropped.
 - 2026-12-23: metadata caches bounded by bytes, one copy of each footer (#43).
 - 2026-12-23: request rate lowered when the store throttles (#42).
-- 2026-12-25: a 429 to a write of a version hint or a head doesn't lower the request rate (#469).
+- 2026-12-25: a 429 to a write of a version hint, a head, or a new version doesn't lower the request rate (#469).

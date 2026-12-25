@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use object_store::ClientOptions;
 use object_store::client::{HttpClient, HttpConnector, HttpError, HttpRequest, HttpResponse, HttpService};
 use serde::Serialize;
-use timelake_format::layout::{head_uri, hint_uri};
+use timelake_format::layout::{head_uri, hint_uri, metadata_version};
 
 use crate::rate_limit::{Lane, RateLimit, RequestRate};
 
@@ -150,11 +150,14 @@ fn lane(request: &HttpRequest) -> Lane {
     if path.rsplit('/').nth(1) == Some("metadata") { Lane::Metadata } else { Lane::Data }
 }
 
-/// Whether the request writes the version hint or the head of a table, which every commit overwrites. Some stores take
-/// about one write a second to the same object and answer more with 429, however few requests they get in all.
-fn is_overwrite(request: &HttpRequest) -> bool {
+/// Whether the request writes one of the objects of a table that several writes a second can be for: the version hint
+/// and the head, which every commit overwrites, and the next version, which several writers try to create at once. Some
+/// stores take about one write a second to the same object and answer more with 429, however few requests they get in
+/// all.
+fn is_contended(request: &HttpRequest) -> bool {
     let path = request.uri().path().replace("%2F", "/");
-    request.method().as_str() == "PUT" && [hint_uri(""), head_uri("")].iter().any(|name| path.ends_with(name))
+    let pointer = || [hint_uri(""), head_uri("")].iter().any(|name| path.ends_with(name));
+    request.method().as_str() == "PUT" && (pointer() || metadata_version(&path).is_some())
 }
 
 /// Makes a store's HTTP client count its requests and keep to its rate.
@@ -238,14 +241,14 @@ impl HttpService for Counted {
         if kind == RequestKind::Put {
             add(&counters.bytes_written, request.body().content_length() as u64);
         }
-        let overwrites = is_overwrite(&request);
+        let contended = is_contended(&request);
         let sent = limit.acquire(lane(&request)).await;
         let response = self.inner.execute(request).await?;
         let status = response.status().as_u16();
         if matches!(status, 429 | 503) {
             add(&counters.throttled, 1);
             // A 429 to one of these is about the object, and lowering the rate of all requests wouldn't help.
-            if !(overwrites && status == 429) {
+            if !(contended && status == 429) {
                 limit.throttled(sent);
             }
         }
@@ -379,15 +382,17 @@ pub(crate) mod tests {
         assert_eq!(requests.stats().since(&expected), RequestStats::default());
     }
 
-    /// #469: a store that refuses a second write of the version hint or the head within a second doesn't ask for fewer
-    /// requests. One that refuses another object does.
+    /// #469: a store that refuses a second write of the version hint, the head, or a new version within a second doesn't
+    /// ask for fewer requests. One that refuses another object does.
     #[tokio::test(start_paused = true)]
-    async fn an_overwrite_refused_with_429_leaves_the_rate_alone() {
+    async fn a_write_of_a_contended_object_refused_with_429_leaves_the_rate_alone() {
         for (name, status, lowers) in [
             ("version-hint.text", 429, false),
             ("timelake-head", 429, false),
             ("timelake-head", 503, true),
-            ("v2.metadata.json", 429, true),
+            ("v2.metadata.json", 429, false),
+            ("v2.metadata.json", 503, true),
+            ("snap-2.avro", 429, true),
         ] {
             let refuse = std::sync::atomic::AtomicBool::new(true);
             let server =

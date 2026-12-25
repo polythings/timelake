@@ -141,7 +141,7 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - A table with several commits a second slowed down all requests of its lake on Cloudflare R2 and Google Cloud Storage.
   They take about one write a second to the same object, and every commit overwrites the version hint and the head. Now a
   process writes each of the two at most once a second there (new storage option `timelake_overwrite_interval`), and a
-  429 for one of them no longer lowers the request rate
+  429 for one of them, or for a new version that another writer has just created, no longer lowers the request rate
   ([#469](https://github.com/polythings/timelake/issues/469)).
 - `drop_table` deleted files that aren't Timelake's: a name without a table, but with a directory, such as a table of
   another Iceberg catalog, lost everything in it. Now such a drop is an error and deletes nothing, and so is creating a
