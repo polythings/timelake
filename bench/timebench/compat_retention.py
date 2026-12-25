@@ -78,6 +78,16 @@ def late_across(part: int) -> list[Row]:
     return late(part) + [reading(-32, h, f"d{i}", 60.0 + part + h + i, second=part) for h, i in afternoon]
 
 
+def unnoticed() -> list[Row]:
+    """The buckets of 36 hours that late readings make in the order ``kept-shorter``, where they are the fourth append.
+
+    They begin after what this version has a record of, and before the next cut. 0.7.0 dropped that time without a
+    record. No reading was there, so the rollup has no other buckets of these devices then.
+    """
+    rows = buckets(late_across(3), ACROSS).values()
+    return [row for row in rows if day(-32) <= row["day"] < day(CUTS["short"])]
+
+
 def backfill(part: int) -> list[Row]:
     """A reading on each of the days that the medium retention drops."""
     return [reading(n, 2 + part, "d1", 80.0 + part) for n in DAYS if n < MEDIUM]

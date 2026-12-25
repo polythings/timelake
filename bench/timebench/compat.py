@@ -1099,11 +1099,6 @@ def fewer(got: list[Row], want: list[Row]) -> bool:
     return not Counter(repr(canonical(r)) for r in got) - Counter(repr(canonical(r)) for r in want)
 
 
-def more(got: list[Row], want: list[Row]) -> bool:
-    """Whether the only difference is that there are more rows."""
-    return fewer(want, got)
-
-
 def fewer_in_order(got: list[Row], want: list[Row]) -> bool:
     """Whether rows are missing, and the others are in the right order."""
     rest = iter([repr(canonical(r)) for r in want])
@@ -1126,6 +1121,11 @@ def other_values(got: list[Row], want: list[Row]) -> bool:
     """Whether each group of a day and a device has the right count, and only other statistics differ."""
     a, b = (Counter((r.get("day"), r.get("device"), r.get("n")) for r in rows) for rows in (got, want))
     return a == b
+
+
+def with_unnoticed(got: list[Row], want: list[Row]) -> bool:
+    """Whether an answer has all rows that it should have, and one more for each bucket that nothing kept out."""
+    return not difference(got, want + compat_retention.unnoticed())
 
 
 def never(_got: list[Row], _want: list[Row]) -> bool:
@@ -1350,7 +1350,7 @@ KNOWN = (
         "main$",
         "history-36-hours$",
         "rollup files after maintain",
-        more,  # late readings of a time that the rollup had no bucket of
+        with_unnoticed,
         orders="kept-shorter$",
         release=(0, 7, 0),
         lasting=True,
