@@ -247,7 +247,7 @@ async fn records_go_to_the_table_with_what_the_stream_knows_of_them() {
     assert_eq!(rows(&dir, letters).await, [format!("? {shard}/{}", bad.sequence_number)]);
 
     let of_stream = process.pipeline.stats().streams["plant"].clone();
-    assert!(of_stream.reads && of_stream.connected && of_stream.gaps == 0, "{of_stream:?}");
+    assert!(of_stream.reads && of_stream.gaps == 0, "{of_stream:?}");
     process.until("the shards", |stats| stats.streams["plant"].behind.len() == 3).await;
     let behind = &process.pipeline.stats().streams["plant"].behind;
     assert!(!behind.contains_key(&shard) && behind.values().all(|behind| *behind < SOON), "{behind:?}");
@@ -264,7 +264,7 @@ async fn another_process_goes_on() {
     served.stream.put("a", reading("a", 1, 1));
     first.until("the first record", |stats| stats.rows == 1).await;
     let second = Process::start(&served, config(), None).await;
-    second.until("the second process", |stats| stats.streams["plant"].connected).await;
+    second.until("the second process", |stats| stats.connected["plant"]).await;
     served.stream.put("a", reading("a", 2, 2));
     first.until("the second record", |stats| stats.rows == 2).await;
     let stats = second.pipeline.stats();

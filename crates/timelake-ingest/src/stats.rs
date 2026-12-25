@@ -52,7 +52,9 @@ pub struct Stats {
     pub held_batches: usize,
     /// Bytes of them.
     pub held_bytes: usize,
-    /// The inputs that read a stream, by name.
+    /// The inputs that read from another service, by name, and whether it answered last.
+    pub connected: BTreeMap<String, bool>,
+    /// Those of them that read a stream.
     pub streams: BTreeMap<String, StreamStats>,
 }
 
@@ -62,8 +64,6 @@ pub struct Stats {
 pub struct StreamStats {
     /// This process reads the stream. If not, it waits to take over from the one that does.
     pub reads: bool,
-    /// The last call to the stream had an answer.
-    pub connected: bool,
     /// For each shard, how far the table is behind it. Empty while another process reads.
     pub behind: BTreeMap<String, Duration>,
     /// How often records were lost, since the stream had deleted them before they were read.
@@ -79,6 +79,7 @@ pub(crate) struct StreamStatus(Mutex<StreamNow>);
 #[derive(Clone, Debug, Default)]
 pub(crate) struct StreamNow {
     pub reads: bool,
+    /// The last call to the stream had an answer.
     pub connected: bool,
     /// For each shard, until when (ms) the table has what arrived.
     pub complete_until: BTreeMap<String, i64>,
@@ -92,11 +93,11 @@ impl StreamStatus {
     }
 
     fn stats(&self) -> StreamStats {
-        let StreamNow { reads, connected, complete_until, gaps } = self.lock().clone();
+        let StreamNow { reads, complete_until, gaps, .. } = self.lock().clone();
         let now = chrono::Utc::now().timestamp_millis();
         let behind = |until: i64| Duration::from_millis(u64::try_from(now.saturating_sub(until)).unwrap_or(0));
         let behind = complete_until.into_iter().map(|(shard, until)| (shard, behind(until))).collect();
-        StreamStats { reads, connected, behind, gaps }
+        StreamStats { reads, behind, gaps }
     }
 }
 
@@ -171,6 +172,7 @@ impl Counters {
             rule_unknown_times: get(&self.rule_unknown_times),
             rule_errors: get(&self.rule_errors),
             failing: self.stopped.get().cloned().or_else(|| self.failing().values().next().cloned()),
+            connected: self.connected(),
             streams: self.streams(),
             ..Stats::default()
         }
@@ -180,6 +182,18 @@ impl Counters {
     #[cfg(feature = "kinesis")]
     pub(crate) fn stream(&self, name: &str) -> std::sync::Arc<StreamStatus> {
         self.streams.lock().unwrap_or_else(PoisonError::into_inner).entry(name.into()).or_default().clone()
+    }
+
+    #[cfg(feature = "kinesis")]
+    fn connected(&self) -> BTreeMap<String, bool> {
+        let streams = self.streams.lock().unwrap_or_else(PoisonError::into_inner);
+        streams.iter().map(|(name, status)| (name.clone(), status.lock().connected)).collect()
+    }
+
+    #[cfg(not(feature = "kinesis"))]
+    #[expect(clippy::unused_self, reason = "as with an input that reads a stream")]
+    fn connected(&self) -> BTreeMap<String, bool> {
+        BTreeMap::new()
     }
 
     #[cfg(feature = "kinesis")]
