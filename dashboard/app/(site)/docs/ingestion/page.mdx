@@ -217,13 +217,13 @@ A line is rejected if
 - it has two values for a column, such as a tag and a field of the same name, or a tag called `time`;
 - its time would go into a column that isn’t a timestamp, where nothing would say in which unit it is.
 
-The other lines of its point are rejected with it, as one dead letter, since a line that is corrected and sent alone would replace the row of the others. Only a line that isn’t line protocol is rejected alone: nothing says which point it belongs to.
+The other lines of the same point are rejected with it, as one dead letter, since a line that is corrected and sent alone would replace the row of the others. Only a line that isn’t line protocol is rejected alone: nothing says which point it belongs to.
 
 A text can have newlines in it, so one without its end quote takes the lines after it with it, and they are rejected as one.
 
 This differs from InfluxDB:
 
-- **All fields of a point have to be in one request.** InfluxDB adds the fields of a later request to the point. Here a row from a later request replaces the whole row, and the fields it doesn’t have are null ([#426](https://github.com/polythings/timelake/issues/426)). Telegraf sends up to `metric_batch_size` lines per request, so now and then the lines of a point are in two requests. Its [`merge` aggregator](https://github.com/influxdata/telegraf/tree/master/plugins/aggregators/merge) joins them into one line before.
+- **All fields of a point have to be in one request.** InfluxDB adds the fields of a later request to the point. Here a row from a later request replaces the whole row, and the fields it doesn’t have are null ([#426](https://github.com/polythings/timelake/issues/426)). Telegraf sends up to `metric_batch_size` lines per request, so now and then the lines of a point are in two requests. Its [`merge` aggregator](https://github.com/influxdata/telegraf/tree/master/plugins/aggregators/merge) joins them into one line before they are sent.
 - **Times closer than a microsecond are the same time** in a `timestamptz` column. Two points that are a nanosecond apart are two points, and only the last is kept.
 - **With `unknown_fields: ignore`**, a measurement or a tag without a column is left out, and lines that differ in nothing else replace each other. A line none of whose fields has a column makes no row. `stats().ignored` counts such lines, and so does `ignored` in the answer at the input’s own path.
 
