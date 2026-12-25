@@ -78,7 +78,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   hysteresis, one that changes too fast or not at all, a series without new rows, or any condition in SQL on a row. When
   it begins and when it ends, an event goes to the table `<table>_events`, before the batch is acknowledged. Several
   processes can take the rows of one source: each incident is raised once and cleared once, also if one of them ends.
-- `Table::rows_of_batch` in Rust returns the rows that the append with a batch id wrote, while the table's history has it.
+- `Table::find_batches` in Rust says which of several batch ids a table has, and in which append each came.
+  `Table::rows_of_append` returns the rows that an append wrote, as long as the table has its snapshot, and
+  `Table::rows_of_batch` those of the append with a batch id.
 - `timelake-catalog`, an Iceberg REST catalog over a warehouse's tables, for engines that find tables through a catalog. It
   keeps no state, so tables need no registration, and what others commit to the bucket is there at the next request. So
   far it serves the configuration, namespaces, tables, and commits to a table, while Timelake's own writers commit to the

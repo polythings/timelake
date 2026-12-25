@@ -118,7 +118,7 @@ Buffered rows are committed when one of these limits is reached. They are set un
 
 Half of `limits.max_held_batches` waiting batches are committed too, and so is everything buffered when a batch is refused because the pipeline is full, to make room for the next ones.
 
-A longer `max_age` makes fewer commits and larger files, and senders wait longer for their acknowledgement. Batches without an id share one commit per flush. So do those with an id, up to 1,000 in one commit; their ids make one more small file. If the table knows some of them already, the others are committed without them.
+A longer `max_age` makes fewer commits and larger files, and senders wait longer for their acknowledgement. Batches without an id share one commit per flush. So do those with an id, up to 1,000 in one commit; their ids make one more small file. If the table knows some of them already, the others are committed without them. If [rules](#rules) look at the rows, each batch with an id is a commit of its own.
 
 A write that fails is tried again until it works, with waits from 0.2 to 30 seconds. Nothing is dropped meanwhile: the pipeline fills up and refuses new batches. The same goes for a lake table that a processor joins and that can’t be read.
 

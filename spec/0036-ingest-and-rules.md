@@ -159,7 +159,8 @@ What is built, in `crates/timelake-ingest/src/rules` ([docs](https://timelake.de
   the engine reads by the batch's id (`Table::rows_of_batch`), in the order in which they were sent: files are sorted by
   time.
   - They come from the files that the commit wrote, not from the table as it is now. Those are there as long as the
-    commit's snapshot, also after a compaction, and have no rows of other batches.
+    commit's snapshot, also after a compaction, and have no rows of other batches: if the rules look at rows, each batch
+    with an id is an append of its own.
   - They are read only if the state doesn't have rows of the batch, or later ones, already. So a source that sends
     thousands of batches again costs one more listing, unless a process ended between the rows and the state. Rows
     without a time of their own always look new, since they have that of their arrival.
