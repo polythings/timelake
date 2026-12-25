@@ -1812,6 +1812,40 @@ async fn a_file_that_only_claims_to_be_sorted_is_sorted_and_deduplicated() {
     }
 }
 
+/// 0.7.0 chooses the partition of a row by the time column's name. Once that is another column's, a reading that is
+/// written again can lie in another partition than its first copy.
+#[tokio::test]
+async fn copies_in_two_partitions_are_found_once_the_name_of_the_time_moved() {
+    let (_, store, table) = table(None).await;
+    let received = json!({"id": 9, "name": "received", "required": false, "type": "timestamptz"});
+    change_fields(&table, |f| f.push(received)).await;
+    change_fields(&reopen(&store).table("iot.r").await.unwrap(), |f| swap(f, 0, 7)).await;
+    // Day 2 again, as if it had been received on day 5.
+    let again = readings(2, 700.0, ["received", "device", "slot", "low", "high", "small"]);
+    let at = |time: i64| TimestampMicrosecondArray::from(vec![time; again.num_rows()]).with_timezone("UTC");
+    let mut columns = again.columns().to_vec();
+    columns.extend([T0 + 5 * DAY, chrono::Utc::now().timestamp_micros()].map(|time| Arc::new(at(time)) as ArrayRef));
+    let names = ["received", "device", "slot", "low", "high", "small", "time", "_ingest_ts"];
+    let written = RecordBatch::try_from_iter(names.into_iter().zip(columns)).unwrap();
+    let day_5 = i32::try_from(T0 / DAY + 5).unwrap();
+    let table = append_mistagged(&reopen(&store).table("iot.r").await.unwrap(), Some(day_5), written, "device").await;
+    assert_eq!(table.contract().time_column.as_deref(), Some("received"));
+
+    let days =
+        [(0, 0.0), (1, 300.0), (2, 700.0)].map(|(day, shift)| readings(day, shift, names[..6].try_into().unwrap()));
+    let mut expected = under_same_names(&concat_batches(days[0].schema_ref(), &days).unwrap());
+    // The table's time zone, `+00:00`.
+    let received = table.schema().field_with_name("received").unwrap().clone();
+    let times = cast(expected.column(0), received.data_type()).unwrap();
+    expected.remove_column(0);
+    let columns = [vec![times], expected.columns().to_vec()].concat();
+    let expected = RecordBatch::try_from_iter_with_nullable(names.into_iter().zip(columns).map(|(n, c)| (n, c, true)));
+    let expected = expected.unwrap();
+    for strategy in ["merge", "keys-first"] {
+        assert_same_answers(&reopen(&store), expected.clone(), strategy, "time swapped").await;
+    }
+}
+
 /// The rows in the data files of a day.
 async fn rows_of(table: &Table, day: i32) -> u64 {
     let files = table.files().await.unwrap();

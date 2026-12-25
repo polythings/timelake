@@ -23,7 +23,6 @@ use crate::error::Result;
 use crate::maintain::is_not_found;
 use crate::ranges::Ranges;
 use crate::table::{LiveEntry, Table};
-use crate::write::file_partition;
 
 /// A column of the raw table: its field id, and its name.
 pub(super) type Column<'a> = (i32, &'a str);
@@ -77,9 +76,11 @@ impl<'a> Taken<'a> {
         if rows(&files) < counted {
             return Ok(false);
         }
+        // Copies are in the same partition, unless another program partitioned the table in another way.
+        let apart = self.raw.partitions_tell_times();
         let mut partitions = BTreeMap::<_, Vec<_>>::new();
         for f in files {
-            partitions.entry(file_partition(&f.data_file)).or_default().push(f);
+            partitions.entry(apart.then(|| self.raw.partition_of(&f))).or_default().push(f);
         }
         let (mut readings, mut unsure) = (0, vec![]);
         for files in partitions.into_values() {
@@ -234,7 +235,7 @@ impl<'a> Taken<'a> {
 
 /// The time of the partition that `file` of `raw` is in.
 fn times(raw: &Table, file: &LiveEntry) -> Option<Range<i64>> {
-    partition_times(raw, file_partition(&file.data_file)?)
+    partition_times(raw, raw.partition_of(file)?)
 }
 
 /// Whether the summary of `snapshot` has an entry that only Timelake writes. Other programs don't carry them on.
@@ -259,6 +260,7 @@ pub(super) mod tests {
         FaultyStore, answer, away_from_midnight, change_metadata, faulty_lake, new_files, no_maintenance, opts, reopen,
         schema,
     };
+    use crate::write::file_partition;
     use crate::{MaintainOptions, Session, TableOptions};
 
     pub(in super::super) const OLD: i64 = 12;

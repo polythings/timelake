@@ -24,6 +24,8 @@ mod nested;
 mod newest;
 mod ohlc;
 mod outside;
+#[cfg(test)]
+mod partitionings;
 mod provider;
 mod quantile;
 mod query_stats;

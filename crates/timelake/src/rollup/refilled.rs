@@ -16,7 +16,6 @@ use crate::Chunk;
 use crate::error::Result;
 use crate::ranges::{Ranges, ceil, floor};
 use crate::table::{LiveEntry, Table};
-use crate::write::file_partition;
 
 /// From here on, retention has dropped nothing of `raw`, whose live files are `files`: the first partition that has a
 /// row from before its end, or the one that is open now. Retention only drops partitions that have ended, all their
@@ -27,7 +26,7 @@ pub(super) fn kept_since(raw: &Table, files: &[LiveEntry]) -> Option<i64> {
     let open = chunk.start_micros(chunk.value(chrono::Utc::now().timestamp_micros()).ok()?).ok()?;
     let Some(inserted) = raw.ingest_time_field_id() else { return Some(open) };
     let in_time = |f: &LiveEntry| {
-        let Range { start, end } = partition_times(raw, file_partition(&f.data_file)?)?;
+        let Range { start, end } = partition_times(raw, raw.partition_of(f)?)?;
         // A device's clock can be ahead. But a time long before isn't one that Timelake has written.
         f.time_bounds(inserted).0.filter(|first| (start - (end - start)..=end).contains(first)).map(|_| start)
     };
@@ -37,7 +36,7 @@ pub(super) fn kept_since(raw: &Table, files: &[LiveEntry]) -> Option<i64> {
 /// The names of the partitions that `files` of `raw` are in and that begin before `end`.
 pub(super) fn labels(raw: &Table, files: &[LiveEntry], end: i64) -> Vec<String> {
     let Some(chunk) = raw.contract().chunk else { return vec![] };
-    let mut values: Vec<_> = files.iter().filter_map(|f| file_partition(&f.data_file)).collect();
+    let mut values: Vec<_> = files.iter().filter_map(|f| raw.partition_of(f)).collect();
     values.sort_unstable();
     values.dedup();
     let before = values.into_iter().filter(|value| chunk.start_micros(*value).is_ok_and(|start| start < end));
@@ -98,7 +97,7 @@ impl<'a> Rows<'a> {
     /// Those of `raw`, whose live files are `files`. `None` if nothing can be compared: a file is in no partition.
     pub(super) fn of(raw: &'a Table, files: &'a [LiveEntry]) -> Option<Self> {
         let (chunk, kept) = (raw.contract().chunk?, kept_since(raw, files)?);
-        let times = files.iter().map(|f| partition_times(raw, file_partition(&f.data_file)?));
+        let times = files.iter().map(|f| partition_times(raw, raw.partition_of(f)?));
         Some(Self {
             raw,
             files,
