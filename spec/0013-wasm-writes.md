@@ -64,5 +64,6 @@ Append to and maintain tables from Cloudflare Workers and other JavaScript runti
   (it was numbered D24, which the engine's spec already used).
 - 2026-12-25: a writer waits for less after its commit. The hint is written beside the head, not before it, the files of
   a head are encoded once and not three times ([#460](https://github.com/polythings/timelake/issues/460)), and an expiry
-  reads 8 manifests at a time, not one. With 40 snapshots that stay and 24 that go, it waits for 31 requests in a row
-  instead of 150. Two tests count the requests in a row, on a clock that only requests move.
+  reads 8 manifests at a time, not one ([#479](https://github.com/polythings/timelake/issues/479)). With 40 snapshots
+  that stay and 24 that go, it waits for 31 requests in a row instead of 150. Two tests count the requests in a row, on
+  a clock that only requests move.
