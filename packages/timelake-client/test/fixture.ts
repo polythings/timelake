@@ -22,7 +22,7 @@ export const POINTS = 288 // one day: one file per hour partition, so 24 files
 export interface Fixture {
   /** Warehouse URL, as recorded in the table metadata. */
   url: string
-  /** Local directory of the URL's path (`<dir>/lake` holds the warehouse). */
+  /** Local directory of the URL's path (`<dir>/<name>` holds the warehouse). */
   dir: string
   /** Runs SQL through the engine and returns the rows. */
   sql(query: string): Record<string, unknown>[]
@@ -83,11 +83,12 @@ function dropLastValueIndex(tableDir: string) {
   }
 }
 
-export function buildFixture(): Fixture {
+/** `name` is the warehouse's folder. */
+export function buildFixture(name = "lake"): Fixture {
   if (!existsSync(CLI)) throw new Error(`timelake CLI not found at ${CLI}: run \`cargo build -p timelake-cli\``)
   const root = mkdtempSync(path.join(tmpdir(), "timelake-client-"))
   const server = serve(root)
-  const url = `http://127.0.0.1:${server.port}/lake`
+  const url = `http://127.0.0.1:${server.port}/${name}`
   const cli = (...args: string[]) => {
     const r = spawnSync(CLI, ["-w", url, "-o", `timelake_local_root=${root}`, ...args], { encoding: "utf8" })
     if (r.status !== 0) throw new Error(`timelake ${args.join(" ")}: ${r.stderr}`)
@@ -106,7 +107,7 @@ export function buildFixture(): Fixture {
   cli("import", "iot.unindexed", csv, ...schema, ...series, ...props)
   cli("import", "iot.tags", tags)
   cli("index")
-  dropLastValueIndex(path.join(root, "lake/iot/unindexed"))
+  dropLastValueIndex(path.join(root, name, "iot/unindexed"))
 
   return {
     url,

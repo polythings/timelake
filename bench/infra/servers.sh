@@ -6,7 +6,7 @@
 #   eval "$(bench/infra/servers.sh env)"    the variables timebench's adapters read
 # Data lives in $BENCH_SERVERS_DIR (default bench/data/servers; /mnt/bench/servers on the instance). Ports are the
 # servers' own plus 50000 (TimescaleDB 55432, ClickHouse 58123, ...), clear of servers already running on a laptop;
-# QuestDB's HTTP port is 59900, as timebench's own S3 proxy uses 59000.
+# QuestDB's HTTP port is 59900, as timebench's own S3 proxy uses 59000. ports.sh lists them all.
 # Names: timescaledb clickhouse questdb influxdb3 influxdb3-defaults
 set -euo pipefail
 DIR=${BENCH_SERVERS_DIR:-$(cd "$(dirname "$0")/.." && pwd)/data/servers}

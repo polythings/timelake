@@ -37,7 +37,7 @@ The body is `{"text": "…"}`, which a Slack incoming webhook takes as is; chang
 
 ## Maintenance
 
-Each append already merges small files and removes duplicates. An hourly `timelake maintain` also sorts each finished day into one file, applies retention, and deletes files no version needs:
+With the writer script, each append already merges small files and removes duplicates. An hourly `timelake maintain` also sorts each finished day into one file, applies retention, and deletes files no version needs. With a [consumer Worker](/docs/quick-start/cloudflare/worker-writer), it does all of this, because compaction after appends is off:
 
 ```
 0 * * * * cd $HOME/timelake && . ./timelake.env && $HOME/.cargo/bin/timelake maintain >> maintain.log 2>&1

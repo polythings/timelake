@@ -45,6 +45,11 @@ export interface Store {
    * closes a connection that was used before; with `keepalive: false` it doesn't.
    */
   putIfAbsent(key: string, body: Uint8Array): Promise<boolean>
+  /**
+   * Every object whose key starts with `prefix`, in any order. The prefix can end within a name (`…/metadata/v`). In a
+   * store that lists whole directories only, as an S3 directory bucket does, list the directory (up to the last `/`),
+   * and leave out the other keys.
+   */
   list(prefix: string): Promise<StoredObject[]>
   /**
    * Deletes objects; a missing one is no error. Don't send a request again that failed or timed out: the store may have
@@ -95,6 +100,8 @@ export interface MaintainReport {
   filesUnmatched: string[]
   partitionsDropped: number
   filesDropped: number
+  /** Always empty here: the engine finds out what Timelake 0.7.0 dropped, the WebAssembly writer doesn't. */
+  partitionsTakenForDropped: string[]
   /** Always 0 here: the engine refreshes rollups, the WebAssembly writer doesn't. */
   rollupsRefreshed: number
   /** Always 0 here, as `rollupsRefreshed`. */

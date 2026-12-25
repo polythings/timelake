@@ -1,0 +1,161 @@
+import { Until } from "@/components/docs/release"
+
+export const metadata = { title: "Recipe: building management" }
+
+# Building management
+
+<Until version="0.8.0">
+
+This page needs 0.8.0, which isn’t released yet.
+
+</Until>
+
+The controllers of a building report a value when it changes: a room’s temperature by a few tenths, a setpoint twice a day, an occupancy sensor when somebody comes or goes. So the times between two values are uneven, and a plain average is wrong.
+
+## Tables
+
+One row per value, with the point as the series key, and a table that says what each point is. States are numbers, too: 1 for occupied, 0 for empty.
+
+```bash
+export TIMELAKE_WAREHOUSE=./warehouse
+
+cat > points.csv <<'EOF'
+point,room,kind
+a101.temp,A101,temperature
+a101.setpoint,A101,setpoint
+a101.occupied,A101,occupied
+a102.temp,A102,temperature
+a102.setpoint,A102,setpoint
+a102.occupied,A102,occupied
+EOF
+
+cat > values.csv <<'EOF'
+time,point,value
+2026-01-05T00:00:00Z,a101.temp,18.0
+2026-01-05T06:30:00Z,a101.temp,19.0
+2026-01-05T07:15:00Z,a101.temp,20.5
+2026-01-05T08:10:00Z,a101.temp,21.5
+2026-01-05T16:40:00Z,a101.temp,20.0
+2026-01-05T20:00:00Z,a101.temp,18.5
+2026-01-05T00:00:00Z,a101.setpoint,18.0
+2026-01-05T06:00:00Z,a101.setpoint,21.0
+2026-01-05T18:00:00Z,a101.setpoint,18.0
+2026-01-05T00:00:00Z,a101.occupied,0
+2026-01-05T07:30:00Z,a101.occupied,1
+2026-01-05T17:00:00Z,a101.occupied,0
+2026-01-05T00:00:00Z,a102.temp,18.0
+2026-01-05T07:00:00Z,a102.temp,18.5
+2026-01-05T11:00:00Z,a102.temp,19.0
+2026-01-05T19:00:00Z,a102.temp,18.0
+2026-01-05T00:00:00Z,a102.setpoint,18.0
+2026-01-05T06:00:00Z,a102.setpoint,21.0
+2026-01-05T18:00:00Z,a102.setpoint,18.0
+2026-01-05T00:00:00Z,a102.occupied,0
+2026-01-05T09:00:00Z,a102.occupied,1
+2026-01-05T12:00:00Z,a102.occupied,0
+2026-01-06T00:00:00Z,a101.temp,18.0
+2026-01-06T00:00:00Z,a101.occupied,0
+2026-01-06T00:00:00Z,a102.temp,18.0
+2026-01-06T00:00:00Z,a102.occupied,0
+EOF
+
+timelake import building.vals values.csv --time-column time --series-key point \
+  --schema "time:timestamptz,point:string,value:double" --chunk month
+timelake import building.points points.csv
+```
+
+The types of the values are given here (`--schema`). Without it, `import` guesses them from the first rows of the file, and a file that starts with states would make `value` an integer.
+
+## The mean temperature of a day
+
+`time_weighted_mean` counts each value for as long as it held. `avg` counts each once, however long it lasted:
+
+```console
+$ timelake sql "
+    SELECT p.room, round(time_weighted_mean(v.time, v.value), 2) AS mean_temp, round(avg(v.value), 2) AS plain_avg
+    FROM building.vals v JOIN building.points p ON v.point = p.point
+    WHERE p.kind = 'temperature' GROUP BY p.room, v.point ORDER BY p.room"
++------+-----------+-----------+
+| room | mean_temp | plain_avg |
++------+-----------+-----------+
+| A101 | 19.73     | 19.36     |
+| A102 | 18.42     | 18.3      |
++------+-----------+-----------+
+```
+
+A group covers the time from its first to its last value. Have each point report at midnight as well, as in the sample, or the hours before the day’s first change are missing.
+
+## Hours in use
+
+```console
+$ timelake sql "
+    SELECT p.room, round(integral(v.time, v.value = 1) / 3600, 1) AS hours_occupied
+    FROM building.vals v JOIN building.points p ON v.point = p.point
+    WHERE p.kind = 'occupied' GROUP BY p.room, v.point ORDER BY p.room"
++------+----------------+
+| room | hours_occupied |
++------+----------------+
+| A101 | 9.5            |
+| A102 | 3.0            |
++------+----------------+
+```
+
+## Rooms that were too cold while occupied
+
+This needs the values of three points at the same time. `ASOF JOIN` finds the last value of another point at or before each time ([ASOF JOIN](/docs/querying#asof-join)). The times to look at are those at which one of the three changed:
+
+```console
+$ timelake sql "
+    WITH v AS (
+      SELECT p.room, p.kind, v.time, v.value
+      FROM building.vals v JOIN building.points p ON v.point = p.point),
+    changes AS (SELECT DISTINCT room, time FROM v),
+    state AS (
+      SELECT c.room, c.time, o.value = 1 AND t.value < s.value - 1.0 AS too_cold
+      FROM changes c
+      ASOF JOIN (SELECT * FROM v WHERE kind = 'temperature') t ON c.room = t.room AND c.time >= t.time
+      ASOF JOIN (SELECT * FROM v WHERE kind = 'setpoint') s ON c.room = s.room AND c.time >= s.time
+      ASOF JOIN (SELECT * FROM v WHERE kind = 'occupied') o ON c.room = o.room AND c.time >= o.time),
+    steps AS (
+      SELECT room, too_cold, lead(time) OVER (PARTITION BY room ORDER BY time) - time AS lasted FROM state)
+    SELECT room, round(sum(CASE WHEN too_cold THEN extract(epoch FROM lasted) ELSE 0 END) / 60) AS minutes_too_cold
+    FROM steps GROUP BY room ORDER BY room"
++------+------------------+
+| room | minutes_too_cold |
++------+------------------+
+| A101 | 0.0              |
+| A102 | 180.0            |
++------+------------------+
+```
+
+Each state holds until the next one, so `lead` gives how long it lasted. Room A102 was in use for three hours, and more than one degree below its setpoint all that time.
+
+## A chart with a value in every hour
+
+An hour without a change has no row. Join the values with all hours, and carry the last value forward ([Gap filling](/docs/querying#gap-filling)):
+
+```console
+$ timelake sql "
+    SELECT b.bucket, forward_fill(h.temp) OVER (ORDER BY b.bucket) AS temp
+    FROM time_buckets(INTERVAL '1 hour', TIMESTAMP '2026-01-05 05:00:00', TIMESTAMP '2026-01-05 10:00:00') b
+    LEFT JOIN (SELECT time_bucket(INTERVAL '1 hour', time) AS bucket, last(time, value) AS temp
+               FROM building.vals WHERE point = 'a101.temp' GROUP BY 1) h ON h.bucket = b.bucket
+    ORDER BY b.bucket"
++----------------------+------+
+| bucket               | temp |
++----------------------+------+
+| 2026-01-05T05:00:00Z |      |
+| 2026-01-05T06:00:00Z | 19.0 |
+| 2026-01-05T07:00:00Z | 20.5 |
+| 2026-01-05T08:00:00Z | 21.5 |
+| 2026-01-05T09:00:00Z | 21.5 |
++----------------------+------+
+```
+
+The first hour is empty, since the values before 05:00 aren’t among the hours of the chart. Start the range at the last midnight, and leave out the hours before the chart after filling.
+
+## What to watch
+
+- **How long to keep the data.** The sample data is from January 2026, and a retention deletes what is older, so the commands above set none. For your own table: `timelake alter building.vals --set retention=5y`.
+- **Few rows.** A building with 5,000 points that change every few minutes makes about a million rows a day. Appending every minute is enough, and a partition of a month keeps files from getting small.
+- **Points that stopped reporting** look like points that don’t change. Have the controller send every value at least once an hour, and look for gaps longer than that with [`gap_count`](/docs/querying#gaps-in-the-readings).

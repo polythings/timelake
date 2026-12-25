@@ -58,8 +58,10 @@ pub struct Storage {
     /// `base` with a trailing slash, as DataFusion registers object stores.
     url: Url,
     listable: bool,
-    /// Lists by raw key prefix (S3, GCS, Azure).
+    /// Lists by key prefix (S3, GCS, Azure).
     lister: Option<Lister>,
+    /// What the prefixes sent to `lister` are.
+    list_prefix: ListPrefix,
     /// Where the files are, if they are on the local disk.
     disk: Option<Arc<LocalFileSystem>>,
     check: FreshnessCheck,
@@ -118,7 +120,7 @@ fn no_retries() -> RetryConfig {
     RetryConfig { max_retries: 0, ..RetryConfig::default() }
 }
 
-/// A store's raw-prefix listing.
+/// A store's listing by key prefix.
 #[derive(Clone)]
 struct Lister(Arc<dyn PaginatedListStore>);
 
@@ -171,6 +173,12 @@ pub const FRESHNESS_CHECK_OPTION: &str = "timelake_freshness_check";
 /// the head GET, so a current head is confirmed in the same round trip) or `hint` (GET the version
 /// hint with the head, then check for the next version: no LIST, one more round trip).
 pub const VERSION_LOOKUP_OPTION: &str = "timelake_version_lookup";
+
+/// Storage option choosing the prefix of a LIST of a table's versions: `name` (`metadata/v`, the default on S3, GCS, and
+/// Azure) or `directory` (`metadata/`: every file there is listed, in one request per 1,000, and those of other names
+/// are left out afterwards). S3 directory buckets (S3 Express One Zone) refuse a prefix that ends within a name, so
+/// `directory` is the default for them. With it, [`FRESHNESS_CHECK_OPTION`] can't be `list`.
+pub const LIST_PREFIX_OPTION: &str = "timelake_list_prefix";
 
 /// Storage option setting how many connections a cold table load opens ahead of the data reads,
 /// with small HEAD requests (P3). Off by default: measured on S3 and Tigris it saved at most
@@ -260,6 +268,51 @@ impl FromStr for VersionLookup {
     }
 }
 
+/// What the prefix of a listing is (see [`LIST_PREFIX_OPTION`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ListPrefix {
+    /// What the names of the files start with.
+    Name,
+    /// The directory they are in.
+    Directory,
+}
+
+impl FromStr for ListPrefix {
+    type Err = Error;
+
+    fn from_str(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "name" => Ok(Self::Name),
+            "directory" => Ok(Self::Directory),
+            _ => Err(Error::config(format!("{LIST_PREFIX_OPTION} must be name or directory, got {s:?}"))),
+        }
+    }
+}
+
+/// What a store that lists by key prefix is like, for the defaults of the options.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Listings {
+    Usual,
+    /// A LIST of an exact name is faster than a HEAD of a missing key (Tigris).
+    Fast,
+    /// Only whole directories can be listed (S3 directory buckets).
+    Directories,
+}
+
+impl Listings {
+    /// Of an S3 bucket behind `endpoint` (`None`: AWS's).
+    fn of(bucket: &str, endpoint: Option<&str>) -> Self {
+        // AWS keeps these endings for directory buckets, and for access points for them.
+        if bucket.ends_with("--x-s3") || bucket.ends_with("--xa-s3") {
+            Self::Directories
+        } else if endpoint.is_some_and(|e| ["tigris", "storage.dev"].iter().any(|t| e.contains(t))) {
+            Self::Fast
+        } else {
+            Self::Usual
+        }
+    }
+}
+
 /// Whether creating a table tests the store's conditional writes (see [`CONDITIONAL_WRITE_CHECK_OPTION`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ConditionalWriteCheck {
@@ -318,8 +371,8 @@ struct Backend {
     store: Arc<dyn ObjectStore>,
     /// The same store, without retries.
     once: Option<Once>,
-    /// Its listing by raw key prefix, and whether a LIST of an exact name is its faster check.
-    lister: Option<(Arc<dyn PaginatedListStore>, bool)>,
+    /// Its listing by key prefix.
+    lister: Option<(Arc<dyn PaginatedListStore>, Listings)>,
     /// The endpoint requests go to, where the store has one besides its URL.
     endpoint: Option<String>,
     /// The requests the store sends (none for local files and memory), and the limit on their rate.
@@ -365,7 +418,7 @@ impl Backend {
                 let b = b.with_credentials(gcs.credentials().clone()).with_retry(no_retries());
                 let once = move || Ok(Arc::new(b.clone().with_http_connector(counting.connected()).build()?) as _);
                 let once = Some(Once::new(once));
-                Ok(Self { store: gcs.clone(), once, lister: Some((gcs, false)), endpoint: None, requests })
+                Ok(Self { store: gcs.clone(), once, lister: Some((gcs, Listings::Usual)), endpoint: None, requests })
             }
             "az" | "abfs" | "abfss" => {
                 let b = MicrosoftAzureBuilder::from_env().with_url(url.as_str());
@@ -374,7 +427,13 @@ impl Backend {
                 let b = b.with_credentials(azure.credentials().clone()).with_retry(no_retries());
                 let once = move || Ok(Arc::new(b.clone().with_http_connector(counting.connected()).build()?) as _);
                 let once = Some(Once::new(once));
-                Ok(Self { store: azure.clone(), once, lister: Some((azure, false)), endpoint: None, requests })
+                Ok(Self {
+                    store: azure.clone(),
+                    once,
+                    lister: Some((azure, Listings::Usual)),
+                    endpoint: None,
+                    requests,
+                })
             }
             other => Err(Error::config(format!("unsupported storage scheme {other:?}"))),
         }
@@ -398,16 +457,17 @@ impl Backend {
             .get_config_value(&AmazonS3ConfigKey::S3Endpoint)
             .or_else(|| b.get_config_value(&AmazonS3ConfigKey::Endpoint))
             .filter(|e| !e.is_empty());
-        let tigris = endpoint.as_ref().is_some_and(|e| ["tigris", "storage.dev"].iter().any(|t| e.contains(t)));
+        let bucket = b.get_config_value(&AmazonS3ConfigKey::Bucket).unwrap_or_default();
+        let listings = Listings::of(&bucket, endpoint.as_deref());
         let s3 = Arc::new(b.clone().with_http_connector(http.clone()).build()?);
         let b = b.with_credentials(s3.credentials().clone()).with_retry(no_retries());
         let once = Some(Once::new(move || Ok(Arc::new(b.clone().with_http_connector(http.connected()).build()?))));
-        Ok(Self { store: s3.clone(), once, lister: Some((s3, tigris)), endpoint, requests })
+        Ok(Self { store: s3.clone(), once, lister: Some((s3, listings)), endpoint, requests })
     }
 }
 
 /// What the URLs of all objects in the store of `url` start with.
-fn base_of(url: &Url) -> String {
+pub(crate) fn base_of(url: &Url) -> String {
     let host = url.host_str().unwrap_or_default();
     match (url.scheme(), url.username()) {
         // Keep the port for HTTP origins (e.g. http://127.0.0.1:4000).
@@ -458,6 +518,9 @@ impl Storage {
     /// HEAD request (the default) or a LIST of the exact name (the default on Tigris, where a HEAD
     /// of a missing key is slow). `list` needs S3, GCS or Azure.
     ///
+    /// `timelake_list_prefix=name|directory` sets what a listing of a table's versions asks for (see
+    /// [`LIST_PREFIX_OPTION`]).
+    ///
     /// `timelake_conditional_write_check=off` skips the test of the store's conditional writes (see
     /// [`CONDITIONAL_WRITE_CHECK_OPTION`]).
     pub fn open(url: &Url, mut options: HashMap<String, String>) -> Result<Self> {
@@ -491,17 +554,12 @@ impl Storage {
         storage.cache = cached;
         storage.once = once;
         storage.requests = requests;
-        // Unset, the check is the faster one for the store.
-        storage.check = match (&lister, read.freshness_check) {
-            (Some(_), Some(FreshnessCheck::List)) | (Some((_, true)), None) => FreshnessCheck::List,
-            (None, Some(FreshnessCheck::List)) => {
-                return Err(Error::config(format!("{FRESHNESS_CHECK_OPTION}=list needs S3, GCS or Azure")));
-            }
-            _ => FreshnessCheck::Head,
-        };
-        storage.lister = lister.map(|(l, _)| Lister(l));
-        storage.disk = (scheme == "file").then(|| Arc::new(LocalFileSystem::new()));
+        let (lister, listings) = lister.map(|(lister, listings)| (Lister(lister), listings)).unzip();
+        storage.list_prefix = read.list_prefix(listings)?;
+        storage.check = read.freshness_check(listings, storage.list_prefix)?;
         storage.version_lookup = read.version_lookup;
+        storage.lister = lister;
+        storage.disk = (scheme == "file").then(|| Arc::new(LocalFileSystem::new()));
         if conditional_writes == Some(ConditionalWriteCheck::Off) || !storage.is_remote() {
             storage.trust_conditional_writes();
         }
@@ -511,7 +569,7 @@ impl Storage {
         Ok(storage)
     }
 
-    fn new(store: Arc<dyn ObjectStore>, base: String, listable: bool) -> Result<Self> {
+    pub(crate) fn new(store: Arc<dyn ObjectStore>, base: String, listable: bool) -> Result<Self> {
         let url = Url::parse(&format!("{base}/")).map_err(|e| Error::config(format!("bad store URL {base}: {e}")))?;
         Ok(Self {
             store,
@@ -520,6 +578,7 @@ impl Storage {
             url,
             listable,
             lister: None,
+            list_prefix: ListPrefix::Name,
             disk: None,
             check: FreshnessCheck::Head,
             warm_connections: 0,
@@ -585,6 +644,14 @@ impl Storage {
     #[cfg(test)]
     pub(crate) fn hint_lookup(mut self) -> Self {
         self.version_lookup = VersionLookup::Hint;
+        self
+    }
+
+    /// This store as an S3 directory bucket, whose objects `lister` lists.
+    #[cfg(test)]
+    pub(crate) fn directory_bucket(mut self, lister: Arc<dyn PaginatedListStore>) -> Self {
+        self.lister = Some(Lister(lister));
+        self.list_prefix = ListPrefix::Directory;
         self
     }
 
@@ -690,15 +757,14 @@ impl Storage {
         Ok(listed.result.objects.iter().any(|o| o.location == path))
     }
 
-    /// The objects whose URI starts with `prefix` (which need not end at a `/`), in one request
-    /// where the store lists by raw prefix. `None` if the store can't list, or the result doesn't
-    /// fit one page.
+    /// The objects whose URI starts with `prefix` (which need not end at a `/`), in no particular order, and in one
+    /// request where the store lists by key prefix. `None` if the store can't list, or the result doesn't fit one page.
     pub(crate) async fn list_prefix(&self, prefix: &str) -> Result<Option<Vec<Listed>>> {
         self.list_prefix_pages(prefix, Some(1)).await
     }
 
-    /// Every object whose URI starts with `prefix`, however many pages that takes. An error if the
-    /// store can't list.
+    /// Every object whose URI starts with `prefix`, in no particular order, however many pages that takes. An error
+    /// if the store can't list.
     pub(crate) async fn list_prefix_all(&self, prefix: &str) -> Result<Vec<Listed>> {
         self.list_prefix_pages(prefix, None)
             .await?
@@ -706,7 +772,7 @@ impl Storage {
     }
 
     /// Objects whose URI starts with `prefix`, in at most `max_pages` requests where the store
-    /// lists by raw prefix (`None` if more are needed, or the store can't list).
+    /// lists by key prefix (`None` if more are needed, or the store can't list).
     async fn list_prefix_pages(&self, prefix: &str, max_pages: Option<usize>) -> Result<Option<Vec<Listed>>> {
         let rest = prefix
             .strip_prefix(&self.base)
@@ -717,15 +783,21 @@ impl Storage {
             size: o.size,
             e_tag: ETag::new(o.e_tag.clone()),
         };
+        let (dir, name) = key_prefix.rsplit_once('/').unwrap_or(("", key_prefix));
+        let named = |o: &&ObjectMeta| o.location.as_ref().starts_with(key_prefix);
         if let Some(Lister(lister)) = &self.lister {
+            let asked = match self.list_prefix {
+                ListPrefix::Name => key_prefix,
+                ListPrefix::Directory => &key_prefix[..key_prefix.len() - name.len()],
+            };
             let (mut out, mut page_token, mut pages) = (vec![], None, 0);
             loop {
                 if max_pages.is_some_and(|max| pages >= max) {
                     return Ok(None);
                 }
                 let opts = PaginatedListOptions { page_token, ..Default::default() };
-                let page = lister.list_paginated(Some(key_prefix), opts).await?;
-                out.extend(page.result.objects.iter().map(listed));
+                let page = lister.list_paginated(Some(asked), opts).await?;
+                out.extend(page.result.objects.iter().filter(named).map(listed));
                 pages += 1;
                 match page.page_token {
                     Some(token) => page_token = Some(token),
@@ -737,12 +809,11 @@ impl Storage {
             return Ok(None);
         }
         // The other stores list by directory: list the prefix's directory and filter.
-        let (dir, name) = key_prefix.rsplit_once('/').unwrap_or(("", key_prefix));
         if let Some(disk) = &self.disk {
             return Ok(Some(self.list_on_disk(disk, dir, name).await?.iter().map(listed).collect()));
         }
         let objects: Vec<_> = self.store.list(Some(&Path::parse(dir)?)).try_collect().await?;
-        Ok(Some(objects.iter().filter(|o| o.location.as_ref().starts_with(key_prefix)).map(listed).collect()))
+        Ok(Some(objects.iter().filter(named).map(listed).collect()))
     }
 
     /// The files in the directory `dir` whose names start with `prefix`. The others are not looked at: thousands of
@@ -1362,9 +1433,9 @@ impl DeferredWriter {
 
 /// How the store is asked for things.
 struct ReadOptions {
-    /// `None`: the store's faster check.
     freshness_check: Option<FreshnessCheck>,
     version_lookup: VersionLookup,
+    list_prefix: Option<ListPrefix>,
     /// Connections to open ahead of a cold load.
     warm_connections: usize,
     request_rate: RequestRate,
@@ -1382,9 +1453,38 @@ impl ReadOptions {
         Ok(Self {
             freshness_check: take_option(options, FRESHNESS_CHECK_OPTION)?,
             version_lookup: take_option(options, VERSION_LOOKUP_OPTION)?.unwrap_or(VersionLookup::List),
+            list_prefix: take_option(options, LIST_PREFIX_OPTION)?,
             warm_connections,
             request_rate: take_option(options, REQUEST_RATE_OPTION)?.unwrap_or_default(),
         })
+    }
+
+    /// The prefix of listings in a store with these `listings` (`None`: it doesn't list by key prefix).
+    fn list_prefix(&self, listings: Option<Listings>) -> Result<ListPrefix> {
+        match (self.list_prefix, listings) {
+            (Some(ListPrefix::Name), None) => {
+                Err(Error::config(format!("{LIST_PREFIX_OPTION}=name needs S3, GCS or Azure")))
+            }
+            (Some(prefix), _) => Ok(prefix),
+            (None, Some(Listings::Directories)) => Ok(ListPrefix::Directory),
+            (None, _) => Ok(ListPrefix::Name),
+        }
+    }
+
+    /// How a reader checks for a newer version: unless told, in the way that is faster in the store.
+    fn freshness_check(&self, listings: Option<Listings>, prefix: ListPrefix) -> Result<FreshnessCheck> {
+        match (self.freshness_check, listings) {
+            (Some(FreshnessCheck::List), None) => {
+                Err(Error::config(format!("{FRESHNESS_CHECK_OPTION}=list needs S3, GCS or Azure")))
+            }
+            (Some(FreshnessCheck::List), Some(_)) if prefix == ListPrefix::Directory => Err(Error::config(format!(
+                "{FRESHNESS_CHECK_OPTION}=list lists one name, which this store can't do ({LIST_PREFIX_OPTION} is \
+                 directory)"
+            ))),
+            (Some(check), _) => Ok(check),
+            (None, Some(Listings::Fast)) if prefix == ListPrefix::Name => Ok(FreshnessCheck::List),
+            (None, _) => Ok(FreshnessCheck::Head),
+        }
     }
 }
 
@@ -1456,25 +1556,14 @@ fn default_cache_dir() -> Option<PathBuf> {
     base.map(|b| b.join("timelake"))
 }
 
-/// Normalizes a warehouse location: absolute and relative local paths become `file://` URLs.
-pub fn warehouse_url(location: &str) -> Result<Url> {
-    if location.contains("://") {
-        let s = location.trim_end_matches('/');
-        return Url::parse(s).map_err(|e| Error::config(format!("bad warehouse URL {location}: {e}")));
-    }
-    let p = std::path::Path::new(location);
-    std::fs::create_dir_all(p)?;
-    let abs = p.canonicalize()?;
-    let url = Url::from_directory_path(&abs).map_err(|()| Error::config(format!("bad local path {location}")))?;
-    Url::parse(url.as_str().trim_end_matches('/')).map_err(|e| Error::config(format!("bad local path {location}: {e}")))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::Lake;
     use crate::requests::tests::{FakeServer, respond, server_with_credentials};
-    use crate::testing::{FaultyStore, Op, T0, answer, batch, opts, schema};
+    use crate::testing::commits::{append, devices, expire, expiring, table_with};
+    use crate::testing::{FaultyStore, Op, T0, answer, batch, opts, reopen_directory_bucket, schema};
+    use crate::warehouse::Warehouse;
     use std::time::Duration;
 
     /// Larger than `BufWriter`'s buffer, so the file is uploaded in parts.
@@ -1659,10 +1748,10 @@ mod tests {
     fn on_disk(dir: &std::path::Path) -> [(Storage, String, PathBuf); 2] {
         let lake = dir.join("a lake, 100% #1");
         let root = HashMap::from([(LOCAL_ROOT_OPTION.to_string(), lake.join("mapped").to_str().unwrap().to_string())]);
-        let mapped = Url::parse("https://lake.example").unwrap();
-        [(warehouse_url(lake.to_str().unwrap()).unwrap(), HashMap::new()), (mapped, root)].map(|(url, options)| {
-            let storage = Storage::open(&url, options).unwrap();
-            let metadata = format!("{}/metadata", url.as_str().trim_end_matches('/'));
+        [(lake.to_str().unwrap(), HashMap::new()), ("https://lake.example", root)].map(|(given, options)| {
+            let warehouse = Warehouse::find(given).unwrap();
+            let storage = Storage::open(&warehouse.store, options).unwrap();
+            let metadata = format!("{}/metadata", warehouse.location);
             let disk = storage.disk.as_ref().unwrap();
             let on_disk = disk.path_to_filesystem(&storage.path(&metadata).unwrap()).unwrap();
             std::fs::create_dir_all(&on_disk).unwrap();
@@ -1842,6 +1931,150 @@ mod tests {
         assert_eq!(seen.iter().filter(|request| request.contains("?session")).count(), 1, "{seen:?}");
         let stats = storage.request_stats();
         assert_eq!((stats.get, stats.put, stats.bytes_read), (0, 1, 0), "{seen:?}");
+    }
+
+    /// What a listing of a table's versions and a look for the next one ask an S3 store for.
+    async fn asked(bucket: &str, options: &[(&str, &str)]) -> Result<Vec<String>> {
+        let all = [("aws_access_key_id", "k"), ("aws_secret_access_key", "s"), ("aws_region", "us-east-2")];
+        let options = all.iter().chain(options).map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        let (url, server) = (format!("s3://{bucket}"), server_with_credentials());
+        let storage = Storage::open_store(&Url::parse(&url).unwrap(), options, server.clone())?;
+        storage.list_prefix_all(&format!("{url}/iot/r/metadata/v")).await?;
+        storage.check_exists(&format!("{url}/iot/r/metadata/v2.metadata.json")).await?;
+        let mut seen = vec![];
+        for request in server.seen().iter().filter(|request| !request.ends_with("?session")) {
+            let (method, uri) = request.split_once(' ').unwrap();
+            let query: HashMap<_, _> = Url::parse(uri).unwrap().query_pairs().into_owned().collect();
+            assert!(!query.contains_key("start-after"), "{request}");
+            seen.push(query.get("prefix").map_or_else(|| method.to_string(), |prefix| format!("LIST {prefix}")));
+        }
+        Ok(seen)
+    }
+
+    /// #451: a directory bucket refuses a prefix that ends within a name.
+    #[tokio::test]
+    async fn a_directory_bucket_is_asked_for_whole_directories() {
+        let express = "lake--use2-az1--x-s3";
+        let session = ("aws_s3_express", "true");
+        let directory = (LIST_PREFIX_OPTION, "directory");
+        let tigris = ("aws_endpoint", "https://t3.storage.dev");
+        let (names, directories) = ("LIST iot/r/metadata/v", "LIST iot/r/metadata/");
+        for (bucket, options, expected) in [
+            ("lake", vec![], [names, "HEAD"]),
+            (express, vec![session], [directories, "HEAD"]),
+            ("alias", vec![session, ("aws_bucket", express)], [directories, "HEAD"]),
+            ("lake--use2-az1--xa-s3", vec![session], [directories, "HEAD"]),
+            (express, vec![session, (LIST_PREFIX_OPTION, "name")], [names, "HEAD"]),
+            ("lake", vec![directory], [directories, "HEAD"]),
+            ("lake", vec![tigris], [names, "LIST iot/r/metadata/v2.metadata.json"]),
+            ("lake", vec![tigris, directory], [directories, "HEAD"]),
+        ] {
+            assert_eq!(asked(bucket, &options).await.unwrap(), expected, "{bucket} {options:?}");
+        }
+        let error = asked(express, &[session, (FRESHNESS_CHECK_OPTION, "list")]).await.unwrap_err().to_string();
+        assert!(error.contains("timelake_freshness_check=list"), "{error}");
+        let error = asked("lake", &[(LIST_PREFIX_OPTION, "file")]).await.unwrap_err().to_string();
+        assert!(error.contains("timelake_list_prefix must be name or directory"), "{error}");
+        let name = HashMap::from([(LIST_PREFIX_OPTION.to_string(), "name".to_string())]);
+        assert!(Storage::open(&Url::parse("memory://").unwrap(), name).is_err(), "memory lists directories only");
+    }
+
+    /// Appends rows `rows`, one after the other, and each until it is in the table.
+    async fn append_each(lake: Lake, rows: std::ops::Range<i32>) {
+        for i in rows {
+            let mut tries = 0;
+            while let Err(e) = append(&lake.table("iot.r").await.unwrap(), i).await {
+                tries += 1;
+                assert!(matches!(e, Error::Conflict(_)) && tries < 20, "row {i}, try {tries}: {e}");
+            }
+        }
+    }
+
+    /// #451: an S3 directory bucket lists whole directories only, in no order, and in pages.
+    #[tokio::test]
+    async fn a_table_works_where_a_listing_is_of_a_directory_in_no_order() {
+        for page in [1000, 3] {
+            let store = Arc::new(FaultyStore::default());
+            let lake = || reopen_directory_bucket(&store, page);
+            let count = async || answer(&crate::Session::new(lake()), "SELECT count(*) AS n FROM iot.r").await.unwrap();
+            let mut options = expiring(1);
+            options.properties.insert(timelake_format::property::EXPIRED_FILE_RETENTION.into(), "0s".into());
+            lake().create_table("iot.r", &schema(), options.clone()).await.unwrap();
+            futures::future::join_all((0..4).map(|w| append_each(lake(), w * 10..w * 10 + 10))).await;
+            assert!(count().await.contains("| 40 |"), "{}", count().await);
+
+            let table = lake().table("iot.r").await.unwrap();
+            let before = store.paths().await.len();
+            expire(&table).await;
+            crate::flush().await;
+            assert!(store.paths().await.len() < before, "nothing was deleted");
+            assert!(count().await.contains("| 40 |"), "{}", count().await);
+            assert_eq!(lake().tables("iot").await.unwrap(), ["iot.r".parse().unwrap()]);
+
+            lake().drop_table("iot.r").await.unwrap();
+            assert_eq!(lake().tables("iot").await.unwrap(), []);
+            table_with(&lake(), options, 0..2).await;
+            assert!(count().await.contains("| 2 "), "{}", count().await);
+        }
+    }
+
+    /// Appends rows until each is in the table, and expires after each. Returns those that are in it, and those of
+    /// which the writer can't tell.
+    async fn append_and_expire(lake: Lake, rows: std::ops::Range<i32>) -> (Vec<i32>, Vec<i32>) {
+        let (mut sure, mut unclear) = (vec![], vec![]);
+        for i in rows {
+            for attempt in 0.. {
+                assert!(attempt < 50, "row {i}");
+                match append(&lake.table("iot.r").await.unwrap(), i).await {
+                    Ok(table) => {
+                        sure.push(i);
+                        let only = crate::MaintainOptions { compact: false, retention: false, ..Default::default() };
+                        let expired = table.maintain(only).await;
+                        assert!(
+                            matches!(expired, Ok(_) | Err(Error::Conflict(_) | Error::CommitUnknown(_))),
+                            "{expired:?}"
+                        );
+                        break;
+                    }
+                    Err(Error::CommitUnknown(_)) => {
+                        unclear.push(i);
+                        break;
+                    }
+                    Err(Error::Conflict(_)) => {}
+                    Err(e) => panic!("row {i}: {e}"),
+                }
+            }
+        }
+        (sure, unclear)
+    }
+
+    /// A listing takes many requests there, and others commit and delete versions meanwhile. Its order says nothing.
+    #[tokio::test(start_paused = true)]
+    async fn writers_lose_no_rows_while_listings_take_many_requests() {
+        for page in [1000, 2] {
+            let store = Arc::new(FaultyStore::default());
+            let mut options = expiring(1);
+            for (name, value) in
+                [("timelake.expired-file-retention", "0s"), ("write.metadata.previous-versions-max", "1")]
+            {
+                options.properties.insert(name.into(), value.into());
+            }
+            reopen_directory_bucket(&store, page).create_table("iot.r", &schema(), options).await.unwrap();
+            store.set_latency(Duration::from_millis(5));
+            let writers =
+                (0..5).map(|w| append_and_expire(reopen_directory_bucket(&store, page), w * 100..w * 100 + 6));
+            let written = futures::future::join_all(writers).await;
+            crate::flush().await;
+            store.set_latency(Duration::ZERO);
+            let (mut sure, mut unclear): (Vec<_>, Vec<_>) = (vec![], vec![]);
+            for (s, u) in written {
+                sure.extend(s);
+                unclear.extend(u);
+            }
+            let there = devices(&store).await;
+            assert!(sure.iter().all(|i| there.contains(i)), "pages of {page}: rows are missing");
+            assert!(there.iter().all(|i| sure.contains(i) || unclear.contains(i)), "pages of {page}");
+        }
     }
 
     /// An Azure URL can name the container before the account. Both are part of every object's URL.

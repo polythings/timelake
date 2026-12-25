@@ -96,6 +96,24 @@ jobs:
       - run: uv run --no-sync ruff check .
       - run: uv run --no-sync ty check
       - run: uv run --no-sync pytest crates/timelake-py/tests
+      # PyIceberg and DuckDB on the REST catalog, compared with the CLI's reads. DuckDB's package has no extensions.
+      # They are for one version of it: a download is kept until that changes, and tried a few times.
+      - id: duckdb
+        run: echo "version=$(uv run --no-sync python -c 'import duckdb; print(duckdb.__version__)')" >> "$GITHUB_OUTPUT"
+      - id: extensions
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.duckdb/extensions
+          key: duckdb-extensions-${{ steps.duckdb.outputs.version }}-${{ runner.os }}-${{ runner.arch }}
+      - if: steps.extensions.outputs.cache-hit != 'true'
+        run: |
+          for wait in 5 15 45 0; do
+            uv run --no-sync python -c "import duckdb; duckdb.execute('INSTALL httpfs; INSTALL avro; INSTALL iceberg')" && exit 0
+            sleep "$wait"
+          done
+          exit 1
+      - run: cargo build -p timelake-cli -p timelake-catalog
+      - run: uv run --no-sync pytest crates/timelake-catalog/tests/clients
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
       - run: bun install --frozen-lockfile
       - run: uv run --no-sync pytest bench/tests
@@ -121,6 +139,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Reserve the benchmark's ports # before the other steps connect to anything
+        run: source bench/infra/ports.sh && reserve_ports
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
@@ -134,7 +154,9 @@ jobs:
       - name: The counting proxy
         run: |
           (cd bench/tools/s3proxy && go build -o "$RUNNER_TEMP/s3proxy" .)
-          "$RUNNER_TEMP/s3proxy" -listen :59100 -listen-uncounted :59102 -admin :59101 -upstream localhost:59000 &
+          source bench/infra/ports.sh
+          start_proxy "$RUNNER_TEMP/s3proxy.log" 59101 \
+            "$RUNNER_TEMP/s3proxy" -listen :59100 -listen-uncounted :59102 -upstream localhost:59000
           AWS_ACCESS_KEY_ID=benchkey AWS_SECRET_ACCESS_KEY=benchsecret123 AWS_DEFAULT_REGION=us-east-1 \
             aws s3api create-bucket --endpoint-url http://localhost:59000 --bucket bench
       - run: uv run --no-sync timebench run iiot --scale tiny --target s3 --systems timelake --readers timelake --runs 1
@@ -164,9 +186,12 @@ jobs:
       - run: bun test scripts
       - name: Website runs match bench/results/runs
         run: bun dashboard/scripts/sync-results.ts && git diff --exit-code dashboard/data/runs
-      # Vercel builds the site on every push; build it here too, so a change that breaks it fails CI.
-      - name: Website builds
-        run: bun run --cwd dashboard build
+      # Vercel builds the site on every push, without the files in .vercelignore; build it here in the same way, so a
+      # change that breaks it fails CI. The last step, since the other files are gone afterwards.
+      - name: Website builds from the files that Vercel gets
+        run: |
+          git ls-files -z --cached --ignored --exclude-from=.vercelignore | xargs -0 rm
+          bun run --cwd dashboard build
 
   client:
     name: TypeScript client vs the engine

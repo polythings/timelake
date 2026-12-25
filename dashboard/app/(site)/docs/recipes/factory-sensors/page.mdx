@@ -1,0 +1,122 @@
+import { Until } from "@/components/docs/release"
+
+export const metadata = { title: "Recipe: factory sensors" }
+
+# Factory sensors
+
+<Until version="0.8.0">
+
+This page needs 0.8.0, which isn’t released yet.
+
+</Until>
+
+Every tag of every machine reports a value each few seconds, and the questions are about machines and lines: which values were too high and for how long, which sensors went silent, and which are stuck.
+
+## Tables
+
+One row per reading, with the tag as the series key, and a plain table that says what each tag is:
+
+```bash
+export TIMELAKE_WAREHOUSE=./warehouse
+
+timelake sql --format csv "
+  SELECT t.time, 'M' || m.n || '.' || s.signal AS tag,
+         CASE WHEN s.signal = 'pressure' THEN round(8 + m.n * 0.1 + sin(date_part('epoch', t.time) / 3600 + m.n), 2)
+              WHEN m.n = 3 AND t.time >= TIMESTAMP '2026-01-05 10:00:00' THEN 71.5
+              ELSE round(60 + 10 * sin(date_part('epoch', t.time) / 7200 + m.n), 2) END AS value
+  FROM generate_series(TIMESTAMP '2026-01-05 00:00:00', TIMESTAMP '2026-01-05 11:59:50', INTERVAL '10 seconds') AS t(time)
+  CROSS JOIN generate_series(1, 4) AS m(n)
+  CROSS JOIN (VALUES ('pressure'), ('temp')) AS s(signal)
+  WHERE NOT (m.n = 2 AND t.time BETWEEN TIMESTAMP '2026-01-05 06:00:00' AND TIMESTAMP '2026-01-05 06:25:00')" > readings.csv
+
+cat > tags.csv <<'EOF'
+tag,machine,line,unit,high_limit
+M1.pressure,M1,L1,bar,9.0
+M1.temp,M1,L1,°C,80.0
+M2.pressure,M2,L1,bar,9.0
+M2.temp,M2,L1,°C,80.0
+M3.pressure,M3,L2,bar,9.0
+M3.temp,M3,L2,°C,80.0
+M4.pressure,M4,L2,bar,9.0
+M4.temp,M4,L2,°C,80.0
+EOF
+
+timelake import plant.readings readings.csv --time-column time --series-key tag
+timelake import plant.tags tags.csv
+```
+
+The first command makes twelve hours of sample readings: machine M2 is silent for 25 minutes, and the thermometer of M3 is stuck from 10:00 on. With your own data, `readings.csv` is an export of the historian, and new readings arrive through one of the [quick starts](/docs/quick-start#ingestion-setups).
+
+Keep the limits, units, and places of the tags in their own table. They change at other times than the readings, and a filter on them still reads only the matching tags of the readings ([more](/docs/querying#time-and-series-filters)).
+
+## Questions
+
+The minutes that each pressure was above its limit. Each reading counts until the next one ([Time in a state](/docs/querying#time-in-a-state)):
+
+```console
+$ timelake sql "
+    SELECT r.tag, round(integral(r.time, r.value > t.high_limit) / 60, 1) AS minutes_above
+    FROM plant.readings r JOIN plant.tags t ON r.tag = t.tag
+    WHERE t.unit = 'bar' AND r.time >= TIMESTAMP '2026-01-05 00:00:00'
+    GROUP BY r.tag ORDER BY minutes_above DESC"
++-------------+---------------+
+| tag         | minutes_above |
++-------------+---------------+
+| M4.pressure | 203.3         |
+| M3.pressure | 155.0         |
+| M2.pressure | 152.3         |
+| M1.pressure | 105.5         |
++-------------+---------------+
+```
+
+Tags that stopped sending for more than 5 minutes, and for how long:
+
+```console
+$ timelake sql "
+    SELECT tag, gap_count(time, INTERVAL '5 minutes') AS gaps,
+           round(gap_seconds(time, INTERVAL '5 minutes') / 60, 1) AS minutes
+    FROM plant.readings WHERE time >= TIMESTAMP '2026-01-05 00:00:00'
+    GROUP BY tag HAVING gap_count(time, INTERVAL '5 minutes') > 0 ORDER BY tag"
++-------------+------+---------+
+| tag         | gaps | minutes |
++-------------+------+---------+
+| M2.pressure | 1    | 25.3    |
+| M2.temp     | 1    | 25.3    |
++-------------+------+---------+
+```
+
+Tags that kept exactly the same value for more than 30 minutes:
+
+```console
+$ timelake sql "
+    SELECT tag, round(flatline_seconds(time, value, INTERVAL '30 minutes') / 60, 1) AS stuck_minutes
+    FROM plant.readings WHERE time >= TIMESTAMP '2026-01-05 00:00:00'
+    GROUP BY tag HAVING flatline_count(time, value, INTERVAL '30 minutes') > 0"
++---------+---------------+
+| tag     | stuck_minutes |
++---------+---------------+
+| M3.temp | 119.8         |
++---------+---------------+
+```
+
+A tag that is silent now has no gap yet, since a gap is counted between two readings. `timelake latest plant.readings` gives the newest reading of every tag, and [Scheduled checks](/docs/quick-start/local/checks) shows how to raise an alert from it.
+
+## Dashboards and history
+
+A rollup keeps the values per minute, and charts over days read it instead of the readings:
+
+```bash
+timelake sql "
+  CREATE MATERIALIZED ROLLUP plant.readings_1m AS
+  SELECT tag, time_bucket(INTERVAL '1 minute', time) AS bucket,
+         avg(value) AS avg_value, min(value) AS min_value, max(value) AS max_value, count(*) AS n
+  FROM plant.readings GROUP BY tag, bucket"
+```
+
+Queries on `plant.readings` use it on their own if their buckets and aggregates fit ([Rollups](/docs/rollups#query-a-rollup)).
+
+## What to watch
+
+- **How long to keep the data.** The sample data is from January 2026, and a retention deletes what is older, so the commands above set none. For your own table: `timelake alter plant.readings --set retention=2y`. A rollup has a [retention of its own](/docs/rollups), so the values per minute can stay for longer than the readings.
+- **A gateway that was offline** sends its readings hours later. They are found right away, but each time they arrive for a day that was already compacted, inline maintenance rewrites that day. If that happens every day, set [`compact-cold-after`](/docs/settings#compact-cold-after) to more than the usual delay, for example `timelake alter plant.readings --set compact-cold-after=8h`.
+- **Values of several types.** Keep numbers, states, and texts in different tables, or in different columns of which each row fills one.

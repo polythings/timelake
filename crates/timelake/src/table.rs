@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
 use arrow::datatypes::SchemaRef;
@@ -102,8 +103,8 @@ pub struct LiveEntry {
 }
 
 impl LiveEntry {
-    /// The file's lowest and highest value of the column with field id `id`: `None` where the manifest entry has none, and
-    /// for a float column that may hold NaN ([`Self::has_no_nan`]).
+    /// The file's lowest and highest value of the column with field id `id`: `None` where the manifest entry has none,
+    /// and for a float column that may hold NaN ([`Self::has_no_nan`]).
     pub(crate) fn bounds(&self, id: i32) -> (Option<&Datum>, Option<&Datum>) {
         let covers = |bound: &&Datum| {
             let float = matches!(bound.data_type(), PrimitiveType::Float | PrimitiveType::Double);
@@ -119,6 +120,13 @@ impl LiveEntry {
         self.data_file.nan_value_counts().get(&id) == Some(&0)
     }
 
+    /// How many of the file's rows have a value in the column with field id `column` (all for `None`). `None` if the
+    /// manifest entry doesn't tell.
+    pub(crate) fn values(&self, column: Option<i32>) -> Option<u64> {
+        let rows = self.data_file.record_count();
+        column.map_or(Some(rows), |id| Some(rows.saturating_sub(*self.data_file.null_value_counts().get(&id)?)))
+    }
+
     /// The file's lowest and highest value of the time column, field `time_id`, as its manifest
     /// entry records them; `None` where it doesn't.
     pub(crate) fn time_bounds(&self, time_id: i32) -> (Option<i64>, Option<i64>) {
@@ -127,6 +135,15 @@ impl LiveEntry {
             _ => None,
         };
         (bound(self.data_file.lower_bounds()), bound(self.data_file.upper_bounds()))
+    }
+
+    /// Whether all rows of the file have a time in `range`, or none has. `None` if some have, or if its bounds of the
+    /// time column, field `time_id`, don't tell.
+    pub(crate) fn is_within(&self, time_id: Option<i32>, range: &Range<i64>) -> Option<bool> {
+        let (Some(first), Some(last)) = self.time_bounds(time_id?) else { return None };
+        let none = last < range.start || range.end <= first;
+        let all = range.start <= first && last < range.end;
+        (none || all).then_some(all)
     }
 
     /// The entry as `timelake_format` records it (bounds in Iceberg's single-value encoding), for
@@ -449,6 +466,12 @@ impl Table {
         Some(self.version.metadata.current_schema().field_by_name(time)?.id)
     }
 
+    /// The field id of the insertion-time column, if the table has one.
+    pub(crate) fn ingest_time_field_id(&self) -> Option<i32> {
+        let inserted = self.version.contract.ingest_time_column.as_ref()?;
+        Some(self.version.metadata.current_schema().field_by_name(inserted)?.id)
+    }
+
     /// Arrow schema of the table (fields carry Iceberg field ids as `PARQUET:field_id` metadata).
     pub fn schema(&self) -> SchemaRef {
         self.version.schema.clone()
@@ -500,7 +523,8 @@ impl Table {
         self.summary_value(summary::LAST_VALUE_INDEX).map(str::to_string)
     }
 
-    /// The last-value index if it can be relied on ([`Contract::index_counts`](timelake_format::Contract::index_counts)).
+    /// The last-value index if it can be relied on
+    /// ([`Contract::index_counts`](timelake_format::Contract::index_counts)).
     pub(crate) fn index_by_series(&self) -> Option<String> {
         self.last_value_index().filter(|_| self.contract().index_counts())
     }
@@ -509,7 +533,13 @@ impl Table {
     /// engine wrote) is an error: Timelake doesn't apply them, so it would read the deleted rows
     /// back, and carry the delete files over as data when it writes.
     pub async fn manifests(&self) -> Result<Arc<Vec<ManifestFile>>> {
-        let Some(snapshot) = self.current_snapshot() else { return Ok(Arc::default()) };
+        match self.current_snapshot() {
+            Some(snapshot) => self.manifests_at(snapshot).await,
+            None => Ok(Arc::default()),
+        }
+    }
+
+    async fn manifests_at(&self, snapshot: &SnapshotRef) -> Result<Arc<Vec<ManifestFile>>> {
         let manifests =
             self.lake.manifest_list(snapshot.manifest_list(), self.version.metadata.format_version()).await?;
         match manifests.iter().find(|m| m.content != ManifestContentType::Data) {
@@ -518,8 +548,8 @@ impl Table {
         }
     }
 
-    /// The summary of the current snapshot, `None` before the first one, with a `total-records` that can be relied on: its
-    /// own if it says that there are rows, and otherwise that of the manifest list, if that has one.
+    /// The summary of the current snapshot, `None` before the first one, with a `total-records` that can be relied on:
+    /// its own if it says that there are rows, and otherwise that of the manifest list, if that has one.
     pub(crate) async fn summary(&self) -> Result<Option<HashMap<String, String>>> {
         let Some(snapshot) = self.current_snapshot() else { return Ok(None) };
         let mut summary = snapshot.summary().additional_properties.clone();
@@ -539,17 +569,33 @@ impl Table {
     /// All live data files of the current snapshot (an error with delete files, as [`Self::manifests`]).
     /// Shared with the table version that knows them, not copied.
     pub async fn files(&self) -> Result<Arc<Vec<LiveEntry>>> {
-        if let Some(files) = &self.version.files {
-            return Ok(Arc::clone(files));
+        match (&self.version.files, self.current_snapshot()) {
+            (Some(files), _) => Ok(Arc::clone(files)),
+            (None, Some(snapshot)) => Ok(Arc::new(self.files_at(snapshot).await?)),
+            (None, None) => Ok(Arc::default()),
         }
-        let manifests = self.manifests().await?;
-        let loaded = futures::future::try_join_all(manifests.iter().map(|m| self.lake.manifest(m))).await?;
-        let live: Vec<LiveEntry> =
-            loaded.iter().flat_map(|es| es.iter().filter(|e| e.status != ManifestStatus::Deleted).cloned()).collect();
+    }
+
+    /// The live data files of `snapshot`, one of this table.
+    pub(crate) async fn files_at(&self, snapshot: &SnapshotRef) -> Result<Vec<LiveEntry>> {
+        let live = self.live_in(&self.manifests_at(snapshot).await?).await?;
         match live.iter().find(|e| e.data_file.content_type() != DataContentType::Data) {
             Some(e) => Err(self.has_deletes(e.data_file.file_path())),
-            None => Ok(Arc::new(live)),
+            None => Ok(live),
         }
+    }
+
+    /// All live data files at `snapshot`, also if it has delete files: rows that those delete are still in the files.
+    pub(crate) async fn data_files_at(&self, snapshot: &SnapshotRef) -> Result<Vec<LiveEntry>> {
+        let manifests =
+            self.lake.manifest_list(snapshot.manifest_list(), self.version.metadata.format_version()).await?;
+        let of_data = |m: &&ManifestFile| m.content == ManifestContentType::Data;
+        self.live_in(&manifests.iter().filter(of_data).cloned().collect::<Vec<_>>()).await
+    }
+
+    async fn live_in(&self, manifests: &[ManifestFile]) -> Result<Vec<LiveEntry>> {
+        let loaded = futures::future::try_join_all(manifests.iter().map(|m| self.lake.manifest(m))).await?;
+        Ok(loaded.iter().flat_map(|es| es.iter().filter(|e| e.status != ManifestStatus::Deleted).cloned()).collect())
     }
 
     fn has_deletes(&self, path: &str) -> Error {

@@ -1,6 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["crates/timelake-format", "crates/timelake", "crates/timelake-ingest", "crates/timelake-cli", "crates/timelake-py"]
+members = [
+    "crates/timelake-format", "crates/timelake", "crates/timelake-catalog", "crates/timelake-ingest", "crates/timelake-service",
+    "crates/timelake-cli", "crates/timelake-py",
+]
 # Built for wasm32 with its own release profile and target settings (see its .cargo/config.toml).
 exclude = ["crates/timelake-wasm"]
 
@@ -15,6 +18,7 @@ homepage = "https://timelake.dev"
 # The published crates depend on each other by version too; scripts/release.py keeps these in step.
 timelake = { path = "crates/timelake", version = "0.7.0" }
 timelake-format = { path = "crates/timelake-format", version = "0.7.0" }
+timelake-service = { path = "crates/timelake-service" }
 # Iceberg manifests, manifest lists, metadata, the Arrow schema and file statistics without I/O of their own
 # (github.com/polythings/lakekit), shared with the WASM reader and writer.
 lakekit-core = "0.1.1"
@@ -40,6 +44,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 uuid = { version = "1", features = ["v4", "v7"] }
 url = "2"
+percent-encoding = "2.3"
 anyhow = "1"
 clap = { version = "4", features = ["derive", "env", "string"] }
 pyo3 = { version = "0.29", features = ["abi3-py310"] }
@@ -59,14 +64,19 @@ hyper-util = { version = "0.1", features = ["http1", "server-graceful", "service
 subtle = "2"
 zstd = "0.14"
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["ansi", "env-filter", "fmt"] }
 # serde_yaml, maintained by the YAML organization.
 yaml_serde = "0.10"
 serde_path_to_error = "0.1"
 # What arrow-ipc reads streams with, to check a stream from outside before it does.
 flatbuffers = "25.2.10"
 lz4_flex = { version = "0.14", default-features = false, features = ["std", "frame"] }
-# Tests only: how much memory something takes.
+# Tests only: how much memory something takes, the signature of a request to S3 (with what object_store signs it), and
+# calls to an HTTP service without a socket.
 peak_alloc = "0.3"
+ring = "0.17"
+http-body-util = "0.1.5"
+tower = { version = "0.5.3", features = ["util"] }
 
 [profile.release]
 debug = "line-tables-only"

@@ -5,7 +5,9 @@
 #![expect(clippy::unwrap_used, reason = "test helpers")]
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::io::Write;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use arrow::array::{Array, Float64Array, Int32Array, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray};
 use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
@@ -63,7 +65,7 @@ pub fn temp_lake() -> (tempfile::TempDir, Lake) {
 }
 
 /// Writes to a new table of `lake`, and reads it: files on their own, files that share readings, the latest rows, and a
-/// compacted table.
+/// compacted table. Then it drops another one.
 pub async fn assert_usable(lake: &Lake) {
     let session = Session::new(lake.clone());
     let sum = "SELECT CAST(sum(value) AS BIGINT) FROM iot.readings";
@@ -75,6 +77,12 @@ pub async fn assert_usable(lake: &Lake) {
     assert_eq!(session.latest("iot.readings").await.unwrap().count().await.unwrap(), 3);
     table.maintain(MaintainOptions::default()).await.unwrap();
     assert_eq!(scalar_i64(&session, sum).await, 60);
+    // A file that Timelake wrote is known by its name in a listing, and goes with a drop.
+    let place = table.location().replace("/readings", "/left");
+    let file = format!("{place}/data/time_day=2026-01-01/01941f29-7c00-7000-8000-0123456789ab.parquet");
+    lake.storage().write(&file, "?".into()).await.unwrap();
+    lake.drop_table("iot.left").await.unwrap();
+    assert!(lake.storage().list(&place).await.unwrap().iter().all(|left| left.uri != file));
 }
 
 /// What another engine does to a table's columns, as they are in its metadata.
@@ -185,6 +193,25 @@ pub fn f64_values(batches: &[RecordBatch]) -> Vec<f64> {
             c.as_any().downcast_ref::<Float64Array>().unwrap().values().to_vec()
         })
         .collect()
+}
+
+/// Waits for the next day (UTC) if the tests of this process began less than ten minutes before it. A test that counts
+/// days back from today could see two of them otherwise, and so could the engine. All tests together take less than
+/// that. To be called before a test asks for the time.
+pub async fn away_from_midnight() {
+    const DAY_MS: i64 = DAY / 1000;
+    static UNTIL: OnceLock<Option<i64>> = OnceLock::new();
+    let now = || chrono::Utc::now().timestamp_millis();
+    let until = UNTIL.get_or_init(|| {
+        let midnight = (now() / DAY_MS + 1) * DAY_MS;
+        let until = (midnight - now() < 10 * 60 * 1000).then_some(midnight)?;
+        // The test runner holds back what `eprintln!` prints.
+        let _ = writeln!(std::io::stderr(), "tests that count days wait until 00:00 UTC, since the day ends soon");
+        Some(until)
+    });
+    if let Some(left) = until.and_then(|until| u64::try_from(until - now()).ok()) {
+        tokio::time::sleep(Duration::from_millis(left + 1)).await;
+    }
 }
 
 /// Every file under `dir`, at any depth.
