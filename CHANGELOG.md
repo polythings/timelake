@@ -71,10 +71,14 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - `Table::rows_of_batch` in Rust returns the rows that the append with a batch id wrote, while the table's history has it.
 - `timelake-catalog`, an Iceberg REST catalog over a warehouse's tables, for engines that find tables through a catalog. It
   keeps no state, so tables need no registration, and what others commit to the bucket is there at the next request. So
-  far it serves what readers ask for: the configuration, namespaces, and tables. The program listens on this machine only
-  unless told otherwise, and needs a token (`TIMELAKE_CATALOG_TOKEN` or `--token-file`) or `--allow-anonymous` where
-  other machines reach it. In the repository, not on crates.io yet
-  ([spec 32](https://timelake.dev/spec/0032-rest-catalog)).
+  far it serves the configuration, namespaces, tables, and commits to a table, while Timelake's own writers commit to the
+  same bucket. A commit after which Timelake couldn't read or write the table is refused with the reason, such as one with
+  row-level deletes. The program listens on this machine only unless told otherwise, and needs a token
+  (`TIMELAKE_CATALOG_TOKEN` or `--token-file`) or `--allow-anonymous` where other machines reach it. In the repository, not
+  on crates.io yet ([spec 32](https://timelake.dev/spec/0032-rest-catalog)).
+- For programs that commit what another engine wrote (Rust): `Table::commit_metadata` publishes metadata made of a table's
+  newest version as an append is published, and refuses settings and columns that Timelake can't go on with.
+  `Lake::on_store` opens a warehouse on an `ObjectStore` that the program made.
 - `timelake::parse_schema` reads a schema written as `name:type,…`, as `timelake create --schema` takes it. A column
   given twice is an error that names it.
 - The website has a light theme. It follows the system's setting, and a button in the header switches between light and
@@ -207,10 +211,14 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   or removed, a late reading can still replace that one.
 - Rollups: after the retention of a raw table was lengthened or removed, queries on it counted rows it had dropped
   before, from the rollup's history; after that of a rollup was, they missed rows the raw table still has. Queries now
-  see from the tables' files which rows are gone, also in tables from earlier releases. One case is left: if 0.7.0 or
-  earlier dropped partitions, the retention was made longer or removed, and a late reading for the last of these
-  partitions reached a rollup before the first maintenance with this version, queries still count what the rollup has of
-  that partition. Create the rollup again then.
+  see from the tables' files which rows are gone, also in tables from earlier releases. Late readings can hide what
+  0.7.0 or earlier dropped, if the retention was made longer or removed before the first maintenance with this version
+  ([#370](https://github.com/polythings/timelake/issues/370)). So that maintenance compares the rows with what the
+  rollups count: a partition that only has rows from after its end, and fewer than they count, was dropped, and its
+  buckets stay. The report names it in `partitions_taken_for_dropped`. `timelake upgrade` records what was dropped, too.
+  Run one of the two before you change the retention: a dropped partition still isn't found if 0.7.0 has refreshed a
+  rollup with the late readings, or if there are as many as were dropped. Without a `count(*)` in a rollup, a few can be
+  enough: as many as the rollup has rows there, or as it counts values of a column that is often null.
 - Maintenance dropped partitions before it refreshed the rollups, so rows that no refresh had seen yet were missing from
   the rollups for good. It now refreshes first. If a rollup can't be refreshed, the partitions whose rows it lacks stay,
   and the raw table grows until a refresh works; the error says which, and what to do.
@@ -710,6 +718,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Changed
 
+- An append no longer fails because other writers committed first ten times in a row, which with several busy writers can
+  be a few seconds. It starts over for up to a minute (new table setting `commit-timeout`, for every kind of commit). A
+  function with a shorter time limit needs a lower value.
 - `ORDER BY time DESC, device LIMIT k` reads the newest time partitions first and stops there, as `ORDER BY time DESC LIMIT
   k` does (setting `newest-first`). With a second sort column, it read the whole table
   ([#419](https://github.com/polythings/timelake/issues/419)).

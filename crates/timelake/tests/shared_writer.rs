@@ -1359,14 +1359,45 @@ async fn expiry_skips_what_an_interrupted_expiry_deleted() {
     }
 }
 
+/// Losing the race more than ten times isn't an error of an append: it goes in, once, when the others leave a gap.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shared_append_goes_in_after_many_lost_races() {
+    let (dir, lake) = temp_lake();
+    let t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+    timelake::flush().await;
+    let host = EngineHost::new(&lake);
+    let state = TableState::load(&&host, t.location()).await.unwrap();
+    let races = 14;
+    {
+        let mut before = host.faults.before_publish.lock().unwrap();
+        for _ in 0..races {
+            let lake = reopen(&dir);
+            before.push_back(Box::pin(async move {
+                let t = lake.table("iot.r").await.unwrap();
+                t.append(&[batch(T0 + DAY, 1, 1, 1, |_, _| 2.0)], no_maintenance()).await.unwrap();
+            }));
+        }
+    }
+    let (state, report) =
+        append(&&host, state, &[batch(T0, 1, 1, 3, |_, _| 1.0)], &shared_no_maintenance()).await.unwrap();
+    assert_eq!((report.commit.attempts, state.version), (races + 1, t.version() + races as u64 + 1));
+
+    let lake = reopen(&dir);
+    let t = lake.table("iot.r").await.unwrap();
+    assert_eq!(t.files().await.unwrap().len(), races + 1);
+    let s = Session::new(lake);
+    assert_eq!(scalar_i64(&s, "SELECT count(*) FROM iot.r WHERE value = 1.0").await, 3);
+}
+
 /// An expiry that keeps losing the race to other writers gives up, as a commit does, and deletes
 /// nothing.
 #[tokio::test(flavor = "multi_thread")]
-async fn shared_expiry_gives_up_after_max_attempts() {
+async fn shared_expiry_gives_up_after_the_commit_timeout() {
     use timelake_format::maintain::maintain;
 
     let (dir, lake) = temp_lake();
     let mut o = opts();
+    o.properties.insert(timelake::property::COMMIT_TIMEOUT.into(), "1s".into());
     o.properties.insert(timelake::property::SNAPSHOT_RETENTION.into(), "0s".into());
     o.properties.insert(timelake::property::EXPIRED_FILE_RETENTION.into(), "off".into());
     o.properties.insert(timelake::property::MIN_SNAPSHOTS.into(), "1".into());
@@ -1381,7 +1412,7 @@ async fn shared_expiry_gives_up_after_max_attempts() {
     let state = TableState::load(&&host, t.location()).await.unwrap();
     let expire_only = MaintainOptions { compact: false, retention: false, ..MaintainOptions::default() };
     let err = maintain(&&host, state, &expire_only).await.unwrap_err();
-    assert!(matches!(err, WriteError::Conflict(ref m) if m.contains("gave up")), "{err}");
+    assert!(matches!(err, WriteError::Conflict(ref m) if m.contains("kept committing first for 1.")), "{err}");
     // Besides the others' versions, only the list of what it would have deleted is new, one for all its attempts.
     let mut new = files_under(dir.path());
     new.retain(|path| !before.contains(path) && !path.to_string_lossy().ends_with(".metadata.json"));
@@ -2761,6 +2792,7 @@ async fn both_writers_record_what_was_rolled_back() {
 async fn the_shared_retention_leaves_the_first_record_to_the_engine() {
     use timelake_format::maintain::maintain;
 
+    common::away_from_midnight().await;
     let (dir, lake) = temp_lake();
     let today = chrono::Utc::now().timestamp_micros().div_euclid(DAY) * DAY;
     let dropped_before = async || reopen(&dir).table("iot.r").await.unwrap().contract().dropped_before;
@@ -2797,6 +2829,7 @@ async fn the_shared_retention_leaves_the_first_record_to_the_engine() {
 async fn a_rewritten_rollup_keeps_what_the_shared_retention_dropped() {
     use timelake_format::maintain::maintain;
 
+    common::away_from_midnight().await;
     let (dir, lake) = temp_lake();
     let today = chrono::Utc::now().timestamp_micros().div_euclid(DAY) * DAY;
     let create = |name: &str, width: &str| {
