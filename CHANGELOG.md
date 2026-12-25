@@ -56,8 +56,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   pipeline from one YAML file takes JSON, newline-delimited JSON or Arrow batches, changes them with SQL if asked to,
   and commits them by age, size or row count. Batches sent again to an input with the same id are written once while
   the table's history has their commit; records that can't be read or don't fit go to a dead-letter table as they were
-  sent, with the reason; a full pipeline refuses new batches at once, and a batch can take only so much memory. In the
-  repository, not on crates.io yet.
+  sent, with the reason; a full pipeline refuses new batches at once, and a batch can take only so much memory. Of two
+  values for one reading, the one accepted later counts, also after a join. In the repository, not on crates.io yet.
 - `timelake-ingest` takes batches by HTTP too: JSON, newline-delimited JSON, Arrow IPC, and InfluxDB line protocol, with
   gzip or zstd. A request is answered once its rows are committed, with 429 when the pipeline is full, and with 503 when
   the commit takes too long. It listens on localhost by default, and other addresses need a bearer token. Lines of one
@@ -138,6 +138,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Fixed
 
+- `drop_table` deleted files that aren't Timelake's: a name without a table, but with a directory, such as a table of
+  another Iceberg catalog, lost everything in it. Now such a drop is an error and deletes nothing, and so is creating a
+  table in such a directory ([#352](https://github.com/polythings/timelake/issues/352)). What Timelake itself left
+  there is still deleted.
 - `ORDER BY time DESC LIMIT k` left out rows without a time, which come first in that order, if another program had written
   them into a file with other rows, and the k newest rows were in a newer partition.
 - On object storage, as many partitions as the machine has cores (`datafusion.execution.target_partitions`) counted as not
