@@ -1290,16 +1290,17 @@ mod tests {
     /// has all of it, since it isn't known what they take.
     #[tokio::test]
     async fn a_merge_that_sorts_has_all_the_room() {
-        let (_, _, checked) = to_sort(2).await;
-        let sorted = checked.iter().map(|file| PieceFile { to_sort: false, memory: Memory::UNIT, ..*file });
-        let sorted: Vec<_> = sorted.collect();
+        let (_, _, mut unsorted) = to_sort(2).await;
+        // Both kinds of files say that they take as much, and that two merges of them fit.
+        unsorted.iter_mut().for_each(|file| file.memory = Memory::UNIT);
+        let sorted: Vec<_> = unsorted.iter().map(|file| PieceFile { to_sort: false, ..*file }).collect();
         let memory = Memory::new(4 * Memory::UNIT);
         let first = memory.room_for(&sorted).await;
-        assert!(futures::poll!(std::pin::pin!(memory.room_for(&checked))).is_pending());
+        assert!(futures::poll!(std::pin::pin!(memory.room_for(&unsorted))).is_pending());
         let second = memory.room_for(&sorted).await;
         assert!(futures::poll!(std::pin::pin!(memory.room_for(&sorted))).is_pending());
         drop((first, second));
-        let _all = memory.room_for(&checked).await;
+        let _all = memory.room_for(&unsorted).await;
         assert!(futures::poll!(std::pin::pin!(memory.room_for(&sorted))).is_pending());
     }
 
