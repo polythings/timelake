@@ -41,6 +41,7 @@ const RETRY_AFTER: HeaderValue = HeaderValue::from_static("1");
 /// A listener for one HTTP input. It answers once [`HttpServer::serve`] runs.
 #[derive(Debug)]
 pub struct HttpServer {
+    name: String,
     listener: TcpListener,
     routes: Router,
     limits: Limits,
@@ -60,6 +61,7 @@ impl HttpServer {
         let listener = TcpListener::bind(config.listen)
             .await
             .map_err(|source| Error::Listen { address: config.listen, source })?;
+        let name = config.name.clone();
         let limits = Limits {
             client_timeout: config.read_timeout,
             max_connections: config.max_connections,
@@ -72,7 +74,14 @@ impl HttpServer {
             // Where InfluxDB clients write.
             .route(LINE_PROTOCOL_PATH, post(write_lines))
             .with_state(shared);
-        Ok(Self { listener, routes, limits })
+        let server = Self { name, listener, routes, limits };
+        tracing::info!(input = %server.name, listen = %server.local_addr()?, "listening");
+        Ok(server)
+    }
+
+    /// The input's name.
+    pub fn name(&self) -> &str {
+        &self.name
     }
 
     /// The address it listens at: the one configured, with the port the system chose for port 0.
