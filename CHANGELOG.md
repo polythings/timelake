@@ -434,9 +434,11 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
     head can make queries fail because of missing files, or readers that don't list the files read the old table, until
     the new table's next commit (#397). And the snapshot expiry of a process with 0.7.0 that has the old table open can
     delete all metadata files of the new one: stop such processes before you create the table again.
-- Readers over plain HTTPS and in browsers could take an outdated head for the newest version if the versions after it had
-  expired, and only writers for JavaScript runtimes that hadn't read the table's files had committed since. Such a writer
-  now deletes the head then.
+- A table that several `TableWriter`s write to, or one that is opened for each append, as in a function, had no head most
+  of the time, or an outdated one, which made each first query slower. Readers over plain HTTPS and in browsers could even
+  take an outdated head for the newest version if the versions after it had expired. A writer that finds no head of the
+  newest version now writes one with its commit. It reads what was added since the outdated head, or all manifests if
+  there is none, up to the new table setting `head-read-bytes` (4 MiB; `0` reads nothing) (#428).
 - A metadata file above the newest version that can't be read is an error that names it.
 - `create_table` could say "already exists" of the table that it had just created, if the store client sent the write
   twice. It reads the file back now. If a table is there without its version hint, as after a create that crashed, it
