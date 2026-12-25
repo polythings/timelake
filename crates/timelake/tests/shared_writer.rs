@@ -1416,11 +1416,12 @@ async fn expiry_skips_what_an_interrupted_expiry_deleted() {
 /// An expiry that keeps losing the race to other writers gives up, as a commit does, and deletes
 /// nothing.
 #[tokio::test(flavor = "multi_thread")]
-async fn shared_expiry_gives_up_after_max_attempts() {
+async fn shared_expiry_gives_up_after_the_commit_timeout() {
     use timelake_format::maintain::maintain;
 
     let (dir, lake) = temp_lake();
     let mut o = opts();
+    o.properties.insert(timelake::property::COMMIT_TIMEOUT.into(), "1s".into());
     o.properties.insert(timelake::property::SNAPSHOT_RETENTION.into(), "0s".into());
     o.properties.insert(timelake::property::EXPIRED_FILE_RETENTION.into(), "off".into());
     o.properties.insert(timelake::property::MIN_SNAPSHOTS.into(), "1".into());
@@ -1435,7 +1436,7 @@ async fn shared_expiry_gives_up_after_max_attempts() {
     let state = TableState::load(&&host, t.location()).await.unwrap();
     let expire_only = MaintainOptions { compact: false, retention: false, ..MaintainOptions::default() };
     let err = maintain(&&host, state, &expire_only).await.unwrap_err();
-    assert!(matches!(err, WriteError::Conflict(ref m) if m.contains("gave up")), "{err}");
+    assert!(matches!(err, WriteError::Conflict(ref m) if m.contains("kept committing first for 1.")), "{err}");
     // Besides the others' versions, only the list of what it would have deleted is new, one for all its attempts.
     let mut new = files_under(dir.path());
     new.retain(|path| !before.contains(path) && !path.to_string_lossy().ends_with(".metadata.json"));

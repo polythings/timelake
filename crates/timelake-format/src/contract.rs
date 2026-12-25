@@ -267,6 +267,8 @@ pub struct Contract {
     /// The Timelake reader uses a table version it loaded or checked for this long before
     /// checking for a newer one.
     pub version_check_interval: Duration,
+    /// How long a commit keeps trying while other writers commit first.
+    pub commit_timeout: Duration,
     /// Rows per Parquet data page in the files written (`None`: the writer's default).
     pub data_page_rows: Option<usize>,
     /// How data files encode float columns.
@@ -291,6 +293,7 @@ impl Contract {
     const DEFAULT_HEAD_READ_BYTES: u64 = 4 << 20;
     const DEFAULT_ROLLUP_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
     const DEFAULT_VERSION_CHECK_INTERVAL: Duration = Duration::from_secs(1);
+    const DEFAULT_COMMIT_TIMEOUT: Duration = Duration::from_mins(1);
 
     /// Reads the contract from Iceberg table properties, with defaults for what isn't set.
     pub fn from_properties(properties: &HashMap<String, String>) -> Result<Self> {
@@ -346,6 +349,7 @@ impl Contract {
             version_check_interval: p
                 .duration(property::VERSION_CHECK_INTERVAL)?
                 .unwrap_or(Self::DEFAULT_VERSION_CHECK_INTERVAL),
+            commit_timeout: p.duration(property::COMMIT_TIMEOUT)?.unwrap_or(Self::DEFAULT_COMMIT_TIMEOUT),
             data_page_rows: p
                 .get(property::DATA_PAGE_ROWS)
                 .map(|_| p.positive(property::DATA_PAGE_ROWS, 1))

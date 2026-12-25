@@ -356,7 +356,9 @@ mod tests {
         let from = 2 * day + 60 * MINUTE;
         let times = |n: i64, every_ms: i64| {
             let mut all = commits(&"a".repeat(usize::try_from(n).unwrap()), every_ms);
-            all.iter_mut().for_each(|c| c.timestamp_ms += from - 3 * every_ms);
+            for commit in &mut all {
+                commit.timestamp_ms += from - 3 * every_ms;
+            }
             all
         };
         let drops = |t: &Turns| t.retention(&c, &[file()]);
@@ -371,15 +373,21 @@ mod tests {
     #[test]
     fn one_append_of_the_engine_refreshes_a_rollup() {
         let all = commits("fafaafaaaa", 1);
-        assert_eq!(who(&all, |t| t.refresh(3, Some(1))), [4]);
+        // Only the engine asks.
+        let who = |commits: &[PastCommit], does: &dyn Fn(&Turns) -> bool| {
+            let engine =
+                |n: &i64| commits.iter().any(|c| c.sequence_number == *n && c.maintains == Some(Maintains::All));
+            who(commits, does).into_iter().filter(engine).collect::<Vec<_>>()
+        };
+        assert_eq!(who(&all, &|t| t.refresh(3, Some(1))), [4]);
         // No rows are new.
-        assert_eq!(who(&all, |t| t.refresh(3, Some(10))), [0; 0]);
+        assert_eq!(who(&all, &|t| t.refresh(3, Some(10))), [0; 0]);
         // It was due before, and the first new rows are of the fifth commit.
-        assert_eq!(who(&all, |t| t.refresh(0, Some(4))), [5]);
+        assert_eq!(who(&all, &|t| t.refresh(0, Some(4))), [5]);
         // Not due yet.
-        assert_eq!(who(&all, |t| t.refresh(11, None)), [0; 0]);
+        assert_eq!(who(&all, &|t| t.refresh(11, None)), [0; 0]);
         // It was never refreshed, and it isn't known since when it is due.
-        assert_eq!(who(&all[1..], |t| t.refresh(0, None)), (2..=10).collect::<Vec<_>>());
+        assert_eq!(who(&all[1..], &|t| t.refresh(0, None)), [2, 4, 5, 7, 8, 9, 10]);
     }
 
     #[test]

@@ -649,6 +649,13 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Changed
 
+- With several writers on a table, one append does the maintenance that is due, instead of all of them at the same time,
+  each time for one that could be committed (new table setting `auto-maintain-by`: `one-append`, or `every-append` for the
+  behavior of before). If that append fails or its process ends, others take over after 16 appends or 10 minutes. CHANGED
+  Nothing changes with one writer. All writers of a table have to be on this version for the full effect: those of 0.7.0
+  go on doing all they find due (#443).
+- Rust: `AppendOptions::maintain_later` leaves an append's maintenance to a later `Table::maintain_after`, which takes the
+  `AppendResult::appended` of one append or of several joined ones.
 - The first query of a table on object storage takes 2 requests fewer if it has no aggregates: it no longer looks for the
   table's rollups.
 - A retention of a raw table that is too short for one of its rollups is refused, when the rollup is created and when

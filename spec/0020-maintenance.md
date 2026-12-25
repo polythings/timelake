@@ -6,7 +6,7 @@ status: in-progress
 updated: 2026-12-24
 versions: [0.1.0, 0.3.0, 0.5.0, unreleased]
 related: [13, 19, 27]
-issues: [18, 50, 271, 313, 433]
+issues: [18, 50, 271, 313, 433, 443]
 ---
 
 # 20. Maintenance runs, retention and expiry
@@ -135,6 +135,38 @@ An expiry that listed the files, or was about to, when another process did that 
 
 - **Inline:** after an append, `auto-maintain` runs the tasks whose thresholds are met (`compact-min-files`,
   `compact-cold-after`, `rollup-refresh-interval`, …), so small deployments need nothing else.
+- **One append does it for all** (unreleased, #443). Every process sees the same files, snapshots, and times. When each
+  append did what it found due, eight writers merged the same files at the same time, and one of the merges could be
+  committed: of 203 requests for an append, 167 went to maintenance, nearly all of them for merges that lost. Now one
+  append does it. Which one follows from the table's metadata, so all writers agree without talking to each other
+  (`timelake_format::maintain::Turns`):
+  - One commit made it due: the append with the last file that a merge needs, or the first commit after a time had
+    passed. That append does it. If that commit wasn't an append, or was one without maintenance, the next append does.
+  - Another append takes over while it is still due, since the first one can fail or its process can end: the first one
+    after 10 minutes, and the 17th and the 33rd. From the 49th on, each one does it. So a table with one append an hour
+    waits for one append, not for 16.
+  - Only appends that do maintenance count. Their snapshot says so (`timelake.maintains`): `all`, or `files` for the
+    shared writer, which leaves rollups to the engine. Appends of 0.7.0 don't say it. They do all that is due, as before,
+    and nobody waits for them.
+  - The files of a partition are taken in parts, in commit order: each `compact-min-files` small ones are the turn of the
+    append that added the last of them. So appends that merge at the same time take other files. Parts next to each other
+    that are the turn of one append are merged as one.
+  - A merge that stopped at its limit says so (`timelake.more-to-compact`), and the next append goes on.
+  - If the commit that made it due isn't among the snapshots any more, each append does it.
+  - An append looks at the partitions that it wrote to, at cold ones, and at those that got files in the last 48 appends:
+    the one whose turn it is can be one that wrote elsewhere.
+  - With one writer nothing changes: the append that makes something due is the next one to look.
+  - It goes for merges, cold partitions, retention, expiry, and rollups. `timelake maintain` does all that is due.
+  - `auto-maintain-by = every-append` gives the behavior of before. That is of use if most writers end right after
+    their appends.
+  - `Table::maintain_after` runs the maintenance of appends made with `AppendOptions::maintain_later`, for a program that
+    has something else to do between the two, such as an answer to a sender.
+  - Considered: a lease, an object that the process that does the maintenance creates and removes. It would cost each
+    append requests, and one that a dead process left has to run out.
+  - Considered: the first append after a commit whose number is a multiple of 8. It needs nothing in the summaries, but
+    then a table has 24 small files where one writer has 8, and a writer without maintenance takes a turn that nobody
+    does.
+- **How many small files there can be,** in a model of a table (`crates/timelake-format/tests/turns_model.rs`): MODEL
 - **`timelake maintain`** (`Table.maintain()`) runs a full pass: every partition rewritten into one file, every rollup
   refreshed (`--no-rollups` to skip), retention and expiry. Stateless: a cron job, a Kubernetes CronJob, a Lambda, or
   triggered by commit events (catalog events, S3 notifications).
@@ -206,3 +238,4 @@ An expiry that listed the files, or was about to, when another process did that 
 - 2026-12-24: a run begins with the newest version, and plans a step again whose files others replaced (#337).
 - 2026-12-24: retention goes by the time bounds of the files as well as by their partitions (#347).
 - 2026-12-24: files that wait don't slow down commits and loads on the local disk (#433).
+- 2026-12-24: one append does the maintenance that several find due (#443).

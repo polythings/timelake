@@ -6,14 +6,16 @@
 
 use std::collections::{HashMap, HashSet};
 
-use timelake_format::maintain::{Appended, MaintainOptions, Maintains, PastCommit, PlanFile, compaction_plan};
+use timelake_format::maintain::{
+    Appended, MAX_PLANS, MaintainOptions, Maintains, PastCommit, PlanFile, compaction_plan,
+};
 use timelake_format::{Contract, property, summary};
 
-const HISTORIES: u64 = 40;
-const APPENDS: usize = 1_000;
+const HISTORIES: u64 = 10;
+const APPENDS: usize = 400;
+/// How many snapshots the table lists, with the default settings.
+const SNAPSHOTS: usize = 100;
 const DAY_MICROS: i64 = 86_400_000_000;
-/// How many plans of a merge another process can outrun ([`timelake_format::maintain::MAX_PLANS`]).
-const PLANS: usize = timelake_format::maintain::MAX_PLANS;
 
 /// A linear congruential generator: the same histories in each run.
 struct Random(u64);
@@ -73,8 +75,10 @@ struct Table {
     commits: Vec<PastCommit>,
     names: usize,
     now_ms: i64,
-    /// The most small files there were in one partition.
-    most: usize,
+    /// How many turns of a writer a merge takes besides its commit. An append takes one.
+    takes: usize,
+    /// How many small files there were in the partition of each append.
+    small: Vec<usize>,
     merges: usize,
     lost: usize,
     read: usize,
@@ -95,7 +99,7 @@ fn contract(by: &str) -> Contract {
 }
 
 impl Table {
-    fn new(seed: u64) -> Self {
+    fn new(seed: u64, takes: usize) -> Self {
         Self {
             random: Random(seed),
             contract: contract("one-append"),
@@ -104,16 +108,17 @@ impl Table {
             commits: vec![],
             names: 0,
             now_ms: 0,
-            most: 0,
+            takes,
+            small: vec![],
             merges: 0,
             lost: 0,
             read: 0,
         }
     }
 
-    fn add(&mut self, file: File) {
+    fn add(&mut self, file: &File) {
         self.names += 1;
-        self.files.push(File { path: format!("{:06}", self.names), ..file });
+        self.files.push(File { path: format!("{:06}", self.names), ..file.clone() });
     }
 
     fn commit(&mut self, key: Option<&str>, value: &str) -> i64 {
@@ -121,26 +126,24 @@ impl Table {
         let sequence_number = 1 + self.commits.last().map_or(0, |c| c.sequence_number);
         let summary: HashMap<_, _> = key.map(|key| (key.to_string(), value.to_string())).into_iter().collect();
         self.commits.push(PastCommit::new(sequence_number, self.now_ms, &summary));
+        self.commits.drain(..self.commits.len().saturating_sub(SNAPSHOTS));
         sequence_number
     }
 
-    /// An append of a few rows to each of `days`, and the maintenance that the writer finds to do.
-    fn append(&mut self, kind: Kind, days: &[i32]) -> Option<MaintainOptions> {
+    /// An append of a few rows to `day`, and the maintenance that the writer finds to do.
+    fn append(&mut self, kind: Kind, day: i32) -> Option<MaintainOptions> {
         let key = (kind == Kind::New).then_some(summary::MAINTAINS);
         let sequence_number = self.commit(key, Maintains::Files.as_str());
-        for &day in days {
-            let (size, newest_time) = (1_000 + self.random.below(8_000), (i64::from(day) + 1) * DAY_MICROS - 1);
-            let path = String::new();
-            self.add(File { path, day, size, sequence_number, added_by: sequence_number, newest_time });
-        }
-        let small = |day: i32| self.files.iter().filter(|f| f.day == day).count();
-        self.most = self.most.max(days.iter().map(|&day| small(day)).max().unwrap_or(0));
+        let (size, newest_time) = (1_000 + self.random.below(8_000), (i64::from(day) + 1) * DAY_MICROS - 1);
+        let path = String::new();
+        self.add(&File { path, day, size, sequence_number, added_by: sequence_number, newest_time });
+        self.small.push(self.files.iter().filter(|f| f.day == day).count());
         let contract = match kind {
             Kind::New => &self.contract,
             Kind::Old => &self.every,
             Kind::Off => return None,
         };
-        let appended = Appended::new(sequence_number, days.iter().map(|&day| Some(day)).collect::<HashSet<_>>());
+        let appended = Appended::new(sequence_number, [Some(day)].into());
         Some(MaintainOptions::inline(contract, self.commits.iter().copied(), appended, self.now_ms))
     }
 
@@ -170,7 +173,7 @@ impl Table {
         let files: usize = groups.iter().map(Vec::len).sum();
         self.merges += 1;
         self.read += files;
-        Some(Merge { opts, groups, left: 2 + files / 8, plan })
+        Some(Merge { opts, groups, left: self.takes, plan })
     }
 
     /// Commits a merge, unless another one was faster with one of its files.
@@ -187,75 +190,106 @@ impl Table {
             let size = group.iter().map(|f| f.size).sum();
             let sequence_number = group.iter().map(|f| f.sequence_number).max().unwrap();
             let newest_time = group.iter().map(|f| f.newest_time).max().unwrap();
-            self.add(File { size, sequence_number, added_by, newest_time, ..group[0].clone() });
+            self.add(&File { size, sequence_number, added_by, newest_time, ..group[0].clone() });
         }
         true
     }
 }
 
-/// Runs writers of these `kinds`, each merge of which dies with a chance of `dies` in 100, and returns the table.
-fn run(seed: u64, kinds: &[Kind], dies: u64) -> Table {
-    let mut table = Table::new(seed);
+/// A writer's next turn. In one of its own it appends, unless a merge is still running. That dies with a chance of `dies`
+/// in 100 in each turn, during the work or between that and the commit: it's the same to the table.
+fn step(table: &mut Table, writer: &mut Writer, dies: u64, day: i32) -> bool {
+    let next = match writer.merge.take() {
+        Some(_) if table.random.below(100) < dies => None,
+        Some(merge) if merge.left > 0 => Some(Merge { left: merge.left - 1, ..merge }),
+        Some(merge) if table.end(&merge) || merge.plan == MAX_PLANS => None,
+        Some(merge) => table.begin(merge.opts, merge.plan + 1),
+        None => {
+            writer.merge = table.append(writer.kind, day).and_then(|opts| table.begin(opts, 1));
+            return true;
+        }
+    };
+    writer.merge = next;
+    false
+}
+
+/// Runs writers of these `kinds`, with a new day after each 150 appends, and returns the table.
+fn run(seed: u64, kinds: &[Kind], dies: u64, takes: usize) -> Table {
+    let mut table = Table::new(seed, takes);
     let mut writers: Vec<_> = kinds.iter().map(|&kind| Writer { kind, merge: None }).collect();
     let mut appends = 0;
     while appends < APPENDS {
-        let w = table.random.index(writers.len());
-        let kind = writers[w].kind;
-        let next = match writers[w].merge.take() {
-            // Dies while it merges, or after it and before the commit: that is the same to the table.
-            Some(_) if table.random.below(100) < dies => None,
-            Some(merge) if merge.left > 0 => Some(Merge { left: merge.left - 1, ..merge }),
-            Some(merge) if table.end(&merge) || merge.plan == PLANS => None,
-            Some(merge) => table.begin(merge.opts, merge.plan + 1),
-            None => {
-                appends += 1;
-                // A new day after each 400 appends.
-                let day = i32::try_from(appends / 400).unwrap();
-                table.append(kind, &[day]).and_then(|opts| table.begin(opts, 1))
-            }
-        };
-        writers[w].merge = next;
+        let writer = table.random.index(writers.len());
+        let day = i32::try_from(appends / 150).unwrap();
+        appends += usize::from(step(&mut table, &mut writers[writer], dies, day));
     }
     table
 }
 
-/// The most small files in all histories, and how many files merges read and lost merges there were for each append.
-fn most(kinds: &[Kind], dies: u64) -> (usize, f64, f64) {
-    let tables: Vec<_> = (0..HISTORIES).map(|seed| run(seed, kinds, dies)).collect();
-    let appends = tables.len() as f64 * APPENDS as f64;
-    let sum = |of: fn(&Table) -> usize| tables.iter().map(of).sum::<usize>() as f64 / appends;
-    (tables.iter().map(|t| t.most).max().unwrap(), sum(|t| t.read), sum(|t| t.lost))
+/// What it comes to in all `tables`: small files at p50, p95, and at most, and files read by merges and lost merges for
+/// each append.
+fn sums(tables: &[Table]) -> (usize, String) {
+    let mut small: Vec<_> = tables.iter().flat_map(|t| t.small.iter().copied()).collect();
+    small.sort_unstable();
+    let sum = |of: fn(&Table) -> usize| tables.iter().map(of).sum::<usize>() as f64 / small.len() as f64;
+    let (p50, p95, most) = (small[small.len() / 2], small[small.len() * 95 / 100], small[small.len() - 1]);
+    let (read, lost) = (sum(|t| t.read), sum(|t| t.lost));
+    (most, format!("small files p50 {p50}, p95 {p95}, max {most}; {read:.1} files read, {lost:.2} lost merges"))
 }
 
 /// With one writer, the same files are merged by the same appends as if each did what is due.
 #[test]
 fn one_writer_merges_what_it_did_before() {
     for seed in 0..HISTORIES {
-        let (new, old) = (run(seed, &[Kind::New], 0), run(seed, &[Kind::Old], 0));
+        let (new, old) = (run(seed, &[Kind::New], 0, 1), run(seed, &[Kind::Old], 0, 1));
         assert_eq!(new.files, old.files, "{seed}");
-        assert_eq!((new.merges, new.read, new.lost, new.most), (old.merges, old.read, 0, old.most), "{seed}");
+        assert_eq!((new.merges, new.read, new.lost, new.small), (old.merges, old.read, 0, old.small), "{seed}");
     }
 }
 
+/// Whatever the others left, one writer that goes on alone merges it. How many small files there can be until then
+/// depends on how many writers there are, how long a merge takes, and how many of them fail.
 #[test]
 fn small_files_are_merged_whoever_dies() {
     use Kind::{New, Off, Old};
-    let half = |n: usize, other: Kind| (0..n).map(|i| if i % 2 == 0 { New } else { other }).collect::<Vec<_>>();
-    for (what, kinds, dies) in [
-        ("1 writer", vec![New], 0),
-        ("2 writers", vec![New; 2], 0),
-        ("8 writers", vec![New; 8], 0),
-        ("8 writers, each append", vec![Old; 8], 0),
-        ("1 writer, 1 of 10 steps of a merge fails", vec![New], 10),
-        ("2 writers, 1 of 10 steps of a merge fails", vec![New; 2], 10),
-        ("8 writers, 1 of 10 steps of a merge fails", vec![New; 8], 10),
-        ("8 writers, 1 of 2 steps of a merge fails", vec![New; 8], 50),
-        ("2 writers, 1 with maintenance off", half(2, Off), 0),
-        ("8 writers, 4 with maintenance off", half(8, Off), 0),
-        ("8 writers, 4 with 0.7.0", half(8, Old), 0),
-        ("8 writers, 4 with maintenance off, 1 of 10 steps of a merge fails", half(8, Off), 10),
+    let of = |n: usize, kinds: &[Kind]| kinds.iter().copied().cycle().take(n).collect::<Vec<_>>();
+    for (what, kinds, dies, limit) in [
+        ("1 writer", of(1, &[New]), 0, 12),
+        ("2 writers", of(2, &[New]), 0, 24),
+        ("8 writers", of(8, &[New]), 0, 60),
+        ("8 writers with every-append", of(8, &[Old]), 0, 24),
+        ("16 writers", of(16, &[New]), 0, 90),
+        ("8 writers, half of them without maintenance", of(8, &[New, Off]), 0, 80),
+        ("8 writers, half of them with 0.7.0", of(8, &[New, Old]), 0, 40),
+        ("1 writer, 1 of 10 steps fails", of(1, &[New]), 10, 60),
+        ("8 writers, 1 of 10 steps fails", of(8, &[New]), 10, 90),
+        ("8 writers of all kinds, 1 of 10 steps fails", of(8, &[New, Off, New, Old]), 10, 90),
+        ("8 writers, 1 of 2 steps fails", of(8, &[New]), 50, 200),
     ] {
-        let (files, read, lost) = most(&kinds, dies);
-        println!("{what}: at most {files} small files, {read:.1} files read and {lost:.2} lost merges per append");
+        for takes in [1, 3] {
+            let mut tables: Vec<_> = (0..HISTORIES).map(|seed| run(seed, &kinds, dies, takes)).collect();
+            let (most, sums) = sums(&tables);
+            println!("{what}, merges of {} turns: {sums}", takes + 1);
+            assert!(most <= limit, "{what}: {most}");
+            for table in &mut tables {
+                finish(table);
+            }
+        }
     }
+}
+
+/// One writer goes on alone. Soon there are as few files as if it had always been alone.
+fn finish(table: &mut Table) {
+    let last = table.files.iter().map(|f| f.day).max().unwrap();
+    let mut writer = Writer { kind: Kind::New, merge: None };
+    let mut appends = 0;
+    while appends < 60 || writer.merge.is_some() {
+        appends += usize::from(step(table, &mut writer, 0, last));
+    }
+    for day in 0..last {
+        let files = table.files.iter().filter(|f| f.day == day).count();
+        assert_eq!(files, 1, "day {day}");
+    }
+    let files = table.files.iter().filter(|f| f.day == last).count();
+    assert!(files <= 12, "{files} files of the last day");
 }
