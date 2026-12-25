@@ -1,0 +1,21 @@
+[package]
+name = "timelake-service"
+description = "What Timelake's services share: serving HTTP with limits, checking a token, and the signals to stop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+# For timelake-ingest and timelake-catalog, which aren't on crates.io yet either.
+publish = false
+
+[dependencies]
+axum.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+subtle.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

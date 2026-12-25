@@ -28,6 +28,12 @@ Specs: [Last-value index](../0006-last-value-index.md) (in progress), [Pruning w
 
 Specs: [Benchmark harness: timebench](../0044-timebench.md) (in progress), [Industrial IoT benchmark](../0045-iiot-benchmark.md) (in progress).
 
+### [Any engine can attach](any-engine.md)
+
+**In progress**. An Iceberg REST catalog, so Snowflake, Trino, Athena, and Spark query tables in place, and a DuckDB extension with Timelake's speedups and functions.
+
+Specs: [REST catalog](../0032-rest-catalog.md) (in progress), [DuckDB extension](../0033-duckdb-extension.md) (planned), [Snowflake connection](../0034-snowflake.md) (planned), [Multitenancy](../0035-multitenancy.md) (planned).
+
 ### [Seconds-fresh data and ingestion](fresh-data.md)
 
 **In progress**. New rows visible within a second, before they are committed; MQTT, HTTP, and Kafka in, with rules and alerts as data arrives.
@@ -42,12 +48,6 @@ Specs: [Hot tier and seconds-fresh reads](../0014-hot-tier.md) (planned), [Inges
 
 Specs: [Commits](../0002-commits.md) (done), [Appends](../0011-appends.md) (done), [Maintenance runs, retention and expiry](../0020-maintenance.md) (in progress).
 
-### [Any engine can attach](any-engine.md)
-
-**Planned**. An Iceberg REST catalog, so Snowflake, Trino, Athena, and Spark query tables in place, and a DuckDB extension with Timelake's speedups and functions.
-
-Specs: [REST catalog](../0032-rest-catalog.md) (planned), [DuckDB extension](../0033-duckdb-extension.md) (planned), [Snowflake connection](../0034-snowflake.md) (planned), [Multitenancy](../0035-multitenancy.md) (planned).
-
 ### [Data lifecycle](data-lifecycle.md)
 
 **Planned**. Bring history in from TimescaleDB, Iceberg, or S3 Tables and publish it at once, adopt existing tables, and delete or erase data with an audit trail.
@@ -58,7 +58,7 @@ Specs: [Import and migration](../0016-import.md) (in progress), [Backfill](../00
 
 **Planned**. Timelake open for anyone to try on real workloads, labelled a technical preview, once tuning on real data, the engine connections, the data lifecycle and seconds-fresh ingestion are in.
 
-Specs: [Commits](../0002-commits.md) (done), [Appends](../0011-appends.md) (done), [Maintenance runs, retention and expiry](../0020-maintenance.md) (in progress), [REST catalog](../0032-rest-catalog.md) (planned), [DuckDB extension](../0033-duckdb-extension.md) (planned), [Snowflake connection](../0034-snowflake.md) (planned), [Multitenancy](../0035-multitenancy.md) (planned), [Time-series table contract](../0004-table-contract.md) (in progress), [Supplemental timestamps](../0010-supplemental-timestamps.md) (planned), [Backfill](../0015-backfill.md) (planned), [Import and migration](../0016-import.md) (in progress), [Deletes](../0017-deletes.md) (planned), [GDPR erasure](../0018-gdpr-erasure.md) (planned), [Hot tier and seconds-fresh reads](../0014-hot-tier.md) (planned), [Ingestion and rules](../0036-ingest-and-rules.md) (in progress), [Data to events](../0037-data-to-events.md) (in progress).
+Specs: [Commits](../0002-commits.md) (done), [Appends](../0011-appends.md) (done), [Maintenance runs, retention and expiry](../0020-maintenance.md) (in progress), [REST catalog](../0032-rest-catalog.md) (in progress), [DuckDB extension](../0033-duckdb-extension.md) (planned), [Snowflake connection](../0034-snowflake.md) (planned), [Multitenancy](../0035-multitenancy.md) (planned), [Time-series table contract](../0004-table-contract.md) (in progress), [Supplemental timestamps](../0010-supplemental-timestamps.md) (planned), [Backfill](../0015-backfill.md) (planned), [Import and migration](../0016-import.md) (in progress), [Deletes](../0017-deletes.md) (planned), [GDPR erasure](../0018-gdpr-erasure.md) (planned), [Hot tier and seconds-fresh reads](../0014-hot-tier.md) (planned), [Ingestion and rules](../0036-ingest-and-rules.md) (in progress), [Data to events](../0037-data-to-events.md) (in progress).
 
 ### [Any table format, any file format](formats.md)
 

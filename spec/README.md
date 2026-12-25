@@ -50,7 +50,7 @@ Milestones are done, in progress, planned, or exploring (an idea being looked in
 
 <!-- index:start -->
 
-47 specs: 19 done, 11 in progress, 17 planned. Milestones group them on the [roadmap](milestones/README.md).
+47 specs: 19 done, 12 in progress, 16 planned. Milestones group them on the [roadmap](milestones/README.md).
 
 ### Tables and storage
 
@@ -104,7 +104,7 @@ Milestones are done, in progress, planned, or exploring (an idea being looked in
 
 | # | Spec | Status | Versions | Updated |
 |---:|---|---|---|---|
-| 28 | [Function library](0028-function-library.md) | In progress | 0.1.0, 0.7.0, unreleased | 2026-10-20 |
+| 28 | [Function library](0028-function-library.md) | In progress | 0.1.0, 0.7.0, unreleased | 2026-12-25 |
 | 29 | [Time buckets and gap filling](0029-gap-filling.md) | Done | 0.1.0, unreleased | 2026-10-19 |
 | 30 | [Signal aggregates](0030-signal-aggregates.md) | Done | 0.7.0, unreleased | 2026-10-19 |
 | 31 | [Downsampling with m4](0031-m4.md) | Done | 0.7.0 | 2026-10-18 |
@@ -113,10 +113,10 @@ Milestones are done, in progress, planned, or exploring (an idea being looked in
 
 | # | Spec | Status | Versions | Updated |
 |---:|---|---|---|---|
-| 32 | [REST catalog](0032-rest-catalog.md) | Planned | – | 2026-10-12 |
+| 32 | [REST catalog](0032-rest-catalog.md) | In progress | unreleased | 2026-12-25 |
 | 33 | [DuckDB extension](0033-duckdb-extension.md) | Planned | – | 2026-10-12 |
 | 34 | [Snowflake connection](0034-snowflake.md) | Planned | – | 2026-11-30 |
-| 35 | [Multitenancy](0035-multitenancy.md) | Planned | – | 2026-10-16 |
+| 35 | [Multitenancy](0035-multitenancy.md) | Planned | – | 2026-12-25 |
 
 ### Services
 

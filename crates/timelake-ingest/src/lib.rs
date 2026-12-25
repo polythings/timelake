@@ -60,8 +60,6 @@ mod prepare;
 mod receipt;
 mod rules;
 #[cfg(feature = "http")]
-mod server;
-#[cfg(feature = "http")]
 mod service;
 mod side_table;
 mod slices;
