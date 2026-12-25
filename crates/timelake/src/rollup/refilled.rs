@@ -245,12 +245,16 @@ impl<'a> Rows<'a> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::sync::Arc;
 
     use super::super::begin_record;
     use super::super::taken::tests::{OLD, append, expire_to, is_taken, refresh, refreshed_rollups, replace_as};
     use super::super::tests::{DAY, day_number, days, days_ago, without_record};
-    use crate::testing::{FaultyStore, Op, reopen};
+    use crate::commit::{Change, commit};
+    use crate::storage::Uploads;
+    use crate::table::LiveEntry;
+    use crate::testing::{FaultyStore, Op, builder_of, new_files, reopen};
     use crate::{Chunk, UpgradeOptions, UpgradeReport, UpgradeStep};
 
     const AFTERNOON: i64 = 13 * 60;
@@ -320,6 +324,31 @@ mod tests {
                 assert!(!is_taken(&store, &["r_wide"]).await, "{width}, {oldest} days ago");
             }
         }
+    }
+
+    /// A retention leaves a file that can have later rows than its partition. So one that came in time doesn't show that
+    /// its day is still there.
+    #[tokio::test]
+    async fn a_file_with_later_rows_does_not_show_that_its_day_was_kept() {
+        let store = refreshed_rollups(&[("r_day", "1 day")], &[days(&[OLD, 0], 0, &[1, 2, 3])]).await;
+        let t = reopen(&store).table("iot.r").await.unwrap();
+        let of_oldest = |f: &&LiveEntry| t.partition_of(f) == Some(day_number(OLD));
+        let oldest = t.files().await.unwrap().iter().find(of_oldest).unwrap().data_file.partition().clone();
+        let uploads = Uploads::default();
+        let next_day = new_files(&t, &[days(&[OLD - 1], 0, &[1])], days_ago(OLD - 1), &uploads).await;
+        let file = builder_of(&next_day[0])
+            .partition_spec_id(t.metadata().default_partition_spec().spec_id())
+            .partition(oldest)
+            .build()
+            .unwrap();
+        let change = Change::Append { files: vec![file], latest: None, batch_ids: vec![] };
+        commit(&t, change, HashMap::new(), uploads).await.unwrap();
+        crate::flush().await;
+        refresh(&store).await;
+        replace_as(&store, &[OLD], ("delete", true), |file| file == 0, &[]).await;
+        without_record(&store).await;
+        append(&store, days(&[OLD], 1, &[1])).await;
+        assert!(is_taken(&store, &["r_day"]).await);
     }
 
     /// The same if the drop's snapshot has expired, and another program deleted readings of the next day later: also

@@ -566,6 +566,73 @@ async fn a_refresh_that_begins_again_looks_at_the_raw_table_again() {
     check_answers(&store, "after both").await;
 }
 
+/// A rollup of an earlier release doesn't say which table its rows are from. While a refresh writes that down, another
+/// one adds the buckets that both have found missing.
+#[tokio::test]
+async fn a_refresh_that_records_the_table_finds_what_another_has_written() {
+    let store = refreshed(&[12, 11, 10, 0]).await;
+    let rollup = reopen(&store).table("iot.r_day").await.unwrap();
+    update_properties(&rollup, |_| Ok((vec![], vec![property::ROLLUP_SOURCE_UUID.into()]))).await.unwrap();
+    let raw = reopen(&store).table("iot.r").await.unwrap();
+    raw.append(&[days(&[5], 0, &[1, 2])], no_maintenance()).await.unwrap();
+    crate::flush().await;
+    let mut held = store.hold(Op::Put, "iot/r_day/metadata/v");
+    let run = tokio::spawn({
+        let store = Arc::clone(&store);
+        async move { refresh_only(&store).await }
+    });
+    held.arrived().await;
+    refresh_only(&store).await;
+    let files = async || reopen(&store).table("iot.r_day").await.unwrap().files().await.unwrap().len();
+    let written = files().await;
+    held.release();
+    run.await.unwrap();
+    crate::flush().await;
+    assert_eq!(files().await, written, "nothing is written twice");
+    check_buckets(&store, "after both").await;
+    check_answers(&store, "after both").await;
+}
+
+/// Readings of more commits are gone than the record tells apart. It has one time for the oldest of them, of several days,
+/// and a refresh computes all of those again.
+///
+/// If each commit takes a whole file of the oldest day that has one, nothing tells whether it was the retention of
+/// Timelake 0.7.0. So the buckets stay. Queries don't use them, and the report names the days.
+#[tokio::test]
+async fn all_days_of_changes_that_became_one_are_computed_again() {
+    let ages: Vec<i64> = (0..22).collect();
+    for whole in [false, true] {
+        let case = format!("whole files: {whole}");
+        let store = refreshed(&ages).await;
+        append_one(&store).await;
+        expired_by_timelake(&store).await;
+        refresh_only(&store).await;
+        let mut before = vec![];
+        for (name, _) in WIDTHS {
+            before.push(stored(&store, name).await);
+        }
+        for age in (1..22).rev() {
+            let gone = |t, d| d == 1 && of_day(t, age) && (whole || t != days_ago(age) + 5 * HOUR);
+            change_rows(&store, gone, &[]).await;
+        }
+        append_one(&store).await;
+        expired_by_timelake(&store).await;
+        check_answers(&store, &format!("{case}, before the refresh")).await;
+        let report = refresh_only(&store).await;
+        check_answers(&store, &format!("{case}, after it")).await;
+        if whole {
+            for ((name, _), before) in WIDTHS.iter().zip(before) {
+                assert_eq!(stored(&store, name).await, before, "{name}, {case}");
+            }
+            let all: Vec<_> = (1..22).rev().map(|age| crate::Chunk::Day.label(day_number(age))).collect();
+            assert_eq!(report.partitions_taken_for_dropped, all, "{case}");
+        } else {
+            check_buckets(&store, &case).await;
+            assert_eq!(report.partitions_taken_for_dropped, Vec::<String>::new(), "{case}");
+        }
+    }
+}
+
 /// Two processes replace the same buckets. The later one finds other files there, and computes them again. If the other
 /// process writes to another partition, it doesn't.
 #[tokio::test]
@@ -699,12 +766,19 @@ async fn the_index_keeps_the_newest_bucket_of_each_series() {
 
 /// Retention keeps the partitions that a rollup has to be computed again from, until a refresh has done it. After five
 /// hours of readings are gone, a new file has the rest of them. After all 24 are, the day only has an old file. If 0.7.0
-/// has expired the snapshot that tells of it, only the numbers of readings do.
+/// has expired the snapshot that tells of it, only the numbers of readings do. Maintenance after an append refreshes a
+/// rollup for this that isn't due.
 #[tokio::test]
 async fn retention_waits_for_the_buckets_of_deleted_rows() {
-    for (age, hours, expired) in [(12, 5, false), (12, 24, false), (11, 5, true)] {
-        let case = format!("{hours} hours, {age} days ago, expired: {expired}");
+    let (always, due) = (RollupRefresh::Always, RollupRefresh::Due);
+    let deletions = [(12, 5, false), (12, 24, false), (11, 5, true), (11, 24, true)];
+    for ((age, hours, expired), rollups) in deletions.map(|d| (d, always)).into_iter().chain([((11, 24, true), due)]) {
+        let case = format!("{hours} hours, {age} days ago, expired: {expired}, {rollups:?}");
         let store = refreshed(&[12, 11, 0]).await;
+        for (name, _) in WIDTHS {
+            let rollup = reopen(&store).table(format!("iot.{name}").as_str()).await.unwrap();
+            rollup.set_properties(&[("rollup-refresh-interval", Some("1d"))]).await.unwrap();
+        }
         change_rows(&store, |t, d| d == 1 && of_day(t, age) && t < days_ago(age) + hours * HOUR, &[]).await;
         if expired {
             append_one(&store).await;
@@ -718,12 +792,13 @@ async fn retention_waits_for_the_buckets_of_deleted_rows() {
         t.set_properties(&[("retention", Some("8d"))]).await.unwrap();
         crate::flush().await;
         store.fail(Op::Put, "iot/r_day/metadata/v");
-        match maintain(&store).await {
+        let maintain = || maintain_with(&store, MaintainOptions { rollups, ..MaintainOptions::default() });
+        match maintain().await {
             Err(Error::RollupNotRefreshed { report, .. }) => assert_eq!(report.partitions_dropped, 0, "{case}"),
             other => panic!("{case}: {other:?}"),
         }
         store.heal();
-        assert_eq!(maintain(&store).await.unwrap().partitions_dropped, 2, "{case}");
+        assert_eq!(maintain().await.unwrap().partitions_dropped, 2, "{case}");
         // Without the snapshots, 0.7.0 can also have dropped the days before the first one. The week began with them, so
         // its bucket stays.
         let widths = if expired { &WIDTHS[..2] } else { &WIDTHS[..] };

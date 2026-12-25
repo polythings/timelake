@@ -53,6 +53,7 @@ WITH (reason = 'sensor miscalibrated', ticket = 'OPS-123');
 
 - [#16](https://github.com/polythings/timelake/issues/16) Deletes: bump the format version so older binaries can't resurrect deleted rows
 - [#41](https://github.com/polythings/timelake/issues/41) Deletes: Iceberg v3 deletion vectors, one per data file (Q1)
+- [#575](https://github.com/polythings/timelake/issues/575) Rollups: take a deleted series out of buckets that can't be computed again
 
 ## History
 

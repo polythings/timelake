@@ -241,6 +241,33 @@ async fn a_refresh_looks_again_once_it_is_its_turn() {
     check_answers(&store, "after both").await;
 }
 
+/// A refresh first gives a column of the rollup the wider type that it has in the raw table. Meanwhile another process
+/// finishes one from a newer version of the raw table. The first one leaves its buckets as they are.
+#[tokio::test]
+async fn a_refresh_looks_again_once_a_column_is_wider() {
+    let (store, _) = behind().await;
+    let raw = reopen(&store).table("iot.r").await.unwrap();
+    let older = raw.widen_columns(&[("device", DataType::Int64)]).await.unwrap();
+    crate::flush().await;
+    let mut widens = store.hold(Op::Put, "iot/r_hour/metadata/v");
+    let first = tokio::spawn({
+        let (lake, older) = (reopen(&store), older.clone());
+        async move { refresh(&lake, &hourly(), Some(&older), RollupRefresh::Always).await }
+    });
+    widens.arrived().await;
+    older.append(&[days(&[7], 0, &[4])], no_maintenance()).await.unwrap();
+    crate::flush().await;
+    refresh_only(&store).await;
+    let version = reopen(&store).table("iot.r_hour").await.unwrap().version();
+    widens.release();
+    let first = first.await.unwrap().unwrap();
+    assert_eq!((first.rows, first.replaced), (0, false));
+    crate::flush().await;
+    assert_eq!(reopen(&store).table("iot.r_hour").await.unwrap().version(), version);
+    check_buckets(&store, "after both").await;
+    check_answers(&store, "after both").await;
+}
+
 /// A refresh gets a version of the raw table from before one that the rollup already reflects. The rollup isn't the one
 /// that is outdated, so it keeps its buckets.
 #[tokio::test]

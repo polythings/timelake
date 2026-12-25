@@ -312,8 +312,11 @@ Dedup on read keeps the newest copy of each bucket, and the rollup's own compact
     - If another program deleted the rows of the oldest partitions, and expired the snapshots that say so, the buckets
       stay with the deleted rows. The report names the last such partition (`partitions_taken_for_dropped`), once, with
       the earlier ones that are there or that a record says rows were deleted from, and `info` on the rollup has the
-      time up to which buckets stay (`kept_before_ms`). To compute them again, create the rollup again. The same goes
-      for a dropped day whose rows are all written again.
+      time up to which buckets stay (`kept_before_ms`). To compute them again, create the rollup again
+      ([#575](https://github.com/polythings/timelake/issues/575): a way that keeps the buckets of other series). The
+      same goes for a dropped day whose rows are all written again.
+    - The same if it deleted whole files of the oldest partitions in a table without a last-value index, and newer files
+      of them stay, also if the snapshots or the record tell of it: a retention of 0.7.0 can have done that.
   - **From an earlier release.** 0.7.0 and older refresh a rollup as if no row had been deleted. A rollup without field
     ids (see below) was written by one of them last, so the first refresh looks at all changes that the snapshots and
     the record tell of, not only at those after the last refresh. For commits from before the record it compares counts:

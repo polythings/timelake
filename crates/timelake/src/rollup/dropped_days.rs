@@ -323,6 +323,36 @@ async fn an_older_file_shows_that_a_day_was_not_dropped_if_its_bounds_do() {
     }
 }
 
+/// A reading of the oldest day was written again, without its value. So the day has fewer values than its bucket counts,
+/// but as many rows. That isn't a drop, also if nothing tells what happened.
+#[tokio::test]
+async fn a_reading_without_its_value_tells_of_no_drop() {
+    let store = refreshed_rollups(&[], &[days(&[12, 11, 0], 0, &[1, 2])]).await;
+    let create = async |name| {
+        let sql = format!(
+            "CREATE MATERIALIZED ROLLUP iot.{name} AS SELECT time_bucket(INTERVAL '1 day', time) AS bucket, device, \
+             max(value) AS total, count(value) AS n FROM iot.r GROUP BY 1, device"
+        );
+        answer(&Session::new(reopen(&store)), &sql).await.unwrap();
+        crate::flush().await;
+    };
+    create("r_day").await;
+    let rows = days(&[12], 0, &[1]);
+    let null = new_null_array(rows.column(2).data_type(), 1);
+    let again = RecordBatch::try_new(rows.schema(), vec![rows.column(0).clone(), rows.column(1).clone(), null]);
+    append(&store, again.unwrap()).await;
+    append(&store, days(&[0], 1, &[1])).await;
+    append(&store, days(&[0], 2, &[1])).await;
+    expired_by_others(&store, Parent::Unnamed).await;
+    let before = stored(&store, "r_day").await;
+    let report = refresh_only(&store).await;
+    assert_eq!(report.partitions_taken_for_dropped, Vec::<String>::new());
+    create("r_new").await;
+    let after = stored(&store, "r_day").await;
+    assert_ne!(before, after);
+    assert_eq!(after, stored(&store, "r_new").await);
+}
+
 /// A file that is in no partition shows nothing of a drop, and doesn't hide one. One can be in none since another program
 /// left its partition out, or since it had partitioned the table by device for a while. Then a partition's value is no
 /// time any more.

@@ -4,13 +4,13 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::RollupRefresh;
 use super::deleted_rows::{change_rows, check_buckets, of_day, refresh_only, refreshed};
 use super::meanwhile::run_with;
 use super::tests::{check_answers, days_ago};
-use crate::testing::{FaultyStore, Op, batch, no_maintenance, reopen};
+use crate::testing::{FaultyStore, Op, batch, change_metadata, no_maintenance, reopen};
 use crate::{AppendOptions, MaintainOptions, Table, property};
 
 /// What another process does before the expiry, or while that is about to commit.
@@ -21,6 +21,8 @@ enum Other {
     More,
     /// It rolls the table back to before batch 3 and the deletion 4 days ago.
     Rollback,
+    /// The same by another program, which leaves no record of it.
+    RollbackByOthers,
 }
 
 async fn raw(store: &Arc<FaultyStore>) -> Table {
@@ -64,7 +66,8 @@ async fn known(store: &Arc<FaultyStore>) -> BTreeSet<String> {
 /// its commit, which is then made again on the newer version.
 #[tokio::test(flavor = "multi_thread")]
 async fn one_expiry_writes_down_batches_and_changed_rows() {
-    let runs = [Other::Nothing, Other::More, Other::Rollback].map(|other| [(other, false), (other, true)]);
+    let others = [Other::Nothing, Other::More, Other::Rollback, Other::RollbackByOthers];
+    let runs = others.map(|other| [(other, false), (other, true)]);
     for shared in [false, true] {
         for (other, meanwhile) in runs.into_iter().flatten() {
             let case = format!("{other:?}, shared: {shared}, meanwhile: {meanwhile}");
@@ -90,6 +93,16 @@ async fn one_expiry_writes_down_batches_and_changed_rows() {
                         raw(&store).await.rollback(before).await.unwrap();
                         crate::flush().await;
                     }
+                    Other::RollbackByOthers => {
+                        change_metadata(&raw(&store).await, |metadata| {
+                            let log = json!({"snapshot-id": before, "timestamp-ms": metadata["last-updated-ms"]});
+                            metadata["snapshot-log"].as_array_mut().unwrap().push(log);
+                            metadata["current-snapshot-id"] = before.into();
+                            metadata["refs"]["main"]["snapshot-id"] = before.into();
+                        })
+                        .await;
+                        crate::flush().await;
+                    }
                 }
             };
             let expire = || {
@@ -112,8 +125,9 @@ async fn one_expiry_writes_down_batches_and_changed_rows() {
             let (batches, days) = match other {
                 Other::Nothing => (&["1", "2", "3"][..], &[5, 4][..]),
                 Other::More => (&["1", "2", "3", "4", "5"][..], &[5, 4, 3][..]),
-                Other::Rollback => (&["1", "2"][..], &[5][..]),
+                Other::Rollback | Other::RollbackByOthers => (&["1", "2"][..], &[5][..]),
             };
+            let back = matches!(other, Other::Rollback | Other::RollbackByOthers);
             let batches: BTreeSet<String> = batches.iter().map(ToString::to_string).collect();
             assert_eq!(known(&store).await, batches, "{case}");
             check_answers(&store, &case).await;
@@ -121,9 +135,10 @@ async fn one_expiry_writes_down_batches_and_changed_rows() {
             expire().await.unwrap();
             let t = raw(&store).await;
             // The newest snapshot also stays if it was rolled back.
-            let left = if matches!(other, Other::Rollback) { 2 } else { 1 };
+            let left = if back { 2 } else { 1 };
             assert_eq!(t.metadata().snapshots().count(), left, "{case}");
             assert!(t.metadata().properties().contains_key(property::BATCH_ID_RECORD), "{case}");
+            assert_eq!(t.metadata().properties().contains_key(property::ROLLED_BACK), back, "{case}");
             assert_eq!(recorded(&store).await, days, "{case}");
             assert_eq!(known(&store).await, batches, "{case}");
             check_answers(&store, &format!("{case}, after the next expiry")).await;
