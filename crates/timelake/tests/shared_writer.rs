@@ -7,7 +7,7 @@
 
 pub mod common;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
@@ -29,7 +29,7 @@ use futures::future::BoxFuture;
 use lakekit_core::{SeededRng, StoreError};
 use parquet::arrow::ArrowWriter;
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-use serde_json::json;
+use serde_json::{Value, json};
 use timelake::storage::Storage;
 use timelake::{
     AppendOptions, Lake, MaintainOptions, MaintainReport, Session, Table, TableOptions, UpgradeOptions, UpgradeStep,
@@ -1215,6 +1215,127 @@ async fn the_shared_writer_refuses_tables_with_delete_files() {
     assert!(err.to_string().contains("delete files"), "{err}");
 }
 
+/// A table that another program partitioned in its own way, or whose settings it changed so that they mean another
+/// partitioning. Both writers say so (with `why`) and write nothing, and its rows can still be read.
+async fn both_writers_refuse(options: TableOptions, change: impl FnOnce(&mut Value), why: &str) {
+    let (dir, lake) = temp_lake();
+    let mut t = lake.create_table("iot.r", &schema(), options).await.unwrap();
+    for i in 0..3 {
+        // Small files of one day, for a compaction.
+        t = t.append(&[batch(T0 + i, 1, 1, 1, |_, _| 1.0)], no_maintenance()).await.unwrap().0;
+    }
+    timelake::flush().await;
+    change_metadata(&dir, &t, change);
+
+    let lake = reopen(&dir);
+    let t = lake.table("iot.r").await.unwrap();
+    let files = || files_under(dir.path()).into_iter().collect::<HashSet<_>>();
+    let before = files();
+    let more = [batch(T0 + 9, 1, 1, 1, |_, _| 2.0)];
+    let host = EngineHost::new(&lake);
+    let shared = async {
+        let state = TableState::load(&&host, t.location()).await?;
+        append(&&host, state, &more, &shared_no_maintenance()).await
+    };
+    for error in [
+        t.append(&more, no_maintenance()).await.unwrap_err().to_string(),
+        t.maintain(MaintainOptions::default()).await.unwrap_err().to_string(),
+        shared.await.unwrap_err().to_string(),
+    ] {
+        assert!(error.contains("iot") && error.contains(why), "{error}");
+    }
+    timelake::flush().await;
+    assert_eq!(files(), before, "something was written");
+    assert_eq!(scalar_i64(&Session::new(lake), "SELECT count(*) FROM iot.r").await, 3);
+}
+
+/// Makes `fields` the table's partitioning, as another program does: `(source column's id, name, transform)`.
+fn partition_by(metadata: &mut Value, fields: &[(i32, &str, &str)]) {
+    let fields = fields.iter().zip(1001..).map(|((source, name, transform), id)| {
+        json!({"source-id": source, "field-id": id, "name": name, "transform": transform})
+    });
+    let spec = json!({"spec-id": 1, "fields": fields.collect::<Vec<_>>()});
+    metadata["partition-specs"].as_array_mut().unwrap().push(spec);
+    metadata["default-spec-id"] = json!(1);
+    metadata["last-partition-id"] = json!(1010);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_table_that_lost_its_partitions_is_not_written_to() {
+    Box::pin(both_writers_refuse(opts(), |m| partition_by(m, &[]), "it is not partitioned")).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_table_with_a_second_partition_field_is_not_written_to() {
+    let fields = [(1, "time_day", "day"), (2, "device", "identity")];
+    Box::pin(both_writers_refuse(opts(), |m| partition_by(m, &fields), "by day(time), identity(device)")).await;
+}
+
+/// The day would be written as the bucket's number, and readers would skip the file.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_table_partitioned_by_another_column_is_not_written_to() {
+    Box::pin(both_writers_refuse(opts(), |m| partition_by(m, &[(2, "b", "bucket[16]")]), "by bucket[16](device)"))
+        .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_table_partitioned_by_another_length_of_time_is_not_written_to() {
+    Box::pin(both_writers_refuse(opts(), |m| partition_by(m, &[(1, "time_month", "month")]), "by month(time)")).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_table_whose_chunk_setting_is_gone_is_not_written_to() {
+    let remove = |m: &mut Value| {
+        m["properties"].as_object_mut().unwrap().remove(property::CHUNK).unwrap();
+    };
+    Box::pin(both_writers_refuse(opts(), remove, "by day(time)")).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plain_table_with_partitions_is_not_written_to() {
+    let by_device = |m: &mut Value| partition_by(m, &[(2, "device", "identity")]);
+    Box::pin(both_writers_refuse(TableOptions::default(), by_device, "by identity(device)")).await;
+}
+
+/// The partitioning is as it was again, but there are files of the other one, which a merge of manifests would list as
+/// files of this one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_table_with_files_of_another_partitioning_is_not_written_to() {
+    use timelake_format::iceberg::{ManifestFile, read_manifest_list, write_manifest_list};
+
+    let (dir, lake) = temp_lake();
+    let t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+    let (t, _) = t.append(&[batch(T0, 1, 1, 2, |_, _| 1.0)], no_maintenance()).await.unwrap();
+    timelake::flush().await;
+    let snapshot = t.metadata().current_snapshot().unwrap();
+    let host = EngineHost::new(&lake);
+    let list = (&&host).get(snapshot.manifest_list()).await.unwrap().unwrap();
+    let mut manifests: Vec<ManifestFile> = read_manifest_list(&list).unwrap();
+    manifests[0].partition_spec_id = 1;
+    let list = write_manifest_list(&manifests, snapshot.snapshot_id(), None, snapshot.sequence_number()).unwrap();
+    (&&host).put(snapshot.manifest_list(), list).await.unwrap();
+    (&&host).delete(&[head_uri(t.location())]).await.unwrap();
+    change_metadata(&dir, &t, |m| {
+        partition_by(m, &[(1, "time_month", "month")]);
+        m["default-spec-id"] = json!(0);
+    });
+
+    let lake = reopen(&dir);
+    let t = lake.table("iot.r").await.unwrap();
+    let before = files_under(dir.path()).len();
+    let more = [batch(T0 + 9, 1, 1, 1, |_, _| 2.0)];
+    let host = EngineHost::new(&lake);
+    let state = TableState::load(&&host, t.location()).await.unwrap();
+    for error in [
+        t.append(&more, no_maintenance()).await.unwrap_err().to_string(),
+        append(&&host, state, &more, &shared_no_maintenance()).await.unwrap_err().to_string(),
+    ] {
+        assert!(error.contains("by month(time)"), "{error}");
+    }
+    timelake::flush().await;
+    assert_eq!(files_under(dir.path()).len(), before, "something was written");
+}
+
 /// A time column whose name isn't a valid Avro name (`event-time`) names the partition field
 /// `event-time_day`: both writers write manifests the other reads.
 #[tokio::test(flavor = "multi_thread")]
@@ -1359,14 +1480,45 @@ async fn expiry_skips_what_an_interrupted_expiry_deleted() {
     }
 }
 
+/// Losing the race more than ten times isn't an error of an append: it goes in, once, when the others leave a gap.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_shared_append_goes_in_after_many_lost_races() {
+    let (dir, lake) = temp_lake();
+    let t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+    timelake::flush().await;
+    let host = EngineHost::new(&lake);
+    let state = TableState::load(&&host, t.location()).await.unwrap();
+    let races = 14;
+    {
+        let mut before = host.faults.before_publish.lock().unwrap();
+        for _ in 0..races {
+            let lake = reopen(&dir);
+            before.push_back(Box::pin(async move {
+                let t = lake.table("iot.r").await.unwrap();
+                t.append(&[batch(T0 + DAY, 1, 1, 1, |_, _| 2.0)], no_maintenance()).await.unwrap();
+            }));
+        }
+    }
+    let (state, report) =
+        append(&&host, state, &[batch(T0, 1, 1, 3, |_, _| 1.0)], &shared_no_maintenance()).await.unwrap();
+    assert_eq!((report.commit.attempts, state.version), (races + 1, t.version() + races as u64 + 1));
+
+    let lake = reopen(&dir);
+    let t = lake.table("iot.r").await.unwrap();
+    assert_eq!(t.files().await.unwrap().len(), races + 1);
+    let s = Session::new(lake);
+    assert_eq!(scalar_i64(&s, "SELECT count(*) FROM iot.r WHERE value = 1.0").await, 3);
+}
+
 /// An expiry that keeps losing the race to other writers gives up, as a commit does, and deletes
 /// nothing.
 #[tokio::test(flavor = "multi_thread")]
-async fn shared_expiry_gives_up_after_max_attempts() {
+async fn shared_expiry_gives_up_after_the_commit_timeout() {
     use timelake_format::maintain::maintain;
 
     let (dir, lake) = temp_lake();
     let mut o = opts();
+    o.properties.insert(timelake::property::COMMIT_TIMEOUT.into(), "1s".into());
     o.properties.insert(timelake::property::SNAPSHOT_RETENTION.into(), "0s".into());
     o.properties.insert(timelake::property::EXPIRED_FILE_RETENTION.into(), "off".into());
     o.properties.insert(timelake::property::MIN_SNAPSHOTS.into(), "1".into());
@@ -1381,7 +1533,7 @@ async fn shared_expiry_gives_up_after_max_attempts() {
     let state = TableState::load(&&host, t.location()).await.unwrap();
     let expire_only = MaintainOptions { compact: false, retention: false, ..MaintainOptions::default() };
     let err = maintain(&&host, state, &expire_only).await.unwrap_err();
-    assert!(matches!(err, WriteError::Conflict(ref m) if m.contains("gave up")), "{err}");
+    assert!(matches!(err, WriteError::Conflict(ref m) if m.contains("kept committing first for 1.")), "{err}");
     // Besides the others' versions, only the list of what it would have deleted is new, one for all its attempts.
     let mut new = files_under(dir.path());
     new.retain(|path| !before.contains(path) && !path.to_string_lossy().ends_with(".metadata.json"));

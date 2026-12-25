@@ -28,6 +28,7 @@ mod error;
 mod file;
 mod filter;
 mod head;
+mod json_rows;
 mod keys;
 mod latest;
 mod layout;

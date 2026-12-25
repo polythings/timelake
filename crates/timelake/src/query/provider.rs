@@ -49,6 +49,7 @@ use super::scan_files::ScanFiles;
 use super::series_order::Order;
 use super::settings::{FILTER_PUSHDOWN, IN_LIST_PRUNING, READ_DEDUP, READ_DEDUP_STRATEGY};
 use super::stats::{FileStats, file_statistics};
+use crate::error::Error;
 use crate::storage::Storage;
 use crate::summary;
 use crate::table::{LiveEntry, Table};
@@ -139,8 +140,24 @@ impl TimelakeProvider {
         (source.table_provider.as_ref() as &dyn Any).downcast_ref()
     }
 
-    /// Plans the scan of `table`, the version this provider was planned with or a newer one with
-    /// the same schema, and counts what that considers and skips.
+    /// Where a query's columns, those at `projection` and in `filters`, are in the newer version `current`. An error if one
+    /// of them isn't the same column there: the query was planned with this version, and can mean another one by the name.
+    fn columns_in(&self, current: &Table, projection: Option<&Vec<usize>>, filters: &[Expr]) -> DfResult<Vec<usize>> {
+        let (planned, current) = (self.table.schema(), current.schema());
+        let find = |name: &str| match current.column_with_name(name) {
+            // The field id and the type are the same too.
+            Some((i, field)) if planned.field_with_name(name).is_ok_and(|planned| planned == field) => Ok(i),
+            _ => Err(DataFusionError::from(Error::Outdated(format!("the column {name} of {}", self.table.name())))),
+        };
+        for column in filters.iter().flat_map(Expr::column_refs) {
+            find(&column.name)?;
+        }
+        let read = projection.map_or_else(|| (0..planned.fields().len()).collect(), Clone::clone);
+        read.into_iter().map(|i| find(planned.field(i).name())).collect()
+    }
+
+    /// Plans the scan of `table`, the version this provider was planned with or a newer one that has the columns at
+    /// `projection` too, and counts what that considers and skips.
     async fn scan_version(
         &self,
         table: &Table,
@@ -344,7 +361,7 @@ impl<'a> Scan<'a> {
                 READ_DEDUP_STRATEGY.of(self.state.config().options(), self.table.contract())
             };
             plans.push(match strategy {
-                ReadDedupStrategy::Merge => self.deduplicated(reads.deduplicated, key_filters)?,
+                ReadDedupStrategy::Merge => self.deduplicated(reads.deduplicated, key_filters, in_series_order)?,
                 ReadDedupStrategy::KeysFirst => self.keys_first(reads.deduplicated, key_filters)?,
             });
         }
@@ -391,11 +408,9 @@ impl<'a> Scan<'a> {
         let keys = table.contract().sort_columns();
         let key_positions = keys.iter().map(|k| read_schema.index_of(k)).collect::<Result<Vec<_>, _>>()?;
         let ordering = rank_ordering(&read_schema, &order)?;
-        // Without a series key the whole table is one series: one slice.
-        let slices = if table.contract().series_key.is_empty() { 1 } else { state.config().target_partitions() };
         // The dedup operator's split and merge, keeping every row: declared, so the optimizer keeps
         // the order (a bare repartition it would drop and split the files again).
-        let split = Split { slices, by: SplitBy::Series };
+        let split = Split { slices: state.config().target_partitions(), by: SplitBy::Series };
         let merged = Arc::new(DedupExec::try_new(plan, key_positions, ordering, split, Keep::All)?);
         project(merged, requested.len())
     }
@@ -448,6 +463,12 @@ impl<'a> Scan<'a> {
         let sorted = files.iter().all(|f| self.in_key_order(f));
         let groups = self.file_groups(files, n_groups, spread)?;
         let one_file_per_group = groups.iter().all(|g| g.len() == 1);
+        let mut groups: Vec<FileGroup> = groups.into_iter().map(FileGroup::new).collect();
+        if spread == Spread::InTime {
+            // With fewer partitions than cores, DataFusion would deal the batches out to all of them in turns, and each
+            // would have pieces of every stretch.
+            groups.resize_with(target, FileGroup::default);
+        }
 
         let mut options = state.table_options().parquet.clone();
         let pushdown = self.filter_pushdown();
@@ -457,7 +478,7 @@ impl<'a> Scan<'a> {
         stats.num_rows = Precision::Exact(usize::try_from(total_rows).unwrap_or(usize::MAX));
         let mut builder = self
             .parquet(ParquetSource::new(schema.clone()), options)
-            .with_file_groups(groups.into_iter().map(FileGroup::new).collect())
+            .with_file_groups(groups)
             .with_statistics(stats)
             .with_projection_indices(projection.cloned())?
             .with_limit(if filters.is_empty() { limit } else { None })
@@ -543,8 +564,14 @@ impl<'a> Scan<'a> {
     /// Scans files that may share keys, strategy merge: each file's rows with its commit rank, split
     /// by a hash of the series so every copy of a key lands in the same slice, each slice merged by
     /// `(series…, time, rank)` on its own, and the newest write of each key kept. `key_filters` (on
-    /// key columns only) remove rows before the merge, and prune row groups and pages.
-    fn deduplicated(&self, files: Vec<LiveEntry>, key_filters: &[Expr]) -> DfResult<Arc<dyn ExecutionPlan>> {
+    /// key columns only) remove rows before the merge, and prune row groups and pages. `in_series_order`: each series
+    /// whole in one slice, also if that leaves others without rows.
+    fn deduplicated(
+        &self,
+        files: Vec<LiveEntry>,
+        key_filters: &[Expr],
+        in_series_order: bool,
+    ) -> DfResult<Arc<dyn ExecutionPlan>> {
         let Scan { table, state, projection, .. } = *self;
         let schema = table.schema();
         let keys = table.contract().sort_columns();
@@ -555,10 +582,11 @@ impl<'a> Scan<'a> {
         let read_schema = plan.schema();
         let key_positions = keys.iter().map(|k| read_schema.index_of(k)).collect::<Result<Vec<_>, _>>()?;
         let ordering = rank_ordering(&read_schema, &order)?;
-        let slices = state.config().target_partitions();
         let series = &keys[..keys.len().saturating_sub(usize::from(table.contract().time_column.is_some()))];
-        let by =
-            if series_values(key_filters, series).is_none_or(|n| n >= slices) { SplitBy::Series } else { SplitBy::Key };
+        let slices = state.config().target_partitions();
+        // One key column, the time or that of a table without a time column, isn't split by the others.
+        let few_series = keys.len() == 1 || series_values(key_filters, series).is_some_and(|n| n < slices);
+        let by = if few_series && !in_series_order { SplitBy::Key } else { SplitBy::Series };
         let plan = Arc::new(DedupExec::try_new(plan, key_positions, ordering, Split { slices, by }, Keep::Latest)?);
         project(plan, requested.len())
     }
@@ -907,11 +935,12 @@ impl TableProvider for TimelakeProvider {
             tokio::join!(self.table.is_stale(), self.scan_version(&self.table, state, projection, filters, limit));
         let (plan, counters) = if stale.map_err(|e| DataFusionError::External(Box::new(e)))? {
             let current = self.table.lake().load(self.table.name()).await?;
-            if current.schema() != self.table.schema() {
-                let name = self.table.name();
-                return Err(DataFusionError::Plan(format!("{name} changed while the query was planned; run it again")));
+            if current.schema() == self.table.schema() {
+                self.scan_version(&current, state, projection, filters, limit).await?
+            } else {
+                let projection = self.columns_in(&current, projection, filters)?;
+                self.scan_version(&current, state, Some(&projection), filters, limit).await?
             }
-            self.scan_version(&current, state, projection, filters, limit).await?
         } else {
             planned?
         };

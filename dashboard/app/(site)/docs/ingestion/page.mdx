@@ -2,7 +2,7 @@ export const metadata = { title: "Ingestion" }
 
 # Ingestion
 
-`timelake-ingest` is a Rust library for programs that receive records and want them in a table. A pipeline decodes batches of JSON or Arrow, fits them to the table’s schema, buffers them, and commits them every few seconds or megabytes. Records that can’t be read or don’t fit are kept in a dead-letter table with the reason.
+`timelake-ingest` is a Rust library for programs that receive records and want them in a table. A pipeline decodes batches of JSON or Arrow, fits them to the table’s schema, buffers them, and commits them every few seconds or megabytes. Records that can’t be read or don’t fit are kept in a dead-letter table with the reason. [Rules](#rules) look at the committed rows and write what they find to an events table.
 
 The library is in the repository and not on crates.io yet:
 
@@ -10,7 +10,7 @@ The library is in the repository and not on crates.io yet:
 cargo add timelake-ingest --git https://github.com/polythings/timelake --no-default-features --features http
 ```
 
-It takes batches from the program it runs in, and by [HTTP](#http). It can also run [as a service](#as-a-service) of its own. Inputs that read from MQTT, Kafka, or Kinesis, and rules are [planned](/spec/0036-ingest-and-rules).
+It takes batches from the program it runs in, and by [HTTP](#http). It can also run [as a service](#as-a-service) of its own. Inputs that read from MQTT, Kafka, or Kinesis are [planned](/spec/0036-ingest-and-rules).
 
 ## A pipeline
 
@@ -64,7 +64,7 @@ Other processes can commit to the table too: a second pipeline, `timelake mainta
 
 Stop the pipeline before you drop its table, and start it again once the new table is there, also with [`when_replaced`](#when-the-table-changes). Requests that are still under way can damage a table created under the same name ([Limitations](/docs/limitations)).
 
-- **A batch is acknowledged when `Receipt::committed` returns.** Its rows are then committed to the table, and its rejected records to the dead-letter table.
+- **A batch is acknowledged when `Receipt::committed` returns.** Its rows are then committed to the table, and its rejected records to the dead-letter table. If the pipeline has [rules](#rules), they have looked at the rows, and the events are in their table.
 - **An accepted batch that isn’t acknowledged is in memory only.** The sender has to keep it until it is acknowledged, and send it again if the pipeline stops first or the wait times out.
 - **A batch sent again to the same input with the same id is not written again** while the commit that wrote it is in the table’s history, also after the pipeline was restarted. The id has to name the same records each time: a batch with other contents under an id that is known counts as a duplicate and isn’t stored.
 - **A batch’s rows become visible together.** Batches of one flush can be in different commits.
@@ -76,6 +76,8 @@ What a crash leaves behind depends on when it happens. In each case the sender h
 | after accepting the batch, or while its rows are buffered | nothing | its rows once |
 | after writing the dead letters, before the rows | the batch’s dead letters | its rows once, its dead letters twice |
 | after committing the rows, before acknowledging | rows and dead letters | its rows once, its dead letters twice |
+| with rules, before their state is stored | rows and dead letters | its rows and its events once, its dead letters twice |
+| with rules, before the events are in their table | rows and dead letters, and the events in the rules’ state | the same; the next process writes the events when it starts, also if the batch isn’t sent again |
 
 After the acknowledgement a crash of the pipeline loses nothing.
 
@@ -258,7 +260,7 @@ At `service.listen`, `127.0.0.1:9464` by default, it answers:
 
 - **`/health`** with 200 while the process runs
 - **`/ready`** with 200 while the pipeline can commit, and with 503 while a table can’t be read or written, or the service is stopping
-- **`/metrics`** with counts in Prometheus’ text format: batches, rows, rejected and ignored records, failures, and what the pipeline holds
+- **`/metrics`** with counts in Prometheus’ text format: batches, rows, rejected and ignored records, events of [rules](#rules), failures, and what the pipeline holds
 
 These paths need no token, and show no data and nothing of the configuration.
 
@@ -291,6 +293,7 @@ With `when_replaced: continue` under `outputs.table`, the pipeline goes on when 
 | `max_held_bytes` | 256 MiB | Bytes accepted and not committed: as received until a batch is decoded, as rows in memory after |
 | `max_held_batches` | 10,000 | Batches accepted and not committed |
 | `max_bad_records` | 1,000 | How many records of a batch are looked for that [a query fails on](#when-a-query-fails-on-a-value) |
+| `max_rule_series` | 100,000 | Series that the [rules](#rules) remember, for each part of a source |
 
 `PushError::Full` means try later. `PushError::TooLarge` means the batch alone is over `max_held_bytes`, or over 1 GiB, the most one batch can have.
 
@@ -323,7 +326,7 @@ A value that a column can’t hold is rejected instead of being changed. `3.0` f
 Two kinds of values are rounded:
 
 - **Fractions in `float` and `double` columns** become the nearest value the type has, as in any program: `0.1` isn’t exact in either. That goes for numbers in JSON and in text. An Arrow column that already has a type isn’t rounded: a `Float64` value goes into a `float` column only if it has the same value there, and `0.1` doesn’t. Whole numbers are exact or rejected, so `9007199254740993` doesn’t fit a `double`, which has only the numbers next to it. Use a `long` or a `decimal` column for those.
-- **Times** are stored in microseconds, and finer digits are cut off.
+- **Times** in JSON, line protocol, and numbers are stored in microseconds, and finer digits are cut off. An Arrow column with finer digits, as `timestamp[ns]` or as text, is rejected.
 
 ## Processors
 
@@ -358,6 +361,107 @@ The pipeline decides which it is from the query, and takes one it doesn’t reco
 
 A record is stored whole or not at all: if a processor makes several rows of it and one doesn’t fit the table, none are stored.
 
+## Rules
+
+A rule looks for a condition in the rows of each series, after they are committed. When the condition begins to hold, the pipeline writes an event `raised` to the events table, and when it ends, an event `cleared`.
+
+```yaml
+rules:
+  - name: overheated
+    where: tag = 'temperature'
+    severity: critical
+    range: { column: value, max: 80, hysteresis: 5, for: 30s }
+  - name: silent
+    missing_data: { after: 5m }
+```
+
+Each rule has a `name` and one of these keys, with its settings and their defaults in parentheses:
+
+- **`range`** (`column`, `min`, `max`, `hysteresis: 0`, `for: 0s`) is raised when the value is over `max` or under `min`, of which one can be left out. It is cleared when the value is inside again by at least `hysteresis`.
+- **`rate_of_change`** (`column`, `max`, `per`) is raised when the value changes by more than `max` per `per`, up or down, from one row of the series to the next. It is cleared when the value changes by no more than that.
+- **`flatline`** (`column`, `for`, `tolerance: 0`) is raised when the value stays the same for as long as `for`, and cleared when it changes. `tolerance` is how far from the first value still counts as the same.
+- **`missing_data`** (`after`, `check_every: 1m`) is raised when the newest row of the series is older than `after`, and cleared when there is a newer row.
+- **`sql`** (`when`, `clear_when`, `for: 0s`, `column`) is raised when the condition `when` is true for a row. It is cleared when `clear_when` is true or, without one, when `when` is false. The events have the value of `column`, if there is one.
+
+`where` is a condition in SQL that chooses the rows a rule is about, and `severity` is copied into the events. Both can be left out. A series is what the table’s `series_key` says, and the table needs a time column.
+
+`where`, `when`, and `clear_when` are conditions on the columns of one row, such as `value > 2 * setpoint AND mode <> 'service'`. Aggregates, window functions, subqueries, and functions such as `now()` and `random()` are errors when the pipeline opens: what they return depends on when the pipeline commits, so a batch that is sent again could give other events. A row for which a condition is null doesn’t count. If a condition fails on a row, for example because it divides by zero, the row doesn’t count either, and `stats().rule_errors` counts it.
+
+`for` goes by the times of the rows, not by the clock: `max: 80, for: 30s` raises an event with the first row that is over 80 and at least 30 seconds later than the first of an unbroken run of such rows. A null in `column`, or a `NaN`, doesn’t break the run.
+
+### Which rows are looked at
+
+A rule looks at the rows of a series in the order they arrive, and only at those that are newer than every row of the series before them. **A row that arrives late is stored, but raises and clears nothing,** and neither does a correction of a row that they have looked at. So send the rows of a series in the order of their times. Rows more than one hour ahead of the clock are left out too, or a device with a wrong clock could silence its rules until that time has come. `stats().rule_skips` counts both. Rows that another program writes to the table aren’t looked at, except by `missing_data`.
+
+Only rows of the same series make a row late. So what a device that was offline raises depends on what it sends first:
+
+- **The readings it kept, in their order:** each is looked at. The events are written when the readings arrive, with the times of the readings, however far other devices are ahead.
+- **What it measures now, and then what it kept:** the kept readings are late. They are stored and raise nothing.
+
+A batch that is sent again is looked at as the table has it, since the process that stored it may have ended before the rules got to it. For example, a record without a time keeps the time at which it first arrived. If a processor makes other rows of the batch this time, or none, because it goes by the clock or by a table that has changed, the rows of the first time count. Rows that the rules have already looked at are late, so they change nothing.
+
+Its rows can’t be told from others once its commit is no longer in [the table’s history](#where-the-guarantee-ends). The rules then look at the records that have a time of their own. Those without one are left out, because nobody can tell any more which time they have in the table. If the rules hadn’t seen them the first time, an event is missing. So they have a count of their own, `stats().rule_unknown_times`, and a warning in the log.
+
+### The events table
+
+Events go to `<table>_events`, or to `outputs.events.table`. The table is created when the pipeline opens:
+
+| Column | |
+|---|---|
+| `time` | The time of the row that raised or cleared the event. For missing data, when the series was overdue: the time of its last row and `after` |
+| `rule`, `state` | The rule’s name, and `raised` or `cleared` |
+| the columns of the series key | Which series it is about. A column with the name of another one in this list gets `series_` in front, so `state` is `series_state` |
+| `since` | When the condition began to hold, the same in both events. For missing data, the time of the last row |
+| `value` | The value in the rule’s `column` |
+| `severity`, `message` | From the rule, and what happened in words |
+| `id` | A UUID that is different for each event |
+| `incident` | A UUID that `raised` and `cleared` have in common |
+| `pipeline`, `source` | The pipeline’s name, and the table that the rows are in |
+
+The incidents that are open now:
+
+```sql
+SELECT rule, device, max(since) AS since FROM iot.readings_events
+GROUP BY rule, device, incident
+HAVING count(*) FILTER (WHERE state = 'cleared') = 0
+```
+
+It is an error when the pipeline opens if the table can’t be created, or if there is one with other columns or `dedup` off. Several pipelines can share a table if their series keys have the same columns.
+
+**An event can be written twice, and always has the same `id` then.** The rules store the events with [what they remember](#what-the-rules-remember) first, then write them to this table, and then the batch is acknowledged. A process that takes over writes the newest ones again, since the last one may have ended before it did. The table finds that it has them already, or, if that was more than about an hour ago, gets copies with the same series key and time, of which Timelake’s queries return one. A program that reads the table in another way has to leave out ids that it has seen.
+
+### Missing data
+
+No row shows that rows are missing, so the pipeline compares the newest row of each series with the clock, every `check_every`. It reads them from the [last-value index](/docs/how-it-works) of the table’s newest version, and rows from every writer count. With several rules, all are looked at together, at the shortest `check_every`. `where` is about the newest row of a series.
+
+`after` has to be longer than `buffer.max_age`, since rows aren’t in the table before their commit. After the pipeline is opened, a series is overdue at the earliest after `after` has passed, so that what was sent while it didn’t run has time to arrive. `Pipeline::sweep()` looks once and without this delay, for a process that a schedule starts.
+
+A series that is no longer in the table, for example because of its retention, is forgotten, and its event isn’t cleared.
+
+**A row from the future hides the other rows of its series.** The index has only the newest row of each series. If that one is more than an hour ahead of the clock, it doesn’t say when the device was last heard of, so it raises nothing and clears nothing. An event that is open stays open, and rules with a longer `after` go by the last row before it. The log says how many series this is about when there are more of them. It lasts until the time of the row has come: Timelake [can’t delete rows yet](/docs/limitations). A processor keeps such rows out of the table: `SELECT * FROM batch WHERE time < now() + INTERVAL '1 hour'`.
+
+### What the rules remember
+
+The pipeline keeps what the rules remember of each series as Parquet files in the table’s folder, `ingest/<pipeline>/rules/<table id>/<part>/v<number>.parquet`, with a row for each series and rule, and one for each event that was found last. Each flush that has newer rows writes the next one. The batches are acknowledged after that. The newest file counts, and the one before it is kept.
+
+On object storage, each flush with newer rows makes these requests besides those of its commit, for each part of the source that it has rows of:
+
+| Requests | For |
+|---|---|
+| 1 PUT, 2 listings, 1 deletion | the state |
+| 1 listing, and a commit to the events table | the events, if something was found |
+| about 5 GETs for each batch | batches that are sent again and that this process hasn’t shown to the rules yet |
+| 1 listing | all batches with an id of which the processors leave no rows: the table may have some of the first time |
+
+For example, a pipeline that gets rows all the time and commits them every 10 seconds, the default, writes 8,640 files and lists the folder 17,280 times a day. On S3, at $0.005 for 1,000 of these requests, that is about $4 a month. Deletions are free there. A larger `buffer.max_age` makes it less.
+
+- **Several processes can take the rows of one source**, for example behind a load balancer. They share the files, and every incident is raised once and cleared once, also if one of them ends or is held up. Only one of them can store the next file. The others read it and look at their rows again, so each flush waits for those of the other processes: more processes make the service safer, not faster. If another process has already stored a newer row of a series, a row is late and [raises nothing](#rules).
+- **To share the work**, give each process a part of the source with files of its own: name it with `Batch::with_partition`, for example the Kafka partition, and send all rows of a series through one part. Without a name, the part is `_all`, also for every batch that comes by [HTTP](#http).
+- **A rule or a pipeline that is renamed begins anew**, and doesn’t clear what was raised under the old name.
+- **Dropping the table deletes what the pipelines keep for it.** A table that is created again under the name begins anew, also if whoever dropped the old one left its files there. A pipeline that still runs for the old table doesn’t change what is kept for the new one.
+- **Over `limits.max_rule_series`**, the series with the oldest rows are forgotten, those with an open event last, and begin anew with their next row. A forgotten event isn’t cleared; the log says so.
+- **A state that can’t be read stops the pipeline**, for example one that a newer Timelake wrote in a form that this one doesn’t know. `stats().failing` names the file. Without that folder’s files, the rules begin anew.
+
 ## Dead letters
 
 Rejected records go to `<table>_dead_letter`, or to `outputs.dead_letter.table`. The table is created with the first one:
@@ -383,4 +487,4 @@ The acknowledgement has the first 20 reasons too.
 
 `name`, `outputs.table.name` and `warehouse` are required. Unknown keys are errors, and so is a key given twice. `${NAME}` in a value is replaced by that environment variable, `${NAME:-text}` by `text` if it isn’t set, and `$$` by a single `$`. The table has to exist unless `outputs.table.create` says how to create it (`schema`, `time_column`, `series_key`, `chunk`, `retention`, `properties`, as in [`timelake create`](/docs/cli)).
 
-The file is checked when the pipeline opens: columns that don’t exist, a processor that can’t run, or rows that wouldn’t fit the table are errors then.
+The file is checked when the pipeline opens: columns that don’t exist, a processor or a rule that can’t run, or rows that wouldn’t fit the table are errors then.

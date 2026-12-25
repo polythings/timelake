@@ -200,7 +200,7 @@ async fn after_lost_race(table: &Table, files: Option<&[LiveEntry]>, plan: usize
 
 /// The names of the partitions that `expired` files are in and `removed` ones aren't, oldest first.
 fn labels(table: &Table, expired: &[LiveEntry], removed: &[LiveEntry]) -> Vec<String> {
-    let of = |files: &[LiveEntry]| files.iter().filter_map(|f| file_partition(&f.data_file)).collect::<BTreeSet<_>>();
+    let of = |files: &[LiveEntry]| files.iter().filter_map(|f| table.partition_of(f)).collect::<BTreeSet<_>>();
     let label = |p: &i32| table.contract().chunk.map_or_else(|| p.to_string(), |chunk| chunk.label(*p));
     of(expired).difference(&of(removed)).map(label).collect()
 }
@@ -1758,6 +1758,42 @@ mod tests {
             assert_eq!(result.is_ok(), deletes, "{result:?}");
             assert_eq!(report.objects_deleted, usize::from(deletes));
             assert_eq!(t.lake().storage().exists(&unused).await.unwrap(), !deletes);
+        }
+    }
+
+    /// An expiry looks for the files of a snapshot whose manifest list an earlier one deleted, while a query of the same
+    /// process waits for that list. The list counts as absent all the same, whoever of the two began to read it.
+    #[tokio::test]
+    async fn an_expiry_that_reads_a_deleted_list_together_with_a_query() {
+        for expiry_first in [true, false] {
+            let (lake, store) = faulty_lake();
+            let t = expiring(&lake, "off", 2).await;
+            let snapshot = t.metadata().snapshots().next().unwrap().clone();
+            let list = snapshot.manifest_list().to_string();
+            lake.storage().delete_many(vec![list.clone()]).await.unwrap();
+            crate::flush().await;
+
+            let t = reopen(&store).table("iot.r").await.unwrap();
+            let mut held = store.hold(Op::Get, list.rsplit('/').next().unwrap());
+            let snapshots = [snapshot];
+            let reachable = reachable(&t, &snapshots, Missing::Skip);
+            let read = t.lake().manifest_list(&list, t.metadata().format_version());
+            let both_wait = async {
+                held.arrived().await;
+                while t.lake().caches().loading.manifest_lists.waiting(&list) < 2 {
+                    tokio::task::yield_now().await;
+                }
+                held.release();
+            };
+            let (found, read) = if expiry_first {
+                let (found, read, ()) = tokio::join!(biased; reachable, read, both_wait);
+                (found, read)
+            } else {
+                let (read, found, ()) = tokio::join!(biased; read, reachable, both_wait);
+                (found, read)
+            };
+            assert!(read.is_err_and(|e| is_not_found(&e)), "the expiry first: {expiry_first}");
+            assert!(found.unwrap().contains(&list), "the expiry first: {expiry_first}");
         }
     }
 

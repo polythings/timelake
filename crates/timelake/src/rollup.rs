@@ -38,7 +38,6 @@ use crate::ranges::{FAR, Ranges, ceil, complement, floor, merge};
 use crate::storage::Uploads;
 use crate::table::{LiveEntry, Table};
 use crate::upgrade::build_index;
-use crate::write::file_partition;
 use crate::{format_duration, parse_duration, property, summary};
 
 use columns::CREATE_AGAIN;
@@ -224,7 +223,7 @@ pub(crate) fn changed(raw: &Table, files: &[LiveEntry], after: Option<i64>, widt
 /// nothing then.
 pub(crate) fn partitions(table: &Table, files: &[LiveEntry]) -> Option<Ranges> {
     table.contract().chunk?;
-    let partitions: Option<HashSet<i32>> = files.iter().map(|f| file_partition(&f.data_file)).collect();
+    let partitions: Option<HashSet<i32>> = files.iter().map(|f| table.partition_of(f)).collect();
     partitions?.into_iter().map(|p| partition_times(table, p)).collect::<Option<_>>().map(merge)
 }
 
@@ -242,7 +241,7 @@ fn dropped_spans(raw: &Table, files: &[LiveEntry]) -> Ranges {
     // The oldest file of each partition, by when it was committed.
     let mut partitions = BTreeMap::new();
     for f in files {
-        let Some(partition) = file_partition(&f.data_file) else { return vec![] };
+        let Some(partition) = raw.partition_of(f) else { return vec![] };
         let first = partitions.entry(partition).or_insert(f.sequence_number);
         *first = f.sequence_number.min(*first);
     }
@@ -851,8 +850,8 @@ async fn has_partitions_of(newer: &Table, raw: &Table) -> Result<bool> {
     let Some(snapshot) = raw.current_snapshot().filter(|_| newer.version() != raw.version()) else { return Ok(true) };
     let files = newer.files().await?;
     let old = files.iter().filter(|f| f.sequence_number <= snapshot.sequence_number());
-    let there: HashSet<_> = old.map(|f| file_partition(&f.data_file)).collect();
-    Ok(raw.files().await?.iter().all(|f| there.contains(&file_partition(&f.data_file))))
+    let there: HashSet<_> = old.map(|f| newer.partition_of(f)).collect();
+    Ok(raw.files().await?.iter().all(|f| there.contains(&raw.partition_of(f))))
 }
 
 /// The record of a table whose retention has dropped nothing that a rollup has.
@@ -950,7 +949,7 @@ async fn dropped_unrecorded(raw: &Table) -> Result<Dropped> {
         // retention count as dropped.
         let past = kept_from.filter(|_| gone_back).unwrap_or(-FAR);
         let is_past = |f: &LiveEntry| {
-            let times = file_partition(&f.data_file).and_then(|p| partition_times(raw, p));
+            let times = raw.partition_of(f).and_then(|p| partition_times(raw, p));
             times.is_some_and(|times| times.end <= past)
         };
         let is_known = |f: &&LiveEntry| after.is_none_or(|r| f.sequence_number <= r) && !is_past(f);
@@ -1129,6 +1128,7 @@ mod tests {
         Cut, FaultyStore, Op, answer, append_by_sort_order, append_without_index, away_from_midnight, batch,
         change_metadata, faulty_lake, no_maintenance, opts, reopen, schema,
     };
+    use crate::write::file_partition;
     use crate::{MaintainOptions, MaintainReport, Session, TableOptions, UpgradeOptions, UpgradeStep};
 
     #[test]

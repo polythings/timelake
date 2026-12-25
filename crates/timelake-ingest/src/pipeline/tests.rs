@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use tempfile::TempDir;
 use timelake::arrow::array::{ArrayRef, AsArray, Float64Array, RecordBatch, StringArray, TimestampMicrosecondArray};
 use timelake::arrow::datatypes::{Int64Type, Schema};
-use timelake::{MaintainOptions, Session, TableOptions};
+use timelake::{AppendOptions, MaintainOptions, Session, TableOptions};
 use tokio::runtime::Runtime;
 use tokio::sync::Semaphore;
 
@@ -23,6 +23,7 @@ mod changes;
 mod http;
 mod limits;
 mod order;
+mod rules;
 
 const LONG: Duration = Duration::from_secs(60);
 /// Far longer than what is waited for takes, for tests that would otherwise wait for a bug.
@@ -399,6 +400,8 @@ enum Fault {
     FailFirst(usize),
     /// The first attempt lands, and its result isn't known.
     UnknownOnce,
+    /// The first attempt doesn't land, and its result isn't known. Meanwhile that of another process does.
+    AnotherLands,
 }
 
 /// The lake's table with a fault, and permits that say when it was reached.
@@ -408,6 +411,20 @@ struct Faulty {
     fault: Fault,
     attempts: AtomicUsize,
     reached: Semaphore,
+    /// How often the rows of a batch were asked for, and what the table says to that.
+    looked_up: AtomicUsize,
+    history: Mutex<History>,
+}
+
+/// What a table says when it is asked for the rows of a batch that it has.
+#[derive(Clone, Copy, Debug, Default)]
+enum History {
+    #[default]
+    Kept,
+    /// Nothing the first time, for a reason that passes.
+    FailsOnce,
+    /// The snapshot expired since the batch was found.
+    Expired,
 }
 
 #[async_trait]
@@ -431,22 +448,49 @@ impl Destination for Faulty {
                 self.table.append(parts).await?;
                 return Err(timelake::Error::CommitUnknown("the connection broke".into()).into());
             }
+            Fault::AnotherLands if attempt == 0 => {
+                self.reached.add_permits(1);
+                while !self.table.known(&[parts[0].id.clone()]).await?[0] {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                return Err(timelake::Error::CommitUnknown("the connection broke".into()).into());
+            }
             Fault::HangAfter => drop(self.table.append(parts).await?),
             _ => return self.table.append(parts).await,
         }
         self.reached.add_permits(1);
         std::future::pending().await
     }
+
+    async fn known(&self, ids: &[String]) -> Result<Vec<bool>, AppendError> {
+        self.table.known(ids).await
+    }
+
+    async fn rows(&self, id: &str) -> Result<Option<Vec<RecordBatch>>, AppendError> {
+        let asked = self.looked_up.fetch_add(1, Ordering::SeqCst);
+        let history = *self.history.lock().unwrap();
+        match history {
+            History::FailsOnce if asked == 0 => Err(timelake::Error::Invalid("the store is down".into()).into()),
+            History::Expired => Ok(None),
+            _ => self.table.rows(id).await,
+        }
+    }
 }
 
 async fn open_faulty(dir: &TempDir, more: &str, fault: Fault) -> (Pipeline, Arc<Faulty>) {
-    let (lake, config) = (lake(dir), config(dir, more));
+    start_faulty(dir, config(dir, more), fault).await
+}
+
+async fn start_faulty(dir: &TempDir, config: Config, fault: Fault) -> (Pipeline, Arc<Faulty>) {
+    let lake = lake(dir);
     let table = open_table(&lake, &config.outputs.table).await.unwrap();
     let destination = Arc::new(Faulty {
         table: LakeTable::new(table.clone(), config.outputs.table.when_replaced),
         fault,
         attempts: AtomicUsize::new(0),
         reached: Semaphore::new(0),
+        looked_up: AtomicUsize::new(0),
+        history: Mutex::default(),
     });
     (Pipeline::start(&lake, config, &table, destination.clone()).await.unwrap(), destination)
 }
@@ -945,6 +989,15 @@ impl Destination for Remembering {
         let rows = parts.iter().flat_map(|p| &p.rows).map(RecordBatch::num_rows).sum();
         self.rows.fetch_add(rows, Ordering::SeqCst);
         Ok(Appended::Written(1))
+    }
+
+    async fn known(&self, ids: &[String]) -> Result<Vec<bool>, AppendError> {
+        let known = self.known.lock().unwrap();
+        Ok(ids.iter().map(|id| known.contains(id)).collect())
+    }
+
+    async fn rows(&self, _: &str) -> Result<Option<Vec<RecordBatch>>, AppendError> {
+        Ok(None)
     }
 }
 

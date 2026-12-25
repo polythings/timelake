@@ -3,9 +3,8 @@
 //! hasn't removed yet.
 //!
 //! Every file is sorted by the key and free of duplicates on its own (a write keeps the last of
-//! equal keys), so only files of one partition whose key bounds overlap can share a key (after a
-//! rename, see [`apart_in_time`]). Such files
-//! are read with their commit rank as a constant column, split by a hash of the series (every copy
+//! equal keys), so only files of one partition whose key bounds overlap can share a key (if other
+//! programs changed the table, see [`apart_in_time`]). Such files are read with their commit rank as a constant column, split by a hash of the series (every copy
 //! of a key lands in the same slice), each slice merged by `(series…, time, rank)`, and [`DedupExec`]
 //! keeps the last row of each key in each slice.
 
@@ -47,10 +46,10 @@ use crate::write::file_partition;
 /// The column that carries each file's commit rank in a deduplicated scan (dropped before output).
 pub(super) const RANK: &str = "__timelake_rank";
 
-/// `files` (indices) in sets that have no time in common: by partition, unless the contract says that names of key columns
-/// have moved. Timelake 0.7.0 and older chose a row's partition by the time column's name, so then the bounds decide.
+/// `files` (indices) in sets that have no time in common: by partition, or by their bounds if
+/// [the partitions don't tell](Table::partitions_tell_times).
 pub(super) fn apart_in_time(table: &Table, files: &[LiveEntry]) -> Vec<Vec<usize>> {
-    if !table.contract().key_names_moved {
+    if table.partitions_tell_times() {
         let mut partitions: BTreeMap<Option<i32>, Vec<usize>> = BTreeMap::new();
         for (i, f) in files.iter().enumerate() {
             partitions.entry(file_partition(&f.data_file)).or_default().push(i);
@@ -174,7 +173,8 @@ pub(super) struct Split {
 /// What [`DedupExec`] hashes to pick a row's slice.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SplitBy {
-    /// The series: each series whole in one slice, sorted by time.
+    /// The series: each series whole in one slice, sorted by time. Without a series key, all rows are one series, and
+    /// the other slices have none.
     Series,
     /// The whole key, series and time: every core busy when a query reads few series.
     Key,
@@ -282,7 +282,7 @@ impl DedupExec {
         // Copies share the series, so splitting by it alone is enough, and leaves each series whole
         // in one slice, sorted by time: what windows and groups by series need downstream. When a
         // query reads only a few series, splitting by the whole key keeps every core busy.
-        let by = if split.by == SplitBy::Series && keys.len() > 1 { &keys[..keys.len() - 1] } else { &keys[..] };
+        let by = if split.by == SplitBy::Series { &keys[..keys.len() - 1] } else { &keys[..] };
         let hash = by.iter().map(|&k| Arc::new(Column::new(schema.field(k).name(), k)) as Arc<dyn PhysicalExpr>);
         let partitioning = Partitioning::Hash(hash.collect(), split.slices.max(1));
         let order = order_of_groups(&schema, ordering.clone());
@@ -304,6 +304,11 @@ impl DedupExec {
             properties,
             metrics: ExecutionPlanMetricsSet::new(),
         })
+    }
+
+    /// Whether each series' rows are all in one slice, in the order of their time.
+    pub(super) fn keeps_series_whole(&self) -> bool {
+        self.split_by == SplitBy::Series
     }
 }
 

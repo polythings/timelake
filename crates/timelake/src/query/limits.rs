@@ -115,10 +115,14 @@ pub(super) fn query_timeout(options: &ConfigOptions) -> Option<Duration> {
     session::<Option<Duration>>(options, property::QUERY_TIMEOUT).flatten()
 }
 
-/// The result of `work`, or an error if it takes longer than `timeout`.
-pub(super) async fn within<T>(timeout: Option<Duration>, work: impl Future<Output = Result<T>>) -> Result<T> {
+/// The result of `work`, or an error if it takes longer than what `spent` leaves of `timeout`.
+pub(super) async fn within<T>(
+    timeout: Option<Duration>,
+    spent: Duration,
+    work: impl Future<Output = Result<T>>,
+) -> Result<T> {
     let Some(timeout) = timeout else { return work.await };
-    tokio::time::timeout(timeout, work).await.unwrap_or_else(|_| Err(timed_out(timeout)))
+    tokio::time::timeout(timeout.saturating_sub(spent), work).await.unwrap_or_else(|_| Err(timed_out(timeout)))
 }
 
 fn timed_out(timeout: Duration) -> Error {
@@ -152,7 +156,7 @@ impl AnalyzerRule for Optimizing {
 pub(super) struct QueryLimits {
     memory: Option<MemoryLimit>,
     timeout: Option<Duration>,
-    /// What loading its tables and planning it took of the timeout.
+    /// What loading its tables and planning it took of the timeout, and an earlier try that was outdated.
     planning: Duration,
     optimizing: Optimizing,
 }
