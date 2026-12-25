@@ -93,13 +93,14 @@ pub(crate) async fn append(table: &Table, append: Append, data: &Uploads) -> Res
         let offered = together.then_some(&offer);
         let (call, base) = take(table, bytes, data, &mut attempts, offered).await?;
         let seat = match call {
-            Some(Call::Joined(seat)) => seat,
-            Some(Call::Turn(turn)) if together => match Joint::start(&base, turn, &offer) {
-                Ok(seat) => seat,
-                Err(turn) => return alone(base, Some(turn), attempts, &offer.append, data).await,
-            },
-            Some(Call::Turn(turn)) => return alone(base, Some(turn), attempts, &offer.append, data).await,
-            None => return alone(base, None, attempts, &offer.append, data).await,
+            Some(Call::Joined(seat)) => Ok(seat),
+            Some(Call::Turn(turn)) if together => Joint::start(&base, turn, &offer).map_err(Some),
+            Some(Call::Turn(turn)) => Err(Some(turn)),
+            None => Err(None),
+        };
+        let seat = match seat {
+            Ok(seat) => seat,
+            Err(turn) => return Box::pin(alone(base, turn, attempts, &offer.append, data)).await,
         };
         match seat.answer().await {
             Answer::Committed(committed) => {
@@ -461,11 +462,15 @@ impl Joint {
                 None
             }
             Err(Error::CommitUnknown(why)) => {
-                members.iter_mut().for_each(|member| drop(member.tell(Answer::Unknown(why.clone()))));
+                for member in &mut members {
+                    member.tell(Answer::Unknown(why.clone()));
+                }
                 None
             }
             Ok(None) | Err(_) => {
-                members.iter_mut().for_each(|member| drop(member.tell(Answer::Alone)));
+                for member in &mut members {
+                    member.tell(Answer::Alone);
+                }
                 batch_ids
             }
         };

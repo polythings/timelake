@@ -122,11 +122,24 @@ Timelake writes its own commits rather than using iceberg-rust’s transaction A
 
 Commits that one lake object makes to the same table don’t race. They wait in a queue, first come, first served, and each starts from the version that the one before it made, so none of them loses an attempt to another. So open one lake for all threads or tasks of a process: if a program opens the same warehouse twice, the commits of the two lake objects race, as those of two processes do. Commits to different tables never wait for each other.
 
+- **Appends that wait go into one commit.** An append whose turn it is also commits those that wait right behind it. Each keeps its own data files, and gets its own answer: the number of its rows, files, and bytes, whether it’s a duplicate, or its own error. The version is the same for all of them.
 - Only the commit itself waits: reading, sorting, and encoding the rows, uploading files of 1 MiB and more, and the maintenance after an append go on beside it. Smaller data files are uploaded while the commit waits.
 - The wait counts for [`commit-timeout`](/docs/settings). When that time is up, the commit makes one attempt outside the queue. If that loses to another process, the error says how long it waited.
-- A commit that fails or is cancelled leaves the queue. If the queue doesn’t move for 5 seconds, because a commit is slow or keeps losing to other processes, the ones behind it go on without it.
+- An append that fails or is cancelled leaves the queue. If the queue doesn’t move for 5 seconds, because a commit is slow or keeps losing to other processes, the ones behind it go on without it.
 - Expiry, and changes of settings and columns, don’t wait in the queue. They race as before.
-- [`timelake_commit_queue=off`](/docs/storage) turns the queue off. The commits then race, and the ones that lose try again.
+- With [`timelake_commit_queue=one-by-one`](/docs/storage), each append in the queue has a commit of its own. With `off`, there is no queue: the commits race, and the ones that lose try again.
+
+Appends go into one commit up to the first one that doesn’t fit, which has the next turn. An append doesn’t fit if:
+
+- it has a batch that is in the commit already, or a numbered batch of the same input;
+- it sets a snapshot property to another value than one before it, such as the state of the same ingestion;
+- it was made with another version of the table’s schema;
+- it wrote to the same time partitions as one before it, and the table has no insertion time (`ingest_time=False`), or the rows brought theirs: nothing would say which of two rows with the same series and time is the later one;
+- the commit would get more than 1,000 batches or more than 1,000 data files.
+
+If the commit fails, each append tries again alone. If its outcome isn’t known, each gets that error (“commit outcome unknown”), and each can be sent again with its [batch ids](#batch-ids). One of the appends does the maintenance that is due, and only that one’s result reports it. The snapshot’s summary has the ids of all batches, and the number of appends (`timelake.appends`). It doesn’t say which rows came with which append.
+
+The commit runs on the [Tokio](https://tokio.rs) runtime of the append whose turn it was. If a Rust program has several runtimes, and that one stops or stands still, the others go on without it after 5 seconds, or, if the new version is already on its way to the store, get the unknown outcome after 30. The Python package has one runtime for all threads.
 
 What the queue does was measured on S3 with a table of 1,000 files, for one process (times in ms, without the queue → with it):
 

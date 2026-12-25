@@ -211,7 +211,10 @@ class Table:
         batch_ids: Sequence[str] | None = None,
         batch_number: tuple[str, int] | None = None,
     ) -> AppendResult:
-        """Appends Arrow data as one commit.
+        """Appends Arrow data in one commit, all of it or nothing.
+
+        Appends that other threads make to the table through the same ``Lake`` while they wait can go into the same
+        commit (the storage option ``timelake_commit_queue``).
 
         Columns are matched by name and cast to the table's types; missing nullable columns become nulls.
 

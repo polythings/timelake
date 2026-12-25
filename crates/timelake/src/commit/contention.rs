@@ -125,7 +125,8 @@ async fn writer(lake: Lake, w: i32, writers: Writers, run: Duration) -> (Vec<Dur
 async fn measure() {
     let set = |name: &str| std::env::var(name).ok().and_then(|value| value.parse().ok());
     let (run, rounds) = (Duration::from_secs(set("TL_SECONDS").unwrap_or(20)), set("TL_ROUNDS").unwrap_or(3));
-    let cases = [(1, 1, 0), (1, 4, 0), (1, 8, 0), (1, 32, 0), (1, 8, 1000), (2, 4, 0), (4, 8, 0), (8, 1, 0)];
+    let cases =
+        [(1, 1, 0), (1, 4, 0), (1, 8, 0), (1, 32, 0), (1, 8, 1000), (1, 32, 1000), (2, 4, 0), (4, 8, 0), (8, 1, 0)];
     for maintain in [false, true] {
         for (processes, each, period) in cases {
             for queue in [CommitQueue::OneByOne, CommitQueue::On] {
