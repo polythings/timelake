@@ -67,6 +67,7 @@ pub use query::{
 pub use rollup::RollupRefresh;
 pub use schema::parse_schema;
 pub use table::{LiveEntry, Table};
+pub use timelake_format::batch_ids::{BatchId, BatchNumber};
 pub use timelake_format::contract::{Chunk, Contract, TableOptions};
 pub use timelake_format::name::{DEFAULT_NAMESPACE, TableName};
 pub use timelake_format::rows::{align_batch, latest_per_series};

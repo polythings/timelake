@@ -65,8 +65,14 @@ export interface Store {
 }
 
 export interface AppendRowsOptions {
-  /** Idempotency key: appending the same batch id twice commits once, as long as the first snapshot is kept. */
+  /** Idempotency key: appending the same batch id twice commits once, as long as the table knows the id (`batch-id-retention`, 7 days). */
   batchId?: string
+  /**
+   * The ids of several batches that the rows are. They are committed together. If the table knows them all, the append
+   * is a duplicate. If it knows some of them, nothing is written, and the error has those as `knownBatchIds`: append the
+   * rows of the others.
+   */
+  batchIds?: string[]
   /** Extra snapshot summary properties. */
   properties?: Record<string, string>
   /** Run maintenance after the append (default: the table's `auto-maintain`, on unless turned off). */

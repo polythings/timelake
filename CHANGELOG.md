@@ -10,6 +10,19 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Added
 
+- An append can carry the ids of several batches: `append(…, batch_ids=[…])` in Python, `batchIds` in JavaScript,
+  `AppendOptions::batch_ids` in Rust. They are committed with the rows, all or none, in one commit. If the table has them
+  all, the append is a duplicate. If it has some, nothing is written, and the error names those (`BatchesKnownError`,
+  `known`). 0.7.0 doesn't find these ids: update every writer.
+- A table knows a batch id for 7 days after its commit, no longer only while the snapshot is kept, which was an hour, or
+  100 commits by any writer. The settings `batch-id-retention` and `max-batch-ids` change that. The ids of expired
+  snapshots are in one file that writers read and queries don't.
+- A batch can have a number beside its id, for senders that number their batches and append them in that order:
+  `append(…, batch_number=("line 1", 42))` in Python, `BatchId::number` in Rust. The table keeps the last number of each
+  input without a time limit (`Table.batch_number(input)`). A batch with that number or a lower one is a duplicate.
+- Snapshot summary properties that start with `timelake.ingest.` go on to every later snapshot, through compaction,
+  retention, and other writers' appends: for programs that keep their position in a stream in the table. They outlast
+  their snapshot, also after commits of other engines.
 - `timebench compat` lets this version and the last release append to, maintain, and read the same tables in turns: many
   kinds of tables, each form of the head, and several orders of who does what. The Python package and the TypeScript
   client of both versions have to give the answers worked out from the rows. CI runs a part, the release script all.
@@ -54,30 +67,39 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   and the five slowest commits, with what they did and what the machine waited for meanwhile.
 - `timelake-ingest`, a Rust library for programs that receive records ([docs](https://timelake.dev/docs/ingestion)): a
   pipeline from one YAML file takes JSON, newline-delimited JSON or Arrow batches, changes them with SQL if asked to,
-  and commits them by age, size or row count. Batches sent again to an input with the same id are written once while
-  the table's history has their commit; records that can't be read or don't fit go to a dead-letter table as they were
-  sent, with the reason; a full pipeline refuses new batches at once, and a batch can take only so much memory. Of two
-  values for one reading, the one accepted later counts, also after a join. In the repository, not on crates.io yet.
+  and commits them by age, size or row count. Batches sent again to an input with the same id are written once for as
+  long as the table knows the id, a week by default; records that can't be read or don't fit go to a dead-letter table
+  as they were sent, with the reason; a full pipeline refuses new batches at once, and a batch can take only so much
+  memory. Of two values for one reading, the one accepted later counts, also after a join. In the repository, not on
+  crates.io yet.
 - `timelake-ingest` takes batches by HTTP too: JSON, newline-delimited JSON, Arrow IPC, and InfluxDB line protocol, with
   gzip or zstd. A request is answered once its rows are committed, with 429 when the pipeline is full, and with 503 when
   the commit takes too long. It listens on localhost by default, and other addresses need a bearer token. Lines of one
   request with the same measurement, tags, and time make one row, as in InfluxDB.
+- `timelake-ingest` reads records that are inside a JSON message: in an envelope (`decode.envelope`), as AWS IoT Core
+  rules make them, also as base64 and compressed, and in an array next to the fields they share (`decode.records`). A
+  rejected one is a dead letter by itself, with what was around it.
 - `timelake-ingest`, a program that runs a pipeline as a service, with a health check and Prometheus metrics. When it is
   told to stop, it commits what it holds and answers the requests that wait for it.
 - Rules in `timelake-ingest` ([docs](https://timelake.dev/docs/ingestion#rules)): a value over or under a limit with
   hysteresis, one that changes too fast or not at all, a series without new rows, or any condition in SQL on a row. When
   it begins and when it ends, an event goes to the table `<table>_events`, before the batch is acknowledged. Several
   processes can take the rows of one source: each incident is raised once and cleared once, also if one of them ends.
-- `Table::rows_of_batch` in Rust returns the rows that the append with a batch id wrote, while the table's history has it.
-  `Table::has_batch` says whether it does, which is also so when the files are gone by now.
+- `Table::find_batches` in Rust says which of several batch ids a table has, and in which append each came.
+  `Table::rows_of_append` returns the rows that an append wrote, as long as the table has its snapshot, and
+  `Table::rows_of_batch` those of the append with a batch id.
 - `Table::earlier_schemas` in Rust returns the schemas that the table had before the one it has now.
-- `timelake-catalog`, an Iceberg REST catalog over a warehouse's tables, for engines that find tables through a catalog. It
-  keeps no state, so tables need no registration, and what others commit to the bucket is there at the next request. So
-  far it serves the configuration, namespaces, tables, and commits to a table, while Timelake's own writers commit to the
-  same bucket. A commit after which Timelake couldn't read or write the table is refused with the reason, such as one with
-  row-level deletes. The program listens on this machine only unless told otherwise, and needs a token
-  (`TIMELAKE_CATALOG_TOKEN` or `--token-file`) or `--allow-anonymous` where other machines reach it. In the repository, not
-  on crates.io yet ([spec 32](https://timelake.dev/spec/0032-rest-catalog)).
+- `timelake-catalog`, an Iceberg REST catalog over a warehouse's tables, for engines that find tables through a catalog.
+  It keeps no state, so tables need no registration, and what others commit to the bucket is there at the next request.
+  So far it serves the configuration, namespaces, tables, commits to a table, and drops, while Timelake's own writers
+  commit to the same bucket. A commit after which Timelake couldn't read or write the table is refused with the reason,
+  such as one with row-level deletes. The program listens on this machine only unless told otherwise, and needs a token
+  (`TIMELAKE_CATALOG_TOKEN` or `--token-file`) or `--allow-anonymous` where other machines reach it. In the repository,
+  not on crates.io yet ([spec 32](https://timelake.dev/spec/0032-rest-catalog)).
+- A table can be dropped without its files, as `DROP TABLE` in most engines does, and they ask the REST catalog for it:
+  `timelake drop --keep-files`, `drop_table(…, keep_files=True)` in Python, and `Lake::drop_table_keeping_files` in Rust.
+  A new table under the name has nothing to do with the files, and `timelake drop` deletes them, before or after
+  ([Dropping a table](https://timelake.dev/docs/architecture#dropping-a-table)).
 - For programs that commit what another engine wrote (Rust): `Table::commit_metadata` publishes metadata made of a table's
   newest version as an append is published, and refuses settings and columns that Timelake can't go on with.
   `Lake::on_store` opens a warehouse on an `ObjectStore` that the program made.
@@ -156,6 +178,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Fixed
 
+- A batch that is sent again counts as written only if the newest version of the table has it. A process that had the
+  table open answered from its own version: also after another one had dropped the table, or taken the batch out with a
+  rollback.
 - Appends and compaction on a table that another program partitioned, or whose partitioning or `chunk-interval` it
   changed, are an error that says so, in the engine and in the TypeScript client
   ([#318](https://github.com/polythings/timelake/issues/318)). They panicked, or wrote files with a partition value by
@@ -430,7 +455,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   table's last version, and the version hint: two small files. The next table goes on from the marker's number instead
   of starting at version 1 again, so nothing of the old table is ever above it. A drop that was cut short is finished
   by the next one. As before, `drop_table` drops the table that has the name when it is called: if another process has
-  created a new one since, repeating the drop deletes that one. The errors say so. **If you write to a table from
+  created a new one since, repeating the drop deletes that one. The errors say so. If the new one is there before the
+  files of the old one were deleted, they stay beside it, and the drop is an error. **If you write to a table from
   several processes, or read the lake from them, upgrade all of them before you drop it.** With Timelake 0.7.0 beside
   newer versions:
   - `SHOW TABLES` and queries on `information_schema` fail in 0.7.0 for the whole lake as long as there is a name whose
@@ -469,8 +495,7 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   error, which adds up to 1.5 seconds of waiting. A `Store` of your own for the JavaScript writer must not repeat
   `putIfAbsent` itself (the AWS SDK does by default).
 - The error "commit outcome unknown", its documentation, and that of batch ids say what to do: repeat an append with the
-  same batch id. The id is known only as long as the snapshot of the first append is kept, which the documentation left
-  out in places. Before repeating a rollback, look whether the first one went through: a second rollback takes out what
+  same batch id. Before repeating a rollback, look whether the first one went through: a second rollback takes out what
   others appended after the first. After this error, a Python `Table` goes on from the newest version.
 - A process that had a table open and was idle while others committed and expired kept reading its old version. It now
   finds the newest one, as it does a table that was dropped and created again.
