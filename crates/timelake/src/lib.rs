@@ -60,7 +60,7 @@ pub use commit::CommitInfo;
 pub use error::{Error, Result};
 pub use info::{ColumnInfo, PartitionInfo, RollupInfo, SnapshotInfo, TableInfo};
 pub use lake::Lake;
-pub use maintain::{MaintainOptions, MaintainReport, MaintainSteps};
+pub use maintain::{Appended, MaintainOptions, MaintainReport, MaintainSteps};
 pub use query::{
     QueryResult, QueryStats, RollupStatement, ScanStats, Session, SessionSettings, Statement, plan_query, session_key,
     with_stack_for,
