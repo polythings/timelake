@@ -217,25 +217,30 @@ After each case, a new lake reads every row, which is compared with what was sen
 there exactly once with its value (`missing_by_writer` says whose aren't), no two appends report the same table version,
 and a lake opened before the case sees the same rows. The command fails otherwise.
 
-**Results on S3** (2026-12-24, from an m8gd.8xlarge in the bucket's region that did nothing else; 5,000 rows per append,
-one short run of each case: 20 to 25 s, the last one 55 s). The first number is commits per second, the second the p95 of
-an append:
+**Results on S3** (from an m8gd.8xlarge in the bucket's region; 5,000 rows per append, one short run of each case: 20 to
+25 s, the last one 38 to 55 s). The first number is commits per second, the second the p95 of an append. The first two
+columns are from 2026-12-24, when nothing else ran on the machine. The third is from 2026-12-25, when other jobs did, so
+it says which rows are there and what failed, and its times only roughly:
 
-| Case | 0.7.0 | main with #276 |
-|---|---|---|
-| 1 writer, closed loop | 8.5, 157 ms; **a reader opened before stays on the empty table** | 7.9, 182 ms |
-| 4 writers, closed loop | 16.5, 619 ms; **540,000 of 1,675,000 rows missing** | 8.5, 1.7 s; **13 appends failed** (#317) |
-| 8 writers, closed loop | 21.3, 1.2 s; **1,195,000 of 2,350,000 rows missing** | 8.4, 4.4 s; **7 appends failed** (#317) |
-| 16 writers, closed loop | 28.4, 1.9 s; **1,875,000 of 3,075,000 rows missing** | 7.8, 14.4 s |
-| 1, 4, 8, and 16 writers, one append each every 5 s | up to 2.6, 1.1 s; all rows there | up to 2.6, 1.3 s; all rows there |
-| 2 writers, one waits while the other commits 150 times | 7.5, 273 ms; **25,000 of 1,960,000 rows missing**, 49 appends failed | 7.3, 1.1 s; **7 appends failed** (#317) |
+| Case | 0.7.0 | With #276 | main at 50c7f39 |
+|---|---|---|---|
+| 1 writer, closed loop | 8.5, 157 ms; **a reader opened before stays on the empty table** | 7.9, 182 ms | 7.8, 230 ms |
+| 4 writers, closed loop | 16.5, 619 ms; **540,000 of 1,675,000 rows missing** | 8.5, 1.7 s; **13 appends failed** (#317) | 8.1, 1.4 s |
+| 8 writers, closed loop | 21.3, 1.2 s; **1,195,000 of 2,350,000 rows missing** | 8.4, 4.4 s; **7 appends failed** (#317) | 7.0, 6.2 s |
+| 16 writers, closed loop | 28.4, 1.9 s; **1,875,000 of 3,075,000 rows missing** | 7.8, 14.4 s | 6.9, 11.2 s |
+| 1, 4, 8, and 16 writers, one append each every 5 s | up to 2.6, 1.1 s | up to 2.6, 1.3 s | up to 2.6, 1.1 s |
+| 2 writers, one waits while the other commits 150 times | 7.5, 273 ms; **25,000 of 1,960,000 rows missing**, 49 appends failed | 7.3, 1.1 s; **7 appends failed** (#317) | 7.7, 814 ms |
+
+Where nothing else is said, all rows are there once and no append failed.
 
 0.7.0 is fast here because it loses commits: writers on versions of their own don't wait for each other. Since
 [#276](https://github.com/polythings/timelake/pull/276), every commit is checked, no row is missing or twice, and one table
-takes about 8 commits per second, however many writers there are. The rest wait, and some give up with a conflict (36
-times with 16 writers) and send again: use few writers with larger batches. An append that failed ("commit outcome unknown", [#317](https://github.com/polythings/timelake/issues/317)) was
-sent again until it went through. The files are in `results/writers/`; there, `label` says which Timelake ran. `commit`
-and `versions` don't: the builds were unpacked beside the installed package. Runs since 2026-12-24 say it in `build`.
+takes about 8 commits per second, however many writers there are. The rest wait, and some give up with a conflict (31
+to 36 times with 16 writers) and send again: use few writers with larger batches. An append that failed ("commit outcome
+unknown", [#317](https://github.com/polythings/timelake/issues/317)) was sent again until it went through. Since
+[#330](https://github.com/polythings/timelake/pull/330) none fails. The files are in `results/writers/`; there, `label`
+says which Timelake ran. `commit` and `versions` don't: the builds were unpacked beside the installed package. Runs since
+2026-12-24 say it in `build`.
 
 `TIMEBENCH_PROXY`, `TIMEBENCH_PROXY_ADMIN`, and `TIMEBENCH_S3_SETUP` (the store itself) give other addresses than
 `localhost:59100`, `localhost:59101`, and `localhost:59000`, so that runs can share a machine.

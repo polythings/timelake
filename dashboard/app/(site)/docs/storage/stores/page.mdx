@@ -6,7 +6,7 @@ What a lake needs in each store: a bucket, credentials, an endpoint and a region
 
 | Store | Conditional writes | Tested by us |
 | --- | --- | --- |
-| [AWS S3](#aws-s3) | [Documented](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html) | The weekly [benchmark](/benchmarks), with one writer per table |
+| [AWS S3](#aws-s3) | [Documented](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html) | By hand in December 2026, with up to 16 writers that committed at once, and by the weekly [benchmark](/benchmarks) with one |
 | [S3 Express One Zone](#s3-express-one-zone) | [Documented](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html) | By hand in December 2026, with six writers that committed at once |
 | [Tigris](#tigris) | [Documented](https://www.tigrisdata.com/docs/objects/conditionals/), with a limit that depends on the bucket’s location | By hand in October 2026, with one writer |
 | [RustFS](#rustfs) | Tested | By CI on every change, with several writers that commit at once |
