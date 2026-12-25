@@ -6,7 +6,6 @@ use std::collections::{HashMap, HashSet};
 
 use arrow_array::RecordBatch;
 
-use crate::AutoMaintainBy;
 use crate::batch_ids::{self, BatchId, Named};
 use crate::commit::{Change, CommitInfo, commit};
 use crate::error::{WriteError, WriteResult};
@@ -15,6 +14,7 @@ use crate::footer;
 use crate::iceberg::{DataFile, partition_values};
 use crate::layout::{data_file_uri, partition_dir};
 use crate::maintain::{MaintainOptions, MaintainReport, maintain};
+use crate::metadata::TimelakeMetadata;
 use crate::rows::{latest_of_sorted, sort_and_split};
 use crate::store::{Host, Upload, uuid_v4, uuid_v7};
 use crate::table::TableState;

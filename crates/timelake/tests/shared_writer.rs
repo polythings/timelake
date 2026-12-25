@@ -5585,8 +5585,6 @@ async fn both_writers_carry_an_ingestions_state_on() {
 /// committed: their snapshots don't have it, and the last one that did has expired.
 #[tokio::test(flavor = "multi_thread")]
 async fn both_writers_know_a_batch_by_its_number() {
-    use timelake_format::maintain::{MaintainOptions as SharedMaintain, maintain};
-
     let numbered = |number: u64| {
         vec![BatchId { id: format!("b{number}"), number: Some(BatchNumber { of: "plant/line 1".into(), number }) }]
     };
@@ -5629,16 +5627,17 @@ async fn both_writers_know_a_batch_by_its_number() {
             }
             metadata["properties"][timelake::property::INGEST_STATE] = state.into();
         });
+        let expire = MaintainOptions { compact: false, retention: false, ..MaintainOptions::default() };
         if engine_expires {
-            open(dir.path()).table("iot.r").await.unwrap().maintain(MaintainOptions::default()).await.unwrap();
+            open(dir.path()).table("iot.r").await.unwrap().maintain(expire).await.unwrap();
             timelake::flush().await;
         } else {
-            maintain(&&host, load().await, &SharedMaintain::default()).await.unwrap();
+            timelake_format::maintain::maintain(&&host, load().await, &expire).await.unwrap();
         }
-        let summaries = open(dir.path()).table("iot.r").await.unwrap();
-        let has_state = |key: &String| key.starts_with("timelake.ingest.");
-        let compacted = summaries.current_snapshot().unwrap().summary().additional_properties.keys().any(has_state);
-        assert!(compacted && summaries.metadata().snapshots().count() == 1, "engine: {engine_expires}");
+        // Only the property has it now.
+        let expired = open(dir.path()).table("iot.r").await.unwrap();
+        let [last] = expired.metadata().snapshots().collect::<Vec<_>>()[..] else { panic!("one snapshot is kept") };
+        assert!(last.summary().additional_properties.keys().all(|key| !key.starts_with("timelake.ingest.")));
         for number in [1, 2] {
             assert!(engine(number).await && shared(number).await, "{number}, engine: {engine_expires}");
         }
