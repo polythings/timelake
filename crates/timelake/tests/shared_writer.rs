@@ -2761,6 +2761,7 @@ async fn both_writers_record_what_was_rolled_back() {
 async fn the_shared_retention_leaves_the_first_record_to_the_engine() {
     use timelake_format::maintain::maintain;
 
+    common::away_from_midnight().await;
     let (dir, lake) = temp_lake();
     let today = chrono::Utc::now().timestamp_micros().div_euclid(DAY) * DAY;
     let dropped_before = async || reopen(&dir).table("iot.r").await.unwrap().contract().dropped_before;

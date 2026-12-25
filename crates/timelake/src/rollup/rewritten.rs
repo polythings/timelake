@@ -11,7 +11,7 @@ use super::tests::{
     without_record,
 };
 use super::*;
-use crate::testing::{FaultyStore, answer, change_metadata, no_maintenance, reopen};
+use crate::testing::{FaultyStore, answer, away_from_midnight, change_metadata, no_maintenance, reopen};
 use crate::{MaintainOptions, Session};
 
 /// Another program commits to rollup `iot.<name>`, and leaves its rows as they are.
@@ -362,6 +362,7 @@ async fn a_rewritten_rollup_can_be_rolled_back() {
 /// a record of that. If there can't be, the rollup is out of use.
 #[tokio::test]
 async fn a_rewritten_rollup_keeps_a_week_that_retention_has_cut() {
+    away_from_midnight().await;
     // The day that a week begins with.
     let week = days_ago(0).div_euclid(DAY).rem_euclid(7) + 14;
     for recorded in [true, false] {
