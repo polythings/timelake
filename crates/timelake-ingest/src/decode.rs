@@ -2,11 +2,14 @@
 //! read or doesn't fit as a [`Rejected`] with the reason.
 
 mod ipc;
+mod line_protocol;
 mod number;
 mod original;
+mod points;
 mod rows;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::ops::Range;
 
 use bytes::Bytes;
 use timelake::align_batch;
@@ -14,12 +17,13 @@ use timelake::arrow::array::RecordBatch;
 use timelake::arrow::compute::concat_batches;
 use timelake::arrow::datatypes::SchemaRef;
 
-use crate::config::{DecodeConfig, UnknownFields};
+use crate::config::{DecodeConfig, EpochUnit, UnknownFields};
 use crate::error::{Error, Result};
 use crate::halves::Halves;
 use crate::memory::{Budget, values_of};
 use crate::payload::Payload;
 use original::{items, lines, text};
+use points::{Points, Record, grouped};
 use rows::{Layout, Rows, Value, readable, shorten};
 
 /// The longest reason a record is rejected with, in characters: errors quote the values they are
@@ -66,13 +70,36 @@ pub(crate) struct Decoded {
     pub rows: Vec<RecordBatch>,
     /// The position of each row's record in the batch.
     pub records: Vec<usize>,
+    /// The positions of the others, for a row that was made of several records.
+    pub joined: BTreeMap<usize, Vec<usize>>,
     pub rejected: Vec<Rejected>,
+    /// Records left out because nothing in them has a column, as `unknown_fields: ignore` wants it.
+    pub ignored: usize,
+}
+
+impl Decoded {
+    /// How many records there were.
+    pub(crate) fn count(&self) -> usize {
+        let joined: usize = self.joined.values().map(Vec::len).sum();
+        let rejected: usize = self.rejected.iter().map(|r| r.records).sum();
+        self.records.len() + joined + rejected + self.ignored
+    }
+
+    /// The positions of the records that `rows` were made of.
+    pub(crate) fn records_of(&self, rows: Range<usize>) -> Vec<usize> {
+        let mut records = self.records[rows.clone()].to_vec();
+        records.extend(self.joined.range(rows).flat_map(|(_, others)| others));
+        records.sort_unstable();
+        records
+    }
 }
 
 /// Reads one input's records.
 #[derive(Debug)]
 pub(crate) struct Decoder {
     layout: Layout,
+    /// `decode.join_lines`.
+    join_lines: bool,
     /// `limits.max_bad_records`.
     max_bad_records: usize,
 }
@@ -105,7 +132,7 @@ impl Decoder {
         for c in 0..layout.defaults.len() {
             layout.constant(c, 1).map_err(|why| invalid("set", why))?;
         }
-        Ok(Self { layout, max_bad_records })
+        Ok(Self { layout, join_lines: config.join_lines, max_bad_records })
     }
 
     /// The schema of the rows this decoder makes.
@@ -120,20 +147,22 @@ impl Decoder {
     }
 
     /// The rows of `payload` and the records that make none, or why it is rejected as a whole: its
-    /// records can't be told apart, or take more than `budget`.
-    pub(crate) fn decode(&self, payload: &Payload, budget: &mut Budget) -> Result<Decoded, Whole> {
+    /// records can't be told apart, or take more than `budget`. `received_at` (µs) is the time of
+    /// line protocol that brings none.
+    pub(crate) fn decode(&self, payload: &Payload, received_at: i64, budget: &mut Budget) -> Result<Decoded, Whole> {
         let unreadable = |reason| Whole { records: 1, reason };
         match payload {
             Payload::Json(body) => {
                 let mut records = Records::new(self, budget);
-                items(body, |position, record| records.add(position, record)).map_err(unreadable)?;
+                items(body, |position, text| records.add_json(position, text)).map_err(unreadable)?;
                 records.finish()
             }
             Payload::Ndjson(body) => {
                 let mut records = Records::new(self, budget);
-                lines(body).for_each(|(position, record)| records.add(position, record));
+                lines(body).for_each(|(position, text)| records.add_json(position, text));
                 records.finish()
             }
+            Payload::LineProtocol { lines, unit } => self.points(lines, *unit, received_at, budget),
             // Its buffers have a budget of their own, since the rows made from them take their place.
             Payload::ArrowIpc(body) => {
                 let batches = ipc::read(body, &mut budget.clone()).map_err(unreadable)?;
@@ -141,6 +170,25 @@ impl Decoder {
             }
             Payload::Arrow(batches) => self.arrow(batches, budget),
         }
+    }
+
+    /// A row of each point of line protocol, which can have several lines.
+    fn points(&self, body: &[u8], unit: EpochUnit, now: i64, budget: &mut Budget) -> Result<Decoded, Whole> {
+        /// What a line takes until its point is a row, with its place in the list of points.
+        const LINE: usize = size_of::<Record<'_>>() + size_of::<&[Record<'_>]>();
+        let points = Points::new(&self.layout, unit, now);
+        // The list has a budget of its own, since the rows take its place.
+        let (mut lines, mut left) = (vec![], budget.clone());
+        for (position, text) in line_protocol::lines(body) {
+            left.take(LINE).map_err(|reason| Whole { records: line_protocol::lines(body).count(), reason })?;
+            let point = if self.join_lines { points.of(text) } else { None };
+            lines.push(Record { position, text, point });
+        }
+        let mut records = Records::new(self, budget);
+        for point in grouped(&mut lines) {
+            records.add(point, |layout| layout.point(point, unit, now));
+        }
+        records.finish()
     }
 
     fn arrow(&self, batches: &[RecordBatch], budget: &mut Budget) -> Result<Decoded, Whole> {
@@ -243,7 +291,7 @@ impl Decoder {
     }
 }
 
-/// Builds rows of JSON records.
+/// Builds rows of records that came as text.
 struct Records<'d> {
     decoder: &'d Decoder,
     budget: &'d mut Budget,
@@ -259,14 +307,29 @@ impl<'d> Records<'d> {
         Self { decoder, budget, rows: Rows::new(&decoder.layout), out: Decoded::default(), count: 0, over: None }
     }
 
-    fn add(&mut self, position: usize, record: &[u8]) {
-        self.count += 1;
+    /// Adds a JSON record. It is a row, whatever is in it: which of its fields are values can't be told.
+    fn add_json(&mut self, position: usize, text: &[u8]) {
+        self.add(&[Record::new(position, text)], |layout| layout.json(text).map(Some));
+    }
+
+    /// Adds the row that `read` makes of `records`: of one, or of the lines of a point. They are stored
+    /// or rejected together, since those that are sent again later would replace the row of the others.
+    fn add<'r>(
+        &mut self,
+        records: &[Record<'_>],
+        read: impl FnOnce(&Layout) -> Result<Option<Vec<Value<'r>>>, String>,
+    ) {
+        let [first, others @ ..] = records else { return };
+        self.count += records.len();
         if self.over.is_some() {
             return;
         }
         let layout = &self.decoder.layout;
         let mut bytes = layout.row_width();
-        let row = layout.read(record);
+        let Some(row) = read(layout).transpose() else {
+            self.out.ignored += records.len();
+            return;
+        };
         // Counted before the row is added, which may be a text for each of its columns.
         bytes += row.as_ref().map_or(0, |row| row.iter().map(Value::text_len).sum());
         self.over = self.budget.take(bytes).err();
@@ -274,10 +337,17 @@ impl<'d> Records<'d> {
             return;
         }
         match row.and_then(|row| self.rows.push(&row)) {
-            Ok(()) => self.out.records.push(position),
+            Ok(()) => {
+                if !others.is_empty() {
+                    let others = others.iter().map(|r| r.position).collect();
+                    self.out.joined.insert(self.out.records.len(), others);
+                }
+                self.out.records.push(first.position);
+            }
             Err(reason) => {
                 // A copy, or one bad record would keep the whole body in memory until its commit.
-                let rejected = Rejected::new(Some(position), 1, &reason, Bytes::copy_from_slice(record));
+                let texts: Vec<_> = records.iter().map(|r| r.text).collect();
+                let rejected = Rejected::new(Some(first.position), records.len(), &reason, texts.join(&b'\n').into());
                 self.over = self.budget.take(rejected.size()).err();
                 self.out.rejected.push(rejected);
             }

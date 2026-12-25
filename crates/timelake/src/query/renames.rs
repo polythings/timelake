@@ -1316,7 +1316,7 @@ async fn an_index_built_after_a_change_has_the_new_names() {
 }
 
 /// A rollup of columns that keep their names is refreshed from files with and without the change. (For one of columns
-/// that don't, see #292.)
+/// that don't, see `tests/rollup_columns.rs`.)
 #[tokio::test]
 async fn a_rollup_is_refreshed_from_files_of_both_schemas() {
     const BUCKETS: &str = "SELECT device, time_bucket(INTERVAL '1 hour', time) AS bucket, max(high) AS top FROM iot.r \

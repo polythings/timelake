@@ -13,11 +13,14 @@ use tokio::runtime::Runtime;
 use tokio::sync::Semaphore;
 
 use super::*;
+use crate::config::EpochUnit;
 use crate::destination::{AppendError, Appended, Part};
 use crate::payload::Payload;
 use crate::receipt::Committed;
 
 mod changes;
+#[cfg(feature = "http")]
+mod http;
 mod limits;
 
 const LONG: Duration = Duration::from_secs(60);
@@ -674,6 +677,26 @@ async fn processors_change_and_filter_rows() {
     assert_eq!(count(&dir, sql).await, 2);
 }
 
+/// The lines of two points can be mixed, and each dead letter still has those of its own.
+#[tokio::test]
+async fn a_processor_that_fails_on_a_point_rejects_its_lines() {
+    let dir = TempDir::new().unwrap();
+    let more = "inputs: [{type: push, name: a, decode: {schema: 'time:timestamptz, measurement:string, f:string, n:long'}}]\n\
+                processors:\n  - sql: SELECT time, measurement AS device, CAST(f AS DOUBLE) + n AS value FROM batch\n";
+    let pipeline = Pipeline::open(config(&dir, more)).await.unwrap();
+    let lines = "a f=\"hot\" 1\nb f=\"1\" 1\nc f=\"cold\" 1\na n=1i 1\nb n=2i 1\nc n=3i 1";
+    let receipt = pipeline.push(Payload::LineProtocol { lines: lines.into(), unit: EpochUnit::Seconds }).unwrap();
+    pipeline.flush().await.unwrap();
+    let done = receipt.committed().await.unwrap();
+    assert_eq!((done.rows, done.rejected), (1, 4), "{done:?}");
+    assert_eq!(done.rejections.iter().map(|r| r.record).collect::<Vec<_>>(), [Some(0), Some(2)]);
+    assert!(done.rejections.iter().all(|r| r.reason.starts_with("processor 1: ")), "{done:?}");
+    assert_eq!(count(&dir, "SELECT count(*) FROM iot.r WHERE device = 'b' AND value = 3").await, 1);
+    let letters = "SELECT count(*) FROM iot.r_dead_letter WHERE records = 2 AND payload IN \
+                   ('a f=\"hot\" 1' || chr(10) || 'a n=1i 1', 'c f=\"cold\" 1' || chr(10) || 'c n=3i 1')";
+    assert_eq!(count(&dir, letters).await, 2);
+}
+
 /// Processors read the lake's tables too, here the last value of the device before.
 #[tokio::test]
 async fn processors_join_the_lakes_tables() {
@@ -860,7 +883,11 @@ async fn batches_without_rows_are_acknowledged() {
         let pipeline = Pipeline::open(config(&dir, more)).await.unwrap();
         for batch in batches {
             let done = commit(&pipeline, batch).await;
-            assert_eq!(done, Committed { rows: 0, rejected: 0, rejections: vec![], duplicate: false }, "{more}");
+            assert_eq!(
+                done,
+                Committed { rows: 0, rejected: 0, rejections: vec![], ignored: 0, duplicate: false },
+                "{more}"
+            );
         }
         assert_eq!((pipeline.stats().commits, pipeline.stats().held_batches), (0, 0));
     }

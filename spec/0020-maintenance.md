@@ -6,7 +6,7 @@ status: in-progress
 updated: 2026-12-24
 versions: [0.1.0, 0.3.0, 0.5.0, unreleased]
 related: [13, 19, 27]
-issues: [18, 50, 271, 313]
+issues: [18, 50, 271, 313, 433]
 ---
 
 # 20. Maintenance runs, retention and expiry
@@ -40,6 +40,8 @@ metadata's snapshot log. Expiry deletes the files of snapshots replaced longer a
 on a list, `metadata/timelake-expired-<ms>-<uuid>.json` (when they may go, and their URIs, with the table's
 `table-uuid`). The time is in the name, so an expiry finds the lists that are due with one LIST and no reads. Readers
 never look at the lists, and a Timelake that doesn't know them only leaves the files, so the table format version stays.
+With many commits a minute, thousands of files wait in `metadata/`. Object stores list by prefix and don't notice. On the
+local disk, a listing reads the names in the directory and looks only at the files whose names match (#433).
 - Both kinds are listed before the version without the snapshots is published, those the run deletes itself as well.
   Whatever fails after that, a later run finds the files; a list whose version was never published names files in use,
   which stay. A list is due 10 minutes after it is written at the earliest: a concurrent run that found it earlier, still
@@ -203,3 +205,4 @@ An expiry that listed the files, or was about to, when another process did that 
 - 2026-12-24: expiry keeps the newest marker of a dropped table, and deletes all metadata files below it.
 - 2026-12-24: a run begins with the newest version, and plans a step again whose files others replaced (#337).
 - 2026-12-24: retention goes by the time bounds of the files as well as by their partitions (#347).
+- 2026-12-24: files that wait don't slow down commits and loads on the local disk (#433).

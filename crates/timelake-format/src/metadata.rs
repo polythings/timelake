@@ -13,6 +13,7 @@ use lakekit_iceberg::arrow::{data_type, schema_to_arrow};
 pub use lakekit_iceberg::metadata::{Metadata, NewSnapshot};
 use serde_json::{Map, Value};
 
+use crate::commit::{PastSnapshot, by_field_id_after};
 use crate::error::{WriteError, WriteResult};
 use crate::history::{Commit, RolledBack};
 use crate::iceberg::PartitionField;
@@ -82,6 +83,8 @@ pub trait TimelakeMetadata {
     /// Whether the current snapshot or one of its ancestors committed batch `batch_id`
     /// (`timelake.batch-id`).
     fn history_has_batch(&self, batch_id: &str) -> bool;
+    /// The sequence number after which all commits went by field ids ([`by_field_id_after`]).
+    fn by_field_id_after(&self) -> i64;
     /// The current schema's top-level columns.
     fn columns(&self) -> WriteResult<Vec<Column>>;
     /// The current schema as Arrow's, without the columns whose type has no Arrow form (`variant`):
@@ -136,6 +139,16 @@ impl TimelakeMetadata for Metadata {
 
     fn history_has_batch(&self, batch_id: &str) -> bool {
         self.ancestors().iter().any(|s| s.summary.get(summary::BATCH_ID).map(String::as_str) == Some(batch_id))
+    }
+
+    fn by_field_id_after(&self) -> i64 {
+        // Not `ancestors`, which reads them all: the current one tells in most cases.
+        let history = std::iter::successors(self.current_snapshot(), |s| self.snapshot(s.parent_snapshot_id?));
+        let past = history.map(|s| {
+            let operation = s.summary.get("operation").map_or("", String::as_str);
+            PastSnapshot::new(&s.summary, operation, s.sequence_number)
+        });
+        by_field_id_after(past, self.next_sequence_number() - 1)
     }
 
     fn columns(&self) -> WriteResult<Vec<Column>> {

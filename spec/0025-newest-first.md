@@ -6,7 +6,7 @@ status: done
 updated: 2026-10-19
 versions: [0.7.0, unreleased]
 related: [21, 27]
-issues: [72, 279]
+issues: [72, 279, 419, 421]
 ---
 
 # 25. Newest-first scans
@@ -36,6 +36,8 @@ few buckets" stop scanning the whole table.
 
 - [#72](https://github.com/polythings/timelake/issues/72) Query: newest-first pruning for latest-before-T and ORDER BY time DESC LIMIT
 - [#279](https://github.com/polythings/timelake/issues/279) Newest-first queries: read footers partition by partition
+- [#419](https://github.com/polythings/timelake/issues/419) Query: ORDER BY time DESC with a second sort column reads all partitions, not the newest first
+- [#421](https://github.com/polythings/timelake/issues/421) Query: newest rows that few rows qualify for read one partition after another, a round trip each
 
 ## History
 
