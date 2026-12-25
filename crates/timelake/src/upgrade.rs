@@ -273,8 +273,8 @@ pub(crate) async fn lacks_index(table: &Table) -> Result<bool> {
 }
 
 /// Builds the last-value index from the data and commits it. Rows that others append meanwhile are read as well, and
-/// everything once more if others took rows out, or if files expired before they were read. Returns the new version, and
-/// the bytes of data files read.
+/// everything once more if others took rows out, or if files expired before they were read. After [`MAX_ATTEMPTS`] of
+/// these together it is an [`Error::Conflict`]. Returns the new version, and the bytes of data files read.
 pub(crate) async fn build_index(table: &Table) -> Result<(Table, u64)> {
     let mut table = table.clone();
     // The newest rows but for those of the files `unread`.
@@ -505,33 +505,6 @@ mod tests {
             upgraded.unwrap();
             assert_eq!(latest(&store).await, expected, "{meanwhile:?}");
         }
-    }
-
-    /// The files with the rows expire before they are read: others have merged them. The newest version has the rows too.
-    #[tokio::test]
-    async fn the_index_is_built_from_the_newest_version_once_files_have_expired() {
-        let (_, store, t) = old_table_on().await;
-        let settings = [
-            (property::MIN_SNAPSHOTS.into(), "1".to_string()),
-            (property::MAX_SNAPSHOTS.into(), "1".to_string()),
-            (property::EXPIRED_FILE_RETENTION.into(), "off".to_string()),
-        ];
-        let t = write_properties(&t, &settings, &[]).await.unwrap();
-        let only_index =
-            MaintainOptions { compact: false, retention: false, expire: false, ..MaintainOptions::default() };
-        let mut held = store.hold(Op::Get, ".parquet");
-        let (built, ()) = tokio::join!(t.maintain(only_index), async {
-            held.arrived().await;
-            let other = reopen(&store).table("iot.r").await.unwrap();
-            let other = append_without_index(&other, &[batch(&[(T0 + 9, 3, 9.0)])]).await;
-            let report = other.maintain(MaintainOptions { index: false, ..Default::default() }).await.unwrap().1;
-            assert_eq!((report.files_rewritten, report.index_built), (3, false));
-            assert!(report.objects_deleted >= 3, "{report:?}");
-            crate::flush().await;
-            held.release();
-        });
-        assert!(built.unwrap().1.index_built);
-        assert_eq!(latest(&store).await, [(1, 3.0), (2, 2.0), (3, 9.0)]);
     }
 
     /// Of a row that was written twice, the index has the later insertion, and without an insertion time the later

@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use arrow::array::{AsArray, RecordBatch};
 use arrow::datatypes::Float64Type;
+use timelake_format::commit::MAX_ATTEMPTS;
 
 use crate::query::QueryResult;
 use crate::testing::commits::{append, devices, rows, table_with};
@@ -167,6 +168,46 @@ async fn an_index_that_is_outdated_when_it_is_built_is_brought_up_to_date() {
         delete_index(&store, &newest, true).await;
         assert_eq!(latest(&store, false).await, indexed, "{others} others");
         assert_eq!((indexed[1], indexed.len()), (90.0, if others == 1 { 5 } else { 6 }));
+    }
+}
+
+/// The data files expire before their rows are read, since others have merged them: the index is built from the newest
+/// version. If that happens with each of 10 attempts, `maintain` fails, and the table stays without an index.
+#[tokio::test]
+async fn an_index_is_built_from_the_newest_version_once_files_have_expired() {
+    for times in [1, MAX_ATTEMPTS] {
+        let (store, t) = table().await;
+        let at_once = [
+            (property::MIN_SNAPSHOTS, Some("1")),
+            (property::MAX_SNAPSHOTS, Some("1")),
+            (property::EXPIRED_FILE_RETENTION, Some("off")),
+        ];
+        let t = t.set_properties(&at_once).await.unwrap();
+        crate::flush().await;
+        let t = delete_index(&store, &t, true).await;
+        let mut held = store.hold(Op::Get, ".parquet");
+        let only = MaintainOptions { compact: false, retention: false, expire: false, ..MaintainOptions::default() };
+        let building = tokio::spawn(async move { t.maintain(only).await.map(|(_, report)| report.index_built) });
+        for i in 0..times {
+            held.arrived().await;
+            let other = reopen(&store).table("iot.r").await.unwrap();
+            let device = i32::try_from(5 + i).unwrap();
+            let other = append_without_index(&other, &[batch(&[(T0 + 9, device, 9.0)])]).await;
+            let options = MaintainOptions { index: false, ..MaintainOptions::default() };
+            let report = other.maintain(options).await.unwrap().1;
+            assert!(report.files_rewritten >= 2 && report.objects_deleted >= 2, "{i}: {report:?}");
+            crate::flush().await;
+            let next = store.hold(Op::Get, ".parquet");
+            std::mem::replace(&mut held, next).release();
+        }
+        held.release();
+        let (built, gave_up) = (building.await.unwrap(), times == MAX_ATTEMPTS);
+        match &built {
+            Ok(built) => assert!(*built && !gave_up),
+            Err(e) => assert!(gave_up && e.to_string().contains("gave up after 10 attempts"), "{e}"),
+        }
+        crate::flush().await;
+        assert_eq!(latest(&store, !gave_up).await.len(), 5 + times);
     }
 }
 

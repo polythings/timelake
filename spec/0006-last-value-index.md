@@ -59,7 +59,9 @@ hundreds of thousands of series; making its cost per commit independent of the s
   index is there, each run sends one request more, also one that has nothing else to do. It has the bytes read
   in its report (`index_built`, `index_bytes_read`), and is switched off by `--no-index`. It reads the keys and times of
   the whole table, and then the newest rows, so the maintenance in an append leaves it alone. Where another engine commits
-  often, each scheduled run does that again. Going on from the last snapshot with an index, and reading only the files
+  often, each scheduled run does that again. If others commit before the index is there, or data files expire before they
+  are read, it goes on from the newest version, at most 10 times. Then the run ends with an error once its expiry is done,
+  and the table stays without an index. Going on from the last snapshot with an index, and reading only the files
   added since, is open.
 - **Size.** The index has one row per series that has rows in the table. When retention drops partitions, the series
   whose newest row was in them leave the index in the same commit, so with a retention the index is bounded by the
