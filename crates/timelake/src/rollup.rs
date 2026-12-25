@@ -13,6 +13,8 @@ mod columns;
 mod deleted_rows;
 #[cfg(test)]
 mod histories;
+#[cfg(test)]
+mod meanwhile;
 mod refilled;
 #[cfg(test)]
 mod rewritten;

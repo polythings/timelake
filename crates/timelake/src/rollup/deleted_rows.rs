@@ -98,7 +98,7 @@ pub(super) async fn change_rows(store: &Arc<FaultyStore>, gone: impl Fn(i64, i32
 
 /// Makes the newest snapshot of `table` one that another program has committed, and changes the metadata as `also`
 /// says.
-async fn by_another_program(table: &Table, also: impl FnOnce(&mut Value)) {
+pub(super) async fn by_another_program(table: &Table, also: impl FnOnce(&mut Value)) {
     change_metadata(table, |metadata| {
         let current = metadata["current-snapshot-id"].clone();
         let snapshots = metadata["snapshots"].as_array_mut().unwrap();
@@ -111,7 +111,7 @@ async fn by_another_program(table: &Table, also: impl FnOnce(&mut Value)) {
 }
 
 /// Another program expires all snapshots of `iot.r` but the current one.
-async fn expired_by_others(store: &Arc<FaultyStore>) {
+pub(super) async fn expired_by_others(store: &Arc<FaultyStore>) {
     let t = reopen(store).table("iot.r").await.unwrap();
     change_metadata(&t, |metadata| {
         let current = metadata["current-snapshot-id"].clone();
@@ -139,7 +139,7 @@ async fn append_one(store: &Arc<FaultyStore>) {
 }
 
 /// What rollup `iot.<name>` has if it is created now.
-async fn created_now(store: &Arc<FaultyStore>, name: &str) -> String {
+pub(super) async fn created_now(store: &Arc<FaultyStore>, name: &str) -> String {
     let store = store.fork();
     let s = Session::new(reopen(&store));
     let (_, width) = WIDTHS.iter().find(|(n, _)| *n == name).unwrap();
