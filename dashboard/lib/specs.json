@@ -451,7 +451,7 @@
     "versions": [],
     "summary": "Documented patterns for many tenants: a shared table with a tenant column, a namespace per tenant, or a bucket per tenant, with their isolation and cost, plus credential vending and per-tenant retention, rollups and quotas.",
     "related": [18, 32, 40],
-    "issues": [142],
+    "issues": [],
     "milestones": ["any-engine", "technical-preview"]
   },
   {
