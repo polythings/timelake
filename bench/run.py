@@ -19,7 +19,6 @@ import argparse
 import importlib
 import json
 import os
-import platform
 import subprocess
 import sys
 import time
@@ -27,7 +26,10 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, NamedTuple
 
+import tomllib
+
 from timebench import BENCH, DATA, RESULTS, TPCH_TABLES, TSBS_TABLES
+from timebench.meta import machine
 from timebench.queries import (
     DATAFUSION,
     DUCKDB,
@@ -41,7 +43,8 @@ from timebench.queries import (
     raw_queries,
 )
 from timebench.results import QueryRecord, append_jsonl, best_time, first_time, utc_timestamp
-from timebench.s3 import BUCKET, PROXY, ProxyStats
+from timebench.s3 import BUCKET, PROXY
+from timebench.worker import failure, request_kinds
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -267,12 +270,6 @@ PYTHON_ENGINES: dict[str, Callable[[RunConfig], Runner]] = {
 """Engines that run in a Python worker process (the others are separate binaries)."""
 
 
-def request_kinds(before: ProxyStats, after: ProxyStats) -> dict[str, int]:
-    """Requests by kind between two proxy snapshots (kinds that didn't change are left out)."""
-    old = before.get("kinds", {})
-    return {k: n - old.get(k, 0) for k, n in after.get("kinds", {}).items() if n != old.get(k, 0)}
-
-
 def worker(cfg: RunConfig, name: str) -> None:
     """Runs one query ``cfg.runs + 1`` times and prints the measurements as one JSON line."""
     sql = dict(load_queries(cfg.suite, cfg.engine))[name]
@@ -307,10 +304,17 @@ def worker(cfg: RunConfig, name: str) -> None:
 # ---------------------------------------------------------------------------- driver
 
 
+def rust_versions() -> str:
+    """DataFusion's and Vortex's versions in the Rust reader, such as ``df55.3+vortex0.89``."""
+    lock = tomllib.loads((BENCH / "rust-reader/Cargo.lock").read_text())
+    versions = {p["name"]: p["version"].rpartition(".")[0] for p in lock["package"]}
+    return f"df{versions['datafusion']}+vortex{versions['vortex']}"
+
+
 def engine_version(engine: str) -> str:
     """The engine and its version, as recorded in results."""
     if engine in RUST_ENGINES:
-        return "df55.2+vortex0.88"
+        return rust_versions()
     module = "duckdb" if engine.startswith("duckdb") else engine
     return importlib.import_module(module).__version__
 
@@ -351,9 +355,7 @@ def measure(command: QueryCommand, timeout: int) -> QueryRecord:
     if proc.returncode == 0:
         measured: QueryRecord = json.loads(proc.stdout.strip().splitlines()[-1])
         return {**measured, "status": "ok"}
-    lines = proc.stderr.strip().splitlines() or ["?"]
-    error = next((line for line in reversed(lines) if "Error" in line or "Exception" in line), lines[-1])
-    return {"status": "error", "error": error[:300]}
+    return {"status": "error", "error": failure(proc.stderr)[:300]}
 
 
 def summary_line(r: QueryRecord) -> str:
@@ -371,7 +373,7 @@ def drive(cfg: RunConfig, queries: list[str], timeout: int, out: Path) -> None:
         "suite": cfg.suite,
         "engine": cfg.engine,
         "version": engine_version(cfg.engine),
-        "machine": os.environ.get("BENCH_MACHINE") or f"{platform.machine()} {os.cpu_count()} cores",
+        "machine": machine(os.environ.get("BENCH_MACHINE", "")),
         "storage": cfg.storage,
         "layout": cfg.layout,
         "ts": utc_timestamp(),

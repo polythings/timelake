@@ -4,7 +4,7 @@
     python compare_aws.py aws       bench/infra/remote.sh: an instance in us-east-2 (results/*.aws-*)
 
 Prints markdown. Latency: geometric means over the queries that succeeded on every target for an engine.
-Request cost: S3 list prices for us-east-2 (2026-10), averaged per first-run query.
+Request cost: ``timebench/cost.py``, averaged per first-run query.
 """
 
 from __future__ import annotations
@@ -13,7 +13,7 @@ import argparse
 from collections import defaultdict
 from dataclasses import dataclass
 
-from timebench import RESULTS
+from timebench import RESULTS, cost
 from timebench.results import (
     QueryRecord,
     best_time,
@@ -26,13 +26,7 @@ from timebench.results import (
 
 SUITES = ("tsbs_iot", "iot_point", "tpch", "clickbench")
 NAMES = {"local": "local disk", "s3": "S3", "s3x": "S3 Express"}
-# $ per request by kind (tier 1: PUT, COPY, POST, LIST; tier 2: GET, HEAD, other) and $ per GB retrieved.
-PRICES = {
-    "s3": {"tier1": 0.005 / 1000, "tier2": 0.0004 / 1000, "gb_out": 0.0},
-    # S3 Express also bills retrieval per GB beyond 512 KB per request; all bytes counted here (upper bound).
-    "s3x": {"tier1": 0.00113 / 1000, "tier2": 0.00003 / 1000, "gb_out": 0.0006},
-}
-TIER1 = {"PUT", "COPY", "POST", "LIST"}
+PRICES = {"s3": cost.PRICES["aws-s3"], "s3x": cost.PRICES["aws-s3x"]}
 
 ByTarget = dict[str, dict[str, dict[str, QueryRecord]]]
 """Target -> engine -> query -> record."""
@@ -58,21 +52,13 @@ class Run:
         return [("local", "local disk"), ("s3", "S3"), ("s3x", "S3 Express")]
 
 
-def first_run_kinds(r: QueryRecord) -> dict[str, float]:
-    """Requests by kind in the first run: measured per run, or the all-runs split scaled to the first run's count."""
-    if r.get("kinds"):
-        return dict(r["kinds"][0])
-    total = r.get("kinds_total") or {}
-    n = sum(total.values())
-    return {k: v / n * r["requests"][0] for k, v in total.items()} if n else {"GET": r["requests"][0]}
+def query_cost(r: QueryRecord, target: str) -> float:
+    """Dollars for the first run of a query: requests, taken as GETs if they weren't counted by kind, and retrieval.
 
-
-def cost(r: QueryRecord, target: str) -> float:
-    """Dollars for the first run of a query: requests by tier plus retrieval."""
-    p = PRICES[target]
-    kinds = first_run_kinds(r)
-    reqs = sum(n * (p["tier1"] if k in TIER1 else p["tier2"]) for k, n in kinds.items() if not k.startswith("HTTP"))
-    return reqs + r["bytes"][0] / 1e9 * p["gb_out"]
+    S3 Express bills retrieval only beyond 512 KB per request; all bytes count here, so its cost is an upper bound.
+    """
+    kinds = cost.first_run_kinds(r) or {"GET": r["requests"][0]}
+    return cost.requests_cost(kinds, r["bytes"][0], PRICES[target])
 
 
 def table(run: Run, by_target: ByTarget) -> None:
@@ -95,7 +81,7 @@ def table(run: Run, by_target: ByTarget) -> None:
         s3 = [by_target["s3"][e][q] for q in qs]
         reqs = sum(r["requests"][0] for r in s3) / len(qs)
         mb = sum(r["bytes"][0] for r in s3) / len(qs) / 1e6
-        usd = {t: sum(cost(by_target[t][e][q], t) for q in qs) / len(qs) * 1e6 for t in remote}
+        usd = {t: sum(query_cost(by_target[t][e][q], t) for q in qs) / len(qs) * 1e6 for t in remote}
         cells = [f"{x[t]:.3f}" for t in targets for x in (f, b)] + [f"{f[t] / f['local']:.1f}×" for t in remote]
         cells += [f"{reqs:.0f}", f"{mb:.1f}"] + [f"{usd[t]:.2f}" for t in remote]
         print(f"| {e} | " + " | ".join(cells) + " |")
