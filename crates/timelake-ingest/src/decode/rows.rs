@@ -26,6 +26,7 @@ use timelake::arrow::error::ArrowError;
 
 use super::line_protocol::{self, Part};
 use super::number::scaled;
+use super::points::Record;
 use crate::config::{EpochUnit, UnknownFields};
 use crate::memory::row_width;
 
@@ -191,26 +192,48 @@ impl Layout {
         fields.finish()
     }
 
-    /// The same for a line of line protocol. `now` (µs) is the time of a line without one. `None` if no
-    /// field of the line has a column: a row of its tags and time alone would replace the row that has
-    /// the values, in a table that keeps one row for each series key and time.
-    pub(crate) fn line<'a>(&self, line: &'a [u8], unit: EpochUnit, now: i64) -> Result<Option<Vec<Value<'a>>>, String> {
+    /// The same for a point of line protocol, which has the fields of all its `lines`. `now` (µs) is the
+    /// time of a line without one. `None` if no field has a column: a row of the tags and time alone
+    /// would replace the row that has the values, in a table that keeps one row for each series key and
+    /// time.
+    pub(super) fn point<'a>(
+        &self,
+        lines: &[Record<'a>],
+        unit: EpochUnit,
+        now: i64,
+    ) -> Result<Option<Vec<Value<'a>>>, String> {
         let (mut fields, mut stored) = (Fields::new(self), false);
-        let measurement = line_protocol::fields(line, unit, now, |part, name, value| {
-            stored |= part == Part::Field && self.fields.contains_key(name.as_ref());
-            fields.set(&name, || Ok(value));
-        })?;
-        // Two measurements can have the same tags, time, and field names, so leaving it out is up to
-        // `unknown_fields` too.
-        if self.unknown_fields == UnknownFields::Reject && !self.fields.contains_key(MEASUREMENT) {
-            fields.wrong.get_or_insert_with(|| {
-                format!(
-                    "the measurement {:?} has no column: the table has none named {MEASUREMENT:?}",
-                    quoted(&measurement)
-                )
-            });
+        // The last line that has each field, if there are several lines.
+        let mut last = HashMap::new();
+        for (n, line) in lines.iter().enumerate() {
+            let measurement = line_protocol::fields(line.text, unit, now, |part, name, value| {
+                if part != Part::Field && n > 0 {
+                    // The same as in the first line.
+                    return;
+                }
+                if part == Part::Field
+                    && let Some(&c) = self.fields.get(name.as_ref())
+                {
+                    stored = true;
+                    if lines.len() > 1 && last.insert(name.clone(), n).is_some_and(|earlier| earlier < n) {
+                        fields.row[c] = None;
+                    }
+                }
+                fields.set(&name, || Ok(value));
+            })?;
+            if n > 0 {
+                continue;
+            }
+            // Two measurements can have the same tags, time, and field names, so leaving it out is up to
+            // `unknown_fields` too.
+            if self.unknown_fields == UnknownFields::Reject && !self.fields.contains_key(MEASUREMENT) {
+                fields.wrong.get_or_insert_with(|| {
+                    let name = quoted(&measurement);
+                    format!("the measurement {name:?} has no column: the table has none named {MEASUREMENT:?}")
+                });
+            }
+            fields.set(MEASUREMENT, || Ok(Value::Text(measurement)));
         }
-        fields.set(MEASUREMENT, || Ok(Value::Text(measurement)));
         let row = fields.finish()?;
         Ok(stored.then_some(row))
     }

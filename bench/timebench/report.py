@@ -258,7 +258,8 @@ def cost_section(run: Run) -> list[str]:
         "",
         f"## Cost on {target}",
         "",
-        f"Requests and storage at list prices; {span:g} days of data. Compute is not included.",
+        f"Requests and storage at list prices; {span:g} days of data. Compute is not included, and neither are files "
+        "that a system deletes by itself soon after the run.",
     ]
     if rows:
         lines += [

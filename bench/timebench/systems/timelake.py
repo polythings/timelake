@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, override
 
@@ -22,7 +23,7 @@ if TYPE_CHECKING:
 
     import timelake
     from timebench.results import IngestRecord
-    from timebench.targets import Place, TableStats
+    from timebench.targets import Place, StorageStats, TableStats
     from timebench.workloads import TableSpec
 
 
@@ -90,14 +91,25 @@ class Timelake(System):
         self.lake.sql(sql, namespace=self.namespace)
 
     @override
-    def append(self, table: str, data: pa.Table) -> None:
+    def append(self, table: str, data: pa.Table) -> dict[str, float]:
         done = self.tables[table].append(data)
         self.written["written_rows"] += done["rows"]
         self.written["written_bytes"] += done["bytes"]
-        if "maintenance" in done:
-            self.written["rewritten_rows"] += done["maintenance"]["rows_rewritten"]
-            self.written["rewritten_bytes"] += done["maintenance"]["bytes_rewritten"]
-            self.inline_compactions += done["maintenance"]["partitions_compacted"] > 0
+        if "maintenance" not in done:
+            return {}
+        self.written["rewritten_rows"] += done["maintenance"]["rows_rewritten"]
+        self.written["rewritten_bytes"] += done["maintenance"]["bytes_rewritten"]
+        self.inline_compactions += done["maintenance"]["partitions_compacted"] > 0
+        return {name: n for name, n in done["maintenance"].items() if isinstance(n, (int, float)) and n}
+
+    @override
+    def stats(self) -> StorageStats:
+        """All files; those no snapshot uses any more wait for ``expired-file-retention``, on lists in ``metadata/``."""
+        files = self.place.files()
+        lists = [path for path in files if "/metadata/timelake-expired-" in path]
+        waiting = [uri for path in lists for uri in json.loads(self.place.read(path))["files"]]
+        paths = {*lists, *(uri.removeprefix(f"{self.lake.location}/") for uri in waiting)}
+        return {**super().stats(), "expiring_bytes": sum(files.get(path, 0) for path in paths)}
 
     @override
     def partition_files(self) -> int | None:
