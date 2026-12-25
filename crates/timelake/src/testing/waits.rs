@@ -93,12 +93,13 @@ impl Watch {
 fn too_long(waited: Duration) -> Option<String> {
     let (test, open) = (this_test(), open());
     let limit = if open.values().any(|entry| entry.test == test) { LIMIT } else { 2 * LIMIT };
-    let list: String = open.values().map(|entry| format!("\n- {}, of {}", entry.what, entry.test)).collect();
+    let list: Vec<_> = open.values().map(|entry| format!("- {}, of {}", entry.what, entry.test)).collect();
     (waited >= limit).then(|| {
         format!(
             "timelake::flush() has waited for {} s. It waits for every background write of this process, also for one \
-             that a test holds: release the request first, or don't flush. Not finished yet:{list}",
-            waited.as_secs()
+             that a test holds: release the request first, or don't flush. Not finished yet:\n{}",
+            waited.as_secs(),
+            list.join("\n")
         )
     })
 }
