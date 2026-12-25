@@ -1335,6 +1335,17 @@ KNOWN = (
         release=(0, 7, 0),
     ),
     Known(
+        374,
+        "days without a reading count as dropped",
+        "main$",
+        "deleted-all$",
+        "changed, check rollup table$",  # not queries on the raw table
+        counted_twice,
+        orders="changed-(maintained|refreshed)$",
+        release=(0, 7, 0),
+        lasting=True,
+    ),
+    Known(
         370,
         "a late reading for a dropped day",
         "main$",

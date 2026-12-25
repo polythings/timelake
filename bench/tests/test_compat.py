@@ -543,6 +543,12 @@ SHOWN = {
     366: ("no-total", "arrow", "changed", shown("release", "changed, check latest", None, ONE)),
     369: ("renamed", "arrow", "changed-held", compat.Problem("main", "changed, check rows", MISSING)),
     374: ("deleted-day", "arrow", "changed-maintained", shown("release", "changed, check days", OTHER, None)),
+    "days without a reading count as dropped": (
+        "deleted-all",
+        "arrow",
+        "changed-maintained",
+        shown("main", "changed, check rollup table", OTHER, None),
+    ),
     372: ("numbers", "arrow", "cached", compat.Problem("release's client", "check rows", NO_KEYS)),
     370: ("history-day", "arrow", "kept-late", shown("main", "unrecorded, check days", OTHER, ONE)),
     "a drop by the last release after the record": (
