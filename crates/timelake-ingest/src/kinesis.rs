@@ -248,7 +248,9 @@ impl Output for ToPipeline {
         }
         let input = self.input.clone();
         async move {
-            let batch = Batch { messages, id: Some(id), claim: Some(Arc::new(claim)) };
+            // The rules see the stream as a whole. A shard has no part of its own there, since its keys move to
+            // others when it is split or merged.
+            let batch = Batch { messages, id: Some(id), partition: None, claim: Some(Arc::new(claim)) };
             match input.commit(batch).await {
                 Ok(Ok(committed)) => Ok(committed.bytes),
                 Ok(Err(_)) => Err(Unsettled::NotOurs),
