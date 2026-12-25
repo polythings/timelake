@@ -133,11 +133,11 @@ three times `target-file-size-bytes`. The merges of a run share the limit. What 
   is why the limit is three times the target size: one file of that size fits.
 
 What comes on top is the same for any number of files: the runs being sorted, and the row group being written. Its rows
-wait in Arrow's format, up to @GROUP@ MiB in WebAssembly, and are then encoded one column after the other, since each open
+wait in Arrow's format, up to 16 MiB in WebAssembly, and are then encoded one column after the other, since each open
 encoder holds a compressor and a dictionary, too.
 
-`0` leaves files that aren't in order alone. The TypeScript writer has a limit of its own, @MIB@ MiB, since a Worker has
-128 MB for everything.
+With `0`, nothing is merged. The TypeScript writer has a limit of its own, 16 MiB, since a Worker has 128 MB for
+everything.
 
 **A merge in pieces** (`timelake_format::maintain::Pieces`, both writers). Nobody knows how much a compressed run takes
 before it is there, so the plan can't tell how many files fit. Files are taken in commit order. When the next one doesn't

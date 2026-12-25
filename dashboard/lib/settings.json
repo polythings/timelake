@@ -111,7 +111,7 @@
     "default": {
       "derived": "three times target-file-size-bytes"
     },
-    "description": "How much memory a compaction may use to sort files that aren't in the order of the series key and the time, such as other engines' files. Their rows are held compressed. If a merge has more of them, it is done in parts. A file that doesn't fit on its own stays as it is, and maintenance names it. `0` leaves all such files alone. The TypeScript writer has a lower default of its own.",
+    "description": "How much memory the files that a compaction run is merging may take, together. Of a file in the order of the series key and the time, a compressed row group and some rows count. Of any other, such as another engine's, all rows do. A merge that needs more is done in parts. Files that don't fit stay as they are, and maintenance names them. Rows that are being sorted or written come on top. The TypeScript writer has a lower default of its own.",
     "kind": "bytes",
     "levels": ["table", "call"],
     "name": "compact-memory",

@@ -287,9 +287,9 @@ fn options_from_js<T: DeserializeOwned + Default>(options: JsValue) -> Result<T,
 
 /// How many bytes a merge may hold of the files of `table`. The table's setting is for the engine, which mostly
 /// has more memory, but a lower one counts here too.
-fn memory_limit(table: &TableState, option: Option<f64>) -> Option<u64> {
+fn memory_limit(table: &TableState, option: Option<f64>) -> u64 {
     let default = || table.contract.compact_memory.unwrap_or(u64::MAX).min(DEFAULT_COMPACT_MEMORY);
-    Some(option.map_or_else(default, byte_count))
+    option.map_or_else(default, byte_count)
 }
 
 #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "a byte count from JavaScript")]
@@ -370,7 +370,7 @@ impl Writer {
             // Maintenance works on the newest version.
             let table = TableState::load(&host, &location).await.map_err(|e| to_js_err(&e))?;
             let max_bytes = o.max_bytes.map(byte_count);
-            let memory = memory_limit(&table, o.compact_memory);
+            let memory = Some(memory_limit(&table, o.compact_memory));
             let opts = MaintainOptions { max_bytes, memory, ..steps.into() };
             let (table, report) = maintain(&host, table, &opts).await.map_err(|e| {
                 *state.borrow_mut() = None;
@@ -412,7 +412,7 @@ impl Writer {
                 properties: options.properties,
                 maintain: options.maintain,
                 max_compact_bytes: Some(options.max_compact_bytes.map_or(DEFAULT_MAX_COMPACT_BYTES, byte_count)),
-                compact_memory: memory_limit(&table, options.compact_memory),
+                compact_memory: Some(memory_limit(&table, options.compact_memory)),
             };
             let result = append(&host, table, batches, &opts).await;
             let (table, report) = match result {
