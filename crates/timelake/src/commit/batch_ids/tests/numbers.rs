@@ -239,6 +239,26 @@ async fn a_number_takes_few_bytes_for_each_input_and_snapshot() {
     assert_eq!((in_a_snapshot, one - in_a_snapshot), (62, 66), "in each snapshot, and in the table's property");
 }
 
+/// Another engine rolls back, and commits. Then the newest snapshot has no number, and the property has one that was rolled
+/// back. The snapshot before has the right one.
+#[tokio::test]
+async fn the_number_before_another_engines_rollback_counts() {
+    let (lake, store) = faulty_lake();
+    let t = table_with(&lake, forgetful(), 0..1).await;
+    let (t, _) = send(&t, numbered("a", &[1]), 1).await.unwrap();
+    let first = t.metadata().current_snapshot_id().unwrap();
+    let (t, _) = send(&t, numbered("a", &[2]), 2).await.unwrap();
+    roll_back_as_another_engine(&t, first, None).await;
+    let t = commit_as_another_engine(&store).await;
+    assert_eq!(stored(&t).unwrap()["state"]["timelake.ingest.batch-number.a"], "2");
+    for t in [&t, &table(&store).await] {
+        assert_eq!(t.batch_number("a"), Some(1));
+        assert!(send(t, numbered("a", &[1]), 1).await.unwrap().1);
+    }
+    let (t, duplicate) = send(&t, numbered("a", &[2]), 2).await.unwrap();
+    assert!(!duplicate && t.batch_number("a") == Some(2));
+}
+
 #[tokio::test]
 async fn a_new_table_has_no_number() {
     let (lake, store) = faulty_lake();
