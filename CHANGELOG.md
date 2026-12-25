@@ -80,6 +80,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - For programs that commit what another engine wrote (Rust): `Table::commit_metadata` publishes metadata made of a table's
   newest version as an append is published, and refuses settings and columns that Timelake can't go on with.
   `Lake::on_store` opens a warehouse on an `ObjectStore` that the program made.
+- `timelake import` and `append` say how many rows the table's `retention` dropped after their commits, and how to keep
+  them ([#477](https://github.com/polythings/timelake/issues/477)). A load of old data into a table with a retention
+  looked like any other, and the table was empty after it. The report of `maintain` has the number as `rows_dropped`
+  (`rowsDropped` in TypeScript).
 - `timelake::parse_schema` reads a schema written as `name:type,…`, as `timelake create --schema` takes it. A column
   given twice is an error that names it.
 - The website has a light theme. It follows the system's setting, and a button in the header switches between light and
@@ -427,9 +431,11 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
     head can make queries fail because of missing files, or readers that don't list the files read the old table, until
     the new table's next commit (#397). And the snapshot expiry of a process with 0.7.0 that has the old table open can
     delete all metadata files of the new one: stop such processes before you create the table again.
-- Readers over plain HTTPS and in browsers could take an outdated head for the newest version if the versions after it had
-  expired, and only writers for JavaScript runtimes that hadn't read the table's files had committed since. Such a writer
-  now deletes the head then.
+- A table that several `TableWriter`s write to, or one that is opened for each append, as in a function, had no head most
+  of the time, or an outdated one, which made each first query slower. Readers over plain HTTPS and in browsers could even
+  take an outdated head for the newest version if the versions after it had expired. A writer that finds no head of the
+  newest version now writes one with its commit. It reads what was added since the outdated head, or all manifests if
+  there is none, up to the new table setting `head-read-bytes` (4 MiB; `0` reads nothing) (#428).
 - A metadata file above the newest version that can't be read is an error that names it.
 - `create_table` could say "already exists" of the table that it had just created, if the store client sent the write
   twice. It reads the file back now. If a table is there without its version hint, as after a create that crashed, it

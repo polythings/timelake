@@ -137,6 +137,14 @@ test("a table that JavaScript writes is read from its head", async () => {
   // The head, the version hint, and a look for a newer version, as for a table that the engine writes. A head that
   // can't be read goes unnoticed otherwise: the reader takes the metadata file and the manifests instead.
   expect(t.lastStats.requests).toBe(3)
+
+  // A writer that finds none reads the table's files for a new one.
+  rmSync(path.join(fx.dir, "lake/iot/heads/metadata/timelake-head"))
+  const other = new TableWriter(dirStore(fx.dir), fx.url, "iot.heads")
+  await other.append([{ time: Date.parse("2026-01-01T00:00:01Z"), device: 8 }])
+  const again = new Lake(fx.url).table("iot.heads")
+  expect((await again.latest()).map((r) => r.device).sort()).toEqual([7, 8])
+  expect(again.lastStats.requests).toBe(3)
 })
 
 test("bigints beyond 2^53 are written exactly", async () => {
@@ -240,6 +248,7 @@ test("appends compact small files inline, and maintain compacts the rest", async
     filesUnmatched: true,
     partitionsDropped: true,
     filesDropped: true,
+    rowsDropped: true,
     partitionsTakenForDropped: true,
     rollupsRefreshed: true,
     rollupRows: true,
