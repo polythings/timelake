@@ -300,6 +300,8 @@ async fn a_device_that_was_offline_raises_its_alarms_when_its_readings_arrive() 
     for (s, value) in [(600, 90.0), (900, 20.0), (1_800, 21.0)] {
         commit(&other, ndjson(&[reading("b", s, value)])).await;
     }
+    // The time after the device is `since`. When an incident ends, it is still the time at which it began,
+    // since both events are about the same incident, and its ids are made from that time.
     let ahead = ["600 raised hot b 600 90.0", "900 cleared hot b 600 20.0"];
     assert_eq!(events(&dir).await, ahead);
 
