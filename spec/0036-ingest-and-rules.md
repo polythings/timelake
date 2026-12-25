@@ -166,6 +166,11 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
     number. So a record that is written again, by anyone and at any time, has the rank it had, and can't replace a
     correction. What is left is a process that stands still between its last look and the commit until the table has
     forgotten the batch id (#48): then rows are there twice, which matters without `dedup` only.
+  - **A time to begin at is a place in the stream, not a filter.** Kinesis starts at the first record that arrived then
+    or later. Its times are approximate, and records behind that one can have arrived a few ms earlier. They count, or
+    a batch wouldn't have the same records when it is read again, and a later value could be left out for an earlier
+    one. So after the start nothing goes by the time of a record. A shard after a split or a merge is read from its
+    first record on, if one of those before it had a record that counted. A stand-in for Kinesis has to do the same.
   - **Resharding:** a shard is read once those it came from are at their end. Lost records are a line in the log, a dead
     letter, and a metric; `on_gap: stop` ends the service instead.
   - **The model** (`model.rs`) runs these parts as they are, with a stream, a store, and a clock that are made up.
