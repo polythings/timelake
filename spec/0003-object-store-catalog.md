@@ -87,6 +87,9 @@ concurrent writers need nothing but the bucket.
     requests.
   - With several commits a second, the hint and the head can be a second old. Timelake's readers probe or list for newer
     versions. A reader that goes by the hint alone sees the older version until then.
+  - With several processes, the write of an older commit can come last, above all if it was refused and sent again. The
+    hint then names that version until the next commit, as it could before. The head can't go back: its write is
+    conditional.
   - Considered: the same interval on every store. On S3, it would save two PUTs for each commit that is skipped, and
     cost each first query of a process the requests from the older head to the newest version.
   - The shared writer writes both before an append returns, as there may be nothing that runs afterwards. In a Worker,
