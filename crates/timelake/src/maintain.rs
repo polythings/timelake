@@ -1292,7 +1292,9 @@ mod tests {
     async fn a_merge_that_sorts_has_all_the_room() {
         let (_, _, mut unsorted) = to_sort(2).await;
         // Both kinds of files say that they take as much, and that two merges of them fit.
-        unsorted.iter_mut().for_each(|file| file.memory = Memory::UNIT);
+        for file in &mut unsorted {
+            file.memory = Memory::UNIT;
+        }
         let sorted: Vec<_> = unsorted.iter().map(|file| PieceFile { to_sort: false, ..*file }).collect();
         let memory = Memory::new(4 * Memory::UNIT);
         let first = memory.room_for(&sorted).await;
