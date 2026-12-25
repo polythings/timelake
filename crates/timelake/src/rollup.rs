@@ -613,7 +613,8 @@ async fn refresh_now(lake: &Lake, name: &TableName, raw: Option<&Table>, mode: R
     let mut buckets = if rolled_back { None } else { changed(&raw, &files, after, def.width) };
     // A bucket the raw table has dropped rows of stays as an earlier refresh computed it: computed again, from a
     // reading that arrived late, it would lose the rest. The first refresh takes what there is.
-    let from = reflected.and(raw.contract().dropped_before).filter(|end| *end > -FAR).map(|end| ceil(end, def.width));
+    let dropped = raw.contract().dropped_before.filter(|end| *end > -FAR && was_complete(&raw, &rollup));
+    let from = dropped.map(|end| ceil(end, def.width));
     if let (Some(from), Some(after)) = (from, after) {
         done.skipped = rows_before(&raw, &files, after, from).await?;
     }
@@ -647,6 +648,17 @@ async fn refresh_now(lake: &Lake, name: &TableName, raw: Option<&Table>, mode: R
     }
     done.rows = compute(rollup, &raw, &def, &windows, record).await?;
     Ok(done)
+}
+
+/// Whether a refresh of `rollup` has finished before. A first one that stopped after some of its commits has recorded that
+/// the rollup reflects nothing. So does one that starts over. But [`create`] adds a rollup to the list of `raw` only once
+/// all of its rows are there.
+fn was_complete(raw: &Table, rollup: &Table) -> bool {
+    match Reflects::of(rollup) {
+        None => false,
+        Some(Reflects::Nothing) => raw.contract().rollups.contains(&rollup.name().to_string()),
+        Some(Reflects::Snapshot { .. } | Reflects::Unknown) => true,
+    }
 }
 
 /// Computes the buckets of `rollup` in `windows` (all for `None`) from `raw`, and appends them. With the last ones goes
@@ -742,17 +754,17 @@ fn refreshable(def: &Definition, raw: &Table, rollup: &Table) -> Result<RollupFi
     )))
 }
 
-/// Whether `raw` has a record of each partition that was dropped since `rollup` was created. This version records each
-/// drop. An earlier one or another program can drop some without a word, but not without a commit that
-/// [`Table::by_field_id_after`] knows of. If the rollup was created from a snapshot that a rollback took out of the
-/// history, it can have rows that were dropped on the way to the current one.
+/// Whether `raw` has a record of each partition that was dropped since `rollup` was created. If there was one then, this
+/// version has added each drop to it. An earlier release or another program can drop some without a word, but not
+/// without a commit that [`Table::by_field_id_after`] knows of. If the rollup was created from a snapshot that a
+/// rollback took out of the history, it can have rows that were dropped on the way to the current one.
 fn drops_are_recorded(raw: &Table, rollup: &Table) -> bool {
     let recorded = |created| raw.by_field_id_after() <= created && !raw.contract().rolled_back.contains(created);
-    created_after(rollup).is_some_and(recorded)
+    raw.contract().dropped_before.is_some() && created_after(rollup).is_some_and(recorded)
 }
 
 /// The sequence number of the raw table's snapshot that `rollup` was created from, or of the oldest one that a refresh
-/// has read since.
+/// has read since. `None` if an earlier release created it, or if the raw table had no record of drops then.
 fn created_after(rollup: &Table) -> Option<i64> {
     rollup.metadata().properties().get(property::ROLLUP_CREATED_AFTER)?.parse().ok()
 }
@@ -1003,9 +1015,16 @@ pub(crate) async fn create(
     let interval = Contract::from_properties(&properties)?.rollup_refresh_interval;
     check_retention(name, def.width, interval, raw.name(), raw.contract())?;
     let mut definition = def.properties()?;
-    let last = raw.metadata().last_sequence_number();
-    let created_after = raw.current_snapshot().map_or(last, |snapshot| snapshot.sequence_number());
-    definition.insert(property::ROLLUP_CREATED_AFTER.into(), created_after.to_string());
+    let begun = begin_record(raw).await?;
+    let raw = begun.as_ref().unwrap_or(raw);
+    // The first rollup begins the record. If there are others, and it can't begin, the shared writer's retention adds no
+    // drop to it. One that begins later can lack those that only this rollup shows. So nothing says then that all drops
+    // since now are recorded.
+    if raw.contract().dropped_before.is_some() || raw.contract().rollups.is_empty() {
+        let last = raw.metadata().last_sequence_number();
+        let created_after = raw.current_snapshot().map_or(last, |snapshot| snapshot.sequence_number());
+        definition.insert(property::ROLLUP_CREATED_AFTER.into(), created_after.to_string());
+    }
     lake.create_table_with(name, schema, opts, definition).await?;
     // Compute before registering, so appends to the raw table meanwhile don't start a second full
     // refresh; what they add counts as changed until the next refresh.
@@ -1228,6 +1247,38 @@ mod tests {
         let removed = table.files().await.unwrap().to_vec();
         let change = Change::Delete { removed, lvi_cutoff: None, dropped_before: None };
         commit(table, change, HashMap::new(), Uploads::default()).await.unwrap().0
+    }
+
+    /// The first refresh of a rollup takes all rows, also those from before a recorded drop, which came again after it.
+    /// If it stops after some of its commits, the next one does the same.
+    #[tokio::test]
+    async fn a_first_refresh_that_stopped_leaves_no_old_rows_out() {
+        let store = before_retention(&[], "8d", &[12, 11, 1], &[0]).await;
+        assert_eq!(maintain(&store).await.unwrap().partitions_dropped, 2);
+        let t = reopen(&store).table("iot.r").await.unwrap();
+        let t = t.set_properties(&[("retention", None)]).await.unwrap();
+        assert!(t.contract().dropped_before.is_some());
+        t.append(&[days(&[12, 11], 3, &[1])], no_maintenance()).await.unwrap();
+        crate::flush().await;
+        for (name, width) in &WIDTHS[..2] {
+            answer(&Session::new(reopen(&store)), &create_rollup(name, width)).await.unwrap();
+            crate::flush().await;
+            let want = stored(&store, name).await;
+            // As it was after a commit with one of the days. Only a rollup that has all rows is in the table's list.
+            let lake = reopen(&store);
+            let raw = lake.table("iot.r").await.unwrap();
+            let raw = update_properties(&raw, |_| Ok((vec![], vec![property::ROLLUPS.into()]))).await.unwrap();
+            let rollup = start_over(&lake.table(&format!("iot.{name}")).await.unwrap(), None).await.unwrap();
+            let (def, record) = (Definition::of(&rollup).unwrap(), Reflects::Nothing.record());
+            compute(rollup, &raw, &def, &[Some(days_ago(0)..days_ago(0) + DAY)], record).await.unwrap();
+            crate::flush().await;
+            assert_ne!(stored(&store, name).await, want);
+
+            let sql = format!("REFRESH MATERIALIZED ROLLUP iot.{name}");
+            answer(&Session::new(reopen(&store)), &sql).await.unwrap();
+            crate::flush().await;
+            assert_eq!(stored(&store, name).await, want, "{name}");
+        }
     }
 
     /// Another process adds buckets to a rollup while it starts over. Its last-value index has every series that has a
