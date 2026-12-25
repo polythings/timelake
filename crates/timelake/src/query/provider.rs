@@ -350,14 +350,18 @@ impl<'a> Scan<'a> {
     }
 
     /// A scan of each time partition, newest first, that stops once the `k` newest rows so far are
-    /// newer than any row an older partition holds.
+    /// newer than any row an older partition holds. Partitions that the filters rule out aren't in it.
     async fn newest(&self, newest: Newest) -> DfResult<Arc<dyn ExecutionPlan>> {
         let Scan { table, .. } = *self;
         let files = table.files().await?;
         let mut partitions: BTreeMap<Option<i32>, (i64, Vec<LiveEntry>)> = BTreeMap::new();
         for f in files.iter().cloned() {
             let entry = partitions.entry(crate::write::file_partition(&f.data_file)).or_insert((i64::MIN, vec![]));
-            entry.0 = entry.0.max(time_bounds(table, &f).1);
+            entry.0 = entry.0.max(if newest.nulls_first && may_lack_times(table, &f) {
+                i64::MAX
+            } else {
+                time_bounds(table, &f).1
+            });
             entry.1.push(f);
         }
         let mut partitions: Vec<(i64, Vec<LiveEntry>)> = partitions.into_values().collect();
@@ -365,7 +369,12 @@ impl<'a> Scan<'a> {
         let scans = partitions
             .into_iter()
             .map(|(last, files)| async move { Ok::<_, DataFusionError>((self.data(&files, None, None).await?, last)) });
-        let waves = futures::stream::iter(scans).buffered(CONCURRENT_PARTITION_SCANS).try_collect::<Vec<_>>().await?;
+        let mut waves =
+            futures::stream::iter(scans).buffered(CONCURRENT_PARTITION_SCANS).try_collect::<Vec<_>>().await?;
+        waves.retain(|(scan, _)| !(scan.as_ref() as &dyn Any).is::<EmptyExec>());
+        if waves.is_empty() {
+            return self.data(&[], None, None).await;
+        }
         let time = table.contract().time_column.clone().unwrap_or_default();
         Ok(Arc::new(NewestFirstExec::try_new(waves, newest, &time)?))
     }
@@ -725,6 +734,15 @@ fn around(
 pub(super) fn time_bounds(table: &Table, f: &LiveEntry) -> (i64, i64) {
     let (lo, hi) = table.time_field_id().map_or((None, None), |id| f.time_bounds(id));
     (lo.unwrap_or(i64::MIN), hi.unwrap_or(i64::MAX))
+}
+
+/// Whether rows of the file may have no time: the table allows it, and the file's manifest entry doesn't say that none is
+/// null.
+fn may_lack_times(table: &Table, f: &LiveEntry) -> bool {
+    let schema = table.schema();
+    let time = table.contract().time_column.as_ref().and_then(|time| schema.field_with_name(time).ok());
+    time.is_some_and(Field::is_nullable)
+        && table.time_field_id().is_some_and(|id| f.data_file.null_value_counts().get(&id) != Some(&0))
 }
 
 /// What [`Scan::select_files`] picks: the files to scan as they are, the groups of files to

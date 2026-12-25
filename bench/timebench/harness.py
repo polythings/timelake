@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING
 
 import numpy as np
 
-from timebench import RUNS, meta
+from timebench import RUNS, meta, waits
 from timebench.concurrency import dashboards
 from timebench.cost import phase_cost, query_cost, storage_month
 from timebench.live import Prober
@@ -504,6 +504,8 @@ class Writer:
         self.latencies: list[float] = []
         """Seconds per commit."""
         self.commits: list[CommitRecord] = []
+        self.noting = 0.0
+        """Seconds spent on reading what the machine waited for, around the commits."""
         self.input_bytes = 0
         """Of the rows appended, as Arrow buffers."""
         self.partition_files: list[int] = []
@@ -515,10 +517,10 @@ class Writer:
         """Commits a stage's arrivals (paced and probed if it's live), then waits until readers can see them all.
 
         Its seconds leave out reading the arrivals from the workload's files, except where that overlapped the wait
-        for the next arrival's time.
+        for the next arrival's time, and reading what the machine waited for.
         """
         start = time.perf_counter()
-        rows, commits = 0, len(self.latencies)
+        rows, commits, noting = 0, len(self.latencies), self.noting
         pace = self.spec.pace if stage.live else 0.0
         due = start  # when the next arrival may be committed
         reading = 0.0  # seconds spent reading arrivals beyond the waits they overlapped
@@ -542,7 +544,7 @@ class Writer:
             if i % 100 == 0:
                 print(f"  {self.system.name}: {stage.name} arrival {i}, {time.perf_counter() - start:.1f}s", flush=True)
         settle = self.system.settle()  # rows a reader can't see yet haven't finished arriving
-        seconds = time.perf_counter() - start - reading
+        seconds = time.perf_counter() - start - reading - (self.noting - noting)
         if self.prober and self.probes is None:
             self.probes = self.prober.finish()  # before the checkpoint's queries, which would compete with them
         self.sample()
@@ -559,19 +561,25 @@ class Writer:
         """Appends one arrival, a commit per table; the rows it held."""
         workload, rows = self.spec.workload, 0
         for table, data in arrival:
+            noted = time.perf_counter()
+            before = waits.read()
             cpu, t = time.process_time(), time.perf_counter()
             work = self.system.append(table, data)
-            self.latencies.append(time.perf_counter() - t)
-            self.commits.append(
-                {
-                    "number": len(self.latencies),
-                    "stage": stage,
-                    "table": table,
-                    "ms": round(self.latencies[-1] * 1000, 1),
-                    "cpu_ms": round((time.process_time() - cpu) * 1000, 1),
-                    "work": work or {},
-                }
-            )
+            done, used = time.perf_counter(), time.process_time() - cpu
+            waited = waits.between(before, waits.read())
+            self.noting += t - noted + time.perf_counter() - done
+            self.latencies.append(done - t)
+            commit: CommitRecord = {
+                "number": len(self.latencies),
+                "stage": stage,
+                "table": table,
+                "ms": round(self.latencies[-1] * 1000, 1),
+                "cpu_ms": round(used * 1000, 1),
+                "work": work or {},
+            }
+            if waited:
+                commit["waited"] = waited
+            self.commits.append(commit)
             rows += data.num_rows
             self.input_bytes += data.nbytes
             if self.prober and table == workload.live_table:

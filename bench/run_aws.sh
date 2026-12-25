@@ -8,6 +8,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 source infra/env.sh
+source infra/ports.sh
 PY="uv run python"
 bucket=$(output DataBucket)
 export BENCH_TABLE_BUCKET_ARN=$(output TableBucketArn)
@@ -19,9 +20,8 @@ export BENCH_ICEBERG_S3_DIR=iceberg-aws
 proxy() {
   pkill -f '.bin/s3proxy' || true
   sleep 1
-  nohup .bin/s3proxy -aws-bucket "$bucket" -listen :59100 -listen-uncounted :59102 -admin :59101 -ttfb 0ms >> data/s3proxy-aws.log 2>&1 &
-  nohup .bin/s3proxy -aws-bucket "$bucket" -listen :59000 -admin :59001 -ttfb 0ms >> data/s3proxy-aws-setup.log 2>&1 &
-  until curl -sf localhost:59101/stats > /dev/null && curl -sf localhost:59001/stats > /dev/null; do sleep 0.2; done
+  start_proxy data/s3proxy-aws.log 59101 .bin/s3proxy -aws-bucket "$bucket" -listen :59100 -listen-uncounted :59102 -ttfb 0ms
+  start_proxy data/s3proxy-aws-setup.log 59001 .bin/s3proxy -aws-bucket "$bucket" -listen :59000 -ttfb 0ms
 }
 
 data() {

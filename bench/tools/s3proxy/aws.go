@@ -79,7 +79,8 @@ type connKey struct{}
 // countedKey marks a request from the counting listener (a bool).
 type countedKey struct{}
 
-func serveAWS(listen, uncounted, clientBucket, bucket, region string) {
+// serveAWS proxies both listeners to the bucket; probes, whose requests aren't counted, may be nil.
+func serveAWS(counting, probes net.Listener, clientBucket, bucket, region string) {
 	cfg, err := config.LoadDefaultConfig(context.Background(), config.WithRegion(region))
 	if err != nil {
 		log.Fatal(err)
@@ -98,18 +99,17 @@ func serveAWS(listen, uncounted, clientBucket, bucket, region string) {
 		Transport:    p,
 		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) { log.Print(err); w.WriteHeader(502) },
 	}
-	log.Printf("proxy %s (bucket %q) -> https://%s (%s)", listen, clientBucket, p.host, p.service)
-	if uncounted != "" {
-		log.Printf("uncounted proxy %s", uncounted)
-		go func() { log.Fatal(p.server(uncounted, rp, false).ListenAndServe()) }()
+	log.Printf("proxy %s (bucket %q) -> https://%s (%s)", counting.Addr(), clientBucket, p.host, p.service)
+	if probes != nil {
+		log.Printf("uncounted proxy %s", probes.Addr())
+		go func() { log.Fatal(p.server(rp, false).Serve(probes)) }()
 	}
-	log.Fatal(p.server(listen, rp, true).ListenAndServe())
+	log.Fatal(p.server(rp, true).Serve(counting))
 }
 
-// server listens on addr; counted says whether its requests and bytes show in the stats.
-func (p *awsProxy) server(addr string, rp *httputil.ReverseProxy, counted bool) *http.Server {
+// server answers one listener; counted says whether its requests and bytes show in the stats.
+func (p *awsProxy) server(rp *httputil.ReverseProxy, counted bool) *http.Server {
 	return &http.Server{
-		Addr:    addr,
 		Handler: rp,
 		ConnContext: func(ctx context.Context, c net.Conn) context.Context {
 			t := &http.Transport{
