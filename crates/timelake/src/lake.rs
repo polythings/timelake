@@ -11,11 +11,11 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use arrow::datatypes::{DataType, Field, Schema as ArrowSchema, TimeUnit};
+use arrow::datatypes::{DataType, Field, Schema as ArrowSchema, SchemaRef, TimeUnit};
 use bytes::Bytes;
 use futures::{FutureExt, StreamExt, TryStreamExt};
 use iceberg::TableCreation;
-use iceberg::arrow::arrow_schema_to_schema_auto_assign_ids;
+use iceberg::arrow::{arrow_schema_to_schema_auto_assign_ids, schema_to_arrow_schema};
 use iceberg::spec::{
     FormatVersion, Manifest, ManifestFile, ManifestList, ManifestStatus, NullOrder, Schema, SortDirection, SortField,
     SortOrder, TableMetadata, TableMetadataBuilder, Transform, UnboundPartitionSpec,
@@ -243,6 +243,19 @@ impl Lake {
         Error: From<N::Error>,
     {
         self.create_table_with(&name.try_into()?, schema, opts, HashMap::new()).await
+    }
+
+    /// The columns and the contract that a table has after [`create_table`](Self::create_table), without creating it.
+    /// Options that it refuses are errors here, too.
+    pub fn new_table<N>(&self, name: N, schema: &ArrowSchema, opts: &TableOptions) -> Result<(SchemaRef, Contract)>
+    where
+        N: TryInto<TableName>,
+        Error: From<N::Error>,
+    {
+        let name = name.try_into()?;
+        let metadata = new_table_metadata(&name, &self.table_location(&name), schema, opts, HashMap::new())?;
+        let contract = Contract::from_properties(metadata.properties())?;
+        Ok((Arc::new(schema_to_arrow_schema(metadata.current_schema())?), contract))
     }
 
     /// Creates a table with properties Timelake manages itself (`managed`, unchecked), such as a
