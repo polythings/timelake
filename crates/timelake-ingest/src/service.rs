@@ -152,7 +152,7 @@ fn render(stats: &Stats) -> String {
         (
             "rule_skipped_rows_total",
             "counter",
-            "Rows that the rules left out: late, or from the future.",
+            "Rows that the rules left out: late, from the future, or given up after a failure.",
             stats.rule_skips,
         ),
         (
@@ -163,9 +163,27 @@ fn render(stats: &Stats) -> String {
         ),
         ("rule_errors_total", "counter", "Rows on which a rule's condition failed.", stats.rule_errors),
         (
+            "rule_series_forgotten_total",
+            "counter",
+            "Series and groups that the rules have forgotten: there are too many.",
+            stats.rule_series_forgotten,
+        ),
+        (
+            "rule_rows_forgotten_total",
+            "counter",
+            "Rows that rules with late_rows: count no longer remember: there are too many.",
+            stats.rule_rows_forgotten,
+        ),
+        (
+            "rule_skipped_commits",
+            "gauge",
+            "Commits that a rule failed on and has to look at again.",
+            gauge(stats.rule_skipped_commits),
+        ),
+        (
             "failing_rules",
             "gauge",
-            "Rules that can't work with the table's columns now.",
+            "Rules that can't work with the table's columns now, or go on without a commit that they failed on.",
             gauge(stats.failing_rules.len()),
         ),
         ("failures_total", "counter", "Reads and writes of tables that failed and were tried again.", stats.failures),

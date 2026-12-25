@@ -69,6 +69,8 @@ The next table created under the name goes on from the marker: its first version
 
 Several processes may drop a table at the same time, and create the next one while others still drop the old one: a call of `drop_table` deletes nothing of a table that isn’t the one it began with, except the head if the next table has just written it. If the next table is there before the old one’s files are deleted, they stay, and `drop_table` fails with an error that says so. It also fails if it can’t tell: when another process dropped the old table, most files don’t say by their names which of the two tables they are of. The old files go when the new table is dropped. If a drop is cut short, the table is there with everything it has, or it is dropped, and a second `drop_table` deletes the rest of the files. The second call goes by the name alone, though: if there is a new table by then, it drops that one. Dropping the next table leaves a new marker, and deletes the old one.
 
+Some engines write a table’s first files before they create the table, such as DuckDB and Spark for `CREATE TABLE … AS SELECT`. If they do so through Timelake’s REST catalog, it reserves the place first, with another marker (`timelake-reserved-for`). If the name is then dropped with its files before the table is there, the engine’s files go as well, and its `CREATE TABLE` fails with an error that says so. Run it again. A drop that leaves the files, or a table that others create under the name meanwhile, deletes nothing of it.
+
 A drop deletes every file in the table’s directory, whoever wrote it. That includes what [pipelines](/docs/ingestion#what-the-rules-remember) keep there about the table. If there is neither a table nor a marker, the directory may be another program’s, such as a table of another Iceberg catalog, or plain Parquet files. `drop_table` then deletes nothing if there is a file whose name isn’t one that Timelake gives, and returns an error, as `create_table` does. Files whose names start with a dot or an underscore don’t count.
 
 #### Drops that leave the files
@@ -117,6 +119,27 @@ The numbers are part of a state that an ingestion can keep in the table, such as
 The engine and the WebAssembly writer follow one set of rules for all of this, defined once in `timelake-format`: what goes in the snapshot summary, what happens to the last-value index, which manifests are carried over or rewritten, how a conditional write is judged, and how long to wait before a retry. Each does its own requests around them.
 
 Timelake writes its own commits rather than using iceberg-rust’s transaction API, which only supports fast appends. Three operations exist: **append**, **replace** (compaction: remove files, add files with the same rows), and **delete** (retention: remove files). Once a table has more than eight manifests, an append merges the existing ones into one, so planning a scan stays a few reads however many commits the table has seen.
+
+### Several writers in one process
+
+Commits that one lake object makes to the same table don’t race. They wait in a queue, first come, first served, and each starts from the version that the one before it made, so none of them loses an attempt to another. So open one lake for all threads or tasks of a process: if a program opens the same warehouse twice, the commits of the two lake objects race, as those of two processes do. Commits to different tables never wait for each other.
+
+- Only the commit itself waits: reading, sorting, and encoding the rows, uploading files of 1 MiB and more, and the maintenance after an append go on beside it. Smaller data files are uploaded while the commit waits.
+- The wait counts for [`commit-timeout`](/docs/settings). When that time is up, the commit makes one attempt outside the queue. If that loses to another process, the error says how long it waited.
+- A commit that fails or is cancelled leaves the queue. If the queue doesn’t move for 5 seconds, because a commit is slow or keeps losing to other processes, the ones behind it go on without it.
+- Expiry, and changes of settings and columns, don’t wait in the queue. They race as before.
+- [`timelake_commit_queue=off`](/docs/storage) turns the queue off. The commits then race, and the ones that lose try again.
+
+What the queue does was measured on S3 with a table of 1,000 files, for one process (times in ms, without the queue → with it):
+
+| Writers | Half of the appends took more than | One in twenty | One in a hundred | Requests per append |
+|---|---|---|---|---|
+| 1 | 79 → 78 | 244 → 220 | 618 → 612 | 14 → 14 |
+| 8, one append a second each | 391 → 264 | 2,391 → 719 | 3,919 → 1,340 | 36 → 14 |
+| 8, without a pause | 85 → 676 | 2,420 → 1,588 | 12,195 → 2,630 | 34 → 15 |
+| 32, one append a second each | 923 → 2,700 | 11,316 → 5,595 | 21,696 → 7,952 | 114 → 15 |
+
+So the slowest appends are faster, and **with more commits than the table takes, about 9 a second here, the median is higher**: each append then waits for its turn, while without the queue some get through at once and others wait far longer. If a process has that many appends, put the rows of several into one with the [ids](#batch-ids) of all of their batches.
 
 ## Head object
 

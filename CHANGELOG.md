@@ -92,9 +92,13 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   hysteresis, one that changes too fast or not at all, a series without new rows, or any condition in SQL on a row. When
   it begins and when it ends, an event goes to the table `<table>_events`, before the batch is acknowledged. Several
   processes can take the rows of one source: each incident is raised once and cleared once, also if one of them ends.
+  A rule can also ask for several bad readings in a row (`count`), too many rows in a short time (`too_often`), or a row
+  that has to follow another one (`expected`), and look at a group of series as one (`per`). `min_interval` joins events
+  that come too fast into one that counts them, and with `late_rows: count` every row counts once, whenever it arrives.
+  A commit that a rule fails on is looked at again with the next ones, or with `timelake-ingest rules retry`.
 - `Table::find_batches` in Rust says which of several batch ids a table has, and in which append each came.
   `Table::rows_of_append` returns the rows that an append wrote, as long as the table has its snapshot, and
-  `Table::rows_of_batch` those of the append with a batch id.
+  `Table::rows_of_batch` those of one batch, or nothing if the snapshot is gone or the append has rows of other batches.
 - `Table::earlier_schemas` in Rust returns the schemas that the table had before the one it has now.
 - `timelake-catalog`, an Iceberg REST catalog over a warehouse's tables, for engines that find tables through a catalog.
   It keeps no state, so tables need no registration, and what others commit to the bucket is there at the next request.
@@ -110,7 +114,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - For programs that commit what another engine wrote (Rust): `Table::commit_metadata` publishes metadata made of a table's
   newest version as an append is published, and refuses settings and columns that Timelake can't go on with.
   `Lake::time_series_metadata` makes the first metadata of a table out of an Iceberg schema and properties, and
-  `Lake::create_table_from_metadata` creates a table with it.
+  `Lake::create_table_from_metadata` creates a table with it, also with a first snapshot. `Lake::reserve_table`
+  reserves its place before its files are written, so that a drop beside it is noticed, and `Lake::check_reservation`
+  says whether a missing file is one that such a drop has deleted.
   `Lake::on_store` opens a warehouse on an `ObjectStore` that the program made.
 - `timelake import` and `append` say how many rows the table's `retention` dropped after their commits, and how to keep
   them ([#477](https://github.com/polythings/timelake/issues/477)). A load of old data into a table with a retention
@@ -810,6 +816,13 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Changed
 
+- Rust and Python: commits that one lake object makes to the same table wait in a queue, first come, first served, so
+  threads and tasks of one process no longer race for the next version. On S3 with 8 writers in one process, each with an
+  append a second, one in twenty appends took more than 0.7 seconds instead of 2.4, half of them more than 0.3 instead of
+  0.4, and requests per append went from 36 to 14. If all 8 append without a pause, one in a hundred took more than 2.6
+  seconds instead of 12. The median rises if there are more commits than the table takes, since each waits for its turn: from
+  0.1 seconds to 0.7 with those 8, and from 0.9 to 2.7 with 32 writers that each append once a second. Nothing changes
+  with one writer per process. The new storage option `timelake_commit_queue=off` turns the queue off.
 - With several writers on a table, one append does the maintenance that is due. Before, each writer merged the same files
   at the same time, and one of the merges could be committed. If the append whose turn it is fails or its process ends,
   another one takes over after 16 appends or 10 minutes. Nothing changes with one writer. On S3 with 8 writers that
@@ -867,7 +880,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   metadata through [lakekit](https://github.com/polythings/lakekit), a separate project for table formats without I/O of
   their own, and both writers, the engine's included, take a data file's Iceberg statistics from it. The files they
   write are the same as before, except that a column's bounds or null count are left out when a row group doesn't give
-  them exactly (they would cover only part of the file). The writer takes the time and random numbers from
+  them exactly (they would cover only part of the file). PyIceberg and DuckDB read them, which is now tested after
+  every commit of the JavaScript writer. The writer takes the time and random numbers from
   [loko](https://github.com/polythings/loko)'s JavaScript implementations; a host without `crypto.getRandomValues` is
   now an error instead of falling back to `Math.random`.
 - Built on DataFusion 55.2 and Arrow and Parquet 59 (from DataFusion 54.1 and Arrow 58), and the Python package on

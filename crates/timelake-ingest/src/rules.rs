@@ -20,33 +20,40 @@ mod journal;
 mod located;
 mod missing;
 mod readings;
+mod skipped;
 mod state;
 mod stored;
+mod telling;
+mod waits;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use chrono::Utc;
+use chrono::{DateTime, TimeDelta, Utc};
 use timelake::arrow::array::RecordBatch;
 use timelake::arrow::datatypes::{FieldRef, Schema, SchemaRef};
 use timelake::arrow::error::ArrowError;
 use timelake::datafusion::common::DFSchema;
 use timelake::{Lake, Session, Table, TableName};
 use timelake_format::contract::duration_micros;
+use uuid::Uuid;
 
 use self::check::Check;
 use self::condition::Condition;
-use self::events::Events;
-use self::journal::Journal;
-use self::missing::{Missing, MissingData};
-use self::readings::{Found, ReadingRule};
-use crate::config::{Config, RuleConfig, RuleKind};
+use self::events::{Event, Events};
+use self::journal::{Journal, RowsFile};
+use self::missing::{Missing, MissingData, Silent};
+use self::readings::{AGAIN, Commit, Found, ReadingRule};
+pub(crate) use self::skipped::Otherwise;
+use self::state::{Forgotten, State, Whole};
+use self::telling::Telling;
+use crate::config::{Config, LateRows, RuleConfig, RuleKind};
 use crate::destination::AppendError;
 use crate::error::{Error, Result, panic_message};
-use crate::stats::{Counters, add};
+use crate::stats::{Counters, SkippedCommits, add};
 
 /// The part of the state for rows whose source has no partitions, and the one for missing data.
 /// The names of partitions begin with a letter or a digit, so none can have these.
@@ -56,24 +63,86 @@ const MISSING: &str = "_missing_data";
 /// How often in a row other processes may store the state of a part first, before it is reported.
 const REFUSALS: u32 = 20;
 
+/// How long a file with rows is left alone that no state refers to. Its writer stores such a state right after it.
+const STAYS: TimeDelta = TimeDelta::days(1);
+
 /// A pipeline's rules, for the schema its table has now.
 #[derive(Debug)]
 pub(crate) struct Rules {
     lake: Lake,
     source: TableName,
     schema: SchemaRef,
-    /// The columns of the series key, and the time.
-    keys: Vec<usize>,
+    /// The columns that name what rules look at by itself. The first ones are those of the series key, for a series,
+    /// and the others are for groups of series.
+    groupings: Vec<Vec<usize>>,
     time: usize,
+    /// All columns but the insertion time.
+    values: Vec<usize>,
     readings: Vec<ReadingRule>,
     missing: Option<Missing>,
+    unusable: Vec<Unusable>,
     /// Also if none of the rules about missing data works with the table's columns now.
     sweeps_every: Option<Duration>,
     events: Events,
     journal: Journal,
+    /// The names of all rules, and of those about missing data.
+    names: HashSet<Arc<str>>,
     /// `limits.max_rule_series`.
     most_series: usize,
+    /// `limits.max_occurrences`.
+    most_occurrences: usize,
+    /// For all series of a part together.
+    all_occurrences: usize,
+    /// For each part of the source that this process has looked at: when the clock changes something next (µs).
+    due: Mutex<HashMap<String, i64>>,
+    /// For each of these parts, the number of the state that this is about.
+    looked_at: Mutex<HashMap<String, u64>>,
+    /// Since when this process has done what it is time for (µs). Rows that were waiting for that get some time to
+    /// arrive. `i64::MIN` before.
+    from: AtomicI64,
+    /// For each part, the newest state that was there when somebody looked at all of them.
+    seen: Mutex<BTreeMap<String, Seen>>,
+    /// The parts whose failed commits this process has tried again.
+    tried: Mutex<HashSet<String>>,
+    /// Old files with rows that a state refers to.
+    used: Mutex<HashSet<String>>,
     counters: Arc<Counters>,
+}
+
+/// A rule that can't work with the columns the table has now.
+#[derive(Debug)]
+struct Unusable {
+    /// Its position in the configuration.
+    index: usize,
+    name: Arc<str>,
+    is_about_groups: bool,
+    /// Whether it would look at the rows of a commit.
+    misses_rows: bool,
+    telling: Telling,
+}
+
+/// The state of a part when somebody looked at all of them.
+#[derive(Clone, Copy, Debug)]
+struct Seen {
+    /// The number of its file.
+    newest: u64,
+    /// Whether this process knows what it waits for.
+    looked: bool,
+}
+
+/// What the rules look at.
+#[derive(Clone, Copy)]
+struct Look<'a> {
+    /// Committed rows in the order they arrived. Without any, only the clock can change something.
+    rows: &'a [RecordBatch],
+    /// The ids that they were appended under.
+    batches: &'a [Arc<str>],
+    /// What the clock says (µs).
+    now: i64,
+    /// A wait begins then at the earliest (µs).
+    from: i64,
+    /// Whether to look again at every commit that a rule failed on.
+    retry: Option<Otherwise>,
 }
 
 /// What came of looking at rows.
@@ -107,6 +176,9 @@ impl Rules {
             found.ok_or_else(|| Error::config(format!("rules: they can't use the column {name:?} of {}", table.name())))
         };
         let keys = contract.series_key.iter().map(position).collect::<Result<Vec<_>>>()?;
+        let values =
+            schema.fields().iter().enumerate().filter(|(_, f)| Some(f.name()) != contract.ingest_time_column.as_ref());
+        let values = values.map(|(position, _)| position).collect();
         let key_fields: Vec<FieldRef> = keys.iter().map(|key| schema.fields()[*key].clone()).collect();
         let sweeps = config.rules.iter().filter_map(|rule| match &rule.kind {
             RuleKind::MissingData(missing) => Some(missing.check_every),
@@ -115,9 +187,13 @@ impl Rules {
         let sweeps_every = sweeps.min();
         let events = config.events_table()?;
         let events = Events::new(lake.clone(), events, &config.name, table.name(), &key_fields, &config.rules)?;
-        let compiler = Compiler { session: Session::new(lake.clone()), schema: schema.clone() };
+        let compiler = Compiler {
+            session: Session::new(lake.clone()),
+            schema: schema.clone(),
+            settle: config.buffer.max_age.saturating_mul(2),
+        };
         let mut working = vec![];
-        let mut failing = BTreeMap::new();
+        let (mut unusable, mut failing) = (vec![], BTreeMap::new());
         for (index, rule) in config.rules.iter().enumerate() {
             let Err(why) = compiler.try_on(rule) else {
                 working.push((index, rule));
@@ -127,23 +203,52 @@ impl Rules {
             if !table.earlier_schemas()?.into_iter().any(worked) {
                 return Err(wrong(rule, &why));
             }
+            unusable.push(Unusable {
+                index,
+                name: rule.name.as_str().into(),
+                is_about_groups: per(rule, &contract.series_key).is_ok_and(|per| per.is_some()),
+                misses_rows: !matches!(rule.kind, RuleKind::MissingData(_)),
+                telling: Compiler::telling(rule),
+            });
             failing.insert(rule.name.clone(), why);
         }
-        let mut readings = vec![];
+        let (mut readings, mut groupings) = (vec![], vec![keys]);
         for (index, rule) in &working {
-            readings.extend(compiler.reading_rule(*index, rule).map_err(|why| wrong(rule, &why))?);
+            let per = per(rule, &contract.series_key).map_err(|why| wrong(rule, &why))?;
+            let grouping = match per.map(|per| per.iter().map(position).collect::<Result<Vec<_>>>()).transpose()? {
+                None => 0,
+                Some(per) => groupings.iter().skip(1).position(|known| *known == per).map_or_else(
+                    || {
+                        groupings.push(per);
+                        groupings.len() - 1
+                    },
+                    |known| known + 1,
+                ),
+            };
+            readings.extend(compiler.reading_rule(*index, rule, grouping).map_err(|why| wrong(rule, &why))?);
         }
         let rules = Self {
             lake: lake.clone(),
             source: table.name().clone(),
             time: position(time)?,
-            keys,
+            groupings,
+            values,
             readings,
-            missing: compiler.missing(&working, &contract.series_key, time)?,
+            missing: compiler.missing(&working, &contract.series_key, time, config.limits.max_rule_series)?,
+            unusable,
             sweeps_every,
             journal: Journal::of(table, &config.name, events.log(), counters.clone())?,
             events,
+            names: config.rules.iter().map(|rule| rule.name.as_str().into()).collect(),
             most_series: config.limits.max_rule_series,
+            most_occurrences: config.limits.max_occurrences,
+            all_occurrences: config.limits.all_occurrences(),
+            due: Mutex::default(),
+            looked_at: Mutex::default(),
+            from: AtomicI64::new(i64::MIN),
+            seen: Mutex::default(),
+            tried: Mutex::default(),
+            used: Mutex::default(),
             counters: counters.clone(),
             schema,
         };
@@ -153,13 +258,18 @@ impl Rules {
         Ok(Some(rules))
     }
 
-    /// Whether a rule looks at the rows of a commit.
+    /// Whether a rule looks at the rows of a commit, or would if the table had its columns.
     pub(crate) fn look_at_rows(&self) -> bool {
-        !self.readings.is_empty()
+        !self.readings.is_empty() || self.miss_rows().next().is_some()
+    }
+
+    /// The rules that would look at the rows of a commit if the table had their columns.
+    fn miss_rows(&self) -> impl Iterator<Item = &Arc<str>> {
+        self.unusable.iter().filter(|rule| rule.misses_rows).map(|rule| &rule.name)
     }
 
     /// The rows of a batch that was sent again and accepted at `received_at` (µs), as the table has them: `stored`,
-    /// or `None` if they can't be told from others any more. In the order of `sent`, which `stored` has lost.
+    /// or `None` if they can't be told from others. In the order of `sent`, which `stored` has lost.
     pub(crate) fn as_stored(
         &self,
         sent: &[RecordBatch],
@@ -185,50 +295,253 @@ impl Rules {
     }
 
     /// Looks at committed `rows`, in the order they arrived, and stores what the rules found and what
-    /// they remember. `part` is the partition of the source that the rows came from. Returns whether
-    /// there are events, which [`Rules::publish`] has to write to their table then. On an error this
-    /// has to be done again.
-    pub(crate) async fn watch(&self, part: &str, rows: &[RecordBatch]) -> Result<bool, AppendError> {
+    /// they remember. `part` is the partition of the source that the rows came from, and `batches` are the ids
+    /// that they were appended under. Returns whether there are events, which [`Rules::publish`] has to write
+    /// to their table then. On an error this has to be done again.
+    pub(crate) async fn watch(
+        &self,
+        part: &str,
+        rows: &[RecordBatch],
+        batches: &[Arc<str>],
+    ) -> Result<bool, AppendError> {
         if !self.look_at_rows() {
             return Ok(false);
         }
+        // The first rows can be there before the pipeline gets to `publish_left`.
+        self.begin();
+        self.until_stored(part, || self.look(&self.journal, part, rows, batches, Utc::now().timestamp_micros())).await
+    }
+
+    /// Repeats `look` until no other process stores a state of `part` first. Returns whether there are events.
+    async fn until_stored<F: Future<Output = Result<Looked, AppendError>>>(
+        &self,
+        part: &str,
+        look: impl Fn() -> F,
+    ) -> Result<bool, AppendError> {
         let mut refused = 0;
         loop {
-            match self.look(&self.journal, part, rows).await? {
+            match look().await? {
                 Looked::Stored { events } => return Ok(events > 0),
                 Looked::Refused => again(part, &mut refused).await?,
             }
         }
     }
 
+    /// Goes on from the state that `journal` has of `part`. Without `rows`, only the clock can change something.
+    async fn look(
+        &self,
+        journal: &Journal,
+        part: &str,
+        rows: &[RecordBatch],
+        batches: &[Arc<str>],
+        now: i64,
+    ) -> Result<Looked, AppendError> {
+        self.look_from(journal, part, Look { rows, batches, now, from: self.from(), retry: None }).await
+    }
+
+    /// Waits count from now on at the earliest, or from when this was called first.
+    fn begin(&self) {
+        let now = Utc::now().timestamp_micros();
+        let _ = self.from.compare_exchange(i64::MIN, now, Ordering::SeqCst, Ordering::SeqCst);
+    }
+
+    fn from(&self) -> i64 {
+        self.from.load(Ordering::SeqCst)
+    }
+
+    /// A look at the clock.
+    fn clock(&self) -> Look<'static> {
+        Look { rows: &[], batches: &[], now: Utc::now().timestamp_micros(), from: self.from(), retry: None }
+    }
+
     /// Goes on from the state that `journal` has of `part`.
-    async fn look(&self, journal: &Journal, part: &str, rows: &[RecordBatch]) -> Result<Looked, AppendError> {
+    async fn look_from(&self, journal: &Journal, part: &str, look: Look<'_>) -> Result<Looked, AppendError> {
         let mut known = journal.read(part).await?;
-        let looked = guarded(|| {
-            let found = self.look_at(rows, &mut known.state, Utc::now().timestamp_micros())?;
-            Ok((self.events.rows(&found.located, &found.events)?, found))
-        });
-        let (rows_of_events, Found { located, events, skipped, failed }) = match looked {
-            Ok(found) => found,
-            // It would be the same the next time, and the rows are in the table. They are acknowledged,
-            // or a mistake in the rules would keep the pipeline from storing anything.
-            Err(why) => {
-                tracing::error!(pipeline = %self.counters.pipeline, "the rules can't look at a commit: {why}");
-                add(&self.counters.rule_errors, rows.iter().map(RecordBatch::num_rows).sum());
-                return Ok(Looked::Stored { events: 0 });
+        let old_files = known.state.whole.files();
+        // Rules that are gone are no reason to store anything.
+        known.state.keep_rules(&self.names);
+        let before = known.state.whole.clone();
+        let mut found = self.catch_up(journal, part, &mut known.state, look.retry).await?;
+        // A name of its own: whoever removes a file must not remove one that another process refers to.
+        let file = Uuid::new_v4().to_string();
+        let commit = Commit { rows: look.rows, batches: look.batches, at: look.now, file: &file };
+        let (due, events) = match guarded(|| self.go_on(part, commit, look.from, &mut known.state, &mut found, &before))
+        {
+            Ok(done) => done,
+            Err(reason) => {
+                // The state can be half of what it should be. It is read again, and nothing of this look counts.
+                tracing::error!(pipeline = %self.counters.pipeline, part, "the rules can't look at a commit: {reason}");
+                known = journal.read(part).await?;
+                known.state.keep_rules(&self.names);
+                let failed = look.rows.iter().map(RecordBatch::num_rows).sum();
+                found = Found { failed, ..Found::default() };
+                if look.retry == Some(Otherwise::Forget) {
+                    for skipped in std::mem::take(&mut known.state.whole.skipped) {
+                        found.skipped += skipped.rows;
+                        known.state.whole.lose(&skipped);
+                    }
+                    known.state.never_looks(None);
+                    self.forget_lost(&mut known.state);
+                    known.state.tidy_behind();
+                }
+                known.state.whole.all_failed_again(&reason);
+                if !look.rows.is_empty() {
+                    self.leave_out(commit, &mut known.state, &mut found, &reason);
+                }
+                let has_changed = known.state.whole != before;
+                (Some(look.now.saturating_add(AGAIN)), has_changed.then(Vec::new))
             }
         };
-        if skipped == located.times.len() {
-            journal.keep(part, known);
-        } else {
-            self.forget(known.state.shrink(self.most_series));
-            if !journal.write(part, known, rows_of_events).await? {
+        let (skipped, count) =
+            (self.skipped_in(&known.state.whole), events.iter().flatten().map(RecordBatch::num_rows).sum());
+        if let Some(events) = events {
+            let files = known.state.whole.files();
+            let is_new = files.contains(&file);
+            if is_new {
+                journal.put_rows(part, &file, look.rows).await?;
+            }
+            if !journal.write(part, known, events).await? {
+                // It can have been stored all the same, if another process has gone on from it before this one knew.
+                if is_new && let Ok(newest) = journal.read(part).await {
+                    let is_used = newest.state.whole.files().contains(&file);
+                    journal.keep(part, newest);
+                    journal.remove_rows(part, (!is_used).then_some(file)).await;
+                }
                 return Ok(Looked::Refused);
             }
+            journal.remove_rows(part, old_files.into_iter().filter(|file| !files.contains(file))).await;
+        } else {
+            journal.keep(part, known);
         }
-        add(&self.counters.rule_skips, skipped);
-        add(&self.counters.rule_errors, failed);
-        Ok(Looked::Stored { events: events.len() })
+        self.note(journal, part, due, skipped);
+        add(&self.counters.rule_skips, found.skipped);
+        add(&self.counters.rule_errors, found.failed);
+        let is_first = found.forgotten > 0 && self.counters.rule_rows_forgotten.load(Ordering::Relaxed) == 0;
+        add(&self.counters.rule_rows_forgotten, found.forgotten);
+        if is_first {
+            tracing::warn!(
+                pipeline = %self.counters.pipeline, part,
+                "a series or group has more rows than a rule with late_rows: count remembers: {} (limits.max_occurrences). \
+                 A row that is older than those doesn't count. This is said once",
+                self.most_occurrences
+            );
+        }
+        Ok(Looked::Stored { events: count })
+    }
+
+    /// Looks at `commit` and at the clock, and adds what comes of it to `found`. Returns when the clock changes something
+    /// next, and the rows of the events table, unless there is nothing to store: `before` is what was stored.
+    fn go_on(
+        &self,
+        part: &str,
+        commit: Commit<'_>,
+        from: i64,
+        state: &mut State,
+        found: &mut Found,
+        before: &Whole,
+    ) -> Result<(Option<i64>, Option<Vec<RecordBatch>>), ArrowError> {
+        if !commit.rows.is_empty() {
+            if state.whole.waits(None) {
+                self.leave_out(commit, state, found, "the rules have to look at an earlier commit first");
+            } else {
+                found.join(self.look_at(commit, state)?);
+            }
+        }
+        let due = self.what_is_over(state, commit.at, from, found);
+        let has_changed = found.changed || state.whole != *before;
+        let events = has_changed.then(|| self.finish(part, state, std::mem::take(&mut found.events))).transpose()?;
+        Ok((due, events))
+    }
+
+    /// Forgets what there are too many of, and makes the rows of the events table for `events` and for what ends with
+    /// that.
+    fn finish(&self, part: &str, state: &mut State, mut events: Vec<Event>) -> Result<Vec<RecordBatch>, ArrowError> {
+        if state.is_over(self.most_series, self.all_occurrences) {
+            let before = state.clone();
+            match guarded(|| Ok(self.forget_some(part, state))) {
+                Ok(more) => events.extend(more),
+                Err(why) => {
+                    *state = before;
+                    tracing::error!(
+                        pipeline = %self.counters.pipeline, part,
+                        "the rules can't forget what there are too many of, and remember more: {why}"
+                    );
+                }
+            }
+        }
+        self.events.rows(part, events, &mut state.whole)
+    }
+
+    /// Forgets series and rows of which there are too many. Returns the events with which their incidents end.
+    fn forget_some(&self, part: &str, state: &mut State) -> Vec<Event> {
+        let mut forgotten = state.shrink(self.most_series);
+        let (mut events, mut told, mut incidents) = (vec![], vec![], 0);
+        for Forgotten { name, is_group, series } in &mut forgotten {
+            for (rule, memory) in &mut series.rules {
+                let Some((index, telling)) = self.telling(rule, *is_group) else { continue };
+                telling.forget(memory, series.last, &mut told);
+                incidents += told.iter().filter(|told| !told.change.raised).count();
+                events.extend(told.drain(..).map(|told| Event { rule: index, name: name.clone(), told }));
+            }
+        }
+        if !forgotten.is_empty() {
+            state.remember_told(&forgotten);
+            add(&self.counters.rule_series_forgotten, forgotten.len());
+            tracing::warn!(
+                pipeline = %self.counters.pipeline, part, incidents,
+                "{} series are forgotten, and their open events cleared: there are more than {} \
+                 (limits.max_rule_series)",
+                forgotten.len(), self.most_series
+            );
+        }
+        let rows = state.shrink_occurrences(self.all_occurrences);
+        if rows > 0 {
+            add(&self.counters.rule_rows_forgotten, rows);
+            tracing::warn!(
+                pipeline = %self.counters.pipeline, part,
+                "the rules with late_rows: count forget {rows} rows: there are more than {} (10 times \
+                 limits.max_rule_series). A row that is older than those that are left doesn't count",
+                self.all_occurrences
+            );
+        }
+        events
+    }
+
+    /// The position of the rule named `name` in the configuration, and the way out for its events.
+    fn telling(&self, name: &str, is_group: bool) -> Option<(usize, Telling)> {
+        let readings = self.readings.iter().filter(|rule| (rule.grouping > 0) == is_group);
+        let missing =
+            self.missing.iter().flat_map(|missing| &missing.rules).filter(|rule| rule.per.is_some() == is_group);
+        let unusable = self.unusable.iter().filter(|rule| rule.is_about_groups == is_group);
+        let mut all = readings
+            .map(|rule| (&rule.name, rule.index, rule.telling))
+            .chain(missing.map(|rule| (&rule.name, rule.index, rule.telling)))
+            .chain(unusable.map(|rule| (&rule.name, rule.index, rule.telling)));
+        all.find(|(known, ..)| ***known == *name).map(|(_, index, telling)| (index, telling))
+    }
+
+    /// The commits that rules failed on, for those who watch this process.
+    fn skipped_in(&self, whole: &Whole) -> SkippedCommits {
+        let mut failing = BTreeMap::new();
+        for (rule, why) in whole.given_up() {
+            // Without one, it was no rule by itself that failed.
+            let all = self.readings.iter().map(|rule| &rule.name).filter(|_| rule.is_none());
+            for rule in rule.into_iter().chain(all) {
+                failing.entry(rule.to_string()).or_insert_with(|| why.clone());
+            }
+        }
+        SkippedCommits { count: whole.count_skipped(), failing }
+    }
+
+    /// Remembers what this process has to know of the state of `part` while it does something else.
+    fn note(&self, journal: &Journal, part: &str, due: Option<i64>, skipped: SkippedCommits) {
+        self.counters.skipped_commits(part, skipped);
+        lock(&self.looked_at).insert(part.into(), journal.number(part));
+        let mut all = lock(&self.due);
+        match due {
+            Some(due) => all.insert(part.into(), due),
+            None => all.remove(part),
+        };
     }
 
     /// Writes the events of the newest state of `part` to their table, if they aren't there yet.
@@ -236,11 +549,134 @@ impl Rules {
         self.journal.publish(part).await
     }
 
-    /// Writes the events that a process left which ended before it got to that. Those of a named part
-    /// come with its next rows, which the source sends again: they weren't acknowledged.
+    /// Writes the events that a process left which ended before it got to that, and learns when it is time for what.
+    /// Those of a named part come with its next rows, which the source sends again, since they weren't
+    /// acknowledged, or once somebody [looks around](Self::look_around).
+    ///
+    /// What this process finds open counts from now on at the earliest. A source that kept rows while no pipeline ran
+    /// has to send them first, or each start would tell of rows that didn't come in time.
     pub(crate) async fn publish_left(&self) -> Result<(), AppendError> {
+        self.begin();
         self.publish(WHOLE).await?;
+        if self.look_at_rows() {
+            self.look_at_clock(WHOLE, self.from()).await?;
+        }
         self.publish(MISSING).await
+    }
+
+    /// Does what it is time for when the clock says `now`, in the parts that this process has looked at: that is
+    /// nothing at most times, and takes no request then. Also gives each commit that a rule failed on one more try.
+    pub(crate) async fn on_time(&self, now: i64) -> Result<(), AppendError> {
+        let due: Vec<_> =
+            lock(&self.due).iter().filter(|(_, due)| **due <= now).map(|(part, _)| part.clone()).collect();
+        for part in due {
+            self.look_at_clock(&part, self.from()).await?;
+        }
+        for part in self.counters.parts_with_skipped() {
+            if !lock(&self.tried).contains(&part) {
+                self.retry(&part, Otherwise::Keep).await?;
+                lock(&self.tried).insert(part);
+            }
+        }
+        Ok(())
+    }
+
+    /// Does what it is time for in `part`, whoever has looked at it last. A wait begins at `from` (µs) at the earliest.
+    async fn look_at_clock(&self, part: &str, from: i64) -> Result<(), AppendError> {
+        let look = || self.look_from(&self.journal, part, Look { from, ..self.clock() });
+        if self.until_stored(part, look).await? {
+            self.publish_now(part).await?;
+        }
+        Ok(())
+    }
+
+    /// Writes events that no sender waits for. If it fails, it is time to look at `part` again, which writes them.
+    async fn publish_now(&self, part: &str) -> Result<(), AppendError> {
+        let published = self.publish(part).await;
+        if published.is_err() {
+            lock(&self.due).insert(part.into(), i64::MIN);
+        }
+        published
+    }
+
+    /// Looks at the states of all parts of the source, for deadlines that nobody else will notice. With `idle`, only at
+    /// those that nobody has written since the last time: the others belong to a process that is there. Also deletes
+    /// rows for the rules that no state refers to.
+    pub(crate) async fn look_around(&self, idle: bool) -> Result<(), AppendError> {
+        self.look_around_at(idle, Utc::now()).await
+    }
+
+    async fn look_around_at(&self, idle: bool, now: DateTime<Utc>) -> Result<(), AppendError> {
+        let (mut parts, rows) = self.journal.list().await?;
+        parts.remove(MISSING);
+        lock(&self.seen).retain(|part, _| parts.contains_key(part));
+        for (part, newest) in parts {
+            let before = lock(&self.seen).insert(part.clone(), Seen { newest, looked: false });
+            let before = before.filter(|before| before.newest == newest);
+            // Not only read: whoever writes the events of a state doesn't look at what it waits for.
+            let is_known = lock(&self.looked_at).get(&part) == Some(&newest);
+            if idle && (is_known || before.is_none_or(|before| before.looked)) {
+                lock(&self.seen).insert(part, before.unwrap_or(Seen { newest, looked: false }));
+                continue;
+            }
+            self.look_at_clock(&part, if idle { self.from() } else { i64::MIN }).await?;
+            lock(&self.seen).insert(part.clone(), Seen { newest, looked: true });
+            if part != WHOLE && !is_known {
+                // It is another process's, or nobody's. This one only has to know when it is time.
+                self.journal.forget(&part);
+                lock(&self.looked_at).remove(&part);
+            }
+        }
+        self.remove_unused(rows, now).await
+    }
+
+    /// Deletes those of `files` that a process has left which ended before it stored the state that refers to them, or
+    /// before it deleted them itself.
+    async fn remove_unused(&self, files: Vec<RowsFile>, now: DateTime<Utc>) -> Result<(), AppendError> {
+        let mut left = BTreeMap::<String, Vec<String>>::new();
+        for file in files {
+            if now - file.written > STAYS && !lock(&self.used).contains(&file.name) {
+                left.entry(file.part).or_default().push(file.name);
+            }
+        }
+        for (part, mut names) in left {
+            let is_known = self.journal.number(&part) > 0;
+            let known = self.journal.read(&part).await?;
+            let files = known.state.whole.files();
+            if is_known {
+                self.journal.keep(&part, known);
+            }
+            // Whoever ends their use deletes them. If that fails, the next process does.
+            lock(&self.used).extend(names.extract_if(.., |name| files.contains(name)));
+            self.journal.remove_rows(&part, names).await;
+        }
+        Ok(())
+    }
+
+    /// Looks again at every commit that a rule failed on, in all parts of the source. Returns how many are left.
+    ///
+    /// The source can hold rows that a wait is for, as when a pipeline [starts](Self::publish_left).
+    pub(crate) async fn retry_all(&self, otherwise: Otherwise) -> Result<usize, AppendError> {
+        self.begin();
+        for part in self.journal.parts().await?.into_keys().filter(|part| part != MISSING) {
+            self.retry(&part, otherwise).await?;
+        }
+        Ok(self.counters.snapshot().rule_skipped_commits)
+    }
+
+    /// Lets the first rule fail the next `times` times that it looks at rows.
+    #[cfg(test)]
+    pub(crate) fn fail(&self, times: u32) {
+        self.readings[0].failures.store(times, Ordering::SeqCst);
+    }
+
+    /// The ids of each commit that a rule has to look at again.
+    #[cfg(test)]
+    pub(crate) async fn skipped(&self, part: &str) -> Vec<Vec<Arc<str>>> {
+        let known = self.journal.read(part).await.unwrap();
+        let skipped = known.state.whole.skipped.iter().map(|skipped| skipped.batches.clone()).collect();
+        self.journal.keep(part, known);
+        skipped
     }
 
     /// How often to look for missing data, if a rule does.
@@ -270,43 +706,57 @@ impl Rules {
             }
             let Some(missing) = &self.missing else { return Ok(None) };
             let newest = missing.newest(&Session::new(self.lake.clone()), &self.source).await?;
+            // Rules that are gone are no reason to store anything.
+            known.state.keep_rules(&self.names);
             let before = known.state.clone();
-            let found = missing.look_at(&newest, &mut known.state, from, Utc::now().timestamp_micros());
-            let found = found.map_err(timelake::Error::from)?;
-            let events = self.events.rows(&found.located, &found.events).map_err(timelake::Error::from)?;
-            if missing.unclear.swap(found.skipped, Ordering::Relaxed) < found.skipped {
-                self.say_unclear(found.skipped);
-            }
-            self.forget(known.state.shrink(self.most_series));
-            if known.state == before {
+            let silent = missing.look_at(&newest, &mut known.state, from, Utc::now().timestamp_micros());
+            let Silent { events, unclear, unwatched, failed } = silent.map_err(timelake::Error::from)?;
+            self.say_unclear(missing, unclear, unwatched);
+            let events = self.finish(MISSING, &mut known.state, events).map_err(timelake::Error::from)?;
+            if events.is_empty() && known.state == before {
                 self.journal.keep(MISSING, known);
-                return Ok(None);
+            } else if self.journal.write(MISSING, known, events).await? {
+                self.publish(MISSING).await?;
+            } else {
+                again(MISSING, &mut refused).await?;
+                continue;
             }
-            if self.journal.write(MISSING, known, events).await? {
-                return self.publish(MISSING).await.map(|()| None);
-            }
-            again(MISSING, &mut refused).await?;
+            // Only now, since the other rules have looked.
+            return if failed.is_empty() { Ok(None) } else { Err(timelake::Error::Invalid(failed.join("; ")).into()) };
         }
     }
 
-    /// Says that missing data can't be found in `series` series, which are more than the last time.
-    fn say_unclear(&self, series: usize) {
-        tracing::warn!(
-            pipeline = %self.counters.pipeline, table = %self.source,
-            "the newest row of {series} series is from the future, so nothing tells whether they have missing data"
-        );
-    }
-
-    /// Says that incidents were forgotten, which means that they are never cleared.
-    fn forget(&self, incidents: usize) {
-        if incidents > 0 {
+    /// Says in how many series missing data can't be found, if these are more than the last time.
+    fn say_unclear(&self, missing: &Missing, unclear: usize, unwatched: usize) {
+        if missing.unclear.swap(unclear, Ordering::Relaxed) < unclear {
+            tracing::warn!(
+                pipeline = %self.counters.pipeline, table = %self.source,
+                "the newest row of {unclear} series is from the future, so nothing tells whether they have missing data"
+            );
+        }
+        if missing.unwatched.swap(unwatched, Ordering::Relaxed) < unwatched {
             let most = self.most_series;
             tracing::warn!(
-                pipeline = %self.counters.pipeline,
-                "{incidents} open incidents are forgotten: there are more than {most} series (limits.max_rule_series)"
+                pipeline = %self.counters.pipeline, table = %self.source,
+                "{unwatched} series have missing data and no event, since {most} have one (limits.max_rule_series)"
             );
         }
     }
+}
+
+fn lock<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
+    shared.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The columns that name a group of the series with the key `keys`, in the key's order, or `None` if the rule is about
+/// each series by itself.
+fn per(rule: &RuleConfig, keys: &[String]) -> Result<Option<Vec<String>>, String> {
+    let Some(per) = &rule.per else { return Ok(None) };
+    if let Some(other) = per.iter().find(|name| !keys.contains(name)) {
+        return Err(format!("per: {other:?} isn't in the table's series key ({})", keys.join(", ")));
+    }
+    let per: Vec<String> = keys.iter().filter(|key| per.contains(key)).cloned().collect();
+    Ok((per.len() < keys.len()).then_some(per))
 }
 
 /// What `look` finds, or why it can't, also if it panics: a mistake of ours, which would be made again with the
@@ -338,18 +788,20 @@ fn wrong(rule: &RuleConfig, why: &str) -> Error {
 struct Compiler {
     session: Session,
     schema: SchemaRef,
+    /// How long rules wait for rows that are on their way, if they don't say.
+    settle: Duration,
 }
 
 impl Compiler {
     fn for_schema(&self, schema: SchemaRef) -> Self {
-        Self { session: self.session.clone(), schema }
+        Self { session: self.session.clone(), schema, settle: self.settle }
     }
 
     /// Whether `rule` works with these columns, or why not.
     fn try_on(&self, rule: &RuleConfig) -> Result<(), String> {
         // One about missing data has only that.
         self.filter(rule)?;
-        self.reading_rule(0, rule).map(drop)
+        self.reading_rule(0, rule, 0).map(drop)
     }
 
     fn condition(&self, key: &str, sql: &str) -> Result<Condition, String> {
@@ -370,26 +822,61 @@ impl Compiler {
         rule.filter.as_ref().map(|sql| self.condition("where", sql)).transpose()
     }
 
-    /// `rule`, unless it is about missing data.
-    fn reading_rule(&self, index: usize, rule: &RuleConfig) -> Result<Option<ReadingRule>, String> {
+    fn telling(rule: &RuleConfig) -> Telling {
+        Telling { interval: duration_micros(rule.min_interval) }
+    }
+
+    fn settle(&self, rule: &RuleConfig) -> i64 {
+        duration_micros(rule.settle.unwrap_or(self.settle))
+    }
+
+    /// `rule`, unless it is about missing data. It looks at each of what `grouping` tells apart.
+    fn reading_rule(&self, index: usize, rule: &RuleConfig, grouping: usize) -> Result<Option<ReadingRule>, String> {
+        let maybe = |key: &str, sql: &Option<String>| sql.as_ref().map(|sql| self.condition(key, sql)).transpose();
         let (column, conditions, check) = match &rule.kind {
-            RuleKind::Range(range) => (Some(&range.column), None, Check::from(range)),
-            RuleKind::RateOfChange(rate) => (Some(&rate.column), None, Check::from(rate)),
-            RuleKind::Flatline(flat) => (Some(&flat.column), None, Check::from(flat)),
+            RuleKind::Range(range) => (Some(&range.column), vec![], Check::from(range)),
+            RuleKind::RateOfChange(rate) => (Some(&rate.column), vec![], Check::from(rate)),
+            RuleKind::Flatline(flat) => (Some(&flat.column), vec![], Check::from(flat)),
             RuleKind::Sql(sql) => {
                 let when = self.condition("sql.when", &sql.when)?;
-                let clear = sql.clear_when.as_ref().map(|clear| self.condition("sql.clear_when", clear)).transpose()?;
-                (sql.column.as_ref(), Some((when, clear)), Check::from(sql))
+                let clear = maybe("sql.clear_when", &sql.clear_when)?;
+                (sql.column.as_ref(), vec![Some(when), clear], Check::from(sql))
+            }
+            RuleKind::TooOften(often) => (None, vec![maybe("too_often.when", &often.when)?], Check::from(often)),
+            RuleKind::Expected(expected) => {
+                let start = self.condition("expected.start", &expected.start)?;
+                let expect = self.condition("expected.expect", &expected.expect)?;
+                let abort = maybe("expected.abort", &expected.abort)?;
+                (None, vec![Some(start), Some(expect), abort], Check::from(expected))
             }
             RuleKind::MissingData(_) => return Ok(None),
         };
-        let column = column.map(|name| self.number(name)).transpose()?;
-        let (name, filter) = (rule.name.as_str().into(), self.filter(rule)?);
-        Ok(Some(ReadingRule { index, name, filter, column, conditions, check }))
+        Ok(Some(ReadingRule {
+            index,
+            name: rule.name.as_str().into(),
+            filter: self.filter(rule)?,
+            column: column.map(|name| self.number(name)).transpose()?,
+            conditions,
+            check,
+            grouping,
+            counts_late_rows: rule.late_rows == LateRows::Count,
+            telling: Self::telling(rule),
+            settle: self.settle(rule),
+            #[cfg(test)]
+            failures: std::sync::atomic::AtomicU32::default(),
+            #[cfg(test)]
+            clock_failures: std::sync::atomic::AtomicU32::default(),
+        }))
     }
 
     /// Those of `rules` that are about missing data.
-    fn missing(&self, rules: &[(usize, &RuleConfig)], keys: &[String], time: &String) -> Result<Option<Missing>> {
+    fn missing(
+        &self,
+        rules: &[(usize, &RuleConfig)],
+        keys: &[String],
+        time: &String,
+        most: usize,
+    ) -> Result<Option<Missing>> {
         let about = |rule: &RuleConfig| match &rule.kind {
             RuleKind::MissingData(missing) => Some(missing.clone()),
             _ => None,
@@ -406,16 +893,27 @@ impl Compiler {
         }
         let fields = self.schema.fields().iter().filter(|f| used.contains(f.name())).cloned().collect::<Vec<_>>();
         let few = self.for_schema(Arc::new(Schema::new(fields)));
+        let position = |name: &String| few.schema.index_of(name).map_err(timelake::Error::from);
         let mut compiled = vec![];
         for (index, rule, missing) in about_missing() {
             let filter = few.filter(rule).map_err(|why| wrong(rule, &why))?;
             let after = duration_micros(missing.after);
-            compiled.push(MissingData { index, name: rule.name.as_str().into(), filter, after });
+            let per = per(rule, keys).map_err(|why| wrong(rule, &why))?;
+            let per = per.map(|per| per.iter().map(position).collect::<Result<_, _>>()).transpose()?;
+            let (name, telling, settle) = (rule.name.as_str().into(), Self::telling(rule), self.settle(rule));
+            compiled.push(MissingData { index, name, filter, after, per, telling, settle });
         }
-        let position = |name: &String| few.schema.index_of(name).map_err(timelake::Error::from);
         let keys = keys.iter().map(position).collect::<Result<_, _>>()?;
         let (time, schema) = (position(time)?, few.schema);
-        Ok(Some(Missing { rules: compiled, keys, time, schema, unclear: AtomicUsize::new(0) }))
+        Ok(Some(Missing {
+            rules: compiled,
+            keys,
+            time,
+            schema,
+            most,
+            unclear: AtomicUsize::new(0),
+            unwatched: AtomicUsize::new(0),
+        }))
     }
 }
 

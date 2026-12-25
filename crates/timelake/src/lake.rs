@@ -25,6 +25,7 @@ use iceberg::spec::{
 use crate::TableName;
 use crate::alter::property_key;
 use crate::cache::{Caches, MetadataCacheStats, MetadataFile, Seen};
+use crate::commit::queue::Queues;
 use crate::commit::{BaseFile, dropped, look};
 use crate::contract::{Chunk, Contract, TableOptions, format_duration};
 use crate::error::{Error, Result};
@@ -43,8 +44,6 @@ use timelake_format::layout::{
 use timelake_format::{CompressionCodec, INGEST_TIME_COLUMN};
 
 mod dropping;
-
-use dropping::There;
 
 /// Where a cold load starts.
 enum Start {
@@ -106,6 +105,7 @@ struct LakeInner {
     warning: Option<String>,
     caches: Caches,
     head_codecs: Codecs,
+    commit_queues: Queues,
 }
 
 impl Lake {
@@ -131,6 +131,7 @@ impl Lake {
                 root: root.to_string(),
                 warning,
                 head_codecs: Codecs::default(),
+                commit_queues: Queues::default(),
             }),
         }
     }
@@ -193,15 +194,14 @@ impl Lake {
             return Ok(self.indexed_tables().await?.into_iter().filter(|t| t.namespace() == namespace).collect());
         }
         let dirs = self.storage().list_dirs(&format!("{}/{namespace}", self.inner.root)).await?;
-        let checks: Vec<_> = dirs
-            .iter()
-            // Directories with names a table can't have are not tables.
-            .filter_map(|d| TableName::new(namespace, d).ok())
-            .map(|name| async move {
-                let there = self.there(&self.table_location(&name)).await?;
-                Ok::<_, Error>(matches!(there, There::Table(_)).then_some(name))
-            })
-            .collect();
+        let checks: Vec<_> =
+            dirs.iter()
+                // Directories with names a table can't have are not tables.
+                .filter_map(|d| TableName::new(namespace, d).ok())
+                .map(|name| async move {
+                    Ok::<_, Error>(self.has_table(&self.table_location(&name)).await?.then_some(name))
+                })
+                .collect();
         let found: Vec<Option<TableName>> =
             futures::stream::iter(checks).buffered(LIST_CONCURRENCY).try_collect().await?;
         let mut tables: Vec<TableName> = found.into_iter().flatten().collect();
@@ -272,18 +272,19 @@ impl Lake {
         self.create_table_of(name, metadata).await
     }
 
-    /// Creates the table that has `metadata`, which has no snapshots, as its first version.
+    /// Creates the table that has `metadata` as its first version.
     pub(crate) async fn create_table_of(&self, name: &TableName, metadata: TableMetadata) -> Result<Table> {
         let (storage, location) = (self.storage(), self.table_location(name));
         let contract = Contract::from_properties(metadata.properties())?;
         self.check_head_format(contract.head_format.as_deref())?;
         contract.compression.map_err(timelake_format::FormatError::from)?;
-        // Beside the tables, where neither a listing nor a drop takes it for one's file.
-        let probe = format!("{}/{}/{}.probe", self.inner.root, name.namespace(), uuid::Uuid::now_v7());
-        storage.test_conditional_writes(&probe).await?;
+        self.check_conditional_writes(name).await?;
         let asked = Instant::now();
         let table = self.put_first(name, &location, metadata).await?;
-        self.raise_hint(&location, table.version()).await?;
+        // The table is there: whoever takes this for a create that failed would delete the files of its first snapshot.
+        self.raise_hint(&location, table.version()).await.map_err(|e| {
+            Error::CommitUnknown(format!("{name}: the table was created, but its version hint can't be written ({e})"))
+        })?;
         self.remember(&table, asked);
         head::update(&table);
         if storage.can_list() {
@@ -292,6 +293,14 @@ impl Lake {
             let _ = self.write_tables_index().await;
         }
         Ok(table)
+    }
+
+    /// Errors unless the storage writes a file only if there is none, as every version of a table needs it. `name`: the
+    /// table that this is for.
+    pub(crate) async fn check_conditional_writes(&self, name: &TableName) -> Result<()> {
+        // Beside the tables, where neither a listing nor a drop takes it for one's file.
+        let probe = format!("{}/{}/{}.probe", self.inner.root, name.namespace(), uuid::Uuid::now_v7());
+        self.storage().test_conditional_writes(&probe).await
     }
 
     /// Errors unless `format` is `None` (no head) or a head codec this lake has.
@@ -520,16 +529,17 @@ impl Lake {
             let (current, next) = (metadata_uri(&location, version), metadata_uri(&location, version + 1));
             let (current, next) = tokio::join!(storage.read_tagged(&current), storage.check_exists(&next));
             let (current, next) = (current?, next?);
-            let marker = current.as_ref().is_some_and(|(file, _)| Dropped::read(file).is_some());
+            let marker = current.as_ref().and_then(|(file, _)| Dropped::read(file));
             // A marker is right after the versions of the table dropped, and the first ones of the next table may
             // have expired. Expiry deletes the oldest files. With this one gone the next may be gone too, or
             // be one that an outdated writer is about to remove.
-            if current.is_none() || (marker && !next) {
-                match self.named_after(name, &location, version).await? {
-                    Some(newer) => version = newer,
-                    None if marker => return Err(dropped(name)),
-                    None if next => version += 1,
-                    None => return Ok(None),
+            if current.is_none() || (marker.is_some() && !next) {
+                match (self.named_after(name, &location, version).await?, marker) {
+                    (Some(newer), _) => version = newer,
+                    (None, Some(Dropped { table_uuid: Some(_), .. })) => return Err(dropped(name)),
+                    (None, Some(_)) => return Err(Error::NotFound(format!("{name}: there is no table"))),
+                    (None, None) if next => version += 1,
+                    (None, None) => return Ok(None),
                 }
                 continue;
             }
@@ -638,6 +648,17 @@ impl Lake {
         self.caches().tables.insert_unless(table.name().clone(), seen, |old| old.version.is_newer(table));
         // One that is still running can come to an older version. If this one leaves the cache, nobody joins that.
         self.caches().loading.tables.forget(table.name());
+    }
+
+    /// The queues of this lake's commits.
+    pub(crate) fn commit_queues(&self) -> &Queues {
+        &self.inner.commit_queues
+    }
+
+    /// The newest version of `table` that this lake has seen, if it's a newer one.
+    pub(crate) fn newer(&self, table: &Table) -> Option<Table> {
+        let seen = self.caches().tables.get(table.name())?;
+        seen.version.is_newer(table).then(|| Table::cached(self.clone(), seen.version.clone()))
     }
 
     /// Forgets the version of `name` this process has seen, so the next load is a cold one.
@@ -794,7 +815,11 @@ pub(crate) fn metadata_of(
     props.extend(managed);
     Contract::from_properties(&props)?; // validate
     creation.properties = props;
-    let metadata = TableMetadataBuilder::from_table_creation(creation)?.build()?.metadata;
+    with_key_ids(TableMetadataBuilder::from_table_creation(creation)?.build()?.metadata)
+}
+
+/// `metadata` of a new table with the field ids of its key columns among the properties.
+pub(crate) fn with_key_ids(metadata: TableMetadata) -> Result<TableMetadata> {
     let contract = Contract::of_table(metadata.properties(), &column_history(&metadata))?;
     let Some(ids) = &contract.key_ids else { return Ok(metadata) };
     let ids = HashMap::from([(property::KEY_FIELD_IDS.to_string(), ids.to_string())]);
