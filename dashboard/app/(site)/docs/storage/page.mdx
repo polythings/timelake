@@ -164,6 +164,8 @@ Two things take memory whatever the budget:
 - **The newest version of each table the lake object loaded** (at most 1,024 tables), with the list of its data files and their column statistics: about 0.1 MB for a file of 300 columns.
 - **The footers of a running query.** A query gets the footers of all files left after pruning before it starts, and keeps them until it ends. That includes files it turns out not to need, such as the older ones under `ORDER BY time DESC LIMIT 10`.
 
+Queries that need the same table or metadata file at the same time read it once. A dashboard that opens with 20 panels on one table loads the table once, not 20 times. If such a load fails, the query that started it gets the error, and each query that waited for it loads the table itself. A query can join a load that began before it. If that was longer ago than `version-check-interval` allows, the query also checks for a newer version, so it sees every commit made before it started if the interval is 0.
+
 With `0`, or a budget much smaller than the metadata in use, a process that commits often sends more requests: each commit reads the last-value index again, and for the new head it reads the head it replaces (instead of a footer from each file) and the footers of at most one file besides those it wrote. A process that makes one commit needs none of this again, and loses nothing with `0`.
 
 ## Conditional writes are required
@@ -179,7 +181,7 @@ Before an opened lake creates its first table, Timelake writes an object of its 
 | Store | Conditional writes |
 | --- | --- |
 | Local disk, RustFS | Tested by CI on every change, with several writers that commit at once. |
-| AWS S3 | Used by the weekly [benchmark](/benchmarks), with one writer per table. |
+| AWS S3 | Tested by hand in December 2026, with up to 16 writers that committed to one table at once. The weekly [benchmark](/benchmarks) uses it with one writer per table. |
 | S3 Express One Zone | Tested by hand in December 2026, with six writers that committed at once (see [below](#s3-directory-buckets)). |
 | Tigris, GCS, Azure Blob Storage, Cloudflare R2, and MinIO | Documented by the stores, not tested with several Timelake writers. For Tigris, see below. |
 | Wasabi, Backblaze B2 | Not mentioned in their documentation, and not tested. See [Object stores](/docs/storage/stores#wasabi). |
