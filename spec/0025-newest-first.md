@@ -35,7 +35,7 @@ few buckets" stop scanning the whole table.
   k-th newest time is newer than everything in the partitions left, not when it is equal, so every row of that time is
   read, and the sort above puts them in order. A file that another program wrote can have rows without a time. They
   come first in a descending sort, unless it says `NULLS LAST`, so a partition with such a file is read first. Before, a
-  query left them out if they were in an older partition.
+  query could leave them out if the file had other rows too, since its bounds don't tell.
 - **More partitions at once** (2026-12-24, #421): if a condition holds for few rows, each partition was read only after
   the one before, a round trip or more each. Now one more partition is read at a time than have been read to the end: 1,
   2, 4, 8, and so on. All of them together are at most as many streams as a full scan has, and at most about twice as
@@ -43,7 +43,8 @@ few buckets" stop scanning the whole table.
   ones hold as much. A partition that turns out not to be needed is given up while it is read. Partitions that the
   filters rule out by their files' bounds don't count. What counts are the streams that read files. DataFusion spreads
   the batches of a small scan over as many streams as the query has, for a filter for example, and those would make one
-  partition take up all of them.
+  partition take up all of them. For rows that only the oldest of 128 days
+  has: 132 round trips before, 8 now, and 4 to 5 for a scan of the whole table.
 
 ## Open questions and issues
 
