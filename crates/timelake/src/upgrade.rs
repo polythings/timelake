@@ -180,6 +180,7 @@ impl Table {
                 let reference = SnapshotReference::new(snapshot_id, SnapshotRetention::branch(None, None, None));
                 let next = base.next_metadata().set_ref(MAIN_BRANCH, reference)?;
                 let next = next.set_properties(rolled_back(base, Some(snapshot_id)))?;
+                let next = batch_ids::roll_back_state(base, next, snapshot)?;
                 Ok(Some((batch_ids::point_to(&record, next)?.build()?.metadata, None, ())))
             })
         })

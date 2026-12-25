@@ -238,8 +238,9 @@ snapshots before it: appends, compaction, and retention, of both writers.
 - The property counts only if no snapshot of the history has a state, and if its snapshot is in the history: a snapshot
   that a rollback took out is above the history's oldest one and missing in it, or in the rollbacks that the table
   remembers (`timelake.rolled-back`), as for the record of IDs.
-- What is left: another engine rolls the table back, and expires the snapshots below, before Timelake commits again.
-  Nothing says then what the version that is left had, so it has no state.
+- A rollback by Timelake writes the property as well, with the state of the snapshot that it goes back to.
+- What is left: a rollback to a snapshot of another engine, or one by another engine, once the snapshots below have
+  expired. Nothing says then what the version that is left had, so it has no state.
 
 **The number of a batch.** An ID is known for a limited time. A sender that numbers its batches can pass the number with
 the name of its input (`BatchId::number`, Python's `batch_number`; the writer for JavaScript runtimes keeps the numbers

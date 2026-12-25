@@ -13,7 +13,7 @@ use timelake_format::history::Commit;
 use timelake_format::ingest_state::IngestState;
 use timelake_format::maintain::{Replaced, RunLists};
 
-use super::history;
+use super::{history, history_of};
 use crate::cache::MetadataFile;
 use crate::error::Result;
 use crate::maintain::is_not_found;
@@ -34,26 +34,45 @@ pub(super) async fn base_summary(table: &Table) -> Result<Option<HashMap<String,
 
 /// The state that ingestions have in the table.
 pub(crate) fn ingest_state(table: &Table) -> IngestState {
+    state_of(table, table.metadata().current_snapshot())
+}
+
+/// The state that they had in the table's `snapshot`.
+fn state_of(table: &Table, snapshot: Option<&SnapshotRef>) -> IngestState {
     let commit =
         |s: &SnapshotRef| Commit { id: s.snapshot_id(), parent: s.parent_snapshot_id(), sequence: s.sequence_number() };
-    let history = history(table).map(|s| (commit(s), &s.summary().additional_properties));
+    let history = history_of(table, snapshot).map(|s| (commit(s), &s.summary().additional_properties));
     IngestState::of(history, table.metadata().properties(), &table.contract().rolled_back)
 }
 
-/// Makes the metadata that `builder` builds from that of `table` have the state of its new snapshot, which has the
-/// number `sequence_number` and this `summary`.
+/// Makes the metadata that `builder` builds from that of `table` have the `state` of its new snapshot, which has the
+/// number `sequence_number`.
 pub(super) fn store_ingest_state(
     table: &Table,
     builder: TableMetadataBuilder,
-    summary: &HashMap<String, String>,
+    state: IngestState,
     sequence_number: i64,
 ) -> Result<TableMetadataBuilder> {
     let key = property::INGEST_STATE.to_string();
-    Ok(match IngestState::in_summary(summary).property(sequence_number)? {
+    Ok(match state.property(sequence_number)? {
         Some(state) => builder.set_properties([(key, state)].into())?,
         None if table.metadata().properties().contains_key(&key) => builder.remove_properties(&[key])?,
         None => builder,
     })
+}
+
+/// The same for a rollback to `snapshot`. If nothing says what that one had, the property stays: it is of a snapshot
+/// that isn't in the history any more, and counts again if that one becomes the current one again.
+pub(crate) fn roll_back_state(
+    table: &Table,
+    builder: TableMetadataBuilder,
+    snapshot: &SnapshotRef,
+) -> Result<TableMetadataBuilder> {
+    let state = state_of(table, Some(snapshot));
+    if state == IngestState::default() {
+        return Ok(builder);
+    }
+    store_ingest_state(table, builder, state, snapshot.sequence_number())
 }
 
 /// Where the record of the batch ids of expired snapshots is.

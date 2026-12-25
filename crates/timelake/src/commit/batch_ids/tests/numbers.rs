@@ -26,21 +26,18 @@ async fn send(table: &Table, batch_ids: Vec<BatchId>, device: i32) -> crate::Res
     Ok((table, report.commit.duplicate))
 }
 
-/// The last snapshot is one of another engine: it has nothing of the state.
+/// The last snapshot is one of another engine: it has nothing of the state, and the property is as it was before.
 async fn commit_as_another_engine(store: &Arc<FaultyStore>) -> Table {
-    let t = append(&table(store).await, 90).await.unwrap();
+    let before = table(store).await;
+    let property = before.metadata().properties().get(property::INGEST_STATE).cloned();
+    let t = append(&before, 90).await.unwrap();
     crate::flush().await;
     change_metadata(&t, |metadata| {
         let current = metadata["current-snapshot-id"].clone();
         let snapshots = metadata["snapshots"].as_array_mut().unwrap();
         let snapshot = snapshots.iter_mut().find(|s| s["snapshot-id"] == current).unwrap();
         snapshot["summary"].as_object_mut().unwrap().retain(|key, _| !key.starts_with("timelake."));
-        // It hasn't touched the property, which is of the snapshot before.
-        let property = &mut metadata["properties"][property::INGEST_STATE];
-        let mut stored: Value = serde_json::from_str(property.as_str().unwrap()).unwrap();
-        let before = stored["sequence-number"].as_i64().unwrap() - 1;
-        stored["sequence-number"] = before.into();
-        *property = json!(stored.to_string());
+        metadata["properties"][property::INGEST_STATE] = property.unwrap().into();
     })
     .await;
     table(store).await
@@ -178,6 +175,29 @@ async fn a_rollback_takes_the_number_back() {
             assert_eq!(t.batch_number("a"), Some(2), "{case}");
         }
     }
+}
+
+/// The property goes with a rollback, too. After it, another engine commits, and the snapshot that was rolled back to
+/// expires.
+#[tokio::test]
+async fn a_rollback_stores_the_state_that_is_left() {
+    let (lake, store) = faulty_lake();
+    let t = table_with(&lake, forgetful(), 0..1).await;
+    let (t, _) = send(&t, numbered("a", &[1]), 1).await.unwrap();
+    let first = t.metadata().current_snapshot_id().unwrap();
+    let (t, _) = send(&t, numbered("a", &[2]), 2).await.unwrap();
+    let last = t.metadata().current_snapshot_id().unwrap();
+    let t = t.rollback(first).await.unwrap();
+    assert_eq!(stored(&t).unwrap()["sequence-number"], 2);
+    // And forward again.
+    let t = t.rollback(last).await.unwrap();
+    assert_eq!((t.batch_number("a"), stored(&t).unwrap()["sequence-number"].as_i64()), (Some(2), Some(3)));
+
+    t.rollback(first).await.unwrap();
+    let t = expire(&commit_as_another_engine(&store).await).await;
+    assert_eq!((t.metadata().snapshots().count(), t.batch_number("a")), (1, Some(1)));
+    assert!(send(&t, numbered("a", &[1]), 3).await.unwrap().1);
+    assert!(!send(&t, numbered("a", &[2]), 4).await.unwrap().1);
 }
 
 #[tokio::test]

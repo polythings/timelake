@@ -32,6 +32,7 @@ use timelake_format::commit::{
     BaseSnapshot, FileTotals, IndexAction, MAX_ATTEMPTS, ManifestEntry, ManifestPlan, VersionId, backoff_millis,
     manifest_plan, others_first, rewrite_manifests, snapshot_summary,
 };
+use timelake_format::ingest_state::IngestState;
 use timelake_format::layout::{hint_uri, manifest_list_uri, manifest_uri, metadata_uri};
 use tokio::time::Instant;
 
@@ -106,9 +107,16 @@ pub(crate) async fn commit_index(table: &Table, latest: RecordBatch) -> Result<O
 
 /// The current snapshot and those that led to it, newest first: not the ones that a rollback left behind.
 pub(crate) fn history(table: &Table) -> impl Iterator<Item = &SnapshotRef> {
-    let metadata = table.metadata();
-    std::iter::successors(metadata.current_snapshot(), |s| {
-        s.parent_snapshot_id().and_then(|parent| metadata.snapshot_by_id(parent))
+    history_of(table, table.metadata().current_snapshot())
+}
+
+/// `snapshot`, one of `table`, and those that led to it, newest first.
+pub(crate) fn history_of<'a>(
+    table: &'a Table,
+    snapshot: Option<&'a SnapshotRef>,
+) -> impl Iterator<Item = &'a SnapshotRef> {
+    std::iter::successors(snapshot, |s| {
+        s.parent_snapshot_id().and_then(|parent| table.metadata().snapshot_by_id(parent))
     })
 }
 
@@ -504,7 +512,8 @@ impl<'a> SnapshotWriter<'a> {
             .build();
         let property = self.change.property(self.base.contract()).into_iter().collect();
         let metadata = self.base.next_metadata().set_branch_snapshot(snapshot, "main")?.set_properties(property)?;
-        let metadata = batch_ids::store_ingest_state(self.base, metadata, &summary, self.sequence_number)?;
+        let state = IngestState::in_summary(&summary);
+        let metadata = batch_ids::store_ingest_state(self.base, metadata, state, self.sequence_number)?;
         let metadata = metadata.build()?.metadata;
         Ok(Prepared { metadata, manifest_list: (list_uri, list), manifests: manifests.entries, index })
     }
