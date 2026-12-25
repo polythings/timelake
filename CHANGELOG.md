@@ -62,6 +62,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   gzip or zstd. A request is answered once its rows are committed, with 429 when the pipeline is full, and with 503 when
   the commit takes too long. It listens on localhost by default, and other addresses need a bearer token. Lines of one
   request with the same measurement, tags, and time make one row, as in InfluxDB.
+- `timelake-ingest`, a program that runs a pipeline as a service, with a health check and Prometheus metrics. When it is
+  told to stop, it commits what it holds and answers the requests that wait for it.
 - `timelake::parse_schema` reads a schema written as `name:type,…`, as `timelake create --schema` takes it. A column
   given twice is an error that names it.
 - The website has a light theme. It follows the system's setting, and a button in the header switches between light and
