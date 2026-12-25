@@ -75,8 +75,6 @@ pub struct HeadBuilder<'a> {
     version: u64,
     codec: &'a dyn HeadCodec,
     doc: HeadDoc,
-    /// The head as encoded so far.
-    bytes: Vec<u8>,
     /// Bytes left for optional sections.
     budget: u64,
     footer_paths: StringBuilder,
@@ -100,16 +98,8 @@ impl<'a> HeadBuilder<'a> {
         doc.sections.insert(METADATA.into(), json);
         doc.sections.insert(FILES.into(), encode_files(files)?);
         doc.sections.insert(COLUMNS.into(), encode_columns(files)?);
-        let bytes = encode(version, codec, &doc)?;
-        Ok(Self {
-            version,
-            codec,
-            doc,
-            bytes,
-            budget,
-            footer_paths: StringBuilder::new(),
-            footers: BinaryBuilder::new(),
-        })
+        let (footer_paths, footers) = (StringBuilder::new(), BinaryBuilder::new());
+        Ok(Self { version, codec, doc, budget, footer_paths, footers })
     }
 
     /// Adds the last-value index if it fits the budget and the codec keeps its values; whether it did.
@@ -117,15 +107,13 @@ impl<'a> HeadBuilder<'a> {
         if !self.codec.keeps(index)? {
             return Ok(false);
         }
-        self.doc.sections.insert(LAST_VALUES.into(), index.clone());
-        let with_index = encode(self.version, self.codec, &self.doc)?;
-        let cost = with_index.len().saturating_sub(self.bytes.len()) as u64;
-        if cost > self.budget {
-            self.doc.sections.remove(LAST_VALUES);
-            return Ok(false);
-        }
-        self.bytes = with_index;
-        self.budget -= cost;
+        // Encoded alone for its size: the files are most of a head's work, and `finish` encodes them once.
+        let alone = HeadDoc { sections: [(LAST_VALUES.into(), index.clone())].into(), ..HeadDoc::default() };
+        let empty = self.codec.encode(&HeadDoc::default())?.len();
+        let cost = self.codec.encode(&alone)?.len().saturating_sub(empty) as u64;
+        let Some(rest) = self.budget.checked_sub(cost) else { return Ok(false) };
+        self.budget = rest;
+        self.doc.sections.extend(alone.sections);
         Ok(true)
     }
 
@@ -141,11 +129,10 @@ impl<'a> HeadBuilder<'a> {
 
     /// The encoded head.
     pub fn finish(mut self) -> Result<Vec<u8>> {
-        if self.footers.is_empty() {
-            return Ok(self.bytes);
+        if !self.footers.is_empty() {
+            let columns: Vec<ArrayRef> = vec![Arc::new(self.footer_paths.finish()), Arc::new(self.footers.finish())];
+            self.doc.sections.insert(FOOTERS.into(), RecordBatch::try_new(footers_schema(), columns)?);
         }
-        let columns: Vec<ArrayRef> = vec![Arc::new(self.footer_paths.finish()), Arc::new(self.footers.finish())];
-        self.doc.sections.insert(FOOTERS.into(), RecordBatch::try_new(footers_schema(), columns)?);
         encode(self.version, self.codec, &self.doc)
     }
 }
@@ -360,11 +347,12 @@ fn column<'a, T: Array + 'static>(batch: &'a RecordBatch, name: &str) -> Result<
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use arrow_array::Float64Array;
 
     use super::*;
-    use crate::head::{JsonCodec, built_in};
+    use crate::head::{ArrowCodec, JsonCodec, built_in};
 
     fn entry(path: &str, partition: Option<i32>) -> Entry {
         Entry {
@@ -437,6 +425,36 @@ mod tests {
         assert!(head.footer("b", b"four"));
         assert!(!head.footer("a", b"four"));
         assert_eq!(Contents::decode(&head.finish().unwrap(), built_in).unwrap().footers.len(), 1);
+    }
+
+    /// The Arrow codec, with a count of the times it encoded the files.
+    #[derive(Debug, Default)]
+    struct Counting(AtomicUsize);
+
+    impl HeadCodec for Counting {
+        fn name(&self) -> &'static str {
+            ArrowCodec.name()
+        }
+
+        fn encode(&self, doc: &HeadDoc) -> Result<Vec<u8>> {
+            self.0.fetch_add(usize::from(doc.sections.contains_key(FILES)), Ordering::Relaxed);
+            ArrowCodec.encode(doc)
+        }
+
+        fn decode(&self, bytes: &[u8]) -> Result<HeadDoc> {
+            ArrowCodec.decode(bytes)
+        }
+    }
+
+    #[test]
+    fn the_files_are_encoded_once() {
+        let codec = Counting::default();
+        let index = RecordBatch::try_from_iter([("v", Arc::new(Int64Array::from(vec![1])) as ArrayRef)]).unwrap();
+        let mut head = HeadBuilder::new(1, &codec, "{}".into(), &[entry("a", None)], 1 << 20).unwrap();
+        assert!(head.last_values(&index).unwrap() && head.footer("a", b"footer"));
+        let read = Contents::decode(&head.finish().unwrap(), built_in).unwrap();
+        assert!(read.last_values.is_some() && read.footers.len() == 1 && read.files.len() == 1);
+        assert_eq!(codec.0.into_inner(), 1);
     }
 
     #[test]
