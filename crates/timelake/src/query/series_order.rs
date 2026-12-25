@@ -6,14 +6,15 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use datafusion::arrow::datatypes::DataType;
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion};
-use datafusion::common::{Column, JoinType};
+use datafusion::common::{Column, DFSchema, JoinType, ScalarValue};
 use datafusion::config::ConfigOptions;
 use datafusion::datasource::provider_as_source;
 use datafusion::error::Result as DfResult;
 use datafusion::logical_expr::expr::Sort;
 use datafusion::logical_expr::{
-    Aggregate, BinaryExpr, Extension, LogicalPlan, Operator, Projection, SubqueryAlias, Window,
+    Aggregate, BinaryExpr, ExprSchemable, Extension, LogicalPlan, Operator, Projection, SubqueryAlias, Window,
 };
 use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
 use datafusion::prelude::Expr;
@@ -94,7 +95,7 @@ fn in_time_order(aggregate: Aggregate, options: &ConfigOptions) -> DfResult<Tran
     let marked = if SERIES_ORDER.session(options) == Some(Setting::Segments) {
         mark_all(LogicalPlan::clone(input), &wants)?
     } else {
-        let mut origins = times.iter().map(|time| origin_of(input, column_of(time)?));
+        let mut origins = times.iter().map(|time| origin_of(input, column_of(time, input.schema())?));
         let origin = origins.next().flatten().filter(|time| time.role == Role::Time);
         let origin = origin.filter(|time| origins.all(|other| other.as_ref() == Some(time)));
         let marked = match &origin {
@@ -131,7 +132,7 @@ fn with_series(plan: LogicalPlan, time: &Origin) -> DfResult<(LogicalPlan, Vec<E
     let (plan, series) = match plan {
         LogicalPlan::Projection(p) if time.order == RowOrder::New => {
             let below = Origin { children: time.children[1..].to_vec(), ..time.clone() };
-            let passed: HashSet<&Column> = p.expr.iter().filter_map(column_of).collect();
+            let passed: HashSet<&Column> = p.expr.iter().filter_map(|e| column_of(e, p.input.schema())).collect();
             let missing = series_columns(&p.input, &below).into_iter().filter(|column| !passed.contains(column));
             let missing: Vec<Expr> =
                 missing.enumerate().map(|(i, column)| Expr::Column(column).alias(format!("{SERIES}{i}"))).collect();
@@ -272,7 +273,8 @@ fn origin_at(plan: &LogicalPlan, position: usize) -> Option<Origin> {
             Some(Origin { children: vec![], role, order: RowOrder::Kept })
         }
         LogicalPlan::Projection(p) => {
-            let position = p.input.schema().index_of_column(column_of(&p.expr[position])?).ok()?;
+            let below = p.input.schema();
+            let position = below.index_of_column(column_of(&p.expr[position], below)?).ok()?;
             from(0, RowOrder::Kept, &p.input, position)
         }
         LogicalPlan::Filter(f) => from(0, RowOrder::Kept, &f.input, position),
@@ -297,7 +299,8 @@ fn origin_at(plan: &LogicalPlan, position: usize) -> Option<Origin> {
         }
         // A DISTINCT is one, too.
         LogicalPlan::Aggregate(a) => {
-            let position = a.input.schema().index_of_column(column_of(a.group_expr.get(position)?)?).ok()?;
+            let below = a.input.schema();
+            let position = below.index_of_column(column_of(a.group_expr.get(position)?, below)?).ok()?;
             from(0, RowOrder::New, &a.input, position)
         }
         LogicalPlan::Window(w) if position < w.input.schema().fields().len() => {
@@ -322,18 +325,31 @@ fn is_in_time_order(plan: &LogicalPlan) -> bool {
     }
 }
 
-/// The column that a time argument goes up with: it, another type of it, or a fixed time before or after it.
-fn column_of(e: &Expr) -> Option<&Column> {
+/// The column of `schema` that a time argument goes up with: it, another type of it, or a fixed time before or after it.
+fn column_of<'a>(e: &'a Expr, schema: &DFSchema) -> Option<&'a Column> {
     match e {
         Expr::Column(column) => Some(column),
-        Expr::Alias(alias) => column_of(&alias.expr),
-        Expr::Cast(cast) => column_of(&cast.expr),
-        Expr::BinaryExpr(BinaryExpr { left, op: Operator::Plus | Operator::Minus, right })
-            if matches!(right.as_ref(), Expr::Literal(..)) =>
-        {
-            column_of(left)
+        Expr::Alias(alias) => column_of(&alias.expr, schema),
+        Expr::Cast(cast) => column_of(&cast.expr, schema),
+        Expr::BinaryExpr(BinaryExpr { left, op: Operator::Plus | Operator::Minus, right }) => {
+            let Expr::Literal(value, _) = right.as_ref() else { return None };
+            keeps_order(value, &left.get_type(schema).ok()?).then(|| column_of(left, schema))?
         }
         _ => None,
+    }
+}
+
+/// Whether all times of the type `time` keep their order with `value` added. With months they don't: a day that the
+/// month doesn't have becomes its last one. With days they don't in a time zone where clocks change.
+fn keeps_order(value: &ScalarValue, time: &DataType) -> bool {
+    let equal_days = match time {
+        DataType::Timestamp(_, Some(zone)) => zone.as_ref() == "UTC" || zone.starts_with(['+', '-']),
+        _ => true,
+    };
+    match value {
+        ScalarValue::IntervalDayTime(Some(value)) => value.days == 0 || equal_days,
+        ScalarValue::IntervalMonthDayNano(Some(value)) => value.months == 0 && (value.days == 0 || equal_days),
+        value => matches!(value.data_type(), DataType::Duration(_)),
     }
 }
 
@@ -562,6 +578,41 @@ mod tests {
         }
     }
 
+    /// Adding months can change the order of times, since a day that the month doesn't have becomes its last one. So can
+    /// adding days where clocks change.
+    #[tokio::test]
+    async fn times_that_change_places_are_sorted_again() {
+        const HOUR: i64 = 3600 * SECOND;
+        // Every 6 hours from 28 to 31 January, each day 10 minutes later: all of it becomes 28 February.
+        let january = (0..16).map(|i| T0 + (27 * 24 + i * 6) * HOUR + i / 4 * 600 * SECOND);
+        // Every 10 minutes around 06:00 UTC on 1 November, when it's 01:00 in New York for the second time.
+        let november = (0..18).map(|i| T0 + (304 * 24 + 5) * HOUR + i * 600 * SECOND + i / 6 * SECOND);
+        // How long it is from the first to the last of them then, in seconds: 18:30 and 1:50 hours.
+        let cases: [(&str, Vec<i64>, f64); 2] = [
+            ("time + INTERVAL '1 month'", january.collect(), 66_600.0),
+            ("time AT TIME ZONE 'America/New_York' - INTERVAL '1 day'", november.collect(), 6_602.0),
+        ];
+        for (shifted, times, seconds) in cases {
+            let (lake, _) = faulty_lake();
+            let t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+            let rows: Vec<(i64, i32, f64)> = times.iter().map(|&time| (time, 1, 2.0)).collect();
+            t.append(&[batch(&rows)], AppendOptions::default()).await.unwrap();
+            for partitions in PARTITIONS {
+                let s = with_partitions(&lake, partitions).await;
+                for sql in [
+                    format!("SELECT device, integral({shifted}, value) AS area FROM iot.r GROUP BY device"),
+                    format!(
+                        "SELECT device, integral(t, value) AS area FROM (SELECT device, {shifted} AS t, value FROM iot.r)
+                         GROUP BY device"
+                    ),
+                ] {
+                    let got = answer(&s, &sql).await.unwrap_or_else(|e| panic!("{partitions} partitions, {sql}: {e}"));
+                    assert!(got.contains(&format!("| {:?} ", 2.0 * seconds)), "{partitions} partitions, {sql}\n{got}");
+                }
+            }
+        }
+    }
+
     /// Rows of one time partition in two files that hold the same rows, so that they are merged. With a filter that
     /// leaves one series, that series still isn't split; a table without a series key is one series.
     #[tokio::test]
@@ -696,6 +747,13 @@ mod tests {
                     "SELECT device, integral(time, value) FROM (SELECT *, lead(value) OVER (PARTITION BY device
                      ORDER BY time) FROM iot.r WHERE value > 3) GROUP BY device",
                 ),
+                (false, "SELECT device, integral(time + INTERVAL '1 day', value) FROM iot.r GROUP BY device"),
+                (
+                    false,
+                    "SELECT device, integral(time AT TIME ZONE 'America/New_York' - INTERVAL '1 hour', value) FROM iot.r
+                     GROUP BY device",
+                ),
+                (true, "SELECT device, integral(time + INTERVAL '1 month', value) FROM iot.r GROUP BY device"),
                 // In one partition, the groups of a DISTINCT come out in the order of the file.
                 (partitions > 1, distinct),
             ] {

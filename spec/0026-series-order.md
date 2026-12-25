@@ -35,6 +35,8 @@ contiguous stretch of time, and only the files that overlap merged in series ord
     the batches out to the cores in turns, and each has pieces of every stretch (#499).
   - Copies are merged in slices by the series, also if a filter leaves few series. Without a series key, one slice has
     all rows.
+  - Measured alternative: rewriting to windows (`lead` per group in time order): hourly means of 370 M IIoT readings
+    550 s and 20 GB peak, against 2.0 s with segments.
 - **Other inputs of these aggregates** (#459): a plan node, `InTimeOrder`, stands between the aggregate and an input
   that isn't such a scan, and asks for each group in one partition and in the order of the time. DataFusion adds the
   repartitioning and the sort. Below a join, the scan is still read in series order, and at planning time the node sees
@@ -44,10 +46,10 @@ contiguous stretch of time, and only the files that overlap merged in series ord
     the rows are sorted by the series first, as far as its columns are known, and if a projection has dropped them after
     a `DISTINCT` or a `GROUP BY`, it gets them back. After a join it doesn't, since every query with a table of tags
     would carry them.
+  - A time that is moved by a fixed interval (`time + INTERVAL '1 day'`) keeps the order of the scan. With months it
+    doesn't, since 31 January becomes 28 February, and neither with days in a time zone where clocks change.
   - `segments` adds no sort. No setting of its own: without the sort the query fails.
   - Rollup routing comes before it: a rollup answers the aggregates of a scan, not those of sorted rows.
-  - Measured alternative: rewriting to windows (`lead` per group in time order): hourly means of 370 M IIoT readings
-    550 s and 20 GB peak, against 2.0 s with segments.
 - **Windows** partitioned by the series key and ordered by time (`lead(…) OVER (PARTITION BY <series key> ORDER BY
   time)`): the scan declares the series hash partitioning and the time order, so DataFusion neither repartitions nor
   sorts. **Setting `window-series-order`** (`auto`, `true`, `false`). `auto` merges when the files are in one time
