@@ -371,6 +371,17 @@ mod tests {
     }
 
     #[test]
+    fn one_append_expires_snapshots() {
+        // 2 snapshots stay, and an expiry takes at least 20.
+        let c = contract(&[(property::MIN_SNAPSHOTS, "1"), (property::MAX_SNAPSHOTS, "2")]);
+        assert_eq!(who(&commits(&"a".repeat(40), 1), |t| t.expiry(&c)), [22, 38]);
+        // By age, which is an hour by default: at least 5 stay. With an append an hour, the next one takes over.
+        let c = contract(&[]);
+        assert_eq!(who(&commits(&"a".repeat(28), 60 * MINUTE), |t| t.expiry(&c)), [25, 26, 27, 28]);
+        assert_eq!(who(&commits(&"a".repeat(24), 60 * MINUTE), |t| t.expiry(&c)), [0; 0]);
+    }
+
+    #[test]
     fn one_append_of_the_engine_refreshes_a_rollup() {
         let all = commits("fafaafaaaa", 1);
         // Only the engine asks.
