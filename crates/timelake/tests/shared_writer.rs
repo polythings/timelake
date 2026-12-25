@@ -3685,6 +3685,28 @@ async fn compaction_sorts_as_much_as_it_may_hold() {
     }
 }
 
+/// The shared writer reads nothing but the footer of a file whose key columns alone don't fit into the memory of a merge.
+#[tokio::test(flavor = "multi_thread")]
+async fn key_columns_that_do_not_fit_are_not_read() {
+    let mut reads = vec![];
+    for memory in [100, 1 << 20] {
+        let (dir, lake) = temp_lake();
+        numbers_table(&lake).await;
+        let unsorted = add_file(&dir, newer_first).await;
+        let lake = reopen(&dir);
+        let host = EngineHost::new(&lake);
+        let location = lake.table("iot.r").await.unwrap().location().to_string();
+        let state = TableState::load(&&host, &location).await.unwrap();
+        let options = MaintainOptions { memory: Some(memory), ..MaintainOptions::default() };
+        let (_, report) = timelake_format::maintain::maintain(&&host, state, &options).await.unwrap();
+        assert_eq!(report.files_too_large.contains(&unsorted), memory == 100);
+        let read = std::mem::take(&mut *host.faults.read_part_of.lock().unwrap());
+        reads.push(read.iter().filter(|uri| **uri == unsorted).count());
+    }
+    // The footer, and otherwise also the key columns, and all rows.
+    assert_eq!(reads, [1, 3]);
+}
+
 /// An append counts even if the merge after it would take more memory than `compact-memory` allows: the merge is left out,
 /// and the report names its files. The next append reads their footers and none of their rows. Where there is more memory,
 /// they are merged.
