@@ -12,7 +12,7 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, ClassVar, LiteralString, TypedDict, cast
+from typing import TYPE_CHECKING, Any, ClassVar, LiteralString, Protocol, TypedDict, cast, runtime_checkable
 
 import pyarrow as pa
 
@@ -30,7 +30,7 @@ if TYPE_CHECKING:
 
     from timebench.results import IngestRecord
     from timebench.s3 import S3Endpoint
-    from timebench.targets import Place, StorageStats, Target
+    from timebench.targets import Place, StorageStats, TableStats, Target
     from timebench.workloads import TableSpec
 
 UNKNOWN = "?"
@@ -52,6 +52,14 @@ class Result:
 
 Runner = Callable[[str], Result]
 """Runs one query, fully materializing the result."""
+
+
+@runtime_checkable
+class Cached(Protocol):
+    """A ``Runner`` that knows what its cache did."""
+
+    def cache_blocks(self) -> tuple[int, int, int] | None:
+        """Blocks it had in memory, had on disk, and fetched since it was opened; None with the cache off."""
 
 
 def arrow_result(table: pa.Table) -> Result:
@@ -209,8 +217,8 @@ class System(ABC):
         raise NotImplementedError(msg)
 
     @abstractmethod
-    def append(self, table: str, data: pa.Table) -> None:
-        """Commits one batch."""
+    def append(self, table: str, data: pa.Table) -> dict[str, float] | None:
+        """Commits one batch; what else the commit did, if the system says so (``CommitRecord.work``)."""
 
     @abstractmethod
     def maintain(self) -> None:
@@ -230,6 +238,10 @@ class System(ABC):
         """Objects and bytes the tables take."""
         return self.place.storage_stats()
 
+    def table_stats(self) -> dict[str, TableStats] | None:
+        """Files and rows of each table's current version, for systems that can tell."""
+        return None
+
     @classmethod
     @abstractmethod
     def version(cls, place: Place) -> dict[str, str]:
@@ -242,6 +254,10 @@ class System(ABC):
         """
         return 0.0
 
+    def partition_files(self) -> int | None:
+        """The most live files of one time partition, for systems that can tell."""
+        return None
+
     def ingest_extras(self) -> IngestRecord:
         """System-specific fields of the ingest record."""
         return {}
@@ -249,6 +265,11 @@ class System(ABC):
     def maintain_extras(self) -> IngestRecord:
         """System-specific fields of the maintenance record."""
         return {}
+
+    @classmethod
+    def current_state(cls, place: Place) -> dict[str, Any]:
+        """What ingest left for the readers, with the answers of the catalog, if the system has one."""
+        return place.load_state()
 
     @classmethod
     def open_reader(cls, reader: str, place: Place, state: dict[str, Any]) -> Runner:
@@ -288,7 +309,7 @@ def database_name(place: Place) -> str:
 
 def server_storage(nbytes: int) -> StorageStats:
     """What a database server's tables take on its disk, where it has no files to count."""
-    return {"objects": None, "bytes": nbytes, "data_files": 0, "data_bytes": nbytes}
+    return {"objects": None, "bytes": nbytes, "data_files": 0, "data_bytes": nbytes, "expiring_bytes": 0}
 
 
 def store_options(place: Place, options: Callable[[S3Endpoint], dict[str, str]]) -> dict[str, str]:
@@ -314,7 +335,7 @@ def duckdb_runner(con: Any) -> Runner:  # noqa: ANN401
 
 
 def duckdb_iceberg_runner(place: Place, tables: Mapping[str, str]) -> Runner:
-    """Plain DuckDB over Iceberg tables: a view per table over its metadata file or location."""
+    """Plain DuckDB over Iceberg tables: a view per table over its metadata file."""
     con = duckdb_connection(place.s3)
     con.execute("INSTALL iceberg; LOAD iceberg")
     for t, location in tables.items():

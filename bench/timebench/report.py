@@ -119,7 +119,7 @@ def markdown(run: Run) -> str:
                 "",
                 "Failed: " + ", ".join(f"{q['system']}+{q['reader']} {q['query']} ({q['status']})" for q in failed),
             ]
-    lines += live_section(run) + concurrency_section(run) + cost_section(run)
+    lines += writes_section(run) + live_section(run) + concurrency_section(run) + cost_section(run)
     if run.end and run.end.get("mismatches"):
         lines += ["", "Row counts differ: " + "; ".join(run.end["mismatches"])]
     return "\n".join(lines) + "\n"
@@ -150,6 +150,37 @@ def cell(record: Mapping[str, object], key: str) -> str:
     """A table cell: the value, or nothing when it's missing or null."""
     value = record.get(key)
     return "" if value is None else str(value)
+
+
+def writes_section(run: Run) -> list[str]:
+    """What ingest cost the store: how often rows were written, and requests and uploads per GB of rows."""
+    rows = []
+    for r in run.ingest:
+        if not (gb := r.get("input_bytes", 0) / 1e9):
+            continue
+        written, again = r.get("written_rows", 0), r.get("rewritten_rows", 0)
+        kinds = ", ".join(f"{k} {n / gb:,.0f}" for k, n in sorted(r.get("kinds", {}).items(), key=lambda kn: -kn[1]))
+        amplification = f"{(written + again) / written:.2f}" if written else ""
+        uploaded = f"{r['uploaded_bytes'] / 1e9 / gb:.2f}" if "uploaded_bytes" in r else ""
+        usd = f"${r['usd'] / gb:.4f}" if "usd" in r else ""
+        rows.append(
+            f"| {r['system']} | {amplification} | {gb:.2f} | {uploaded} | {kinds} | {usd} | "
+            f"{cell(r, 'partition_files_peak')} | {cell(r, 'partition_files')} |"
+        )
+    if not rows:
+        return []
+    return [
+        "",
+        "## Writes",
+        "",
+        "While ingesting, inline maintenance included. Write amplification: rows written to data files, merges "
+        "included, per row appended. GB are of the rows appended, as Arrow buffers.",
+        "",
+        "| System | Write amplification | GB appended | GB uploaded per GB | Requests per GB | $ per GB | "
+        "Files per partition, peak | at the end |",
+        "|---|--:|--:|--:|---|--:|--:|--:|",
+        *rows,
+    ]
 
 
 def live_section(run: Run) -> list[str]:
@@ -227,7 +258,8 @@ def cost_section(run: Run) -> list[str]:
         "",
         f"## Cost on {target}",
         "",
-        f"Requests and storage at list prices; {span:g} days of data. Compute is not included.",
+        f"Requests and storage at list prices; {span:g} days of data. Compute is not included, and neither are files "
+        "that a system deletes by itself soon after the run.",
     ]
     if rows:
         lines += [

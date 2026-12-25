@@ -3,15 +3,15 @@ number: 22
 title: Block cache
 area: Reading
 status: done
-updated: 2026-10-18
-versions: [0.5.0, 0.7.0]
+updated: 2026-12-23
+versions: [0.5.0, 0.7.0, unreleased]
 related: [7, 21, 23]
-issues: [42, 43, 71, 84, 85, 88]
+issues: [42, 71, 85, 88, 278]
 ---
 
 # 22. Block cache
 
-**Done** · updated 2026-10-18 · versions 0.5.0, 0.7.0 · milestone: [Fast first queries on object storage](milestones/fast-first-queries.md)
+**Done** · updated 2026-12-23 · versions 0.5.0, 0.7.0, unreleased · milestone: [Fast first queries on object storage](milestones/fast-first-queries.md)
 · related: [spec 7](0007-table-head.md), [spec 21](0021-reader.md), [spec 23](0023-filter-pushdown.md)
 
 ## Summary
@@ -51,6 +51,25 @@ for a newer table version, which P6 addresses.
 - `timelake_cache = off | memory | disk`: memory by default for object stores and HTTPS, off for local disk.
 - Hits, misses and bytes fetched are counted per lake (`Storage::cache_stats`, `Lake.cache_stats()` in Python, and
   per run in the benchmark output).
+- The blocks are the read-ahead: a sorted file has a series' neighbouring times in the same block, so a read isn't
+  widened further (#84, measured: no request for the hours before and the machine's other tags).
+- Table metadata (manifest lists, manifests, last-value indexes, footers) is kept parsed in one cache per lake, bounded
+  by the estimated memory of what it holds (`timelake_metadata_cache_bytes`, default 256 MiB, `0` for none), the least
+  recently used dropped first. Budgets by count, as before, let the memory depend on the tables: a footer of 300
+  measurement columns takes about 0.4 MB, more with more row groups and pages, so 8,192 of them would take 3 GB.
+- A footer is in that cache once: encoded, as a head carries it, until a scan needs it, and decoded from then on. All
+  sessions share it; DataFusion's own cache of footers (one per session) isn't used for a lake's files. A scan holds the
+  footers of its files while it runs, so it reads each at most once with any budget.
+- Not in the budget: loaded table versions with their file lists (#278), and the footers a running query holds.
+- Request rate (`timelake_request_rate = adaptive | <requests a second> | off`): when the store answers 429 or 503, the
+  rate of all requests to it halves, then grows by 5% of the throttled rate a second, and the limit is lifted at twice
+  that rate. `object_store` retries each throttled request by itself, which leaves the rate of the others as it was. A
+  throttled answer to a request sent before the rate was last lowered doesn't lower it again. The limit sits where
+  `object_store` sends HTTP, so it covers listings, writes and retries. Requests that wait are let go one after another,
+  each when it's due, those for a table's metadata first. Otherwise a commit, which is a few such requests in a row,
+  would wait behind every read of a large scan each time, and lose to other writers. After 4 of them in a row, one for
+  data goes, so scans go on when there is no end to the others. A task gives out the turns: a request can be part of a
+  stream that nobody polls for a while, and must not hold up those behind it.
 - Not covered: the WASM reader and the TypeScript client (the browser has its own HTTP cache).
 
 **Measure:** the S3 query-only runs and the 16-client test on the benchmark instance, and a new CLI process running
@@ -58,12 +77,10 @@ for a newer table version, which P6 addresses.
 
 ## Open questions and issues
 
-- [#42](https://github.com/polythings/timelake/issues/42) Storage: lower the request rate when S3 throttles
-- [#43](https://github.com/polythings/timelake/issues/43) Caches: bound metadata caches by bytes, with LRU eviction
 - [#71](https://github.com/polythings/timelake/issues/71) Storage: hedge slow GETs
-- [#84](https://github.com/polythings/timelake/issues/84) Cache: on a cold miss, also fetch the series' neighbouring pages (read-ahead)
 - [#85](https://github.com/polythings/timelake/issues/85) Spike: keep cached data compressed (Parquet bytes, Arrow or Vortex)
 - [#88](https://github.com/polythings/timelake/issues/88) Spike: an optional read-through cache shared by readers in one region
+- [#278](https://github.com/polythings/timelake/issues/278) Metadata cache: count loaded table versions in the budget
 
 ## History
 
@@ -71,3 +88,6 @@ for a newer table version, which P6 addresses.
 - 2026-10-18: concurrent run fetches and 1 MiB requests
 - 2026-10-19: moved from SPEC.md into its own spec.
 - 2026-10-19: was spec 19; specs regrouped one per feature, with milestones on the roadmap.
+- 2026-12-23: read-ahead (#84) measured and dropped.
+- 2026-12-23: metadata caches bounded by bytes, one copy of each footer (#43).
+- 2026-12-23: request rate lowered when the store throttles (#42).

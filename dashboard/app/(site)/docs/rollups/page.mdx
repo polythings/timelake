@@ -39,7 +39,7 @@ Outputs the query doesn't name get names like `bucket`, `avg_temp`, `count`, and
 
 `WITH` sets the rollup table's options:
 
-- `retention`: keep buckets this long, e.g. `2y`. It is independent of the raw table's retention, so a rollup can keep history the raw table has dropped.
+- `retention`: keep buckets this long, e.g. `2y`. It is independent of the raw table's retention, so a rollup can keep history the raw table has dropped. A retention of the raw table that is too short for the rollup is refused, when the rollup is created and when the retention or the refresh interval changes: rows would be dropped before a refresh sees them. It has to cover the refresh interval, and, for buckets longer than a partition, the bucket without its first partition. If neither divides the other, as with buckets of 7 hours and partitions of a day, it has to cover the whole bucket and the refresh interval.
 - `chunk_interval`: partition size, `hour`, `day`, or `month`. Default: day for buckets under an hour, else month.
 - `refresh_interval`: how often inline maintenance refreshes it (see below). Default `1m`; `off` for never.
 - Any other setting is set on the rollup table, e.g. `min_snapshots = 3`.
@@ -52,6 +52,8 @@ Query the rollup table like any table:
 SELECT device_id, bucket, avg_temp FROM iot.readings_1h
 WHERE bucket >= now() - INTERVAL '7 days'
 ```
+
+How soon such a query sees a refresh by another process depends on the rollup table's own `version_check_interval` (1 s by default), not on the raw table's. Set it in `WITH`, for example `WITH (version_check_interval = '0s')` to look for a newer version at every query. Queries of the raw table that are answered from the rollup are right all the same: what the rollup's version doesn't cover comes from the raw rows.
 
 Or query the raw table. The reader answers from the rollup when:
 
@@ -101,7 +103,7 @@ aggregates where it holds 4 or more: merging a bucket's stored run costs about w
 so a 1-minute rollup of one-second readings answers daily averages faster than the readings (0.29 s against 1.9 s)
 but daily time-weighted means slower (3.6 s against 2.0 s), and an hourly rollup answers both faster.
 
-Buckets older than the raw table's retention are never read from the rollup: the raw table has no rows there, so neither does the answer. Query the rollup table to see that history.
+Buckets whose rows the raw table's retention has dropped are left out of the answer: the raw table has no rows there, so neither does a query on it, also after the retention was made longer. Query the rollup table to see that history.
 
 The setting `rollup-routing` turns this off for one raw table, and `SET timelake.rollup_routing = false` for a session. As with every [setting](/docs/settings), the session's value overrides the table's: `SET timelake.rollup_routing = true` routes a table that has it off. A table read without dedup (`read-dedup` off, by its property or the session's `SET timelake.read_dedup = false`) isn't routed either, since a rollup counts each reading once.
 
@@ -110,10 +112,73 @@ The setting `rollup-routing` turns this off for one raw table, and `SET timelake
 A refresh recomputes the buckets that the raw table's new data files cover since the last refresh, and appends them to the rollup. The rollup reads with dedup on and keeps the newest copy of each bucket; its own compaction removes the older ones.
 
 - **Inline.** After an append to the raw table, maintenance refreshes each rollup whose last refresh is older than its `refresh_interval` (setting `rollup-refresh-interval`, default 1 minute), so a busy table doesn't commit to its rollups on every append.
-- **Maintain.** `timelake maintain` and `Table.maintain()` refresh every rollup of the table, after compaction (`--no-rollups`, `rollups=False` to skip).
+- **Maintain.** `timelake maintain` and `Table.maintain()` refresh every rollup of the table, before retention drops partitions (`--no-rollups`, `rollups=False` to skip).
 - **Now.** `REFRESH MATERIALIZED ROLLUP iot.readings_1h` brings one rollup up to date and returns the rows it took.
 
-Late data is handled the same way: a reading for last week makes its bucket count as changed until the next refresh recomputes it. A refresh that stops halfway leaves the rollup's record of what it reflects where it was, so the next one recomputes the same buckets. If the raw table is rolled back to an earlier snapshot, its rollups aren't used until the next refresh, which rebuilds them.
+Late data is handled the same way: a reading for last week makes its bucket count as changed until the next refresh recomputes it. A bucket that the raw table has dropped rows of is not recomputed: it stays as it was computed from all of them. The reading is not added to it either, because nothing tells whether the bucket has it already. The same goes for rows you write again for that time, such as a backfill after the retention was removed: queries on the raw table see them, and a rollup only has them if you create it again. `REFRESH` returns the number of such rows as `rows_skipped`, and the maintenance report as `rollup_rows_skipped`, which also counts rows that retention dropped before any refresh saw them. Both go by the files: if compaction has merged such rows with rows the rollup has, those count too, and the number is too high. A refresh that stops halfway leaves the rollup's record of what it reflects where it was, so the next one recomputes the same buckets. If the raw table is rolled back to an earlier snapshot, its rollups aren't used until the next refresh, which computes them again. Buckets of partitions that the raw table has dropped stay as they are, also if the rollback brings those partitions back: later readings for that time are in queries on the raw table, but not in the rollup, and count in `rows_skipped`. That also works when the snapshots in between have expired, except if other programs, or Timelake 0.7.0 and older, did both the rollback and the expiry: then create the rollups again.
+
+### A rollup that can't be refreshed
+
+Maintenance goes on without it: it refreshes the other rollups, compacts, expires snapshots, and then reports the error. Retention keeps the partitions whose rows the rollup lacks, and the later ones past the retention, so that a refresh that works again finds them. **The raw table grows until then**, and those partitions keep their small files: compaction leaves them alone, so queries on that time get slower as late readings arrive. The error names the partitions and the rollup.
+
+If no refresh will work, as for a rollup with `time_weighted_mean` from 0.7.0, there are two ways out:
+
+- **Drop the rollup and create it again.** It is computed from the rows that the raw table still has, those partitions included. Buckets from before are gone, so copy the old rollup's rows to another table first if you need them.
+- **Run `timelake maintain --no-rollups`** (`rollups=False` in Python). It drops the partitions. The rollup keeps the buckets it has, and never gets the rows it lacks; the report counts them as `rollup_rows_skipped`.
+
+A rollup that has all rows of a partition doesn't keep it, and neither does one that is only refreshed on request (`refresh_interval = 'off'`) in the maintenance after an append. If a listed name is another table by now, not a rollup of this one, maintenance leaves it alone.
+
+### Rollups from Timelake 0.7.0 and older
+
+A table with rollups from 0.7.0 or older has no record of what its retention dropped. Before this version first drops partitions of such a table, it looks for that in the rollups, also with `--no-rollups`. If one of them can't be read, the partitions stay until the next run, and the error says so.
+
+In four cases, a rollback of the raw table still costs rollups the buckets of dropped partitions, and nothing says so:
+
+- Timelake 0.7.0 or older dropped the partitions, and the retention was made longer or removed before this version first maintained the table.
+- Timelake 0.7.0 or older dropped them later, beside this version, which hasn't dropped any since.
+- Timelake 0.7.0 or older dropped them, and the table has a data file that is in no partition. Then nothing tells which are missing.
+- A rollback brought them back after Timelake 0.7.0 or older had dropped them, and the rollup was created then. Now the table is set to a snapshot from after the drop.
+
+So maintain the table once after the upgrade, before you change its retention or roll it back, and upgrade every program that maintains it. For the last case, only set a table back to snapshots that the current one came from.
+
+If the table was rolled back before that first maintenance, the buckets of all partitions past the retention stay as they are, since late readings can have begun a dropped partition again. Rows that the rollback took out stay in those buckets, too. Queries on the raw table don't use them, but one on the rollup itself shows them.
+
+### After another program wrote to the rollup
+
+Timelake records in each version of a rollup which rows of the raw table it has. Other programs leave that out, as Spark's `rewrite_data_files` does. No query uses the rollup then, until the next refresh computes it again from the rows that the raw table has. The buckets of partitions that the raw table has dropped stay. To save that work, leave the compaction of rollups to Timelake.
+
+That needs a record of all partitions that were dropped since the rollup was created. There can be some without a record
+
+- if Timelake 0.7.0 or older created the rollup, or
+- if such a version, or another program, did more than add rows to the raw table after that, such as a compaction, or
+- if the raw table had another rollup when this one was created, and that one was out of use on a table from 0.7.0 or older that had no record yet, or
+- if the rollup was created from, or refreshed with, a snapshot that a rollback has taken out of the raw table's history.
+
+Then nothing is deleted, and the rollup is out of use. `REFRESH`, `maintain`, and `timelake info` on the rollup say so. As long as it is, `maintain` also keeps all partitions of the raw table past its retention, since a rollup that is created again needs their rows. `--no-rollups` drops them. There are two ways out:
+
+- Roll the rollup back to its version from before the other program, with `timelake rollback`, as long as [that snapshot](/docs/cli#rollback) hasn't expired. This loses nothing.
+- Drop it and create it again. It then has the buckets of the rows that the raw table still has. If you need the older ones, copy its rows to another table first.
+
+A rollup of more than about a million rows whose first refresh was by 0.7.0 or older and stopped halfway is out of use in the same way: nothing tells it from one that another program wrote to.
+
+### After another program renamed a column
+
+A rollup is made from certain columns, and Timelake knows them by their Iceberg field ids. If another program renames a column that the rollup groups by or aggregates, or the rollup's own column for it, the names in the rollup's definition mean other columns than the values in it. Queries on the raw table don't use the rollup then, and it isn't refreshed. The time columns can have new names. A rollup that has never been refreshed has no values yet, so its first refresh goes by the names as they are then.
+
+Changing the names back loses nothing, and is enough if Timelake 0.8 or later did all writing in between. Timelake 0.7.0 and older go by the names. While these are changed, such a version reads the wrong column, or none, when it refreshes the rollup. If two columns have swapped names, its compaction also swaps their values in the raw table. So the rollup stays out of use if such a version, or another program,
+
+- wrote to the rollup, nothing newer has refreshed it since, and one of its columns has ever had another name, or
+- did more than add rows to the raw table after the rollup's last refresh, such as a compaction, and one of the columns has ever shared a name with another one.
+
+This goes for the columns the rollup is made from and for the key columns of the raw table. Timelake can't tell which values are wrong, so it doesn't repair the rollup by itself.
+
+Some programs also remove old schemas from a table's metadata when they expire snapshots. Then nothing tells which names its columns had, and the rollup is out of use after each compaction by such a program, also once you have created it again. Leave the compaction of the raw table to Timelake then.
+
+`REFRESH` and `maintain` then fail with an error that names the column, an append returns it as the error of its maintenance, and `timelake info` on the rollup shows it. If a column of the rollup itself that it groups by was renamed, the error names the one in the raw table. Queries on the raw table give no error: they read its rows, which takes longer. Queries on the rollup itself, such as `SELECT * FROM iot.readings_1h`, give no error either, and answer with what it has: the values from before the change.
+
+**What to do:** upgrade all programs that write to the table, and change the names back if that is enough. Otherwise drop the rollup and create it again. It is computed from the rows that the raw table still has. Until then, `timelake maintain` keeps all partitions of the raw table, also those past its retention. They go if you run it with `--no-rollups`, if the TypeScript client maintains the table, and, for a rollup that is only refreshed on request, with the maintenance after an append. Buckets from before are gone with the old rollup: copy its rows to another table first if you need them, but they can have the wrong values too.
+
+Added columns, and changes to other columns, make no difference.
 
 ## First, smallest, largest and last: `m4`
 

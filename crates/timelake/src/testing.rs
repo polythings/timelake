@@ -1,10 +1,11 @@
 //! Test support: an in-memory object store that fails chosen operations or adds latency, and table
 //! fixtures.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
+use std::future::ready;
 use std::ops::Range;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -12,22 +13,29 @@ use arrow::array::{Float64Array, Int32Array, RecordBatch, TimestampMicrosecondAr
 use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use async_trait::async_trait;
 use bytes::Bytes;
-use futures::StreamExt;
 use futures::stream::BoxStream;
+use futures::{StreamExt, TryStreamExt};
 use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{
-    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, PutMode,
+    CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreExt, PutMode,
     PutMultipartOptions, PutOptions, PutPayload, PutResult, UploadPart,
 };
+use tokio::sync::oneshot;
 
 use iceberg::spec::DataFileBuilder;
+use parquet::file::properties::WriterProperties;
+use serde_json::{Value, json};
+use timelake_format::file;
+use timelake_format::layout::{metadata_uri, metadata_version};
 use timelake_format::rows::{align_batch, sort_and_split, with_ingest_time};
 
 use crate::commit::{Change, commit};
 use crate::storage::{Storage, Uploads};
 use crate::write::{write_partition, writer_properties};
-use crate::{AppendOptions, Lake, Result, Session, Table, TableOptions};
+use crate::{AppendOptions, Contract, Lake, Result, Session, Table, TableOptions};
+
+pub(crate) mod commits;
 
 /// Which operation a [`Fault`] breaks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,17 +44,29 @@ pub(crate) enum Op {
     Get,
     /// Writes of any kind.
     Put,
-    /// Put-if-absent reports "already exists", as if another writer won the commit race.
+    /// Another writer commits the version first: the one before it, a millisecond later.
     LoseCreate,
-    /// Put-if-absent writes the object, then reports "already exists": a retry after a first try
-    /// that landed but returned an error.
-    LandThenLose,
+    /// Put-if-absent reaches the store twice, as something on the way, such as a load balancer, sent it
+    /// again. The answer is that to the second request.
+    SendTwice,
     /// Put-if-absent writes the object, then fails: a timeout after the write landed.
     LandThenFail,
+    /// Put-if-absent overwrites, as on a store that ignores `If-None-Match`.
+    IgnoreCreate,
+    /// Put-if-absent is refused, as by a store that knows it has no conditional writes.
+    RejectCreate,
+    /// Writes to an object that exists.
+    Rewrite,
+    /// Writes, for lack of permission.
+    Deny,
+    /// Deletes, which leave the object.
+    Delete,
     /// A part of a multipart upload.
     PutPart,
     /// Completing a multipart upload, which then stays open (as on S3).
     Complete,
+    /// Listings, by the prefix they ask for.
+    List,
 }
 
 /// Fails `op` on every path containing `pattern`.
@@ -56,16 +76,146 @@ pub(crate) struct Fault {
     pub pattern: String,
 }
 
-/// An in-memory store with switchable faults and latency, which counts the multipart uploads left
-/// open.
+/// Fails a request by its number, whatever it is.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Cut {
+    /// Which one, counting from 1 after [`FaultyStore::cut`]. Deleting several objects counts as a
+    /// request each.
+    pub request: usize,
+    /// Whether it takes effect all the same: only its answer is lost.
+    pub takes_effect: bool,
+    /// Whether every request after it fails too.
+    pub stays_down: bool,
+}
+
+/// What becomes of a request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fate {
+    Works,
+    Fails,
+    LosesAnswer,
+}
+
+/// The requests so far, which of them fail, and one to hold.
 #[derive(Debug, Default)]
+struct Requests {
+    made: usize,
+    cut: Option<Cut>,
+    gate: Option<(usize, Gate)>,
+}
+
+impl Requests {
+    /// Counts the request `op` on `path`, and waits at the gate if it is the one to hold.
+    async fn next(requests: &Mutex<Self>, op: Op, path: &str) -> Fate {
+        let (fate, gate) = {
+            let mut requests = requests.lock().unwrap_or_else(PoisonError::into_inner);
+            let fate = requests.count();
+            let made = requests.made;
+            (fate, requests.gate.take_if(|(n, _)| *n == made))
+        };
+        if let Some((_, gate)) = gate {
+            gate.pass(op, path).await;
+        }
+        fate
+    }
+
+    fn count(&mut self) -> Fate {
+        self.made += 1;
+        let requests = self;
+        match requests.cut {
+            Some(cut) if requests.made == cut.request && cut.takes_effect => Fate::LosesAnswer,
+            Some(cut) if requests.made == cut.request || (cut.stays_down && requests.made > cut.request) => Fate::Fails,
+            _ => Fate::Works,
+        }
+    }
+}
+
+/// The error of a request that the store had no time for.
+fn injected(what: &str) -> object_store::Error {
+    let source = format!("Server returned non-2xx status code: 503 Service Unavailable: {what}").into();
+    object_store::Error::Generic { store: "faulty", source }
+}
+
+/// A request that waits at the store until the test lets it through (see [`FaultyStore::hold`]).
+#[derive(Debug)]
+pub(crate) struct Held {
+    arrived: Option<oneshot::Receiver<(Op, String)>>,
+    release: oneshot::Sender<()>,
+}
+
+impl Held {
+    /// Waits until the request is at the store, and says which it is. Panics if it doesn't come.
+    pub(crate) async fn arrived(&mut self) -> (Op, String) {
+        let arrived = self.arrived.take().expect("asked for once");
+        let arrived = tokio::time::timeout(Duration::from_secs(60), arrived).await;
+        arrived.expect("the request comes").expect("the store keeps the gate until then")
+    }
+
+    /// Lets the request through.
+    pub(crate) fn release(self) {
+        self.release.send(()).expect("the request waits");
+    }
+}
+
+/// The store's side of a [`Held`].
+#[derive(Debug)]
+struct Gate {
+    op: Op,
+    pattern: String,
+    arrived: oneshot::Sender<(Op, String)>,
+    release: oneshot::Receiver<()>,
+}
+
+impl Gate {
+    async fn pass(self, op: Op, path: &str) {
+        let _ = self.arrived.send((op, path.to_string()));
+        let _ = self.release.await;
+    }
+}
+
+/// A gate for `op` on a path containing `pattern`, and the test's side of it.
+fn gate(op: Op, pattern: &str) -> (Held, Gate) {
+    let ((arrived, on_arrival), (release, on_release)) = (oneshot::channel(), oneshot::channel());
+    let gate = Gate { op, pattern: pattern.to_string(), arrived, release: on_release };
+    (Held { arrived: Some(on_arrival), release }, gate)
+}
+
+/// Waits at the gate for `op` on `path`, if there is one. A gate stops one request.
+async fn pass(gates: &Mutex<Vec<Gate>>, op: Op, path: &str) {
+    let gate = {
+        let mut gates = gates.lock().unwrap_or_else(PoisonError::into_inner);
+        let found = gates.iter().position(|g| g.op == op && path.contains(&g.pattern));
+        found.map(|i| gates.remove(i))
+    };
+    if let Some(gate) = gate {
+        gate.pass(op, path).await;
+    }
+}
+
+/// Which paths a listing leaves out.
+type Hidden = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+/// An in-memory store with switchable faults, gates and latency, which counts the multipart
+/// uploads left open.
+#[derive(Default)]
 pub(crate) struct FaultyStore {
-    inner: InMemory,
+    inner: Arc<InMemory>,
+    requests: Arc<Mutex<Requests>>,
     faults: Arc<Mutex<Vec<Fault>>>,
+    gates: Arc<Mutex<Vec<Gate>>>,
     latency: Arc<Mutex<Duration>>,
     open_uploads: Arc<AtomicUsize>,
     deleted: Arc<Mutex<Vec<String>>>,
-    gets: Arc<AtomicUsize>,
+    read: Arc<Mutex<Vec<String>>>,
+    /// What the next listings leave out, one for each.
+    hidden: Arc<Mutex<VecDeque<Hidden>>>,
+    no_e_tags: Arc<AtomicBool>,
+}
+
+impl fmt::Debug for FaultyStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FaultyStore").field("faults", &self.faults).finish_non_exhaustive()
+    }
 }
 
 impl FaultyStore {
@@ -74,9 +224,18 @@ impl FaultyStore {
         self.deleted.lock().unwrap_or_else(PoisonError::into_inner).clone()
     }
 
+    /// The path of every read request so far, in order.
+    pub(crate) fn read(&self) -> Vec<String> {
+        self.read.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
     /// Read requests so far.
     pub(crate) fn gets(&self) -> usize {
-        self.gets.load(Ordering::SeqCst)
+        self.read.lock().unwrap_or_else(PoisonError::into_inner).len()
+    }
+
+    fn count_read(&self, path: &Path) {
+        self.read.lock().unwrap_or_else(PoisonError::into_inner).push(path.to_string());
     }
 
     /// Multipart uploads started and neither completed nor aborted.
@@ -99,8 +258,62 @@ impl FaultyStore {
         self.faults().push(Fault { op, pattern: pattern.to_string() });
     }
 
+    /// Holds the next `op` on a path containing `pattern` before it takes effect, so a test can
+    /// run other work in between without a clock. [`Op::Get`], [`Op::Put`], [`Op::Delete`] and
+    /// [`Op::List`] only.
+    pub(crate) fn hold(&self, op: Op, pattern: &str) -> Held {
+        let (held, gate) = gate(op, pattern);
+        self.gates.lock().unwrap_or_else(PoisonError::into_inner).push(gate);
+        held
+    }
+
+    /// Holds request `n`, whatever it is, counting from 1 from here.
+    pub(crate) fn hold_request(&self, n: usize) -> Held {
+        let (held, gate) = gate(Op::Get, "");
+        let requests = Requests { gate: Some((n, gate)), ..Requests::default() };
+        *self.requests.lock().unwrap_or_else(PoisonError::into_inner) = requests;
+        held
+    }
+
+    /// Leaves the paths `hidden` says out of the next `listings`: with more objects than a page has,
+    /// those written while the pages are read can be missing.
+    pub(crate) fn hide(&self, listings: usize, hidden: impl Fn(&str) -> bool + Send + Sync + 'static) {
+        let hidden: Hidden = Arc::new(hidden);
+        *self.hidden.lock().unwrap_or_else(PoisonError::into_inner) = std::iter::repeat_n(hidden, listings).collect();
+    }
+
+    /// Answers without `ETag`s from now on.
+    pub(crate) fn forget_e_tags(&self) {
+        self.no_e_tags.store(true, Ordering::SeqCst);
+    }
+
+    fn e_tag(&self, e_tag: Option<String>) -> Option<String> {
+        e_tag.filter(|_| !self.no_e_tags.load(Ordering::SeqCst))
+    }
+
     pub(crate) fn heal(&self) {
         self.faults().clear();
+    }
+
+    /// Counts requests from here, and fails those `cut` says.
+    pub(crate) fn cut(&self, cut: Option<Cut>) {
+        *self.requests.lock().unwrap_or_else(PoisonError::into_inner) = Requests { cut, ..Requests::default() };
+    }
+
+    /// Requests since [`Self::cut`].
+    pub(crate) fn requests(&self) -> usize {
+        self.requests.lock().unwrap_or_else(PoisonError::into_inner).made
+    }
+
+    /// Answers the next listings of table versions as they were at `versions`.
+    pub(crate) fn list_as_at(&self, versions: impl IntoIterator<Item = u64>) {
+        let newer = |than: u64| -> Hidden { Arc::new(move |path| metadata_version(path).is_some_and(|v| v > than)) };
+        self.hidden.lock().unwrap_or_else(PoisonError::into_inner).extend(versions.into_iter().map(newer));
+    }
+
+    /// A store with the same objects, no faults, and nothing counted.
+    pub(crate) fn fork(&self) -> Arc<Self> {
+        Arc::new(Self { inner: Arc::new(self.inner.fork()), ..Self::default() })
     }
 
     /// Every object path in the store.
@@ -116,6 +329,16 @@ impl FaultyStore {
 
     fn check(&self, op: Op, path: &Path) -> object_store::Result<()> {
         check(&self.faults, op, path)
+    }
+
+    /// The metadata file at `path` as another writer commits it that changes nothing.
+    async fn others_version(&self, path: &Path) -> object_store::Result<Vec<u8>> {
+        let version = metadata_version(path.as_ref()).unwrap();
+        let before = path.as_ref().replace(&format!("/v{version}."), &format!("/v{}.", version - 1));
+        let before = self.inner.get(&before.into()).await?.bytes().await?;
+        let mut metadata: serde_json::Value = serde_json::from_slice(&before).unwrap();
+        metadata["last-updated-ms"] = (metadata["last-updated-ms"].as_i64().unwrap() + 1).into();
+        Ok(serde_json::to_vec(&metadata).unwrap())
     }
 }
 
@@ -134,10 +357,13 @@ fn check(faults: &Mutex<Vec<Fault>>, op: Op, path: &Path) -> object_store::Resul
     }
     let path = path.to_string();
     Err(match op {
-        Op::LoseCreate | Op::LandThenLose => object_store::Error::AlreadyExists { path, source: "injected".into() },
-        Op::Get | Op::Put | Op::LandThenFail | Op::PutPart | Op::Complete => {
-            object_store::Error::Generic { store: "faulty", source: format!("{op:?} {path}").into() }
-        }
+        Op::LoseCreate => object_store::Error::AlreadyExists { path, source: "injected".into() },
+        Op::RejectCreate => object_store::Error::Generic {
+            store: "faulty",
+            source: "Server returned non-2xx status code: 501 Not Implemented: <Code>NotImplemented</Code>".into(),
+        },
+        Op::Deny => object_store::Error::PermissionDenied { path, source: "AccessDenied".into() },
+        _ => injected(&format!("{op:?} {path}")),
     })
 }
 
@@ -196,19 +422,42 @@ impl ObjectStore for FaultyStore {
         &self,
         location: &Path,
         payload: PutPayload,
-        opts: PutOptions,
+        mut opts: PutOptions,
     ) -> object_store::Result<PutResult> {
         self.round_trip().await;
+        pass(&self.gates, Op::Put, location.as_ref()).await;
+        match Requests::next(&self.requests, Op::Put, location.as_ref()).await {
+            Fate::Works => {}
+            Fate::Fails => return Err(injected(location.as_ref())),
+            Fate::LosesAnswer => {
+                self.inner.put_opts(location, payload, opts).await?;
+                return Err(injected(location.as_ref()));
+            }
+        }
         self.check(Op::Put, location)?;
+        self.check(Op::Deny, location)?;
+        if self.inner.head(location).await.is_ok() {
+            self.check(Op::Rewrite, location)?;
+        }
         if opts.mode == PutMode::Create {
-            self.check(Op::LoseCreate, location)?;
-            let landed = [Op::LandThenLose, Op::LandThenFail].map(|op| self.check(op, location));
-            if let Some(Err(e)) = landed.into_iter().find(Result::is_err) {
+            if let Err(lost) = self.check(Op::LoseCreate, location) {
+                self.inner.put_opts(location, self.others_version(location).await?.into(), opts).await?;
+                return Err(lost);
+            }
+            self.check(Op::RejectCreate, location)?;
+            if let Err(e) = self.check(Op::LandThenFail, location) {
                 self.inner.put_opts(location, payload, opts).await?;
                 return Err(e);
             }
+            if self.check(Op::SendTwice, location).is_err() {
+                self.inner.put_opts(location, payload.clone(), opts.clone()).await?;
+            }
+            if self.check(Op::IgnoreCreate, location).is_err() {
+                opts.mode = PutMode::Overwrite;
+            }
         }
-        self.inner.put_opts(location, payload, opts).await
+        let put = self.inner.put_opts(location, payload, opts).await?;
+        Ok(PutResult { e_tag: self.e_tag(put.e_tag), ..put })
     }
 
     async fn put_multipart_opts(
@@ -231,16 +480,25 @@ impl ObjectStore for FaultyStore {
     }
 
     async fn get_opts(&self, location: &Path, options: GetOptions) -> object_store::Result<GetResult> {
-        self.gets.fetch_add(1, Ordering::SeqCst);
+        self.count_read(location);
         self.round_trip().await;
+        pass(&self.gates, Op::Get, location.as_ref()).await;
         self.check(Op::Get, location)?;
-        self.inner.get_opts(location, options).await
+        if Requests::next(&self.requests, Op::Get, location.as_ref()).await != Fate::Works {
+            return Err(injected(location.as_ref()));
+        }
+        let mut found = self.inner.get_opts(location, options).await?;
+        found.meta.e_tag = self.e_tag(found.meta.e_tag);
+        Ok(found)
     }
 
     async fn get_ranges(&self, location: &Path, ranges: &[Range<u64>]) -> object_store::Result<Vec<Bytes>> {
-        self.gets.fetch_add(1, Ordering::SeqCst);
+        self.count_read(location);
         self.round_trip().await;
         self.check(Op::Get, location)?;
+        if Requests::next(&self.requests, Op::Get, location.as_ref()).await != Fate::Works {
+            return Err(injected(location.as_ref()));
+        }
         self.inner.get_ranges(location, ranges).await
     }
 
@@ -248,25 +506,55 @@ impl ObjectStore for FaultyStore {
         &self,
         locations: BoxStream<'static, object_store::Result<Path>>,
     ) -> BoxStream<'static, object_store::Result<Path>> {
-        let deleted = Arc::clone(&self.deleted);
-        let locations = locations
-            .inspect(move |p| {
-                if let Ok(p) = p {
-                    deleted.lock().unwrap_or_else(PoisonError::into_inner).push(p.to_string());
+        let (deleted, faults) = (Arc::clone(&self.deleted), Arc::clone(&self.faults));
+        let (requests, inner) = (Arc::clone(&self.requests), Arc::clone(&self.inner));
+        let gates = Arc::clone(&self.gates);
+        let delete = move |path: object_store::Result<Path>| {
+            let (deleted, faults) = (Arc::clone(&deleted), Arc::clone(&faults));
+            let (requests, inner, gates) = (Arc::clone(&requests), Arc::clone(&inner), Arc::clone(&gates));
+            async move {
+                let path = path?;
+                pass(&gates, Op::Delete, path.as_ref()).await;
+                deleted.lock().unwrap_or_else(PoisonError::into_inner).push(path.to_string());
+                let fate = Requests::next(&requests, Op::Delete, path.as_ref()).await;
+                check(&faults, Op::Delete, &path)?;
+                if fate != Fate::Fails {
+                    inner.delete(&path).await?;
                 }
-            })
-            .boxed();
-        self.inner.delete_stream(locations)
+                if fate == Fate::Works { Ok(path) } else { Err(injected(path.as_ref())) }
+            }
+        };
+        // As the `object_store` crate does it where each object takes a request of its own.
+        locations.map(delete).buffered(10).boxed()
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        let latency = *self.latency.lock().unwrap_or_else(PoisonError::into_inner);
-        let delay = futures::stream::once(async move {
-            if !latency.is_zero() {
-                tokio::time::sleep(latency).await;
+        let (inner, latency) = (Arc::clone(&self.inner), Arc::clone(&self.latency));
+        let (faults, gates) = (Arc::clone(&self.faults), Arc::clone(&self.gates));
+        let (hidden, no_e_tags) = (Arc::clone(&self.hidden), Arc::clone(&self.no_e_tags));
+        let requests = Arc::clone(&self.requests);
+        let prefix = prefix.cloned().unwrap_or_default();
+        // Lists when the request is through, not when it is made.
+        futures::stream::once(async move {
+            round_trip(&latency).await;
+            pass(&gates, Op::List, prefix.as_ref()).await;
+            if Requests::next(&requests, Op::List, prefix.as_ref()).await != Fate::Works {
+                return futures::stream::once(async { Err(injected("a listing")) }).boxed();
             }
-        });
-        delay.filter_map(|()| async { None }).chain(self.inner.list(prefix)).boxed()
+            match check(&faults, Op::List, &prefix) {
+                Ok(()) => {
+                    let hidden = hidden.lock().unwrap_or_else(PoisonError::into_inner).pop_front();
+                    let shown = move |o: &ObjectMeta| hidden.as_ref().is_none_or(|h| !h(o.location.as_ref()));
+                    let listed: Vec<_> = inner.list(Some(&prefix)).try_filter(|o| ready(shown(o))).collect().await;
+                    let no_e_tags = no_e_tags.load(Ordering::SeqCst);
+                    let e_tag = move |o: ObjectMeta| ObjectMeta { e_tag: o.e_tag.filter(|_| !no_e_tags), ..o };
+                    futures::stream::iter(listed).map_ok(e_tag).boxed()
+                }
+                Err(e) => futures::stream::once(async { Err(e) }).boxed(),
+            }
+        })
+        .flatten()
+        .boxed()
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
@@ -281,10 +569,15 @@ impl ObjectStore for FaultyStore {
 
 /// Appends rows the way another Iceberg writer would: without a last-value index.
 pub(crate) async fn append_without_index(table: &Table, batches: &[RecordBatch]) -> Table {
+    append_inserted_at(table, batches, 0).await
+}
+
+/// Like [`append_without_index`], with the insertion time `micros`.
+pub(crate) async fn append_inserted_at(table: &Table, batches: &[RecordBatch], micros: i64) -> Table {
     let props = writer_properties(table).unwrap();
     let uploads = Uploads::default();
     let mut files = vec![];
-    for (partition, batches) in sort_and_split(&table.schema(), table.contract(), batches, 0).unwrap() {
+    for (partition, batches) in sort_and_split(&table.schema(), table.contract(), batches, micros).unwrap() {
         files.extend(write_partition(table, partition, batches, &props, &uploads).await.unwrap());
     }
     commit(table, Change::Append { files, latest: None }, HashMap::new(), uploads).await.unwrap().0
@@ -293,7 +586,73 @@ pub(crate) async fn append_without_index(table: &Table, batches: &[RecordBatch])
 /// Appends rows as another Iceberg engine might: in the given order (unsorted, keys may repeat),
 /// to one partition, without a sort order id or a last-value index.
 pub(crate) async fn append_unsorted(table: &Table, partition: Option<i32>, batch: RecordBatch) -> Table {
-    let props = writer_properties(table).unwrap();
+    append_rewritten(table, partition, batch, Bytes::clone).await
+}
+
+/// Like [`append_unsorted`], a file of the bytes `rewrite` makes of the one Timelake would write.
+pub(crate) async fn append_rewritten(
+    table: &Table,
+    partition: Option<i32>,
+    batch: RecordBatch,
+    rewrite: fn(&Bytes) -> Bytes,
+) -> Table {
+    append_as(table, partition, batch, Another { rewrite, ..Another::like(table) }).await
+}
+
+/// Like [`append_unsorted`], a file of rows in the order of the column `by` and the time, which says that it has the
+/// table's sort order. Timelake 0.7.0 writes such files once the key's name is that of `by`.
+pub(crate) async fn append_mistagged(table: &Table, partition: Option<i32>, batch: RecordBatch, by: &str) -> Table {
+    let contract = Contract { series_key: vec![by.into()], key_ids: None, ..table.contract().clone() };
+    append_sorted(table, partition, batch, &contract).await
+}
+
+/// Like [`append_unsorted`], a file that says that it has the table's sort order, by a writer that goes by `contract`.
+/// Without its `key_ids`, the footer doesn't say which columns that are, as in files of Timelake 0.7.0.
+pub(crate) async fn append_sorted(
+    table: &Table,
+    partition: Option<i32>,
+    batch: RecordBatch,
+    contract: &Contract,
+) -> Table {
+    let props = file::writer_properties(&table.schema(), contract, file::DATA_PAGE_ROWS).unwrap();
+    append_as(table, partition, batch, Another { props, change: name_sort_order, ..Another::like(table) }).await
+}
+
+/// Like [`append_unsorted`], a file of another engine that says that it has the table's sort order, as Iceberg's Spark
+/// writer does since 1.11. That order is the series and the time, so copies of a reading can come in any order.
+pub(crate) async fn append_by_sort_order(table: &Table, partition: Option<i32>, batch: RecordBatch) -> Table {
+    let props = WriterProperties::builder().set_created_by("parquet-mr version 1.16.0".into()).build();
+    append_as(table, partition, batch, Another { props, change: name_sort_order, ..Another::like(table) }).await
+}
+
+fn name_sort_order(file: &mut DataFileBuilder, table: &Table) {
+    file.sort_order_id(table.contract().written_sort_order().unwrap());
+}
+
+/// Like [`append_unsorted`], and the manifest doesn't say how many values are NaN, as those of other engines may not.
+pub(crate) async fn append_without_nan_counts(table: &Table, partition: Option<i32>, batch: RecordBatch) -> Table {
+    let change = |file: &mut DataFileBuilder, _: &Table| {
+        file.nan_value_counts(HashMap::new());
+    };
+    append_as(table, partition, batch, Another { change, ..Another::like(table) }).await
+}
+
+/// How another program writes a file.
+struct Another {
+    props: WriterProperties,
+    rewrite: fn(&Bytes) -> Bytes,
+    change: fn(&mut DataFileBuilder, &Table),
+}
+
+impl Another {
+    fn like(table: &Table) -> Self {
+        Self { props: writer_properties(table).unwrap(), rewrite: Bytes::clone, change: |_, _| () }
+    }
+}
+
+async fn append_as(table: &Table, partition: Option<i32>, batch: RecordBatch, another: Another) -> Table {
+    let Another { props, rewrite, change } = another;
+    let storage = table.lake().storage();
     let uploads = Uploads::default();
     let spec_id = table.metadata().default_partition_spec().spec_id();
     let batch = match &table.contract().ingest_time_column {
@@ -301,24 +660,63 @@ pub(crate) async fn append_unsorted(table: &Table, partition: Option<i32>, batch
         None => batch,
     };
     let batch = align_batch(&batch, &table.schema()).unwrap();
-    let files = write_partition(table, partition, [batch], &props, &uploads).await.unwrap().into_iter().map(|f| {
-        DataFileBuilder::default()
-            .content(f.content_type())
+    let written = write_partition(table, partition, [batch], &props, &uploads).await.unwrap();
+    uploads.send().await.unwrap();
+    let mut files = vec![];
+    for f in written {
+        let bytes = rewrite(&storage.read(f.file_path()).await.unwrap());
+        let size = bytes.len() as u64;
+        storage.write(f.file_path(), bytes).await.unwrap();
+        let mut file = DataFileBuilder::default();
+        file.content(f.content_type())
             .file_path(f.file_path().to_string())
             .file_format(f.file_format())
             .partition(f.partition().clone())
             .partition_spec_id(spec_id)
             .record_count(f.record_count())
-            .file_size_in_bytes(f.file_size_in_bytes())
+            .file_size_in_bytes(size)
             .column_sizes(f.column_sizes().clone())
             .value_counts(f.value_counts().clone())
             .null_value_counts(f.null_value_counts().clone())
+            .nan_value_counts(f.nan_value_counts().clone())
             .lower_bounds(f.lower_bounds().clone())
-            .upper_bounds(f.upper_bounds().clone())
-            .build()
-            .unwrap()
-    });
-    commit(table, Change::Append { files: files.collect(), latest: None }, HashMap::new(), uploads).await.unwrap().0
+            .upper_bounds(f.upper_bounds().clone());
+        change(&mut file, table);
+        files.push(file.build().unwrap());
+    }
+    commit(table, Change::Append { files, latest: None }, HashMap::new(), uploads).await.unwrap().0
+}
+
+/// Commits table properties that nothing checks.
+pub(crate) async fn write_properties(table: &Table, set: &[(String, String)], remove: &[String]) -> Result<Table> {
+    crate::alter::update_properties(table, |_| Ok((set.to_vec(), remove.to_vec()))).await
+}
+
+/// Commits metadata made from that of `table`, its newest version, as another engine does.
+pub(crate) async fn change_metadata(table: &Table, change: impl FnOnce(&mut Value)) {
+    let storage = table.lake().storage();
+    let uri = |version| metadata_uri(table.location(), version);
+    let mut metadata: Value = serde_json::from_slice(&storage.read(&uri(table.version())).await.unwrap()).unwrap();
+    change(&mut metadata);
+    // The version before this one, which tells a writer who tried to take its place what became of it.
+    let before = json!({"timestamp-ms": metadata["last-updated-ms"], "metadata-file": uri(table.version())});
+    let log = metadata.as_object_mut().unwrap().entry("metadata-log").or_insert(json!([]));
+    log.as_array_mut().unwrap().push(before);
+    storage.write(&uri(table.version() + 1), metadata.to_string().into()).await.unwrap();
+}
+
+/// Commits a schema made from the fields of `table`.
+pub(crate) async fn change_fields(table: &Table, change: impl FnOnce(&mut Vec<Value>)) {
+    change_metadata(table, |metadata| {
+        let mut schema = metadata["schemas"].as_array().unwrap().last().unwrap().clone();
+        let id = schema["schema-id"].as_i64().unwrap() + 1;
+        schema["schema-id"] = json!(id);
+        change(schema["fields"].as_array_mut().unwrap());
+        metadata["schemas"].as_array_mut().unwrap().push(schema);
+        metadata["current-schema-id"] = json!(id);
+        metadata["last-column-id"] = json!(100);
+    })
+    .await;
 }
 
 /// A lake on a [`FaultyStore`].
@@ -348,6 +746,17 @@ pub(crate) fn faulty_lake_multipart() -> (Lake, Arc<FaultyStore>) {
 /// Another lake on the same store, with cold caches: what a new process sees.
 pub(crate) fn reopen(store: &Arc<FaultyStore>) -> Lake {
     Lake::with_storage(Storage::from_store(store.clone(), "memory://test"), "memory://test/wh")
+}
+
+/// Like [`reopen`], across a network: a put of a version that has no clear answer is sent again.
+pub(crate) fn reopen_remote(store: &Arc<FaultyStore>) -> Lake {
+    Lake::with_storage(Storage::from_store(store.clone(), "memory://test").into_remote(), "memory://test/wh")
+}
+
+/// Like [`reopen`], with `timelake_metadata_cache_bytes=<bytes>`.
+pub(crate) fn reopen_caching_metadata(store: &Arc<FaultyStore>, bytes: u64) -> Lake {
+    let storage = Storage::from_store(store.clone(), "memory://test").cache_metadata(bytes);
+    Lake::with_storage(storage, "memory://test/wh")
 }
 
 /// Like [`reopen`], with `timelake_version_lookup=hint`.

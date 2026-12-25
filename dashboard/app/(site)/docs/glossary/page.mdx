@@ -9,7 +9,7 @@ The words used in these docs, in plain terms.
 | **Append** | Adding new rows to a table. In Timelake every append is one commit: either all its rows become visible, or none do. |
 | **Apache Arrow** | A standard way to hold a table in memory, column by column. Python (pyarrow, polars), Rust, and DataFusion all use it, so data moves between them without being converted. |
 | **Apache Iceberg** | An open table format: a set of metadata files that lists which data files make up a table, plus its schema, partitions, and history. Many engines read it (DuckDB, Spark, Trino, Snowflake, Athena). Timelake writes standard Iceberg version 2 tables. |
-| **Batch id** | A name you give an append, for example gateway-7-000042. If an append with the same id was already committed, the new one does nothing. This makes retries safe. |
+| **Batch id** | A name you give an append, for example gateway-7-000042. If an append with the same id was already committed, and its snapshot is still kept, the new one does nothing. This makes retries safe. |
 | **Catalog** | Whatever tells a reader where a table's current metadata is. Many systems run a catalog server (AWS Glue, a REST catalog). Timelake doesn't: the current version is a file in the table folder, and commits use conditional writes. |
 | **Chunk interval** | How much time one partition covers: an hour, a day (the default), or a month. |
 | **Commit** | Making a change visible by writing a new version of the table's metadata. Timelake commits with a conditional write, so two writers can never both create the same version. |

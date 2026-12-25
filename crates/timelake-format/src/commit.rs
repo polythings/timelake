@@ -5,31 +5,45 @@
 //! [`commit`] below (over a [`Host`]) each do their own I/O around it.
 //!
 //! [`commit`] uploads every file of a snapshot (manifests, manifest list, last-value index) at
-//! once, then writes `vN+1.metadata.json` only if absent. When another writer got there first, it
-//! loads the table again and tries on top of it. It writes the version hint after the commit and
-//! waits for it (the engine writes it in the background); a failure there is ignored, as readers
-//! don't rely on it.
+//! once, then writes `vN+1.metadata.json` only if absent, and lists the metadata files to make sure
+//! that the version is the table's ([`NewVersion`]). When another writer got there first, it loads
+//! the table again and tries on top of it. It writes the version hint after the commit and waits
+//! for it (the engine writes it in the background); a failure there is ignored, as readers don't
+//! rely on it.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::hash::BuildHasher;
 use std::sync::Arc;
 use std::time::Duration;
 
 use arrow_array::RecordBatch;
+use lakekit_core::StoreError;
 
 use crate::error::{WriteError, WriteResult};
 use crate::iceberg::{
     DataFile, Entry, ManifestContext, ManifestFile, ManifestWrite, Status, manifest_file, write_manifest,
     write_manifest_list,
 };
-use crate::layout::{hint_uri, last_value_index_uri, manifest_list_uri, manifest_uri, metadata_uri};
+use crate::layout::{
+    hint_uri, last_value_index_uri, manifest_list_uri, manifest_uri, metadata_prefix, metadata_uri, metadata_version,
+};
 use crate::lvi;
 use crate::metadata::{NewSnapshot, TimelakeMetadata};
 use crate::rows::merge_latest;
-use crate::store::{Host, uuid_v4};
-use crate::summary;
+use crate::store::{Host, Store, uuid_v4};
 use crate::table::TableState;
+use crate::{Contract, property, summary};
+
+mod dropped;
+mod put;
+mod verify;
+mod versions;
+
+pub use dropped::Dropped;
+pub use put::{MAX_SENDS, Put, Sends};
+pub use verify::{Check, Doubt, NewVersion, Outcome, Step, Verdict, other_table};
+pub use versions::{Newest, VersionId, is_table, newest_version, same_table, table_uuid_in};
 
 /// Above this many manifests, an append merges the existing ones into one, keeping scan planning
 /// to a handful of reads no matter how many commits a table has seen.
@@ -73,8 +87,12 @@ pub enum Change<D, E> {
     Delete {
         /// Files removed.
         removed: Vec<E>,
-        /// Retention cutoff for the last-value index.
+        /// Series whose newest row is older leave the last-value index. With `None`, the table has no index
+        /// afterwards, unless no file is removed: nothing says which rows are the newest of those left.
         lvi_cutoff: Option<i64>,
+        /// Retention dropped the partitions that ended by this time (µs since the epoch): recorded in the table's
+        /// properties by the same commit ([`Change::property`]).
+        dropped_before: Option<i64>,
     },
     /// Set the last-value index of a table that has none (`timelake upgrade`); data is unchanged.
     Index {
@@ -144,23 +162,29 @@ impl<D, E> Change<D, E> {
         }
     }
 
+    /// The table property a commit on a table with `contract` sets along with its snapshot: up to where retention has
+    /// dropped partitions, unless it had already dropped later ones.
+    pub fn property(&self, contract: &Contract) -> Option<(String, String)> {
+        let Self::Delete { dropped_before: Some(end), .. } = self else { return None };
+        // Partitions end at full hours.
+        let new = contract.dropped_before.is_none_or(|before| before < *end);
+        new.then(|| (property::DROPPED_BEFORE.to_string(), end.div_euclid(1000).to_string()))
+    }
+
     /// What the commit does with the last-value index, given the base snapshot's summary and
     /// whether the table has a time column: extended on append (only an index that covers every
-    /// row), kept on compaction, trimmed to the retention cutoff on delete, and set by
-    /// [`Change::Index`].
-    pub fn index_action<S: BuildHasher>(
-        &self,
-        base_summary: &HashMap<String, String, S>,
-        time_column: bool,
-    ) -> IndexAction<'_> {
-        let has_index = base_summary.contains_key(summary::LAST_VALUE_INDEX);
+    /// row), kept on compaction, trimmed to the retention cutoff on delete (or dropped without
+    /// one), and set by [`Change::Index`].
+    pub fn index_action(&self, base_summary: Option<&HashMap<String, String>>, time_column: bool) -> IndexAction<'_> {
+        let has_index = base_summary.is_some_and(|base| base.contains_key(summary::LAST_VALUE_INDEX));
         match self {
             Self::Append { latest: Some(latest), .. } => {
-                let rows = base_summary.get(summary::TOTAL_RECORDS).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
-                if has_index || rows == 0 { IndexAction::Extend(latest) } else { IndexAction::Drop }
+                let empty = total(base_summary, summary::TOTAL_RECORDS) == Some(0);
+                if has_index || empty { IndexAction::Extend(latest) } else { IndexAction::Drop }
             }
             Self::Append { latest: None, .. } => IndexAction::Drop,
             Self::Delete { lvi_cutoff: Some(cutoff), .. } if has_index && time_column => IndexAction::Trim(*cutoff),
+            Self::Delete { removed, lvi_cutoff: None, .. } if !removed.is_empty() => IndexAction::Drop,
             Self::Replace { .. } | Self::Delete { .. } => IndexAction::Keep,
             Self::Index { latest } => IndexAction::Set(latest),
         }
@@ -189,37 +213,142 @@ impl FileTotals {
     }
 }
 
-/// The new snapshot's summary: the caller's `props`, the rollup source carried over from the base
-/// snapshot's summary until a refresh records a newer one, the last-value index's location, and
-/// Iceberg's counters for the files `added` and `removed`.
+/// The counters of a manifest, as its entry in the manifest list has them. One that isn't there is 0.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ManifestCounts {
+    /// Files that the manifest adds, and their rows.
+    pub added: (i64, i64),
+    /// Files that it carries over, and their rows.
+    pub existing: (i64, i64),
+    /// Files that it removes.
+    pub deleted_files: i64,
+}
+
+impl ManifestCounts {
+    /// How many rows the manifest's live files have. `None` if the counters don't say it for certain: no files at all, or
+    /// files without rows.
+    fn rows(self) -> Option<u64> {
+        let rows_of =
+            |(files, rows): (i64, i64)| if (files > 0) == (rows > 0) { u64::try_from(rows).ok() } else { None };
+        let says_files = self.added.0 > 0 || self.existing.0 > 0 || self.deleted_files > 0;
+        if says_files { rows_of(self.added)?.checked_add(rows_of(self.existing)?) } else { None }
+    }
+}
+
+impl From<&ManifestFile> for ManifestCounts {
+    fn from(m: &ManifestFile) -> Self {
+        Self {
+            added: (m.added_files.into(), m.added_rows),
+            existing: (m.existing_files.into(), m.existing_rows),
+            deleted_files: m.deleted_files.into(),
+        }
+    }
+}
+
+/// Whether the rows have to be counted ([`count_rows`]) because a snapshot's `summary` doesn't say that there are any.
+///
+/// Iceberg makes `total-records` optional. Its libraries go on without it after a snapshot that lacks it, or count on
+/// from 0, as Timelake 0.7.0 does. So 0 doesn't tell that a table is empty.
+pub fn rows_uncounted<S: BuildHasher>(summary: &HashMap<String, String, S>) -> bool {
+    total(Some(summary), summary::TOTAL_RECORDS).is_none_or(|rows| rows == 0)
+}
+
+/// Sets the `total-records` of a snapshot's `summary` to the rows that its manifest list has `counts` of, or removes it
+/// if one of them doesn't say how many.
+pub fn count_rows<S: BuildHasher>(
+    summary: &mut HashMap<String, String, S>,
+    counts: impl IntoIterator<Item = ManifestCounts>,
+) {
+    let rows = counts.into_iter().try_fold(0_u64, |rows, counts| rows.checked_add(counts.rows()?));
+    match rows {
+        Some(rows) => summary.insert(summary::TOTAL_RECORDS.into(), rows.to_string()),
+        None => summary.remove(summary::TOTAL_RECORDS),
+    };
+}
+
+/// What a commit adds a snapshot to.
+#[derive(Clone, Copy, Debug)]
+pub struct BaseSnapshot<'a, S> {
+    /// The summary of the table's current snapshot, if it has one.
+    pub summary: Option<&'a HashMap<String, String, S>>,
+    /// The sequence number after which all commits so far went by field ids ([`by_field_id_after`]).
+    pub by_field_id_after: i64,
+}
+
+/// What a snapshot of a table's history tells [`by_field_id_after`].
+#[derive(Clone, Copy, Debug)]
+pub struct PastSnapshot {
+    by_field_id_after: Option<i64>,
+    append: bool,
+    sequence_number: i64,
+}
+
+impl PastSnapshot {
+    /// From a snapshot's `summary`, its `operation` in Iceberg's terms, and its sequence number.
+    pub fn new<S: BuildHasher>(summary: &HashMap<String, String, S>, operation: &str, sequence_number: i64) -> Self {
+        let by_field_id_after = summary.get(summary::BY_FIELD_ID_AFTER).and_then(|after| after.parse().ok());
+        Self { by_field_id_after, append: operation == Operation::Append.as_str(), sequence_number }
+    }
+}
+
+/// The sequence number after which all commits went by field ids or left the rows alone that were there
+/// ([`summary::BY_FIELD_ID_AFTER`]). `history` has the current snapshot and those that led to it, newest first, and
+/// `last` is the table's last sequence number. An append that doesn't say it rewrote nothing: the one before it tells,
+/// if that is still there. If not, it was expired, or the history began again: `CREATE OR REPLACE TABLE` in Spark
+/// leaves a table without a current snapshot, and the next one has no parent, but the sequence numbers go on.
+pub fn by_field_id_after(history: impl IntoIterator<Item = PastSnapshot>, last: i64) -> i64 {
+    let mut oldest = last;
+    for snapshot in history {
+        if let Some(after) = snapshot.by_field_id_after {
+            return after;
+        }
+        if !snapshot.append {
+            return snapshot.sequence_number;
+        }
+        oldest = if snapshot.sequence_number > 1 { snapshot.sequence_number } else { 0 };
+    }
+    oldest
+}
+
+/// The new snapshot's summary: the caller's `props`, what is known of a rollup carried over from the
+/// base snapshot's summary until a refresh records it anew, since when commits go by field ids, the
+/// last-value index's location, and Iceberg's counters for the files `added` and `removed`.
 pub fn snapshot_summary<S: BuildHasher, T: BuildHasher>(
     props: &HashMap<String, String, S>,
-    base: &HashMap<String, String, T>,
+    base: &BaseSnapshot<'_, T>,
     index: Option<&str>,
     added: FileTotals,
     removed: FileTotals,
 ) -> HashMap<String, String> {
     let mut out: HashMap<String, String> = props.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-    for key in [summary::ROLLUP_SOURCE_SNAPSHOT, summary::ROLLUP_SOURCE_SEQUENCE] {
-        if let (false, Some(v)) = (out.contains_key(key), base.get(key)) {
+    let BaseSnapshot { summary: base_summary, by_field_id_after } = *base;
+    for key in [summary::ROLLUP_SOURCE_SNAPSHOT, summary::ROLLUP_SOURCE_SEQUENCE, summary::ROLLUP_FIELD_IDS] {
+        if let (false, Some(v)) = (out.contains_key(key), base_summary.and_then(|base| base.get(key))) {
             out.insert(key.into(), v.clone());
         }
     }
+    out.insert(summary::BY_FIELD_ID_AFTER.into(), by_field_id_after.to_string());
     if let Some(location) = index {
         out.insert(summary::LAST_VALUE_INDEX.into(), location.to_string());
     }
-    out.extend(counters(base, added, removed));
+    out.extend(counters(base_summary, added, removed));
     out
 }
 
-/// Iceberg's standard snapshot summary counters: what changed (when anything did) and the totals.
+/// The total `key` of a table, given its newest snapshot's summary: 0 before the first one, and `None` if that doesn't
+/// say it.
+fn total<S: BuildHasher>(base: Option<&HashMap<String, String, S>>, key: &str) -> Option<u64> {
+    base.map_or(Some(0), |base| base.get(key)?.parse().ok())
+}
+
+/// Iceberg's standard snapshot summary counters: what changed (when anything did) and the totals, without those that the
+/// `base` doesn't say.
 fn counters<S: BuildHasher>(
-    base: &HashMap<String, String, S>,
+    base: Option<&HashMap<String, String, S>>,
     added: FileTotals,
     removed: FileTotals,
 ) -> BTreeMap<String, String> {
-    let total = |k: &str| base.get(k).and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
-    let next = |k: &str, add: u64, remove: u64| total(k).saturating_add(add).saturating_sub(remove);
+    let next = |k: &str, add: u64, remove: u64| Some(total(base, k)?.saturating_add(add).saturating_sub(remove));
     let mut out = BTreeMap::new();
     for (k, v) in [
         (summary::ADDED_DATA_FILES, added.files),
@@ -237,11 +366,11 @@ fn counters<S: BuildHasher>(
         (summary::TOTAL_DATA_FILES, next(summary::TOTAL_DATA_FILES, added.files, removed.files)),
         (summary::TOTAL_RECORDS, next(summary::TOTAL_RECORDS, added.rows, removed.rows)),
         (summary::TOTAL_FILES_SIZE, next(summary::TOTAL_FILES_SIZE, added.bytes, removed.bytes)),
-        (summary::TOTAL_DELETE_FILES, 0),
-        (summary::TOTAL_POSITION_DELETES, 0),
-        (summary::TOTAL_EQUALITY_DELETES, 0),
+        (summary::TOTAL_DELETE_FILES, Some(0)),
+        (summary::TOTAL_POSITION_DELETES, Some(0)),
+        (summary::TOTAL_EQUALITY_DELETES, Some(0)),
     ] {
-        out.insert(k.to_string(), v.to_string());
+        out.extend(v.map(|v| (k.to_string(), v.to_string())));
     }
     out
 }
@@ -339,23 +468,6 @@ pub fn rewrite_manifests<'a, E: ManifestEntry + 'a, S: BuildHasher>(
     Ok(out)
 }
 
-/// Whether a conditional PUT of new metadata that didn't report success is the commit all the
-/// same, from what reading its URI back `found` (the object, or `None` if absent): `Ok(true)` if
-/// the object is `ours`, `Ok(false)` if another writer's, or the error to report if that can't be
-/// told. `put` is the PUT's error, or `None` if it answered "already exists".
-///
-/// A retry after a first try that landed gets "already exists", and a failure or timeout says
-/// nothing. Absent after "already exists", the version was never ours (ours would still be
-/// there); absent after a failure, the PUT may still land. With an unknown outcome, the writer
-/// must not delete what the metadata references.
-pub fn read_back<E>(put: Option<E>, found: Result<Option<&[u8]>, E>, ours: &[u8]) -> Result<bool, E> {
-    match (found, put) {
-        (Ok(Some(found)), _) => Ok(found == ours),
-        (Ok(None), None) => Ok(false),
-        (Ok(None) | Err(_), Some(e)) | (Err(e), None) => Err(e),
-    }
-}
-
 /// How a commit went.
 #[derive(Clone, Debug, Default)]
 pub struct CommitInfo {
@@ -387,7 +499,7 @@ pub async fn commit<H: Host, S: BuildHasher>(
     for attempt in 1..=MAX_ATTEMPTS {
         if attempt > 1 {
             host.sleep_ms(backoff_millis(attempt, host.random_u64())).await;
-            base = TableState::load(host, &base.location).await?;
+            base = reload(host, &base).await?;
         }
         if let Some(id) = change.batch_id(props)
             && base.metadata.history_has_batch(id)
@@ -412,24 +524,168 @@ pub async fn commit<H: Host, S: BuildHasher>(
             return Ok((table, info));
         }
     }
-    Err(WriteError::Conflict(format!("{}: gave up after {MAX_ATTEMPTS} attempts", base.location)))
+    Err(gave_up(&base))
 }
 
-/// Writes table metadata `bytes` at `uri` unless a version is there; `false` if another writer's
-/// is. An outcome that can't be told ([`read_back`]) is [`WriteError::CommitUnknown`].
-pub(crate) async fn put_metadata<H: Host>(host: &H, uri: &str, bytes: Vec<u8>) -> WriteResult<bool> {
-    let put = match host.put_if_absent(uri, bytes.clone()).await {
-        Ok(true) => return Ok(true),
-        put => put.err(),
+/// The newest version of the table `base` is a version of. An error if the table was dropped, or
+/// if another one is there: its schema and settings may differ.
+pub(crate) async fn reload<S: Store>(host: &S, base: &TableState) -> WriteResult<TableState> {
+    let mut table = TableState::load(host, &base.location).await?;
+    // Nothing newer, though `base` wasn't there: the head can be of a table that was dropped without a marker, and
+    // have the number of the newest version. Every load would take it again, so it gets the head of the version that is
+    // there. If the next table was created just now and is further already, its own newer head stays.
+    if table.id() == base.id()
+        && let Ok(mut there) = TableState::load_version(host, &base.location, base.version).await
+        && there.id().table_uuid != base.id().table_uuid
+    {
+        if there.live_files(host).await.is_ok() {
+            let _ = there.write_head(host).await;
+        }
+        table = there;
+    }
+    let newest = table.id();
+    if newest.table_uuid == base.id().table_uuid { Ok(table) } else { Err(replaced(base, Some(&newest))) }
+}
+
+fn gave_up(base: &TableState) -> WriteError {
+    WriteError::Conflict(format!("{}: gave up after {MAX_ATTEMPTS} attempts", base.location))
+}
+
+/// The error of a writer that finds another table's version as the `newest` one.
+fn replaced(base: &TableState, newest: Option<&VersionId>) -> WriteError {
+    WriteError::Conflict(format!("{}: {}", base.location, other_table(&base.location, &base.id(), newest)))
+}
+
+/// The error where the marker of the table at `location` is.
+pub(crate) fn dropped(location: &str) -> WriteError {
+    WriteError::NotFound(format!("{location}: the table was dropped"))
+}
+
+/// Whether the metadata file of version `base` is still there to commit on top of. If not, expiry
+/// deleted it, and newer versions exist, or the table was dropped. This only saves commits that
+/// would fail: a failed read says nothing, and [`publish`] checks again.
+pub(crate) async fn still_there<H: Host>(host: &H, base: &VersionId, uri: &str) -> bool {
+    host.get(uri).await.map_or(true, |found| found.is_some_and(|file| base.is(&file) != Some(false)))
+}
+
+/// Returns `e`, from building the next version on `base`, unless it only says that the table has gone on: a
+/// file that `base` uses expired. The metadata file of `base` can still be there, if its delete hasn't arrived yet, or
+/// failed, or with settings that keep metadata files longer than snapshots.
+async fn has_expired<S: Store>(host: &S, base: &TableState, e: WriteError) -> WriteResult<()> {
+    let expired = matches!(e, WriteError::NotFound(_)) && reload(host, base).await?.version > base.version;
+    if expired { Ok(()) } else { Err(e) }
+}
+
+/// The newest version of the table `base` is a version of, and every version listed. An error if the table
+/// was dropped or replaced, or if it can't be told.
+pub(crate) async fn find<S: Store>(host: &S, base: &TableState) -> WriteResult<(VersionId, BTreeSet<u64>)> {
+    let mut check = Check::find(base.id());
+    let Outcome { verdict, newest } = settle(host, base, &mut check).await?;
+    match (verdict, newest) {
+        (Verdict::Outdated, Some(newest)) => Ok((newest, check.into_listed())),
+        (Verdict::Unknown(doubt), _) => {
+            let what = "can't tell which version is the table's newest";
+            Err(WriteError::Conflict(format!("{}: {what}: {doubt}", base.location)))
+        }
+        (Verdict::Dropped, _) => Err(dropped(&base.location)),
+        (_, newest) => Err(replaced(base, newest.as_ref())),
+    }
+}
+
+/// Publishes `next`, built on `base`, unless a version with its number is there; `false` if the
+/// writer lost the race. The version counts only once a [`Check`] after the put confirms it. An
+/// outcome that can't be told is [`WriteError::CommitUnknown`]: nothing that `next` references may
+/// be deleted then.
+pub(crate) async fn publish<H: Host>(host: &H, base: &TableState, next: &TableState) -> WriteResult<bool> {
+    let uri = metadata_uri(&next.location, next.version);
+    let bytes = next.metadata.to_json().into_bytes();
+    let unknown = |e: String| WriteError::CommitUnknown(format!("{uri}: {e}"));
+    let (put, failure) = put_version(host, &uri, next.version, &bytes).await;
+    let snapshot = next.metadata.current_snapshot_id().filter(|id| !base.metadata.has_snapshot(*id));
+    let new = NewVersion { id: next.id(), snapshot: snapshot.map(|id| (id, base.metadata.next_sequence_number())) };
+    let (landed, refused) = (put == Put::Landed, put == Put::Refused);
+    let mut check = Check::new(base.id(), new, put);
+    let Outcome { verdict, newest } = match settle(host, base, &mut check).await {
+        Err(_) if refused => return Ok(false),
+        outcome => outcome.map_err(|e| unknown(e.to_string()))?,
     };
-    let found = host.get(uri).await;
-    read_back(put.as_ref(), found.as_ref().map(Option::as_deref), &bytes)
-        .map_err(|e| WriteError::CommitUnknown(format!("{uri}: {e}")))
+    if landed && matches!(verdict, Verdict::Outdated | Verdict::Replaced | Verdict::Dropped) {
+        // Nobody reads it, unless the table's files were deleted by hand: then nothing newer is there.
+        let removed = remove_own(host, &uri, &bytes).await;
+        if verdict != Verdict::Outdated {
+            removed.map_err(|e| unknown(format!("the table was dropped, and removing this version failed: {e}")))?;
+        }
+    }
+    match verdict {
+        Verdict::Committed => Ok(true),
+        Verdict::Outdated => Ok(false),
+        Verdict::Replaced => Err(replaced(base, newest.as_ref())),
+        Verdict::Dropped => Err(dropped(&base.location)),
+        // Only which version to go on from.
+        Verdict::Unknown(_) if refused => Ok(false),
+        Verdict::Unknown(doubt) => {
+            let failure = failure.map_or_default(|e| format!(" ({e})"));
+            let other =
+                newest.map_or_default(|newest| format!(". {}", other_table(&base.location, &base.id(), Some(&newest))));
+            Err(unknown(format!("can't tell whether the version is one of the table's: {doubt}{failure}{other}")))
+        }
+    }
+}
+
+/// Sends version `version`, the file `bytes` at `uri`, until the outcome is clear, as [`Sends`] says,
+/// and returns what failed, if anything did.
+async fn put_version<H: Host>(host: &H, uri: &str, version: u64, bytes: &[u8]) -> (Put, Option<StoreError>) {
+    let (mut sends, mut failure) = (Sends::new(put::MAX_SENDS_SHARED), None);
+    loop {
+        let answer = host.put_if_absent(uri, bytes.to_vec()).await;
+        let put = sends.answered(answer.as_ref().ok().copied());
+        failure = answer.err().or(failure);
+        if let Some(put) = put {
+            return (put, failure);
+        }
+        let found = host.get(uri).await;
+        if let Some(put) = sends.read_back(&found.as_ref().map(Option::as_deref), bytes, version) {
+            return (put, failure.or(found.err()));
+        }
+        host.sleep_ms(sends.wait_millis(host.random_u64())).await;
+    }
+}
+
+/// Does what `check` asks for, until it is settled.
+async fn settle<S: Store>(host: &S, base: &TableState, check: &mut Check) -> WriteResult<Outcome> {
+    let (prefix, id) = (metadata_prefix(&base.location), base.id());
+    let base_uri = metadata_uri(&base.location, base.version);
+    loop {
+        match check.next() {
+            Step::List => {
+                let (listed, before) = futures_util::future::join(host.list(&prefix), host.get(&base_uri)).await;
+                let there = before.is_ok_and(|file| file.is_some_and(|file| id.is(&file) == Some(true)));
+                check.listed(listed?.into_iter().filter_map(|o| Some((metadata_version(&o.uri)?, o.size))), there);
+            }
+            Step::Read(version) => {
+                check.read(host.get(&metadata_uri(&base.location, version)).await?.as_deref());
+            }
+            Step::Done(outcome) => return Ok(outcome),
+        }
+    }
+}
+
+/// Deletes `uri` if it still holds the `bytes` this writer put there. An error if the file may still be there.
+async fn remove_own<H: Host>(host: &H, uri: &str, bytes: &[u8]) -> WriteResult<()> {
+    let there = async || Ok::<_, WriteError>(host.get(uri).await?.is_some_and(|found| found == bytes));
+    if there().await? {
+        // Sent again, it could delete what another writer has put there since. The file tells whether it worked.
+        let deleted = host.delete(&[uri.to_string()]).await;
+        if deleted.is_err() && there().await? {
+            return Ok(deleted?);
+        }
+    }
+    Ok(())
 }
 
 /// One attempt: writes the snapshot's files and publishes it. `None` if another writer committed
-/// this version first (this attempt's files are deleted). With an unknown outcome
-/// ([`put_metadata`]), nothing is deleted.
+/// this version first (this attempt's files are deleted). With an unknown outcome ([`publish`]),
+/// nothing is deleted.
 async fn attempt_commit<H: Host, S: BuildHasher>(
     host: &H,
     base: &mut TableState,
@@ -445,35 +701,23 @@ async fn attempt_commit<H: Host, S: BuildHasher>(
     let sequence_number = base.metadata.next_sequence_number();
     let mut uploads: Vec<(String, Vec<u8>)> = vec![];
     let result = async {
-        let manifests = write_manifests(host, base, change, snapshot_id, &mut uploads).await?;
-        let index = new_index(host, base, change, snapshot_id, &mut uploads).await?;
-        let list_uri = manifest_list_uri(&base.location, snapshot_id, uuid_v4(host));
-        let list = write_manifest_list(&manifests, snapshot_id, base.metadata.current_snapshot_id(), sequence_number)?;
-        uploads.push((list_uri.clone(), list));
-        let puts = uploads.iter().map(|(uri, bytes)| host.put(uri, bytes.clone()));
-        futures_util::future::try_join_all(puts).await?;
-
-        let added = FileTotals::of(change.added().iter().map(|f| (f.record_count, f.file_size)));
-        let removed = FileTotals::of(change.removed().iter().map(|e| (e.file.record_count, e.file.file_size)));
-        let summary = snapshot_summary(props, &base.metadata.summary(), index.location.as_deref(), added, removed);
-        // Snapshot and metadata logs must stay in time order, so a writer whose clock is behind the
-        // last one's dates its commit at the table's last update.
-        let now = host.now_ms().max(base.metadata.last_updated_ms());
-        let snapshot = NewSnapshot {
-            snapshot_id,
-            sequence_number,
-            timestamp_ms: now,
-            manifest_list: list_uri,
-            operation: change.operation().as_str().into(),
-            summary,
+        let (id, uri, confirmed) = (base.id(), metadata_uri(&base.location, base.version), base.confirmed);
+        // A version from a head is compared with the file, which can be another table's.
+        let look = async || {
+            if confirmed { host.exists(&uri).await.unwrap_or(true) } else { still_there(host, &id, &uri).await }
         };
-        let previous = metadata_uri(&base.location, base.version);
-        let metadata = base.metadata.with_snapshot(&snapshot, &previous, now)?;
-        // Loaded first: metadata this Timelake can't load is never committed.
-        let next = TableState::from_metadata(&base.location, base.version + 1, metadata)?;
-        let uri = metadata_uri(&base.location, next.version);
-        let ours = put_metadata(host, &uri, next.metadata.to_json().into_bytes()).await?;
-        Ok::<_, WriteError>(ours.then_some((next, index)))
+        let prepare = prepare_snapshot(host, base, change, props, snapshot_id, &mut uploads);
+        let (there, prepared) = futures_util::future::join(look(), prepare).await;
+        let (next, index) = match prepared {
+            // An idle writer's version may have expired long ago.
+            _ if !there => return Ok(None),
+            Ok(prepared) => prepared,
+            Err(e) => {
+                has_expired(host, base, e).await?;
+                return Ok(None);
+            }
+        };
+        Ok::<_, WriteError>(publish(host, base, &next).await?.then_some((next, index)))
     }
     .await;
     let Ok(Some((mut table, index))) = result else {
@@ -511,6 +755,55 @@ async fn attempt_commit<H: Host, S: BuildHasher>(
     table.footers.retain(|path, _| live.contains(path.as_str()));
     let _ = host.put(&hint_uri(&table.location), table.version.to_string().into_bytes()).await;
     Ok(Some((table, snapshot_id)))
+}
+
+/// Uploads the files of the new snapshot (recorded in `uploads` first), and makes the metadata of
+/// the version that adds it.
+async fn prepare_snapshot<H: Host, S: BuildHasher>(
+    host: &H,
+    base: &mut TableState,
+    change: &Change<DataFile, Entry>,
+    props: &HashMap<String, String, S>,
+    snapshot_id: i64,
+    uploads: &mut Vec<(String, Vec<u8>)>,
+) -> WriteResult<(TableState, NewIndex)> {
+    let sequence_number = base.metadata.next_sequence_number();
+    let manifests = write_manifests(host, base, change, snapshot_id, uploads).await?;
+    let base_summary = base.summary(host).await?;
+    let action = change.index_action(base_summary.as_ref(), base.contract.time_column.is_some());
+    let index = new_index(host, base, action, snapshot_id, uploads).await?;
+    let list_uri = manifest_list_uri(&base.location, snapshot_id, uuid_v4(host));
+    let list = write_manifest_list(&manifests, snapshot_id, base.metadata.current_snapshot_id(), sequence_number)?;
+    uploads.push((list_uri.clone(), list));
+    let puts = uploads.iter().map(|(uri, bytes)| host.put(uri, bytes.clone()));
+    futures_util::future::try_join_all(puts).await?;
+
+    let added = FileTotals::of(change.added().iter().map(|f| (f.record_count, f.file_size)));
+    let removed = FileTotals::of(change.removed().iter().map(|e| (e.file.record_count, e.file.file_size)));
+    let by_field_id_after = base.metadata.by_field_id_after();
+    let current = BaseSnapshot { summary: base_summary.as_ref(), by_field_id_after };
+    let summary = snapshot_summary(props, &current, index.location.as_deref(), added, removed);
+    // Snapshot and metadata logs must stay in time order, so a writer whose clock is behind the
+    // last one's dates its commit at the table's last update.
+    let now = host.now_ms().max(base.metadata.last_updated_ms());
+    let snapshot = NewSnapshot {
+        snapshot_id,
+        sequence_number,
+        timestamp_ms: now,
+        manifest_list: list_uri,
+        operation: change.operation().as_str().into(),
+        summary,
+    };
+    let previous = metadata_uri(&base.location, base.version);
+    let mut metadata = base.metadata.with_snapshot(&snapshot, &previous, now)?;
+    // On a table with rollups, the first record of what retention dropped is the engine's: it has to say what an
+    // earlier release dropped too, which this writer doesn't look for.
+    let first_of_engine = base.contract.dropped_before.is_none() && !base.contract.rollups.is_empty();
+    if let Some((key, value)) = change.property(&base.contract).filter(|_| !first_of_engine) {
+        metadata = metadata.with_property(&key, &value)?;
+    }
+    // Loaded first: metadata this Timelake can't load is never committed.
+    Ok((TableState::from_metadata(&base.location, base.version + 1, metadata)?, index))
 }
 
 /// Writes a manifest of the added files, then carries the base snapshot's manifests over or
@@ -592,16 +885,16 @@ struct NewIndex {
     written: Option<RecordBatch>,
 }
 
-/// The last-value index of the new snapshot, as [`Change::index_action`] says.
+/// The last-value index of the new snapshot.
 async fn new_index<H: Host>(
     host: &H,
     base: &mut TableState,
-    change: &Change<DataFile, Entry>,
+    action: IndexAction<'_>,
     snapshot_id: i64,
     uploads: &mut Vec<(String, Vec<u8>)>,
 ) -> WriteResult<NewIndex> {
     let time_column = base.contract.time_column.clone();
-    let index = match change.index_action(&base.metadata.summary(), time_column.is_some()) {
+    let index = match action {
         IndexAction::Keep => return Ok(NewIndex { location: base.last_value_index(), written: None }),
         IndexAction::Drop => None,
         IndexAction::Extend(latest) => {
@@ -653,24 +946,34 @@ mod tests {
         let latest = batch();
         let with_index = summary(&[(summary::LAST_VALUE_INDEX, "lvi"), (summary::TOTAL_RECORDS, "5")]);
         let without = summary(&[(summary::TOTAL_RECORDS, "5")]);
-        let empty = summary(&[]);
+        let empty = summary(&[(summary::TOTAL_RECORDS, "0")]);
         let append = |latest: Option<RecordBatch>| TestChange::Append { files: vec![], latest };
-        let delete = |lvi_cutoff| TestChange::Delete { removed: vec![], lvi_cutoff };
+        let delete = |lvi_cutoff| TestChange::Delete { removed: vec![], lvi_cutoff, dropped_before: None };
         let replace = TestChange::Replace { removed: vec![], added: vec![], sequence_numbers: vec![] };
 
-        assert_eq!(append(Some(latest.clone())).index_action(&with_index, true), IndexAction::Extend(&latest));
+        assert_eq!(append(Some(latest.clone())).index_action(Some(&with_index), true), IndexAction::Extend(&latest));
         // An index that doesn't cover the rows already there isn't started by an append.
-        assert_eq!(append(Some(latest.clone())).index_action(&without, true), IndexAction::Drop);
-        assert_eq!(append(Some(latest.clone())).index_action(&empty, true), IndexAction::Extend(&latest));
-        assert_eq!(append(None).index_action(&with_index, true), IndexAction::Drop);
+        assert_eq!(append(Some(latest.clone())).index_action(Some(&without), true), IndexAction::Drop);
+        for unknown in
+            [summary(&[]), summary(&[(summary::TOTAL_RECORDS, "-1")]), summary(&[(summary::TOTAL_RECORDS, "")])]
+        {
+            assert_eq!(append(Some(latest.clone())).index_action(Some(&unknown), true), IndexAction::Drop);
+        }
+        for empty in [None, Some(&empty)] {
+            assert_eq!(append(Some(latest.clone())).index_action(empty, true), IndexAction::Extend(&latest));
+        }
+        assert_eq!(append(None).index_action(Some(&with_index), true), IndexAction::Drop);
         // Compaction keeps the newest row per series.
-        assert_eq!(replace.index_action(&with_index, true), IndexAction::Keep);
-        assert_eq!(delete(Some(7)).index_action(&with_index, true), IndexAction::Trim(7));
-        assert_eq!(delete(Some(7)).index_action(&without, true), IndexAction::Keep);
-        assert_eq!(delete(Some(7)).index_action(&with_index, false), IndexAction::Keep);
-        assert_eq!(delete(None).index_action(&with_index, true), IndexAction::Keep);
+        assert_eq!(replace.index_action(Some(&with_index), true), IndexAction::Keep);
+        assert_eq!(delete(Some(7)).index_action(Some(&with_index), true), IndexAction::Trim(7));
+        assert_eq!(delete(Some(7)).index_action(Some(&without), true), IndexAction::Keep);
+        assert_eq!(delete(Some(7)).index_action(Some(&with_index), false), IndexAction::Keep);
+        assert_eq!(delete(None).index_action(Some(&with_index), true), IndexAction::Keep);
+        let without_cutoff =
+            TestChange::Delete { removed: vec![TestEntry("a", true)], lvi_cutoff: None, dropped_before: None };
+        assert_eq!(without_cutoff.index_action(Some(&with_index), true), IndexAction::Drop);
         let index = TestChange::Index { latest: latest.clone() };
-        assert_eq!(index.index_action(&without, true), IndexAction::Set(&latest));
+        assert_eq!(index.index_action(Some(&without), true), IndexAction::Set(&latest));
         assert_eq!(index.operation(), Operation::Replace);
     }
 
@@ -678,26 +981,52 @@ mod tests {
     fn only_appends_are_checked_for_their_batch_id() {
         let props = summary(&[(summary::BATCH_ID, "b1")]);
         assert_eq!(TestChange::Append { files: vec![], latest: None }.batch_id(&props), Some("b1"));
-        assert_eq!(TestChange::Delete { removed: vec![], lvi_cutoff: None }.batch_id(&props), None);
+        let delete = TestChange::Delete { removed: vec![], lvi_cutoff: None, dropped_before: None };
+        assert_eq!(delete.batch_id(&props), None);
+    }
+
+    #[test]
+    fn what_retention_dropped_is_recorded_and_never_moves_back() {
+        let hour = 3_600_000_000;
+        let delete = |dropped_before| TestChange::Delete { removed: vec![], lvi_cutoff: None, dropped_before };
+        let recorded = |hours: Option<i64>| Contract {
+            dropped_before: hours.map(|h| h * hour),
+            ..Contract::from_properties(&HashMap::new()).unwrap()
+        };
+        let property = Some((property::DROPPED_BEFORE.to_string(), "7200000".to_string()));
+        for (before, dropped, expected) in [
+            (None, Some(2 * hour), &property),
+            (Some(1), Some(2 * hour), &property),
+            (Some(2), Some(2 * hour), &None),
+            (Some(3), Some(2 * hour), &None),
+            (Some(1), None, &None),
+        ] {
+            assert_eq!(&delete(dropped).property(&recorded(before)), expected, "{before:?}, then {dropped:?}");
+        }
+        assert_eq!(TestChange::Append { files: vec![], latest: None }.property(&recorded(None)), None);
     }
 
     #[test]
     fn summaries_carry_totals_rollup_sources_and_the_index() {
-        let base = summary(&[
+        let before = summary(&[
             (summary::TOTAL_RECORDS, "10"),
             (summary::TOTAL_DATA_FILES, "2"),
             (summary::TOTAL_FILES_SIZE, "100"),
             (summary::ROLLUP_SOURCE_SNAPSHOT, "7"),
+            (summary::ROLLUP_FIELD_IDS, "{}"),
             (summary::LAST_VALUE_INDEX, "old"),
             (summary::BATCH_ID, "b0"),
         ]);
         let props = summary(&[(summary::BATCH_ID, "b1")]);
         let added = FileTotals::of([(3, 30)]);
         let removed = FileTotals::of([(4, 40), (1, 10)]);
-        let s = snapshot_summary(&props, &base, Some("new"), added, removed);
+        let base = |summary| BaseSnapshot { summary: Some(summary), by_field_id_after: 7 };
+        let s = snapshot_summary(&props, &base(&before), Some("new"), added, removed);
         let get = |k: &str| s.get(k).map(String::as_str);
         assert_eq!(get(summary::BATCH_ID), Some("b1"));
         assert_eq!(get(summary::ROLLUP_SOURCE_SNAPSHOT), Some("7"));
+        assert_eq!(get(summary::ROLLUP_FIELD_IDS), Some("{}"));
+        assert_eq!(get(summary::BY_FIELD_ID_AFTER), Some("7"));
         assert_eq!(get(summary::LAST_VALUE_INDEX), Some("new"));
         assert_eq!((get(summary::ADDED_RECORDS), get(summary::DELETED_DATA_FILES)), (Some("3"), Some("2")));
         assert_eq!(get(summary::TOTAL_RECORDS), Some("8"));
@@ -706,9 +1035,72 @@ mod tests {
         assert_eq!(get(summary::TOTAL_DELETE_FILES), Some("0"));
 
         // Nothing added or removed: no change counters, and totals saturate rather than wrap.
-        let s = snapshot_summary(&props, &summary(&[]), None, FileTotals::default(), FileTotals::of([(5, 5)]));
+        let nothing = BaseSnapshot::<std::hash::RandomState> { summary: None, by_field_id_after: 0 };
+        let s = snapshot_summary(&props, &nothing, None, FileTotals::default(), FileTotals::of([(5, 5)]));
         assert_eq!((s.get(summary::ADDED_RECORDS), s.get(summary::LAST_VALUE_INDEX)), (None, None));
         assert_eq!(s.get(summary::TOTAL_RECORDS).map(String::as_str), Some("0"));
+
+        // A total that the base doesn't say isn't made up.
+        let unsure = summary(&[(summary::TOTAL_DATA_FILES, "2"), (summary::TOTAL_FILES_SIZE, "-1")]);
+        let s = snapshot_summary(&props, &base(&unsure), None, added, removed);
+        let get = |k: &str| s.get(k).map(String::as_str);
+        assert_eq!((get(summary::TOTAL_DATA_FILES), get(summary::ADDED_RECORDS)), (Some("1"), Some("3")));
+        assert_eq!((get(summary::TOTAL_RECORDS), get(summary::TOTAL_FILES_SIZE)), (None, None));
+    }
+
+    #[test]
+    fn rows_are_counted_from_a_manifest_list_if_it_says_them_for_certain() {
+        let counts = |added, existing, deleted_files| ManifestCounts { added, existing, deleted_files };
+        for (list, rows) in [
+            (vec![], Some("0")),
+            (vec![counts((0, 0), (0, 0), 3)], Some("0")),
+            (vec![counts((2, 7), (0, 0), 0), counts((1, 1), (3, 4), 5)], Some("12")),
+            // Counters that aren't there read as 0.
+            (vec![counts((0, 0), (0, 0), 0)], None),
+            (vec![counts((2, 7), (0, 0), 0), counts((1, 0), (0, 0), 0)], None),
+            (vec![counts((2, 7), (3, 0), 0)], None),
+            (vec![counts((2, -7), (0, 0), 0)], None),
+            (vec![counts((0, 7), (0, 0), 1)], None),
+        ] {
+            let mut s = summary(&[(summary::TOTAL_RECORDS, "0")]);
+            count_rows(&mut s, list.clone());
+            assert_eq!(s.get(summary::TOTAL_RECORDS).map(String::as_str), rows, "{list:?}");
+        }
+        for (total, uncounted) in [("0", true), ("-1", true), ("many", true), ("1", false)] {
+            assert_eq!(rows_uncounted(&summary(&[(summary::TOTAL_RECORDS, total)])), uncounted, "{total}");
+        }
+        assert!(rows_uncounted(&summary(&[])));
+    }
+
+    /// Commits say after which one all of them went by field ids. One that doesn't starts that anew, unless it is an
+    /// append, which leaves older rows alone.
+    #[test]
+    fn a_table_tells_since_when_its_commits_go_by_field_ids() {
+        let past = |&(sequence_number, operation, after): &(i64, &str, Option<&str>)| {
+            let said: Vec<_> = after.iter().map(|after| (summary::BY_FIELD_ID_AFTER, *after)).collect();
+            PastSnapshot::new(&summary(&said), operation, sequence_number)
+        };
+        let last = |history: &[(i64, _, _)]| history.last().map_or(0, |snapshot| snapshot.0);
+        let after = |history: &[_]| by_field_id_after(history.iter().rev().map(past), last(history));
+        let (ours, theirs) = ((1, "append", Some("0")), (1, "append", None));
+        for (history, expected) in [
+            (vec![], 0),
+            (vec![ours], 0),
+            (vec![theirs], 0),
+            (vec![theirs, (2, "append", None)], 0),
+            (vec![ours, (2, "replace", None)], 2),
+            (vec![ours, (2, "overwrite", None), (3, "append", None), (4, "append", None)], 2),
+            (vec![ours, (2, "delete", None), (3, "append", Some("2")), (4, "append", None)], 2),
+            (vec![ours, (2, "append", None), (3, "replace", Some("0"))], 0),
+            (vec![ours, (2, "append", Some("?"))], 0),
+            (vec![ours, (2, "replace", Some("?"))], 2),
+            // The one before was expired, or the history began again.
+            (vec![(3, "append", None)], 3),
+            (vec![(3, "append", None), (4, "append", None)], 3),
+        ] {
+            assert_eq!(after(&history), expected, "{history:?}");
+        }
+        assert_eq!(by_field_id_after([], 5), 5, "replaced by a table without a snapshot");
     }
 
     #[test]
@@ -733,19 +1125,6 @@ mod tests {
         // A file another writer removed already is a conflict.
         let removed: HashSet<&str> = ["c", "gone"].into();
         assert_eq!(rewrite_manifests(slices(), &removed, false).unwrap_err(), NotInTable { missing: 1, of: 2 });
-    }
-
-    #[test]
-    fn a_metadata_put_is_judged_by_what_is_read_back() {
-        let (ours, theirs): (&[u8], &[u8]) = (b"ours", b"theirs");
-        for put in [None, Some("timeout")] {
-            assert_eq!(read_back(put, Ok(Some(ours)), ours), Ok(true));
-            assert_eq!(read_back(put, Ok(Some(theirs)), ours), Ok(false));
-        }
-        assert_eq!(read_back::<&str>(None, Ok(None), ours), Ok(false));
-        assert_eq!(read_back(Some("timeout"), Ok(None), ours), Err("timeout"));
-        assert_eq!(read_back(Some("timeout"), Err("read"), ours), Err("timeout"));
-        assert_eq!(read_back(None, Err("read"), ours), Err("read"));
     }
 
     #[test]

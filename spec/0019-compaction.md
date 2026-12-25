@@ -3,15 +3,15 @@ number: 19
 title: Compaction
 area: Maintenance
 status: done
-updated: 2026-10-20
+updated: 2026-12-24
 versions: [0.1.0, 0.5.0, 0.6.0, 0.7.0, unreleased]
 related: [5, 12, 13, 20]
-issues: [12, 49, 52, 61, 66, 68, 69, 70, 77, 135]
+issues: [12, 49, 52, 61, 66, 68, 69, 70, 77, 135, 291]
 ---
 
 # 19. Compaction
 
-**Done** · updated 2026-10-20 · versions 0.1.0, 0.5.0, 0.6.0, 0.7.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Exact answers before compaction](milestones/exact-before-compaction.md), [Writes from JavaScript](milestones/javascript-writes.md)
+**Done** · updated 2026-12-24 · versions 0.1.0, 0.5.0, 0.6.0, 0.7.0, unreleased · milestones: [v0: a maintenance-free time-series table on S3](milestones/v0.md), [Exact answers before compaction](milestones/exact-before-compaction.md), [Writes from JavaScript](milestones/javascript-writes.md)
 · related: [spec 5](0005-file-layout.md), [spec 12](0012-late-data-and-dedup.md), [spec 13](0013-wasm-writes.md), [spec 20](0020-maintenance.md)
 
 ## Summary
@@ -30,10 +30,64 @@ one file.
   partition into one sorted, deduplicated file.
 - **Commit order (fixed 0.5.0):** compaction merges only runs of files next to each other in commit order, and a merged
   file keeps the data sequence number of the newest file it replaces, so an older write can never win over a newer one
-  ([spec 12](0012-late-data-and-dedup.md)).
+  ([spec 12](0012-late-data-and-dedup.md)). For the same reason, a commit's files in a partition are merged with older
+  files all together or not at all, also where a large group is cut into parts (unreleased, #362): a file left beside
+  the merged one would have the same sequence number, and could have the later write of a key. Files that stay for that
+  reason are merged with each other: those of one commit have no key in common.
 - **Cold partitions (0.5.0, setting `compact-cold-after`):** once newer data is that far (default 1 hour) past a
   partition's end, inline maintenance rewrites it into one sorted, duplicate-free file when it has more than one file.
   Dedup on read then only touches the current partitions.
+- **Not past the retention (unreleased):** files that retention is about to drop, or keeps for a rollup, are left as they
+  are ([spec 27](0027-rollups.md)). That is a whole partition, unless other files in it have later rows (#347): those
+  are merged with each other, but not across a file that is past the retention.
+- **Columns by field id (unreleased, #291):** another program may have renamed, swapped, dropped, or added columns since
+  a file was written. Compaction gives the file's footer the names of today by field id (`timelake_format::columns`),
+  reads the columns the table has, and leaves out dropped ones. It rewrites a file only if every value ends up in its
+  column for certain. These files stay, and the report lists them in `files_unmatched`:
+  - without field ids, or without any on the fields of a struct, if a name there has meant more than one column or
+    field, unless Iceberg's name mapping tells;
+  - with field ids on some columns only, if a column without one has a name that a column of the table has or had;
+  - with field ids on some fields of a struct only, whatever the names of the others are;
+  - without a column that isn't null in older rows (required, or with an `initial-default`);
+  - with a struct whose fields differ from the table's (#288), or a type that has no conversion that keeps every value.
+
+  Nothing is merged across a file that stays, so the commit order of copies holds: the files before and after it are
+  merged on their own. In a table whose columns never changed, no footer is read for this while planning. If a group
+  there turns out to hold such a file, the other groups are merged, and the rest is planned again with the footers, or
+  by the next run if this one has a limit of bytes and has used some. `timelake upgrade` always plans with the
+  footers, so a group that stays is no step of it.
+
+  **Not detected:** a column that was renamed and renamed back, or added, dropped, and added again, after which the
+  schema in between was removed. Iceberg's Java library uses that schema's id again, so the history looks complete. A
+  file without field ids from in between is then matched by name.
+- **Which files are in the order of the key (unreleased, #305):** a table can have several sort orders, and another
+  program can make one the default that isn't the key's. A file is in order only if the order it names has exactly the
+  key's columns, by field id, ascending with nulls first, and if Timelake wrote it (`Contract::in_key_order`,
+  [spec 5](0005-file-layout.md)). A merge looks at the footer of each file that it reads, which it has anyway, and any
+  other input is read whole and sorted. A merge of such files holds up to 24 of them in memory. Queries go by the same
+  function ([spec 21](0021-reader.md)). Files that Timelake writes name the newest order by the key, not the table's
+  default. If the metadata has none, they name none, and compaction then rewrites no file only for being unsorted: the
+  new one couldn't say that it is sorted either.
+
+  **The plan goes by the manifest** (`MaintainOptions::takes_for_sorted`), so that it needs no footers. An unsorted file
+  that is alone in its partition is rewritten by a full compaction, but not one of another engine that names the key's
+  order, nor one written while `timelake.dedup` was off: only their footers would tell. Queries remove the copies in them
+  each time.
+
+  **An append rewrites no file for its order alone.** Timelake 0.7.0 and older name the table's default order in every
+  file. If another program changed the default, each of them counts as unsorted, and since a cold partition is rewritten
+  whole, the first append after the upgrade would rewrite the whole table. So the compaction of an append goes by sizes
+  only, and takes every file for sorted until a merge reads its footer.
+- **Sort order after a rename (unreleased, #291, #305):** Timelake 0.7.0 and older sort by the names. After a swap, their
+  files are sorted by the wrong column and still name the key's sort order. After a swap back, they merge such files as if
+  they were sorted, and the result looks right in everything it records. So newer versions write the field ids of the
+  columns they sort by into the Parquet footer (`timelake.sorted-by`). If a name of a key column, now or
+  before, has also been another column's, or if the metadata no longer has every schema and can't tell, only a file with
+  the key's ids there counts as sorted. The plan of a full compaction (`maintain`, `upgrade`) then reads the footers, and
+  each older file is rewritten once. Without the ids no file of such a table could count, and each run would rewrite all
+  of them. An append reads no footers for its plan, as above. When it merges older files because of their size, their
+  footers say that they have to be sorted first. A plain rename isn't such a case: 0.7.0 doesn't find the column then,
+  and stops with an error. After the two renames that aren't detected, a file from in between counts as sorted.
 
 ### Streaming compaction (decided 2026-10-17, built in the engine 2026-10-17)
 
@@ -54,8 +108,8 @@ grew with the partition: fine on a server, too much for a 128 MB Cloudflare Work
 **Design.** Every data file Timelake writes is sorted by the write order `(series…, time, insertion time)` and free of
 duplicates on its own ([spec 12](0012-late-data-and-dedup.md)). Compaction becomes a k-way merge of its input files:
 - Each input is read as a stream of small batches; the merge keeps the next batch of each input and emits rows in
-  write order. Inputs are taken in commit order, so among rows with the same `(series…, time)` the later commit wins,
-  then the later insertion time, as before.
+  write order. Inputs are taken in commit order. Among rows with the same `(series…, time)`, the one with the
+  later insertion time wins, then the later commit, as before.
 - Duplicates are dropped as they meet: the last row of each `(series…, time)` is kept when dedup is on.
 - Memory is one batch per input, the row group being written, and one upload part, whatever the partition's size.
   Outputs larger than an upload part go up as multipart uploads.
@@ -100,6 +154,7 @@ them ignore them):
 - [#70](https://github.com/polythings/timelake/issues/70) Maintenance: grow the default target file size with table size
 - [#77](https://github.com/polythings/timelake/issues/77) Research: compaction, layout and encodings: tracking issue
 - [#135](https://github.com/polythings/timelake/issues/135) Compaction: copy row groups that overlap no other input without decoding
+- [#291](https://github.com/polythings/timelake/issues/291) Older data files are read by column name: a rename gives nulls, and compaction after a swap writes values into the wrong columns
 
 ## History
 
@@ -109,3 +164,8 @@ them ignore them):
 - 2026-10-18: merge up to 5× faster on interleaved inputs
 - 2026-10-19: moved from SPEC.md into spec 15, then into this spec when the specs were regrouped one per feature.
 - 2026-10-20: one compaction plan for both writers; the engine merges at most 24 files at once too.
+- 2026-12-23: a file's columns are found by field id; a file that can't be matched stays (#291).
+- 2026-12-24: partitions past the retention are left as they are; a commit's files are merged with older ones all together
+  or not at all (#362).
+- 2026-12-24: a file is sorted if the order it names is the key's, and, once a name of a key column has moved, if its
+  footer has the key's field ids (#305).

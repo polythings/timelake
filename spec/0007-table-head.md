@@ -3,7 +3,7 @@ number: 7
 title: One-request table state and version checks
 area: Tables and storage
 status: done
-updated: 2026-10-21
+updated: 2026-12-24
 versions: [0.3.0, 0.6.0, 0.7.0, unreleased]
 related: [2, 21, 22]
 issues: [133]
@@ -11,7 +11,7 @@ issues: [133]
 
 # 7. One-request table state and version checks
 
-**Done** · updated 2026-10-21 · versions 0.3.0, 0.6.0, 0.7.0, unreleased · milestone: [Fast first queries on object storage](milestones/fast-first-queries.md)
+**Done** · updated 2026-12-24 · versions 0.3.0, 0.6.0, 0.7.0, unreleased · milestone: [Fast first queries on object storage](milestones/fast-first-queries.md)
 · related: [spec 2](0002-commits.md), [spec 21](0021-reader.md), [spec 22](0022-block-cache.md)
 
 ## Summary
@@ -33,21 +33,21 @@ Each commit also writes a head object with the table's metadata, live files, the
 **Decided:**
 1. **Validate the head on every load.** Results are always as current as before; trusting the head stays P6's opt-in staleness bound. How (refined while building P2):
    - **Cold load** (the process has no version of the table): on stores that list by prefix (S3, GCS, Azure, local disk), LIST `metadata/v` together with the head GET. The listing names the newest version, so a current head is confirmed in the same round trip and an outdated one is skipped for the metadata chain. Without this, the check for `vN+1` was a second round trip on the critical path, and once footers came from the head (P2) nothing overlapped it. A LIST costs like a PUT on S3 ($0.005 per 1,000), once per table per process.
-   - **Warm load** (the process has version N): check whether `vN+1.metadata.json` exists, with no head download. Queries start the check and the scan awaits it; a stale version makes the scan reload the table and plan the newest one. `Lake::table()` and writers wait for it.
+   - **Warm load** (the process has version N): check whether `vN+1.metadata.json` exists and `vN.metadata.json` is unchanged (expiry deletes both in time), at once and with no head download. Queries start the check and the scan awaits it; a stale version makes the scan reload the table and plan the newest one. `Lake::table()` and writers wait for it.
    - **Plain HTTPS** (no listing): GET the version hint with the head, then the deferred check.
 2. **How to check for `vN+1`, per store:** a HEAD request by default; a LIST of the exact name (one key, `max-keys=1`) on Tigris, where a HEAD of a missing key takes 285 ms and the LIST 40 ms. Storage option `timelake_freshness_check=head|list` overrides it; `list` needs S3, GCS or Azure. The metadata chain uses the same check.
 3. **One inline budget** for optional sections, `timelake.head-inline-bytes`, default 1 MiB: the last-value index first, then (P2) footers. The files and metadata are always in the head.
-4. **Format: pluggable, Arrow IPC by default.** The head's content is format-neutral: string properties plus named Arrow tables (`metadata`, `files`, `columns`, `last_values`). A `HeadCodec` encodes it, and the head's header (`TLHD`, header version, table version, codec name) names the codec, so readers decode any head whose codec they have. Built in: `arrow` (Arrow IPC streams, zstd) and `json` (Arrow's JSON rows plus serde schemas). Avro, Vortex, BSON or Parquet are one more codec each (all have Arrow bridges), registered with `Lake::register_head_codec`. Tables choose with `timelake.head-format` (`none`: no head; a writer without the chosen codec deletes the head rather than leave a stale one).
+4. **Format: pluggable, Arrow IPC by default.** The head's content is format-neutral: string properties plus named Arrow tables (`metadata`, `files`, `columns`, `last_values`). A `HeadCodec` encodes it, and the head's header (`TLHD`, header version, table version, codec name) names the codec, so readers decode any head whose codec they have. Built in: `arrow` (Arrow IPC streams, zstd) and `json` (Arrow's JSON rows plus serde schemas; it has no NaN and no infinity, so a last-value index with one stays out of the head, and readers take it from its file). Avro, Vortex, BSON or Parquet are one more codec each (all have Arrow bridges), registered with `Lake::register_head_codec`. Tables choose with `timelake.head-format` (`none`: no head; a writer without the chosen codec deletes the head rather than leave a stale one).
 
-**Writing it.** Iceberg metadata is written exactly as before and `vN+1.metadata.json` stays the commit point, so DuckDB, Spark and PyIceberg see no change. The head is a cache of that commit, written in the background like the version hint (P4), so commits don't get slower. The writer reads the first bytes of the stored head (version and ETag) and replaces it only with a conditional write on that ETag, so racing writers never move it back to an older version. Stores without conditional updates (local disk) overwrite. A commit knows its new file list from its base when the base was loaded from a head, so writing the head reads no manifests.
+**Writing it.** Iceberg metadata is written exactly as before and `vN+1.metadata.json` stays the commit point, so DuckDB, Spark and PyIceberg see no change. The head is a cache of that commit, written in the background like the version hint (P4), so commits don't get slower. The writer reads the first bytes of the stored head (version and ETag) and replaces it only with a conditional write on that ETag, so racing writers never move it back to an older version. One of the same version is kept if it is of the same table; that takes a read of the whole head, but only where one of that version is there. One of a higher version is usually of a commit made since, but a table that was dropped without a marker ([spec 3](0003-object-store-catalog.md)) can have left it. So the writer reads the first kilobyte of that version's metadata file. If the file isn't this table's, or is gone, a listing decides: the head is replaced if no version is newer than the writer's own. Without the listing, a slow writer could take a version that has expired for one of a dropped table, as expiry deletes many files at once, in no order that is known. The TypeScript writer does the same, but if it opened the table without a head of its version, it doesn't know the table's files, and only deletes a head that it would replace. Readers then go by the metadata files. The local disk has no conditional updates. There, the writers of one process compare and write one after another, and only another process can still put an older head over a newer one. A writer whose conditional write is refused reads the stored head again, up to 20 times: the one that got in between can be older than its own. A commit knows its new file list from its base when the base was loaded from a head, so writing the head reads no manifests.
 
 **Reading it.** The head and the listing (or the version hint) are read at the same time. A table without a head (another engine, an older Timelake, a head removed by orphan-file cleanup) loads exactly as before, with no extra round trip; a listing or hint newer than the head skips the head.
 
 **Measured round trips** (unit test `cold_queries_read_the_head_first`): cold `latest` 3 → 1, cold filtered scan 6 → 2.
 
-**Known limit:** on plain HTTPS (no listing), if an older Timelake (which writes no heads) commits more than `write.metadata.previous-versions-max` (20) times after a newer one wrote a head, and expiry deletes `vN+1.metadata.json`, a reader can trust the old head. Fix: delete `metadata/timelake-head` after writing a table with an old version, or upgrade every writer.
+**Known limit:** on plain HTTPS (no listing), if an older Timelake (which writes no heads) commits more than `write.metadata.previous-versions-max` (20) times after a newer one wrote a head, and expiry deletes `vN+1.metadata.json`, a reader can trust the old head. Fix: delete `metadata/timelake-head` after writing a table with an old version, or upgrade every writer. A writer for JavaScript runtimes that hasn't read the table's files writes no head either. It looks for `vN+1.metadata.json` after its commit: if that is gone, it deletes the head, and otherwise it leaves it, because the head is all such a reader has if a write of the hint has failed.
 
-**P2, footers.** The head carries the Parquet footers (encoded with `ParquetMetaDataWriter`, page indexes included) of the newest files, newest partition first, in what the last-value index leaves of the budget. The writer reads each new file's footer once in the background (one GET) and keeps footers in memory, so later heads don't read them again. Scans put footers from the head straight into DataFusion's metadata cache.
+**P2, footers.** The head carries the Parquet footers (encoded with `ParquetMetaDataWriter`, page indexes included) of the newest files, newest partition first, in what the last-value index leaves of the budget. The writer reads each new file's footer once in the background (one GET) and keeps footers in memory, so later heads don't read them again. A process that keeps no metadata takes them from the head it replaces instead. Footers from the head go into the lake's metadata cache ([spec 21](0021-reader.md)) and are decoded for the scan that needs them.
 
 **P3, warm connections.** While the head GET and the listing are in flight, a cold load sends a few small HEAD requests (on the version hint), so the data reads that follow find open connections. Storage option `timelake_warm_connections`. Measured on S3 and Tigris: at most about 20 ms off cold scans, nothing on point queries, so it is off by default.
 
@@ -59,10 +59,10 @@ Each commit also writes a head object with the table's metadata, live files, the
 
 Setting `version-check-interval` (table, session; default 1 s, the planning cache's old lifetime): a reader uses a
 version it loaded or checked that long without the per-query check; writers always check, and a process sees its own
-commits at once. `0s` checks on every query (one query's lookups share one check). Unit test: a warm `latest` takes 1 → 0
-round trips. Not measured on S3 yet. The TypeScript client follows the table's setting too unless it is given
-`cacheMs` (2026-10-21; it reused a version for 5 s before). Not built: a head pointer on S3 Express One Zone, for
-single-digit-millisecond checks.
+commits at once. `0s` checks on every query (one query's lookups share one check). A check that fails is no check: its
+query has the error, and the next one checks again. Unit test: a warm `latest` takes 1 → 0 round trips. Not measured on
+S3 yet. The TypeScript client follows the table's setting too unless it is given `cacheMs` (2026-10-21; it reused a
+version for 5 s before). Not built: a head pointer on S3 Express One Zone, for single-digit-millisecond checks.
 
 ## Open questions and issues
 
@@ -75,3 +75,18 @@ single-digit-millisecond checks.
 - 2026-10-19: moved from SPEC.md into its own spec.
 - 2026-10-19: was spec 18; specs regrouped one per feature, with milestones on the roadmap.
 - 2026-10-21: the TypeScript client reuses a version for the table's `version-check-interval` unless given `cacheMs`.
+- 2026-12-23: the engine's check for a newer version also checks that the version it has is still there, and a head
+  counts only if its version is the newest one listed (#256).
+- 2026-12-23: a last-value index with NaN or infinity stays out of a `json` head (#306).
+- 2026-12-24: heads that the WebAssembly writer writes can be read. arrow-ipc 59 wrote the lengths of compressed buffers
+  with 4 bytes there, so every reader fell back to the manifests ([#327](https://github.com/polythings/timelake/issues/327)).
+- 2026-12-24: a commit replaces a stored head of the same version that is another table's, as a late commit to a table
+  dropped without a marker leaves it (#277).
+- 2026-12-24: a failed check for a newer version isn't remembered for the rest of `version-check-interval`, in the engine
+  and the TypeScript client ([#351](https://github.com/polythings/timelake/issues/351)).
+- 2026-12-24: it replaces one of a higher version, too, if a dropped table left it. That one stayed until the new table
+  had come so far, and readers that go by the head read the dropped table until then
+  ([#397](https://github.com/polythings/timelake/issues/397)).
+- 2026-12-24: a shared writer without the table's files deletes an outdated head only if the version after it has expired.
+- 2026-12-24: on the local disk, the writers of a process no longer put an older head over a newer one, and a writer that
+  others get ahead of tries 20 times instead of 5.

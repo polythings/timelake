@@ -4,7 +4,15 @@ import { afterAll, beforeAll, expect, test } from "bun:test"
 import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs"
 import path from "node:path"
 
-import { Lake, TableWriter, memoryStore, type MaintainReport, type Store } from "../src/index"
+import {
+  Lake,
+  TableWriter,
+  memoryStore,
+  r2Store,
+  type MaintainReport,
+  type R2BucketLike,
+  type Store,
+} from "../src/index"
 import { buildFixture, type Fixture } from "./fixture"
 
 let fx: Fixture
@@ -96,6 +104,26 @@ test("rows appended from JavaScript read back in the engine and the client", asy
   expect(fx.cli("info", "iot.live")).toContain("files")
 })
 
+test("a table that JavaScript writes is read from its head", async () => {
+  fx.cli(
+    "create",
+    "iot.heads",
+    "--schema",
+    "time:timestamptz,device:int",
+    "--time-column",
+    "time",
+    "--series-key",
+    "device",
+  )
+  const writer = new TableWriter(dirStore(fx.dir), fx.url, "iot.heads")
+  await writer.append([{ time: Date.parse("2026-01-01T00:00:00Z"), device: 7 }])
+  const t = new Lake(fx.url).table("iot.heads")
+  expect((await t.latest()).map((r) => r.device)).toEqual([7])
+  // The head, the version hint, and a look for a newer version, as for a table that the engine writes. A head that
+  // can't be read goes unnoticed otherwise: the reader takes the metadata file and the manifests instead.
+  expect(t.lastStats.requests).toBe(3)
+})
+
 test("bigints beyond 2^53 are written exactly", async () => {
   fx.cli("create", "iot.counters", "--schema", "time:timestamptz,id:long", "--time-column", "time")
   const writer = new TableWriter(dirStore(fx.dir), fx.url, "iot.counters")
@@ -171,7 +199,7 @@ test("appends compact small files inline, and maintain compacts the rest", async
   }
   expect(rewritten).toBe(3)
   const maintained = await writer.maintain()
-  expect(maintained).toMatchObject({ filesRewritten: 2, filesWritten: 1, moreToCompact: false })
+  expect(maintained).toMatchObject({ filesRewritten: 2, filesWritten: 1, moreToCompact: false, filesUnmatched: [] })
   // Every field of the interface, and no other: the type and the WebAssembly module agree.
   const fields = {
     partitionsCompacted: true,
@@ -181,18 +209,88 @@ test("appends compact small files inline, and maintain compacts the rest", async
     bytesRewritten: true,
     duplicatesRemoved: true,
     moreToCompact: true,
+    filesUnmatched: true,
     partitionsDropped: true,
     filesDropped: true,
     rollupsRefreshed: true,
     rollupRows: true,
+    rollupRowsSkipped: true,
     snapshotsExpired: true,
     objectsDeleted: true,
+    objectsWaiting: true,
+    objectsKept: true,
+    objectsOutside: true,
     seconds: true,
     version: true,
   } satisfies Record<keyof MaintainReport, true>
   expect(Object.keys(maintained).sort()).toEqual(Object.keys(fields).sort())
   expect(count("iot.small")).toBe(80)
   expect(fx.sql("SELECT count(*) AS n FROM iot.small WHERE temp = 3")).toEqual([{ n: 20 }])
+})
+
+/** An R2 bucket in memory that lists two objects a page and deletes as R2 does. */
+function r2Bucket(): R2BucketLike {
+  const objects = memoryStore()
+  const found = (body: Uint8Array | null) => body && { arrayBuffer: async () => body.slice().buffer as ArrayBuffer }
+  return {
+    get: async (key, options) =>
+      found(
+        options?.range
+          ? await objects.getRange(key, options.range.offset, options.range.length)
+          : await objects.get(key),
+      ),
+    head: async (key) => ((await objects.get(key)) ? {} : null),
+    async put(key, value, options) {
+      if (options?.onlyIf) return (await objects.putIfAbsent(key, value)) ? {} : null
+      await objects.put(key, value)
+      return {}
+    },
+    async list({ prefix, cursor }) {
+      const all = (await objects.list(prefix)).sort((a, b) => (a.key < b.key ? -1 : 1))
+      const next = Number(cursor ?? 0) + 2
+      return { objects: all.slice(next - 2, next), truncated: next < all.length, cursor: String(next) }
+    },
+    delete: (keys) => objects.delete(keys),
+    createMultipartUpload: () => Promise.reject(new Error("no upload is expected")),
+  }
+}
+
+test("files of expired snapshots wait on a list in the store, and a later run deletes them", async () => {
+  const props = ["--prop", "timelake.min-snapshots=1", "--prop", "timelake.max-snapshots=1"]
+  fx.cli("create", "iot.waiting", "--schema", "time:timestamptz,temp:double", "--time-column", "time", ...props)
+  const disk = dirStore(fx.dir)
+  const table = "lake/iot/waiting/"
+  const created = await Promise.all((await disk.list(table)).map(async (o) => [o.key, await disk.get(o.key)] as const))
+  for (const store of [memoryStore(), r2Store(r2Bucket())]) {
+    for (const [key, body] of created) await store.put(key, body ?? new Uint8Array())
+    const writer = new TableWriter(store, fx.url, "iot.waiting")
+    const append = (i: number) => writer.append([{ time: 1_767_225_600_000 + i, temp: i }], { maintain: false })
+    const lists = async () => (await store.list(`${table}metadata/timelake-expired-`)).map((o) => o.key)
+    for (let i = 0; i < 3; i++) await append(i)
+
+    const first = await writer.maintain()
+    expect(first).toMatchObject({ snapshotsExpired: 3, objectsKept: 0 })
+    expect(first.objectsWaiting).toBeGreaterThan(3)
+    const waiting = await lists()
+    expect(waiting).toHaveLength(1)
+    const list = (await store.get(waiting.join())) ?? new Uint8Array()
+    const { files } = JSON.parse(new TextDecoder().decode(list)) as { files: string[] }
+    expect(files).toHaveLength(first.objectsWaiting)
+    const keys = files.map((uri) => uri.slice(uri.indexOf(table)))
+    for (const key of keys) expect(await store.get(key)).not.toBeNull()
+
+    // The hour has passed.
+    await store.put(`${table}metadata/timelake-expired-1-x.json`, list)
+    await store.delete(waiting)
+    expect(await writer.maintain()).toMatchObject({ snapshotsExpired: 0, objectsDeleted: files.length })
+    expect(await lists()).toEqual([])
+    for (const key of keys) expect(await store.get(key)).toBeNull()
+
+    // The engine reads the table that is left.
+    await disk.delete((await disk.list(table)).map((o) => o.key))
+    for (const o of await store.list(table)) await disk.put(o.key, (await store.get(o.key)) ?? new Uint8Array())
+    expect(count("iot.waiting")).toBe(3)
+  }
 })
 
 test("the workers entry takes the module from initWasm", async () => {

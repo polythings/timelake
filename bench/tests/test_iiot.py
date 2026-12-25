@@ -7,6 +7,7 @@ import decimal
 from typing import TYPE_CHECKING
 
 import duckdb
+import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -22,7 +23,7 @@ from timebench.systems.questdb import qdb_type
 from timebench.targets import Target, Tuning
 from timebench.workloads import TableSpec
 from timebench.workloads.iiot import Iiot
-from timebench.workloads.plant import DAY, START, TAGS_PER_MACHINE, generate, plan
+from timebench.workloads.plant import DAY, START, TAGS_PER_MACHINE, Late, generate, plan
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -136,6 +137,36 @@ def test_the_generator_is_deterministic_and_delivers_at_least_once(tmp_path: Pat
     assert set(tags["line"].to_pylist()) == {"L0000", "L0001"}
 
 
+@pytest.mark.parametrize("delay", ["uniform", "exponential"])
+def test_a_share_of_rows_arrives_late(tmp_path: Path, delay: str) -> None:
+    on_time, late = tmp_path / "on-time", tmp_path / "late"
+    on_time.mkdir()
+    late.mkdir()
+    usual = generate(on_time, 10, 2, seed=1)
+    counts = generate(late, 10, 2, seed=1, late=Late(20, 6, delay))
+    assert counts["rows"] == usual["rows"], "the same rows, only later"
+    hours = (
+        duckdb.connect()
+        .execute(f"""
+        SELECT ("window" * 300 - epoch(time)::BIGINT + {START}) / 3600.0 AS hours
+        FROM read_parquet('{late}/readings/*/*.parquet')""")
+        .fetchnumpy()["hours"]
+    )
+    arrived_late = hours[hours > 0]
+    assert 0.17 < len(arrived_late) / len(hours) < 0.25
+    assert arrived_late.max() <= 6.1
+    assert np.median(arrived_late) == pytest.approx(3 if delay == "uniform" else 1, abs=0.4)
+
+
+def test_late_rows_are_a_dataset_of_their_own() -> None:
+    late = Iiot("tiny", late="20:6")
+    assert late.dataset == "iiot-tiny-late-20pct-6h-uniform"
+    assert late.params()["late"] == "20:6:uniform"
+    assert Iiot("tiny").dataset == "iiot-tiny"
+    with pytest.raises(ValueError, match="unknown delay"):
+        Iiot("tiny", late="20:6:normal")
+
+
 def test_every_tenth_gateway_is_wired() -> None:
     p = plan(machines=300, days=30, seed=1)
     assert len(p.outages.owner) > 0
@@ -199,6 +230,23 @@ def test_line_protocol() -> None:
     # A dimension table: its first column is the tag (one series per row), the rest fields, at the epoch.
     dims = pa.table({"tag": ["t"], "unit": ['say "hi"'], "hi_limit": pa.array([None], pa.float64())})
     assert line_protocol("tags", dims, TableSpec("tags")).to_pylist() == ['tags,tag=t unit="say \\"hi\\"" 0']
+
+
+def test_line_protocol_leaves_out_nulls_and_nothing_else() -> None:
+    data = pa.table(
+        {
+            "tag": ["a", "b", "c", "d"],
+            "note": ["one,,two", None, ",", None],
+            "low": pa.array([None, 1, None, None], pa.int64()),
+            "high": pa.array([2.5, None, None, None], pa.float64()),
+        }
+    )
+    assert line_protocol("tags", data, TableSpec("tags")).to_pylist() == [
+        'tags,tag=a note="one,,two",high=2.5 0',
+        "tags,tag=b low=1i 0",
+        'tags,tag=c note="," 0',
+        # No line for d: a point needs a field.
+    ]
 
 
 def test_server_types() -> None:

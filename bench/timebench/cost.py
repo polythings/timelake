@@ -76,8 +76,8 @@ def phase_cost(r: IngestRecord, target: str) -> float | None:
     prices = PRICES.get(target)
     if prices is None or not r.get("kinds"):
         return None
-    # Bytes uploaded, approximated by the bytes stored after ingest: a lower bound, as compaction rewrites data.
-    uploaded = r.get("bytes", 0) if r["kind"] == "ingest" else 0
+    # Runs before 2026-12-23 didn't count uploads: what ingest stored is a lower bound, as merges rewrite data.
+    uploaded = r.get("uploaded_bytes", r.get("bytes", 0) if r["kind"] == "ingest" else 0)
     return requests_cost(r["kinds"], 0, prices) + uploaded / GB * prices.upload_gb
 
 

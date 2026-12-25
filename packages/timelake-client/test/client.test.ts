@@ -125,6 +125,59 @@ test("notices a version newer than the head", async () => {
   expect((await t.info()).version).toBe(Number(hint) + 1)
 })
 
+test("a table that was dropped, and the next one under its name", async () => {
+  createSmall("again", 1.5)
+  const meta = metadataDir("again")
+  const [head, hint] = [
+    readFileSync(path.join(meta, "timelake-head")),
+    readFileSync(path.join(meta, "version-hint.text")),
+  ]
+  const opened = new Lake(fx.url, { cacheMs: 0 }).table("iot.again")
+  const old = (await opened.info()).version
+  const oldFile = path.join(meta, `v${old}.metadata.json`)
+  const oldMetadata = readFileSync(oldFile)
+  fx.cli("drop", "iot.again")
+  const reopened = () => new Lake(fx.url).table("iot.again")
+  // The marker is all that is left, whatever the hint of a commit that was still on its way says.
+  for (const late of [undefined, hint]) {
+    if (late) writeFileSync(path.join(meta, "version-hint.text"), late)
+    expect(readdirSync(meta).toSorted()).toEqual([`v${old + 1}.metadata.json`, "version-hint.text"])
+    await expect(opened.info()).rejects.toThrow("iot.again")
+    await expect(reopened().info()).rejects.toThrow("iot.again")
+  }
+  writeFileSync(path.join(meta, "version-hint.text"), String(old + 1))
+  await expect(reopened().info()).rejects.toThrow("iot.again: the table was dropped")
+
+  createSmall("again", 2.5)
+  appendSmall("again", 5, 3.5)
+  const newest = Math.max(...versions("again"))
+  expect(newest).toBeGreaterThan(old + 2)
+  const expectTheNewOne = async (table: ReturnType<typeof reopened>) => {
+    expect((await table.latest()).map((r) => r.velocity)).toEqual([3.5])
+    expect((await table.info()).version).toBe(newest)
+  }
+  await expectTheNewOne(reopened())
+  await expectTheNewOne(opened)
+  // A writer that still has the dropped table finds the numbers free that the drop deleted, and ends before it
+  // sees that (#326). The hint of the drop, or of a commit before it, arrives now.
+  writeFileSync(oldFile, oldMetadata)
+  await expectTheNewOne(reopened())
+  for (const late of [String(old + 1), hint]) {
+    writeFileSync(path.join(meta, "version-hint.text"), late)
+    await expectTheNewOne(reopened())
+  }
+  // Without the first version of the new table: it has expired. Its head names a later one.
+  rmSync(path.join(meta, `v${old + 2}.metadata.json`))
+  await expectTheNewOne(reopened())
+  // The head of a commit before the drop arrives, too. Then only a listing would find the new table.
+  writeFileSync(path.join(meta, "timelake-head"), head)
+  await expect(reopened().info()).rejects.toThrow("iot.again: the table was dropped")
+  rmSync(oldFile)
+  await expect(reopened().info()).rejects.toThrow("iot.again")
+  writeFileSync(path.join(meta, "version-hint.text"), String(newest))
+  await expectTheNewOne(reopened())
+})
+
 test("a handle many versions behind reads the newest version once cacheMs is over", async () => {
   createSmall("behind", 0)
   const expiring = new Lake(fx.url, { cacheMs: 0 }).table("iot.behind")
@@ -158,6 +211,35 @@ test("without cacheMs, a handle reuses a version for the table's version-check-i
   expect((await new Lake(fx.url, { cacheMs: 0 }).table("iot.unchecked").latest()).map((r) => r.velocity)).toEqual([1])
 })
 
+test("a check for a newer version that failed isn't one", async () => {
+  let failing = true
+  let checks = 0
+  const flaky: Fetch = (url, init) => {
+    if (init?.method !== "HEAD") return fetch(url, init)
+    checks++
+    return failing ? Promise.resolve(new Response(null, { status: 500 })) : fetch(url, init)
+  }
+  const t = new Lake(fx.url, { fetch: flaky, cacheMs: 3_600_000 }).table("iot.readings")
+  await expect(t.latest()).rejects.toThrow("500")
+  // A caller that asks again at once has a check of its own, not the error of the one before.
+  for (let asked = 2; asked <= 4; asked++) {
+    try {
+      await t.info()
+    } catch {
+      // Its own check failed.
+    }
+    expect(checks).toBe(asked)
+  }
+  failing = false
+  checks = 0
+  // The next query checks again, and those after it don't within cacheMs.
+  expect(await t.latest()).toHaveLength(SERIES)
+  expect(checks).toBeGreaterThan(0)
+  checks = 0
+  expect(await t.latest()).toHaveLength(SERIES)
+  expect(checks).toBe(0)
+})
+
 test("a handle behind the versions maintenance deleted reads the newest version", async () => {
   createSmall("expired", 0)
   const t = new Lake(fx.url, { cacheMs: 0 }).table("iot.expired")
@@ -169,6 +251,60 @@ test("a handle behind the versions maintenance deleted reads the newest version"
   }
   expect((await t.latest()).map((r) => r.velocity)).toEqual([4])
   expect((await t.info()).version).toBe(Math.max(...versions("expired")))
+})
+
+interface Metadata {
+  "current-schema-id": number
+  schemas: { "schema-id": number; fields: { id: number; name: string }[] }[]
+}
+
+/** Commits new `names` for columns of `iot.<table>`, as another Iceberg writer does: without a table head. */
+function renameColumns(table: string, names: Record<string, string>) {
+  const dir = metadataDir(table)
+  const version = Math.max(...versions(table))
+  const meta = JSON.parse(readFileSync(path.join(dir, `v${version}.metadata.json`), "utf8")) as Metadata
+  const current = meta.schemas.find((s) => s["schema-id"] === meta["current-schema-id"])
+  if (!current) throw new Error("no current schema")
+  const id = Math.max(...meta.schemas.map((s) => s["schema-id"])) + 1
+  const fields = current.fields.map((f) => ({ ...f, name: names[f.name] ?? f.name }))
+  meta.schemas.push({ ...current, "schema-id": id, fields })
+  meta["current-schema-id"] = id
+  writeFileSync(path.join(dir, `v${version + 1}.metadata.json`), JSON.stringify(meta))
+  writeFileSync(path.join(dir, "version-hint.text"), String(version + 1))
+  rmSync(path.join(dir, "timelake-head"), { force: true })
+}
+
+test("a renamed column keeps its values", async () => {
+  createSmall("renamed", 1.5)
+  appendSmall("renamed", 5, 2.5)
+  renameColumns("renamed", { time: "ts", tags_id: "velocity", velocity: "tags_id" })
+  const t = new Lake(fx.url).table("iot.renamed")
+  const info = await t.info()
+  expect([info.timeColumn, info.seriesKey]).toEqual(["ts", ["velocity"]])
+  const columns = ["ts", "velocity", "tags_id"]
+  const newest = { ts: "2026-01-01T00:05:00Z", velocity: 1, tags_id: 2.5 }
+  expect(await t.range({ series: 1, columns })).toEqual([
+    { ts: "2026-01-01T00:00:00Z", velocity: 1, tags_id: 1.5 },
+    newest,
+  ])
+  // An older version of Timelake could have gone on with the index by the wrong column.
+  expect(info.lastValueIndex).toBeNull()
+  expect(await t.latest({ series: 1, columns })).toEqual([newest])
+  const max = await t.bucket({ every: "1h", by: ["velocity"], agg: { tags_id: ["max"] } })
+  expect(max.map((r) => [r.velocity, r.tags_id_max])).toEqual([[1, 2.5]])
+})
+
+test("latest refuses the old name of a renamed column", async () => {
+  createSmall("old_name", 1.5)
+  renameColumns("old_name", { tags_id: "device" })
+  const t = new Lake(fx.url).table("iot.old_name")
+  // The index counts, since no name went to another column, but it didn't come with a head.
+  expect((await t.info()).lastValueIndex).not.toBeNull()
+  const old = 'the table has no column "tags_id"'
+  await expect(t.latest({ series: { tags_id: 1 } })).rejects.toThrow(old)
+  await expect(t.latest({ columns: ["tags_id", "velocity"] })).rejects.toThrow(old)
+  const newest = await t.latest({ series: { device: 1 }, columns: ["device", "velocity"] })
+  expect(newest).toEqual([{ device: 1, velocity: 1.5 }])
 })
 
 test("a missing object answered with 403 reads like a 404", async () => {

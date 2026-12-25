@@ -4,19 +4,27 @@
 //! file is then sorted and free of duplicates on its own, which dedup on read and streaming
 //! compaction rely on.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow_array::{Array, ArrayRef, Int32Array, RecordBatch, TimestampMicrosecondArray, UInt32Array, new_null_array};
+use arrow_array::cast::AsArray;
+use arrow_array::{
+    Array, ArrayRef, Int32Array, ListArray, MapArray, RecordBatch, StructArray, TimestampMicrosecondArray, UInt32Array,
+    UInt64Array, new_null_array,
+};
 use arrow_cast::{CastOptions, cast, cast_with_options};
 use arrow_ord::partition::partition;
 use arrow_ord::sort::{SortColumn, lexsort_to_indices};
-use arrow_schema::{DataType, Field, Schema, SchemaRef, SortOptions, TimeUnit};
+use arrow_row::{RowConverter, SortField};
+use arrow_schema::{ArrowError, DataType, Field, FieldRef, Fields, Schema, SchemaRef, SortOptions, TimeUnit};
 use arrow_select::concat::concat_batches;
-use arrow_select::take::take_record_batch;
+use arrow_select::nullif::nullif;
+use arrow_select::take::{take, take_record_batch};
 use arrow_select::zip::zip;
 
 use crate::Contract;
 use crate::error::{WriteError, WriteResult};
+use crate::lvi;
 use crate::merge::{Merge, MergeOptions, Step};
 
 /// Ascending with nulls first: the order Timelake writes and declares for `(series…, time)`.
@@ -65,10 +73,10 @@ enum Conversion {
 /// How a column of type `from` is written to a table column of type `to`, if it can be.
 fn conversion(from: &DataType, to: &DataType) -> Option<Conversion> {
     use DataType::{
-        Binary, BinaryView, Boolean, Date32, Date64, Decimal128, Decimal256, Dictionary, Float16, Float32, Float64,
-        LargeBinary, LargeList, LargeUtf8, List, Null, Struct, Timestamp, Utf8, Utf8View,
+        Binary, BinaryView, Boolean, Date32, Date64, Decimal128, Decimal256, Dictionary, FixedSizeList, Float16,
+        Float32, Float64, LargeBinary, LargeList, LargeListView, List, ListView, Map, Null, Struct, Timestamp,
     };
-    let text = |t: &DataType| matches!(t, Utf8 | LargeUtf8 | Utf8View);
+    let text = is_text;
     let int = DataType::is_integer;
     let float_bits = |t: &DataType| match t {
         Float16 => Some(16),
@@ -81,11 +89,17 @@ fn conversion(from: &DataType, to: &DataType) -> Option<Conversion> {
         (Dictionary(_, values), _) => conversion(values, to)?,
         // Nested field names and metadata (Parquet field ids) don't matter.
         _ if from.equals_datatype(to) => Conversion::Checked,
-        (List(a) | LargeList(a), List(b) | LargeList(b)) => conversion(a.data_type(), b.data_type())?,
-        (Struct(a), Struct(b)) if a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.name() == y.name()) => {
-            let each = a.iter().zip(b).map(|(x, y)| conversion(x.data_type(), y.data_type()));
-            each.collect::<Option<Vec<_>>>()?.into_iter().max().unwrap_or(Conversion::Checked)
+        (List(a) | LargeList(a) | FixedSizeList(a, _) | ListView(a) | LargeListView(a), List(b) | LargeList(b)) => {
+            conversion(a.data_type(), b.data_type())?
         }
+        (Struct(a), Struct(b)) if a.len() == b.len() && b.iter().all(|field| a.find(field.name()).is_some()) => {
+            conversion_of_each(fields_for(a, b))?
+        }
+        // The key and the value, whatever a writer calls them.
+        (Map(a, _), Map(b, _)) => match (a.data_type(), b.data_type()) {
+            (Struct(a), Struct(b)) => conversion_of_each(a.iter().zip(b))?,
+            _ => return None,
+        },
         (Null, _) => Conversion::Checked,
         // A finer unit holds every value (a cast errs on overflow); a coarser one truncates.
         (Timestamp(..) | Date32 | Date64, Timestamp(..)) | (Date32 | Date64, Date32 | Date64) => {
@@ -102,6 +116,57 @@ fn conversion(from: &DataType, to: &DataType) -> Option<Conversion> {
     })
 }
 
+/// The strictest conversion that one of the `fields` needs, each with the one that it becomes.
+fn conversion_of_each<'a>(fields: impl Iterator<Item = (&'a FieldRef, &'a FieldRef)>) -> Option<Conversion> {
+    let each = fields.map(|(from, to)| conversion(from.data_type(), to.data_type()));
+    Some(each.collect::<Option<Vec<_>>>()?.into_iter().max().unwrap_or(Conversion::Checked))
+}
+
+/// Where the struct `from` has the fields of the struct `to`: by their names if it has them all, else
+/// in the same places, as in Arrow's cast.
+fn places(from: &Fields, to: &Fields) -> Vec<usize> {
+    let in_order = from.iter().zip(to).all(|(from, to)| from.name() == to.name());
+    let by_name: Option<Vec<usize>> = to.iter().map(|field| Some(from.find(field.name())?.0)).collect();
+    by_name.filter(|_| !in_order).unwrap_or_else(|| (0..to.len()).collect())
+}
+
+/// Each field of the struct `to`, after the one of `from` that becomes it.
+fn fields_for<'a>(from: &'a Fields, to: &'a Fields) -> impl Iterator<Item = (&'a FieldRef, &'a FieldRef)> {
+    places(from, to).into_iter().filter_map(|place| from.get(place)).zip(to)
+}
+
+fn is_text(t: &DataType) -> bool {
+    matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View)
+}
+
+/// Whether a file's column of type `from` can be rewritten as the table's type `to`: there is a
+/// conversion, and the fields inside structs have the same names in the same places. A cast takes
+/// them all by place if one of the names is missing, which would put values into the wrong field for
+/// good.
+pub fn rewritable(from: &DataType, to: &DataType) -> bool {
+    same_names(from, to) && (from == to || conversion(from, to).is_some())
+}
+
+fn same_names(from: &DataType, to: &DataType) -> bool {
+    use DataType::{FixedSizeList, LargeList, List, Map, Struct};
+    match (from, to) {
+        (Struct(a), Struct(b)) => {
+            let same =
+                |(x, y): (&FieldRef, &FieldRef)| x.name() == y.name() && same_names(x.data_type(), y.data_type());
+            a.len() == b.len() && a.iter().zip(b).all(same)
+        }
+        (List(a) | LargeList(a) | FixedSizeList(a, _), List(b) | LargeList(b) | FixedSizeList(b, _)) => {
+            same_names(a.data_type(), b.data_type())
+        }
+        // What the key and the value are called differs between writers; which is which doesn't.
+        (Map(a, _), Map(b, _)) => match (a.data_type(), b.data_type()) {
+            (Struct(a), Struct(b)) => a.iter().zip(b).all(|(x, y)| same_names(x.data_type(), y.data_type())),
+            _ => false,
+        },
+        _ => true,
+    }
+}
+
 /// Nanoseconds in one unit of a date or timestamp type.
 fn tick_nanos(t: &DataType) -> Option<i64> {
     Some(match t {
@@ -115,24 +180,125 @@ fn tick_nanos(t: &DataType) -> Option<i64> {
 }
 
 /// `column` as `field`'s type, or an error naming the column if a value would be lost.
-fn convert(column: &ArrayRef, field: &Field) -> WriteResult<ArrayRef> {
+pub(crate) fn convert(column: &ArrayRef, field: &Field) -> WriteResult<ArrayRef> {
     let (from, to) = (column.data_type(), field.data_type());
     let name = field.name();
     let Some(how) = conversion(from, to) else {
         return Err(WriteError::invalid(format!("column {name:?}: {from} can't be written to the table's {to}")));
     };
-    let strict = CastOptions { safe: false, ..CastOptions::default() };
     let cast = |a: &ArrayRef, t: &DataType| {
-        cast_with_options(a, t, &strict)
+        cast_strictly(a, t)
             .map_err(|e| WriteError::invalid(format!("column {name:?}: {from} can't be cast to the table's {to}: {e}")))
     };
     let out = cast(column, to)?;
-    if how == Conversion::RoundTrip && cast(&out, from)?.as_ref() != column.as_ref() {
-        return Err(WriteError::invalid(format!(
-            "column {name:?}: some {from} values are not exactly {to}, the table's type; cast them first"
-        )));
+    if how == Conversion::RoundTrip {
+        let given = with_values_of(from, to);
+        if *cast(&out, &given)? != *cast(column, &given)? {
+            return Err(WriteError::invalid(format!(
+                "column {name:?}: some {from} values are not exactly {to}, the table's type; cast them first"
+            )));
+        }
     }
     Ok(out)
+}
+
+/// `column` as type `to`, or an error if a value doesn't convert: any kind of list as a list, a struct
+/// field by field, and a map by its keys and values. Arrow's own cast keeps the name that some kinds of
+/// lists have for their elements, and refuses a map whose keys are sorted. Values that no row shows,
+/// outside a slice or below a null, aren't converted, so they can't be the reason for an error.
+fn cast_strictly(column: &ArrayRef, to: &DataType) -> Result<ArrayRef, ArrowError> {
+    use DataType::{FixedSizeList, LargeList, LargeListView, List, ListView, Map, Struct};
+    let nulls = column.nulls().cloned();
+    Ok(match (column.data_type(), to) {
+        (from, to) if from == to => column.clone(),
+        (LargeList(element) | FixedSizeList(element, _) | ListView(element) | LargeListView(element), List(_)) => {
+            cast_strictly(&cast(column, &List(element.clone()))?, to)?
+        }
+        (List(_), List(element)) => {
+            let list = column.as_list::<i32>();
+            let column = only_shown(column, list.value_offsets(), list.values())?;
+            let list = column.as_list::<i32>();
+            let values = cast_strictly(list.values(), element.data_type())?;
+            Arc::new(ListArray::try_new(element.clone(), list.offsets().clone(), values, nulls)?)
+        }
+        (Struct(given), Struct(fields)) => {
+            let columns = column.as_struct().columns();
+            let columns = places(given, fields).into_iter().filter_map(|i| columns.get(i));
+            let columns: Vec<_> = if column.null_count() == 0 {
+                columns.cloned().collect()
+            } else {
+                let hidden = arrow_arith::boolean::is_null(column)?;
+                columns.map(|values| nullif(values, &hidden)).collect::<Result<_, _>>()?
+            };
+            let columns = cast_each(&columns, fields)?;
+            Arc::new(StructArray::try_new_with_length(fields.clone(), columns, nulls, column.len())?)
+        }
+        (Map(..), Map(entry, sorted)) => {
+            let map = column.as_map();
+            let column = only_shown(column, map.value_offsets(), map.keys())?;
+            let map = column.as_map();
+            let Struct(fields) = entry.data_type() else {
+                return Err(ArrowError::CastError(format!("a map can't have {} for its entries", entry.data_type())));
+            };
+            let columns = cast_each(&[map.keys().clone(), map.values().clone()], fields)?;
+            check_keys(map.keys(), &columns[0], map.value_offsets())?;
+            let entries = StructArray::try_new(fields.clone(), columns, None)?;
+            Arc::new(MapArray::try_new(entry.clone(), map.offsets().clone(), entries, nulls, *sorted)?)
+        }
+        _ => cast_with_options(column, to, &CastOptions { safe: false, ..CastOptions::default() })?,
+    })
+}
+
+/// The lists or maps of `column`, whose `offsets` lead into `values`, without the values that no row
+/// shows.
+fn only_shown(column: &ArrayRef, offsets: &[i32], values: &ArrayRef) -> Result<ArrayRef, ArrowError> {
+    let ends = [offsets.first(), offsets.last()].map(|end| end.and_then(|&end| usize::try_from(end).ok()));
+    if column.null_count() == 0 && ends == [Some(0), Some(values.len())] {
+        return Ok(column.clone());
+    }
+    take(column, &UInt64Array::from_iter_values((0..).take(column.len())), None)
+}
+
+fn cast_each(columns: &[ArrayRef], fields: &Fields) -> Result<Vec<ArrayRef>, ArrowError> {
+    columns.iter().zip(fields).map(|(column, field)| cast_strictly(column, field.data_type())).collect()
+}
+
+/// Errs if two keys of one map were different when `given` and are the same now, as the texts `1` and
+/// `01` are as numbers.
+fn check_keys(given: &ArrayRef, keys: &ArrayRef, offsets: &[i32]) -> Result<(), ArrowError> {
+    if given.data_type().equals_datatype(keys.data_type()) || is_text(keys.data_type()) {
+        return Ok(());
+    }
+    let rows = |keys: &ArrayRef| {
+        RowConverter::new(vec![SortField::new(keys.data_type().clone())])?.convert_columns(std::slice::from_ref(keys))
+    };
+    let (given, keys) = (rows(given)?, rows(keys)?);
+    for map in offsets.windows(2) {
+        let mut seen = HashMap::new();
+        for entry in (map[0]..map[1]).filter_map(|entry| usize::try_from(entry).ok()) {
+            let one = given.row(entry);
+            if seen.insert(keys.row(entry), one).is_some_and(|other| other != one) {
+                return Err(ArrowError::CastError("two keys of a map would be the same".into()));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// `to` with the types that single values have in `from`: lists and maps are those of `to`.
+fn with_values_of(from: &DataType, to: &DataType) -> DataType {
+    use DataType::{FixedSizeList, LargeList, LargeListView, List, ListView, Map, Struct};
+    let field = |(from, to): (&FieldRef, &FieldRef)| {
+        Arc::new(to.as_ref().clone().with_data_type(with_values_of(from.data_type(), to.data_type())))
+    };
+    match (from, to) {
+        (List(from) | LargeList(from) | FixedSizeList(from, _) | ListView(from) | LargeListView(from), List(to)) => {
+            List(field((from, to)))
+        }
+        (Struct(from), Struct(to)) => Struct(fields_for(from, to).map(field).collect()),
+        (Map(from, _), Map(to, sorted)) => Map(field((from, to)), *sorted),
+        _ => from.clone(),
+    }
 }
 
 /// `batch` with its insertion-time `column` set to `now` (µs since the epoch) where it is missing or
@@ -400,17 +566,21 @@ pub fn latest_per_series(
 /// Newest row per series among `parts`, each already the newest rows of something, one per series
 /// and sorted by the write order (as indexes are): merged, not sorted again, so extending an index
 /// of a million series by an append costs a pass over it. Later parts win ties, as in
-/// [`latest_per_series`].
+/// [`latest_per_series`]. Parts written before the table's `schema` changed are fitted to it.
+///
+/// `timelake upgrade` up to 0.7.0 built indexes that aren't sorted, and an append to one can have left a series in it
+/// twice (#361). If a part isn't sorted, everything is sorted as in [`latest_per_series`], which puts that right.
 pub fn merge_latest(
     schema: &SchemaRef,
     contract: &Contract,
     parts: &[RecordBatch],
 ) -> WriteResult<Option<RecordBatch>> {
+    let parts = parts.iter().filter(|p| p.num_rows() > 0).map(|p| lvi::fit(p, schema));
+    let parts = parts.collect::<WriteResult<Vec<_>>>()?;
     if contract.series_key.is_empty() || contract.time_column.is_none() {
-        return latest_per_series(schema, contract, parts);
+        return latest_per_series(schema, contract, &parts);
     }
-    let parts: Vec<&RecordBatch> = parts.iter().filter(|p| p.num_rows() > 0).collect();
-    let rows: usize = parts.iter().map(|p| p.num_rows()).sum();
+    let rows: usize = parts.iter().map(RecordBatch::num_rows).sum();
     if rows == 0 {
         return Ok(None);
     }
@@ -418,11 +588,16 @@ pub fn merge_latest(
     let keys: Vec<&str> = order.iter().map(String::as_str).collect();
     let options = MergeOptions { inputs: parts.len(), unique: contract.series_key.len(), batch_rows: rows };
     let mut merge = Merge::new(schema.clone(), &keys, options)?;
-    let mut inputs: Vec<Option<RecordBatch>> = parts.into_iter().cloned().map(Some).collect();
+    let mut inputs: Vec<Option<RecordBatch>> = parts.iter().cloned().map(Some).collect();
     let mut out = vec![];
     loop {
         match merge.step()? {
-            Step::Need(i) => merge.push(i, inputs[i].take())?,
+            Step::Need(i) => {
+                merge.push(i, inputs[i].take())?;
+                if !merge.is_sorted(i) {
+                    return latest_per_series(schema, contract, &parts);
+                }
+            }
             Step::Output(batch) => out.push(batch),
             Step::Done => break,
         }
@@ -457,7 +632,8 @@ fn too_many_rows(rows: usize) -> WriteError {
 
 #[cfg(test)]
 mod tests {
-    use arrow_array::{Int32Array, StringArray};
+    use arrow_array::types::Int32Type;
+    use arrow_array::{FixedSizeListArray, Float32Array, Float64Array, Int32Array, Int64Array, StringArray};
     use arrow_schema::{DataType, Field, Schema};
 
     use super::*;
@@ -488,8 +664,8 @@ mod tests {
     #[test]
     fn converts_only_without_loss() {
         use arrow_array::{
-            BooleanArray, Date32Array, Date64Array, DictionaryArray, Float32Array, Float64Array, Int8Array, Int64Array,
-            LargeStringArray, TimestampNanosecondArray, types::Int8Type,
+            BooleanArray, Date32Array, Date64Array, DictionaryArray, Int8Array, LargeStringArray,
+            TimestampNanosecondArray, types::Int8Type,
         };
         let ts = DataType::Timestamp(TimeUnit::Microsecond, Some(UTC.into()));
         let allowed: Vec<(ArrayRef, DataType)> = vec![
@@ -537,6 +713,167 @@ mod tests {
         }
     }
 
+    /// Two lists with two values and one, their elements as Iceberg names them.
+    fn list_of(values: ArrayRef) -> ArrayRef {
+        let lengths = ListArray::from_iter_primitive::<Int32Type, _, _>([Some(vec![None; 2]), Some(vec![None])]);
+        let element = Arc::new(Field::new("element", values.data_type().clone(), true));
+        Arc::new(ListArray::new(element, lengths.offsets().clone(), values, None))
+    }
+
+    /// Two maps with two entries and one, as Iceberg has them, or as pyarrow does.
+    fn map_of(keys: ArrayRef, values: ArrayRef, pyarrow: bool) -> ArrayRef {
+        let [entry, key, value] = if pyarrow { ["entries", "keys", "values"] } else { ["key_value", "key", "value"] };
+        let key = Field::new(key, keys.data_type().clone(), false);
+        let fields = Fields::from(vec![key, Field::new(value, values.data_type().clone(), true)]);
+        let entries = StructArray::new(fields, vec![keys, values], None);
+        let entry = Arc::new(Field::new(entry, entries.data_type().clone(), false));
+        Arc::new(MapArray::new(entry, list_of(ints([0; 3])).as_list::<i32>().offsets().clone(), entries, None, pyarrow))
+    }
+
+    fn struct_of(first: &str, a: ArrayRef, second: &str, b: ArrayRef) -> ArrayRef {
+        Arc::new(StructArray::try_from(vec![(first, a), (second, b)]).unwrap())
+    }
+
+    fn ints(values: [i32; 3]) -> ArrayRef {
+        Arc::new(Int32Array::from(values.to_vec()))
+    }
+
+    fn longs(values: [i64; 3]) -> ArrayRef {
+        Arc::new(Int64Array::from(values.to_vec()))
+    }
+
+    fn doubles(values: [f64; 3]) -> ArrayRef {
+        Arc::new(Float64Array::from(values.to_vec()))
+    }
+
+    fn texts(values: [&str; 3]) -> ArrayRef {
+        Arc::new(StringArray::from(values.to_vec()))
+    }
+
+    /// Maps by their keys and values, and every kind of list as a list, also inside each other.
+    #[test]
+    fn converts_what_lists_and_maps_hold() {
+        let kind = |list: ArrayRef, kind: fn(FieldRef) -> DataType| {
+            let element = Arc::new(Field::new("item", list.as_list::<i32>().value_type(), true));
+            cast(&list, &kind(element)).unwrap()
+        };
+        let fixed = |a: [i32; 2], b: [i32; 2]| {
+            let lists = [Some(a.map(Some)), None, Some(b.map(Some))];
+            Arc::new(FixedSizeListArray::from_iter_primitive::<Int32Type, _, _>(lists, 2)) as ArrayRef
+        };
+        let of_fixed = |values: ArrayRef| {
+            let lists = [Some(vec![None; 2]), None, Some(vec![None; 2])];
+            let lists = ListArray::from_iter_primitive::<Int32Type, _, _>(lists);
+            let element = Arc::new(Field::new("element", values.data_type().clone(), true));
+            Arc::new(ListArray::new(element, lists.offsets().clone(), values, lists.nulls().cloned())) as ArrayRef
+        };
+        let keys = || texts(["a", "b", "a"]);
+        let large = cast(&keys(), &DataType::LargeUtf8).unwrap();
+        let shared = cast(&keys(), &DataType::Dictionary(Box::new(DataType::Int8), Box::new(DataType::Utf8))).unwrap();
+        let halves: ArrayRef = Arc::new(Float32Array::from(vec![0.5, 1.0, 1.5]));
+        for (given, expected) in [
+            (map_of(keys(), ints([1, 2, 3]), true), map_of(keys(), longs([1, 2, 3]), false)),
+            (map_of(keys(), ints([1, 2, 3]), true), map_of(keys(), ints([1, 2, 3]), false)),
+            (map_of(large, shared, true), map_of(keys(), keys(), false)),
+            (map_of(keys(), doubles([0.5, 1.0, 1.5]), true), map_of(keys(), halves, false)),
+            // In two maps, and twice in one that had it twice.
+            (map_of(texts(["1", "2", "01"]), keys(), true), map_of(ints([1, 2, 1]), keys(), false)),
+            (map_of(texts(["1", "1", "01"]), keys(), true), map_of(ints([1, 1, 1]), keys(), false)),
+            (kind(list_of(ints([1, 2, 3])), DataType::LargeList), list_of(longs([1, 2, 3]))),
+            (kind(list_of(ints([1, 2, 3])), DataType::ListView), list_of(ints([1, 2, 3]))),
+            (kind(list_of(doubles([1.0, 2.0, 3.0])), DataType::LargeListView), list_of(ints([1, 2, 3]))),
+            (fixed([1, 2], [3, 4]), of_fixed(Arc::new(Int32Array::from(vec![1, 2, 3, 4])))),
+            (fixed([1, 2], [3, 4]), of_fixed(Arc::new(Int64Array::from(vec![1, 2, 3, 4])))),
+            (fixed([1, 2], [3, 4]), of_fixed(Arc::new(Float32Array::from(vec![1.0, 2.0, 3.0, 4.0])))),
+            // The fields of a struct by their names.
+            (struct_of("x", ints([1, 2, 3]), "y", keys()), struct_of("y", keys(), "x", longs([1, 2, 3]))),
+            (
+                struct_of("x", ints([1, 2, 3]), "y", ints([4, 5, 6])),
+                struct_of("y", ints([4, 5, 6]), "x", ints([1, 2, 3])),
+            ),
+            (map_of(keys(), struct_of("x", doubles([1.0, 2.0, 3.0]), "y", keys()), true), {
+                map_of(keys(), struct_of("y", keys(), "x", ints([1, 2, 3])), false)
+            }),
+            (map_of(keys(), fixed([1, 2], [3, 4]), true), {
+                map_of(keys(), of_fixed(Arc::new(Int64Array::from(vec![1, 2, 3, 4]))), false)
+            }),
+        ] {
+            let (from, to) = (given.data_type().clone(), expected.data_type().clone());
+            let out = |given: ArrayRef| convert(given, to.clone()).unwrap_or_else(|e| panic!("{from} → {to}: {e}"));
+            assert_eq!(&out(given.clone()), &expected, "{from}");
+            assert_eq!(&out(given.slice(1, 1)), &expected.slice(1, 1), "a slice of {from}");
+        }
+
+        let to_ints = |keys| map_of(keys, ints([0; 3]), false).data_type().clone();
+        let many = [1, 3_000_000_000, 2];
+        for (given, to, msg) in [
+            (map_of(keys(), longs(many), true), to_ints(keys()), "can't be cast"),
+            (map_of(longs(many), ints([0; 3]), true), to_ints(ints([0; 3])), "can't be cast"),
+            (map_of(texts(["1", "01", "2"]), ints([0; 3]), true), to_ints(ints([0; 3])), "two keys"),
+            (map_of(texts(["1", "one", "2"]), ints([0; 3]), true), to_ints(ints([0; 3])), "can't be cast"),
+            (map_of(keys(), doubles([1.0, 1.5, 2.0]), true), to_ints(keys()), "not exactly"),
+            (map_of(ints([1, 2, 3]), ints([0; 3]), true), to_ints(keys()), "can't be written"),
+            (map_of(keys(), ints([0; 3]), true), list_of(ints([0; 3])).data_type().clone(), "can't be written"),
+            (list_of(longs(many)), list_of(ints([0; 3])).data_type().clone(), "can't be cast"),
+            (
+                kind(list_of(doubles([1.0, 1.5, 2.0])), DataType::ListView),
+                { list_of(ints([0; 3])).data_type().clone() },
+                "not exactly",
+            ),
+        ] {
+            let from = given.data_type().clone();
+            let err = convert(given, to.clone()).map(|_| ()).unwrap_err().to_string();
+            assert!(err.contains("column \"c\"") && err.contains(msg), "{from} → {to}: {err}");
+        }
+    }
+
+    /// The second row is null, or a slice leaves it out, and the value below it has no conversion.
+    #[test]
+    fn a_value_that_no_row_shows_is_no_reason_for_an_error() {
+        let many = || longs([1, 3_000_000_000, 3]);
+        let parts = longs([0; 3]);
+        let one_each = ListArray::from_iter_primitive::<Int32Type, _, _>(vec![Some(vec![None]); 3]).offsets().clone();
+        let second_null = Int32Array::from(vec![Some(0), None, Some(0)]).nulls().cloned();
+        let element = |values: &ArrayRef| Arc::new(Field::new("element", values.data_type().clone(), true));
+        let list = |values: ArrayRef, nulls| {
+            Arc::new(ListArray::new(element(&values), one_each.clone(), values, nulls)) as ArrayRef
+        };
+        let fixed =
+            |values: ArrayRef, nulls| Arc::new(FixedSizeListArray::new(element(&values), 1, values, nulls)) as ArrayRef;
+        let object = |values: ArrayRef, nulls| {
+            let fields = Fields::from(vec![Field::new("x", values.data_type().clone(), true)]);
+            Arc::new(StructArray::new(fields, vec![values], nulls)) as ArrayRef
+        };
+        let map = |keys: ArrayRef, values: ArrayRef, nulls| {
+            let map = map_of(keys, values, false);
+            let DataType::Map(entry, _) = map.data_type() else { panic!("{}", map.data_type()) };
+            let entries = map.as_map().entries().clone();
+            Arc::new(MapArray::new(entry.clone(), one_each.clone(), entries, nulls, false)) as ArrayRef
+        };
+        let few = || ints([1, 2, 3]);
+        for (given, expected) in [
+            (list(many(), second_null.clone()), list(few(), second_null.clone())),
+            (fixed(many(), second_null.clone()), list(few(), second_null.clone())),
+            (object(many(), second_null.clone()), object(few(), second_null.clone())),
+            (map(parts.clone(), many(), second_null.clone()), map(ints([0; 3]), few(), second_null.clone())),
+            (map(many(), parts, second_null.clone()), map(few(), ints([0; 3]), second_null.clone())),
+            // The null is around the list that has the value.
+            (object(list(many(), None), second_null.clone()), object(list(few(), None), second_null.clone())),
+            (list(object(many(), None), second_null.clone()), list(object(few(), None), second_null.clone())),
+        ] {
+            let (from, to) = (given.data_type().clone(), expected.data_type().clone());
+            let out = |given: ArrayRef| convert(given, to.clone()).unwrap_or_else(|e| panic!("{from} → {to}: {e}"));
+            assert_eq!(&out(given.clone()), &expected, "{from}");
+            assert_eq!(&out(given.slice(2, 1)), &expected.slice(2, 1), "a slice of {from}");
+        }
+        for given in [list(many(), None), fixed(many(), None), object(many(), None)] {
+            let to =
+                if matches!(given.data_type(), DataType::Struct(_)) { object(few(), None) } else { list(few(), None) };
+            assert_eq!(&convert(given.slice(2, 1), to.data_type().clone()).unwrap(), &to.slice(2, 1));
+            assert!(convert(given, to.data_type().clone()).is_err(), "all of it");
+        }
+    }
+
     /// A supplied insertion time that doesn't parse is an error, not a null stamped with `now`.
     #[test]
     fn a_bad_ingest_time_is_an_error() {
@@ -564,10 +901,6 @@ mod tests {
     /// The newest row per series from sorted partitions is what sorting everything gives.
     #[test]
     fn latest_of_sorted_partitions_matches_sorting_everything() {
-        use std::collections::HashMap;
-
-        use arrow_array::{Float64Array, TimestampMicrosecondArray};
-
         const DAY: i64 = 86_400_000_000;
         let schema = Arc::new(Schema::new(vec![
             Field::new("time", DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, Some(UTC.into())), false),
@@ -605,10 +938,6 @@ mod tests {
     /// dedup across groups (the later write wins) and with dedup off.
     #[test]
     fn merged_groups_match_one_sort() {
-        use std::collections::HashMap;
-
-        use arrow_array::{Float64Array, TimestampMicrosecondArray};
-
         const DAY: i64 = 86_400_000_000;
         let schema = Arc::new(Schema::new(vec![
             Field::new("time", DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, Some(UTC.into())), false),
@@ -662,9 +991,6 @@ mod tests {
     /// winning ties, late rows of a part losing to newer ones of another.
     #[test]
     fn merged_indexes_match_sorted_ones() {
-        use std::collections::HashMap;
-
-        use arrow_array::Float64Array;
         let schema = Arc::new(Schema::new(vec![
             Field::new("time", DataType::Int64, false),
             Field::new("device", DataType::Utf8, true),
@@ -695,6 +1021,20 @@ mod tests {
         assert_eq!(merged, latest_per_series(&schema, &contract, &parts).unwrap().unwrap());
         let values = merged.column(2).as_any().downcast_ref::<Float64Array>().unwrap().values().to_vec();
         assert_eq!(values, [7.0, 9.0, 6.0, 8.0, 4.0, 10.0]);
+        // An index of `timelake upgrade` 0.7.0: not sorted, and with an old row of `d` beside the new one (#361).
+        for order in [[4, 0, 1, 3, 2], [0, 1, 3, 2, 4], [0, 1, 2, 4, 3]] {
+            let old = RecordBatch::try_new(
+                schema.clone(),
+                vec![
+                    Arc::new(arrow_array::Int64Array::from(vec![1, 5, 7, 9, 3])),
+                    Arc::new(StringArray::from(vec![None, Some("a"), Some("b"), Some("d"), Some("d")])),
+                    Arc::new(Float64Array::from(vec![3.0, 1.0, 2.0, 4.0, 0.0])),
+                ],
+            );
+            let old = arrow_select::take::take_record_batch(&old.unwrap(), &UInt32Array::from(order.to_vec())).unwrap();
+            let [_, late, newer] = parts.clone();
+            assert_eq!(merge_latest(&schema, &contract, &[old, late, newer]).unwrap().unwrap(), merged, "{order:?}");
+        }
     }
 
     /// Batches matched to a table by column name (moved from the engine with `align_batch`).

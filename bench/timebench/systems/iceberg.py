@@ -18,7 +18,7 @@ if TYPE_CHECKING:
     from pyiceberg.table import Table as IcebergTable
 
     from timebench.results import IngestRecord
-    from timebench.targets import Place, StorageStats
+    from timebench.targets import Place, StorageStats, TableStats
     from timebench.workloads import TableSpec
 
 
@@ -103,6 +103,15 @@ class Iceberg(System):
     def state(self) -> dict[str, Any]:
         return {"namespace": self.namespace, "tables": self.current_tables()}
 
+    @override
+    def table_stats(self) -> dict[str, TableStats]:
+        out: dict[str, TableStats] = {}
+        for _, name in self.catalog.list_tables(self.namespace):
+            snapshot = self.catalog.load_table(f"{self.namespace}.{name}").current_snapshot()
+            total = snapshot.summary.additional_properties if snapshot and snapshot.summary else {}
+            out[name] = {"files": int(total.get("total-data-files", 0)), "rows": int(total.get("total-records", 0))}
+        return out
+
     def current_tables(self) -> dict[str, str]:
         """Each table's current metadata file, from the catalog."""
         names = [t for _, t in self.catalog.list_tables(self.namespace)]
@@ -112,6 +121,11 @@ class Iceberg(System):
     @classmethod
     def version(cls, place: Place) -> dict[str, str]:
         return package_versions("pyiceberg", "duckdb")
+
+    @override
+    @classmethod
+    def current_state(cls, place: Place) -> dict[str, Any]:
+        return {"tables": cls(place, place.load_state()["namespace"]).current_tables()}
 
     @override
     @classmethod
@@ -231,6 +245,7 @@ class S3Tables(Iceberg):
             "data_files": data_files,
             "data_bytes": data_bytes,
             "bytes": data_bytes,
+            "expiring_bytes": 0,
         }
 
     @override

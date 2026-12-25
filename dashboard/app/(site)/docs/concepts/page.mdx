@@ -28,7 +28,7 @@ Rows are split into partitions by the chunk interval of the time column (Iceberg
 
 ## Commits and snapshots
 
-Every append, compaction, retention run, and expiry is one atomic Iceberg commit producing a new table version. A commit writes the next `vN.metadata.json` only if it does not exist yet, so exactly one of several concurrent writers wins and the others retry on top of it. An append can carry a **batch id**; appending the same batch id again is a no-op, which makes retries safe.
+Every append, compaction, retention run, and expiry is one atomic Iceberg commit producing a new table version. A commit writes the next `vN.metadata.json` only if it does not exist yet, so exactly one of several concurrent writers wins and the others retry on top of it. A writer or reader that has been idle, for however long, goes on from the newest version. One whose table was dropped and created again since gets an error when it writes, and can write to the new table once it has loaded it (`refresh()`, or opening it again). An append can carry a **batch id**; appending the same batch id again is a no-op as long as the first commit's snapshot is kept, which makes retries safe.
 
 ## Last-value index
 
@@ -36,8 +36,8 @@ Each append updates a small Parquet file holding the newest row of every series 
 
 ## Maintenance
 
-- **Inline (default).** After each append, small files in the touched partitions that have grown into a group of similar size are merged, partitions past the retention period are dropped, rollups whose last refresh is older than their refresh interval are refreshed, and old snapshots are expired in batches.
-- **Explicit.** `timelake maintain` (or `Table.maintain()`) rewrites each partition with several small or unsorted files into sorted, deduplicated files of the target size, drops partitions past retention, refreshes the table's rollups, expires snapshots, and deletes files no snapshot references any more.
+- **Inline (default).** After each append, rollups whose last refresh is older than their refresh interval are refreshed, partitions past the retention period are dropped, small files in the touched partitions that have grown into a group of similar size are merged, and old snapshots are expired in batches. A rollup that lacks rows of a partition past the retention is refreshed first in any case, unless it is only refreshed on request.
+- **Explicit.** `timelake maintain` (or `Table.maintain()`) refreshes the table's rollups, drops partitions past retention, rewrites each partition with several small or unsorted files into sorted, deduplicated files of the target size, expires snapshots, and deletes files no snapshot references any more.
 
 ## Rollups
 

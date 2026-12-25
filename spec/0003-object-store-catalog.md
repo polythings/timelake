@@ -3,14 +3,14 @@ number: 3
 title: Object-store catalog
 area: Tables and storage
 status: done
-updated: 2026-10-12
-versions: [0.1.0]
+updated: 2026-12-24
+versions: [0.1.0, unreleased]
 related: [2, 7, 32]
 ---
 
 # 3. Object-store catalog
 
-**Done** · updated 2026-10-12 · versions 0.1.0 · milestone: [v0: a maintenance-free time-series table on S3](milestones/v0.md)
+**Done** · updated 2026-12-24 · versions 0.1.0, unreleased · milestone: [v0: a maintenance-free time-series table on S3](milestones/v0.md)
 · related: [spec 2](0002-commits.md), [spec 7](0007-table-head.md), [spec 32](0032-rest-catalog.md)
 
 ## Summary
@@ -22,13 +22,52 @@ concurrent writers need nothing but the bucket.
 ## Design
 
 - **Layout:** `<table>/metadata/vN.metadata.json`, committed with a conditional write that fails if the version
-  exists (S3 `If-None-Match`; GCS and Azure preconditions), and `<table>/metadata/version-hint.text`, updated after
+  exists (S3 `If-None-Match`; GCS and Azure preconditions) and confirmed by a listing ([spec 2](0002-commits.md)), and `<table>/metadata/version-hint.text`, updated after
   each commit, in the background since the two-step commit ([spec 2](0002-commits.md)).
 - **Readers:** plain DuckDB `iceberg_scan('<table dir>')` and Spark's HadoopCatalog read the newest version through
   the hint. The Timelake reader finds it with a listing or the head ([spec 7](0007-table-head.md)).
 - **Lake:** a lake is a prefix in a bucket; `timelake-tables.json` lists its tables.
-- **Stores:** any store with conditional writes: S3, GCS, Azure, R2, Tigris, MinIO, RustFS, local disk. HTTPS for
+- **Dropping a table (2026-12-24)** is a commit: it puts a marker, a small JSON file, as `vN+1.metadata.json`, where N
+  is the highest version there. The marker stays, and so does the hint, which names it. All other files are deleted.
+  The next `create_table` of that name starts at N+2. So no version number is used twice under a name, and a file, a
+  hint, or a head that a writer of the dropped table still writes is below everything of the new one
+  ([spec 2](0002-commits.md)). In this order:
+  1. Put the marker with put-if-absent. If a commit has taken the number, start again from the newest version. If another
+     drop has, go on with step 3: a drop of a name that is dropped already finishes the work of one that was cut short.
+     Only the name counts, not which table an earlier call was about: if there is a new one by then, that is dropped.
+  2. List the versions. If one of the same table is above the marker, the number was free because expiry had deleted
+     that version: remove the marker and start again, bound to the `table-uuid` seen first, for at most ten rounds. If
+     a table of another `table-uuid` is there, the first one was dropped by someone else, and this one stays.
+     The `table-uuid` is known for one call only.
+  3. List the files to delete, then the versions, and stop if one is above the marker. In this order: a file of the next
+     table is there only after that table's first version, so with none above, no such file is among those listed. The
+     head is the exception, as it has the same name for every table: a drop can delete the one that the next table has
+     just written. That costs its readers requests until its next commit.
+  4. Write the hint, then delete the versions, the oldest first, and then the other files. A process that has version K
+     open takes it for the newest one if K is there and K+1 isn't. They go in groups, in order: 1,000 with one request
+     on S3, 256 on Azure, and 10 side by side elsewhere. If the drop is killed while a group goes, such a process can
+     read the old table until someone drops it again. Its commits fail. With one version after the other, a drop
+     took 36 requests with 21 metadata files and 115 with 101, most of them in sequence. It takes 15 now with either.
+- **Creating a table** puts version 1, or the one after the marker, and lists the versions before it says that the table
+  exists, as a commit does: if the marker of a newer drop is there, it tries again above that one. A put that was refused
+  or failed is read back. If there is a table without a hint, as after a create that crashed, `create_table` writes the
+  hint and then says "already exists".
+- **Listing tables:** a directory with metadata files counts, unless the newest one is a marker. So `tables()` lists the
+  versions of each directory, and reads the newest file only if it is as small as a marker. That is one LIST for each
+  table, where it was a HEAD of the hint before. For 100 tables, with 30 ms per request (RustFS behind a proxy, a new
+  process each time), it takes 350 ms instead of 330 with 3 versions per table, and 455 ms instead of 335 with 51.
+- **Stores:** any store with conditional writes, and listings that show a file as soon as it is written: S3, GCS, Azure, R2, Tigris, MinIO, RustFS, local disk. HTTPS for
   reading only.
+- **Testing the store:** before an opened lake creates its first table in object storage, it writes an object of its
+  own (`<namespace>/<uuid>.probe`) twice and deletes it. If the store takes the second write, or answers that it has no
+  conditional writes, the create fails and names the store. The object isn't one of the table's files, and lies beside
+  the tables, not under one: a drop of the same table by another process can't delete it between the two writes, which
+  would look like a store that ignores the condition. Two PUTs and a DELETE per opened lake that creates tables;
+  `timelake_conditional_write_check=off` skips them. A test write that fails proves nothing, so it fails the create
+  too; credentials that may write only the table's own prefix get an error that says so. A probe that can't be deleted
+  stays, and keeps an otherwise empty namespace in `namespaces()`. Opening a table doesn't test the store, since that would cost every writer the requests.
+- **CI** runs writers that race on RustFS (`crates/timelake/tests/s3_compatible.rs`), as a service container on
+  localhost.
 - **Later:** the REST catalog ([spec 32](0032-rest-catalog.md)) can serve the same layout, adding commit queueing,
   caching and scan planning; tables don't change.
 
@@ -40,9 +79,21 @@ concurrent writers need nothing but the bucket.
 
 ## Open questions and issues
 
-None open.
+- [#352](https://github.com/polythings/timelake/issues/352): `drop_table` deletes files that aren't Timelake's in a
+  directory without a table.
+- [#353](https://github.com/polythings/timelake/issues/353): every dropped name costs two requests in each `tables()`,
+  `create_table`, and `drop_table`.
 
 ## History
 
 - 2026-10-12: built in v0 (D17)
 - 2026-10-19: moved from SPEC.md into spec 4, then into this spec when the specs were regrouped one per feature.
+- 2026-12-23: creating a table tests the store's conditional writes; CI tests commits on an S3-compatible server (#28).
+- 2026-12-23: a commit is confirmed by a listing, and creating a table checks that no newer versions of an older table
+  are there (#256).
+- 2026-12-24: dropping a table leaves a marker and the hint, and the next table goes on from its number (#51, #274,
+  #277). Considered: a marker file beside the versions, with a name of its own. Commits, creates, and hint readers would
+  each need another request to see it, and a commit and a drop could still cross. As the next version, it is what they
+  all look for, and the put-if-absent decides between them. The marker doesn't have the old table's id under the key
+  `table-uuid`, so that a Timelake which checks its commits, but doesn't know markers, can't take it for a version of
+  the table.

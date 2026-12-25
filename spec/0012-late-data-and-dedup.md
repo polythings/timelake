@@ -3,15 +3,15 @@ number: 12
 title: Late data and dedup on read
 area: Writing
 status: done
-updated: 2026-10-16
-versions: [0.5.0]
+updated: 2026-12-24
+versions: [0.5.0, unreleased]
 related: [4, 19, 27, 30]
 issues: [38, 66, 106]
 ---
 
 # 12. Late data and dedup on read
 
-**Done** · updated 2026-10-16 · versions 0.5.0 · milestone: [Exact answers before compaction](milestones/exact-before-compaction.md)
+**Done** · updated 2026-12-24 · versions 0.5.0, unreleased · milestone: [Exact answers before compaction](milestones/exact-before-compaction.md)
 · related: [spec 4](0004-table-contract.md), [spec 19](0019-compaction.md), [spec 27](0027-rollups.md), [spec 30](0030-signal-aggregates.md)
 
 ## Summary
@@ -41,7 +41,9 @@ Late data is normal: it lands in its time partition and each commit records the 
 
 **Dedup on read strategies** (setting `read-dedup-strategy`, [spec 9](0009-settings.md)):
 - **merge** (built): files that may share a key are read with their commit rank, split by a hash of the key, merged in key order per slice, and the last row of each key kept. Only filters on key columns may apply before the merge, so filters on other columns can't prune those files.
-- **keys-first** (built 2026-10-16): pass 1 reads only the key columns (and `_ingest_ts` or the rank) of the files that may share keys, restricted by key filters, merges them and lists the older copies as `(file rank, key)`. Pass 2 is the normal parallel scan with every filter pushed down, anti-joined against that list. Pass 1 reads two or three columns instead of every projected one; pass 2 prunes as freely as a scan without dedup, because the list was built from all rows.
+- **keys-first** (built 2026-10-16): pass 1 reads only the key columns (and `_ingest_ts` or the rank) of the files that may share keys, restricted by key filters, merges them and lists the older copies as `(file rank, row number in the file)`. Pass 2 is the normal parallel scan with every filter pushed down, anti-joined against that list. Pass 1 reads two or three columns instead of every projected one; pass 2 prunes as freely as a scan without dedup, because the list was built from all rows.
+  Until 0.7.0 the list had the key instead of the row's number. A file that holds a reading twice then lost both copies
+  (#305). Files that aren't sorted by the key are merged instead (#291).
 - **Measured (2026-10-16, IIoT 50 machines × 9 days, before maintenance, laptop):** keys-first was slower on every query (1.3–6×; pass 2's anti-join probe costs more than merging the value columns), so merge is the default and keys-first stays a setting.
 - **What made merge cheap:** splitting by the series hash inside the dedup operator (DataFusion otherwise re-sorts each slice), keeping each series whole in one slice so windows and groups by series need no new sort, filtering rows by key filters and a join's runtime filters before the merge, and comparing neighbouring keys column by column instead of row by row. Window queries (`gaps`, `time-above-limit`) then cost the same with and without dedup; scans of every row (`daily-stats`) still cost 2.6×, which cold-partition compaction removes (1.1×), leaving only the newest day to merge.
 
@@ -58,3 +60,5 @@ Late data is normal: it lands in its time partition and each commit records the 
 - 2026-10-16: dedup on read (merge and keys-first), `_ingest_ts`, cold-partition compaction built
 - 2026-10-19: moved from SPEC.md into its own spec.
 - 2026-10-19: specs regrouped one per feature, with milestones on the roadmap.
+- 2026-12-24: files that aren't sorted by the key are merged with `keys-first` too (#291); it lists older copies by row
+  number (#305)

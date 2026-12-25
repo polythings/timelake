@@ -24,7 +24,9 @@ use datafusion::execution::TaskContext;
 use datafusion::logical_expr::utils::split_conjunction;
 use datafusion::logical_expr::{Expr, Operator};
 use datafusion::physical_expr::expressions::Column;
-use datafusion::physical_expr::{EquivalenceProperties, LexOrdering, OrderingRequirements, PhysicalExpr};
+use datafusion::physical_expr::{
+    EquivalenceProperties, LexOrdering, OrderingRequirements, PhysicalExpr, PhysicalSortExpr,
+};
 use datafusion::physical_plan::execution_plan::apply_expression_roots;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::filter_pushdown::{ChildFilterDescription, FilterDescription, FilterPushdownPhase};
@@ -89,12 +91,10 @@ fn time_span(f: &LiveEntry, id: Option<i32>) -> (i64, i64) {
 /// Whether two files' bounds on a column overlap (or can't be compared).
 fn bounds_overlap(a: &LiveEntry, b: &LiveEntry, id: Option<i32>) -> bool {
     let Some(id) = id else { return true };
-    let before =
-        |x: &LiveEntry, y: &LiveEntry| match (x.data_file.upper_bounds().get(&id), y.data_file.lower_bounds().get(&id))
-        {
-            (Some(hi), Some(lo)) => hi < lo,
-            _ => false,
-        };
+    let before = |x: &LiveEntry, y: &LiveEntry| match (x.bounds(id).1, y.bounds(id).0) {
+        (Some(hi), Some(lo)) => hi < lo,
+        _ => false,
+    };
     !before(a, b) && !before(b, a)
 }
 
@@ -158,6 +158,74 @@ pub(super) enum SplitBy {
     Key,
 }
 
+/// The part of `ordering` that holds for groups. Files, sorts, and merges order a float column by its bits, all rows of
+/// `-0.0` before those of `0.0`, but a group has both: the columns after it would start again inside a group, and an
+/// aggregation over sorted input would return that group twice (#302). So the order ends with the first float column.
+pub(super) fn order_of_groups(schema: &SchemaRef, ordering: LexOrdering) -> LexOrdering {
+    let float = |sort: &PhysicalSortExpr| sort.expr.data_type(schema).is_ok_and(|t| t.is_floating());
+    let end = ordering.iter().position(float).map_or(ordering.len(), |i| i + 1);
+    LexOrdering::new(ordering.iter().take(end).cloned()).unwrap_or(ordering)
+}
+
+/// Rows in the order `ordering`, whatever a filter says about them. `level = 0` keeps rows of `-0.0` and of `0.0`, and
+/// DataFusion then takes `level` for constant and leaves it out of a merge, whose inputs aren't sorted without it.
+#[derive(Debug)]
+struct InOrder {
+    input: Arc<dyn ExecutionPlan>,
+    properties: Arc<PlanProperties>,
+}
+
+impl InOrder {
+    fn new(input: Arc<dyn ExecutionPlan>, ordering: LexOrdering) -> Self {
+        let eq = EquivalenceProperties::new_with_orderings(input.schema(), [ordering]);
+        let properties = PlanProperties::new(
+            eq,
+            input.properties().output_partitioning().clone(),
+            EmissionType::Incremental,
+            Boundedness::Bounded,
+        );
+        Self { input, properties: Arc::new(properties) }
+    }
+}
+
+impl DisplayAs for InOrder {
+    fn fmt_as(&self, _t: DisplayFormatType, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "InOrder")
+    }
+}
+
+impl ExecutionPlan for InOrder {
+    fn name(&self) -> &'static str {
+        "InOrder"
+    }
+
+    fn properties(&self) -> &Arc<PlanProperties> {
+        &self.properties
+    }
+
+    fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
+        vec![&self.input]
+    }
+
+    fn with_new_children(
+        self: Arc<Self>,
+        mut children: Vec<Arc<dyn ExecutionPlan>>,
+    ) -> DfResult<Arc<dyn ExecutionPlan>> {
+        Ok(Arc::new(Self { input: children.swap_remove(0), properties: self.properties.clone() }))
+    }
+
+    fn apply_expressions(
+        &self,
+        _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DfResult<TreeNodeRecursion>,
+    ) -> DfResult<TreeNodeRecursion> {
+        Ok(TreeNodeRecursion::Continue)
+    }
+
+    fn execute(&self, partition: usize, context: Arc<TaskContext>) -> DfResult<SendableRecordBatchStream> {
+        self.input.execute(partition, context)
+    }
+}
+
 /// Keeps the newest write of each key. Its input is sorted by the key and the commit rank (each
 /// partition on its own); it splits the rows into `slices` by a hash of the series (of the key,
 /// without a series), so every copy of a key lands in the same slice, merges each slice in order
@@ -195,9 +263,12 @@ impl DedupExec {
         let by = if split.by == SplitBy::Series && keys.len() > 1 { &keys[..keys.len() - 1] } else { &keys[..] };
         let hash = by.iter().map(|&k| Arc::new(Column::new(schema.field(k).name(), k)) as Arc<dyn PhysicalExpr>);
         let partitioning = Partitioning::Hash(hash.collect(), split.slices.max(1));
-        let repartition =
-            Arc::new(RepartitionExec::try_new(input.clone(), partitioning.clone())?.with_preserve_order());
-        let eq = EquivalenceProperties::new_with_orderings(schema, [ordering.clone()]);
+        let order = order_of_groups(&schema, ordering.clone());
+        // Without floats in the order, a key that a filter fixes is constant: leaving it out makes the merge cheaper.
+        let floats = order != ordering;
+        let sorted = if floats { Arc::new(InOrder::new(input.clone(), ordering.clone())) } else { input.clone() };
+        let repartition = Arc::new(RepartitionExec::try_new(sorted, partitioning.clone())?.with_preserve_order());
+        let eq = EquivalenceProperties::new_with_orderings(schema, [order]);
         let properties =
             Arc::new(PlanProperties::new(eq, partitioning, EmissionType::Incremental, Boundedness::Bounded));
         let split_by = split.by;
@@ -320,8 +391,13 @@ impl ExecutionPlan for DedupExec {
         input_stats: &[Arc<Statistics>],
         _args: &StatisticsArgs,
     ) -> DfResult<Arc<Statistics>> {
-        // Fewer rows than the input: the counts are an upper bound.
-        Ok(Arc::new(Statistics::clone(&input_stats[0]).to_inexact()))
+        Ok(Arc::new(match self.keep {
+            // Nobody knows how many older copies there are. With the input's counts, an upper bound that is normally far
+            // too high, DataFusion would turn the join of keys-first around and hold the rows of the scan in memory.
+            Keep::Older => Statistics::new_unknown(&self.schema()),
+            // Fewer rows than the input: the counts are an upper bound.
+            Keep::Latest | Keep::All => Statistics::clone(&input_stats[0]).to_inexact(),
+        }))
     }
 }
 
@@ -447,8 +523,8 @@ fn same_keys(keys: &[usize], a: &RecordBatch, b: &RecordBatch) -> DfResult<Boole
 
 #[cfg(test)]
 mod tests {
-    use arrow::array::{Array, Int32Array, StringArray};
-    use arrow::datatypes::{DataType, Field, Schema};
+    use arrow::array::{Array, AsArray, Int32Array, StringArray};
+    use arrow::datatypes::{DataType, Field, Float64Type, Schema};
 
     use super::*;
 
@@ -470,6 +546,202 @@ mod tests {
                 (0..t.len()).map(move |i| t.value(i).to_string())
             })
             .collect()
+    }
+
+    /// Another engine's file can say that it is in the order of the key and still hold a reading twice. Next to other
+    /// copies, one of them counts, whichever strategy finds them.
+    #[tokio::test]
+    async fn a_file_that_holds_a_reading_twice_keeps_one() {
+        use crate::testing::{T0, append_mistagged, batch as rows, faulty_lake, no_maintenance, opts, schema};
+
+        let twice = rows(&[(T0, 1, 1.0), (T0, 1, 2.0), (T0 + 5, 1, 3.0), (T0 + 5, 1, 4.0), (T0 + 7, 1, 5.0)]);
+        let once = rows(&[(T0 + 5, 1, 6.0), (T0 + 9, 1, 7.0)]);
+        for twice_first in [true, false] {
+            let t = faulty_lake().0.create_table("iot.r", &schema(), opts()).await.unwrap();
+            let days = timelake_format::rows::sort_and_split(&t.schema(), t.contract(), std::slice::from_ref(&once), 0)
+                .unwrap();
+            let t = if twice_first {
+                let t = append_mistagged(&t, days[0].0, twice.clone(), "device").await;
+                t.append(std::slice::from_ref(&once), no_maintenance()).await.unwrap().0
+            } else {
+                let (t, _) = t.append(std::slice::from_ref(&once), no_maintenance()).await.unwrap();
+                append_mistagged(&t, days[0].0, twice.clone(), "device").await
+            };
+            for strategy in ["merge", "keys-first"] {
+                let session = crate::Session::new(t.lake().clone());
+                session.sql(&format!("SET timelake.read_dedup_strategy = '{strategy}'")).await.unwrap();
+                // The other file was inserted later, whichever was committed first.
+                let newest = "SELECT value FROM iot.r ORDER BY time";
+                assert_eq!(values(&session, newest).await, [2.0, 6.0, 5.0, 7.0], "{twice_first}, {strategy}");
+                let older = "SELECT value FROM iot.r WHERE value < 5 ORDER BY time";
+                assert_eq!(values(&session, older).await, [2.0], "{twice_first}, {strategy}");
+            }
+        }
+    }
+
+    /// The sort order of a table is the series and the time. Another engine's file that names it can have the newer copy of
+    /// a reading before the older one. The newer one counts, for queries and for compaction, and when the file lies alone.
+    #[tokio::test]
+    async fn the_newer_copy_counts_in_any_order_of_another_engines_file() {
+        use timelake_format::rows::with_ingest_time;
+
+        use crate::testing::{T0, append_by_sort_order, batch as rows, faulty_lake, no_maintenance, opts, schema};
+        use crate::{MaintainOptions, Session};
+
+        let written = |readings: &[(i64, i32, f64)], at| with_ingest_time(&rows(readings), "_ingest_ts", at).unwrap();
+        let (newer, older) = (written(&[(T0, 1, 2.0)], T0 + 20), written(&[(T0, 1, 1.0)], T0 + 10));
+        let next = [written(&[(T0 + 5, 1, 1.0)], T0 + 10), written(&[(T0 + 5, 1, 2.0)], T0 + 20)];
+        let file = arrow::compute::concat_batches(newer.schema_ref(), [&newer, &older, &next[0], &next[1]]).unwrap();
+        for beside in [false, true] {
+            let t = faulty_lake().0.create_table("iot.r", &schema(), opts()).await.unwrap();
+            let days = timelake_format::rows::sort_and_split(&t.schema(), t.contract(), std::slice::from_ref(&file), 0)
+                .unwrap();
+            let mut t = append_by_sort_order(&t, days[0].0, file.clone()).await;
+            if beside {
+                t = t.append(&[rows(&[(T0 + 1, 1, 2.0), (T0 + 9, 1, 2.0)])], no_maintenance()).await.unwrap().0;
+            }
+            let answer = vec![2.0; if beside { 4 } else { 2 }];
+            for maintained in [false, true] {
+                if maintained {
+                    // Nothing in the manifest says that the file has copies. Alone, it stays.
+                    let report = t.maintain(MaintainOptions::default()).await.unwrap().1;
+                    assert_eq!(report.files_rewritten, if beside { 2 } else { 0 });
+                }
+                for strategy in ["merge", "keys-first"] {
+                    let session = Session::new(t.lake().clone());
+                    session.sql(&format!("SET timelake.read_dedup_strategy = '{strategy}'")).await.unwrap();
+                    for sql in [
+                        "SELECT value FROM iot.r ORDER BY device, time",
+                        "SELECT value FROM iot.r WHERE value > 0",
+                        "SELECT value FROM iot.r ORDER BY time DESC LIMIT 10",
+                    ] {
+                        let what = format!("beside {beside}, maintained {maintained}, {strategy}: {sql}");
+                        assert_eq!(values(&session, sql).await, answer, "{what}");
+                    }
+                    let older = values(&session, "SELECT value FROM iot.r WHERE value < 2").await;
+                    assert!(older.is_empty(), "beside {beside}, maintained {maintained}, {strategy}");
+                }
+            }
+        }
+    }
+
+    /// Another program can switch `timelake.dedup` off and on again (#360). A file that was written in between says that it
+    /// can hold a reading twice, and queries remove the older copy, also if the file lies alone.
+    #[tokio::test]
+    async fn a_file_written_while_dedup_was_off_counts_each_reading_once() {
+        use timelake_format::Contract;
+
+        use crate::Session;
+        use crate::testing::{T0, append_sorted, batch as rows, faulty_lake, opts, schema};
+
+        let twice = rows(&[(T0, 1, 1.0), (T0, 1, 2.0), (T0 + 5, 1, 1.0), (T0 + 5, 1, 2.0), (T0 + 7, 1, 2.0)]);
+        let t = faulty_lake().0.create_table("iot.r", &schema(), opts()).await.unwrap();
+        let days =
+            timelake_format::rows::sort_and_split(&t.schema(), t.contract(), std::slice::from_ref(&twice), 0).unwrap();
+        let off = Contract { dedup: false, ..t.contract().clone() };
+        let t = append_sorted(&t, days[0].0, twice, &off).await;
+        for strategy in ["merge", "keys-first"] {
+            let session = Session::new(t.lake().clone());
+            session.sql(&format!("SET timelake.read_dedup_strategy = '{strategy}'")).await.unwrap();
+            for sql in
+                ["SELECT value FROM iot.r ORDER BY device, time", "SELECT value FROM iot.r ORDER BY time DESC LIMIT 4"]
+            {
+                assert_eq!(values(&session, sql).await, [2.0, 2.0, 2.0], "{strategy}: {sql}");
+            }
+        }
+    }
+
+    /// The footers of 0.7.0's files don't say which columns the rows are sorted by. As long as no name of a key column has
+    /// moved, nobody asks: such a table has the plans, the requests, and the compaction of one whose files say so.
+    #[tokio::test]
+    async fn files_of_older_versions_cost_nothing_more() {
+        use crate::testing::{T0, append_sorted, batch as rows, faulty_lake, opts, reopen, schema};
+        use crate::{MaintainOptions, Session};
+
+        fn steps(plan: &Arc<dyn ExecutionPlan>) -> Vec<String> {
+            let below = plan.children().into_iter().flat_map(steps);
+            std::iter::once(plan.name().to_string()).chain(below).collect()
+        }
+
+        let mut tables = vec![];
+        for older in [false, true] {
+            let (lake, store) = faulty_lake();
+            let mut t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+            let mut contract = t.contract().clone();
+            if older {
+                contract.key_ids = None;
+            }
+            // Two files of the first day share a reading. The other days have a file each.
+            for (day, from) in [(0, 0), (0, 5), (1, 0), (2, 0)] {
+                let row = |i: i32| {
+                    let time = T0 + i64::from(day) * crate::query::time::DAY_MICROS + i64::from(i);
+                    (time, 1, f64::from(day * 10 + i))
+                };
+                let batch = rows(&(from..from + 6).map(row).collect::<Vec<_>>());
+                let days =
+                    timelake_format::rows::sort_and_split(&t.schema(), &contract, std::slice::from_ref(&batch), 0)
+                        .unwrap();
+                t = append_sorted(&t, days[0].0, batch, &contract).await;
+            }
+            crate::flush().await;
+
+            let mut seen = vec![];
+            for strategy in ["merge", "keys-first"] {
+                let session = Session::new(reopen(&store));
+                session.sql(&format!("SET timelake.read_dedup_strategy = '{strategy}'")).await.unwrap();
+                for sql in ["SELECT value FROM iot.r ORDER BY time", "SELECT sum(value) FROM iot.r WHERE device = 1"] {
+                    let before = store.gets();
+                    let plan = session.sql(sql).await.unwrap().create_physical_plan().await.unwrap();
+                    seen.push((steps(&plan), values(&session, sql).await, store.gets() - before));
+                }
+            }
+            let before = store.gets();
+            let (t, first) = t.maintain(MaintainOptions::default()).await.unwrap();
+            let (_, again) = t.maintain(MaintainOptions::default()).await.unwrap();
+            assert_eq!((first.files_rewritten, again.files_rewritten), (2, 0), "only the files that share a reading");
+            tables.push((seen, store.gets() - before));
+        }
+        assert_eq!(tables[0].0[0].1.len(), 23);
+        assert_eq!(tables[0], tables[1]);
+    }
+
+    /// Strategy keys-first keeps the list of older copies in memory while it reads the rows, never the rows, however few
+    /// columns the query needs.
+    #[tokio::test]
+    async fn keys_first_holds_only_the_older_copies() {
+        use crate::Session;
+        use crate::testing::{T0, batch as rows, faulty_lake, no_maintenance, opts, schema};
+
+        fn held(plan: &Arc<dyn ExecutionPlan>) -> usize {
+            let here = plan.metrics().and_then(|m| m.sum_by_name("build_input_rows")).map_or(0, |v| v.as_usize());
+            here + plan.children().into_iter().map(held).sum::<usize>()
+        }
+
+        let (lake, _store) = faulty_lake();
+        let mut t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+        let readings =
+            |times: std::ops::Range<i64>, value: f64| rows(&times.map(|i| (T0 + i, 1, value)).collect::<Vec<_>>());
+        for batch in [readings(0..1000, 1.0), readings(500..510, 2.0)] {
+            (t, _) = t.append(&[batch], no_maintenance()).await.unwrap();
+        }
+        let session = Session::new(lake);
+        session.sql("SET timelake.read_dedup_strategy = 'keys-first'").await.unwrap();
+        for (sql, answer) in [
+            ("SELECT value FROM iot.r", 1000),
+            ("SELECT value FROM iot.r WHERE value > 1", 10),
+            ("SELECT * FROM iot.r", 1000),
+        ] {
+            let plan = session.sql(sql).await.unwrap().create_physical_plan().await.unwrap();
+            let batches = datafusion::physical_plan::collect(plan.clone(), session.context().task_ctx()).await.unwrap();
+            assert_eq!(batches.iter().map(RecordBatch::num_rows).sum::<usize>(), answer, "{sql}");
+            assert_eq!(held(&plan), 10, "{sql}");
+        }
+    }
+
+    /// The first column of the answer to `sql`.
+    async fn values(session: &crate::Session, sql: &str) -> Vec<f64> {
+        let batches = session.sql(sql).await.unwrap().collect().await.unwrap();
+        batches.iter().flat_map(|b| b.column(0).as_primitive::<Float64Type>().values().to_vec()).collect()
     }
 
     /// A file another engine wrote, unsorted and repeating a key, is deduplicated on its own; a

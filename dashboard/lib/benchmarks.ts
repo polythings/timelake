@@ -79,11 +79,13 @@ const PhaseSchema = z.object({
   bytes: z.number().optional(),
   data_files: z.number().optional(),
   data_bytes: z.number().optional(),
+  /** How many of `bytes`, at least, the system deletes by itself later (runs since 2026-12-25). */
+  expiring_bytes: z.number().optional(),
   requests: z.number().optional(),
   compaction_after_ingest_s: z.record(z.string(), z.number()).optional(),
   /** The phase's requests at the store's list prices. */
   usd: z.number().optional(),
-  /** Keeping the tables a month at the store's list prices. */
+  /** Keeping the tables a month at the store's list prices, without `expiring_bytes`. */
   storage_usd_month: z.number().optional(),
   /** Per stage of a staged stream (bulk history, then a live day). */
   stages: z.record(z.string(), StageSchema).optional(),
@@ -475,7 +477,7 @@ export function failures(run: Run): Failure[] {
 }
 
 /** How the site names run variants. */
-const VARIANTS: Record<string, string> = { bulk: "bulk load" }
+const VARIANTS: Record<string, string> = { bulk: "bulk load", late: "late data" }
 
 /** A run's tuning (D23): every system as installed (`default`) or as its docs recommend (`tuned`). */
 export const tuningOf = (run: Run) => run.header.tuning ?? "tuned"

@@ -8,9 +8,11 @@
 //! rewritten, retries, judging a conditional PUT) are `timelake_format::commit`'s, shared with the
 //! WebAssembly writer; this module does the engine's I/O, caching and concurrency around them.
 //!
-//! A commit takes two round trips: every new file (data, manifests, manifest list, last-value
+//! A commit takes three round trips. Every new file (data, manifests, manifest list, last-value
 //! index) is encoded locally and uploaded at once, then the new metadata is written with
-//! put-if-absent. The version hint and the head are updated in the background.
+//! put-if-absent. A third confirms it: a listing of the metadata files, since the name of a version
+//! expiry deleted can be taken too ([`verify`]). The version hint and the head are updated in the
+//! background.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -20,22 +22,31 @@ use arrow::array::RecordBatch;
 use bytes::Bytes;
 use iceberg::spec::{
     DataFile, ManifestFile, ManifestListWriter, ManifestStatus, ManifestWriter, ManifestWriterBuilder, Operation,
-    Snapshot, Summary, TableMetadata, UNASSIGNED_SEQUENCE_NUMBER,
+    Snapshot, SnapshotRef, Summary, TableMetadata, UNASSIGNED_SEQUENCE_NUMBER,
 };
 
 use futures::future::BoxFuture;
 
 pub use timelake_format::commit::CommitInfo;
 use timelake_format::commit::{
-    FileTotals, IndexAction, MAX_ATTEMPTS, ManifestEntry, ManifestPlan, backoff_millis, manifest_plan, read_back,
-    rewrite_manifests, snapshot_summary,
+    BaseSnapshot, FileTotals, IndexAction, MAX_ATTEMPTS, ManifestEntry, ManifestPlan, VersionId, backoff_millis,
+    manifest_plan, rewrite_manifests, snapshot_summary,
 };
 use timelake_format::layout::{hint_uri, manifest_list_uri, manifest_uri, metadata_uri};
 
+use crate::TableName;
+use crate::cache::MetadataFile;
 use crate::error::{Error, Result};
-use crate::storage::Uploads;
+use crate::storage::{ETag, Uploads};
 use crate::table::{LiveEntry, Table};
 use crate::{background, head, lvi, summary};
+
+mod put;
+mod verify;
+
+pub(crate) use put::{PutResult, put_version};
+pub(crate) use verify::{BaseFile, dropped, find, look, remove_own};
+use verify::{Confirmed, confirm, has_expired, look_ahead, replaced};
 
 /// What a commit changes, with iceberg-rust's data files and the engine's manifest entries.
 pub(crate) type Change = timelake_format::commit::Change<DataFile, LiveEntry>;
@@ -70,7 +81,49 @@ pub(crate) async fn commit(
 ) -> Result<(Table, CommitInfo)> {
     let result = commit_with(table, &change, &props, &data).await;
     data.abort().await;
-    result
+    match result? {
+        Outcome::Committed(table, info) => Ok((table, info)),
+        Outcome::Outdated(newest) => Err(Error::Conflict(format!("{}: its rows have changed", newest.name()))),
+    }
+}
+
+/// How a commit ended.
+pub(crate) enum Outcome {
+    Committed(Table, CommitInfo),
+    /// Not at all: this is the newest version, with other rows than the one that the change was made for.
+    Outdated(Table),
+}
+
+/// Commits `latest`, the newest row of every series in `table`, as its last-value index. If another writer commits
+/// first, this is tried again only while the rows are the same, as they are after a compaction.
+pub(crate) async fn commit_index(table: &Table, latest: RecordBatch) -> Result<Outcome> {
+    commit_with(table, &Change::Index { latest }, &HashMap::new(), &Uploads::default()).await
+}
+
+/// The current snapshot and those that led to it, newest first: not the ones that a rollback left behind.
+pub(crate) fn history(table: &Table) -> impl Iterator<Item = &SnapshotRef> {
+    let metadata = table.metadata();
+    std::iter::successors(metadata.current_snapshot(), |s| {
+        s.parent_snapshot_id().and_then(|parent| metadata.snapshot_by_id(parent))
+    })
+}
+
+/// The operations that led from `before` to `now`, a newer version. `None` if they can't be told, or if the table went
+/// back to a snapshot before that one.
+pub(crate) fn operations_since(before: &Table, now: &Table) -> Option<Vec<Operation>> {
+    let mut since = vec![];
+    for snapshot in history(now) {
+        if Some(snapshot.snapshot_id()) == before.metadata().current_snapshot_id() {
+            return Some(since);
+        }
+        since.push(snapshot.summary().operation.clone());
+    }
+    None
+}
+
+/// Whether `now` has the rows of `before`, an earlier version.
+fn same_rows(before: &Table, now: &Table) -> bool {
+    operations_since(before, now).is_some_and(|since| since.iter().all(|o| *o == Operation::Replace))
 }
 
 async fn commit_with(
@@ -78,15 +131,18 @@ async fn commit_with(
     change: &Change,
     props: &HashMap<String, String>,
     data: &Uploads,
-) -> Result<(Table, CommitInfo)> {
+) -> Result<Outcome> {
     let started = Instant::now();
-    let mut base = table.clone();
+    let (mut base, mut newest) = (table.clone(), None);
     for attempt in 1..=MAX_ATTEMPTS {
         if attempt > 1 {
             back_off(attempt).await;
-            base = base.refresh().await?;
+            base = rebase(&base, newest.take()).await?;
+            if matches!(change, Change::Index { .. }) && !same_rows(table, &base) {
+                return Ok(Outcome::Outdated(base));
+            }
         }
-        writable(&base)?;
+        rows_writable(&base)?;
         if is_duplicate(&base, change, props) {
             let snapshot_id = base.metadata().current_snapshot_id().unwrap_or_default();
             let info = CommitInfo {
@@ -96,7 +152,7 @@ async fn commit_with(
                 duration: started.elapsed(),
                 duplicate: true,
             };
-            return Ok((base, info));
+            return Ok(Outcome::Committed(base, info));
         }
         let writer = SnapshotWriter::new(&base, change);
         match writer.commit(props, data).await {
@@ -109,10 +165,13 @@ async fn commit_with(
                     duration: started.elapsed(),
                     duplicate: false,
                 };
-                return Ok((table, info));
+                return Ok(Outcome::Committed(table, info));
             }
             // Another writer committed first: rebase onto it.
-            Ok(Attempt::Lost) => writer.discard().await,
+            Ok(Attempt::Lost(found)) => {
+                newest = found;
+                writer.discard().await;
+            }
             // The metadata may be in the table: what it references stays.
             Err(e @ Error::CommitUnknown(_)) => return Err(e),
             Err(e) => {
@@ -121,16 +180,43 @@ async fn commit_with(
             }
         }
     }
-    Err(gave_up(table))
+    Err(gave_up(table.name()))
+}
+
+/// The newest version of the table `base` is a version of (`newest`, if a check found one, or a newer
+/// one), to try a commit on again. An error if the table was dropped, or if another one is there: its
+/// schema and settings may differ.
+pub(crate) async fn rebase(base: &Table, newest: Option<VersionId>) -> Result<Table> {
+    let (lake, name) = (base.lake(), base.name());
+    let mut table = match newest {
+        Some(newest) => lake.load_from(name, newest.version).await?,
+        None => lake.load(name).await?,
+    };
+    // Nothing newer, though `base` wasn't there: the head can be of a table that was dropped without a marker, and
+    // have the number of the newest version. Every load would take it again, so it gets the head of the version that is
+    // there. If the next table was created just now and is further already, its own newer head stays.
+    if table.id() == base.id()
+        && let Ok(there) = lake.load_version(name, base.version()).await
+        && !there.same_table(base)
+    {
+        lake.forget(name);
+        let _ = Box::pin(head::write(&there)).await;
+        table = there;
+    }
+    if !table.same_table(base) {
+        return Err(replaced(base, Some(&table.id())));
+    }
+    lake.remember(&table);
+    Ok(table)
 }
 
 /// Waits before attempt `attempt` (from 2), as [`backoff_millis`] says.
-async fn back_off(attempt: usize) {
+pub(crate) async fn back_off(attempt: usize) {
     tokio::time::sleep(Duration::from_millis(backoff_millis(attempt, rand::random()))).await;
 }
 
-fn gave_up(table: &Table) -> Error {
-    Error::Conflict(format!("{}: gave up after {MAX_ATTEMPTS} attempts", table.name()))
+pub(crate) fn gave_up(name: &TableName) -> Error {
+    Error::Conflict(format!("{name}: gave up after {MAX_ATTEMPTS} attempts"))
 }
 
 /// A change built on one version: the next version's metadata, its live files if known, and what
@@ -146,18 +232,32 @@ pub(crate) async fn publish_retrying<T>(
     // A boxed future rather than an async closure, so the caller's future stays `Send`.
     mut build: impl for<'a> FnMut(&'a Table) -> BoxFuture<'a, Result<Option<Next<T>>>>,
 ) -> Result<(Table, Option<T>)> {
-    let mut base = table.clone();
+    let (mut base, mut newest) = (table.clone(), None);
     for attempt in 1..=MAX_ATTEMPTS {
         if attempt > 1 {
             back_off(attempt).await;
-            base = base.refresh().await?;
+            base = rebase(&base, newest.take()).await?;
         }
-        let Some((metadata, files, then)) = build(&base).await? else { return Ok((base, None)) };
-        if let Some(published) = publish(&base, metadata, files).await? {
-            return Ok((published, Some(then)));
+        let built = build(&base).await;
+        if matches!(built, Ok(None)) {
+            return Ok((base, None));
+        }
+        // First: files `build` couldn't read may have gone with the version.
+        let BaseFile::There(e_tag) = look_ahead(&base).await else { continue };
+        let built = match built {
+            Err(e) => {
+                newest = has_expired(&base, e).await?;
+                continue;
+            }
+            Ok(built) => built,
+        };
+        let Some((metadata, files, then)) = built else { return Ok((base, None)) };
+        match publish(&base, &e_tag, metadata, files).await? {
+            Published::Committed(published) => return Ok((*published, Some(then))),
+            Published::Lost(found) => newest = found,
         }
     }
-    Err(gave_up(table))
+    Err(gave_up(table.name()))
 }
 
 /// Refuses to write to a table of a newer format than this Timelake knows: it could break what
@@ -166,58 +266,70 @@ pub(crate) fn writable(table: &Table) -> Result<()> {
     table.contract().check_writable().map_err(|e| Error::invalid(format!("{}: {e}", table.name())))
 }
 
+/// Refuses to write rows, or to rewrite them, if [`writable`] does, or if Timelake can't tell which
+/// columns make two rows duplicates. The table's properties can still change: the way out.
+pub(crate) fn rows_writable(table: &Table) -> Result<()> {
+    writable(table)?;
+    table.contract().check_keys().map_err(|e| Error::invalid(format!("{}: {e}", table.name())))
+}
+
 /// Idempotency: an append whose batch id is already in the table's history (the current snapshot
 /// and its ancestors, so not snapshots a rollback left behind) is a no-op.
 fn is_duplicate(base: &Table, change: &Change, props: &HashMap<String, String>) -> bool {
     let Some(id) = change.batch_id(props) else { return false };
-    let metadata = base.metadata();
-    let mut snapshot = metadata.current_snapshot();
-    while let Some(s) = snapshot {
-        if s.summary().additional_properties.get(summary::BATCH_ID).map(String::as_str) == Some(id) {
-            return true;
-        }
-        snapshot = s.parent_snapshot_id().and_then(|p| metadata.snapshot_by_id(p));
-    }
-    false
+    let ids =
+        |s: &SnapshotRef| s.summary().additional_properties.get(summary::BATCH_ID).is_some_and(|known| known == id);
+    history(base).any(ids)
 }
 
-/// Commits new table metadata as version N+1. `Ok(None)` if another writer got there first.
-/// `files` are the new version's live files, if known without reading its manifests.
+/// How publishing a version went.
+enum Published {
+    Committed(Box<Table>),
+    /// Another writer committed this version first; with the newest version, if that is known.
+    Lost(Option<VersionId>),
+}
+
+/// Commits new table metadata as version N+1. `files` are the new version's live files, if known
+/// without reading its manifests; `base_tag` is the `ETag` of `base`'s metadata file.
 ///
-/// A conditional PUT that reports failure may have landed all the same: the version is then read
-/// back and judged by [`read_back`]. If that can't tell, the error is [`Error::CommitUnknown`], and
-/// callers must not delete what the metadata references.
-pub(crate) async fn publish(
+/// A conditional PUT that failed may have landed all the same ([`put_version`]). One that landed may
+/// have taken the name of a deleted version. [`confirm`] judges both.
+/// Until then nothing is cached, and the hint and the head stay as they are. If it can't tell, the
+/// error is [`Error::CommitUnknown`], and callers must not delete what the metadata references.
+async fn publish(
     base: &Table,
+    base_tag: &ETag,
     metadata: TableMetadata,
     files: Option<Arc<Vec<LiveEntry>>>,
-) -> Result<Option<Table>> {
+) -> Result<Published> {
     writable(base)?;
-    let storage = base.lake().storage();
     let version = base.version() + 1;
     let uri = metadata_uri(base.location(), version);
     let bytes = Bytes::from(serde_json::to_vec(&metadata)?);
-    let unknown = |e: &Error| Error::CommitUnknown(format!("{} v{version}: {e}", base.name()));
     // Built first: metadata this Timelake can't load is never committed.
     let mut table =
         Table::new(base.lake().clone(), base.name().clone(), base.location().to_string(), version, metadata)?;
-    let ours = match storage.write_if_absent(&uri, bytes.clone()).await {
-        Ok(true) => true,
-        put => {
-            let found = storage.read_opt(&uri).await;
-            read_back(put.as_ref().err(), found.as_ref().map(|f| f.as_deref()), &bytes).map_err(unknown)?
+    let sent = put_version(base.lake().storage(), &uri, version, &bytes).await;
+    table = table.read_from(sent.e_tag.clone());
+    let newest = match confirm(base, base_tag, &table, &bytes, sent).await {
+        Ok(Confirmed::Committed { newest }) => newest,
+        Ok(Confirmed::Lost { newest }) => return Ok(Published::Lost(newest)),
+        Err(e) => {
+            // From `base`, a load could come to the version just put, though it isn't the table's.
+            base.lake().forget(base.name());
+            return Err(e);
         }
     };
-    if !ours {
-        return Ok(None);
-    }
     if let Some(files) = files {
         table = table.with_files(files);
     }
     base.lake().remember(&table);
-    update_hint(&table);
-    head::update(&table);
-    Ok(Some(table))
+    // Where newer versions exist, their writers update both, and this one may have expired.
+    if newest == version {
+        update_hint(&table);
+        head::update(&table);
+    }
+    Ok(Published::Committed(Box::new(table)))
 }
 
 /// Points the version hint at `table`'s version, in the background. The commit is done: readers
@@ -237,8 +349,8 @@ fn update_hint(table: &Table) {
 
 enum Attempt {
     Committed(Box<Table>),
-    /// Another writer committed this version first.
-    Lost,
+    /// Another writer committed this version first; with the newest version, if that is known.
+    Lost(Option<VersionId>),
 }
 
 /// One commit attempt: writes the files of a new snapshot on top of `base` and publishes it.
@@ -264,6 +376,15 @@ struct Manifests {
     entries: Vec<(String, Vec<LiveEntry>)>,
 }
 
+/// A new version whose files are uploaded, ready to publish.
+struct Prepared {
+    metadata: TableMetadata,
+    manifest_list: (String, Vec<ManifestFile>),
+    /// Entries of each manifest written, for the cache.
+    manifests: Vec<(String, Vec<LiveEntry>)>,
+    index: LastValueIndex,
+}
+
 /// The last-value index of the new snapshot.
 struct LastValueIndex {
     /// Location to record in the summary.
@@ -286,9 +407,40 @@ impl<'a> SnapshotWriter<'a> {
     }
 
     async fn commit(&self, props: &HashMap<String, String>, data: &Uploads) -> Result<Attempt> {
-        let base_summary = self.base.current_snapshot().map_or_default(|s| s.summary().additional_properties.clone());
+        let (looked, prepared) = futures::join!(look_ahead(self.base), self.prepare(props, data));
+        let (e_tag, prepared) = match (looked, prepared) {
+            // Data files that aren't there are an error for every attempt.
+            (_, Err(e)) if data.incomplete() => return Err(e),
+            // Files this attempt couldn't read may have gone with the version.
+            (BaseFile::Gone, _) => return Ok(Attempt::Lost(None)),
+            (_, Err(e)) => return Ok(Attempt::Lost(has_expired(self.base, e).await?)),
+            (BaseFile::There(e_tag), Ok(prepared)) => (e_tag, prepared),
+        };
+        let Prepared { metadata, manifest_list, manifests, index } = prepared;
+        let table = match publish(self.base, &e_tag, metadata, self.next_files()).await? {
+            Published::Committed(table) => table,
+            Published::Lost(newest) => return Ok(Attempt::Lost(newest)),
+        };
+
+        // Prime the caches with what this commit wrote, so the next commit and inline maintenance
+        // don't read it back from object storage.
+        let cache = &self.base.lake().caches().metadata;
+        for (path, entries) in manifests {
+            cache.insert(path, MetadataFile::Manifest(Arc::new(entries)));
+        }
+        let (list_uri, list) = manifest_list;
+        cache.insert(list_uri, MetadataFile::ManifestList(Arc::new(self.with_sequence_numbers(list))));
+        if let (Some(location), Some(batch)) = (index.location, index.written) {
+            cache.insert(location, MetadataFile::LastValues(batch));
+        }
+        Ok(Attempt::Committed(table))
+    }
+
+    /// Uploads the files of the new snapshot, and makes the metadata of the version that adds it.
+    async fn prepare(&self, props: &HashMap<String, String>, data: &Uploads) -> Result<Prepared> {
+        let base_summary = self.base.summary().await?;
         // Manifests and the last-value index don't depend on each other: prepare them concurrently.
-        let (manifests, index) = futures::join!(self.write_manifests(), self.write_index(&base_summary));
+        let (manifests, index) = futures::join!(self.write_manifests(), self.write_index(base_summary.as_ref()));
         let (manifests, index) = (manifests?, index?);
 
         let list: Vec<ManifestFile> = manifests.new.into_iter().chain(manifests.carried).collect();
@@ -301,8 +453,10 @@ impl<'a> SnapshotWriter<'a> {
         let added = FileTotals::of(added.iter().map(|f| (f.record_count(), f.file_size_in_bytes())));
         let removed =
             FileTotals::of(removed.iter().map(|e| (e.data_file.record_count(), e.data_file.file_size_in_bytes())));
-        let summary = snapshot_summary(props, &base_summary, index.location.as_deref(), added, removed);
         let metadata = self.base.metadata();
+        let by_field_id_after = self.base.by_field_id_after();
+        let current = BaseSnapshot { summary: base_summary.as_ref(), by_field_id_after };
+        let summary = snapshot_summary(props, &current, index.location.as_deref(), added, removed);
         let snapshot = Snapshot::builder()
             .with_snapshot_id(self.snapshot_id)
             .with_parent_snapshot_id(metadata.current_snapshot_id())
@@ -312,21 +466,10 @@ impl<'a> SnapshotWriter<'a> {
             .with_summary(Summary { operation: operation(self.change), additional_properties: summary })
             .with_schema_id(metadata.current_schema_id())
             .build();
-        let new_metadata = self.base.next_metadata().set_branch_snapshot(snapshot, "main")?.build()?.metadata;
-        let files = self.next_files();
-        let Some(table) = publish(self.base, new_metadata, files).await? else { return Ok(Attempt::Lost) };
-
-        // Prime the caches with what this commit wrote, so the next commit and inline maintenance
-        // don't read it back from object storage.
-        let caches = self.base.lake().caches();
-        for (path, entries) in manifests.entries {
-            caches.manifests.insert(path, Arc::new(entries));
-        }
-        caches.manifest_lists.insert(list_uri, Arc::new(self.with_sequence_numbers(list)));
-        if let (Some(location), Some(batch)) = (index.location, index.written) {
-            caches.last_value_indexes.insert(location, batch);
-        }
-        Ok(Attempt::Committed(Box::new(table)))
+        let property = self.change.property(self.base.contract()).into_iter().collect();
+        let metadata = self.base.next_metadata().set_branch_snapshot(snapshot, "main")?;
+        let metadata = metadata.set_properties(property)?.build()?.metadata;
+        Ok(Prepared { metadata, manifest_list: (list_uri, list), manifests: manifests.entries, index })
     }
 
     /// Deletes everything this attempt wrote. Leftovers are unreferenced, so a failed cleanup
@@ -432,7 +575,7 @@ impl<'a> SnapshotWriter<'a> {
     }
 
     /// The last-value index for the new snapshot, as [`Change::index_action`] says.
-    async fn write_index(&self, base_summary: &HashMap<String, String>) -> Result<LastValueIndex> {
+    async fn write_index(&self, base_summary: Option<&HashMap<String, String>>) -> Result<LastValueIndex> {
         let base = self.base;
         let time_column = &base.contract().time_column;
         let unchanged = || LastValueIndex { location: base.last_value_index(), written: None };
@@ -486,7 +629,7 @@ impl<'a> SnapshotWriter<'a> {
 mod tests {
     use std::time::Duration;
 
-    use timelake_format::layout::{hint_uri, metadata_uri};
+    use timelake_format::layout::{hint_uri, metadata_uri, metadata_version};
 
     use crate::testing::{Op, T0, batch, faulty_lake, no_maintenance, opts, reopen, schema};
     use crate::{AppendOptions, Error};
@@ -529,7 +672,7 @@ mod tests {
             timelake_format::FormatVersion::new(v.major, v.minor + minor, v.patch + patch).to_string()
         };
         let set_format = |t, v| async move {
-            crate::alter::write_properties(&t, &[(crate::property::FORMAT_VERSION.into(), v)], &[]).await
+            crate::testing::write_properties(&t, &[(crate::property::FORMAT_VERSION.into(), v)], &[]).await
         };
         let t = lake.create_table("iot.patch", &schema(), opts()).await.unwrap();
         let t = set_format(t, newer(1, 0)).await.unwrap();
@@ -586,19 +729,23 @@ mod tests {
         let (lake, store) = faulty_lake();
         let t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
         crate::flush().await;
-        let before = store.paths().await;
+        let but_versions = async || {
+            let paths = store.paths().await;
+            paths.into_iter().filter(|path| metadata_version(path).is_none()).collect::<Vec<_>>()
+        };
+        let before = but_versions().await;
 
         store.fail(Op::LoseCreate, ".metadata.json");
         let err = t.append(&[batch(&[(T0, 1, 1.0)])], no_maintenance()).await.unwrap_err();
         assert!(matches!(err, Error::Conflict(_)), "{err}");
-        assert_eq!(store.paths().await, before);
+        assert_eq!(but_versions().await, before);
     }
 
     /// A commit whose metadata PUT landed but reported a failure (a retry's 412, or a timeout)
     /// is the commit: the batch is in the table once, and nothing it references is deleted.
     #[tokio::test]
     async fn a_metadata_put_that_landed_is_the_commit() {
-        for fault in [Op::LandThenLose, Op::LandThenFail] {
+        for fault in [Op::SendTwice, Op::LandThenFail] {
             let (lake, store) = faulty_lake();
             let t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
             store.fail(fault, "v2.metadata.json");
@@ -652,10 +799,11 @@ mod tests {
         started.elapsed().as_millis() / RTT.as_millis()
     }
 
+    /// The uploads, the metadata PUT, and the listing that confirms it.
     #[tokio::test(start_paused = true)]
-    async fn append_takes_two_round_trips() {
-        assert_eq!(append_round_trips(false).await, 2);
-        assert_eq!(append_round_trips(true).await, 2);
+    async fn append_takes_three_round_trips() {
+        assert_eq!(append_round_trips(false).await, 3);
+        assert_eq!(append_round_trips(true).await, 3);
     }
 
     /// Snapshot summaries carry Iceberg's running totals.

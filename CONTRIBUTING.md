@@ -112,6 +112,12 @@ ideas we took and the projects we're studying.
 - **Test behaviour, not implementation**: query results, files on disk, errors. Avoid matching `EXPLAIN` strings or
   log text.
 - **Benchmarks are not tests.** They run by hand (`timebench`) or in the weekly run on AWS, never in CI.
+- **A change to commits, maintenance, or dropping a table** runs `uv run timebench orders`: every order of events around
+  a commit, on an S3 server in memory. A change to `timelake-format` or the TypeScript client runs it with `--writer js`,
+  too. `bench/tests` runs a small set of both.
+- **A change to what is written to a table**, the head included, runs `uv run timebench compat`: this version and the last
+  release write to and read the same tables, because an upgrade doesn't reach every process at once. CI runs a part of
+  it, with the release from PyPI and npm.
 
 ## Checks
 
@@ -128,6 +134,9 @@ cargo build -p timelake-cli && (cd packages/timelake-client && bun test)    # Ty
 After changing `crates/timelake-wasm` or `crates/timelake-format`, rebuild the embedded WASM with
 `(cd packages/timelake-client && bun run build:wasm)`. CI runs all of the above on every push and pull request.
 
+CI also runs `crates/timelake/tests/s3_compatible.rs`, writers that race on RustFS. To run it, start an S3-compatible
+server with an empty bucket and set the variables its first lines name.
+
 ## Dependencies
 
 Keep dependencies on their newest versions. [Dependabot](.github/dependabot.yml) opens a pull request each week per
@@ -142,9 +151,10 @@ pulled within days. Merge its pull requests once CI passes, fixing the code on t
 - **Arrow, Parquet, object_store, Avro and PyO3** follow the newest DataFusion, which fixes the Arrow version (PyO3
   follows `arrow-pyarrow`, and `pythonize` follows PyO3). `iceberg` is
   [`polythings-iceberg`](https://github.com/polythings/iceberg-rust), iceberg 0.10.1 with only its Arrow version
-  raised, until an iceberg-rust release is on DataFusion's Arrow. Dependabot only proposes their compatible updates;
-  when a DataFusion major comes out, raise the fork's Arrow (a new `polythings-iceberg`, its minor version the Arrow
-  major) and update them together.
+  raised, until an iceberg-rust release is on DataFusion's Arrow. `flatbuffers` and `zstd` stay at the versions that
+  Arrow uses, and Vortex in `bench/rust-reader` at the newest one that is built on our DataFusion. Dependabot only
+  proposes their compatible updates; when a DataFusion major comes out, raise the fork's Arrow (a new
+  `polythings-iceberg`, its minor version the Arrow major) and update them together.
 - **Held back on purpose:** Geist in `brand/` (the logo lockup is outlined from 1.3.1) and the major version of
   `@types/node` (it matches the Node.js the website runs on). The reasons are in `dependabot.yml`.
 - **Tool versions:** Rust in `rust-toolchain.toml` (and in `crates/timelake-wasm/rust-toolchain.toml`, which adds the
@@ -200,13 +210,24 @@ uv run python scripts/release.py 0.4.0         # checks, bumps, changelog sectio
 uv run python scripts/release.py 0.4.0 --push  # the same, then pushes main, waits for CI, and pushes the tag
 ```
 
-The script runs `cargo semver-checks` on the library crates against the previous tag, so a patch release can't
-break the API, then sets the version in every package, turns `## Unreleased` into the release's section, rebuilds
-the WASM bundle, runs the checks, commits and tags. With `--push`, it pushes `main` first and waits for CI to pass on
-that commit; only then does it push the tag. If CI fails, the tag stays local: fix `main` and tag the fixed commit.
-`publish.yml` checks the same before it publishes anything, so a tag on a commit without a passing CI run publishes
-nothing. CI runs every commit on `main` to the end (only a pull request's older runs are cancelled), so every release
-commit has a run.
+The script runs `cargo semver-checks` on the library crates against the previous tag, so a patch release can't break the
+API; `timebench orders`, which tries every order of events around a commit
+([bench/README.md](bench/README.md#orders-of-events-around-a-commit)); and `timebench compat`, which uses tables with
+this version and the last release in turns ([bench/README.md](bench/README.md#beside-the-last-release)). What `compat`
+names as wrong in the last release belongs in the release notes. The script then sets the version in every package, turns
+`## Unreleased` into the release's section, rebuilds the WASM bundle, adds the release's upgrade fixture, runs the
+checks, commits and tags. With `--push`, it pushes `main` first and waits
+for CI to pass on that commit; only then does it push the tag. If CI fails, the tag stays local: fix `main` and tag the
+fixed commit. `publish.yml` checks the same before it publishes anything, so a tag on a commit without a passing CI run
+publishes nothing. CI runs every commit on `main` to the end (only a pull request's older runs are cancelled), so every
+release commit has a run.
+
+**Upgrade fixtures** (`fixtures/upgrade/<version>`) are small lakes written by each release's own CLI. The Rust, Python,
+and TypeScript tests read every one and compare it with its `expect.json`, whose answers come from the rows, not from
+the release; the Rust tests also upgrade, append to, and maintain a copy. `scripts/upgrade_fixture.py` writes them, and
+an existing one is never written again: it stands for the tables people have. A change to the table format that needs
+new state in the fixtures extends the script, for the versions from then on. `fixtures/upgrade/future` has a format
+version no release knows, which every reader must refuse.
 
 Pushing the tag starts two workflows:
 

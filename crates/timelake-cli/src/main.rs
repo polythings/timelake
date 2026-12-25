@@ -8,10 +8,12 @@ mod settings;
 use std::io::{Read, Write};
 use std::time::Instant;
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use clap::{Parser, Subcommand, ValueEnum};
+use timelake::arrow::array::RecordBatch;
+use timelake::arrow::datatypes::SchemaRef;
 use timelake::datafusion::prelude::DataFrame;
-use timelake::{Lake, MaintainOptions, MaintainReport, MaintainSteps, Session, TableName, UpgradeOptions};
+use timelake::{Error, Lake, MaintainOptions, MaintainReport, MaintainSteps, Session, TableName, UpgradeOptions};
 
 use crate::load::{LoadArgs, TableDef};
 
@@ -145,6 +147,10 @@ struct SqlArgs {
     /// --set datafusion.execution.target_partitions=32.
     #[arg(long = "set", value_parser = parse_kv)]
     settings: Vec<(String, String)>,
+    /// After each statement, print to stderr what it read: files and row groups read and pruned, cache hits, and
+    /// requests by kind. As a JSON object with --format json.
+    #[arg(long)]
+    stats: bool,
     /// Benchmark mode: run 1 + N times, print {"times": [...], "rows": n} as JSON.
     #[arg(long, hide = true)]
     bench_runs: Option<usize>,
@@ -304,7 +310,16 @@ async fn sql(lake: Lake, args: SqlArgs, started: Instant) -> Result<()> {
         return bench::run(&session, &sql, runs, started.elapsed().as_secs_f64(), args.proxy_admin.as_deref()).await;
     }
     for statement in session.parse(&sql)? {
-        print_df(session.execute(statement).await?, args.format).await?;
+        if args.stats {
+            let result = session.execute_with_stats(statement).await?;
+            print_batches(result.schema, &result.batches, args.format)?;
+            match args.format {
+                Format::Json => eprintln!("{}", serde_json::to_string(&result.stats)?),
+                _ => eprintln!("{}", result.stats),
+            }
+        } else {
+            print_df(session.execute(statement).await?, args.format).await?;
+        }
     }
     Ok(())
 }
@@ -337,20 +352,67 @@ async fn upgrade(lake: &Lake, tables: Vec<String>, opts: &UpgradeOptions) -> Res
     Ok(())
 }
 
+/// The files that compaction left alone, the first [`LISTED_FILES`] of them.
+fn list_unmatched(r: &MaintainReport) {
+    for file in r.files_unmatched.iter().take(LISTED_FILES) {
+        println!("  left {file}");
+    }
+}
+
 async fn maintain(lake: &Lake, tables: Vec<String>, opts: MaintainOptions) -> Result<()> {
+    let mut failed = 0;
     for (name, label) in targets(lake, tables).await? {
-        let (t, r) = lake.table(name).await?.maintain(opts.clone()).await?;
-        println!("{label}: {} → v{}", maintained(&r), t.version());
+        match lake.table(name).await?.maintain(opts.clone()).await {
+            Ok((t, r)) => {
+                println!("{label}: {} → v{}", maintained(&r), t.version());
+                list_unmatched(&r);
+            }
+            // The rest of the run is done, and the other tables don't depend on it.
+            Err(Error::RollupNotRefreshed { message, report, .. }) => {
+                println!("{label}: {}", maintained(&report));
+                list_unmatched(&report);
+                eprintln!("{label}: {message}");
+                failed += 1;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    if failed > 0 {
+        bail!("{failed} tables have rollups that were not refreshed");
     }
     Ok(())
 }
 
+/// How many of the files that compaction left alone are printed.
+const LISTED_FILES: usize = 20;
+
 /// What a maintenance run did, in one line.
 fn maintained(r: &MaintainReport) -> String {
+    let waiting = match r.objects_waiting {
+        0 => String::new(),
+        n => format!(" ({n} more once no running query can need them)"),
+    };
+    let kept = match r.objects_kept {
+        0 => String::new(),
+        n => format!(", kept {n} due for deletion but still in use"),
+    };
+    let outside = match r.objects_outside {
+        0 => String::new(),
+        n => format!(", left {n} no longer used in another store"),
+    };
     let more = if r.more_to_compact { "; more to compact, run again" } else { "" };
+    let unmatched = match r.files_unmatched.len() {
+        0 => String::new(),
+        n => format!("; left {n} files whose columns can't be matched with the table's"),
+    };
+    let skipped = match r.rollup_rows_skipped {
+        0 => String::new(),
+        n => format!(", up to {n} rows not in them: dropped, or the rest of their bucket was"),
+    };
     format!(
-        "compacted {} partitions ({} → {} files, {} rows, {} duplicates removed, {:.1} MB read{more}), dropped {} \
-         partitions ({} files), refreshed {} rollups ({} rows), expired {} snapshots, deleted {} objects in {:.2}s",
+        "compacted {} partitions ({} → {} files, {} rows, {} duplicates removed, {:.1} MB read{more}{unmatched}), \
+         dropped {} partitions ({} files), refreshed {} rollups ({} rows{skipped}), expired {} snapshots, deleted {} \
+         objects{waiting}{kept}{outside} in {:.2}s",
         r.partitions_compacted,
         r.files_rewritten,
         r.files_written,
@@ -388,7 +450,10 @@ async fn duckdb(lake: &Lake, table: &str) -> Result<()> {
         );
     }
     println!("SELECT * FROM iceberg_scan('{}');", t.location());
-    if let Some(lvi) = t.last_value_index() {
+    println!("-- only v{}, without the requests that look up the newest version for every query:", t.version());
+    println!("SELECT * FROM iceberg_scan('{}/metadata/v{}.metadata.json');", t.location(), t.version());
+    // An index that queries don't read can have another column's values, or lack series.
+    if let Some(lvi) = t.last_value_index().filter(|_| t.contract().index_counts()) {
         println!("-- newest row per series (Timelake last-value index for v{}):", t.version());
         println!("SELECT * FROM read_parquet('{lvi}');");
     }
@@ -399,22 +464,25 @@ async fn duckdb(lake: &Lake, table: &str) -> Result<()> {
 /// (`SET`) prints nothing.
 async fn print_df(df: DataFrame, format: Format) -> Result<()> {
     let schema = std::sync::Arc::new(df.schema().as_arrow().clone());
-    let batches = df.collect().await?;
+    print_batches(schema, &df.collect().await?, format)
+}
+
+fn print_batches(schema: SchemaRef, batches: &[RecordBatch], format: Format) -> Result<()> {
     let mut out = std::io::stdout().lock();
     if schema.fields().is_empty() && !matches!(format, Format::None) {
         return Ok(());
     }
     match format {
         Format::Table => {
-            let table = timelake::arrow::util::pretty::pretty_format_batches_with_schema(schema, &batches)?;
+            let table = timelake::arrow::util::pretty::pretty_format_batches_with_schema(schema, batches)?;
             writeln!(out, "{table}")?;
         }
         Format::Csv => {
             let mut w = timelake::arrow::csv::Writer::new(out);
             if batches.is_empty() {
-                w.write(&timelake::arrow::array::RecordBatch::new_empty(schema))?;
+                w.write(&RecordBatch::new_empty(schema))?;
             }
-            for b in &batches {
+            for b in batches {
                 w.write(b)?;
             }
         }
@@ -422,13 +490,13 @@ async fn print_df(df: DataFrame, format: Format) -> Result<()> {
             let mut w = timelake::arrow::json::WriterBuilder::new()
                 .with_explicit_nulls(true)
                 .build::<_, timelake::arrow::json::writer::LineDelimited>(out);
-            for b in &batches {
+            for b in batches {
                 w.write(b)?;
             }
             w.finish()?;
         }
         Format::None => {
-            writeln!(out, "{} rows", batches.iter().map(timelake::arrow::array::RecordBatch::num_rows).sum::<usize>())?;
+            writeln!(out, "{} rows", batches.iter().map(RecordBatch::num_rows).sum::<usize>())?;
         }
     }
     Ok(())
@@ -445,11 +513,20 @@ mod tests {
             files_dropped: 3,
             bytes_rewritten: 2_500_000,
             more_to_compact: true,
+            objects_deleted: 7,
+            objects_waiting: 5,
+            objects_kept: 2,
+            objects_outside: 1,
             ..Default::default()
         };
         let line = maintained(&r);
         assert!(line.contains("2.5 MB read; more to compact, run again)"), "{line}");
         assert!(line.contains("dropped 0 partitions (3 files)"), "{line}");
+        let deleted = "deleted 7 objects (5 more once no running query can need them), kept 2 due for deletion but";
+        assert!(line.contains(deleted), "{line}");
+        assert!(line.contains("still in use, left 1 no longer used in another store in "), "{line}");
+        let line = maintained(&MaintainReport { files_unmatched: vec!["a".into(), "b".into()], ..Default::default() });
+        assert!(line.contains("0.0 MB read; left 2 files whose columns can't be matched"), "{line}");
     }
 
     /// A cause the message before it ends with is left out; one that only appears inside it is kept.

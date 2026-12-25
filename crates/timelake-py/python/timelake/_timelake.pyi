@@ -13,14 +13,24 @@ from timelake._types import (
     CacheStats,
     HasArrowSchema,
     MaintainReport,
+    QueryStats,
+    RequestStats,
     TableInfo,
     UpgradeReport,
 )
 
-__all__ = ["ConflictError", "Lake", "Table"]
+__all__ = ["ConflictError", "Lake", "RollupError", "Table"]
 
 class ConflictError(RuntimeError):
     """Another writer committed first and the operation could not be rebased onto its commit."""
+
+class RollupError(RuntimeError):
+    """Maintenance could not refresh a rollup, or read one before dropping partitions, and did the rest.
+
+    ``report`` says what it did. The message says why, and which partitions past the retention stay.
+    """
+
+    report: MaintainReport
 
 @final
 class Lake:
@@ -78,8 +88,11 @@ class Lake:
             properties: Extra table properties.
 
         Raises:
-            FileExistsError: The table already exists.
+            FileExistsError: The table already exists. If the call that created it stopped before it wrote the
+                version hint, which readers that can't list need, this one has written it.
             ValueError: The name, schema, chunk, retention or a property value is invalid.
+            RuntimeError: "commit outcome unknown": the table may have been created or not. Create it again:
+                ``FileExistsError`` means that it is there.
         """
 
     def table(self, name: str) -> Table:
@@ -90,19 +103,47 @@ class Lake:
         """
 
     def tables(self) -> list[str]:
-        """Names of all tables as ``"namespace.table"``."""
+        """Names of all tables as ``"namespace.table"``, without dropped ones."""
 
     def drop_table(self, name: str) -> None:
-        """Deletes a table and its files. Dropping a table that doesn't exist does nothing."""
+        """Deletes a table and its files. Dropping a table that doesn't exist does nothing.
+
+        A marker and the version hint stay in its directory. By them, a process that still writes to the table
+        notices the drop, and the next table created under the name goes on from the marker's version number.
+        If a drop was cut short, dropping the table again deletes the rest.
+
+        It drops the table that has the name now. Before you repeat a drop that failed, make sure that no other
+        process has created a new table under the name since: it would be dropped, with its rows.
+
+        Raises:
+            ConflictError: The table changed all the time while it was being dropped; it is still there.
+            RuntimeError: "commit outcome unknown": the table may have been dropped or not.
+        """
 
     def sql(self, query: str, namespace: str = "default") -> pa.Table:
         """Runs SQL and returns the result. Unqualified table names resolve in ``namespace``.
 
         Besides queries, it runs ``CREATE``, ``DROP`` and ``REFRESH MATERIALIZED ROLLUP``, which return one row
-        with the rollup and the rows it took.
+        with the rollup, the rows it took, and the rows of the raw table it left out.
 
         Raises:
             RuntimeError: The query failed to plan or run.
+        """
+
+    def sql_with_stats(self, query: str, namespace: str = "default") -> tuple[pa.Table, QueryStats]:
+        """Runs SQL like ``sql``, and also returns what the query read.
+
+        The ``scan`` counts are the query's own. The caches and the store are shared by the lake's users, so the
+        other counts include what queries running at the same time did.
+
+        Raises:
+            RuntimeError: The query failed to plan or run.
+        """
+
+    def request_stats(self) -> RequestStats:
+        """The requests sent to the object store since the lake was opened, by kind, with retries.
+
+        All zero for local files.
         """
 
     def cache_stats(self) -> CacheStats | None:
@@ -120,7 +161,10 @@ class Lake:
 
 @final
 class Table:
-    """A Timelake table. Methods that commit (``append``, ``maintain``) advance this handle to the new version."""
+    """A Timelake table. Methods that commit (``append``, ``maintain``) advance this handle to the new version.
+
+    After "commit outcome unknown" the handle is at the table's newest version.
+    """
 
     @property
     def name(self) -> str:
@@ -152,12 +196,14 @@ class Table:
             data: A pyarrow RecordBatch, Table or RecordBatchReader, a polars DataFrame, or anything with
                 ``__arrow_c_stream__``.
             batch_id: Idempotency key: a batch id that was already committed is skipped and reported with
-                ``duplicate=True``.
+                ``duplicate=True``, as long as the snapshot of that commit is kept.
             maintain: Overrides the table's auto-maintenance setting for this append.
 
         Raises:
             ValueError: The data doesn't fit the table schema.
             ConflictError: A concurrent commit could not be rebased.
+            RuntimeError: "commit outcome unknown": the rows may be in the table or not. Append them again with the
+                same batch id.
         """
 
     def maintain(
@@ -165,8 +211,15 @@ class Table:
     ) -> MaintainReport:
         """Compacts (sort and dedup), applies retention, refreshes the table's rollups and expires old snapshots.
 
+        Works on the newest version of the table, whichever one this handle has. Files that another process replaces
+        meanwhile are left to it, and the run goes on with the rest.
+
         Raises:
-            ConflictError: A concurrent commit could not be rebased.
+            ConflictError: Other processes replaced the files it was working on several times in a row, or kept
+                committing first. Call it again.
+            RollupError: A rollup could not be refreshed or read. The rest is done, and this handle is at the newest
+                version.
+            RuntimeError: "commit outcome unknown": the change may be in the table or not. Make it again.
         """
 
     def upgrade(self, dry_run: bool = False, compact: bool = True, keep_snapshots: str = "7d") -> UpgradeReport:
@@ -182,17 +235,21 @@ class Table:
 
         Raises:
             ConflictError: A concurrent commit could not be rebased.
+            RuntimeError: "commit outcome unknown": the change may be in the table or not. Make it again.
         """
 
     def set_properties(self, properties: Mapping[str, str | None]) -> None:
         """Changes table settings, such as ``{"read_dedup": "false"}``; ``None`` returns one to its default.
 
         Settings are named with or without the ``timelake.`` prefix, with dashes or underscores. Keys outside it
-        are Iceberg properties. The change is one commit of new metadata, with no new snapshot.
+        are Iceberg properties. The change is one commit of new metadata, with no new snapshot. ``time_column``,
+        ``series_key``, and ``ingest_time_column`` only take the names that the same columns have now, after another
+        program renamed them.
 
         Raises:
             ValueError: An unknown setting, a bad value, or one that is fixed when the table is created.
             ConflictError: A concurrent commit could not be rebased.
+            RuntimeError: "commit outcome unknown": the change may be in the table or not. Make it again.
         """
 
     def rollback(self, snapshot_id: int) -> None:
@@ -200,10 +257,14 @@ class Table:
 
         Raises:
             KeyError: The table has no snapshot with this id.
+            ConflictError: A concurrent commit could not be rebased.
+            RuntimeError: "commit outcome unknown": the rollback may have gone through or not. ``refresh()``, and look
+                at ``current_snapshot`` in ``info()`` before rolling back again: a second rollback also takes out what
+                others appended after the first one.
         """
 
     def refresh(self) -> None:
-        """Reloads the latest committed version."""
+        """Reloads the latest committed version; of the new table, if this one was dropped and created again."""
 
     def info(self) -> TableInfo:
         """Contract, size and layout of the current version: the fields of ``timelake info --json``."""

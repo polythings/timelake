@@ -2,11 +2,13 @@
 
 use std::sync::Arc;
 
-use arrow_array::{Array, ArrayRef, RecordBatch, RecordBatchOptions, new_null_array};
+use arrow_array::cast::AsArray;
+use arrow_array::{Array, ArrayRef, MapArray, RecordBatch, RecordBatchOptions, new_null_array};
 use arrow_cast::cast;
-use arrow_json::writer::JsonArray;
+use arrow_cast::display::{ArrayFormatter, FormatOptions};
+use arrow_json::writer::{Encoder, EncoderFactory, EncoderOptions, JsonArray, NullableEncoder, make_encoder};
 use arrow_ord::sort::{SortOptions, sort_to_indices};
-use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use arrow_schema::{ArrowError, DataType, Field, FieldRef, Schema, SchemaRef};
 use arrow_select::concat::concat;
 use arrow_select::interleave::interleave_record_batch;
 
@@ -22,7 +24,8 @@ pub(crate) fn iso(micros: i64) -> String {
 /// Batches as one JSON array of objects, with nulls written out.
 pub(crate) fn to_json(batches: &[RecordBatch]) -> Result<String> {
     let mut buf = vec![];
-    let mut writer = arrow_json::WriterBuilder::new().with_explicit_nulls(true).build::<_, JsonArray>(&mut buf);
+    let options = arrow_json::WriterBuilder::new().with_explicit_nulls(true);
+    let mut writer = options.with_encoder_factory(Arc::new(KeysAsText)).build::<_, JsonArray>(&mut buf);
     for batch in batches {
         writer.write(batch)?;
     }
@@ -31,9 +34,62 @@ pub(crate) fn to_json(batches: &[RecordBatch]) -> Result<String> {
     String::from_utf8(buf).map_err(|e| Error::invalid(e.to_string()))
 }
 
+/// Writes maps whose keys aren't text as objects, too, since JSON has no other keys. Arrow's writer refuses them.
+#[derive(Debug)]
+struct KeysAsText;
+
+impl EncoderFactory for KeysAsText {
+    fn make_default_encoder<'a>(
+        &self,
+        _field: &'a FieldRef,
+        array: &'a dyn Array,
+        options: &'a EncoderOptions,
+    ) -> Result<Option<NullableEncoder<'a>>, ArrowError> {
+        let Some(map) = array.as_map_opt() else { return Ok(None) };
+        if matches!(map.key_type(), DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View) {
+            return Ok(None);
+        }
+        let object = Object {
+            map,
+            keys: ArrayFormatter::try_new(map.keys(), &FormatOptions::default())?,
+            values: make_encoder(&map.entries().fields()[1], map.values(), options)?,
+        };
+        Ok(Some(NullableEncoder::new(Box::new(object), map.nulls().cloned())))
+    }
+}
+
+/// The objects for the values of `map`.
+struct Object<'a> {
+    map: &'a MapArray,
+    keys: ArrayFormatter<'a>,
+    values: NullableEncoder<'a>,
+}
+
+impl Encoder for Object<'_> {
+    fn encode(&mut self, row: usize, out: &mut Vec<u8>) {
+        // Offsets are never negative.
+        let offset = |row: usize| usize::try_from(self.map.value_offsets()[row]).unwrap_or(0);
+        let (start, end) = (offset(row), offset(row + 1));
+        out.push(b'{');
+        for entry in start..end {
+            if entry > start {
+                out.push(b',');
+            }
+            out.extend_from_slice(serde_json::Value::from(self.keys.value(entry).to_string()).to_string().as_bytes());
+            out.push(b':');
+            if self.values.is_null(entry) {
+                out.extend_from_slice(b"null");
+            } else {
+                self.values.encode(entry, out);
+            }
+        }
+        out.push(b'}');
+    }
+}
+
 /// The wider of two types of one column in different files, as Iceberg's type promotions widen
 /// them (`int` to `long`, `float` to `double`, a decimal's precision).
-fn wider(one: &DataType, other: &DataType) -> Option<DataType> {
+pub(crate) fn wider(one: &DataType, other: &DataType) -> Option<DataType> {
     use DataType::{Decimal128, Float32, Float64, Int32, Int64};
     Some(match (one, other) {
         _ if one == other => one.clone(),
@@ -46,32 +102,36 @@ fn wider(one: &DataType, other: &DataType) -> Option<DataType> {
 
 /// `batches` in one schema, columns matched by name: files written with different schemas, or
 /// projected to different columns, hold different columns or narrower types. A column a batch
-/// lacks is null there.
+/// lacks is null there. One with nulls only has any type, since it can be of a file without the
+/// column.
 pub(crate) fn unify(batches: Vec<RecordBatch>) -> Result<(SchemaRef, Vec<RecordBatch>)> {
     let Some(first) = batches.first() else { return Ok((Arc::new(Schema::empty()), vec![])) };
     let schema = first.schema();
     if batches.iter().all(|b| b.schema() == schema) {
         return Ok((schema, batches));
     }
-    let mut fields: Vec<Field> = vec![];
-    for f in batches.iter().flat_map(|b| b.schema().fields().iter().cloned().collect::<Vec<_>>()) {
-        match fields.iter_mut().find(|g| g.name() == f.name()) {
-            Some(g) => {
-                let ty = wider(g.data_type(), f.data_type()).ok_or_else(|| {
-                    Error::invalid(format!(
-                        "column {} is {} in one file and {} in another",
-                        f.name(),
-                        g.data_type(),
-                        f.data_type()
-                    ))
-                })?;
-                *g = g.clone().with_data_type(ty);
-            }
+    // Each column, and whether a batch has a value in it.
+    let mut fields: Vec<(Field, bool)> = vec![];
+    for (f, column) in batches.iter().flat_map(|b| b.schema_ref().fields().iter().zip(b.columns())) {
+        let has_values = !only_nulls(column);
+        let Some((g, had_values)) = fields.iter_mut().find(|(g, _)| g.name() == f.name()) else {
             // Nullable: a batch without the column fills it with nulls.
-            None => fields.push(f.as_ref().clone().with_nullable(true)),
-        }
+            fields.push((f.as_ref().clone().with_nullable(true), has_values));
+            continue;
+        };
+        let ty = match wider(g.data_type(), f.data_type()) {
+            Some(ty) => ty,
+            None if !has_values => g.data_type().clone(),
+            None if !*had_values => f.data_type().clone(),
+            None => {
+                let (name, one, other) = (f.name(), g.data_type(), f.data_type());
+                return Err(Error::invalid(format!("column {name} is {one} in one file and {other} in another")));
+            }
+        };
+        *g = g.clone().with_data_type(ty);
+        *had_values |= has_values;
     }
-    let schema = Arc::new(Schema::new(fields));
+    let schema = Arc::new(Schema::new(fields.into_iter().map(|(f, _)| f).collect::<Vec<_>>()));
     let aligned = batches
         .iter()
         .map(|b| {
@@ -80,8 +140,8 @@ pub(crate) fn unify(batches: Vec<RecordBatch>) -> Result<(SchemaRef, Vec<RecordB
                 .iter()
                 .map(|f| match b.column_by_name(f.name()) {
                     Some(c) if c.data_type() == f.data_type() => Ok(c.clone()),
-                    Some(c) => Ok(cast(c, f.data_type())?),
-                    None => Ok(new_null_array(f.data_type(), b.num_rows())),
+                    Some(c) if !only_nulls(c) => Ok(cast(c, f.data_type())?),
+                    _ => Ok(new_null_array(f.data_type(), b.num_rows())),
                 })
                 .collect::<Result<Vec<ArrayRef>>>()?;
             let options = RecordBatchOptions::new().with_row_count(Some(b.num_rows()));
@@ -89,6 +149,10 @@ pub(crate) fn unify(batches: Vec<RecordBatch>) -> Result<(SchemaRef, Vec<RecordB
         })
         .collect::<Result<Vec<_>>>()?;
     Ok((schema, aligned))
+}
+
+fn only_nulls(column: &ArrayRef) -> bool {
+    column.null_count() == column.len()
 }
 
 /// The rows a query returns, in its order and within its limit: by time when the batches have the time column,
@@ -158,13 +222,18 @@ pub(crate) fn rows_json(batches: Vec<RecordBatch>, spec: &QuerySpec) -> Result<S
 
 #[cfg(test)]
 mod tests {
+    use arrow_array::builder::{
+        ArrayBuilder, BinaryBuilder, BooleanBuilder, Float64Builder, Int32Builder, Int64Builder, ListBuilder,
+        MapBuilder, StringBuilder, StructBuilder, TimestampMicrosecondBuilder,
+    };
+    use arrow_array::{Int32Array, Int64Array, StringArray};
+    use timelake_format::rows::UTC;
+
     use super::*;
 
     /// Files with different columns, or a column at a narrower type, give one table of rows.
     #[test]
     fn rows_of_files_with_different_columns() {
-        use arrow_array::{Int32Array, Int64Array, StringArray};
-
         let old = RecordBatch::try_from_iter([("v", Arc::new(Int32Array::from(vec![1])) as ArrayRef)]).unwrap();
         let new = RecordBatch::try_from_iter([
             ("tag", Arc::new(StringArray::from(vec!["a"])) as ArrayRef),
@@ -173,6 +242,82 @@ mod tests {
         .unwrap();
         let json = rows_json(vec![old, new], &QuerySpec::default()).unwrap();
         assert_eq!(json, r#"[{"v":1,"tag":null},{"v":1099511627776,"tag":"a"}]"#);
+    }
+
+    /// `builder` with what `fill` adds.
+    fn filled<B>(mut builder: B, fill: impl FnOnce(&mut B)) -> B {
+        fill(&mut builder);
+        builder
+    }
+
+    /// A map of the two `keys` to 0 and null.
+    fn map(keys: impl ArrayBuilder) -> ArrayRef {
+        let values = filled(Int32Builder::new(), |v| v.append_slice(&[0]));
+        let mut map = MapBuilder::new(None, keys, filled(values, Int32Builder::append_null));
+        map.append(true).unwrap();
+        Arc::new(map.finish())
+    }
+
+    #[test]
+    fn map_keys_are_text() {
+        let times = TimestampMicrosecondBuilder::new().with_timezone(UTC);
+        let points =
+            StructBuilder::new(vec![Field::new("x", DataType::Int32, true)], vec![Box::new(Int32Builder::new())]);
+        let points = filled(points, |points| {
+            for x in [1, 2] {
+                points.field_builder::<Int32Builder>(0).unwrap().append_value(x);
+                points.append(true);
+            }
+        });
+        let texts = filled(StringBuilder::new(), |b| ["a", "\""].iter().for_each(|v| b.append_value(v)));
+        let bytes = filled(BinaryBuilder::new(), |b| [b"\"", b"\xff"].iter().for_each(|v| b.append_value(v)));
+        for (column, expected) in [
+            (map(texts), r#"{"a":0,"\"":null}"#),
+            (map(filled(Int32Builder::new(), |b| b.append_slice(&[-1, 10]))), r#"{"-1":0,"10":null}"#),
+            // More digits than a number has in JavaScript.
+            (
+                map(filled(Int64Builder::new(), |b| b.append_slice(&[i64::MAX, 0]))),
+                r#"{"9223372036854775807":0,"0":null}"#,
+            ),
+            (map(filled(Float64Builder::new(), |b| b.append_slice(&[0.5, f64::NAN]))), r#"{"0.5":0,"NaN":null}"#),
+            (map(filled(BooleanBuilder::new(), |b| b.append_slice(&[true, false]))), r#"{"true":0,"false":null}"#),
+            (
+                map(filled(times, |b| b.append_slice(&[0, 1_500]))),
+                r#"{"1970-01-01T00:00:00Z":0,"1970-01-01T00:00:00.001500Z":null}"#,
+            ),
+            (map(bytes), r#"{"22":0,"ff":null}"#),
+            (map(points), r#"{"{x: 1}":0,"{x: 2}":null}"#),
+        ] {
+            let batch = RecordBatch::try_from_iter([("m", column)]).unwrap();
+            assert_eq!(to_json(&[batch]).unwrap(), format!(r#"[{{"m":{expected}}}]"#));
+        }
+    }
+
+    /// Maps in a list, with maps in them, some empty or null.
+    #[test]
+    fn map_keys_inside_a_column_are_text() {
+        let inner = MapBuilder::new(None, Int32Builder::new(), Int32Builder::new());
+        let mut lists = ListBuilder::new(MapBuilder::new(None, Int32Builder::new(), inner));
+        let maps = lists.values();
+        maps.keys().append_slice(&[1, 2]);
+        maps.values().keys().append_slice(&[3, 4]);
+        maps.values().values().append_slice(&[5, 6]);
+        maps.values().append(true).unwrap();
+        maps.values().append(false).unwrap();
+        maps.append(true).unwrap();
+        lists.append(true);
+        let maps = lists.values();
+        maps.append(true).unwrap();
+        maps.append(false).unwrap();
+        maps.keys().append_value(7);
+        maps.values().append(true).unwrap();
+        maps.append(true).unwrap();
+        lists.append(true);
+        lists.append(false);
+        let batch = RecordBatch::try_from_iter([("l", Arc::new(lists.finish()) as ArrayRef)]).unwrap();
+        let expected = r#"[{"l":[{"1":{"3":5,"4":6},"2":null}]},{"l":[{},null,{"7":{}}]},{"l":null}]"#;
+        assert_eq!(to_json(std::slice::from_ref(&batch)).unwrap(), expected);
+        assert_eq!(to_json(&[batch.slice(1, 1)]).unwrap(), r#"[{"l":[{},null,{"7":{}}]}]"#);
     }
 
     #[test]

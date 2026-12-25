@@ -31,11 +31,14 @@ Timelake’s own options work with every backend:
 | `timelake_version_lookup` | How a table’s first load in a process finds the newest version: `list` (one LIST of `metadata/v…`, sent with the head GET) or `hint` (GET `version-hint.text` with the head, then a HEAD of the next version). Default `list` where the store can list by prefix. See [trade-offs](#request-options-trade-offs). |
 | `timelake_freshness_check` | How a reader that already has a table version checks for a newer one: `head` (a HEAD of the next metadata file) or `list` (a LIST of that exact name). Default `head`; `list` on Tigris. `list` needs S3, GCS, or Azure. |
 | `timelake_warm_connections` | How many connections a table’s first load opens ahead of the data reads, with small HEAD requests. Default `0`. |
+| `timelake_request_rate` | How many requests a second go to the store: `adaptive` (no limit until the store throttles), a number (a cap), or `off`. Default `adaptive`. See [trade-offs](#request-options-trade-offs). |
 | `timelake_cache` | The [block cache](#block-cache): `off`, `memory`, or `disk` (memory and a directory shared by every process on the machine). Default `memory` for object stores and HTTPS, `off` for local disk. |
 | `timelake_cache_dir` | The disk cache's directory. Default `timelake` in the OS cache directory (`~/Library/Caches`, `$XDG_CACHE_HOME` or `~/.cache`, `%LOCALAPPDATA%`). |
 | `timelake_cache_memory_bytes`, `timelake_cache_disk_bytes` | The caches' budgets. Default 268435456 (256 MiB) and 4294967296 (4 GiB). |
 | `timelake_cache_block_bytes` | The block size. Default 1048576 (1 MiB). |
 | `timelake_cache_request_bytes` | The largest GET the cache sends: longer runs of missing blocks are split into parts fetched at once. Default 1048576 (1 MiB); `0` for no limit. More, smaller requests finish sooner when each request streams at a limited rate, as on S3 (about 50–90 MiB/s), at the price of more requests. |
+| `timelake_metadata_cache_bytes` | The most memory a lake object keeps of its tables’ [metadata files](#metadata-cache). Default 268435456 (256 MiB); `0` keeps none. The newest version of each table it loaded, with the list of its data files, is kept in addition. |
+| `timelake_conditional_write_check` | `on` tests the store's [conditional writes](#conditional-writes-are-required) with the first table that an opened lake creates; `off` trusts the store. Default `on`; the local disk needs no test. |
 | `timelake_local_root` | Write objects under a local directory (see below). |
 
 ```bash
@@ -71,11 +74,13 @@ Object stores charge per request as well as per GB. On AWS S3 Standard (us-east-
 | Request | Count | Why |
 | --- | ---: | --- |
 | PUT | 4 | the data file, its manifest, the manifest list, the last-value index |
+| HEAD | 1 | `vN.metadata.json`, during the uploads: is the version still there? |
 | PUT (conditional) | 1 | `vN+1.metadata.json`: the commit |
+| LIST | 1 | the metadata files: is the new version [the table’s](/docs/architecture#commit-protocol)? |
 | PUT | 2 | the version hint and the head, in the background |
 | GET | 2 | the head’s first bytes (so it never moves backwards) and the new file’s footer, in the background |
 
-So about 7 PUTs and 2 GETs: at one append per second, about $3 a day on S3. Each extra partition adds 1 PUT (and 1 GET for its footer); a large file is uploaded in parts. Inline maintenance adds the reads and writes of the files it compacts. With `timelake.head-format=none` a table has no head: 1 PUT and 2 GETs fewer per commit, and slower first queries.
+So about 7 PUTs, 1 LIST, 2 GETs, and 1 HEAD: at one append per second, about $3.50 a day on S3. Each extra partition adds 1 PUT (and 1 GET for its footer); a large file is uploaded in parts. Inline maintenance adds the reads and writes of the files it compacts. With `timelake.head-format=none` a table has no head: 1 PUT and 2 GETs fewer per commit, and slower first queries. The WebAssembly writer also GETs `vN.metadata.json` once, with the LIST. If another writer commits right after or before, the check reads its metadata file (1 GET), and a retry may read one more. After a server error or a timeout, the conditional PUT is sent again, each time after a GET that looks for the file. A LIST covers 1,000 metadata files; a table has far fewer unless it keeps thousands of snapshots.
 
 **Storing.** S3 Standard storage costs $0.023 per GB-month; an EBS gp3 disk, where a database keeps its data, costs $0.08. In the [TimescaleDB comparison](https://github.com/polythings/timelake/blob/main/bench/results/TIMESCALE.md) the same TSBS IoT data took 413 MB in TimescaleDB’s columnstore and 228 MB of Parquet in Timelake: about 6× less to keep in the bucket, before counting the server the database runs on.
 
@@ -84,8 +89,9 @@ So about 7 PUTs and 2 GETs: at one append per second, about $3 a day on S3. Each
 | Situation | Requests | Round trips |
 | --- | --- | --- |
 | First query on a table in this process, `timelake_version_lookup=list` (default) | 1 GET (head) + 1 LIST | 1 |
-| First query, `timelake_version_lookup=hint`, or plain HTTPS (can’t list) | 2 GETs (head, version hint) + 1 HEAD | 2 |
-| Later queries, after `version-check-interval` (1 s) | 1 HEAD (a LIST with `timelake_freshness_check=list`) | 1, while the query is planned |
+| First query, `timelake_version_lookup=hint`, or plain HTTPS (can’t list) | 3 GETs (head, version hint, metadata file) + 1 HEAD | 2 |
+| Later queries, after `version-check-interval` (1 s) | 2 HEADs (1 HEAD and 1 LIST with `timelake_freshness_check=list`); the first time after a load from the head, 1 HEAD and 1 GET of the metadata file | 1, while the query is planned |
+| The same, until the next commit, where a dropped table left a metadata file right after the newest version | about 10, for each such query | about 6 |
 | Later queries within `version-check-interval` | none | none |
 | Table without a head | + GETs of the metadata, manifest list, and manifests | + 2 |
 
@@ -96,24 +102,36 @@ Then each query reads its data: one GET per run of missing blocks, a few per fil
 **`timelake_version_lookup`: `list` or `hint`.** A first load has to learn the newest version, because the head and the version hint are written after a commit and can be behind.
 
 - `list` sends one LIST of `metadata/v…` together with the head GET. The listing names every committed version, so the head is confirmed or skipped in the same round trip. Cost: a LIST is priced like a PUT on S3, about 12 GETs.
-- `hint` GETs the version hint with the head, then sends a HEAD for the next version. No LIST, but one more round trip: about 60 ms from a laptop to S3 (first `latest` 305 ms instead of 240).
+- `hint` GETs the version hint with the head, then the version’s metadata file, with a HEAD for the next one. No LIST, but one more round trip: about 60 ms from a laptop to S3 (first `latest` 305 ms instead of 240).
 - **Why `list` is the default:** a first load happens once per table per process, so the LIST adds a fraction of a cent per thousand processes, while the round trip it saves is on every first query. Choose `hint` when very many short-lived processes each read a table once (serverless functions polling many tables) and request cost matters more than 60 ms.
 
 **`timelake_freshness_check`: `head` or `list`.** A process that already has a table checks for a newer version on later queries.
 
-- `head` sends a HEAD for the next metadata file. It is the cheapest request on most stores and fast when the answer is “not found” (about 55 ms on S3).
-- `list` lists that exact name. It costs about 12× a HEAD on S3, but on Tigris a HEAD of a missing key takes about 285 ms and the LIST about 40 ms.
+- `head` sends a HEAD for the next metadata file, together with one for the file of the version it has, which expiry deletes in time. It is the cheapest request on most stores and fast when the answer is “not found” (about 55 ms on S3).
+- `list` lists the next file’s exact name instead. It costs about 12× a HEAD on S3, but on Tigris a HEAD of a missing key takes about 285 ms and the LIST about 40 ms.
 - **Why the default is per store:** `head` everywhere, except Tigris, where `list` is about 245 ms faster on every check. Set `head` on Tigris to pay less per check and wait longer.
 
 **`version-check-interval`** (a [setting](/docs/settings) of a table or session, not a storage option). How long a reader uses a table version without checking for a newer one.
 
-- Within the interval a query sends no request for the table’s version: that saves one HEAD and its round trip (about 55 ms from a laptop to S3) on each query.
+- Within the interval a query sends no request for the table’s version: that saves two HEADs and their round trip (about 55 ms from a laptop to S3) on each query.
 - The price is freshness: a query can miss commits other processes made in the last interval. The process’s own commits are always seen, and writers always check, since a commit is a conditional write.
+- A check that fails doesn’t count: its query returns the error, and the next one checks again.
 - **Why the default is 1 second:** results then lag other writers by at most a second, as they did before the setting existed, and the queries of one dashboard refresh share one check. Raise it for dashboards that refresh often and can be that far behind.
 
 **`timelake_warm_connections`.** Opens connections early so data reads don’t wait for TCP and TLS setup.
 
 - **Why it is off:** measured on S3 and Tigris, it saved at most about 20 ms on first scans and nothing on point queries, and each connection costs a HEAD request. Try it if your client is far from the store.
+
+**`timelake_request_rate`: `adaptive`, a number, or `off`.** A store answers 429 or 503 when it gets more requests than it takes. S3 starts at 5,500 reads and 3,500 writes a second per prefix, and raises that over minutes.
+
+- With `off`, each throttled request waits and is sent again, and the other requests go on at the same rate. Requests keep failing for as long as there are many clients.
+- `adaptive` also lowers the rate of all requests that the lake sends to the store: to half of what it was, then up by 5% a second while no request is throttled. The limit goes away at twice the rate that was throttled. Nothing is limited before the first throttled request.
+- While a limit holds, requests for the metadata of tables (their `metadata/` folders) go before those for data. So a commit doesn’t wait behind the reads of a large scan, which would let other writers get ahead of it. Both share the one rate. Of every 5 requests, one is for data if any wait, so scans go on when there is no end to the others.
+- Each lake that a process opens has a limit of its own, as each process has, and none goes below 5 requests a second (or the cap, if that is lower). Many of them at once can still overload a store, and some queries fail then. Open one lake per process and use it for all queries. If several processes share a prefix that throttles, give each a number: its share of what the store takes.
+- A number is a cap that always holds, for a bucket shared with other systems, or a store with a known limit. It is lowered in the same way when the store throttles.
+- **Why `adaptive` is the default:** it costs nothing until a store throttles, and then most requests succeed the first time. In a simulation of 64 clients on a store that takes 500 requests a second, throttled requests went from more than 2,500 a second to fewer than 25. The price is speed: right after a throttled request, fewer requests go out than the store would take.
+
+`Lake.request_stats()` in Python and `timelake sql --stats` count throttled requests.
 
 **`timelake.head-format=none`** (a table property, for writers). No head: 1 PUT and 2 GETs fewer per commit, and first queries fall back to the metadata chain (3 round trips instead of 1 for `latest`).
 
@@ -128,11 +146,39 @@ Nothing that can change is cached: the version hint, the head, listings, and `vN
 
 Measured on S3 from an EC2 instance in the same region: TSBS IoT repeat queries took 16 ms instead of 54 (geometric mean) and sent no requests, and 16 clients ran 398 queries per second instead of 288. With the disk cache, a new process's first queries took 71 ms instead of 151. See [Performance history](/docs/performance).
 
-`Lake.cache_stats()` in Python and `Storage::cache_stats()` in Rust count blocks read from memory and disk, blocks fetched, and bytes fetched. The WebAssembly reader and the TypeScript client don't use it: the browser has its own cache.
+`Lake.cache_stats()` in Python and `Storage::cache_stats()` in Rust count blocks read from memory and disk, blocks fetched, and bytes fetched. `Lake.request_stats()` and `Storage::request_stats()` count every request sent to the store, by kind. The WebAssembly reader and the TypeScript client don't use it: the browser has its own cache.
+
+## Metadata cache
+
+A lake object also keeps metadata files in memory, already parsed: manifest lists, manifests, last-value indexes, and the footers of Parquet files. Like data files they never change, so they are never checked again. All sessions of the lake object share them. They have one budget, `timelake_metadata_cache_bytes`, and the least recently used go first. The sizes are estimates of the memory each takes, and a file larger than the whole budget is used but not kept.
+
+The footers of files with many columns take the most: in a table of 300 measurement columns, each took about 0.4 MB, and more row groups and pages per file add to that. If the tables you query need more than the budget, queries still give the same answers, but read some footers and manifests again, from the block cache or with a request each. Raise the budget for a process that queries many such tables; lower it for one with little memory.
+
+Two things take memory whatever the budget:
+
+- **The newest version of each table the lake object loaded** (at most 1,024 tables), with the list of its data files and their column statistics: about 0.1 MB for a file of 300 columns.
+- **The footers of a running query.** A query gets the footers of all files left after pruning before it starts, and keeps them until it ends. That includes files it turns out not to need, such as the older ones under `ORDER BY time DESC LIMIT 10`.
+
+With `0`, or a budget much smaller than the metadata in use, a process that commits often sends more requests: each commit reads the last-value index again, and for the new head it reads the head it replaces (instead of a footer from each file) and the footers of at most one file besides those it wrote. A process that makes one commit needs none of this again, and loses nothing with `0`.
 
 ## Conditional writes are required
 
-Commits create the next `vN.metadata.json` with put-if-absent: on S3 that is `If-None-Match: *`, which AWS S3 has supported since 2024; GCS and Azure use their own preconditions. A store that ignores the condition would let two concurrent writers both believe they committed. Timelake has been tested on local disk, RustFS, AWS S3, and S3 Express One Zone (correctness only). With an S3-compatible store you haven’t tested, check that a second put-if-absent of the same key fails (add `--endpoint-url` for the store):
+Commits create the next `vN.metadata.json` with put-if-absent: on S3 that is `If-None-Match: *`, which AWS S3 has supported since 2024; GCS and Azure use their own preconditions. A store that ignores the condition would let two concurrent writers both believe they committed. Listings must show a file as soon as it is written, as they do on S3, GCS, Azure, and R2: on a store where they lag, commits fail with “commit outcome unknown”, because the [check after the write](/docs/architecture#commit-protocol) doesn’t find them.
+
+Before an opened lake creates its first table, Timelake writes an object of its own (`<namespace>/<id>.probe`) twice and deletes it. The store must refuse the second write. If it doesn't, `create` fails with "does not support conditional writes", and no table is created. Each lake you open tests once, however many tables it creates, with two PUTs and a DELETE; `timelake_conditional_write_check=off` skips the test.
+
+- **Permissions:** the first table created through an opened lake needs write access to the namespace's prefix, not only to the table's. With less, `create` fails; allow it, or use `off`.
+- **A test write that fails,** such as on a network error, fails the create too, since it proves nothing. The next create tests again.
+- **If the writer may not delete objects,** the `.probe` object (one byte) stays. It is never taken for a table, but it keeps a namespace without tables in `namespaces()`.
+
+| Store | Conditional writes |
+| --- | --- |
+| Local disk, RustFS | Tested by CI on every change, with several writers that commit at once. |
+| AWS S3 | Used by the weekly [benchmark](/benchmarks), with one writer per table. |
+| S3 Express One Zone | Tested once, for correctness only. |
+| Tigris, GCS, Azure Blob Storage, Cloudflare R2, MinIO, and others | Documented by the stores, not tested with several Timelake writers. For Tigris, see below. |
+
+A table created elsewhere isn't tested when it is opened. To test a store by hand, check that a second put-if-absent of the same key fails (add `--endpoint-url` for the store):
 
 ```bash
 echo probe > probe.txt
@@ -140,8 +186,6 @@ aws s3api put-object --bucket my-bucket --key probe.txt --body probe.txt --if-no
 aws s3api put-object --bucket my-bucket --key probe.txt --body probe.txt --if-none-match '*'   # must fail: PreconditionFailed
 aws s3api delete-object --bucket my-bucket --key probe.txt
 ```
-
-Creating the same table twice is not a test: `create` sees the first table before it tries the conditional write.
 
 A probe from one place doesn't show what writers in different regions see. Tigris checks a conditional write against the latest state in one region only on its default `global` and dual-region buckets ([Tigris docs](https://www.tigrisdata.com/docs/objects/conditionals)), so writers in two regions could both commit the same version. Create a Tigris lake bucket as single-region or multi-region, or keep every writer in one region.
 

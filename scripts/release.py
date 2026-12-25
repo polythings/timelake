@@ -109,6 +109,12 @@ def specs(version: str) -> None:
     run("uv", "run", "python", "scripts/spec_index.py")
 
 
+def upgrade_fixture(version: str) -> None:
+    """Adds the lake this release writes, which every later version must read (`scripts/upgrade_fixture.py`)."""
+    run("cargo", "build", "-p", "timelake-cli")
+    run("uv", "run", "python", "scripts/upgrade_fixture.py", version, "--cli", "target/debug/timelake")
+
+
 def wait_for_ci(sha: str, tag: str) -> None:
     """Waits for the CI run of `sha` on main; exits unless it passes."""
     for _ in range(60):
@@ -163,6 +169,10 @@ def main() -> None:
                 kind,
             )
 
+    run("uv", "run", "timebench", "orders", capture=False)  # no order of events around a commit loses or doubles a row
+    run("uv", "run", "timebench", "orders", "--writer", "js", capture=False)  # nor with the JavaScript writer
+    run("uv", "run", "timebench", "compat", capture=False)  # this version and the last release use the same tables
+
     bump(args.version)
     changelog(args.version)
     specs(args.version)
@@ -171,6 +181,7 @@ def main() -> None:
     run("uv", "lock")
     run("bun", "install")
     run("bun", "run", "build:wasm", cwd=ROOT / "packages/timelake-client")
+    upgrade_fixture(args.version)
     run("prek", "run", "--all-files", "--hook-stage", "pre-push")
 
     run("git", "add", "-A")

@@ -10,7 +10,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import statistics
-from typing import TYPE_CHECKING, Any, Literal, TypedDict, cast
+from typing import TYPE_CHECKING, Any, Literal, NotRequired, TypedDict, cast
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
@@ -66,6 +66,8 @@ class RunRecord(TypedDict, total=False):
     """The systems of the run -> their title and every reader they have; absent in runs before 2026-10-21."""
     versions: dict[str, str]
     """Package -> version, for Timelake and every system and reader."""
+    builds: dict[str, dict[str, str]]
+    """Timelake's ``package`` and ``cli`` -> which build each is (``meta.build``); absent in runs before 2026-12-24."""
     runs: int
     """Repeat runs per query after the first run."""
     tuning: str
@@ -196,6 +198,50 @@ class StageRecord(TypedDict, total=False):
     bytes: int
     data_files: int
     data_bytes: int
+    expiring_bytes: int
+    """How many of ``bytes``, at least, the system deletes by itself later (since 2026-12-25)."""
+    partition_files: int
+    """The most live files of one time partition: how many small files a reader of it opens."""
+
+
+class MemoryRecord(TypedDict):
+    """The machine's memory at one moment."""
+
+    dirty_bytes: int
+    """Written data that isn't on its way to the disk yet."""
+    writeback_bytes: int
+    """Written data on its way to the disk."""
+    free_bytes: int
+
+
+class WaitRecord(TypedDict):
+    """What the whole machine waited for during a commit (``timebench.waits``)."""
+
+    source: str
+    """``/proc/pressure``, or ``/proc/stat`` if the kernel doesn't offer it."""
+    ms: dict[str, float]
+    """From ``/proc/pressure``, how long at least one task waited for the ``disk``, ``memory``, and a ``processor``.
+    From ``/proc/stat``, ``iowait``: how long processors had nothing to do because a task waited for a disk, added up
+    over all processors."""
+    before: MemoryRecord
+    after: MemoryRecord
+
+
+class CommitRecord(TypedDict):
+    """One commit of a system's ingest."""
+
+    number: int
+    """Its place among the stream's commits, from 1."""
+    stage: str
+    table: str
+    ms: float
+    cpu_ms: float
+    """CPU time of the benchmark's process meanwhile, over all threads: a slow commit with little of it waited, for the
+    disk, the store, or the server."""
+    work: dict[str, float]
+    """What it did besides appending, for systems that say so: what isn't 0 in Timelake's maintenance report."""
+    waited: NotRequired[WaitRecord]
+    """On Linux (since 2026-12-25)."""
 
 
 class IngestRecord(TypedDict, total=False):
@@ -216,11 +262,29 @@ class IngestRecord(TypedDict, total=False):
     commit_ms_p50: float
     commit_ms_p95: float
     commit_ms_max: float
+    slowest_commits: list[CommitRecord]
+    """The five that took longest, the slowest first (since 2026-12-25)."""
     objects: int | None
     bytes: int
     data_files: int
     data_bytes: int
+    expiring_bytes: int
+    """How many of ``bytes``, at least, the system deletes by itself later (since 2026-12-25)."""
     inline_compactions: int
+    input_bytes: int
+    """The rows appended, as Arrow buffers: the same for every system, so its requests and uploads compare per GB."""
+    uploaded_bytes: int
+    """Bytes sent to the store during the phase (through the counting proxy), metadata and compaction included."""
+    written_rows: int
+    """Rows in data files written by appends (Timelake)."""
+    written_bytes: int
+    rewritten_rows: int
+    """Rows merges read and wrote again during the phase (Timelake)."""
+    rewritten_bytes: int
+    partition_files: int
+    """The most live files of one time partition when the phase ended (Timelake)."""
+    partition_files_peak: int
+    """The same, at its highest among the samples taken every few commits."""
     compaction_after_ingest_s: dict[str, int]
     target: str
     """The storage target when it differs from ``storage`` (e.g. ``s3x``, ``aws-s3``)."""
@@ -235,7 +299,7 @@ class IngestRecord(TypedDict, total=False):
     usd: float
     """The phase's requests (and uploads) at the target's list prices (priced targets only)."""
     storage_usd_month: float
-    """What keeping ``bytes`` costs a month at the target's list prices."""
+    """What keeping ``bytes`` without ``expiring_bytes`` costs a month at the target's list prices."""
     probed: bool
     """Fresh readers queried the tables during ingest (a ``live`` record follows), so ingest shared the machine."""
     stages: dict[str, StageRecord]

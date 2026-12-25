@@ -1,7 +1,11 @@
-//! Mapping Arrow schemas onto what a table can store, on create. Batches are fitted to a table's
-//! schema on write by `timelake_format::rows::align_batch`.
+//! Schemas written as text, and mapping Arrow schemas onto what a table can store, on create.
+//! Batches are fitted to a table's schema on write by `timelake_format::rows::align_batch`.
 
-use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use arrow::datatypes::{DataType, Field, Schema, SchemaRef, TimeUnit};
+use timelake_format::IcebergType;
 
 use crate::error::{Error, Result};
 
@@ -42,9 +46,76 @@ fn normalize_type(dt: &DataType) -> Result<DataType> {
     })
 }
 
+/// The schema written as `name:type,…`, as `timelake create --schema` takes it: every column
+/// nullable, with an Iceberg type (`long`, `timestamptz`, `decimal(10,2)`) or one of a few SQL
+/// spellings of them (`bigint`, `text`, `bool`), in any case. A name can be given once.
+pub fn parse_schema(s: &str) -> Result<SchemaRef> {
+    let field = |f: &str| {
+        let (name, ty) =
+            f.trim().split_once(':').ok_or_else(|| Error::invalid(format!("expected name:type, got {f:?}")))?;
+        Ok(Field::new(name.trim(), column_type(ty)?, true))
+    };
+    let fields: Vec<_> = columns(s).into_iter().map(field).collect::<Result<_>>()?;
+    let mut names = HashSet::new();
+    if let Some(twice) = fields.iter().find(|f| !names.insert(f.name().as_str())) {
+        return Err(Error::invalid(format!("column {:?} is given twice", twice.name())));
+    }
+    Ok(Arc::new(Schema::new(fields)))
+}
+
+/// `s` split at the commas outside parentheses, so `decimal(10,2)` stays whole.
+fn columns(s: &str) -> Vec<&str> {
+    let (mut parts, mut start, mut depth) = (vec![], 0, 0_usize);
+    for (i, c) in s.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(&s[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&s[start..]);
+    parts
+}
+
+fn column_type(name: &str) -> Result<DataType> {
+    let name = name.trim().to_ascii_lowercase();
+    let ty = match name.as_str() {
+        "integer" | "int32" => IcebergType::Int,
+        "bigint" | "int64" => IcebergType::Long,
+        "real" | "float32" => IcebergType::Float,
+        "float64" => IcebergType::Double,
+        "text" | "varchar" => IcebergType::String,
+        "bool" => IcebergType::Boolean,
+        other => IcebergType::named(other),
+    };
+    ty.arrow_type().ok_or_else(|| Error::invalid(format!("unknown type {name:?}")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_schema_strings() {
+        let s = parse_schema("time:timestamptz, device:INT, value:double, price:decimal(10, 2), n:bigint").unwrap();
+        let types: Vec<_> = s.fields().iter().map(|f| (f.name().as_str(), f.data_type().clone())).collect();
+        let expected = [
+            ("time", IcebergType::Timestamptz),
+            ("device", IcebergType::Int),
+            ("value", IcebergType::Double),
+            ("price", IcebergType::Decimal { precision: 10, scale: 2 }),
+            ("n", IcebergType::Long),
+        ];
+        assert_eq!(types, expected.map(|(name, ty)| (name, ty.arrow_type().unwrap())));
+        assert!(parse_schema("time").is_err());
+        assert!(parse_schema("x:decimal").is_err());
+        assert!(parse_schema("x:list").is_err());
+        assert!(parse_schema("x:int, y:int, x:int").unwrap_err().to_string().contains("\"x\" is given twice"));
+    }
 
     #[test]
     fn normalizes_types_iceberg_cannot_store() {

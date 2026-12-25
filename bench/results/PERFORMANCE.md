@@ -3,6 +3,134 @@
 Measurements for the steps of the performance plan ([the milestone "Fast first queries on object storage"](../../spec/milestones/fast-first-queries.md)), newest first. Each step is
 measured from a laptop (M1 Pro) over the internet, against the numbers before it.
 
+## Newest rows by several columns, and of conditions that few rows meet (2026-12-24, #419, #421)
+
+The first query of a process, before → after, with the setting `newest-first` on. Debug builds on a laptop, with a local S3 server.
+A round trip is what a query takes longer if each request waits 200 ms, in units of these 200 ms, ±1. Every answer is the
+same as that of a scan of the whole table.
+
+| Query, with a limit | Requests | MB | Round trips |
+|---|--:|--:|--:|
+| **A second sort column** | | | |
+| The newest 10 readings of 10 days, by time and tag | 22 → 4 | 12.40 → 1.38 | 2 → 2 |
+| The same of one tag | 12 → 3 | 10.54 → 1.10 | 2 → 2 |
+| The newest 10 readings of 128 days, by time and tag | 42 → 3 | 1.95 → 0.13 | 2 → 2 |
+| The newest 30,000 of 128 days, a bit more than a day | 82 → 4 | 3.84 → 0.17 | 3 → 3 |
+| **Few rows qualify** | | | |
+| 10 alarms of a tag, which has 8 in 10 days | 12 → 12 | 10.54 → 10.54 | 11 → 4 |
+| 10 alarms, all in the oldest of 128 days | 130 → 130 | 6.11 → 6.11 | 132 → 8 |
+| 10 alarms, one every 8 days | 42 → 69 | 1.95 → 3.37 | 42 → 8 |
+| 10 readings of a tag that has been silent for 10 days | 13 → 17 | 0.58 → 0.77 | 12 → 5 |
+| 10 alarms in the second newest day | 4 → 5 | 0.17 → 0.22 | 3 → 3 |
+| 1,500 readings of a tag, which has 1,440 a day | 4 → 4 | 0.17 → 0.17 | 3 → 3 |
+
+- Without `newest-first`, a query reads every partition, in 2 to 5 round trips.
+- Reading more partitions at once costs bytes if the query ends early: up to about twice as many partitions as it needed.
+  If the second partition would have been enough, it's one partition more. How many it is varies a bit from run to run.
+- Repeated queries that need one or two partitions take as long as before: of six queries by time or by bucket, the
+  medians went from 57–157 ms to 56–152 ms, between 13% less and 6% more, with 1 to 4% less CPU time (10 turns with 10
+  queries each, on a busy machine).
+- A first version kept DataFusion from spreading the batches of each partition's scan over several streams. Then the
+  partitions could run beside each other, but queries that need only one took 17 to 65% longer. Now the batches are spread
+  as before, and what counts against the limit are the streams that read files.
+
+## A store that throttles (2026-12-24, #42)
+
+`timelake_request_rate` `off` against `adaptive`, on a laptop: RustFS behind a proxy that adds 20 ms and answers 503 to
+requests above a rate. 96 cold queries from 32 threads at once, over 30 files of 20,000 rows, in turns; medians of 3
+rounds. Every answer was compared with the one without the proxy, and none was wrong. Not measured on S3 yet.
+
+| Requests a second the store takes | Setting | Failed queries | Requests answered | Throttled | Time, all queries |
+|---|---|---:|---:|---:|---:|
+| **A lake for each query**, so 32 limits at a time | | | | | |
+| 120 | `off` | 79 of 96 | 2,596 | 16,049 | 22.4 s |
+| 120 | `adaptive` | 0 | 3,077 | 2,199 | 28.5 s |
+| 40 | `off` | 95 of 96 | 1,340 | 19,553 | 33.9 s |
+| 40 | `adaptive` | 36 of 96 | 2,972 | 8,092 | 77.4 s |
+| **One lake for all of them**, without caches | | | | | |
+| 120 | `off` | 88 of 96 | 2,035 | 17,928 | 17.3 s |
+| 120 | `adaptive` | 0 | 5,959 | 1,543 (2 rounds) | 66.9 s |
+| 40 | `off` | 92 of 96 | 955 | 21,344 | 24.7 s |
+| 40 | `adaptive` | 0 | 6,024 | 77 | 189.9 s |
+
+- Without the limit, `object_store` gives a request up after its retries, and the query with it. The times of `off` are
+  those of queries that mostly failed.
+- Lakes don't know of each other's limits. With 32 of them on a store that takes 40 requests a second, each would have to
+  go down to about one, and the lowest rate is 5.
+- One lake with the limit sent 32 requests a second to the store that takes 40, and 89 to the one that takes 120.
+- 20 queries of one lake, one after another, opened 30 connections for 1,276 requests.
+## Looking for rollups only when one could answer (2026-12-24)
+
+Before a query, Timelake looked for rollups of each table in it, which takes a listing and reads of their metadata. Only a
+query that groups or aggregates can be answered from one. The industrial benchmark (IIoT tiny, local S3, the job "Request
+and byte counts"), first query of a process, requests and bytes read:
+
+| Query | State | Before | After |
+|---|---|---:|---:|
+| `latest-area` | ingested | 7 / 145,227 | 5 / 101,399 |
+| `recent-machines` | ingested | 5 / 557,205 | 3 / 513,313 |
+| `alarm-window` | ingested | 9 / 1,016,616 | 7 / 972,789 |
+| `latest-area` | maintained | 7 / 137,900 | 5 / 92,222 |
+| `recent-machines` | maintained | 5 / 1,169,822 | 3 / 1,124,080 |
+| `alarm-window` | maintained | 9 / 2,236,082 | 7 / 2,190,404 |
+
+The other queries aggregate, and take the same requests as before. Repeated queries took none before either. Not yet
+measured: the time this saves on S3.
+
+## Read-ahead: nothing to add (2026-12-23, #84)
+
+Panning through one tag's history in the industrial benchmark (IIoT small, maintained, local S3), one process, requests
+per query:
+
+| Query | Requests |
+|---|---:|
+| One tag, the newest hour | 7 |
+| The hour before, and the one before that | 0 |
+| Another tag of the same machine | 0 |
+| A tag of the next machine | 1 |
+| The same tag, the day before (another file) | 4, in parallel |
+
+The block cache already reads ahead: a block is 1 MiB of a file sorted by series and time, so it holds the series'
+neighbouring times and its neighbouring series. Widening reads past the block would only add bytes. Not built.
+
+## Skipping partial aggregation earlier: no gain (2026-12-23, #34)
+
+DataFusion gives up on a partial aggregation that doesn't reduce its rows once a partition has seen 100,000 rows
+(`skip_partial_aggregation_probe_rows_threshold`). With the 32 or more partitions Timelake uses on object storage, a
+partition may never see that many. Plain DataFusion 54.1 on local files of the industrial benchmark, 32 partitions, average per tag and
+second, threshold of 100,000 against 8,192 rows, interleaved, best and median of 9 runs:
+
+| Range | Groups | 100,000 rows | 8,192 rows |
+|---|---:|---:|---:|
+| 1 hour | 0.5 M | 157 / 168 ms | 153 / 181 ms |
+| 4 hours | 2.1 M | 373 / 435 ms | 356 / 440 ms |
+| 12 hours | 6.2 M | 922 / 1,197 ms | 914 / 1,253 ms |
+
+No difference beyond noise (the laptop was busy with other builds), so the default stays.
+
+## Why plain DuckDB read Timelake tables slower than PyIceberg's (2026-12-23, #134)
+
+The benchmark gave DuckDB a Timelake table's directory and a PyIceberg table's metadata file. For a directory, DuckDB
+looks the version up again for every query and every reference to the table: `HEAD` and `GET` of `version-hint.text`,
+then `HEAD` of `vN.metadata.json`, one after another. The metadata file and the manifests are cached after the first
+query, so on repeats this is what's left. Median over the queries of two AWS runs, after maintenance:
+
+| Run | First: Timelake / Iceberg | Median difference | Repeats: median difference |
+|---|---:|---:|---:|
+| TSBS IoT, 2026-12-15 | 471 / 260 ms | 133 ms | 132 ms |
+| IIoT, 2026-12-17 | 526 / 304 ms | 160 ms | 114 ms |
+
+The difference on TSBS IoT is the same for first queries and repeats, so it comes from these requests, not from the
+data files. The files are no slower to read: on a local disk DuckDB reads Timelake's faster (median first query 44 ms,
+Iceberg's 68), and one tag's 30 days from a file of the `timelake` layout take 3 requests and 2 MB, from a file sorted
+by time 38 requests and 32 MB. On a local S3 server, a repeated query over a maintained IIoT lake sends three requests
+for each reference to a table opened by directory (six for two references), and none when the table is opened by its
+metadata file (five queries, medians of three interleaved runs; the laptop was too busy to compare times). The
+benchmark now opens Timelake tables by metadata file too, as a catalog would, so its DuckDB times before and after this
+date don't compare. DuckDB's `enable_http_metadata_cache` isn't a way around the lookup: on the local S3 server, with
+DuckDB 1.5.6, the first query after each commit failed ("ETag on reading file … version-hint.text was initially …"), and
+the next one read the new version.
+
 ## DataFusion 55 upgrade (2026-10-21, #184)
 
 DataFusion 55.2 and Arrow 59 against 54.1 and Arrow 58, TSBS IoT small, local, the reference checking every answer

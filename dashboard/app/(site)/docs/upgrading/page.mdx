@@ -12,19 +12,70 @@ Tables have a version of their own, the **table format**, stored as the table pr
 | --- | --- | --- |
 | 0.1.0 | Timelake 0.1, 0.2 (no property) | Iceberg tables with Timelake’s layout and last-value index |
 | 0.2.0 | Timelake 0.3, 0.4 | The head object, `metadata/timelake-head`: first queries in one round trip |
-| 0.3.0 | Timelake 0.5 and later | An insertion-time column, `_ingest_ts`, that writers fill (`timelake.ingest-time-column`) |
+| 0.3.0 | Timelake 0.5 to 0.7 | An insertion-time column, `_ingest_ts`, that writers fill (`timelake.ingest-time-column`) |
+| 0.3.1 | Timelake 0.8 and later | The Iceberg field ids of the key columns (`timelake.key-field-ids`), which stay the same when another program [renames a column](/docs/settings#key-columns-that-another-program-renamed). Timelake 0.5 to 0.7 read and write such a table, and ignore them. |
 
-Timelake 0.3.0 wrote the format as `2`; it reads as 0.2.0, so those tables need no upgrade. Upgrading a table to 0.3.0 doesn't add `_ingest_ts`: a table's columns are fixed at creation for now, so only tables created by Timelake 0.5 or later have it.
+Timelake 0.3.0 wrote the format as `2`; it reads as 0.2.0, so those tables need no upgrade. Upgrading a table doesn't add `_ingest_ts`: a table's columns are fixed at creation for now, so only tables created by Timelake 0.5 or later have it.
 
 ### What works across versions
 
-- **Any Timelake reads and writes older formats.** A table written by an older version, or by another Iceberg engine, is used as it is, only slower if it lacks a head or a last-value index.
+- **Any Timelake reads and writes older formats.** A table written by an older version, or by another Iceberg engine, is used as it is, only slower if it lacks a head or a last-value index. There are three exceptions:
+  - A table that Timelake 0.7.0 or older created with a time column such as `event-time`, whose name has other characters than letters, digits, and `_`, can’t be maintained or upgraded by any version. Copy its rows into a new table.
+  - A rollup with `time_weighted_mean` from 0.7.0 isn’t used or refreshed. [Drop it and create it again](/docs/rollups#a-rollup-that-cant-be-refreshed).
+  - A table on which another program has given a setting a value that Timelake doesn’t know can’t be opened. The error names the setting.
 - **A newer patch format** (0.2.0 → 0.2.1) is compatible: older Timelakes still read and write the table.
 - **A newer minor format** (0.2 → 0.3) is not: an older Timelake refuses to read or write the table, with a message to upgrade Timelake. It could otherwise give wrong answers, or break what the newer format relies on (for example, by not updating the head).
 - **From 1.0,** a minor bump only stops older writers, and a major bump also stops older readers.
+- **A rollup with a function that an older Timelake doesn't know** keeps that version from maintaining the table: `maintain` ends with an error that names the function. Its appends and queries still work. Run maintenance with the newer version.
 - **Other engines** (DuckDB, Spark, PyIceberg) read every format: the Iceberg metadata is standard.
 
-So upgrade every reader and writer of a table before you upgrade the table.
+### Upgrade every process first
+
+Upgrade every program that reads or writes a table before you upgrade the table, and before you drop one. The table format doesn’t keep Timelake 0.7.0 and older out, and they can do harm beside newer versions:
+
+- **They can lose rows and delete files that the table uses.** They don’t check whether a version they wrote is the table’s. A process that was idle while others wrote can report rows as written that aren’t in the table, and its maintenance can delete files of the others.
+- **They can’t read what a newer version leaves of a dropped table.** As long as such a name is in the lake, `SHOW TABLES` fails in 0.7.0 for the whole lake, and its `create_table` says that the table exists. If it still has the dropped table open, its rows go to the next table with that name, or are lost.
+- **They go by column names.** After another program has changed a table’s columns, they can write [wrong values for good](#columns-that-another-program-changed).
+
+[Limitations](/docs/limitations) has the details.
+
+## Columns that another program changed
+
+Other programs can add, widen, rename, and drop the columns of an Iceberg table. Timelake 0.7.0 and older look for a column by its name, and the last-value index keeps the columns from before. With 0.7.0, a table goes on as in this table. “Upgraded” is about appends and `latest` after `timelake upgrade --no-compact`:
+
+| The other program | Queries | `latest` | Appends | Upgraded | Compaction |
+| --- | --- | --- | --- | --- | --- |
+| gave a column, or a value inside one, a wider type | right | **wrong numbers in Python** | fail | right | right |
+| dropped a column | right | **another column’s values in Python** | fail | both fail | fails |
+| dropped a column and added one with its name | the new one has the old one’s values | **wrong numbers in Python**, else as queries | fail | work, with the same wrong values | **writes the old values into the new column for good** |
+| dropped a column and gave its name to another | that one has the dropped one’s values | as queries | fail | both fail | fails |
+| swapped the names of two columns | each has the other’s older values | as queries, but right in Python | work | work, with the same wrong values | **writes older values into the other column for good** |
+| renamed a column | null in older rows | right, under the old name in the CLI | work | both fail | fails |
+| added a column | right | fails | fail | right | right |
+| added a field to a struct | right, but see [Limitations](/docs/limitations) | fails in Python | fail | both fail | fails |
+| dropped a field inside a struct, list, or map, and added another | right, but in a map the new one has the old one’s values | the new one has the old one’s values | work | work, with the same wrong values | **writes the old values into the new field for good** |
+
+None of the wrong values come with an error. The best way on is a newer version of Timelake, which knows columns by their field ids. If you have to stay with 0.7.0:
+
+- **`latest` in Python** takes the values of the index by their place and with the new types. So after a column got a wider type or was dropped, its results are wrong for every program that reads them, also if none writes. Use `sql` until the table is right again.
+- **If a column was added or got a wider type,** run `timelake upgrade --no-compact TABLE` once, and restart the programs that read or write the table. They hold the old index in memory.
+- **If a column was renamed or dropped,** or a struct got a field, don’t run `timelake upgrade`, and don’t change a setting of the table: afterwards, `latest` and every append fail. Once another program has committed a snapshot, such as an append, `latest` gives what queries give, and appends work, since that snapshot has no last-value index.
+- **After a swap,** or if a new column has the name of a dropped one or a new field took the place of a dropped one, append without maintenance (`timelake append --no-maintain`, or `maintain=False` in Python), and don’t run `maintain`.
+
+If the renamed column is part of the key, 0.7.0 can also [lose rows](/docs/settings#key-columns-that-another-program-renamed).
+
+The same goes for the settings that name the key columns, on a table with [dedup](/docs/settings) on. If another program removed or changed one, 0.7.0 takes readings of different devices for duplicates. This is what it does then:
+
+| The other program | Queries | Appends | Compaction |
+| --- | --- | --- | --- |
+| set `timelake.series-key` to another column, or removed it | leaves out rows | **leaves out rows** | **removes rows that aren’t duplicates** |
+| removed `timelake.time-column` | right | stops with a panic | **removes rows that aren’t duplicates** |
+
+In a test with 12 readings of four devices, compaction removed 3 of them in the first case and 8 in the second. Newer versions stop with an error that has the command to [set them back](/docs/settings#key-columns-that-another-program-renamed).
+
+If another program changed the default sort order of the table and wrote files in it, 0.7.0 merges them as if they were sorted by the key. Its queries can then return duplicates, and its compaction can write them into new files. A newer version sorts such files first, and its first `timelake maintain` removes the duplicates. That run [rewrites every file of 0.7.0 and older](/docs/settings#key-columns-that-another-program-renamed), as it does if the name of a key column has gone to another column.
+
+So upgrade every reader and writer of a table before another program changes its columns, these settings, or its sort order. The table format doesn’t keep older versions out.
 
 ## Upgrading tables
 
@@ -41,7 +92,7 @@ report = table.upgrade()
 
 An upgrade brings a table to the current format and layout:
 
-1. Records the table format and keeps every snapshot for 7 days (`--keep-snapshots`).
+1. Records the table format and the field ids of the key columns, and keeps every snapshot for 7 days (`--keep-snapshots`).
 2. Builds the last-value index, if a time-series table has none (written by another engine).
 3. Rewrites unsorted or small files into sorted ones, as `maintain` does (`--no-compact` skips it).
 4. Writes the head object.

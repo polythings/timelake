@@ -10,24 +10,25 @@ from __future__ import annotations
 
 import contextlib
 import datetime as dt
+import heapq
 import itertools
-import json
 import math
 import statistics
 import subprocess
 import time
 import urllib.request
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import numpy as np
 
-from timebench import RUNS, meta
+from timebench import RUNS, meta, waits
 from timebench.concurrency import dashboards
 from timebench.cost import phase_cost, query_cost, storage_month
 from timebench.live import Prober
 from timebench.results import (
     MAINTAINED,
+    CommitRecord,
     ConcurrencyRecord,
     EndRecord,
     IngestRecord,
@@ -43,7 +44,7 @@ from timebench.results import (
 from timebench.systems import System, systems
 from timebench.systems.reference import Reference
 from timebench.targets import Place, Tuning
-from timebench.worker import command, failure, job_for, request_kinds
+from timebench.worker import WorkerError, command, failure, job_for, measurements, request_kinds
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator
@@ -52,12 +53,19 @@ if TYPE_CHECKING:
     import pyarrow as pa
 
     from timebench.config import BenchConfig
-    from timebench.s3 import ProxyStats
+    from timebench.s3 import ProxyStats, S3Endpoint
     from timebench.targets import StorageStats, Target
     from timebench.workloads import Batch, Query, Stage, Workload
 
 REFERENCE = Reference.name
 """The system whose answers the others' are checked against (``systems/reference.py``)."""
+
+
+SAMPLE_COMMITS = 10
+"""How many commits lie between two looks at how many files a partition holds."""
+
+SLOWEST_COMMITS = 5
+"""How many of the slowest commits a run records."""
 
 
 @dataclass(frozen=True)
@@ -111,6 +119,8 @@ class RunSpec:
     pace: float = 0
     """At least this many seconds between arrivals (0 = as fast as the system commits), so the replay is closer to
     real time and probes have something to see."""
+    run_id: str = ""
+    """This run's id, once it started; the tables it leaves name it."""
     _systems: dict[str, System] = field(default_factory=dict)
 
     def system(self, name: str) -> System:
@@ -149,7 +159,8 @@ def run(spec: RunSpec) -> Path:
     configure_proxy(spec)
     started = dt.datetime.now(dt.timezone.utc)
     header = run_header(spec, started)
-    path = RUNS / f"{header['id']}.jsonl"
+    spec.run_id = header["id"]
+    path = RUNS / f"{spec.run_id}.jsonl"
     append_jsonl(path, header)
     print(f"run {header['id']} → {path}", flush=True)
 
@@ -201,7 +212,7 @@ def reuse_system(
 ) -> list[QueryRecord]:
     """One system's queries on the tables an earlier run left, at each checkpoint, then concurrent dashboards."""
     results: list[QueryRecord] = []
-    for checkpoint in spec.checkpoints or spec.every_checkpoint():
+    for checkpoint in spec.every_checkpoint() if spec.checkpoints is None else spec.checkpoints:
         results += query_pass(spec, path, [name], At(checkpoint, now), [*earlier, *results])
     run_dashboards(spec, path, name, now)
     return results
@@ -285,6 +296,8 @@ def run_header(spec: RunSpec, started: dt.datetime) -> RunRecord:
         header["pace_s"] = spec.pace
     if spec.variant:
         header["variant"] = spec.variant
+    if "timelake" in spec.systems:
+        header["builds"] = meta.builds(config.timelake_cli)
     # What an A/B arm changed: the reader's session settings and storage options, if set.
     if config.timelake_settings:
         header["reader_settings"] = dict(config.timelake_settings)
@@ -421,10 +434,15 @@ def ingest(
         for stage in spec.workload.stages():
             with requests.counting():
                 done = writer.stage(stage)
-            system.place.save_state({**system.state(), "phase": stage.checkpoint or stage.name, "ingested_at": now()})
+            phase = {"phase": stage.checkpoint or stage.name, "ingested_at": now(), "run": spec.run_id}
+            system.place.save_state({**system.state(), **phase})
             stages[stage.name] = {**done, **system.stats()}
             checkpoint(stage)
         out.update(ingest_summary(setup, stages, writer.latencies))
+        out["input_bytes"] = writer.input_bytes
+        out["slowest_commits"] = heapq.nlargest(SLOWEST_COMMITS, writer.commits, key=lambda commit: commit["ms"])
+        if writer.partition_files:
+            out.update(partition_files=writer.partition_files[-1], partition_files_peak=max(writer.partition_files))
         out.update(system.ingest_extras())
     except Exception as e:  # noqa: BLE001 (a failing system is a result; the run goes on without it)
         out.update(status="error", error=f"{type(e).__name__}: {e}"[:300], commits=len(writer.latencies))
@@ -468,6 +486,7 @@ def ingest_summary(setup: float, stages: dict[str, StageRecord], latencies: list
         "bytes": last["bytes"],
         "data_files": last["data_files"],
         "data_bytes": last["data_bytes"],
+        "expiring_bytes": last["expiring_bytes"],
     }
     if len(stages) > 1:
         out["stages"] = stages
@@ -483,6 +502,13 @@ class Writer:
         self.requests = requests
         self.latencies: list[float] = []
         """Seconds per commit."""
+        self.commits: list[CommitRecord] = []
+        self.noting = 0.0
+        """Seconds spent on reading what the machine waited for, around the commits."""
+        self.input_bytes = 0
+        """Of the rows appended, as Arrow buffers."""
+        self.partition_files: list[int] = []
+        """The system's ``partition_files`` every ``SAMPLE_COMMITS`` commits, and after each stage."""
         self.prober: Prober | None = None
         self.probes: LiveRecord | None = None
 
@@ -490,10 +516,10 @@ class Writer:
         """Commits a stage's arrivals (paced and probed if it's live), then waits until readers can see them all.
 
         Its seconds leave out reading the arrivals from the workload's files, except where that overlapped the wait
-        for the next arrival's time.
+        for the next arrival's time, and reading what the machine waited for.
         """
         start = time.perf_counter()
-        rows, commits = 0, len(self.latencies)
+        rows, commits, noting = 0, len(self.latencies), self.noting
         pace = self.spec.pace if stage.live else 0.0
         due = start  # when the next arrival may be committed
         reading = 0.0  # seconds spent reading arrivals beyond the waits they overlapped
@@ -508,34 +534,65 @@ class Writer:
             reading += max(ready, due) - max(before, due)
             time.sleep(max(0.0, due - ready))
             arrived = time.perf_counter()
-            rows += self.commit(arrival)
+            rows += self.commit(arrival, stage.name)
             due = arrived + pace
+            if i % SAMPLE_COMMITS == SAMPLE_COMMITS - 1:
+                reading += self.sample()
             if i == 0 and stage.live:
                 self.start_probes()
             if i % 100 == 0:
                 print(f"  {self.system.name}: {stage.name} arrival {i}, {time.perf_counter() - start:.1f}s", flush=True)
         settle = self.system.settle()  # rows a reader can't see yet haven't finished arriving
-        seconds = time.perf_counter() - start - reading
+        seconds = time.perf_counter() - start - reading - (self.noting - noting)
         if self.prober and self.probes is None:
             self.probes = self.prober.finish()  # before the checkpoint's queries, which would compete with them
+        self.sample()
         done: StageRecord = {"rows": rows, "commits": len(self.latencies) - commits, "seconds": round(seconds, 2)}
+        if self.partition_files:
+            done["partition_files"] = self.partition_files[-1]
         if latencies := self.latencies[commits:]:
             done["commit_ms_p50"] = round(statistics.median(latencies) * 1000, 1)
         if settle:
             done["settle_s"] = round(settle, 2)
         return done
 
-    def commit(self, arrival: list[Batch]) -> int:
+    def commit(self, arrival: list[Batch], stage: str) -> int:
         """Appends one arrival, a commit per table; the rows it held."""
         workload, rows = self.spec.workload, 0
         for table, data in arrival:
-            t = time.perf_counter()
-            self.system.append(table, data)
-            self.latencies.append(time.perf_counter() - t)
+            noted = time.perf_counter()
+            before = waits.read()
+            cpu, t = time.process_time(), time.perf_counter()
+            work = self.system.append(table, data)
+            done, used = time.perf_counter(), time.process_time() - cpu
+            waited = waits.between(before, waits.read())
+            self.noting += t - noted + time.perf_counter() - done
+            self.latencies.append(done - t)
+            commit: CommitRecord = {
+                "number": len(self.latencies),
+                "stage": stage,
+                "table": table,
+                "ms": round(self.latencies[-1] * 1000, 1),
+                "cpu_ms": round(used * 1000, 1),
+                "work": work or {},
+            }
+            if waited:
+                commit["waited"] = waited
+            self.commits.append(commit)
             rows += data.num_rows
+            self.input_bytes += data.nbytes
             if self.prober and table == workload.live_table:
                 self.prober.committed(newest_second(data, workload.spec(table).time_column))
         return rows
+
+    def sample(self) -> float:
+        """Notes how many files a partition holds, uncounted; the seconds that took."""
+        start = time.perf_counter()
+        with self.requests.paused():
+            files = self.system.partition_files()
+        if files is not None:
+            self.partition_files.append(files)
+        return time.perf_counter() - start
 
     def start_probes(self) -> None:
         """Starts probing, once the tables exist (after the live stage's first arrival), if the run probes."""
@@ -549,7 +606,7 @@ class Writer:
 
     def finish_probes(self) -> LiveRecord | None:
         """What the probes saw (None if there were none); stops them if a failure left them running."""
-        if self.prober and self.probes is None and self.prober.thread.is_alive():
+        if self.prober and self.probes is None:
             self.probes = self.prober.finish()
         return self.probes
 
@@ -588,12 +645,15 @@ def storage(stats: StorageStats) -> IngestRecord:
         "bytes": stats["bytes"],
         "data_files": stats["data_files"],
         "data_bytes": stats["data_bytes"],
+        "expiring_bytes": stats["expiring_bytes"],
     }
 
 
 def priced(r: IngestRecord, system: System) -> IngestRecord:
     """Adds the phase's request cost and the storage's monthly cost at the target's list prices, where priced.
 
+    A month's storage leaves out what the system deletes by itself (``expiring_bytes``): a run writes days of data in
+    less than an hour, so files that wait an hour are all still there at its end.
     Storage is priced only where it is billed at the target's object-storage prices: not a database server's disk,
     S3 Tables, or the reference's local files. Reports show only what this priced.
     """
@@ -604,7 +664,7 @@ def priced(r: IngestRecord, system: System) -> IngestRecord:
         "bytes" in r
         and system.s3_storage_prices
         and system.on_s3(system.target)
-        and (month := storage_month(r["bytes"], target)) is not None
+        and (month := storage_month(r["bytes"] - r.get("expiring_bytes", 0), target)) is not None
     ):
         r["storage_usd_month"] = month
     return r
@@ -643,7 +703,10 @@ class Requests:
         """The requests counted so far, with their kinds (nothing if the traffic isn't counted)."""
         if not self.spent:
             return {}
-        out: IngestRecord = {"requests": sum(r.get("requests", 0) for r in self.spent)}
+        out: IngestRecord = {
+            "requests": sum(r.get("requests", 0) for r in self.spent),
+            "uploaded_bytes": sum(r.get("uploaded_bytes", 0) for r in self.spent),
+        }
         kinds: dict[str, int] = {}
         for r in self.spent:
             for k, n in r.get("kinds", {}).items():
@@ -658,7 +721,10 @@ class Requests:
     def _close(self) -> None:
         if self.proxy and self._since is not None:
             after = self.proxy.stats()
-            spent: IngestRecord = {"requests": after["requests"] - self._since["requests"]}
+            spent: IngestRecord = {
+                "requests": after["requests"] - self._since["requests"],
+                "uploaded_bytes": after["uploaded"] - self._since["uploaded"],
+            }
             if kinds := request_kinds(self._since, after):
                 spent["kinds"] = kinds
             self.spent.append(spent)
@@ -698,10 +764,10 @@ def measure(spec: RunSpec, system: System, reader: str, query: Query, at: At) ->
         )
     except subprocess.TimeoutExpired:
         return {**out, "status": "timeout"}
-    if proc.returncode != 0:
-        return {**out, "status": "error", "error": failure(proc.stderr)[:300]}
-    measured: QueryRecord = json.loads(proc.stdout.strip().splitlines()[-1])
-    out.update(measured, status="ok")
+    try:
+        out.update(cast("QueryRecord", measurements(proc.returncode, proc.stdout, proc.stderr)), status="ok")
+    except WorkerError as e:
+        return {**out, "status": "error", "error": str(e)[:300]}
     # Requests by kind over all runs, for readers that don't report them per run (the Timelake CLI).
     if proxy and before and "kinds" not in out and (total := request_kinds(before, proxy.stats())):
         out["kinds_total"] = total
@@ -752,13 +818,13 @@ def concurrency_line(r: ConcurrencyRecord) -> str:
 def configure_proxy(spec: RunSpec) -> None:
     """Sets the counting proxy's latency and throughput cap for an S3 run: every one, since it keeps the last run's."""
     if spec.target.s3:
-        set_proxy(spec, "ttfb", f"ms={spec.ttfb_ms}")
-        set_proxy(spec, "mibps", f"v={spec.mibps}")
+        set_proxy(spec.config.proxy, "ttfb", f"ms={spec.ttfb_ms}")
+        set_proxy(spec.config.proxy, "mibps", f"v={spec.mibps}")
 
 
-def set_proxy(spec: RunSpec, setting: str, query: str) -> None:
+def set_proxy(proxy: S3Endpoint, setting: str, query: str) -> None:
     """Sets the counting proxy's ``ttfb`` (``ms=20``) or ``mibps`` (``v=50``)."""
-    with urllib.request.urlopen(f"http://{spec.config.proxy.admin}/{setting}?{query}", data=b"", timeout=5):  # a POST
+    with urllib.request.urlopen(f"http://{proxy.admin}/{setting}?{query}", data=b"", timeout=5):  # a POST
         pass
 
 

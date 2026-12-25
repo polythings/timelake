@@ -5,8 +5,13 @@ uv run timebench run tsbs-iot --scale small --systems timelake,iceberg
 uv run timebench run tsbs-iot --target s3 --ttfb-ms 20        # local RustFS behind tools/s3proxy
 uv run timebench run tsbs-iot --pace 1 --live-interval 15 --concurrency 1,4,16   # probes during ingest; dashboards
 uv run timebench profile weekly                                # bench/profiles/weekly.toml
+uv run timebench reads iiot --systems timelake,iceberg          # a stream of small reads, on the tables of a run
+uv run timebench writers --target s3 --writers 1,4,16 --pace 0,5   # many writers on one table
 uv run timebench report latest
+uv run timebench gate latest                                   # request and byte counts against the baseline
 uv run timebench history --workload tsbs-iot
+uv run timebench orders                                        # what a commit can meet, in every order
+uv run timebench compat                                        # beside the last release, on the same tables
 """
 
 from __future__ import annotations
@@ -14,21 +19,25 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
+import os
 import sys
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import tomllib
 
-from timebench import BENCH, RUNS
+from timebench import BENCH, RUNS, compat, orders
 from timebench.config import BenchConfig, ConfigError
-from timebench.harness import REFERENCE, RunSpec, run
+from timebench.harness import REFERENCE, RunSpec, run, set_proxy
 from timebench.queries import SITE_SUITES, described_queries, site_sql
 from timebench.report import Run, history, markdown, runs
-from timebench.results import MAINTAINED
+from timebench.results import INGESTED, MAINTAINED, read_jsonl
 from timebench.systems import systems
-from timebench.targets import Target, Tuning
+from timebench.targets import Place, Target, Tuning
 from timebench.workloads import Workload, workloads
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterable
 
 PROFILES = BENCH / "profiles"
 PROFILE_SETTINGS = (
@@ -155,17 +164,64 @@ def cmd_profile(args: argparse.Namespace, config: BenchConfig) -> None:
             print(f"PROFILE ENTRY FAILED {failed}: {type(e).__name__}: {e}", flush=True)
 
 
+def cmd_reads(args: argparse.Namespace, config: BenchConfig) -> None:
+    """A stream of small reads on the tables an earlier run left (``timebench.reads``)."""
+    from timebench import reads
+
+    target = Target(args.target)
+    if target.s3:
+        set_proxy(config.proxy, "ttfb", f"ms={args.ttfb_ms}")
+        set_proxy(config.proxy, "mibps", f"v={args.mibps}")
+    mix = {k: float(v) for k, _, v in (kind.partition("=") for kind in split(args.mix) or [])}
+    stream = reads.Stream(args.reads, args.fresh, mix or reads.MIX, args.zipf, args.seed)
+    workload = make_workload(args.workload, args.scale, parse_params(args.param))
+    places = [Place(target, workload.dataset, s, args.tuning, config=config) for s in args.systems.split(",")]
+    path = reads.run(workload, places, stream, args.state)
+    print(f"{path}\n\n{reads.table(path)}")
+
+
+def cmd_writers(args: argparse.Namespace, config: BenchConfig) -> None:
+    """Many writers on one table: every writer count at every pace (``timebench.writers``)."""
+    from timebench import writers
+
+    target = Target(args.target)
+    if target.s3:
+        set_proxy(config.proxy, "ttfb", f"ms={args.ttfb_ms}")
+        set_proxy(config.proxy, "mibps", "v=0")
+    cases = [
+        writers.Case(int(n), float(pace), args.seconds, args.rows, args.series, args.redeliver)
+        for pace in args.pace.split(",")
+        for n in args.writers.split(",")
+    ]
+    if args.idle:
+        cases.append(writers.Case(2, 0, args.seconds, args.rows, args.series, args.redeliver, args.idle))
+    path = writers.run(target, cases, config, args.ttfb_ms, args.label)
+    print(path)
+    if failed := [r for r in read_jsonl(path) if r["kind"] == "writers" and not r["ok"]]:
+        sys.exit(f"{len(failed)} cases lost, doubled, or changed rows, or failed")
+
+
+def run_file(name: str) -> Path:
+    """The file of a run by its id, or of the ``latest`` one."""
+    if name != "latest":
+        return RUNS / f"{name.removesuffix('.jsonl')}.jsonl"
+    found = sorted(RUNS.glob("*.jsonl"))
+    if not found:
+        msg = "no runs yet"
+        raise SystemExit(msg)
+    return found[-1]
+
+
 def cmd_report(args: argparse.Namespace, _: BenchConfig) -> None:
     """Prints one run as Markdown."""
-    if args.run == "latest":
-        found = sorted(RUNS.glob("*.jsonl"))
-        if not found:
-            msg = "no runs yet"
-            raise SystemExit(msg)
-        path = found[-1]
-    else:
-        path = RUNS / f"{args.run.removesuffix('.jsonl')}.jsonl"
-    print(markdown(Run(path)))
+    print(markdown(Run(run_file(args.run))))
+
+
+def cmd_gate(args: argparse.Namespace, _: BenchConfig) -> None:
+    """Compares a run's request and byte counts with the baseline (``timebench.gate``)."""
+    from timebench.gate import gate
+
+    gate(run_file(args.run), update=args.update)
 
 
 def cmd_history(args: argparse.Namespace, _: BenchConfig) -> None:
@@ -201,6 +257,175 @@ def cmd_queries(args: argparse.Namespace, _: BenchConfig) -> None:
             sys.exit(f"{path} is out of date: uv run timebench queries --site {path}")
         return
     path.write_text(text)
+
+
+def add_reads(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    """The ``reads`` command's options."""
+    r = commands.add_parser("reads", help="a stream of small reads on the tables a run left")
+    r.add_argument("workload")
+    r.add_argument("--scale", help="default: the workload's default scale")
+    r.add_argument("--param", action="append", default=[], help="workload parameter key=value, as the run had them")
+    r.add_argument("--systems", default="timelake,iceberg", help="comma-separated; each with its own reader")
+    r.add_argument("--target", default="local", help="local, s3 (RustFS via the proxy), or an AWS target name")
+    r.add_argument("--tuning", type=Tuning, default=Tuning.TUNED, choices=list(Tuning), help="which tables")
+    r.add_argument(
+        "--state",
+        default=MAINTAINED,
+        choices=[MAINTAINED, INGESTED],
+        help="the state every system's tables must be in: after their maintenance, or as ingest left them",
+    )
+    r.add_argument("--reads", type=int, default=1000, help="reads in one process that keeps its reader open")
+    r.add_argument("--fresh", type=int, default=100, help="reads that get a new process each; 0 = none")
+    r.add_argument(
+        "--mix", help="share of each kind, e.g. latest=84,alarms=1,latest-all=5,hour=9,range=1 (the default)"
+    )
+    r.add_argument("--zipf", type=float, default=1.1, help="how skewed the choice of series is; 0 = all alike")
+    r.add_argument("--seed", type=int, default=1, help="of the stream; the same seed gives the same reads")
+    r.add_argument("--ttfb-ms", type=int, default=0, help="latency the proxy adds per request (local object stores)")
+    r.add_argument("--mibps", type=int, default=0, help="throughput cap per response the proxy applies, 0 for none")
+    r.set_defaults(func=cmd_reads)
+
+
+def add_writers(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    """The ``writers`` command's options."""
+    w = commands.add_parser("writers", help="many Timelake writers on one table")
+    w.add_argument("--target", default="local", help="local, s3 (RustFS via the proxy), or an AWS target name")
+    w.add_argument("--writers", default="1,4,8,16", help="writer counts")
+    w.add_argument("--pace", default="0,5", help="seconds between a writer's appends; 0 = as fast as they commit")
+    w.add_argument("--seconds", type=float, default=20, help="how long each case runs")
+    w.add_argument("--rows", type=int, default=5000, help="rows per batch")
+    w.add_argument("--series", type=int, default=50, help="series per writer")
+    w.add_argument("--redeliver", type=float, default=0.2, help="share of batches appended a second time")
+    w.add_argument(
+        "--idle", type=int, default=150, help="commits one of two writers waits for in one more case; 0 = no such case"
+    )
+    w.add_argument("--ttfb-ms", type=int, default=0, help="latency the proxy adds per request (local object stores)")
+    w.add_argument("--label", default="", help="free text recorded with the run")
+    w.set_defaults(func=cmd_writers)
+
+
+def cmd_orders(args: argparse.Namespace, _: BenchConfig) -> None:
+    """Tries every order of events around a commit; fails if a row is missing or there twice."""
+    if args.list:
+        for title, names in (("Positions", orders.POSITIONS), ("Events", orders.EVENTS), ("Orders", orders.SCENARIOS)):
+            print(f"{title}:", *(f"  {name:11} {about}" for name, about in names.items()), sep="\n")
+        print("Open bugs:", *(f"  {bug}: {', '.join(bug.shown_by())}" for bug in orders.BUGS), sep="\n")
+        return
+    js = args.writer == "js"
+    options = orders.Options(tuple(args.groups), args.quick, args.jobs, args.engine, args.others, js, args.issue)
+    try:
+        options.chosen()
+    except ValueError as e:
+        sys.exit(f"timebench: {e}")
+    if not orders.main(options, args.out):
+        sys.exit(1)
+
+
+def at_least_one(value: str) -> int:
+    """An argument type: a whole number from 1 on."""
+    if (number := int(value)) < 1:
+        msg = f"{value} is less than 1"
+        raise argparse.ArgumentTypeError(msg)
+    return number
+
+
+def add_orders(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    """Adds the ``orders`` command."""
+    o = commands.add_parser("orders", help="every order of events around a commit, on an S3 server in memory")
+    o.add_argument("groups", nargs="*", help="position/event, a position for all its events, or one of --list's orders")
+    o.add_argument("--list", action="store_true", help="what the positions, events and orders are")
+    o.add_argument("--quick", action="store_true", help="the set the tests run: a commit's first, middle and last step")
+    o.add_argument("--issue", type=int, default=0, help="only the orders that show this open bug, which then fail")
+    o.add_argument(
+        "--jobs", type=at_least_one, default=os.cpu_count() or 1, help="groups at once (default: one per core)"
+    )
+    o.add_argument("--engine", type=Path, help="a folder with the timelake package to check (default: the installed)")
+    o.add_argument("--writer", choices=("python", "js"), default="python", help="js: the JavaScript writer, with Bun")
+    o.add_argument("--others", type=Path, help="the same for the processes beside the writer, e.g. an older release")
+    o.add_argument("--out", type=Path, help="a JSON Lines file for the outcome of each order")
+    o.set_defaults(func=cmd_orders)
+
+
+def some_of(names: Iterable[str]) -> Callable[[str], list[str]]:
+    """An argument type: some of these names, comma-separated."""
+    known = [*names]
+
+    def parse(value: str) -> list[str]:
+        chosen = split(value) or known
+        if unknown := [name for name in chosen if name not in known]:
+            msg = f"unknown: {', '.join(unknown)} (one of {', '.join(known)})"
+            raise argparse.ArgumentTypeError(msg)
+        return chosen
+
+    return parse
+
+
+def cmd_compat(args: argparse.Namespace, _: BenchConfig) -> None:
+    """This Timelake and the last release on the same tables; fails if one can't use what the other wrote."""
+    if args.list:
+        kinds = {name: kind.about for name, kind in compat.KINDS.items()}
+        orders = {name: "; ".join(steps) for name, steps in compat.ORDERS.items()}
+        for title, names in (("Tables", kinds), ("Heads", compat.HEADS), ("Orders", orders)):
+            print(f"{title}:", *(f"  {name:22} {about}" for name, about in names.items()), sep="\n")
+        return
+    version = args.release or compat.last_release()
+    options = compat.Options(
+        tuple(args.tables),
+        tuple(args.heads),
+        tuple(args.orders),
+        args.quick,
+        args.jobs,
+        args.engine,
+        compat.install(version),
+        version,
+        args.partitions,
+    )
+    if not compat.main(options, args.out):
+        sys.exit(1)
+
+
+def add_compat(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    """Adds the ``compat`` command."""
+    c = commands.add_parser("compat", help="this Timelake and the last release on the same tables")
+    c.add_argument("--tables", type=some_of(compat.KINDS), default=[*compat.KINDS], help="which, comma-separated")
+    c.add_argument("--list", action="store_true", help="what the tables, heads and orders are")
+    c.add_argument("--quick", action="store_true", help="only the cases that CI runs")
+    c.add_argument(
+        "--heads", type=some_of(compat.HEADS), default=[*compat.HEADS], help="what the head holds, comma-separated"
+    )
+    c.add_argument(
+        "--orders", type=some_of(compat.ORDERS), default=[*compat.ORDERS], help="who does what when, comma-separated"
+    )
+    c.add_argument("--release", help="another version than the last release")
+    c.add_argument(
+        "--jobs", type=at_least_one, default=os.cpu_count() or 1, help="kinds at once (default: one per core)"
+    )
+    c.add_argument("--engine", type=Path, help="a folder with the timelake package to check (default: the installed)")
+    c.add_argument(
+        "--partitions",
+        type=at_least_one,
+        help="of each query (default: 4 with the head json, else the engine's, which depends on the cores)",
+    )
+    c.add_argument("--out", type=Path, help="a JSON Lines file for the outcome of each case")
+    c.set_defaults(func=cmd_compat)
+
+
+def add_results(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> None:
+    """The commands that read runs: ``report``, ``gate``, and ``history``."""
+    rep = commands.add_parser("report", help="one run as Markdown")
+    rep.add_argument("run", help="a run id, or latest")
+    rep.set_defaults(func=cmd_report)
+
+    g = commands.add_parser("gate", help="a run's request and byte counts against the baseline")
+    g.add_argument("run", help="a run id, or latest")
+    g.add_argument("--update", action="store_true", help="make the run the baseline")
+    g.set_defaults(func=cmd_gate)
+
+    h = commands.add_parser("history", help="first-run geometric means of every run")
+    h.add_argument("--workload")
+    h.add_argument("--label")
+    h.add_argument("--checkpoint", default=MAINTAINED)
+    h.set_defaults(func=cmd_history)
 
 
 def main() -> None:
@@ -287,15 +512,12 @@ def main() -> None:
     pr.add_argument("--target", help="only the entries with this target")
     pr.set_defaults(func=cmd_profile)
 
-    rep = commands.add_parser("report", help="one run as Markdown")
-    rep.add_argument("run", help="a run id, or latest")
-    rep.set_defaults(func=cmd_report)
+    add_reads(commands)
+    add_writers(commands)
 
-    h = commands.add_parser("history", help="first-run geometric means of every run")
-    h.add_argument("--workload")
-    h.add_argument("--label")
-    h.add_argument("--checkpoint", default=MAINTAINED)
-    h.set_defaults(func=cmd_history)
+    add_results(commands)
+    add_orders(commands)
+    add_compat(commands)
 
     q = commands.add_parser("queries", help="the website's query descriptions and SQL, as JSON")
     q.add_argument("--site", required=True, help="the JSON file to write, e.g. dashboard/lib/bench-queries.json")

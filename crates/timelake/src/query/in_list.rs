@@ -75,10 +75,7 @@ pub(super) fn access_plan(metadata: &ParquetMetaData, schema: &Schema, lists: &[
     let mut skip = vec![false; n];
     let mut pruned = false;
     for list in lists {
-        let Ok(stats) = StatisticsConverter::try_new(&list.column, schema, metadata.file_metadata().schema_descr())
-        else {
-            continue;
-        };
+        let Some(stats) = statistics(metadata, schema, &list.column) else { continue };
         let groups = metadata.row_groups();
         let (Ok(mins), Ok(maxes)) = (stats.row_group_mins(groups), stats.row_group_maxes(groups)) else { continue };
         let Some(values) = values_as(&list.values, mins.data_type()) else { continue };
@@ -117,6 +114,18 @@ pub(super) fn access_plan(metadata: &ParquetMetaData, schema: &Schema, lists: &[
         }
     }
     Some(plan)
+}
+
+/// Reads the statistics of `column`, one of the table's with `schema`; `None` if the file doesn't have it as a column of
+/// single values. The file can have its columns in another order than the table.
+fn statistics<'a>(metadata: &'a ParquetMetaData, schema: &'a Schema, column: &str) -> Option<StatisticsConverter<'a>> {
+    let (field, columns) = (schema.field_with_name(column).ok()?, metadata.file_metadata().schema_descr());
+    let is_column = |&i: &usize| {
+        let root = columns.get_column_root(i);
+        root.is_primitive() && root.name() == column
+    };
+    let index = (0..columns.num_columns()).find(is_column)?;
+    StatisticsConverter::from_column_index(index, field, columns).ok()
 }
 
 /// The pages of row group `rg` whose `[min, max]` holds one of `values`, as a row selection; `None`

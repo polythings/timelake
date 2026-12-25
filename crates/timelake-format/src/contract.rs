@@ -9,7 +9,10 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use chrono::Datelike;
+use parquet::file::metadata::ParquetMetaData;
 
+use crate::history::RolledBack;
+use crate::keys::{ColumnHistory, KeyIds};
 use crate::value::{AutoBool, Choice, Compression, CompressionError, FloatEncoding, ReadDedupStrategy, SeriesOrder};
 use crate::{FORMAT_VERSION, FormatError, FormatVersion, Result, property};
 
@@ -182,6 +185,24 @@ pub struct Contract {
     pub dedup: bool,
     /// The column holding each row's insertion time, if the table has one.
     pub ingest_time_column: Option<String>,
+    /// The field ids of the key columns above. From [`Contract::of_table`], also for a table that
+    /// doesn't store them.
+    pub key_ids: Option<KeyIds>,
+    /// Why Timelake can't tell which columns the key columns above are ([`Contract::check_keys`]);
+    /// they have the names in the properties then.
+    pub unknown_keys: Option<String>,
+    /// The ids of the table's sort orders that are by the series key and the time, oldest first. Another program can
+    /// give the table other orders, and make one of them the default.
+    pub key_sort_orders: Vec<i32>,
+    /// Whether a name of a key column has also been another column's, or may have been, because the
+    /// metadata lacks an earlier schema. Timelake 0.7.0 and older go by the names, so what they wrote
+    /// can be by that column. (Without such a name they can't write to the table.) Also true if the
+    /// settings named other columns for a while ([`KeyIds::settings_changed`]).
+    pub key_names_moved: bool,
+    /// The same for the name of any column, or for the fields inside one: Timelake 0.7.0 and older also take the values
+    /// of the last-value index by name, and those inside a struct by name or position. True if
+    /// [`Self::key_names_moved`] is.
+    pub names_moved: bool,
     /// Partitions entirely older than this are dropped by maintenance.
     pub retention: Option<Duration>,
     /// Compaction writes files of about this size.
@@ -196,6 +217,9 @@ pub struct Contract {
     pub min_snapshots: usize,
     /// Snapshots beyond the newest `max_snapshots` are expired even if younger than the retention.
     pub max_snapshots: usize,
+    /// Files only expired snapshots used are deleted once the last of those snapshots has not been
+    /// the current one for this long (`None`: as soon as the snapshots expire).
+    pub expired_file_retention: Option<Duration>,
     /// Inline auto-maintenance merges a size tier of a partition once it has this many files.
     pub compact_min_files: usize,
     /// Inline auto-maintenance rewrites a partition whole once the table holds data newer than the
@@ -225,6 +249,10 @@ pub struct Contract {
     pub keep_snapshots_until: Option<i64>,
     /// The table's rollups (table names).
     pub rollups: Vec<String>,
+    /// Retention has dropped the time partitions that ended by this time (µs since the epoch).
+    pub dropped_before: Option<i64>,
+    /// What rollbacks took out of the table's history.
+    pub rolled_back: RolledBack,
     /// The Timelake reader may answer queries on this table from its rollups.
     pub rollup_routing: bool,
     /// For a rollup: inline maintenance of its raw table refreshes it once its last refresh is this
@@ -249,6 +277,7 @@ impl Contract {
     const DEFAULT_SNAPSHOT_RETENTION: Duration = Duration::from_secs(3600);
     const DEFAULT_MIN_SNAPSHOTS: usize = 5;
     const DEFAULT_MAX_SNAPSHOTS: usize = 100;
+    const DEFAULT_EXPIRED_FILE_RETENTION: Duration = Duration::from_secs(3600);
     const DEFAULT_COMPACT_MIN_FILES: usize = 8;
     const DEFAULT_COMPACT_COLD_AFTER: Duration = Duration::from_secs(3600);
     const DEFAULT_HEAD_FORMAT: &str = "arrow";
@@ -259,12 +288,21 @@ impl Contract {
     /// Reads the contract from Iceberg table properties, with defaults for what isn't set.
     pub fn from_properties(properties: &HashMap<String, String>) -> Result<Self> {
         let p = Properties(properties);
+        let (key_ids, unknown_keys) = match p.get(property::KEY_FIELD_IDS).map(str::parse::<KeyIds>).transpose() {
+            Ok(ids) => (ids, None),
+            Err(e) => (None, Some(e.to_string())),
+        };
         Ok(Self {
             time_column: p.get(property::TIME_COLUMN).map(str::to_string),
             series_key: p.list(property::SERIES_KEY),
             chunk: p.get(property::CHUNK).map(str::parse).transpose()?,
             dedup: p.flag(property::DEDUP, false)?,
             ingest_time_column: p.get(property::INGEST_TIME_COLUMN).map(str::to_string),
+            key_ids,
+            unknown_keys,
+            key_sort_orders: vec![],
+            key_names_moved: false,
+            names_moved: false,
             retention: p.duration(property::RETENTION)?,
             target_file_size: p.positive(property::TARGET_FILE_SIZE, Self::DEFAULT_TARGET_FILE_SIZE)?,
             row_group_rows: p.positive(property::ROW_GROUP_ROWS, Self::DEFAULT_ROW_GROUP_ROWS)?,
@@ -272,6 +310,8 @@ impl Contract {
             snapshot_retention: p.duration(property::SNAPSHOT_RETENTION)?.unwrap_or(Self::DEFAULT_SNAPSHOT_RETENTION),
             min_snapshots: p.number(property::MIN_SNAPSHOTS, Self::DEFAULT_MIN_SNAPSHOTS)?,
             max_snapshots: p.number(property::MAX_SNAPSHOTS, Self::DEFAULT_MAX_SNAPSHOTS)?,
+            expired_file_retention: p
+                .duration_or_off(property::EXPIRED_FILE_RETENTION, Self::DEFAULT_EXPIRED_FILE_RETENTION)?,
             compact_min_files: p.number(property::COMPACT_MIN_FILES, Self::DEFAULT_COMPACT_MIN_FILES)?,
             compact_cold_after: p.duration_or_off(property::COMPACT_COLD_AFTER, Self::DEFAULT_COMPACT_COLD_AFTER)?,
             read_dedup: p.flag(property::READ_DEDUP, p.flag(property::DEDUP, false)?)?,
@@ -287,11 +327,10 @@ impl Contract {
             },
             head_inline_bytes: p.number(property::HEAD_INLINE_BYTES, Self::DEFAULT_HEAD_INLINE_BYTES)?,
             format_version: p.get(property::FORMAT_VERSION).map_or(Ok(FormatVersion::UNVERSIONED), str::parse)?,
-            keep_snapshots_until: p
-                .get(property::KEEP_SNAPSHOTS_UNTIL)
-                .map(|_| p.number(property::KEEP_SNAPSHOTS_UNTIL, 0))
-                .transpose()?,
+            keep_snapshots_until: p.optional_number(property::KEEP_SNAPSHOTS_UNTIL)?,
             rollups: p.list(property::ROLLUPS),
+            dropped_before: p.optional_number(property::DROPPED_BEFORE)?.map(|ms: i64| ms.saturating_mul(1000)),
+            rolled_back: p.get(property::ROLLED_BACK).map_or_else(|| Ok(RolledBack::default()), str::parse)?,
             rollup_routing: p.flag(property::ROLLUP_ROUTING, true)?,
             rollup_refresh_interval: p
                 .duration_or_off(property::ROLLUP_REFRESH_INTERVAL, Self::DEFAULT_ROLLUP_REFRESH_INTERVAL)?,
@@ -305,6 +344,74 @@ impl Contract {
             float_encoding: p.choice(property::FLOAT_ENCODING, FloatEncoding::Dictionary)?,
             compression: Compression::parse(p.get(property::COMPRESSION_CODEC), p.get(property::COMPRESSION_LEVEL)),
         })
+    }
+
+    /// The contract in the `properties` of a table with `history`: its key columns under the names
+    /// they have now, whatever the properties call them.
+    pub fn of_table(properties: &HashMap<String, String>, history: &ColumnHistory) -> Result<Self> {
+        let contract = Self::from_properties(properties)?;
+        let no_key = contract.sort_columns().is_empty() && contract.key_ids.is_none();
+        if no_key || contract.unknown_keys.is_some() {
+            return Ok(contract);
+        }
+        Ok(history.resolve(&contract).unwrap_or_else(|why| Self { unknown_keys: Some(why), ..contract }))
+    }
+
+    /// Errors when Timelake can't tell which columns the key columns are, so must not write rows:
+    /// it could take readings of two series for duplicates. The error says what to do.
+    pub fn check_keys(&self) -> Result<()> {
+        self.unknown_keys.as_ref().map_or(Ok(()), |why| Err(FormatError::new(why.clone())))
+    }
+
+    /// Whether a data file that names `sort_order` in its manifest says that its rows are in the order of the key. Only
+    /// its footer tells whether that is so ([`Self::in_key_order`]).
+    pub fn names_key_order(&self, sort_order: Option<i32>) -> bool {
+        sort_order.is_some_and(|id| self.key_sort_orders.contains(&id))
+    }
+
+    /// Whether the rows of a data file that names `sort_order` are in the order of the key, and copies of a reading in
+    /// the order of their insertion times, as Timelake writes them.
+    ///
+    /// A sort order of the table is only the series and the time, so another engine's file that names it can have the
+    /// newer copy first (Iceberg's Spark writer names it since 1.11). Such a file doesn't count.
+    ///
+    /// Timelake 0.7.0 and older go by the names in the properties, and name the key's order even if these are other columns
+    /// by now. The sorting columns in the `footer` then show it, if the file was written so. They don't show a merge of
+    /// such files that ran after the names were right again. So if a name of a key column has moved, only the field ids
+    /// count that newer versions write into the footer as well.
+    ///
+    /// These have the insertion time too. The setting can name another column by now, and then the last copy of a reading
+    /// needn't be the latest any more. In a file with one row per key that doesn't matter.
+    pub fn in_key_order(&self, sort_order: Option<i32>, footer: &ParquetMetaData) -> bool {
+        let by_key = |key: &KeyIds| match crate::file::sorted_by_ids(footer) {
+            Some(ids) => {
+                let same_time = ids.ingest_time_column == key.ingest_time_column;
+                ids.sort_columns() == key.sort_columns() && (same_time || !crate::file::may_have_copies(footer))
+            }
+            None => !self.key_names_moved && crate::file::sorting_ids(footer) == key.sort_columns(),
+        };
+        self.names_key_order(sort_order)
+            && crate::file::written_by_timelake(footer)
+            && self.key_ids.as_ref().is_none_or(by_key)
+    }
+
+    /// Whether the rows are in the order of the key ([`Self::in_key_order`]), and no two of them are copies of a reading.
+    pub fn in_key_order_once(&self, sort_order: Option<i32>, footer: &ParquetMetaData) -> bool {
+        self.in_key_order(sort_order, footer) && !crate::file::may_have_copies(footer)
+    }
+
+    /// The sort order that a file written by Timelake names: one by the key, as its rows are. `None` if the metadata has
+    /// none, whatever the table's default order is.
+    pub fn written_sort_order(&self) -> Option<i32> {
+        self.key_sort_orders.last().copied()
+    }
+
+    /// Whether the last-value index, its file and the copy in a head, has the newest row of every series with the
+    /// values of its own columns. Timelake 0.7.0 and older go by the names. If one has moved, if the key's settings
+    /// named other columns for a while, or if it can't be told which columns the key is, an index they went on with
+    /// can have the newest rows by another column, or values under the name of another one, and nothing in it says so.
+    pub fn index_counts(&self) -> bool {
+        self.unknown_keys.is_none() && !self.names_moved
     }
 
     /// Errors when this Timelake can't read the table correctly: its format is newer than
@@ -335,6 +442,20 @@ impl Contract {
     /// partitions ending by then are dropped. `None` without a retention.
     pub fn retention_cutoff(&self, now_micros: i64) -> Option<i64> {
         self.retention.map(|r| now_micros.saturating_sub(duration_micros(r)))
+    }
+
+    /// This retention has dropped no row from this time on (µs since the epoch) by `now_micros`: the start of the time
+    /// partition holding the cutoff, since only whole partitions are dropped. `None` without a retention.
+    pub fn kept_from(&self, now_micros: i64) -> Option<i64> {
+        let cutoff = self.retention_cutoff(now_micros)?;
+        let start = self.chunk.and_then(|c| c.start_micros(c.value(cutoff).ok()?).ok());
+        Some(start.unwrap_or(cutoff))
+    }
+
+    /// From this time on (µs since the epoch), no retention has dropped a row by `now_micros`: neither one the table
+    /// had, as recorded, nor this one, which an earlier release may have applied without a record. `None` if none did.
+    pub fn complete_from(&self, now_micros: i64) -> Option<i64> {
+        self.kept_from(now_micros).max(self.dropped_before)
     }
 
     /// Snapshots made before this (ms since the epoch) are past the snapshot retention at
@@ -376,6 +497,11 @@ impl Properties<'_> {
         self.get(key).map_or(Ok(default), |s| {
             s.parse().map_err(|_| FormatError::new(format!("{key} must be a non-negative integer, got {s:?}")))
         })
+    }
+
+    /// A number that means something only when it is set.
+    fn optional_number(&self, key: &str) -> Result<Option<i64>> {
+        self.get(key).map(|_| self.number(key, 0)).transpose()
     }
 
     /// A count or size where 0 would mean nothing (a row group of no rows).
@@ -480,6 +606,19 @@ mod tests {
         assert_eq!(c.retention_cutoff(T), Some(T - 86_400_000_000));
         assert_eq!(c.snapshot_cutoff_ms(T / 1000), T / 1000 - 7_200_000);
         assert_eq!(Contract::from_properties(&HashMap::new()).unwrap().retention_cutoff(T), None);
+        // Retention drops whole partitions: what the cutoff's partition holds is complete.
+        assert_eq!((c.kept_from(T + 5), c.chunk), (Some(T + 5 - 86_400_000_000), None));
+        let days = Contract { chunk: Some(Chunk::Day), ..c };
+        assert_eq!(days.kept_from(T + 5), Some(T - 86_400_000_000));
+        let months = Contract { chunk: Some(Chunk::Month), ..days };
+        assert_eq!(months.kept_from(T), Some(T - 31 * 86_400_000_000), "from 1 December");
+        // What an earlier, shorter retention dropped doesn't come back, and drops nothing itself.
+        let day = 86_400_000_000;
+        let shorter = Contract { dropped_before: Some(T - 5 * day), ..months.clone() };
+        assert_eq!((shorter.complete_from(T), shorter.kept_from(T)), (Some(T - 5 * day), Some(T - 31 * day)));
+        let removed = Contract { retention: None, ..shorter };
+        assert_eq!((removed.complete_from(T), removed.kept_from(T)), (Some(T - 5 * day), None));
+        assert_eq!(months.complete_from(T), months.kept_from(T));
         // Durations past what i64 holds saturate rather than wrap.
         let forever = Duration::from_secs(u64::MAX);
         assert_eq!((duration_micros(forever), duration_millis(forever)), (i64::MAX, i64::MAX));

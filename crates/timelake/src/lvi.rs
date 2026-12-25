@@ -7,20 +7,40 @@
 //! summary (`timelake.last-value-index`), and plain Parquet, so `DuckDB` can read it too.
 
 use arrow::array::RecordBatch;
+use timelake_format::lvi::{decode, fit, has_columns};
 
+use crate::cache::MetadataFile;
 use crate::error::Result;
+use crate::lake::Lake;
 use crate::table::Table;
 
-/// Reads an index (from the lake's cache when possible).
+/// Reads an index (from the lake's cache when possible), with the columns `table` has. Versions of the table with other
+/// columns can share the index. So the cache keeps those of its file, or of the head it came with, which may lack some.
 pub(crate) async fn read(table: &Table, uri: &str) -> Result<RecordBatch> {
-    let cache = &table.lake().caches().last_value_indexes;
-    if let Some(batch) = cache.get(uri) {
-        return Ok(batch);
+    let (cache, schema) = (&table.lake().caches().metadata, table.schema());
+    let cached = cache.get(uri);
+    if let Some(MetadataFile::HeadLastValues(rows)) = &cached
+        && has_columns(rows, &schema)
+        && let Ok(rows) = fit(rows, &schema)
+    {
+        return Ok(rows);
     }
-    let bytes = table.lake().storage().read(uri).await?;
-    let batch = timelake_format::lvi::decode(bytes, &table.schema())?;
-    cache.insert(uri.to_string(), batch.clone());
-    Ok(batch)
+    let rows = if let Some(MetadataFile::LastValues(rows)) = cached {
+        rows
+    } else {
+        let rows = decode(table.lake().storage().read(uri).await?)?;
+        cache.insert(uri.to_string(), MetadataFile::LastValues(rows.clone()));
+        rows
+    };
+    Ok(fit(&rows, &schema)?)
+}
+
+/// Caches the index at `uri` as a head carries it, unless its file's own columns are there.
+pub(crate) fn keep(lake: &Lake, uri: String, rows: RecordBatch) {
+    let cache = &lake.caches().metadata;
+    if !matches!(cache.peek(&uri), Some(MetadataFile::LastValues(_))) {
+        cache.insert(uri, MetadataFile::HeadLastValues(rows));
+    }
 }
 
 /// A fresh location for the index of a new snapshot.
