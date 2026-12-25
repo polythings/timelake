@@ -17,8 +17,8 @@ use futures::{FutureExt, StreamExt, TryStreamExt};
 use iceberg::TableCreation;
 use iceberg::arrow::{arrow_schema_to_schema_auto_assign_ids, schema_to_arrow_schema};
 use iceberg::spec::{
-    FormatVersion, Manifest, ManifestFile, ManifestList, ManifestStatus, NullOrder, Schema, SortDirection, SortField,
-    SortOrder, TableMetadata, TableMetadataBuilder, Transform, UnboundPartitionSpec,
+    FormatVersion, Manifest, ManifestEntry, ManifestFile, ManifestList, ManifestStatus, NullOrder, Schema,
+    SortDirection, SortField, SortOrder, TableMetadata, TableMetadataBuilder, Transform, UnboundPartitionSpec,
 };
 
 use crate::TableName;
@@ -122,7 +122,7 @@ impl Lake {
         Self::new(storage, root, None)
     }
 
-    fn new(storage: Storage, root: &str, warning: Option<String>) -> Self {
+    pub(crate) fn new(storage: Storage, root: &str, warning: Option<String>) -> Self {
         Self {
             inner: Arc::new(LakeInner {
                 caches: Caches::new(storage.metadata_cache_bytes()),
@@ -561,12 +561,27 @@ impl Lake {
         interval: Option<Duration>,
         at_least: Duration,
     ) -> Result<Table> {
-        let Some((at, table)) = self.known(name) else { return self.load_for_query(name).await };
+        let Some((at, table)) = self.known(name) else { return self.first_load(name, interval).await };
         let interval = interval.unwrap_or(table.contract().version_check_interval).max(at_least);
         if at.elapsed() <= if table.check_failed() { at_least } else { interval } {
             return Ok(table);
         }
         self.load_for_query(name).await
+    }
+
+    /// Loads a table that this process hasn't seen, once for all the queries that need it at the same time.
+    async fn first_load(&self, name: &TableName, interval: Option<Duration>) -> Result<Table> {
+        let asked = Instant::now();
+        let load = || {
+            let (lake, name) = (self.clone(), name.clone());
+            async move { lake.load_for_query(&name).await }
+        };
+        let (started, table) = self.caches().loading.tables.load(name, load).await?;
+        // A load that started before the query asked can miss what was committed in between.
+        if asked.saturating_duration_since(started) > interval.unwrap_or(table.contract().version_check_interval) {
+            return self.load_for_query(name).await;
+        }
+        Ok(table)
     }
 
     /// The newest version of `name` this process has loaded or committed, and when.
@@ -590,17 +605,24 @@ impl Lake {
     /// Forgets the version of `name` this process has seen, so the next load is a cold one.
     pub(crate) fn forget(&self, name: &TableName) {
         self.caches().tables.remove(name);
+        self.caches().loading.tables.forget(name);
     }
 
     pub(crate) async fn manifest_list(&self, uri: &str, version: FormatVersion) -> Result<Arc<Vec<ManifestFile>>> {
         if let Some(MetadataFile::ManifestList(list)) = self.caches().metadata.get(uri) {
             return Ok(list);
         }
-        let bytes = self.storage().read(uri).await?;
-        let list: Arc<Vec<ManifestFile>> =
-            Arc::new(ManifestList::parse_with_version(&bytes, version)?.consume_entries().into_iter().collect());
-        self.caches().metadata.insert(uri.to_string(), MetadataFile::ManifestList(list.clone()));
-        Ok(list)
+        let load = || {
+            let (lake, uri) = (self.clone(), uri.to_string());
+            async move {
+                let bytes = lake.storage().read(&uri).await?;
+                let list = ManifestList::parse_with_version(&bytes, version)?.consume_entries();
+                let list: Arc<Vec<ManifestFile>> = Arc::new(list.into_iter().collect());
+                lake.caches().metadata.insert(uri, MetadataFile::ManifestList(list.clone()));
+                Ok(list)
+            }
+        };
+        Ok(self.caches().loading.manifest_lists.load(&uri.to_string(), load).await?.1)
     }
 
     /// Entries of one manifest with inherited snapshot ids and sequence numbers filled in.
@@ -608,26 +630,31 @@ impl Lake {
         if let Some(MetadataFile::Manifest(entries)) = self.caches().metadata.get(&mf.manifest_path) {
             return Ok(entries);
         }
-        let bytes = self.storage().read(&mf.manifest_path).await?;
-        let (entries, _) = Manifest::parse_avro(&bytes)?.into_parts();
-        let entries: Arc<Vec<LiveEntry>> = Arc::new(
-            entries
-                .iter()
-                .map(|e| {
-                    let status = if e.status == ManifestStatus::Added { Status::Added } else { Status::Existing };
-                    let inherit = |v: Option<i64>| inherit_sequence(status, v, mf.sequence_number);
-                    LiveEntry {
-                        status: e.status,
-                        data_file: Arc::new(e.data_file.clone()),
-                        snapshot_id: e.snapshot_id.unwrap_or(mf.added_snapshot_id),
-                        sequence_number: inherit(e.sequence_number),
-                        file_sequence_number: inherit(e.file_sequence_number),
-                    }
-                })
-                .collect(),
-        );
-        self.caches().metadata.insert(mf.manifest_path.clone(), MetadataFile::Manifest(entries.clone()));
-        Ok(entries)
+        let load = || {
+            let (lake, uri) = (self.clone(), mf.manifest_path.clone());
+            let (added_by, sequence) = (mf.added_snapshot_id, mf.sequence_number);
+            async move {
+                let (entries, _) = Manifest::parse_avro(&lake.storage().read(&uri).await?)?.into_parts();
+                let entries = entries.iter().map(|e| live_entry(e, added_by, sequence));
+                let entries: Arc<Vec<LiveEntry>> = Arc::new(entries.collect());
+                lake.caches().metadata.insert(uri, MetadataFile::Manifest(entries.clone()));
+                Ok(entries)
+            }
+        };
+        Ok(self.caches().loading.manifests.load(&mf.manifest_path, load).await?.1)
+    }
+}
+
+/// An entry of a manifest that snapshot `added_by` added with `sequence`: it inherits what it lacks from these.
+fn live_entry(e: &ManifestEntry, added_by: i64, sequence: i64) -> LiveEntry {
+    let status = if e.status == ManifestStatus::Added { Status::Added } else { Status::Existing };
+    let inherit = |v: Option<i64>| inherit_sequence(status, v, sequence);
+    LiveEntry {
+        status: e.status,
+        data_file: Arc::new(e.data_file.clone()),
+        snapshot_id: e.snapshot_id.unwrap_or(added_by),
+        sequence_number: inherit(e.sequence_number),
+        file_sequence_number: inherit(e.file_sequence_number),
     }
 }
 

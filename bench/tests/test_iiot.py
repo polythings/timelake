@@ -12,6 +12,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
+import timelake
 from timebench import harness, workloads
 from timebench.config import BenchConfig
 from timebench.queries import DUCKDB, apply_dialect
@@ -20,7 +21,8 @@ from timebench.systems import DIALECTS, arrow_result, column_sum, rows_result
 from timebench.systems.clickhouse import ch_type
 from timebench.systems.influxdb3 import line_protocol
 from timebench.systems.questdb import qdb_type
-from timebench.targets import Target, Tuning
+from timebench.systems.timelake import Timelake
+from timebench.targets import Place, Target, Tuning
 from timebench.workloads import TableSpec
 from timebench.workloads.iiot import Iiot
 from timebench.workloads.plant import DAY, START, TAGS_PER_MACHINE, Late, generate, plan
@@ -211,6 +213,32 @@ def test_answers_are_checked_against_the_reference(config: BenchConfig) -> None:
     assert records[-1]["wrong"]
     ingest = next(r for r in records if r["kind"] == "ingest" and r["system"] == "parquet")
     assert list(ingest["stages"]) == ["history-1d", "history-7d", "history", "live"]
+
+
+def test_queries_over_signals_read_them_in_order(config: BenchConfig) -> None:
+    """A sort under the aggregate would give the same answer, slower."""
+    workload = Iiot("small", machines=10, days=2)
+    workload.prepare()
+    system = Timelake(Place(Target("local"), "plans", "timelake", config=config), workload.namespace)
+    for spec in workload.tables:
+        system.create(spec, workload.schema(spec.name))
+    for table, rows in [*workload.initial(), *(batch for hour in workload.bulk(0, 48) for batch in hour)]:
+        system.append(table, rows)
+
+    aggregates = ("time_weighted_mean(", "integral(", "counter_diff(", "gap_count(")
+    queries = {q.name: q.sql_for("timelake", Tuning.TUNED, START + 2 * DAY) for q in workload.queries()}
+    queries = {name: sql for name, sql in queries.items() if any(f in sql for f in aggregates)}
+    assert {"time-above-limit", "time-weighted-avg", "uptime", "energy", "gaps"} <= queries.keys()
+    for name, sql in queries.items():
+        answers = []
+        for cores in (1, 4, 32):
+            settings = {"datafusion.execution.target_partitions": str(cores)}
+            lake = timelake.Lake(system.lake.location, settings=settings)
+            plan = "\n".join(lake.sql(f"EXPLAIN {sql}", namespace=workload.namespace)["plan"].to_pylist())
+            assert "SortExec" not in plan, f"{name}, {cores} cores: {plan}"
+            answers.append(arrow_result(lake.sql(sql, namespace=workload.namespace)))
+        assert [a.rows for a in answers[1:]] == [answers[0].rows] * 2, name
+        assert all(a.sums == pytest.approx(answers[0].sums) for a in answers), name
 
 
 def test_line_protocol() -> None:

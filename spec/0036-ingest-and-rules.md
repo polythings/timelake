@@ -231,9 +231,9 @@ What is built, in `crates/timelake-ingest/src/rules` ([docs](https://timelake.de
     that the process has seen earlier, another process's state could be about newer rows. An incident that is over
     would be raised again, or one that is open be forgotten.
   - A row more than an hour ahead of the clock says nothing about when a device was last heard of, and the index has no
-    other row of the series. So it raises and clears nothing. If the series has an open incident, the state has its last
-    row before that, and rules with a longer `after` go by it. Finding that row for other series would be a query over
-    the table's files at each sweep.
+    other row of the series. So it raises and clears nothing, for a group with this series either. The state can have an
+    older row of the series, but not whether others have come since. Finding that out would be a query over the table's
+    files at each sweep. What is open stays open, and in a group a row of another series clears it.
 - **The events table is created when the pipeline opens.** Nobody is told of a batch before its events are written, so a
   table that can't be created, or that another pipeline created with other columns, would hold up every batch from the
   first event on.
@@ -348,8 +348,6 @@ remembered besides. Not without a word:
 - The state has the time of the newest row that was forgotten. A row of an unknown series that isn't later than it
   doesn't count. So a batch that is sent again raises nothing again. A new series whose rows are older than that has to
   wait for a later one, and `stats().rule_skips` counts its rows.
-- `missing_data` doesn't raise anything for a series whose newest row is from the future, or for a group with one, since
-  that row hides when the series was last heard of. What the state knows can be older.
 - `missing_data` doesn't raise anything for a series that has no place in its state, since the next look would raise it
   again. The log says how many there are.
 - The log and a metric with the number of forgotten series say so.

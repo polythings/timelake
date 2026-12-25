@@ -5,15 +5,17 @@ use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::future::ready;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::Write;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use arrow::array::{Float64Array, Int32Array, RecordBatch, TimestampMicrosecondArray};
 use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use async_trait::async_trait;
 use bytes::Bytes;
+use datafusion::catalog::{CatalogProvider, MemTable, MemoryCatalogProvider, MemorySchemaProvider};
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use object_store::list::{PaginatedListOptions, PaginatedListResult, PaginatedListStore};
@@ -612,13 +614,24 @@ pub(crate) async fn append_without_index(table: &Table, batches: &[RecordBatch])
 
 /// Like [`append_without_index`], with the insertion time `micros`.
 pub(crate) async fn append_inserted_at(table: &Table, batches: &[RecordBatch], micros: i64) -> Table {
-    let props = writer_properties(table).unwrap();
     let uploads = Uploads::default();
+    let files = new_files(table, batches, micros, &uploads).await;
+    commit(table, Change::Append { files, latest: None }, HashMap::new(), uploads).await.unwrap().0
+}
+
+/// Data files of `table` with `batches`, inserted at `micros`, that no commit has.
+pub(crate) async fn new_files(
+    table: &Table,
+    batches: &[RecordBatch],
+    micros: i64,
+    uploads: &Uploads,
+) -> Vec<iceberg::spec::DataFile> {
+    let props = writer_properties(table).unwrap();
     let mut files = vec![];
     for (partition, batches) in sort_and_split(&table.schema(), table.contract(), batches, micros).unwrap() {
-        files.extend(write_partition(table, partition, batches, &props, &uploads).await.unwrap());
+        files.extend(write_partition(table, partition, batches, &props, uploads).await.unwrap());
     }
-    commit(table, Change::Append { files, latest: None }, HashMap::new(), uploads).await.unwrap().0
+    files
 }
 
 /// Appends rows as another Iceberg engine might: in the given order (unsorted, keys may repeat),
@@ -757,6 +770,30 @@ pub(crate) async fn change_fields(table: &Table, change: impl FnOnce(&mut Vec<Va
     .await;
 }
 
+/// Waits for the next day (UTC) if the tests of this process began less than ten minutes before it. A test that counts
+/// days back from today could see two of them otherwise, and so could the engine. All tests together take less than
+/// that. To be called before a test asks for the time.
+pub(crate) async fn away_from_midnight() {
+    const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+    static UNTIL: OnceLock<Option<i64>> = OnceLock::new();
+    let now = || chrono::Utc::now().timestamp_millis();
+    let until = UNTIL.get_or_init(|| {
+        let midnight = (now() / DAY_MS + 1) * DAY_MS;
+        let until = (midnight - now() < 10 * 60 * 1000).then_some(midnight)?;
+        // The test runner holds back what `eprintln!` prints.
+        let _ = writeln!(std::io::stderr(), "tests that count days wait until 00:00 UTC, since the day ends soon");
+        Some(until)
+    });
+    if let Some(left) = until.and_then(|until| u64::try_from(until - now()).ok()) {
+        tokio::time::sleep(Duration::from_millis(left + 1)).await;
+    }
+}
+
+/// How many runs a test has at a time if it has many: others work on this machine, too.
+pub(crate) fn half_of_the_cores() -> usize {
+    std::thread::available_parallelism().map_or(1, |cores| (cores.get() / 2).max(1))
+}
+
 /// A lake on a [`FaultyStore`].
 pub(crate) fn faulty_lake() -> (Lake, Arc<FaultyStore>) {
     let store = Arc::new(FaultyStore::default());
@@ -767,6 +804,18 @@ pub(crate) fn faulty_lake() -> (Lake, Arc<FaultyStore>) {
 pub(crate) async fn answer(s: &Session, sql: &str) -> Result<String> {
     let rows = s.sql(sql).await?.collect().await?;
     Ok(arrow::util::pretty::pretty_format_batches(&rows)?.to_string())
+}
+
+/// Makes `rows` the table `memory.t.<name>` of `s`, which isn't one of the lake.
+pub(crate) fn memory_table(s: &Session, name: &str, rows: RecordBatch) {
+    let catalog = s.context().catalog("memory").unwrap_or_else(|| {
+        let catalog: Arc<dyn CatalogProvider> = Arc::new(MemoryCatalogProvider::new());
+        catalog.register_schema("t", Arc::new(MemorySchemaProvider::new())).unwrap();
+        s.context().register_catalog("memory", Arc::clone(&catalog));
+        catalog
+    });
+    let table = MemTable::try_new(rows.schema(), vec![vec![rows]]).unwrap();
+    catalog.schema("t").unwrap().register_table(name.to_string(), Arc::new(table)).unwrap();
 }
 
 /// A query's rows as a text table, from a session on an empty lake: for SQL over literal rows.
