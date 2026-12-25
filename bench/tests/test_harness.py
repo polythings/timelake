@@ -159,6 +159,12 @@ def test_a_run_ingests_maintains_and_queries(system: str, config: BenchConfig) -
         assert ingest["written_rows"] == ingest["rows"] + 2  # the devices
         assert ingest["rewritten_rows"] > 0
         assert ingest["partition_files_peak"] >= ingest["partition_files"] > 0
+    slowest = ingest["slowest_commits"]
+    assert len(slowest) == harness.SLOWEST_COMMITS
+    assert slowest[0]["ms"] == max(c["ms"] for c in slowest) == ingest["commit_ms_max"]
+    assert all(1 <= c["number"] <= 48 and c["table"] == "readings" for c in slowest)
+    assert all(c["cpu_ms"] > 0 for c in slowest)
+    assert system == "timelake" or not any(c["work"] for c in slowest)
     assert next(r for r in records if r["kind"] == "maintain")["status"] == "ok"
     queries = [r for r in records if r["kind"] == "query"]
     assert {q["checkpoint"] for q in queries} == {"ingested", "maintained"}
@@ -757,6 +763,33 @@ def test_timelake_reader_settings_reach_the_python_reader(config: BenchConfig) -
     assert Timelake.open_reader("timelake", place, place.load_state())(count).value == 120
     ab = dataclasses.replace(place, config=dataclasses.replace(config, timelake_settings={"read_dedup": "false"}))
     assert Timelake.open_reader("timelake", ab, place.load_state())(count).value == 240
+
+
+def test_timelake_deletes_by_itself_what_its_stats_say(config: BenchConfig) -> None:
+    """Files no snapshot uses any more wait for an hour. The appends after it delete them, and nothing else."""
+    from timebench.systems.timelake import Timelake
+
+    place = Place(Target("local"), "tiny", "timelake", config=config)
+    place.clear()
+    system = Timelake(place, "tiny")
+    keep = {"min-snapshots": "1", "snapshot-retention": "0s", "write.metadata.previous-versions-max": "1000"}
+    system.tables["readings"] = system.lake.create_table(
+        "tiny.readings", SCHEMA, time_column="time", series_key=["device"], properties=keep
+    )
+    batches = [data for arrival in Tiny().stream() for _, data in arrival]
+    work = [system.append("readings", data) for data in batches]
+    assert any("partitions_compacted" in w for w in work), work
+
+    stats = system.stats()
+    assert 0 < stats["expiring_bytes"] < stats["bytes"]
+    metadata = Path(place.root) / "tiny/readings/metadata"
+    for i, waiting in enumerate(metadata.glob("timelake-expired-*")):
+        waiting.rename(metadata / f"timelake-expired-1-{i}.json")  # its hour is over
+    before = place.files()
+    while any(metadata.glob("timelake-expired-1-*")):
+        system.append("readings", batches[-1])
+    gone = before.keys() - place.files().keys()
+    assert sum(before[path] for path in gone) == stats["expiring_bytes"]
 
 
 def test_duckdb_opens_the_current_metadata_file(config: BenchConfig) -> None:

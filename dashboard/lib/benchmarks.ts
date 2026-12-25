@@ -79,11 +79,13 @@ const PhaseSchema = z.object({
   bytes: z.number().optional(),
   data_files: z.number().optional(),
   data_bytes: z.number().optional(),
+  /** Of `bytes`, those the system deletes by itself later (runs since 2026-12-24). */
+  expiring_bytes: z.number().optional(),
   requests: z.number().optional(),
   compaction_after_ingest_s: z.record(z.string(), z.number()).optional(),
   /** The phase's requests at the store's list prices. */
   usd: z.number().optional(),
-  /** Keeping the tables a month at the store's list prices. */
+  /** Keeping the tables a month at the store's list prices, without `expiring_bytes`. */
   storage_usd_month: z.number().optional(),
   /** Per stage of a staged stream (bulk history, then a live day). */
   stages: z.record(z.string(), StageSchema).optional(),

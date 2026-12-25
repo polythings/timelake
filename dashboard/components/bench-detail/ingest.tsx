@@ -29,6 +29,8 @@ function IngestPanel({ run }: { run: Run }) {
   const maintain = new Map(run.phases.filter((p) => p.kind === "maintain").map((p) => [p.system, p]))
   // A staged stream (history in bulk, then a live day): commit times are the live day's.
   const staged = ingest.some((p) => p.stages)
+  // Older runs didn't record it.
+  const expiring = run.phases.some((p) => p.expiring_bytes != null)
   return (
     <SystemTable
       title="Per system"
@@ -37,9 +39,19 @@ function IngestPanel({ run }: { run: Run }) {
           Committing is the time spent in all commits together
           {staged ? "; commit times are the live day's, a 5-minute window per commit" : ""}. Storage is all files after
           maintenance, counting replaced files still waiting for cleanup.
+          {expiring &&
+            " Deleted later is the part of it that the system deletes by itself, without another command, such as files that Timelake keeps for an hour for running queries. Files that stay until someone cleans up aren't in it."}
         </>
       }
-      columns={["Committing", "Commit p50", ...(staged ? [] : ["Commit p95"]), "Maintenance", "Files", "Storage"]}
+      columns={[
+        "Committing",
+        "Commit p50",
+        ...(staged ? [] : ["Commit p95"]),
+        "Maintenance",
+        "Files",
+        "Storage",
+        ...(expiring ? ["Deleted later"] : []),
+      ]}
     >
       {ingest.map((p) => {
         const m = maintain.get(p.system)
@@ -47,7 +59,10 @@ function IngestPanel({ run }: { run: Run }) {
         if (p.status !== "ok")
           return (
             <SystemRow key={p.system} system={p.system} systems={run.header.systems} plain>
-              <TableCell colSpan={staged ? 5 : 6} className="min-w-56 whitespace-normal text-muted-foreground">
+              <TableCell
+                colSpan={(staged ? 5 : 6) + (expiring ? 1 : 0)}
+                className="min-w-56 whitespace-normal text-muted-foreground"
+              >
                 Load failed: {p.error?.split("\n")[0] ?? p.status}
               </TableCell>
             </SystemRow>
@@ -62,6 +77,7 @@ function IngestPanel({ run }: { run: Run }) {
             </NumberCell>
             <NumberCell>{orDash(after.data_files, formatNumber)}</NumberCell>
             <NumberCell>{orDash(after.bytes, formatBytes)}</NumberCell>
+            {expiring && <NumberCell>{orDash(after.expiring_bytes, formatBytes)}</NumberCell>}
           </SystemRow>
         )
       })}
