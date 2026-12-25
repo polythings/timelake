@@ -948,6 +948,15 @@ async fn every_close_reports_what_was_left() {
     }
 }
 
+/// The engine's writes for readers can take long, and those of other pipelines count, too. A pipeline that stopped
+/// by itself must say so all the same.
+#[tokio::test]
+async fn why_a_pipeline_stopped_is_known_whatever_else_is_being_written() {
+    let (short, stopped) = (Duration::from_millis(50), async { Err::<(), _>("the table is gone") });
+    assert_eq!(within(short, stopped, future::pending()).await, Some(Err("the table is gone")));
+    assert_eq!(within(short, future::pending::<()>(), async {}).await, None);
+}
+
 #[tokio::test]
 async fn a_pipeline_can_be_closed_twice_at_once() {
     let dir = TempDir::new().unwrap();
