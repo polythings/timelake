@@ -250,7 +250,8 @@ async fn one_text_for_many_readings(lake: &Lake, warehouse: &str) {
     assert!(written < broken + HELD, "{} KiB, and {} KiB for a broken one", written / 1024, broken / 1024);
     // 28 messages of 128 kB, each for 200 MB of rows: as one batch, and as a batch each. The limit holds for the
     // one that goes on beyond its share, which can take three times as much while its rows grow. Meanwhile three
-    // others can have a share each. The rest is what messages of that size take that can't be read at all.
+    // others can have a share each. That makes 3.75 times the limit, beside what messages of that size take that can't
+    // be read at all. Four that each take the whole limit would make 12.
     let batches = |end: &str| -> [Vec<Batch>; 2] {
         let messages: Vec<_> = (0..28).map(|_| Message::new(Payload::Json(message(2_000, end).into()))).collect();
         [vec![messages.iter().cloned().collect()], messages.into_iter().map(Batch::from).collect()]

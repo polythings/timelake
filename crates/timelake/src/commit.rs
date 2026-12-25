@@ -16,7 +16,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use arrow::array::RecordBatch;
 use bytes::Bytes;
@@ -30,9 +30,10 @@ use futures::future::BoxFuture;
 pub use timelake_format::commit::CommitInfo;
 use timelake_format::commit::{
     BaseSnapshot, FileTotals, IndexAction, MAX_ATTEMPTS, ManifestEntry, ManifestPlan, VersionId, backoff_millis,
-    manifest_plan, rewrite_manifests, snapshot_summary,
+    manifest_plan, others_first, rewrite_manifests, snapshot_summary,
 };
 use timelake_format::layout::{hint_uri, manifest_list_uri, manifest_uri, metadata_uri};
+use tokio::time::Instant;
 
 use crate::TableName;
 use crate::cache::MetadataFile;
@@ -41,6 +42,8 @@ use crate::storage::{ETag, Uploads};
 use crate::table::{LiveEntry, Table};
 use crate::{background, head, lvi, summary};
 
+#[cfg(test)]
+mod crash;
 mod put;
 mod verify;
 
@@ -132,24 +135,17 @@ async fn commit_with(
     props: &HashMap<String, String>,
     data: &Uploads,
 ) -> Result<Outcome> {
-    let started = Instant::now();
-    let (mut base, mut newest) = (table.clone(), None);
-    for attempt in 1..=MAX_ATTEMPTS {
-        if attempt > 1 {
-            back_off(attempt).await;
-            base = rebase(&base, newest.take()).await?;
-            if matches!(change, Change::Index { .. }) && !same_rows(table, &base) {
-                return Ok(Outcome::Outdated(base));
-            }
-        }
+    let mut base = table.clone();
+    let mut attempts = Attempts::new(table);
+    loop {
         rows_writable(&base)?;
         if is_duplicate(&base, change, props) {
             let snapshot_id = base.metadata().current_snapshot_id().unwrap_or_default();
             let info = CommitInfo {
                 snapshot_id,
                 version: base.version(),
-                attempts: attempt,
-                duration: started.elapsed(),
+                attempts: attempts.made,
+                duration: attempts.started.elapsed(),
                 duplicate: true,
             };
             return Ok(Outcome::Committed(base, info));
@@ -161,16 +157,19 @@ async fn commit_with(
                 let info = CommitInfo {
                     snapshot_id: writer.snapshot_id,
                     version: table.version(),
-                    attempts: attempt,
-                    duration: started.elapsed(),
+                    attempts: attempts.made,
+                    duration: attempts.started.elapsed(),
                     duplicate: false,
                 };
                 return Ok(Outcome::Committed(table, info));
             }
             // Another writer committed first: rebase onto it.
-            Ok(Attempt::Lost(found)) => {
-                newest = found;
+            Ok(Attempt::Lost(newest)) => {
                 writer.discard().await;
+                base = attempts.lost(&base, newest).await?;
+                if matches!(change, Change::Index { .. }) && !same_rows(table, &base) {
+                    return Ok(Outcome::Outdated(base));
+                }
             }
             // The metadata may be in the table: what it references stays.
             Err(e @ Error::CommitUnknown(_)) => return Err(e),
@@ -180,7 +179,31 @@ async fn commit_with(
             }
         }
     }
-    Err(gave_up(table.name()))
+}
+
+/// The attempts to commit one change, as many as the table's `commit-timeout` allows.
+struct Attempts {
+    started: Instant,
+    limit: Duration,
+    made: usize,
+}
+
+impl Attempts {
+    fn new(table: &Table) -> Self {
+        Self { started: Instant::now(), limit: table.contract().commit_timeout, made: 1 }
+    }
+
+    /// Another writer committed the version after `base` first: the newest version (`newest`, if a check found one, or a
+    /// newer one), to try again on after a wait, or an error if the time is up.
+    async fn lost(&mut self, base: &Table, newest: Option<VersionId>) -> Result<Table> {
+        let waited = self.started.elapsed();
+        if waited >= self.limit {
+            return Err(Error::Conflict(others_first(base.name(), waited)));
+        }
+        self.made += 1;
+        back_off(self.made).await;
+        rebase(base, newest).await
+    }
 }
 
 /// The newest version of the table `base` is a version of (`newest`, if a check found one, or a newer
@@ -232,32 +255,26 @@ pub(crate) async fn publish_retrying<T>(
     // A boxed future rather than an async closure, so the caller's future stays `Send`.
     mut build: impl for<'a> FnMut(&'a Table) -> BoxFuture<'a, Result<Option<Next<T>>>>,
 ) -> Result<(Table, Option<T>)> {
-    let (mut base, mut newest) = (table.clone(), None);
-    for attempt in 1..=MAX_ATTEMPTS {
-        if attempt > 1 {
-            back_off(attempt).await;
-            base = rebase(&base, newest.take()).await?;
-        }
+    let mut base = table.clone();
+    let mut attempts = Attempts::new(table);
+    loop {
         let built = build(&base).await;
         if matches!(built, Ok(None)) {
             return Ok((base, None));
         }
         // First: files `build` couldn't read may have gone with the version.
-        let BaseFile::There(e_tag) = look_ahead(&base).await else { continue };
-        let built = match built {
-            Err(e) => {
-                newest = has_expired(&base, e).await?;
-                continue;
+        let newest = match (look_ahead(&base).await, built) {
+            (BaseFile::There(_), Err(e)) => has_expired(&base, e).await?,
+            (BaseFile::There(e_tag), Ok(Some((metadata, files, then)))) => {
+                match publish(&base, &e_tag, metadata, files).await? {
+                    Published::Committed(published) => return Ok((*published, Some(then))),
+                    Published::Lost(found) => found,
+                }
             }
-            Ok(built) => built,
+            (BaseFile::Gone, _) | (_, Ok(None)) => None,
         };
-        let Some((metadata, files, then)) = built else { return Ok((base, None)) };
-        match publish(&base, &e_tag, metadata, files).await? {
-            Published::Committed(published) => return Ok((*published, Some(then))),
-            Published::Lost(found) => newest = found,
-        }
+        base = attempts.lost(&base, newest).await?;
     }
-    Err(gave_up(table.name()))
 }
 
 /// Refuses to write to a table of a newer format than this Timelake knows: it could break what
@@ -726,10 +743,12 @@ mod tests {
     }
 
     /// A writer that keeps losing the commit race gives up with a conflict and leaves nothing behind.
-    #[tokio::test]
-    async fn gives_up_after_max_attempts() {
+    #[tokio::test(start_paused = true)]
+    async fn a_commit_that_gives_up_leaves_nothing() {
         let (lake, store) = faulty_lake();
-        let t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+        let mut o = opts();
+        o.properties.insert(crate::property::COMMIT_TIMEOUT.into(), "20s".into());
+        let t = lake.create_table("iot.r", &schema(), o).await.unwrap();
         crate::flush().await;
         let but_versions = async || {
             let paths = store.paths().await;
@@ -738,9 +757,38 @@ mod tests {
         let before = but_versions().await;
 
         store.fail(Op::LoseCreate, ".metadata.json");
+        let started = tokio::time::Instant::now();
         let err = t.append(&[batch(&[(T0, 1, 1.0)])], no_maintenance()).await.unwrap_err();
-        assert!(matches!(err, Error::Conflict(_)), "{err}");
+        assert!(matches!(&err, Error::Conflict(m) if m.contains("kept committing first for 20.")), "{err}");
+        assert_eq!(started.elapsed().as_secs(), 20, "far more than ten attempts");
         assert_eq!(but_versions().await, before);
+    }
+
+    /// Losing the race more than ten times isn't an error: the append goes in once the others leave a gap, once, and
+    /// what its lost attempts wrote is gone.
+    #[tokio::test(start_paused = true)]
+    async fn an_append_goes_in_after_many_lost_races() {
+        let (lake, store) = faulty_lake();
+        let t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+        store.fail(Op::LoseCreate, ".metadata.json");
+        let rows = [batch(&[(T0, 1, 1.0)])];
+        let others = async {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            store.heal();
+        };
+        let (appended, ()) = tokio::join!(t.append(&rows, no_maintenance()), others);
+        let (t, result) = appended.unwrap();
+        let lost = u64::try_from(result.commit.attempts).unwrap() - 1;
+        assert!(lost > 10, "{lost}");
+        assert_eq!(t.version(), 1 + lost + 1, "one version for each race");
+
+        crate::flush().await;
+        let t = reopen(&store).table("iot.r").await.unwrap();
+        assert_eq!(t.metadata().snapshots().count(), 1);
+        assert_eq!(t.files().await.unwrap().len(), 1);
+        let paths = store.paths().await;
+        let left = |part| paths.iter().filter(|path| path.contains(part)).count();
+        assert_eq!((left("/data/"), left("snap-")), (1, 1), "{paths:?}");
     }
 
     /// A commit whose metadata PUT landed but reported a failure (a retry's 412, or a timeout)
