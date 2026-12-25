@@ -322,7 +322,7 @@ fn a_load_goes_on_where_it_was_cut_short() {
     let (out, _) = place.run(&[&import, &TIME, &by_hundred]);
     assert!(out.contains("appended 0 rows in 0 commits, skipped 11 duplicate batches"), "{out}");
     let error = place.error(&[&import, &TIME, &["--rows-per-commit", "150"]]);
-    assert!(error.contains("nothing says which rows it has; now rows 1-150 of 3 files"), "{error}");
+    assert!(error.contains("nothing says which rows it has; now rows 1-150 of 2 files"), "{error}");
     assert_eq!(loaded(), expected);
 }
 
