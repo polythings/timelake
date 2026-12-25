@@ -18,6 +18,12 @@ pub enum Error {
     /// The table doesn't exist.
     #[error("Table does not exist: {0}")]
     NoSuchTable(String),
+    /// There is a namespace or a table with that name.
+    #[error("{0}")]
+    AlreadyExists(String),
+    /// The namespace has tables, so it can't be dropped.
+    #[error("Namespace is not empty: {0}")]
+    NamespaceNotEmpty(String),
     /// The table isn't as the client's requirements say, or another writer committed first. The change isn't in the table.
     #[error("{0}")]
     CommitFailed(String),
@@ -42,7 +48,7 @@ impl Error {
             Self::BadRequest(_) => 400,
             Self::NoSuchNamespace(_) | Self::NoSuchTable(_) => 404,
             Self::Unsupported(_) => 406,
-            Self::CommitFailed(_) => 409,
+            Self::AlreadyExists(_) | Self::NamespaceNotEmpty(_) | Self::CommitFailed(_) => 409,
             Self::CommitStateUnknown(_) | Self::Internal(_) => 500,
             Self::Unavailable(_) => 503,
         }
@@ -54,6 +60,8 @@ impl Error {
             Self::BadRequest(_) => "BadRequestException",
             Self::NoSuchNamespace(_) => "NoSuchNamespaceException",
             Self::NoSuchTable(_) => "NoSuchTableException",
+            Self::AlreadyExists(_) => "AlreadyExistsException",
+            Self::NamespaceNotEmpty(_) => "NamespaceNotEmptyException",
             Self::CommitFailed(_) => "CommitFailedException",
             Self::CommitStateUnknown(_) => "CommitStateUnknownException",
             Self::Unsupported(_) => "UnsupportedOperationException",
@@ -64,12 +72,13 @@ impl Error {
 }
 
 impl Error {
-    /// The engine's errors, as a commit meets them.
+    /// The engine's errors, as a commit meets them, or a create.
     pub(crate) fn of_commit(e: timelake::Error) -> Self {
         use timelake::Error as E;
         match e {
             E::CommitUnknown(what) => Self::CommitStateUnknown(without_answer(&what)),
             E::Conflict(what) => Self::CommitFailed(what),
+            E::AlreadyExists(what) => Self::AlreadyExists(format!("Table already exists: {what}")),
             // What the client asks for, and not what is in the bucket, which was read before.
             E::Invalid(why) => Self::BadRequest(why),
             e @ (E::Format(_) | E::Iceberg(_) | E::Arrow(_)) => Self::BadRequest(without_answer(&e.to_string())),

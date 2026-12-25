@@ -58,13 +58,20 @@ impl Table {
     /// If a rollup can't be refreshed, the rest is done, and the error is [`Error::RollupNotRefreshed`]
     /// with the report. Retention then keeps the partitions with rows that the rollup lacks.
     pub async fn maintain(&self, opts: MaintainOptions) -> Result<(Table, MaintainReport)> {
-        rebase(self, None).await?.maintain_this(opts).await
+        let table = rebase(self, None).await?;
+        let batch_id_files_lost = if opts.expire { batch_ids::replace_lost(&table).await? } else { 0 };
+        table.run(opts, MaintainReport { batch_id_files_lost, ..MaintainReport::default() }).await
     }
 
-    /// Like [`Table::maintain`], on this version: for one that was just committed.
+    /// Like [`Table::maintain`], on this version, for one that was just committed: without a look at files that nothing
+    /// but another program deletes.
     pub(crate) async fn maintain_this(&self, opts: MaintainOptions) -> Result<(Table, MaintainReport)> {
+        self.run(opts, MaintainReport::default()).await
+    }
+
+    /// All steps of a run that has done what `report` says.
+    async fn run(&self, opts: MaintainOptions, mut report: MaintainReport) -> Result<(Table, MaintainReport)> {
         let started = Instant::now();
-        let mut report = MaintainReport::default();
         let (mut table, mut behind) = (self.clone(), Behind::default());
         // Boxed, or the future of every caller has their size.
         let rows = Box::pin(maintain_rows(&mut table, &opts, &mut report, &mut behind)).await;

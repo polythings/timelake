@@ -320,6 +320,7 @@ test("appends compact small files inline, and maintain compacts the rest", async
     objectsWaiting: true,
     objectsKept: true,
     objectsOutside: true,
+    batchIdFilesLost: true,
     seconds: true,
     version: true,
   } satisfies Record<keyof MaintainReport, true>

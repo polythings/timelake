@@ -219,6 +219,58 @@ async fn a_row_from_the_future_makes_no_partition_cold() {
     }
 }
 
+/// With the default settings, a partition becomes cold after the snapshot of its last append has expired. One append
+/// merges it all the same, since enough of those before it are listed.
+#[tokio::test]
+async fn one_append_merges_a_cold_partition_whose_last_append_has_expired() {
+    let now = now();
+    let (store, mut t) = What::Cold.before(AutoMaintainBy::OneAppend, now).await;
+    let last = t.current_snapshot().unwrap().sequence_number();
+    t = t.set_properties(&[(property::MIN_SNAPSHOTS, Some("1")), (property::MAX_SNAPSHOTS, Some("20"))]).await.unwrap();
+    // Each in a partition of its own, before the one that becomes cold.
+    for n in 100.. {
+        if t.metadata().snapshots().all(|s| s.sequence_number() > last) {
+            break;
+        }
+        t = t.append(&[batch(&[(now - n * HOUR, 2, 1.0)])], AppendOptions::default()).await.unwrap().0;
+    }
+    crate::flush().await;
+    let mut appends = at_once(&store, now).await;
+    let first = appends.remove(0);
+    for (t, appended) in &appends {
+        assert!(t.maintain_after(appended).await.unwrap().1.is_noop());
+    }
+    assert!(What::Cold.done(&first.0.maintain_after(&first.1).await.unwrap().1));
+}
+
+/// The same in a table that keeps few snapshots, where a commit is soon no longer listed. The first one that says that
+/// data moved on is another one after each expiry. Once the last append to the cold partition has expired, the next one
+/// to the table merges it.
+#[tokio::test]
+async fn a_cold_partition_is_merged_in_a_table_with_few_snapshots() {
+    for (max_snapshots, min_files) in [(5, 2), (5, 4), (2, 2), (20, 3)] {
+        let now = now();
+        let (store, t) = What::Cold.before(AutoMaintainBy::OneAppend, now).await;
+        let last = t.current_snapshot().unwrap().sequence_number();
+        let (max, min) = (max_snapshots.to_string(), min_files.to_string());
+        let settings = [
+            (property::MIN_SNAPSHOTS, Some("1")),
+            (property::MAX_SNAPSHOTS, Some(max.as_str())),
+            (property::COMPACT_MIN_FILES, Some(min.as_str())),
+        ];
+        t.set_properties(&settings).await.unwrap();
+        let (mut t, _) = append_nth(&reopen(&store).table("iot.r").await.unwrap(), 1, now).await;
+        let (mut n, mut listed) = (1, true);
+        while t.files().await.unwrap().iter().filter(|e| e.sequence_number <= last).count() > 1 {
+            let case = format!("{max_snapshots} snapshots, merged from {min_files} files on: {n}");
+            assert!(n <= 17 && listed, "{case}");
+            listed = t.metadata().snapshots().any(|s| s.sequence_number() <= last);
+            n += 1;
+            t = t.append(&[batch(&[(now + n, 2, 1.0)])], AppendOptions::default()).await.unwrap().0;
+        }
+    }
+}
+
 /// One run for several appends does what each of them would have done. For none, it does nothing.
 #[tokio::test]
 async fn one_run_does_the_maintenance_after_several_appends() {

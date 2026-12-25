@@ -22,14 +22,18 @@
 
 mod catalog;
 mod commit;
+mod create;
 mod error;
 mod guard;
+mod namespace;
 mod rest;
 mod service;
 
 pub use catalog::Catalog;
 pub use commit::Commit;
+pub use create::NewTable;
 pub use error::{Error, Result};
+pub use namespace::Properties;
 pub use rest::router;
 pub use service::{Access, Token, serve};
 pub use timelake_service::Limits;

@@ -37,9 +37,9 @@ def duck() -> Iterator[duckdb.DuckDBPyConnection]:
         yield connection
 
 
-def attach(duck: duckdb.DuckDBPyConnection, catalog: str) -> None:
+def attach(duck: duckdb.DuckDBPyConnection, catalog: str, options: str = "") -> None:
     """Attaches the warehouse as `lake`."""
-    duck.execute(f"ATTACH '' AS lake (TYPE iceberg, ENDPOINT '{catalog}', AUTHORIZATION_TYPE 'none')")
+    duck.execute(f"ATTACH '' AS lake (TYPE iceberg, ENDPOINT '{catalog}', AUTHORIZATION_TYPE 'none'{options})")
 
 
 def text(rows: list[tuple[object, ...]]) -> list[tuple[str, ...]]:
@@ -72,6 +72,24 @@ def test_inserts(duck: duckdb.DuckDBPyConnection, catalog: str, warehouse: Wareh
     assert warehouse.rows(COUNTS) == [("1", "3", "9.0"), ("2", "2", "21.0")]
     warehouse.timelake("maintain", "iot.readings")
     assert text(duck.execute(COUNTS.replace("iot.", "lake.iot.")).fetchall()) == warehouse.rows(COUNTS)
+
+
+def test_creates_tables(duck: duckdb.DuckDBPyConnection, catalog: str, warehouse: Warehouse) -> None:
+    attach(duck, catalog, ", STAGE_CREATE_TABLES false")
+    duck.execute("CREATE SCHEMA lake.lab")
+    settings = "'timelake.time-column' = 'time', 'timelake.series-key' = 'device'"
+    duck.execute(f"CREATE TABLE lake.lab.samples (time TIMESTAMPTZ, device BIGINT, value DOUBLE) WITH ({settings})")
+    duck.execute("INSERT INTO lake.lab.samples VALUES (TIMESTAMPTZ '2026-01-01 00:00:00+00', 1, 1.0)")
+    warehouse.append("lab.samples", "time,device,value\n2026-01-01T00:00:00Z,1,2.0\n")
+    assert warehouse.rows("SELECT value FROM lab.samples") == [("2.0",)]
+    warehouse.timelake("maintain", "lab.samples")
+    assert duck.execute("SELECT value FROM lake.lab.samples").fetchall() == [(2.0,)]
+
+    duck.execute("CREATE TABLE lake.lab.copied AS SELECT * FROM lake.iot.readings")
+    assert warehouse.rows(COUNTS.replace("iot.readings", "lab.copied")) == warehouse.rows(COUNTS)
+    duck.execute("DROP TABLE lake.lab.copied")
+    duck.execute("DROP TABLE lake.lab.samples")
+    duck.execute("DROP SCHEMA lake.lab")
 
 
 def test_row_level_deletes_are_refused(duck: duckdb.DuckDBPyConnection, catalog: str, warehouse: Warehouse) -> None:

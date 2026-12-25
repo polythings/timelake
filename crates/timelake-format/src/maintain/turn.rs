@@ -134,6 +134,15 @@ enum Since {
     Unknown,
 }
 
+/// Since when a partition is cold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct ColdSince {
+    /// The commit that made it so, as far as the listed ones tell. `i64::MIN` if they don't.
+    commit: i64,
+    /// Whether that is sure enough to count from, also if commits to the partition have expired.
+    known: bool,
+}
+
 /// Whose turn it is to do something.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Turn {
@@ -195,19 +204,28 @@ impl Turns {
         since.is_some_and(|i| self.any(Since::Commit(self.commits[i].sequence_number), |_| true))
     }
 
-    /// The commit with which a partition became cold: from then on, the table has rows of the time `from` or later (µs
-    /// since the epoch), and that time has come. `i64::MIN` if it isn't known. `None` if it came after the last commit:
-    /// the next append is the first one that can merge the partition for that. `files` are those of the table.
-    pub(super) fn cold_since(&self, files: &[PlanFile<'_>], from: i64) -> Option<i64> {
+    /// Since when a partition is cold. From then on, the table has rows of the time `from` or later (µs since the epoch),
+    /// and that time has come. `None` if it came after the last commit: the next append is the first one that can merge
+    /// the partition for that. `files` are those of the table.
+    ///
+    /// The clock tells for sure, as long as a commit from before that time is listed: rows of that time can't have come
+    /// earlier, but for some from the future, which don't count before it. If the rows came later than their time, the
+    /// first commit with some of them counts if enough appends with earlier rows are listed before it
+    /// ([`Turns::knows_before`]).
+    pub(super) fn cold_since(&self, files: &[PlanFile<'_>], from: i64) -> Option<ColdSince> {
         let came = match self.passed(|ms| ms.saturating_mul(1000) >= from, i64::MIN)? {
             Since::Commit(commit) => commit,
             Since::Unknown => i64::MIN,
         };
-        Some(self.moved_on(files, from).max(came))
+        let moved_on = self.moved_on(files, from);
+        Some(ColdSince {
+            commit: moved_on.max(came),
+            known: came > i64::MIN && came >= moved_on || self.knows_before(moved_on),
+        })
     }
 
-    /// The commit with which data moved on from a partition: the first with rows of the time `from` or later, also if they
-    /// are from the future. `i64::MIN` if it isn't known.
+    /// The commit with which data moved on from a partition: the first listed one with rows of the time `from` or later,
+    /// also if they are from the future. `i64::MIN` if it isn't known.
     ///
     /// Appends that do maintenance say how late their rows are. Of others, the files tell, but only until they are
     /// merged: a merged file has the number of the newest commit in it.
@@ -215,24 +233,31 @@ impl Turns {
         let late = |time: Option<i64>| time.is_some_and(|time| time >= from);
         let hot = || files.iter().filter(|f| late(f.newest_time));
         let oldest = hot().map(|f| f.sequence_number).min();
-        match self.commits.iter().position(|c| late(c.newest_time)) {
-            // Those before it aren't listed any more, and one of them can have been the first.
-            Some(0) => i64::MIN,
-            Some(first) => oldest.unwrap_or(i64::MAX).min(self.commits[first].sequence_number),
+        match self.commits.iter().find(|c| late(c.newest_time)) {
+            Some(first) => oldest.unwrap_or(i64::MAX).min(first.sequence_number),
             None if hot().any(|f| f.added_by != f.sequence_number) => i64::MIN,
             None => oldest.unwrap_or(i64::MIN),
         }
     }
 
     /// Whether to merge files of a partition, the last of which the commit `ready` added. If the partition is cold,
-    /// `cold` is the commit that made it so ([`Turns::cold_since`]). `written` says whether the appends wrote to the
+    /// `cold` says since when ([`Turns::cold_since`]). `written` says whether the appends wrote to the
     /// partition.
-    pub(super) fn merge(&self, ready: i64, cold: Option<i64>, written: bool) -> bool {
+    ///
+    /// Data can have moved on with any commit after `ready`. Once that isn't listed any more, the first listed one with
+    /// later rows need not be the first there was, and it can be another one after each expiry. Counted from it, no append
+    /// might ever take over. So if it isn't sure enough, each one does it then.
+    pub(super) fn merge(&self, ready: i64, cold: Option<ColdSince>, written: bool) -> bool {
         self.appended.0.iter().any(|append| {
             let own = append.sequence_number;
             let left = self.commits.iter().rev().find(|c| c.left_more && c.sequence_number <= own);
-            let since = ready.max(left.map_or(i64::MIN, |c| c.sequence_number)).max(cold.unwrap_or(i64::MIN));
-            match self.turn(Since::Commit(since), own, |_| true) {
+            let ready = ready.max(left.map_or(i64::MIN, |c| c.sequence_number));
+            let since = match cold {
+                Some(cold) if !self.lists(ready) && !cold.known => Since::Unknown,
+                Some(cold) => Since::Commit(ready.max(cold.commit)),
+                None => Since::Commit(ready),
+            };
+            match self.turn(since, own, |_| true) {
                 Turn::Other => false,
                 Turn::Own => true,
                 Turn::Every => written || cold.is_some(),
@@ -261,12 +286,28 @@ impl Turns {
         self.appended.0.iter().any(|append| self.turn(since, append.sequence_number, &counts) != Turn::Other)
     }
 
+    /// Whether the table still lists the commits from this one on.
+    fn lists(&self, commit: i64) -> bool {
+        self.commits.first().is_some_and(|c| c.sequence_number <= commit)
+    }
+
+    /// Whether so many appends with earlier rows are listed before the commit `cold`, the first one with later rows, that
+    /// what is due since then finds somebody. If another commit becomes the first one because `cold` has expired, as many
+    /// appends are between the two. So the next one to take over after `cold` was among them.
+    ///
+    /// This decides in the usual case: with the defaults, a partition becomes cold an hour after its last rows, and by
+    /// then the snapshot of their commit has expired.
+    fn knows_before(&self, cold: i64) -> bool {
+        let before = self.commits.iter().take_while(|c| c.sequence_number < cold);
+        before.filter(|c| c.maintains.is_some() && c.newest_time.is_some()).count() >= TAKE_OVER_AFTER
+    }
+
     /// Whose turn it is with the append `own` to do what is due `since` then, among those of which `counts` says that
     /// they do such maintenance.
     fn turn(&self, since: Since, own: i64, counts: impl Fn(Maintains) -> bool) -> Turn {
         let since = match since {
             Since::Commit(since) if since > own => return Turn::Other,
-            Since::Commit(since) if self.commits.first().is_some_and(|c| c.sequence_number <= since) => since,
+            Since::Commit(since) if self.lists(since) => since,
             // Nothing tells how many appends there were since. More than one can do it now, but one does.
             Since::Commit(_) | Since::Unknown => return Turn::Every,
         };
@@ -366,7 +407,8 @@ mod tests {
     fn partitions_of_others_are_left_when_it_is_everyones_turn() {
         let all = commits(&"a".repeat(52), 1);
         assert_eq!(who(&all, |t| t.merge(2, None, false)), [2, 18, 34]);
-        assert_eq!(who(&all, |t| t.merge(1, Some(2), false)), [2, 18, 34, 50, 51, 52]);
+        let cold = Some(ColdSince { commit: 2, known: false });
+        assert_eq!(who(&all, |t| t.merge(1, cold, false)), [2, 18, 34, 50, 51, 52]);
     }
 
     #[test]
@@ -383,9 +425,9 @@ mod tests {
         // Whatever became of its file since.
         assert_eq!(moved_on(&all, &[hot(5, 5), hot(8, 8)]), 5);
         assert_eq!(moved_on(&all, &[file(), hot(30, 31)]), 5);
-        // It can have been one before those that the table lists.
-        assert_eq!(moved_on(&all[1..], &[hot(30, 31)]), 5);
-        assert_eq!(moved_on(&all[4..], &[hot(30, 31)]), i64::MIN);
+        // Of those that the table lists. Whether that tells anything is up to who asks.
+        assert_eq!(moved_on(&all[4..], &[hot(30, 31)]), 5);
+        assert_eq!(moved_on(&all[5..], &[hot(30, 31)]), 8);
         // A row from far in the future, also if it was removed since.
         let mut ahead = all.clone();
         says(&mut ahead, 2, i64::MAX);
@@ -407,26 +449,124 @@ mod tests {
         let cold_since = |commits: &[PastCommit], file: PlanFile<'_>| {
             Turns::new(commits.to_vec(), Appended::default()).cold_since(&[file], 12_000)
         };
+        let known = |commit| Some(ColdSince { commit, known: true });
         // Commit n is of the millisecond n, with a row of that time.
         let mut all = commits(&"a".repeat(30), 1);
         for commit in &mut all {
             commit.newest_time = Some(commit.timestamp_ms * 1000);
         }
-        assert_eq!(cold_since(&all, with_rows(30, 30_000)), Some(12));
+        assert_eq!(cold_since(&all, with_rows(30, 30_000)), known(12));
         // The second one has a row from far in the future. Its snapshot expires later.
         all[1].newest_time = Some(i64::MAX);
         let ahead = with_rows(2, i64::MAX);
         for from in [0, 1, 2, 10] {
-            assert_eq!(cold_since(&all[from..], ahead), Some(12), "{from}");
+            assert_eq!(cold_since(&all[from..], ahead), known(12), "{from}");
         }
-        assert_eq!(cold_since(&all[11..], ahead), Some(i64::MIN), "it can have been one that isn't listed");
+        let unknown = Some(ColdSince { commit: i64::MIN, known: false });
+        assert_eq!(cold_since(&all[11..], ahead), unknown, "it can have been one that isn't listed");
         assert_eq!(cold_since(&all[..11], ahead), None, "the time hasn't come");
         // A backfill, by a clock that is far ahead of the rows.
         for commit in &mut all {
             commit.timestamp_ms += 1_000_000;
         }
         all[1].newest_time = Some(2_000);
-        assert_eq!(cold_since(&all, with_rows(12, 12_000)), Some(12));
+        assert_eq!(cold_since(&all, with_rows(12, 12_000)), Some(ColdSince { commit: 12, known: false }));
+    }
+
+    /// The usual case. The last commit to the partition, number 2, expires before data moves on, with number 60.
+    #[test]
+    fn a_partition_whose_last_commit_has_expired_becomes_cold() {
+        let mut all = commits(&"a".repeat(140), 1);
+        for commit in &mut all {
+            commit.newest_time = Some(if commit.sequence_number < 60 { 9 } else { 10 });
+        }
+        let hot = PlanFile { sequence_number: 141, added_by: 142, newest_time: Some(10), ..file() };
+        let merges = |t: &Turns| t.merge(2, t.cold_since(std::slice::from_ref(&hot), 10), false);
+        for listed in 1..=59 {
+            let who = who(&all[listed - 1..], merges);
+            if listed <= 44 {
+                assert_eq!(who[..5], [60, 76, 92, 108, 109], "from {listed}");
+            } else {
+                assert_eq!(who.len(), 141 - listed, "from {listed}: not enough to go by");
+            }
+        }
+    }
+
+    /// Whatever the times of the rows, and however many snapshots are kept: of 48 appends to a table with a cold
+    /// partition, one merges it. Each append asks right after its commit, with the snapshots of then.
+    #[test]
+    fn a_cold_partition_is_always_merged() {
+        let mut state = 1_u64;
+        let mut random = |n: u64| {
+            state = state.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) % n
+        };
+        let (mut most, mut every) = (0, 0);
+        for history in 0..600 {
+            let mut all = commits(&"a".repeat(300), 1);
+            // From one append in 40 to all of them have later rows, and some don't maintain. After a while, other shares.
+            let shares = [1 + random(40), 1 + random(40), 1 + random(40)];
+            // The time that has to come, with one of the commits, and that rows have to be from.
+            let time = if random(2) == 0 { 10 } else { 10 + 1000 * i64::try_from(random(200)).unwrap() };
+            let mut late = vec![false; all.len()];
+            for (i, commit) in all.iter_mut().enumerate().skip(1) {
+                late[i] = random(40) < shares[i / 100];
+                // One without maintenance doesn't say how late its rows are.
+                commit.maintains = commit.maintains.filter(|_| random(8) > 0);
+                commit.newest_time = commit.maintains.map(|_| if late[i] { time } else { time - 1 });
+            }
+            let (max, batch) = (1 + random(100), 1 + random(20));
+            let (mut from, mut since) = (0, None);
+            for n in 1..=all.len() {
+                // An expiry leaves `max`, once there are `batch` more.
+                if (n - from) as u64 >= max + batch {
+                    from = n - usize::try_from(max).unwrap();
+                }
+                let append = all[n - 1];
+                let hot = PlanFile { sequence_number: append.sequence_number, added_by: 999, ..file() };
+                let hot = PlanFile { newest_time: Some(time), ..hot };
+                let cold = late[..n].contains(&true) && append.timestamp_ms * 1000 >= time;
+                if !cold || append.maintains.is_none() {
+                    continue;
+                }
+                let since = since.get_or_insert(0);
+                *since += 1;
+                let turns = Turns::new(all[from..n].to_vec(), Appended::new(append.sequence_number, [Some(1)].into()));
+                if turns.merge(1, turns.cold_since(&[hot], time), false) {
+                    (most, every) = (most.max(*since), every + 1);
+                    *since = 0;
+                }
+                assert!(*since < 48, "history {history}, append {n}, {max} snapshots");
+            }
+        }
+        assert!(most > 1 && every > 600);
+    }
+
+    /// Whatever the list begins with: a merge, an append with later rows, or one with older rows, by a process that is
+    /// behind. The first listed commit with later rows is another one each time, and says nothing.
+    #[test]
+    fn everyone_merges_a_cold_partition_if_later_and_earlier_rows_alternate() {
+        for between in ["-", "a"] {
+            // The second commit adds the last file. Data moves on with the third.
+            let mut all = commits(&format!("aaa{}", format!("{between}a").repeat(20)), 1);
+            for commit in all.iter_mut().filter(|c| c.maintains.is_some()) {
+                let late = commit.sequence_number % 2 == 1 && commit.sequence_number > 1;
+                commit.newest_time = Some(if late { 10 } else { 9 });
+            }
+            let hot = PlanFile { sequence_number: 43, added_by: 44, newest_time: Some(10), ..file() };
+            let merges = |t: &Turns| t.merge(2, t.cold_since(std::slice::from_ref(&hot), 10), false);
+            let expected = if between == "-" { [3, 35] } else { [3, 19] };
+            for listed in 1..=30 {
+                let all = &all[listed - 1..];
+                let who = who(all, merges);
+                if listed <= 2 {
+                    assert_eq!(who[..2], expected, "{between}, from {listed}");
+                } else {
+                    let appends = all.iter().filter(|c| c.maintains.is_some()).count();
+                    assert_eq!(who.len(), appends, "{between}, from {listed}");
+                }
+            }
+        }
     }
 
     #[test]

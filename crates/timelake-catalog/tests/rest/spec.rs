@@ -166,10 +166,11 @@ pub(crate) fn check(method: &Method, path: &str, status: u16, answer: &Value) {
         _ if answer.is_null() => return,
         _ if status >= 400 => "ErrorResponse",
         (_, ["v1", "config"]) => "CatalogConfig",
-        (_, ["v1", "namespaces"]) => "ListNamespaces",
-        (_, ["v1", "namespaces", _]) => "GetNamespace",
-        (_, ["v1", "namespaces", _, "tables"]) => "ListTables",
-        ("GET", ["v1", "namespaces", _, "tables", _]) => "LoadTable",
+        ("GET", ["v1", "namespaces"]) => "ListNamespaces",
+        // The answer to creating one has the same fields.
+        ("POST", ["v1", "namespaces"]) | ("GET", ["v1", "namespaces", _]) => "GetNamespace",
+        ("GET", ["v1", "namespaces", _, "tables"]) => "ListTables",
+        ("POST", ["v1", "namespaces", _, "tables"]) | ("GET", ["v1", "namespaces", _, "tables", _]) => "LoadTable",
         ("POST", ["v1", "namespaces", _, "tables", _]) => "CommitTable",
         _ => panic!("{method} {path} isn't in the specification as the tests have it"),
     };

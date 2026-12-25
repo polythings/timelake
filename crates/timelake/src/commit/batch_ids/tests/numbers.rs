@@ -251,3 +251,25 @@ async fn a_new_table_has_no_number() {
     assert!(!send(&t, numbered("a", &[1]), 2).await.unwrap().1);
     assert_eq!(devices(&store).await, [2]);
 }
+
+/// A file of ids is missing. An input that numbers its batches goes on, as the number says that a batch is new.
+#[tokio::test]
+async fn a_number_answers_for_a_lost_file() {
+    let (lake, store) = faulty_lake();
+    let t = table_with(&lake, expiring(1), 0..1).await;
+    let (t, _) = send(&t, numbered("a", &[1]), 1).await.unwrap();
+    let t = expire(&send(&t, numbered("a", &[2]), 2).await.unwrap().0).await;
+    crate::flush().await;
+    reopen(&store).storage().delete(super::super::record_uri(&t).unwrap()).await.unwrap();
+    let new_process = async || table(&store).await;
+    assert!(send(&new_process().await, numbered("a", &[1]), 9).await.unwrap().1);
+    assert!(!send(&new_process().await, numbered("a", &[3]), 3).await.unwrap().1);
+    // Nothing answers for the first batch of an input, or for one without a number.
+    for batches in [numbered("b", &[1]), vec!["x".into()], [numbered("a", &[4]), vec!["x".into()]].concat()] {
+        let e = send(&new_process().await, batches.clone(), 9).await.unwrap_err();
+        assert!(matches!(e, Error::BatchIdsLost(_)), "{batches:?}: {e}");
+    }
+    new_process().await.maintain(MaintainOptions::default()).await.unwrap();
+    assert!(!send(&new_process().await, numbered("b", &[1]), 4).await.unwrap().1);
+    assert_eq!(devices(&store).await, [0, 1, 2, 3, 4]);
+}
