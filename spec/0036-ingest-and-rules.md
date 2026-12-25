@@ -296,6 +296,8 @@ more, all rules are set aside.
 
 **Beyond `limits.max_rule_series`** (D53), the series with the oldest rows are forgotten, as today, but not without a
 word:
+- What is forgotten is decided after the comparison with the state before, never ahead of it. Today an event that was
+  found in a series can get lost because the series is forgotten in the same step.
 - An open incident that is forgotten is cleared, with the `reason` `forgotten`.
 - The state has the time of the newest row that was forgotten. A row of an unknown series that isn't later than it
   doesn't count. So a batch that is sent again raises nothing again. A new series whose rows are older than that has to
@@ -311,6 +313,10 @@ sent again. Beyond that limit, the time of the newest one that was forgotten is 
 it doesn't count, and `stats().rule_skips` says so. So an occurrence can be left out, if it is older than the 1,000
 newest, and none ever counts twice. Remembering the ids of batches instead wouldn't do: not every batch has one, and a
 sender can cut the same rows differently the second time.
+
+**Which series a row is of** is decided as the table decides it. The state names a series by its key as JSON, which has
+no `inf` and no `NaN`: today both are written like a missing value, and are one series. They are to be written as text,
+which a column of numbers can't have otherwise.
 
 **If a rule fails on a commit** (D48), its rows stay in the table and are acknowledged, as today. But today they are
 only counted, and for a rule that counts rows they would be missing for good. So:
@@ -354,7 +360,10 @@ as `<table>/ingest/<pipeline>/rule-sets/<name>/v<number>.json`:
   for rules can make the service send to an address of their own. A rule that names an unknown sink is left out.
 - **A rule that was away begins anew,** also if it comes back as it was. Each rule set says since which of its versions
   a rule has been there without a break. If that is later than the version that the state was made with, what the state
-  remembers of the rule doesn't count. So it doesn't matter whether anybody looked at rows meanwhile.
+  remembers of the rule doesn't count. So it doesn't matter whether anybody looked at rows meanwhile. That goes for
+  incidents too: one that ended while the rule was away must not hide the next one. What the state still has of a rule
+  that is gone is removed with its next write, and is no reason for one: today each sweep writes a file for a
+  `missing_data` rule that was renamed.
 - **A rule belongs to one rule set.** The YAML file comes first, then the names in alphabetical order. Any rule set can
   have settings for any rule.
 - **A setting** replaces limits and times of a rule, or its `severity`, `target`, `params`, and `enabled`, for the
@@ -465,6 +474,8 @@ of the decisions below.
 | R4 | A process of a dropped table leaves the new one's state alone | in #473 | [#482](https://github.com/polythings/timelake/issues/482) |
 | R5 | The events table takes a key column that got wider ([spec 37](0037-data-to-events.md)) | planned | [#482](https://github.com/polythings/timelake/issues/482) |
 | R6 | A commit that a rule failed on is recorded, and looked at again | planned | [#482](https://github.com/polythings/timelake/issues/482) |
+| R7 | What the state has of a rule that is gone causes no writes | planned | [#482](https://github.com/polythings/timelake/issues/482) |
+| R8 | Series whose keys differ only in `inf` and `NaN` are two | planned | [#482](https://github.com/polythings/timelake/issues/482) |
 
 Planned for 100,000 series with three rules each in one process, a commit every 1 to 10 s, and 10,000 settings.
 
@@ -544,4 +555,4 @@ Planned for 100,000 series with three rules each in one process, a commit every 
 - 2026-12-25: serving HTTP is the crate `timelake-service`, shared with the REST catalog (spec 32)
 - 2026-12-25: D34 and D35 accepted
 - 2026-12-25: the design of the rules' second part: triggers, groups, rule sets, other writers' rows, and moving state;
-  with what the review of #473 left for it (R1 to R6)
+  with what the review of #473 left for it (R1 to R8)
