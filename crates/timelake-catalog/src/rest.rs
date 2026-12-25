@@ -126,8 +126,12 @@ async fn create_table(
     Read(Path(namespace)): Read<Path<String>>,
     Read(Json(new)): Read<Json<CreateTable>>,
 ) -> Answer<LoadTable> {
-    let (name, new) = new.in_namespace(&namespace)?;
-    json(LoadTable::of(&catalog.create_table(&name, new).await?, LoadQuery::default())?)
+    let (name, new, stage) = new.in_namespace(&namespace)?;
+    json(if stage {
+        LoadTable::staged(&catalog.stage_table(&name, new).await?)?
+    } else {
+        LoadTable::of(&catalog.create_table(&name, new).await?, LoadQuery::default())?
+    })
 }
 
 /// The table that a path names.

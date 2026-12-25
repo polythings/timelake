@@ -13,6 +13,7 @@ mod races;
 mod read;
 mod service;
 mod spec;
+mod staged;
 mod store;
 
 use std::collections::HashMap;

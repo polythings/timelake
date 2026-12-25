@@ -86,7 +86,9 @@ The marker isn't table metadata, and is at most 512 bytes long:
 ```
 
 `timelake-dropped-table` is the `table-uuid` of the table that was dropped. It is missing if that table's metadata
-couldn't be read.
+couldn't be read. With `"timelake-files-kept": true`, the table's files stay. With `timelake-reserved-for`, the marker
+isn't of a drop: it reserves the place for the table with that `table-uuid`, whose files are being written, and repeats
+the marker below it ([spec 3](0003-object-store-catalog.md)).
 
 **Tables dropped without a marker.** Timelake 0.7.0 and older, other engines (`DROP TABLE` in Spark), `aws s3 rm`, and
 a lifecycle rule delete the files and leave no marker. The next table starts at version 1 then, and the old one's writers
