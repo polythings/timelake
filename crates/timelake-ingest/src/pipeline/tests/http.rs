@@ -14,8 +14,7 @@ async fn waits_are_capped_and_a_full_pipeline_refuses() {
     let more = "inputs: [{type: http, name: web, listen: '127.0.0.1:0', ack_timeout: 2s}]\n\
                 buffer: {max_rows: 1, max_age: 1s, max_bytes: 1MiB}\nlimits: {max_held_bytes: 1MiB}";
     let InputConfig::Http(input) = config(&dir, more).inputs[0].clone() else { panic!("not an HTTP input") };
-    // For at least six seconds.
-    let (pipeline, _) = open_faulty(&dir, more, Fault::FailFirst(6)).await;
+    let (pipeline, table) = open_faulty(&dir, more, Fault::HangUntilPermitted).await;
     let server = HttpServer::bind(&pipeline, input).await.unwrap();
     let url = format!("http://{}/ingest", server.local_addr().unwrap());
     tokio::spawn(server.serve(std::future::pending()));
@@ -32,6 +31,7 @@ async fn waits_are_capped_and_a_full_pipeline_refuses() {
     assert_eq!(post("two", record.clone()).await.status(), 429);
     // Known by its key, so its body isn't needed. A client that sends a large one gets the answer.
     assert_eq!(post("one", " ".repeat(16 << 20)).await.status(), 503);
+    table.permits.add_permits(1);
     while post("one", record.clone()).await.status() != 200 {}
     assert_eq!((pipeline.stats().batches, stored(&dir).await), (1, 1));
 }

@@ -22,6 +22,7 @@ mod changes;
 #[cfg(feature = "http")]
 mod http;
 mod limits;
+mod memory;
 mod messages;
 mod order;
 
@@ -394,6 +395,8 @@ enum Fault {
     None,
     /// The commit never starts.
     HangBefore,
+    /// The commit starts when the test gives a permit.
+    HangUntilPermitted,
     /// The commit lands, and its result is never seen.
     HangAfter,
     /// The first attempts fail without writing.
@@ -409,6 +412,7 @@ struct Faulty {
     fault: Fault,
     attempts: AtomicUsize,
     reached: Semaphore,
+    permits: Semaphore,
 }
 
 #[async_trait]
@@ -425,6 +429,11 @@ impl Destination for Faulty {
         let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
         match self.fault {
             Fault::HangBefore => {}
+            Fault::HangUntilPermitted => {
+                // The permit is there for the next one, too.
+                drop(self.permits.acquire().await.unwrap());
+                return self.table.append(parts).await;
+            }
             Fault::FailFirst(n) if attempt < n => {
                 return Err(timelake::Error::Invalid("the store is down".into()).into());
             }
@@ -448,6 +457,7 @@ async fn open_faulty(dir: &TempDir, more: &str, fault: Fault) -> (Pipeline, Arc<
         fault,
         attempts: AtomicUsize::new(0),
         reached: Semaphore::new(0),
+        permits: Semaphore::new(0),
     });
     (Pipeline::start(&lake, config, &table, destination.clone()).await.unwrap(), destination)
 }

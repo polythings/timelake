@@ -207,6 +207,19 @@ async fn memory_for(pipeline: &Pipeline, messages: &[&str]) -> (usize, usize, Co
     (read, MEMORY.peak_usage() - before, done)
 }
 
+/// The most memory (bytes) that `batches` take until they are committed, all of them sent at once.
+async fn memory_for_all(pipeline: &Pipeline, batches: Vec<Batch>) -> (usize, Vec<Committed>) {
+    let before = MEMORY.current_usage();
+    MEMORY.reset_peak_usage();
+    let receipts: Vec<_> = batches.into_iter().map(|batch| pipeline.push(batch).unwrap()).collect();
+    pipeline.flush().await.unwrap();
+    let mut done = vec![];
+    for receipt in receipts {
+        done.push(receipt.committed_within(Duration::from_secs(60)).await.unwrap());
+    }
+    (MEMORY.peak_usage() - before, done)
+}
+
 /// A message of 1.4 MB has a text of 100 kB beside 100,000 readings, and would make rows of 10 GB. Reading
 /// it ends at the limit. It is a dead letter as it was sent, and the message that came with it is stored.
 async fn one_text_for_many_readings(lake: &Lake, warehouse: &str) {
@@ -234,9 +247,20 @@ async fn one_text_for_many_readings(lake: &Lake, warehouse: &str) {
     assert!(read < 4 * HELD, "{} KiB", read / 1024);
     // What a dead letter takes until it is in a Parquet file has nothing to do with the rows it would make.
     assert!(written < broken + HELD, "{} KiB, and {} KiB for a broken one", written / 1024, broken / 1024);
+    // 28 messages of 128 kB, each for 200 MB of rows: as one batch, and as a batch each. The limit holds for
+    // all that are read at the same time.
+    let messages: Vec<_> = (0..28).map(|_| Message::new(Payload::Json(message(2_000, "]}").into()))).collect();
+    let (alone, done) = memory_for_all(&pipeline, vec![messages.iter().cloned().collect()]).await;
+    assert_eq!((done[0].rows, done[0].rejected), (0, 28), "{:?}", done[0].rejections);
+    let each = messages.into_iter().map(|message| std::iter::once(message).collect()).collect();
+    let (together, done) = memory_for_all(&pipeline, each).await;
+    assert!(done.iter().all(|done| (done.rows, done.rejected) == (0, 1)), "{done:?}");
+    println!("28 messages: {} KiB as one batch, {} KiB as a batch each", alone / 1024, together / 1024);
+    assert!(alone < 5 * HELD && together < 6 * HELD, "{} KiB, and {} KiB", alone / 1024, together / 1024);
     pipeline.close(Duration::from_secs(60)).await.unwrap();
 
-    let sql = "SELECT payload FROM iot.r_dead_letter WHERE pipeline = 'nested' AND reason LIKE '%max_held_bytes%'";
+    let sql = "SELECT payload FROM iot.r_dead_letter WHERE pipeline = 'nested' AND length(payload) > 1000000 AND \
+               reason LIKE '%max_held_bytes%'";
     let letters = Session::new(lake.clone()).sql(sql).await.unwrap().collect().await.unwrap();
     let letters: Vec<_> = letters.iter().flat_map(|rows| cast(rows.column(0), &DataType::Utf8)).collect();
     let letters: Vec<_> = letters.iter().flat_map(|payload| payload.as_string::<i32>().iter().flatten()).collect();

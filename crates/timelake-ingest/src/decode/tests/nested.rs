@@ -102,7 +102,7 @@ fn a_bad_record_is_rejected_with_what_is_around_it() {
         // Found at fault later, by a processor, they are the same.
         let places: Vec<_> =
             out.rejected.iter().map(|r| vec![Place { message: 0, record: r.record.unwrap() }]).collect();
-        assert_eq!(d.records_at(&messages, &places, LIMIT).unwrap(), bad);
+        assert_eq!(d.records_at(&messages, &places, &mut Budget::new(LIMIT)).unwrap(), bad);
         let corrected = decode(&d, &Payload::Json(alone(r#"{"count": 2}"#).into()));
         assert_eq!(lines(&corrected)[0]["count"], 2);
         assert_eq!(lines(&corrected)[0]["device"], "a");
@@ -202,7 +202,7 @@ fn a_message_can_not_fill_the_memory() {
     // The same goes for records that a processor fails on.
     let message = [Message::new(Payload::Json(list(&long, "{}", 200).into()))];
     let places: Vec<_> = (0..200).map(|record| vec![Place { message: 0, record }]).collect();
-    assert!(d.records_at(&message, &places, 1 << 20).unwrap_err().contains("limits.max_held_bytes"));
+    assert!(d.records_at(&message, &places, &mut Budget::new(1 << 20)).unwrap_err().contains("limits.max_held_bytes"));
 }
 
 /// A message that can't be read by the pipeline is kept as it is, or as the value that it is.
@@ -226,7 +226,7 @@ fn a_raw_message_is_one_value() {
     assert_eq!(lines(&out), [json!({"device": "a", "value": 21.5})]);
     assert_eq!(out.rejected[0].payload, &b"warm"[..]);
     let places = [vec![Place { message: 0, record: 0 }]];
-    assert_eq!(d.records_at(&[message(b"21.5")], &places, LIMIT).unwrap(), [&b"21.5"[..]]);
+    assert_eq!(d.records_at(&[message(b"21.5")], &places, &mut Budget::new(LIMIT)).unwrap(), [&b"21.5"[..]]);
 }
 
 #[test]

@@ -6,9 +6,14 @@
 //! ```
 //!
 //! While a commit runs the next buffer fills; once it is full too, decoding stops, the queue
-//! grows, and the [`Gauge`](crate::gauge::Gauge) refuses new batches. A write-ahead log
-//! (spec 14) would go between the buffer and the commit, and acknowledge batches there.
+//! grows, and the [`Gauge`] refuses new batches. A write-ahead log (spec 14) would go between the
+//! buffer and the commit, and acknowledge batches there.
+//!
+//! Batches in the queue are as small as they were sent. So decoding also stops while the pipeline
+//! holds more than it may, and a batch that takes more than its share of the memory has its turn when
+//! the buffer is empty ([`room`](crate::room)). Both cause a commit, since they would wait for it.
 
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 use futures::StreamExt;
@@ -19,11 +24,10 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 use crate::commit::{Committer, Ready, on_blocking_thread};
-use crate::config::BufferConfig;
+use crate::config::{BufferConfig, LimitsConfig};
+use crate::gauge::Gauge;
 use crate::prepare::{Accepted, Steps};
-
-/// Batches decoded at the same time.
-const DECODING: usize = 4;
+use crate::room::{Room, Turn};
 
 #[derive(Debug)]
 pub(crate) enum Command {
@@ -77,11 +81,72 @@ impl Buffer {
     }
 }
 
+/// Batches that are being decoded, in the order in which they arrived.
+struct Decoding {
+    /// `None` if the runtime is shutting down.
+    steps: FuturesOrdered<BoxFuture<'static, Option<Step>>>,
+    /// For each of `steps`: its turn to take more memory than its share. A flush needs none.
+    turns: VecDeque<Option<Turn>>,
+    /// `limits.max_decoding_batches`.
+    most: usize,
+    /// The memory a batch may take.
+    limit: usize,
+}
+
+impl Decoding {
+    fn new(limits: &LimitsConfig) -> Self {
+        let (most, limit) = (limits.max_decoding_batches, limits.max_batch_bytes());
+        Self { steps: FuturesOrdered::new(), turns: VecDeque::new(), most, limit }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.steps.is_empty()
+    }
+
+    fn is_full(&self) -> bool {
+        self.steps.len() >= self.most
+    }
+
+    fn begin(&mut self, batch: Box<Accepted>, steps: &Steps) {
+        let (arrived, preparer) = (batch.arrived, steps.current());
+        let (room, turn) = Room::one_of(self.most, self.limit);
+        let ready = on_blocking_thread(async move { preparer.prepare(*batch, room).await });
+        self.steps.push_back(async move { Some(Step::Batch(ready.await?.into(), arrived)) }.boxed());
+        self.turns.push_back(Some(turn));
+    }
+
+    fn flush(&mut self, done: oneshot::Sender<()>) {
+        self.steps.push_back(std::future::ready(Some(Step::Flush(done))).boxed());
+        self.turns.push_back(None);
+    }
+
+    /// The first one, once it is decoded, or `None` when it begins to wait for its turn.
+    async fn next(&mut self) -> Option<Step> {
+        let Self { steps, turns, .. } = self;
+        let asked = async {
+            match turns.front_mut() {
+                Some(Some(turn)) => turn.asked_for().await,
+                _ => std::future::pending().await,
+            }
+        };
+        let step = tokio::select! {
+            step = steps.next() => step?,
+            () = asked => return None,
+        };
+        turns.pop_front();
+        step
+    }
+
+    /// The turn of the first one, if it waits for that. The others have to wait for the first one.
+    fn waiting(&mut self) -> Option<&mut Turn> {
+        self.turns.front_mut()?.as_mut().filter(|turn| turn.is_wanted())
+    }
+}
+
 pub(crate) struct Worker {
-    pub limits: BufferConfig,
-    /// Batches that fill the buffer: fewer than the pipeline may hold, or it would refuse new ones
-    /// while it waits for `limits`.
-    pub max_batches: usize,
+    pub buffer: BufferConfig,
+    pub limits: LimitsConfig,
+    pub gauge: Arc<Gauge>,
     pub steps: Arc<Steps>,
     pub committer: Arc<Committer>,
     pub queue: mpsc::UnboundedReceiver<Command>,
@@ -93,18 +158,36 @@ impl Worker {
     /// Runs until the pipeline is closed and everything it accepted is committed. Errs with the
     /// reason if it can't go on; what it holds is dropped then, and not acknowledged.
     pub(crate) async fn run(self) -> Result<(), String> {
-        let Self { limits, max_batches, steps, committer, mut queue, wanted } = self;
-        let mut decoding: FuturesOrdered<BoxFuture<'static, Option<Step>>> = FuturesOrdered::new();
+        let Self { buffer: when, limits, gauge, steps, committer, mut queue, wanted } = self;
+        // Batches that fill the buffer: fewer than the pipeline may hold, or it would refuse new ones
+        // while it waits for `when`.
+        let max_batches = (limits.max_held_batches / 2).max(1);
+        let mut decoding = Decoding::new(&limits);
+        // The next batch, until there is room to decode it.
+        let mut next: Option<Box<Accepted>> = None;
         let mut buffer = Buffer::default();
         // At most one task; it stops with this one.
         let mut committing: JoinSet<Result<(), String>> = JoinSet::new();
         // `make_room` is set when what is buffered keeps a batch out.
         let (mut open, mut make_room) = (true, false);
         loop {
-            let deadline = buffer.deadline(&limits);
-            let last = !open && decoding.is_empty();
-            let full = buffer.is_full(&limits, max_batches);
-            let asked = make_room || !buffer.flushes.is_empty();
+            let idle = buffer.is_empty() && committing.is_empty();
+            let over = gauge.is_over() && !(idle && decoding.is_empty());
+            if let Some(batch) = next.take_if(|_| !over && !decoding.is_full()) {
+                decoding.begin(batch, &steps);
+                continue;
+            }
+            let waits = match decoding.waiting() {
+                Some(turn) if idle => {
+                    turn.give();
+                    continue;
+                }
+                turn => turn.is_some(),
+            };
+            let deadline = buffer.deadline(&when);
+            let last = !open && next.is_none() && decoding.is_empty();
+            let full = buffer.is_full(&when, max_batches);
+            let asked = make_room || waits || (over && next.is_some()) || !buffer.flushes.is_empty();
             let due = full || asked || deadline.is_some_and(|d| d <= Instant::now());
             if committing.is_empty() && !buffer.is_empty() && (due || last) {
                 let Buffer { batches, flushes, .. } = std::mem::take(&mut buffer);
@@ -131,19 +214,12 @@ impl Worker {
                     Err(e) => return Err(e.to_string()),
                 },
                 () = wanted.notified(), if !make_room => make_room = true,
-                Some(step) = decoding.next(), if !full => {
-                    // `None` if the runtime is shutting down.
+                step = decoding.next(), if !full && !decoding.is_empty() => {
                     if let Some(step) = step { buffer.add(step) }
                 }
-                message = queue.recv(), if open && decoding.len() < DECODING => match message {
-                    Some(Command::Batch(batch)) => {
-                        let (arrived, preparer) = (batch.arrived, steps.current());
-                        let ready = on_blocking_thread(async move { preparer.prepare(*batch).await });
-                        decoding.push_back(async move { Some(Step::Batch(ready.await?.into(), arrived)) }.boxed());
-                    }
-                    Some(Command::Flush(done)) => {
-                        decoding.push_back(std::future::ready(Some(Step::Flush(done))).boxed());
-                    }
+                message = queue.recv(), if open && next.is_none() && !decoding.is_full() => match message {
+                    Some(Command::Batch(batch)) => next = Some(batch),
+                    Some(Command::Flush(done)) => decoding.flush(done),
                     None => open = false,
                 },
                 () = tokio::time::sleep_until(deadline.unwrap_or_else(Instant::now)),

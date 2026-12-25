@@ -549,7 +549,7 @@ fn messages_are_read_together() {
 
     // The same places give the records back, also for a group that goes through several messages.
     let groups = [0..2, 2..3, 6..7].map(|rows| out.records_of(rows));
-    let texts = d.records_at(&messages, &groups, LIMIT).unwrap();
+    let texts = d.records_at(&messages, &groups, &mut Budget::new(LIMIT)).unwrap();
     let texts: Vec<_> = texts.iter().map(|t| std::str::from_utf8(t).unwrap().trim_end()).collect();
     assert_eq!(texts, ["{\"count\": 0}\n{\"count\": 21}", "{\"device\":\"a\",\"count\":1}", "{\"count\": 60}"]);
 }
@@ -564,9 +564,9 @@ fn lines_are_joined_within_a_message() {
     assert_eq!((rows(&out), out.ignored, out.count()), (3, 1, 7));
     // The lines of the points are mixed, and each point gets its own back.
     let points = [0..1, 1..2, 2..3].map(|rows| out.records_of(rows));
-    let texts = d.records_at(&messages, &points, LIMIT).unwrap();
+    let texts = d.records_at(&messages, &points, &mut Budget::new(LIMIT)).unwrap();
     assert_eq!(texts, ["m value=1 5\nm count=3 5", "n value=2 5\nn count=4 5", "m value=5 5\nm count=7 5"]);
-    let all = d.records_at(&messages, &[out.records_of(0..3)], LIMIT).unwrap();
+    let all = d.records_at(&messages, &[out.records_of(0..3)], &mut Budget::new(LIMIT)).unwrap();
     assert_eq!(all[0].split(|b| *b == b'\n').count(), 6);
 }
 
@@ -596,10 +596,10 @@ fn a_payload_gives_its_records_back() {
         let message = [Message::new(payload)];
         let places: Vec<_> = positions.into_iter().map(|record| Place { message: 0, record }).collect();
         let alone: Vec<_> = places.iter().map(|p| vec![*p]).collect();
-        assert_eq!(d.records_at(&message, &alone, LIMIT).unwrap(), expected, "{message:?}");
+        assert_eq!(d.records_at(&message, &alone, &mut Budget::new(LIMIT)).unwrap(), expected, "{message:?}");
         // Records that weren't told apart are one text, with a line for each.
         let text = expected.iter().map(|r| r.trim_end()).collect::<Vec<_>>().join("\n");
-        let together = d.records_at(&message, &[places], LIMIT).unwrap();
+        let together = d.records_at(&message, &[places], &mut Budget::new(LIMIT)).unwrap();
         assert_eq!(together.iter().map(|t| t.trim_ascii_end()).collect::<Vec<_>>(), [text.as_bytes()], "{message:?}");
     }
 }
@@ -628,7 +628,11 @@ fn a_batch_that_takes_too_much_memory_is_rejected_whole() {
         assert_eq!(whole.records, records);
         assert!(whole.reason.contains("limits.max_held_bytes"), "{}", whole.reason);
         // Kept as it came: written out it would take as much.
-        assert!(payload.whole(LIMIT).len() < 2_000_000, "{} bytes", payload.whole(LIMIT).len());
+        assert!(
+            payload.whole(&Budget::new(LIMIT)).len() < 2_000_000,
+            "{} bytes",
+            payload.whole(&Budget::new(LIMIT)).len()
+        );
     }
 }
 
@@ -721,7 +725,7 @@ fn a_payload_kept_as_arrow_has_each_batch_with_its_own_columns() {
         batch([("device", text("b")), ("v", text("2")), ("nope", union(vec![2]))]),
         batch([("v", text("3")), ("device", text("c")), ("nope", union(vec![3]))]),
     ];
-    let whole = Payload::Arrow(batches.to_vec()).whole(LIMIT);
+    let whole = Payload::Arrow(batches.to_vec()).whole(&Budget::new(LIMIT));
     let (mut rest, mut kept) = (whole.as_ref(), vec![]);
     while !rest.is_empty() {
         kept.extend(StreamReader::try_new(&mut rest, None).unwrap().map(Result::unwrap));

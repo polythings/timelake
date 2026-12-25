@@ -116,7 +116,7 @@ impl Pipeline {
         let dead_letters = DeadLetters::new(lake.clone(), config.dead_letter_table()?, config.name.clone());
         dead_letters.check().await?;
         let (sender, queue) = mpsc::unbounded_channel();
-        let wanted = Arc::new(Notify::new());
+        let (wanted, gauge) = (Arc::new(Notify::new()), Gauge::new(config.limits.clone()));
         let committer = Committer {
             pipeline: config.name,
             commit_per_batch_id: config.buffer.commit_per_batch_id,
@@ -126,8 +126,9 @@ impl Pipeline {
             counters: counters.clone(),
         };
         let worker = Worker {
-            limits: config.buffer,
-            max_batches: (config.limits.max_held_batches / 2).max(1),
+            buffer: config.buffer,
+            limits: config.limits.clone(),
+            gauge: gauge.clone(),
             steps: steps.clone(),
             committer: Arc::new(committer),
             queue,
@@ -141,7 +142,7 @@ impl Pipeline {
             worker: worker.abort_handle(),
             ended: ended(worker),
             abandoned: OnceLock::new(),
-            gauge: Gauge::new(config.limits),
+            gauge,
             in_flight: Arc::default(),
             counters,
         };

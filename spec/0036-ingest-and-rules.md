@@ -40,8 +40,8 @@ All forms share a single config file (`inputs → processors → rules → outpu
 `crates/timelake-ingest` ([docs](https://timelake.dev/docs/ingestion)): `Pipeline::open(config)`, `push(batch)`, and a
 receipt that resolves once the batch is settled. One pipeline writes one table.
 
-- **Steps:** queue → decode, processors (SQL over `batch`), fit to the table (four batches at a time, results in order)
-  → buffer → dead letters → rows → acknowledgements. One flush commits at a time while the next buffer fills.
+- **Steps:** queue → decode, processors (SQL over `batch`), fit to the table (`limits.max_decoding_batches` at a time,
+  results in order) → buffer → dead letters → rows → acknowledgements. One flush commits at a time while the next buffer fills.
 - **Decoding** is per record: the JSON reader builds typed columns itself, because arrow-json fails a whole batch for
   one bad record and stores `3.7` in an int column as 3. Values a column can't hold are rejected, whole numbers in
   floats included; only fractions are rounded, and times cut to microseconds.
@@ -116,11 +116,19 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
   - When it is ready to be committed, with what its rows and dead letters keep in memory. This can go over the limit,
     and then keeps later batches out.
 
-  Two things aren't limited beforehand. Up to four batches are decoded at the same time, each against the limit for one,
-  so together they can take more than `max_held_bytes` for a while. And what a processor makes of a batch can only be
-  counted once it is there, since nothing says how large the result of a query will be. The query is the operator's own.
-  If it makes rows by a number in the record, as `unnest(range(0, n))` does, whoever sends the records decides how many;
-  the docs say so.
+  Several batches are decoded at the same time (`limits.max_decoding_batches`), and the limit is for all of them
+  (`room.rs`). Each may take an equal part of it. One that needs more waits in the middle of its records, until what
+  arrived before it is committed, and then has the whole limit.
+  - So it is decoded once. Starting again would need its bytes a second time, and give it other times of arrival.
+  - What is buffered is committed at once then, not after `max_age`, since the batch waits for it. The first in line is
+    the only one that asks, so two batches can't wait for each other.
+  - It has to be this way for a stream. A message that is small as it is sent and huge as rows comes again after a
+    restart, with the same ones beside it. If the process ran out of memory over it, it would do so each time.
+
+  One thing isn't limited beforehand: what a processor makes of a batch can only be counted once it is there, since
+  nothing says how large the result of a query will be. The query is the operator's own. If it makes rows by a number
+  in the record, as `unnest(range(0, n))` does, whoever sends the records decides how many; the docs say so. Rows that
+  grow are copied to a place of twice the size, so for a moment they take three times what is counted.
 - **HTTP** (`http.rs`, feature `http`): a request costs its token check first, then room in the pipeline, its body,
   decompression, and decoding, each only if the one before passed (#54). It is answered after the commit, or with 503
   before the client's own timeout; an `Idempotency-Key` makes the retry safe. It listens on localhost unless told
