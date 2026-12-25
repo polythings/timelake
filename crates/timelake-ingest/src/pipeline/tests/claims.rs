@@ -48,8 +48,9 @@ async fn nothing_is_written_of_a_batch_that_another_process_has() {
 #[tokio::test]
 async fn a_batch_that_can_come_in_parts_is_left_alone_if_it_is_too_large() {
     let dir = TempDir::new().unwrap();
-    let columns: String = (0..300).map(|n| format!(", c{n}:double")).collect();
-    let schema = timelake::parse_schema(&format!("time:timestamptz, device:string, value:double{columns}")).unwrap();
+    let columns: Vec<_> = (0..300).map(|n| format!("c{n}:double")).collect();
+    let schema = format!("time:timestamptz, device:string, value:double, {}", columns.join(", "));
+    let schema = timelake::parse_schema(&schema).unwrap();
     let options =
         TableOptions { time_column: Some("time".into()), series_key: vec!["device".into()], ..TableOptions::default() };
     lake(&dir).create_table("iot.r", &schema, options).await.unwrap();

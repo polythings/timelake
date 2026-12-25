@@ -23,7 +23,7 @@ use object_store::{Error, Result};
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
-use super::kept::{Described, Kept};
+use super::kept::{CLOCKS_DIFFER, Described, Kept};
 use super::reading::{Gap, time};
 use super::stream::{Description, millis};
 use crate::numbered::{Numbered, Version};
@@ -52,12 +52,14 @@ pub(super) struct Position {
     /// The insertion time (µs) of the last record that was read. Those of the next ones are later,
     /// whoever reads them and whenever.
     pub inserted: i64,
-    /// Whatever arrived before this time (ms) was read.
+    /// Whatever arrived before this time (ms) was read. The clock of a machine can say so, which isn't the stream's.
     pub complete_until: i64,
+    /// Until when that is so by the times that the stream gives its records.
+    pub surely_until: i64,
     /// The shard was split or merged, and is read to its end.
     pub ended: bool,
-    /// Nothing was asked of it yet. It goes on where those end that it was made from, also with `inserted`
-    /// and `complete_until`, of which this is only the least.
+    /// Nothing was asked of it yet. It goes on where those end that it was made from, also with the times
+    /// above, of which these are only the least.
     pub waits: bool,
 }
 
@@ -75,9 +77,16 @@ pub(super) enum From {
 }
 
 impl Position {
-    /// A shard of which nothing was read. Whatever arrived before `complete_until` isn't missed.
-    pub(super) fn new(from: From, complete_until: i64) -> Self {
-        Self { from, inserted: 0, complete_until, ended: false, waits: true }
+    /// A shard of which nothing was read, in a stream that was made at `created_at` (ms). Whatever arrived before
+    /// `complete_until` isn't missed.
+    pub(super) fn new(from: From, complete_until: i64, created_at: i64) -> Self {
+        let surely_until = if let From::Time(time) = from { time } else { created_at };
+        Self { from, inserted: 0, complete_until, surely_until, ended: false, waits: true }
+    }
+
+    /// The time (ms) up to which it was read whatever the clocks say.
+    pub(super) fn read_until(&self) -> i64 {
+        self.complete_until.saturating_sub(millis(CLOCKS_DIFFER)).max(self.surely_until)
     }
 }
 

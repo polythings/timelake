@@ -428,8 +428,8 @@ async fn a_record_with_too_many_packed_ones_is_a_dead_letter() {
     assert!(packed.len() < 1 << 20);
     served.stream.put("a", packed);
     served.stream.put("a", reading("a", 1, 1));
-    let config = config(&dir, "", "limits: {max_held_bytes: 32MiB}\n");
-    let process = Process::start(&served, config, None).await;
+    let limits = "limits: {max_held_bytes: 32MiB}\nbuffer: {max_bytes: 16MiB}\n";
+    let process = Process::start(&served, config(&dir, "", limits), None).await;
     process.until("both records", |stats| (stats.rows, stats.rejected) == (1, 1)).await;
     process.stop().await;
     let sql = "SELECT count(*) FROM iot.r_dead_letter WHERE reason LIKE '90000 records are packed in it, and take \

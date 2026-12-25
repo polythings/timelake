@@ -290,8 +290,8 @@ mod tests {
     async fn an_input_that_panics_ends_the_service_with_the_reason() {
         let dir = tempfile::TempDir::new().unwrap();
         let yaml = format!(
-            "name: p\nwarehouse: {}\nservice: {{listen: '127.0.0.1:0'}}\noutputs:\n  table:\n    name: iot.r\n    \
-             create: {{schema: 'time:timestamptz, value:double', time_column: time}}\n",
+            "name: p\nwarehouse: {}\nservice: {{listen: '127.0.0.1:0', shutdown_timeout: 1s}}\noutputs:\n  table:\n    \
+             name: iot.r\n    create: {{schema: 'time:timestamptz, value:double', time_column: time}}\n",
             dir.path().display()
         );
         let config = Config::from_yaml_with(&yaml, |_| None).unwrap();

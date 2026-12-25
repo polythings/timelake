@@ -85,6 +85,13 @@ pub(super) struct Settings {
     pub stop_at_gaps: bool,
 }
 
+impl Settings {
+    /// The gap before which the input stops, if `taken` has one.
+    fn stops_at(&self, taken: &Taken) -> Option<Gap> {
+        taken.gaps.first().filter(|_| self.stop_at_gaps).cloned()
+    }
+}
+
 /// How large a batch may be, in bytes of its records. Rows can take far more memory than the records they are made of,
 /// and how much more shows only afterwards. So a process begins with little.
 #[derive(Debug)]
@@ -93,11 +100,13 @@ struct Room {
     most: usize,
     /// Bytes that a batch may take as rows.
     rows: usize,
+    /// What was read already and has to come after the next batch: the last part first.
+    later: Vec<Arc<Taken>>,
 }
 
 impl Room {
     fn new(Settings { pace, memory, .. }: &Settings) -> Self {
-        Self { now: pace.ahead.min(4 << 20), most: pace.ahead, rows: memory / 4 }
+        Self { now: pace.ahead.min(4 << 20), most: pace.ahead, rows: memory / 4, later: vec![] }
     }
 
     /// A batch of `read` bytes took `held` as rows.
@@ -106,9 +115,22 @@ impl Room {
         self.now = (self.rows / grew).min(self.now.saturating_mul(4)).max(64 << 10).min(self.most);
     }
 
-    /// Whether `taken` has to come in parts.
-    fn is_too_small_for(&self, taken: &Taken) -> bool {
-        taken.bytes > self.now && taken.records.len() > 1
+    /// `taken` can't be one batch.
+    fn refuse(&mut self, taken: Arc<Taken>) {
+        self.now = taken.bytes / 2;
+        self.later.push(taken);
+    }
+
+    /// The next batch: what is left of those before, or what `read` has, as much of it as there is room for. The
+    /// shards are at `before` until then.
+    fn next(&mut self, before: &Shards, read: impl FnOnce() -> Option<Taken>) -> Option<Arc<Taken>> {
+        let mut next = self.later.pop().or_else(|| read().map(Arc::new))?;
+        while next.bytes > self.now && next.records.len() > 1 {
+            let (first, rest) = next.halves(before);
+            self.later.push(rest.into());
+            next = first.into();
+        }
+        Some(next)
     }
 }
 
@@ -283,14 +305,12 @@ impl<S: Stream, O: Output> Follower<S, O> {
             }
             None => future::pending().boxed(),
         };
-        // What comes after the batch, and was read already: the last one first.
-        let mut later: Vec<Arc<Taken>> = vec![];
         let mut reporter = Reporter::new(self.settings.clone(), self.clock.clone(), self.status.clone());
         let (mut since, mut stopping, mut replaced) = (None, false, false);
         loop {
             let due = since.map(|since: Instant| since + self.settings.max_age);
             // What was read of a stream counts, also if somebody has deleted it since.
-            if replaced && state.batch.is_none() && later.is_empty() && !reading.has_more() {
+            if replaced && state.batch.is_none() && room.later.is_empty() && !reading.has_more() {
                 return Left::Failed("the stream was deleted and created again".into());
             }
             if stopping && state.batch.is_none() {
@@ -300,20 +320,14 @@ impl<S: Stream, O: Output> Follower<S, O> {
             // came after a later one would count as known, and its records would be missing.
             if state.batch.is_none() {
                 let full = replaced || reading.bytes() >= room.now / 2 || due.is_some_and(|due| due <= Instant::now());
-                let next = later.pop().or_else(|| {
+                let read = || {
                     (full && reading.has_more()).then(|| {
                         since = None;
-                        Arc::new(reading.take())
+                        reading.take()
                     })
-                });
-                if let Some(mut taken) = next {
-                    while room.is_too_small_for(&taken) {
-                        let (first, rest) = taken.halves(&state.shards);
-                        later.push(rest.into());
-                        taken = first.into();
-                    }
-                    if let Some(gap) = taken.gaps.first().filter(|_| self.settings.stop_at_gaps) {
-                        let gap = gap.clone();
+                };
+                if let Some(taken) = room.next(&state.shards, read) {
+                    if let Some(gap) = self.settings.stops_at(&taken) {
                         return self.give_up(&held, state, Left::Gap(gap)).await;
                     }
                     for gap in &taken.gaps {
@@ -330,7 +344,7 @@ impl<S: Stream, O: Output> Follower<S, O> {
                     committing = self.commit(&id, future::ready(taken));
                 }
             }
-            let waiting = later.iter().map(|taken| taken.bytes).sum();
+            let waiting = room.later.iter().map(|taken| taken.bytes).sum();
             reading.read_ahead(self.settings.pace.ahead.saturating_sub(waiting));
             let is_new = state.shards != held.state().shards || state.kept.retention != held.state().kept.retention;
             let renew_in = journal.renew_in(&held, state.batch.is_none() && is_new, self.settings.max_age);
@@ -345,8 +359,7 @@ impl<S: Stream, O: Output> Follower<S, O> {
                         }
                     }
                     Ok((taken, Err(Unsettled::TooLarge))) => {
-                        room.now = taken.bytes / 2;
-                        later.push(taken);
+                        room.refuse(taken);
                         state.batch = None;
                     }
                     Ok((_, Err(Unsettled::NotOurs))) => return Left::Lost,
@@ -367,7 +380,7 @@ impl<S: Stream, O: Output> Follower<S, O> {
                 () = tokio::time::sleep_until(due.unwrap_or_else(Instant::now)),
                     if due.is_some() && state.batch.is_none() && !stopping => {}
                 () = tokio::time::sleep(renew_in) => {
-                    if state.batch.is_none() && later.is_empty() {
+                    if state.batch.is_none() && room.later.is_empty() {
                         // Nothing came in these, so they are as far as they were read.
                         let read = reading.positions().filter(|(.., more)| !more);
                         state.shards.extend(read.map(|(id, position, _)| (id.clone(), position.clone())));
@@ -380,9 +393,8 @@ impl<S: Stream, O: Output> Follower<S, O> {
                 () = &mut stop, if !stopping => stopping = true,
                 () = reporter.due() => {}
             }
-            let on_its_way =
-                state.batch.iter().map(|batch| &batch.shards).chain(later.iter().map(|taken| &taken.shards));
-            let on_its_way: Vec<_> = on_its_way.collect();
+            let later = room.later.iter().map(|taken| &taken.shards);
+            let on_its_way: Vec<_> = state.batch.iter().map(|batch| &batch.shards).chain(later).collect();
             reporter.report(&reading, &state, |shard| on_its_way.iter().any(|shards| shards.contains_key(shard)));
         }
     }

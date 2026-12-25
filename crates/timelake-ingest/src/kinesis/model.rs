@@ -532,34 +532,52 @@ impl World {
             .collect()
     }
 
-    /// Reads from the files of positions where the first process began.
-    async fn learn_the_start(&self) {
-        for file in self.objects.list(None).collect::<Vec<_>>().await {
-            // Another one can take its place meanwhile, which says the same.
-            let Ok(file) = self.objects.get(&file.unwrap().location).await else { continue };
-            let file: serde_json::Value = serde_json::from_slice(&file.bytes().await.unwrap()).unwrap();
-            *self.begins.lock().unwrap() = file["start"]["time"].as_i64();
-        }
-    }
-
-    /// What the newest file of positions says.
-    async fn stored(&self) -> Option<State> {
+    /// The newest file of positions. An older one can be of a process that came too late, and says nothing.
+    async fn newest(&self) -> Option<serde_json::Value> {
         let files: Vec<_> = self.objects.list(None).map(|file| file.unwrap().location).collect().await;
         let number = |path: &Path| path.filename()?.strip_prefix('v')?.strip_suffix(".json")?.parse::<u64>().ok();
         let newest = files.into_iter().max_by_key(number)?;
         let file = self.objects.get(&newest).await.ok()?.bytes().await.unwrap();
-        let mut file: serde_json::Value = serde_json::from_slice(&file).unwrap();
+        Some(serde_json::from_slice(&file).unwrap())
+    }
+
+    /// Reads from it where the first process began.
+    async fn learn_the_start(&self) {
+        if let Some(file) = self.newest().await {
+            *self.begins.lock().unwrap() = file["start"]["time"].as_i64();
+        }
+    }
+
+    /// How far the stream was read, by that file.
+    async fn stored(&self) -> Option<State> {
+        let mut file = self.newest().await?;
         Some(serde_json::from_value(file["state"].take()).unwrap())
     }
 
-    /// Tells the stream to keep its records for about `retention`, unless the last change of it is in no file yet. If
-    /// nobody looks between two changes, nobody can know of the first one.
+    /// Tells the stream to keep its records for about `retention`, unless what it was told before is in no file yet. If
+    /// nobody looks between two changes, nobody can know of the first one, or of what was deleted before the first
+    /// look.
     async fn change_the_retention(&self, retention: Duration) {
         let now = millis(self.stream.retention());
-        if self.stored().await.is_none_or(|state| state.kept.retention == now) {
+        if self.stored().await.is_some_and(|state| state.kept.retention == now) {
             // No two of them are the same, or a file could have this one from an earlier time.
             let changes = self.changes.fetch_add(1, Ordering::Relaxed) + 1;
             self.stream.set_retention(retention + Duration::from_millis(changes));
+        }
+    }
+
+    /// One of the changes that a history can have, or none.
+    async fn change(&self, random: &mut StdRng, processes: &mut Vec<Running>) {
+        if random.random_bool(0.05) {
+            // They all end, and nobody comes for a while.
+            processes.drain(..).for_each(|process| process.task.abort());
+            tokio::time::sleep(Duration::from_secs(random.random_range(10..900))).await;
+        }
+        if random.random_bool(0.05) {
+            self.table.limit(*[None, Some(1), Some(3), Some(10)].choose(random).unwrap());
+        }
+        if random.random_bool(0.1) {
+            self.change_the_retention(Duration::from_mins(*[4, 8, 20].choose(random).unwrap())).await;
         }
     }
 
@@ -583,9 +601,8 @@ impl World {
                 tokio::time::sleep(SECOND).await;
             }
         };
-        if tokio::time::timeout(Duration::from_mins(30), all).await.is_err() {
-            panic!("{:?} aren't read to their end: {:?}", left().await, self.stored().await);
-        }
+        let ended = tokio::time::timeout(Duration::from_mins(30), all).await;
+        assert!(ended.is_ok(), "{:?} aren't read to their end: {:?}", left().await, self.stored().await);
     }
 
     /// Waits until everything is in the table that somebody asked for and that wasn't deleted before.
@@ -1072,11 +1089,14 @@ async fn large_rows_let_no_shard_wait_for_another() {
     let world = World::new(16, Duration::from_hours(24), 1);
     world.table.row.store(1 << 20, Ordering::Relaxed);
     let shards = world.stream.open_shards();
-    let key_of = |shard: &Shard| (0..).map(|n| n.to_string()).find(|key| world.stream.has_key(&shard.id, key)).unwrap();
+    let key_of =
+        |shard: &Shard| (0..1_000).map(|n| n.to_string()).find(|key| world.stream.has_key(&shard.id, key)).unwrap();
     let keys: Vec<_> = shards.iter().map(key_of).collect();
     let process = world.process(&[], None, 0.0);
     for second in 0..120 {
-        keys.iter().for_each(|key| world.put(key));
+        for key in &keys {
+            world.put(key);
+        }
         tokio::time::sleep(SECOND).await;
         let complete_until = process.status.lock().complete_until.clone();
         let behind = complete_until.values().map(|until| clock(world.began, 0).now() - until).max();
@@ -1241,17 +1261,7 @@ async fn history(seed: u64, with: With) {
             _ => {}
         }
         if with == With::Changes {
-            if changes.random_bool(0.05) {
-                // They all end, and nobody comes for a while.
-                processes.drain(..).for_each(|process| process.task.abort());
-                tokio::time::sleep(Duration::from_secs(changes.random_range(10..900))).await;
-            }
-            if changes.random_bool(0.05) {
-                world.table.limit(*[None, Some(1), Some(3), Some(10)].choose(&mut changes).unwrap());
-            }
-            if changes.random_bool(0.1) {
-                world.change_the_retention(Duration::from_mins(*[4, 8, 20].choose(&mut changes).unwrap())).await;
-            }
+            world.change(&mut changes, &mut processes).await;
         }
         tokio::time::sleep(Duration::from_millis(random.random_range(100..15_000))).await;
     }

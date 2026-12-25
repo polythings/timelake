@@ -11,7 +11,7 @@ use futures::{FutureExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
-use super::kept::{CLOCKS_DIFFER, Known, Looks, Lost, Place};
+use super::kept::{Known, Looks, Lost, Place};
 use super::positions::{Clock, From, Pending, Position, Shards};
 use super::stream::{Problem, Read, Record, Shard, Stream, millis};
 use crate::stats::Backoff;
@@ -48,15 +48,6 @@ impl Arrived {
     fn size(&self) -> usize {
         self.record.data.len() + self.record.partition_key.len() + size_of::<Self>()
     }
-}
-
-/// The time (ms) up to which `position` was read whatever the clocks say, in a stream that was made at
-/// `created_at`: `complete_until` can be by the clock of another machine. What came before the last record
-/// that was read, or before the time to begin at, isn't missed in any case.
-fn read_for_sure(position: &Position, created_at: i64) -> i64 {
-    let begins = if let From::Time(time) = position.from { time } else { created_at };
-    let by_clock = position.complete_until.saturating_sub(millis(CLOCKS_DIFFER));
-    by_clock.max(begins).max(position.inserted / 1_000)
 }
 
 /// Records that the stream had deleted before they were read.
@@ -127,10 +118,15 @@ impl Taken {
         let mut shards = Shards::new();
         for Arrived { shard, record, inserted } in first {
             let begins = shards.get(&shard.id).or_else(|| before.get(&shard.id));
-            let complete_until =
-                begins.map_or(record.arrived_at, |begins| begins.complete_until.max(record.arrived_at));
-            let from = From::After(record.sequence_number.clone());
-            let position = Position { from, inserted: *inserted, complete_until, ended: false, waits: false };
+            let until = |of: fn(&Position) -> i64| begins.map_or(i64::MIN, of).max(record.arrived_at);
+            let position = Position {
+                from: From::After(record.sequence_number.clone()),
+                inserted: *inserted,
+                complete_until: until(|begins| begins.complete_until),
+                surely_until: until(|begins| begins.surely_until),
+                ended: false,
+                waits: false,
+            };
             shards.insert(shard.id.clone(), position);
         }
         let bytes = |records: &[Arrived]| records.iter().map(Arrived::size).sum();
@@ -498,8 +494,15 @@ impl<S: Stream> Reading<S> {
             // was made from are.
             let before = self.before(&open.shard);
             if before.iter().all(|before| before.is_read()) {
-                let after = before.iter().map(|before| (before.position.inserted, before.position.complete_until));
-                let after = after.reduce(|a, b| (a.0.max(b.0), a.1.max(b.1)));
+                let latest = |of: fn(&Position) -> i64| before.iter().map(|before| of(&before.position)).max();
+                // If one of them has come and gone while nobody read, nothing is known of what it had.
+                let knows_all = open.shard.parents.iter().all(|parent| self.shards.contains_key(parent));
+                let until = |of: fn(&Position) -> i64| if knows_all { latest(of) } else { None };
+                let after = [
+                    latest(|position| position.inserted),
+                    until(|position| position.complete_until),
+                    until(|position| position.surely_until),
+                ];
                 ready.push((open.due, id.clone(), after));
             }
         }
@@ -519,14 +522,15 @@ impl<S: Stream> Reading<S> {
             }
             asked += expected;
             open.asked = Some(expected);
-            if let Some((inserted, complete_until)) = after.filter(|_| open.position.waits) {
+            let position = &mut open.position;
+            if std::mem::take(&mut position.waits) {
                 // What comes of a shard has insertion times after all of its own, and began when it ended.
-                open.position.inserted = open.position.inserted.max(inserted);
-                open.position.complete_until = open.position.complete_until.max(complete_until);
+                let mine = [&mut position.inserted, &mut position.complete_until, &mut position.surely_until];
+                for (mine, after) in mine.into_iter().zip(after) {
+                    *mine = after.unwrap_or(*mine).max(*mine);
+                }
             }
-            open.position.waits = false;
-            let read_until = read_for_sure(&open.position, self.created_at);
-            let place = Place { from, read_until, last_at: open.position.inserted / 1_000 };
+            let place = Place { from, read_until: position.read_until(), last_at: position.inserted / 1_000 };
             let pointer = open.pointer.take();
             let (stream, looks, clock) = (self.stream.clone(), self.looks.clone(), self.clock.clone());
             let call = async move {
@@ -586,10 +590,9 @@ impl<S: Stream> Reading<S> {
     fn list(&mut self) {
         self.listing = true;
         let (stream, looks, clock) = (self.stream.clone(), self.looks.clone(), self.clock.clone());
-        let (known, created_at) = (self.known(), self.created_at);
+        let known = self.known();
         let read = |(id, open): (&String, &Open)| {
-            let read_until = read_for_sure(&open.position, created_at);
-            (!open.is_read()).then(|| (id.clone(), self.place(id), read_until))
+            (!open.is_read()).then(|| (id.clone(), self.place(id), open.position.read_until()))
         };
         let to_read: Vec<_> = self.shards.iter().filter_map(read).collect();
         let listed = async move {
@@ -650,7 +653,7 @@ impl<S: Stream> Reading<S> {
                 // Shards before it have come and gone since the last list, and nobody has read them.
                 earliest
             };
-            let position = Position::new(self.start.clone(), complete_until);
+            let position = Position::new(self.start.clone(), complete_until, self.created_at);
             self.found.insert(shard.id.clone(), position.clone());
             let last = self.again.then(|| position.clone());
             self.shards.insert(shard.id.clone(), Open { last, ..Open::new(shard, true, position) });
@@ -673,8 +676,8 @@ impl<S: Stream> Reading<S> {
     fn lose(&mut self, id: &str) {
         let known = self.known();
         let Some(open) = self.shards.get_mut(id).filter(|open| !open.is_read()) else { return };
-        let read_until = read_for_sure(&open.position, self.created_at);
-        self.taken.gaps.push(Gap::new(id, known.whole_after(read_until, self.clock.now())));
+        let lost = known.whole_after(open.position.read_until(), self.clock.now());
+        self.taken.gaps.push(Gap::new(id, lost));
         self.touched.insert(id.into());
         match &open.last {
             Some(last) => open.position = last.clone(),
@@ -718,7 +721,9 @@ impl<S: Stream> Reading<S> {
             }
             position.inserted = record.arrived_at.saturating_mul(1_000).max(position.inserted.saturating_add(1));
             position.from = From::After(record.sequence_number.clone());
-            position.complete_until = position.complete_until.max(record.arrived_at);
+            for until in [&mut position.complete_until, &mut position.surely_until] {
+                *until = record.arrived_at.max(*until);
+            }
             let arrived = Arrived { shard: open.shard.clone(), record, inserted: position.inserted };
             self.taken.bytes += arrived.size();
             self.taken.records.push(arrived);
