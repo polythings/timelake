@@ -485,6 +485,9 @@ class Orders:
         if name not in self.states:
             if name == "expiring":
                 self.expiring()
+            elif name == "behind":  # with the two versions after the writer's as they were before they expired
+                self.save("two more", "fresh", 2)
+                self.save(name, "two more", self.life.many - 2)
             else:
                 self.save(name, "fresh", self.life.many)
         return self.states[name]
@@ -1050,19 +1053,27 @@ class Orders:
             yield result
 
     def undeleted(self) -> Iterator[Result]:
-        """The writer's version has expired, and its file isn't deleted yet, or that failed; nor is the next one."""
+        """The writer's version has expired, and its file isn't deleted yet, or that failed; nor are the next ones.
+
+        With the next two there, the second one says that the first is the table's, so the writer has to know that it
+        lost the race. With one, it can't: another writer that is as far behind could have put that file where the
+        writer's own version was deleted.
+        """
         version = self.state("fresh").version
-        path = f"{FILES}metadata/v{{}}.metadata.json"
-        following = self.save("one more", "fresh", 1).objects  # another writer's version of the number to write
-        for left in ("the next version is there, too", "the next version is deleted"):
+        self.state("behind")
+        before = self.states["two more"].objects  # when none of these versions had expired
+        for more, left in enumerate(
+            ("the next version is deleted", "the second next is deleted", "the next two are there")
+        ):
             result = Result("undeleted", left)
             writer, state = self.start("behind")
             with self.bucket.lock:
-                for number in (version, version + 1)[: 2 if left.endswith("too") else 1]:
-                    self.bucket.objects[path.format(number)] = following[path.format(number)]
+                for number in range(version, version + more + 1):
+                    path = f"{FILES}metadata/v{number}.metadata.json"
+                    self.bucket.objects[path] = before[path]
             want = dict(state.rows)
             answer = writer.call("append", "w", 0, BATCH)
-            if UNKNOWN in answer.get("error", "") and left.endswith("deleted"):
+            if UNKNOWN in answer.get("error", "") and more < 2:
                 result.notes.append("it is told that the outcome is unknown, and its row isn't there")
                 answer = writer.call("append", "w", 0, BATCH)
             if result.expect(answer, STUCK, "append"):

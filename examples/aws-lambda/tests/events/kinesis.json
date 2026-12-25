@@ -1,0 +1,52 @@
+{
+  "Records": [
+    {
+      "kinesis": {
+        "kinesisSchemaVersion": "1.0",
+        "partitionKey": "pump-1",
+        "sequenceNumber": "49645000000000000000000000000000000000000000000000000000",
+        "data": "eyJ0aW1lIjogIjIwMjYtMDEtMDVUMTA6MDA6MDBaIiwgImRldmljZV9pZCI6ICJwdW1wLTEiLCAidGVtcCI6IDYxLjIsICJodW1pZGl0eSI6IDQwfQ==",
+        "approximateArrivalTimestamp": 1767607500.123
+      },
+      "eventSource": "aws:kinesis",
+      "eventVersion": "1.0",
+      "eventID": "shardId-000000000002:49645000000000000000000000000000000000000000000000000000",
+      "eventName": "aws:kinesis:record",
+      "invokeIdentityArn": "arn:aws:iam::123456789012:role/timelake",
+      "awsRegion": "us-east-2",
+      "eventSourceARN": "arn:aws:kinesis:us-east-2:123456789012:stream/timelake-readings"
+    },
+    {
+      "kinesis": {
+        "kinesisSchemaVersion": "1.0",
+        "partitionKey": "pump-2",
+        "sequenceNumber": "49645000000000000000000000000000000000000000000000000001",
+        "data": "eyJ0aW1lIjogIjIwMjYtMDEtMDVUMTA6MDA6MDBaIiwgImRldmljZV9pZCI6ICJwdW1wLTIiLCAidGVtcCI6IDU4LCAiaHVtaWRpdHkiOiA0Mn0=",
+        "approximateArrivalTimestamp": 1767607501.123
+      },
+      "eventSource": "aws:kinesis",
+      "eventVersion": "1.0",
+      "eventID": "shardId-000000000002:49645000000000000000000000000000000000000000000000000001",
+      "eventName": "aws:kinesis:record",
+      "invokeIdentityArn": "arn:aws:iam::123456789012:role/timelake",
+      "awsRegion": "us-east-2",
+      "eventSourceARN": "arn:aws:kinesis:us-east-2:123456789012:stream/timelake-readings"
+    },
+    {
+      "kinesis": {
+        "kinesisSchemaVersion": "1.0",
+        "partitionKey": "gateway-1",
+        "sequenceNumber": "49645000000000000000000000000000000000000000000000000002",
+        "data": "W3sidGltZSI6ICIyMDI2LTAxLTA1VDEwOjAwOjAwWiIsICJkZXZpY2VfaWQiOiAicHVtcC0zIiwgInRlbXAiOiA2MC41LCAiaHVtaWRpdHkiOiA0MX0sIHsidGltZSI6ICIyMDI2LTAxLTA1VDEwOjAwOjEwWiIsICJkZXZpY2VfaWQiOiAicHVtcC0zIiwgInRlbXAiOiA2MC43LCAiaHVtaWRpdHkiOiA0MX1d",
+        "approximateArrivalTimestamp": 1767607502.123
+      },
+      "eventSource": "aws:kinesis",
+      "eventVersion": "1.0",
+      "eventID": "shardId-000000000002:49645000000000000000000000000000000000000000000000000002",
+      "eventName": "aws:kinesis:record",
+      "invokeIdentityArn": "arn:aws:iam::123456789012:role/timelake",
+      "awsRegion": "us-east-2",
+      "eventSourceARN": "arn:aws:kinesis:us-east-2:123456789012:stream/timelake-readings"
+    }
+  ]
+}

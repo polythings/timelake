@@ -170,6 +170,9 @@ def test_append_rejects_values_that_dont_fit(table: timelake.Table) -> None:
     fraction = readings(minutes=1, devices=1).set_column(1, "device", pa.array([1.5], pa.float64()))
     with pytest.raises(ValueError, match="not exactly"):
         table.append(fraction)
+    text = readings(minutes=1, devices=1).set_column(1, "device", pa.array(["1.5"]))
+    with pytest.raises(ValueError, match=r'"1\.5" can\'t be stored as Int32'):
+        table.append(text)
     assert table.version == 1
 
 

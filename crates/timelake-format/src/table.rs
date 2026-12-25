@@ -105,7 +105,9 @@ impl TableState {
             return Err(WriteError::invalid("only Iceberg format version 2 tables can be written"));
         }
         let contract = metadata.contract()?;
+        let spec = metadata.partition_spec_json()?.0;
         let writable = contract.check_writable().and_then(|()| contract.check_keys());
+        let writable = writable.and_then(|()| contract.check_partitioning(spec));
         writable.map_err(|e| WriteError::invalid(format!("{location}: {e}")))?;
         Ok(Self {
             location: location.to_string(),

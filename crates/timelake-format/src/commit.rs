@@ -994,6 +994,8 @@ async fn write_manifests<H: Host>(
     }
 
     let current = base.manifests(host).await?.to_vec();
+    let partitioned = current.iter().try_for_each(|m| base.contract.check_manifest_partitioning(m.partition_spec_id));
+    partitioned.map_err(|e| WriteError::invalid(format!("{}: {e}", base.location)))?;
     let removed: HashSet<&str> = change.removed().iter().map(|e| e.file.path.as_str()).collect();
     let ManifestPlan::Rewrite { merge } = manifest_plan(removed.len(), current.len(), new.len()) else {
         new.extend(current);
