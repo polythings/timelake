@@ -109,6 +109,7 @@ concurrent writers need nothing but the bucket.
   all look for, and the put-if-absent decides between them. The marker doesn't have the old table's id under the key
   `table-uuid`, so that a Timelake which checks its commits, but doesn't know markers, can't take it for a version of
   the table.
-- 2026-12-25: tables in S3 directory buckets, which list whole directories only (#451).
+- 2026-12-25: tables in S3 directory buckets, which list whole directories only (#451). Tested by hand in a real one,
+  with one writer and with six: 280 appends, none failed, no rows missing.
 - 2026-12-25: a warehouse is in the folder that was named, whatever characters its path has (#323). Considered: refusing
   such paths for new warehouses, and moving old ones, whose metadata has the paths of all files.
