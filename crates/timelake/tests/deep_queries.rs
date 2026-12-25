@@ -304,9 +304,12 @@ fn one_query() {
         let n = in_a_thread(1 << 30, move || longest(|n| refusal(&asked, &kind(n)).is_none()));
         let session = session.clone();
         in_a_thread(stack, move || {
-            for before in ["", "EXPLAIN ", "EXPLAIN ANALYZE "] {
-                let refused = refusal(&session, &format!("{before}{}", kind(n + 1))).unwrap();
-                assert!(refused.contains("more than timelake.max_query_depth"), "{refused}");
+            // Some kinds show only in the plan how deep they are. What is much deeper isn't planned.
+            for n in [n + 1, 3 * n, 20_000] {
+                for before in ["", "EXPLAIN ", "EXPLAIN ANALYZE "] {
+                    let refused = refusal(&session, &format!("{before}{}", kind(n))).unwrap();
+                    assert!(refused.contains("more than timelake.max_query_depth"), "{refused}");
+                }
             }
         });
         n

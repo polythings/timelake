@@ -551,9 +551,11 @@ pub async fn plan_query(state: &SessionState, sql: &str) -> Result<LogicalPlan> 
     };
     let max_depth = MaxDepth::of(state.config().options());
     let steps = max_depth.check_statement(&statement)?;
-    let plan = depth::planning(steps, state.statement_to_plan(statement.as_ref().clone())).await?;
-    max_depth.check_plan(&plan)?;
-    Ok(plan)
+    let plan = async {
+        let plan = state.statement_to_plan(statement.as_ref().clone()).await?;
+        max_depth.check_plan(&plan).map(|()| plan)
+    };
+    depth::planning(steps, plan).await
 }
 
 /// Splits `sql` into statements, as the settings of a session say.

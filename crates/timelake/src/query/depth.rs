@@ -13,8 +13,9 @@
 //! What looks for the levels here takes no stack for them: the visitors of the parser and of DataFusion go on with a new
 //! stack when one is used up (DataFusion's feature `recursive_protection`, which is on by default).
 
+use std::collections::HashMap;
 use std::convert::Infallible;
-use std::ops::ControlFlow;
+use std::ops::{Add, ControlFlow};
 use std::sync::Arc;
 
 use datafusion::common::tree_node::{Transformed, TreeNode, TreeNodeRecursion, TreeNodeVisitor};
@@ -23,8 +24,10 @@ use datafusion::error::Result as DfResult;
 use datafusion::logical_expr::{Distinct, Expr, LogicalPlan};
 use datafusion::optimizer::{Analyzer, AnalyzerRule, Optimizer, OptimizerConfig, OptimizerRule};
 use datafusion::sql::parser::{CopyToSource, Statement as DfStatement};
-use datafusion::sql::sqlparser::ast::{self, BinaryOperator, Query, Select, SetExpr, TableFactor, Visit, VisitMut};
-use datafusion::sql::sqlparser::ast::{Visitor, VisitorMut};
+use datafusion::sql::sqlparser::ast::{
+    self, BinaryOperator, Ident, ObjectNamePart, Query, Select, SetExpr, TableFactor,
+};
+use datafusion::sql::sqlparser::ast::{Visit, VisitMut, Visitor, VisitorMut};
 use datafusion::sql::sqlparser::keywords::Keyword;
 use datafusion::sql::sqlparser::tokenizer::{Token, TokenWithSpan};
 
@@ -170,17 +173,20 @@ impl MaxDepth {
         self.check(nesting(tokens), "the query")
     }
 
-    /// The steps of `statement`, or an error if there are too many for any plan: what each of them is shows only there.
+    /// The steps of `statement`, or an error if its plan would have too many levels, as far as the text shows it. So what is much
+    /// too deep isn't planned, which can take minutes.
     pub(super) fn check_statement(self, statement: &DfStatement) -> Result<usize> {
-        let steps = statement_steps(statement);
-        self.check(steps.div_ceil(PARTS), "the query").map(|()| steps)
+        let depth = statement_depth(statement);
+        // A column by itself is no operator, as in the plan.
+        self.check(depth.parts.saturating_sub(1).div_ceil(PARTS), "the query").map(|()| depth.steps)
     }
 
     /// The steps of the expression `e`, or an error if there are too many.
     pub(super) fn check_expression(self, e: &ast::Expr) -> Result<usize> {
-        let mut steps = Path::default();
-        let _ = e.visit(&mut steps);
-        self.check(steps.deepest.steps, "the expression").map(|()| steps.deepest.steps)
+        let mut path = StatementPath::default();
+        let _ = e.visit(&mut path);
+        let steps = path.path.deepest.steps;
+        self.check(steps, "the expression").map(|()| steps)
     }
 
     /// An error if `plan` has too many levels.
@@ -219,6 +225,14 @@ struct Depth {
     parts: usize,
 }
 
+impl Add for Depth {
+    type Output = Self;
+
+    fn add(self, other: Self) -> Self {
+        Self { steps: self.steps + other.steps, parts: self.parts + other.parts }
+    }
+}
+
 /// Adds up depths on the way down a tree and up again.
 #[derive(Default)]
 struct Path {
@@ -231,68 +245,142 @@ struct Path {
 impl Path {
     fn down(&mut self, node: Depth) {
         self.above.push(self.now);
-        self.now = Depth { steps: self.now.steps + node.steps, parts: self.now.parts + node.parts };
-        self.deepest.steps = self.deepest.steps.max(self.now.steps);
-        self.deepest.parts = self.deepest.parts.max(self.now.parts);
-    }
-
-    /// Goes down so many steps, whatever they count.
-    fn steps(&mut self, steps: usize) {
-        self.down(Depth { steps, parts: 0 });
+        self.now = self.now + node;
+        self.has_below(Depth::default());
     }
 
     fn up(&mut self) {
         self.now = self.above.pop().unwrap_or_default();
     }
+
+    /// Counts what is below here, without going there.
+    fn has_below(&mut self, depth: Depth) {
+        let Depth { steps, parts } = self.now + depth;
+        self.deepest = Depth { steps: self.deepest.steps.max(steps), parts: self.deepest.parts.max(parts) };
+    }
 }
 
-fn statement_steps(statement: &DfStatement) -> usize {
-    let (mut steps, mut statement) = (Path::default(), statement);
+/// How deep `statement` is. The plan has at least these parts, and some of them only show there, such as those of a
+/// `GROUP BY`.
+fn statement_depth(statement: &DfStatement) -> Depth {
+    let (mut path, mut statement) = (StatementPath::default(), statement);
     while let DfStatement::Explain(explain) = statement {
         statement = &explain.statement;
     }
     let _ = match statement {
-        DfStatement::Statement(statement) => statement.visit(&mut steps),
+        DfStatement::Statement(statement) => statement.visit(&mut path),
         DfStatement::CopyTo(copy) => match &copy.source {
-            CopyToSource::Query(query) => query.visit(&mut steps),
-            CopyToSource::Relation(_) => return 0,
+            CopyToSource::Query(query) => query.visit(&mut path),
+            CopyToSource::Relation(_) => ControlFlow::Continue(()),
         },
-        DfStatement::CreateExternalTable(create) => create.columns.visit(&mut steps),
-        DfStatement::Explain(_) | DfStatement::Reset(_) => return 0,
+        DfStatement::CreateExternalTable(create) => create.columns.visit(&mut path),
+        DfStatement::Explain(_) | DfStatement::Reset(_) => ControlFlow::Continue(()),
     };
-    steps.deepest.steps
+    path.path.deepest
 }
 
-impl Visitor for Path {
+/// The nodes of a statement. A common table expression is below each place that reads it.
+#[derive(Default)]
+struct StatementPath {
+    path: Path,
+    /// The queries around this place.
+    queries: Vec<Scope>,
+}
+
+/// What a query knows of its common table expressions.
+struct Scope {
+    /// The deepest that was found before this query.
+    before: Depth,
+    /// The names of those that come next, the first at the end.
+    next: Vec<String>,
+    known: HashMap<String, Depth>,
+}
+
+impl StatementPath {
+    /// Goes down into what has `joins`: next to each other in the text, and in each other in the plan.
+    fn joins(&mut self, joins: usize, parts: usize) {
+        self.path.has_below(Depth { steps: joins, parts: joins * PLAN_NODE });
+        self.path.down(Depth { steps: 1 + joins, parts });
+    }
+}
+
+/// The name by which a query finds what is called `name`.
+fn normalized(name: &Ident) -> String {
+    if name.quote_style.is_some() { name.value.clone() } else { name.value.to_lowercase() }
+}
+
+impl Visitor for StatementPath {
     type Break = Infallible;
 
     fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<Infallible> {
-        self.steps(1 + set_operations(&query.body));
+        let expressions = query.with.iter().flat_map(|with| &with.cte_tables);
+        let next = expressions.rev().map(|cte| normalized(&cte.alias.name)).collect();
+        let before = std::mem::replace(&mut self.path.deepest, self.path.now);
+        self.queries.push(Scope { before, next, known: HashMap::new() });
+        let operations = set_operations(&query.body);
+        self.path.has_below(Depth { steps: 0, parts: operations * FLATTENED });
+        self.path.down(Depth { steps: 1 + operations, parts: FLATTENED });
         ControlFlow::Continue(())
     }
 
     fn post_visit_query(&mut self, _: &Query) -> ControlFlow<Infallible> {
-        self.up();
+        self.path.up();
+        let (above, below) = (self.path.now, self.path.deepest);
+        if let Some(scope) = self.queries.pop() {
+            self.path.deepest = scope.before;
+            self.path.has_below(Depth { steps: below.steps - above.steps, parts: below.parts - above.parts });
+        }
+        // The common table expressions of a query are the first ones visited in it. Each gets an alias.
+        if let Some(around) = self.queries.last_mut()
+            && let Some(name) = around.next.pop()
+        {
+            let depth = Depth { steps: below.steps - above.steps, parts: below.parts - above.parts + FLATTENED };
+            around.known.insert(name, depth);
+        }
         ControlFlow::Continue(())
     }
 
-    fn pre_visit_table_factor(&mut self, _: &TableFactor) -> ControlFlow<Infallible> {
-        self.steps(1);
+    fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<Infallible> {
+        // `FROM a, b` is a join, too.
+        self.joins(select.from.iter().map(|t| 1 + t.joins.len()).sum::<usize>().saturating_sub(1), 0);
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_select(&mut self, _: &Select) -> ControlFlow<Infallible> {
+        self.path.up();
+        ControlFlow::Continue(())
+    }
+
+    fn pre_visit_table_factor(&mut self, table: &TableFactor) -> ControlFlow<Infallible> {
+        match table {
+            TableFactor::Table { name, .. } => {
+                if let [ObjectNamePart::Identifier(name)] = &name.0[..] {
+                    let name = normalized(name);
+                    let depth = self.queries.iter().rev().find_map(|query| query.known.get(&name));
+                    self.path.has_below(depth.copied().unwrap_or_default());
+                }
+                self.joins(0, 0);
+            }
+            TableFactor::NestedJoin { table_with_joins, .. } => self.joins(table_with_joins.joins.len(), 0),
+            // The query in it is what counts.
+            TableFactor::Derived { .. } => self.joins(0, 0),
+            _ => self.joins(0, FLATTENED),
+        }
         ControlFlow::Continue(())
     }
 
     fn post_visit_table_factor(&mut self, _: &TableFactor) -> ControlFlow<Infallible> {
-        self.up();
+        self.path.up();
         ControlFlow::Continue(())
     }
 
     fn pre_visit_expr(&mut self, _: &ast::Expr) -> ControlFlow<Infallible> {
-        self.steps(1);
+        self.path.down(Depth { steps: 1, parts: 1 });
         ControlFlow::Continue(())
     }
 
     fn post_visit_expr(&mut self, _: &ast::Expr) -> ControlFlow<Infallible> {
-        self.up();
+        self.path.up();
         ControlFlow::Continue(())
     }
 }
@@ -459,4 +547,46 @@ fn balance_chain(e: &mut ast::Expr) {
         terms = pairs;
     }
     *e = terms.pop().unwrap_or_else(nothing);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::query::{Session, Statement};
+    use crate::testing::faulty_lake;
+
+    /// What is refused by its text alone would be refused by its plan, too, and common table expressions that read each other
+    /// are in each other for both.
+    #[tokio::test]
+    async fn the_text_never_counts_more_than_the_plan() {
+        let joins = |n: usize| (0..n).map(|i| format!(" JOIN t t{i} ON t{i}.a = t.a")).collect::<String>();
+        let ctes = "WITH t AS (SELECT 1 AS a), c0 AS (SELECT a FROM t), c1 AS (SELECT a FROM c0), c2 AS (SELECT a FROM c1), \
+                    \"C2\" AS (SELECT 1 AS a) ";
+        let unions = vec!["SELECT a FROM t"; 9].join(" UNION ALL ");
+        let (most, more) = (joins(3), joins(2));
+        let session = Session::new(faulty_lake().0);
+        for (query, exact) in [
+            ("SELECT * FROM c2".to_owned(), true),
+            ("SELECT * FROM (WITH c3 AS (SELECT * FROM c2) SELECT * FROM c3)".to_owned(), true),
+            ("SELECT * FROM \"C2\"".to_owned(), true),
+            ("SELECT * FROM C2, (c1 AS x CROSS JOIN c0 AS y)".to_owned(), false),
+            ("SELECT (SELECT max(a) FROM c2) + 1".to_owned(), false),
+            (format!("SELECT t.a FROM c2 AS t{most}"), false),
+            (format!("SELECT a FROM t WHERE a IN (SELECT t.a FROM c1 AS t{more})"), false),
+            (format!("{unions} UNION ALL SELECT t.a FROM c1 AS t{most}"), false),
+            (format!("SELECT t.a FROM c1 AS t{more} UNION ALL {unions}"), false),
+            (
+                "SELECT a FROM c2 WHERE a = 1 AND a + a < 5 OR a IN (1, 2) GROUP BY a HAVING count(*) > 1".to_owned(),
+                false,
+            ),
+        ] {
+            let sql = format!("{ctes}{query}");
+            let Statement::Sql(statement) = session.parse(&sql).unwrap().remove(0) else { panic!("{sql}") };
+            let text = statement_depth(&statement).parts - 1;
+            let plan = plan_depth(session.sql(&sql).await.unwrap().logical_plan()).unwrap().parts;
+            assert!(text <= plan, "{sql}: {text} {plan}");
+            // Of what the text doesn't show, there is the row that a `SELECT` without a table has.
+            assert!(!exact || text + PLAN_NODE >= plan, "{sql}: {text} {plan}");
+        }
+    }
 }
