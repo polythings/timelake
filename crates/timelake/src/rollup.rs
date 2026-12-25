@@ -1128,8 +1128,8 @@ mod tests {
 
     use super::*;
     use crate::testing::{
-        Cut, FaultyStore, Op, answer, append_by_sort_order, append_without_index, away_from_midnight, batch,
-        change_metadata, faulty_lake, no_maintenance, opts, reopen, schema,
+        Cut, FaultyStore, Op, T0, answer, append_by_sort_order, append_unsorted, append_without_index,
+        away_from_midnight, batch, change_metadata, faulty_lake, no_maintenance, opts, reopen, schema,
     };
     use crate::{MaintainOptions, MaintainReport, Session, TableOptions, UpgradeOptions, UpgradeStep};
 
@@ -1768,6 +1768,32 @@ mod tests {
         })
         .await;
         crate::flush().await;
+    }
+
+    /// The value of a partition needn't be a time, here after another program had changed the partitioning and set it
+    /// back. A dropped partition is noticed all the same, though other files that don't tell their times are left.
+    #[tokio::test]
+    async fn a_dropped_partition_is_noticed_if_its_value_is_no_time() {
+        let (lake, store) = faulty_lake();
+        let t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+        change_metadata(&t, |metadata| {
+            let specs = metadata["partition-specs"].as_array_mut().unwrap();
+            specs.push(serde_json::json!({"spec-id": 1, "fields": []}));
+        })
+        .await;
+        let mut raw = reopen(&store).table("iot.r").await.unwrap();
+        for device in [1, 2] {
+            raw = append_unsorted(&raw, Some(device), batch(&[(T0, device, 1.0)])).await;
+        }
+        let files = raw.files().await.unwrap();
+        assert!(files.iter().all(|f| raw.partition_of(f).is_none()));
+
+        let newer = append_unsorted(&raw, Some(3), batch(&[(T0, 3, 1.0)])).await;
+        assert!(has_partitions_of(&newer, &raw).await.unwrap());
+        let removed = files.iter().filter(|f| file_partition(&f.data_file) == Some(1)).cloned().collect();
+        let change = Change::Delete { removed, lvi_cutoff: None, dropped_before: None };
+        let (newer, _) = commit(&newer, change, HashMap::new(), Uploads::default()).await.unwrap();
+        assert!(!has_partitions_of(&newer, &raw).await.unwrap());
     }
 
     /// Rows that another program deleted from the oldest day look like a dropped day with late readings. As long as its

@@ -161,9 +161,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   which other engines skip them, such as the day as the number of a bucket.
 - Queries on such a table gave a row twice if it had been written again in the other partitioning, `latest` could return
   the old version, and rollups counted both, without an error
-  ([#528](https://github.com/polythings/timelake/issues/528)). Queries now look for older versions by the files' time and
-  key bounds if the table's metadata has a partitioning that isn't Timelake's. A rollup that an earlier release filled
-  from such rows keeps the wrong sums: drop it and create it again.
+  ([#528](https://github.com/polythings/timelake/issues/528)). Queries now look for older versions by the files' time
+  and key bounds if the table's metadata has a partitioning that isn't Timelake's. A rollup that an earlier release
+  filled from such rows keeps the wrong sums: drop it and create it again.
 - A row with a null in its series key that was written twice came back twice until compaction removed the older version,
   if the other series in the two files were apart, and a rollup could count both. Queries went by the lowest and highest
   value in each file, which leave nulls out ([#538](https://github.com/polythings/timelake/pull/538)).
