@@ -2283,6 +2283,9 @@ async fn a_shared_expiry_deletes_nothing_of_a_table_created_meanwhile() {
             // An expiry that fails drops the reads that it has started beside the one that failed. If the operation was
             // among them, the other process is only half done here.
             recreate.await;
+            if !names[..operation].iter().any(|name| name.starts_with("delete")) {
+                assert!(result.is_err(), "replaced before the first delete, before {name}: {result:?}");
+            }
             if name.starts_with("delete") && name.contains(".metadata.json") {
                 too_late += 1;
                 if !marked {
