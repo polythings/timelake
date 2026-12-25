@@ -365,8 +365,19 @@ each starts from the newest version that the lake object has seen.
 - **Several lake objects** in one process race as several processes do: they don't share the versions they have seen, so
   the next one in a common queue would start from an old one.
 
-In a simulation (30 ms ± 50% per request, Tokio's paused clock, 20 s, inline maintenance on, means of 3 rounds), without
-the queue → with it, times in ms:
+On S3 from one EC2 machine in the same region, with a table of 1,000 files and inline maintenance on, without the queue →
+with it, times in ms. Each number is of 960 appends in 2 rounds (1,440 in 4 rounds for 2 processes). None failed, and each
+table had every row once:
+
+| Processes × writers | p50 | p95 | p99 | Longest | Requests per append | Appends per second |
+|---|---|---|---|---|---|---|
+| 1 × 1, no pause | 79 → 78 | 244 → 220 | 618 → 612 | 1,098 → 1,133 | 14 → 14 | 8.1 → 8.3 |
+| 1 × 8, no pause | 85 → 676 | 2,420 → 1,588 | 12,195 → 2,630 | 32,078 → 4,043 | 34 → 15 | 9.0 → 9.2 |
+| 1 × 8, an append a second each | 391 → 264 | 2,391 → 719 | 3,919 → 1,340 | 6,507 → 2,721 | 36 → 14 | 6.3 → 7.7 |
+| 1 × 32, an append a second each | 923 → 2,700 | 11,316 → 5,595 | 21,696 → 7,952 | 35,803 → 8,732 | 114 → 15 | 7.7 → 9.3 |
+| 2 × 4, no pause | 83 → 312 | 3,282 → 2,404 | 12,537 → 11,939 | 20,559 → 18,204 | 36 → 22 | 8.7 → 9.2 |
+
+And in a simulation (30 ms ± 50% per request, Tokio's paused clock, 20 s, inline maintenance on, means of 3 rounds):
 
 | Processes × writers | Commits | p50 | p95 | p99 | Requests per commit |
 |---|---|---|---|---|---|
@@ -382,7 +393,8 @@ the queue → with it, times in ms:
   committed is ahead of those that wait before they try again, and commits again. With 4 to 8 writers in one process,
   the writer with the fewest commits had 5 to 21 of them in 20 s, and has 14 to 26 with the queue.
 - With several processes that append without a pause, a commit whose turn it is can lose to another process many times,
-  and those behind it wait as long. So the slowest 1% took longer with 2 processes of 4 writers.
+  and those behind it wait as long. So the slowest 1% took longer with 2 processes of 4 writers in the simulation. On S3
+  they didn't: 11.9 s instead of 12.5, from 9.8 to 14.0 in the four rounds instead of 11.5 to 15.3.
 
 **Tried, and dropped:** a writer that lost a race goes on from the winner's metadata file, without loading the newest
 version first. In a simulation of the same kind, nothing got better, and with one append a second for each of 8 processes, the

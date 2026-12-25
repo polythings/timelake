@@ -807,11 +807,11 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 ### Changed
 
 - Rust and Python: commits that one lake object makes to the same table wait in a queue, first come, first served, so
-  threads and tasks of one process no longer race for the next version. In a simulation of 8 writers in one process, each
-  with an append a second, one in twenty appends took more than 0.7 seconds instead of 2.8, half of them more than 0.3
-  instead of 0.7, and requests per append went from 49 to 23. If all 8 append without a pause, one in twenty took more
-  than 1.7 seconds instead of 4.7. Half of them took more than 0.8 instead of 0.1: before, most commits were those of
-  one lucky writer, and now each has its turn. Nothing changes with one writer per process. The new storage option
+  threads and tasks of one process no longer race for the next version. On S3 with 8 writers in one process, each with an
+  append a second, one in twenty appends took more than 0.7 seconds instead of 2.4, half of them more than 0.3 instead of
+  0.4, and requests per append went from 36 to 14. If all 8 append without a pause, one in a hundred took more than 2.6
+  seconds instead of 12. Half of them took more than 0.7 instead of 0.1: before, most commits were those of one lucky
+  writer, and now each has its turn. Nothing changes with one writer per process. The new storage option
   `timelake_commit_queue=off` turns the queue off.
 - With several writers on a table, one append does the maintenance that is due. Before, each writer merged the same files
   at the same time, and one of the merges could be committed. If the append whose turn it is fails or its process ends,

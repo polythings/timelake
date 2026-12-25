@@ -126,7 +126,7 @@ Commits that one lake object makes to the same table don’t race. They wait in 
 - The wait counts for [`commit-timeout`](/docs/settings). When that time is up, the commit makes one attempt outside the queue. If that loses to another process, the error says how long it waited.
 - A commit that fails or is cancelled leaves the queue. If the queue doesn’t move for 5 seconds, because a commit is slow or keeps losing to other processes, the ones behind it go on without it.
 - Expiry, and changes of settings and columns, don’t wait in the queue. They race as before.
-- [`timelake_commit_queue=off`](/docs/storage) turns the queue off. The commits then race, and the ones that lose try again. In a simulation of 8 writers in one process, each with an append a second and 30 ms per request, half of the appends then took more than 0.7 seconds instead of 0.3, one in twenty more than 2.8 instead of 0.7, and each took twice the requests.
+- [`timelake_commit_queue=off`](/docs/storage) turns the queue off. The commits then race, and the ones that lose try again. On S3 with 8 writers in one process and an append a second each, half of the appends then took more than 0.4 seconds instead of 0.3, one in twenty more than 2.4 instead of 0.7, and each took 36 requests instead of 14. Without a pause between appends, the median is lower without the queue (0.1 seconds instead of 0.7), since most commits are those of one writer that is ahead of the others, and one in a hundred takes more than 12 seconds instead of 2.6.
 
 ## Head object
 
