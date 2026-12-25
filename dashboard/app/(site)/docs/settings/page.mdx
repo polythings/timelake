@@ -98,8 +98,8 @@ for local files and off on object storage. Timelake's scans ignore DataFusion's 
 
 `compact-memory` limits what the files of the merges that run at the same time take, all together. What counts:
 
-- **Of a file in the order of the key,** a compressed row group, which can be the whole file, and the rows of two windows: 20,000 rows each, or a half to an eighth of that if they are wide. The Parquet footer says how much that is.
-- **Of any other file,** such as another engine’s, all its rows. If those of all these files fit into the limit, they are held as they are, and the files are sorted side by side, on all cores. If they don’t, they are held compressed, and one file is sorted after the other, which takes more CPU time.
+- **Of a file in the order of the key,** a compressed row group, which can be the whole file, up to 16 MiB of open Parquet readers, and up to 60,000 rows (7,500 if they are wide). The Parquet footer says how much that is.
+- **Of any other file,** such as another engine’s, all its rows. If those of all these files fit into the limit, they are held as they are, and the files are sorted side by side, on all cores. If they don’t, they are held compressed, mostly in one to two times the size of the file, and one file is sorted after the other, which takes longer.
 
 If a merge needs more, it is done in parts, and files that don’t fit [stay as they are](/docs/cli#files-that-compaction-leaves-alone). With `0`, nothing is merged.
 
