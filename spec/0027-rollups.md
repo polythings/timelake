@@ -152,17 +152,23 @@ Dedup on read keeps the newest copy of each bucket, and the rollup's own compact
       the rows of the whole bucket. A `count` of a column that can be null is also compared with the values there, by
       the null counts in the lists of files. Without a `count` in the rollup, each of its rows stands for one. Copies of
       a reading count once in a rollup: where files can have some, by their bounds and footers, and that makes the
-      difference, the look reads the partition's times, too.
+      difference, the look reads the partition's times, too: once for all rollups.
   - If the first of these partitions has all its rows, and no missing one shows a drop, there was none: retention drops
     the oldest first. So the look reads the counts of that one first, and the others only if rows are missing there.
     Then, the drop reached to the newest with fewer rows than the rollup counts, those without any row included. A table
     has its record after that, so none pays twice. One that gets no record (below) reads the counts of one partition for
     each rollup, in each run with a late reading for a partition like these.
   - Rows that another program deleted look the same in those partitions. The snapshots that are still there can tell: if
-    the partition had as many readings as the rollup counts just before one of that program's commits, and none of the
-    commits that took files out of it can be a drop, it isn't taken for dropped.
+    the readings from just before one of that program's commits, together with those that are there now, are as many as
+    the rollup counts, and none of the commits that took files out of the partition can be a drop, it isn't taken for
+    dropped.
     - So it doesn't matter how many rows went, which would be hard to say: rows can have copies, a program can write
       files anew without them, and delete files take effect in a compaction that says it changes no row.
+    - The readings that are there now count, too, because 0.7.0 leaves the bucket of a device that has no row any more,
+      and computes the others again. So a rollup can count the deleted readings of one device, and later ones of
+      another.
+    - Going by each device on its own would be more exact: in the model below, it loses 4 partitions where this rule
+      loses 15. It needs the counts of each device from the rollup and from the files, so it isn't built.
     - A commit from before the rollup's last refresh counts, too, since 0.7.0 doesn't notice that rows are gone. Only
       files from up to that refresh count as those of the partition, since the rollup has no others.
     - A commit can be a drop by 0.7.0 if it says that it only deletes, unless one of three things shows another program.
@@ -202,13 +208,13 @@ Dedup on read keeps the newest copy of each bucket, and the rollup's own compact
       inside of one, the record ends with that bucket, or with the first row after it that came in time.
   - In a model of 54,000 random histories of 0.7.0 followed by this version, with 12 readings a day and one to four late
     ones, refreshes took readings of dropped partitions out of a rollup in 813 without this look, and in 49 with it.
-  - The rule for deletes has a model of its own, `crates/timelake/src/rollup/histories.rs`: random histories of one old
-    day, with late readings, copies, deletes, files written anew, expiry, and refreshes, compactions, and drops by
-    0.7.0, some of them with late readings committed meanwhile. Of 300,000, 64,390 had readings that 0.7.0 had dropped
-    and that only the rollup had left. The rule took 13 of those days for ones with deletes, all by the third case
-    above. It would be 2,894 if any file left behind showed another program. In 107,220, nothing was dropped, but the
-    rollup had deleted readings. It took 19,298 of those days for dropped ones. The tests run a history of each kind
-    through the engine, which has to decide as the model does.
+  - The rule for deletes has a model of its own, `crates/timelake/src/rollup/histories.rs`: random histories of one or
+    two old days in one bucket, with two devices, late readings, copies, deletes, files written anew, expiry, and
+    refreshes, compactions, and drops by 0.7.0, some of them with late readings committed meanwhile. Of 300,000, 66,658
+    had readings that 0.7.0 had dropped and that only the rollup had left. The rule took 15 of them for ones with
+    deletes, all by the third case above. It would be 2,932 if any file left behind showed another program. In 94,360,
+    nothing was dropped, but the rollup had deleted readings. It took 14,140 of them for ones with drops. The tests run
+    histories of each kind through the engine, which has to decide as the model does.
   - A table gets its record with its first rollup: nothing was dropped that a rollup has. Only until a table with rollups
     from 0.7.0 or older has one are late readings that compaction merged with older rows left out of buckets past the
     retention, and counted in `rows_skipped`.

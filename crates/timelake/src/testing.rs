@@ -750,6 +750,11 @@ pub(crate) async fn away_from_midnight() {
     }
 }
 
+/// How many runs a test has at a time if it has many: others work on this machine, too.
+pub(crate) fn half_of_the_cores() -> usize {
+    std::thread::available_parallelism().map_or(1, |cores| (cores.get() / 2).max(1))
+}
+
 /// A lake on a [`FaultyStore`].
 pub(crate) fn faulty_lake() -> (Lake, Arc<FaultyStore>) {
     let store = Arc::new(FaultyStore::default());

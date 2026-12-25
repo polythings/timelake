@@ -10,8 +10,8 @@ use super::rewritten::rewrite_with;
 use super::tests::{after_rollback, before_retention, check_answers, create_rollup, days, days_ago, maintain, stored};
 use super::*;
 use crate::testing::{
-    Cut, FaultyStore, Op, answer, away_from_midnight, batch, change_metadata, faulty_lake, no_maintenance, opts,
-    reopen, schema,
+    Cut, FaultyStore, Op, answer, away_from_midnight, batch, change_metadata, faulty_lake, half_of_the_cores,
+    no_maintenance, opts, reopen, schema,
 };
 use crate::{MaintainOptions, Session, TableOptions};
 
@@ -84,7 +84,11 @@ async fn a_refresh_that_stops_leaves_no_part() {
             matches!(done, Err(Error::CommitUnknown(_))) && state == states[1]
         })
     });
-    let unknown = runs.buffer_unordered(8).filter(|run| std::future::ready(*run.as_ref().unwrap())).count().await;
+    let unknown = runs
+        .buffer_unordered(half_of_the_cores())
+        .filter(|run| std::future::ready(*run.as_ref().unwrap()))
+        .count()
+        .await;
     assert!(unknown > 0, "no commit got through without an answer");
 }
 

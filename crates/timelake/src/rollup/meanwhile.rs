@@ -18,7 +18,8 @@ use crate::commit::{Change, commit};
 use crate::ranges::FAR;
 use crate::storage::{Storage, Uploads};
 use crate::testing::{
-    FaultyStore, Held, Op, append_without_index, batch, change_metadata, new_files, no_maintenance, reopen,
+    FaultyStore, Held, Op, append_without_index, batch, change_metadata, half_of_the_cores, new_files, no_maintenance,
+    reopen,
 };
 use crate::{MaintainOptions, Session};
 
@@ -321,7 +322,7 @@ async fn last(moments: impl Iterator<Item = Before>, shared: bool, indexed: bool
         let store = store.fork();
         async move { if tokio::spawn(waits(at, store, shared, meanwhile)).await.unwrap() { i } else { 0 } }
     });
-    runs.buffer_unordered(8).fold(0, |most, i| std::future::ready(most.max(i))).await
+    runs.buffer_unordered(half_of_the_cores()).fold(0, |most, i| std::future::ready(most.max(i))).await
 }
 
 /// Maintenance drops two days, compacts the others, gives rollups new rows and takes deleted ones out, and expires the
