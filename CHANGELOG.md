@@ -64,6 +64,12 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   request with the same measurement, tags, and time make one row, as in InfluxDB.
 - `timelake-ingest`, a program that runs a pipeline as a service, with a health check and Prometheus metrics. When it is
   told to stop, it commits what it holds and answers the requests that wait for it.
+- `timelake-catalog`, an Iceberg REST catalog over a warehouse's tables, for engines that find tables through a catalog. It
+  keeps no state, so tables need no registration, and what others commit to the bucket is there at the next request. So
+  far it serves what readers ask for: the configuration, namespaces, and tables. The program listens on this machine only
+  unless told otherwise, and needs a token (`TIMELAKE_CATALOG_TOKEN` or `--token-file`) or `--allow-anonymous` where
+  other machines reach it. In the repository, not on crates.io yet
+  ([spec 32](https://timelake.dev/spec/0032-rest-catalog)).
 - `timelake::parse_schema` reads a schema written as `name:type,…`, as `timelake create --schema` takes it. A column
   given twice is an error that names it.
 - The website has a light theme. It follows the system's setting, and a button in the header switches between light and

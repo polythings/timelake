@@ -96,6 +96,10 @@ jobs:
       - run: uv run --no-sync ruff check .
       - run: uv run --no-sync ty check
       - run: uv run --no-sync pytest crates/timelake-py/tests
+      # PyIceberg and DuckDB on the REST catalog, compared with the CLI's reads. DuckDB's package has no extensions.
+      - run: uv run --no-sync python -c "import duckdb; duckdb.execute('INSTALL httpfs; INSTALL avro; INSTALL iceberg')"
+      - run: cargo build -p timelake-cli -p timelake-catalog
+      - run: uv run --no-sync pytest crates/timelake-catalog/tests/clients
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
       - run: bun install --frozen-lockfile
       - run: uv run --no-sync pytest bench/tests
