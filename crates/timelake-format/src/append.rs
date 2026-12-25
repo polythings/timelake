@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 
 use arrow_array::RecordBatch;
 
+use crate::AutoMaintainBy;
 use crate::batch_ids::{self, BatchId, Named};
 use crate::commit::{Change, CommitInfo, commit};
 use crate::error::{WriteError, WriteResult};
@@ -13,11 +14,10 @@ use crate::file::{FileStats, FileWriter, writer_properties};
 use crate::footer;
 use crate::iceberg::{DataFile, partition_values};
 use crate::layout::{data_file_uri, partition_dir};
-use crate::maintain::{Appended, MaintainOptions, MaintainReport, Maintains, PastCommit, maintain};
+use crate::maintain::{Appended, MaintainOptions, MaintainReport, Maintains, PastCommit, maintain_this};
 use crate::rows::{latest_of_sorted, newest_time, sort_and_split};
 use crate::store::{Host, Upload, uuid_v4, uuid_v7};
 use crate::table::TableState;
-use crate::{AutoMaintainBy, summary};
 
 /// Bytes sent per part of a multipart upload: S3 and R2 take parts of 5 MiB or more, and R2 wants
 /// every part but the last to be the same size.
@@ -136,7 +136,7 @@ pub async fn append<H: Host>(
     let mut maintain_opts = MaintainOptions::inline(&table.contract, commits, appended, host.now_ms());
     maintain_opts.max_bytes = opts.max_compact_bytes;
     // Boxed, or the future of every append has its size.
-    match Box::pin(maintain(host, table.clone(), &maintain_opts)).await {
+    match Box::pin(maintain_this(host, table.clone(), &maintain_opts)).await {
         Ok((maintained, done)) => {
             report.maintenance = (!done.is_noop()).then_some(Ok(done));
             Ok((maintained, report))

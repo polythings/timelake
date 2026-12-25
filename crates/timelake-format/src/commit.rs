@@ -550,7 +550,7 @@ async fn commit_written<H: Host, S: BuildHasher>(
         }
         let known = match base.known_batches(host, change.batch_ids()).await {
             // A file that says it went with a version that expired.
-            Err(e @ WriteError::NotFound(_)) => {
+            Err(e @ WriteError::BatchIdsLost(_)) => {
                 let newest = attempts.lost(host, &base).await?;
                 if newest.version == base.version {
                     return Err(e);
@@ -756,7 +756,7 @@ fn is_committed(base: &TableState, uri: &str, outcome: &Outcome, failure: Option
         Verdict::Outdated => Ok(false),
         Verdict::Replaced => Err(replaced(base, newest)),
         Verdict::Dropped => Err(dropped(&base.location)),
-        Verdict::Kept => Err(unknown(COMMITTED_AND_KEPT.into())),
+        Verdict::Kept => Err(WriteError::CommitUnknown(format!("{uri}: {COMMITTED_AND_KEPT}"))),
         Verdict::Unknown(doubt) => {
             let failure = failure.map_or_default(|e| format!(" ({e})"));
             let other =

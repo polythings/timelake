@@ -9,6 +9,7 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use chrono::Datelike;
+#[cfg(feature = "write")]
 use parquet::file::metadata::ParquetMetaData;
 
 use crate::history::RolledBack;
@@ -434,6 +435,7 @@ impl Contract {
     ///
     /// These have the insertion time too. The setting can name another column by now, and then the last copy of a reading
     /// needn't be the latest any more. In a file with one row per key that doesn't matter.
+    #[cfg(feature = "write")]
     pub fn in_key_order(&self, sort_order: Option<i32>, footer: &ParquetMetaData) -> bool {
         let by_key = |key: &KeyIds| match crate::file::sorted_by_ids(footer) {
             Some(ids) => {
@@ -448,6 +450,7 @@ impl Contract {
     }
 
     /// Whether the rows are in the order of the key ([`Self::in_key_order`]), and no two of them are copies of a reading.
+    #[cfg(feature = "write")]
     pub fn in_key_order_once(&self, sort_order: Option<i32>, footer: &ParquetMetaData) -> bool {
         self.in_key_order(sort_order, footer) && !crate::file::may_have_copies(footer)
     }

@@ -16,7 +16,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   `known`). 0.7.0 doesn't find these ids: update every writer.
 - A table knows a batch id for 7 days after its commit, no longer only while the snapshot is kept, which was an hour, or
   100 commits by any writer. The settings `batch-id-retention` and `max-batch-ids` change that. The ids of expired
-  snapshots are in one file that writers read and queries don't.
+  snapshots are in one file that writers read and queries don't. If another program deletes such a file, appends with an
+  id fail and name it, until `timelake maintain` has put an empty one in its place (`batch_id_files_lost`). Exclude
+  `metadata/batch-ids-*` when another engine removes orphan files, and `metadata/lvi-*` too: without the last-value index
+  and the head, every append fails ([#555](https://github.com/polythings/timelake/issues/555)).
 - A batch can have a number beside its id, for senders that number their batches and append them in that order:
   `append(…, batch_number=("line 1", 42))` in Python, `BatchId::number` in Rust. The table keeps the last number of each
   input without a time limit (`Table.batch_number(input)`). A batch with that number or a lower one is a duplicate.
@@ -91,17 +94,19 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - `Table::earlier_schemas` in Rust returns the schemas that the table had before the one it has now.
 - `timelake-catalog`, an Iceberg REST catalog over a warehouse's tables, for engines that find tables through a catalog.
   It keeps no state, so tables need no registration, and what others commit to the bucket is there at the next request.
-  So far it serves the configuration, namespaces, tables, commits to a table, and drops, while Timelake's own writers
-  commit to the same bucket. A commit after which Timelake couldn't read or write the table is refused with the reason,
-  such as one with row-level deletes. The program listens on this machine only unless told otherwise, and needs a token
-  (`TIMELAKE_CATALOG_TOKEN` or `--token-file`) or `--allow-anonymous` where other machines reach it. In the repository,
-  not on crates.io yet ([spec 32](https://timelake.dev/spec/0032-rest-catalog)).
+  Engines list, load, create, and drop namespaces and tables through it, and commit to tables, while Timelake's own
+  writers commit to the same bucket. A commit after which Timelake couldn't read or write the table is refused with the
+  reason, such as one with row-level deletes. The program listens on this machine only unless told otherwise, and needs
+  a token (`TIMELAKE_CATALOG_TOKEN` or `--token-file`) or `--allow-anonymous` where other machines reach it. In the
+  repository, not on crates.io yet ([spec 32](https://timelake.dev/spec/0032-rest-catalog)).
 - A table can be dropped without its files, as `DROP TABLE` in most engines does, and they ask the REST catalog for it:
   `timelake drop --keep-files`, `drop_table(…, keep_files=True)` in Python, and `Lake::drop_table_keeping_files` in Rust.
   A new table under the name has nothing to do with the files, and `timelake drop` deletes them, before or after
   ([Dropping a table](https://timelake.dev/docs/architecture#dropping-a-table)).
 - For programs that commit what another engine wrote (Rust): `Table::commit_metadata` publishes metadata made of a table's
   newest version as an append is published, and refuses settings and columns that Timelake can't go on with.
+  `Lake::time_series_metadata` makes the first metadata of a table out of an Iceberg schema and properties, and
+  `Lake::create_table_from_metadata` creates a table with it.
   `Lake::on_store` opens a warehouse on an `ObjectStore` that the program made.
 - `timelake import` and `append` say how many rows the table's `retention` dropped after their commits, and how to keep
   them ([#477](https://github.com/polythings/timelake/issues/477)). A load of old data into a table with a retention
@@ -810,11 +815,12 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   `timelake_commit_queue=off` turns the queue off.
 - With several writers on a table, one append does the maintenance that is due. Before, each writer merged the same files
   at the same time, and one of the merges could be committed. If the append whose turn it is fails or its process ends,
-  another one takes over after 16 appends or 10 minutes. Nothing changes with one writer. In a simulation of the
-  TypeScript client with 4 and 8 writers, half of the appends took about half as long. With 8 writers, one in a hundred
-  took longer than before, by 7 to 19%, since one append does the merge. Writers with 0.7.0 on the same table still do
-  all that they find due. The new table setting `auto-maintain-by` is `one-append`, or `every-append` for the behavior of
-  before ([#443](https://github.com/polythings/timelake/issues/443)).
+  another one takes over after 16 appends or 10 minutes. Nothing changes with one writer. On S3 with 8 writers that
+  append every few seconds, the median append took 41 to 45% less time, the 99th percentile was 21 to 28% lower, and an
+  append sent less than half as many requests. For writers that never pause, the median is 36 to 54% lower, and the 99th
+  percentile 5 to 26% higher. Writers with 0.7.0 on the same table still do all that they find due. The new table setting
+  `auto-maintain-by` is `one-append`, or `every-append` for the behavior of before
+  ([#443](https://github.com/polythings/timelake/issues/443)).
 - The TypeScript client's writer keeps the manifests it has written when another writer commits first, and uses them in
   its next attempt. Before, each attempt of a commit that merges manifests read and wrote them all again
   ([#443](https://github.com/polythings/timelake/issues/443)).

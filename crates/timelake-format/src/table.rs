@@ -25,7 +25,7 @@ use crate::iceberg::{Entry, ManifestFile};
 use crate::ingest_state::IngestState;
 use crate::layout::{head_uri, hint_uri, metadata_prefix, metadata_uri, metadata_version};
 use crate::lvi;
-use crate::metadata::{Metadata, TimelakeMetadata};
+use crate::metadata::{Metadata, Snapshot, TimelakeMetadata};
 use crate::store::Store;
 use crate::{Contract, summary};
 
@@ -59,7 +59,7 @@ pub struct TableState {
     /// Footers of data files (path → footer bytes), carried from head to head.
     pub footers: BTreeMap<String, Vec<u8>>,
     /// Files of batch ids that this writer has read.
-    pub(crate) batch_ids: IdFiles,
+    pub batch_ids: IdFiles,
     /// Whether the version was read from its metadata file or written to it, and not only read from
     /// the head.
     pub confirmed: bool,
@@ -133,22 +133,18 @@ impl TableState {
     /// The state that ingestions have in the table ([`crate::ingest_state`]).
     pub fn ingest_state(&self) -> IngestState {
         let history = self.metadata.ancestors();
-        let commits = history
-            .iter()
-            .map(|s| Commit { id: s.snapshot_id, parent: s.parent_snapshot_id, sequence: s.sequence_number })
-            .zip(history.iter().map(|s| &s.summary));
-        IngestState::of(commits, &self.metadata.properties(), &self.contract.rolled_back)
+        IngestState::of(commits(&history), &self.metadata.properties(), &self.contract.rolled_back)
     }
 
     /// Which of `batches` the table has.
     pub(crate) async fn known_batches<S: Store>(&mut self, host: &S, batches: &[BatchId]) -> WriteResult<Known> {
-        let (known, ids) = Known::by_number(batches, || self.ingest_state());
-        if ids.is_empty() {
+        let (known, others) = Known::by_number(batches, || self.ingest_state());
+        if others.is_empty() {
             return Ok(known);
         }
         let (history, properties) = (self.metadata.ancestors(), self.metadata.properties());
-        let sources = Sources::of(history.iter().map(|s| &s.summary), &properties);
-        Ok(known.and(self.batch_ids.known(host, &sources, &ids).await?))
+        let sources = Sources::of(commits(&history), &properties, &self.contract.rolled_back);
+        Ok(known.and(self.batch_ids.known(host, &sources, &others).await?))
     }
 
     /// The columns, to find them in data files whatever they were called when a file was written.
@@ -272,6 +268,13 @@ impl TableState {
         }
         Ok(host.get(&uri).await?.is_some_and(|file| is_table(&table_uuid, &file) == Some(true)))
     }
+}
+
+/// The snapshots `history`, each with its summary.
+pub(crate) fn commits(history: &[Snapshot]) -> impl Iterator<Item = (Commit, &HashMap<String, String>)> {
+    history
+        .iter()
+        .map(|s| (Commit { id: s.snapshot_id, parent: s.parent_snapshot_id, sequence: s.sequence_number }, &s.summary))
 }
 
 /// The newest version of the table at `location`, by a listing.

@@ -192,8 +192,8 @@ impl Turns {
         since.is_some_and(|i| self.any(Since::Commit(self.commits[i].sequence_number), |_| true))
     }
 
-    /// The commit with which data moved on from a partition, so that it is cold: the first with rows of the time `from`
-    /// or later. `i64::MIN` if it isn't known. `files` are those of the table.
+    /// The commit with which data moved on from a partition, so that it is cold: the first listed one with rows of the
+    /// time `from` or later. `i64::MIN` if it isn't known. `files` are those of the table.
     ///
     /// Appends that do maintenance say how late their rows are. Of others, the files tell, but only until they are
     /// merged: a merged file has the number of the newest commit in it.
@@ -201,10 +201,8 @@ impl Turns {
         let late = |time: Option<i64>| time.is_some_and(|time| time >= from);
         let hot = || files.iter().filter(|f| late(f.newest_time));
         let oldest = hot().map(|f| f.sequence_number).min();
-        match self.commits.iter().position(|c| late(c.newest_time)) {
-            // Those before it aren't listed any more, and one of them can have been the first.
-            Some(0) => i64::MIN,
-            Some(first) => oldest.unwrap_or(i64::MAX).min(self.commits[first].sequence_number),
+        match self.commits.iter().find(|c| late(c.newest_time)) {
+            Some(first) => oldest.unwrap_or(i64::MAX).min(first.sequence_number),
             None if hot().any(|f| f.added_by != f.sequence_number) => i64::MIN,
             None => oldest.unwrap_or(i64::MIN),
         }
@@ -213,12 +211,21 @@ impl Turns {
     /// Whether to merge files of a partition, the last of which the commit `ready` added. If the partition is cold,
     /// `cold` is the commit that made it so ([`Turns::moved_on`]). `written` says whether the appends wrote to the
     /// partition.
+    ///
+    /// Data can have moved on with any commit after `ready`. Once that isn't listed any more, the first listed one with
+    /// later rows need not be the first there was, and it changes with each expiry. Counting from it, no append might
+    /// ever take over. So each one does it then.
     pub(super) fn merge(&self, ready: i64, cold: Option<i64>, written: bool) -> bool {
         self.appended.0.iter().any(|append| {
             let own = append.sequence_number;
             let left = self.commits.iter().rev().find(|c| c.left_more && c.sequence_number <= own);
-            let since = ready.max(left.map_or(i64::MIN, |c| c.sequence_number)).max(cold.unwrap_or(i64::MIN));
-            match self.turn(Since::Commit(since), own, |_| true) {
+            let ready = ready.max(left.map_or(i64::MIN, |c| c.sequence_number));
+            let since = match cold {
+                Some(_) if !self.lists(ready) => Since::Unknown,
+                Some(cold) => Since::Commit(ready.max(cold)),
+                None => Since::Commit(ready),
+            };
+            match self.turn(since, own, |_| true) {
                 Turn::Other => false,
                 Turn::Own => true,
                 Turn::Every => written || cold.is_some(),
@@ -247,12 +254,17 @@ impl Turns {
         self.appended.0.iter().any(|append| self.turn(since, append.sequence_number, &counts) != Turn::Other)
     }
 
+    /// Whether the table still lists the commits from this one on.
+    fn lists(&self, commit: i64) -> bool {
+        self.commits.first().is_some_and(|c| c.sequence_number <= commit)
+    }
+
     /// Whose turn it is with the append `own` to do what is due `since` then, among those of which `counts` says that
     /// they do such maintenance.
     fn turn(&self, since: Since, own: i64, counts: impl Fn(Maintains) -> bool) -> Turn {
         let since = match since {
             Since::Commit(since) if since > own => return Turn::Other,
-            Since::Commit(since) if self.commits.first().is_some_and(|c| c.sequence_number <= since) => since,
+            Since::Commit(since) if self.lists(since) => since,
             // Nothing tells how many appends there were since. More than one can do it now, but one does.
             Since::Commit(_) | Since::Unknown => return Turn::Every,
         };
@@ -369,9 +381,9 @@ mod tests {
         // Whatever became of its file since.
         assert_eq!(moved_on(&all, &[hot(5, 5), hot(8, 8)]), 5);
         assert_eq!(moved_on(&all, &[file(), hot(30, 31)]), 5);
-        // It can have been one before those that the table lists.
-        assert_eq!(moved_on(&all[1..], &[hot(30, 31)]), 5);
-        assert_eq!(moved_on(&all[4..], &[hot(30, 31)]), i64::MIN);
+        // Of those that the table lists. Whether that tells anything is up to who asks.
+        assert_eq!(moved_on(&all[4..], &[hot(30, 31)]), 5);
+        assert_eq!(moved_on(&all[5..], &[hot(30, 31)]), 8);
         // A row from far in the future, also if it was removed since.
         let mut ahead = all.clone();
         says(&mut ahead, 2, i64::MAX);
@@ -384,6 +396,33 @@ mod tests {
         let none = commits(&"a".repeat(30), 1);
         assert_eq!(moved_on(&none, &[hot(5, 5), hot(8, 8)]), 5);
         assert_eq!(moved_on(&none, &[hot(5, 5), hot(8, 9)]), i64::MIN);
+    }
+
+    /// Whatever the list begins with: a merge, an append with later rows, or one with older rows, by a process that is
+    /// behind. The first listed commit with later rows is another one each time, and says nothing.
+    #[test]
+    fn everyone_merges_a_cold_partition_once_its_last_file_is_older_than_the_list() {
+        for between in ["-", "a"] {
+            // The second commit adds the last file. Data moves on with the third.
+            let mut all = commits(&format!("aaa{}", format!("{between}a").repeat(20)), 1);
+            for commit in all.iter_mut().filter(|c| c.maintains.is_some()) {
+                let late = commit.sequence_number % 2 == 1 && commit.sequence_number > 1;
+                commit.newest_time = Some(if late { 10 } else { 9 });
+            }
+            let hot = PlanFile { sequence_number: 43, added_by: 44, newest_time: Some(10), ..file() };
+            let merges = |t: &Turns| t.merge(2, Some(t.moved_on(std::slice::from_ref(&hot), 10)), false);
+            let expected = if between == "-" { [3, 35] } else { [3, 19] };
+            for listed in 1..=30 {
+                let all = &all[listed - 1..];
+                let who = who(all, merges);
+                if listed <= 2 {
+                    assert_eq!(who[..2], expected, "{between}, from {listed}");
+                } else {
+                    let appends = all.iter().filter(|c| c.maintains.is_some()).count();
+                    assert_eq!(who.len(), appends, "{between}, from {listed}");
+                }
+            }
+        }
     }
 
     #[test]

@@ -234,6 +234,9 @@ pub struct MaintainReport {
     /// Files no snapshot uses any more that aren't in the table's store, so they stayed: another
     /// engine had added them from elsewhere.
     pub objects_outside: usize,
+    /// Files with batch ids that another program had deleted, now replaced by empty ones. The batches that were in them
+    /// count as new. Only a run by itself looks for them, not the maintenance after an append.
+    pub batch_id_files_lost: usize,
     /// Time taken.
     #[serde(rename = "seconds", serialize_with = "seconds")]
     pub duration: Duration,
@@ -252,6 +255,7 @@ impl MaintainReport {
             && self.objects_deleted == 0
             && self.objects_kept == 0
             && self.objects_outside == 0
+            && self.batch_id_files_lost == 0
             && self.partitions_taken_for_dropped.is_empty()
             && self.rollups_refreshed == 0
             && self.rollup_rows_skipped == 0
@@ -449,10 +453,12 @@ impl Due<'_> {
         merged
     }
 
-    /// The commit that added the last of the first `min_files` small files in `part`, or of all if there are fewer.
+    /// The commit that added the last of the first `min_files` small files in `part`, or of all if there are fewer. If
+    /// none is small, the one that added the last file.
     fn ready(&self, part: &[usize]) -> i64 {
-        let small = part.iter().map(|&i| &self.files[i]).filter(|f| is_small(self.contract, f));
-        small.take(self.min_files).map(|f| f.added_by).max().unwrap_or(i64::MIN)
+        let files = || part.iter().map(|&i| &self.files[i]);
+        let small = files().filter(|f| is_small(self.contract, f)).take(self.min_files);
+        small.map(|f| f.added_by).max().or_else(|| files().map(|f| f.added_by).max()).unwrap_or(i64::MIN)
     }
 
     /// `group` in parts of `min_files`, cut between commits. The last one has the rest.

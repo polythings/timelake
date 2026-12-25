@@ -5,11 +5,15 @@
 //!   (`timelake.batch-ids`): readers never load it.
 //! - Expiry removes snapshots. Before it does, it adds their ids to the table's [`BatchIdRecord`], a
 //!   file that a table property names (`timelake.batch-id-record`), so an id is known for longer than
-//!   its snapshot is kept. The record is bounded by [`Limits`]: the oldest ids go first.
+//!   its snapshot is kept. The record is bounded by [`Limits`]: the oldest ids go first. An id in it counts as long as
+//!   its snapshot was in the table's history until it expired ([`Sources::in_history`]): a rollback takes batches out of
+//!   the table, whichever engine makes it, and leaves the record as it is.
 //! - A batch can have a number, too. The table keeps the last one of each input, without a limit, as part of the
 //!   ingestion's state ([`crate::ingest_state`]).
 //!
-//! Both files are Parquet, so `DuckDB` can say whether a batch is in a table.
+//! Both files are Parquet, so `DuckDB` can say whether a batch is in a table. Iceberg's metadata doesn't name them, so
+//! another engine that removes orphan files deletes them. Then nothing tells whether the table has a batch
+//! ([`WriteError::BatchIdsLost`]), until maintenance puts empty files in their place ([`Lost`]).
 
 use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
@@ -25,6 +29,7 @@ use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 
 use crate::contract::duration_millis;
 use crate::error::{WriteError, WriteResult};
+use crate::history::{Commit, RolledBack};
 use crate::ingest_state::{IngestState, batch_number_key};
 use crate::layout::batch_ids_uri;
 use crate::store::Store;
@@ -75,6 +80,16 @@ impl From<&str> for BatchId {
     }
 }
 
+/// The id of a batch to look for.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Wanted {
+    /// The id.
+    pub id: String,
+    /// Whether the last number of the batch's input is a lower one. Then the table doesn't have the batch, as far as
+    /// numbers can tell: only an id that is found says something else, not a file that is missing.
+    pub is_next: bool,
+}
+
 /// Which of an append's batches a table has.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Known {
@@ -85,17 +100,18 @@ pub struct Known {
 }
 
 impl Known {
-    /// Of `batches`, those whose number the `state` has reached, and the ids of the others, to look for.
-    pub fn by_number(batches: &[BatchId], state: impl FnOnce() -> IngestState) -> (Self, Vec<String>) {
-        if batches.iter().all(|batch| batch.number.is_none()) {
-            return (Self::of(&[], |_| false), batches.iter().map(|batch| batch.id.clone()).collect());
+    /// Of `batches`, those whose number the `state` has reached, and the others, to look for by their ids.
+    pub fn by_number(batches: &[BatchId], state: impl FnOnce() -> IngestState) -> (Self, Vec<Wanted>) {
+        let state = if batches.iter().any(|batch| batch.number.is_some()) { state() } else { IngestState::default() };
+        let (mut ids, mut others) = (vec![], vec![]);
+        for BatchId { id, number } in batches {
+            let last = number.as_ref().and_then(|BatchNumber { of, number }| Some((state.batch_number(of)?, *number)));
+            match last {
+                Some((last, number)) if last >= number => ids.push(id.clone()),
+                last => others.push(Wanted { id: id.clone(), is_next: last.is_some() }),
+            }
         }
-        let state = state();
-        let reached = |BatchNumber { of, number }: &BatchNumber| state.batch_number(of).is_some_and(|n| n >= *number);
-        let (known, others): (Vec<_>, Vec<_>) =
-            batches.iter().partition(|batch| batch.number.as_ref().is_some_and(reached));
-        let ids = |batches: Vec<&BatchId>| batches.into_iter().map(|batch| batch.id.clone()).collect();
-        (Self { ids: ids(known), all: true }, ids(others))
+        (Self { ids, all: true }, others)
     }
 
     /// What is known of both appends, as one.
@@ -105,10 +121,10 @@ impl Known {
         Self { ids: self.ids, all: self.all && other.all }
     }
 
-    /// Of `ids`, those that the table `has`.
-    fn of(ids: &[String], has: impl Fn(&str) -> bool) -> Self {
-        let known: Vec<String> = ids.iter().filter(|id| has(id)).cloned().collect();
-        Self { all: known.len() == ids.len(), ids: known }
+    /// Of `batches`, those that the table `has`.
+    fn of(batches: &[Wanted], has: impl Fn(&str) -> bool) -> Self {
+        let known: Vec<String> = batches.iter().map(|batch| &batch.id).filter(|id| has(id)).cloned().collect();
+        Self { all: known.len() == batches.len(), ids: known }
     }
 
     /// Whether the table has any of them.
@@ -172,7 +188,7 @@ impl Named {
 }
 
 /// Where the ids a table has committed are.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sources<'a> {
     /// Those in the snapshots' summaries.
     pub inline: HashSet<&'a str>,
@@ -180,19 +196,25 @@ pub struct Sources<'a> {
     pub files: Vec<&'a str>,
     /// The table's [`BatchIdRecord`].
     pub record: Option<&'a str>,
+    /// The current snapshot and its ancestors, newest first.
+    history: Vec<Commit>,
+    /// What the table knows of rollbacks.
+    rolled_back: &'a RolledBack,
 }
 
 impl<'a> Sources<'a> {
-    /// The sources of a table with these `properties`, given the summaries of its current snapshot and
-    /// that one's ancestors, newest first. Not those of snapshots a rollback left behind: their
-    /// batches aren't in the table.
+    /// The sources of a table with these `properties`, given its current snapshot and that one's ancestors, newest
+    /// first, each with its summary. Not those of snapshots a rollback left behind: their batches aren't in the table.
+    /// `rolled_back` is what the table knows of rollbacks.
     pub fn of(
-        summaries: impl IntoIterator<Item = &'a HashMap<String, String>>,
+        history: impl IntoIterator<Item = (Commit, &'a HashMap<String, String>)>,
         properties: &'a HashMap<String, String>,
+        rolled_back: &'a RolledBack,
     ) -> Self {
         let record = properties.get(property::BATCH_ID_RECORD).map(String::as_str);
-        let mut out = Self { record, ..Self::default() };
-        for summary in summaries {
+        let mut out = Self { inline: HashSet::new(), files: vec![], record, history: vec![], rolled_back };
+        for (commit, summary) in history {
+            out.history.push(commit);
             out.inline.extend(summary.get(summary::BATCH_ID).map(String::as_str));
             out.files.extend(summary.get(summary::BATCH_IDS).map(String::as_str));
         }
@@ -200,15 +222,34 @@ impl<'a> Sources<'a> {
     }
 
     /// Whether the summaries say all there is to say about `ids`, so that no file has to be read.
-    pub fn suffice(&self, ids: &[String]) -> bool {
-        (self.files.is_empty() && self.record.is_none()) || ids.iter().all(|id| self.inline.contains(id.as_str()))
+    pub fn suffice(&self, batches: &[Wanted]) -> bool {
+        let inline = |batch: &Wanted| self.inline.contains(batch.id.as_str());
+        (self.files.is_empty() && self.record.is_none()) || batches.iter().all(inline)
     }
 
-    /// Which of `ids` the table has, given what the `files` and the `record` say.
-    pub fn known(&self, ids: &[String], files: &[Arc<HashSet<String>>], record: Option<&BatchIdRecord>) -> Known {
-        let in_file = |id: &str| files.iter().any(|file| file.contains(id));
-        let recorded = |id: &str| record.is_some_and(|record| record.contains(id));
-        Known::of(ids, |id| self.inline.contains(id) || in_file(id) || recorded(id))
+    /// Whether the snapshot with this number is in the table's history, or was until it expired.
+    pub fn in_history(&self, sequence_number: i64) -> bool {
+        self.rolled_back.keeps(self.history.iter().copied(), sequence_number)
+    }
+
+    /// Which of `batches` the table has, given what the `files` and the `record` say. `None` for one that isn't there: an
+    /// error if that one could have a batch.
+    pub fn known(
+        &self,
+        batches: &[Wanted],
+        files: &[Option<Arc<HashSet<String>>>],
+        record: Option<&BatchIdRecord>,
+    ) -> WriteResult<Known> {
+        let in_file = |id: &str| files.iter().flatten().any(|file| file.contains(id));
+        let recorded = |id: &str| record.is_some_and(|record| record.has(id, self));
+        let has = |id: &str| self.inline.contains(id) || in_file(id) || recorded(id);
+        let missing = self.files.iter().zip(files).find(|(_, ids)| ids.is_none()).map(|(uri, _)| *uri);
+        if let Some(uri) = missing.or(self.record.filter(|_| record.is_none()))
+            && batches.iter().any(|batch| !batch.is_next && !has(&batch.id))
+        {
+            return Err(WriteError::BatchIdsLost(uri.to_string()));
+        }
+        Ok(Known::of(batches, has))
     }
 }
 
@@ -264,9 +305,6 @@ pub struct Limits {
 }
 
 impl Limits {
-    /// No limits, for a record that only loses ids.
-    pub const NONE: Self = Self { ids: usize::MAX, bytes: usize::MAX, since_ms: i64::MIN };
-
     /// The limits of a table at `now_ms`; `None` if it keeps no record.
     pub fn of(contract: &Contract, now_ms: i64) -> Option<Self> {
         let retention = contract.batch_id_retention.filter(|_| contract.max_batch_ids > 0)?;
@@ -280,9 +318,9 @@ impl Limits {
 pub struct BatchIdRecord(HashMap<String, Committed>);
 
 impl BatchIdRecord {
-    /// Whether the record has batch `id`.
-    pub fn contains(&self, id: &str) -> bool {
-        self.0.contains_key(id)
+    /// Whether the record has batch `id`, and the table with these `sources` still has its rows.
+    pub fn has(&self, id: &str, sources: &Sources<'_>) -> bool {
+        self.0.get(id).is_some_and(|committed| sources.in_history(committed.sequence_number))
     }
 
     /// How many ids it has.
@@ -328,11 +366,11 @@ impl BatchIdRecord {
         }
     }
 
-    /// Drops the ids of snapshots after `sequence_number`, for a rollback to that one: their rows
-    /// leave the table, and may be sent again. Whether there were any.
-    pub fn roll_back(&mut self, sequence_number: i64) -> bool {
+    /// Drops the ids of batches that rollbacks took out of the table with these `sources`. Whether there were any. For
+    /// an expiry: the snapshots that it removes can be all that shows a rollback by another engine.
+    pub fn drop_rolled_back(&mut self, sources: &Sources<'_>) -> bool {
         let before = self.0.len();
-        self.0.retain(|_, committed| committed.sequence_number <= sequence_number);
+        self.0.retain(|_, committed| sources.in_history(committed.sequence_number));
         self.0.len() != before
     }
 
@@ -448,25 +486,23 @@ impl IdFiles {
         self.record = Some((uri.to_string(), Arc::new(record)));
     }
 
-    /// Which of `ids` a table with these `sources` has. A missing file is an error: the table went on without it.
+    /// Which of `batches` a table with these `sources` has.
     pub(crate) async fn known<S: Store>(
         &mut self,
         host: &S,
         sources: &Sources<'_>,
-        ids: &[String],
+        batches: &[Wanted],
     ) -> WriteResult<Known> {
-        if sources.suffice(ids) {
-            return Ok(sources.known(ids, &[], None));
+        if sources.suffice(batches) {
+            return sources.known(batches, &[], None);
         }
         let files = self.read(host, &sources.files).await?;
-        let there = sources.files.iter().zip(files).map(|(uri, ids)| ids.ok_or_else(|| missing(uri)));
-        let files: Vec<_> = there.collect::<WriteResult<_>>()?;
         self.appends.retain(|uri, _| sources.files.contains(&uri.as_str()));
         let record = match sources.record {
-            Some(uri) => Some(self.read_record(host, uri).await?.ok_or_else(|| missing(uri))?),
+            Some(uri) => self.read_record(host, uri).await?,
             None => None,
         };
-        Ok(sources.known(ids, &files, record.as_deref()))
+        sources.known(batches, &files, record.as_deref())
     }
 }
 
@@ -482,8 +518,60 @@ async fn ids_in<S: Store>(
     }
 }
 
-fn missing(uri: &str) -> WriteError {
-    WriteError::NotFound(format!("{uri}, batch ids of the table"))
+/// The files of batch ids that a table names and somebody deleted.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Lost(Vec<String>);
+
+impl Lost {
+    /// Those that a table names in the `summaries` of its snapshots, all that it has, or in its `properties`, and that
+    /// aren't `listed`. The listing has to be from after the table was loaded, as a commit writes its file first.
+    pub fn of<'a>(
+        summaries: impl IntoIterator<Item = &'a HashMap<String, String>>,
+        properties: &HashMap<String, String>,
+        listed: impl IntoIterator<Item = &'a str>,
+    ) -> Self {
+        let listed: HashSet<&str> = listed.into_iter().filter_map(|uri| uri.rsplit('/').next()).collect();
+        let mut lost = named_files(summaries, properties);
+        lost.retain(|uri| uri.rsplit('/').next().is_some_and(|name| !listed.contains(name)));
+        Self(lost.into_iter().collect())
+    }
+
+    /// Whether there are none.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Where they were.
+    pub fn files(&self) -> &[String] {
+        &self.0
+    }
+
+    /// Splits them: those that a newer version of the table with these `summaries` and `properties` still names, and
+    /// the others, which an expiry has taken out of use since.
+    pub fn split<'a>(
+        self,
+        summaries: impl IntoIterator<Item = &'a HashMap<String, String>>,
+        properties: &HashMap<String, String>,
+    ) -> (Vec<String>, Vec<String>) {
+        let named = named_files(summaries, properties);
+        self.0.into_iter().partition(|uri| named.contains(uri))
+    }
+
+    /// What is written in place of each: a file without ids. The table then counts the batches that were in it as new.
+    /// A process that had read the file before still knows them, and is right: the table had them, and whether it still
+    /// does is decided by its history, not by the file.
+    pub fn replacement() -> WriteResult<Vec<u8>> {
+        BatchIdRecord::default().encode()
+    }
+}
+
+/// The files of batch ids that a table names in the `summaries` of its snapshots and in its `properties`.
+fn named_files<'a>(
+    summaries: impl IntoIterator<Item = &'a HashMap<String, String>>,
+    properties: &HashMap<String, String>,
+) -> HashSet<String> {
+    let of_appends = summaries.into_iter().filter_map(|summary| summary.get(summary::BATCH_IDS));
+    of_appends.chain(properties.get(property::BATCH_ID_RECORD)).cloned().collect()
 }
 
 /// The ids of one append, as a file.
@@ -538,6 +626,17 @@ mod tests {
         ids.map(str::to_string)
     }
 
+    fn wanted(ids: &[&str]) -> Vec<Wanted> {
+        ids.iter().map(|id| Wanted { id: (*id).into(), is_next: false }).collect()
+    }
+
+    const NO_LIMITS: Limits = Limits { ids: usize::MAX, bytes: usize::MAX, since_ms: i64::MIN };
+
+    /// The snapshots with the numbers `history`, newest first, each committed on the one with the number below it.
+    fn commits(history: &[i64]) -> impl Iterator<Item = Commit> {
+        history.iter().map(|&n| Commit { id: n, parent: (n > 1).then_some(n - 1), sequence: n })
+    }
+
     fn map(kv: &[(&str, &str)]) -> HashMap<String, String> {
         kv.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect()
     }
@@ -545,7 +644,7 @@ mod tests {
     /// What an append with `ids` is to a table that has the ids that begin with "old": a duplicate or not, or else the
     /// batches that it has.
     fn is_duplicate<const N: usize>(ids: [&str; N]) -> Result<bool, Vec<String>> {
-        Known::of(&owned(ids), |id| id.starts_with("old")).is_duplicate().map_err(|e| match e {
+        Known::of(&wanted(&ids), |id| id.starts_with("old")).is_duplicate().map_err(|e| match e {
             WriteError::BatchesKnown(ids) => ids,
             e => panic!("{e}"),
         })
@@ -569,22 +668,35 @@ mod tests {
     fn a_number_that_was_reached_is_known() {
         let state = || IngestState::in_summary(&map(&[("timelake.ingest.batch-number.a", "7")]));
         let known = |batches: &[BatchId]| {
-            let (known, ids) = Known::by_number(batches, state);
-            (known.ids.clone(), ids.clone(), known.and(Known::of(&ids, |id| id.starts_with("old"))).is_duplicate().ok())
+            let (known, others) = Known::by_number(batches, state);
+            let ids = others.iter().map(|batch| (batch.id.clone(), batch.is_next)).collect::<Vec<_>>();
+            (known.ids.clone(), ids, known.and(Known::of(&others, |id| id.starts_with("old"))).is_duplicate().ok())
         };
         let ids = |ids: &[&str]| ids.iter().map(ToString::to_string).collect::<Vec<_>>();
+        // Each with whether its number says that it is new. That of the first batch of an input doesn't.
+        let looked_for = |ids: &[(&str, bool)]| ids.iter().map(|(id, is_next)| ((*id).into(), *is_next)).collect();
         for (batches, reached, others, duplicate) in [
             (vec![numbered("x", "a", 7), numbered("y", "a", 1)], ids(&["x", "y"]), vec![], Some(true)),
-            (vec![numbered("x", "a", 8), numbered("y", "b", 1)], vec![], ids(&["x", "y"]), Some(false)),
-            (vec![numbered("old", "a", 8), "old2".into()], vec![], ids(&["old", "old2"]), Some(true)),
-            (vec![numbered("x", "a", 7), "old".into()], ids(&["x"]), ids(&["old"]), Some(true)),
-            (vec![numbered("x", "a", 7), numbered("y", "a", 8)], ids(&["x"]), ids(&["y"]), None),
+            (
+                vec![numbered("x", "a", 8), numbered("y", "b", 1)],
+                vec![],
+                looked_for(&[("x", true), ("y", false)]),
+                Some(false),
+            ),
+            (
+                vec![numbered("old", "a", 8), "old2".into()],
+                vec![],
+                looked_for(&[("old", true), ("old2", false)]),
+                Some(true),
+            ),
+            (vec![numbered("x", "a", 7), "old".into()], ids(&["x"]), looked_for(&[("old", false)]), Some(true)),
+            (vec![numbered("x", "a", 7), numbered("y", "a", 8)], ids(&["x"]), looked_for(&[("y", true)]), None),
             (vec![], vec![], vec![], Some(false)),
         ] {
             assert_eq!(known(&batches), (reached, others, duplicate), "{batches:?}");
         }
-        let (_, ids) = Known::by_number(&["x".into()], || panic!("nothing has a number"));
-        assert_eq!(ids, ["x"]);
+        let (_, others) = Known::by_number(&["x".into()], || panic!("nothing has a number"));
+        assert_eq!(others, wanted(&["x"]));
     }
 
     #[test]
@@ -606,21 +718,69 @@ mod tests {
     #[test]
     fn ids_are_looked_up_in_summaries_files_and_the_record() {
         let summaries = [map(&[(summary::BATCH_IDS, "f2")]), map(&[]), map(&[(summary::BATCH_ID, "one")])];
-        let properties = map(&[(property::BATCH_ID_RECORD, "r")]);
-        let sources = Sources::of(&summaries, &properties);
-        assert_eq!(sources, Sources { inline: HashSet::from(["one"]), files: vec!["f2"], record: Some("r") });
-        assert_eq!(Sources::of(&[], &HashMap::new()), Sources::default());
+        let (properties, none) = (map(&[(property::BATCH_ID_RECORD, "r")]), RolledBack::default());
+        let sources = Sources::of(commits(&[4, 3, 2]).zip(&summaries), &properties, &none);
+        assert_eq!((&sources.inline, &sources.files, sources.record), (&["one"].into(), &vec!["f2"], Some("r")));
 
         let (file, record) = (Arc::new(HashSet::from(owned(["two", "three"]))), record(1, 1));
-        let known = |ids: &[String]| sources.known(ids, std::slice::from_ref(&file), Some(&record));
+        let known = |ids: &[&str]| sources.known(&wanted(ids), &[Some(Arc::clone(&file))], Some(&record)).unwrap();
         let found = |ids: &[&str], all| Known { ids: ids.iter().map(|id| (*id).into()).collect(), all };
-        assert_eq!(known(&owned(["one", "two"])), found(&["one", "two"], true));
-        assert_eq!(known(&owned(["one", "two", "1-0"])), found(&["one", "two", "1-0"], true));
-        assert_eq!(known(&owned(["four", "three"])), found(&["three"], false));
-        assert_eq!(known(&owned(["four", "1-1"])), found(&[], false));
-        assert!(sources.suffice(&owned(["one"])) && !sources.suffice(&owned(["one", "two"])));
+        assert_eq!(known(&["one", "two"]), found(&["one", "two"], true));
+        assert_eq!(known(&["one", "two", "1-0"]), found(&["one", "two", "1-0"], true));
+        assert_eq!(known(&["four", "three"]), found(&["three"], false));
+        assert_eq!(known(&["four", "1-1"]), found(&[], false));
+        assert!(sources.suffice(&wanted(&["one"])) && !sources.suffice(&wanted(&["one", "two"])));
         let no_files = HashMap::new();
-        assert!(Sources::of(&summaries[2..], &no_files).suffice(&owned(["one", "two"])));
+        assert!(Sources::of(commits(&[2]).zip(&summaries[2..]), &no_files, &none).suffice(&wanted(&["one", "two"])));
+    }
+
+    /// Without one of the files, a batch that isn't in the others may be in that one, unless its number says no.
+    #[test]
+    fn a_missing_file_is_an_error_if_it_could_have_a_batch() {
+        let summaries = [map(&[(summary::BATCH_IDS, "f")]), map(&[(summary::BATCH_ID, "one")])];
+        let (properties, none) = (map(&[(property::BATCH_ID_RECORD, "r")]), RolledBack::default());
+        let sources = Sources::of(commits(&[3, 2]).zip(&summaries), &properties, &none);
+        let (file, record) = (Some(Arc::new(HashSet::from(owned(["two"])))), record(1, 1));
+        let known = |batches: &[Wanted], file: &Option<_>, record: Option<&_>| {
+            let known = sources.known(batches, std::slice::from_ref(file), record).map(|known| known.ids);
+            known.map_err(|e| if let WriteError::BatchIdsLost(uri) = e { uri } else { panic!("{e}") })
+        };
+        for (ids, no_file, no_record) in [
+            (&["one"][..], Ok(&["one"][..]), Ok(&["one"][..])),
+            (&["one", "two"], Err("f"), Ok(&["one", "two"])),
+            (&["one", "1-0"], Ok(&["one", "1-0"]), Err("r")),
+            (&["new"], Err("f"), Err("r")),
+        ] {
+            let expected = |known: Result<&[&str], &str>| match known {
+                Ok(ids) => Ok(ids.iter().map(ToString::to_string).collect()),
+                Err(uri) => Err(uri.to_string()),
+            };
+            assert_eq!(known(&wanted(ids), &None, Some(&record)), expected(no_file), "{ids:?}");
+            assert_eq!(known(&wanted(ids), &file, None), expected(no_record), "{ids:?}");
+        }
+        let next = |id: &str| Wanted { id: id.into(), is_next: true };
+        assert_eq!(known(&[next("new"), next("two")], &None, None), Ok(vec![]));
+        assert_eq!(known(&[next("new"), next("two")], &file, None), Ok(owned(["two"]).into()));
+        assert_eq!(known(&[next("new"), wanted(&["x"]).remove(0)], &None, None), Err("f".into()));
+    }
+
+    /// The files that somebody deleted: of any snapshot, and the record. Meanwhile, an expiry can have taken some of them
+    /// out of use.
+    #[test]
+    fn lost_files_are_those_that_the_table_still_names() {
+        let summaries = ["a", "b", "c"].map(|name| map(&[(summary::BATCH_IDS, &format!("s3://b/t/metadata/{name}"))]));
+        let properties = map(&[(property::BATCH_ID_RECORD, "s3://b/t/metadata/r")]);
+        let uris =
+            |names: &[&str]| names.iter().map(|name| format!("s3://b/t/metadata/{name}")).collect::<HashSet<_>>();
+        let lost = |listed: &[&str]| Lost::of(&summaries, &properties, listed.iter().copied());
+        assert_eq!(HashSet::from_iter(lost(&[]).0), uris(&["a", "b", "c", "r"]));
+        assert!(lost(&["a", "b", "c", "r", "x"]).is_empty());
+        let (still, unused) = lost(&["s3://b/t/metadata/a"]).split(&summaries[2..], &properties);
+        assert_eq!((HashSet::from_iter(still), HashSet::from_iter(unused)), (uris(&["c", "r"]), uris(&["b"])));
+        assert!(Lost::of(&[map(&[(summary::BATCH_ID, "x")])], &HashMap::new(), []).is_empty());
+        // The file that takes their place is good for both kinds.
+        let empty = || Bytes::from(Lost::replacement().unwrap());
+        assert!(decode(empty()).unwrap().is_empty() && BatchIdRecord::decode(empty()).unwrap().is_empty());
     }
 
     /// The history ends at the first snapshot that goes, so the ids of all before it move to the record.
@@ -657,13 +817,13 @@ mod tests {
         let trimmed = |limits| {
             let mut r = record(5, 2);
             r.trim(limits);
-            (1..=5).map(|s| (0..2).filter(|i| r.contains(&format!("{s}-{i}"))).count()).collect::<Vec<_>>()
+            (1..=5).map(|s| (0..2).filter(|i| r.0.contains_key(&format!("{s}-{i}"))).count()).collect::<Vec<_>>()
         };
-        assert_eq!(trimmed(Limits::NONE), [2; 5]);
-        assert_eq!(trimmed(Limits { ids: 4, ..Limits::NONE }), [0, 0, 0, 2, 2]);
-        assert_eq!(trimmed(Limits { ids: 0, ..Limits::NONE }), [0; 5]);
-        assert_eq!(trimmed(Limits { bytes: 3 * 6, ..Limits::NONE }), [0, 0, 2, 2, 2]);
-        assert_eq!(trimmed(Limits { since_ms: 4000, ..Limits::NONE }), [0, 0, 0, 2, 2]);
+        assert_eq!(trimmed(NO_LIMITS), [2; 5]);
+        assert_eq!(trimmed(Limits { ids: 4, ..NO_LIMITS }), [0, 0, 0, 2, 2]);
+        assert_eq!(trimmed(Limits { ids: 0, ..NO_LIMITS }), [0; 5]);
+        assert_eq!(trimmed(Limits { bytes: 3 * 6, ..NO_LIMITS }), [0, 0, 2, 2, 2]);
+        assert_eq!(trimmed(Limits { since_ms: 4000, ..NO_LIMITS }), [0, 0, 0, 2, 2]);
     }
 
     /// Hundreds of ids an append, for a long time: the record stays small enough to load.
@@ -683,11 +843,27 @@ mod tests {
         assert_eq!(BatchIdRecord::decode(file.into()).unwrap(), r);
     }
 
+    /// An id of the record counts if its snapshot is in the history, or was until it expired.
     #[test]
-    fn a_rollback_forgets_later_batches() {
-        let mut r = record(3, 1);
-        assert!(!r.roll_back(3));
-        assert!(r.roll_back(1));
-        assert!(r.contains("1-0") && !r.contains("2-0") && !r.contains("3-0"));
+    fn a_rollback_takes_batches_out_of_the_record() {
+        let (empty, properties) = (HashMap::new(), HashMap::new());
+        let has = |history: &[i64], rolled_back: &str| {
+            let rolled_back = if rolled_back.is_empty() { RolledBack::default() } else { rolled_back.parse().unwrap() };
+            let history = commits(history).map(|commit| (commit, &empty));
+            let sources = Sources::of(history, &properties, &rolled_back);
+            let mut r = record(6, 1);
+            let has: Vec<i64> = (1..=6).filter(|s| r.has(&format!("{s}-0"), &sources)).collect();
+            // Those stay when an expiry drops the others.
+            assert_eq!(r.drop_rolled_back(&sources), has.len() < 6);
+            assert!(r.len() == has.len() && has.iter().all(|s| r.has(&format!("{s}-0"), &sources)));
+            has
+        };
+        assert_eq!(has(&[8, 7], ""), [1, 2, 3, 4, 5, 6]);
+        // Back to 3, and a commit since: nothing but the history says so.
+        assert_eq!(has(&[3], ""), [1, 2, 3]);
+        assert_eq!(has(&[8, 3], ""), [1, 2, 3]);
+        // The record of rollbacks does once 3 has expired, too.
+        assert_eq!(has(&[8], "4-7"), [1, 2, 3]);
+        assert_eq!(has(&[], ""), [0; 0], "a table without a snapshot");
     }
 }

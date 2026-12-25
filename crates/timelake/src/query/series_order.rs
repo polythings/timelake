@@ -508,10 +508,12 @@ mod tests {
         assert_eq!(answers[0], answers[1]);
     }
 
-    /// A session of `lake` with this many partitions, whatever the machine has.
+    /// A session of `lake` with this many partitions, whatever the machine has. Each reads the files that the plan gives it.
+    /// By default, partitions take files from each other, and in a test, whose reads don't wait, the first one has them all.
     async fn with_partitions(lake: &Lake, partitions: usize) -> Session {
         let s = Session::new(lake.clone());
         s.sql(&format!("SET datafusion.execution.target_partitions = {partitions}")).await.unwrap();
+        s.sql("SET datafusion.execution.enable_file_stream_work_stealing = false").await.unwrap();
         s
     }
 
@@ -608,6 +610,49 @@ mod tests {
                 ] {
                     let got = answer(&s, &sql).await.unwrap_or_else(|e| panic!("{partitions} partitions, {sql}: {e}"));
                     assert!(got.contains(&format!("| {:?} ", 2.0 * seconds)), "{partitions} partitions, {sql}\n{got}");
+                }
+            }
+        }
+    }
+
+    /// Large files are read in parts, by several partitions. Each group's readings are brought together again, whether
+    /// the plan sorts them or not.
+    #[tokio::test]
+    async fn parts_of_a_file_give_the_same_as_the_whole() {
+        let times = ["time", "time + INTERVAL '1 day'", "time + INTERVAL '1 month'", "date_trunc('second', time)"];
+        // Without a check for copies, the files of a day are read side by side.
+        for (series_key, files, dedup) in
+            [("device", 1, true), ("device", 3, true), ("device", 3, false), ("", 1, false), ("", 3, false)]
+        {
+            let (lake, _) = faulty_lake();
+            let key = (!series_key.is_empty()).then(|| series_key.to_string());
+            let mut o = TableOptions { series_key: key.into_iter().collect(), dedup: Some(dedup), ..opts() };
+            o.properties.insert(crate::property::ROW_GROUP_ROWS.into(), "1000".into());
+            let mut t = lake.create_table("iot.r", &schema(), o).await.unwrap();
+            for file in 0..files {
+                // Several files have the readings in turns.
+                let seconds = (0..20_000).filter(|i| i % files == file);
+                let rows = seconds.flat_map(|i| [1, 2].map(|d| (T0 + i * SECOND, d, ((i * 7) % 100) as f64)));
+                t = t.append(&[batch(&rows.collect::<Vec<_>>())], no_maintenance()).await.unwrap().0;
+            }
+            for groups in ["device", "device, time_bucket(INTERVAL '1 hour', time)"] {
+                let mut answers = vec![];
+                for partitions in PARTITIONS {
+                    let s = with_partitions(&lake, partitions).await;
+                    s.sql("SET datafusion.optimizer.repartition_file_min_size = 1").await.unwrap();
+                    for time in times {
+                        let sql =
+                            format!("SELECT {groups}, integral({time}, value) AS area FROM iot.r GROUP BY {groups}");
+                        let case = format!(
+                            "series [{series_key}], {files} files, dedup {dedup}, {partitions} partitions, {sql}"
+                        );
+                        let sorted = format!("{sql} ORDER BY {groups}");
+                        answers.push((answer(&s, &sorted).await.unwrap_or_else(|e| panic!("{case}: {e}")), case));
+                    }
+                }
+                let (whole, _) = &answers[0];
+                for (got, case) in &answers {
+                    assert_eq!(got, whole, "{case}");
                 }
             }
         }

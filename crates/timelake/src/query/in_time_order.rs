@@ -242,8 +242,10 @@ impl ExecutionPlan for InTimeOrderExec {
         vec![true]
     }
 
+    /// DataFusion has a file below read in parts by several partitions, whatever this says. It brings the groups together
+    /// again only if this is true.
     fn benefits_from_input_partitioning(&self) -> Vec<bool> {
-        vec![false]
+        vec![!self.as_read && !self.needs.groups.is_empty()]
     }
 
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {

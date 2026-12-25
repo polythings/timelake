@@ -17,8 +17,9 @@ use futures::{FutureExt, StreamExt, TryStreamExt};
 use iceberg::TableCreation;
 use iceberg::arrow::{arrow_schema_to_schema_auto_assign_ids, schema_to_arrow_schema};
 use iceberg::spec::{
-    FormatVersion, Manifest, ManifestEntry, ManifestFile, ManifestList, ManifestStatus, NullOrder, Schema,
-    SortDirection, SortField, SortOrder, TableMetadata, TableMetadataBuilder, Transform, UnboundPartitionSpec,
+    FormatVersion, Manifest, ManifestEntry, ManifestFile, ManifestList, ManifestStatus, NullOrder, PrimitiveType,
+    Schema, SortDirection, SortField, SortOrder, TableMetadata, TableMetadataBuilder, Transform, Type,
+    UnboundPartitionSpec,
 };
 
 use crate::TableName;
@@ -270,10 +271,13 @@ impl Lake {
         opts: TableOptions,
         managed: HashMap<String, String>,
     ) -> Result<Table> {
-        let name = name.clone();
-        let location = self.table_location(&name);
-        let storage = self.storage();
-        let metadata = new_table_metadata(&name, &location, schema, &opts, managed)?;
+        let metadata = new_table_metadata(name, &self.table_location(name), schema, &opts, managed)?;
+        self.create_table_of(name, metadata).await
+    }
+
+    /// Creates the table that has `metadata`, which has no snapshots, as its first version.
+    pub(crate) async fn create_table_of(&self, name: &TableName, metadata: TableMetadata) -> Result<Table> {
+        let (storage, location) = (self.storage(), self.table_location(name));
         let contract = Contract::from_properties(metadata.properties())?;
         self.check_head_format(contract.head_format.as_deref())?;
         contract.compression.map_err(timelake_format::FormatError::from)?;
@@ -281,7 +285,7 @@ impl Lake {
         let probe = format!("{}/{}/{}.probe", self.inner.root, name.namespace(), uuid::Uuid::now_v7());
         storage.test_conditional_writes(&probe).await?;
         let asked = Instant::now();
-        let table = self.put_first(&name, &location, metadata).await?;
+        let table = self.put_first(name, &location, metadata).await?;
         self.raise_hint(&location, table.version()).await?;
         self.remember(&table, asked);
         head::update(&table);
@@ -739,8 +743,7 @@ fn parse_hint(hint: &[u8]) -> Option<u64> {
     std::str::from_utf8(hint).ok()?.trim().parse().ok()
 }
 
-/// Metadata of a new table: schema, partitioning and sort order from the options, and the
-/// contract as properties.
+/// Metadata of a new table with the columns of an Arrow schema.
 fn new_table_metadata(
     name: &TableName,
     location: &str,
@@ -749,15 +752,30 @@ fn new_table_metadata(
     managed: HashMap<String, String>,
 ) -> Result<TableMetadata> {
     let mut normalized = normalize_schema(schema, opts.time_column.as_deref())?;
-    let ingest_time = opts.time_column.is_some() && opts.ingest_time.unwrap_or(true);
-    if ingest_time {
+    if has_ingest_time(opts) {
         normalized = with_ingest_time_column(&normalized)?;
     }
-    let ice_schema = arrow_schema_to_schema_auto_assign_ids(&normalized)?;
+    metadata_of(name, location, &arrow_schema_to_schema_auto_assign_ids(&normalized)?, opts, managed)
+}
+
+/// Whether a table created with these options has the insertion-time column.
+fn has_ingest_time(opts: &TableOptions) -> bool {
+    opts.time_column.is_some() && opts.ingest_time.unwrap_or(true)
+}
+
+/// Metadata of a new table: partitioning and sort order from the options, and the contract as properties. The columns
+/// that the options name are as Timelake needs them. Field ids are assigned anew.
+pub(crate) fn metadata_of(
+    name: &TableName,
+    location: &str,
+    schema: &Schema,
+    opts: &TableOptions,
+    managed: HashMap<String, String>,
+) -> Result<TableMetadata> {
     let mut creation = TableCreation::builder()
         .name(name.name().to_string())
         .location(location.to_string())
-        .schema(ice_schema.clone())
+        .schema(schema.clone())
         .format_version(FormatVersion::V2)
         .build();
     let mut props: HashMap<String, String> = HashMap::from([
@@ -769,7 +787,7 @@ fn new_table_metadata(
     ]);
     match &opts.time_column {
         Some(time_column) => {
-            let layout = time_series_layout(&ice_schema, &normalized, time_column, opts)?;
+            let layout = time_series_layout(schema, time_column, opts)?;
             creation.partition_spec = Some(layout.partition_spec);
             creation.sort_order = Some(layout.sort_order);
             props.extend(layout.properties);
@@ -777,7 +795,7 @@ fn new_table_metadata(
         None if !opts.series_key.is_empty() => return Err(Error::invalid("series_key requires a time_column")),
         None => {}
     }
-    if ingest_time {
+    if has_ingest_time(opts) {
         props.insert(property::INGEST_TIME_COLUMN.into(), INGEST_TIME_COLUMN.into());
     }
     if let Some(retention) = opts.retention {
@@ -820,14 +838,8 @@ struct TimeSeriesLayout {
     properties: Vec<(String, String)>,
 }
 
-/// The layout of a time-series table with `schema` (as Iceberg's and as `normalized` Arrow) and
-/// `opts`, whose time column is `time_column`.
-fn time_series_layout(
-    schema: &Schema,
-    normalized: &ArrowSchema,
-    time_column: &str,
-    opts: &TableOptions,
-) -> Result<TimeSeriesLayout> {
+/// The layout of a time-series table with `schema` and `opts`, whose time column is `time_column`.
+fn time_series_layout(schema: &Schema, time_column: &str, opts: &TableOptions) -> Result<TimeSeriesLayout> {
     let field_id = |column: &str, role: &str| {
         schema
             .field_by_name(column)
@@ -835,9 +847,12 @@ fn time_series_layout(
             .ok_or_else(|| Error::invalid(format!("{role} column {column:?} is not in the schema")))
     };
     let time_id = field_id(time_column, "time")?;
-    match normalized.field_with_name(time_column)?.data_type() {
-        DataType::Timestamp(_, _) => {}
-        other => return Err(Error::invalid(format!("time column {time_column:?} must be a timestamp, got {other}"))),
+    match schema.field_by_id(time_id).map(|f| &*f.field_type) {
+        Some(Type::Primitive(PrimitiveType::Timestamp | PrimitiveType::Timestamptz)) => {}
+        other => {
+            let got = other.map_or_default(ToString::to_string);
+            return Err(Error::invalid(format!("time column {time_column:?} must be a timestamp, got {got}")));
+        }
     }
     let chunk = opts.chunk.unwrap_or(Chunk::Day);
     let transform: Transform = chunk.transform_name().parse()?;
