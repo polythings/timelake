@@ -18,8 +18,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   retention drops. PyIceberg reads the files after each write.
 - Benchmarks: results say which build of Timelake they measured, by the SHA-256 of the library and the command line, and
   by its commit if they ran on the machine of the weekly runs. Until a release, all builds have one version.
-- Benchmarks: `timebench reads` sends a stream of small reads (latest values, the last hour, now and then a long range)
-  to tables a run left, and reports p50, p90, and p99, requests, and the share served by each tier of the cache.
+- Benchmarks: `timebench reads` sends a stream of small reads (latest values, a machine's last alarms, the last hour, now
+  and then a long range) to tables a run left, and reports p50, p90, and p99, requests, and the share served by each
+  tier of the cache.
 - Limits for queries, as session settings, all off by default: `memory-limit` with `spill-to-disk` (a query that needs
   more memory uses temporary files, or fails with an error instead of taking the process down), `query-timeout`, and
   `max-time-buckets` (a query for more time buckets fails before it reads data). `Error::LimitExceeded` in Rust.
