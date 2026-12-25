@@ -117,7 +117,10 @@ impl Waits {
         let waits = memory.waits.get_or_insert_default();
         let Some(due) = waits.due.take() else { return };
         waits.ended = Some(due);
-        memory.raised = false;
+        // It was another kind of rule that began to wait, and it hasn't raised anything.
+        if !std::mem::take(&mut memory.raised) {
+            return;
+        }
         let (since, rows) = (memory.since.take().unwrap_or(due), Some(std::mem::take(&mut memory.rows)));
         changes.push(Change { raised: false, time: due, since, until: due, rows, reason: Reason::Overdue });
     }
@@ -205,7 +208,10 @@ impl Waits {
 
     fn raise(memory: &mut Memory, time: i64, reason: Reason, changes: &mut Vec<Change>) {
         memory.waits.get_or_insert_default().due = None;
-        memory.raised = true;
+        // It was another kind of rule that began to wait, and it has raised this.
+        if std::mem::replace(&mut memory.raised, true) {
+            return;
+        }
         let until = if reason == Reason::Overdue { time } else { time.saturating_add(1) };
         let since = *memory.since.get_or_insert(time);
         changes.push(Change { raised: true, time, since, until, rows: None, reason });
@@ -356,7 +362,7 @@ mod tests {
         assert_eq!((&waits.times[..], waits.border), (&[6, 7][..], Some(5)));
     }
 
-    /// Whoever asks until nothing is due any more must get to an end.
+    /// What waits must come to an end, and each event `raised` is followed by one `cleared`.
     #[test]
     fn a_wait_ends_also_if_the_rule_has_become_another_one() {
         let checks = [
@@ -364,14 +370,20 @@ mod tests {
             Check::Expected { within: 10 },
             Check::Rate { max: 1.0, per: 1 },
         ];
-        for (before, after) in checks[..2].iter().flat_map(|before| checks.map(|after| (before, after))) {
+        for (before, after) in checks[..2].iter().flat_map(|before| checks.map(|after| (*before, after))) {
             let (mut memory, mut changes) = (Memory::default(), vec![]);
-            before.next(&mut memory, 1, Seen::Counted(true), 0, &mut changes);
-            before.next(&mut memory, 1, Seen::Counted(true), 0, &mut changes);
-            before.next(&mut memory, 1, Seen::Answer { start: true, expect: false, abort: false }, 0, &mut changes);
+            if matches!(before, Check::TooOften { .. }) {
+                Waits::count(&mut memory, 1, 2, 10, 0, &mut changes);
+                Waits::count(&mut memory, 2, 2, 10, 0, &mut changes);
+            } else {
+                Waits::answer(&mut memory, 1, [true, false, false], 10, 0, &mut changes);
+            }
             assert!(Check::due(&memory).is_some());
             after.over(&mut memory, &mut changes);
             assert_eq!(Check::due(&memory), None, "{before:?} {after:?}");
+            let raised: Vec<bool> = changes.iter().map(|change| change.raised).collect();
+            assert!(raised.iter().enumerate().all(|(i, raised)| *raised == (i % 2 == 0)), "{before:?} {after:?}");
+            assert_eq!(raised.last().copied().unwrap_or(false), memory.raised, "{before:?} {after:?}");
         }
     }
 
