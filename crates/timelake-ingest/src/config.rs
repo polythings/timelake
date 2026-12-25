@@ -486,6 +486,10 @@ pub struct LimitsConfig {
     pub max_held_bytes: usize,
     /// Batches held (default 10,000). Over it, new batches are refused at once.
     pub max_held_batches: usize,
+    /// Batches decoded at the same time (default 4). Each may take an equal part of what one batch may
+    /// take. One that needs more waits until everything before it is committed, and then has all of it.
+    /// With 1, no batch has to wait, and none is decoded beside another.
+    pub max_decoding_batches: usize,
     /// How many records of one batch are looked for that a processor or a conversion of Arrow rows
     /// fails on (default 1,000). They are found by trying halves of the batch, which costs about
     /// `2k·log₂(n/k)` runs of the processors for `k` bad records among `n`. In a batch with more,
@@ -495,7 +499,7 @@ pub struct LimitsConfig {
 
 impl Default for LimitsConfig {
     fn default() -> Self {
-        Self { max_held_bytes: 256 * MIB, max_held_batches: 10_000, max_bad_records: 1_000 }
+        Self { max_held_bytes: 256 * MIB, max_held_batches: 10_000, max_decoding_batches: 4, max_bad_records: 1_000 }
     }
 }
 
@@ -596,6 +600,7 @@ impl Config {
             ("buffer.max_bytes", self.buffer.max_bytes == 0),
             ("buffer.max_rows", self.buffer.max_rows == 0),
             ("limits.max_held_batches", self.limits.max_held_batches == 0),
+            ("limits.max_decoding_batches", self.limits.max_decoding_batches == 0),
         ] {
             if zero {
                 return Err(Error::config(format!("{key}: must be more than 0")));

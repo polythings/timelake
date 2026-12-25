@@ -58,6 +58,7 @@ mod payload;
 mod pipeline;
 mod prepare;
 mod receipt;
+mod room;
 #[cfg(feature = "http")]
 mod service;
 mod slices;

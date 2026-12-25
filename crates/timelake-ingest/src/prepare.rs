@@ -26,6 +26,7 @@ use crate::halves::Halves;
 use crate::memory::{Budget, compact, held};
 use crate::payload::{Batch, Message};
 use crate::receipt::Reply;
+use crate::room::Room;
 use crate::slices::Slices;
 use crate::stats::{Counters, add};
 use crate::target::Target;
@@ -98,7 +99,6 @@ pub(crate) struct Preparer {
     sources: Vec<Source>,
     transform: Option<Transform>,
     pub target: Target,
-    max_batch_bytes: usize,
     max_bad_records: usize,
     counters: Arc<Counters>,
 }
@@ -151,7 +151,6 @@ impl Preparer {
             sources,
             transform,
             target,
-            max_batch_bytes: config.limits.max_batch_bytes(),
             max_bad_records: config.limits.max_bad_records,
             counters: counters.clone(),
         })
@@ -163,12 +162,12 @@ impl Preparer {
     }
 
     /// Whatever is in the batch, something comes of it: rows, or records with the reason they are
-    /// rejected.
-    pub(crate) async fn prepare(&self, batch: Accepted) -> Ready {
+    /// rejected. May hold up the thread until the batch gets its turn for more of `room`.
+    pub(crate) async fn prepare(&self, batch: Accepted, room: Room) -> Ready {
         let Accepted { input, batch: Batch { messages, id }, received_at, mut share, reply, .. } = batch;
         let source = &self.sources[input];
         let origin = Arc::new(Origin { input: source.name.clone(), id, received_at });
-        let Prepared { rows, rejected, ignored } = self.messages(source, &messages, &origin).await;
+        let Prepared { rows, rejected, ignored } = self.messages(source, &messages, &origin, &Arc::new(room)).await;
         let letter = |rejected: Rejected| {
             let source = messages[rejected.message].source.clone();
             Letter { origin: origin.clone(), source, rejected }
@@ -181,19 +180,19 @@ impl Preparer {
     /// What comes of `messages`. They are read together, which costs less than one by one. When that
     /// fails, the halves are tried, until the messages at fault are alone: they only came together
     /// because they arrived at the same time. All of them share the memory that a batch may take.
-    async fn messages(&self, source: &Source, messages: &[Message], origin: &Origin) -> Prepared {
+    async fn messages(&self, source: &Source, messages: &[Message], origin: &Origin, room: &Arc<Room>) -> Prepared {
         let (mut done, mut taken) = (vec![], 0);
         let mut halves = Halves::new(messages.len(), messages.len());
         while let Some(range) = halves.pop() {
             let some = &messages[range.clone()];
-            let budget = Budget::after(taken, self.max_batch_bytes);
+            let budget = Budget::after(taken, room.clone());
             match self.answer(source, some, origin, self.read(source, some, origin.received_at, budget)).await {
                 Ok(prepared) => {
                     taken += held(&prepared.rows) + prepared.rejected.iter().map(Rejected::size).sum::<usize>();
                     done.push((range.start, prepared));
                 }
                 Err(Whole { records, reason }) if !halves.split(&range) => {
-                    let text = || messages[range.start].payload.whole(self.max_batch_bytes);
+                    let text = || messages[range.start].payload.whole(&Budget::after(0, room.clone()));
                     let text = catch_unwind(AssertUnwindSafe(text))
                         .unwrap_or_else(|panic| format!("can't be written: {}", panic_message(&*panic)).into());
                     let rejected = vec![Rejected::whole(0, records, &reason, text)];
@@ -250,7 +249,7 @@ impl Preparer {
         let rows = if source.by_record {
             let (rows, failed) = self.each(source, &rows, received_at).await;
             let groups: Vec<_> = failed.iter().map(|(range, _)| decoded.records_of(range.clone())).collect();
-            let sent = source.decoder.records_at(messages, &groups, self.max_batch_bytes).map_err(whole)?;
+            let sent = source.decoder.records_at(messages, &groups, &mut budget).map_err(whole)?;
             for ((group, (range, reason)), payload) in groups.into_iter().zip(failed).zip(sent) {
                 // The lines of one point were told apart from the others.
                 let reason = if range.len() == 1 { reason } else { together(group.len(), reason) };

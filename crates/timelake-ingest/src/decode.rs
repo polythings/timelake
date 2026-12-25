@@ -154,7 +154,7 @@ impl Decoder {
         for c in 0..layout.defaults.len() {
             layout.constant(c, 1).map_err(|why| invalid("set", why))?;
         }
-        let nesting = Nesting::new(input, config, limits.max_batch_bytes())?;
+        let nesting = Nesting::new(input, config)?;
         Ok(Self { layout, nesting, join_lines: config.join_lines, max_bad_records: limits.max_bad_records })
     }
 
@@ -174,9 +174,9 @@ impl Decoder {
         &self,
         messages: &[Message],
         groups: &[Vec<Place>],
-        limit: usize,
+        budget: &mut Budget,
     ) -> Result<Vec<Bytes>, String> {
-        original::records_at(messages, groups, limit, &self.nesting, &self.layout)
+        original::records_at(messages, groups, budget, &self.nesting, &self.layout)
     }
 
     /// The rows of `messages` and the records that make none, or why nothing comes of them: they take
@@ -227,7 +227,7 @@ impl Decoder {
                 records.rows.leave_out(rows);
                 records.out.records.truncate(fitting);
                 records.out.rejected.truncate(rejected);
-                records.out.rejected.push(Rejected::whole(position, 1, &reason, message.payload.whole(usize::MAX)));
+                records.out.rejected.push(Rejected::whole(position, 1, &reason, message.payload.whole(records.budget)));
             }
             if let Some(over) = records.over.take() {
                 return Err(over);
@@ -261,7 +261,7 @@ impl Decoder {
         let (layout, batches) = match read {
             Ok(read) => read,
             Err(reason) => {
-                out.rejected.push(Rejected::whole(position, 1, &reason, message.payload.whole(budget.left())));
+                out.rejected.push(Rejected::whole(position, 1, &reason, message.payload.whole(budget)));
                 return Ok(());
             }
         };
@@ -384,7 +384,8 @@ impl Records<'_, '_> {
         let place = |record| std::iter::once(Place { message: position, record });
         match payload {
             Payload::Json(_) | Payload::Ndjson(_) => {
-                return self.nesting.records(payload, layout, &mut |n, found| {
+                let room = self.budget.anew();
+                return self.nesting.records(payload, layout, &room, &mut |n, found| {
                     let row = || found.layout.clone().and_then(|layout| layout.json(found.text).map(Some));
                     self.add(place(n), row, || found.alone());
                 });

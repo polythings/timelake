@@ -22,6 +22,7 @@ mod changes;
 #[cfg(feature = "http")]
 mod http;
 mod limits;
+mod memory;
 mod messages;
 mod order;
 
@@ -389,11 +390,14 @@ async fn begins_to_fail(pipeline: &Pipeline) {
 }
 
 /// Where a commit is held for a crash, or what it does instead of committing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 enum Fault {
     None,
     /// The commit never starts.
     HangBefore,
+    /// The commit starts when the test gives a permit.
+    #[cfg(feature = "http")]
+    HangUntilPermitted(Arc<Semaphore>),
     /// The commit lands, and its result is never seen.
     HangAfter,
     /// The first attempts fail without writing.
@@ -425,6 +429,12 @@ impl Destination for Faulty {
         let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
         match self.fault {
             Fault::HangBefore => {}
+            #[cfg(feature = "http")]
+            Fault::HangUntilPermitted(ref permits) => {
+                // The permit is there for the next one, too.
+                drop(permits.acquire().await.unwrap());
+                return self.table.append(parts).await;
+            }
             Fault::FailFirst(n) if attempt < n => {
                 return Err(timelake::Error::Invalid("the store is down".into()).into());
             }

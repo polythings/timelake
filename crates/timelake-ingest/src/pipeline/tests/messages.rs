@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 
 use super::*;
 
-fn push_input(decode: &str) -> String {
+pub(super) fn push_input(decode: &str) -> String {
     format!("inputs:\n  - type: push\n    name: telemetry\n    decode:\n{decode}")
 }
 

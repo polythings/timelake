@@ -23,8 +23,6 @@ pub(super) struct Nesting {
     envelope: Option<EnvelopeConfig>,
     /// `decode.records`.
     records: Option<String>,
-    /// Bytes the message in an envelope may have.
-    limit: usize,
 }
 
 /// A record that was found in a message.
@@ -78,14 +76,14 @@ fn push_name(text: &mut Vec<u8>, name: &str) {
 }
 
 impl Nesting {
-    pub(super) fn new(input: &str, config: &DecodeConfig, limit: usize) -> Result<Self> {
+    pub(super) fn new(input: &str, config: &DecodeConfig) -> Result<Self> {
         let DecodeConfig { envelope, records, .. } = config;
         for (key, field) in [("envelope.field", envelope.as_ref().map(|e| &e.field)), ("records", records.as_ref())] {
             if field.is_some_and(String::is_empty) {
                 return Err(Error::config(format!("input {input:?}: decode.{key}: must not be empty")));
             }
         }
-        Ok(Self { envelope: envelope.clone(), records: records.clone(), limit })
+        Ok(Self { envelope: envelope.clone(), records: records.clone() })
     }
 
     /// Calls `each` with the records of a JSON message and their positions. Errs if it is an array that
@@ -94,6 +92,7 @@ impl Nesting {
         &self,
         message: &Payload,
         layout: &Layout,
+        budget: &Budget,
         each: &mut dyn FnMut(usize, Found<'_>),
     ) -> Result<(), String> {
         let mut position = 0;
@@ -102,7 +101,7 @@ impl Nesting {
                 return each(n, Found { text, layout: Ok(layout), around: &[] });
             }
             // An item can have several records, so its own position isn't theirs.
-            self.open(text, layout, &mut |found| {
+            self.open(text, layout, budget, &mut |found| {
                 each(position, found);
                 position += 1;
             });
@@ -116,12 +115,12 @@ impl Nesting {
     }
 
     /// Calls `each` with the records in the JSON object `text`.
-    fn open(&self, text: &[u8], layout: &Layout, each: &mut dyn FnMut(Found<'_>)) {
+    fn open(&self, text: &[u8], layout: &Layout, budget: &Budget, each: &mut dyn FnMut(Found<'_>)) {
         let Some(envelope) = &self.envelope else { return self.list(text, layout, None, each) };
         let field = &envelope.field;
         let opened = taken_apart(text, field).and_then(|(message, others)| {
             let message = message.ok_or_else(|| format!("the envelope has no field {field:?}"))?;
-            let message = self.unpacked(envelope, message);
+            let message = unpacked(envelope, message, budget);
             Ok((message.map_err(|why| format!("the envelope's field {field:?} {why}"))?, others))
         });
         let (message, others) = match opened {
@@ -163,36 +162,33 @@ impl Nesting {
             each(Found { text, layout: read.as_ref().map_err(String::clone), around: &around });
         });
     }
+}
 
-    /// The message in an envelope, which is a JSON text.
-    fn unpacked<'a>(&self, envelope: &EnvelopeConfig, message: &'a RawValue) -> Result<Cow<'a, [u8]>, String> {
-        let text = match message.get().as_bytes().first() {
-            Some(b'"') => {
-                serde_json::from_str::<Text<'a>>(message.get()).map_err(|e| format!("isn't JSON text: {e}"))?.0
-            }
-            Some(b'{' | b'[') => return Ok(message.get().as_bytes().into()),
-            _ => return Err("isn't a text or an object".into()),
-        };
-        let packed = match envelope.encoding {
-            ContentEncoding::Base64 => BASE64.decode(&*text).map_err(|e| format!("isn't base64: {e}"))?,
-            ContentEncoding::Text => text.into_owned().into_bytes(),
-        };
-        let message = if envelope.compression == Compression::None {
-            packed
-        } else {
-            let mut budget = Budget::new(self.limit);
-            let mut out = Limited::new(&mut budget);
-            let read =
-                compression::reader(envelope.compression, &packed).and_then(|mut r| std::io::copy(&mut r, &mut out));
-            match (read, out.over) {
-                (Ok(_), _) => out.text,
-                (Err(_), Some(why)) => return Err(format!("can't be decompressed: {why}")),
-                (Err(e), None) => return Err(format!("can't be decompressed: {e}")),
-            }
-        };
-        serde_json::from_slice::<&RawValue>(&message).map_err(|e| format!("doesn't have JSON in it: {e}"))?;
-        Ok(message.into())
-    }
+/// The message in an envelope, which is a JSON text.
+fn unpacked<'a>(envelope: &EnvelopeConfig, message: &'a RawValue, budget: &Budget) -> Result<Cow<'a, [u8]>, String> {
+    let text = match message.get().as_bytes().first() {
+        Some(b'"') => serde_json::from_str::<Text<'a>>(message.get()).map_err(|e| format!("isn't JSON text: {e}"))?.0,
+        Some(b'{' | b'[') => return Ok(message.get().as_bytes().into()),
+        _ => return Err("isn't a text or an object".into()),
+    };
+    let packed = match envelope.encoding {
+        ContentEncoding::Base64 => BASE64.decode(&*text).map_err(|e| format!("isn't base64: {e}"))?,
+        ContentEncoding::Text => text.into_owned().into_bytes(),
+    };
+    let message = if envelope.compression == Compression::None {
+        packed
+    } else {
+        let mut budget = budget.anew();
+        let mut out = Limited::new(&mut budget);
+        let read = compression::reader(envelope.compression, &packed).and_then(|mut r| std::io::copy(&mut r, &mut out));
+        match (read, out.over) {
+            (Ok(_), _) => out.text,
+            (Err(_), Some(why)) => return Err(format!("can't be decompressed: {why}")),
+            (Err(e), None) => return Err(format!("can't be decompressed: {e}")),
+        }
+    };
+    serde_json::from_slice::<&RawValue>(&message).map_err(|e| format!("doesn't have JSON in it: {e}"))?;
+    Ok(message.into())
 }
 
 /// The value of `field` in the JSON object `text`, and the other fields.
