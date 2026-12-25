@@ -24,8 +24,8 @@ use crate::ingest_state::Stored;
 use crate::keys::KeyIds;
 use crate::name::TableName;
 use crate::value::{
-    AutoBool, Choice, Compression, CompressionError, FloatEncoding, ReadDedupStrategy, SeriesOrder, SettingValue,
-    describe,
+    AutoBool, AutoMaintainBy, Choice, Compression, CompressionError, FloatEncoding, ReadDedupStrategy, SeriesOrder,
+    SettingValue, describe,
 };
 use crate::{Chunk, FormatError, FormatVersion, Result, parse_duration, parse_duration_or_off};
 
@@ -384,6 +384,17 @@ pub static SETTINGS: &[Setting] = &[
         since: "0.1.0",
         description: "Run size-tiered compaction, retention, and snapshot expiry inline after appends. One append \
                       can override it (`maintain=` in Python, `--no-maintain` on the CLI).",
+    },
+    Setting {
+        name: "auto-maintain-by",
+        kind: Kind::one_of::<AutoMaintainBy>(),
+        default: DefaultValue::Value("one-append"),
+        levels: &[Level::Table],
+        since: "0.8.0",
+        description: "Which append does the maintenance that is due. With `one-append`, it is the one that made it due, \
+                      or the first one after a compaction that did. If it's still due 16 appends or 10 minutes later, \
+                      another append takes over. With `every-append`, each append does what it finds due: with \
+                      several writers, all of them merge the same files, and one of the merges is committed.",
     },
     Setting {
         name: "compact-min-files",
@@ -888,6 +899,7 @@ mod tests {
             property::TARGET_FILE_SIZE,
             property::ROW_GROUP_ROWS,
             property::AUTO_MAINTAIN,
+            property::AUTO_MAINTAIN_BY,
             property::SNAPSHOT_RETENTION,
             property::MIN_SNAPSHOTS,
             property::MAX_SNAPSHOTS,
@@ -935,7 +947,7 @@ mod tests {
         ] {
             assert_eq!(find(key).map(Setting::property).as_deref(), Some(key));
         }
-        assert_eq!(SETTINGS.len(), 52, "a new setting needs a property constant and an entry above");
+        assert_eq!(SETTINGS.len(), 53, "a new setting needs a property constant and an entry above");
     }
 
     /// A stated default is what the contract uses when the property is unset.

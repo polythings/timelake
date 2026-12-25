@@ -17,12 +17,12 @@ use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
 use timelake_format::columns::TableColumns;
 use timelake_format::commit::MAX_ATTEMPTS;
 use timelake_format::layout::{expired_files_prefix, metadata_uri};
+pub use timelake_format::maintain::{Appended, MaintainOptions, MaintainReport, MaintainSteps};
 use timelake_format::maintain::{
     CompactionPlan, ExpiredFiles, FirstError, InUse, MAX_FAILED_LISTS, MAX_MERGE_INPUTS, MAX_PLANS, METADATA_READS,
     Missing, PRUNED_AT_ONCE, PlanFile, Pruning, Replaced, RetentionPlan, RunLists, SnapshotTime,
     compaction_plan as plan, due_lists, expired_snapshots, replaced_at, retention_plan, split_expired,
 };
-pub use timelake_format::maintain::{MaintainOptions, MaintainReport, MaintainSteps};
 use timelake_format::merge::{Merge, MergeOptions, Step};
 use timelake_format::rows::{align_batch, stable_sort};
 use tokio::sync::{Semaphore, mpsc};
@@ -100,8 +100,8 @@ async fn maintain_rows(
 ) -> Result<()> {
     // Before retention, so that the rollups have the rows it drops. And before compaction, which puts rows that a
     // rollup has into one file with new ones, so that the refresh would compute the buckets of all of them again.
-    let (mut newest, expired) = if opts.retention { expiring(table).await? } else { (table.clone(), vec![]) };
-    let refreshed = refresh_all(&newest, opts.rollups, &expired).await;
+    let (mut newest, expired) = if opts.retention { expiring(table, opts).await? } else { (table.clone(), vec![]) };
+    let refreshed = refresh_all(&newest, opts, &expired).await;
     (report.rollups_refreshed, report.rollup_rows) = (refreshed.rollups, refreshed.rows);
     report.rollup_rows_skipped += refreshed.skipped;
     behind.failed = refreshed.failed;
@@ -143,9 +143,13 @@ async fn past_retention(table: &Table, keep_from: Option<i64>) -> Result<(Retent
 }
 
 /// The files past the retention of `table`, and the version they are of: if there are any, the newest one, since
-/// `table` may be from before a longer retention was set.
-async fn expiring(table: &Table) -> Result<(Table, Vec<LiveEntry>)> {
-    if past_retention(table, None).await?.1.is_empty() {
+/// `table` may be from before a longer retention was set. None if it is another append's turn to drop them.
+async fn expiring(table: &Table, opts: &MaintainOptions) -> Result<(Table, Vec<LiveEntry>)> {
+    let expired = past_retention(table, None).await?.1;
+    let time_id = table.time_field_id();
+    let planned: Vec<_> = expired.iter().map(|e| plan_file(e, time_id)).collect();
+    let own = opts.turns.as_ref().is_none_or(|turns| turns.retention(table.contract(), &planned));
+    if expired.is_empty() || !own {
         return Ok((table.clone(), vec![]));
     }
     let newest = rebase(table, None).await?;
@@ -388,7 +392,11 @@ async fn merge_groups(
     report.files_written += added.len();
     let paths: Vec<String> = added.iter().map(|f| f.file_path().to_string()).collect();
     let committed = match outcome {
-        Ok(()) => commit(table, Change::Replace { removed, added, sequence_numbers }, HashMap::new(), uploads).await,
+        Ok(()) => {
+            let more = report.more_to_compact.then(|| (summary::MORE_TO_COMPACT.to_string(), "true".to_string()));
+            commit(table, Change::Replace { removed, added, sequence_numbers }, more.into_iter().collect(), uploads)
+                .await
+        }
         Err(e) => {
             uploads.abort().await;
             Err(e)
@@ -567,6 +575,7 @@ fn plan_file(e: &LiveEntry, time_id: Option<i32>) -> PlanFile<'_> {
         partition: file_partition(f),
         size: f.file_size_in_bytes(),
         sequence_number: e.sequence_number,
+        added_by: e.file_sequence_number,
         sorted: true,
         oldest_time,
         newest_time,
@@ -1500,6 +1509,7 @@ mod tests {
         let (lake, store) = faulty_lake();
         let mut o = short_log();
         o.properties.insert(crate::property::COMPACT_MIN_FILES.into(), "1000".into());
+        o.properties.insert(crate::property::AUTO_MAINTAIN_BY.into(), "every-append".into());
         let mut t = lake.create_table("iot.r", &schema(), o).await.unwrap();
         for i in 0..20 {
             t = t.append(&[batch(&[(T0 + i, 1, 1.0)])], no_maintenance()).await.unwrap().0;

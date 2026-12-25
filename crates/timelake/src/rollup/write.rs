@@ -14,7 +14,8 @@ use arrow::array::RecordBatch;
 use futures::StreamExt;
 use iceberg::spec::DataFile;
 use timelake_format::commit::MAX_ATTEMPTS;
-use timelake_format::rows::merge_latest;
+use timelake_format::maintain::Appended;
+use timelake_format::rows::{merge_latest, newest_time};
 
 use super::{Reflects, Work};
 use crate::commit::{Change, Outcome, back_off, commit_if_it_holds, gave_up};
@@ -65,8 +66,9 @@ pub(super) async fn write(
     }
     let Some((table, replaced)) = committed? else { return Ok(None) };
     if table.contract().auto_maintain {
-        // If it fails, the next one does it.
-        let _ = table.maintain_inline(new.touched()).await;
+        let own = table.current_snapshot().map_or(0, |s| s.sequence_number());
+        // If it fails, a later refresh does it.
+        let _ = table.maintain_what_is_due(Appended::new(own, new.touched())).await;
     }
     Ok(Some(Written { rows: new.computed.rows, replaced }))
 }
@@ -164,7 +166,8 @@ impl New {
         self.computed.write(&rollup, &self.uploads).await?;
         for attempt in 1..=MAX_ATTEMPTS {
             let (change, replaced) = self.change(work, &rollup, buckets).await?;
-            let newest = match commit_if_it_holds(&rollup, &change, record, &self.uploads).await? {
+            let summary = self.summary(&rollup, record)?;
+            let newest = match commit_if_it_holds(&rollup, &change, &summary, &self.uploads).await? {
                 Outcome::Committed(table, _) => return Ok(Some((table, replaced))),
                 Outcome::Outdated(newest) => newest,
             };
@@ -178,6 +181,16 @@ impl New {
             back_off(attempt + 1).await;
         }
         Err(gave_up(rollup.name()))
+    }
+
+    /// What the snapshot says: `record`, and that maintenance follows, as after an append.
+    fn summary(&self, rollup: &Table, record: &HashMap<String, String>) -> Result<HashMap<String, String>> {
+        let mut summary = record.clone();
+        if rollup.contract().auto_maintain {
+            let newest = |files: &Files| newest_time(rollup.contract(), files.latest.as_ref());
+            summary.extend(rollup.says_it_maintains(newest(&self.computed)?.max(newest(&self.kept)?)));
+        }
+        Ok(summary)
     }
 
     /// The change that brings the computed buckets to this version of `rollup`, and whether it takes out files.

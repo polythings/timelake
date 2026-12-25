@@ -211,6 +211,36 @@ async fn a_compaction_during_a_refresh_costs_no_computation() {
     check_answers(&store, "after a compaction").await;
 }
 
+/// Two refreshes in one process compute the same. While the first one commits, the second one waits for its turn. Then the
+/// rollup has all of it, so the second one commits nothing.
+#[tokio::test]
+async fn a_refresh_looks_again_once_it_is_its_turn() {
+    let (store, _) = behind().await;
+    let lake = reopen(&store);
+    let refresh = || {
+        let lake = lake.clone();
+        tokio::spawn(async move { hourly_in_parts(&lake, None, usize::MAX).await })
+    };
+    let before = lake.table("iot.r_hour").await.unwrap().version();
+    let mut commits = store.hold(Op::Put, "iot/r_hour/metadata/v");
+    let first = refresh();
+    commits.arrived().await;
+    // It sends its files while it waits.
+    let mut sends = store.hold(Op::Put, "iot/r_hour/data");
+    let second = refresh();
+    sends.arrived().await;
+    sends.release();
+    commits.release();
+    let (first, second) = (first.await.unwrap().unwrap(), second.await.unwrap().unwrap());
+    assert!(first.rows > 0 && first.replaced);
+    assert_eq!((second.rows, second.replaced), (0, false));
+    crate::flush().await;
+    assert_eq!(reopen(&store).table("iot.r_hour").await.unwrap().version(), before + 1);
+    refresh_only(&store).await;
+    check_buckets(&store, "after both").await;
+    check_answers(&store, "after both").await;
+}
+
 /// A refresh gets a version of the raw table from before one that the rollup already reflects. The rollup isn't the one
 /// that is outdated, so it keeps its buckets.
 #[tokio::test]

@@ -46,8 +46,11 @@ use crate::{background, head, lvi, summary};
 
 pub(crate) mod batch_ids;
 #[cfg(test)]
+mod contention;
+#[cfg(test)]
 mod crash;
 mod put;
+pub(crate) mod queue;
 mod verify;
 
 pub(crate) use put::{PutResult, put_version};
@@ -106,7 +109,9 @@ pub(crate) enum Outcome {
 /// Commits `latest`, the newest row of every series in `table`, as its last-value index. If another writer commits
 /// first, this is tried again only while the rows are the same, as they are after a compaction.
 pub(crate) async fn commit_index(table: &Table, latest: RecordBatch) -> Result<Outcome> {
-    commit_if_it_holds(table, &Change::Index { latest }, &HashMap::new(), &Uploads::default()).await
+    // It takes no turn: after a wait, the rows would be others, and the index of no use.
+    let (change, attempts) = (Change::Index { latest }, Attempts::new(table));
+    commit_with(table, table.clone(), attempts, &change, &HashMap::new(), &Uploads::default()).await
 }
 
 /// The current snapshot and those that led to it, newest first: not the ones that a rollback left behind.
@@ -169,8 +174,24 @@ pub(crate) async fn commit_if_it_holds(
     props: &HashMap<String, String>,
     data: &Uploads,
 ) -> Result<Outcome> {
-    let (mut base, mut looked) = (table.clone(), false);
     let mut attempts = Attempts::new(table);
+    let (_turn, base) = queue::take(table, change, data, &mut attempts).await?;
+    if base.version() != table.version() && !holds(change, props, table, &base).await? {
+        return Ok(Outcome::Outdated(base));
+    }
+    commit_with(table, base, attempts, change, props, data).await
+}
+
+/// Commits `change`, which was made from `table`, on top of `base`, or of a newer version if it holds there.
+async fn commit_with(
+    table: &Table,
+    mut base: Table,
+    mut attempts: Attempts,
+    change: &Change,
+    props: &HashMap<String, String>,
+    data: &Uploads,
+) -> Result<Outcome> {
+    let mut looked = false;
     loop {
         rows_writable(&base)?;
         let known = match batch_ids::known(&base, change.batch_ids()).await {
@@ -243,11 +264,13 @@ struct Attempts {
     started: Instant,
     limit: Duration,
     made: usize,
+    /// How long the commit waited for its turn.
+    queued: Duration,
 }
 
 impl Attempts {
     fn new(table: &Table) -> Self {
-        Self { started: Instant::now(), limit: table.contract().commit_timeout, made: 1 }
+        Self { started: Instant::now(), limit: table.contract().commit_timeout, made: 1, queued: Duration::ZERO }
     }
 
     /// Another writer committed the version after `base` first: the newest version (`newest`, if a check found one, or a
@@ -255,7 +278,12 @@ impl Attempts {
     async fn lost(&mut self, base: &Table, newest: Option<VersionId>) -> Result<Table> {
         let waited = self.started.elapsed();
         if waited >= self.limit {
-            return Err(Error::Conflict(others_first(base.name(), waited)));
+            let (why, queued) = (others_first(base.name(), waited), self.queued.as_secs_f64());
+            return Err(Error::Conflict(if queued < 1.0 {
+                why
+            } else {
+                format!("{why}, {queued:.1} s of it behind other commits of this process")
+            }));
         }
         self.made += 1;
         back_off(self.made).await;

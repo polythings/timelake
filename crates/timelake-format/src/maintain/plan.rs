@@ -3,7 +3,7 @@
 //! metadata files go, and what an expiry must not lose. The engine (`timelake::maintain`) and the
 //! shared writer ([`super::maintain`]) read files and commit around these.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use std::hash::BuildHasher;
 use std::time::Duration;
@@ -11,8 +11,9 @@ use std::time::Duration;
 use parquet::file::metadata::ParquetMetaData;
 use serde::{Serialize, Serializer};
 
+use super::turn::{Appended, PastCommit, Turns, expiry_is_due};
 use crate::commit::{Dropped, is_table};
-use crate::{Contract, duration_micros};
+use crate::{AutoMaintainBy, Contract, duration_micros};
 
 /// Files smaller than this fraction of the target size count as small (worth compacting).
 const SMALL_FILE_NUMERATOR: u64 = 3;
@@ -32,7 +33,7 @@ pub const MAX_MERGE_INPUTS: usize = 24;
 /// a compaction costs a rewrite; a run after that one starts with fewer files.
 pub const MAX_PLANS: usize = 4;
 /// Inline maintenance expires snapshots in batches of about this many, not after every commit.
-const EXPIRE_BATCH: usize = 20;
+pub(super) const EXPIRE_BATCH: usize = 20;
 
 /// Which rollups a maintenance run brings up to date (spec 27). Only the engine refreshes rollups:
 /// the WebAssembly writer leaves them to it.
@@ -76,6 +77,9 @@ pub struct MaintainOptions {
     pub max_bytes: Option<u64>,
     /// Which of the table's rollups to bring up to date, after compaction.
     pub rollups: RollupRefresh,
+    /// Do only what is the turn of the appends that this run follows, as the setting `auto-maintain-by` says (`None`: all
+    /// that is due).
+    pub turns: Option<Turns>,
 }
 
 impl Default for MaintainOptions {
@@ -90,6 +94,7 @@ impl Default for MaintainOptions {
             cold_after: None,
             max_bytes: None,
             rollups: RollupRefresh::Always,
+            turns: None,
         }
     }
 }
@@ -127,28 +132,37 @@ impl From<MaintainSteps> for MaintainOptions {
 }
 
 impl MaintainOptions {
-    /// What maintenance runs inline after an append that touched `partitions`, on a table whose
-    /// snapshots were made at `snapshot_times` (ms since the epoch): size tiers of those partitions
-    /// and cold ones, retention, rollups that are due, and expiry in batches.
+    /// What maintenance runs inline after the appends in `appended`, on a table with these `commits`: size tiers of the
+    /// partitions that they wrote to and cold ones, retention, rollups that are due, and expiry in batches. If one
+    /// append does it for all (`auto-maintain-by`), what is the turn of these ones.
     pub fn inline(
         contract: &Contract,
-        snapshot_times: impl IntoIterator<Item = i64>,
-        partitions: HashSet<Option<i32>>,
+        commits: impl IntoIterator<Item = PastCommit>,
+        appended: Appended,
         now_ms: i64,
     ) -> Self {
-        let (n, oldest) = snapshot_times.into_iter().fold((0, i64::MAX), |(n, oldest), t| (n + 1, oldest.min(t)));
-        let c = contract;
+        let commits: Vec<_> = commits.into_iter().collect();
+        let partitions = appended.partitions();
+        let (expire, turns) = match contract.auto_maintain_by {
+            AutoMaintainBy::EveryAppend => {
+                (expiry_is_due(contract, commits.iter().map(|c| c.timestamp_ms), now_ms), None)
+            }
+            AutoMaintainBy::OneAppend => {
+                let turns = Turns::new(commits, appended);
+                (turns.expiry(contract), Some(turns))
+            }
+        };
         Self {
             compact: true,
-            retention: c.retention.is_some(),
-            expire: n >= c.max_snapshots.saturating_add(EXPIRE_BATCH)
-                || (n >= c.min_snapshots.saturating_add(EXPIRE_BATCH) && oldest < c.snapshot_cutoff_ms(now_ms)),
-            min_small_files: c.compact_min_files,
+            retention: contract.retention.is_some(),
+            expire,
+            min_small_files: contract.compact_min_files,
             partitions: Some(partitions),
             tiered: true,
-            cold_after: c.compact_cold_after,
+            cold_after: contract.compact_cold_after,
             max_bytes: None,
             rollups: RollupRefresh::Due,
+            turns,
         }
     }
 }
@@ -270,6 +284,8 @@ pub struct PlanFile<'a> {
     pub size: u64,
     /// Its data sequence number: the order its rows were committed in.
     pub sequence_number: i64,
+    /// The sequence number of the commit that added it: a later one if a merge did.
+    pub added_by: i64,
     /// Whether its rows are in the order of the key, each key once if the table deduplicates
     /// ([`Contract::in_key_order`]), or are taken for it ([`MaintainOptions::takes_for_sorted`]).
     pub sorted: bool,
@@ -349,18 +365,13 @@ pub fn compaction_plan(
     let cold = cold_partitions(contract, files, opts);
     let expired = retention_plan(contract, now_micros, None, files);
     let expired: HashSet<usize> = expired.unwrap_or_default().files.into_iter().collect();
-    let mut by_partition: BTreeMap<Option<i32>, Vec<usize>> = BTreeMap::new();
-    for (i, f) in files.iter().enumerate() {
-        if opts.partitions.as_ref().is_none_or(|ps| ps.contains(&f.partition)) || cold.contains(&f.partition) {
-            by_partition.entry(f.partition).or_default().push(i);
-        }
-    }
     let mut groups: Vec<MergeGroup> = vec![];
-    for (partition, mut in_order) in by_partition {
+    for (partition, mut in_order) in to_plan(files, opts, &cold) {
         in_order.sort_by_key(|&i| (files[i].sequence_number, files[i].path));
         let before = groups.len();
-        let tiered = opts.tiered && !cold.contains(&partition);
-        let min_files = if cold.contains(&partition) { 2 } else { opts.min_small_files.max(2) };
+        let tiered = opts.tiered && !cold.contains_key(&partition);
+        let min_files = if cold.contains_key(&partition) { 2 } else { opts.min_small_files.max(2) };
+        let due = Due { contract, files, opts, partition, min_files, cold: cold.get(&partition).copied() };
         // Of a key in a file that stays, one before it has an older row, and one after it a newer one.
         for run in in_order.split(|i| !files[*i].matches || expired.contains(i)) {
             let picked = if tiered {
@@ -368,7 +379,8 @@ pub fn compaction_plan(
             } else {
                 whole_or_small_runs(contract, files, run, min_files)
             };
-            groups.extend(picked.into_iter().map(|files| MergeGroup { partition, files }));
+            let picked = picked.into_iter().flat_map(|group| due.of(group));
+            groups.extend(picked.map(|files| MergeGroup { partition, files }));
         }
         let mut left = vec![];
         for group in &mut groups[before..] {
@@ -382,6 +394,88 @@ pub fn compaction_plan(
         groups.extend(left);
     }
     limit(contract, files, groups, opts.max_bytes)
+}
+
+/// The files of the partitions that a run with `opts` looks at. If it does what is an append's turn, these are also ones
+/// that others wrote to lately, since that can be to do what they left.
+fn to_plan(
+    files: &[PlanFile<'_>],
+    opts: &MaintainOptions,
+    cold: &HashMap<Option<i32>, i64>,
+) -> BTreeMap<Option<i32>, Vec<usize>> {
+    let from = opts.turns.as_ref().and_then(Turns::recent);
+    let recent = files.iter().filter(|f| from.is_some_and(|from| f.added_by >= from));
+    let recent: HashSet<Option<i32>> = recent.map(|f| f.partition).collect();
+    let given = |partition| opts.partitions.as_ref().is_none_or(|given| given.contains(partition));
+    let mut by_partition: BTreeMap<Option<i32>, Vec<usize>> = BTreeMap::new();
+    for (i, f) in files.iter().enumerate() {
+        if given(&f.partition) || cold.contains_key(&f.partition) || recent.contains(&f.partition) {
+            by_partition.entry(f.partition).or_default().push(i);
+        }
+    }
+    by_partition
+}
+
+/// Which files of a partition it is the turn of the run's appends to merge ([`Turns`]).
+struct Due<'a> {
+    contract: &'a Contract,
+    files: &'a [PlanFile<'a>],
+    opts: &'a MaintainOptions,
+    partition: Option<i32>,
+    /// How many small files it takes for a merge.
+    min_files: usize,
+    /// If the partition is cold, the time that rows had to come from for that.
+    cold: Option<i64>,
+}
+
+impl Due<'_> {
+    /// The parts of `group`, a run of files in commit order, to merge. All of it, unless one append does this for all.
+    ///
+    /// Each `min_files` small files are the turn of the append that added the last of them. So appends that merge at the
+    /// same time take other files. Parts next to each other are merged as one, and the last part has the files that
+    /// aren't enough for another. The files of a cold partition are merged as a whole.
+    fn of(&self, group: Vec<usize>) -> Vec<Vec<usize>> {
+        let Some(turns) = &self.opts.turns else { return vec![group] };
+        let written = self.opts.partitions.as_ref().is_none_or(|given| given.contains(&self.partition));
+        if let Some(from) = self.cold {
+            let moved_on = turns.moved_on(self.files, from);
+            return if turns.merge(self.ready(&group), Some(moved_on), written) { vec![group] } else { vec![] };
+        }
+        let mut merged: Vec<Vec<usize>> = vec![];
+        let mut joins = false;
+        for part in self.parts(&group) {
+            let takes = turns.merge(self.ready(part), None, written);
+            match merged.last_mut() {
+                Some(last) if takes && joins => last.extend(part),
+                _ if takes => merged.push(part.to_vec()),
+                _ => {}
+            }
+            joins = takes;
+        }
+        merged
+    }
+
+    /// The commit that added the last of the first `min_files` small files in `part`, or of all if there are fewer. If
+    /// none is small, the one that added the last file.
+    fn ready(&self, part: &[usize]) -> i64 {
+        let files = || part.iter().map(|&i| &self.files[i]);
+        let small = files().filter(|f| is_small(self.contract, f)).take(self.min_files);
+        small.map(|f| f.added_by).max().or_else(|| files().map(|f| f.added_by).max()).unwrap_or(i64::MIN)
+    }
+
+    /// `group` in parts of `min_files`, cut between commits. The last one has the rest.
+    fn parts<'g>(&self, group: &'g [usize]) -> Vec<&'g [usize]> {
+        let (mut parts, mut start) = (vec![], 0);
+        for end in self.min_files..=group.len().saturating_sub(self.min_files) {
+            let commit = |i: usize| self.files[group[i]].sequence_number;
+            if end - start >= self.min_files && commit(end - 1) != commit(end) {
+                parts.push(&group[start..end]);
+                start = end;
+            }
+        }
+        parts.push(&group[start..]);
+        parts
+    }
 }
 
 /// Takes the files of the newest commit out of `group` if it has older files too, but not all files
@@ -444,15 +538,16 @@ fn whole_or_small_runs(
 }
 
 /// In tiered mode, the partitions whose end is `cold_after` or more before the newest time in the
-/// table (the files' upper bounds): data has moved on from them.
-fn cold_partitions(contract: &Contract, files: &[PlanFile<'_>], opts: &MaintainOptions) -> HashSet<Option<i32>> {
+/// table (the files' upper bounds): data has moved on from them. Each with the time from which rows make it so.
+fn cold_partitions(contract: &Contract, files: &[PlanFile<'_>], opts: &MaintainOptions) -> HashMap<Option<i32>, i64> {
     let (true, Some(cold_after), Some(chunk)) = (opts.tiered, opts.cold_after, contract.chunk) else {
-        return HashSet::new();
+        return HashMap::new();
     };
-    let Some(newest) = files.iter().filter_map(|f| f.newest_time).max() else { return HashSet::new() };
-    let cutoff = newest.saturating_sub(duration_micros(cold_after));
-    let ended = |p: i32| chunk.end_micros(p).is_ok_and(|end| end <= cutoff);
-    files.iter().filter_map(|f| f.partition).filter(|&p| ended(p)).map(Some).collect()
+    let Some(newest) = files.iter().filter_map(|f| f.newest_time).max() else { return HashMap::new() };
+    let from = |p: i32| Some(chunk.end_micros(p).ok()?.saturating_add(duration_micros(cold_after)));
+    let partitions: HashSet<i32> = files.iter().filter_map(|f| f.partition).collect();
+    let cold = partitions.into_iter().filter_map(|p| Some((Some(p), from(p).filter(|from| *from <= newest)?)));
+    cold.collect()
 }
 
 /// Splits groups larger than a merge takes into balanced parts, consecutive in commit order, and
@@ -753,7 +848,7 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
-    use crate::{Chunk, property};
+    use crate::{Chunk, property, summary};
 
     const MB: u64 = 1 << 20;
     const DAY: i64 = 86_400_000_000;
@@ -778,6 +873,7 @@ mod tests {
             partition: Some(partition),
             size,
             sequence_number,
+            added_by: sequence_number,
             sorted: true,
             oldest_time: Chunk::Day.start_micros(partition).ok(),
             newest_time: Chunk::Day.start_micros(partition).ok(),
@@ -787,6 +883,49 @@ mod tests {
 
     fn groups(plan: &CompactionPlan) -> Vec<Vec<usize>> {
         plan.groups.iter().map(|g| g.files.clone()).collect()
+    }
+
+    /// The parts of a merge that one append does each: cut between commits, so that no file of a commit is left beside a
+    /// merge with the others. Those next to each other are one merge, but not across one that is another append's.
+    #[test]
+    fn a_merge_is_cut_into_parts_for_several_appends() {
+        let c = contract(&[]);
+        let of = |numbers: &[i64]| numbers.iter().map(|n| file("f", 1, MB, *n)).collect::<Vec<_>>();
+        let parts = |numbers: &[i64], opts: MaintainOptions| {
+            let files = of(numbers);
+            let due = Due { contract: &c, files: &files, opts: &opts, partition: Some(1), min_files: 2, cold: None };
+            let group: Vec<usize> = (0..files.len()).collect();
+            (due.parts(&group).into_iter().map(<[usize]>::to_vec).collect::<Vec<_>>(), due.of(group))
+        };
+        let (cut, all) = parts(&[1, 2, 2, 3, 4, 5, 6, 7], MaintainOptions::default());
+        assert_eq!(cut, [vec![0, 1, 2], vec![3, 4], vec![5, 6, 7]]);
+        assert_eq!(all, [(0..8).collect::<Vec<_>>()], "without turns, it is one merge");
+
+        // The first two parts have waited for 48 appends and more, so everyone does them. The third is another's turn.
+        let summary = HashMap::from([(summary::MAINTAINS.to_string(), "all".to_string())]);
+        let commits = (1..=60).map(|n| PastCommit::new(n, n, &summary));
+        let turns = Turns::new(commits, Appended::new(60, [Some(1)].into()));
+        let opts = MaintainOptions { turns: Some(turns), ..MaintainOptions::default() };
+        let (cut, own) = parts(&[8, 9, 10, 11, 39, 40, 59, 60], opts);
+        assert_eq!(cut, [vec![0, 1], vec![2, 3], vec![4, 5], vec![6, 7]]);
+        assert_eq!(own, [vec![0, 1, 2, 3], vec![6, 7]]);
+    }
+
+    /// Rows can still come after data has moved on, also as many as fill a file that isn't small. The append that brings
+    /// them merges it with the others, and the next one leaves that to it.
+    #[test]
+    fn a_large_file_makes_a_merge_of_a_cold_partition_due() {
+        let c = contract(&[]);
+        let files = [file("a", 1, 90 * MB, 1), file("b", 1, 90 * MB, 5), file("c", 2, MB, 2)];
+        let summary = HashMap::from([(summary::MAINTAINS.to_string(), "all".to_string())]);
+        for (own, merged) in [(5, vec![vec![0, 1]]), (6, vec![])] {
+            let commits = (1..=own).map(|n| PastCommit::new(n, n, &summary));
+            let turns = Turns::new(commits, Appended::new(own, [Some(1)].into()));
+            let opts = MaintainOptions { turns: Some(turns), ..MaintainOptions::default() };
+            let (partition, cold) = (Some(1), Chunk::Day.start_micros(2).ok());
+            let due = Due { contract: &c, files: &files, opts: &opts, partition, min_files: 2, cold };
+            assert_eq!(due.of(vec![0, 1]), merged, "append {own}");
+        }
     }
 
     /// Partitions past the retention are left alone, by a full run and by one after an append, also if they are cold.
@@ -981,6 +1120,7 @@ mod tests {
                 partition: Some(1),
                 size: MB,
                 sequence_number: i,
+                added_by: i,
                 sorted: true,
                 oldest_time: None,
                 newest_time: None,
@@ -1197,11 +1337,22 @@ mod tests {
     fn inline_maintenance_expires_in_batches() {
         let c = contract(&[(property::MAX_SNAPSHOTS, "10"), (property::MIN_SNAPSHOTS, "2")]);
         let now = 1_000_000_000;
-        let times = |n: usize| (0..n).map(|_| now);
-        assert!(!MaintainOptions::inline(&c, times(29), HashSet::new(), now).expire);
-        assert!(MaintainOptions::inline(&c, times(30), HashSet::new(), now).expire);
-        let old = MaintainOptions::inline(&c, (0..22).map(|_| 0), HashSet::new(), now);
-        assert!(old.expire && old.tiered && old.rollups == RollupRefresh::Due);
+        let every = Contract { auto_maintain_by: AutoMaintainBy::EveryAppend, ..c.clone() };
+        // `n` commits, of which the first ones are `old`, up to the append that the maintenance is for.
+        let inline = |c: &Contract, n: i64, old: i64| {
+            let of = [(summary::MAINTAINS.to_string(), "all".to_string())].into();
+            let commits = (1..=n).map(|i| PastCommit::new(i, if i <= old { 0 } else { now }, &of));
+            MaintainOptions::inline(c, commits, Appended::new(n, HashSet::new()), now)
+        };
+        for c in [&c, &every] {
+            assert!(!inline(c, 29, 0).expire && inline(c, 30, 0).expire && !inline(c, 21, 20).expire);
+            let old = inline(c, 22, 21);
+            assert!(old.expire && old.tiered && old.rollups == RollupRefresh::Due);
+        }
+        // The append that made it due does it, and others if that one doesn't.
+        let expire = |c| (30..=81).filter(|&n| inline(c, n, 0).expire).collect::<Vec<_>>();
+        assert_eq!(expire(&c), [30, 46, 62, 78, 79, 80, 81]);
+        assert_eq!(expire(&every), (30..=81).collect::<Vec<_>>());
     }
 
     #[test]

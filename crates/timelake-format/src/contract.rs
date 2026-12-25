@@ -9,12 +9,15 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use chrono::Datelike;
+#[cfg(feature = "write")]
 use parquet::file::metadata::ParquetMetaData;
 
 use crate::changed_rows::ChangedRows;
 use crate::history::RolledBack;
 use crate::keys::{ColumnHistory, KeyIds};
-use crate::value::{AutoBool, Choice, Compression, CompressionError, FloatEncoding, ReadDedupStrategy, SeriesOrder};
+use crate::value::{
+    AutoBool, AutoMaintainBy, Choice, Compression, CompressionError, FloatEncoding, ReadDedupStrategy, SeriesOrder,
+};
 use crate::{FORMAT_VERSION, FormatError, FormatVersion, Result, property};
 
 const HOUR_MICROS: i64 = 3_600_000_000;
@@ -215,6 +218,8 @@ pub struct Contract {
     pub row_group_rows: usize,
     /// Appends run inline maintenance when thresholds are crossed.
     pub auto_maintain: bool,
+    /// Which append does the maintenance that is due.
+    pub auto_maintain_by: AutoMaintainBy,
     /// Snapshots younger than this are kept.
     pub snapshot_retention: Duration,
     /// The newest snapshots kept regardless of age.
@@ -327,6 +332,7 @@ impl Contract {
             target_file_size: p.positive(property::TARGET_FILE_SIZE, Self::DEFAULT_TARGET_FILE_SIZE)?,
             row_group_rows: p.positive(property::ROW_GROUP_ROWS, Self::DEFAULT_ROW_GROUP_ROWS)?,
             auto_maintain: p.flag(property::AUTO_MAINTAIN, true)?,
+            auto_maintain_by: p.choice(property::AUTO_MAINTAIN_BY, AutoMaintainBy::OneAppend)?,
             snapshot_retention: p.duration(property::SNAPSHOT_RETENTION)?.unwrap_or(Self::DEFAULT_SNAPSHOT_RETENTION),
             min_snapshots: p.number(property::MIN_SNAPSHOTS, Self::DEFAULT_MIN_SNAPSHOTS)?,
             max_snapshots: p.number(property::MAX_SNAPSHOTS, Self::DEFAULT_MAX_SNAPSHOTS)?,
@@ -440,6 +446,7 @@ impl Contract {
     ///
     /// These have the insertion time too. The setting can name another column by now, and then the last copy of a reading
     /// needn't be the latest any more. In a file with one row per key that doesn't matter.
+    #[cfg(feature = "write")]
     pub fn in_key_order(&self, sort_order: Option<i32>, footer: &ParquetMetaData) -> bool {
         let by_key = |key: &KeyIds| match crate::file::sorted_by_ids(footer) {
             Some(ids) => {
@@ -454,6 +461,7 @@ impl Contract {
     }
 
     /// Whether the rows are in the order of the key ([`Self::in_key_order`]), and no two of them are copies of a reading.
+    #[cfg(feature = "write")]
     pub fn in_key_order_once(&self, sort_order: Option<i32>, footer: &ParquetMetaData) -> bool {
         self.in_key_order(sort_order, footer) && !crate::file::may_have_copies(footer)
     }
