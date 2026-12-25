@@ -260,6 +260,9 @@ What is built, in `crates/timelake-ingest/src/rules` ([docs](https://timelake.de
   error. That needs the earlier schema in the table's metadata: if another program has removed it, as Iceberg's expiry
   can once no snapshot uses it, the rule looks like one that never worked, and the pipeline stops. The rule goes on from
   its state when the column is back.
+  - It has missed the rows in between, and nothing keeps them for it: a column can be gone for good. So a run of rows
+    that is no incident yet and an answer that is waited for begin anew then. An open incident stays open until a later
+    row ends it.
   - A sweep for missing data makes its rules for the table's newest schema by itself, since the pipeline follows a new
     one only with the next batch, and no batch may come.
 - **A series key with a wider type** (#522): the events table has the key's columns, so they get the wider type as well

@@ -78,6 +78,7 @@ pub(crate) struct Rules {
     values: Vec<usize>,
     readings: Vec<ReadingRule>,
     missing: Option<Missing>,
+    unusable: Vec<Unusable>,
     /// Also if none of the rules about missing data works with the table's columns now.
     sweeps_every: Option<Duration>,
     events: Events,
@@ -102,6 +103,18 @@ pub(crate) struct Rules {
     /// The parts whose failed commits this process has tried again.
     tried: Mutex<HashSet<String>>,
     counters: Arc<Counters>,
+}
+
+/// A rule that can't work with the columns the table has now.
+#[derive(Debug)]
+struct Unusable {
+    /// Its position in the configuration.
+    index: usize,
+    name: Arc<str>,
+    is_about_groups: bool,
+    /// Whether it would look at the rows of a commit.
+    misses_rows: bool,
+    telling: Telling,
 }
 
 /// The state of a part when somebody looked at all of them.
@@ -176,7 +189,7 @@ impl Rules {
             settle: config.buffer.max_age.saturating_mul(2),
         };
         let mut working = vec![];
-        let mut failing = BTreeMap::new();
+        let (mut unusable, mut failing) = (vec![], BTreeMap::new());
         for (index, rule) in config.rules.iter().enumerate() {
             let Err(why) = compiler.try_on(rule) else {
                 working.push((index, rule));
@@ -186,6 +199,13 @@ impl Rules {
             if !table.earlier_schemas()?.into_iter().any(worked) {
                 return Err(wrong(rule, &why));
             }
+            unusable.push(Unusable {
+                index,
+                name: rule.name.as_str().into(),
+                is_about_groups: per(rule, &contract.series_key).is_ok_and(|per| per.is_some()),
+                misses_rows: !matches!(rule.kind, RuleKind::MissingData(_)),
+                telling: Compiler::telling(rule),
+            });
             failing.insert(rule.name.clone(), why);
         }
         let (mut readings, mut groupings) = (vec![], vec![keys]);
@@ -211,6 +231,7 @@ impl Rules {
             values,
             readings,
             missing: compiler.missing(&working, &contract.series_key, time, config.limits.max_rule_series)?,
+            unusable,
             sweeps_every,
             journal: Journal::of(table, &config.name, events.log(), counters.clone())?,
             events,
@@ -232,9 +253,14 @@ impl Rules {
         Ok(Some(rules))
     }
 
-    /// Whether a rule looks at the rows of a commit.
+    /// Whether a rule looks at the rows of a commit, or would if the table had its columns.
     pub(crate) fn look_at_rows(&self) -> bool {
-        !self.readings.is_empty()
+        !self.readings.is_empty() || self.miss_rows().next().is_some()
+    }
+
+    /// The rules that would look at the rows of a commit if the table had their columns.
+    fn miss_rows(&self) -> impl Iterator<Item = &Arc<str>> {
+        self.unusable.iter().filter(|rule| rule.misses_rows).map(|rule| &rule.name)
     }
 
     /// The rows of a batch that was sent again and accepted at `received_at` (µs), as the table has them: `stored`,
@@ -463,9 +489,11 @@ impl Rules {
         let readings = self.readings.iter().filter(|rule| (rule.grouping > 0) == is_group);
         let missing =
             self.missing.iter().flat_map(|missing| &missing.rules).filter(|rule| rule.per.is_some() == is_group);
+        let unusable = self.unusable.iter().filter(|rule| rule.is_about_groups == is_group);
         let mut all = readings
             .map(|rule| (&rule.name, rule.index, rule.telling))
-            .chain(missing.map(|rule| (&rule.name, rule.index, rule.telling)));
+            .chain(missing.map(|rule| (&rule.name, rule.index, rule.telling)))
+            .chain(unusable.map(|rule| (&rule.name, rule.index, rule.telling)));
         all.find(|(known, ..)| ***known == *name).map(|(_, index, telling)| (index, telling))
     }
 

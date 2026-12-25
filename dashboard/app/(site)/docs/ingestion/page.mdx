@@ -288,7 +288,7 @@ With `when_replaced: continue` under `outputs.table`, the pipeline goes on when 
 
 [Rules](#rules) don’t stop the pipeline:
 
-- **A rule reads a column that was dropped or renamed.** The records are stored, and the other rules go on. Nothing is compared with this one until the column is back or the configuration is changed. `stats().failing_rules` and the log have the reason, and `/metrics` has their number, `timelake_ingest_failing_rules`. A pipeline that is opened again does the same. A rule with a column that the table never had is an error when the pipeline opens.
+- **A rule reads a column that was dropped or renamed.** The records are stored, and the other rules go on. Nothing is compared with this one until the column is back or the configuration is changed. `stats().failing_rules` and the log have the reason, and `/metrics` has their number, `timelake_ingest_failing_rules`. A pipeline that is opened again does the same. Once the column is back, the rule goes on: an open event stays open until a later row clears it, and what needs several rows or an answer begins anew. A rule with a column that the table never had is an error when the pipeline opens.
 - **A column of the series key gets a wider type**, such as `long` instead of `int`. The same column of the [events table](#the-events-table) gets it too.
 
 ## Limits

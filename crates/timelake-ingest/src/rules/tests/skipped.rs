@@ -269,6 +269,71 @@ async fn a_commit_that_is_given_up_ends_a_run_too() {
     }
 }
 
+/// The table has lost a column of the rule for a while. What came meanwhile can end a run or a wait, also in a group.
+#[tokio::test]
+async fn what_came_while_a_rule_had_no_columns_ends_a_run_and_a_wait() {
+    let range = "range: {column: value, max: 80, count: 2}";
+    let answer = "settle: 1s, expected: {start: value = 90, expect: value = 20, within: 15s}";
+    for (rule, name) in [range, answer]
+        .iter()
+        .flat_map(|rule| [(format!("{{name: r, {rule}}}"), "a"), (format!("{{name: r, per: [site], {rule}}}"), "*")])
+    {
+        for misses in [false, true] {
+            let (mut kind, _, log) = alone(&rule, "{}").await;
+            let journal = kind.journal(&Arc::default(), &log);
+            kind.look(&journal, &[row(1, "a", 90.0)], 1).await;
+            let reading = kind.rules.readings.pop().unwrap();
+            kind.rules.unusable.push(Unusable {
+                index: 0,
+                name: reading.name.clone(),
+                is_about_groups: reading.grouping > 0,
+                misses_rows: true,
+                telling: reading.telling,
+            });
+            assert!(kind.rules.look_at_rows());
+            if misses {
+                kind.look(&journal, &[row(2, "a", 20.0)], 2).await;
+            }
+            kind.rules.unusable.clear();
+            kind.rules.readings.push(reading);
+            kind.look(&journal, &[], 1_000).await;
+            if rule.contains("range") {
+                kind.look(&journal, &[row(3, "a", 90.0)], 1_000).await;
+            }
+            journal.publish(WHOLE).await.unwrap();
+            let raised = if misses { vec![] } else { vec![format!("r x/{name} raised")] };
+            assert_eq!(log.keys(), raised, "{rule}");
+            // It is a rule like any other again.
+            kind.look(&journal, &[row(2_000, "a", 90.0), row(2_001, "a", 90.0)], 2_001).await;
+            kind.look(&journal, &[], 9_000).await;
+            journal.publish(WHOLE).await.unwrap();
+            assert!(!log.keys().is_empty(), "{rule}");
+        }
+    }
+}
+
+/// An incident of a rule without its columns ends as any other when its series is forgotten.
+#[tokio::test]
+async fn an_incident_of_a_rule_without_its_columns_is_cleared_when_its_series_is_forgotten() {
+    let (mut kind, _, log) = alone(HIGH, "{max_rule_series: 2}").await;
+    kind.commit("one", &[row(1, "a", 90.0)]).await;
+    let reading = kind.rules.readings.pop().unwrap();
+    let (name, telling) = (reading.name, reading.telling);
+    kind.rules.unusable.push(Unusable { index: 0, name, is_about_groups: false, misses_rows: true, telling });
+    let journal = &kind.rules.journal;
+    for (time, device) in [(2, "b"), (3, "c"), (4, "d")] {
+        kind.look(journal, &[row(time, device, 20.0)], time).await;
+    }
+    let mut known = journal.read(WHOLE).await.unwrap();
+    // Those with an incident are the last to go.
+    known.state.series.retain(|_, series| !series.rules.is_empty());
+    assert_eq!(known.state.series.len(), 1);
+    let forgotten = known.state.shrink(0);
+    assert_eq!(forgotten.len(), 1);
+    assert!(kind.rules.telling("high", false).is_some() && kind.rules.telling("high", true).is_none());
+    assert_eq!(log.lines().len(), 1);
+}
+
 /// A rule of any kind goes on without some commits, and looks at them in the end. Whatever it can't tell, it raises no
 /// event at a time at which it would have found no incident with all rows.
 async fn nothing_wrong_is_raised(seeds: std::ops::Range<u64>) {

@@ -413,6 +413,88 @@ async fn a_wider_column_of_the_series_key_gets_wider_in_the_events_table() {
     }
 }
 
+/// The first bad reading came before the change and the second one from another device of the site after it. So the
+/// group is still the one that it was.
+#[tokio::test]
+async fn a_group_is_the_same_when_its_column_gets_wider() {
+    let hot = "rules: [{name: hot, per: [site], range: {column: value, max: 80, count: 2}}]\n";
+    for (from, to, site) in [("int", "long", "7"), ("float", "double", "0.1"), ("decimal(4,1)", "decimal(20,1)", "0.5")]
+    {
+        let dir = TempDir::new().unwrap();
+        let schema = format!("time:timestamptz, site:{from}, device:{from}, value:double");
+        let mut config = with_columns(&dir, hot, &schema, "site");
+        config.outputs.table.create.as_mut().unwrap().series_key.push("device".into());
+        let row = |device: u32, s: u32| {
+            ndjson(&[format!(
+                r#"{{"time": "2026-01-01T00:00:{s:02}Z", "site": {site}, "device": {device}, "value": 90}}"#
+            )])
+        };
+        let pipeline = Pipeline::open(config).await.unwrap();
+        commit(&pipeline, row(1, 1)).await;
+        for column in ["site", "device"] {
+            alter_type(&dir, column, to).await;
+        }
+        let done = commit(&pipeline, row(2, 2)).await;
+        assert_eq!((done.rows, done.rejected), (1, 0), "{to}: {done:?}");
+        assert_eq!(count(&dir, "SELECT count(*) FROM iot.r_events WHERE state = 'raised'").await, 1, "{to}");
+        assert_eq!(pipeline.stats().failing_rules, std::collections::BTreeMap::new());
+    }
+}
+
+/// Each place where a rule can read a column that isn't in the series key.
+#[tokio::test]
+async fn rules_that_count_and_wait_are_left_out_without_their_columns() {
+    let rules = "rules:
+  - {name: run, sql: {when: code > 5, count: 2}}
+  - {name: started, expected: {start: note = 'cmd', expect: value = 2, within: 1h}}
+  - {name: answered, expected: {start: value = 1, expect: note = 'ok', within: 1h}}
+  - {name: aborted, expected: {start: value = 1, expect: value = 2, abort: note = 'stop', within: 1h}}
+  - {name: often, per: [site], too_often: {when: note = 'cmd', count: 2, within: 1h}}
+  - {name: hot, per: [site], range: {column: value, max: 80, count: 2}}\n";
+    let raised = "SELECT count(*) FROM iot.r_events WHERE state = 'raised' AND rule =";
+    for renamed in [false, true] {
+        let dir = TempDir::new().unwrap();
+        let schema = "time:timestamptz, site:string, device:string, value:double, code:int, note:string";
+        let mut config = with_columns(&dir, rules, schema, "site");
+        config.outputs.table.create.as_mut().unwrap().series_key.push("device".into());
+        let read = |minute: u32, more: &str| {
+            let time = format!("2026-01-01T00:{minute:02}:00Z");
+            ndjson(&[format!(r#"{{"time": "{time}", "site": "x", "device": "a", "value": 90{more}}}"#)])
+        };
+        let failing = |pipeline: &Pipeline| pipeline.stats().failing_rules.into_keys().collect::<Vec<_>>();
+        let pipeline = Pipeline::open(config).await.unwrap();
+        commit(&pipeline, read(1, r#", "code": 9"#)).await;
+        // A wider column is no reason to leave a rule out.
+        alter_type(&dir, "code", "long").await;
+        commit(&pipeline, read(2, r#", "code": 9"#)).await;
+        assert_eq!(failing(&pipeline), [""; 0]);
+        for rule in ["run", "hot"] {
+            assert_eq!(count(&dir, &format!("{raised} '{rule}'")).await, 1, "{rule}");
+        }
+        let is_changed = |field: &Value| field["name"] == "code" || field["name"] == "note";
+        alter_fields(&dir, |fields| {
+            if renamed {
+                let changed = fields.iter_mut().filter(|field| is_changed(field));
+                changed.for_each(|field| field["name"] = json!(format!("{}_2", field["name"].as_str().unwrap())));
+            } else {
+                fields.retain(|field| !is_changed(field));
+            }
+        })
+        .await;
+        let done = commit(&pipeline, read(3, "")).await;
+        assert_eq!((done.rows, done.rejected), (1, 0), "{done:?}");
+        assert_eq!(failing(&pipeline), ["aborted", "answered", "often", "run", "started"]);
+        assert_eq!(pipeline.stats().failing, None);
+        // The one with its columns goes on.
+        commit(
+            &pipeline,
+            ndjson(&[r#"{"time": "2026-01-01T00:04:00Z", "site": "x", "device": "a", "value": 20}"#.into()]),
+        )
+        .await;
+        assert_eq!(count(&dir, "SELECT count(*) FROM iot.r_events WHERE state = 'cleared' AND rule = 'hot'").await, 1);
+    }
+}
+
 /// A pipeline of another table, whose column is still the narrow one, can write to the same events table.
 #[tokio::test]
 async fn a_wider_column_of_the_events_table_takes_narrower_values() {

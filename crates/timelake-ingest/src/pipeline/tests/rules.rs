@@ -526,6 +526,38 @@ async fn a_batch_is_read_from_the_table_once() {
     assert_eq!(events_and_rows(&dir).await, (2, 2));
 }
 
+/// The rules see the rows of all messages in their order, also when the batch comes again and they are read from the
+/// table. A record that can't be read is between them.
+#[tokio::test]
+async fn the_rows_of_a_batch_of_several_messages_are_found_again() {
+    let message = |lines: &[String]| Message::new(Payload::Ndjson(lines.join("\n").into())).with_source("topic");
+    let messages = [
+        message(&[reading("a", 1, 90.0)]),
+        message(&["nonsense".into(), reading("a", 2, 20.0)]),
+        message(&[reading("a", 3, 95.0), reading("b", 1, 91.0)]),
+    ];
+    let batch = messages.into_iter().collect::<Batch>().with_id("one");
+    for is_known in [false, true] {
+        let dir = TempDir::new().unwrap();
+        if is_known {
+            committed_without_rules(&dir, batch.clone()).await;
+        }
+        let pipeline = Pipeline::open(config(&dir, HOT)).await.unwrap();
+        for again in [is_known, true] {
+            let done = commit(&pipeline, batch.clone()).await;
+            assert_eq!(
+                (done.duplicate, done.rows, done.rejected),
+                (again, if again { 0 } else { 4 }, 1),
+                "{is_known}: {done:?}"
+            );
+            let raised =
+                ["1 raised hot a 1 90.0", "1 raised hot b 1 91.0", "2 cleared hot a 1 20.0", "3 raised hot a 3 95.0"];
+            assert_eq!(events(&dir).await, raised, "{is_known}, {again}");
+        }
+        assert_eq!(count(&dir, "SELECT count(DISTINCT source) FROM iot.r_dead_letter WHERE source = 'topic'").await, 1);
+    }
+}
+
 /// Without an answer nobody is told, and the rules don't go on without the rows.
 #[tokio::test]
 async fn rows_that_cannot_be_read_right_now_are_read_again() {

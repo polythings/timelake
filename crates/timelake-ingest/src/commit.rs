@@ -235,7 +235,7 @@ impl Committer {
                     })
                     .await?;
                 }
-                // Also if a rule failed on it: its state remembers that, and it reads the rows from the table.
+                // Also if a rule failed on it: its state remembers that, and keeps the rows.
                 committed.iter().filter(|one| one.has_id).for_each(|one| self.seen.add(&one.id));
             }
         }

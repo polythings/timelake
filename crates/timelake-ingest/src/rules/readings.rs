@@ -291,11 +291,20 @@ impl Rules {
             let of = flush.located.series[row];
             let series = state.series.entry(flush.located.names[of].clone()).or_default();
             series.last = flush.located.times[row].unwrap_or(series.last);
-            series.behind.retain(|rule, _| behind.contains(rule));
-            for rule in &behind {
+            series.behind.retain(|rule, _| behind.contains(rule) || self.miss_rows().any(|other| other == rule));
+            let missing = self.miss_rows().filter(|rule| series.rules.contains_key(*rule));
+            for rule in behind.iter().chain(missing) {
                 series.behind.entry(rule.clone()).or_insert(before[of]);
             }
             found.changed = true;
+        }
+        if found.changed {
+            // Nobody knows of which groups the rows are that such a rule would have looked at.
+            for group in state.groups.values_mut() {
+                for rule in self.miss_rows().filter(|rule| group.rules.contains_key(*rule)) {
+                    group.behind.insert(rule.clone(), i64::MIN);
+                }
+            }
         }
         found.skipped = left_out.iter().filter(|left_out| **left_out).count();
         Ok(found)

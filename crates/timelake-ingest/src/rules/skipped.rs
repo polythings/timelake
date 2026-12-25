@@ -90,7 +90,7 @@ impl Rules {
         let before = state.clone();
         let found = if let Some(name) = &skipped.rule {
             let rule = self.readings.iter().find(|rule| rule.name == *name);
-            let rule = rule.ok_or_else(|| format!("there is no rule {name:?} any more"))?;
+            let rule = rule.ok_or_else(|| format!("the table has no columns for the rule {name:?} now"))?;
             guarded(|| self.look_again(rule, commit, skipped, state))
         } else {
             guarded(|| self.look_at(commit, state))
