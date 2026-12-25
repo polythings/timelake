@@ -256,7 +256,7 @@ async fn waits(at: Before, store: Arc<FaultyStore>, shared: bool, meanwhile: Mea
     };
     let mut done = tokio::spawn(run(Arc::clone(&store), shared));
     let Some(held) = at.wait(&store, &mut done, first).await else { return false };
-    meanwhile.run(&store, planned).await;
+    Box::pin(meanwhile.run(&store, planned)).await;
     let refreshed_then = store.fork();
     refresh_only(&refreshed_then).await;
     held.release();
@@ -358,7 +358,7 @@ struct SharedHost(Storage);
 
 type StoreResult<T> = std::result::Result<T, StoreError>;
 
-fn err(e: Error) -> StoreError {
+fn err(e: &Error) -> StoreError {
     StoreError::Store(e.to_string())
 }
 
@@ -366,26 +366,26 @@ impl Store for SharedHost {
     type Upload = Buffered;
 
     async fn get(&self, uri: &str) -> StoreResult<Option<Vec<u8>>> {
-        Ok(self.0.read_opt(uri).await.map_err(err)?.map(|b| b.to_vec()))
+        Ok(self.0.read_opt(uri).await.map_err(|e| err(&e))?.map(|b| b.to_vec()))
     }
 
     async fn get_range(&self, uri: &str, start: u64, len: u64) -> StoreResult<Vec<u8>> {
-        let bytes = self.0.read(uri).await.map_err(err)?;
+        let bytes = self.0.read(uri).await.map_err(|e| err(&e))?;
         let start = usize::try_from(start).unwrap().min(bytes.len());
         let end = start.saturating_add(usize::try_from(len).unwrap()).min(bytes.len());
         Ok(bytes[start..end].to_vec())
     }
 
     async fn exists(&self, uri: &str) -> StoreResult<bool> {
-        self.0.exists(uri).await.map_err(err)
+        self.0.exists(uri).await.map_err(|e| err(&e))
     }
 
     async fn put(&self, uri: &str, bytes: Vec<u8>) -> StoreResult<()> {
-        self.0.write(uri, Bytes::from(bytes)).await.map_err(err)
+        self.0.write(uri, Bytes::from(bytes)).await.map_err(|e| err(&e))
     }
 
     async fn put_if_absent(&self, uri: &str, bytes: Vec<u8>) -> StoreResult<bool> {
-        self.0.write_if_absent(uri, Bytes::from(bytes)).await.map_err(err)
+        self.0.write_if_absent(uri, Bytes::from(bytes)).await.map_err(|e| err(&e))
     }
 
     fn upload(&self, uri: &str) -> impl Future<Output = StoreResult<Buffered>> {
@@ -393,13 +393,13 @@ impl Store for SharedHost {
     }
 
     async fn list(&self, prefix: &str) -> StoreResult<Vec<Listed>> {
-        let listed = self.0.list(&prefix[..prefix.rfind('/').unwrap()]).await.map_err(err)?;
+        let listed = self.0.list(&prefix[..prefix.rfind('/').unwrap()]).await.map_err(|e| err(&e))?;
         let listed = listed.into_iter().filter(|o| o.uri.starts_with(prefix));
         Ok(listed.map(|o| Listed { uri: o.uri, size: o.size }).collect())
     }
 
     async fn delete(&self, uris: &[String]) -> StoreResult<()> {
-        self.0.delete_many(uris.to_vec()).await.map(|_| ()).map_err(err)
+        self.0.delete_many(uris.to_vec()).await.map(|_| ()).map_err(|e| err(&e))
     }
 }
 
@@ -416,7 +416,7 @@ impl Upload for Buffered {
     }
 
     async fn complete(self) -> StoreResult<()> {
-        self.storage.write(&self.uri, Bytes::from(self.bytes)).await.map_err(err)
+        self.storage.write(&self.uri, Bytes::from(self.bytes)).await.map_err(|e| err(&e))
     }
 
     async fn abort(self) {}
