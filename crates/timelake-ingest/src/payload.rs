@@ -93,6 +93,7 @@ impl Message {
 pub struct Batch {
     pub(crate) messages: Vec<Message>,
     pub(crate) id: Option<String>,
+    pub(crate) partition: Option<String>,
 }
 
 impl Batch {
@@ -109,6 +110,17 @@ impl Batch {
     #[must_use]
     pub fn with_id(mut self, id: impl Into<String>) -> Self {
         self.id = Some(id.into());
+        self
+    }
+
+    /// Names the part of the source that the batch comes from, such as `shardId-000000000001`: 1 to
+    /// 128 letters, digits, `.`, `_`, and `-`, beginning with a letter or a digit. What the
+    /// [rules](crate::config::RuleConfig) remember is kept for each part by itself, so processes that
+    /// share a source by its parts don't get in each other's way. All rows of a series have to come
+    /// from one part.
+    #[must_use]
+    pub fn with_partition(mut self, partition: impl Into<String>) -> Self {
+        self.partition = Some(partition.into());
         self
     }
 
@@ -132,14 +144,14 @@ impl Batch {
 
 impl From<Message> for Batch {
     fn from(message: Message) -> Self {
-        Self { messages: vec![message], id: None }
+        Self { messages: vec![message], id: None, partition: None }
     }
 }
 
 /// Small messages make a batch together: each batch has a cost of its own.
 impl FromIterator<Message> for Batch {
     fn from_iter<I: IntoIterator<Item = Message>>(messages: I) -> Self {
-        Self { messages: messages.into_iter().collect(), id: None }
+        Self { messages: messages.into_iter().collect(), id: None, partition: None }
     }
 }
 

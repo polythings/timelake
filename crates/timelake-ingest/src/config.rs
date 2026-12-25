@@ -1,5 +1,7 @@
-//! A pipeline's configuration: one YAML (or JSON) file with its inputs, processors and outputs
-//! (spec 36).
+//! A pipeline's configuration: one YAML (or JSON) file with its inputs, processors, rules, and
+//! outputs (spec 36).
+
+mod rules;
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -14,6 +16,8 @@ use serde_json::Value;
 use timelake::{Chunk, TableName, TableOptions};
 
 use crate::error::{Error, Result};
+
+pub use rules::{FlatlineRule, MissingRule, RangeRule, RateRule, RuleConfig, RuleKind, SqlRule};
 
 const MIB: usize = 1 << 20;
 
@@ -47,6 +51,9 @@ pub struct Config {
     /// What happens to the records of each batch before they reach the table, in order.
     #[serde(default)]
     pub processors: Vec<ProcessorConfig>,
+    /// What to look for in the rows once they are committed.
+    #[serde(default)]
+    pub rules: Vec<RuleConfig>,
     /// Where records go.
     pub outputs: OutputsConfig,
     /// When buffered rows are committed.
@@ -370,6 +377,9 @@ pub struct OutputsConfig {
     /// Where records go that can't be read or don't fit the table.
     #[serde(default)]
     pub dead_letter: DeadLetterConfig,
+    /// Where the rules' events go.
+    #[serde(default)]
+    pub events: EventsConfig,
 }
 
 /// The table rows are appended to.
@@ -444,6 +454,16 @@ pub struct DeadLetterConfig {
     pub table: Option<TableName>,
 }
 
+/// Where the rules' events go.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EventsConfig {
+    /// The table that keeps them, created when the first one arrives. The default is the output
+    /// table's name with `_events` added. Tables whose series key has the same columns can share one.
+    #[serde(default, deserialize_with = "from_optional_text")]
+    pub table: Option<TableName>,
+}
+
 /// When buffered rows are committed: at whichever limit is reached first. Longer intervals make
 /// fewer, larger commits; shorter ones make rows visible and acknowledge batches sooner.
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -495,11 +515,20 @@ pub struct LimitsConfig {
     /// `2k·log₂(n/k)` runs of the processors for `k` bad records among `n`. In a batch with more,
     /// the parts that still fail are one dead letter each, which may have good records among them.
     pub max_bad_records: usize,
+    /// Series that the rules remember (default 100,000), at some hundred bytes each. Over it, those
+    /// that were heard of the longest time ago are forgotten, and begin anew with their next row.
+    pub max_rule_series: usize,
 }
 
 impl Default for LimitsConfig {
     fn default() -> Self {
-        Self { max_held_bytes: 256 * MIB, max_held_batches: 10_000, max_decoding_batches: 4, max_bad_records: 1_000 }
+        Self {
+            max_held_bytes: 256 * MIB,
+            max_held_batches: 10_000,
+            max_decoding_batches: 4,
+            max_bad_records: 1_000,
+            max_rule_series: 100_000,
+        }
     }
 }
 
@@ -557,10 +586,20 @@ impl Config {
 
     /// The table dead letters go to.
     pub(crate) fn dead_letter_table(&self) -> Result<TableName> {
+        self.beside(self.outputs.dead_letter.table.as_ref(), "_dead_letter")
+    }
+
+    /// The table events go to.
+    pub(crate) fn events_table(&self) -> Result<TableName> {
+        self.beside(self.outputs.events.table.as_ref(), "_events")
+    }
+
+    /// The table that is `given`, or the one beside the output table with this `ending`.
+    fn beside(&self, given: Option<&TableName>, ending: &str) -> Result<TableName> {
         let output = &self.outputs.table.name;
-        match &self.outputs.dead_letter.table {
-            Some(t) => Ok(t.clone()),
-            None => TableName::new(output.namespace(), &format!("{}_dead_letter", output.name()))
+        match given {
+            Some(table) => Ok(table.clone()),
+            None => TableName::new(output.namespace(), &format!("{}{ending}", output.name()))
                 .map_err(|e| Error::Engine(e.into())),
         }
     }
@@ -595,12 +634,17 @@ impl Config {
         if self.dead_letter_table()? == self.outputs.table.name {
             return Err(Error::config("outputs.dead_letter.table: must not be the output table"));
         }
+        if [self.dead_letter_table()?, self.outputs.table.name.clone()].contains(&self.events_table()?) {
+            return Err(Error::config("outputs.events.table: must not be the output table or the dead-letter table"));
+        }
+        rules::validate(&self.rules, self.buffer.max_age)?;
         for (key, zero) in [
             ("buffer.max_age", self.buffer.max_age.is_zero()),
             ("buffer.max_bytes", self.buffer.max_bytes == 0),
             ("buffer.max_rows", self.buffer.max_rows == 0),
             ("limits.max_held_batches", self.limits.max_held_batches == 0),
             ("limits.max_decoding_batches", self.limits.max_decoding_batches == 0),
+            ("limits.max_rule_series", self.limits.max_rule_series == 0),
         ] {
             if zero {
                 return Err(Error::config(format!("{key}: must be more than 0")));

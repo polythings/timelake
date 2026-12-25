@@ -16,9 +16,9 @@ use timelake::arrow::array::RecordBatch;
 use timelake::{Lake, Table};
 use tokio::time::Instant;
 
-use crate::commit::Ready;
+use crate::commit::{Origin, Ready};
 use crate::config::{Config, InputConfig, PushConfig};
-use crate::dead_letter::{Letter, Origin};
+use crate::dead_letter::Letter;
 use crate::decode::{self, Decoder, Rejected, Whole, joined, together};
 use crate::error::{Error, Result, panic_message};
 use crate::gauge::Share;
@@ -27,6 +27,7 @@ use crate::memory::{Budget, compact, held};
 use crate::payload::{Batch, Message};
 use crate::receipt::Reply;
 use crate::room::Room;
+use crate::rules::Rules;
 use crate::slices::Slices;
 use crate::stats::{Counters, add};
 use crate::target::Target;
@@ -67,7 +68,8 @@ impl Steps {
     /// Reads batches into the schema `table` has from now on. Errs if the configuration doesn't
     /// work with it.
     pub(crate) async fn follow(&self, table: &Table) -> Result<(), String> {
-        if self.current().target.is_for(table) {
+        let current = self.current();
+        if current.target.is_for(table) && current.rules.as_ref().is_none_or(|rules| rules.is_for(table)) {
             return Ok(());
         }
         let mut retry = self.counters.retry("read the lake for the table's new schema");
@@ -99,6 +101,7 @@ pub(crate) struct Preparer {
     sources: Vec<Source>,
     transform: Option<Transform>,
     pub target: Target,
+    pub rules: Option<Arc<Rules>>,
     max_bad_records: usize,
     counters: Arc<Counters>,
 }
@@ -151,6 +154,7 @@ impl Preparer {
             sources,
             transform,
             target,
+            rules: Rules::new(lake, config, counters, table).await?.map(Arc::new),
             max_bad_records: config.limits.max_bad_records,
             counters: counters.clone(),
         })
@@ -164,9 +168,9 @@ impl Preparer {
     /// Whatever is in the batch, something comes of it: rows, or records with the reason they are
     /// rejected. May hold up the thread until the batch gets its turn for more of `room`.
     pub(crate) async fn prepare(&self, batch: Accepted, room: Room) -> Ready {
-        let Accepted { input, batch: Batch { messages, id }, received_at, mut share, reply, .. } = batch;
+        let Accepted { input, batch: Batch { messages, id, partition }, received_at, mut share, reply, .. } = batch;
         let source = &self.sources[input];
-        let origin = Arc::new(Origin { input: source.name.clone(), id, received_at });
+        let origin = Arc::new(Origin { input: source.name.clone(), id, partition, received_at });
         let Prepared { rows, rejected, ignored } = self.messages(source, &messages, &origin, &Arc::new(room)).await;
         let letter = |rejected: Rejected| {
             let source = messages[rejected.message].source.clone();
@@ -334,7 +338,7 @@ mod tests {
         let preparer = Preparer::new(&lake, &Config::from_yaml(&yaml).unwrap(), &counters, &table).await.unwrap();
 
         let messages = [Message::new(Payload::Ndjson("{}\n{}".into()))];
-        let origin = Origin { input: "push".into(), id: None, received_at: 0 };
+        let origin = Origin { input: "push".into(), id: None, partition: None, received_at: 0 };
         let read = async { panic!("out of bounds") };
         let whole = preparer.answer(&preparer.sources[0], &messages, &origin, read).await.unwrap_err();
         assert_eq!(whole, Whole { records: 2, reason: "reading it panicked: out of bounds".into() });

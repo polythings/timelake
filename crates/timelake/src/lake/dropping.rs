@@ -8,13 +8,17 @@
 //! table is only there once that table's first version is, so if there is none above, no such file is
 //! among those listed. The head is the exception, since its name is the same for every table: a drop can
 //! delete the one that the next table has just written. Readers do without it until the next commit.
+//!
+//! A directory with a version of a table or a marker is Timelake's, and a drop deletes every file in it. One without
+//! either may be another program's: if it has files with names that Timelake doesn't give, no table is created there,
+//! and a drop deletes nothing.
 
 use std::sync::Arc;
 
 use bytes::Bytes;
 use iceberg::spec::TableMetadata;
 use timelake_format::commit::{Dropped, MAX_ATTEMPTS, Put, VersionId};
-use timelake_format::layout::{hint_uri, metadata_uri, metadata_version};
+use timelake_format::layout::{hint_uri, is_timelakes, metadata_uri, metadata_version};
 
 use super::Lake;
 use crate::TableName;
@@ -87,7 +91,14 @@ impl Lake {
                 back_off(attempt).await;
             }
             let version = match self.there(location).await? {
-                There::Nothing => 1,
+                There::Nothing => {
+                    let files = self.storage().list(location).await?;
+                    if let Some(file) = files.iter().find(|file| is_foreign(location, &file.uri)) {
+                        let what = "another program's files are where the table would be, such as";
+                        return Err(Error::invalid(format!("{name}: {what} {}", file.uri)));
+                    }
+                    1
+                }
                 There::Marker(version) => version + 1,
                 There::Table(version) => {
                     // Whoever created it may have stopped before its hint.
@@ -139,7 +150,8 @@ impl Lake {
     /// Deletes a table and all its files. Its name can be used again. One marker file stays there
     /// (`metadata/v<N>.metadata.json`, under the number after the table's last version), and the
     /// version hint, which names it. A table that is dropped already has the rest of its files
-    /// deleted, if that was cut short.
+    /// deleted, if that was cut short. If there is no table, but files of another program, they stay, and this is
+    /// an error.
     ///
     /// This drops the table that has the name now. After an error, another process may have created a
     /// new one since: calling it again drops that one.
@@ -154,8 +166,8 @@ impl Lake {
         self.forget(&name);
         let location = self.table_location(&name);
         match self.mark_dropped(&name, &location).await? {
-            There::Nothing => self.clean(&location, None).await?,
-            There::Marker(marker) => self.clean(&location, Some(marker)).await?,
+            There::Nothing => self.clean(&name, &location, None).await?,
+            There::Marker(marker) => self.clean(&name, &location, Some(marker)).await?,
             There::Table(_) => {}
         }
         // The table is gone; a stale index entry only makes index-based readers see "not found".
@@ -235,15 +247,22 @@ impl Lake {
     }
 
     /// Deletes what is left of the tables that were dropped at `location`, whose newest marker is `marker`
-    /// (`None`: there is no version). Nothing is deleted if there is a newer version.
-    async fn clean(&self, location: &str, marker: Option<u64>) -> Result<()> {
-        let files = self.storage().list(location).await?;
+    /// (`None`: there is no version). Nothing is deleted if there is a newer version. Without a marker, it is what
+    /// Timelake 0.7.0 left of a table; nothing is deleted, and it is an error, if there are other files, too.
+    async fn clean(&self, name: &TableName, location: &str, marker: Option<u64>) -> Result<()> {
+        let mut files = self.storage().list(location).await?;
         // Listed after the files (see the module's documentation).
         if self.listed_versions(location).await?.keys().next_back() > marker.as_ref() {
             return Ok(());
         }
         if let Some(marker) = marker {
             self.raise_hint(location, marker).await?;
+        } else {
+            if let Some(file) = files.iter().find(|file| is_foreign(location, &file.uri)) {
+                let what = "there is no such table, but files of another program, which stay, such as";
+                return Err(Error::invalid(format!("{name}: {what} {}", file.uri)));
+            }
+            files.retain(|file| is_timelakes(location, &file.uri));
         }
         let hint = hint_uri(location);
         let (mut versions, mut others) = (vec![], vec![]);
@@ -281,6 +300,13 @@ impl Lake {
         }
         Ok(())
     }
+}
+
+/// Whether the file at `uri` says that the directory `location` is another program's. Names that start with a dot or
+/// an underscore don't: those of file managers do, and other programs don't read them as data.
+fn is_foreign(location: &str, uri: &str) -> bool {
+    let hidden = uri.rsplit('/').next().is_some_and(|name| name.starts_with(['.', '_']));
+    !hidden && !is_timelakes(location, uri)
 }
 
 #[cfg(test)]

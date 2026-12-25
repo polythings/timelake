@@ -23,7 +23,7 @@ can be undone, GDPR erasure within 7 days, and the other times a reading carries
 
 | # | Spec | Status | Versions |
 |---:|---|---|---|
-| 16 | [Import and migration](../0016-import.md) | In progress | 0.1.0 |
+| 16 | [Import and migration](../0016-import.md) | In progress | 0.1.0, unreleased |
 | 15 | [Backfill](../0015-backfill.md) | Planned | – |
 | 4 | [Time-series table contract](../0004-table-contract.md) | In progress | 0.1.0, 0.5.0, unreleased |
 | 17 | [Deletes](../0017-deletes.md) | Planned | – |

@@ -4194,6 +4194,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "sha1_smol"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bbfa15b3dddfee50a0fff136974b3e1bde555604ba463834a7eb7deb6417705d"
+
+[[package]]
 name = "sha2"
 version = "0.11.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4516,8 +4522,10 @@ dependencies = [
  "lakekit-core",
  "object_store",
  "parquet",
+ "percent-encoding",
  "polythings-iceberg",
  "rand 0.10.5",
+ "ring",
  "serde",
  "serde_json",
  "tempfile",
@@ -4555,6 +4563,7 @@ name = "timelake-cli"
 version = "0.7.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "chrono",
  "clap",
  "futures",
@@ -4609,6 +4618,7 @@ dependencies = [
  "flate2",
  "futures",
  "lz4_flex",
+ "object_store",
  "peak_alloc",
  "rand 0.10.5",
  "reqwest",
@@ -4976,6 +4986,7 @@ dependencies = [
  "getrandom 0.4.3",
  "js-sys",
  "serde_core",
+ "sha1_smol",
  "wasm-bindgen",
 ]
 
