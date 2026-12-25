@@ -161,7 +161,10 @@ impl Lake {
         Error: From<N::Error>,
     {
         let name = name.try_into()?;
-        // The hint and the head of a commit just made would be written after the drop.
+        // The hint and the head of a commit just made would be written after the drop. This waits for all background
+        // writes of the process, also those of other tables. If the store doesn't answer one, that ends with the
+        // client's limits, by default 30 seconds for a request and about 3 minutes with its retries. A test that holds
+        // one and drops a table waits for itself.
         crate::flush().await;
         self.forget(&name);
         let location = self.table_location(&name);
