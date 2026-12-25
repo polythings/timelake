@@ -4,7 +4,6 @@
 //! Naor, PODS 2001), a partition's newest time its bound. While partitions don't fill the `k`, it
 //! reads more and more of them at once.
 
-use std::any::Any;
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, BinaryHeap};
 use std::fmt;
@@ -23,13 +22,13 @@ use datafusion::optimizer::{OptimizerConfig, OptimizerRule};
 use datafusion::physical_expr::PhysicalExpr;
 use datafusion::physical_expr::utils::conjunction_opt;
 use datafusion::physical_expr::{EquivalenceProperties, Partitioning};
+use datafusion::physical_plan::coalesce_partitions::CoalescePartitionsExec;
 use datafusion::physical_plan::common::spawn_buffered;
 use datafusion::physical_plan::execution_plan::{Boundedness, EmissionType};
 use datafusion::physical_plan::filter::FilterExec;
 use datafusion::physical_plan::filter_pushdown::{
     ChildPushdownResult, FilterDescription, FilterPushdownPhase, FilterPushdownPropagation, PushedDown,
 };
-use datafusion::physical_plan::repartition::RepartitionExec;
 use datafusion::physical_plan::stream::RecordBatchStreamAdapter;
 use datafusion::physical_plan::{
     DisplayAs, DisplayFormatType, ExecutionPlan, ExecutionPlanProperties, PlanProperties, SendableRecordBatchStream,
@@ -140,8 +139,8 @@ pub(crate) struct Newest {
 /// The partitions' scans, newest first, read one after another until the rest can't matter.
 #[derive(Debug)]
 pub(super) struct NewestFirstExec {
-    /// Each partition's scan and the newest time (µs) it can hold, newest first.
-    waves: Vec<(Arc<dyn ExecutionPlan>, i64)>,
+    /// Newest first.
+    waves: Vec<Wave>,
     newest: Newest,
     /// The time column in the scans' output, if it was read (else every partition is read).
     time: Option<usize>,
@@ -151,35 +150,73 @@ pub(super) struct NewestFirstExec {
     properties: Arc<PlanProperties>,
 }
 
+/// A time partition.
+#[derive(Clone, Debug)]
+struct Wave {
+    scan: Arc<dyn ExecutionPlan>,
+    /// The newest time (µs) it can hold.
+    newest: i64,
+    /// How many partitions of files the scan reads. It can have more partitions than that: DataFusion spreads the batches
+    /// of a small scan over as many streams as a query has, for the filter or the aggregate after it.
+    reads: usize,
+}
+
+impl Wave {
+    fn new((scan, newest): (Arc<dyn ExecutionPlan>, i64)) -> Self {
+        fn reads(plan: &Arc<dyn ExecutionPlan>) -> usize {
+            match plan.children()[..] {
+                [] => plan.output_partitioning().partition_count(),
+                ref children => children.iter().map(|child| reads(child)).sum(),
+            }
+        }
+        let reads = reads(&scan);
+        Self { scan, newest, reads }
+    }
+
+    fn partitions(&self) -> usize {
+        self.scan.output_partitioning().partition_count()
+    }
+
+    fn is_spread(&self) -> bool {
+        self.partitions() > self.reads
+    }
+
+    /// How many streams a scan of rows makes of it: one for each partition of files, or a single one if the batches of these
+    /// are spread, since they come together again right away.
+    fn streams(&self) -> usize {
+        if self.is_spread() { 1 } else { self.partitions() }
+    }
+}
+
 impl NewestFirstExec {
     pub(super) fn try_new(waves: Vec<(Arc<dyn ExecutionPlan>, i64)>, newest: Newest, time: &str) -> DfResult<Self> {
         let first = waves
             .first()
             .ok_or_else(|| DataFusionError::Internal("a newest-first scan needs at least one partition".to_string()))?;
         let time = first.0.schema().index_of(time).ok();
-        Ok(Self::with_waves(waves, newest, time))
+        Ok(Self::with_waves(waves.into_iter().map(Wave::new).collect(), newest, time))
     }
 
-    fn with_waves(waves: Vec<(Arc<dyn ExecutionPlan>, i64)>, newest: Newest, time: Option<usize>) -> Self {
+    fn with_waves(waves: Vec<Wave>, newest: Newest, time: Option<usize>) -> Self {
         // For buckets, output partition i reads partition i of each time partition's scan in turn,
         // so the aggregate above runs in parallel; rows go to one top-k (several measured 8% slower).
         let outputs = match newest.width {
-            Some(_) => waves.iter().map(|(p, _)| partition_count(p)).max().unwrap_or(1),
+            Some(_) => waves.iter().map(Wave::partitions).max().unwrap_or(1),
             None => 1,
         };
         let properties = PlanProperties::new(
-            EquivalenceProperties::new(waves[0].0.schema()),
+            EquivalenceProperties::new(waves[0].scan.schema()),
             Partitioning::UnknownPartitioning(outputs.max(1)),
             EmissionType::Incremental,
             Boundedness::Bounded,
         );
-        let left = waves.iter().map(|(p, _)| partition_count(p)).collect();
+        let left = waves.iter().map(if newest.width.is_some() { Wave::partitions } else { Wave::streams }).collect();
         let progress = Arc::new(Mutex::new(Progress { seen: Seen::new(newest), left, found: 0, barren: false }));
         Self { waves, newest, time, progress, properties: Arc::new(properties) }
     }
 
     fn schema(&self) -> SchemaRef {
-        self.waves[0].0.schema()
+        self.waves[0].scan.schema()
     }
 }
 
@@ -203,12 +240,12 @@ impl ExecutionPlan for NewestFirstExec {
     }
 
     fn children(&self) -> Vec<&Arc<dyn ExecutionPlan>> {
-        self.waves.iter().map(|(p, _)| p).collect()
+        self.waves.iter().map(|w| &w.scan).collect()
     }
 
     fn with_new_children(self: Arc<Self>, children: Vec<Arc<dyn ExecutionPlan>>) -> DfResult<Arc<dyn ExecutionPlan>> {
-        let waves = children.into_iter().zip(&self.waves).map(|(scan, (_, newest))| Ok((not_spread(scan)?, *newest)));
-        Ok(Arc::new(Self::with_waves(waves.collect::<DfResult<_>>()?, self.newest, self.time)))
+        let waves = children.into_iter().zip(self.waves.iter().map(|w| w.newest)).map(Wave::new).collect();
+        Ok(Arc::new(Self::with_waves(waves, self.newest, self.time)))
     }
 
     fn apply_expressions(
@@ -216,11 +253,6 @@ impl ExecutionPlan for NewestFirstExec {
         _f: &mut dyn FnMut(&Arc<dyn PhysicalExpr>) -> DfResult<TreeNodeRecursion>,
     ) -> DfResult<TreeNodeRecursion> {
         Ok(TreeNodeRecursion::Continue)
-    }
-
-    // See `not_spread`.
-    fn benefits_from_input_partitioning(&self) -> Vec<bool> {
-        vec![false; self.waves.len()]
     }
 
     // Filters above (the query's, and the sort's runtime filter) go into every partition's scan.
@@ -244,10 +276,10 @@ impl ExecutionPlan for NewestFirstExec {
         let filters = &child_pushdown_result.parent_filters;
         let mut waves = self.waves.clone();
         let mut changed = false;
-        for (i, (scan, _)) in waves.iter_mut().enumerate() {
+        for (i, wave) in waves.iter_mut().enumerate() {
             let missed = filters.iter().filter(|f| matches!(f.child_results.get(i), Some(PushedDown::No)));
             if let Some(predicate) = conjunction_opt(missed.map(|f| Arc::clone(&f.filter))) {
-                *scan = Arc::new(FilterExec::try_new(predicate, Arc::clone(scan))?);
+                wave.scan = Arc::new(FilterExec::try_new(predicate, Arc::clone(&wave.scan))?);
                 changed = true;
             }
         }
@@ -260,13 +292,12 @@ impl ExecutionPlan for NewestFirstExec {
     }
 
     fn execute(&self, partition: usize, context: Arc<TaskContext>) -> DfResult<SendableRecordBatchStream> {
-        let outputs = self.properties.output_partitioning().partition_count();
         let state = NewestFirstRead {
             waves: self.waves.clone(),
             output: self.newest.width.map(|_| partition),
             next: (0, 0),
             running: vec![],
-            at_once: context.session_config().target_partitions() / outputs,
+            at_once: context.session_config().target_partitions(),
             progress: Arc::clone(&self.progress),
             time: self.time,
             context,
@@ -276,31 +307,11 @@ impl ExecutionPlan for NewestFirstExec {
     }
 }
 
-/// `scan` without what spreads its batches over as many streams as a query has. DataFusion puts that above a small scan
-/// if the next step gains from it, such as a filter. For a sort, all streams come together again right after, and with as
-/// many for each time partition, no two of these would be read at once. An aggregate gets the batches spread above this.
-fn not_spread(scan: Arc<dyn ExecutionPlan>) -> DfResult<Arc<dyn ExecutionPlan>> {
-    let scan = scan.transform_up(|node| {
-        let spread = (node.as_ref() as &dyn Any).downcast_ref::<RepartitionExec>();
-        let spread = spread.filter(|r| matches!(r.partitioning(), Partitioning::RoundRobinBatch(_)));
-        Ok(match spread.map(|r| Arc::clone(r.input())) {
-            Some(input) => Transformed::yes(input),
-            None => Transformed::no(node),
-        })
-    })?;
-    Ok(scan.data)
-}
-
-/// How many partitions a scan has.
-fn partition_count(scan: &Arc<dyn ExecutionPlan>) -> usize {
-    scan.output_partitioning().partition_count()
-}
-
 /// What the output partitions have read together.
 #[derive(Debug)]
 struct Progress {
     seen: Seen,
-    /// For each wave, how many partitions of its scan haven't been read to the end.
+    /// For each wave, how many streams of its scan haven't been read to the end.
     left: Vec<usize>,
     /// How many of the `k` there were when the last wave ended, and whether that one had none of them.
     found: usize,
@@ -308,7 +319,7 @@ struct Progress {
 }
 
 impl Progress {
-    /// A partition of a wave's scan was read to the end.
+    /// A stream of a wave's scan was read to the end.
     fn ended(&mut self, wave: usize) {
         self.left[wave] = self.left[wave].saturating_sub(1);
         if self.left[wave] == 0 {
@@ -332,25 +343,26 @@ impl Progress {
 
 /// The state of a newest-first read.
 struct NewestFirstRead {
-    waves: Vec<(Arc<dyn ExecutionPlan>, i64)>,
+    waves: Vec<Wave>,
     /// For buckets, the output partition: it reads this partition of each wave's scan. Rows have one output partition,
     /// which reads all of them (`None`).
     output: Option<usize>,
-    /// The wave that has the next partition to read, and how many of that wave this has begun.
+    /// The wave that has the next stream to read, and how many of that wave this has begun.
     next: (usize, usize),
     /// What is being read, newest wave first.
     running: Vec<Running>,
-    /// How many partitions of scans this output partition reads at once. Together, the output partitions read as many as
-    /// a scan of the whole table does.
+    /// How many partitions of files are read at once: as many as a scan of the whole table has.
     at_once: usize,
     progress: Arc<Mutex<Progress>>,
     time: Option<usize>,
     context: Arc<TaskContext>,
 }
 
-/// A partition of a wave's scan that is being read.
+/// A stream of a wave's scan.
 struct Running {
     wave: usize,
+    /// How many partitions of files it stands for. For buckets, every output partition reads a part of the same ones.
+    reads: usize,
     stream: SendableRecordBatchStream,
 }
 
@@ -458,30 +470,35 @@ impl NewestFirstRead {
         // so it is right to stop for good.
         let kth = self.progress().seen.kth();
         if let (Some(kth), Some(_)) = (kth, self.time) {
-            let left = self.waves.partition_point(|(_, newest)| *newest >= kth);
+            let left = self.waves.partition_point(|w| w.newest >= kth);
             self.waves.truncate(left);
             self.running.retain(|r| r.wave < left);
         }
-        while let Some((plan, _)) = self.waves.get(self.next.0) {
+        while let Some(next) = self.waves.get(self.next.0) {
             let (wave, begun) = self.next;
-            let parts = match self.output {
-                None => 0..partition_count(plan),
-                Some(i) => i..partition_count(plan).min(i + 1),
+            let streams = match self.output {
+                None => 0..next.streams(),
+                Some(i) => i..next.partitions().min(i + 1),
             };
-            let Some(part) = parts.clone().nth(begun) else {
+            let Some(stream) = streams.clone().nth(begun) else {
                 self.next = (wave + 1, 0);
                 continue;
             };
             let alone = self.running.is_empty();
-            if !alone
-                && (self.running.len() >= self.at_once || self.newer_than(wave) >= self.progress().waves_at_once())
-            {
+            let reads = if self.output.is_some() || next.is_spread() { next.reads } else { 1 };
+            let reading: usize = self.running.iter().map(|r| r.reads).sum();
+            if !alone && (reading + reads > self.at_once || self.newer_than(wave) >= self.progress().waves_at_once()) {
                 break;
             }
-            let stream = plan.execute(part, Arc::clone(&self.context))?;
-            // Beside another one, it gets a task of its own.
-            let stream = if alone && parts.len() == 1 { stream } else { spawn_buffered(stream, 1) };
-            self.running.push(Running { wave, stream });
+            let context = Arc::clone(&self.context);
+            let stream = match self.output {
+                None if next.is_spread() => CoalescePartitionsExec::new(Arc::clone(&next.scan)).execute(0, context)?,
+                _ => next.scan.execute(stream, context)?,
+            };
+            // What is read beside something else needs a task of its own. A spread scan has one already.
+            let own_task = next.is_spread() || alone && streams.len() == 1;
+            let stream = if own_task { stream } else { spawn_buffered(stream, 1) };
+            self.running.push(Running { wave, reads, stream });
             self.next.1 += 1;
         }
         Ok(())
@@ -489,7 +506,7 @@ impl NewestFirstRead {
 
     /// How many waves before `wave` are being read.
     fn newer_than(&self, wave: usize) -> usize {
-        self.running.chunk_by(|a, b| a.wave == b.wave).filter(|parts| parts[0].wave != wave).count()
+        self.running.chunk_by(|a, b| a.wave == b.wave).filter(|streams| streams[0].wave != wave).count()
     }
 
     fn observe(&mut self, batch: &RecordBatch) {
@@ -508,7 +525,7 @@ impl NewestFirstRead {
     }
 }
 
-/// The next batch that is ready, of the newest wave that has one, or `None` for a partition that has ended.
+/// The next batch that is ready, of the newest wave that has one, or `None` for a stream that has ended.
 fn poll_first(running: &mut [Running], cx: &mut Context<'_>) -> Poll<(usize, Option<DfResult<RecordBatch>>)> {
     for (i, r) in running.iter_mut().enumerate() {
         if let Poll::Ready(batch) = r.stream.poll_next_unpin(cx) {
