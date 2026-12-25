@@ -43,6 +43,7 @@ concurrent writers need nothing but the bucket.
   ([spec 2](0002-commits.md)). In this order:
   1. Put the marker with put-if-absent. If a commit has taken the number, start again from the newest version. If another
      drop has, go on with step 3: a drop of a name that is dropped already finishes the work of one that was cut short.
+     If the place is reserved for the next table (below), put a marker above the reservation all the same.
      Only the name counts, not which table an earlier call was about: if there is a new one by then, that is dropped.
   2. List the versions. If one of the same table is above the marker, the number was free because expiry had deleted
      that version: remove the marker and start again, bound to the `table-uuid` seen first, for at most ten rounds. If
@@ -50,11 +51,11 @@ concurrent writers need nothing but the bucket.
      files, also if it was dropped by then without them. Whether the files of the first one are gone is looked up as
      in step 3. The `table-uuid` is known for one call only.
   3. List the files to delete, then the versions. In this order: a file of the next table is there only after that
-     table's first version, so with none above the marker, no such file is among those listed. The head is the
-     exception, as it has the same name for every table: a drop can delete the one that the next table has just written.
-     That costs its readers requests until its next commit. With a version above the marker, the drop deletes nothing,
-     and what is left of the old table stays beside the next one until that is dropped. A drop that says it is done has
-     to be right, so it looks at the files again:
+     table's first version or its reservation, so with none above the marker, no such file is among those listed. The
+     head is the exception, as it has the same name for every table: a drop can delete the one that the next table has
+     just written. That costs its readers requests until its next commit. With either above the marker, the drop
+     deletes nothing, and what is left of the old table stays beside the next one until that is dropped. A drop that
+     says it is done has to be right, so it looks at the files again:
      - Those listed before the next table was there are the old table's, and so are the versions below the marker. If
        one of them is still there, the drop is an error that says so.
      - Other names don't say which of the two tables they are of. If there are such files, it is an error, too: the
@@ -95,10 +96,25 @@ concurrent writers need nothing but the bucket.
   numbers go on. The last version's metadata file stays with the rest, so the drop can be taken back
   ([#500](https://github.com/polythings/timelake/issues/500)).
 - **A place for a table that comes with its files (2026-12-25):** through the REST catalog, an engine can write a table's
-  first files before it creates the table ([spec 32](0032-rest-catalog.md)). Before that, a marker is put as version 1 if
-  nothing is there (`Lake::reserve_table`), without a `table-uuid`, and with the note that files are kept. It makes the
-  directory Timelake's: the table can be created although the files' names are another engine's, and if it never is, a
-  drop deletes them. With files of another program there already, it is an error, as creating a table is.
+  first files before it creates the table ([spec 32](0032-rest-catalog.md)). A drop beside it must not delete them
+  unnoticed, and in a directory without a version they would look like another program's. So the place is reserved first
+  (`Lake::reserve_table`), with a marker of its own above whatever is there. It has the `table-uuid` of the table to come
+  (`timelake-reserved-for`), and repeats the marker below it, so a writer of the table before learns the same from both.
+  Where nothing was, it names no table, and says that files are kept.
+  - **A drop that deletes files** puts its marker above a reservation, also when the marker below says that the files are
+    deleted. Taking the reservation for a drop to finish, it would delete the new files.
+  - **The first version is put** only if the reservation is listed, and no marker above it says that files were deleted.
+    The same listing gives the version its number. A drop that comes later wants that number, too: either it finds the
+    table there, or the create finds the marker, and looks again. And a drop deletes the versions before all other files,
+    so while the reservation is listed, the files written after it are there.
+  - **Otherwise the create is an error** ("not found"): another process may have deleted the files. Nothing is created,
+    and the engine has to start again.
+  - **Several engines can reserve the place** of one name, and the first one to commit creates the table. A reservation
+    repeats a deleting marker, and isn't another drop: the two have the same table and time. A new marker always has a
+    later time than the one below it, whatever the clock says.
+  - **If the table is never created,** the reservation stays, as a marker does. The name is free, `create_table` creates
+    a table above it, and the files that the engine left go with the next drop that deletes files.
+  - **With files of another program** there already, it is an error, as creating a table is.
 - **Creating a table** puts version 1, or the one after the marker, and lists the versions before it says that the table
   exists, as a commit does: if the marker of a newer drop is there, it tries again above that one. A put that was refused
   or failed is read back. If there is a table without a hint, as after a create that crashed, `create_table` writes the
@@ -160,8 +176,9 @@ concurrent writers need nothing but the bucket.
 - 2026-12-25: a drop that finds a new table before it has deleted the old one's files fails and says that they are still
   there, or that it can't tell. Before, it returned as if they were gone. Considered: going by the time that the store
   gives each file. It has whole seconds on S3, and a table can be created in the second of the drop.
-- 2026-12-25: a marker also makes a place for a table whose files come first. A create whose hint can't be written says
-  that its outcome is unknown, since the table is there.
+- 2026-12-25: a marker also reserves the place of a table whose files come first. Considered: one marker per name, put
+  only where nothing was. A drop then takes it for its own, and deletes the files of the table that is being created. A
+  create whose hint can't be written says that its outcome is unknown, since the table is there.
 - 2026-12-25: tables in S3 directory buckets, which list whole directories only (#451). Tested by hand in a real one,
   with one writer and with six: 280 appends, none failed, no rows missing.
 - 2026-12-25: a warehouse is in the folder that was named, whatever characters its path has (#323). Considered: refusing

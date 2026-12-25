@@ -11,7 +11,7 @@
 //!
 //! The reservation is for another engine, which writes the files of a table before it asks for the table
 //! ([`Lake::reserve_table`]). It is a marker of its own, always above what is there, with the `table-uuid` of the table
-//! to come. A drop that starts above it, and deletes the files, puts its marker above it first. So before the table's first
+//! to come. A drop that finds it, and deletes the files, puts its marker above it first. So before the table's first
 //! version is put, its reservation has to be listed, with no marker above it that deletes files, in the listing that
 //! gives the version its number: then a drop that comes later wants the same number, and one of the two sees the other.
 //! And a drop deletes the versions before any other file, so while the reservation is there, so are the files.

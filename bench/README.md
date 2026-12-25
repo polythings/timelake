@@ -318,6 +318,12 @@ a new series as old, and `restart` refreshes a rollup after a rollback of its ta
 the rollback. These also compare the last-value index with the rows. Every process is a real one with the Python package
 (`timebench/orders_process.py`).
 
+In `staged` and `purger`, another engine (PyIceberg) writes a table's first files and then creates the table, through a
+REST catalog on the same server (`timebench/orders_catalog.py`). The engine is held, or the process that drops the table
+with its files. If the table is there in the end, so must be every file that it refers to. If it isn't, the engine must
+have been told. They need the catalog's program: `cargo build -p timelake-catalog`. Without it, the command leaves the
+two out and says so.
+
 With `--writer js`, the writer and a process that opens the table late are JavaScript, with `TableWriter` and `Lake` of
 the TypeScript client (`timebench/orders_process.mjs`). The others stay Python. It leaves out what that writer can't do:
 drop a table, hold a version before it has read the table's files, send a DELETE again, or refresh a rollup.

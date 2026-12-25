@@ -416,7 +416,7 @@ async fn everybody_at_once_in_any_order() {
         let store = before.fork();
         store.set_random_latency(Duration::from_millis(100), seed);
         // Who waits longer finds more of what the others did.
-        let mut pause = || tokio::time::sleep(Duration::from_millis(random.random_range(0..1500)));
+        let mut pause = |most| tokio::time::sleep(Duration::from_millis(random.random_range(0..most)));
         let engine = async |engine: &Engine, pauses: [Sleep; 3]| {
             let lake = reopen(&store);
             let mut table = None;
@@ -443,12 +443,12 @@ async fn everybody_at_once_in_any_order() {
             Ok::<_, Error>(table)
         };
         let (first, second, purged, purged_again, dropped, own) = tokio::join!(
-            engine(&engines[0], [pause(), pause(), pause()]),
-            engine(&engines[1], [pause(), pause(), pause()]),
-            purge(pause()),
-            purge(pause()),
-            keep(pause()),
-            timelake(pause()),
+            engine(&engines[0], [pause(1500), pause(1500), pause(1500)]),
+            engine(&engines[1], [pause(1500), pause(1500), pause(1500)]),
+            purge(pause(1500)),
+            purge(pause(1500)),
+            keep(pause(4000)),
+            timelake(pause(1500)),
         );
         store.set_latency(Duration::ZERO);
         crate::flush().await;

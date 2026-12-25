@@ -160,10 +160,12 @@ for `CREATE TABLE … AS SELECT`, and PyIceberg for `create_table_transaction`.
 
 - **The answer to the first request** is the metadata that the table would get when it is created at once. It has no
   `metadata-location`, and there is no table: 404, and not in the list.
-- **The place is marked** by that request, if nothing was there, with the marker that a drop leaves
-  ([spec 3](0003-object-store-catalog.md)). By the time of the commit the engine's files are there, and nothing else
-  would tell them from those of another program, among which no table is created. If the engine gives up, a purge
-  deletes them, and until then they are in nobody's way.
+- **The place is reserved** by that request for the UUID in its answer ([spec 3](0003-object-store-catalog.md)). The
+  client sends the UUID back with the commit (`assign-uuid`). A commit that has files and doesn't is 400. If the engine
+  gives up, a purge deletes its files, and until then they are in nobody's way.
+- **A drop in the meantime** that deletes files takes the engine's, too: whatever is under the name, all of the directory
+  goes. The commit is 404 then, and says that the files may be deleted. The engine has to write them again. A drop that
+  keeps files, and tables that others create and drop that way, don't hinder it.
 - **The commit** builds the table from the client's definition, and checks the snapshot as in any other commit. The
   field ids are the client's, since its files have them: if they aren't the ones that a new table gets, it is 400. A
   column that the client added in the meantime is fine.
@@ -171,7 +173,8 @@ for `CREATE TABLE … AS SELECT`, and PyIceberg for `create_table_transaction`.
   400. Properties that Timelake would have set, and that the client leaves out, are added.
 - **If there is a table by then**, the commit is 409 `CommitFailedException`. If it is the client's own, from the same
   request before (it has the UUID that the client assigned), the answer is that table. If that no longer has the snapshot,
-  it is 500 `CommitStateUnknownException`, as newer snapshots can have the files. If it was dropped since, 404.
+  it is 500 `CommitStateUnknownException`, as newer snapshots can have the files. If it was dropped since, 404, or the
+  same 500 if its files were kept: a client that is told that its commit failed deletes them.
 
 ### Commits
 
@@ -302,4 +305,5 @@ The serving loop, the comparison, and the signals are the crate `timelake-servic
 - 2026-12-25: creating tables, and creating and dropping namespaces.
 - 2026-12-25: creating a table with its first commit. Considered: leaving the place alone, and taking the files that the
   commit names for the table's own. Those of a second client that is about to create the table, or of one that gave up,
-  would then keep everybody from creating it.
+  would then keep everybody from creating it. Also considered: checking at the commit that the files are there. A drop
+  that has listed them, and is slow, deletes them after that.

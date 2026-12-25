@@ -371,7 +371,8 @@ async fn taken_back(store: &Arc<FaultyStore>, table: &Table) -> Vec<i32> {
     let versions = versions(&copy).await;
     let mut last = None;
     for &version in &versions {
-        if marker(&copy, version).await.is_some_and(|m| m.files_kept && m.table_uuid == Some(uuid(table))) {
+        let ours = |m: Dropped| m.files_kept && m.table_uuid == Some(uuid(table)) && m.reserved_for.is_none();
+        if marker(&copy, version).await.is_some_and(ours) {
             last = Some(version - 1);
         }
     }
@@ -383,13 +384,16 @@ async fn taken_back(store: &Arc<FaultyStore>, table: &Table) -> Vec<i32> {
 }
 
 /// What another process does while a writer stands still: appends row 50 to the table, or doesn't, drops it without its
-/// files, and creates the next one, or doesn't.
-async fn drop_beside(store: &Arc<FaultyStore>, appends: bool, creates: bool) {
+/// files, reserves the place for another engine's table, or doesn't, and creates the next one, or doesn't.
+async fn drop_beside(store: &Arc<FaultyStore>, appends: bool, reserves: bool, creates: bool) {
     let other = reopen(store);
     if appends {
         append(&other.table("iot.r").await.unwrap(), 50).await.unwrap();
     }
     other.drop_table_keeping_files("iot.r").await.unwrap();
+    if reserves {
+        other.reserve_table(&"iot.r".parse().unwrap(), uuid::Uuid::from_u128(7)).await.unwrap();
+    }
     if creates {
         table_with(&other, opts(), 200..202).await;
     }
@@ -412,10 +416,11 @@ async fn a_writer_leaves_what_a_drop_keeps() {
     copy.cut(None);
     append(&table, 3).await.unwrap();
     crate::flush().await;
-    let (requests, mut kept, mut lost) = (copy.requests(), [0; 4], [0; 4]);
-    for (request, case) in (1..=requests).flat_map(|request| (0..4).map(move |case| (request, case))) {
-        let (appends, creates) = (case & 1 == 1, case & 2 == 2);
-        let what = format!("request {request} of {requests}, another appends: {appends}, creates: {creates}");
+    let (requests, mut kept, mut lost) = (copy.requests(), [0; 8], [0; 8]);
+    for (request, case) in (1..=requests).flat_map(|request| (0..8).map(move |case| (request, case))) {
+        let (appends, creates, reserves) = (case & 1 == 1, case & 2 == 2, case & 4 == 4);
+        let what = format!("appends: {appends}, reserves: {reserves}, creates: {creates}");
+        let what = format!("request {request} of {requests}, another one {what}");
         let store = before.fork();
         let table = reopen(&store).table("iot.r").await.unwrap();
         crate::flush().await; // what the case before writes in the background
@@ -423,7 +428,7 @@ async fn a_writer_leaves_what_a_drop_keeps() {
         let (appended, dropped) = tokio::join!(append(&table, 3), async {
             let drops = can_drop_beside(&mut held).await;
             if drops {
-                drop_beside(&store, appends, creates).await;
+                drop_beside(&store, appends, reserves, creates).await;
             }
             held.release();
             drops
@@ -481,7 +486,7 @@ async fn a_compaction_leaves_what_a_drop_keeps() {
         let (compacted, dropped) = tokio::join!(compact(&table), async {
             let drops = can_drop_beside(&mut held).await;
             if drops {
-                drop_beside(&store, appends, creates).await;
+                drop_beside(&store, appends, false, creates).await;
             }
             held.release();
             drops
@@ -515,7 +520,7 @@ async fn a_create_leaves_what_a_drop_keeps() {
         let (_, kept) = tokio::join!(lake.create_table("iot.r", &schema, options), async {
             let mut kept = BTreeMap::new();
             if can_drop_beside(&mut held).await && reopen(&store).table("iot.r").await.is_ok() {
-                drop_beside(&store, true, creates).await;
+                drop_beside(&store, true, false, creates).await;
                 kept = contents(&store).await;
             }
             held.release();

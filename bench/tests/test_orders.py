@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import threading
 import urllib.error
@@ -273,6 +274,7 @@ def test_an_open_bug_explains_only_what_follows_from_it() -> None:
 )
 def test_no_order_of_events_loses_or_doubles_a_row(*, js: bool) -> None:
     options = orders.Options(quick=True, js=js)
+    assert options.catalog or not os.environ.get("CI"), "build it first: cargo build -p timelake-catalog"
     results = [result for _, group in orders.run(options) for result in group]
     assert {r.group for r in results} == set(options.possible())
     assert not [r for r in results if r.wrong], orders.table(results)
