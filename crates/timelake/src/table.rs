@@ -472,6 +472,29 @@ impl Table {
         Some(self.version.metadata.current_schema().field_by_name(inserted)?.id)
     }
 
+    /// Whether every file is certain to be in the partition of its rows' times, so that two rows with the same key are
+    /// in files of the same partition. Another program can have partitioned the table in another way, also if it is as
+    /// it was again. And Timelake 0.7.0 and older chose a row's partition by the time column's name, which can have gone
+    /// to another column.
+    pub(crate) fn partitions_tell_times(&self) -> bool {
+        let contract = self.contract();
+        contract.other_partitionings.is_empty() && !contract.key_names_moved
+    }
+
+    /// The partition of `file`, as the number of a time chunk. `None` if the table has no partitions. If they
+    /// [don't tell times](Table::partitions_tell_times), what looks like a chunk can also be a month, a device, or the
+    /// chunk of another column. So a file then counts as in its partition only if all its rows are from that chunk, and
+    /// otherwise as in none.
+    pub(crate) fn partition_of(&self, file: &LiveEntry) -> Option<i32> {
+        let partition = file_partition(&file.data_file)?;
+        if self.partitions_tell_times() {
+            return Some(partition);
+        }
+        let chunk = self.contract().chunk?;
+        let times = chunk.start_micros(partition).ok()?..chunk.end_micros(partition).ok()?;
+        (file.is_within(self.time_field_id(), &times) == Some(true)).then_some(partition)
+    }
+
     /// The schemas that the table had before the one it has now, the latest first.
     pub fn earlier_schemas(&self) -> Result<Vec<SchemaRef>> {
         let current = self.metadata().current_schema_id();
