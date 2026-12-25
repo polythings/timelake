@@ -25,6 +25,16 @@
 //! That version N is still there isn't enough by itself: an expiry that was cut short can have deleted
 //! N+1 and not N.
 //!
+//! "Already exists" isn't enough for a lost race either, even if another writer's file is under the name.
+//! Something on the way can have sent the put twice: then the first one landed, its version expired, and a
+//! writer as far behind has put its own file there. The same rules tell: if the newest log lists N+1, or if
+//! there is nothing newer than N+2, the name was never deleted, and the file there is the commit. Or the
+//! newest version shows that the snapshot isn't the table's, by its sequence number, which a table gives to
+//! one snapshot only.
+//!
+//! If the newest version doesn't tell, N+2 may: it was built on the table's N+1, so its log lists that one. It is
+//! often still there for a writer that was idle, since the files of versions stay until an expiry deletes them.
+//!
 //! One case breaks the rule: a table that was dropped without a marker, by Timelake 0.7.0, by another
 //! engine, or by deleting its files. The next table starts at version 1 then, and what a writer of the
 //! old one puts, if it stops before this check or doesn't have it, is above. Such a file can't be told
@@ -36,7 +46,7 @@ use std::fmt;
 use super::dropped::Dropped;
 use super::put::Put;
 use super::versions::{Facts, VersionId, is_table};
-use crate::layout::{metadata_uri, metadata_version};
+use crate::layout::metadata_uri;
 
 /// A version a writer put on top of another, and what tells it from one of the same number.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -174,6 +184,8 @@ enum Reading {
     /// Whether the marker is right: the file is the first one above it. The newest version is this one, of
     /// another table.
     AfterMarker(VersionId),
+    /// Which version the one after the writer's was built on. The newest version is this one, and doesn't tell.
+    Next(VersionId),
 }
 
 impl Check {
@@ -236,10 +248,12 @@ impl Check {
         let Step::Read(version) = self.next else { return };
         self.next = match (metadata, self.reading.clone()) {
             (None, Reading::Table) if self.gone && version == self.base.version => self.table_gone(),
+            (None, Reading::Next(_)) => Self::unknown(Doubt::Expired),
             // Deleted since it was listed: others are committing that fast.
             (None, _) => self.list_again(),
             (Some(file), Reading::Table) => self.table(version, file),
             (Some(file), Reading::Marker(theirs)) => self.marker(version, file, theirs),
+            (Some(file), Reading::Next(newest)) => self.next_version(file, newest),
             (Some(file), Reading::AfterMarker(theirs)) => {
                 let dropped = is_table(&self.base.table_uuid, file) == Some(false);
                 Self::another(dropped, theirs)
@@ -299,7 +313,9 @@ impl Check {
             return self.look();
         }
         let theirs = facts.id(version);
-        if matches!(self.put(), None | Some(Put::Refused)) {
+        // The file that refused the put was never deleted.
+        let is_lost = self.put() == Some(&Put::Refused) && version <= own.saturating_add(1);
+        if self.put.is_none() || is_lost {
             return Self::done(Verdict::Replaced, theirs);
         }
         // The version put may be the table's all the same, unless the table was dropped.
@@ -367,11 +383,11 @@ impl Check {
     }
 
     /// Judges by `facts`, the metadata of version `found`: the table's newest besides the one put.
-    fn judge(&self, found: u64, facts: &Facts) -> Step {
+    fn judge(&mut self, found: u64, facts: &Facts) -> Step {
         let (own, id) = (self.own(), facts.id(found));
         let Some((new, put)) = &self.put else { return Self::done(Verdict::Outdated, id) };
         let landed = *put == Put::Landed;
-        let logged = facts.metadata_log.iter().find(|e| metadata_version(&e.metadata_file) == Some(own));
+        let logged = facts.logged(own);
         match logged.map(|entry| entry.timestamp_ms == new.id.updated_ms) {
             Some(true) if landed => return Self::done(Verdict::Committed, id),
             // A listed version was never deleted, so the one that landed is it. If it isn't, then
@@ -381,26 +397,38 @@ impl Check {
             // Two writers may have built their versions in the same millisecond.
             Some(true) | None => {}
         }
-        match new.snapshot {
-            Some((ours, _)) if facts.snapshots.iter().any(|s| s.snapshot_id == ours) => {
-                return Self::done(Verdict::Committed, id);
-            }
-            // Each snapshot of a table has a sequence number of its own.
-            Some((_, n)) if n > 0 && facts.snapshots.iter().any(|s| s.sequence_number == n) => {
-                return Self::done(Verdict::Outdated, id);
-            }
-            _ => {}
+        if let Some(verdict) = by_snapshots(new, facts) {
+            return Self::done(verdict, id);
         }
         let next = found <= own.saturating_add(1);
         match put {
             Put::Landed if next && self.listed.contains_key(&own) => Self::done(Verdict::Committed, id),
             Put::Landed if next => self.list_again(),
-            Put::Refused => Self::done(Verdict::Outdated, id),
+            // The file that was read there is the table's own version: nobody has deleted one of that number. Or the
+            // snapshot would have got a number that none has had yet.
+            Put::Refused if next || logged.is_some() || never_given(new, facts) => Self::done(Verdict::Outdated, id),
             // The table's own version was read there, and nobody has deleted one of that number.
             Put::Unsure(Some(theirs)) if next && theirs.table_uuid == self.base.table_uuid => {
                 Self::done(Verdict::Outdated, id)
             }
             Put::Unsure(_) if found == own && id.updated_ms != new.id.updated_ms => Self::done(Verdict::Outdated, id),
+            _ => {
+                self.reading = Reading::Next(id);
+                Step::Read(own.saturating_add(1))
+            }
+        }
+    }
+
+    /// Judges by `file`, the metadata file of the version after the one put, when the `newest` one doesn't tell.
+    fn next_version(&self, file: &[u8], newest: VersionId) -> Step {
+        let of_table = Facts::read(file).filter(|facts| facts.is_table(&self.base.table_uuid));
+        let (Some(facts), Some((new, _))) = (of_table, &self.put) else { return Self::unknown(Doubt::Expired) };
+        if let Some(verdict) = by_snapshots(new, &facts) {
+            return Self::done(verdict, newest);
+        }
+        match facts.logged(self.own()) {
+            Some(entry) if entry.timestamp_ms != new.id.updated_ms => Self::done(Verdict::Outdated, newest),
+            // Two writers may have built their versions in the same millisecond.
             _ => Self::unknown(Doubt::Expired),
         }
     }
@@ -437,6 +465,22 @@ impl Check {
     fn done(verdict: Verdict, newest: VersionId) -> Step {
         Step::Done(Outcome { verdict, newest: Some(newest) })
     }
+}
+
+/// What the snapshots of a later version of the table say about `new`, if they do.
+fn by_snapshots(new: &NewVersion, facts: &Facts) -> Option<Verdict> {
+    let (ours, number) = new.snapshot?;
+    if facts.snapshots.iter().any(|s| s.snapshot_id == ours) {
+        return Some(Verdict::Committed);
+    }
+    // Each snapshot of a table has a sequence number of its own.
+    let given = number > 0 && facts.snapshots.iter().any(|s| s.sequence_number == number);
+    given.then_some(Verdict::Outdated)
+}
+
+/// Whether the table, by the `facts` of a version of it, has given no snapshot the sequence number of `new`'s yet.
+fn never_given(new: &NewVersion, facts: &Facts) -> bool {
+    new.snapshot.is_some_and(|(_, number)| facts.last_sequence_number.is_some_and(|last| last < number))
 }
 
 #[cfg(test)]
@@ -537,6 +581,10 @@ mod tests {
         Outcome { verdict, newest: Some(id("bbbb", newest)) }
     }
 
+    fn doubt() -> Verdict {
+        Verdict::Unknown(Doubt::OtherTable)
+    }
+
     fn gone(verdict: Verdict) -> Outcome {
         Outcome { verdict, newest: None }
     }
@@ -596,15 +644,31 @@ mod tests {
         assert_eq!(landed(&[files]).0, outcome(Verdict::Committed, 90));
     }
 
-    /// However far the table is by now. Its newest version is only read to go on from it.
+    /// Version `v` of the table `aaaa`, whose snapshots have had sequence numbers up to `last`.
+    fn numbered(v: u64, snapshots: &[(i64, i64)], log: &[(u64, i64)], last: i64) -> (u64, Vec<u8>) {
+        let (_, file) = version("aaaa", v, snapshots, log);
+        let mut metadata: serde_json::Value = serde_json::from_slice(&file).unwrap();
+        metadata["last-sequence-number"] = last.into();
+        (v, serde_json::to_vec(&metadata).unwrap())
+    }
+
     #[test]
     fn a_refused_put_lost_the_race() {
         let run = |files: Files| run(Check::new(base(), ours(), Put::Refused), &[files]);
         assert_eq!(run(versions("aaaa", 6..=8)), (outcome(Verdict::Outdated, 8), "list 8".into()));
         assert_eq!(run(versions("aaaa", 6..=9)), (outcome(Verdict::Outdated, 9), "list 9".into()));
-        for (snapshots, log) in [(&[(3, 5)][..], &[][..]), (&[(9, 90)], &[(89, 890)]), (&[], &[(8, 80)])] {
+        // However far the table is by now, if its newest version tells.
+        for (snapshots, log, last) in [
+            (&[(3, 5)][..], &[][..], 90),
+            (&[(9, 90)], &[(8, 75), (89, 890)], 90),
+            // Of the same millisecond. No version of that number was ever deleted, so the one that was read is it.
+            (&[], &[(8, 80)], 90),
+            // Only versions without a snapshot.
+            (&[(2, 4)], &[(89, 890)], 4),
+        ] {
             for from in [6, 88] {
-                let files = versions("aaaa", from..=89).into_iter().chain([version("aaaa", 90, snapshots, log)]);
+                let newest = numbered(90, snapshots, log, last);
+                let files = versions("aaaa", from..=89).into_iter().chain([newest]);
                 assert_eq!(run(files.collect()).0, outcome(Verdict::Outdated, 90), "{snapshots:?} {log:?}");
             }
         }
@@ -615,7 +679,33 @@ mod tests {
         assert_eq!(run(versions("bbbb", 1..=9)).0, theirs(Verdict::Replaced, 9));
     }
 
-    /// The request reached the store twice, though the writer sent it once.
+    /// The request reached the store twice, though the writer sent it once. The first one landed, and that version has
+    /// expired, or its snapshot too. The file that was read is of a writer that was as far behind.
+    #[test]
+    fn a_refused_put_that_nothing_tells_about_is_an_unknown_outcome() {
+        let run = |new, newest| {
+            let files = versions("aaaa", 88..=89).into_iter().chain([newest]).collect();
+            run(Check::new(base(), new, Put::Refused), &[files]).0
+        };
+        let unknown = gone(Verdict::Unknown(Doubt::Expired));
+        // The sequence number was given, and nothing says to which snapshot.
+        for last in [5, 90] {
+            assert_eq!(run(ours(), numbered(90, &[(9, 90)], &[(89, 890)], last)), unknown);
+        }
+        assert_eq!(run(ours(), version("aaaa", 90, &[(9, 90)], &[(89, 890)])), unknown, "it doesn't say up to where");
+        let setting = || NewVersion { snapshot: None, ..ours() };
+        assert_eq!(run(setting(), numbered(90, &[(9, 90)], &[(89, 890)], 4)), unknown);
+        // Versions 9 and 10 are the first after which the one of that number can be gone.
+        let at = |v| {
+            let files = [version("aaaa", v, &[(9, 90)], &[])].into();
+            self::run(Check::new(base(), ours(), Put::Refused), &[files]).0
+        };
+        assert_eq!((at(9), at(10)), (outcome(Verdict::Outdated, 9), unknown));
+        // The newest one is another table's, and nothing says that the writer's was dropped.
+        let files = versions("bbbb", 9..=10);
+        assert_eq!(self::run(Check::new(base(), ours(), Put::Refused), &[files]).0, theirs(doubt(), 10));
+    }
+
     #[test]
     fn a_refused_put_whose_snapshot_is_there_is_a_commit() {
         let run = |files: Files| run(Check::new(base(), ours(), Put::Refused), &[files]).0;
@@ -636,9 +726,8 @@ mod tests {
         let in_the_way = and(versions("aaaa", 6..=7), "bbbb", [8]);
         assert_eq!(run(there("bbbb"), in_the_way), (theirs(Verdict::Replaced, 8), "list".into()));
         assert_eq!(run(there("bbbb"), versions("aaaa", 6..=7)).0, gone(Verdict::Unknown(Doubt::Failed)));
-        let doubt = Verdict::Unknown(Doubt::OtherTable);
-        assert_eq!(run(there("bbbb"), and(versions("aaaa", 6..=7), "bbbb", 8..=10)).0, theirs(doubt, 10));
-        assert_eq!(run(there("bbbb"), versions("bbbb", 1..=9)).0, theirs(doubt, 9));
+        assert_eq!(run(there("bbbb"), and(versions("aaaa", 6..=7), "bbbb", 8..=10)).0, theirs(doubt(), 10));
+        assert_eq!(run(there("bbbb"), versions("bbbb", 1..=9)).0, theirs(doubt(), 9));
     }
 
     #[test]
@@ -677,6 +766,34 @@ mod tests {
         assert_eq!(judge(UNSURE, &[(8, 5)], &[(8, 80)]), Verdict::Committed);
         assert_eq!(judge(UNSURE, &[(3, 5)], &[(8, 80)]), Verdict::Outdated);
         assert_eq!(judge(UNSURE, &[], &[(8, 80)]), expired);
+    }
+
+    /// The files of versions 9 and later haven't been deleted yet, or no more than version 8.
+    #[test]
+    fn the_next_version_tells_if_the_newest_does_not() {
+        let judge = |new: NewVersion, put, next: (u64, Vec<u8>)| {
+            let newest = numbered(90, &[(9, 90)], &[(89, 890)], 90);
+            run(Check::new(base(), new, put), &[versions("aaaa", 88..=89).into_iter().chain([next, newest]).collect()])
+        };
+        let of = |snapshots: &[(i64, i64)], log: &[(u64, i64)]| version("aaaa", 9, snapshots, log);
+        let setting = || NewVersion { snapshot: None, ..ours() };
+        let unknown = gone(Verdict::Unknown(Doubt::Expired));
+        for put in [Put::Landed, Put::Refused, UNSURE, there("aaaa")] {
+            let found = |next| judge(ours(), put.clone(), next);
+            let lost = outcome(Verdict::Outdated, 90);
+            // It was built on another version 8 than the writer's.
+            assert_eq!(found(of(&[], &[(7, 70), (8, 75)])), (lost.clone(), "list 90 9".into()), "{put:?}");
+            assert_eq!(judge(setting(), put.clone(), of(&[(3, 5)], &[(8, 75)])).0, lost, "{put:?}");
+            // Of the same millisecond: only the snapshot tells.
+            assert_eq!(found(of(&[(8, 5), (9, 6)], &[(8, 80)])).0, outcome(Verdict::Committed, 90), "{put:?}");
+            assert_eq!(found(of(&[(3, 5), (9, 6)], &[(8, 80)])).0, lost, "{put:?}");
+            assert_eq!(found(of(&[], &[(8, 80)])).0, unknown, "{put:?}");
+            assert_eq!(judge(setting(), put.clone(), of(&[(3, 5)], &[(8, 80)])).0, unknown, "{put:?}");
+            // Its log says nothing, or it is another table's, or no version.
+            assert_eq!(found(of(&[], &[(7, 70)])).0, unknown, "{put:?}");
+            assert_eq!(found(version("bbbb", 9, &[], &[(8, 75)])).0, unknown, "{put:?}");
+            assert_eq!(found((9, b"{}".to_vec())).0, unknown, "{put:?}");
+        }
     }
 
     #[test]
@@ -732,7 +849,7 @@ mod tests {
         let files = dropped(versions("aaaa", 6..=7), "aaaa", 8);
         let expected = (gone(Verdict::Dropped), "list 8".into());
         assert_eq!(run(Check::new(base(), ours(), Put::Refused), std::slice::from_ref(&files)), expected);
-        let expected = (theirs(Verdict::Replaced, 11), "list 11".into());
+        let expected = (theirs(Verdict::Replaced, 11), "list 11 8 9".into());
         assert_eq!(run(Check::new(base(), ours(), Put::Refused), &[and(files, "bbbb", 9..=11)]), expected);
     }
 
