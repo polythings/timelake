@@ -621,8 +621,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - S3 directory buckets (S3 Express One Zone): appends, queries, and maintenance failed there, because these buckets only
   list whole directories, and Timelake asked for the files whose names start with `metadata/v`. It now lists all of
   `metadata/` in buckets whose names end in `--x-s3` or `--xa-s3`, which takes one request per 1,000 files. The storage
-  option `timelake_list_prefix` (`name` or `directory`) chooses it for other stores. Not tested on S3 Express itself yet
-  ([#451](https://github.com/polythings/timelake/issues/451)).
+  option `timelake_list_prefix` (`name` or `directory`) chooses it for other stores. Tested by hand on S3 Express One
+  Zone, with six writers at once ([#451](https://github.com/polythings/timelake/issues/451)).
 - The website draws a system it has no color for in gray, listed after the known ones, instead of in S3 Tables' color
   and first.
 - On the website's benchmark pages, closing a query's results on a narrow screen and then widening the window no longer

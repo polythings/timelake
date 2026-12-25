@@ -447,11 +447,11 @@
     "title": "Multitenancy",
     "area": "Integrations",
     "status": "planned",
-    "updated": "2026-12-24",
+    "updated": "2026-12-25",
     "versions": [],
     "summary": "Documented patterns for many tenants: a shared table with a tenant column, a namespace per tenant, or a bucket per tenant, with their isolation and cost, plus credential vending and per-tenant retention, rollups and quotas.",
     "related": [18, 32, 40],
-    "issues": [141, 142],
+    "issues": [142],
     "milestones": ["any-engine", "technical-preview"]
   },
   {
