@@ -6356,6 +6356,18 @@ async fn both_writers_forget_batches_that_another_engine_rolled_back() {
         }
         let more = if expiry == "none" { 0..0 } else { 10..11 };
         assert_eq!(values(dir.path()).await, expected((1..5).chain(more)), "expiry: {expiry}");
+
+        // They are in the record once, with the snapshot that has their rows.
+        append_values(newest().await, 11..12).await;
+        if expiry == "by the shared writer" {
+            timelake_format::maintain::maintain(&&host, load().await, &expire_only()).await.unwrap();
+        } else {
+            newest().await.maintain(expire_only()).await.unwrap();
+        }
+        for id in 1..5 {
+            let ours = shared_sends(&host, load().await, &[id]).await.map(|(_, duplicate)| duplicate);
+            assert_eq!((ours, engine_sends(dir.path(), &[id]).await), (Ok(true), Ok(true)), "{id}, again: {expiry}");
+        }
     }
 }
 

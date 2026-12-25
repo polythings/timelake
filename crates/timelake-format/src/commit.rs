@@ -558,6 +558,8 @@ async fn commit_written<H: Host, S: BuildHasher>(
     let (mut base, mut kept, mut looked) = (base, Kept::default(), false);
     let mut attempts = Attempts::new(host, &base);
     loop {
+        // A second guard against rows that are written twice. `after_refusal` finds such a commit first, so no test gets
+        // here.
         if let Some(snapshot_id) = kept.committed_in(&base.metadata) {
             return Ok(attempts.found(host, base, snapshot_id, written));
         }

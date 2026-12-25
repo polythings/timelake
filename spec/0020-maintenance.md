@@ -179,6 +179,11 @@ An expiry that listed the files, or was about to, when another process did that 
     that are the turn of one append are merged as one.
   - A merge that stopped at its limit says so (`timelake.more-to-compact`), and the next append goes on.
   - If the commit that made it due isn't among the snapshots any more, each append does it.
+  - A branch or a tag keeps its snapshot when all others from that time have expired. An older snapshot in the list then
+    says nothing of the commits after it, and the first one after the gap is another one after each expiry: counted from
+    there, no append might ever take over. So only the newest snapshot counts as listed here, and those before it whose
+    sequence numbers follow each other without a gap. Whatever became due before that is done by each append. For the
+    number of snapshots that makes an expiry due, all of them count, as they do for the expiry itself.
   - An append looks at the partitions that it wrote to, at cold ones, and at those that got files in the last 48 appends:
     the one whose turn it is can be one that wrote elsewhere.
   - With one writer nothing changes: the append that makes something due is the next one to look.
