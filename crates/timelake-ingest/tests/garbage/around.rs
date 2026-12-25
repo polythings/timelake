@@ -15,12 +15,13 @@ use super::{HELD, MEMORY, MIB, json, memory_for};
 
 const SOON: Duration = Duration::from_secs(60);
 
-async fn open(name: &str, warehouse: &str) -> Pipeline {
-    // Commits nothing by itself, and without the engine's cache, which has a limit of its own.
+/// A pipeline that commits by itself once it holds `max_bytes`, and without the engine's cache, which has a limit of
+/// its own.
+async fn open(name: &str, warehouse: &str, max_bytes: usize) -> Pipeline {
     let yaml = format!(
         "name: {name}\nwarehouse: {warehouse}\noutputs: {{table: {{name: iot.r}}}}\n\
          inputs: [{{name: push, type: push, decode: {{envelope: {{field: payload, compression: gzip}}, \
-         records: readings, unknown_fields: ignore}}}}]\nbuffer: {{max_age: 1h, max_bytes: 1MiB}}\n\
+         records: readings, unknown_fields: ignore}}}}]\nbuffer: {{max_age: 1h, max_bytes: {max_bytes}}}\n\
          limits: {{max_held_bytes: {HELD}}}\nstorage: {{timelake_metadata_cache_bytes: '{MIB}'}}"
     );
     Pipeline::open(Config::from_yaml(&yaml).unwrap()).await.unwrap()
@@ -36,8 +37,9 @@ fn packed(message: &[u8]) -> String {
 /// The fields around records are kept while those are read. A field with an empty name takes 5 bytes of text, and
 /// 8 times that in memory.
 pub(crate) async fn much_around_the_records(warehouse: &str, bombs: Vec<Payload>) {
-    let pipeline = open("around", warehouse).await;
-    let fields = |field: &str| field.repeat((HELD - 200) / field.len());
+    // Only reading is measured: no commit is due for the dead letter of one of them.
+    let pipeline = open("around", warehouse, HELD).await;
+    let fields = |field: &str| field.repeat(HELD * 3 / 4 / field.len());
     let (empty, escaped, arrays) = (fields(r#""":0,"#), fields(r#""\n":0,"#), fields(r#""readings":0,"#));
     let readings = r#""readings": [{"value": 1}]"#;
     let mut bodies = vec![];
@@ -52,17 +54,20 @@ pub(crate) async fn much_around_the_records(warehouse: &str, bombs: Vec<Payload>
             let (read, _, done) = memory_for(&pipeline, json(&[&body])).await;
             assert_eq!(done.rejected, 1, "{what}, {place}: {:?}", done.rejections);
             println!("fields {what}, {place}: {} KiB", read / 1024);
-            assert!(read < 4 * HELD, "fields {what}, {place}: {} KiB", read / 1024);
+            assert!(read < 3 * HELD, "fields {what}, {place}: {} KiB", read / 1024);
             bodies.push(Payload::Json(body.into()));
         }
     }
+    pipeline.close(SOON).await.unwrap();
     // Several at the same time, with all that is meant to take much without an envelope.
+    let pipeline = open("around-all", warehouse, MIB).await;
     for bomb in bombs {
         if let Payload::Json(body) | Payload::Ndjson(body) = &bomb {
             bodies.push(Payload::Json(packed(body).into()));
             bodies.push(bomb);
         }
     }
+    timelake::flush().await;
     let (before, input, mut receipts) = (MEMORY.current_usage(), pipeline.input("push").unwrap(), vec![]);
     MEMORY.reset_peak_usage();
     for body in bodies {
@@ -94,7 +99,7 @@ pub(crate) async fn much_around_the_records(warehouse: &str, bombs: Vec<Payload>
 /// Arrow messages that can't be stored, of a few kB each and with 3.6 MB of text. The limit is for the texts of all
 /// of them, and what has no room stays Arrow.
 pub(crate) async fn many_messages_that_are_written_out(lake: &Lake, warehouse: &str) {
-    let pipeline = open("written", warehouse).await;
+    let pipeline = open("written", warehouse, HELD).await;
     let text = Arc::new(StringArray::from(vec!["x".repeat(440)]));
     let devices = DictionaryArray::new(Int8Array::from(vec![0; 8_000]), text);
     let rows = RecordBatch::try_from_iter([("device", Arc::new(devices) as ArrayRef)]).unwrap();
@@ -105,7 +110,7 @@ pub(crate) async fn many_messages_that_are_written_out(lake: &Lake, warehouse: &
         let (read, _, done) = memory_for(&pipeline, vec![message; 28].into_iter().collect()).await;
         assert_eq!((done.rows, done.rejected), (0, rejected), "{:?}", done.rejections);
         println!("28 messages, {what}: {} KiB", read / 1024);
-        assert!(read < 4 * HELD, "28 messages, {what}: {} KiB", read / 1024);
+        assert!(read < 3 * HELD, "28 messages, {what}: {} KiB", read / 1024);
     }
     pipeline.close(SOON).await.unwrap();
     let sql = "SELECT count(*), count(*) FILTER (WHERE length(payload) > 3000000) FROM iot.r_dead_letter \

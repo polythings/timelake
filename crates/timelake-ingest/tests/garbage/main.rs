@@ -196,6 +196,8 @@ fn json(messages: &[&str]) -> Batch {
 
 /// The most memory (bytes) that `batch` takes: until it is read, and until it is committed.
 async fn memory_for(pipeline: &Pipeline, batch: Batch) -> (usize, usize, Committed) {
+    // What the engine writes for readers after a commit takes memory, too.
+    timelake::flush().await;
     let before = MEMORY.current_usage();
     MEMORY.reset_peak_usage();
     let receipt = pipeline.push(batch).unwrap();
@@ -213,6 +215,7 @@ async fn memory_for(pipeline: &Pipeline, batch: Batch) -> (usize, usize, Committ
 
 /// The most memory (bytes) that `batches` take until they are committed, all of them sent at once.
 async fn memory_for_all(pipeline: &Pipeline, batches: Vec<Batch>) -> (usize, Vec<Committed>) {
+    timelake::flush().await;
     let before = MEMORY.current_usage();
     MEMORY.reset_peak_usage();
     let receipts: Vec<_> = batches.into_iter().map(|batch| pipeline.push(batch).unwrap()).collect();
