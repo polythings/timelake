@@ -731,6 +731,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   encodes a head once instead of three times ([#460](https://github.com/polythings/timelake/issues/460)). The expiry of
   snapshots that runs with an append from time to time reads 8 manifests at a time, not one
   ([#479](https://github.com/polythings/timelake/issues/479)).
+- Queries that start together on a table that nothing has loaded yet, such as the panels of a dashboard, load it once,
+  with its manifests, last-value index, and Parquet footers. Each query sent these requests itself ([#56](https://github.com/polythings/timelake/issues/56)).
 - An append no longer fails because other writers committed first ten times in a row, which with several busy writers can
   be a few seconds. It starts over for up to a minute (new table setting `commit-timeout`, for every kind of commit). A
   function with a shorter time limit needs a lower value.

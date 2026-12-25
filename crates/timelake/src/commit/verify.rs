@@ -385,6 +385,48 @@ mod tests {
         }
     }
 
+    /// An append finds that the manifest list of its version has expired, while a query of the same process waits for the
+    /// same list. It goes on from the newest version all the same, whoever of the two began to read it.
+    #[tokio::test]
+    async fn an_append_that_reads_an_expired_list_together_with_a_query() {
+        for append_first in [true, false] {
+            let (lake, store) = faulty_lake();
+            let mut o = expiring(1);
+            o.properties.insert(property::EXPIRED_FILE_RETENTION.into(), "off".into());
+            table_with(&lake, o, 0..1).await;
+            crate::flush().await;
+            let lake = reopen(&store);
+            let t = lake.table("iot.r").await.unwrap();
+            let uri = metadata_uri(t.location(), t.version());
+            let metadata = lake.storage().read(&uri).await.unwrap();
+            let newest = thirty_more(&store).await.version();
+            lake.storage().write(&uri, metadata).await.unwrap();
+
+            let list = t.metadata().current_snapshot().unwrap().manifest_list().to_string();
+            let mut held = store.hold(Op::Get, list.rsplit('/').next().unwrap());
+            let version = t.metadata().format_version();
+            let appended = async { append(&t, 1).await };
+            let read = lake.manifest_list(&list, version);
+            let both_wait = async {
+                held.arrived().await;
+                while lake.caches().loading.manifest_lists.waiting(&list) < 2 {
+                    tokio::task::yield_now().await;
+                }
+                held.release();
+            };
+            let (appended, read) = if append_first {
+                let (appended, read, ()) = tokio::join!(biased; appended, read, both_wait);
+                (appended, read)
+            } else {
+                let (read, appended, ()) = tokio::join!(biased; read, appended, both_wait);
+                (appended, read)
+            };
+            let expired = matches!(read, Err(Error::ObjectStore(object_store::Error::NotFound { .. })));
+            assert!(expired, "the append first: {append_first}: {read:?}");
+            assert_eq!(appended.unwrap().version(), newest + 1, "the append first: {append_first}");
+        }
+    }
+
     /// A commit whose check runs only after many more commits is the table's all the same.
     #[tokio::test]
     async fn a_commit_is_found_many_versions_later() {
