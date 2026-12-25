@@ -17,8 +17,8 @@ use arrow::array::{BooleanArray, RecordBatch};
 use arrow::compute::kernels::cmp::not_distinct;
 use arrow::compute::{and, concat_batches, filter_record_batch};
 use arrow::datatypes::{Field, SchemaRef};
-use datafusion::common::Statistics;
 use datafusion::common::tree_node::TreeNodeRecursion;
+use datafusion::common::{Statistics, internal_err};
 use datafusion::config::ConfigOptions;
 use datafusion::error::Result as DfResult;
 use datafusion::execution::TaskContext;
@@ -228,19 +228,23 @@ pub(super) fn order_of_groups(schema: &SchemaRef, ordering: LexOrdering) -> LexO
 #[derive(Debug)]
 pub(super) struct InOrder {
     input: Arc<dyn ExecutionPlan>,
+    /// The order in which the rows of each partition come.
+    ordering: Option<LexOrdering>,
     properties: Arc<PlanProperties>,
 }
 
 impl InOrder {
+    /// The partitions are those of the `input`. With another one, it has to be made anew: the optimizer can put an input
+    /// with more partitions in its place, and rows in partitions that nobody knows of are lost.
     pub(super) fn new(input: Arc<dyn ExecutionPlan>, ordering: Option<LexOrdering>) -> Self {
-        let eq = EquivalenceProperties::new_with_orderings(input.schema(), ordering);
+        let eq = EquivalenceProperties::new_with_orderings(input.schema(), ordering.clone());
         let properties = PlanProperties::new(
             eq,
             input.properties().output_partitioning().clone(),
             EmissionType::Incremental,
             Boundedness::Bounded,
         );
-        Self { input, properties: Arc::new(properties) }
+        Self { input, ordering, properties: Arc::new(properties) }
     }
 }
 
@@ -267,7 +271,21 @@ impl ExecutionPlan for InOrder {
         self: Arc<Self>,
         mut children: Vec<Arc<dyn ExecutionPlan>>,
     ) -> DfResult<Arc<dyn ExecutionPlan>> {
-        Ok(Arc::new(Self { input: children.swap_remove(0), properties: self.properties.clone() }))
+        Ok(Arc::new(Self::new(children.swap_remove(0), self.ordering.clone())))
+    }
+
+    fn required_input_ordering(&self) -> Vec<Option<OrderingRequirements>> {
+        vec![self.ordering.clone().map(OrderingRequirements::from)]
+    }
+
+    /// It hands on rows as they come, but doesn't say so if it says nothing of their order: the optimizer would move the
+    /// sort above it below, where a column that a filter fixes counts as constant.
+    fn maintains_input_order(&self) -> Vec<bool> {
+        vec![self.ordering.is_some()]
+    }
+
+    fn benefits_from_input_partitioning(&self) -> Vec<bool> {
+        vec![false]
     }
 
     fn apply_expressions(
@@ -278,6 +296,11 @@ impl ExecutionPlan for InOrder {
     }
 
     fn execute(&self, partition: usize, context: Arc<TaskContext>) -> DfResult<SendableRecordBatchStream> {
+        let [here, below] =
+            [&self.properties, self.input.properties()].map(|p| p.output_partitioning().partition_count());
+        if here != below {
+            return internal_err!("InOrder has {here} partitions, and its input {below}");
+        }
         self.input.execute(partition, context)
     }
 
@@ -305,7 +328,7 @@ impl ExecutionPlan for InOrder {
             return Ok(FilterPushdownPropagation { filters, updated_node: None });
         }
         let input = Arc::new(FilterExec::try_new(conjunction(refused), self.input.clone())?);
-        let node = Arc::new(Self { input, properties: self.properties.clone() });
+        let node = Arc::new(Self::new(input, self.ordering.clone()));
         Ok(FilterPushdownPropagation { filters, updated_node: Some(node) })
     }
 
@@ -755,6 +778,83 @@ mod tests {
                 assert!(found.contains(&expected), "{setting}, {partitions}, {sql}:\n{found}");
             }
         }
+    }
+
+    /// Files in no order are sorted by the key, and DataFusion can read them in more partitions than there are files. All
+    /// rows count, each once, and of two copies the one that was written last.
+    #[tokio::test]
+    async fn every_row_comes_once_in_more_partitions_than_files() {
+        use arrow::datatypes::{Int32Type, TimestampMicrosecondType};
+
+        use crate::testing::{T0, append_unsorted, batch as rows, faulty_lake, opts, schema};
+
+        const TIMES: i64 = 400;
+        let (lake, _store) = faulty_lake();
+        let options = crate::TableOptions { series_key: vec!["value".into()], ..opts() };
+        let mut t = lake.create_table("iot.r", &schema(), options).await.unwrap();
+        let day = i32::try_from(T0 / crate::query::time::DAY_MICROS).unwrap();
+        for device in [1, 2] {
+            // Each file has a copy of half of the other one's readings.
+            let times = (0..TIMES).rev().map(|i| i + i64::from(device - 1) * TIMES / 2);
+            let readings: Vec<_> = times.flat_map(|i| [(T0 + i, device, 1.5), (T0 + i, device, 2.5)]).collect();
+            t = append_unsorted(&t, Some(day), rows(&readings)).await;
+        }
+        let device = |i: i64| if i < TIMES / 2 { 1 } else { 2 };
+        let expected = |i: i64| [1.5, 2.5].map(|value: f64| (T0 + i, device(i), value.to_bits()));
+        let expected: Vec<_> = (0..TIMES * 3 / 2).flat_map(expected).collect();
+        for (strategy, partitions) in [("merge", 1), ("merge", 2), ("merge", 3), ("merge", 16), ("keys-first", 16)] {
+            let mut config = crate::Session::config().with_target_partitions(partitions).with_batch_size(16);
+            config.options_mut().optimizer.repartition_file_min_size = 0;
+            let session = crate::Session::with_config(lake.clone(), config);
+            session.sql(&format!("SET timelake.read_dedup_strategy = '{strategy}'")).await.unwrap();
+            let found = session.sql("SELECT * FROM iot.r").await.unwrap().collect().await.unwrap();
+            let mut readings = vec![];
+            for rows in &found {
+                let times = rows["time"].as_primitive::<TimestampMicrosecondType>().values();
+                let devices = rows["device"].as_primitive::<Int32Type>().values();
+                let values = rows["value"].as_primitive::<Float64Type>().values();
+                let rows = times.iter().zip(devices).zip(values);
+                readings.extend(rows.map(|((time, device), value)| (*time, *device, value.to_bits())));
+            }
+            readings.sort_unstable();
+            assert!(readings == expected, "{strategy}, {partitions}: {} of {} rows", readings.len(), expected.len());
+        }
+    }
+
+    /// The optimizer can change how many partitions the input of an operator has.
+    #[tokio::test]
+    async fn rows_come_once_from_inputs_with_other_partitions() {
+        use datafusion::physical_expr::expressions::col;
+        use timelake_format::rows::ASCENDING;
+
+        use crate::testing::{assert_rows_once, in_partitions, readings};
+
+        let rows = readings(200);
+        let by = ["value", "time"].map(|c| PhysicalSortExpr::new(col(c, &rows.schema()).unwrap(), ASCENDING));
+        let ordering = LexOrdering::new(by).unwrap();
+        for ordering in [None, Some(ordering.clone())] {
+            let operator = InOrder::new(in_partitions(&rows, 3), ordering);
+            assert_rows_once(Arc::new(operator), &rows).await;
+        }
+        for by in [SplitBy::Series, SplitBy::Key] {
+            for keep in [Keep::Latest, Keep::All] {
+                let split = Split { slices: 4, by };
+                let operator = DedupExec::try_new(in_partitions(&rows, 3), vec![2, 0], ordering.clone(), split, keep);
+                assert_rows_once(Arc::new(operator.unwrap()), &rows).await;
+            }
+        }
+    }
+
+    /// If it had partitions of an input that it doesn't have any more, it would lose rows without a word.
+    #[tokio::test]
+    async fn partitions_that_the_input_does_not_have_are_an_error() {
+        use crate::testing::{in_partitions, readings};
+
+        let rows = readings(20);
+        let InOrder { ordering, properties, .. } = InOrder::new(in_partitions(&rows, 2), None);
+        let changed = InOrder { input: in_partitions(&rows, 3), ordering, properties };
+        let error = changed.execute(0, Arc::new(TaskContext::default())).err().unwrap().to_string();
+        assert!(error.contains("InOrder has 2 partitions, and its input 3"), "{error}");
     }
 
     /// Another engine's file can say that it is in the order of the key and still hold a reading twice. Next to other
