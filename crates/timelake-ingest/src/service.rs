@@ -1,7 +1,9 @@
 //! A pipeline as a service: its inputs, a health check, and metrics, until it is told to stop.
 
+use std::any::Any;
 use std::fmt::{self, Write as _};
 use std::net::SocketAddr;
+use std::panic::AssertUnwindSafe;
 use std::time::{Duration, Instant};
 
 use axum::Router;
@@ -17,7 +19,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 
 use crate::config::{Config, InputConfig, KinesisConfig, ServiceConfig};
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, panic_message};
 use crate::http::HttpServer;
 #[cfg(feature = "kinesis")]
 use crate::kinesis::KinesisReader;
@@ -106,7 +108,11 @@ impl Service {
         for read in readers {
             let (read, failed) = (read(until(stopped.clone()).boxed()), failed.clone());
             inputs.spawn(async move {
-                if let Err(why) = read.await {
+                let ended = AssertUnwindSafe(read).catch_unwind().await;
+                let panicked = |panic: Box<dyn Any + Send>| {
+                    Err(Error::Stopped(format!("an input panicked: {}", panic_message(&*panic))))
+                };
+                if let Err(why) = ended.unwrap_or_else(panicked) {
                     // Nobody listens once the service stops.
                     let _ = failed.send(why);
                 }
@@ -272,5 +278,27 @@ fn of_inputs(stats: &Stats, out: &mut String) {
         for (labels, value) in values {
             let _ = writeln!(out, "{name}{{{labels}}} {value}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Nothing would be read any more, and nobody would know.
+    #[tokio::test]
+    async fn an_input_that_panics_ends_the_service_with_the_reason() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let yaml = format!(
+            "name: p\nwarehouse: {}\nservice: {{listen: '127.0.0.1:0'}}\noutputs:\n  table:\n    name: iot.r\n    \
+             create: {{schema: 'time:timestamptz, value:double', time_column: time}}\n",
+            dir.path().display()
+        );
+        let config = Config::from_yaml_with(&yaml, |_| None).unwrap();
+        let mut service = Service::open(config).await.unwrap();
+        service.readers.push(Box::new(|_| async { panic!("a mistake") }.boxed()));
+        let ended = tokio::time::timeout(Duration::from_secs(20), service.run(std::future::pending())).await.unwrap();
+        let why = ended.unwrap_err().to_string();
+        assert!(why.ends_with("an input panicked: a mistake"), "{why}");
     }
 }
