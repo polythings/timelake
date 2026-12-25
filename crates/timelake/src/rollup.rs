@@ -2289,12 +2289,25 @@ mod tests {
         let rollup = reopen(&store).table("iot.r_hour").await.unwrap();
         rollup.set_properties(&[("max-time-ahead", Some("1h"))]).await.unwrap();
         let t = reopen(&store).table("iot.r").await.unwrap();
-        t.append(&[days(&[-400], 7, &[1])], no_maintenance()).await.unwrap();
+        let future = [days(&[-400], 7, &[1]), days(&[-400], 607, &[1])];
+        t.append(&future, no_maintenance()).await.unwrap();
         crate::flush().await;
         let want = complete(&store, "r_hour").await;
         maintain(&store).await.unwrap();
         assert_eq!(stored(&store, "r_hour").await, want);
         check_answers(&store, "a row from the future").await;
+
+        // If a retention dropped the first of these hours by a clock that was ahead, a rollup that starts over keeps
+        // its bucket, and writes it again.
+        let rollup = reopen(&store).table("iot.r_hour").await.unwrap();
+        start_over(&rollup, Some(days_ago(-400) + 10 * 3_600_000_000)).await.unwrap();
+        crate::flush().await;
+        let kept = stored(&store, "r_hour").await;
+        assert_eq!(kept.lines().count(), want.lines().count() - 1, "{kept}");
+        for (hour, there) in [("T00:00:00Z", true), ("T10:00:00Z", false)] {
+            let bucket = chrono::DateTime::from_timestamp_micros(days_ago(-400)).unwrap().format("%Y-%m-%d");
+            assert_eq!(kept.contains(&format!("{bucket}{hour}")), there, "{hour}: {kept}");
+        }
     }
 
     /// A day that another program deleted between others isn't what a retention drops: the days before it still take
