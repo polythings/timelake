@@ -39,7 +39,7 @@ Not built yet. `raised` and `cleared` remain, and a third `state`, `fired`, is f
 | Column | |
 |---|---|
 | `setting` | The `key` of the setting that applied, if a rule has several for a series |
-| `reason` | Why now: `rows`, `overdue`, `delay`, `aborted`, `window`, `schedule`, `repeat`, or `change` |
+| `reason` | Why now: `rows`, `overdue`, `delay`, `aborted`, `window`, `schedule`, `repeat`, `change`, or `forgotten` |
 | `until` | With `since`, the span that the event covers: rows with `since <= time < until`. A window or tick ends where the next one begins. A span that ends with a row ends a microsecond after it |
 | `rows` | How many rows the rule counted in the span |
 | `periods` | How many windows, ticks, or incidents the event stands for, mostly 1 |
@@ -51,10 +51,15 @@ Not built yet. `raised` and `cleared` remain, and a third `state`, `fired`, is f
 - The columns of the series key that a group doesn't have are null.
 - **No event replaces another** (D50). The table keeps one row for each series key and time. `setting` joins the key.
   And each event of a rule, setting, and group is later than the one before it: if its `time` isn't, it gets the next
-  microsecond. The state has the time of the last one. That matters for two occurrences with the same time, for one that
-  arrives late, and for a limit that moves twice on the same newest row. `since` and `until` keep the times of the rows.
+  microsecond. The state has the time of the last one. That matters for two occurrences with the same time, for one
+  that arrives late, and for a limit that moves twice on the same newest row. `since` and `until` keep the times of the
+  rows.
 - `incident` is made from the pipeline, the table, the rule, `setting`, the group, and `since`. `id` is made from it,
-  `state`, and `time`, since a repeat has the incident of the first event, and two events that fire can have one `since`.
+  `state`, and `time`, since a repeat has the incident of the first event, and two events that fire can have one
+  `since`.
+- **The columns of the series key have the widest type** that Iceberg lets their own become: `long` for `int`, `double`
+  for `float`, and 38 digits for a decimal. So the events table still fits when another engine widens one. Today the
+  pipeline doesn't open then.
 - **All of these columns come with the first change to the table,** null where nothing fills them yet. An events table
   without one of them stays an error, since Timelake can't add columns to a table. A kind of rule that comes later has
   to do with these columns, or needs a new events table until that is possible.
@@ -84,18 +89,18 @@ outputs:
   for those of others. What the target refuses for good, such as a message that is too large, goes to the dead-letter
   table with the reason, and later events of the series follow. A missing queue or a wrong password isn't such a
   refusal: every event would end up there because of a mistake in the configuration.
-- **Order** holds within a part of the source. When a series moves to another part
-  ([spec 36](0036-ingest-and-rules.md), D41), its last events from the old part can arrive after the first from the new.
+- **Order** holds within a part of the source. When a series moves to another part ([spec
+  36](0036-ingest-and-rules.md), D41), its last events from the old part can arrive after the first from the new.
 - **SQS:** in a FIFO queue, the message group is the rule's series or group as a hash, since a group id has at most 128
   characters, and the deduplication id is the event's `id`. SQS forgets it after 5 minutes, so a consumer still has to
   leave out ids that it has seen.
-- **Webhook:** an HTTP POST with the headers and the HMAC-SHA256 signature of the
-  [Standard Webhooks](https://www.standardwebhooks.com) specification. Status 2xx is success, and 400, 413, and 422 are
-  refusals. Anything else, no answer included, is tried again.
+- **Webhook:** an HTTP POST with the headers and the HMAC-SHA256 signature of the [Standard
+  Webhooks](https://www.standardwebhooks.com) specification. Status 2xx is success, and 400, 413, and 422 are refusals.
+  Anything else, no answer included, is tried again.
 - **CloudEvents** in JSON is the envelope: `id` is the event's, `source` the pipeline and table, `type`
   `dev.timelake.rule.raised` or the other states, `subject` the series or group, and `data` the event's row.
-- **On AWS Lambda** nothing runs between two calls. So a function waits for `Pipeline::deliver()` before it returns, and
-  a scheduled sweep sends what is left.
+- **On AWS Lambda** nothing runs between two calls. So a function waits for `Pipeline::deliver()` before it returns,
+  and a scheduled sweep sends what is left.
 - **Sinks that need a cloud's SDK** are features of the crate, off by default.
 
 ### Health of each series
@@ -107,7 +112,7 @@ by how often a series usually sends, with its rate and its gaps. Where it goes i
 
 | ID | Decision | Status |
 |---|---|---|
-| D36 | An incident is two events with ids of their own and an `incident` in common; the ids are made from what the event is about, never from when it was found | Proposed |
+| D36 | An incident is two events with ids of their own and an `incident` in common; the ids are made from what the event is about, never from when it was found | Accepted |
 | D43 | One events table for incidents and for rules that fire once, with a third state, `fired`. Alternative: a table of their own, which every sink and every query would have to join | Accepted |
 | D44 | An event covers `since <= time < until`, so windows and ticks touch without a gap or an overlap. Alternative: both ends included, which gives a window the end `12:59:59.999999` | Accepted |
 | D45 | The events table is the outbox, and each sink remembers how far it got by part and number. Alternative: a queue of files for each sink, which stores every event twice | Accepted |
@@ -128,4 +133,5 @@ by how often a series usually sends, with its rate and its gaps. Where it goes i
 - 2026-10-19: moved from SPEC.md into its own spec.
 - 2026-10-19: was spec 38; specs regrouped one per feature, with milestones on the roadmap.
 - 2026-12-24: the events table of the rules (spec 36), with ids and incidents
+- 2026-12-25: D36 accepted
 - 2026-12-25: the design of delivery, and of events that fire once and cover a span (rules, part 2)

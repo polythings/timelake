@@ -18,7 +18,7 @@ use axum::{Json, Router};
 use bytes::Bytes;
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
-use subtle::ConstantTimeEq;
+use timelake_service::{Limits, has_token};
 use tokio::net::TcpListener;
 
 use crate::config::{EpochUnit, HttpConfig, LINE_PROTOCOL_PATH};
@@ -26,7 +26,6 @@ use crate::error::{Error, PushError, Result, WaitError};
 use crate::payload::{Batch, Payload};
 use crate::pipeline::{Input, MAX_ID, Pipeline, Reservation};
 use crate::receipt::Committed;
-use crate::server::{self, Limits};
 
 /// How long a body that nobody needs is still read, and thrown away: of a request that was refused, or
 /// whose batch is known. Closing the connection on a client that is sending can cost it the answer.
@@ -92,7 +91,7 @@ impl HttpServer {
     /// Answers requests until `stop` resolves, then finishes those it has. What takes longer than any
     /// request should, `read_timeout` and `ack_timeout` and 5 s, is given up.
     pub async fn serve(self, stop: impl Future<Output = ()> + Send) {
-        server::serve(self.listener, self.routes, self.limits, stop).await;
+        timelake_service::serve(self.listener, self.routes, self.limits, stop).await;
     }
 }
 
@@ -180,11 +179,8 @@ impl Shared {
             }
             return Ok(());
         };
-        let given = headers.get(header::AUTHORIZATION).map_or(&b""[..], HeaderValue::as_bytes);
-        let (scheme, given) = given.split_at(given.iter().position(|&b| b == b' ').map_or(0, |space| space + 1));
         // `Token` is what InfluxDB's clients send.
-        let known = scheme.eq_ignore_ascii_case(b"Bearer ") || scheme.eq_ignore_ascii_case(b"Token ");
-        if known && bool::from(given.ct_eq(token.expose().as_bytes())) {
+        if has_token(headers, &["Bearer", "Token"], token.expose()) {
             return Ok(());
         }
         Err(Refusal::new(StatusCode::UNAUTHORIZED, "the Authorization header doesn't have the input's token"))

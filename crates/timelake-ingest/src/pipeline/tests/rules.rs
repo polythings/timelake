@@ -286,6 +286,59 @@ async fn rows_out_of_order_are_not_looked_at() {
     assert_eq!(count(&dir, "SELECT count(*) FROM iot.r").await, 5);
 }
 
+/// A device that couldn't send for half an hour sends its readings then, in their order. Another one, which
+/// reached another process all the while, is far ahead by that time.
+#[tokio::test]
+async fn a_device_that_was_offline_raises_its_alarms_when_its_readings_arrive() {
+    let dir = TempDir::new().unwrap();
+    let rules = "rules:
+  - {name: hot, range: {column: value, max: 80, hysteresis: 5}}
+  - {name: longer, range: {column: value, max: 80, for: 1m}}\n";
+    let pipeline = Pipeline::open(config(&dir, rules)).await.unwrap();
+    let other = Pipeline::open(config(&dir, rules)).await.unwrap();
+    commit(&pipeline, ndjson(&[reading("a", 0, 20.0), reading("b", 0, 20.0)])).await;
+    for (s, value) in [(600, 90.0), (900, 20.0), (1_800, 21.0)] {
+        commit(&other, ndjson(&[reading("b", s, value)])).await;
+    }
+    // The time after the device is `since`. When an incident ends, it is still the time at which it began,
+    // since both events are about the same incident, and its ids are made from that time.
+    let ahead = ["600 raised hot b 600 90.0", "900 cleared hot b 600 20.0"];
+    assert_eq!(events(&dir).await, ahead);
+
+    let kept = [(60, 85.0), (90, 86.0), (120, 87.0), (300, 20.0), (900, 95.0), (1_200, 60.0)];
+    for (n, readings) in kept.chunks(2).enumerate() {
+        // Together with newer ones of the other device.
+        let newer = reading("b", 1_801 + u32::try_from(n).unwrap(), 21.0);
+        let lines: Vec<_> = readings.iter().map(|(s, value)| reading("a", *s, *value)).chain([newer]).collect();
+        commit(&pipeline, ndjson(&lines)).await;
+    }
+    let expected = [
+        "60 raised hot a 60 85.0",
+        "120 raised longer a 60 87.0",
+        "300 cleared hot a 60 20.0",
+        "300 cleared longer a 60 20.0",
+        ahead[0],
+        "900 raised hot a 900 95.0",
+        ahead[1],
+        "1200 cleared hot a 900 60.0",
+    ];
+    assert_eq!(events(&dir).await, expected);
+    assert_eq!((pipeline.stats().rule_skips, other.stats().rule_skips), (0, 0));
+}
+
+/// Such a device sends what it measures now first, and what it kept after that: this is stored, but late.
+#[tokio::test]
+async fn readings_that_were_kept_raise_nothing_after_a_newer_one() {
+    let dir = TempDir::new().unwrap();
+    let pipeline = Pipeline::open(config(&dir, HOT)).await.unwrap();
+    commit(&pipeline, ndjson(&[reading("a", 0, 20.0)])).await;
+    commit(&pipeline, ndjson(&[reading("a", 1_800, 90.0), reading("a", 60, 95.0)])).await;
+    commit(&pipeline, ndjson(&[reading("a", 120, 20.0), reading("a", 180, 99.0)])).await;
+    commit(&pipeline, ndjson(&[reading("a", 1_860, 20.0)])).await;
+    assert_eq!(events(&dir).await, ["1800 raised hot a 1800 90.0", "1860 cleared hot a 1800 20.0"]);
+    assert_eq!((pipeline.stats().rule_skips, count(&dir, "SELECT count(*) FROM iot.r").await), (3, 6));
+}
+
 /// Processes that share a source by its parts each write the state of theirs.
 #[tokio::test]
 async fn each_part_of_a_source_has_its_own_state() {
