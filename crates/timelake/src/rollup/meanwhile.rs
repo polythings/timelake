@@ -342,15 +342,41 @@ async fn a_commit_during_maintenance_is_not_missed() {
 }
 
 /// The same with the other one's work before each of the requests.
+async fn is_not_missed_at_any_time(shared: bool, indexed: bool) {
+    const AT_ONCE: usize = 40;
+    let mut most = 0;
+    loop {
+        let reached = last((most + 1..=most + AT_ONCE).map(Before::Request), shared, indexed).await;
+        most += reached;
+        if reached < AT_ONCE {
+            break;
+        }
+    }
+    assert!((20..400).contains(&most), "{most} requests");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "takes minutes"]
 async fn a_commit_at_any_time_of_maintenance_is_not_missed() {
-    for shared in [false, true] {
-        for indexed in [false, true] {
-            let most = last((1..=400).map(Before::Request), shared, indexed).await;
-            assert!((20..400).contains(&most), "{most} requests, shared: {shared}");
-        }
-    }
+    is_not_missed_at_any_time(false, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "takes minutes"]
+async fn a_commit_at_any_time_of_maintenance_without_an_index_is_not_missed() {
+    is_not_missed_at_any_time(false, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "takes minutes"]
+async fn a_commit_at_any_time_of_shared_maintenance_is_not_missed() {
+    is_not_missed_at_any_time(true, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "takes minutes"]
+async fn a_commit_at_any_time_of_shared_maintenance_without_an_index_is_not_missed() {
+    is_not_missed_at_any_time(true, false).await;
 }
 
 /// The shared writer's host over the engine's storage.
