@@ -23,13 +23,13 @@ use std::sync::Arc;
 use bytes::Bytes;
 use iceberg::spec::TableMetadata;
 use timelake_format::commit::{Dropped, MAX_ATTEMPTS, Put, VersionId};
-use timelake_format::layout::{hint_uri, is_timelakes, metadata_uri, metadata_version};
+use timelake_format::layout::{head_uri, hint_uri, is_timelakes, metadata_uri, metadata_version};
 
 use super::Lake;
 use crate::TableName;
 use crate::commit::{PutResult, back_off, dropped, gave_up, put_version, remove_own};
 use crate::error::{Error, Result};
-use crate::storage::{ETag, VersionedWrite};
+use crate::storage::{ETag, ListedObject, VersionedWrite};
 use crate::table::Table;
 
 /// Attempts to replace a hint that others keep changing; they write newer ones.
@@ -64,8 +64,9 @@ enum Marked {
     Before(u64),
     /// This process put the marker, of this version.
     Now(u64),
-    /// Another process dropped the table and created another one, which stays.
-    Replaced,
+    /// Another process dropped the table and created another one, which stays, also if that is dropped by now without its
+    /// files. The version of the first one's marker, if there is one.
+    Replaced(Option<u64>),
 }
 
 /// What became of a version that this process put to be the first of a table, or a marker.
@@ -155,8 +156,12 @@ impl Lake {
         if ours {
             return Ok(Placed::Newest(e_tag));
         }
-        // Left there, it is below the newest version, where nobody reads it.
-        let _ = remove_own(self.storage(), &metadata_uri(location, version), bytes).await;
+        // Others may have used the table already, and dropped it without its files: then this one stays with them. In
+        // other cases it is below the newest version, where nobody reads it.
+        let marker = self.marker_of(location, &table.metadata().uuid().to_string()).await;
+        if marker.is_ok_and(|marker| marker.is_none_or(|(_, marker)| !marker.files_kept)) {
+            let _ = remove_own(self.storage(), &metadata_uri(location, version), bytes).await;
+        }
         Ok(Placed::Not)
     }
 
@@ -179,7 +184,9 @@ impl Lake {
     /// an error. Returns whether there was a table, or files of one, to delete.
     ///
     /// This drops the table that has the name now. After an error, another process may have created a
-    /// new one since: calling it again drops that one.
+    /// new one since: calling it again drops that one. If another process has created one before the files of the
+    /// old one were deleted, they stay beside it, and this is an error ([`Error::Conflict`]), also if it can't be told
+    /// whether they are still there.
     ///
     /// [`drop_table_keeping_files`]: Self::drop_table_keeping_files
     pub async fn drop_table<N>(&self, name: N) -> Result<bool>
@@ -196,7 +203,11 @@ impl Lake {
                 self.clean(&name, &location, Some(marker)).await?;
                 true
             }
-            Marked::Replaced => true,
+            Marked::Replaced(marker) => {
+                let files = self.storage().list(&location).await?;
+                self.left_beside_the_next(&name, &location, marker, files).await?;
+                true
+            }
         };
         // The table is gone; a stale index entry only makes index-based readers see "not found".
         let _ = self.write_tables_index().await;
@@ -226,7 +237,7 @@ impl Lake {
         match marked {
             Marked::Nothing => Err(Error::NotFound(name.to_string())),
             Marked::Before(_) => Err(dropped(&name)),
-            Marked::Now(_) | Marked::Replaced => Ok(()),
+            Marked::Now(_) | Marked::Replaced(_) => Ok(()),
         }
     }
 
@@ -266,10 +277,8 @@ impl Lake {
             match (first.get_or_insert_with(|| (table.clone(), marker.is_some())), &table) {
                 ((first, _), table) if first == table => {}
                 ((Some(first), false), Some(_)) => {
-                    if files == Files::Deleted && self.were_kept(location, first).await? {
-                        return Err(still_there(name));
-                    }
-                    return Ok(Marked::Replaced);
+                    let marker = self.marker_of(location, first).await?;
+                    return Ok(Marked::Replaced(marker.map(|(version, _)| version)));
                 }
                 _ => return Err(changed()),
             }
@@ -283,18 +292,18 @@ impl Lake {
         Err(gave_up(name))
     }
 
-    /// Whether the table with `table_uuid`, which was at `location` before the one that is there, was dropped without
-    /// its files.
-    async fn were_kept(&self, location: &str, table_uuid: &str) -> Result<bool> {
+    /// The marker of the table with `table_uuid`, if it was dropped at `location`, and its version.
+    async fn marker_of(&self, location: &str, table_uuid: &str) -> Result<Option<(u64, Dropped)>> {
         for (version, file) in self.listed_versions(location).await? {
             if file.size <= Dropped::MAX_BYTES
                 && let Some(file) = self.storage().read_opt(&metadata_uri(location, version)).await?
-                && Dropped::read(&file).is_some_and(|m| m.files_kept && m.table_uuid.as_deref() == Some(table_uuid))
+                && let Some(marker) = Dropped::read(&file)
+                && marker.table_uuid.as_deref() == Some(table_uuid)
             {
-                return Ok(true);
+                return Ok(Some((version, marker)));
             }
         }
-        Ok(false)
+        Ok(None)
     }
 
     /// Puts `marker` as version `version`, and checks that no version of its table is above it. If one is, the number was
@@ -330,7 +339,7 @@ impl Lake {
 
     /// Deletes what is left of the tables that were dropped at `location`, whose newest marker is `marker`
     /// (`None`: there is no version). Nothing is deleted if there is a newer version, since files of that table can be
-    /// among those listed; it is an error if what was to be deleted is still there. Without a marker, it is what
+    /// among those listed: see [`left_beside_the_next`](Self::left_beside_the_next). Without a marker, it is what
     /// Timelake 0.7.0 left of a table; nothing is deleted, and it is an error, if there are other files, too. Returns
     /// whether there was anything to delete.
     async fn clean(&self, name: &TableName, location: &str, marker: Option<u64>) -> Result<bool> {
@@ -338,8 +347,8 @@ impl Lake {
         // Listed after the files (see the module's documentation).
         let versions = self.listed_versions(location).await?;
         if versions.keys().next_back() > marker.as_ref() {
-            let is_there = marker.is_some_and(|marker| versions.keys().any(|&version| version < marker));
-            return if is_there { Err(still_there(name)) } else { Ok(false) };
+            files.retain(|file| marker.is_some() || is_timelakes(location, &file.uri));
+            return self.left_beside_the_next(name, location, marker, files).await;
         }
         if let Some(marker) = marker {
             self.raise_hint(location, marker).await?;
@@ -371,6 +380,38 @@ impl Lake {
         Ok(anything)
     }
 
+    /// Another process has created the next table above `marker` before this one deleted `listed`, the files at
+    /// `location`. Deletes nothing. It is an error if some of the files of the dropped table are still there, and also
+    /// if that can't be told: only the versions say by their names which of the two tables they are of. Returns whether
+    /// there were any.
+    async fn left_beside_the_next(
+        &self,
+        name: &TableName,
+        location: &str,
+        marker: Option<u64>,
+        listed: Vec<ListedObject>,
+    ) -> Result<bool> {
+        // The next table replaces these two.
+        let shared = [hint_uri(location), head_uri(location)];
+        let is_newer = |uri: &str| metadata_version(uri).is_some_and(|version| Some(version) > marker);
+        let is_marker = |uri: &str| marker.is_some() && metadata_version(uri) == marker;
+        let mut left: Vec<String> = listed.into_iter().map(|file| file.uri).collect();
+        // If no version of the next table is among them, no other file of it is.
+        let of_both = left.iter().any(|uri| is_newer(uri));
+        left.retain(|uri| !shared.contains(uri) && !is_newer(uri) && !is_marker(uri));
+        let (old, unclear): (Vec<_>, Vec<_>) =
+            left.into_iter().partition(|uri| !of_both || metadata_version(uri).is_some());
+        // Another drop may have deleted them since.
+        let now = self.storage().list(location).await?;
+        if old.iter().any(|uri| now.iter().any(|file| file.uri == *uri)) {
+            return Err(beside_the_next(name, "its files are still there"));
+        }
+        if !unclear.is_empty() {
+            return Err(beside_the_next(name, "its files may still be there"));
+        }
+        Ok(!old.is_empty())
+    }
+
     /// Points the version hint at `version`, unless it names a later one.
     pub(super) async fn raise_hint(&self, location: &str, version: u64) -> Result<()> {
         let uri = hint_uri(location);
@@ -389,11 +430,11 @@ impl Lake {
     }
 }
 
-/// Another process created the next table before the files of the one that was dropped were deleted.
-fn still_there(name: &TableName) -> Error {
+/// The table `name` was dropped, and another process created the next one before the files were deleted.
+fn beside_the_next(name: &TableName, files: &str) -> Error {
     Error::Conflict(format!(
-        "{name}: the table was dropped, but its files are still there, since another process has created a new table of \
-         this name already. Dropping that one deletes them, too"
+        "{name}: the table was dropped, but {files}, since another process has created a new table of this name already. \
+         Dropping that one deletes them, too"
     ))
 }
 

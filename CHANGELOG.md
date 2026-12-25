@@ -393,7 +393,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   table's last version, and the version hint: two small files. The next table goes on from the marker's number instead
   of starting at version 1 again, so nothing of the old table is ever above it. A drop that was cut short is finished
   by the next one. As before, `drop_table` drops the table that has the name when it is called: if another process has
-  created a new one since, repeating the drop deletes that one. The errors say so. **If you write to a table from
+  created a new one since, repeating the drop deletes that one. The errors say so. If the new one is there before the
+  files of the old one were deleted, they stay beside it, and the drop is an error. **If you write to a table from
   several processes, or read the lake from them, upgrade all of them before you drop it.** With Timelake 0.7.0 beside
   newer versions:
   - `SHOW TABLES` and queries on `information_schema` fail in 0.7.0 for the whole lake as long as there is a name whose

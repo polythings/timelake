@@ -44,13 +44,20 @@ concurrent writers need nothing but the bucket.
      Only the name counts, not which table an earlier call was about: if there is a new one by then, that is dropped.
   2. List the versions. If one of the same table is above the marker, the number was free because expiry had deleted
      that version: remove the marker and start again, bound to the `table-uuid` seen first, for at most ten rounds. If
-     a table of another `table-uuid` is there, the first one was dropped by someone else, and this one stays.
-     The `table-uuid` is known for one call only.
-  3. List the files to delete, then the versions, and stop if one is above the marker, with an error if a version of the
-     dropped table is still there: its files stay beside the next table until that one is dropped. In this order: a file
-     of the next table is there only after that table's first version, so with none above, no such file is among those
-     listed. The head is the exception, as it has the same name for every table: a drop can delete the one that the
-     next table has just written. That costs its readers requests until its next commit.
+     a table of another `table-uuid` is there, the first one was dropped by someone else, and this one stays, with its
+     files, also if it was dropped by then without them. Whether the files of the first one are gone is looked up as
+     in step 3. The `table-uuid` is known for one call only.
+  3. List the files to delete, then the versions. In this order: a file of the next table is there only after that
+     table's first version, so with none above the marker, no such file is among those listed. The head is the
+     exception, as it has the same name for every table: a drop can delete the one that the next table has just written.
+     That costs its readers requests until its next commit. With a version above the marker, the drop deletes nothing,
+     and what is left of the old table stays beside the next one until that is dropped. A drop that says it is done has
+     to be right, so it looks at the files again:
+     - Those listed before the next table was there are the old table's, and so are the versions below the marker. If
+       one of them is still there, the drop is an error that says so.
+     - Other names don't say which of the two tables they are of. If there are such files, it is an error, too: the
+       files of the old table *may* still be there.
+     - If there are neither, the drop is done: another process has deleted them.
   4. Write the hint, then delete the versions, the oldest first, and then the other files. A process that has version K
      open takes it for the newest one if K is there and K+1 isn't. They go in groups, in order: 1,000 with one request
      on S3, 256 on Azure, and 10 side by side elsewhere. If the drop is killed while a group goes, such a process can
@@ -77,6 +84,7 @@ concurrent writers need nothing but the bucket.
   | Expiry of old metadata files | Goes down to the newest marker. If that one says that files are kept, all below it stay |
   | A commit or an append that failed | Deletes the files it wrote itself |
   | The hint and the head | The next table replaces them: every table has them under the same names |
+  | A pipeline that saves the state of its rules (`ingest/<pipeline>/rules/<table-uuid>/`, [spec 36](0036-ingest-and-rules.md)) | Each table's is under its own `table-uuid`. The next table's pipeline neither reads nor deletes that of the old one |
   | A drop with files | Deletes everything in the directory |
   | A clean-up of stray files ([#50](https://github.com/polythings/timelake/issues/50), not built) | Has to leave all that is older than the newest marker that says so |
 
@@ -142,7 +150,8 @@ concurrent writers need nothing but the bucket.
 - 2026-12-25: dropping a table without its files, for the REST catalog. Considered: refusing a drop that doesn't ask for
   a purge. It would break the ordinary `DROP TABLE` of every engine, since none asks for one by default.
 - 2026-12-25: a drop that finds a new table before it has deleted the old one's files fails and says that they are still
-  there. Before, it returned as if they were gone.
+  there, or that it can't tell. Before, it returned as if they were gone. Considered: going by the time that the store
+  gives each file. It has whole seconds on S3, and a table can be created in the second of the drop.
 - 2026-12-25: tables in S3 directory buckets, which list whole directories only (#451). Tested by hand in a real one,
   with one writer and with six: 280 appends, none failed, no rows missing.
 - 2026-12-25: a warehouse is in the folder that was named, whatever characters its path has (#323). Considered: refusing

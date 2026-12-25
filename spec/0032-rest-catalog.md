@@ -187,8 +187,8 @@ a commit can't both happen. A commit that comes later is 404, and one that came 
   get rid of them. With nothing left it is 404, too.
 - **`purgeRequested`** is `true` or `false` in any letter case, since `PyIceberg` sends `True`. Anything else is 400.
 - **Files of another program** where the table would be: 404, and a purge says which files are in the way (400).
-- **A new table before a purge has deleted the files** is 409: the old table is dropped, and its files are still there.
-  They go when the new one is purged.
+- **A new table before a purge has deleted the files** is 409: the old table is dropped, and its files are still there,
+  or may be, where the catalog can't tell them from those of the new one. They go when the new one is purged.
 - **An unknown outcome** is 500 `CommitStateUnknownException`, as after a commit. The same request again tells: 404 if
   the table is gone. A new table may have the name by then, so a client should look before it repeats a drop.
 - A drop runs to its end when the client hangs up.

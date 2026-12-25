@@ -131,6 +131,57 @@ async fn all_there(store: &Arc<FaultyStore>, kept: &BTreeMap<String, Bytes>, cas
     }
 }
 
+/// What a drop with files says of those that were to be deleted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Says {
+    Gone,
+    StillThere,
+    MayBeThere,
+}
+
+/// What a drop with files says that another process stood beside, which had dropped the table, too, or created `new`.
+/// It has to be so of the files that were there `before`: "gone" only if none of them is left. And the new table is
+/// there with its `n` rows from 200 on, unless the drop looked only when it was there already, and dropped that.
+async fn says(
+    store: &Arc<FaultyStore>,
+    dropped: &Result<bool, Error>,
+    before: &BTreeMap<String, Bytes>,
+    (new, n): (&Table, i32),
+    case: &str,
+) -> Says {
+    let now = contents(store).await;
+    let left: Vec<_> = before.keys().filter(|name| now.contains_key(*name)).collect();
+    let says = match dropped {
+        Ok(_) => Says::Gone,
+        Err(Error::Conflict(e)) if e.contains("its files are still there") => Says::StillThere,
+        Err(Error::Conflict(e)) if e.contains("its files may still be there") => Says::MayBeThere,
+        Err(e) => panic!("{case}: {e}"),
+    };
+    assert!(says != Says::Gone || left.is_empty(), "{case}: {dropped:?}, but there are {left:?}");
+    assert!(says != Says::StillThere || !left.is_empty(), "{case}: {dropped:?}, but there are none");
+    if marker(store, new.version() + 1).await.is_some() {
+        assert_eq!((says, files(store).await.len()), (Says::Gone, 2), "{case}");
+    } else {
+        there(store, new, case).await;
+        assert_eq!(devices(store).await, rows(200..200 + n), "{case}");
+    }
+    says
+}
+
+/// Creates the next table and appends two rows; `None` if the old one is there still.
+async fn next_table(store: &Arc<FaultyStore>) -> Option<Table> {
+    let mut new = match reopen(store).create_table("iot.r", &schema(), opts()).await {
+        Ok(new) => new,
+        Err(Error::AlreadyExists(_)) => return None,
+        Err(e) => panic!("{e}"),
+    };
+    for i in 200..202 {
+        new = append(&new, i).await.unwrap();
+    }
+    crate::flush().await;
+    Some(new)
+}
+
 /// A drop that keeps the files adds its marker and changes the hint, and nothing else. Only a drop that deletes files
 /// deletes them.
 #[tokio::test]
@@ -245,19 +296,30 @@ async fn requests_for_kept_lists_of_files() {
 }
 
 /// A table dropped without its files can be taken back: with its last metadata as the version after the marker, it is
-/// there as before, and a writer that had it open goes on.
+/// there as before, and a writer that had it open goes on. It doesn't need its head: a drop of an older table of the name
+/// that was still deleting files can have deleted that.
 #[tokio::test]
 async fn kept_files_are_enough_to_take_the_table_back() {
-    let (lake, store) = faulty_lake();
-    let t = table_with(&lake, opts(), 0..4).await;
-    crate::flush().await;
-    reopen(&store).drop_table_keeping_files("iot.r").await.unwrap();
-    let storage = reopen(&store).storage().clone();
-    let last = storage.read(&metadata_uri(LOCATION, 5)).await.unwrap();
-    assert!(storage.write_if_absent(&metadata_uri(LOCATION, 7), last).await.unwrap());
-    assert_eq!(devices(&store).await, rows(0..4));
-    assert_eq!(append(&t, 4).await.unwrap().version(), 8);
-    assert_eq!(devices(&store).await, rows(0..5));
+    for deleted in [false, true] {
+        let (lake, store) = faulty_lake();
+        let t = table_with(&lake, opts(), 0..4).await;
+        crate::flush().await;
+        reopen(&store).drop_table_keeping_files("iot.r").await.unwrap();
+        let storage = reopen(&store).storage().clone();
+        let head = head_uri(LOCATION);
+        assert!(storage.read_opt(&head).await.unwrap().is_some());
+        if deleted {
+            storage.delete(&head).await.unwrap();
+        }
+        let last = storage.read(&metadata_uri(LOCATION, 5)).await.unwrap();
+        assert!(storage.write_if_absent(&metadata_uri(LOCATION, 7), last).await.unwrap());
+        assert_eq!(devices(&store).await, rows(0..4), "{deleted}");
+        assert_eq!(append(&t, 4).await.unwrap().version(), 8, "{deleted}");
+        assert_eq!(devices(&store).await, rows(0..5), "{deleted}");
+        crate::flush().await;
+        assert!(storage.read_opt(&head).await.unwrap().is_some(), "{deleted}");
+        assert_eq!(devices(&store).await, rows(0..5), "{deleted}");
+    }
 }
 
 /// A drop that keeps the files is cut short at any of its requests: the table is there, or it is dropped, and every file
@@ -394,6 +456,38 @@ async fn files_kept_by_another_process_during_a_drop() {
         }
     }
     assert!(refused > 0);
+}
+
+/// A drop that deletes the files stands at any of its requests while another process drops the table, creates the next
+/// one, and drops that without its files. They are of a table that the first drop has never seen, and stay.
+#[tokio::test]
+async fn files_kept_of_the_next_table_during_a_drop() {
+    let (table, requests) = table_to_drop().await;
+    let mut deleted = 0;
+    for request in 1..=requests {
+        let case = format!("request {request} of {requests}");
+        let store = table.fork();
+        let dropping = reopen(&store);
+        let mut held = store.hold_request(request);
+        let (dropped, kept) = tokio::join!(dropping.drop_table("iot.r"), async {
+            held.arrived().await;
+            reopen(&store).drop_table("iot.r").await.unwrap();
+            next_table(&store).await.unwrap();
+            reopen(&store).drop_table_keeping_files("iot.r").await.unwrap();
+            crate::flush().await;
+            let kept = contents(&store).await;
+            held.release();
+            kept
+        });
+        if files(&store).await.len() == 2 {
+            assert!(dropped.unwrap(), "{case}");
+            deleted += 1;
+            continue;
+        }
+        assert!(matches!(dropped, Ok(_) | Err(Error::Conflict(_))), "{case}: {dropped:?}");
+        all_there(&store, &kept, &case).await;
+    }
+    assert_eq!(deleted, 2, "only before it has seen a table");
 }
 
 /// The files kept of a table are to be deleted while another process creates the next table under the name. If that one
@@ -617,26 +711,116 @@ async fn a_writer_leaves_the_marker_alone() {
     assert_eq!(files(&store).await.len(), 2);
 }
 
-/// Two drops of one table. The second one's put is refused, as the first one has dropped it, and another
-/// process has created and filled the next one.
+/// Two drops of one table. The second one's put is refused, as the first one has dropped it, and another process has
+/// created the next one. Without rows, that one has no files that could be of the old table. With rows, the second drop
+/// can't tell whether the first one has deleted all of them, or was killed before that: "done" could be wrong.
 #[tokio::test]
 async fn a_drop_that_came_second_leaves_the_next_table_alone() {
-    let (lake, store) = faulty_lake();
-    table_with(&lake, opts(), 0..6).await;
-    crate::flush().await;
-    let (first, second) = (reopen(&store), reopen(&store));
-    let mut put = store.hold(Op::Put, "/v8.metadata.json");
-    let (dropped, new) = tokio::join!(second.drop_table("iot.r"), async {
-        put.arrived().await;
-        first.drop_table("iot.r").await.unwrap();
-        let new = table_with(&first, opts(), 200..203).await;
+    for (n, expected) in [(0, Says::Gone), (3, Says::MayBeThere)] {
+        let (lake, store) = faulty_lake();
+        table_with(&lake, opts(), 0..6).await;
         crate::flush().await;
-        put.release();
-        new
-    });
-    dropped.unwrap();
-    there(&store, &new, "after the second drop").await;
-    assert_eq!(devices(&store).await, rows(200..203));
+        let before = contents(&store).await;
+        let (first, second) = (reopen(&store), reopen(&store));
+        let mut put = store.hold(Op::Put, "/v8.metadata.json");
+        let (dropped, new) = tokio::join!(second.drop_table("iot.r"), async {
+            put.arrived().await;
+            first.drop_table("iot.r").await.unwrap();
+            let new = table_with(&first, opts(), 200..200 + n).await;
+            crate::flush().await;
+            put.release();
+            new
+        });
+        let case = format!("{n} rows");
+        assert_eq!(says(&store, &dropped, &before, (&new, n), &case).await, expected, "{case}: {dropped:?}");
+    }
+}
+
+/// Another process drops the table, and is killed when its request `n` is at the store, or it was done before.
+async fn drop_until(store: &Arc<FaultyStore>, n: usize) {
+    let (other, mut held) = (reopen(store), store.hold_request(n));
+    tokio::select! {
+        _ = held.arrived() => {}
+        _ = other.drop_table("iot.r") => {}
+    }
+    store.cut(None);
+}
+
+/// One of two drops of a table stands at any of its requests. The other one is killed at any of its own, or the store
+/// refuses to delete, and another process creates the next table. The first drop doesn't say that it is done while files
+/// of the old table are there.
+#[tokio::test]
+async fn a_drop_beside_one_that_was_cut_short() {
+    let (table, requests) = table_to_drop().await;
+    let before = contents(&table).await;
+    let (mut said, mut last) = (BTreeMap::new(), BTreeMap::new());
+    for (request, other) in (1..=requests).flat_map(|request| (0..=requests).map(move |other| (request, other))) {
+        let case = format!("request {request} of {requests}, the other one ends at {other}, or can't delete");
+        let store = table.fork();
+        let dropping = reopen(&store);
+        let mut held = store.hold_request(request);
+        let (dropped, new) = tokio::join!(dropping.drop_table("iot.r"), async {
+            held.arrived().await;
+            if other == 0 {
+                store.fail(Op::Delete, ".parquet");
+                let _ = reopen(&store).drop_table("iot.r").await;
+                store.heal();
+            } else {
+                drop_until(&store, other).await;
+            }
+            // Many of its requests change nothing.
+            let left = contents(&store).await;
+            let new = if other > 1 && left == last { Err(()) } else { Ok(next_table(&store).await) };
+            last = left;
+            held.release();
+            new
+        });
+        let Ok(new) = new else { continue };
+        if let Some(new) = new {
+            *said.entry(says(&store, &dropped, &before, (&new, 2), &case).await).or_insert(0) += 1;
+        } else {
+            // Neither had put its marker.
+            assert!(dropped.unwrap(), "{case}");
+            assert_eq!(files(&store).await.len(), 2, "{case}");
+        }
+    }
+    assert_eq!(said.len(), 3, "{said:?}");
+}
+
+/// A drop is killed at any of its requests, and the next one, which is to finish its work, stands at any of its own
+/// while another process creates the next table. It doesn't say that there was nothing to delete while files of the
+/// old table are there.
+#[tokio::test]
+async fn a_table_created_while_a_drop_is_finished() {
+    let (table, requests) = table_to_drop().await;
+    let (old, before) = (reopen(&table).table("iot.r").await.unwrap(), contents(&table).await);
+    let (mut said, mut last) = (BTreeMap::new(), vec![]);
+    for request in 1..=requests {
+        let cut_short = table.fork();
+        drop_until(&cut_short, request).await;
+        let left = files(&cut_short).await;
+        if marker(&cut_short, old.version() + 1).await.is_none() || left == last {
+            continue;
+        }
+        last = left;
+        let copy = cut_short.fork();
+        copy.cut(None);
+        reopen(&copy).drop_table("iot.r").await.unwrap();
+        for second in 1..=copy.requests() {
+            let case = format!("cut at {request} of {requests}, the next one held at {second}");
+            let store = cut_short.fork();
+            let dropping = reopen(&store);
+            let mut held = store.hold_request(second);
+            let (dropped, new) = tokio::join!(dropping.drop_table("iot.r"), async {
+                held.arrived().await;
+                let new = next_table(&store).await.expect("the old one is dropped");
+                held.release();
+                new
+            });
+            *said.entry(says(&store, &dropped, &before, (&new, 2), &case).await).or_insert(0) += 1;
+        }
+    }
+    assert_eq!(said.len(), 3, "{said:?}");
 }
 
 /// A table of a few versions, and how many requests dropping it takes.
@@ -930,6 +1114,51 @@ async fn a_late_create_does_not_bring_a_dropped_table_back() {
         reopen(&store).drop_table("iot.r").await.unwrap();
         assert_eq!(files(&store).await.len(), 2);
     }
+}
+
+/// A create stands at any of its requests while another process opens the table, or creates it, appends, and drops it
+/// without its files. The create goes on from there with a new table, and all files of the dropped one stay, also the
+/// first version, which the create may have put itself.
+#[tokio::test]
+async fn a_create_beside_a_drop_that_keeps_the_files() {
+    let (lake, store) = faulty_lake();
+    store.cut(None);
+    lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+    let (requests, mut own) = (store.requests(), 0);
+    for request in 1..=requests {
+        let case = format!("request {request} of {requests}");
+        let (lake, store) = faulty_lake();
+        let mut held = store.hold_request(request);
+        let (arrow, options) = (schema(), opts());
+        let (created, kept) = tokio::join!(lake.create_table("iot.r", &arrow, options), async {
+            held.arrived().await;
+            let other = reopen(&store);
+            let mut table = match other.table("iot.r").await {
+                Ok(table) => {
+                    own += 1;
+                    table
+                }
+                Err(_) => other.create_table("iot.r", &arrow, opts()).await.unwrap(),
+            };
+            for i in 0..2 {
+                table = append(&table, i).await.unwrap();
+            }
+            other.drop_table_keeping_files("iot.r").await.unwrap();
+            crate::flush().await;
+            let kept = contents(&store).await;
+            held.release();
+            kept
+        });
+        crate::flush().await;
+        all_there(&store, &kept, &case).await;
+        match created {
+            Ok(created) if created.version() > 1 => there(&store, &created, &case).await,
+            // It had seen that it is the newest version before the others came.
+            Ok(_) => nothing_there(&store).await,
+            Err(e) => panic!("{case}: {e}"),
+        }
+    }
+    assert!(own > 0, "it never stood after its put");
 }
 
 /// While a drop stands before its put, the table goes on, and expiry frees the number. The marker is then
