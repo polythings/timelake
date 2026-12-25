@@ -262,7 +262,13 @@ fn looks(rng: &mut StdRng, corrected: bool) -> Vec<(i64, Newest)> {
         }
         // The clock of the process can be ahead.
         let ahead = if rng.random_bool(0.1) { rng.random_range(1..60) } else { 0 };
-        looks.push((now + ahead, newest.clone()));
+        let mut seen = newest.clone();
+        if corrected && rng.random_bool(0.1) {
+            // For a while, nobody knows when a site was heard of.
+            let site = SITES[rng.random_range(0..2)];
+            seen.iter_mut().filter(|((of, _), _)| *of == site).for_each(|(_, time)| *time = 9_999);
+        }
+        looks.push((now + ahead, seen));
     }
     looks
 }

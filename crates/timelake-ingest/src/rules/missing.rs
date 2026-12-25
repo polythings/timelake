@@ -217,7 +217,9 @@ impl MissingData {
         let there: HashSet<&Arc<str>> = names.iter().collect();
         for (name, series) in known.iter_mut().filter(|(name, _)| !there.contains(name)) {
             if let Some(mut memory) = series.rules.remove(&self.name) {
-                self.telling.forget(&mut memory, series.last, &mut told);
+                // The time in the state can be the one of rows that another rule is about.
+                let last = memory.since.unwrap_or(series.last);
+                self.telling.forget(&mut memory, last, &mut told);
                 whole.remember_told(is_group, &self.name, name, &memory);
                 silent.events.extend(told.drain(..).map(|told| self.event(name, told)));
             }
@@ -341,6 +343,25 @@ mod tests {
         assert_eq!(look(100, &[("a", 95)]), [(true, 95 * HOUR, 97 * HOUR)]);
         assert_eq!(look(101, &[("a", 90)]), []);
         assert_eq!(look(102, &[]), [(false, 95 * HOUR, 95 * HOUR + 1)]);
+    }
+
+    /// Rules share the time of a group's newest row, and it can be the one of a row that only the other is about.
+    #[test]
+    fn an_incident_whose_rows_are_gone_ends_as_if_no_other_rule_was_there() {
+        let (context, columns) = (SessionContext::new().state(), DFSchema::try_from(missing().schema).unwrap());
+        let events = |rules: usize| {
+            let (mut missing, mut state) = (missing(), State::default());
+            missing.rules.truncate(rules);
+            missing.rules.iter_mut().for_each(|rule| rule.per = Some(vec![]));
+            missing.rules[0].filter = Some(Condition::new(&context, &columns, "device = 'a'").unwrap());
+            let mut look = |now, newest: &[(&str, i64)]| look_at(&missing, &mut state, now, newest).events;
+            let mut events = look(100, &[("a", 95), ("b", 95)]);
+            events.extend(look(130, &[("a", 95), ("b", 101)]));
+            events.extend(look(131, &[]));
+            assert_eq!(events.len(), 2 * rules);
+            events.into_iter().filter(|event| event.rule == 0).map(|event| event.told.change).collect::<Vec<_>>()
+        };
+        assert_eq!(events(2), events(1));
     }
 
     /// Another machine's clock was ahead when it found the event, and nobody waits until that time has come.
