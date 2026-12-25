@@ -177,6 +177,8 @@ pub mod property {
     pub const ROLLUP_REFRESH_INTERVAL: &str = "timelake.rollup-refresh-interval";
     /// How long the Timelake reader uses a table version without checking for a newer one.
     pub const VERSION_CHECK_INTERVAL: &str = "timelake.version-check-interval";
+    /// How long a commit keeps trying while other writers commit first.
+    pub const COMMIT_TIMEOUT: &str = "timelake.commit-timeout";
     /// Rows per Parquet data page in the files written.
     pub const DATA_PAGE_ROWS: &str = "timelake.data-page-rows";
     /// Iceberg's Parquet codec: `zstd` (default), `lz4`, `snappy`, `gzip`, `brotli`, or `uncompressed`.

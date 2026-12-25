@@ -175,7 +175,9 @@ fn changed(text: &dyn Array, parsed: &ArrayRef) -> Result<Option<usize>, ArrowEr
 }
 
 /// Whether `number`, with `bits` of precision, isn't what `text` says. A fraction is the nearest number, as everywhere.
-/// A whole number can be an id, so it has to be exact, and one that is too large doesn't become infinite.
+/// So is a whole number with a point or an exponent, which is how programs write a float: the one after 123456784 is
+/// "123456790.0" for many of them. Only digits can be an id, so they have to be exact, and what is too large doesn't
+/// become infinite.
 fn is_changed_float(text: &str, number: f64, bits: u32) -> bool {
     if number.is_infinite() {
         return text.bytes().any(|b| b.is_ascii_digit());

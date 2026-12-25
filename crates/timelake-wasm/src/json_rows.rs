@@ -3,12 +3,17 @@
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
-use arrow_array::{Array, ArrayRef, Int64Array, RecordBatch, TimestampMicrosecondArray};
+use arrow_array::{
+    Array, ArrayRef, Int64Array, ListArray, MapArray, RecordBatch, StructArray, TimestampMicrosecondArray,
+};
 use arrow_cast::cast;
-use arrow_schema::{ArrowError, DataType, Field, FieldRef, Schema, SchemaRef, TimeUnit};
+use arrow_json::ReaderBuilder;
+use arrow_json::reader::Decoder;
+use arrow_schema::{ArrowError, DataType, FieldRef, Schema, SchemaRef};
+use arrow_select::nullif::nullif;
 use arrow_select::zip::zip;
-use serde_json::{Map, Value};
 use timelake_format::error::{WriteError, WriteResult};
+use timelake_format::rows::convert;
 use timelake_format::text;
 
 /// JSON rows decoded into one batch at a time.
@@ -18,25 +23,21 @@ const BATCH_ROWS: usize = 8 * 1024;
 /// times, and dates stay the text that JSON has, since aligning the rows with the table reads that
 /// exactly or errs. A time that is a number is in milliseconds, as in JavaScript; a number in quotes is
 /// none. Every column is nullable here (the table's own nullability is checked when the rows are
-/// aligned), and the insertion time is left to the writer. The JSON is as `JSON.stringify` writes it:
-/// one row a line, and no spaces between its parts.
+/// aligned), and the insertion time is left to the writer.
 pub(crate) fn rows_from_json(json: &str, schema: &SchemaRef) -> WriteResult<Vec<RecordBatch>> {
-    let fields = schema.fields().iter().map(|f| Field::new(f.name(), decoded(f.data_type(), DataType::Utf8), true));
+    let nullable = |field: &FieldRef| Arc::new(field.as_ref().clone().with_nullable(true));
+    let fields: Vec<FieldRef> = schema.fields().iter().map(nullable).collect();
     let unfit = |e: ArrowError| WriteError::invalid(format!("rows don't fit the table: {e}"));
+    let as_text = fields.iter().map(decoded).collect();
     // Strict: a column the table doesn't have is an error, not silently dropped.
-    let mut decoder = arrow_json::ReaderBuilder::new(Arc::new(Schema::new(fields.collect::<Vec<_>>())))
-        .with_strict_mode(true)
-        .with_coerce_primitive(true)
-        .with_batch_size(BATCH_ROWS)
-        .build_decoder()
-        .map_err(unfit)?;
+    let mut decoder = decoder(as_text).with_strict_mode(true).build_decoder().map_err(unfit)?;
     let (mut rest, mut out) = (json, vec![]);
     loop {
-        let read = decoder.decode(rest.as_bytes()).map_err(unfit)?;
+        let (read, batch) = decode(&mut decoder, rest).map_err(unfit)?;
         let (rows, others) = rest.split_at(read);
         rest = others;
-        if let Some(batch) = decoder.flush().map_err(unfit)? {
-            out.push(with_times(&batch, schema, rows)?);
+        if let Some(batch) = batch {
+            out.push(with_times(&batch, &fields, rows)?);
         }
         if read == 0 {
             return Ok(out);
@@ -44,53 +45,89 @@ pub(crate) fn rows_from_json(json: &str, schema: &SchemaRef) -> WriteResult<Vec<
     }
 }
 
-/// The type a column of type `to` is decoded as, with `times` for a timestamp.
-fn decoded(to: &DataType, times: DataType) -> DataType {
-    // Inside of a list, a struct, or a map, times have no more than milliseconds.
-    let inside = |field: &FieldRef| {
-        let times = DataType::Timestamp(TimeUnit::Millisecond, None);
-        Arc::new(field.as_ref().clone().with_data_type(decoded(field.data_type(), times)))
-    };
-    match to {
-        DataType::Int32 | DataType::Int64 | DataType::Decimal128(..) | DataType::Date32 => DataType::Utf8,
-        DataType::Timestamp(..) => times,
-        DataType::List(element) => DataType::List(inside(element)),
-        DataType::Struct(fields) => DataType::Struct(fields.iter().map(inside).collect()),
-        DataType::Map(entry, sorted) => DataType::Map(inside(entry), *sorted),
+fn decoder(fields: Vec<FieldRef>) -> ReaderBuilder {
+    ReaderBuilder::new(Arc::new(Schema::new(fields))).with_coerce_primitive(true).with_batch_size(BATCH_ROWS)
+}
+
+/// The next batch, and how many bytes it is.
+fn decode(decoder: &mut Decoder, json: &str) -> Result<(usize, Option<RecordBatch>), ArrowError> {
+    let read = decoder.decode(json.as_bytes())?;
+    Ok((read, decoder.flush()?))
+}
+
+/// The field that `to` is decoded as.
+fn decoded(to: &FieldRef) -> FieldRef {
+    let as_type = match to.data_type() {
+        DataType::Int32 | DataType::Int64 | DataType::Decimal128(..) | DataType::Date32 | DataType::Timestamp(..) => {
+            DataType::Utf8
+        }
+        DataType::List(element) => DataType::List(decoded(element)),
+        DataType::Struct(fields) => DataType::Struct(fields.iter().map(decoded).collect()),
+        DataType::Map(entry, sorted) => DataType::Map(decoded(entry), *sorted),
         other => other.clone(),
-    }
+    };
+    typed(to, &as_type)
 }
 
-/// `batch` with the numbers among its times as times. `rows` is the JSON that it was decoded from.
-fn with_times(batch: &RecordBatch, schema: &SchemaRef, rows: &str) -> WriteResult<RecordBatch> {
-    let columns = batch.columns().iter().zip(schema.fields()).map(|(column, field)| match field.data_type() {
-        DataType::Timestamp(..) => from_millis(column, field.name(), rows),
-        _ => Ok(column.clone()),
+fn typed(field: &FieldRef, as_type: &DataType) -> FieldRef {
+    Arc::new(field.as_ref().clone().with_data_type(as_type.clone()))
+}
+
+/// `batch`, whose columns become the `fields`, with the numbers among its times as times. `rows` is the JSON that it
+/// was decoded from.
+fn with_times(batch: &RecordBatch, fields: &[FieldRef], rows: &str) -> WriteResult<RecordBatch> {
+    let (fields, columns) = each_from_millis(batch.columns(), fields)?;
+    check_quotes(rows, &fields)?;
+    Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?)
+}
+
+type Columns = (Vec<FieldRef>, Vec<ArrayRef>);
+
+/// Each of the `columns` as [`from_millis`] gives it, and its field.
+fn each_from_millis(columns: &[ArrayRef], to: &[FieldRef]) -> WriteResult<Columns> {
+    let columns = columns.iter().zip(to).map(|(column, to)| {
+        let column = from_millis(column, to)?;
+        Ok((typed(to, column.data_type()), column))
     });
-    let columns = columns.collect::<WriteResult<Vec<_>>>()?;
-    let fields = schema.fields().iter().zip(&columns).map(|(f, c)| Field::new(f.name(), c.data_type().clone(), true));
-    Ok(RecordBatch::try_new(Arc::new(Schema::new(fields.collect::<Vec<_>>())), columns)?)
+    columns.collect()
 }
 
-/// The text of the times `name`, in which numbers are milliseconds since the epoch: as times if they all are, else as
-/// the text of times.
-fn from_millis(column: &ArrayRef, name: &str, rows: &str) -> WriteResult<ArrayRef> {
-    let micros = column.as_string::<i32>().iter().map(|v| v.and_then(micros_of));
-    let micros = micros.collect::<Int64Array>();
-    if micros.null_count() == micros.len() {
-        return Ok(column.clone());
-    }
-    if let Some(number) = number_in_quotes(name, rows) {
-        return Err(WriteError::invalid(format!(
-            "column {name:?}: {number:?} is a number in quotes, which can't be stored as a time (without quotes, it's milliseconds)"
-        )));
-    }
-    let is_number = arrow_arith::boolean::is_not_null(&micros)?;
-    let times: ArrayRef = Arc::new(TimestampMicrosecondArray::new(micros.values().clone(), micros.nulls().cloned()));
-    if micros.null_count() == column.null_count() {
-        return Ok(times);
-    }
-    Ok(zip(&is_number, &cast(&times, &DataType::Utf8)?, column)?)
+/// `column`, which becomes `to`, with the text of its times as times where numbers are among them: those are
+/// milliseconds since the epoch.
+fn from_millis(column: &ArrayRef, to: &FieldRef) -> WriteResult<ArrayRef> {
+    let nulls = || column.nulls().cloned();
+    Ok(match to.data_type() {
+        DataType::Timestamp(..) => {
+            let micros = column.as_string::<i32>().iter().map(|v| v.and_then(micros_of)).collect::<Int64Array>();
+            if micros.null_count() == micros.len() {
+                return Ok(column.clone());
+            }
+            let is_number = arrow_arith::boolean::is_not_null(&micros)?;
+            let times = TimestampMicrosecondArray::new(micros.values().clone(), micros.nulls().cloned());
+            let times = cast(&times, to.data_type())?;
+            if micros.null_count() == column.null_count() {
+                return Ok(times);
+            }
+            zip(&is_number, &times, &convert(&nullif(column, &is_number)?, to)?)?
+        }
+        DataType::List(element) => {
+            let list = column.as_list::<i32>();
+            let values = from_millis(list.values(), element)?;
+            Arc::new(ListArray::try_new(typed(element, values.data_type()), list.offsets().clone(), values, nulls())?)
+        }
+        DataType::Struct(fields) => {
+            let (fields, columns) = each_from_millis(column.as_struct().columns(), fields)?;
+            Arc::new(StructArray::try_new_with_length(fields.into(), columns, nulls(), column.len())?)
+        }
+        DataType::Map(entry, sorted) => {
+            let map = column.as_map();
+            let entries: ArrayRef = Arc::new(map.entries().clone());
+            let entries = from_millis(&entries, entry)?;
+            let entry = typed(entry, entries.data_type());
+            Arc::new(MapArray::try_new(entry, map.offsets().clone(), entries.as_struct().clone(), nulls(), *sorted)?)
+        }
+        _ => column.clone(),
+    })
 }
 
 /// The microseconds of a number of milliseconds.
@@ -98,27 +135,32 @@ fn micros_of(millis: &str) -> Option<i64> {
     i64::try_from(text::scaled(millis, 3)?).ok()
 }
 
-/// The first value of the column `name` in `rows` that is text, but only a number. Decoded, it looks like a number.
-fn number_in_quotes(name: &str, rows: &str) -> Option<String> {
-    let key = format!("{}:\"", Value::from(name));
-    rows.match_indices(&key).find_map(|(at, _)| {
-        let value = &rows[at + key.len()..];
-        let value = &value[..value.find('"')?];
-        if !value.contains('\\') && micros_of(value).is_none() {
-            return None;
-        }
-        // Whether the key is the column's and not one inside of a struct, or the end of another key.
-        let start = rows[..at].rfind('\n').map_or(0, |end| end + 1);
-        let row = rows[start..].split('\n').next()?;
-        let Ok(row) = serde_json::from_str::<Map<String, Value>>(row) else { return Some(value.to_owned()) };
-        let value = row.get(name)?.as_str()?;
-        micros_of(value).map(|_| value.to_owned())
+/// An error if a time in `rows` is a number in quotes: as text, it is the same as one without them. `fields` have a
+/// time where numbers were found.
+fn check_quotes(rows: &str, fields: &[FieldRef]) -> WriteResult<()> {
+    let times: Vec<_> = fields.iter().filter(|field| decoded(field) != **field).cloned().collect();
+    let is_number = |text: &str| {
+        let value = text.split('"').next().unwrap_or_default();
+        value.starts_with(|c: char| c.is_ascii_digit() || " +-.\\".contains(c))
+            && (value.contains('\\') || micros_of(value).is_some())
+    };
+    // Most rows have no such value in any column.
+    if times.is_empty() || !rows.match_indices('"').any(|(at, quote)| is_number(&rows[at + quote.len()..])) {
+        return Ok(());
+    }
+    // Decoded as a time, it isn't one.
+    let checked = decoder(times).build_decoder().and_then(|mut decoder| decode(&mut decoder, rows));
+    checked.map(drop).map_err(|e| {
+        WriteError::invalid(format!("rows don't fit the table: {e} (a time as a number of milliseconds has no quotes)"))
     })
 }
 
 #[cfg(test)]
 mod tests {
-    use timelake_format::rows::align_batch;
+    use arrow_array::types::TimestampMicrosecondType;
+    use arrow_cast::display::{ArrayFormatter, FormatOptions};
+    use arrow_schema::{Field, TimeUnit};
+    use timelake_format::rows::{UTC, align_batch};
 
     use super::*;
 
@@ -130,8 +172,9 @@ mod tests {
         let json = values.iter().map(|value| format!("{{\"v\":{value}}}")).collect::<Vec<_>>().join("\n");
         let rows = rows_from_json(&json, &schema).map_err(|e| e.to_string())?;
         let rows = align_batch(&rows[0], &schema).map_err(|e| e.to_string())?;
-        let shown = cast(rows.column(0), &DataType::Utf8).unwrap();
-        Ok(shown.as_string::<i32>().iter().map(|v| v.unwrap_or("null").to_owned()).collect())
+        let options = FormatOptions::new().with_null("null");
+        let shown = ArrayFormatter::try_new(rows.column(0), &options).unwrap();
+        Ok((0..rows.num_rows()).map(|row| shown.value(row).to_string()).collect())
     }
 
     #[test]
@@ -179,9 +222,15 @@ mod tests {
         }
         assert!(stored(&DataType::Boolean, &["\"true\""]).is_err());
         // What such a number counts isn't known: seconds as text are common, too.
-        for value in ["\"1767571200\"", "\"2026\"", "\" 1767571200000 \"", "\"\\t1e3\"", "\"-0.5\""] {
-            let error = stored(&MICROS, &["1000", "null", "\"1970-01-01T00:00:02Z\"", value]).unwrap_err();
-            assert!(error.contains("column \"v\"") && error.contains("in quotes"), "{value}: {error}");
+        let utc = DataType::Timestamp(TimeUnit::Microsecond, Some(UTC.into()));
+        let others = ["1000", "null", "\"1970-01-01T00:00:02Z\""];
+        assert_eq!(stored(&utc, &others).unwrap(), ["1970-01-01T00:00:01Z", "null", "1970-01-01T00:00:02Z"]);
+        for value in ["\"1767571200\"", "\"2026\"", "\" 1767571200000 \"", "\"\\t1e3\"", "\"-0.5\"", "\"\\u0031\""] {
+            for to in [&MICROS, &utc] {
+                assert!(stored(to, &[value]).unwrap_err().contains("'v'"), "{value}");
+                let error = stored(to, &[others[0], others[1], others[2], value]).unwrap_err();
+                assert!(error.contains("'v'") && error.contains("no quotes"), "{value}: {error}");
+            }
         }
     }
 
@@ -209,15 +258,41 @@ mod tests {
         }
     }
 
-    /// Whole numbers in a list are exact, too, and times in one are milliseconds.
+    /// Inside of a list, a struct, or a map, a value is as exact, and a number for a time is milliseconds, too.
     #[test]
-    fn values_inside_of_a_list() {
-        let list = |of| DataType::List(Arc::new(Field::new("element", of, true)));
+    fn values_inside_of_others() {
+        let field = |name, of| Arc::new(Field::new(name, of, true));
+        let list = |of| DataType::List(field("element", of));
         assert_eq!(stored(&list(DataType::Int64), &["[1, 9007199254740993]"]).unwrap(), ["[1, 9007199254740993]"]);
         assert!(stored(&list(DataType::Int64), &["[1.7]"]).is_err());
-        for time in ["1000", "\"1970-01-01T00:00:01Z\""] {
-            assert_eq!(stored(&list(MICROS), &[&format!("[{time}]")]).unwrap(), ["[1970-01-01T00:00:01]"]);
+
+        let entries = [Arc::new(Field::new("key", DataType::Utf8, false)), field("value", MICROS)];
+        let entries = Arc::new(Field::new("entries", DataType::Struct(entries.into_iter().collect()), false));
+        for (to, before, after) in [
+            (list(MICROS), "[", "]"),
+            (list(list(MICROS)), "[null, [], [null, ", "]]"),
+            (DataType::Struct([field("t", MICROS), field("n", DataType::Int64)].into_iter().collect()), "{\"t\":", "}"),
+            (DataType::Map(entries, false), "{\"a\":", "}"),
+        ] {
+            let of = |value: &str| format!("{before}{value}{after}");
+            let iso = of("\"1970-01-01T00:00:01.000001Z\"");
+            let stored = |values: &[&str]| stored(&to, values);
+            let exact = stored(&["null", &iso]).unwrap();
+            assert!(exact[1].contains("1970-01-01T00:00:01.000001"), "{exact:?}");
+            assert_eq!(stored(&[&of("1000.001"), "null", &iso]).unwrap(), [&exact[1], "null", &exact[1]]);
+            assert!(stored(&[&of("\"1970-01-01T00:00:01.0000001Z\"")]).is_err());
+            assert!(stored(&[&of("\"1000\"")]).is_err());
+            assert!(stored(&["null", &of("1000"), &of("\"1000\"")]).is_err());
         }
-        assert!(stored(&list(MICROS), &["[\"1000\"]"]).is_err());
+    }
+
+    /// The largest time has no text, but it can be beside one that is text.
+    #[test]
+    fn times_as_far_as_they_go() {
+        let schema = Arc::new(Schema::new(vec![Field::new("v", MICROS, true)]));
+        let rows = "{\"v\":9223372036854775.807}\n{\"v\":\"1970-01-01T00:00:00.000001Z\"}";
+        let rows = align_batch(&rows_from_json(rows, &schema).unwrap()[0], &schema).unwrap();
+        assert_eq!(rows.column(0).as_primitive::<TimestampMicrosecondType>().values(), &[i64::MAX, 1]);
+        assert!(stored(&MICROS, &["9223372036854775.808"]).is_err());
     }
 }

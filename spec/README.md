@@ -50,14 +50,14 @@ Milestones are done, in progress, planned, or exploring (an idea being looked in
 
 <!-- index:start -->
 
-47 specs: 19 done, 11 in progress, 17 planned. Milestones group them on the [roadmap](milestones/README.md).
+47 specs: 19 done, 12 in progress, 16 planned. Milestones group them on the [roadmap](milestones/README.md).
 
 ### Tables and storage
 
 | # | Spec | Status | Versions | Updated |
 |---:|---|---|---|---|
 | 1 | [Iceberg tables](0001-iceberg-tables.md) | Done | 0.1.0, unreleased | 2026-12-23 |
-| 2 | [Commits](0002-commits.md) | Done | 0.1.0, 0.2.0, unreleased | 2026-12-24 |
+| 2 | [Commits](0002-commits.md) | Done | 0.1.0, 0.2.0, unreleased | 2026-12-25 |
 | 3 | [Object-store catalog](0003-object-store-catalog.md) | Done | 0.1.0, unreleased | 2026-12-25 |
 | 4 | [Time-series table contract](0004-table-contract.md) | In progress | 0.1.0, 0.5.0, unreleased | 2026-12-24 |
 | 5 | [File layout and encodings](0005-file-layout.md) | In progress | 0.1.0, 0.6.0, 0.7.0, unreleased | 2026-12-24 |
@@ -97,7 +97,7 @@ Milestones are done, in progress, planned, or exploring (an idea being looked in
 | 23 | [Filter pushdown](0023-filter-pushdown.md) | Done | 0.7.0, unreleased | 2026-12-24 |
 | 24 | [Pruning with long IN lists](0024-in-list-pruning.md) | Done | 0.7.0 | 2026-10-18 |
 | 25 | [Newest-first scans](0025-newest-first.md) | Done | 0.7.0, unreleased | 2026-12-24 |
-| 26 | [Scans in series order](0026-series-order.md) | Done | 0.7.0, unreleased | 2026-10-19 |
+| 26 | [Scans in series order](0026-series-order.md) | Done | 0.7.0, unreleased | 2026-12-25 |
 | 27 | [Materialized rollups](0027-rollups.md) | Done | 0.5.0, 0.7.0, unreleased | 2026-12-24 |
 
 ### SQL functions
@@ -123,7 +123,7 @@ Milestones are done, in progress, planned, or exploring (an idea being looked in
 | # | Spec | Status | Versions | Updated |
 |---:|---|---|---|---|
 | 36 | [Ingestion and rules](0036-ingest-and-rules.md) | In progress | unreleased | 2026-12-25 |
-| 37 | [Data to events](0037-data-to-events.md) | Planned | – | 2026-10-13 |
+| 37 | [Data to events](0037-data-to-events.md) | In progress | unreleased | 2026-12-25 |
 | 38 | [Static read models](0038-read-models.md) | Planned | – | 2026-10-13 |
 | 39 | [Computed metrics](0039-computed-metrics.md) | Planned | – | 2026-11-30 |
 | 40 | [Agent access with permission sets](0040-agent-access.md) | Planned | – | 2026-11-30 |
