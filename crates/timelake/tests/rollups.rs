@@ -8,7 +8,7 @@ pub mod common;
 use std::sync::Arc;
 
 use arrow::array::{ArrayRef, Int32Array, Int64Array, RecordBatch, StringArray};
-use common::{DAY, T0, batch, no_maintenance, opts, rows, scalar_i64, temp_lake};
+use common::{DAY, T0, batch, no_maintenance, opts, rows, scalar_i64, session, temp_lake};
 use timelake::{AppendOptions, Lake, Session, TableOptions, property};
 
 const HOUR: i64 = DAY / 24;
@@ -172,8 +172,8 @@ async fn reads_rollup(s: &Session, sql: &str) -> bool {
 
 /// Every query gives the same rows with routing on and off, and is routed when it should be.
 async fn check_answers(lake: &Lake) {
-    let routed = Session::new(lake.clone());
-    let unrouted = Session::new(lake.clone());
+    let routed = session(lake.clone());
+    let unrouted = session(lake.clone());
     unrouted.sql("SET timelake.rollup_routing = false").await.unwrap();
     for &(sql, routable) in QUERIES {
         assert_eq!(reads_rollup(&routed, sql).await, routable, "{sql}");
@@ -188,7 +188,7 @@ async fn lake_with_rollup() -> (tempfile::TempDir, Lake) {
     // Two days, a reading a minute from 4 devices; whole numbers, so sums are exact.
     let b = batch(T0, 2 * 24 * 60, MINUTE, 4, |d, i| f64::from(d) * 10_000.0 + i as f64);
     t.append(&[b], AppendOptions::default()).await.unwrap();
-    let s = Session::new(lake.clone());
+    let s = session(lake.clone());
     let kinds = RecordBatch::try_from_iter([
         ("device", Arc::new(Int32Array::from(vec![0, 1, 3])) as ArrayRef),
         ("kind", Arc::new(StringArray::from(vec!["fan", "pump", "pump"]))),
@@ -207,7 +207,7 @@ async fn rollups_answer_like_the_raw_table() {
     let (_dir, lake) = lake_with_rollup().await;
     let raw = lake.table("iot.r").await.unwrap();
     assert_eq!(raw.contract().rollups, ["iot.r_1h"]);
-    let s = Session::new(lake.clone());
+    let s = session(lake.clone());
     assert_eq!(scalar_i64(&s, "SELECT count(*) FROM iot.r_1h").await, 192);
     // Columns in the order the query named them.
     let rollup = lake.table("iot.r_1h").await.unwrap();
@@ -243,7 +243,7 @@ async fn averages_merge_from_average_and_count() {
     let t = lake.create_table("iot.r", &common::schema(), opts()).await.unwrap();
     let b = batch(T0, 2 * 24 * 60, MINUTE, 4, |d, i| f64::from(d) * 10_000.0 + i as f64);
     t.append(&[b], AppendOptions::default()).await.unwrap();
-    let s = Session::new(lake.clone());
+    let s = session(lake.clone());
     rows(
         &s,
         "CREATE MATERIALIZED ROLLUP iot.r_1h AS SELECT device, time_bucket(INTERVAL '1 hour', time) AS bucket,
@@ -251,7 +251,7 @@ async fn averages_merge_from_average_and_count() {
     )
     .await;
     let sql = "SELECT device, time_bucket(INTERVAL '1 day', time) AS d, avg(value) FROM iot.r GROUP BY 1, 2";
-    let unrouted = Session::new(lake.clone());
+    let unrouted = session(lake.clone());
     unrouted.sql("SET timelake.rollup_routing = false").await.unwrap();
     assert!(reads_rollup(&s, sql).await);
     assert_eq!(answer(&s, sql).await, answer(&unrouted, sql).await);
@@ -268,7 +268,7 @@ async fn a_nan_series_key_is_found_in_the_index_and_in_rollups() {
         table = table.append(&[rows], AppendOptions::default()).await.unwrap().0;
     }
     assert!(table.last_value_index().is_some());
-    let s = Session::new(lake);
+    let s = session(lake);
     rows(
         &s,
         "CREATE MATERIALIZED ROLLUP iot.r_1h AS SELECT value, time_bucket(INTERVAL '1 hour', time) AS bucket,
@@ -306,7 +306,7 @@ async fn a_nan_series_key_is_found_in_the_index_and_in_rollups() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_wider_rollup_is_computed_from_a_narrower_one() {
     let (_dir, lake) = lake_with_rollup().await;
-    let s = Session::new(lake.clone());
+    let s = session(lake.clone());
     rows(
         &s,
         "CREATE MATERIALIZED ROLLUP iot.r_1d AS SELECT device, time_bucket(INTERVAL '1 day', time) AS bucket,
@@ -318,7 +318,7 @@ async fn a_wider_rollup_is_computed_from_a_narrower_one() {
                            max(value) AS max_value, count(*) AS n
                     FROM iot.r GROUP BY 1, 2";
     let stored = "SELECT device, bucket, avg_value, max_value, n FROM iot.r_1d";
-    let unrouted = Session::new(lake.clone());
+    let unrouted = session(lake.clone());
     unrouted.sql("SET timelake.rollup_routing = false").await.unwrap();
     assert_eq!(answer(&unrouted, stored).await, answer(&unrouted, expected).await);
 
@@ -343,7 +343,7 @@ async fn changes_since_the_refresh_come_from_the_raw_table() {
     let (t, _) = t.append(&[new], no_maintenance()).await.unwrap();
     check_answers(&lake).await;
 
-    let s = Session::new(lake.clone());
+    let s = session(lake.clone());
     let refreshed = rows(&s, "REFRESH MATERIALIZED ROLLUP iot.r_1h").await;
     let text = arrow::util::pretty::pretty_format_batches(&refreshed).unwrap().to_string();
     // A changed hour is recomputed for every device: the late hour and the new one, 4 devices each.
@@ -371,7 +371,7 @@ async fn changes_since_the_refresh_come_from_the_raw_table() {
 #[tokio::test(flavor = "multi_thread")]
 async fn bad_definitions_and_drop() {
     let (_dir, lake) = lake_with_rollup().await;
-    let s = Session::new(lake.clone());
+    let s = session(lake.clone());
     let create = |select: &str| format!("CREATE MATERIALIZED ROLLUP iot.bad AS {select}");
     for (select, msg) in [
         (
@@ -406,7 +406,7 @@ async fn a_rollback_of_the_raw_table_rebuilds_the_rollup() {
     let (_dir, lake) = lake_with_rollup().await;
     let t = lake.table("iot.r").await.unwrap();
     let before = t.metadata().current_snapshot_id().unwrap();
-    let s = Session::new(lake.clone());
+    let s = session(lake.clone());
     t.append(&[batch(T0 + 2 * DAY, 60, MINUTE, 4, |_, _| 1.0)], AppendOptions::default()).await.unwrap();
     rows(&s, "REFRESH MATERIALIZED ROLLUP iot.r_1h").await;
     assert_eq!(scalar_i64(&s, "SELECT count(*) FROM iot.r_1h").await, 196);
@@ -414,7 +414,7 @@ async fn a_rollback_of_the_raw_table_rebuilds_the_rollup() {
     // The rollup now holds an hour the raw table no longer has: it isn't used until rebuilt.
     lake.table("iot.r").await.unwrap().rollback(before).await.unwrap();
     let sql = QUERIES[0].0;
-    let unrouted = Session::new(lake.clone());
+    let unrouted = session(lake.clone());
     unrouted.sql("SET timelake.rollup_routing = false").await.unwrap();
     assert!(!reads_rollup(&s, sql).await);
     assert_eq!(answer(&s, sql).await, answer(&unrouted, sql).await);
@@ -431,10 +431,10 @@ async fn rollups_keep_what_the_raw_table_drops() {
     let t = lake.table("iot.r").await.unwrap().set_properties(&[("retention", Some("30d"))]).await.unwrap();
     let (_, report) = t.maintain(timelake::MaintainOptions::default()).await.unwrap();
     assert!(report.partitions_dropped > 0);
-    let s = Session::new(lake.clone());
+    let s = session(lake.clone());
     assert_eq!(scalar_i64(&s, "SELECT count(*) FROM iot.r").await, 0);
     assert_eq!(scalar_i64(&s, "SELECT count(*) FROM iot.r_1h").await, 192);
-    let unrouted = Session::new(lake.clone());
+    let unrouted = session(lake.clone());
     unrouted.sql("SET timelake.rollup_routing = false").await.unwrap();
     // Buckets older than the raw table's retention aren't read from the rollup.
     for &(sql, _) in QUERIES {
@@ -450,7 +450,7 @@ async fn late_rows_do_not_replace_buckets_the_raw_table_dropped() {
     let t = lake.table("iot.r").await.unwrap().set_properties(&[("retention", Some("30d"))]).await.unwrap();
     let (t, report) = t.maintain(timelake::MaintainOptions::default()).await.unwrap();
     assert!(report.partitions_dropped > 0);
-    let s = Session::new(lake.clone());
+    let s = session(lake.clone());
     let buckets = "SELECT bucket, device, avg_value, n FROM iot.r_1h";
     let before = answer(&s, buckets).await;
 
@@ -490,7 +490,7 @@ async fn late_rows_do_not_replace_buckets_the_raw_table_dropped() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_longer_retention_does_not_make_dropped_buckets_complete() {
     let (_dir, lake) = lake_with_rollup().await;
-    let s = Session::new(lake.clone());
+    let s = session(lake.clone());
     let old = "SELECT bucket, device, avg_value, n FROM iot.r_1h WHERE bucket < TIMESTAMP '2026-02-01 00:00:00'";
     let before = answer(&s, old).await;
     let t = lake.table("iot.r").await.unwrap().set_properties(&[("retention", Some("30d"))]).await.unwrap();
@@ -512,7 +512,7 @@ async fn a_longer_retention_does_not_make_dropped_buckets_complete() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rollup_that_dropped_buckets_does_not_answer_for_them() {
     let (_dir, lake) = lake_with_rollup().await;
-    let s = Session::new(lake.clone());
+    let s = session(lake.clone());
     let mut rollup = lake.table("iot.r_1h").await.unwrap();
     for retention in [Some("30d"), None] {
         rollup = rollup.set_properties(&[("retention", retention)]).await.unwrap();
@@ -526,7 +526,7 @@ async fn a_rollup_that_dropped_buckets_does_not_answer_for_them() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_rollback_of_the_rollup_brings_a_replaced_bucket_back() {
     let (_dir, lake) = lake_with_rollup().await;
-    let s = Session::new(lake.clone());
+    let s = session(lake.clone());
     let buckets = "SELECT bucket, device, avg_value, n FROM iot.r_1h";
     let before = answer(&s, buckets).await;
     let rollup = lake.table("iot.r_1h").await.unwrap();
@@ -554,7 +554,7 @@ async fn a_rollback_of_the_rollup_brings_a_replaced_bucket_back() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_retention_too_short_for_a_rollup_is_refused() {
     let (_dir, lake) = lake_with_rollup().await;
-    let s = Session::new(lake.clone());
+    let s = session(lake.clone());
     let raw = lake.table("iot.r").await.unwrap().set_properties(&[("retention", Some("12h"))]).await.unwrap();
     let create = |name: &str, days: i32| {
         format!(
@@ -600,7 +600,7 @@ async fn compacting_the_raw_table_refreshes_nothing() {
         let b = batch(T0 + 2 * DAY + hour * HOUR, 60, MINUTE, 4, |d, i| f64::from(d) + i as f64);
         t = t.append(&[b], no_maintenance()).await.unwrap().0;
     }
-    rows(&Session::new(lake.clone()), "REFRESH MATERIALIZED ROLLUP iot.r_1h").await;
+    rows(&session(lake.clone()), "REFRESH MATERIALIZED ROLLUP iot.r_1h").await;
     let (_, report) = t.maintain(timelake::MaintainOptions::default()).await.unwrap();
     assert!(report.files_rewritten >= 3, "{report:?}");
     assert_eq!((report.rollups_refreshed, report.rollup_rows), (0, 0));
@@ -617,7 +617,7 @@ async fn gaps_merge_across_buckets() {
     let first = batch(T0, 20 * 60, MINUTE, 4, |d, i| f64::from(d) + i as f64);
     let second = batch(T0 + 26 * HOUR, 11 * 30, 2 * MINUTE, 4, |d, i| f64::from(d) + i as f64);
     t.append(&[first, second], AppendOptions::default()).await.unwrap();
-    let s = Session::new(lake.clone());
+    let s = session(lake.clone());
     rows(
         &s,
         "CREATE MATERIALIZED ROLLUP iot.r_1h AS SELECT device, time_bucket(INTERVAL '1 hour', time) AS bucket,
@@ -625,7 +625,7 @@ async fn gaps_merge_across_buckets() {
          FROM iot.r GROUP BY device, bucket WITH (refresh_interval = 'off')",
     )
     .await;
-    let unrouted = Session::new(lake.clone());
+    let unrouted = session(lake.clone());
     unrouted.sql("SET timelake.rollup_routing = false").await.unwrap();
     for sql in [
         "SELECT device, time_bucket(INTERVAL '1 hour', time) AS h, gap_count(time, INTERVAL '90 seconds') AS n,
@@ -648,7 +648,7 @@ async fn gaps_merge_across_buckets() {
 #[tokio::test(flavor = "multi_thread")]
 async fn signal_states_need_enough_readings_per_row() {
     let (_dir, lake) = lake_with_rollup().await;
-    let s = Session::new(lake.clone());
+    let s = session(lake.clone());
     rows(
         &s,
         "CREATE MATERIALIZED ROLLUP iot.r_1m AS SELECT device, time_bucket(INTERVAL '1 minute', time) AS bucket,
@@ -657,7 +657,7 @@ async fn signal_states_need_enough_readings_per_row() {
     )
     .await;
     let reads = |sql: &'static str| {
-        let s = Session::new(lake.clone());
+        let s = session(lake.clone());
         async move { s.sql(sql).await.unwrap().into_optimized_plan().unwrap().display_indent().to_string() }
     };
     let avg = reads("SELECT device, time_bucket(INTERVAL '1 minute', time), avg(value) FROM iot.r GROUP BY 1, 2");
@@ -680,7 +680,7 @@ async fn reads_without_dedup_are_not_routed() {
     let t = lake.table("iot.r").await.unwrap();
     let again = batch(T0 + 3 * HOUR, 60, MINUTE, 4, |_, _| -1.0);
     t.append(&[again], no_maintenance()).await.unwrap();
-    rows(&Session::new(lake.clone()), "REFRESH MATERIALIZED ROLLUP iot.r_1h").await;
+    rows(&session(lake.clone()), "REFRESH MATERIALIZED ROLLUP iot.r_1h").await;
     let sql = QUERIES[0].0;
     for (table, session) in [
         (None, None),
@@ -690,7 +690,7 @@ async fn reads_without_dedup_are_not_routed() {
         (None, Some("false")),
     ] {
         lake.table("iot.r").await.unwrap().set_properties(&[("read-dedup", table)]).await.unwrap();
-        let (routed, unrouted) = (Session::new(lake.clone()), Session::new(lake.clone()));
+        let (routed, unrouted) = (common::session(lake.clone()), common::session(lake.clone()));
         unrouted.sql("SET timelake.rollup_routing = false").await.unwrap();
         if let Some(value) = session {
             for s in [&routed, &unrouted] {
@@ -709,10 +709,10 @@ async fn the_session_overrides_the_tables_rollup_routing() {
     let (_dir, lake) = lake_with_rollup().await;
     lake.table("iot.r").await.unwrap().set_properties(&[("rollup-routing", Some("false"))]).await.unwrap();
     let sql = QUERIES[0].0;
-    let s = Session::new(lake.clone());
+    let s = session(lake.clone());
     assert!(!reads_rollup(&s, sql).await);
     s.sql("SET timelake.rollup_routing = true").await.unwrap();
     assert!(reads_rollup(&s, sql).await);
-    let unrouted = Session::new(lake.clone());
+    let unrouted = session(lake.clone());
     assert_eq!(answer(&s, sql).await, answer(&unrouted, sql).await);
 }
