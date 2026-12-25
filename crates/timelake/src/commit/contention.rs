@@ -21,8 +21,10 @@ struct Outcome {
     attempts: usize,
     /// Appends that gave up (and were sent again).
     gave_up: usize,
-    /// Commits per writer.
+    /// Appends per writer.
     per_writer: Vec<usize>,
+    /// Versions that the table got, those of maintenance included. Appends that wait can share one.
+    versions: u64,
     requests: usize,
 }
 
@@ -34,7 +36,8 @@ impl Outcome {
     fn line(&self) -> String {
         let n = self.latencies.len();
         format!(
-            "commits {n:4} p50 {:6} p95 {:6} p99 {:6} max {:6} ms attempts {:3} gave up {} least/most per writer {}/{} requests/commit {:.1}",
+            "appends {n:4} versions {:4} p50 {:6} p95 {:6} p99 {:6} max {:6} ms attempts {:3} gave up {} least/most per writer {}/{} requests/append {:.1}",
+            self.versions,
             self.percentile(50).as_millis(),
             self.percentile(95).as_millis(),
             self.percentile(99).as_millis(),
@@ -74,7 +77,7 @@ async fn contend(writers: &Writers, run: Duration) -> Outcome {
             tokio::spawn(writer(lake, w, *writers, run))
         })
         .collect();
-    let mut out = Outcome { latencies: vec![], attempts: 0, gave_up: 0, per_writer: vec![], requests: 0 };
+    let mut out = Outcome { latencies: vec![], attempts: 0, gave_up: 0, per_writer: vec![], versions: 0, requests: 0 };
     for t in tasks {
         let (latencies, attempts, gave_up) = t.await.unwrap();
         out.per_writer.push(latencies.len());
@@ -87,6 +90,7 @@ async fn contend(writers: &Writers, run: Duration) -> Outcome {
     out.latencies.sort();
     store.set_latency(Duration::ZERO);
     let table = reopen(&store).table("iot.r").await.unwrap();
+    out.versions = table.version() - 1;
     let rows: u64 = table.files().await.unwrap().iter().map(|f| f.data_file.record_count()).sum();
     assert_eq!(rows, out.latencies.len() as u64, "every batch once");
     out

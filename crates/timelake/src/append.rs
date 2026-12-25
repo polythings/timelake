@@ -1,10 +1,11 @@
 //! Appending data, with inline auto-maintenance: the writer keeps the table healthy as it goes
 //! (spec 20), so no separate compaction job is needed.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use arrow::array::RecordBatch;
+use arrow::array::{AsArray, RecordBatch};
+use arrow::datatypes::TimestampMicrosecondType;
 use futures::StreamExt;
 use iceberg::spec::{DataFile, ManifestStatus, Snapshot};
 
@@ -76,9 +77,18 @@ impl AppendResult {
     }
 }
 
-/// Whether some of the rows come with a value of the insertion time, whose `column` this is.
-fn brought(batches: &[RecordBatch], column: &str) -> bool {
-    batches.iter().any(|batch| batch.column_by_name(column).is_some_and(|c| c.null_count() < c.len()))
+/// The insertion times that these rows have in `column` (µs since the epoch), the time of the append or those that they
+/// brought. `None` if there are more than a thousand.
+fn insertion_times(column: &str, partitions: &[PartitionRows]) -> Option<HashSet<i64>> {
+    let (mut times, mut last) = (HashSet::new(), None);
+    for rows in partitions.iter().flat_map(|(_, rows)| rows) {
+        for &time in rows.column_by_name(column)?.as_primitive_opt::<TimestampMicrosecondType>()?.values() {
+            if last.replace(time) != Some(time) && times.insert(time) && times.len() > 1_000 {
+                return None;
+            }
+        }
+    }
+    Some(times)
 }
 
 impl Table {
@@ -99,6 +109,7 @@ impl Table {
         // Each partition is sorted: its last row per series is its newest (no second sort).
         let latest = latest_of_sorted(&self.schema(), self.contract(), &partitions)?;
         let newest = newest_time(self.contract(), latest.as_ref())?;
+        let inserted = self.contract().ingest_time_column.as_ref().and_then(|c| insertion_times(c, &partitions));
         let uploads = Uploads::default();
         let files = match self.write_partitions(partitions, &uploads).await {
             Ok(files) => files,
@@ -117,12 +128,7 @@ impl Table {
             files,
             latest,
             newest,
-            inserted: self
-                .contract()
-                .ingest_time_column
-                .as_ref()
-                .filter(|column| !brought(batches, column))
-                .map(|_| now),
+            inserted,
             partitions: touched,
             batch_ids: distinct(opts.batch_id.into_iter().map(BatchId::from).chain(opts.batch_ids)),
             properties: opts.properties,

@@ -134,7 +134,8 @@ Appends go into one commit up to the first one that doesn’t fit, which has the
 - it has a batch that is in the commit already, or a numbered batch of the same input;
 - it sets a snapshot property to another value than one before it, such as the state of the same ingestion;
 - it was made with another version of the table’s schema;
-- it wrote to the same time partitions as one before it, and the table has no insertion time (`ingest_time=False`), or the rows brought theirs: nothing would say which of two rows with the same series and time is the later one;
+- it wrote to the same time partitions as one before it, and the table has no insertion time (`ingest_time=False`), or some of its rows have the same one: nothing would say which of two rows with the same series and time is the later one. By default, each append has a time of its own, to the microsecond;
+- its rows brought more than 1,000 different insertion times, and it wrote to the same time partitions as one before it;
 - the commit would get more than 1,000 batches or more than 1,000 data files.
 
 If the commit fails, each append tries again alone. If its outcome isn’t known, each gets that error (“commit outcome unknown”), and each can be sent again with its [batch ids](#batch-ids). One of the appends does the maintenance that is due, and only that one’s result reports it. The snapshot’s summary has the ids of all batches, and the number of appends (`timelake.appends`). It doesn’t say which rows came with which append.

@@ -3,6 +3,7 @@
 use std::thread;
 
 use arrow::array::AsArray;
+use arrow::compute::concat_batches;
 use arrow::datatypes::Float64Type;
 use timelake_format::batch_ids::BatchNumber;
 use timelake_format::property;
@@ -471,9 +472,10 @@ async fn an_append_whose_time_is_up_leaves_the_others() {
     let mut options = opts();
     options.properties.insert(property::COMMIT_TIMEOUT.into(), "4s".into());
     let mut line = Line::new(options).await;
-    line.row(1, no_maintenance()).await;
-    line.table = line.table.set_properties(&[(property::COMMIT_TIMEOUT, Some("1m"))]).await.unwrap();
+    let later = line.table.set_properties(&[(property::COMMIT_TIMEOUT, Some("1m"))]).await.unwrap();
     crate::flush().await;
+    line.row(1, no_maintenance()).await;
+    line.table = later;
     line.row(2, no_maintenance()).await;
     line.row(3, no_maintenance()).await;
     line.store.fail(Op::LoseCreate, ".metadata.json");
@@ -526,6 +528,39 @@ async fn one_append_does_the_maintenance() {
     }
 }
 
+/// The caller of the append that does the maintenance gives up in the middle of it. The commit is there, nobody reports
+/// maintenance, and a later append does it: the next one, or, if only one append does it, the one that takes over.
+#[tokio::test]
+async fn a_caller_that_gives_up_leaves_the_maintenance_to_later_appends() {
+    for (by, takes_over_after) in [("every-append", 1), ("one-append", 17)] {
+        let mut options = opts();
+        options.properties.insert(property::COMPACT_MIN_FILES.into(), "2".into());
+        options.properties.insert(property::AUTO_MAINTAIN_BY.into(), by.into());
+        let mut line = Line::new(options).await;
+        line.row(1, AppendOptions::default()).await;
+        line.row(2, AppendOptions::default()).await;
+        let mut merge = line.store.hold(Op::Put, "/data/");
+        line.turn = None;
+        merge.arrived().await;
+        give_up(line.appends.pop().unwrap()).await;
+        let (store, done) = line.go().await;
+        let (mut table, first) = done.into_iter().next().unwrap().unwrap();
+        assert_eq!((first.commit.version, first.maintenance.is_none()), (2, true));
+        assert_eq!(newest(&store).await.version(), 2);
+        let files = async |table: &Table| -> HashSet<String> {
+            table.files().await.unwrap().iter().map(|f| f.data_file.file_path().into()).collect()
+        };
+        let (left, mut appends) = (files(&table).await, 0);
+        while left.is_subset(&files(&table).await) {
+            appends += 1;
+            assert!(appends <= takes_over_after, "{by}: nobody merges the files");
+            table = table.append(&[batch(&[row(2 + appends)])], AppendOptions::default()).await.unwrap().0;
+        }
+        crate::flush().await;
+        assert_eq!(devices(&store).await, (1..=2 + appends).collect::<Vec<_>>());
+    }
+}
+
 /// The append that is to do the maintenance can leave it to a later call, as one alone can.
 #[tokio::test]
 async fn the_maintenance_can_be_left_to_later() {
@@ -563,51 +598,56 @@ async fn value(store: &Arc<FaultyStore>, time: i64) -> [f64; 2] {
 /// compaction. If no insertion time says which that is, each has a commit of its own, unless they wrote to different days.
 #[tokio::test]
 async fn appends_with_the_same_row_leave_one_value() {
-    let given = batch(&[(T0, 1, 8.0)]);
-    let given = with_ingest_time(&given, "_ingest_ts", T0).unwrap();
-    for (ingest_time, brings, next_day, expected) in [
-        (true, false, false, [2, 2]),
-        (true, true, false, [2, 3]),
-        (false, false, false, [2, 3]),
-        (false, false, true, [2, 2]),
+    // The insertion times that the two bring, whether the second one is of the next day, and the versions.
+    for (inserted, next_day, expected) in [
+        (Some([None, None]), false, [2, 2]),
+        (Some([None, Some(T0)]), false, [2, 2]),
+        (Some([Some(T0 + 1), Some(T0)]), false, [2, 2]),
+        (Some([Some(T0), Some(T0)]), false, [2, 3]),
+        (Some([Some(T0), Some(T0)]), true, [2, 2]),
+        (None, false, [2, 3]),
+        (None, true, [2, 2]),
     ] {
-        let mut line = Line::new(TableOptions { ingest_time: Some(ingest_time), ..opts() }).await;
-        let later = if next_day { T0 + 86_400_000_000 } else { T0 };
-        line.append(&[(T0, 1, 7.0)], no_maintenance()).await;
-        if brings {
-            line.batch(given.clone(), no_maintenance()).await;
-        } else {
-            line.append(&[(later, 1, 8.0)], no_maintenance()).await;
+        let mut line = Line::new(TableOptions { ingest_time: Some(inserted.is_some()), ..opts() }).await;
+        let times = [T0, if next_day { T0 + 86_400_000_000 } else { T0 }];
+        let brings = inserted.unwrap_or_default();
+        for i in 0..2 {
+            let rows = batch(&[(times[i], 1, [7.0, 8.0][i])]);
+            let rows = brings[i].map_or(rows.clone(), |time| with_ingest_time(&rows, "_ingest_ts", time).unwrap());
+            line.batch(rows, no_maintenance()).await;
         }
         let (store, done) = line.go().await;
-        assert_eq!(versions(&done), expected, "{ingest_time} {brings} {next_day}");
-        // The insertion time that came with the row is from long ago.
-        let counts = if brings { 7.0 } else { 8.0 };
-        assert_eq!(value(&store, later).await, [counts; 2]);
+        assert_eq!(versions(&done), expected, "{inserted:?} {next_day}");
+        // An insertion time that was brought is from long ago, compared with that of the append.
+        let first_counts = !next_day && brings[1].is_some() && brings[0] != brings[1];
+        let counts = if first_counts { 7.0 } else { 8.0 };
+        assert_eq!(value(&store, times[1]).await, [counts; 2]);
         newest(&store).await.maintain(MaintainOptions::default()).await.unwrap();
-        assert_eq!(value(&store, later).await, [counts; 2]);
+        assert_eq!(value(&store, times[1]).await, [counts; 2]);
     }
 }
 
-/// An append of rows with the insertion time `inserted` to these partitions.
-fn offer(inserted: Option<i64>, partitions: &[i32]) -> Offer {
-    let partitions = partitions.iter().copied().map(Some).collect();
-    let append = Append { inserted, partitions, latest: Some(batch(&[row(1)])), ..Append::default() };
-    Offer { append, schema: 0, until: Instant::now(), uploaded: AtomicBool::new(true) }
-}
-
-#[test]
-fn appends_that_may_have_the_same_row_are_not_apart() {
-    for (one, other, apart) in [
-        (offer(Some(1), &[1, 2]), offer(Some(2), &[2, 3]), true),
-        (offer(Some(1), &[1, 2]), offer(Some(1), &[2, 3]), false),
-        (offer(Some(1), &[1, 2]), offer(Some(1), &[3]), true),
-        (offer(None, &[1, 2]), offer(Some(1), &[2, 3]), false),
-        (offer(None, &[1, 2]), offer(None, &[2, 3]), false),
-        (offer(None, &[1, 2]), offer(None, &[3]), true),
-    ] {
-        assert_eq!((one.is_apart_from(&other), other.is_apart_from(&one)), (apart, apart));
-    }
+/// Appends of batches that arrived at different times, as an ingestion makes them, go together.
+#[tokio::test]
+async fn insertion_times_that_the_rows_brought_are_compared() {
+    let of = |device: i32, arrived: &[i64]| {
+        let one = |time: &i64| {
+            let rows = batch(&[(T0 + time, device, 1.0)]);
+            with_ingest_time(&rows, "_ingest_ts", *time).unwrap()
+        };
+        let batches: Vec<_> = arrived.iter().map(one).collect();
+        concat_batches(&batches[0].schema(), &batches).unwrap()
+    };
+    let mut line = Line::new(opts()).await;
+    line.batch(of(1, &[1, 5, 9]), no_maintenance()).await;
+    line.batch(of(2, &[2, 6]), no_maintenance()).await;
+    line.batch(of(3, &[3, 5]), no_maintenance()).await;
+    line.batch(of(4, &[1]), no_maintenance()).await;
+    // With 1,000 times each, they are compared. With one more, they aren't.
+    line.batch(of(5, &(100..1_100).collect::<Vec<_>>()), no_maintenance()).await;
+    line.batch(of(6, &(2_000..3_001).collect::<Vec<_>>()), no_maintenance()).await;
+    line.row(7, no_maintenance()).await;
+    assert_eq!(versions(&line.go().await.1), [2, 2, 3, 3, 3, 4, 5]);
 }
 
 /// How many of `offers` go into one commit.

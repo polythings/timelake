@@ -61,8 +61,8 @@ pub(crate) struct Append {
     pub latest: Option<RecordBatch>,
     /// The newest time in the rows (µs since the epoch).
     pub newest: Option<i64>,
-    /// The insertion time of the rows (µs since the epoch), if it's the same one for all, given by the append.
-    pub inserted: Option<i64>,
+    /// The insertion times of the rows (µs since the epoch). `None` if the table has none, or if they are many.
+    pub inserted: Option<HashSet<i64>>,
     /// The time partitions that they are in.
     pub partitions: HashSet<Option<i32>>,
     /// The batches that the rows are, each once.
@@ -196,23 +196,17 @@ impl Offer {
     pub(super) fn uploaded(&self) -> bool {
         self.uploaded.load(Ordering::Acquire)
     }
-
-    /// Whether nothing depends on which of the two appends is the later one, as files of one commit don't say.
-    ///
-    /// Of two rows with the same series and time, the one with the later insertion time counts. If the two appends can have
-    /// rows whose insertion times are the same, too, or that have none, they need a commit each, unless they wrote to
-    /// different time partitions, or the table has no time column.
-    fn is_apart_from(&self, other: &Self) -> bool {
-        let (one, other) = (&self.append, &other.append);
-        let differ = one.inserted.zip(other.inserted).is_some_and(|(one, other)| one != other);
-        differ || one.latest.is_none() || one.partitions.is_disjoint(&other.partitions)
-    }
 }
 
 /// Appends that go into one commit.
 struct Group {
-    offers: Vec<Arc<Offer>>,
+    /// The table's schema when their files were written.
+    schema: i32,
     files: usize,
+    /// The insertion times of their rows. `None` if those of one aren't known.
+    inserted: Option<HashSet<i64>>,
+    /// The time partitions that they are in.
+    partitions: HashSet<Option<i32>>,
     batches: HashSet<String>,
     /// The inputs that number their batches.
     inputs: HashSet<String>,
@@ -221,10 +215,16 @@ struct Group {
 
 impl Group {
     fn new(first: &Arc<Offer>) -> Self {
-        let (offers, files) = (vec![], 0);
-        let mut new =
-            Self { offers, files, batches: HashSet::new(), inputs: HashSet::new(), properties: HashMap::new() };
-        new.push(first);
+        let mut new = Self {
+            schema: first.schema,
+            files: 0,
+            inserted: Some(HashSet::new()),
+            partitions: HashSet::new(),
+            batches: HashSet::new(),
+            inputs: HashSet::new(),
+            properties: HashMap::new(),
+        };
+        new.push(&first.append);
         new
     }
 
@@ -240,20 +240,33 @@ impl Group {
             && append.batch_ids.iter().all(|batch| !self.batches.contains(&batch.id))
             && inputs().all(|number| !self.inputs.contains(&number.of))
             && append.properties.iter().all(|(name, value)| self.properties.get(name).is_none_or(|v| v == value))
-            && self.offers.iter().all(|offer| offer.schema == next.schema && offer.is_apart_from(next));
+            && next.schema == self.schema
+            && self.is_apart_from(append);
         if fits {
-            self.push(next);
+            self.push(append);
         }
         fits
     }
 
-    fn push(&mut self, next: &Arc<Offer>) {
-        let append = &next.append;
+    /// Whether nothing depends on which append is the later one, `append` or those in the group, as files of one commit
+    /// don't say.
+    ///
+    /// Of two rows with the same series and time, the one with the later insertion time counts. If two appends can have
+    /// rows whose insertion times are the same, too, or that have none, they need a commit each, unless they wrote to
+    /// different time partitions, or the table has no time column.
+    fn is_apart_from(&self, append: &Append) -> bool {
+        let differ =
+            self.inserted.as_ref().zip(append.inserted.as_ref()).is_some_and(|(all, own)| all.is_disjoint(own));
+        differ || append.latest.is_none() || self.partitions.is_disjoint(&append.partitions)
+    }
+
+    fn push(&mut self, append: &Append) {
+        self.inserted = self.inserted.take().zip(append.inserted.as_ref()).map(|(all, own)| &all | own);
+        self.partitions.extend(&append.partitions);
         self.files += append.files.len();
         self.batches.extend(append.batch_ids.iter().map(|batch| batch.id.clone()));
         self.inputs.extend(append.batch_ids.iter().filter_map(|batch| Some(batch.number.as_ref()?.of.clone())));
         self.properties.extend(append.properties.clone());
-        self.offers.push(next.clone());
     }
 }
 

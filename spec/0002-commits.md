@@ -426,13 +426,25 @@ bytes, and the version, snapshot, and attempts of the commit.
     same ingestion;
   - the commit gets no more than 1,000 batches, as many as one append of an ingestion has, and no more than 1,000 data
     files. Each file is an entry in the manifest that every attempt writes, and a commit that takes long loses its races
-    against other processes. An append that alone has more goes alone.
-  - its rows can't be taken for later or earlier versions of those of another one. Of two rows with the same series and
-    time, the one with the later insertion time counts, and each append has one of its own, to the microsecond. If the
-    table has no insertion time, or the rows brought theirs, the one in the later file counts, by commit and then by
-    the file's name. For two appends in one commit, that would be the order of names, which changes when some of the files
-    are compacted, and which the last-value index doesn't know. So these appends only go together if they wrote to
-    different time partitions.
+    against other processes. An append that alone has more goes alone;
+  - none of its rows can have the same insertion time as one of another append, or they wrote to different time
+    partitions. Of two rows with the same series and time, the one with the later insertion time counts. If that is
+    the same, too, or the table has none, the one in the later file counts, by commit and then by the file's name. For
+    two appends in one commit, that would be the order of names, which changes when some of the files are compacted,
+    and which the last-value index doesn't know.
+- **Insertion times:** by default every append gives its rows its own time, to the microsecond. Rows can also bring
+  theirs. So the times that the rows of the two appends really have are compared, up to 1,000 different ones in each.
+  Of two appends that wrote to the same partition, the second one waits for the next commit if the table has no insertion
+  time (`ingest_time=False`), if either has more times than that, or if both have the same one. A comparison of the
+  series in the two appends isn't built. Parallel writers usually have different devices, but it takes a set of series
+  for each append.
+- **Who gains from it:** programs whose threads or tasks append to a table through one lake object. Several processes
+  race for the next version as before. `timelake-ingest` gains nothing: it runs one pipeline in a process, which puts
+  the batches that wait into one append already, and makes one at a time. Several pipelines in one process of the
+  service aren't built. A Rust program can have them on one lake object (`Pipeline::open_in`). With HTTP inputs, each
+  batch has the time of its arrival, so their appends go together. A stream such as Kinesis gives each record a time
+  of its own, which can be more than 1,000 in an append, and two shards can give the same one. Then they go one by
+  one.
 - **What the table has already** is looked up before each attempt, for all batches at once. An append with a batch that
   the table has is taken out, and finds out alone whether it's a duplicate or an error (a part of its batches). The others go
   on. That happens with several processes, or after a lost race.
