@@ -19,6 +19,8 @@ use crate::stats::{Backoff, LONGEST_RETRY, StreamStatus};
 
 /// How often the log says again that the table is far behind.
 const SAY_AGAIN: Duration = Duration::from_secs(600);
+/// How long a process has to read what is old by the time it begins, before it says so.
+const SAY_FIRST: Duration = Duration::from_secs(60);
 
 /// Where the records go.
 pub(super) trait Output: Clone + Send + Sync + 'static {
@@ -188,7 +190,7 @@ impl<S: Stream, O: Output> Follower<S, O> {
             let failed = match self.stream.describe().await {
                 Ok(stream) => {
                     self.status.lock().connected = true;
-                    match self.holding.journal.look(&stream.id, seen).await {
+                    match self.holding.journal.look(&stream, seen).await {
                         Ok(Look::Mine(held)) => return (stream, *held),
                         Ok(Look::Wait(wait)) => {
                             if !std::mem::replace(&mut waits, true) {
@@ -254,7 +256,7 @@ impl<S: Stream, O: Output> Follower<S, O> {
             None => future::pending().boxed(),
         };
         let mut since = None;
-        let mut said = None;
+        let mut say = Instant::now() + SAY_FIRST;
         let mut stopping = false;
         loop {
             let due = since.map(|since: Instant| since + self.settings.max_age);
@@ -292,7 +294,10 @@ impl<S: Stream, O: Output> Follower<S, O> {
                             reading.read_ahead(room.now);
                         }
                         done.extend(stored.map_or_default(|stored| stored.shards));
-                        done.retain(|id, _| reading.knows(id));
+                        // A shard that waits needs those that it was made from, also if it begins in the next batch.
+                        if !done.values().any(|position| position.waits) {
+                            done.retain(|id, _| reading.knows(id));
+                        }
                     }
                     (Err(Unsettled::NotOurs), _) => return Left::Lost,
                     (Err(Unsettled::Stopped), batch) => {
@@ -326,7 +331,7 @@ impl<S: Stream, O: Output> Follower<S, O> {
                 }
                 () = &mut stop, if !stopping => stopping = true,
             }
-            self.report(stream, &reading, &done, batch.as_ref(), &mut said);
+            self.report(stream, &reading, &done, batch.as_ref(), &mut say);
         }
     }
 
@@ -358,21 +363,21 @@ impl<S: Stream, O: Output> Follower<S, O> {
         reading: &Reading<S>,
         done: &Shards,
         batch: Option<&Pending>,
-        said: &mut Option<Instant>,
+        say: &mut Instant,
     ) {
         let on_its_way = |id: &String| batch.is_some_and(|batch| batch.shards.contains_key(id));
         let complete_until: BTreeMap<_, _> = reading
             .positions()
             .filter_map(|(id, position, more)| {
                 let table = if more || on_its_way(id) { done.get(id)? } else { position };
-                (!table.ended).then(|| (id.clone(), table.complete_until))
+                (!table.ended && !table.waits).then(|| (id.clone(), table.complete_until))
             })
             .collect();
         let half = i64::try_from(stream.retention.as_millis() / 2).unwrap_or(i64::MAX);
         let last = complete_until.iter().min_by_key(|(_, until)| **until);
         let late = last.filter(|(_, until)| **until < self.clock.now().saturating_sub(half));
         match late {
-            Some((shard, until)) if said.is_none_or(|said| said.elapsed() >= SAY_AGAIN) => {
+            Some((shard, until)) if *say <= Instant::now() => {
                 tracing::error!(
                     input = %self.settings.name,
                     "the table has records of {shard} only until {}, and the stream deletes them after {:?}: more than \
@@ -380,10 +385,10 @@ impl<S: Stream, O: Output> Follower<S, O> {
                     time(*until),
                     stream.retention,
                 );
-                *said = Some(Instant::now());
+                *say = Instant::now() + SAY_AGAIN;
             }
             Some(_) => {}
-            None => *said = None,
+            None => *say = (*say).min(Instant::now() + SAY_FIRST),
         }
         let mut now = self.status.lock();
         now.connected = reading.problem.is_none();

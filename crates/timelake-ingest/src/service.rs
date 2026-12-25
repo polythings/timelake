@@ -148,8 +148,8 @@ fn kinesis_reader(pipeline: &Pipeline, config: KinesisConfig) -> Result<Reader> 
 }
 
 #[cfg(not(feature = "kinesis"))]
-fn kinesis_reader(_: &Pipeline, config: KinesisConfig) -> Result<Reader> {
-    Err(Error::Config(format!("input {:?}: this build has no Kinesis (feature kinesis)", config.name)))
+fn kinesis_reader(_: &Pipeline, KinesisConfig { name, .. }: KinesisConfig) -> Result<Reader> {
+    Err(Error::Config(format!("input {name:?}: this build has no Kinesis (feature kinesis)")))
 }
 
 async fn until(mut stopped: watch::Receiver<bool>) {

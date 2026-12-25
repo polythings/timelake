@@ -34,7 +34,7 @@ Run it [as a service](/docs/ingestion#as-a-service). To append with a Lambda fun
 | `on_gap` | `continue` | What to do when [records were lost](#records-that-were-lost): `continue`, or `stop` |
 | `format` | `json` | What a record holds: `json`, `ndjson`, `line_protocol`, `arrow_ipc`, or `raw` for [anything else](/docs/ingestion#other-formats) |
 | `fields` | | Columns for [what the stream knows of a record](#what-the-stream-knows-of-a-record) |
-| `read_every` | `1s` | How often each shard is read, at least `200ms` |
+| `read_every` | `1s` | How often each shard is read, in whole seconds |
 | `read_ahead` | `32MiB` | How much is read ahead of the table, besides what `limits.max_held_bytes` covers |
 | `takeover_after` | `30s` | After how long without a sign of the process that reads [another one takes over](#more-than-one-process), at least `3s`, or `never` |
 | `decode` | | [As for other inputs](/docs/ingestion#decoding), such as `envelope` and `records` |
@@ -115,7 +115,7 @@ A later record for the same `(series key, time)` replaces the earlier one, in a 
 
 ## How far it has read
 
-Files next to the table say how far each shard was read, so the process needs no disk of its own, and there is no DynamoDB table. They are in `<table>/ingest/<pipeline>/positions/<input>/`, as `1.json`, `2.json`, and so on, of which the newest few are kept. Timelake’s maintenance leaves them alone.
+Files next to the table say how far each shard was read, so the process needs no disk of its own, and there is no DynamoDB table. They are in `<table>/ingest/<pipeline>/positions/<input>/`, as `v1.json`, `v2.json`, and so on, of which the newest two are kept. Timelake’s maintenance leaves them alone.
 
 Before a batch goes to the table, a file says which records are in it. After a crash, the next process reads the same records again and sends them as the same batch, and the table [recognizes a batch that it has](/docs/ingestion#batch-ids).
 
@@ -125,7 +125,7 @@ The files belong to the names of the pipeline and the input, to the table, and t
 
 ### Where it begins
 
-With `start: oldest`, the default, the first process reads everything that the stream still has. With `newest`, or a time, records that arrived before aren’t read. `start` is only used when there are no files yet. To read a stream once more, give the input another name.
+With `start: oldest`, the default, the first process reads what the stream still has. If the stream is older than the time for which it keeps records, that is everything but the oldest minute, since the stream deletes that while the process begins. With `newest`, or a time, records that arrived before aren’t read. `start` is only used when there are no files yet. To read a stream once more, give the input another name.
 
 ### More than one process
 
@@ -141,6 +141,8 @@ A process that has stood still, for example with its container paused, checks th
 ### Records that were lost
 
 A stream deletes its records after 24 hours, unless it was told to keep them for longer. If the pipeline is behind by more than half of that time, it writes an error to the log every ten minutes. If the stream has deleted records before they were read, the pipeline goes on with the oldest record it has, and says which shard it was and between which times the records arrived: as an error in the log, as a row in the dead-letter table, and in the metric `timelake_ingest_stream_gaps_total`.
+
+What came before the first process began, or before `start`, isn’t lost in this sense, and isn’t reported. If `start` is a time of which the stream has deleted records by then, that is reported.
 
 With `on_gap: stop`, the service exits with that reason instead, and does so again whenever it is started, until `on_gap` is `continue`.
 

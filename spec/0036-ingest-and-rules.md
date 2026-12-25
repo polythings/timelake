@@ -140,7 +140,7 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
 - **Kinesis** (`kinesis/`, feature `kinesis`, in the default): it uses `object_store` to sign and send the four calls it
   needs, so it brings no AWS SDK. One process reads all shards of a stream.
   - **How far it has read** (`positions.rs`) is in numbered files,
-    `<table>/ingest/<pipeline>/positions/<input>/<n>.json`, each created only if it isn't there, as commits are. The
+    `<table>/ingest/<pipeline>/positions/<input>/v<n>.json`, each created only if it isn't there, as commits are. The
     process that wrote the newest one reads. A file names the next batch, with where its records end in each shard,
     before the batch goes to the table. Whoever takes over reads the same records again and sends them under the same
     id.
@@ -216,6 +216,8 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
 - [#426](https://github.com/polythings/timelake/issues/426) Line protocol: fields of one point in different requests replace each other
 - [#270](https://github.com/polythings/timelake/issues/270) Question: which defaults and settings `timelake-ingest` should have
 - [#446](https://github.com/polythings/timelake/issues/446) Acknowledge after the commit, not after the compaction that follows it
+- [#492](https://github.com/polythings/timelake/issues/492) Read Sparkplug B
+- [#493](https://github.com/polythings/timelake/issues/493) Kinesis: enhanced fan-out
 - [#109](https://github.com/polythings/timelake/issues/109) Question: rule engine scope, a rules DSL or YAML presets with a SQL escape hatch
 - [#110](https://github.com/polythings/timelake/issues/110) Question: rule state on Lambda, and the sweep cadence for heartbeat rules
 

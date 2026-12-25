@@ -172,7 +172,7 @@ struct Pointer {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
-struct Records {
+struct GetRecords {
     records: Vec<OneRecord>,
     next_shard_iterator: Option<String>,
     #[serde(default)]
@@ -260,7 +260,7 @@ impl Stream for Api {
         if self.stream.0 == "StreamARN" {
             input = self.of_stream(input);
         }
-        let Records { records, next_shard_iterator, millis_behind_latest } = self.call("GetRecords", &input).await?;
+        let GetRecords { records, next_shard_iterator, millis_behind_latest } = self.call("GetRecords", &input).await?;
         let record = |record: OneRecord| {
             let data = BASE64.decode(&record.data);
             let data = data.map_err(|e| Problem::Other(format!("GetRecords: {}: {e}", record.sequence_number)))?;

@@ -21,6 +21,7 @@ use object_store::{Error, Result};
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
+use super::stream::{Description, millis};
 use crate::numbered::{Numbered, Version};
 
 /// The version of the file's format.
@@ -31,6 +32,10 @@ const SOON: Duration = Duration::from_secs(10);
 /// How often a file is written if nothing is new and nobody waits for one. How far a shard without
 /// records was read is known by it, too.
 const SELDOM: Duration = Duration::from_secs(3600);
+
+/// How much later than its oldest record a stream is read from: it deletes that one while the process
+/// begins.
+const BEGIN: Duration = Duration::from_secs(60);
 
 /// How far each shard was read, by its id.
 pub(super) type Shards = BTreeMap<String, Position>;
@@ -46,6 +51,9 @@ pub(super) struct Position {
     pub complete_until: i64,
     /// The shard was split or merged, and is read to its end.
     pub ended: bool,
+    /// Nothing was asked of it yet. It goes on where those end that it was made from, also with `inserted`
+    /// and `complete_until`, which are known only then.
+    pub waits: bool,
 }
 
 /// The place of the next record.
@@ -61,9 +69,9 @@ pub(super) enum From {
 }
 
 impl Position {
-    /// A shard of which nothing was read. What arrived before `complete_until` isn't missed.
+    /// A shard of which nothing was read. Whatever arrived before `complete_until` isn't missed.
     pub(super) fn new(from: From, complete_until: i64) -> Self {
-        Self { from, inserted: 0, complete_until, ended: false }
+        Self { from, inserted: 0, complete_until, ended: false, waits: true }
     }
 }
 
@@ -204,8 +212,8 @@ impl Journal {
         Self { files, table, start, me, takeover_after, clock }
     }
 
-    /// Takes over if nobody reads the stream with the id `stream`.
-    pub(super) async fn look(&self, stream: &str, seen: &mut Seen) -> Result<Look> {
+    /// Takes over if nobody reads `stream`.
+    pub(super) async fn look(&self, stream: &Description, seen: &mut Seen) -> Result<Look> {
         let version = self.files.newest().await?;
         let (version, since, file) = match seen.newest.take() {
             Some(known) if known.0.is(&version) => known,
@@ -219,13 +227,13 @@ impl Journal {
         let silent = self.takeover_after.map_or(first, |limit| since.elapsed() >= limit);
         let free = |file: &File| file.reader.as_ref().is_none_or(|reader| *reader == self.me);
         if silent || file.as_ref().is_none_or(free) {
-            let known = file.filter(|file| file.table == self.table && file.stream == stream);
+            let known = file.filter(|file| file.table == self.table && file.stream == stream.id);
             let file = known.unwrap_or_else(|| File {
                 format: FORMAT,
                 table: self.table.clone(),
-                stream: stream.into(),
+                stream: stream.id.clone(),
                 reader: None,
-                start: self.start.clone(),
+                start: self.begins(stream),
                 shards: Shards::new(),
                 batch: None,
             });
@@ -237,6 +245,13 @@ impl Journal {
         }
         seen.newest = Some((version, since, file));
         Ok(Look::Wait(self.takeover_after.map_or(SOON, |limit| limit / 3)))
+    }
+
+    /// Where to begin in `stream`. It is a time if the stream has deleted records, so that those are
+    /// missed that it deletes from now on.
+    fn begins(&self, stream: &Description) -> From {
+        let from = stream.kept_since(&self.clock).saturating_add(millis(BEGIN));
+        if self.start == From::Oldest && from > stream.created_at { From::Time(from) } else { self.start.clone() }
     }
 
     /// The file `version`, if it is there.

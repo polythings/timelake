@@ -770,14 +770,14 @@ impl Config {
                 return Err(Error::config(format!("inputs: two inputs are named {:?}", input.name())));
             }
             input.validate(&self.limits)?;
-            if let InputConfig::Http(http) = input {
-                if http.ack_timeout <= self.buffer.max_age {
-                    return Err(Error::config(format!(
-                        "input {:?}: ack_timeout ({:?}) must be longer than buffer.max_age ({:?}): requests would be \
-                         answered before their batch is committed, and sent again",
-                        http.name, http.ack_timeout, self.buffer.max_age
-                    )));
-                }
+            if let InputConfig::Http(http) = input
+                && http.ack_timeout <= self.buffer.max_age
+            {
+                return Err(Error::config(format!(
+                    "input {:?}: ack_timeout ({:?}) must be longer than buffer.max_age ({:?}): requests would be \
+                     answered before their batch is committed, and sent again",
+                    http.name, http.ack_timeout, self.buffer.max_age
+                )));
             }
         }
         if self.dead_letter_table()? == self.outputs.table.name {

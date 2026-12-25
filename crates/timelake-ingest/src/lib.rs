@@ -56,6 +56,7 @@ mod http;
 #[cfg(feature = "kinesis")]
 mod kinesis;
 mod memory;
+#[cfg(feature = "kinesis")]
 mod numbered;
 mod payload;
 mod pipeline;

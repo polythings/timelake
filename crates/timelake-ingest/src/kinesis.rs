@@ -32,7 +32,8 @@ mod stream;
 mod fake;
 #[cfg(test)]
 mod model;
-#[cfg(all(test, feature = "http"))]
+#[cfg(feature = "http")]
+#[cfg(test)]
 mod tests;
 
 /// A record of a stream, for a [`RecordDecoder`].

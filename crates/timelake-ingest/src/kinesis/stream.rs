@@ -5,7 +5,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use bytes::Bytes;
 
-use super::positions::From;
+use super::positions::{Clock, From};
 
 /// A stream with shards.
 #[async_trait]
@@ -29,6 +29,17 @@ pub(super) struct Description {
     pub created_at: i64,
     /// How long it keeps records.
     pub retention: Duration,
+}
+
+impl Description {
+    /// The time (ms) from which on it has its records.
+    pub(super) fn kept_since(&self, clock: &Clock) -> i64 {
+        clock.now().saturating_sub(millis(self.retention))
+    }
+}
+
+pub(super) fn millis(duration: Duration) -> i64 {
+    i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

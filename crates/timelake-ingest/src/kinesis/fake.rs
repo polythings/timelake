@@ -124,6 +124,13 @@ impl FakeStream {
         (shard.shard.id.clone(), record)
     }
 
+    /// Whether the records of `key` can be in `shard`.
+    pub(super) fn has(&self, shard: &str, key: &str) -> bool {
+        let (hash, state) = (packed::hash(key), self.lock());
+        let hashes = state.shards.iter().find(|s| s.shard.id == shard).and_then(|s| s.shard.hashes);
+        hashes.is_some_and(|(first, last)| (first..=last).contains(&hash))
+    }
+
     pub(super) fn open_shards(&self) -> Vec<Shard> {
         self.lock().shards.iter().filter(|s| s.closed_at.is_none()).map(|s| s.shard.clone()).collect()
     }

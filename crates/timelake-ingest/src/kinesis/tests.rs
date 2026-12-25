@@ -137,15 +137,20 @@ async fn answer(
 /// A pipeline with one input. Its `input` and what comes after it is up to the test.
 fn config(dir: &TempDir, served: &Served, input: &str, more: &str) -> Config {
     let yaml = format!(
-        "name: p\nwarehouse: {}\nbuffer: {{max_age: 100ms}}\ninputs:\n  - type: kinesis\n    name: plant\n    \
-         stream: plant\n    region: eu-west-1\n    endpoint: {}\n    read_every: 200ms\n    takeover_after: 3s\n{input}\
+        "name: p\nwarehouse: {}\ninputs:\n  - type: kinesis\n    name: plant\n    \
+         stream: plant\n    region: eu-west-1\n    endpoint: {}\n    takeover_after: 3s\n{input}\
          outputs:\n  table:\n    name: iot.r\n    create:\n      time_column: time\n      \
          series_key: [device]\n      schema: >-\n        time:timestamptz, device:string, value:double, \
          shard:string, sequence:string, key:string, arrived:timestamptz\n{more}",
         dir.path().display(),
         served.endpoint
     );
-    Config::from_yaml_with(&yaml, |_| None).unwrap()
+    let mut config = Config::from_yaml_with(&yaml, |_| None).unwrap();
+    // Shorter than a file can say.
+    config.buffer.max_age = Duration::from_millis(100);
+    let [InputConfig::Kinesis(kinesis)] = &mut config.inputs[..] else { panic!("{:?}", config.inputs) };
+    kinesis.read_every = Duration::from_millis(200);
+    config
 }
 
 struct Process {

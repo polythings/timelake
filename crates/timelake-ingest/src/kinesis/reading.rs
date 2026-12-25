@@ -11,7 +11,7 @@ use futures::{FutureExt, StreamExt};
 use tokio::time::Instant;
 
 use super::positions::{Clock, From, Pending, Position, Shards};
-use super::stream::{Description, Problem, Read, Record, Shard, Stream};
+use super::stream::{Description, Problem, Read, Record, Shard, Stream, millis};
 use crate::stats::Backoff;
 
 /// The most that one answer can have.
@@ -27,6 +27,9 @@ const LIST_AGAIN: Duration = Duration::from_secs(3600);
 /// How soon a shard is asked again if the answer was empty although there is more: it can take many
 /// calls to get over a time without records.
 const EMPTY: Duration = Duration::from_millis(250);
+/// How far this machine's clock can be behind the stream's. Records that the stream deletes this soon
+/// count as deleted.
+const CLOCKS_DIFFER: Duration = Duration::from_secs(10);
 
 /// A record, and the shard it is from.
 #[derive(Clone, Debug)]
@@ -127,10 +130,6 @@ impl Open {
         self.position.ended || self.last.as_ref().is_some_and(|last| self.position.from == last.from)
     }
 
-    fn is_untouched(&self) -> bool {
-        !self.position.ended && !matches!(self.position.from, From::After(_))
-    }
-
     /// About how much the next answer can have. A shard that was read to its end can't have got much
     /// since, or with thousands of shards few could be asked at a time.
     fn expected(&self) -> usize {
@@ -146,8 +145,10 @@ pub(super) struct Reading<S> {
     clock: Clock,
     description: Description,
     shards: BTreeMap<String, Open>,
-    /// Where every shard begins that the first list has, if nobody has read the stream.
-    start: Option<From>,
+    /// Where the first process began, or begins now. Nobody asked for what arrived before.
+    start: From,
+    /// Whether nobody has read the stream. Then every shard of the first list begins there.
+    is_new: bool,
     /// When the list of shards came. Nothing is read before.
     listed: Option<Instant>,
     calls: FuturesUnordered<BoxFuture<'static, Answer>>,
@@ -169,8 +170,8 @@ fn is_after(a: &str, b: &str) -> bool {
 }
 
 impl<S: Stream> Reading<S> {
-    /// Goes on from `positions`. If there are none, nobody has read the stream, and every shard that it
-    /// has begins at `start`.
+    /// Goes on from `positions`. If there are none, nobody has read the stream. Shards that nobody has
+    /// read begin at `start`.
     pub(super) fn new(
         stream: Arc<S>,
         pace: Pace,
@@ -187,7 +188,8 @@ impl<S: Stream> Reading<S> {
             clock,
             description,
             shards: positions.iter().map(open).collect(),
-            start: positions.is_empty().then(|| start.clone()),
+            start: start.clone(),
+            is_new: positions.is_empty(),
             listed: None,
             calls: FuturesUnordered::new(),
             listing: false,
@@ -215,9 +217,9 @@ impl<S: Stream> Reading<S> {
         Taken { shards: batch.shards, ..self.taken }
     }
 
-    /// The time (ms) from which on the stream has its records.
+    /// The time (ms) from which on the stream has its records for sure.
     fn kept_since(&self) -> i64 {
-        self.clock.now().saturating_sub(millis(self.description.retention))
+        self.description.kept_since(&self.clock).saturating_add(millis(CLOCKS_DIFFER))
     }
 
     /// How far each shard was read, and whether something of it isn't taken.
@@ -355,11 +357,12 @@ impl<S: Stream> Reading<S> {
             }
             asked += expected;
             open.asked = Some(expected);
-            if let Some((inserted, complete_until)) = after.filter(|_| open.is_untouched()) {
+            if let Some((inserted, complete_until)) = after.filter(|_| open.position.waits) {
                 // What comes of a shard has insertion times after all of its own, and began when it ended.
                 open.position.inserted = open.position.inserted.max(inserted);
                 open.position.complete_until = open.position.complete_until.min(complete_until);
             }
+            open.position.waits = false;
             let (stream, pointer, from) = (self.stream.clone(), open.pointer.take(), open.position.from.clone());
             let call = async move {
                 let pointer = match pointer {
@@ -400,10 +403,14 @@ impl<S: Stream> Reading<S> {
         }
         self.description = description;
         self.listed = Some(Instant::now());
-        let (start, now) = (self.start.take(), self.clock.now());
         for open in self.shards.values_mut() {
             open.listed = false;
         }
+        let is_new = std::mem::take(&mut self.is_new);
+        let there: BTreeSet<_> = listed.iter().map(|shard| shard.id.clone()).collect();
+        let now = self.clock.now();
+        let begun = self.shards.values().map(|open| &open.position).filter(|position| !position.waits);
+        let earliest = begun.map(|position| position.complete_until).min().unwrap_or(now);
         for shard in listed {
             if let Some(open) = self.shards.get_mut(&shard.id) {
                 open.listed = true;
@@ -412,16 +419,24 @@ impl<S: Stream> Reading<S> {
                 }
                 continue;
             }
-            let position = match &start {
-                Some(From::Time(time)) => Position::new(From::Time(*time), (*time).max(self.description.created_at)),
-                _ => Position::new(From::Oldest, now),
+            let has_parent = |id: &String| there.contains(id) || self.shards.contains_key(id);
+            let complete_until = if !shard.parents.is_empty() && shard.parents.iter().all(has_parent) {
+                // It began when they ended, as `ask` says.
+                now
+            } else if is_new {
+                let begins = if let From::Time(time) = self.start { time } else { i64::MIN };
+                begins.max(self.description.created_at)
+            } else {
+                // Shards before it have come and gone since the last list, and nobody has read them.
+                earliest
             };
+            let position = Position::new(self.start.clone(), complete_until);
             self.found.insert(shard.id.clone(), position.clone());
             self.shards.insert(shard.id.clone(), Open::new(shard, true, position));
         }
         self.look_for_the_deleted();
         let kept_since = self.kept_since();
-        let waiting = self.shards.values().filter(|open| open.is_untouched()).flat_map(|open| &open.shard.parents);
+        let waiting = self.shards.values().filter(|open| open.position.waits).flat_map(|open| &open.shard.parents);
         let needed: BTreeSet<_> = waiting.cloned().collect();
         self.shards.retain(|id, Open { listed, position, .. }| {
             *listed || !position.ended || position.complete_until >= kept_since || needed.contains(id)
@@ -502,8 +517,4 @@ impl<S: Stream> Reading<S> {
             self.look_for_children(Duration::ZERO);
         }
     }
-}
-
-fn millis(duration: Duration) -> i64 {
-    i64::try_from(duration.as_millis()).unwrap_or(i64::MAX)
 }

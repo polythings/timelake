@@ -21,7 +21,7 @@ use object_store::memory::InMemory;
 use object_store::path::Path;
 use object_store::{
     CopyOptions, Error as StoreError, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
-    PutMultipartOptions, PutOptions, PutPayload, PutResult, Result as StoreResult,
+    ObjectStoreExt, PutMultipartOptions, PutOptions, PutPayload, PutResult, Result as StoreResult,
 };
 use rand::rngs::StdRng;
 use rand::seq::IndexedRandom;
@@ -41,7 +41,7 @@ use crate::stats::StreamStatus;
 const SECOND: Duration = Duration::from_secs(1);
 const TAKEOVER: Duration = Duration::from_secs(30);
 /// How long the table remembers the id of a batch.
-const REMEMBERED: Duration = Duration::from_secs(300);
+const REMEMBERED: Duration = Duration::from_mins(5);
 /// 2026-01-01, in ms.
 const START: i64 = 1_767_225_600_000;
 
@@ -62,7 +62,9 @@ struct Steps {
     harms: Mutex<Vec<(usize, Harm)>>,
     until: Mutex<Option<Instant>>,
     ended: AtomicBool,
-    /// Whether it stood still between the last look at the files and writing to the table.
+    /// Whether a batch is between the last look at the files and the table, and whether the process stood still
+    /// at such a moment.
+    before_the_table: AtomicBool,
     stood_before_the_table: AtomicBool,
     random: Mutex<Option<StdRng>>,
     /// How often the store doesn't say whether it did as told.
@@ -75,7 +77,10 @@ impl Steps {
         let harm = self.harms.lock().unwrap().iter().find(|(at, _)| *at == n).map(|(_, harm)| *harm);
         match harm {
             Some(Harm::Ends) => self.ended.store(true, Ordering::SeqCst),
-            Some(Harm::Stands(time)) => *self.until.lock().unwrap() = Some(Instant::now() + time),
+            Some(Harm::Stands(time)) => {
+                *self.until.lock().unwrap() = Some(Instant::now() + time);
+                self.stood_before_the_table.fetch_or(self.before_the_table.load(Ordering::SeqCst), Ordering::SeqCst);
+            }
             None => {}
         }
         let ms = self.random.lock().unwrap().as_mut().map_or(1, |random| random.random_range(1..30));
@@ -300,10 +305,10 @@ impl Output for Writer {
                     Err(_) => tokio::time::sleep(SECOND).await,
                 }
             }
-            if matches!(steps.step().await, Some(Harm::Stands(_))) {
-                steps.stood_before_the_table.store(true, Ordering::SeqCst);
-            }
+            steps.before_the_table.store(true, Ordering::SeqCst);
+            steps.step().await;
             table.append(&name, &taken);
+            steps.before_the_table.store(false, Ordering::SeqCst);
             steps.step().await;
             Ok(taken.records.len() * 100)
         };
@@ -314,20 +319,24 @@ impl Output for Writer {
 }
 
 struct World {
+    began: Instant,
     stream: Arc<FakeStream>,
     objects: Arc<InMemory>,
     table: Arc<Table>,
     settings: Settings,
     takeover_after: Option<Duration>,
     start: From,
+    /// Whether each process would begin at its own beginning, instead of at `start`.
+    starts_at_the_newest: bool,
     /// For each key, the values it was given, in order, with the shard and the time.
     put: Mutex<BTreeMap<String, Vec<(String, i64)>>>,
+    /// The time from which on the stream is read, once a process has decided it.
+    begins: Mutex<Option<i64>>,
 }
 
-/// A clock that is some ms ahead.
-fn clock(ahead: i64) -> Clock {
-    let start = Instant::now();
-    Clock(Arc::new(move || START + ahead + i64::try_from(start.elapsed().as_millis()).unwrap()))
+/// A clock that is some ms ahead. It shows [`START`] at the beginning of a test, whenever it is made.
+fn clock(began: Instant, ahead: i64) -> Clock {
+    Clock(Arc::new(move || START + ahead + i64::try_from(began.elapsed().as_millis()).unwrap()))
 }
 
 /// A process that runs, and what the test holds of it.
@@ -347,14 +356,18 @@ impl World {
             memory: 256 << 20,
             stop_at_gaps: false,
         };
+        let began = Instant::now();
         Self {
-            stream: Arc::new(FakeStream::new(clock(0), shards, retention, seed)),
+            began,
+            stream: Arc::new(FakeStream::new(clock(began, 0), shards, retention, seed)),
             objects: Arc::new(InMemory::new()),
             table: Arc::default(),
             settings,
             takeover_after: Some(TAKEOVER),
             start: From::Oldest,
+            starts_at_the_newest: false,
             put: Mutex::default(),
+            begins: Mutex::default(),
         }
     }
 
@@ -374,10 +387,11 @@ impl World {
             store_fails: Mutex::new(store_fails),
             ..Steps::default()
         });
-        let (clock, status, jobs) = (clock(ahead), Arc::<StreamStatus>::default(), Jobs::default());
+        let (clock, status, jobs) = (clock(self.began, ahead), Arc::<StreamStatus>::default(), Jobs::default());
         let objects = Arc::new(Store { steps: steps.clone(), objects: self.objects.clone() });
         let files = Numbered::new(objects, Path::from("ingest/p/positions/s"), "json");
-        let journal = Journal::new(files, "t".into(), self.start.clone(), self.takeover_after, clock.clone());
+        let start = if self.starts_at_the_newest { From::Time(clock.now()) } else { self.start.clone() };
+        let journal = Journal::new(files, "t".into(), start, self.takeover_after, clock.clone());
         let output = Writer { steps: steps.clone(), table: self.table.clone(), jobs: jobs.clone() };
         let way = Arc::new(Way { steps: steps.clone(), stream: self.stream.clone() });
         let follower = Follower::new(way, output, journal, self.settings.clone(), clock, status.clone());
@@ -399,19 +413,30 @@ impl World {
             .collect()
     }
 
-    /// Waits until everything is in the table that isn't in a gap.
+    /// Reads from the files of positions where the first process began.
+    async fn learn_the_start(&self) {
+        for file in self.objects.list(None).collect::<Vec<_>>().await {
+            // Another one can take its place meanwhile, which says the same.
+            let Ok(file) = self.objects.get(&file.unwrap().location).await else { continue };
+            let file: serde_json::Value = serde_json::from_slice(&file.bytes().await.unwrap()).unwrap();
+            *self.begins.lock().unwrap() = file["start"]["time"].as_i64();
+        }
+    }
+
+    /// Waits until everything is in the table that somebody asked for and that wasn't deleted before.
     async fn settle(&self) {
         let left = || {
             let mut missing = self.missing();
-            missing.retain(|(key, n)| !self.is_in_a_gap(key, *n));
+            missing.retain(|(key, n)| !self.is_left_out(key, self.put.lock().unwrap()[key][*n].1));
             missing
         };
         let all = async {
             while !left().is_empty() {
                 tokio::time::sleep(SECOND).await;
+                self.learn_the_start().await;
             }
         };
-        if tokio::time::timeout(Duration::from_secs(1_800), all).await.is_err() {
+        if tokio::time::timeout(Duration::from_mins(30), all).await.is_err() {
             let put = self.put.lock().unwrap().clone();
             let never: Vec<_> = left().into_iter().map(|(key, n)| (put[&key][n].clone(), key, n)).collect();
             let gaps = self.table.gaps.lock().unwrap();
@@ -419,12 +444,17 @@ impl World {
         }
     }
 
-    fn is_in_a_gap(&self, key: &str, n: usize) -> bool {
-        let put = self.put.lock().unwrap();
-        let (shard, arrived_at) = &put[key][n];
+    /// Whether what arrived for `key` at this time came before the start, or was deleted before a process
+    /// read it, and one has said so.
+    fn is_left_out(&self, key: &str, arrived_at: i64) -> bool {
+        if self.begins.lock().unwrap().is_some_and(|begins| arrived_at < begins) {
+            return true;
+        }
         let gaps = self.table.gaps.lock().unwrap();
-        // The times of records are a little apart from their order.
-        gaps.iter().any(|gap| gap.shard == *shard && (gap.times.0 - 50..=gap.times.1 + 50).contains(arrived_at))
+        // The times of records are a little apart from their order. The shard is the one that they were in, or
+        // one before or after it if nobody has seen that one.
+        let is_in = |gap: &&Gap| (gap.times.0 - 50..=gap.times.1 + 50).contains(&arrived_at);
+        gaps.iter().filter(is_in).any(|gap| self.stream.has(&gap.shard, key))
     }
 
     /// Checks what a table with `dedup` returns, and returns how many rows are there twice.
@@ -440,12 +470,16 @@ impl World {
         }
         for (key, row) in &newest {
             let last = put[*key].len() - 1;
-            let lost = (usize::try_from(row.value).unwrap() + 1..=last).all(|n| {
-                let (shard, arrived_at) = &put[*key][n];
-                let gaps = self.table.gaps.lock().unwrap();
-                gaps.iter().any(|gap| gap.shard == *shard && (gap.times.0 - 50..=gap.times.1 + 50).contains(arrived_at))
-            });
+            let mut after = put[*key][usize::try_from(row.value).unwrap() + 1..].iter();
+            let lost = after.all(|(_, arrived_at)| self.is_left_out(key, *arrived_at));
             assert!(lost, "{key} is {row:?}, and its last value {last}");
+        }
+        if let Some(begins) = *self.begins.lock().unwrap() {
+            // Nobody asked for what came before, so it is neither stored nor missed.
+            let early = rows.iter().find(|row| put[&row.key][usize::try_from(row.value).unwrap()].1 < begins);
+            assert!(early.is_none(), "{early:?} came before {begins}");
+            let gaps = self.table.gaps.lock().unwrap();
+            assert!(gaps.iter().all(|gap| gap.times.0 >= begins), "begins at {begins}: {gaps:?}");
         }
         rows.len() - rows.iter().map(|row| (&row.key, row.value)).collect::<BTreeSet<_>>().len()
     }
@@ -454,7 +488,7 @@ impl World {
     async fn stop(&self, processes: Vec<Running>) {
         for Running { stop, task, .. } in processes {
             stop.notify_one();
-            let ended = tokio::time::timeout(Duration::from_secs(600), task).await.expect("a stop doesn't end");
+            let ended = tokio::time::timeout(Duration::from_mins(30), task).await.expect("a stop doesn't end");
             ended.unwrap().unwrap();
         }
         let files = self.objects.list(None).collect::<Vec<_>>().await;
@@ -465,14 +499,18 @@ impl World {
 /// One process reads, and is harmed at the step `at`. A second one waits to take over. Meanwhile the values
 /// change, and a shard is split. Returns how many steps the first one did, and whether rows are there twice.
 async fn harmed(at: usize, harm: Harm) -> (usize, usize, bool) {
-    let world = World::new(2, Duration::from_secs(86_400), 1);
+    let world = World::new(2, Duration::from_hours(24), 1);
     let keys = ["a", "b", "c", "d"];
-    keys.iter().for_each(|key| world.put(key));
+    for key in keys {
+        world.put(key);
+    }
     let first = world.process(&[(at, harm)], None, 0.0);
     tokio::time::sleep(5 * SECOND).await;
     let second = world.process(&[], None, 0.0);
     for round in 0..12 {
-        keys.iter().for_each(|key| world.put(key));
+        for key in keys {
+            world.put(key);
+        }
         if round == 2 {
             world.stream.split(&world.stream.open_shards()[0].id);
         }
@@ -482,7 +520,9 @@ async fn harmed(at: usize, harm: Harm) -> (usize, usize, bool) {
         // While it stands, the values go on changing, and the table forgets the ids.
         for _ in 0..4 {
             tokio::time::sleep(time / 4).await;
-            keys.iter().for_each(|key| world.put(key));
+            for key in keys {
+                world.put(key);
+            }
         }
     }
     // Long enough for a takeover, and for the one that stood still to do what it has begun.
@@ -521,13 +561,68 @@ async fn a_process_can_be_harmed_at_any_step() {
     assert!(!twice_after.is_empty(), "the window that the documentation names is never hit");
 }
 
+/// A stream of 4 minutes that is older than that has deleted records before anybody asked. That is no gap,
+/// wherever the first process begins.
+#[tokio::test(start_paused = true)]
+async fn a_first_start_misses_nothing_that_was_deleted_before() {
+    // Records come 5 s after each full minute, and the process 11 minutes after the stream.
+    for (start, first) in [(From::Oldest, 8), (From::Time(START + 540_000), 9), (From::Time(START + 610_000), 11)] {
+        let mut world = World::new(1, Duration::from_mins(4), 1);
+        world.start = start.clone();
+        for _ in 0..11 {
+            tokio::time::sleep(5 * SECOND).await;
+            world.put("a");
+            tokio::time::sleep(55 * SECOND).await;
+        }
+        world.put("a");
+        let process = world.process(&[], None, 0.0);
+        world.settle().await;
+        assert_eq!((world.check(), world.table.gaps.lock().unwrap().clone()), (0, vec![]), "{start:?}");
+        let mut there: Vec<_> = world.table.rows.lock().unwrap().iter().map(|row| row.value).collect();
+        there.sort_unstable();
+        assert_eq!(there, (first..=11).collect::<Vec<_>>(), "{start:?}");
+        world.stop(vec![process]).await;
+    }
+}
+
+/// The first process ends before it has read anything. What it was to read is deleted when the next one comes.
+#[tokio::test(start_paused = true)]
+async fn what_was_there_at_the_first_start_and_is_deleted_is_a_gap() {
+    for (start, from) in [(From::Oldest, 0), (From::Time(START + 60_000), 60_000)] {
+        let mut world = World::new(1, Duration::from_mins(4), 1);
+        world.start = start.clone();
+        world.put("a");
+        tokio::time::sleep(90 * SECOND).await;
+        world.put("a");
+        // After the first file, and before the first record.
+        let first = world.process(&[(9, Harm::Ends)], None, 0.0);
+        tokio::time::sleep(500 * SECOND).await;
+        assert!(first.task.is_finished());
+        assert_eq!((world.objects.list(None).count().await, world.table.rows.lock().unwrap().len()), (1, 0));
+        world.put("a");
+        let second = world.process(&[], None, 0.0);
+        world.settle().await;
+        assert_eq!(world.check(), 0);
+        let gaps = world.table.gaps.lock().unwrap().clone();
+        assert_eq!(gaps.iter().map(|gap| gap.times.0 - START).collect::<Vec<_>>(), [from], "{start:?}: {gaps:?}");
+        world.stop(vec![second]).await;
+    }
+}
+
 /// Some minutes of up to four processes that come and go, with everything that can go wrong on the way.
 async fn history(seed: u64) {
     let mut random = StdRng::seed_from_u64(seed);
     let short = random.random_bool(0.2);
-    let retention = if short { Duration::from_secs(240) } else { Duration::from_secs(86_400) };
+    let retention = if short { Duration::from_mins(4) } else { Duration::from_hours(24) };
     let mut world = World::new(random.random_range(1..4), retention, seed);
     world.takeover_after = Some(TAKEOVER);
+    // From the oldest record, from the newest one, or from some time, which can be one of which the stream has
+    // nothing any more by the time that the first process comes.
+    match random.random_range(0..10) {
+        0 | 1 => world.starts_at_the_newest = true,
+        2 | 3 => world.start = From::Time(START + random.random_range(-600_000..400_000)),
+        _ => {}
+    }
     if random.random_bool(0.2) {
         world.settings.pace.ahead = 1_000;
     }
