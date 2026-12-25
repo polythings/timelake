@@ -2,7 +2,7 @@ export const metadata = { title: "Quick start: Cloudflare" }
 
 # Cloudflare
 
-On Cloudflare, Timelake keeps its tables in an R2 bucket. A Worker takes uploads from devices. Readings are appended either by a consumer Worker, with the WebAssembly writer in `@timelake/client`, or by a writer script that runs from cron on any Linux host with Python and talks to R2 through its S3-compatible API. The script also runs the hourly `timelake maintain`, which the WebAssembly writer can't do yet.
+On Cloudflare, Timelake keeps its tables in an R2 bucket. A Worker takes uploads from devices. Readings are appended either by a consumer Worker, with the WebAssembly writer in `@timelake/client`, or by a writer script that runs from cron on any Linux host with Python and talks to R2 through its S3-compatible API. The same host runs the hourly `timelake maintain`. A table that a Worker writes to needs it too, because compaction can need [more memory and requests than a Worker has](/docs/limitations).
 
 | Design | Devices send | Visible to queries after | Fits |
 | --- | --- | --- | --- |
@@ -23,9 +23,9 @@ Cloudflare offers two ways to keep Iceberg tables in R2. Timelake writes the fir
 | --- | --- | --- |
 | What it is | Ordinary objects: Parquet data and Iceberg metadata, written by the Timelake library | A managed Iceberg catalog built into an R2 bucket, with an Iceberg REST interface |
 | Commits | A conditional write of the next metadata file | Through the REST catalog |
-| Compaction | In the writer, after appends; `maintain` for a full pass | Opt-in per catalog or table, to a target file size (default 128 MB) |
-| Snapshot expiry | In the writer, by age and count | Opt-in per catalog or table, by age and count |
-| Writers | Timelake (CLI, Python, Rust) | Iceberg engines such as Spark and PyIceberg; Basin Pipelines (Parquet, a commit every 60 s or more) |
+| Compaction | In the writer script, after appends; `timelake maintain` for a full pass, and for tables that a Worker writes to | Opt-in per catalog or table, to a target file size (default 128 MB) |
+| Snapshot expiry | With compaction, by age and count | Opt-in per catalog or table, by age and count |
+| Writers | Timelake (CLI, Python, Rust, TypeScript) | Iceberg engines such as Spark and PyIceberg; Basin Pipelines (Parquet, a commit every 60 s or more) |
 | Readers | Timelake, DuckDB, and other engines that open Iceberg tables by path | Spark, PyIceberg, Snowflake, and other engines through the REST interface; Basin SQL |
 | Time-series features | Latest values, deduplication, rollups, retention by time | Plain Iceberg |
 | Runs on | Any object store, or local disk | Cloudflare only |

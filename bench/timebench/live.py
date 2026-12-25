@@ -10,18 +10,17 @@ commit).
 from __future__ import annotations
 
 import dataclasses
-import json
 import subprocess
 import threading
 import time
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 from timebench.s3 import PROBE_PROXY
-from timebench.worker import command, failure, job_for
+from timebench.worker import WorkerError, command, job_for, measurements
 
 if TYPE_CHECKING:
-    from timebench.results import LiveRecord
+    from timebench.results import LiveRecord, QueryRecord
     from timebench.systems import System
     from timebench.workloads import Query, Workload
 
@@ -114,10 +113,11 @@ class Prober:
         except subprocess.TimeoutExpired:
             self.errors.append(f"{query.name}: timeout")
             return
-        if proc.returncode != 0:
-            self.errors.append(f"{query.name}: {failure(proc.stderr)}"[:200])
+        try:
+            out = cast("QueryRecord", measurements(proc.returncode, proc.stdout, proc.stderr))
+        except WorkerError as e:
+            self.errors.append(f"{query.name}: {e}"[:200])
             return
-        out = json.loads(proc.stdout.strip().splitlines()[-1])
         if query is self.freshness:
             value = out.get("value")
             self.lags.append(lag(commits, started, int(value) if value is not None else None))

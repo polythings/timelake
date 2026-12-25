@@ -188,6 +188,8 @@ Dedup on read keeps the newest copy of each bucket, and the rollup's own compact
     like a deleted one, too, if compaction merged the two before the rollup's refresh.
   - `timelake upgrade` writes the record as a step of its own, before the steps that change data. If it stops halfway,
     the next run finds it done.
+  - Queries compare no counts. So until the first maintenance or upgrade, a query on the raw table counts what a rollup
+    with buckets no wider than a partition still has of a dropped partition that 0.7.0 refreshed with late readings.
   - So these cases are left, each until there is a record, while the retention has been made longer or removed. In the
     first five, a late reading replaces a bucket in a rollup, and for buckets narrower than a partition, queries on the
     raw table count what the rollup still has of that partition:

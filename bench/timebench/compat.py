@@ -1122,6 +1122,8 @@ def never(_got: list[Row], _want: list[Row]) -> bool:
 
 CLIENT = "check (rows|latest)"
 """What the TypeScript client is asked."""
+UNRECORDED = "unrecorded, "
+"""Before a step of this version that comes before its first maintenance or upgrade of the table."""
 LATE = "dropped-(behind|unmarked|expired)"
 """The orders in which 0.7.0 writes to a table that was dropped."""
 ONLY_ROWS = "appended|deleted|corrected|rolled|rewritten"
@@ -1319,6 +1321,17 @@ KNOWN = (
         says=f".*{NO_KEYS}",
         release=(0, 7, 0),
     ),
+    Known(
+        370,
+        "a late reading for a dropped day",
+        "main$",
+        "history-(day|hour)$",
+        f"{UNRECORDED}check (days|lowest|rollup$)",  # the first maintenance ends it, and the rollup itself is right
+        as_many,
+        orders="kept-late$",
+        release=(0, 7, 0),
+        lasting=True,
+    ),
 )
 """What is known to go wrong.
 
@@ -1409,6 +1422,8 @@ class Case:
         tells there which is newer."""
         self.unrecorded = False
         """Whether partitions can have been dropped by a version that doesn't record it: the last release."""
+        self.looked = False
+        """Whether this version has created, maintained, or upgraded the table: from then on, there is a record."""
         self.cut = "long"
         """Up to where the retention drops partitions (``compat_retention.CUTS``)."""
         self.either: dict[tuple[Any, ...], list[Row]] = {}
@@ -1516,6 +1531,7 @@ class Case:
     def done(self, who: str, step: str, rows: list[Row]) -> None:
         """What a step that worked makes of the table."""
         self.held[who] = self.names  # a process that has written holds the newest version
+        self.looked = self.looked or (who == "main" and step in ("create", "maintain", "upgrade"))
         if rows:
             if self.kind.change and step == "append:before":
                 rows = [self.kind.change.before(row) for row in rows]
@@ -1735,6 +1751,8 @@ class Case:
         phase = self.phase
         if phase and self.dropped and who.endswith("client"):
             phase = "hinted, " if self.hinted() else "hidden, "
+        if self.history and not phase and who.startswith("main") and not self.looked:
+            phase = UNRECORDED
         problem = Problem(who, phase + step, what[:300], answers=answers)
         known = next((k for k in KNOWN if k.explains(self.result, problem, self.cases.version)), None)
         problem.issue, problem.answers = known.issue if known else 0, None

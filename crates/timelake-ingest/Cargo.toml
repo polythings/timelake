@@ -13,19 +13,27 @@ categories = ["database"]
 publish = false
 
 [features]
-default = ["http"]
+default = ["service"]
 # The HTTP input.
 http = ["dep:axum", "dep:flate2", "dep:hyper", "dep:hyper-util", "dep:subtle", "dep:zstd"]
+# The binary `timelake-ingest`: a pipeline as a service. A program that has the pipeline in it can leave it out.
+service = ["http", "dep:anyhow", "dep:clap", "dep:tracing-subscriber"]
+
+[[bin]]
+name = "timelake-ingest"
+required-features = ["service"]
 
 [dependencies]
 timelake.workspace = true
 # Stamping the insertion time, as the engine does on append.
 timelake-format = { workspace = true, features = ["write"] }
+anyhow = { workspace = true, optional = true }
 async-trait.workspace = true
 axum = { workspace = true, optional = true }
 base64.workspace = true
 bytes.workspace = true
 chrono.workspace = true
+clap = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }
 flatbuffers.workspace = true
 futures.workspace = true
@@ -40,6 +48,7 @@ subtle = { workspace = true, optional = true }
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+tracing-subscriber = { workspace = true, optional = true }
 uuid.workspace = true
 yaml_serde.workspace = true
 zstd = { workspace = true, optional = true }
