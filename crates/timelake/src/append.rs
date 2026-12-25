@@ -165,22 +165,36 @@ impl Table {
         self.maintain_this(MaintainOptions::inline(self.contract(), commits, appended, now_ms)).await
     }
 
-    /// The rows that the append with this [`batch_id`](AppendOptions::batch_id) wrote, in the table's present schema and
-    /// in no particular order: also those that were replaced by later ones, or dropped since. They come from the
-    /// files that it wrote, which the table keeps as long as the append's snapshot, also after a compaction. `None`
-    /// if the snapshot isn't in the table's history, or has expired and its files are gone. If the append had several
-    /// batches ([`AppendOptions::batch_ids`]), these are the rows of all of them: the table doesn't tell them apart.
-    pub async fn rows_of_batch(&self, batch_id: &str) -> Result<Option<Vec<RecordBatch>>> {
-        let rows = async {
-            match batch_ids::snapshot_of_batch(self, batch_id).await? {
-                Some(snapshot) => self.rows_added_by(snapshot).await.map(Some),
-                None => Ok(None),
-            }
-        };
-        match rows.await {
+    /// Which of the batches `ids` ([`AppendOptions::batch_ids`]) this version of the table has, as an append looks for
+    /// them. Each comes with the snapshot of its append, the same one for all batches of one append, or with `None` if
+    /// that snapshot has expired.
+    pub async fn find_batches(&self, ids: &[String]) -> Result<HashMap<String, Option<i64>>> {
+        batch_ids::find(self, ids).await
+    }
+
+    /// The rows that the append with the snapshot `snapshot_id` wrote, in the table's present schema and in no
+    /// particular order: also those that were replaced by later ones, or dropped since. They come from the files that
+    /// it wrote, which the table keeps as long as the snapshot, also after a compaction. `None` if the table doesn't
+    /// have the snapshot, or it has expired and its files are gone.
+    pub async fn rows_of_append(&self, snapshot_id: i64) -> Result<Option<Vec<RecordBatch>>> {
+        let Some(snapshot) = self.metadata().snapshot_by_id(snapshot_id) else { return Ok(None) };
+        match self.rows_added_by(snapshot).await {
             // This version of the table can be from before the snapshot expired.
             Err(e) if is_about_a_missing_file(&e) => Ok(None),
-            rows => rows,
+            rows => rows.map(Some),
+        }
+    }
+
+    /// [`Table::rows_of_append`] for the append that had the batch `id`. If it had others too, these are the rows of all
+    /// of them: the table doesn't tell them apart.
+    pub async fn rows_of_batch(&self, id: &str) -> Result<Option<Vec<RecordBatch>>> {
+        let found = match self.find_batches(&[id.to_string()]).await {
+            Err(e) if is_about_a_missing_file(&e) => return Ok(None),
+            found => found?,
+        };
+        match found.get(id) {
+            Some(Some(snapshot)) => self.rows_of_append(*snapshot).await,
+            _ => Ok(None),
         }
     }
 

@@ -1,7 +1,10 @@
 //! Batches sent again: in a race, after their snapshots expired, and after a crash.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
+use arrow::array::AsArray;
+use arrow::datatypes::Int32Type;
 use futures::FutureExt;
 use iceberg::spec::{SnapshotReference, SnapshotRetention};
 use timelake_format::error::WriteError;
@@ -317,6 +320,56 @@ async fn batches_before_a_tag_are_known() {
     let t = expire(&t).await;
     assert_eq!(t.metadata().snapshots().count(), 2, "the tag's and the newest");
     assert!(send(&table(&store).await, &[1, 2, 3, 4, 5]).await.unwrap().1);
+}
+
+/// The batches of a flush are asked for in one call, which reads each file once, and says which came in one append.
+#[tokio::test]
+async fn batches_are_found_with_their_append() {
+    let (lake, store) = faulty_lake();
+    let t = table_with(&lake, expiring(1), 0..1).await;
+    let (first, _) = send(&t, &[1, 2, 3]).await.unwrap();
+    let (second, _) = send(&first, &[4]).await.unwrap();
+    let (third, _) = send(&second, &[5, 6]).await.unwrap();
+    let current = |t: &Table| t.metadata().current_snapshot_id();
+    let ids = |range: std::ops::Range<i32>| range.map(|id| id.to_string()).collect::<Vec<_>>();
+    let expected = [
+        (1, current(&first)),
+        (2, current(&first)),
+        (3, current(&first)),
+        (4, current(&second)),
+        (5, current(&third)),
+        (6, current(&third)),
+    ];
+    let expected = HashMap::from(expected.map(|(id, append)| (id.to_string(), append)));
+    let reopened = table(&store).await;
+    let before = store.gets();
+    assert_eq!(reopened.find_batches(&ids(0..9)).await.unwrap(), expected);
+    assert_eq!(store.gets() - before, 2);
+    assert_eq!(reopened.find_batches(&ids(0..9)).await.unwrap(), expected);
+    assert_eq!(store.gets() - before, 2);
+
+    let devices = async |t: &Table, append: Option<i64>| {
+        let rows = t.rows_of_append(append.unwrap()).await.unwrap()?;
+        let mut devices: Vec<i32> =
+            rows.iter().flat_map(|rows| rows.column(1).as_primitive::<Int32Type>().values().to_vec()).collect();
+        devices.sort_unstable();
+        Some(devices)
+    };
+    assert_eq!(devices(&reopened, current(&first)).await.unwrap(), [1, 2, 3]);
+    let of_a_batch = reopened.rows_of_batch("2").await.unwrap().unwrap();
+    assert_eq!(of_a_batch.iter().map(|rows| rows.num_rows()).sum::<usize>(), 3);
+    assert!(reopened.rows_of_batch("7").await.unwrap().is_none());
+
+    // The table still knows the batches of expired snapshots, but not which rows were theirs.
+    let t = append(&reopened, 9).await.unwrap();
+    let t = expire(&t).await;
+    for t in [&t, &table(&store).await] {
+        assert_eq!(
+            t.find_batches(&ids(0..9)).await.unwrap(),
+            HashMap::from_iter(ids(1..7).into_iter().map(|id| (id, None)))
+        );
+        assert!(devices(t, current(&first)).await.is_none() && t.rows_of_batch("2").await.unwrap().is_none());
+    }
 }
 
 /// How many requests an append with ids makes, beside one without: its file goes out with the data, and nothing is

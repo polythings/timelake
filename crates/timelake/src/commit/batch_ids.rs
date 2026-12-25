@@ -61,28 +61,37 @@ pub(super) async fn known(table: &Table, ids: &[String]) -> Result<Known> {
     Ok(sources.known(ids, &files, record?.as_deref()))
 }
 
-/// The snapshot of the append with the batch id `id`, if the table's history still has it.
-pub(crate) async fn snapshot_of_batch<'t>(table: &'t Table, id: &str) -> Result<Option<&'t SnapshotRef>> {
+/// Which of the batches `ids` the table has, each with the snapshot of its append. `None` if that has expired, and only
+/// the record still knows the batch.
+pub(crate) async fn find(table: &Table, ids: &[String]) -> Result<HashMap<String, Option<i64>>> {
+    let ids: HashSet<&str> = ids.iter().map(String::as_str).collect();
+    let mut found = HashMap::new();
     let mut with_files = vec![];
     for snapshot in history(table) {
         let summary = &snapshot.summary().additional_properties;
-        if summary.get(summary::BATCH_ID).is_some_and(|known| known == id) {
-            return Ok(Some(snapshot));
+        if let Some(id) = summary.get(summary::BATCH_ID).filter(|id| ids.contains(id.as_str())) {
+            found.insert(id.clone(), Some(snapshot.snapshot_id()));
         }
-        with_files.extend(summary.get(summary::BATCH_IDS).map(|uri| (snapshot, uri)));
+        with_files.extend(summary.get(summary::BATCH_IDS).map(|uri| (snapshot.snapshot_id(), uri)));
     }
-    let files: Vec<_> = with_files
-        .into_iter()
-        .map(|(snapshot, uri)| async move { Ok((snapshot, ids_in(table, uri).await?)) })
-        .collect();
-    let mut files = futures::stream::iter(files).buffered(READS_AT_ONCE);
-    while let Some(read) = files.next().await {
-        let (snapshot, ids) = read?;
-        if ids.contains(id) {
-            return Ok(Some(snapshot));
+    if found.len() < ids.len() {
+        let files: Vec<_> = with_files
+            .into_iter()
+            .map(|(snapshot, uri)| async move { Ok((snapshot, ids_in(table, uri).await?)) })
+            .collect();
+        let files: Vec<Result<_>> = futures::stream::iter(files).buffered(READS_AT_ONCE).collect().await;
+        for file in files {
+            let (snapshot, file) = file?;
+            found.extend(ids.iter().filter(|id| file.contains(**id)).map(|id| ((*id).to_string(), Some(snapshot))));
         }
     }
-    Ok(None)
+    if let Some(uri) = record_uri(table).filter(|_| found.len() < ids.len()) {
+        let record = read_record(table, uri).await?;
+        for id in ids.iter().filter(|id| record.contains(id)) {
+            found.entry((*id).to_string()).or_insert(None);
+        }
+    }
+    Ok(found)
 }
 
 /// Keeps what this process writes to `uri`, a name that nobody has used: the next append doesn't read it.
