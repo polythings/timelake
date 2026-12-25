@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use tempfile::TempDir;
 use timelake::arrow::array::{ArrayRef, AsArray, Float64Array, RecordBatch, StringArray, TimestampMicrosecondArray};
 use timelake::arrow::datatypes::{Int64Type, Schema};
-use timelake::{MaintainOptions, Session, TableOptions};
+use timelake::{AppendOptions, MaintainOptions, Session, TableOptions};
 use tokio::runtime::Runtime;
 use tokio::sync::Semaphore;
 
@@ -405,6 +405,8 @@ enum Fault {
     FailFirst(usize),
     /// The first attempt lands, and its result isn't known.
     UnknownOnce,
+    /// The first attempt doesn't land, and its result isn't known. Meanwhile that of another process does.
+    AnotherLands,
 }
 
 /// The lake's table with a fault, and permits that say when it was reached.
@@ -457,11 +459,22 @@ impl Destination for Faulty {
                 self.table.append(parts).await?;
                 return Err(timelake::Error::CommitUnknown("the connection broke".into()).into());
             }
+            Fault::AnotherLands if attempt == 0 => {
+                self.reached.add_permits(1);
+                while !self.table.known(&[parts[0].id.clone()]).await?[0] {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                return Err(timelake::Error::CommitUnknown("the connection broke".into()).into());
+            }
             Fault::HangAfter => drop(self.table.append(parts).await?),
             _ => return self.table.append(parts).await,
         }
         self.reached.add_permits(1);
         std::future::pending().await
+    }
+
+    async fn known(&self, ids: &[String]) -> Result<Vec<bool>, AppendError> {
+        self.table.known(ids).await
     }
 
     async fn rows(&self, id: &str) -> Result<Option<Vec<RecordBatch>>, AppendError> {
@@ -1018,6 +1031,11 @@ impl Destination for Remembering {
         let rows = parts.iter().flat_map(|p| &p.rows).map(RecordBatch::num_rows).sum();
         self.rows.fetch_add(rows, Ordering::SeqCst);
         Ok(Appended::Written(1))
+    }
+
+    async fn known(&self, ids: &[String]) -> Result<Vec<bool>, AppendError> {
+        let known = self.known.lock().unwrap();
+        Ok(ids.iter().map(|id| known.contains(id)).collect())
     }
 
     async fn rows(&self, _: &str) -> Result<Option<Vec<RecordBatch>>, AppendError> {
