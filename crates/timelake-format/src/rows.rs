@@ -4,7 +4,8 @@
 //! file is then sorted and free of duplicates on its own, which dedup on read and streaming
 //! compaction rely on.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::panic::resume_unwind;
 use std::sync::Arc;
 
 use arrow_array::cast::AsArray;
@@ -15,7 +16,6 @@ use arrow_array::{
 };
 use arrow_cast::{CastOptions, cast, cast_with_options};
 use arrow_ord::partition::partition;
-use arrow_ord::sort::{SortColumn, lexsort_to_indices};
 use arrow_row::{RowConverter, SortField};
 use arrow_schema::{ArrowError, DataType, Field, FieldRef, Fields, Schema, SchemaRef, SortOptions, TimeUnit};
 use arrow_select::concat::concat_batches;
@@ -27,6 +27,7 @@ use crate::Contract;
 use crate::error::{WriteError, WriteResult};
 use crate::lvi;
 use crate::merge::{Merge, MergeOptions, Step};
+use crate::order::stable_order;
 use crate::text::{self, Misfit};
 
 /// Ascending with nulls first: the order Timelake writes and declares for `(series…, time)`.
@@ -413,22 +414,16 @@ fn sort_group(schema: &SchemaRef, contract: &Contract, group: &[RecordBatch]) ->
     let mut keys: Vec<ArrayRef> =
         partitions.iter().map(|p| Arc::new(Int32Array::from(p.clone())) as ArrayRef).collect();
     keys.extend(columns(&all, &contract.write_order())?);
-    let (sorted, runs) = if keys.is_empty() {
-        let rows = all.num_rows();
-        (all, vec![(None, rows)])
-    } else {
-        let order = stable_sort_indices(&keys, all.num_rows())?;
-        let sorted = take_record_batch(&all, &order)?;
-        let runs = match partitions {
-            None => vec![(None, sorted.num_rows())],
-            // Rows are now grouped by partition: one run per partition.
-            Some(p) => {
-                let sorted_partitions: Vec<i32> = order.values().iter().map(|&i| p[i as usize]).collect();
-                sorted_partitions.chunk_by(|a, b| a == b).map(|run| (Some(run[0]), run.len())).collect()
-            }
-        };
-        (sorted, runs)
+    let runs = match partitions {
+        None => vec![(None, all.num_rows())],
+        // Sorted, the rows of a partition are one run.
+        Some(p) => {
+            let mut counts = BTreeMap::new();
+            p.chunk_by(|a, b| a == b).for_each(|run| *counts.entry(Some(run[0])).or_default() += run.len());
+            counts.into_iter().collect()
+        }
     };
+    let sorted = in_order(all, &keys)?;
     let dedup = contract.dedup && !contract.sort_columns().is_empty();
     let mut out = vec![];
     let mut offset = 0;
@@ -531,11 +526,53 @@ pub fn columns(batch: &RecordBatch, names: &[String]) -> WriteResult<Vec<ArrayRe
 
 /// Row indices that sort by `keys` (ascending, nulls first), keeping input order among equal keys.
 pub fn stable_sort_indices(keys: &[ArrayRef], rows: usize) -> WriteResult<UInt32Array> {
-    let rows = u32::try_from(rows).map_err(|_| too_many_rows(rows))?;
-    let mut columns: Vec<SortColumn> =
-        keys.iter().map(|k| SortColumn { values: k.clone(), options: Some(ASCENDING) }).collect();
-    columns.push(SortColumn { values: Arc::new(UInt32Array::from_iter_values(0..rows)), options: None });
-    Ok(lexsort_to_indices(&columns, None)?)
+    let n = u32::try_from(rows).map_err(|_| too_many_rows(rows))?;
+    Ok(stable_order(keys, rows)?.unwrap_or_else(|| UInt32Array::from_iter_values(0..n)))
+}
+
+/// `batch` sorted by `keys`, one value of each for a row, keeping input order among equal keys.
+fn in_order(batch: RecordBatch, keys: &[ArrayRef]) -> WriteResult<RecordBatch> {
+    let rows = batch.num_rows();
+    if u32::try_from(rows).is_err() {
+        return Err(too_many_rows(rows));
+    }
+    match stable_order(keys, rows)? {
+        None => Ok(batch),
+        Some(order) => taken(&batch, &order),
+    }
+}
+
+/// The `rows` of `batch`, in this order.
+fn taken(batch: &RecordBatch, rows: &UInt32Array) -> WriteResult<RecordBatch> {
+    let columns = each_at_once(batch.num_columns(), batch.num_rows(), |i| take(batch.column(i), rows, None))?;
+    Ok(RecordBatch::try_new(batch.schema(), columns)?)
+}
+
+/// What `make` gives for each of `n` columns, on as many threads as there are cores if there are many rows. WebAssembly
+/// has one.
+fn each_at_once<T: Send>(
+    n: usize,
+    rows: usize,
+    make: impl Fn(usize) -> Result<T, ArrowError> + Sync,
+) -> Result<Vec<T>, ArrowError> {
+    // Asking for the cores reads files on Linux, which takes longer than sorting a small append.
+    let cores = || std::thread::available_parallelism().map_or(1, usize::from);
+    let threads = if rows < 32 * 1024 { 1 } else { cores().min(n) };
+    if threads < 2 {
+        return (0..n).map(make).collect();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let work = || {
+        let more = || Some(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)).filter(|i| *i < n);
+        std::iter::from_fn(more).map(|i| (i, make(i))).collect::<Vec<_>>()
+    };
+    let mut made: Vec<_> = std::thread::scope(|scope| {
+        let threads: Vec<_> = (0..threads).map(|_| scope.spawn(work)).collect();
+        let joined = threads.into_iter().map(|thread| thread.join().unwrap_or_else(|panic| resume_unwind(panic)));
+        joined.flatten().collect()
+    });
+    made.sort_unstable_by_key(|(i, _)| *i);
+    made.into_iter().map(|(_, made)| made).collect()
 }
 
 /// `batch` sorted by its columns `names`, keeping input order among equal keys.
@@ -543,8 +580,7 @@ pub fn stable_sort(batch: &RecordBatch, names: &[String]) -> WriteResult<RecordB
     if names.is_empty() || batch.num_rows() == 0 {
         return Ok(batch.clone());
     }
-    let indices = stable_sort_indices(&columns(batch, names)?, batch.num_rows())?;
-    Ok(take_record_batch(batch, &indices)?)
+    in_order(batch.clone(), &columns(batch, names)?)
 }
 
 /// The last row of each run of equal values in the columns `names` of a sorted batch (the last
@@ -679,6 +715,30 @@ mod tests {
     fn tags(b: &RecordBatch) -> Vec<&str> {
         let tags = b.column(1).as_any().downcast_ref::<StringArray>().unwrap();
         (0..tags.len()).map(|i| tags.value(i)).collect()
+    }
+
+    /// Every column follows its row, also those that the sort doesn't look at, and with several threads.
+    #[test]
+    fn sorted_rows_stay_whole() {
+        for rows in [3, 1_000, 40_000] {
+            let numbers: Vec<_> = (0..rows).map(|i| i * 7_919 % 1_009).collect();
+            let text = || numbers.iter().map(|n| (n % 11 > 0).then(|| format!("value {n}")));
+            let words = StringArray::from_iter(text());
+            let dictionary = DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8));
+            let columns: Vec<(&str, ArrayRef)> = vec![
+                ("place", Arc::new(Int32Array::from_iter_values(0..rows))),
+                ("half", Arc::new(Int32Array::from_iter_values(numbers.iter().map(|n| n / 2)))),
+                ("words", cast(&words, &dictionary).unwrap()),
+                ("view", cast(&words, &DataType::Utf8View).unwrap()),
+                ("number", Arc::new(Int64Array::from_iter_values(numbers.iter().map(|n| i64::from(*n))))),
+            ];
+            let batch =
+                RecordBatch::try_from_iter_with_nullable(columns.into_iter().map(|(n, c)| (n, c, true))).unwrap();
+            let sorted = stable_sort(&batch, &["half".into()]).unwrap();
+            let mut expected: Vec<u32> = (0..).take(numbers.len()).collect();
+            expected.sort_by_key(|row| numbers[*row as usize] / 2);
+            assert_eq!(sorted, take_record_batch(&batch, &UInt32Array::from(expected)).unwrap());
+        }
     }
 
     /// `values` (one column, `from`) aligned to a table column of type `to`.
@@ -1030,6 +1090,69 @@ mod tests {
             assert!(merged.iter().any(|(_, b)| b.len() > 1), "batches of row_group_rows");
             assert_eq!(flat(merged), once, "dedup {dedup}");
             assert_eq!(once.len(), 3);
+        }
+    }
+
+    /// The last of the rows with one series and time stays, wherever they are: in one batch or in several, and sorted
+    /// at once or in groups that are merged. Checked against the input.
+    #[test]
+    fn the_last_row_of_each_key_stays() {
+        // The series and the time of each row.
+        type Key = fn(i64) -> (i64, i64);
+        const ROWS: i64 = 42_000; // so many that several threads copy the columns
+        const BATCHES: i64 = 6;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("time", DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, Some(UTC.into())), false),
+            Field::new("device", DataType::Utf8, true),
+            Field::new("row", DataType::Int64, true),
+        ]));
+        let contract = Contract::from_properties(&HashMap::from([
+            (crate::property::TIME_COLUMN.to_string(), "time".to_string()),
+            (crate::property::SERIES_KEY.to_string(), "device".to_string()),
+            (crate::property::CHUNK.to_string(), "day".to_string()),
+            (crate::property::DEDUP.to_string(), "true".to_string()),
+        ]))
+        .unwrap();
+        let mixed = |i: i64| (i.wrapping_mul(0x5851_F42D_4C95_7F2D).cast_unsigned() >> 33).cast_signed() % ROWS;
+        let kinds: [(&str, Key); 5] = [
+            ("one key", |_| (0, 0)),
+            ("five rows a key, in turns", |i| (i % 80, i / 80 % 100)),
+            ("ten rows a key, one series", |i| (0, i % 4_000)),
+            ("a key a series", |i| (i % 9_000, 0)),
+            ("three days", |i| (i % 7, i % 3 * 86_400_000_000 + i % 11)),
+        ];
+        for (what, key) in kinds {
+            for shuffled in [false, true] {
+                let key = |i: i64| key(if shuffled { mixed(i) } else { i });
+                let last: HashMap<_, _> = (0..ROWS).map(|i| (key(i), i)).collect();
+                let mut expected: Vec<i64> = last.into_values().collect();
+                expected.sort_unstable();
+                let batches: Vec<RecordBatch> = (0..BATCHES)
+                    .map(|batch| {
+                        let rows = batch * ROWS / BATCHES..(batch + 1) * ROWS / BATCHES;
+                        let times = TimestampMicrosecondArray::from_iter_values(rows.clone().map(|i| key(i).1));
+                        let devices = StringArray::from_iter_values(rows.clone().map(|i| format!("d{}", key(i).0)));
+                        let columns: Vec<ArrayRef> = vec![
+                            Arc::new(times.with_timezone(UTC)),
+                            Arc::new(devices),
+                            Arc::new(Int64Array::from_iter_values(rows)),
+                        ];
+                        RecordBatch::try_new(schema.clone(), columns).unwrap()
+                    })
+                    .collect();
+                // All batches at once, each one a group, and groups of two or three.
+                let size = batches[0].get_array_memory_size();
+                for group_bytes in [usize::MAX, 1, size * 5 / 2] {
+                    let sorted = sort_and_split_in_groups(&schema, &contract, &batches, 0, group_bytes).unwrap();
+                    let mut kept: Vec<i64> = sorted
+                        .iter()
+                        .flat_map(|(_, batches)| batches)
+                        .flat_map(|b| b["row"].as_primitive::<arrow_array::types::Int64Type>().values().to_vec())
+                        .collect();
+                    kept.sort_unstable();
+                    assert!(kept == expected, "{what}, shuffled: {shuffled}, groups of {group_bytes} bytes");
+                }
+            }
         }
     }
 

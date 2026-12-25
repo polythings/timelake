@@ -55,6 +55,8 @@ pub mod metadata;
 pub mod name;
 #[cfg(feature = "write")]
 pub mod nested;
+#[cfg(feature = "write")]
+pub mod order;
 pub mod rollup;
 #[cfg(feature = "write")]
 pub mod rows;

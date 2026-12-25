@@ -8,6 +8,7 @@ use rand::{RngExt, SeedableRng};
 use timelake::arrow::util::display::{ArrayFormatter, FormatOptions};
 
 use super::*;
+use crate::config::WhenReplaced;
 
 /// A reading of `device` at second `s`.
 fn reading(device: &str, s: u32, value: f64) -> String {
@@ -563,6 +564,33 @@ async fn a_table_created_again_begins_without_a_state() {
         assert_eq!((newest_state(&dir, "_all"), newest_state(&dir, "_missing_data")), states);
         commit(&new, ndjson(&[reading("a", 6, 20.0)])).await;
         assert_eq!(events(&dir).await, ["5 raised hot a 5 90.0", "6 cleared hot a 5 20.0"]);
+    }
+}
+
+/// Looking for a batch of which the processors leave nothing finds the table that has the name now. Whether the pipeline
+/// goes on with that one is decided as for any other batch, and the batches that it has aren't those of the old one.
+#[tokio::test]
+async fn looking_for_a_batch_does_not_take_another_table_for_the_first_one() {
+    for when_replaced in [WhenReplaced::Stop, WhenReplaced::Continue] {
+        let dir = TempDir::new().unwrap();
+        let mut config_of =
+            config(&dir, &format!("{HOT}processors: [{{sql: 'SELECT * FROM batch WHERE value > 50'}}]\n"));
+        config_of.outputs.table.when_replaced = when_replaced;
+        let pipeline = Pipeline::open(config_of).await.unwrap();
+        commit(&pipeline, ndjson(&[reading("a", 1, 90.0)])).await;
+        lake(&dir).drop_table("iot.r").await.unwrap();
+        lake(&dir).drop_table("iot.r_events").await.unwrap();
+        let nothing = ndjson(&[reading("b", 2, 20.0)]).with_id("one");
+        commit(&Pipeline::open(config(&dir, "")).await.unwrap(), nothing.clone()).await;
+
+        // The new table has a batch with this id, which this pipeline never sent.
+        let found = commit(&pipeline, nothing).await;
+        assert_eq!((found.rows, found.duplicate), (0, false), "{when_replaced:?}");
+        let receipt = pipeline.push(ndjson(&[reading("a", 3, 90.0)])).unwrap();
+        let flushed = tokio::time::timeout(SOON, pipeline.flush()).await.expect("the pipeline stalls");
+        let stops = when_replaced == WhenReplaced::Stop;
+        assert_eq!((flushed.is_err(), receipt.committed().await.is_err()), (stops, stops), "{when_replaced:?}");
+        assert_eq!(stored(&dir).await, if stops { 1 } else { 2 }, "{when_replaced:?}");
     }
 }
 
