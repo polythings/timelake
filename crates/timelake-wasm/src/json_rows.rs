@@ -6,10 +6,10 @@ use arrow_array::cast::AsArray;
 use arrow_array::{
     Array, ArrayRef, Int64Array, ListArray, MapArray, RecordBatch, StructArray, TimestampMicrosecondArray,
 };
-use arrow_cast::cast;
+use arrow_cast::{CastOptions, cast_with_options};
 use arrow_json::ReaderBuilder;
 use arrow_json::reader::Decoder;
-use arrow_schema::{ArrowError, DataType, FieldRef, Schema, SchemaRef};
+use arrow_schema::{ArrowError, DataType, Field, FieldRef, Schema, SchemaRef};
 use arrow_select::nullif::nullif;
 use arrow_select::zip::zip;
 use timelake_format::error::{WriteError, WriteResult};
@@ -76,25 +76,26 @@ fn typed(field: &FieldRef, as_type: &DataType) -> FieldRef {
 /// `batch`, whose columns become the `fields`, with the numbers among its times as times. `rows` is the JSON that it
 /// was decoded from.
 fn with_times(batch: &RecordBatch, fields: &[FieldRef], rows: &str) -> WriteResult<RecordBatch> {
-    let (fields, columns) = each_from_millis(batch.columns(), fields)?;
+    let (fields, columns) = each_from_millis(batch.columns(), fields, None)?;
     check_quotes(rows, &fields)?;
     Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), columns)?)
 }
 
 type Columns = (Vec<FieldRef>, Vec<ArrayRef>);
 
-/// Each of the `columns` as [`from_millis`] gives it, and its field.
-fn each_from_millis(columns: &[ArrayRef], to: &[FieldRef]) -> WriteResult<Columns> {
+/// Each of the `columns` as [`from_millis`] gives it, and its field. `name` is the table's column that they are in, if
+/// they aren't columns of it themselves.
+fn each_from_millis(columns: &[ArrayRef], to: &[FieldRef], name: Option<&str>) -> WriteResult<Columns> {
     let columns = columns.iter().zip(to).map(|(column, to)| {
-        let column = from_millis(column, to)?;
+        let column = from_millis(column, to, name.unwrap_or(to.name()))?;
         Ok((typed(to, column.data_type()), column))
     });
     columns.collect()
 }
 
 /// `column`, which becomes `to`, with the text of its times as times where numbers are among them: those are
-/// milliseconds since the epoch.
-fn from_millis(column: &ArrayRef, to: &FieldRef) -> WriteResult<ArrayRef> {
+/// milliseconds since the epoch. An error is about the table's column `name`.
+fn from_millis(column: &ArrayRef, to: &FieldRef, name: &str) -> WriteResult<ArrayRef> {
     let nulls = || column.nulls().cloned();
     Ok(match to.data_type() {
         DataType::Timestamp(..) => {
@@ -104,25 +105,29 @@ fn from_millis(column: &ArrayRef, to: &FieldRef) -> WriteResult<ArrayRef> {
             }
             let is_number = arrow_arith::boolean::is_not_null(&micros)?;
             let times = TimestampMicrosecondArray::new(micros.values().clone(), micros.nulls().cloned());
-            let times = cast(&times, to.data_type())?;
+            // Strict, as nanoseconds end in the year 2262.
+            let strict = CastOptions { safe: false, ..CastOptions::default() };
+            let times = cast_with_options(&times, to.data_type(), &strict)
+                .map_err(|e| WriteError::invalid(format!("column {name:?}: {e}")))?;
             if micros.null_count() == column.null_count() {
                 return Ok(times);
             }
-            zip(&is_number, &times, &convert(&nullif(column, &is_number)?, to)?)?
+            let to = Field::new(name, to.data_type().clone(), true);
+            zip(&is_number, &times, &convert(&nullif(column, &is_number)?, &to)?)?
         }
         DataType::List(element) => {
             let list = column.as_list::<i32>();
-            let values = from_millis(list.values(), element)?;
+            let values = from_millis(list.values(), element, name)?;
             Arc::new(ListArray::try_new(typed(element, values.data_type()), list.offsets().clone(), values, nulls())?)
         }
         DataType::Struct(fields) => {
-            let (fields, columns) = each_from_millis(column.as_struct().columns(), fields)?;
+            let (fields, columns) = each_from_millis(column.as_struct().columns(), fields, Some(name))?;
             Arc::new(StructArray::try_new_with_length(fields.into(), columns, nulls(), column.len())?)
         }
         DataType::Map(entry, sorted) => {
             let map = column.as_map();
             let entries: ArrayRef = Arc::new(map.entries().clone());
-            let entries = from_millis(&entries, entry)?;
+            let entries = from_millis(&entries, entry, name)?;
             let entry = typed(entry, entries.data_type());
             Arc::new(MapArray::try_new(entry, map.offsets().clone(), entries.as_struct().clone(), nulls(), *sorted)?)
         }
@@ -280,7 +285,11 @@ mod tests {
             let exact = stored(&["null", &iso]).unwrap();
             assert!(exact[1].contains("1970-01-01T00:00:01.000001"), "{exact:?}");
             assert_eq!(stored(&[&of("1000.001"), "null", &iso]).unwrap(), [&exact[1], "null", &exact[1]]);
-            assert!(stored(&[&of("\"1970-01-01T00:00:01.0000001Z\"")]).is_err());
+            for others in [&[][..], &["null", &of("1000")]] {
+                let too_exact = of("\"1970-01-01T00:00:01.0000001Z\"");
+                let error = stored(&[others, &[&too_exact]].concat()).unwrap_err();
+                assert!(error.contains("column \"v\"") && error.contains("01.0000001Z"), "{error}");
+            }
             assert!(stored(&[&of("\"1000\"")]).is_err());
             assert!(stored(&["null", &of("1000"), &of("\"1000\"")]).is_err());
         }
@@ -294,5 +303,9 @@ mod tests {
         let rows = align_batch(&rows_from_json(rows, &schema).unwrap()[0], &schema).unwrap();
         assert_eq!(rows.column(0).as_primitive::<TimestampMicrosecondType>().values(), &[i64::MAX, 1]);
         assert!(stored(&MICROS, &["9223372036854775.808"]).is_err());
+        // Nanoseconds end in 2262.
+        let nanos = DataType::Timestamp(TimeUnit::Nanosecond, None);
+        assert_eq!(stored(&nanos, &["1000", "null"]).unwrap(), ["1970-01-01T00:00:01", "null"]);
+        assert!(stored(&nanos, &["1000", "9007199254740991"]).unwrap_err().contains("column \"v\""));
     }
 }
