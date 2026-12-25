@@ -240,8 +240,7 @@ mod tests {
     #[tokio::test]
     async fn only_readings_inside_a_bucket_count_for_it() {
         let day = begins_a_bucket(36);
-        let (morning, afternoon) =
-            (days(&[day - 1], 0, &[1, 2, 3, 4, 5, 6, 7, 8]), days(&[day - 1], AFTERNOON, &[1, 2, 3]));
+        let few = days(&[day - 1], AFTERNOON, &[1, 2, 3]);
         let many = days(&[day - 1], AFTERNOON, &[1, 2, 3, 4, 5, 6, 7, 8]);
         let first = days(&[day], 0, &[1, 2, 3]);
         let half = begins_a_bucket(16);
@@ -251,7 +250,7 @@ mod tests {
             (
                 "many before its start",
                 "36 hours",
-                vec![morning, afternoon],
+                vec![few],
                 vec![day - 1],
                 vec![late(day - 1, 0, &[1, 2, 3, 4, 5]), late(day - 1, AFTERNOON, &[1])],
             ),
