@@ -468,13 +468,24 @@ def test_buckets_of_a_dropped_day_are_a_known_issue_only_before_the_first_mainte
     assert [p.issue for p in case.result.problems] == [370, 0, 0, 0, 0, 0, 0, 0]
 
 
-def test_a_drop_after_the_record_explains_more_buckets_but_no_other_ones(cases: compat.Cases) -> None:
+def test_a_drop_after_the_record_only_explains_the_buckets_of_late_readings(cases: compat.Cases) -> None:
     case = compat.Case(cases, "history-36-hours", "arrow", "kept-shorter")
     case.done("main", "maintain", [])
-    changed = ONE_DAY | {"n": -1}
-    for got, want in (([ONE_DAY, OTHER_DAY], [ONE_DAY]), ([ONE_DAY], [ONE_DAY, OTHER_DAY]), ([changed], [ONE_DAY])):
-        case.compare("main", "rollup files after maintain", {"ok": got}, want)
-    assert [p.issue for p in case.result.problems] == [370, 0, 0]
+    kept = [*compat_retention.buckets(compat_retention.readings(0), compat_retention.ACROSS).values()]
+    late = compat_retention.unnoticed()
+    assert [(row["device"], row["n"]) for row in late] == [("d0", 5), ("d1", 5), ("d2", 5)]
+    for got in (
+        kept + late,
+        kept + late + kept[:1],  # a bucket that is there twice
+        kept + late + late[:1],
+        kept + late + [late[0] | {"day": late[0]["day"] - compat_retention.ACROSS}],  # before that time
+        kept + late + [late[0] | {"day": compat_retention.day(-15)}],  # after it
+        kept + late[1:] + [late[0] | {"total": late[0]["total"] + 1}],
+        kept + late[1:],
+        kept[1:] + late,
+    ):
+        case.compare("main", "rollup files after maintain", {"ok": got}, kept)
+    assert [p.issue for p in case.result.problems] == [370, 0, 0, 0, 0, 0, 0, 0]
 
 
 @pytest.mark.parametrize("kind", ["wider", "added", "removed"])
@@ -538,7 +549,7 @@ SHOWN = {
         "history-36-hours",
         "arrow",
         "kept-shorter",
-        shown("main", "rollup files after maintain", ONE, None),
+        compat.Problem("main", "rollup files after maintain", "", answers=(compat_retention.unnoticed(), [])),
     ),
 }
 """How each known issue shows: the table, its head, and the order, and who does what wrong.
