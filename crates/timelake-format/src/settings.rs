@@ -918,7 +918,7 @@ mod tests {
         ] {
             assert_eq!(find(key).map(Setting::property).as_deref(), Some(key));
         }
-        assert_eq!(SETTINGS.len(), 50, "a new setting needs a property constant and an entry above");
+        assert_eq!(SETTINGS.len(), 51, "a new setting needs a property constant and an entry above");
     }
 
     /// A stated default is what the contract uses when the property is unset.

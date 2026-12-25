@@ -704,8 +704,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   cut short and started again under its `--batch-id` skipped commits that had other rows than its own. Files are now
   read in the order in which they're given, those of a folder or a pattern by name, and each from start to end. Every
   commit with a `--batch-id` says which rows of the load it has, and if they aren't the same, the load stops with an
-  error. That includes a load that an older version began: start it again under a new id. A folder's subfolders aren't
-  loaded, as before, but the command now says so.
+  error. The table knows them for as long as it knows the id. A load that an older version began stops with that error,
+  too: start it again under a new id. A folder's subfolders aren't loaded, as before, but the command now says so.
 - **CSV files: values that `timelake import` and `append` changed without an error**
   ([#454](https://github.com/polythings/timelake/issues/454)). Each column's type was guessed from the first 1,000 rows,
   also if the table or `--schema` had it: `0012` became 12, fractions of a second were cut off if the first rows had
