@@ -868,6 +868,32 @@ mod tests {
         plan.groups.iter().map(|g| g.files.clone()).collect()
     }
 
+    /// The parts of a merge that one append does each: cut between commits, so that no file of a commit is left beside a
+    /// merge with the others. Those next to each other are one merge, but not across one that is another append's.
+    #[test]
+    fn a_merge_is_cut_into_parts_for_several_appends() {
+        let c = contract(&[]);
+        let of = |numbers: &[i64]| numbers.iter().map(|n| file("f", 1, MB, *n)).collect::<Vec<_>>();
+        let parts = |numbers: &[i64], opts: MaintainOptions| {
+            let files = of(numbers);
+            let due = Due { contract: &c, files: &files, opts: &opts, partition: Some(1), min_files: 2, cold: None };
+            let group: Vec<usize> = (0..files.len()).collect();
+            (due.parts(&group).into_iter().map(<[usize]>::to_vec).collect::<Vec<_>>(), due.of(group))
+        };
+        let (cut, all) = parts(&[1, 2, 2, 3, 4, 5, 6, 7], MaintainOptions::default());
+        assert_eq!(cut, [vec![0, 1, 2], vec![3, 4], vec![5, 6, 7]]);
+        assert_eq!(all, [(0..8).collect::<Vec<_>>()], "without turns, it is one merge");
+
+        // The first two parts have waited for 48 appends and more, so everyone does them. The third is another's turn.
+        let summary = HashMap::from([(summary::MAINTAINS.to_string(), "all".to_string())]);
+        let commits = (1..=60).map(|n| PastCommit::new(n, n, &summary));
+        let turns = Turns::new(commits, Appended::new(60, [Some(1)].into()));
+        let opts = MaintainOptions { turns: Some(turns), ..MaintainOptions::default() };
+        let (cut, own) = parts(&[8, 9, 10, 11, 39, 40, 59, 60], opts);
+        assert_eq!(cut, [vec![0, 1], vec![2, 3], vec![4, 5], vec![6, 7]]);
+        assert_eq!(own, [vec![0, 1, 2, 3], vec![6, 7]]);
+    }
+
     /// Partitions past the retention are left alone, by a full run and by one after an append, also if they are cold.
     /// The one that the retention ends in isn't past it.
     #[test]

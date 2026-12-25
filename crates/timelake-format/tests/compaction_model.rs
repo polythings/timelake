@@ -125,13 +125,10 @@ impl Table {
             let n = i64::try_from(n).unwrap();
             commits.push(PastCommit::new(n, n * 1000, &of));
         }
-        let mut append = || {
+        let mut appended = Appended::default();
+        for _ in 0..if self.random.one_in(4) { 2 } else { 1 } {
             let own = first + self.random.below(last - first + 1);
-            Appended::new(i64::try_from(own).unwrap(), [Some(0)].into())
-        };
-        let mut appended = append();
-        if self.random.one_in(4) {
-            appended.join(append());
+            appended.join(Appended::new(i64::try_from(own).unwrap(), [Some(0)].into()));
         }
         Turns::new(commits, appended)
     }
