@@ -319,9 +319,7 @@ pub(crate) async fn sure_readings(
             *rows = (*rows).min(u64::from(column.is_none()));
         }
     }
-    let schema = table.schema();
-    let keys = contract.sort_columns().iter().map(|k| schema.index_of(k)).collect::<Result<Vec<_>, _>>()?;
-    for group in overlapping_groups(&schema, &keys, files) {
+    for group in overlapping_groups(table, files)? {
         let most = group.iter().map(|&i| rows[i]).max().unwrap_or(0);
         for &i in &group {
             rows[i] = 0;

@@ -26,7 +26,8 @@ use datafusion::prelude::{DataFrame, SessionConfig};
 use futures::StreamExt;
 use tokio::time::Instant;
 
-use super::provider::{Kind, TimelakeProvider, scan_under, time_bounds as file_times};
+use super::dedup::time_span;
+use super::provider::{Kind, TimelakeProvider, scan_under};
 use super::rollup::{bucket, unalias};
 use super::route::time_bounds;
 use super::settings::session;
@@ -374,7 +375,7 @@ impl Bucketed {
         let table = self.provider.table();
         let (mut first, mut last, mut rows) = (i64::MAX, i64::MIN, 0);
         for file in table.files().await?.iter() {
-            let (lo, hi) = file_times(table, file);
+            let (lo, hi) = time_span(table, file);
             if hi < self.from || lo > self.to {
                 continue;
             }
