@@ -1082,6 +1082,69 @@ mod tests {
         }
     }
 
+    /// The last of the rows with one series and time stays, wherever they are: in one batch or in several, and sorted
+    /// at once or in groups that are merged. Checked against the input.
+    #[test]
+    fn the_last_row_of_each_key_stays() {
+        // The series and the time of each row.
+        type Key = fn(i64) -> (i64, i64);
+        const ROWS: i64 = 42_000; // so many that several threads copy the columns
+        const BATCHES: i64 = 6;
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("time", DataType::Timestamp(arrow_schema::TimeUnit::Microsecond, Some(UTC.into())), false),
+            Field::new("device", DataType::Utf8, true),
+            Field::new("row", DataType::Int64, true),
+        ]));
+        let contract = Contract::from_properties(&HashMap::from([
+            (crate::property::TIME_COLUMN.to_string(), "time".to_string()),
+            (crate::property::SERIES_KEY.to_string(), "device".to_string()),
+            (crate::property::CHUNK.to_string(), "day".to_string()),
+            (crate::property::DEDUP.to_string(), "true".to_string()),
+        ]))
+        .unwrap();
+        let mixed = |i: i64| (i.wrapping_mul(0x5851_F42D_4C95_7F2D).cast_unsigned() >> 33).cast_signed() % ROWS;
+        let kinds: [(&str, Key); 5] = [
+            ("one key", |_| (0, 0)),
+            ("five rows a key, in turns", |i| (i % 80, i / 80 % 100)),
+            ("ten rows a key, one series", |i| (0, i % 4_000)),
+            ("a key a series", |i| (i % 9_000, 0)),
+            ("three days", |i| (i % 7, i % 3 * 86_400_000_000 + i % 11)),
+        ];
+        for (what, key) in kinds {
+            for shuffled in [false, true] {
+                let key = |i: i64| key(if shuffled { mixed(i) } else { i });
+                let last: HashMap<_, _> = (0..ROWS).map(|i| (key(i), i)).collect();
+                let mut expected: Vec<i64> = last.into_values().collect();
+                expected.sort_unstable();
+                let batches: Vec<RecordBatch> = (0..BATCHES)
+                    .map(|batch| {
+                        let rows = batch * ROWS / BATCHES..(batch + 1) * ROWS / BATCHES;
+                        let times = TimestampMicrosecondArray::from_iter_values(rows.clone().map(|i| key(i).1));
+                        let devices = StringArray::from_iter_values(rows.clone().map(|i| format!("d{}", key(i).0)));
+                        let columns: Vec<ArrayRef> = vec![
+                            Arc::new(times.with_timezone(UTC)),
+                            Arc::new(devices),
+                            Arc::new(Int64Array::from_iter_values(rows)),
+                        ];
+                        RecordBatch::try_new(schema.clone(), columns).unwrap()
+                    })
+                    .collect();
+                // All batches at once, each one a group, and groups of two or three.
+                let size = batches[0].get_array_memory_size();
+                for group_bytes in [usize::MAX, 1, size * 5 / 2] {
+                    let sorted = sort_and_split_in_groups(&schema, &contract, &batches, 0, group_bytes).unwrap();
+                    let mut kept: Vec<i64> = sorted
+                        .iter()
+                        .flat_map(|(_, batches)| batches)
+                        .flat_map(|b| b["row"].as_primitive::<arrow_array::types::Int64Type>().values().to_vec())
+                        .collect();
+                    kept.sort_unstable();
+                    assert!(kept == expected, "{what}, shuffled: {shuffled}, groups of {group_bytes} bytes");
+                }
+            }
+        }
+    }
+
     #[test]
     fn empty_input() {
         let b = batch(&[], &[]);
