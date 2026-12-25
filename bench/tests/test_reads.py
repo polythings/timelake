@@ -134,7 +134,12 @@ def test_a_stream_reports_each_kind_of_read(tmp_path: Path, monkeypatch: pytest.
         )
     text = reads.table(path)
     assert text.startswith(f"timelake, maintained: readings 1 files, 4,320 rows (run {made_by})\n")
+    assert "\nTimelake's readers: version_check_interval=0s, timelake_cache=off\n" in text
     assert "| timelake | kept | latest |" in text
+
+
+def test_a_stream_with_default_settings_says_so() -> None:
+    assert reads.settings_line({"kind": "run"}) == "Timelake's readers: default settings"
 
 
 def test_only_tables_in_the_same_state_are_compared(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -18,7 +18,7 @@ import json
 import subprocess
 from collections import Counter
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, NotRequired, TypedDict, cast
+from typing import TYPE_CHECKING, Any, NotRequired, TypedDict, cast
 
 import numpy as np
 
@@ -279,6 +279,12 @@ def tables_line(system: str, record: TablesRecord) -> str:
     return f"{system}, {record['state']}: {'; '.join(sizes) or 'unknown size'} (run {record['run'] or 'unknown'})"
 
 
+def settings_line(header: Mapping[str, Any]) -> str:
+    """What Timelake's readers were set to, in words, so that a setting that didn't arrive shows."""
+    changed = {**header.get("reader_settings", {}), **header.get("reader_options", {})}
+    return "Timelake's readers: " + (", ".join(f"{k}={v}" for k, v in changed.items()) or "default settings")
+
+
 def table(path: Path) -> str:
     """A results file as a Markdown table."""
     lines = [
@@ -288,7 +294,7 @@ def table(path: Path) -> str:
     end = ""
     for r in map(json.loads, path.read_text().splitlines()):
         if r["kind"] == "run":
-            lines[:0] = [*(tables_line(name, t) for name, t in r["tables"].items()), ""]
+            lines[:0] = [*(tables_line(name, t) for name, t in r["tables"].items()), settings_line(r), ""]
         if r["kind"] == "end" and r["differing"]:
             end = "\nAnswers differ: " + "; ".join(r["differing"])
         if r["kind"] != "reads":
