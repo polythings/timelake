@@ -352,7 +352,7 @@ impl<S: Stream> Reading<S> {
         }
     }
 
-    /// Starts the calls that are due, as far as there is room. A shard is read once those that it came
+    /// Starts the calls that are due, as far as there is room. A shard is read once all those that it came
     /// from are at their end, so that the records of a key stay in their order. Which those are is known
     /// from the list, and also which of the records that are packed together belong to the shard: so one that
     /// isn't in the list yet has to wait. Returns when the next call is due.
@@ -365,9 +365,11 @@ impl<S: Stream> Reading<S> {
         let mut ready = vec![];
         let to_ask = |open: &Open| open.asked.is_none() && !open.is_read() && open.shard.is_known();
         for (id, open) in self.shards.iter().filter(|(_, open)| to_ask(open)) {
-            let parents: Vec<_> = open.shard.parents.iter().filter_map(|parent| self.shards.get(parent)).collect();
-            if parents.iter().all(|parent| parent.is_read()) {
-                let after = parents.iter().map(|parent| (parent.position.inserted, parent.position.complete_until));
+            // Not only its parents: when a batch is read again, one without records counts as read before those that it
+            // was made from are.
+            let before = self.before(&open.shard);
+            if before.iter().all(|before| before.is_read()) {
+                let after = before.iter().map(|before| (before.position.inserted, before.position.complete_until));
                 let after = after.reduce(|a, b| (a.0.max(b.0), a.1.max(b.1)));
                 ready.push((open.due, id.clone(), after));
             }
@@ -417,15 +419,23 @@ impl<S: Stream> Reading<S> {
     /// record was read of a shard that this one was made from, this one counts from its first record on.
     fn place(&self, id: &str) -> From {
         let Some(open) = self.shards.get(id) else { return From::Oldest };
-        let (mut before, mut seen) = (open.shard.parents.iter().collect::<Vec<_>>(), BTreeSet::new());
-        while let (From::Time(_), Some(id)) = (&open.position.from, before.pop()) {
-            let Some(parent) = self.shards.get(id).filter(|_| seen.insert(id)) else { continue };
-            if matches!(parent.position.from, From::After(_)) {
-                return From::Oldest;
-            }
-            before.extend(&parent.shard.parents);
+        let had_records = |before: &Open| matches!(before.position.from, From::After(_));
+        match &open.position.from {
+            From::Time(_) if self.before(&open.shard).into_iter().any(had_records) => From::Oldest,
+            from => from.clone(),
         }
-        open.position.from.clone()
+    }
+
+    /// The shards that `shard` was made from, those that these were made from, and so on, as far as they are known.
+    fn before(&self, shard: &Shard) -> Vec<&Open> {
+        let (mut found, mut ids, mut seen) = (vec![], shard.parents.iter().collect::<Vec<_>>(), BTreeSet::new());
+        while let Some(id) = ids.pop() {
+            if let Some(open) = self.shards.get(id).filter(|_| seen.insert(id)) {
+                ids.extend(&open.shard.parents);
+                found.push(open);
+            }
+        }
+        found
     }
 
     /// Asks for the list of shards.
@@ -521,14 +531,11 @@ impl<S: Stream> Reading<S> {
         }
     }
 
-    /// A closed shard has others that go on with its keys. The list may not have them at once. After another
-    /// process has read the stream, it may not even have a shard that was read already.
+    /// A closed shard has others that go on with its keys. The list may not have them at once, even if another process
+    /// has read them already.
     fn look_for_new_shards(&mut self, wait: Duration) {
         let parents: BTreeSet<_> = self.shards.values().flat_map(|open| &open.shard.parents).collect();
-        let is_missing = |(id, open): (&String, &Open)| {
-            if open.position.ended { !parents.contains(id) } else { !open.is_read() && !open.shard.is_known() }
-        };
-        if self.shards.iter().any(is_missing) {
+        if self.shards.iter().any(|(id, open)| open.position.ended && !parents.contains(id)) {
             self.list(wait);
         }
     }
@@ -596,9 +603,13 @@ mod tests {
     }
 
     fn reading(stream: &Arc<FakeStream>, clock: &Clock, positions: &Shards) -> Reading<FakeStream> {
+        reading_from(stream, clock, positions, &From::Oldest)
+    }
+
+    fn reading_from(stream: &Arc<FakeStream>, clock: &Clock, positions: &Shards, start: &From) -> Reading<FakeStream> {
         let pace = Pace { every: SECOND, ahead: 40 << 20 };
         let description = FakeStream::describe(stream).unwrap();
-        Reading::new(stream.clone(), pace, clock.clone(), description, positions, &From::Oldest)
+        Reading::new(stream.clone(), pace, clock.clone(), description, positions, start)
     }
 
     /// Reads until `enough` says so.
@@ -635,13 +646,15 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn the_shards_after_one_that_the_list_does_not_have_are_found() {
         let (stream, clock) = stream(1, 24 * 3_600 * SECOND);
+        // The list always has the first shard. One without any would only be asked for again.
+        tokio::time::advance(10 * SECOND).await;
         stream.split(&stream.open_shards()[0].id);
         let mut reading = reading(&stream, &clock, &Shards::new());
         until(&mut reading, |reading| reading.shards.values().filter(|open| !open.position.waits).count() == 3).await;
         stream.set(1_000, Faults { old_list: 1.0, ..Faults::default() });
         let closed = stream.open_shards()[0].id.clone();
         stream.split(&closed);
-        assert!(FakeStream::shards(&stream).unwrap().iter().all(|shard| shard.id != closed));
+        assert_eq!(FakeStream::shards(&stream).unwrap().len(), 1);
         until(&mut reading, |reading| reading.shards.len() == 5).await;
     }
 
@@ -650,12 +663,14 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_shard_is_read_once_the_list_has_it() {
         let (stream, clock) = stream(1, 24 * 3_600 * SECOND);
+        // The list always has the first shard. One without any would only be asked for again.
+        tokio::time::advance(10 * SECOND).await;
         stream.split(&stream.open_shards()[0].id);
         let mut first = reading(&stream, &clock, &Shards::new());
         until(&mut first, |reading| reading.shards.values().filter(|open| !open.position.waits).count() == 3).await;
         stream.set(1_000, Faults { old_list: 1.0, ..Faults::default() });
-        let (shard, _) = stream.put("a", "1");
-        assert!(FakeStream::shards(&stream).unwrap().iter().all(|listed| listed.id != shard));
+        stream.put("a", "1");
+        assert_eq!(FakeStream::shards(&stream).unwrap().len(), 1);
         let mut second = reading(&stream, &clock, &positions(&first));
         until(&mut second, Reading::has_more).await;
         let taken = second.take();
@@ -692,6 +707,48 @@ mod tests {
             all
         };
         assert_eq!(of(&again), of(&taken), "{:?}", data(&again));
+    }
+
+    /// Whether a record of the shard before it was read is known from the positions, whoever has read it, and also
+    /// when the stream doesn't have that shard any more.
+    #[tokio::test(start_paused = true)]
+    async fn a_shard_after_one_with_records_counts_from_its_first_one_for_the_next_process_too() {
+        for (known, gone) in [(true, false), (false, false), (true, true)] {
+            let (stream, clock) = stream(1, 240 * SECOND);
+            let begins = clock.now() + 1_000;
+            let start = From::Time(begins);
+            let (parent, _) = stream.put_at("a", "1", begins + 5);
+            let mut first = reading_from(&stream, &clock, &Shards::new(), &start);
+            until(&mut first, Reading::has_more).await;
+            stream.split(&parent);
+            // The list has the new shards later, so the first process ends without them.
+            stream.set(1_000, Faults { old_list: 1.0, ..Faults::default() });
+            until(&mut first, |reading| reading.shards[&parent].position.ended).await;
+            let mut stored = positions(&first);
+            assert_eq!(stored.len(), 1);
+            let (child, _) = stream.put_at("a", "2", begins - 3);
+            tokio::time::sleep(10 * SECOND).await;
+            if known {
+                until(&mut first, |reading| reading.knows(&child)).await;
+                stored.extend(first.found().into_iter().filter(|(id, _)| *id != parent));
+                assert!(stored[&child].waits);
+            }
+            if gone {
+                tokio::time::sleep(200 * SECOND).await;
+                stream.put("a", "3");
+                tokio::time::sleep(60 * SECOND).await;
+                assert!(FakeStream::shards(&stream).unwrap().iter().all(|shard| shard.id != parent));
+            }
+            let mut second = reading_from(&stream, &clock, &stored, &start);
+            until(&mut second, |reading| reading.knows(&child) && reading.listed.is_some()).await;
+            assert_eq!(second.place(&child), From::Oldest, "known: {known}, gone: {gone}");
+            until(&mut second, Reading::has_more).await;
+            until(&mut second, |reading| !reading.taken.records.is_empty()).await;
+            let taken = second.take();
+            assert_eq!(data(&taken), [if gone { b"3" } else { b"2" }]);
+            // The stream has deleted the record then, and that is told.
+            assert_eq!(taken.gaps.iter().any(|gap| gap.shard == child), gone, "{:?}", taken.gaps);
+        }
     }
 
     /// The process that found the gap can end before it has told anybody.
