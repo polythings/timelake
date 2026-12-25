@@ -2127,23 +2127,26 @@ async fn files_outside_the_store_expire_with_their_snapshot() {
 }
 
 /// Expiry takes the snapshots away that show what another program did to rows. Both writers write down the time of those
-/// rows, in the commit that removes the snapshots. What Timelake's retention dropped isn't a change, also if only the
-/// absence of any other sign says who did it.
+/// rows, in the commit that removes the snapshots. What Timelake's retention dropped isn't a change. A `delete` that
+/// nothing tells from a drop by 0.7.0 is one of any time, since nobody can look at its files any more.
 #[tokio::test(flavor = "multi_thread")]
 async fn both_writers_record_what_expired_snapshots_changed() {
     use serde_json::{Value, json};
 
     const RECORD: &str = "timelake.changed-rows";
-    let day = |age: i64| (chrono::Utc::now().timestamp_micros().div_euclid(DAY) - age) * DAY;
-    // Whether the snapshot and the one before it keep what Timelake writes in summaries, its operation, and whether
-    // rows changed.
-    for (own, parent, operation, changed) in [
-        (true, true, "delete", false),
-        (false, true, "delete", true),
-        (false, false, "delete", false),
-        (false, true, "overwrite", true),
-        (true, true, "overwrite", true),
-        (false, true, "replace", false),
+    let today = chrono::Utc::now().timestamp_micros().div_euclid(DAY);
+    let day = |age: i64| (today - age) * DAY;
+    let time = json!({ "start": day(9) / 1000, "end": day(9) / 1000 + 60_001 });
+    let (nothing, that_time) = (Value::Null, json!([{ "commit": 4, "time": time }]));
+    // Whether the snapshot and the one before it keep what Timelake writes in summaries, its operation, and what is
+    // recorded.
+    for (own, parent, operation, want) in [
+        (true, true, "delete", &nothing),
+        (false, true, "delete", &that_time),
+        (false, false, "delete", &json!([{ "commit": 4 }])),
+        (false, true, "overwrite", &that_time),
+        (true, true, "overwrite", &that_time),
+        (false, true, "replace", &nothing),
     ] {
         let case = format!("{operation}, own: {own}, parent: {parent}");
         let mut records = vec![];
@@ -2177,9 +2180,7 @@ async fn both_writers_record_what_expired_snapshots_changed() {
             assert_eq!(t.metadata().snapshots().count(), 1);
             let mut record: Value = serde_json::from_str(&t.metadata().properties()[RECORD]).unwrap();
             assert!(record.as_object_mut().unwrap().remove("snapshot").is_some());
-            let time = json!({ "start": day(9) / 1000, "end": day(9) / 1000 + 60_001 });
-            let want = if changed { json!([{ "commit": 4, "time": time }]) } else { Value::Null };
-            assert_eq!(record["changes"], want, "{case}, shared: {shared}");
+            assert_eq!(record["changes"], *want, "{case}, shared: {shared}");
             assert_eq!((&record["from"], &record["to"]), (&json!(0), &json!(4)), "{case}, shared: {shared}");
             records.push(record);
         }

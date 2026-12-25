@@ -476,6 +476,6 @@ async fn the_engine_decides_as_the_model() {
 async fn the_engine_decides_as_the_model_in_many_histories() {
     compare(300_000, 20).await;
     // These numbers are in spec 27.
-    assert_eq!(judge(300_000, None), [66_658, 15, 94_360, 14_140]);
-    assert_eq!(judge(300_000, Some(Part::DropsLeaveLaterFiles))[1], 2_932);
+    assert_eq!(judge(300_000, None), [66_658, 3, 94_360, 19_668]);
+    assert_eq!(judge(300_000, Some(Part::DropsLeaveLaterFiles))[1], 492);
 }
