@@ -16,7 +16,6 @@ from timebench.process import CheckError
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
 
-MISSING = "RuntimeError: Schema error: No field named level."
 CANT = """ValueError: column "a": Struct("x": Int32) can't be written to the table's Struct("x": Int64)"""
 ONE_DAY: compat.Row = {"day": 1.0, "device": "d1", "n": 2, "total": 3.0}
 OTHER_DAY = ONE_DAY | {"day": 2.0}
@@ -541,7 +540,6 @@ SHOWN = {
     407: ("rekeyed", "arrow", "changed-back-merged", shown("main", "changed back, check count", OTHER, ONE)),
     290: ("no-total", "arrow", "changed-refreshed", shown("main", "changed, check latest", None, ONE)),
     366: ("no-total", "arrow", "changed", shown("release", "changed, check latest", None, ONE)),
-    369: ("renamed", "arrow", "changed-held", compat.Problem("main", "changed, check rows", MISSING)),
     374: ("deleted-day", "arrow", "changed-maintained", shown("main", "changed, check days", OTHER, None)),
     372: ("numbers", "arrow", "cached", compat.Problem("release's client", "check rows", NO_KEYS)),
     370: ("history-day", "arrow", "kept-late", shown("main", "unrecorded, check days", OTHER, ONE)),
@@ -572,16 +570,13 @@ def test_a_fixed_issue_explains_nothing_in_later_versions(known: compat.Known) -
 def test_an_error_is_only_known_by_what_it_says(cases: compat.Cases) -> None:
     whole = compat.Case(cases, "nested", "json", "cached")
     numbers = compat.Case(cases, "numbers", "arrow", "cached")
-    changed = compat.Case(cases, "renamed", "arrow", "changed-held")
-    changed.phase = "changed, "
-    for case in (whole, numbers, changed):
+    for case in (whole, numbers):
         for who in ("main", "main's client"):
             for step in ("check rows", "check latest", "check high values"):
                 case.compare(who, step, {"error": "no", "ok": []}, case.kind.rows(0))
         assert not [p for p in case.result.problems if p.issue]
     numbers.compare("release's client", "check rows", {"error": NO_KEYS}, [])
-    changed.compare("main", "check rows", {"error": MISSING}, [])
-    assert [case.result.problems[-1].issue for case in (numbers, changed)] == [372, 369]
+    assert numbers.result.problems[-1].issue == 372
 
 
 def test_the_client_has_the_keys_of_a_map_as_text() -> None:

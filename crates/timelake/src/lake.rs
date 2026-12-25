@@ -23,7 +23,7 @@ use iceberg::spec::{
 
 use crate::TableName;
 use crate::alter::property_key;
-use crate::cache::{Caches, MetadataCacheStats, MetadataFile};
+use crate::cache::{Caches, MetadataCacheStats, MetadataFile, Seen};
 use crate::commit::{BaseFile, dropped, look};
 use crate::contract::{Chunk, Contract, TableOptions, format_duration};
 use crate::error::{Error, Result};
@@ -277,9 +277,10 @@ impl Lake {
         // Beside the tables, where neither a listing nor a drop takes it for one's file.
         let probe = format!("{}/{}/{}.probe", self.inner.root, name.namespace(), uuid::Uuid::now_v7());
         storage.test_conditional_writes(&probe).await?;
+        let asked = Instant::now();
         let table = self.put_first(&name, &location, metadata).await?;
         self.raise_hint(&location, table.version()).await?;
-        self.remember(&table);
+        self.remember(&table, asked);
         head::update(&table);
         if storage.can_list() {
             // The index only serves readers that can't list; a stale one is repaired by the next
@@ -312,13 +313,14 @@ impl Lake {
     /// requests at once ([`freshness`]); otherwise the table comes from its head when that is
     /// current (see [`Lake::start_load`]), or through the metadata chain.
     pub(crate) async fn load(&self, name: &TableName) -> Result<Table> {
+        let asked = Instant::now();
         // What an earlier check found no longer matters.
         if let Some(mut known) = self.known(name).map(|(_, known)| known.without_check())
             && freshness(&mut known).await? == Freshness::Newest
         {
-            return Ok(self.reuse(known));
+            return Ok(self.reuse(known, asked));
         }
-        Ok(self.reuse(self.load_cold(name).await?))
+        Ok(self.reuse(self.load_cold(name).await?, asked))
     }
 
     /// Loads the current version of a table this process doesn't know, or not any more.
@@ -350,30 +352,31 @@ impl Lake {
     /// at once: the check runs while the query is planned, and the scan waits for it (and reloads
     /// if the version was outdated).
     async fn load_for_query(&self, name: &TableName) -> Result<Table> {
+        let asked = Instant::now();
         if let Some((_, table)) = self.known(name) {
-            return Ok(self.reuse(Self::with_freshness_check(table)));
+            return Ok(self.reuse(Self::with_freshness_check(table), asked));
         }
         match self.start_load(name).await? {
-            Start::Unchecked(table) => Ok(self.reuse(Self::with_freshness_check(*table))),
-            start => Ok(self.reuse(self.finish_load(name, start).await?)),
+            Start::Unchecked(table) => Ok(self.reuse(Self::with_freshness_check(*table), asked)),
+            start => Ok(self.reuse(self.finish_load(name, start).await?, asked)),
         }
     }
 
-    /// Records `table` as seen now, and returns it.
-    fn reuse(&self, table: Table) -> Table {
-        self.remember(&table);
+    /// Records `table` as seen now, by a load or a check that began at `asked`, and returns it.
+    fn reuse(&self, table: Table, asked: Instant) -> Table {
+        self.remember(&table, asked);
         table
     }
 
     /// `table` with a check for a newer version, started now.
     fn with_freshness_check(table: Table) -> Table {
         let table = table.without_check();
-        let mut checked = table.clone();
+        let (mut checked, asked) = (table.clone(), Instant::now());
         let check: FreshnessCheck = tokio::spawn(async move {
             let confirmed = checked.metadata_file().confirmed;
             let newest = freshness(&mut checked).await? == Freshness::Newest;
             if newest && !confirmed {
-                checked.lake().remember(&checked);
+                checked.lake().remember(&checked, asked);
             }
             Ok(!newest)
         })
@@ -584,22 +587,53 @@ impl Lake {
         Ok(table)
     }
 
+    /// Whether one of `tables` has a newer version than this, which a query is planned with that began at `started`. The
+    /// next lookup then finds it. Asks the store, whatever `version-check-interval` says, unless the query already has.
+    pub(crate) async fn any_newer(&self, tables: &[Table], started: Instant) -> Result<bool> {
+        Ok(futures::future::try_join_all(tables.iter().map(|table| self.has_changed(table, started)))
+            .await?
+            .contains(&true))
+    }
+
+    async fn has_changed(&self, planned: &Table, started: Instant) -> Result<bool> {
+        let name = planned.name();
+        let known = match self.known(name) {
+            Some((_, known)) if known.version() != planned.version() || !known.same_table(planned) => return Ok(true),
+            // Not one that another query's load came to: that can have asked before this query began.
+            Some((_, known)) if self.asked_since(name, started) => known,
+            _ => self.reuse(Self::with_freshness_check(planned.clone()), Instant::now()),
+        };
+        if matches!(known.is_stale().await, Ok(false)) {
+            return Ok(false);
+        }
+        // There is a newer one, or the check failed: this makes its own.
+        let current = self.load(name).await?;
+        Ok(current.version() != planned.version() || !current.same_table(planned))
+    }
+
     /// The newest version of `name` this process has loaded or committed, and when.
     pub(crate) fn known(&self, name: &TableName) -> Option<(Instant, Table)> {
-        let (at, version) = self.caches().tables.get(name)?;
+        let Seen { at, version, .. } = self.caches().tables.get(name)?;
         Some((at, Table::cached(self.clone(), version)))
+    }
+
+    /// Whether this process has asked the store for the newest version of `name` since `started`.
+    fn asked_since(&self, name: &TableName, started: Instant) -> bool {
+        self.caches().tables.get(name).is_some_and(|seen| seen.asked >= started)
     }
 
     /// Whether this process has seen a version of `name` newer than `version`.
     pub(crate) fn has_newer(&self, name: &TableName, version: u64) -> bool {
-        self.caches().tables.get(name).is_some_and(|(_, t)| t.number() > version)
+        self.caches().tables.get(name).is_some_and(|seen| seen.version.number() > version)
     }
 
     /// Records a table version as recently seen, unless a newer one of the same table (not of one
-    /// dropped since) is already recorded.
-    pub(crate) fn remember(&self, table: &Table) {
-        let entry = (Instant::now(), table.without_lake());
-        self.caches().tables.insert_unless(table.name().clone(), entry, |(_, old)| old.is_newer(table));
+    /// dropped since) is already recorded. The load, check, or commit that found it to be the newest began at `asked`.
+    pub(crate) fn remember(&self, table: &Table, asked: Instant) {
+        let seen = Seen { at: Instant::now(), asked, version: table.without_lake() };
+        self.caches().tables.insert_unless(table.name().clone(), seen, |old| old.version.is_newer(table));
+        // One that is still running can come to an older version. If this one leaves the cache, nobody joins that.
+        self.caches().loading.tables.forget(table.name());
     }
 
     /// Forgets the version of `name` this process has seen, so the next load is a cold one.

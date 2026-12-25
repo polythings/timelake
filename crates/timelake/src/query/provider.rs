@@ -47,6 +47,7 @@ use super::scan_files::ScanFiles;
 use super::series_order::Order;
 use super::settings::{FILTER_PUSHDOWN, IN_LIST_PRUNING, READ_DEDUP, READ_DEDUP_STRATEGY};
 use super::stats::{FileStats, file_statistics};
+use crate::error::Error;
 use crate::storage::Storage;
 use crate::summary;
 use crate::table::{LiveEntry, Table};
@@ -137,8 +138,24 @@ impl TimelakeProvider {
         (source.table_provider.as_ref() as &dyn Any).downcast_ref()
     }
 
-    /// Plans the scan of `table`, the version this provider was planned with or a newer one with
-    /// the same schema, and counts what that considers and skips.
+    /// Where a query's columns, those at `projection` and in `filters`, are in the newer version `current`. An error if one
+    /// of them isn't the same column there: the query was planned with this version, and can mean another one by the name.
+    fn columns_in(&self, current: &Table, projection: Option<&Vec<usize>>, filters: &[Expr]) -> DfResult<Vec<usize>> {
+        let (planned, current) = (self.table.schema(), current.schema());
+        let find = |name: &str| match current.column_with_name(name) {
+            // The field id and the type are the same too.
+            Some((i, field)) if planned.field_with_name(name).is_ok_and(|planned| planned == field) => Ok(i),
+            _ => Err(DataFusionError::from(Error::Outdated(format!("the column {name} of {}", self.table.name())))),
+        };
+        for column in filters.iter().flat_map(Expr::column_refs) {
+            find(&column.name)?;
+        }
+        let read = projection.map_or_else(|| (0..planned.fields().len()).collect(), Clone::clone);
+        read.into_iter().map(|i| find(planned.field(i).name())).collect()
+    }
+
+    /// Plans the scan of `table`, the version this provider was planned with or a newer one that has the columns at
+    /// `projection` too, and counts what that considers and skips.
     async fn scan_version(
         &self,
         table: &Table,
@@ -930,11 +947,12 @@ impl TableProvider for TimelakeProvider {
             tokio::join!(self.table.is_stale(), self.scan_version(&self.table, state, projection, filters, limit));
         let (plan, counters) = if stale.map_err(|e| DataFusionError::External(Box::new(e)))? {
             let current = self.table.lake().load(self.table.name()).await?;
-            if current.schema() != self.table.schema() {
-                let name = self.table.name();
-                return Err(DataFusionError::Plan(format!("{name} changed while the query was planned; run it again")));
+            if current.schema() == self.table.schema() {
+                self.scan_version(&current, state, projection, filters, limit).await?
+            } else {
+                let projection = self.columns_in(&current, projection, filters)?;
+                self.scan_version(&current, state, Some(&projection), filters, limit).await?
             }
-            self.scan_version(&current, state, projection, filters, limit).await?
         } else {
             planned?
         };
