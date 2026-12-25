@@ -269,6 +269,17 @@ def test_an_open_bug_explains_only_what_follows_from_it() -> None:
     assert not BUG.explains(result)
 
 
+def test_answers_that_differ_only_in_numbers_are_one() -> None:
+    results = [orders.Result("purger", f"order {n}") for n in range(3)]
+    for n, result in enumerate(results[:2]):
+        result.told("drop", {"error": f"v{n + 9} of 0b5c1f7a-19d4-4f0e-9d3e-5a1b2c3d4e{n}f is there"})
+    results[2].told("drop", {"ok": None})
+    assert orders.told(results).splitlines() == [
+        "purger               drop: 2 x vN of N is there (first: order 0)",
+        "purger               drop: 1 x ok (first: order 2)",
+    ]
+
+
 @pytest.mark.parametrize(
     "js", [False, pytest.param(True, marks=pytest.mark.skipif(shutil.which("bun") is None, reason="needs Bun"))]
 )

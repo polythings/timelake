@@ -153,6 +153,7 @@ UNREAD = "a DELETE without a look at the file since the one before"
 TAKEN_BACK = "rows that a rollback has taken back"
 INDEX = "the last-value index has other series or times than the rows"
 REFUSED = "the engine was told that its table isn't there, for no reason that it knows"
+FALSE = "the engine was told something that isn't so"
 BROKEN = "the check failed"
 NOTICED = "the writer noticed the drop, and left no version"
 """Not what a ``left`` order is about: it doesn't count as right, and at the commit itself it is a failure."""
@@ -200,7 +201,13 @@ class Result:
     known: list[str] = field(default_factory=list)
     """Known limits and open bugs it ran into."""
     notes: list[str] = field(default_factory=list)
+    answers: dict[str, str] = field(default_factory=dict)
+    """What processes were told, for the groups in which more than one answer is right."""
     seconds: float = 0
+
+    def told(self, who: str, answer: dict[str, Any]) -> None:
+        """Notes what a process was told."""
+        self.answers[who] = answer.get("error", "ok")
 
     def add(self, problem: str, note: str) -> None:
         """Notes a problem, once."""
@@ -1613,10 +1620,25 @@ class Orders:
                 for command, args in work[beside:]:
                     answer = engine.call(command, *args) if "ok" in answer else answer
                 self.direct.gate.settle()
+                result.told("drop", dropped)
                 if not any(told in dropped.get("error", "") for told in (KEPT, MAYBE, CHANGED)):
                     result.expect(dropped, STUCK, "drop")
                 self.compare_staged(result, engine, answer)
+                if "error" in dropped:
+                    self.drop_again(result, process)
                 yield result
+
+    def drop_again(self, result: Result, process: Process) -> None:
+        """A process whose drop has failed tries again: it takes the table that is there now, with all of its files."""
+        again = process.call("drop", TABLE)
+        result.told("drop, again", again)
+        self.gate.settle()
+        if result.expect(again, STUCK, "drop again"):
+            objects, versions = self.objects(), self.versions()
+            marker = versions[max(versions)]
+            left = {key for key in objects if key.startswith(FILES)} - {marker, f"{FILES}metadata/version-hint.text"}
+            if left or b'"timelake-dropped-table"' not in objects[marker]:
+                result.add(LEFT, f"after another drop: {marker}, {sorted(left)[:6]}")
 
     def steps_of_engine(self, objects: dict[str, bytes]) -> list[Step]:
         """The requests of an engine that creates a table: those that write, and listings."""
@@ -1647,8 +1669,9 @@ class Orders:
         newest = objects[versions[max(versions)]]
         found = json.loads(newest).get("table-uuid")
         error = answer.get("error", "")
+        result.told("engine", answer)
         if found == table and error:
-            result.add(UNTRUE, f"its table is there, and it was told: {error}")
+            result.add(FALSE, f"its table is there, and it was told: {error}")
         was_dropped = any(f'"timelake-dropped-table":"{table}"'.encode() in objects[key] for key in versions.values())
         if not error and found != table and not was_dropped:
             result.add(MISSING, "it was told that its table is there")
@@ -1664,8 +1687,17 @@ class Orders:
             if lost := used - objects.keys():
                 result.add(DELETED, f"deleted: {sorted(key.removeprefix(FILES) for key in lost)[:4]}")
             want = {"staged": 2} if found == table else {"new": 3}
-        else:
+        elif not error:
             result.expect(self.late.call("create", TABLE), STUCK, "create")
+        if error and found != table:
+            again = engine.call("create", TABLE, "staged", 2)
+            result.told("engine, again", again)
+            for server in (self.gated, self.direct):
+                server.gate.settle()
+            if not found and result.expect(again, STUCK, "the engine creates it again"):
+                want = {"staged": 2}
+            elif found and not again.get("error", "").startswith("TableAlreadyExistsError"):
+                result.add(FALSE, f"another table is there, and it was told: {again}")
         result.compare(self.rows(), want, "the table")
         self.holder.call("open", TABLE)
         self.go_on(result, want)
@@ -1788,6 +1820,19 @@ def table(results: Sequence[Result]) -> str:
     return "\n".join(lines)
 
 
+def told(results: Sequence[Result]) -> str:
+    """What processes were told, per group: each answer with the number of orders that led to it, and the first."""
+    answers: dict[tuple[str, str], dict[str, list[str]]] = defaultdict(lambda: defaultdict(list))
+    for r in results:
+        for who, answer in r.answers.items():
+            answers[r.group, who][re.sub(r"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}|\d+", "N", answer)].append(r.order)
+    return "\n".join(
+        f"{group:20} {who}: {len(orders)} x {answer} (first: {orders[0]})"
+        for (group, who), each in answers.items()
+        for answer, orders in sorted(each.items(), key=lambda item: -len(item[1]))
+    )
+
+
 def main(options: Options, out: Path | None = None) -> bool:
     """Runs the orders and prints them; returns whether all were right."""
     began, results = time.monotonic(), []
@@ -1809,5 +1854,5 @@ def main(options: Options, out: Path | None = None) -> bool:
     wrong = sum(bool(r.wrong) for r in results)
     bugs = sum(str(bug) in r.known for r in results for bug in BUGS)
     ran = f"{len(results)} orders, {wrong} wrong, {bugs} with an open bug, in {time.monotonic() - began:.0f} s"
-    print(f"\n{table(results)}\n\n{ran}")
+    print(f"\n{table(results)}\n\n{told(results)}\n\n{ran}")
     return not wrong
