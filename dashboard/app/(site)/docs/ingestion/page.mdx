@@ -583,8 +583,8 @@ Events go to `<table>_events`, or to `outputs.events.table`. The table is create
 | `rule`, `state` | The rule’s name, and `raised` or `cleared` |
 | the columns of the series key | Which series it is about. A column with the name of another one in this list gets `series_` in front, so `state` is `series_state`. They have the widest type of their kind, such as `long` for an `int` |
 | `since` | When the condition began to hold, the same in both events. For missing data, the time of the last row. For `expected`, that of `start` |
-| `until` | The end of what the event is about, which isn’t part of it: one microsecond after the last row, or the time that was over |
-| `rows` | How many rows the rule counted from `since` to `until`. Null for `missing_data` and `expected` |
+| `until` | The end of what the event is about, which isn’t part of it: one microsecond after the last row, or the time that was over. In a group whose rows come out of order, it can be one microsecond after an earlier row |
+| `rows` | How many rows the rule counted. Null for `missing_data` and `expected` |
 | `periods` | How many incidents the event stands for: 1, or more with [`min_interval`](#fewer-events) |
 | `value` | The value in the rule’s `column` |
 | `reason` | `rows` if a row shows it, `overdue` if a time was over, `aborted` for a row with `abort`, `delay` after `min_interval`, and `forgotten` if the series [is forgotten](#what-the-rules-remember) |

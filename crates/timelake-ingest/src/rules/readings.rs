@@ -151,6 +151,9 @@ pub(super) struct Found {
     pub failed: usize,
     /// Rows that are no longer remembered, since a series or group has more than `limits.max_occurrences`.
     pub forgotten: usize,
+    /// Series and groups that are forgotten since there are more than `limits.max_rule_series`, and rows that aren't
+    /// remembered any more since there are ten times as many.
+    pub dropped: (usize, usize),
     /// Whether the state isn't what it was.
     pub changed: bool,
 }
@@ -422,9 +425,13 @@ impl Rules {
             let name = &names[of_rows[of_group[0]]];
             let before = known.get(name);
             let old = before.and_then(|series| series.rules.get(&rule.name));
-            let mut memory = old.cloned().unwrap_or_default();
+            let mut memory = old.cloned().unwrap_or_else(|| Memory {
+                newest_event: state.whole.told(rule.grouping > 0, &rule.name, name),
+                ..Memory::default()
+            });
             let seen = before.map(|series| series.last_of(&rule.name));
             rule.adopt(&mut memory, border, seen);
+            let new = old.is_none().then(|| memory.clone());
             // For a rule that counts late rows, those that are missed can still come, but only the clock waits for them.
             let is_unclear = || rule.counts_late_rows && rule.can_have_missed(&memory, &state.whole);
             if before.is_some_and(missed) || is_unclear() {
@@ -455,7 +462,7 @@ impl Rules {
                 rule.check.tidy(&mut memory, last);
             }
             outcome.events.extend(told.drain(..).map(|told| rule.event(name, told)));
-            if old.is_none() && rule.is_new(&memory, border) {
+            if new.is_some_and(|new| memory == new) {
                 continue;
             }
             let is_later = before.is_none_or(|before| last > before.last);
@@ -581,7 +588,7 @@ impl Rules {
 impl Memory {
     /// Puts right what a clock wrote here that was ahead of the one that says `now`. Otherwise a wait would last for as
     /// much longer. Returns whether there was such a thing.
-    fn set_right(&mut self, now: i64) -> bool {
+    pub(super) fn set_right(&mut self, now: i64) -> bool {
         let of_waits = self.waits.as_mut().map(|waits| &mut waits.arrived);
         let of_held = self.joined.as_mut().and_then(|joined| joined.held.as_mut()).map(|held| &mut held.arrived);
         let mut was_wrong = false;
@@ -669,13 +676,6 @@ impl ReadingRule {
         self.counts_late_rows || matches!(self.check, Check::TooOften { .. })
     }
 
-    /// Whether `memory` is that of a series or group of which the rule knows nothing.
-    fn is_new(&self, memory: &Memory, border: Option<i64>) -> bool {
-        let mut new = Memory::default();
-        self.adopt(&mut new, border, None);
-        *memory == new
-    }
-
     pub(super) fn event(&self, name: &Arc<str>, told: Told) -> Event {
         Event { rule: self.index, name: name.clone(), told }
     }
@@ -691,11 +691,12 @@ impl ReadingRule {
 impl Found {
     /// Adds what was found later.
     pub(super) fn join(&mut self, later: Self) {
-        let Self { events, skipped, failed, forgotten, changed } = later;
+        let Self { events, skipped, failed, forgotten, dropped, changed } = later;
         self.events.extend(events);
         self.skipped += skipped;
         self.failed += failed;
         self.forgotten += forgotten;
+        self.dropped = (self.dropped.0 + dropped.0, self.dropped.1 + dropped.1);
         self.changed |= changed;
     }
 

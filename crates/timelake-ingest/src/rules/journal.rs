@@ -54,6 +54,13 @@ pub(super) struct Known {
     events: Vec<RecordBatch>,
 }
 
+impl Known {
+    /// The number of the state's file, or 0 if there is none.
+    pub(super) fn number(&self) -> u64 {
+        self.version.number()
+    }
+}
+
 /// A file with rows that a rule has to look at again.
 #[derive(Debug)]
 pub(super) struct RowsFile {
@@ -155,7 +162,7 @@ impl Journal {
 
     /// The number of the state of `part` that this process has read or written last, or 0.
     pub(super) fn number(&self, part: &str) -> u64 {
-        self.known().get(part).map_or(0, |known| known.version.number())
+        self.known().get(part).map_or(0, Known::number)
     }
 
     /// Gives back the memory of the state of `part`.
@@ -241,8 +248,13 @@ impl Journal {
     }
 
     /// Spares the next [`Self::read`] the file.
-    pub(super) fn keep(&self, part: &str, known: Known) {
-        self.known().insert(part.into(), known);
+    ///
+    /// Not if another look has gone on from it meanwhile.
+    pub(super) fn keep(&self, part: &str, new: Known) {
+        let mut known = self.known();
+        if known.get(part).is_none_or(|known| known.number() <= new.number()) {
+            known.insert(part.into(), new);
+        }
     }
 
     fn known(&self) -> MutexGuard<'_, HashMap<String, Known>> {

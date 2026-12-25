@@ -171,10 +171,10 @@ impl Check {
 
     fn compare(self, memory: &mut Memory, time: i64, seen: Seen) -> Option<Change> {
         let Holds { since, clear } = self.holds(memory, time, seen)?;
-        let change = |raised, since, rows| {
-            let until = time.saturating_add(1);
-            Some(Change { raised, time, since, until, rows: Some(rows), reason: Reason::Rows })
-        };
+        // In a group, a row can be older than those before it. No span ends before it begins.
+        let until = memory.since.map_or(time, |since| since.max(time)).saturating_add(1);
+        let change =
+            |raised, since, rows| Some(Change { raised, time, since, until, rows: Some(rows), reason: Reason::Rows });
         if memory.raised {
             memory.rows += 1;
             if !clear || since.is_some() {
@@ -190,7 +190,12 @@ impl Check {
         // The first of the same values counts too, and only the second one shows that they are the same.
         let first = if matches!(self, Self::Flatline { .. }) { 2 } else { 1 };
         memory.rows = if memory.since.is_some() { memory.rows + 1 } else { first };
-        let since = *memory.since.get_or_insert(since);
+        let known = memory.since.get_or_insert(since);
+        if self.held_for() == 0 {
+            // Only the number of rows counts, and not in which order they come.
+            *known = since.min(*known);
+        }
+        let since = *known;
         memory.raised = time.saturating_sub(since) >= self.held_for() && memory.rows >= self.count();
         if memory.raised { change(true, since, memory.rows) } else { None }
     }
@@ -316,6 +321,29 @@ mod tests {
         // With a time, both have to be true.
         assert_eq!(events(check(2, 3), &[90.0; 5]), ["3: +0"]);
         assert_eq!(events(check(4, 1), &[90.0; 5]), ["3: +0"]);
+    }
+
+    /// The rows of a group come in any order, and `count` without `for` says nothing about their times.
+    #[test]
+    fn readings_that_come_out_of_order_count_too() {
+        let next = |check: Check, rows: &[(i64, f64)]| {
+            let (mut memory, mut changes) = (Memory::default(), vec![]);
+            for (time, value) in rows {
+                check.next(&mut memory, *time, Seen::Value(*value), 0, &mut changes);
+            }
+            let line = |Change { raised, time, since, until, .. }| (raised, time, since, until);
+            changes.into_iter().map(line).collect::<Vec<_>>()
+        };
+        let check = |held_for| Check::Range { min: f64::NEG_INFINITY, max: 80.0, hysteresis: 0.0, held_for, count: 2 };
+        // No span ends before it begins.
+        assert_eq!(next(check(0), &[(100, 90.0), (50, 90.0)]), [(true, 50, 50, 101)]);
+        assert_eq!(next(check(0), &[(50, 90.0), (100, 90.0), (40, 20.0)])[1..], [(false, 40, 50, 51)]);
+        // Nothing remembers the newest one of the rows before.
+        let three = Check::Range { min: f64::NEG_INFINITY, max: 80.0, hysteresis: 0.0, held_for: 0, count: 3 };
+        assert_eq!(next(three, &[(100, 90.0), (50, 90.0), (70, 90.0)]), [(true, 70, 50, 71)]);
+        // The row between the two could have ended it, so nothing says that it held for that long.
+        assert_eq!(next(check(5), &[(100, 90.0), (50, 90.0), (104, 90.0)]), []);
+        assert_eq!(next(check(5), &[(100, 90.0), (50, 90.0), (105, 90.0)]), [(true, 105, 100, 106)]);
     }
 
     #[test]

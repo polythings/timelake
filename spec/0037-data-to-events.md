@@ -42,8 +42,8 @@ rules without an end. The columns besides the first ones:
 |---|---|
 | `setting` | The `key` of the setting that applied, if a rule has several for a series |
 | `reason` | Why now: `rows`, `overdue`, `delay`, `aborted`, `window`, `schedule`, `repeat`, `change`, or `forgotten` |
-| `until` | With `since`, the span that the event covers: rows with `since <= time < until`. A window or tick ends where the next one begins. A span that ends with a row ends a microsecond after it |
-| `rows` | How many rows the rule counted in the span |
+| `until` | With `since`, the span that the event covers: rows with `since <= time < until`. A window or tick ends where the next one begins. A span that ends with a row ends a microsecond after it. In a group whose rows come out of order, a row that counts can be outside: the state has no times for that alone, two for each group and rule |
+| `rows` | How many rows the rule counted |
 | `periods` | How many windows, ticks, or incidents the event stands for, mostly 1 |
 | `target`, `params` | From the rule or the setting: a name, and JSON as text. Never read by the engine |
 | `part`, `seq` | The part of the source, and a number that grows with each of its events |
@@ -55,10 +55,10 @@ rules without an end. The columns besides the first ones:
   And each event of a rule, setting, and group is later than the one before it: if its `time` isn't, it gets the next
   microsecond. The state has the time of the last one. That matters for two occurrences with the same time, for one
   that arrives late, and for a limit that moves twice on the same newest row. `since` and `until` keep the times of the
-  rows.
-- `incident` is made from the pipeline, the table, the rule, `setting`, the group, and `since`. `id` is made from it,
-  `state`, and `time`, since a repeat has the incident of the first event, and two events that fire can have one
-  `since`.
+  rows, which can come in any order in a group: `since` is before `until` all the same.
+- `incident` is made from the pipeline, the table, the rule, `setting`, the group, and the time of its event `raised`:
+  two incidents of a group can have one `since`. `id` is made from it and `state`, and that of a repeat from its `time`
+  too, since a repeat has the incident of the first event.
 - **The columns of the series key have the widest type** that Iceberg lets their own become: `long` for `int`, `double`
   for `float`, and 38 digits for a decimal. So the events table still fits when another engine widens one.
 - **All of these columns are there from the start,** null where nothing fills them yet. An events table without one of

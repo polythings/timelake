@@ -395,6 +395,7 @@ impl Rules {
         };
         let (skipped, count) =
             (self.skipped_in(&known.state.whole), events.iter().flatten().map(RecordBatch::num_rows).sum());
+        let number = known.number() + u64::from(events.is_some());
         if let Some(events) = events {
             let files = known.state.whole.files();
             let is_new = files.contains(&file);
@@ -414,11 +415,12 @@ impl Rules {
         } else {
             journal.keep(part, known);
         }
-        self.note(journal, part, due, skipped);
+        self.note(journal, part, number, due, skipped);
         add(&self.counters.rule_skips, found.skipped);
         add(&self.counters.rule_errors, found.failed);
         let is_first = found.forgotten > 0 && self.counters.rule_rows_forgotten.load(Ordering::Relaxed) == 0;
         add(&self.counters.rule_rows_forgotten, found.forgotten);
+        self.count_dropped(found.dropped);
         if is_first {
             tracing::warn!(
                 pipeline = %self.counters.pipeline, part,
@@ -450,17 +452,21 @@ impl Rules {
         }
         let due = self.what_is_over(state, commit.at, from, found);
         let has_changed = found.changed || state.whole != *before;
-        let events = has_changed.then(|| self.finish(part, state, std::mem::take(&mut found.events))).transpose()?;
+        let events = has_changed.then(|| self.finish(part, state, found)).transpose()?;
         Ok((due, events))
     }
 
-    /// Forgets what there are too many of, and makes the rows of the events table for `events` and for what ends with
-    /// that.
-    fn finish(&self, part: &str, state: &mut State, mut events: Vec<Event>) -> Result<Vec<RecordBatch>, ArrowError> {
+    /// Forgets what there are too many of, and makes the rows of the events table for the events in `found` and for what
+    /// ends with that.
+    fn finish(&self, part: &str, state: &mut State, found: &mut Found) -> Result<Vec<RecordBatch>, ArrowError> {
+        let mut events = std::mem::take(&mut found.events);
         if state.is_over(self.most_series, self.all_occurrences) {
             let before = state.clone();
             match guarded(|| Ok(self.forget_some(part, state))) {
-                Ok(more) => events.extend(more),
+                Ok((more, dropped)) => {
+                    events.extend(more);
+                    found.dropped = dropped;
+                }
                 Err(why) => {
                     *state = before;
                     tracing::error!(
@@ -473,8 +479,9 @@ impl Rules {
         self.events.rows(part, events, &mut state.whole)
     }
 
-    /// Forgets series and rows of which there are too many. Returns the events with which their incidents end.
-    fn forget_some(&self, part: &str, state: &mut State) -> Vec<Event> {
+    /// Forgets series and rows of which there are too many. Returns the events with which their incidents end, and how
+    /// many series and rows these are.
+    fn forget_some(&self, part: &str, state: &mut State) -> (Vec<Event>, (usize, usize)) {
         let mut forgotten = state.shrink(self.most_series);
         let (mut events, mut told, mut incidents) = (vec![], vec![], 0);
         for Forgotten { name, is_group, series } in &mut forgotten {
@@ -486,7 +493,7 @@ impl Rules {
             }
         }
         if !forgotten.is_empty() {
-            add(&self.counters.rule_series_forgotten, forgotten.len());
+            state.remember_told(&forgotten);
             tracing::warn!(
                 pipeline = %self.counters.pipeline, part, incidents,
                 "{} series are forgotten, and their open events cleared: there are more than {} \
@@ -496,7 +503,6 @@ impl Rules {
         }
         let rows = state.shrink_occurrences(self.all_occurrences);
         if rows > 0 {
-            add(&self.counters.rule_rows_forgotten, rows);
             tracing::warn!(
                 pipeline = %self.counters.pipeline, part,
                 "the rules with late_rows: count forget {rows} rows: there are more than {} (10 times \
@@ -504,7 +510,13 @@ impl Rules {
                 self.all_occurrences
             );
         }
-        events
+        (events, (forgotten.len(), rows))
+    }
+
+    /// Counts what a look has forgotten, once that is stored.
+    fn count_dropped(&self, (series, rows): (usize, usize)) {
+        add(&self.counters.rule_series_forgotten, series);
+        add(&self.counters.rule_rows_forgotten, rows);
     }
 
     /// The position of the rule named `name` in the configuration, and the way out for its events.
@@ -533,11 +545,15 @@ impl Rules {
         SkippedCommits { count: whole.count_skipped(), failing }
     }
 
-    /// Remembers what this process has to know of the state of `part` while it does something else.
-    fn note(&self, journal: &Journal, part: &str, due: Option<i64>, skipped: SkippedCommits) {
-        self.counters.skipped_commits(part, skipped);
-        lock(&self.looked_at).insert(part.into(), journal.number(part));
+    /// Remembers what this process has to know of the state of `part` with this `number` while it does something else.
+    fn note(&self, journal: &Journal, part: &str, number: u64, due: Option<i64>, skipped: SkippedCommits) {
         let mut all = lock(&self.due);
+        if journal.number(part) > number {
+            // Another look has gone on from it meanwhile, and knows more.
+            return;
+        }
+        self.counters.skipped_commits(part, skipped);
+        lock(&self.looked_at).insert(part.into(), number);
         match due {
             Some(due) => all.insert(part.into(), due),
             None => all.remove(part),
@@ -712,10 +728,12 @@ impl Rules {
             let silent = missing.look_at(&newest, &mut known.state, from, Utc::now().timestamp_micros());
             let Silent { events, unclear, unwatched, failed } = silent.map_err(timelake::Error::from)?;
             self.say_unclear(missing, unclear, unwatched);
-            let events = self.finish(MISSING, &mut known.state, events).map_err(timelake::Error::from)?;
+            let mut found = Found { events, ..Found::default() };
+            let events = self.finish(MISSING, &mut known.state, &mut found).map_err(timelake::Error::from)?;
             if events.is_empty() && known.state == before {
                 self.journal.keep(MISSING, known);
             } else if self.journal.write(MISSING, known, events).await? {
+                self.count_dropped(found.dropped);
                 self.publish(MISSING).await?;
             } else {
                 again(MISSING, &mut refused).await?;

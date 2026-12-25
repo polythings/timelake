@@ -410,6 +410,12 @@ remembered besides. Not without a word:
 - The state has the time of the newest row that was forgotten. A row of an unknown series that isn't later than it
   doesn't count. So a batch that is sent again raises nothing again. A new series whose rows are older than that has to
   wait for a later one, and `stats().rule_skips` counts its rows.
+- The last event of a series can be later than its last row: one that `min_interval` held, or a deadline. A group that is
+  forgotten can still get rows of a series that isn't. So the state also has the time of the last event of those that a
+  new event could have the same time as, and such an event is a microsecond later. Otherwise it would have the id of the
+  earlier one, and replace it in the events table. `missing_data` does the same for a series that left the table. For
+  each rule these are at most 10,000 series and as many groups, the latest ones; the fields are in the metadata of the
+  state's file.
 - `missing_data` doesn't raise anything for a series that has no place in its state, since the next look would raise it
   again. The log says how many there are.
 - The log and a metric with the number of forgotten series say so.
@@ -461,8 +467,9 @@ they would be missing for good. So:
   refers to it until no state does. The table has them too, but not in the order in which they came, and nothing there
   says which part of the source they came through, or that there were two rows with the same series and time. A process
   that ends between the two steps leaves a file that nobody refers to.
-  - **What limits them:** the 100 records of a part. Each file has the rows of one commit, so at most what
-    `limits.max_held_bytes` lets a pipeline hold, and rules that fail on the same commit share it.
+  - **What limits them:** the 100 records of a part. Each file has the rows of one commit, as the processors gave them:
+    `limits.max_held_bytes` limits what came in, but not what a processor makes of it. Rules that fail on the same commit
+    share it.
   - **Who deletes them:** the process that stores a state without the record, right after that. The record goes when the
     rule has looked, when somebody gives it up, or when the rule isn't in the configuration any more. A rule that is
     changed and keeps its name looks at the rows as it is then. The files of a table that is dropped go with its folder.

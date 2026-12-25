@@ -320,18 +320,14 @@ async fn an_incident_of_a_rule_without_its_columns_is_cleared_when_its_series_is
     let reading = kind.rules.readings.pop().unwrap();
     let (name, telling) = (reading.name, reading.telling);
     kind.rules.unusable.push(Unusable { index: 0, name, is_about_groups: false, misses_rows: true, telling });
+    // Those with an incident are the last to go, so there is no place for any.
+    kind.rules.most_series = 0;
     let journal = &kind.rules.journal;
-    for (time, device) in [(2, "b"), (3, "c"), (4, "d")] {
-        kind.look(journal, &[row(time, device, 20.0)], time).await;
-    }
-    let mut known = journal.read(WHOLE).await.unwrap();
-    // Those with an incident are the last to go.
-    known.state.series.retain(|_, series| !series.rules.is_empty());
-    assert_eq!(known.state.series.len(), 1);
-    let forgotten = known.state.shrink(0);
-    assert_eq!(forgotten.len(), 1);
-    assert!(kind.rules.telling("high", false).is_some() && kind.rules.telling("high", true).is_none());
-    assert_eq!(log.lines().len(), 1);
+    kind.look(journal, &[row(2, "b", 20.0)], 2).await;
+    journal.publish(WHOLE).await.unwrap();
+    let lines = log.lines();
+    assert_eq!(lines.len(), 2, "{lines:#?}");
+    assert!(lines[1].contains(" cleared x/a ") && lines[1].ends_with(" forgotten"), "{lines:#?}");
 }
 
 /// A process ended between storing the rows and the state that refers to them. Files that a state refers to stay,
@@ -471,4 +467,26 @@ fn the_times_of_lost_commits_are_kept_apart_up_to_a_limit() {
     let place = expected.iter().position(|time| *time == 5_010).unwrap() + 1;
     expected.splice(place..place, (5_015..=5_050).step_by(5));
     assert_eq!(lose(5_040, 5_050), expected);
+}
+
+/// A row with the time of the newest one that was lost can have come before it.
+#[test]
+fn a_lost_commit_counts_up_to_its_newest_row() {
+    let rule: Arc<str> = "r".into();
+    for times in [Some((10, 20)), None] {
+        let mut whole = state::Whole::default();
+        whole.lose(&state::Skipped {
+            rule: Some(rule.clone()),
+            file: String::new(),
+            // Without the times of its rows, they are at most as new as the commit.
+            at: if times.is_some() { 0 } else { 20 },
+            tries: 0,
+            went_on: false,
+            batches: vec![],
+            times,
+            rows: 1,
+            reason: String::new(),
+        });
+        assert_eq!([19, 20, 21].map(|last| whole.has_lost_after(&rule, last)), [true, true, false]);
+    }
 }

@@ -270,6 +270,66 @@ async fn files_of_a_process_that_ended_are_removed() {
     assert_eq!(found, [(true, 1, 0, 0), (false, 1, 0, 0)], "of rows, events, left, files");
 }
 
+/// What a look forgets is counted once it is stored, however often that takes.
+#[tokio::test]
+async fn a_series_that_is_forgotten_is_counted_once() {
+    let kind = Kind::with_limits(HIGH, "{max_rule_series: 2}").await;
+    let world = World::new(&kind);
+    let journal = world.journal();
+    look(&kind, &journal, &[row(1, "a", 20.0), row(2, "b", 20.0)], 2).await;
+    for next in [Next::Fails, Next::Fine] {
+        *world.store.state.lock().unwrap() = next;
+        let looked = kind.rules.look(&journal, WHOLE, &kind.batch(&[row(3, "c", 20.0)]), &[], START + 3 * SECOND).await;
+        assert_eq!(looked.is_err(), next == Next::Fails);
+        let forgotten = kind.rules.counters.snapshot().rule_series_forgotten;
+        assert_eq!(forgotten, u64::from(next == Next::Fine));
+    }
+}
+
+/// An events table that takes long for the first events, until the test says so.
+#[derive(Debug, Default)]
+struct Slow {
+    log: All,
+    waits: std::sync::atomic::AtomicBool,
+    held: tokio::sync::Notify,
+    go_on: tokio::sync::Notify,
+}
+
+#[async_trait]
+impl EventLog for Slow {
+    async fn append(&self, id: &str, rows: &[RecordBatch]) -> Result<bool, AppendError> {
+        if self.waits.swap(false, Ordering::SeqCst) {
+            self.held.notify_one();
+            self.go_on.notified().await;
+        }
+        self.log.append(id, rows).await
+    }
+}
+
+/// The clock's look has read the state, and writes the events of before. Meanwhile, rows come with which a wait begins.
+#[tokio::test]
+async fn a_look_that_takes_long_forgets_no_deadline() {
+    let mut kind = Kind::new(&format!("{HIGH}, {{name: r, {ANSWER}}}")).await;
+    let world = World::new(&kind);
+    let slow = Arc::new(Slow::default());
+    kind.rules.journal =
+        Journal::new(world.store.clone(), Path::from("rules"), world.id.clone(), slow.clone(), Arc::default());
+    let (rules, now) = (&kind.rules, START + 2 * SECOND);
+    let one = kind.batch(&[Row { kind: "other", ..row(1, "a", 90.0) }]);
+    assert!(rules.watch(WHOLE, &one, &[]).await.unwrap());
+    slow.waits.store(true, Ordering::SeqCst);
+    let two = kind.batch(&[row(2, "a", 90.0)]);
+    let rows = async {
+        slow.held.notified().await;
+        rules.look(&rules.journal, WHOLE, &two, &[], now).await.unwrap();
+        slow.go_on.notify_one();
+    };
+    let (clock, ()) = futures::join!(rules.look(&rules.journal, WHOLE, &[], &[], now), rows);
+    clock.unwrap();
+    assert!(!slow.waits.load(Ordering::SeqCst));
+    assert!(lock(&rules.due).contains_key(WHOLE));
+}
+
 const ANSWER: &str = "expected: {start: kind = 'cmd', expect: kind = 'ok', within: 15s}";
 
 /// The pipeline was stopped, and the answer waits in the source. Somebody runs `timelake-ingest rules retry`.
@@ -741,12 +801,12 @@ async fn two_processes_and_a_store_that_asks_twice_change_nothing() {
 }
 
 /// 101 commits of another site that the rule failed on, and looked at again, but for the one there was no place for.
-async fn lose_one(kind: &Kind, journal: &Journal) {
-    fail(kind, 0, u32::MAX);
+async fn lose_one(kind: &Kind, rule: usize, journal: &Journal) {
+    fail(kind, rule, u32::MAX);
     for n in 0..101 {
         look(kind, journal, &[Row { kind: "other", site: "y", ..row(n - 200, "b", 0.0) }], 2).await;
     }
-    fail(kind, 0, 0);
+    fail(kind, rule, 0);
     let retry = Look { rows: &[], batches: &[], now: START + 3 * SECOND, from: i64::MIN, retry: Some(Otherwise::Keep) };
     kind.rules.look_from(journal, WHOLE, retry).await.unwrap();
     assert_eq!(left(journal).await, 1);
@@ -765,7 +825,7 @@ async fn a_failure_that_passes_long_after_a_loss_changes_nothing() {
             let world = World::new(&kind);
             let journal = world.journal();
             if loses {
-                lose_one(&kind, &journal).await;
+                lose_one(&kind, 0, &journal).await;
             }
             look(&kind, &journal, &[Row { kind: "cmd", ..row(100_000, "a", 90.0) }], 100_000).await;
             fail(&kind, 0, 3);
@@ -817,7 +877,7 @@ async fn a_loss_ends_only_the_runs_that_it_can_have_been_in() {
             let world = World::new(&kind);
             let journal = world.journal();
             look(&kind, &journal, &[Row { kind: "other", ..row(first, "a", 90.0) }], 101).await;
-            lose_one(&kind, &journal).await;
+            lose_one(&kind, 0, &journal).await;
             fail(&kind, 0, 3);
             look(&kind, &journal, &[Row { kind: "other", ..row(200, "a", 90.0) }], 200).await;
             look(&kind, &journal, &[], 201).await;
@@ -825,4 +885,25 @@ async fn a_loss_ends_only_the_runs_that_it_can_have_been_in() {
         }
     }
     assert_eq!(found, [0, 1, 1, 0, 1, 1]);
+}
+
+/// How far a rule has come in a group is its own: another rule that has looked at the newer rows says nothing about it.
+#[tokio::test]
+async fn another_rule_does_not_show_that_a_group_has_no_lost_rows() {
+    // The first one has an incident with the first row, and remembers the time of each later one.
+    let rules = "{name: other, per: [site], range: {column: value, max: 10}},
+        {name: r, per: [site], range: {column: value, max: 80, count: 2}}";
+    let kind = Kind::new(rules).await;
+    let mut found = vec![];
+    for first in [-150, -99] {
+        let world = World::new(&kind);
+        let journal = world.journal();
+        look(&kind, &journal, &[row(first, "a", 90.0)], 101).await;
+        lose_one(&kind, 1, &journal).await;
+        fail(&kind, 1, 3);
+        look(&kind, &journal, &[row(200, "a", 90.0)], 200).await;
+        look(&kind, &journal, &[], 201).await;
+        found.push(world.log.sorted().len());
+    }
+    assert_eq!(found, [1, 2]);
 }
