@@ -4,7 +4,7 @@ export const metadata = { title: "Limitations" }
 
 ## Known limitations in v0
 
-- **No REST catalog.** Tables are found by path (Hadoop-catalog layout). Engines that only speak the Iceberg REST protocol can’t attach yet. A program that serves it is in the repository ([spec 32](/spec/0032-rest-catalog)), for reading so far, but no release has it.
+- **No REST catalog.** Tables are found by path (Hadoop-catalog layout). Engines that only speak the Iceberg REST protocol can’t attach yet. A program that serves it is in the repository ([spec 32](/spec/0032-rest-catalog)), for reading tables and committing to them so far, but no release has it.
 - **Freshness is per commit.** Data is visible when its append commits; there is no hot tier or write-ahead log for sub-commit freshness.
 - **No deletes.** Row-level deletes, the delete audit trail, and GDPR erasure are designed but not built. Retention drops whole partitions only. A table with delete files another engine (Spark, Trino) wrote is refused, for reads and writes, by the engine, the CLI, Python and the TypeScript client: they don't apply them, so the deleted rows would come back. Compact the deletes away with that engine first.
 - **No schema evolution.** Timelake can't change the columns of a table after it was created. If another program renames, adds, drops, or widens columns, queries, appends, and compaction follow it, by the Iceberg field ids ([more](/docs/settings#key-columns-that-another-program-renamed)). These don't yet:
