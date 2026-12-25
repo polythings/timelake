@@ -1,7 +1,7 @@
 //! Tests of rollups whose raw table lost rows that another program deleted or overwrote (spec 27): queries on the raw
 //! table never use a bucket with such rows, and the next refresh gives each bucket the rows that are left.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use arrow::array::{AsArray, BooleanArray};
@@ -14,8 +14,8 @@ use serde_json::{Value, json};
 
 use super::taken::tests::refreshed_rollups;
 use super::tests::{
-    DAY, WIDTHS, before_retention, check_answers, completes_after_any, create_rollup, days, days_ago, maintain,
-    maintain_with, stored, without_record,
+    DAY, WIDTHS, before_retention, check_answers, completes_after_any, create_rollup, day_number, days, days_ago,
+    maintain, maintain_with, stored, without_record,
 };
 use super::*;
 use crate::commit::{Change, commit};
@@ -24,7 +24,7 @@ use crate::testing::{
     FaultyStore, Op, answer, append_without_index, away_from_midnight, batch, change_metadata, faulty_lake,
     no_maintenance, opts, reopen, schema,
 };
-use crate::{MaintainOptions, MaintainReport, Session, TableOptions};
+use crate::{AppendOptions, MaintainOptions, MaintainReport, Session, TableOptions};
 
 pub(super) const HOUR: i64 = DAY / 24;
 
@@ -111,18 +111,34 @@ pub(super) async fn by_another_program(table: &Table, also: impl FnOnce(&mut Val
     crate::flush().await;
 }
 
-/// Another program expires all snapshots of `iot.r` but the current one.
-pub(super) async fn expired_by_others(store: &Arc<FaultyStore>) {
+/// What another program leaves of the name of a snapshot's parent once that has expired.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Parent {
+    Named,
+    /// As PyIceberg does it.
+    Unnamed,
+}
+
+const PARENTS: [Parent; 2] = [Parent::Named, Parent::Unnamed];
+
+/// Another program expires all snapshots of `iot.r` but the current one, and takes them out of the log.
+pub(super) async fn expired_by_others(store: &Arc<FaultyStore>, parent: Parent) {
     let t = reopen(store).table("iot.r").await.unwrap();
     change_metadata(&t, |metadata| {
         let current = metadata["current-snapshot-id"].clone();
-        metadata["snapshots"].as_array_mut().unwrap().retain(|s| s["snapshot-id"] == current);
+        let snapshots = metadata["snapshots"].as_array_mut().unwrap();
+        snapshots.retain(|s| s["snapshot-id"] == current);
+        if matches!(parent, Parent::Unnamed) {
+            snapshots[0].as_object_mut().unwrap().remove("parent-snapshot-id");
+        }
+        metadata["snapshot-log"].as_array_mut().unwrap().retain(|entry| entry["snapshot-id"] == current);
     })
     .await;
+    crate::flush().await;
 }
 
 /// Timelake expires all snapshots of `iot.r` but the current one, and doesn't refresh the rollups.
-async fn expired_by_timelake(store: &Arc<FaultyStore>) {
+pub(super) async fn expired_by_timelake(store: &Arc<FaultyStore>) {
     let t = reopen(store).table("iot.r").await.unwrap();
     t.set_properties(&[("snapshot-retention", Some("0s")), ("min-snapshots", Some("1"))]).await.unwrap();
     crate::flush().await;
@@ -133,7 +149,7 @@ async fn expired_by_timelake(store: &Arc<FaultyStore>) {
 }
 
 /// Another program appends a reading of today, which no bucket had.
-async fn append_one(store: &Arc<FaultyStore>) {
+pub(super) async fn append_one(store: &Arc<FaultyStore>) {
     let t = reopen(store).table("iot.r").await.unwrap();
     append_without_index(&t, &[batch(&[(days_ago(0) + HOUR / 2, 3, 1.0)])]).await;
     crate::flush().await;
@@ -258,8 +274,9 @@ async fn buckets_lose_the_rows_that_another_program_deletes() {
 /// has are. If the table has no rows left before some time, retention can have dropped them, and those buckets stay.
 #[tokio::test]
 async fn a_gap_in_the_record_is_not_taken_for_no_change() {
-    for (recorded, edit) in EDITS.iter().flat_map(|edit| [(true, edit), (false, edit)]) {
-        let case = format!("{}, recorded: {recorded}", edit.what);
+    let cases = EDITS.iter().flat_map(|edit| [(true, edit), (false, edit)]);
+    for (parent, (recorded, edit)) in cases.flat_map(|case| PARENTS.map(|parent| (parent, case))) {
+        let case = format!("{}, recorded: {recorded}, {parent:?}", edit.what);
         // Without a record, the first partition or bucket that lacks rows counts as dropped. So the first one of each
         // rollup has all of its rows.
         let store = refreshed(if recorded { &[12, 11, 10, 0] } else { &[20, 12, 11, 10, 0] }).await;
@@ -272,7 +289,7 @@ async fn a_gap_in_the_record_is_not_taken_for_no_change() {
         let t = reopen(&store).table("iot.r").await.unwrap();
         append_without_index(&t, &[batch(&[(days_ago(0) + 3 * HOUR / 2, 3, 1.0)])]).await;
         crate::flush().await;
-        expired_by_others(&store).await;
+        expired_by_others(&store, parent).await;
         if recorded {
             check_answers(&store, &case).await;
             assert_eq!(unused(&store).await.len(), 3, "{case}");
@@ -294,6 +311,133 @@ async fn a_gap_in_the_record_is_not_taken_for_no_change() {
     }
 }
 
+/// Another program deletes rows, and expires that snapshot. Then Timelake expires the one after it, before the rollups
+/// are refreshed. Its record keeps the gap.
+#[tokio::test]
+async fn a_gap_stays_when_timelake_expires_the_next_snapshot() {
+    for (recorded, parent) in PARENTS.iter().flat_map(|parent| [(true, *parent), (false, *parent)]) {
+        let case = format!("recorded: {recorded}, {parent:?}");
+        let store = refreshed(&[12, 11, 10, 0]).await;
+        append_one(&store).await;
+        if recorded {
+            // The record ends with a snapshot then.
+            expired_by_timelake(&store).await;
+            append_one(&store).await;
+            refresh_only(&store).await;
+        }
+        change_rows(&store, |t, d| d == 1 && of_day(t, 11), &[]).await;
+        append_one(&store).await;
+        expired_by_others(&store, parent).await;
+        check_answers(&store, &case).await;
+        append_one(&store).await;
+        append_one(&store).await;
+        expired_by_timelake(&store).await;
+        check_answers(&store, &case).await;
+        refresh_only(&store).await;
+        check_buckets(&store, &case).await;
+        check_answers(&store, &case).await;
+    }
+}
+
+/// How Timelake expires snapshots of `iot.r` without a refresh of the rollups.
+#[derive(Clone, Copy, Debug)]
+enum Expiry {
+    /// `timelake maintain --no-rollups`.
+    Maintenance,
+    SharedWriter,
+    /// Maintenance after an append, which refreshes no rollup whose interval hasn't passed.
+    Appends(&'static str),
+}
+
+impl Expiry {
+    async fn run(self, store: &Arc<FaultyStore>) {
+        let interval = match self {
+            Self::Maintenance => return expired_by_timelake(store).await,
+            Self::SharedWriter => "off",
+            Self::Appends(interval) => interval,
+        };
+        for (name, _) in WIDTHS {
+            let rollup = reopen(store).table(&format!("iot.{name}")).await.unwrap();
+            rollup.set_properties(&[("rollup-refresh-interval", Some(interval))]).await.unwrap();
+        }
+        let raw = async || reopen(store).table("iot.r").await.unwrap();
+        raw().await.set_properties(&[("snapshot-retention", Some("0s")), ("min-snapshots", Some("1"))]).await.unwrap();
+        crate::flush().await;
+        if matches!(self, Self::SharedWriter) {
+            super::meanwhile::run(Arc::clone(store), true).await.unwrap();
+        }
+        for i in 1.. {
+            let there = raw().await.metadata().snapshots().count();
+            if there == 1 {
+                break;
+            }
+            assert!(i < 60, "{self:?}: {there} snapshots");
+            let o = AppendOptions { maintain: Some(true), ..AppendOptions::default() };
+            raw().await.append(&[batch(&[(days_ago(0) + HOUR + i, 3, 1.0)])], o).await.unwrap();
+            crate::flush().await;
+        }
+    }
+}
+
+/// Another program writes readings again with another value, which no count tells of, and expires that snapshot. Then
+/// Timelake expires the next one, in each of the ways that there are. The rollups aren't used until a refresh has
+/// computed all buckets again.
+#[tokio::test(flavor = "multi_thread")]
+async fn all_buckets_are_computed_again_after_an_expiry_by_another_program() {
+    for expiry in [Expiry::Maintenance, Expiry::SharedWriter, Expiry::Appends("off"), Expiry::Appends("1h")] {
+        let case = format!("{expiry:?}");
+        let store = refreshed(&[12, 11, 0]).await;
+        let again = [12, 11].map(|age| days_ago(age) + 5 * HOUR);
+        change_rows(&store, |t, d| d == 1 && again.contains(&t), &again.map(|t| (t, 1, 7.0))).await;
+        append_one(&store).await;
+        expired_by_others(&store, Parent::Unnamed).await;
+        append_one(&store).await;
+        append_one(&store).await;
+        expiry.run(&store).await;
+        assert_eq!(unused(&store).await.len(), 3, "{case}");
+        check_answers(&store, &case).await;
+        assert_eq!(refresh_only(&store).await.partitions_taken_for_dropped, Vec::<String>::new(), "{case}");
+        check_buckets(&store, &case).await;
+        assert_eq!(unused(&store).await, Vec::<String>::new(), "{case}");
+    }
+}
+
+/// Another program goes back to an older version, and expires the later snapshots. The rollups have rows of those. Then
+/// Timelake expires the next one before they are refreshed.
+#[tokio::test]
+async fn a_rollback_whose_snapshots_have_expired_is_a_gap() {
+    for (expired, parent) in PARENTS.iter().flat_map(|parent| [(false, *parent), (true, *parent)]) {
+        let case = format!("expired by Timelake: {expired}, {parent:?}");
+        let store = refreshed(&[12, 11, 10, 0]).await;
+        append_one(&store).await;
+        expired_by_timelake(&store).await;
+        let raw = reopen(&store).table("iot.r").await.unwrap();
+        let first = raw.current_snapshot().unwrap().snapshot_id();
+        let rows: Vec<Reading> = (0..24).map(|hour| (days_ago(11) + hour * HOUR, 3, 5.0)).collect();
+        append_without_index(&raw, &[batch(&rows)]).await;
+        crate::flush().await;
+        refresh_only(&store).await;
+        let raw = reopen(&store).table("iot.r").await.unwrap();
+        change_metadata(&raw, |metadata| {
+            metadata["current-snapshot-id"] = json!(first);
+            metadata["refs"]["main"]["snapshot-id"] = json!(first);
+        })
+        .await;
+        crate::flush().await;
+        append_one(&store).await;
+        expired_by_others(&store, parent).await;
+        check_answers(&store, &case).await;
+        if expired {
+            append_one(&store).await;
+            expired_by_timelake(&store).await;
+            check_answers(&store, &case).await;
+        }
+        refresh_only(&store).await;
+        check_buckets(&store, &case).await;
+        check_answers(&store, &case).await;
+    }
+}
+
 /// Counts also tell which buckets have deleted rows if buckets begin and end inside of days. With 16 hours, a day has as
 /// many rows left as the only bucket counts that begins in it. With 36 hours, the day has none left, and its bucket
 /// begins on the day before.
@@ -308,7 +452,7 @@ async fn counts_tell_of_deleted_rows_in_buckets_that_end_inside_a_day() {
         let day = days_ago(first - after);
         change_rows(&store, |t, _| (day + gone * HOUR..day + DAY).contains(&t), &[]).await;
         append_one(&store).await;
-        expired_by_others(&store).await;
+        expired_by_others(&store, Parent::Named).await;
         assert_eq!(refresh_only(&store).await.partitions_taken_for_dropped, Vec::<String>::new(), "{width}");
         assert_eq!(stored(&store, "r_wide").await, created_as(&store, "r_wide", width).await, "{width}");
     }
@@ -476,8 +620,8 @@ async fn late_readings_that_a_drop_leaves_are_no_deletion() {
             append_one(&store).await;
             expired_by_timelake(&store).await;
         }
-        // The files tell that it is none, and queries don't read them for that. The expiry did, and wrote it down.
-        assert_eq!(unused(&store).await.is_empty(), expired);
+        // The next maintenance finds out that it is none.
+        assert_ne!(unused(&store).await, Vec::<String>::new());
         check_answers(&store, &format!("before maintenance, expired: {expired}")).await;
         maintain(&store).await.unwrap();
         for ((name, _), before) in WIDTHS.iter().zip(before) {
@@ -485,6 +629,42 @@ async fn late_readings_that_a_drop_leaves_are_no_deletion() {
             let is_new = |l: &&str| l.split('|').nth(2).is_some_and(|device| device.trim() == "3");
             let now: Vec<_> = now.lines().filter(|l| !is_new(l)).collect();
             assert_eq!(now, before.lines().collect::<Vec<_>>(), "{name}, expired: {expired}");
+        }
+    }
+}
+
+/// A refresh that takes out buckets leaves the last-value index with the newest bucket of each series: also of one whose
+/// buckets it only copies, since their file has others that go, and of one whose files stay.
+#[tokio::test]
+async fn the_index_keeps_the_newest_bucket_of_each_series() {
+    for (age, copied) in [(11, true), (10, false)] {
+        let rows = [days(&[11, 0], 60, &[1, 2]), days(&[age], 9 * 60, &[3])];
+        // Buckets of less than an hour are in partitions of a day.
+        let store = refreshed_rollups(&[("r_half", "30 minutes"), ("r_day", "1 day")], &rows).await;
+        let files = async || {
+            let t = reopen(&store).table("iot.r_half").await.unwrap();
+            let files = t.files().await.unwrap();
+            let of_3 = files.iter().filter(|f| file_partition(&f.data_file) == Some(day(age)));
+            of_3.map(|f| f.data_file.file_path().to_string()).collect::<Vec<_>>()
+        };
+        let before = files().await;
+        change_rows(&store, |t, d| d == 1 && of_day(t, 11), &[(days_ago(11) + HOUR, 1, 7.0)]).await;
+        refresh_only(&store).await;
+        assert_eq!(files().await != before, copied);
+        for name in ["iot.r_half", "iot.r_day"] {
+            assert!(reopen(&store).table(name).await.unwrap().last_value_index().is_some());
+            let newest = async |s: Session| {
+                let rows = s.latest(name).await.unwrap().collect().await.unwrap();
+                let rows = arrow::util::pretty::pretty_format_batches(&rows).unwrap().to_string();
+                rows.lines().map(String::from).collect::<BTreeSet<_>>()
+            };
+            let by_index = newest(Session::new(reopen(&store))).await;
+            assert_eq!(
+                by_index,
+                newest(Session::new(reopen(&store)).without_index()).await,
+                "{name}, copied: {copied}"
+            );
+            assert_eq!(by_index.iter().filter(|l| l.starts_with("| 2")).count(), 3, "{name}: {by_index:?}");
         }
     }
 }
@@ -515,6 +695,34 @@ async fn retention_waits_for_the_buckets_of_deleted_rows() {
         }
         check_answers(&store, "after retention").await;
     }
+}
+
+/// As long as no rows are gone, a refresh reads the data files of the time that got new ones, and nothing more, however
+/// many buckets the rollup has.
+#[tokio::test]
+async fn a_refresh_without_deletions_reads_only_what_it_computes() {
+    let all: Vec<i64> = (0..60).collect();
+    let mut requests = vec![];
+    for ages in [&all[..3], &all] {
+        let store = refreshed_rollups(&[("r_day", "1 day")], &[days(ages, 0, &[1, 2])]).await;
+        let new = days(&[0], 1, &[1]);
+        reopen(&store).table("iot.r").await.unwrap().append(&[new], no_maintenance()).await.unwrap();
+        crate::flush().await;
+        store.cut(None);
+        let before = store.gets();
+        assert_eq!(refresh_only(&store).await.rollup_rows, 2);
+        requests.push(store.requests());
+        let t = reopen(&store).table("iot.r").await.unwrap();
+        let today = |f: &LiveEntry| file_partition(&f.data_file) == Some(day_number(0));
+        let today: Vec<_> =
+            t.files().await.unwrap().iter().filter(|f| today(f)).map(|f| f.data_file.file_path().to_string()).collect();
+        // The rollup's head gets the footers of its files, so one of those is read, too.
+        let is_other =
+            |path: &&String| path.contains("/r/data/") && !today.iter().any(|file| file.ends_with(path.as_str()));
+        let read = store.read()[before..].to_vec();
+        assert_eq!(read.iter().filter(is_other).collect::<Vec<_>>(), Vec::<&String>::new());
+    }
+    assert_eq!(requests[0], requests[1]);
 }
 
 /// A change can concern a time between two readings of one file, for which the rollup has no file, since its own
@@ -597,7 +805,7 @@ async fn rows_of_a_file_with_deletes_leave_their_buckets() {
         let raw = reopen(&store).table("iot.r").await.unwrap();
         let rollup = reopen(&store).table("iot.r_hour").await.unwrap();
         let def = Definition::of(&rollup).unwrap();
-        let outdated = outdated_buckets(&raw, &raw.files().await.unwrap(), (&rollup, &def)).await.unwrap();
+        let outdated = outdated(&raw, &raw.files().await.unwrap(), (&rollup, &def)).await.unwrap().buckets;
         let day = days_ago(11)..days_ago(10);
         assert_eq!(outdated.as_deref(), partitioned.then_some(std::slice::from_ref(&day)), "{case}");
         refresh_only(&store).await;
@@ -690,8 +898,9 @@ async fn random_step(store: &Arc<FaultyStore>, step: usize, pick: &mut impl FnMu
             )
         }
         6 => {
-            expired_by_others(store).await;
-            "all snapshots expired by another program".into()
+            let parent = PARENTS[pick(2)];
+            expired_by_others(store, parent).await;
+            format!("all snapshots expired by another program, {parent:?}")
         }
         _ => "nothing".into(),
     }

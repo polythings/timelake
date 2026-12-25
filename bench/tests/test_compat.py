@@ -42,6 +42,7 @@ def cases() -> Iterator[compat.Cases]:
         *((kind, ["changed-maintained"]) for kind in ("corrected", "deleted-expired", "rolled-back")),
         ("deleted-all", ["changed-again"]),
         *((kind, ["kept-changed"]) for kind in ("deleted-history-week", "rewritten-history-half")),
+        ("deleted-history-day", ["kept-changed-dropped"]),
         ("renamed", ["changed-held"]),
         ("wider", ["changed-both"]),
         ("wider-value", ["changed-both"]),

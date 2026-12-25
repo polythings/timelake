@@ -1,0 +1,299 @@
+//! Tests with a retention of Timelake 0.7.0 beside this version, on a table whose record says that nothing was dropped
+//! yet. 0.7.0 records nothing. The buckets of the days it drops can't be computed again, so a refresh has to leave them.
+
+use std::sync::Arc;
+
+use arrow::array::new_null_array;
+use arrow::record_batch::RecordBatch;
+
+use super::RollupRefresh;
+use super::deleted_rows::{Parent, change_rows, check_buckets, expired_by_others, expired_by_timelake, refresh_only};
+use super::taken::tests::{append, expire_to, refreshed_rollups, replace_as};
+use super::tests::{WIDTHS, check_answers, create_rollup, day_number, days, days_ago, maintain, maintain_with, stored};
+use crate::testing::{
+    FaultyStore, answer, append_to_no_partition, append_unsorted, append_without_bounds, append_without_index, batch,
+    reopen,
+};
+use crate::{Chunk, MaintainOptions, Session};
+
+/// Who expires the snapshots of the retention before the next refresh.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Expired {
+    Not,
+    ByOldRelease,
+    ByPyIceberg,
+    ByTimelake,
+}
+
+/// 0.7.0 drops the days `ages`, and keeps the last-value index if there is one. Late readings of device 1 begin the
+/// oldest again if it is `late`. Its snapshots expire as `expired` says.
+async fn drop_days(store: &Arc<FaultyStore>, ages: &[i64], late: bool, expired: Expired) {
+    let has_index = reopen(store).table("iot.r").await.unwrap().last_value_index().is_some();
+    replace_as(store, ages, ("delete", has_index), |_| true, &[]).await;
+    if late {
+        append(store, days(&ages[..1], 1, &[1])).await;
+    }
+    append(store, days(&[0], 2, &[1])).await;
+    match expired {
+        Expired::Not => {}
+        Expired::ByOldRelease => expire_to(store, 1).await,
+        Expired::ByPyIceberg => expired_by_others(store, Parent::Unnamed).await,
+        Expired::ByTimelake => expired_by_timelake(store).await,
+    }
+}
+
+/// Those of [`ROLLUPS`] up to 9 days ago.
+async fn all_buckets(store: &Arc<FaultyStore>) -> Vec<Vec<String>> {
+    let mut all = vec![];
+    for (name, _) in ROLLUPS {
+        all.push(buckets(store, name, 9).await);
+    }
+    all
+}
+
+/// The rows of rollup `name` for the days up to `newest` days ago.
+async fn buckets(store: &Arc<FaultyStore>, name: &str, newest: i64) -> Vec<String> {
+    let after = Chunk::Day.label(day_number(newest - 1));
+    let stored = stored(store, name).await;
+    let rows = stored.lines().filter(|line| line.starts_with("| 2") && line[2..] < *after);
+    rows.map(String::from).collect()
+}
+
+const ROLLUPS: [(&str, &str); 3] = [("r_hour", "1 hour"), ("r_day", "1 day"), ("r_week", "7 days")];
+
+/// Also those of a day that late readings have begun again, and whether or not the table has a retention by now. The
+/// report names the days once. After that, `info` still says up to where the buckets stay.
+#[tokio::test]
+async fn buckets_of_dropped_days_stay() {
+    for expired in [Expired::Not, Expired::ByOldRelease, Expired::ByPyIceberg, Expired::ByTimelake] {
+        for case in 0..8 {
+            let [late, retention, indexed] = [1, 2, 4].map(|bit| case & bit != 0);
+            let case = format!("{expired:?}, late: {late}, retention: {retention}, index: {indexed}");
+            let store = refreshed_rollups(&ROLLUPS, &[days(&[12, 11, 10, 9, 1, 0], 0, &[1, 2])]).await;
+            if !indexed {
+                let t = reopen(&store).table("iot.r").await.unwrap();
+                append_without_index(&t, &[days(&[0], 5, &[1])]).await;
+                crate::flush().await;
+                refresh_only(&store).await;
+            }
+            let before = all_buckets(&store).await;
+            assert_eq!(before[1].len(), 8);
+            if retention {
+                let t = reopen(&store).table("iot.r").await.unwrap();
+                t.set_properties(&[("retention", Some("8d"))]).await.unwrap();
+                crate::flush().await;
+            }
+            drop_days(&store, &[12, 11, 10, 9], late, expired).await;
+            if expired != Expired::Not {
+                check_answers(&store, &case).await;
+            }
+            let report = maintain(&store).await.unwrap();
+            assert_eq!(all_buckets(&store).await, before, "{case}");
+            check_answers(&store, &case).await;
+            let label = |age| Chunk::Day.label(day_number(age));
+            // The maintenance that expired the snapshots has dropped the late readings by the retention.
+            let dropped_late = retention && expired == Expired::ByTimelake;
+            let taken = if late && !dropped_late { vec![label(12), label(9)] } else { vec![label(9)] };
+            assert_eq!(report.partitions_taken_for_dropped, taken, "{case}");
+            let again = maintain(&store).await.unwrap();
+            assert_eq!((again.partitions_taken_for_dropped.len(), again.rollups_refreshed), (0, 0), "{case}");
+            let info = reopen(&store).table("iot.r_day").await.unwrap().info().await.unwrap().rollup.unwrap();
+            assert_eq!((info.kept_before_ms, info.problem), (Some(days_ago(8) / 1000), None), "{case}");
+        }
+    }
+}
+
+/// The rows of a dropped day come back, all of them. Its bucket still stays as it was. A rollup that is created again
+/// has the bucket that the rows give.
+#[tokio::test]
+async fn a_dropped_day_that_is_there_again_needs_a_new_rollup() {
+    let store = refreshed_rollups(&[("r_day", "1 day")], &[days(&[12, 11, 1, 0], 0, &[1, 2])]).await;
+    drop_days(&store, &[12, 11], false, Expired::ByOldRelease).await;
+    maintain(&store).await.unwrap();
+    let before = buckets(&store, "r_day", 11).await;
+    append(&store, days(&[12, 11], 0, &[1, 2, 3])).await;
+    let report = maintain(&store).await.unwrap();
+    assert_eq!((report.rollup_rows_skipped, report.partitions_taken_for_dropped.len()), (6, 0));
+    assert_eq!(buckets(&store, "r_day", 11).await, before);
+    check_answers(&store, "the rows are there again").await;
+    let s = Session::new(reopen(&store));
+    answer(&s, "DROP MATERIALIZED ROLLUP iot.r_day").await.unwrap();
+    answer(&s, &create_rollup("r_day", "1 day")).await.unwrap();
+    crate::flush().await;
+    assert_eq!(buckets(&store, "r_day", 11).await.len(), 6);
+    append(&store, days(&[12], 2, &[1])).await;
+    maintain(&store).await.unwrap();
+    check_answers(&store, "created again").await;
+}
+
+/// Why the table has fewer rows or files on its oldest day than when the rollups were refreshed, though nothing was
+/// dropped.
+#[derive(Clone, Copy, Debug)]
+enum Reason {
+    /// Compaction removed the copies of readings.
+    Copies,
+    /// Readings were written again with other values, and compaction removed the old ones.
+    Replaced,
+    /// The same, and the new ones have no value.
+    WithoutValue,
+    /// Another program deleted those of a device, and Timelake recorded that when it expired the snapshot.
+    RecordedDelete,
+}
+
+/// All buckets are what the rows give then, although another program expires the snapshots after that, so that nothing
+/// tells what happened last.
+#[tokio::test]
+async fn rows_that_are_gone_for_another_reason_are_not_taken_for_dropped() {
+    use Reason::{Copies, RecordedDelete, Replaced, WithoutValue};
+    for reason in [Copies, Replaced, WithoutValue, RecordedDelete] {
+        let rows = [days(&[12, 11, 1, 0], 0, &[1]), days(&[12, 11, 1, 0], 0, &[2])];
+        let store = refreshed_rollups(&WIDTHS, &rows).await;
+        let oldest = days_ago(12);
+        let compacted = async || {
+            let o = MaintainOptions { rollups: RollupRefresh::Never, expire: false, ..MaintainOptions::default() };
+            assert!(maintain_with(&store, o).await.unwrap().duplicates_removed > 0, "{reason:?}");
+        };
+        match reason {
+            Copies => {
+                append(&store, days(&[12], 0, &[1, 2])).await;
+                compacted().await;
+            }
+            Replaced => {
+                append(&store, batch(&[1, 2].map(|device| (oldest, device, 7.0)))).await;
+                compacted().await;
+            }
+            WithoutValue => {
+                let rows = batch(&[1, 2].map(|device| (oldest, device, 7.0)));
+                let value = rows.schema().index_of("value").unwrap();
+                let mut columns = rows.columns().to_vec();
+                columns[value] = new_null_array(columns[value].data_type(), 2);
+                append(&store, RecordBatch::try_new(rows.schema(), columns).unwrap()).await;
+                compacted().await;
+            }
+            RecordedDelete => {
+                change_rows(&store, |t, d| t == oldest && d == 1, &[]).await;
+                append(&store, days(&[0], 2, &[1])).await;
+                expired_by_timelake(&store).await;
+            }
+        }
+        append(&store, days(&[0], 3, &[1])).await;
+        append(&store, days(&[0], 4, &[1])).await;
+        expired_by_others(&store, Parent::Unnamed).await;
+        let report = maintain(&store).await.unwrap();
+        assert_eq!(report.partitions_taken_for_dropped, Vec::<String>::new(), "{reason:?}");
+        check_buckets(&store, &format!("{reason:?}")).await;
+        check_answers(&store, &format!("{reason:?}")).await;
+    }
+}
+
+/// Another program deletes a device's readings of a day, and 0.7.0 drops that day before a refresh, or that and the next
+/// one. It's known which time was changed. But the readings of the other device were never deleted.
+#[tokio::test]
+async fn a_day_with_deleted_rows_that_was_dropped_then_stays() {
+    for expired in [Expired::Not, Expired::ByOldRelease, Expired::ByPyIceberg, Expired::ByTimelake] {
+        for (recorded, dropped) in [(false, &[12, 11][..]), (false, &[12]), (true, &[12, 11]), (true, &[12])] {
+            let case = format!("{expired:?}, recorded: {recorded}, days {dropped:?}");
+            let store = refreshed_rollups(&ROLLUPS, &[days(&[12, 11, 1, 0], 0, &[1, 2])]).await;
+            let before = all_buckets(&store).await;
+            assert_eq!(before[1].len(), 4);
+            replace_as(&store, &[12], ("overwrite", false), |_| true, &[days(&[12], 0, &[2])]).await;
+            if recorded {
+                append(&store, days(&[0], 1, &[1])).await;
+                expired_by_timelake(&store).await;
+            }
+            drop_days(&store, dropped, false, expired).await;
+            let report = maintain(&store).await.unwrap();
+            // Unless its snapshot expired without a record, the deletion names its day, too.
+            let deletion_is_known = recorded || matches!(expired, Expired::Not | Expired::ByTimelake);
+            let named = if deletion_is_known { dropped } else { &dropped[dropped.len() - 1..] };
+            let named: Vec<_> = named.iter().map(|age| Chunk::Day.label(day_number(*age))).collect();
+            assert_eq!(report.partitions_taken_for_dropped, named, "{case}");
+            assert_eq!(all_buckets(&store).await, before, "{case}");
+            check_answers(&store, &case).await;
+        }
+    }
+}
+
+/// Another program deletes readings of the oldest day. If all commits since the last refresh are known, or a record says
+/// that some of the day were deleted, their buckets go. Otherwise the day can have been dropped, so they stay.
+#[tokio::test]
+async fn buckets_of_the_oldest_day_go_only_if_it_cannot_have_been_dropped() {
+    for case in 0..8 {
+        let [gap, recorded, all] = [1, 2, 4].map(|bit| case & bit != 0);
+        let case = format!("gap: {gap}, recorded: {recorded}, all of the day: {all}");
+        let rows = [days(&[12, 11, 1, 0], 0, &[1]), days(&[12, 11, 1, 0], 0, &[2])];
+        let store = refreshed_rollups(&ROLLUPS, &rows).await;
+        let before = all_buckets(&store).await;
+        change_rows(&store, |t, device| t == days_ago(12) && (all || device == 1), &[]).await;
+        append(&store, days(&[0], 1, &[1])).await;
+        if recorded {
+            expired_by_timelake(&store).await;
+        }
+        append(&store, days(&[0], 2, &[1])).await;
+        append(&store, days(&[0], 3, &[1])).await;
+        if gap {
+            expired_by_others(&store, Parent::Unnamed).await;
+        }
+        let report = maintain(&store).await.unwrap();
+        check_answers(&store, &case).await;
+        if gap && (all || !recorded) {
+            assert_eq!(report.partitions_taken_for_dropped, [Chunk::Day.label(day_number(12))], "{case}");
+            assert_eq!(all_buckets(&store).await, before, "{case}");
+        } else {
+            assert_eq!(report.partitions_taken_for_dropped, Vec::<String>::new(), "{case}");
+            check_buckets(&store, &case).await;
+        }
+    }
+}
+
+/// Another program deletes a day, and nothing tells that any more. Retention drops the oldest first, so an older file
+/// shows that it didn't drop the day. But only one that a retention would have taken: all its rows are in its partition,
+/// by the bounds of their times.
+#[tokio::test]
+async fn an_older_file_shows_that_a_day_was_not_dropped_if_its_bounds_do() {
+    for bounds in [true, false] {
+        let store = refreshed_rollups(&ROLLUPS, &[]).await;
+        let t = reopen(&store).table("iot.r").await.unwrap();
+        let (oldest, day) = (days(&[12], 0, &[1, 2]), Some(day_number(12)));
+        if bounds {
+            append_unsorted(&t, day, oldest).await;
+        } else {
+            append_without_bounds(&t, day, oldest).await;
+        }
+        crate::flush().await;
+        append(&store, days(&[11, 10, 1, 0], 0, &[1, 2])).await;
+        refresh_only(&store).await;
+        let before = all_buckets(&store).await;
+        assert_eq!(before[1].len(), 6);
+        replace_as(&store, &[11], ("delete", false), |_| true, &[]).await;
+        append(&store, days(&[0], 1, &[1])).await;
+        append(&store, days(&[0], 2, &[1])).await;
+        expired_by_others(&store, Parent::Unnamed).await;
+        let report = refresh_only(&store).await;
+        check_answers(&store, &format!("bounds: {bounds}")).await;
+        if bounds {
+            assert_eq!(report.partitions_taken_for_dropped, Vec::<String>::new());
+            check_buckets(&store, "bounds").await;
+        } else {
+            // The older one is there, so the report names it, too.
+            assert_eq!(report.partitions_taken_for_dropped, [12, 11].map(|age| Chunk::Day.label(day_number(age))));
+            assert_eq!(all_buckets(&store).await, before);
+        }
+    }
+}
+
+/// A file that is in no partition shows nothing of a drop, and doesn't hide one.
+#[tokio::test]
+async fn buckets_of_dropped_days_stay_beside_a_file_in_no_partition() {
+    let store = refreshed_rollups(&ROLLUPS, &[days(&[12, 11, 1, 0], 0, &[1, 2])]).await;
+    let t = reopen(&store).table("iot.r").await.unwrap();
+    append_to_no_partition(&t, Some(day_number(0)), days(&[0], 1, &[1])).await;
+    crate::flush().await;
+    refresh_only(&store).await;
+    let before = all_buckets(&store).await;
+    drop_days(&store, &[12, 11], false, Expired::ByPyIceberg).await;
+    let report = refresh_only(&store).await;
+    assert_eq!(report.partitions_taken_for_dropped, [Chunk::Day.label(day_number(11))]);
+    assert_eq!(all_buckets(&store).await, before);
+    check_answers(&store, "a file in no partition").await;
+}

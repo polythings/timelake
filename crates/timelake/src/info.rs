@@ -79,6 +79,9 @@ pub struct RollupInfo {
     pub source: String,
     /// The bucket width (`1h`).
     pub bucket: String,
+    /// Buckets that begin before this time, in milliseconds since the epoch, stay as they were computed: the raw table
+    /// has dropped rows of them, or can have. `None` if there are none.
+    pub kept_before_ms: Option<i64>,
     /// Why no query uses the rollup. No refresh mends it if a column that it is made from, or one of its own, isn't the
     /// one it was, if another program wrote to it last and nothing tells which buckets it has to keep, or if the raw
     /// table can't be read. If rows of the raw table are gone since the last refresh, the next one mends it.

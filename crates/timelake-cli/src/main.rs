@@ -368,6 +368,11 @@ fn list(r: &MaintainReport) {
              stay as they are"
         );
     }
+    if !r.partitions_taken_for_dropped.is_empty() {
+        println!(
+            "  if the table has all rows of that time again, or if they were deleted: drop the rollup, and create it again"
+        );
+    }
     for file in r.files_unmatched.iter().take(LISTED_FILES) {
         println!("  left {file}");
     }

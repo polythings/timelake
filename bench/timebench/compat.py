@@ -757,6 +757,13 @@ ORDERS = {
         "release: open check append maintain check",
         "main: check maintain check",
     ),
+    "kept-changed-dropped": (
+        "main: create append maintain check",
+        "other: change",
+        "release: open cut:medium append maintain check",
+        "main: open check maintain check append maintain check",
+        "release: open check",
+    ),
     "kept-changed-first": (
         "main: create append maintain check",
         "other: change",
@@ -821,6 +828,7 @@ CI = (
     "kept",
     "kept-removed",
     "kept-changed",
+    "kept-changed-dropped",
 )
 """The orders that CI runs with every kind of table: enough for each entry of ``KNOWN`` about this version to show."""
 

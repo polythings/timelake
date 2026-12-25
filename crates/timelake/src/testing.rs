@@ -26,7 +26,7 @@ use object_store::{
 };
 use tokio::sync::oneshot;
 
-use iceberg::spec::DataFileBuilder;
+use iceberg::spec::{DataFileBuilder, Struct};
 use parquet::file::properties::WriterProperties;
 use serde_json::{Value, json};
 use timelake_format::file;
@@ -117,7 +117,7 @@ impl Requests {
             (fate, requests.gate.take_if(|(n, _)| *n == made))
         };
         if let Some((_, gate)) = gate {
-            gate.pass(op, path).await;
+            crate::background::held(gate.pass(op, path)).await;
         }
         fate
     }
@@ -144,6 +144,7 @@ fn injected(what: &str) -> object_store::Error {
 pub(crate) struct Held {
     arrived: Option<oneshot::Receiver<(Op, String)>>,
     release: oneshot::Sender<()>,
+    in_background: Arc<AtomicBool>,
 }
 
 impl Held {
@@ -152,6 +153,11 @@ impl Held {
         let arrived = self.arrived.take().expect("asked for once");
         let arrived = tokio::time::timeout(Duration::from_secs(60), arrived).await;
         arrived.expect("the request comes").expect("the store keeps the gate until then")
+    }
+
+    /// Whether the request that has arrived is of a background write, which holds up nobody.
+    pub(crate) fn is_in_background(&self) -> bool {
+        self.in_background.load(Ordering::SeqCst)
     }
 
     /// Lets the request through.
@@ -167,10 +173,12 @@ struct Gate {
     pattern: String,
     arrived: oneshot::Sender<(Op, String)>,
     release: oneshot::Receiver<()>,
+    in_background: Arc<AtomicBool>,
 }
 
 impl Gate {
     async fn pass(self, op: Op, path: &str) {
+        self.in_background.store(crate::background::is_current(), Ordering::SeqCst);
         let _ = self.arrived.send((op, path.to_string()));
         let _ = self.release.await;
     }
@@ -179,8 +187,15 @@ impl Gate {
 /// A gate for `op` on a path containing `pattern`, and the test's side of it.
 fn gate(op: Op, pattern: &str) -> (Held, Gate) {
     let ((arrived, on_arrival), (release, on_release)) = (oneshot::channel(), oneshot::channel());
-    let gate = Gate { op, pattern: pattern.to_string(), arrived, release: on_release };
-    (Held { arrived: Some(on_arrival), release }, gate)
+    let in_background = Arc::<AtomicBool>::default();
+    let gate = Gate {
+        op,
+        pattern: pattern.to_string(),
+        arrived,
+        release: on_release,
+        in_background: Arc::clone(&in_background),
+    };
+    (Held { arrived: Some(on_arrival), release, in_background }, gate)
 }
 
 /// Waits at the gate for `op` on `path`, if there is one. A gate stops one request.
@@ -683,6 +698,22 @@ fn name_sort_order(file: &mut DataFileBuilder, table: &Table) {
 pub(crate) async fn append_without_nan_counts(table: &Table, partition: Option<i32>, batch: RecordBatch) -> Table {
     let change = |file: &mut DataFileBuilder, _: &Table| {
         file.nan_value_counts(HashMap::new());
+    };
+    append_as(table, partition, batch, Another { change, ..Another::like(table) }).await
+}
+
+/// Like [`append_unsorted`], and the manifest doesn't say from when to when the rows are, or the bounds of any column.
+pub(crate) async fn append_without_bounds(table: &Table, partition: Option<i32>, batch: RecordBatch) -> Table {
+    let change = |file: &mut DataFileBuilder, _: &Table| {
+        file.lower_bounds(HashMap::new()).upper_bounds(HashMap::new());
+    };
+    append_as(table, partition, batch, Another { change, ..Another::like(table) }).await
+}
+
+/// Like [`append_unsorted`], a file of `partition` that the manifest names no partition for.
+pub(crate) async fn append_to_no_partition(table: &Table, partition: Option<i32>, batch: RecordBatch) -> Table {
+    let change = |file: &mut DataFileBuilder, _: &Table| {
+        file.partition(Struct::from_iter([None]));
     };
     append_as(table, partition, batch, Another { change, ..Another::like(table) }).await
 }

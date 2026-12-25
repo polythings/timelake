@@ -781,7 +781,7 @@ async fn publish_expiry<H: Host>(host: &H, table: &TableState, run: &mut ExpiryR
     // Or that another program changed rows.
     let (known, history) = (table.contract.changed_rows.as_ref(), table.metadata.past_commits());
     let ids: HashSet<i64> = ids.into_iter().collect();
-    let times = run.manifests.changed_times(table, ChangedRows::needed(known, &history, &ids));
+    let times = run.manifests.changed_times(table, ChangedRows::needed(&history, &ids));
     if let Some(changed) = ChangedRows::updated(known, &history, &ids, &times) {
         metadata = metadata.with_property(property::CHANGED_ROWS, &changed.to_string())?;
     }

@@ -217,7 +217,7 @@ impl<'a> Taken<'a> {
     ) -> bool {
         let (said, before) = (snapshot.summary(), &parent.summary().additional_properties);
         match OldRows::after(said.operation.as_str(), &said.additional_properties, Some(before)) {
-            OldRows::Kept => false,
+            OldRows::Kept | OldRows::Dropped => false,
             OldRows::Changed => true,
             OldRows::Removed => {
                 let last = gone.iter().map(|(_, times)| times.start).max();
@@ -245,6 +245,7 @@ pub(super) mod tests {
     use timelake_format::iceberg::{ManifestContent, ManifestFile, read_manifest_list, write_manifest_list};
     use timelake_format::{property, summary};
 
+    use super::super::Reflects;
     use super::super::tests::{
         DAY, create_rollup, day_number, days, days_ago, maintain, maintain_with, stored, without_record,
     };
@@ -295,22 +296,42 @@ pub(super) mod tests {
     }
 
     /// 0.7.0 refreshes the rollups, and doesn't notice that rows are gone. So for as long, all snapshots say that they
-    /// only append, and a record says that those that have expired did. The files of the table stay as they are.
+    /// only append, and records say that those that have expired did, and that nothing was dropped. The files of the
+    /// table stay as they are.
     ///
     /// The real 0.7.0 leaves buckets alone after an expiry, too, as long as the oldest snapshot left still names its
     /// parent. PyIceberg takes that name away. Then 0.7.0 computes everything again, as after a rollback.
+    ///
+    /// Without new files it commits nothing, so a rollup still reflects what it did.
     pub(in super::super) async fn refresh(store: &Arc<FaultyStore>) {
+        let raw = reopen(store).table("iot.r").await.unwrap();
+        let (files, mut has_new) = (raw.files().await.unwrap(), false);
+        for name in &raw.contract().rollups {
+            let rollup = raw.lake().table(name).await.unwrap();
+            let after = Reflects::of(&rollup).and_then(Reflects::sequence);
+            has_new |= files.iter().any(|f| Some(f.sequence_number) > after);
+        }
+        if !has_new {
+            return;
+        }
         let mut operations: HashMap<i64, Value> = HashMap::new();
-        let mut record = Some(json!(json!({ "from": 0, "to": i64::MAX, "snapshot": 0 }).to_string()));
+        let mut records = [(property::CHANGED_ROWS, None), (property::DROPPED_BEFORE, None)];
         for restore in [false, true] {
             let t = reopen(store).table("iot.r").await.unwrap();
             change_metadata(&t, |metadata| {
-                let records = metadata["properties"].as_object_mut().unwrap();
-                record = match record.take() {
-                    Some(record) => records.insert(property::CHANGED_ROWS.to_string(), record),
-                    None => records.remove(property::CHANGED_ROWS),
-                };
-                for snapshot in metadata["snapshots"].as_array_mut().unwrap() {
+                if !restore {
+                    let changed = json!({ "from": 0, "to": i64::MAX, "snapshot": last_expired(metadata) });
+                    let dropped = (-FAR).div_euclid(1000);
+                    (records[0].1, records[1].1) = (Some(json!(changed.to_string())), Some(json!(dropped.to_string())));
+                }
+                let properties = metadata["properties"].as_object_mut().unwrap();
+                for (name, record) in &mut records {
+                    *record = match record.take() {
+                        Some(record) => properties.insert(name.to_string(), record),
+                        None => properties.remove(*name),
+                    };
+                }
+                for snapshot in metadata["snapshots"].as_array_mut().into_iter().flatten() {
                     let id = snapshot["snapshot-id"].as_i64().unwrap();
                     let said = &mut snapshot["summary"]["operation"];
                     if let (true, Some(operation)) = (restore, operations.remove(&id)) {
@@ -326,6 +347,18 @@ pub(super) mod tests {
                 maintain_with(store, MaintainOptions { compact: false, ..Default::default() }).await.unwrap();
             }
         }
+    }
+
+    /// The snapshot that the oldest one left of the current one's history came from, or -1 if it names none.
+    fn last_expired(metadata: &Value) -> i64 {
+        let id = |snapshot: &Value, name: &str| snapshot[name].as_i64();
+        let snapshots = metadata["snapshots"].as_array().into_iter().flatten();
+        let parents: HashMap<_, _> = snapshots.map(|s| (id(s, "snapshot-id"), id(s, "parent-snapshot-id"))).collect();
+        let mut last = id(metadata, "current-snapshot-id");
+        while let Some(parent) = parents.get(&last) {
+            last = *parent;
+        }
+        last.unwrap_or(-1)
     }
 
     pub(in super::super) async fn append(store: &Arc<FaultyStore>, rows: RecordBatch) {

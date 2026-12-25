@@ -253,7 +253,8 @@ Dedup on read keeps the newest copy of each bucket, and the rollup's own compact
     that went, since late ones can come in while 0.7.0 drops partitions. An operation that isn't known counts as a
     change. Row counts say nothing: an overwritten value doesn't change them.
   - **Which time:** that of the files the snapshot added and removed, by their time bounds, else by their partition, and
-    for files with deletes that of the partition. If one of them has neither, any time can have changed.
+    for files with deletes that of the partition. If one of them has neither, any time can have changed. The same goes
+    for an expired `delete` that can have been a drop by 0.7.0: what it dropped isn't recorded.
   - **After expiry, the table's `timelake.changed-rows` tells.** Expiry writes it in the commit that removes the
     snapshots, in both writers and by the same function: for each such commit its sequence number and the times of its
     files (one for files whose times meet), up to which commit this goes, and that one's snapshot. It reads the
@@ -263,14 +264,19 @@ Dedup on read keeps the newest copy of each bucket, and the rollup's own compact
       has expired. Otherwise the first gap wouldn't show.
     - It is a property and no entry in the snapshot summary, which each commit would have to carry over: other programs
       and older releases keep properties they don't know, and appends cost nothing.
-    - If the oldest snapshot is neither the next one after the record's end nor before it, another program expired some,
-      and what they did isn't known. That counts as a change of any time.
+    - If the oldest snapshot doesn't follow the record's end, another program expired some, and what they did isn't
+      known. That counts as a change of any time. The ids tell: the snapshot names the last recorded one as its parent.
+      One that names none can be the table's first, which its sequence number (1) says. PyIceberg's expiry takes the
+      parent's name out of the oldest snapshot that it leaves. Then there is a gap, unless the record began with that
+      snapshot. What was recorded before a gap stays in the record.
+    - The numbers of commits to branches, and of ones that were rolled back, are missing in the history. A rollup can
+      reflect one of them, and the record then says that any time can have changed for it (`after`), but for no other.
     - After a rollback the record can name a commit that is no longer in the history. Its time is then computed again
       without need.
   - **Routing** uses no rollup that a change came after, whatever time it was: until the refresh, each query reads the
     raw rows. `EXPLAIN` then has a row `unused_rollups` with the reason, and `rollup.problem` in the rollup's `info`
     says the same. That costs no request. So a `delete` whose summary doesn't tell who made it counts here, too, until a
-    refresh or an expiry has looked at its files.
+    refresh has looked at its files.
   - **A refresh replaces the buckets of that time.** The rollup's files with such buckets go, and new files come with the
     buckets computed from the raw table, and with the other buckets of the old files. It is one commit, an `overwrite`,
     with those of added rows and the record. A reader never sees both copies of a bucket or neither, nor a rollup of
@@ -284,10 +290,27 @@ Dedup on read keeps the newest copy of each bucket, and the rollup's own compact
     another program: computed again, they would lose the rows that retention has dropped. A bucket that this time cuts
     stays as a whole, and queries on the raw table read its rows. Erasure will need more: see
     [spec 18](0018-gdpr-erasure.md).
-  - If it isn't known what changed, everything from there on is computed again. Buckets from before the raw table's first
-    partition can be of rows that retention dropped, or that another program deleted. They stay, the time up to that
-    partition is recorded as dropped, and the report names the last partition of it (`partitions_taken_for_dropped`).
-    Queries on the raw table are right in both cases.
+  - **A refresh only takes out a bucket that it can't compute again if a record says that its rows were deleted.** If it
+    isn't known what changed, everything is computed again, but for the times whose rows retention can have dropped
+    without a record. Those are the oldest ones: partitions that are missing, and partitions that late readings have
+    begun again, which have fewer rows than the rollup counts. Their time is recorded as dropped, and their buckets stay.
+    Queries on the raw table are right in both cases, since they read its rows for that time.
+    - Rows can be missing for another reason, and then the buckets are computed: compaction took out copies, a reading
+      was written again, or a recorded commit deleted rows of that time. The count goes by distinct readings, and not by
+      values, since a reading can be written again without one.
+    - A retention takes all files of a partition, and the oldest partitions first. So a missing day in the middle was
+      deleted if an older partition has a file from before all files of later times. If that file is also from before the
+      rollup's last refresh, nothing was dropped since then from its partition on, and rows that are missing there were
+      deleted. It has to be a file that a retention takes: it has bounds of its rows' times, and they are in the
+      partition. Otherwise it shows nothing.
+    - A record of a deletion doesn't explain why a whole partition is gone: rows of it can have been deleted, and the
+      rest dropped later. So its buckets go only if all commits since the last refresh are known, and none of them can
+      be such a retention.
+    - If another program deleted the rows of the oldest partitions, and expired the snapshots that say so, the buckets
+      stay with the deleted rows. The report names the last such partition (`partitions_taken_for_dropped`), once, with
+      the earlier ones that are there or that a record says rows were deleted from, and `info` on the rollup has the
+      time up to which buckets stay (`kept_before_ms`). To compute them again, create the rollup again. The same goes
+      for a dropped day whose rows are all written again.
   - **From an earlier release.** 0.7.0 and older refresh a rollup as if no row had been deleted. A rollup without field
     ids (see below) was written by one of them last, so the first refresh looks at all changes that the snapshots and
     the record tell of, not only at those after the last refresh. For commits from before the record it compares counts:

@@ -28,9 +28,46 @@ impl Drop for InFlight {
     }
 }
 
+#[cfg(test)]
+tokio::task_local! {
+    /// Set in the background writes.
+    static BACKGROUND: ();
+}
+
+/// A background write that doesn't count as in flight for a while.
+#[cfg(test)]
+struct Aside;
+
+#[cfg(test)]
+impl Drop for Aside {
+    fn drop(&mut self) {
+        IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// Waits for `request`, which a test holds at the store. If a background write makes it, [`flush`] doesn't wait for
+/// that one meanwhile: it is another process's, as far as the test goes.
+#[cfg(test)]
+pub(crate) async fn held(request: impl Future<Output = ()>) {
+    let _aside = is_current().then(|| {
+        IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+        FINISHED.notify_waiters();
+        Aside
+    });
+    request.await;
+}
+
+/// Whether a background write runs this.
+#[cfg(test)]
+pub(crate) fn is_current() -> bool {
+    BACKGROUND.try_with(|()| ()).is_ok()
+}
+
 /// Runs `task` on the current Tokio runtime without waiting for it.
 pub(crate) fn spawn(task: impl Future<Output = ()> + Send + 'static) {
     let in_flight = InFlight::start();
+    #[cfg(test)]
+    let task = BACKGROUND.scope((), task);
     tokio::spawn(async move {
         task.await;
         drop(in_flight);

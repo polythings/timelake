@@ -67,7 +67,23 @@ struct Snapshot {
     sequence: usize,
     operation: Operation,
     files: Vec<File>,
+    /// Those that the commit took out.
+    gone: Vec<File>,
     has_index: bool,
+    /// The snapshot before had one, or that is known to have been so.
+    had_index: bool,
+}
+
+impl Snapshot {
+    /// Whether it took out files of a day that a drop would have left none as old of, and nothing says that it was no
+    /// drop. If there is an index still, it was one.
+    fn counts_as_a_drop(&self) -> bool {
+        let newest = self.gone.iter().map(|f| f.sequence).max();
+        let first_left = self.files.iter().filter(|f| Some(f.sequence) <= newest).map(|f| f.day).min();
+        let of_dropped = |f: &File| self.has_index || first_left.is_none_or(|first| f.day < first);
+        let is_known = self.has_index || !self.had_index;
+        self.operation == Operation::Delete && is_known && self.gone.iter().any(of_dropped)
+    }
 }
 
 #[derive(Debug)]
@@ -130,7 +146,14 @@ impl History {
     /// The history with this number: up to ten readings that the rollup has, up to seven steps, and late readings.
     fn new(seed: u64) -> Self {
         let mut random = Random(seed);
-        let first = Snapshot { sequence: 0, operation: Operation::Append, files: vec![], has_index: true };
+        let first = Snapshot {
+            sequence: 0,
+            operation: Operation::Append,
+            files: vec![],
+            gone: vec![],
+            has_index: true,
+            had_index: true,
+        };
         let mut history = Self {
             days: 1 + random.below(2),
             snapshots: vec![first],
@@ -256,8 +279,8 @@ impl History {
                 Some((Operation::Delete, left, true))
             }
             Step::Refresh => {
-                // 0.7.0 computes a bucket again if there are new files, and doesn't notice that some are gone. A
-                // device without a reading keeps its bucket.
+                // 0.7.0 computes a bucket again if there are new files, and doesn't notice that some are gone. Without
+                // new ones, it does nothing. A device without a reading keeps its bucket.
                 if files.iter().any(|f| f.sequence > self.reflects) {
                     for device in [1, 2] {
                         let now = of_device(&union(&files), device);
@@ -266,20 +289,25 @@ impl History {
                             self.bucket.extend(now);
                         }
                     }
+                    self.reflects = self.sequence;
                 }
-                self.reflects = self.sequence;
                 None
             }
             Step::ExpireTo(n) => {
                 self.snapshots.drain(..self.snapshots.len() - n);
+                // Of the oldest that is left, only its own summary tells.
+                self.snapshots[0].had_index = false;
                 None
             }
         };
-        if let Some((operation, files, keeps_index)) = done {
+        if let Some((operation, left, keeps_index)) = done {
             self.sequence = commit;
             // Once it is lost, no append makes a new one.
-            let has_index = keeps_index && self.snapshots.last().unwrap().has_index;
-            self.snapshots.push(Snapshot { sequence: commit, operation, files, has_index });
+            let had_index = self.snapshots.last().unwrap().has_index;
+            let has_index = keeps_index && had_index;
+            let is_left = |f: &File| left.iter().any(|l| (l.commit, l.day) == (f.commit, f.day));
+            let gone = files.into_iter().filter(|f| !is_left(f)).collect();
+            self.snapshots.push(Snapshot { sequence: commit, operation, files: left, gone, has_index, had_index });
         }
         self.steps.push(step);
     }
@@ -295,7 +323,9 @@ impl History {
     }
 
     fn is_taken_for_dropped(&self, without: Option<Part>) -> bool {
-        self.is_short() && !self.was_whole(without)
+        // The snapshots since the last refresh tell without any count.
+        self.snapshots.iter().any(|s| s.sequence > self.reflects && s.counts_as_a_drop())
+            || self.is_short() && !self.was_whole(without)
     }
 
     /// Whether the table had as many readings as the rollup counts before a commit, together with those that it has

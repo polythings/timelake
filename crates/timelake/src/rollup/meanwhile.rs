@@ -7,12 +7,12 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use bytes::Bytes;
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use lakekit_core::{Clock, Listed, Random, SeededRng, Store, StoreError, Upload};
 use timelake_format::store::WriteLimits;
 use timelake_format::table::TableState;
 
-use super::deleted_rows::{HOUR, change_rows, created_now, expired_by_others, of_day, refresh_only, refreshed};
+use super::deleted_rows::{HOUR, Parent, change_rows, created_now, expired_by_others, of_day, refresh_only, refreshed};
 use super::tests::{DAY, WIDTHS, check_answers, days_ago, maintain, maintain_with, stored};
 use super::*;
 use crate::commit::{Change, commit};
@@ -93,7 +93,7 @@ impl Meanwhile {
                 let time = days_ago(5) + 9 * HOUR;
                 change_rows(store, |t, d| d == 1 && t == time, &[(time, 1, 7.0)]).await;
             }
-            Self::ExpiryByAnotherProgram => expired_by_others(store).await,
+            Self::ExpiryByAnotherProgram => expired_by_others(store, Parent::Unnamed).await,
             Self::Compaction => {
                 let rollups = RollupRefresh::Never;
                 let o = MaintainOptions { retention: false, expire: false, rollups, ..MaintainOptions::default() };
@@ -196,7 +196,7 @@ async fn counted_before(store: &Arc<FaultyStore>, name: &str, end: i64) -> BTree
 }
 
 /// Maintenance of `iot.r`, by the engine or the shared writer, which doesn't refresh rollups.
-async fn run(store: Arc<FaultyStore>, shared: bool) -> Result<()> {
+pub(super) async fn run(store: Arc<FaultyStore>, shared: bool) -> Result<()> {
     if !shared {
         return maintain(&store).await.map(|_| ());
     }
@@ -222,18 +222,19 @@ enum Before {
 
 impl Before {
     /// Goes on with `run`, which has just begun on `store`, to that moment. `None` if it ends before.
-    async fn wait(
-        self,
-        store: &FaultyStore,
-        run: &mut tokio::task::JoinHandle<Result<()>>,
-        first: Held,
-    ) -> Option<Held> {
+    async fn wait(self, store: &FaultyStore, run: impl Future<Output = Arc<Result<()>>>, first: Held) -> Option<Held> {
+        tokio::pin!(run);
         let mut held = first;
         let commits = if let Self::Commit(n) = self { n } else { 1 };
         for i in 1..=commits {
             tokio::select! {
+                biased;
                 _ = held.arrived() => {}
-                done = &mut *run => { done.unwrap().unwrap(); return None; }
+                done = &mut run => {
+                    assert!(done.is_ok(), "{done:?}");
+                    crate::flush().await;
+                    return held.is_in_background().then_some(held);
+                }
             }
             if i < commits {
                 let next = store.hold(Op::Put, ".metadata.json");
@@ -244,24 +245,29 @@ impl Before {
     }
 }
 
-/// A run waits `at` that moment while the other one does its work. `false` if it ends before.
+/// A run waits `at` that moment while the other one does its work. If it's a write in the background that waits, the run
+/// ends first, and that write comes after the other one's. `false` if it ends before that moment.
 async fn waits(at: Before, store: Arc<FaultyStore>, shared: bool, meanwhile: Meanwhile) -> bool {
     let case = format!("{meanwhile:?} before {at:?}, shared: {shared}, {:?}", raw(&store).await.last_value_index());
     let planned = past_retention(&raw(&store).await).await;
     let refreshed = store.fork();
     refresh_only(&refreshed).await;
+    let not_refreshed = store.fork();
     let first = match at {
         Before::Commit(_) => store.hold(Op::Put, ".metadata.json"),
         Before::Request(n) => store.hold_request(n),
     };
-    let mut done = tokio::spawn(run(Arc::clone(&store), shared));
-    let Some(held) = at.wait(&store, &mut done, first).await else { return false };
+    let running = tokio::spawn(run(Arc::clone(&store), shared)).map(|done| Arc::new(done.unwrap())).shared();
+    let Some(held) = at.wait(&store, running.clone(), first).await else { return false };
+    if held.is_in_background() {
+        running.clone().await;
+    }
     Box::pin(meanwhile.run(&store, planned)).await;
     let refreshed_then = store.fork();
     refresh_only(&refreshed_then).await;
     held.release();
-    let done = done.await.unwrap();
-    assert!(matches!(done, Ok(()) | Err(Error::Conflict(_) | Error::RollupNotRefreshed { .. })), "{case}: {done:?}");
+    let done = running.await;
+    assert!(matches!(*done, Ok(()) | Err(Error::Conflict(_) | Error::RollupNotRefreshed { .. })), "{case}: {done:?}");
     crate::flush().await;
     check_answers(&store, &case).await;
     maintain(&store).await.unwrap();
@@ -285,13 +291,21 @@ async fn waits(at: Before, store: Arc<FaultyStore>, shared: bool, meanwhile: Mea
             assert!(right, "{name}, {case}: {bucket:?} has {now:?} readings instead of {then:?}");
         }
     }
-    let first_left = crate::Chunk::Day.label(i32::try_from(end / DAY).unwrap());
-    let left = |rows: &str| -> Vec<String> {
-        rows.lines().filter(|l| l.starts_with("| 2") && l[2..] >= *first_left).map(String::from).collect()
+    // Once another program has expired the snapshots that tell of the deleted readings, their day can have been dropped
+    // for all that is known. Then its buckets stay as they were.
+    let expired = meanwhile == Meanwhile::ExpiryByAnotherProgram;
+    let first_right = if expired { recorded.max(end) } else { end };
+    let between = |rows: &str, from: i64, to: i64| -> Vec<String> {
+        let [from, to] = [from, to].map(|time| crate::Chunk::Day.label(i32::try_from(time / DAY).unwrap()));
+        let is_in = |l: &&str| l.starts_with("| 2") && l[2..] >= *from && l[2..] < *to;
+        rows.lines().filter(is_in).map(String::from).collect()
     };
     for (name, _) in &WIDTHS[..2] {
-        let want = created_now(&store, name).await;
-        assert_eq!(left(&stored(&store, name).await), left(&want), "{name}, {case}");
+        let (is, was) = (stored(&store, name).await, stored(&not_refreshed, name).await);
+        let stays = |rows| between(rows, end, first_right);
+        assert_eq!(stays(&is), stays(&was), "{name}, {case}: up to {first_right}");
+        let left = |rows| between(rows, first_right, days_ago(-2));
+        assert_eq!(left(&is), left(&created_now(&store, name).await), "{name}, {case}");
     }
     true
 }
@@ -317,11 +331,16 @@ async fn much_to_do(indexed: bool) -> Arc<FaultyStore> {
 /// The last of `moments` that a run gets to, by the engine or the shared writer, on a table with a last-value index or
 /// without one.
 async fn last(moments: impl Iterator<Item = Before>, shared: bool, indexed: bool) -> usize {
+    /// Only one that waits for something that never comes takes so long.
+    const LIMIT: Duration = Duration::from_mins(5);
     let store = much_to_do(indexed).await;
     let runs = moments.enumerate().flat_map(|(i, at)| ALL.map(|meanwhile| (i + 1, at, meanwhile)));
     let runs = futures::stream::iter(runs).map(|(i, at, meanwhile)| {
-        let store = store.fork();
-        async move { if tokio::spawn(waits(at, store, shared, meanwhile)).await.unwrap() { i } else { 0 } }
+        let run = tokio::time::timeout(LIMIT, waits(at, store.fork(), shared, meanwhile));
+        async move {
+            let ended = tokio::spawn(run).await.unwrap();
+            if ended.unwrap_or_else(|_| panic!("{meanwhile:?} before {at:?} doesn't end")) { i } else { 0 }
+        }
     });
     runs.buffer_unordered(half_of_the_cores()).fold(0, |most, i| std::future::ready(most.max(i))).await
 }
@@ -341,18 +360,23 @@ async fn a_commit_during_maintenance_is_not_missed() {
     }
 }
 
-/// The same with the other one's work before each of the requests.
+/// The same with the other one's work before each of the requests. With `MOMENTS=1/4`, before the first of four, the
+/// fifth, and so on.
 async fn is_not_missed_at_any_time(shared: bool, indexed: bool) {
-    const AT_ONCE: usize = 40;
-    let mut most = 0;
+    const AT_ONCE: usize = 10;
+    let part = std::env::var("MOMENTS").unwrap_or_else(|_| "1/1".into());
+    let (first, parts) = part.split_once('/').map(|(i, n)| (i.parse().unwrap(), n.parse().unwrap())).unwrap();
+    let mut requests = (first..).step_by(parts);
+    let mut tried = 0;
     loop {
-        let reached = last((most + 1..=most + AT_ONCE).map(Before::Request), shared, indexed).await;
-        most += reached;
+        let reached = last(requests.by_ref().take(AT_ONCE).map(Before::Request), shared, indexed).await;
+        tried += reached;
+        println!("{tried} moments");
         if reached < AT_ONCE {
             break;
         }
     }
-    assert!((20..400).contains(&most), "{most} requests");
+    assert!((20..400).contains(&(tried * parts)), "{tried} requests");
 }
 
 #[tokio::test(flavor = "multi_thread")]

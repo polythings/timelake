@@ -712,9 +712,10 @@ pub static SETTINGS: &[Setting] = &[
         default: DefaultValue::Unset("none"),
         levels: &[],
         since: "0.8.0",
-        description: "Which commits deleted or overwrote rows, and the time of those rows. Set by snapshot expiry, \
-                      for the snapshots it removes. A rollup last refreshed before such a commit isn't used, and its \
-                      next refresh computes its buckets of that time again.",
+        description: "Which commits deleted or overwrote rows, and the time of those rows. The first rollup or the \
+                      first maintenance begins it, and snapshot expiry adds the snapshots it removes. A rollup last \
+                      refreshed before such a commit isn't used, and its next refresh computes its buckets of that \
+                      time again.",
     },
     Setting {
         name: "rollup-source",
