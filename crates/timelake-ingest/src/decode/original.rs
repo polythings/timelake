@@ -112,7 +112,7 @@ impl Payload {
         };
         match self {
             Self::Json(_) | Self::Ndjson(_) => {
-                nesting.records(self, layout, &room, &mut |position, found| copy(position, &|| found.alone()))?;
+                nesting.records(self, layout, &room, |position, found| copy(position, &|| found.alone()))?;
             }
             Self::LineProtocol { lines, .. } => {
                 line_protocol::lines(lines).for_each(|(n, line)| copy(n, &|| line.to_vec()));

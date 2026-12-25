@@ -144,7 +144,8 @@ struct Fields<'l, 'a> {
 
 impl<'l, 'a> Fields<'l, 'a> {
     fn new(layout: &'l Layout) -> Self {
-        Self { layout, row: vec![None; layout.schema.fields().len()], wrong: None }
+        let columns = layout.schema.fields().len();
+        Self { layout, row: std::iter::repeat_with(|| None).take(columns).collect(), wrong: None }
     }
 
     fn set(&mut self, name: &str, value: impl FnOnce() -> Result<Value<'a>, String>) {
@@ -316,12 +317,14 @@ pub(crate) struct Rows<'l> {
     columns: Vec<Column>,
     /// Which rows built so far fit: a record is found not to fit halfway through its columns.
     fits: Vec<bool>,
+    /// [`Layout::row_width`], which goes through all columns.
+    width: usize,
 }
 
 impl<'l> Rows<'l> {
     pub(crate) fn new(layout: &'l Layout) -> Self {
         let columns = layout.schema.fields().iter().map(|f| Column::new(f.data_type())).collect();
-        Self { layout, columns, fits: vec![] }
+        Self { layout, columns, fits: vec![], width: layout.row_width() }
     }
 
     /// Adds one record with a value for each column, or says why it doesn't fit.
@@ -337,9 +340,9 @@ impl<'l> Rows<'l> {
         result
     }
 
-    /// [`Layout::row_width`].
+    /// Bytes each row takes without the text of its values.
     pub(crate) fn width(&self) -> usize {
-        self.layout.row_width()
+        self.width
     }
 
     /// How many records were added, whether they fit or not.

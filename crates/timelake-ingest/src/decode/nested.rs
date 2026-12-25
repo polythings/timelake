@@ -101,7 +101,7 @@ impl Nesting {
         message: &Payload,
         layout: &Layout,
         budget: &Budget,
-        each: &mut dyn FnMut(usize, Found<'_>),
+        mut each: impl FnMut(usize, Found<'_>),
     ) -> Result<(), String> {
         let mut position = 0;
         let mut item = |n: usize, text: &[u8]| {
