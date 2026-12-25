@@ -480,7 +480,7 @@ impl Table {
         report_dict(py, &report)
     }
 
-    /// Brings the table to the current format; returns the steps and how to undo them.
+    /// Brings the table to the current format; returns the steps, and the snapshot from before.
     #[pyo3(signature = (dry_run=false, compact=true, keep_snapshots="7d"))]
     fn upgrade(&self, py: Python<'_>, dry_run: bool, compact: bool, keep_snapshots: &str) -> PyResult<UpgradeSummary> {
         let keep_snapshots = timelake::parse_duration(keep_snapshots).map_err(|err| to_py_err(err.into()))?;
