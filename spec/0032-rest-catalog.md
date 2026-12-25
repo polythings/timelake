@@ -19,8 +19,8 @@ issues: [129]
 `timelake-catalog`, an Iceberg REST catalog that is optional and can scale to zero, so Snowflake, Trino, Athena and
 Spark attach to Timelake tables in place. Beyond the standard API it queues commits, caches metadata and plans scans
 with Timelake's indexes. Built: the part of the API for reading and changing tables, as a library and a program over the
-object-store catalog ([spec 3](0003-object-store-catalog.md)). To come: creating and dropping tables, a metadata cache,
-commit queueing, scan planning, and commit events.
+object-store catalog ([spec 3](0003-object-store-catalog.md)). To come: creating a table with its first commit, a
+metadata cache, commit queueing, scan planning, and commit events.
 
 ## Design
 
@@ -98,12 +98,13 @@ any other Timelake process does.
 | Served | Not served, and what a client is told |
 |---|---|
 | The configuration, with the list of endpoints and no settings. A `warehouse` other than the catalog's is 400 | |
-| Namespaces: list, load, exists. They are the warehouse's directories, have one level, and no properties yet | A namespace inside one: 404 |
+| Namespaces: list, load, exists, create with properties, drop | A namespace inside one: 404, and 400 when it is created. Changing the properties: 406 |
 | Tables: list, load, exists. `snapshots=refs` leaves out snapshots that no branch or tag names | `If-None-Match`: ignored, the whole table is sent |
 | | Paging of lists: `pageToken` is ignored, and the answer is always complete, as the API allows |
 | Commits to a table, also as a transaction over one | A transaction over several tables: 406. It would take one place that has every table's version |
 | | Idempotency keys: not offered. A repeated commit is recognized by its snapshots |
-| | Creating and dropping: to come. Until then not listed in the configuration, and 406 |
+| Creating a table | With its first commit (`stage-create`), as Spark's `CREATE TABLE … AS SELECT` and DuckDB do, unless DuckDB is told not to (`STAGE_CREATE_TABLES false`): to come. Until then 406 |
+| Dropping a table, with its files or without | |
 | | Renaming, views, functions, scan planning, metrics reports, `oauth/tokens`: not listed, 406 |
 | | Credentials for clients (`X-Iceberg-Access-Delegation`): none are sent. A client brings its own ([spec 35](0035-multitenancy.md)) |
 
@@ -115,6 +116,42 @@ any other Timelake process does.
   key and the signature. Only its error code is kept.
 - **Names from a path are checked** against what a table's name can be before they become a path in the bucket. A name
   that no table can have is 404.
+
+### Namespaces
+
+They are the warehouse's directories, and have one level. A directory stays when its tables are dropped, since the
+markers of the dropped tables stay ([spec 3](0003-object-store-catalog.md)), so what a client says about a namespace is
+kept beside them, in `<namespace>/timelake-namespace.json`: its properties, and whether it was dropped.
+
+- **Creating one** writes that file, so that the namespace is there without tables. 409 if it is there already. The
+  properties are kept and sent back, and nothing reads them.
+- **Dropping one** is 409 while it has tables. Otherwise the file says that it is gone. Files that dropped tables left
+  there stay.
+- **Timelake doesn't read the file:** it creates a table in any directory. A namespace that was dropped is there again
+  as long as it has a table.
+- Listing namespaces takes one request for each to look for the file, side by side, after the LIST.
+
+### Creating tables
+
+The table goes through the engine: the same first metadata file, put if there is none, and the same look afterwards
+([spec 3](0003-object-store-catalog.md)). So of two that create a table at once one does, whether they use the catalog
+or not, and the other is told that it exists (409).
+
+- **With settings (`timelake.*`) among its properties** it is a Timelake table, the same as `timelake create` makes with
+  them. The partitioning and the sort order follow from the settings. A request may leave them out or have the same, and
+  another one is 400. So are settings that `timelake create` refuses.
+- **Insertion times:** whoever sends the request writes the rows, too. So the table has insertion times if there is a
+  column `_ingest_ts` for them, and isn't given one that nobody would fill.
+- **Without settings** it is a plain Iceberg table with the client's partitioning and sort order. Timelake reads it, and
+  writes to it only if it has no partitions ([spec 4](0004-table-contract.md)). `timelake info` says that it is a plain
+  table and what that means.
+- **Field ids** are assigned anew, as the API asks for. Column comments and identifier fields are kept.
+- **The namespace** has to be there: 404. **The place** is the one that its name gives it, and another one is 400. **The
+  format version** is 2, and another one is 400.
+- **Files of another program** where the table would be: 400, with the engine's sentence. Files that a drop kept are no
+  hindrance.
+- **An unknown outcome** is 500 `CommitStateUnknownException`. Nothing is lost by a second request: it is 409 if the
+  first one went through.
 
 ### Commits
 
@@ -172,6 +209,27 @@ snapshot has no last-value index ([spec 6](0006-last-value-index.md)), and Timel
 lack the engine's rows. So queries for the newest row of each series stay right, and read the data files for it, which is
 slower. `timelake upgrade` builds an index again. That maintenance does it is #481.
 
+### Dropping tables
+
+A drop is the engine's ([spec 3](0003-object-store-catalog.md)): it puts a marker as the table's next version, so it and
+a commit can't both happen. A commit that comes later is 404, and one that came first goes with the table.
+
+- **Without `purgeRequested=true`** the files stay in the table's directory. Engines leave them unless told otherwise:
+  DuckDB, `PyIceberg`'s `drop_table`, and Spark, whose `DROP TABLE … PURGE` deletes files itself. The name is free, and
+  the next table under it neither reads nor deletes them.
+- **With `purgeRequested=true`** everything in the directory is deleted, also what is left there of tables that had the
+  name before.
+- **A name whose table was dropped already** is 404. But a purge deletes the files that are left there, and is 204 then:
+  a client whose first purge was cut short, or who dropped the table without its files, needs no access to the bucket to
+  get rid of them. With nothing left it is 404, too.
+- **`purgeRequested`** is `true` or `false` in any letter case, since `PyIceberg` sends `True`. Anything else is 400.
+- **Files of another program** where the table would be: 404, and a purge says which files are in the way (400).
+- **A new table before a purge has deleted the files** is 409: the old table is dropped, and its files are still there,
+  or may be, where the catalog can't tell them from those of the new one. They go when the new one is purged.
+- **An unknown outcome** is 500 `CommitStateUnknownException`, as after a commit. The same request again tells: 404 if
+  the table is gone. A new table may have the name by then, so a client should look before it repeats a drop.
+- A drop runs to its end when the client hangs up.
+
 ### The service
 
 `serve`, and the program `timelake-catalog --warehouse <location>` around it, serve the API over HTTP. TLS is for what is
@@ -208,6 +266,7 @@ The serving loop, the comparison, and the signals are the crate `timelake-servic
 - [#502](https://github.com/polythings/timelake/issues/502) Compare a commit's manifest list with its parent's: what it
   leaves out, and manifests of other snapshots, aren't noticed
 - [#503](https://github.com/polythings/timelake/issues/503) A repeated commit whose snapshot has expired gets 409
+- [#500](https://github.com/polythings/timelake/issues/500) Taking back a table that was dropped without its files
 - [#481](https://github.com/polythings/timelake/issues/481) Maintenance: build the last-value index again after another
   engine's commit
 
@@ -219,3 +278,5 @@ The serving loop, the comparison, and the signals are the crate `timelake-servic
 - 2026-12-24: access rights and scoped credentials are a later step; what stands in front of the service until then.
 - 2026-12-25: the REST API for reading, and the program `timelake-catalog` that serves it, with a token.
 - 2026-12-25: commits, and what another engine can't do to a Timelake table.
+- 2026-12-25: dropping tables, with their files or without.
+- 2026-12-25: creating tables, and creating and dropping namespaces.

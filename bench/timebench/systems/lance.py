@@ -33,6 +33,7 @@ class Lance(System):
     name = "lance"
     title = "Lance"
     readers = ("duckdb", "datafusion")
+    libraries = ("lance", "duckdb", "datafusion")
     tunings = (Tuning.TUNED, Tuning.DEFAULT)
 
     def __init__(self, place: Place, namespace: str) -> None:

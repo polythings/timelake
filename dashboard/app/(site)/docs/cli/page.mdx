@@ -48,7 +48,7 @@ timelake append iot.readings day1.parquet day2.parquet --batch-id load-2026-01
 | --- | --- |
 | `--rows-per-commit <n>` | Rows per commit (default 10,000,000; 0 = one commit per input file). |
 | `--no-maintain` | Skip inline auto-maintenance after each commit. |
-| `--batch-id <id>` | Idempotency key; the commit number is appended (id-0, id-1, …). Running the same load again writes nothing twice, and a load that was cut short goes on where it stopped, [as long as its snapshots are kept](/docs/limitations). It needs the same files and the same `--rows-per-commit`: if a commit with the id is there with other rows, the command stops with an error. |
+| `--batch-id <id>` | Idempotency key; the commit number is appended (id-0, id-1, …). Running the same load again writes nothing twice, and a load that was cut short goes on where it stopped, for as long as the table knows its ids, [7 days](/docs/architecture#batch-ids) by default. It needs the same files and the same `--rows-per-commit`: if a commit with the id is there with other rows, the command stops with an error. |
 
 ## import
 
@@ -231,3 +231,7 @@ Rewrite `timelake-tables.json` in the warehouse root, the list of tables that re
 ## drop
 
 Delete a table and its files. This cannot be undone. [A marker and the version hint stay](/docs/architecture#dropping-a-table), two small files, so that a process that still writes to the table notices. If a drop was cut short, run it again to delete the rest, unless another process has created a table under the name since: the second drop would delete that one.
+
+It also deletes what a `DROP TABLE` in another engine [left in the bucket](/docs/architecture#drops-that-leave-the-files): the files of the tables that had the name before.
+
+`--keep-files` drops the table as such a `DROP TABLE` does: nobody finds it any more, its name can be used again, and its files stay. They cost storage, and whoever has access to the bucket can read them, until `timelake drop` without the flag deletes them.

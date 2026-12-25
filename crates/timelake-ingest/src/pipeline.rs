@@ -1,6 +1,5 @@
 //! [`Pipeline`]: opened from a [`Config`], fed through its inputs.
 
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
@@ -21,7 +20,7 @@ use crate::prepare::{Accepted, Steps};
 use crate::receipt::{InFlight, Key, Receipt};
 use crate::stats::{Counters, Stats, add};
 use crate::sweeps::{sweep, work_without_rows};
-use crate::worker::{Message, Worker};
+use crate::worker::{Command, Worker};
 
 /// The longest batch id, in bytes: the table's history keeps one per commit.
 pub(crate) const MAX_ID: usize = 256;
@@ -56,10 +55,19 @@ struct Shared {
     counters: Arc<Counters>,
 }
 
+/// What `worker` comes to, or `None` if that takes longer than `limit`. `after` gets the rest of the time.
+async fn within<T>(limit: Duration, worker: impl Future<Output = T>, after: impl Future<Output = ()>) -> Option<T> {
+    let started = Instant::now();
+    let ended = tokio::time::timeout(limit, worker).await.ok()?;
+    // How the worker ended doesn't depend on whether this ends in time.
+    let _ = tokio::time::timeout(limit.saturating_sub(started.elapsed()), after).await;
+    Some(ended)
+}
+
 /// The way to the worker, and when the last batch on it arrived.
 #[derive(Debug)]
 struct Queue {
-    sender: mpsc::UnboundedSender<Message>,
+    sender: mpsc::UnboundedSender<Command>,
     last_received: i64,
 }
 
@@ -133,10 +141,9 @@ impl Pipeline {
         let dead_letters = DeadLetters::new(lake.clone(), config.dead_letter_table()?, config.name.clone())?;
         dead_letters.check().await?;
         let (sender, queue) = mpsc::unbounded_channel();
-        let wanted = Arc::new(Notify::new());
+        let (wanted, gauge) = (Arc::new(Notify::new()), Gauge::new(config.limits.clone()));
         let committer = Committer {
             pipeline: config.name,
-            commit_per_batch_id: config.buffer.commit_per_batch_id,
             destination,
             dead_letters: Arc::new(dead_letters),
             steps: steps.clone(),
@@ -144,8 +151,9 @@ impl Pipeline {
             seen: Seen::default(),
         };
         let worker = Worker {
-            limits: config.buffer,
-            max_batches: (config.limits.max_held_batches / 2).max(1),
+            buffer: config.buffer,
+            limits: config.limits.clone(),
+            gauge: gauge.clone(),
             steps: steps.clone(),
             committer: Arc::new(committer),
             queue,
@@ -169,7 +177,7 @@ impl Pipeline {
             worker: stop,
             ended,
             abandoned: OnceLock::new(),
-            gauge: Gauge::new(config.limits),
+            gauge,
             in_flight: Arc::default(),
             counters,
         };
@@ -190,7 +198,7 @@ impl Pipeline {
     /// Commits everything accepted before the call, without waiting for the buffer's limits.
     pub async fn flush(&self) -> Result<(), WaitError> {
         let (sender, done) = oneshot::channel();
-        self.send(|_| Message::Flush(sender)).map_err(|_| WaitError::Stopped)?;
+        self.send(|_| Command::Flush(sender)).map_err(|_| WaitError::Stopped)?;
         done.await.map_err(|_| WaitError::Stopped)
     }
 
@@ -219,17 +227,12 @@ impl Pipeline {
         drop(self.queue().take());
         // Whoever waits for room learns that there won't be any.
         self.shared.gauge.wake();
-        let finish = async {
-            let ended = self.shared.ended.clone().await;
-            // Commits are done; this is for readers' shortcuts.
-            timelake::flush().await;
-            ended
-        };
-        match tokio::time::timeout(limit, finish).await {
-            Ok(Ok(())) => {}
-            Ok(Err(Failed::Stopped(why))) => return Err(Error::Stopped(why.to_string())),
-            Ok(Err(Failed::Panicked(message))) => std::panic::resume_unwind(Box::new(message.to_string())),
-            Err(_) => {
+        // Once the worker has ended, the commits are done, and the flush is for readers' shortcuts.
+        match within(limit, self.shared.ended.clone(), timelake::flush()).await {
+            Some(Ok(())) => {}
+            Some(Err(Failed::Stopped(why))) => return Err(Error::Stopped(why.to_string())),
+            Some(Err(Failed::Panicked(message))) => std::panic::resume_unwind(Box::new(message.to_string())),
+            None => {
                 // Counted before stopping, which gives the memory of what is left back.
                 self.shared.abandoned.get_or_init(|| self.shared.gauge.held().batches);
                 self.shared.worker.abort();
@@ -261,7 +264,7 @@ impl Pipeline {
             return Ok(receipt);
         }
         // Before any work on the batch: refusing has to stay cheap when there is too much of it.
-        let share = self.admit(|gauge| gauge.admit(batch.payload.size()))?;
+        let share = self.admit(|gauge| gauge.admit(batch.size()))?;
         self.enqueue(input, batch, share)
     }
 
@@ -282,21 +285,22 @@ impl Pipeline {
     }
 
     fn enqueue(&self, input: usize, batch: Batch, share: Share) -> Result<Receipt, PushError> {
-        let Batch { payload, id, partition } = batch;
-        let (receipt, reply) = match self.shared.in_flight.enter(key(input, id.as_deref())?) {
+        let (receipt, reply) = match self.shared.in_flight.enter(key(input, batch.id.as_deref())?) {
             Ok(entered) => entered,
             Err(first) => return Ok(first),
         };
-        let (arrived, payload) = (Instant::now(), payload.compact());
+        let (arrived, messages) = (Instant::now(), batch.messages.len());
+        let batch = batch.compact();
         self.send(|received_at| {
-            Message::Batch(Accepted { input, id, partition, payload, received_at, arrived, share, reply })
+            Command::Batch(Box::new(Accepted { input, batch, received_at, arrived, share, reply }))
         })?;
-        self.shared.counters.batches.fetch_add(1, Ordering::Relaxed);
+        add(&self.shared.counters.batches, 1);
+        add(&self.shared.counters.messages, messages);
         Ok(receipt)
     }
 
     /// Sends the message made for the time it is sent at. Times ascend in the order of the queue.
-    fn send(&self, message: impl FnOnce(i64) -> Message) -> Result<(), PushError> {
+    fn send(&self, message: impl FnOnce(i64) -> Command) -> Result<(), PushError> {
         let mut queue = self.queue();
         let Queue { sender, last_received } = queue.as_mut().ok_or(PushError::Closed)?;
         *last_received = next_time(*last_received, chrono::Utc::now().timestamp_micros());
@@ -372,8 +376,8 @@ impl Reservation {
     pub fn push(mut self, batch: impl Into<Batch>) -> Result<Receipt, PushError> {
         let batch = batch.into();
         // What it takes now, which may be less than while it was read.
-        self.grow_to(batch.payload.size())?;
-        self.share.resize(batch.payload.size());
+        self.grow_to(batch.size())?;
+        self.share.resize(batch.size());
         self.input.pipeline.enqueue(self.input.index, batch, self.share)
     }
 }

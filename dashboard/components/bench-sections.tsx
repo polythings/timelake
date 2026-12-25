@@ -13,8 +13,10 @@ import {
   formatRankValue,
   metricOptions,
 } from "@/components/ranking-card"
+import { TooLongLines } from "@/components/too-long"
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible"
 import { useMediaQuery } from "@/hooks/use-mobile"
+import { shownRatio } from "@/lib/bench-faults"
 import { TIMELAKE_ENGINE, type Ranking, engineLabel, isOwnReader, systemColor } from "@/lib/bench-systems"
 import type { HistoryPoint, Section, SectionHistory } from "@/lib/benchmarks"
 import { cn } from "@/lib/utils"
@@ -155,10 +157,9 @@ function Row({
   const shown = byMetric(entry.ranking, metric)
   const best = shown.rows.find((r) => !r.wrong)
   const own = shown.rows.find((r) => r.timelake)
-  const versus = own?.wrong
-    ? undefined
-    : own && best && best.value > 0
-      ? `${(own.value / best.value).toFixed(1)}×`
+  const versus =
+    own && !own.wrong && best && best.value > 0
+      ? (shownRatio(own, best, (ratio) => `${ratio.toFixed(1)}×`) ?? undefined)
       : undefined
   return (
     <button
@@ -215,7 +216,7 @@ function Details({ entry, metric }: { entry: Entry; metric: Metric }) {
   const note = `${what}; lower is better.`
   // The chart draws the readers the ranking lists, in its order: dashed where not the system's own.
   const lines: HistoryLine[] = entry.ranking.rows
-    .filter((r) => entry.points.some((p) => typeof p[r.key] === "number"))
+    .filter((r) => entry.points.some((p) => p.times[r.key] !== undefined))
     .map((r) => ({
       engine: r.key,
       label: r.label,
@@ -243,7 +244,10 @@ function Details({ entry, metric }: { entry: Entry; metric: Metric }) {
           storage; dashed: a system read by another engine.
         </p>
         {lines.length > 0 && entry.points.length > 1 ? (
-          <BenchHistory lines={lines} rows={entry.points} />
+          <>
+            <BenchHistory lines={lines} rows={entry.points} />
+            <TooLongLines lines={lines} points={entry.points} />
+          </>
         ) : (
           <p className="text-sm text-muted-foreground">One run so far: the history starts with the next.</p>
         )}

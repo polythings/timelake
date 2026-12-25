@@ -24,7 +24,7 @@ import numpy as np
 
 from timebench import BENCH, meta
 from timebench.queries import raw_queries
-from timebench.results import INGESTED, MAINTAINED, append_jsonl
+from timebench.results import CLOCK, INGESTED, MAINTAINED, append_jsonl
 from timebench.systems import systems
 from timebench.worker import command, job_for, measurements
 from timebench.workloads import Query
@@ -261,6 +261,7 @@ def run(workload: Workload, places: Sequence[Place], stream: Stream, state: str 
         "mix": dict(stream.mix),
         "zipf": stream.zipf,
         "seed": stream.seed,
+        "clock": CLOCK,
     }
     if "timelake" in chosen:
         header["builds"] = meta.builds(config.timelake_cli)

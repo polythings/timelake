@@ -25,6 +25,8 @@
 
 #[cfg(feature = "write")]
 pub mod append;
+#[cfg(feature = "write")]
+pub mod batch_ids;
 pub mod bounds;
 #[cfg(feature = "write")]
 pub mod columns;
@@ -42,6 +44,7 @@ pub mod head;
 pub mod history;
 #[cfg(feature = "write")]
 pub mod iceberg;
+pub mod ingest_state;
 pub mod keys;
 pub mod layout;
 #[cfg(feature = "write")]
@@ -55,6 +58,8 @@ pub mod metadata;
 pub mod name;
 #[cfg(feature = "write")]
 pub mod nested;
+#[cfg(feature = "write")]
+pub mod order;
 pub mod rollup;
 #[cfg(feature = "write")]
 pub mod rows;
@@ -153,6 +158,15 @@ pub mod property {
     pub const KEY_FIELD_IDS: &str = "timelake.key-field-ids";
     /// The table format version (see [`crate::FORMAT_VERSION`]); absent means 0.1.0.
     pub const FORMAT_VERSION: &str = "timelake.format-version";
+    /// How long the table knows a batch id after its commit, or `off` for as long as its snapshot is kept.
+    pub const BATCH_ID_RETENTION: &str = "timelake.batch-id-retention";
+    /// Batch ids of expired snapshots kept at most.
+    pub const MAX_BATCH_IDS: &str = "timelake.max-batch-ids";
+    /// Location of the ids of batches whose snapshots have expired (`batch_ids`). Set by expiry.
+    pub const BATCH_ID_RECORD: &str = "timelake.batch-id-record";
+    /// The state of an ingestion ([`summary::INGEST_STATE`]) and the number of its snapshot, as JSON (`ingest_state`):
+    /// for when all snapshots that have it have expired. Set by every commit on a table with such a state.
+    pub const INGEST_STATE: &str = "timelake.ingest-state";
     /// On a raw table: its rollups, comma-separated table names (spec 27).
     pub const ROLLUPS: &str = "timelake.rollups";
     /// Retention has dropped the time partitions that ended by this time (milliseconds since the epoch). Set by the
@@ -197,6 +211,13 @@ pub mod summary {
     pub const LAST_VALUE_INDEX: &str = "timelake.last-value-index";
     /// The writer-supplied idempotency key of an append.
     pub const BATCH_ID: &str = "timelake.batch-id";
+    /// Location of an append's idempotency keys, if it has several (`batch_ids`).
+    pub const BATCH_IDS: &str = "timelake.batch-ids";
+    /// What the names of an ingestion's own state start with. Such state belongs to the table, not to
+    /// one commit: every commit copies it from the snapshot it builds on, unless it sets a new value.
+    pub const INGEST_STATE: &str = "timelake.ingest.";
+    /// Such state: the number of the last batch of an input, whose name follows (`batch_ids`).
+    pub const BATCH_NUMBER: &str = "timelake.ingest.batch-number.";
     /// On a rollup: the id of the raw table snapshot the rollup reflects.
     pub const ROLLUP_SOURCE_SNAPSHOT: &str = "timelake.rollup-source-snapshot";
     /// On a rollup: the sequence number of that snapshot. Data files of the raw table with a higher

@@ -103,6 +103,10 @@ uv run timebench history --workload tsbs-iot                  # one line per run
 ### Method
 - Each query runs in a fresh process: one first run, then `--runs` repeats (default 2). Every run fully
   materializes the result; row counts are compared across readers, and a mismatch is recorded in the run.
+- **Two faults favour Timelake** in every run since 2026-10-16 ([#560](https://github.com/polythings/timelake/issues/560)): the first run of some readers includes
+  loading a Python library, and every reader's runs but those of Timelake's command line include the check of the
+  answer. [`results/faults.json`](results/faults.json) says which readers and queries, and by how much at most on the
+  weekly runs' machine; the website marks their times from it. The published times stay as they were measured.
 - Right answers: when the run includes `reference` (first), every other answer is compared with its answer at the
   same checkpoint: the same row count and, per column, the same sum (timestamps in epoch seconds) within 1e-6. Each
   query record gets `correct`, and the `end` record lists the wrong ones.
@@ -306,10 +310,16 @@ happens around the append. The table is on an S3 server in memory (`timebench/s3
 one of its requests while something else happens: other processes commit, enough of them for the metadata file of the
 writer's version to be deleted, the writer ends, an answer is lost, or the table is dropped and created again. One order
 after the other does that at the writer's first request, its second, and so on. In the end others commit, and a new
-process reads the table. A few groups are about what a dropped table's writer has left beside the new one. Two are about
-maintenance: `retention` holds a process that drops old partitions while others append a reading of a new series as old,
-and `restart` refreshes a rollup after a rollback of its table, beside a refresh that began before the rollback. These
-also compare the last-value index with the rows. Every process is a real one with the Python package
+process reads the table. A few groups are about what a dropped table's writer has left beside the new one.
+
+If the table was dropped and its files kept (`keep…` and `over…`), PyIceberg reads the last version of it right after the
+drop, and all that this version refers to must be there until the end: manifests, data files, the last-value index, and
+older metadata files. The writer appends (`fresh/keep` and others), expires old versions (`expiring/keep`), compacts
+(`compactor`), or creates the table (`creator`). In `keeper`, it is the drop that is held.
+
+Two groups are about maintenance: `retention` holds a process that drops old partitions while others append a reading of
+a new series as old, and `restart` refreshes a rollup after a rollback of its table, beside a refresh that began before
+the rollback. These also compare the last-value index with the rows. Every process is a real one with the Python package
 (`timebench/orders_process.py`).
 
 With `--writer js`, the writer and a process that opens the table late are JavaScript, with `TableWriter` and `Lake` of
@@ -326,8 +336,8 @@ test of the quick set fails when an entry no longer shows.
 
 ## Beside the last release
 ```bash
-uv run timebench compat                               # all of them: before a release (scripts/release.py runs it)
-uv run timebench compat --quick                       # those that CI runs
+uv run timebench compat                               # all: before a release (scripts/release.py) and once a week
+uv run timebench compat --quick                       # those that CI runs for each pull request
 uv run timebench compat --tables nan --heads arrow    # some; --list says what they are
 uv run timebench compat --release 0.6.0               # beside another version than the last release
 uv run timebench compat --engine DIR                  # another build of the Python package
@@ -382,6 +392,9 @@ with `release=` that version, and the line in `SHOWN` then shows the problem wit
 in CI, fails while an entry about this version no longer shows. An entry is called lasting if it's about damage that the
 last release does to a table, which this version can't repair: that's not an open bug.
 
+All cases run every Sunday in the workflow "Beside the last release", which can also be started by hand. Its summary
+names what was wrong without an issue.
+
 ## Local S3 (RustFS + 20 ms per request)
 On macOS, run RustFS natively (the `rustfs-macos-aarch64` build from its GitHub releases): behind Docker Desktop's
 networking, new connections opened several at a time stall about 200 ms in their first response, which shows up
@@ -425,6 +438,10 @@ Engines: `duckdb`, `datafusion`, `polars` (Python packages), `duckdb-iceberg`, `
 (DataFusion in Rust, `rust-reader/`). Results: `results/<suite>.<tag>.jsonl`. The proxy's addresses are defined once,
 as `PROXY` in `timebench/s3.py`: `run.py` hands them to the Rust reader as `AWS_*` variables and `--proxy-admin`, as
 `timebench` does for the `timelake` CLI.
+
+DuckDB's first runs over Parquet files and Iceberg tables are too high in `run.py`'s results, by 125 to 250 ms when
+repeated: the script loaded PyArrow while the clock ran
+([#560](https://github.com/polythings/timelake/issues/560)). It stays as it is, since nobody runs it any more.
 
 The v0 scripts (`v0/ingest.py`, `run_queries.sh`, `summarize.py`, `tsdb_cloud.py`) that produced `V0.md`, `S3.md`
 and `TIMESCALE.md` were replaced by `timebench` on 2026-10-15; recover them with

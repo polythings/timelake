@@ -130,8 +130,13 @@ enum Cmd {
     },
     /// Print the DuckDB SQL that reads a table without Timelake.
     Duckdb { table: String },
-    /// Delete a table and all its files.
-    Drop { table: String },
+    /// Delete a table and all its files, also those that a `DROP TABLE` in another engine left there.
+    Drop {
+        table: String,
+        /// Leave the files, as a `DROP TABLE` in another engine does. They take up storage until a `drop` without this.
+        #[arg(long)]
+        keep_files: bool,
+    },
     /// Rewrite timelake-tables.json, the table index for readers that cannot list (HTTPS, browsers).
     Index,
 }
@@ -275,9 +280,20 @@ async fn run(cli: Cli) -> Result<()> {
             println!("indexed {} tables: {}", names.len(), names.join(", "));
             Ok(())
         }
-        Cmd::Drop { table } => {
-            lake.drop_table(&table).await?;
-            println!("dropped {table}");
+        Cmd::Drop { table, keep_files: true } => {
+            match lake.drop_table_keeping_files(&table).await {
+                Ok(()) => println!("dropped {table}, and left its files"),
+                Err(timelake::Error::NotFound(_)) => println!("there is no table {table}"),
+                Err(e) => return Err(e.into()),
+            }
+            Ok(())
+        }
+        Cmd::Drop { table, keep_files: false } => {
+            if lake.drop_table(&table).await? {
+                println!("dropped {table}");
+            } else {
+                println!("there is no table {table}, and no files of one");
+            }
             Ok(())
         }
     }
@@ -414,6 +430,13 @@ fn maintained(r: &MaintainReport) -> String {
         0 => String::new(),
         n => format!(", left {n} no longer used in another store"),
     };
+    let lost = match r.batch_id_files_lost {
+        0 => String::new(),
+        n => format!(
+            ", put empty files in place of {n} with batch ids that another program had deleted (a batch that was in \
+             them is written twice if it is sent again)"
+        ),
+    };
     let more = if r.more_to_compact { "; more to compact, run again" } else { "" };
     let unmatched = match r.files_unmatched.len() {
         0 => String::new(),
@@ -426,7 +449,7 @@ fn maintained(r: &MaintainReport) -> String {
     format!(
         "compacted {} partitions ({} → {} files, {} rows, {} duplicates removed, {:.1} MB read{more}{unmatched}), \
          dropped {} partitions ({} files, {} rows), refreshed {} rollups ({} rows{skipped}), expired {} snapshots, deleted {} \
-         objects{waiting}{kept}{outside} in {:.2}s",
+         objects{waiting}{kept}{outside}{lost} in {:.2}s",
         r.partitions_compacted,
         r.files_rewritten,
         r.files_written,
@@ -538,6 +561,10 @@ mod tests {
         assert!(line.contains("still in use, left 1 no longer used in another store in "), "{line}");
         let line = maintained(&MaintainReport { files_unmatched: vec!["a".into(), "b".into()], ..Default::default() });
         assert!(line.contains("0.0 MB read; left 2 files whose columns can't be matched"), "{line}");
+        let line = maintained(&MaintainReport { batch_id_files_lost: 1, ..Default::default() });
+        let lost =
+            "empty files in place of 1 with batch ids that another program had deleted (a batch that was in them is";
+        assert!(line.contains(lost), "{line}");
     }
 
     /// A cause the message before it ends with is left out; one that only appears inside it is kept.
