@@ -53,8 +53,13 @@ It can still miss days that were dropped, if no day is missing in the table by t
 - At least as many rows arrived again for the last dropped day as it had.
 - Rows arrived again for a dropped day, and another program deleted some of them. That matters if there had been at least as many as the day had before, and the snapshot of the drop has expired.
 - None of the table’s rollups has a `count(*)`, and a few rows arrived again for the first dropped day. A rollup without any `count` only shows that a bucket had a row, and one with `count(temperature)` only how many rows had a temperature. So these few can be as many as it shows.
+- A reading was written for a day while 0.7.0 dropped it. Its file stays, so the day looks as if it had never been dropped.
 
 Later readings for such a day then replace its buckets.
+
+A day that 0.7.0 dropped before any refresh had its readings has no buckets. A later reading makes none either: its value alone would be wrong for the day. Only the snapshot of the drop tells, though. Once that has expired, such a reading makes a bucket of its own.
+
+The same goes for days that a process with 0.7.0 drops later, beside the new version. So [upgrade every process that writes the table](/docs/limitations).
 
 If the record includes a day that has rows, `upgrade` and `maintain` print its name. Rollups count more rows there than the table has, so the day was dropped, and its rows came later. Its buckets stay as they are, and queries on the raw table read the rows that are there. Rows that another program deleted can look the same if none of the day’s rows was inserted before the day was over. The table’s snapshots tell the two apart in most cases, but only until they expire (by default after an hour). If that’s what happened, drop the rollup and create it again to have its buckets without the deleted rows, and with those that arrived later.
 
