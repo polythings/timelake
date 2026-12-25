@@ -4,7 +4,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use arrow::array::AsArray;
+use arrow::array::{AsArray, RecordBatch};
 use arrow::compute::max;
 use arrow::datatypes::{DataType, TimeUnit, TimestampMicrosecondType};
 use datafusion::common::ScalarValue;
@@ -26,6 +26,7 @@ use crate::ranges::{FAR, Ranges, complement};
 use crate::rollup::{Aggregate, Definition, RollupFunction};
 use crate::table::Table;
 use timelake_format::rollup::{FunctionFamily, GapFunction};
+use timelake_format::rows::align_batch;
 
 /// The width of `date_bin(width, <time>)` (`time_bucket` is its alias) in microseconds: a fixed
 /// width and the default origin. `None` for any other expression.
@@ -270,6 +271,13 @@ pub(crate) async fn rows_in(table: &Table, range: Range<i64>) -> Result<Sendable
     let from = ident(&time).gt_eq(time::timestamp_literal(range.start, tz.clone()));
     let until = ident(&time).lt(time::timestamp_literal(range.end, tz));
     Ok(data(table, true)?.filter(from.and(until))?.execute_stream().await?)
+}
+
+/// All rows in the data files of `table`.
+pub(crate) async fn all_rows(table: &Table) -> Result<Vec<RecordBatch>> {
+    let schema = table.schema();
+    let rows = data(table, false)?.collect().await?;
+    rows.iter().map(|rows| Ok(align_batch(rows, &schema)?)).collect()
 }
 
 /// The rows in the data files of `table`: every copy of each, or with `dedup` the newest.
