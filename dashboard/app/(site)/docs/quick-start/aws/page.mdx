@@ -37,6 +37,8 @@ Measured on the same data ([TSBS IoT](/benchmarks/tsbs-iot), 1,728 five-minute c
 | Query after S3 Tables' compaction (2.4–2.6 h later) | 1.2 s | 2.4 s |
 | Median commit | 0.48 s | 1.46 s |
 
+S3 Tables' query times are up to 0.25 s too high: the benchmark loaded a library while the clock ran ([#560](https://github.com/polythings/timelake/issues/560)).
+
 Choose S3 Tables if your queries go through Athena or Redshift, your writes come in large batches, and waiting hours for compaction is acceptable. Choose Timelake on S3 for frequent small appends that need fast queries straight away, for time-series queries, or to keep the same setup on other clouds. Timelake can't yet write into a table bucket or register its tables in Glue: both are planned through an Iceberg REST catalog.
 
 ## Other designs

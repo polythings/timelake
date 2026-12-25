@@ -27,7 +27,7 @@ Keep time series in your own bucket on S3, R2, GCS, Azure, MinIO or a local disk
 
 **Open format** (Parquet files and Apache Iceberg metadata today; DuckDB, Spark and PyIceberg read the tables, and Trino, Athena and Snowflake will through the planned REST catalog) · **any object store** · **Apache 2.0**.
 
-> **Status: v0, open source, under active development.** See the [specs](spec/README.md) for the design ([the milestone "v0"](spec/milestones/v0.md) covers v0's scope). On real AWS S3 (us-east-2, queried from a laptop), against the same data streamed in 5-minute batches, Timelake answered the TSBS IoT queries 2.1–13× faster than Lance, PyIceberg-written Iceberg and S3 Tables right after ingest, and the "latest position of every truck" query took 18 requests instead of 1,733 ([bench/results/S3.md](bench/results/S3.md); the earlier RustFS runs are in [V0.md](bench/results/V0.md)). An IIoT benchmark against InfluxDB 3, TimescaleDB, ClickHouse and QuestDB is next ([spec 45](spec/0045-iiot-benchmark.md)).
+> **Status: v0, open source, under active development.** See the [specs](spec/README.md) for the design ([the milestone "v0"](spec/milestones/v0.md) covers v0's scope). On real AWS S3 (us-east-2, queried from a laptop), with the same data streamed in 5-minute batches, the "latest position of every truck" query took 18 requests right after ingest, instead of 1,733 on Iceberg tables written by PyIceberg ([bench/results/S3.md](bench/results/S3.md); the earlier RustFS runs are in [V0.md](bench/results/V0.md)). An IIoT benchmark against InfluxDB 3, TimescaleDB, ClickHouse and QuestDB is next ([spec 45](spec/0045-iiot-benchmark.md)).
 
 ## Quick start
 

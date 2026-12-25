@@ -6,7 +6,7 @@ status: in-progress
 updated: 2026-12-25
 versions: []
 related: [8, 45, 46]
-issues: [64, 81, 90, 94, 132, 137, 138, 139, 147, 148, 149, 150, 151, 152, 153, 326, 436]
+issues: [64, 81, 90, 94, 132, 137, 138, 139, 147, 148, 149, 150, 151, 152, 153, 326, 436, 560]
 ---
 
 # 44. Benchmark harness: timebench
@@ -145,13 +145,15 @@ Full results: [`bench/results/BASELINE.md`](../bench/results/BASELINE.md).
   - The lake engines are **4–44× faster on analytics** and use **14× less storage** (vs. *uncompressed* TimescaleDB).
 - **Sorted, day-partitioned Iceberg beat unsorted Parquet** in DuckDB (`last-loc` 2× faster). This validates time-aware layout and compaction.
 - **DuckDB pitfall:** `time_bucket(INTERVAL '1 day', timestamptz)` is ~130× slower than `INTERVAL '24 hours'` ([spec 28](0028-function-library.md)).
+- **DuckDB's first runs over Parquet files and Iceberg tables in these results are too high**, by 125 to 250 ms when
+  repeated ([#560](https://github.com/polythings/timelake/issues/560)): the script loaded PyArrow while the clock ran.
 - **Object storage (RustFS + 20 ms per request, [`OBJECT_STORAGE.md`](../bench/results/OBJECT_STORAGE.md)):**
   - First runs are 2.7–6.4× slower than local disk.
   - Repeat speed depends on in-process caching: DuckDB caches, DataFusion/Polars don't. → The reader cache is a priority.
   - Iceberg metadata adds round trips. → Catalog-side planning matters.
   - The latest-value query downloads ~165 MB.
 - **Parquet vs Vortex ([`VORTEX.md`](../bench/results/VORTEX.md)):** Vortex is faster locally (2.4–4× on single-device queries), at parity to slower on object storage (more requests), and not smaller in our layout. → D16.
-- **DataFusion (Rust) vs DuckDB on object storage:** DataFusion was faster on first runs (TSBS 0.29 s vs 0.35 s; single-device 0.12 s vs 0.22 s) but slower on repeats (DuckDB caches file data). → D3 plus a Timelake data cache.
+- **DataFusion (Rust) vs DuckDB on object storage:** DataFusion was slower on repeats (DuckDB caches file data). Which is faster on first runs can't be told (TSBS 0.29 s vs 0.35 s, single-device 0.12 s vs 0.22 s, DuckDB's too high). → D3 plus a Timelake data cache.
 - **Parquet filter pushdown** in DataFusion is 1.2–1.6× *slower* on object storage (extra range requests) and slightly faster locally. Enable it per query shape.
 - **Real S3 (2026-10-13, laptop → us-east-2, [`S3.md`](../bench/results/S3.md)):**
   - Right after 1,728 five-minute commits, TSBS queries take **1.5 s on Timelake** vs 3.3 s on Lance and 20–22 s on naive Iceberg and **real S3 Tables**, with 65 requests per query vs 1,500–2,800.
@@ -233,3 +235,5 @@ We run the public benchmarks that fit a time-series lake, so results compare wit
   end, and warns about run files without an end record.
 - 2026-12-25: the Kinesis quick start lost nothing on AWS with main, in two runs (`bench/results/e2e/`).
 - 2026-12-25: all cases of `timebench compat` run once a week, not only those that CI runs for each pull request.
+- 2026-12-25: two faults that measured every reader but Timelake's own too long (#560): the results are marked, from
+  `bench/results/faults.json`.

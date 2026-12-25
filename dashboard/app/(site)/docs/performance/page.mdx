@@ -104,6 +104,7 @@ From 0.2.0 to 0.3.0, the first `latest` query on S3 went from about 510 ms to 24
 | TSBS IoT queries per second (1 / 4 / 16 clients) | 22 / 94 / 288 | 133 / 339 / 398 | 136 / 345 / 395 |
 | TSBS DevOps repeat runs | 85 ms | 27 ms | |
 
+- The queries per second are too low, by an amount that we haven’t measured: every client checked each answer before it sent its next query ([#560](https://github.com/polythings/timelake/issues/560)). The query times are right.
 - Repeat runs send no requests. DevOps at 16 clients stays at 21 queries/s with or without the cache: those queries are limited by computation.
 - **Tried:** 256 KiB blocks. Repeats were the same, and first runs sent more requests (one DevOps query 10 → 83), so 1 MiB is the default.
 

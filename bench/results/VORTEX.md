@@ -6,6 +6,7 @@
 > **Files:** Vortex files were written by DuckDB `COPY … (FORMAT vortex)` from the same Parquet data, in the same row order. The TSBS "sorted" layout (by `tags_id, time`, i.e. Timelake's layout) was written by DuckDB in both formats.
 > **Correctness:** **0 row-count mismatches** across 181 query pairs.
 > **Metrics:** First = first run in a fresh process. Best = best of 3 repeats. Values are geometric means in seconds; ratio < 1 means Vortex is faster.
+> **DuckDB's first runs are too high** ([#560](https://github.com/polythings/timelake/issues/560)), for Parquet and for Vortex: the script loaded PyArrow, which takes DuckDB's answer, while the clock ran. Repeated on the same laptop on 2026-12-25, busy with other work, that took 125 to 250 ms. So the ratios of first runs through DuckDB are off, and its order with DataFusion on first runs can't be told.
 
 ## Query speed
 

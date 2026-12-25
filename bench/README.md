@@ -103,6 +103,10 @@ uv run timebench history --workload tsbs-iot                  # one line per run
 ### Method
 - Each query runs in a fresh process: one first run, then `--runs` repeats (default 2). Every run fully
   materializes the result; row counts are compared across readers, and a mismatch is recorded in the run.
+- **Two faults favour Timelake** in every run since 2026-10-16 ([#560](https://github.com/polythings/timelake/issues/560)): the first run of some readers includes
+  loading a Python library, and every reader's runs but those of Timelake's command line include the check of the
+  answer. [`results/faults.json`](results/faults.json) says which readers and queries, and by how much at most on the
+  weekly runs' machine; the website marks their times from it. The published times stay as they were measured.
 - Right answers: when the run includes `reference` (first), every other answer is compared with its answer at the
   same checkpoint: the same row count and, per column, the same sum (timestamps in epoch seconds) within 1e-6. Each
   query record gets `correct`, and the `end` record lists the wrong ones.
@@ -434,6 +438,10 @@ Engines: `duckdb`, `datafusion`, `polars` (Python packages), `duckdb-iceberg`, `
 (DataFusion in Rust, `rust-reader/`). Results: `results/<suite>.<tag>.jsonl`. The proxy's addresses are defined once,
 as `PROXY` in `timebench/s3.py`: `run.py` hands them to the Rust reader as `AWS_*` variables and `--proxy-admin`, as
 `timebench` does for the `timelake` CLI.
+
+DuckDB's first runs over Parquet files and Iceberg tables are too high in `run.py`'s results, by 125 to 250 ms when
+repeated: the script loaded PyArrow while the clock ran
+([#560](https://github.com/polythings/timelake/issues/560)). It stays as it is, since nobody runs it any more.
 
 The v0 scripts (`v0/ingest.py`, `run_queries.sh`, `summarize.py`, `tsdb_cloud.py`) that produced `V0.md`, `S3.md`
 and `TIMESCALE.md` were replaced by `timebench` on 2026-10-15; recover them with
