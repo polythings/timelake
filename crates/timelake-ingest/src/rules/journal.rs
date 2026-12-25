@@ -16,10 +16,13 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use async_trait::async_trait;
 use bytes::Bytes;
 use futures::TryStreamExt;
-use object_store::ObjectStore;
 use object_store::path::Path;
+use object_store::{ObjectStore, ObjectStoreExt};
 use timelake::Table;
 use timelake::arrow::array::RecordBatch;
+use timelake::arrow::error::ArrowError;
+use timelake::arrow::ipc::reader::StreamReader;
+use timelake::arrow::ipc::writer::StreamWriter;
 use timelake_format::layout::ingest_dir;
 
 use super::events::batch_id;
@@ -177,6 +180,38 @@ impl Journal {
         Ok(())
     }
 
+    fn rows_file(&self, part: &str, name: &str) -> Path {
+        self.folder.clone().join(part).join("rows").join(format!("{name}.arrows"))
+    }
+
+    /// Stores rows of `part` that a rule has to look at again, under a `name` that nobody else has. The table has them
+    /// too, but not in the order in which they came, and not which of them came through this part.
+    pub(super) async fn put_rows(&self, part: &str, name: &str, rows: &[RecordBatch]) -> Result<(), AppendError> {
+        let file = encode_rows(rows).map_err(timelake::Error::from)?;
+        self.objects.put(&self.rows_file(part, name), file.into()).await.map_err(timelake::Error::from)?;
+        Ok(())
+    }
+
+    /// The rows under `name`, or `None` if somebody has removed them.
+    pub(super) async fn rows(&self, part: &str, name: &str) -> Result<Option<Vec<RecordBatch>>, AppendError> {
+        let file = match self.objects.get(&self.rows_file(part, name)).await {
+            Ok(file) => file.bytes().await.map_err(timelake::Error::from)?,
+            Err(object_store::Error::NotFound { .. }) => return Ok(None),
+            Err(e) => return Err(timelake::Error::from(e).into()),
+        };
+        Ok(Some(decode_rows(&file).map_err(timelake::Error::from)?))
+    }
+
+    /// Deletes rows that no state refers to any more. If that fails, they stay until the table is dropped.
+    pub(super) async fn remove_rows(&self, part: &str, names: impl IntoIterator<Item = String>) {
+        for name in names {
+            match self.objects.delete(&self.rows_file(part, &name)).await {
+                Ok(()) | Err(object_store::Error::NotFound { .. }) => {}
+                Err(e) => tracing::warn!("rows that the rules have looked at can't be deleted: {e}"),
+            }
+        }
+    }
+
     /// Spares the next [`Self::read`] the file.
     pub(super) fn keep(&self, part: &str, known: Known) {
         self.known().insert(part.into(), known);
@@ -187,11 +222,31 @@ impl Journal {
     }
 }
 
+/// `rows` as Arrow IPC streams, one for each batch: the schema of the table can have changed between two of them.
+fn encode_rows(rows: &[RecordBatch]) -> Result<Vec<u8>, ArrowError> {
+    let mut file = vec![];
+    for rows in rows {
+        let mut stream = StreamWriter::try_new(&mut file, rows.schema_ref())?;
+        stream.write(rows)?;
+        stream.finish()?;
+    }
+    Ok(file)
+}
+
+fn decode_rows(mut file: &[u8]) -> Result<Vec<RecordBatch>, ArrowError> {
+    let mut rows = vec![];
+    while !file.is_empty() {
+        for batch in StreamReader::try_new(&mut file, None)? {
+            rows.push(batch?);
+        }
+    }
+    Ok(rows)
+}
+
 #[cfg(test)]
 mod tests {
-    use object_store::ObjectStoreExt;
     use object_store::memory::InMemory;
-    use timelake::arrow::array::StringArray;
+    use timelake::arrow::array::{Int64Array, StringArray};
 
     use super::super::state::Series;
     use super::*;
@@ -259,6 +314,20 @@ mod tests {
             shared.delete(&Path::from(format!("iot/r/ingest/p/rules/one/v{n}.parquet"))).await.unwrap();
         }
         assert_eq!(add_series(&two, "d").await, Some(1));
+    }
+
+    #[tokio::test]
+    async fn rows_come_back_as_they_were_until_they_are_removed() {
+        let journal = journal(&Arc::new(InMemory::new()), "t", &Arc::default());
+        let other = RecordBatch::try_from_iter([("n", Arc::new(Int64Array::from(vec![2, 1])) as _)]).unwrap();
+        let rows = [event("a"), vec![other], event("b")].concat();
+        for (name, rows) in [("some", &rows[..]), ("none", &[])] {
+            journal.put_rows("one", name, rows).await.unwrap();
+            assert_eq!(journal.rows("one", name).await.unwrap().unwrap(), rows);
+        }
+        assert_eq!(journal.parts().await.unwrap(), BTreeMap::new());
+        journal.remove_rows("one", ["some".to_string()]).await;
+        assert_eq!(journal.rows("one", "some").await.unwrap(), None);
     }
 
     /// The next state doesn't have them, so there is none before they are written, by whomever.

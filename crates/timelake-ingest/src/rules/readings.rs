@@ -14,7 +14,7 @@ use super::check::{Check, Memory, Seen};
 use super::condition::Condition;
 use super::events::{Event, NAMESPACE};
 use super::located::{Located, named, without_numbers};
-use super::state::{Skipped, State};
+use super::state::{Series, Skipped, State};
 use super::telling::{Telling, Told};
 use super::waits::Waits;
 use super::{Rules, guarded};
@@ -150,6 +150,18 @@ pub(super) struct Found {
     pub changed: bool,
 }
 
+/// Rows that were committed together, which the rules look at now or again.
+#[derive(Clone, Copy)]
+pub(super) struct Commit<'a> {
+    pub rows: &'a [RecordBatch],
+    /// The ids that they were appended under.
+    pub batches: &'a [Arc<str>],
+    /// What the clock said when they came (µs).
+    pub at: i64,
+    /// The name of the file for the rows, if a rule has to look at them again.
+    pub file: &'a str,
+}
+
 /// The rows of a flush, and which of them the rules look at.
 pub(super) struct Flush {
     rows: Vec<RecordBatch>,
@@ -175,12 +187,13 @@ struct Outcome {
 }
 
 impl Rules {
-    /// `rows` in the order they arrived, compared with what `state` knows.
-    pub(super) fn flush(&self, rows: &[RecordBatch], state: &State, now: i64) -> Result<Flush, ArrowError> {
+    /// `rows` in the order they arrived, and compared with the time that `last` has for their series: that of the newest
+    /// row before them.
+    fn flush(&self, rows: &[RecordBatch], last: impl Fn(&str) -> Option<i64>, now: i64) -> Result<Flush, ArrowError> {
         let rows = rows.iter().filter(|rows| rows.num_rows() > 0).map(|rows| self.in_schema(rows));
         let rows = rows.collect::<Result<Vec<_>, _>>()?;
         let located = Located::new(&rows, &self.groupings[0], self.time)?;
-        let mut newest: Vec<_> = located.names.iter().map(|name| state.last(name)).collect();
+        let mut newest: Vec<_> = located.names.iter().map(|name| last(name)).collect();
         let latest = now.saturating_add(AHEAD);
         let timely: Vec<bool> = located.times.iter().map(|time| time.is_some_and(|time| time <= latest)).collect();
         let is_new = |(row, time): (usize, &Option<i64>)| {
@@ -201,21 +214,16 @@ impl Rules {
         Ok(Flush { rows, located, new, timely, groups })
     }
 
-    /// What the rules find in `rows`, in the order they arrived, and remember of them in `state`. `batches` are the ids
-    /// that they were appended under. `now` is the time of the clock (µs).
+    /// What the rules find in the rows of `commit`, in the order they arrived, and remember of them in `state`.
     ///
-    /// A rule that fails is left out alone, and `state` remembers that it has to look at them again.
-    pub(super) fn look_at(
-        &self,
-        rows: &[RecordBatch],
-        batches: &[Arc<str>],
-        state: &mut State,
-        now: i64,
-    ) -> Result<Found, ArrowError> {
-        let flush = self.flush(rows, state, now)?;
+    /// A rule that fails is left out alone, and so is one that has to look at an earlier commit first. `state` remembers
+    /// that it has to look at this one again.
+    pub(super) fn look_at(&self, commit: Commit<'_>, state: &mut State) -> Result<Found, ArrowError> {
+        let flush = self.flush(commit.rows, |name| state.last(name), commit.at)?;
+        let before: Vec<_> = flush.located.names.iter().map(|name| state.last(name).unwrap_or(i64::MIN)).collect();
         let mut found = Found::default();
         let mut left_out: Vec<bool> = flush.timely.iter().map(|timely| !timely).collect();
-        let border = state.whole.border;
+        let mut behind = vec![];
         for rule in &self.readings {
             let looks_at = if rule.counts_late_rows { &flush.timely } else { &flush.new };
             if !rule.counts_late_rows {
@@ -225,83 +233,110 @@ impl Rules {
             if order.is_empty() {
                 continue;
             }
-            let mut tries = 1;
-            let outcome = loop {
-                match guarded(|| self.look_with(rule, &flush, &order, state, border, now)) {
-                    Err(_) if tries < TRIES => tries += 1,
-                    outcome => break outcome,
-                }
+            let looked = if state.whole.waits(Some(&rule.name)) {
+                Err("the rule has to look at an earlier commit first".to_string())
+            } else {
+                self.try_with(rule, &flush, &order, state, commit.at)
             };
-            match outcome {
+            match looked {
                 Ok(outcome) => {
                     outcome.too_old.iter().for_each(|row| left_out[*row] = true);
                     found.add(rule, state, outcome);
                 }
                 Err(reason) => {
-                    tracing::error!(
-                        pipeline = %self.counters.pipeline, rule = %rule.name,
-                        "the rule can't look at a commit, and is left out: {reason}"
-                    );
                     let times = || order.iter().filter_map(|row| flush.located.times[*row]);
-                    state.whole.skip(Skipped {
+                    let is_kept = state.whole.skip(Skipped {
                         rule: Some(rule.name.clone()),
-                        batches: batches.to_vec(),
+                        file: commit.file.into(),
+                        at: commit.at,
+                        tries: 0,
+                        batches: commit.batches.to_vec(),
                         times: times().min().zip(times().max()),
                         rows: order.len(),
                         reason,
                     });
+                    if is_kept && !rule.counts_late_rows {
+                        behind.push(rule.name.clone());
+                    }
                 }
             }
         }
         for (row, _) in flush.new.iter().enumerate().filter(|(_, new)| **new) {
-            let series = state.series.entry(flush.located.names[flush.located.series[row]].clone()).or_default();
+            let of = flush.located.series[row];
+            let series = state.series.entry(flush.located.names[of].clone()).or_default();
             series.last = flush.located.times[row].unwrap_or(series.last);
+            series.behind.retain(|rule, _| behind.contains(rule));
+            for rule in &behind {
+                series.behind.entry(rule.clone()).or_insert(before[of]);
+            }
             found.changed = true;
         }
         found.skipped = left_out.iter().filter(|left_out| **left_out).count();
         Ok(found)
     }
 
-    /// What one rule finds in the rows of a commit that it failed on before.
+    /// Goes through the rows of `flush` in `order` with one rule, a few times if it fails.
+    fn try_with(
+        &self,
+        rule: &ReadingRule,
+        flush: &Flush,
+        order: &[usize],
+        state: &State,
+        now: i64,
+    ) -> Result<Outcome, String> {
+        let mut tries = 1;
+        loop {
+            match guarded(|| self.look_with(rule, flush, order, state, now)) {
+                Err(_) if tries < TRIES => tries += 1,
+                Err(why) => {
+                    tracing::error!(
+                        pipeline = %self.counters.pipeline, rule = %rule.name,
+                        "the rule can't look at a commit, and tries it again later: {why}"
+                    );
+                    return Err(why);
+                }
+                Ok(outcome) => return Ok(outcome),
+            }
+        }
+    }
+
+    /// What one rule finds in the rows of a commit that it failed on. It looks at them as it would have done then: no
+    /// row that it has looked at since is older than one of them that counts.
     pub(super) fn look_again(
         &self,
         rule: &ReadingRule,
-        rows: &[RecordBatch],
-        is_whole: bool,
+        commit: Commit<'_>,
         state: &mut State,
-        now: i64,
-    ) -> Result<Found, String> {
-        guarded(|| {
-            let flush = self.flush(rows, state, now)?;
-            let located = &flush.located;
-            let border = state.whole.border;
-            let matters = |row: &usize| {
-                // The commit can have rows that came through other parts of the source, which have a state of their own.
-                let series = state.series.get(&located.names[located.series[*row]]);
-                flush.timely[*row]
-                    && (is_whole || series.is_some())
-                    // A rule that doesn't count rows goes by the newest one, and has seen all that came since.
-                    && (rule.check.counts_rows() || series.is_some_and(|s| Some(s.last) == located.times[*row]))
-            };
-            let mut order: Vec<usize> = (0..located.times.len()).filter(matters).collect();
-            order.sort_by_key(|row| located.times[*row]);
-            let mut found = Found::default();
-            let outcome = self.look_with(rule, &flush, &order, state, border, now)?;
-            found.add(rule, state, outcome);
-            Ok(found)
-        })
+    ) -> Result<Found, ArrowError> {
+        let last = |name: &str| state.series.get(name).map(|series| series.last_of(&rule.name)).or(state.whole.border);
+        let flush = self.flush(commit.rows, last, commit.at)?;
+        let looks_at = if rule.counts_late_rows { &flush.timely } else { &flush.new };
+        let order: Vec<usize> = (0..looks_at.len()).filter(|row| looks_at[*row]).collect();
+        let outcome = self.look_with(rule, &flush, &order, state, commit.at)?;
+        let mut found = Found::default();
+        found.add(rule, state, outcome);
+        for row in order.into_iter().filter(|_| !rule.counts_late_rows) {
+            let name = &flush.located.names[flush.located.series[row]];
+            let (Some(series), Some(time)) = (state.series.get_mut(name), flush.located.times[row]) else { continue };
+            if time < series.last {
+                series.behind.insert(rule.name.clone(), time);
+            } else {
+                series.behind.remove(&rule.name);
+            }
+        }
+        Ok(found)
     }
 
-    /// Goes through the rows of `flush` in `order` with one rule. `border` is that of the state before.
+    /// Goes through the rows of `flush` in `order` with one rule.
     fn look_with(
         &self,
         rule: &ReadingRule,
         flush: &Flush,
         order: &[usize],
         state: &State,
-        border: Option<i64>,
         now: i64,
     ) -> Result<Outcome, ArrowError> {
+        let border = state.whole.border;
         #[cfg(test)]
         rule.fail_if_asked()?;
         let (signals, failed) = rule.signals(&flush.rows)?;
@@ -318,8 +353,9 @@ impl Rules {
             let before = known.get(name);
             let old = before.and_then(|series| series.rules.get(&rule.name));
             let mut memory = old.cloned().unwrap_or_default();
-            rule.adopt(&mut memory, border, before.map(|series| series.last));
-            let mut last = before.map_or(i64::MIN, |series| series.last);
+            let seen = before.map(|series| series.last_of(&rule.name));
+            rule.adopt(&mut memory, border, seen);
+            let mut last = seen.unwrap_or(i64::MIN);
             for &row in of_group {
                 let Some(time) = flush.located.times[row] else { continue };
                 last = last.max(time);
@@ -386,8 +422,15 @@ impl Rules {
     /// Adds to `found` what nobody can wait for any longer when the clock says `now`. A wait begins at `from` at the
     /// earliest. Returns when it is time for the next one.
     pub(super) fn what_is_over(&self, state: &mut State, now: i64, from: i64, found: &mut Found) -> Option<i64> {
-        let rules: BTreeMap<&str, &ReadingRule> = self.readings.iter().map(|rule| (&*rule.name, rule)).collect();
-        let mut next = None::<i64>;
+        // Rows that a rule still has to look at can be what it waits for.
+        let waits = |rule: Option<&Arc<str>>| state.whole.waits(rule);
+        let is_held_up = waits(None) || self.readings.iter().any(|rule| waits(Some(&rule.name)));
+        let mut next = is_held_up.then(|| now.saturating_add(AGAIN));
+        if waits(None) {
+            return next;
+        }
+        let rules: BTreeMap<&str, &ReadingRule> =
+            self.readings.iter().filter(|rule| !waits(Some(&rule.name))).map(|rule| (&*rule.name, rule)).collect();
         for (name, series) in state.series.iter_mut().chain(&mut state.groups) {
             for (rule, memory) in &mut series.rules {
                 if memory.waits.is_none() && memory.joined.is_none() {
@@ -524,12 +567,21 @@ impl ReadingRule {
 }
 
 impl Found {
+    /// Adds what was found later.
+    pub(super) fn join(&mut self, later: Self) {
+        let Self { events, skipped, failed, changed } = later;
+        self.events.extend(events);
+        self.skipped += skipped;
+        self.failed += failed;
+        self.changed |= changed;
+    }
+
     fn add(&mut self, rule: &ReadingRule, state: &mut State, outcome: Outcome) {
         self.failed += outcome.failed;
         self.events.extend(outcome.events);
         for (name, last, memory) in outcome.memories {
             self.changed = true;
-            let known = state.of(rule.grouping > 0).entry(name).or_default();
+            let known = state.of(rule.grouping > 0).entry(name).or_insert_with(|| Series { last, ..Series::default() });
             if rule.grouping > 0 {
                 known.last = known.last.max(last);
             }

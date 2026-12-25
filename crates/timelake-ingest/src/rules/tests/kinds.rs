@@ -220,8 +220,21 @@ async fn undisturbed(kind: &Kind, rows: &[Row]) -> Vec<String> {
     log.by_time()
 }
 
+/// Whether no rule has to look at a commit again.
+async fn has_caught_up(journal: &Journal) -> bool {
+    let known = journal.read(WHOLE).await.unwrap();
+    let left = known.state.whole.count_skipped();
+    journal.keep(WHOLE, known);
+    left == 0
+}
+
+/// Lets all rules fail the next `times` times that they look at rows.
+fn fail(kind: &Kind, times: u32) {
+    kind.rules.readings.iter().for_each(|rule| rule.failures.store(times, Ordering::SeqCst));
+}
+
 /// Cuts `rows` into batches at random. Each is looked at soon after its last row arrived, some more than once and with
-/// other cuts, and processes end after they stored what they found.
+/// other cuts, processes end after they stored what they found, and now and then the rules fail for some looks.
 async fn disturbed(kind: &Kind, rows: &[Row], rng: &mut StdRng) -> Vec<String> {
     let (objects, log) = (Arc::new(InMemory::new()), Arc::<Log>::default());
     let mut journal = kind.journal(&objects, &log);
@@ -233,6 +246,10 @@ async fn disturbed(kind: &Kind, rows: &[Row], rng: &mut StdRng) -> Vec<String> {
             end -= 1;
         }
         let from = if rng.random_bool(0.3) { rng.random_range(0..=done) } else { done };
+        if rng.random_bool(0.1) && has_caught_up(&journal).await {
+            // The first three belong to one look, and the others hold up the rule for that many more.
+            fail(kind, rng.random_range(3..8));
+        }
         now = now.max(rows[end - 1].arrives + rng.random_range(0..3));
         // Another row may already have arrived that waits for its commit.
         for _ in 0..rng.random_range(0..3) {
@@ -246,6 +263,7 @@ async fn disturbed(kind: &Kind, rows: &[Row], rng: &mut StdRng) -> Vec<String> {
         }
         done = end;
     }
+    fail(kind, 0);
     for hours in 1..20 {
         kind.look(&journal, &[], now + hours * 3_600).await;
     }

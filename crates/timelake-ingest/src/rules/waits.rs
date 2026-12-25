@@ -31,11 +31,6 @@ pub(super) struct Waits {
 }
 
 impl Check {
-    /// Whether every row matters to it, and not only the newest one.
-    pub(super) fn counts_rows(self) -> bool {
-        matches!(self, Self::TooOften { .. } | Self::Expected { .. })
-    }
-
     /// Until when the clock has to get for a change that no row has made, and when that wait began.
     pub(super) fn due(memory: &Memory) -> Option<(i64, i64)> {
         let waits = memory.waits.as_deref()?;

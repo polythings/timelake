@@ -71,7 +71,7 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   A rule can also ask for several bad readings in a row (`count`), too many rows in a short time (`too_often`), or a row
   that has to follow another one (`expected`), and look at a group of series as one (`per`). `min_interval` joins events
   that come too fast into one that counts them, and with `late_rows: count` every row counts once, whenever it arrives.
-  A commit that a rule fails on is looked at again later, or with `timelake-ingest rules retry`.
+  A commit that a rule fails on is looked at again with the next ones, or with `timelake-ingest rules retry`.
 - `Table::rows_of_batch` in Rust returns the rows that the append with a batch id wrote, while the table's history has it.
   `Table::has_batch` says whether it does, which is also so when the files are gone by now.
 - `timelake-catalog`, an Iceberg REST catalog over a warehouse's tables, for engines that find tables through a catalog. It

@@ -2,8 +2,8 @@
 //! a row for each series and rule, which is fast to write and can be queried. The events that were
 //! found on the way to this state are in the same file, a row each in a column of their own.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::sync::{Arc, LazyLock};
 
 use bytes::Bytes;
 use chrono::Utc;
@@ -76,6 +76,12 @@ pub(super) struct Whole {
 pub(super) struct Skipped {
     /// `None` if it was no rule by itself that failed.
     pub rule: Option<Arc<str>>,
+    /// The file with its rows, as they came ([`Journal::put_rows`](super::journal::Journal::put_rows)).
+    pub file: String,
+    /// When they came (µs).
+    pub at: i64,
+    /// How many looks have failed since the one that it came with.
+    pub tries: u32,
     /// The ids that its rows were appended under.
     pub batches: Vec<Arc<str>>,
     /// The times of its first and its last row (µs).
@@ -83,6 +89,10 @@ pub(super) struct Skipped {
     pub rows: usize,
     pub reason: String,
 }
+
+/// So many looks a rule tries a commit again before it goes on without it. Until then, the later ones wait, so that a
+/// failure that passes changes nothing.
+const LOOKS: u32 = 5;
 
 /// How many commits are remembered that rules failed on.
 const MOST_SKIPPED: usize = 100;
@@ -96,17 +106,51 @@ impl Whole {
         first
     }
 
-    /// Remembers that a commit has to be looked at again.
-    pub(super) fn skip(&mut self, skipped: Skipped) {
-        if self.skipped.len() < MOST_SKIPPED {
-            self.skipped.push(skipped);
-        } else {
+    /// Remembers that a commit has to be looked at again. Returns whether there is place for it.
+    pub(super) fn skip(&mut self, mut skipped: Skipped) -> bool {
+        if self.skipped.len() == MOST_SKIPPED {
             self.more_skipped += 1;
+            return false;
         }
+        if self.has_given_up(&skipped) {
+            skipped.tries = LOOKS;
+        }
+        self.skipped.push(skipped);
+        true
+    }
+
+    /// Remembers that another look at `skipped` has failed. If there is no hope, the rule goes on without it at once.
+    pub(super) fn skip_again(&mut self, mut skipped: Skipped, reason: String, is_hopeless: bool) {
+        let is_last = is_hopeless || self.has_given_up(&skipped);
+        (skipped.tries, skipped.reason) = (if is_last { LOOKS } else { skipped.tries + 1 }, reason);
+        self.skipped.push(skipped);
+    }
+
+    /// Whether the rule goes on without a commit that it failed on. Then the failure isn't one that passes, and holding
+    /// up the rule for the next one would only make its events late.
+    fn has_given_up(&self, skipped: &Skipped) -> bool {
+        self.skipped.iter().any(|other| other.rule == skipped.rule && !other.waits())
+    }
+
+    /// Whether `rule` has to look at an earlier commit first, or all rules, for `None`.
+    pub(super) fn waits(&self, rule: Option<&Arc<str>>) -> bool {
+        self.skipped.iter().any(|skipped| skipped.rule.as_ref() == rule && skipped.waits())
+    }
+
+    /// The files with rows that have to be looked at again.
+    pub(super) fn files(&self) -> BTreeSet<String> {
+        self.skipped.iter().map(|skipped| skipped.file.clone()).collect()
     }
 
     pub(super) fn count_skipped(&self) -> usize {
         self.skipped.len() + self.more_skipped
+    }
+}
+
+impl Skipped {
+    /// Whether the rule looks at nothing else before it has looked at this.
+    pub(super) fn waits(&self) -> bool {
+        self.tries < LOOKS
     }
 }
 
@@ -116,9 +160,17 @@ pub(super) struct Series {
     pub last: i64,
     /// By the rule's name, for those that remember something.
     pub rules: BTreeMap<Arc<str>, Memory>,
+    /// For a rule that has to look at some of the rows again: the time of the newest one that it has looked at, or
+    /// `i64::MIN`. It is never in a group.
+    pub behind: BTreeMap<Arc<str>, i64>,
 }
 
 impl Series {
+    /// The time of the newest row that `rule` has looked at.
+    pub(super) fn last_of(&self, rule: &str) -> i64 {
+        self.behind.get(rule).copied().unwrap_or(self.last)
+    }
+
     fn has_raised(&self) -> bool {
         self.rules.values().any(|memory| memory.raised || memory.joined.as_ref().is_some_and(|j| j.held.is_some()))
     }
@@ -146,9 +198,19 @@ impl State {
     pub(super) fn keep_rules(&mut self, names: &HashSet<Arc<str>>) {
         for series in self.series.values_mut().chain(self.groups.values_mut()) {
             series.rules.retain(|name, _| names.contains(name));
+            series.behind.retain(|name, _| names.contains(name));
         }
         self.groups.retain(|_, group| !group.rules.is_empty());
         self.whole.skipped.retain(|skipped| skipped.rule.as_ref().is_none_or(|rule| names.contains(rule)));
+    }
+
+    /// Forgets how far rules have come that have nothing to look at again: as far as all others.
+    pub(super) fn tidy_behind(&mut self) {
+        let behind: HashSet<&Arc<str>> =
+            self.whole.skipped.iter().filter_map(|skipped| skipped.rule.as_ref()).collect();
+        for series in self.series.values_mut().filter(|series| !series.behind.is_empty()) {
+            series.behind.retain(|rule, _| behind.contains(rule));
+        }
     }
 
     /// Forgets series until there are at most `most`, first those without an incident, and of these
@@ -285,7 +347,12 @@ impl State {
                 names.insert(rule.clone());
                 rule
             });
-            series.rules.insert(rule, columns.memory(row)?);
+            let behind = columns.behind.as_ref().filter(|behind| behind.is_valid(row)).map(|behind| behind.value(row));
+            let memory = columns.memory(row)?;
+            if behind.is_none() || memory != Memory::default() {
+                series.rules.insert(rule.clone(), memory);
+            }
+            series.behind.extend(behind.map(|behind| (rule, behind)));
         }
         Ok(())
     }
@@ -298,13 +365,21 @@ struct Row<'a> {
     /// The time of the newest row.
     last: i64,
     rule: Option<(&'a str, &'a Memory)>,
+    /// The time of the newest row that the rule has looked at, if it isn't that.
+    behind: Option<i64>,
 }
 
 /// The rows of `series`: one for each rule, or one without a rule.
 fn rows_of<'a>(is_group: bool, name: &'a str, series: &'a Series) -> impl Iterator<Item = Row<'a>> {
+    static NOTHING: LazyLock<Memory> = LazyLock::new(Memory::default);
+    let only_behind = series.behind.keys().filter(|rule| !series.rules.contains_key(*rule));
+    let only_behind = only_behind.map(|rule| Some((&**rule, &*NOTHING)));
     let rules = series.rules.iter().map(|(rule, memory)| Some((&**rule, memory)));
-    let none = series.rules.is_empty().then_some(None);
-    rules.chain(none).map(move |rule| Row { is_group, name, last: series.last, rule })
+    let none = (series.rules.is_empty() && series.behind.is_empty()).then_some(None);
+    rules.chain(only_behind).chain(none).map(move |rule| {
+        let behind = rule.and_then(|(rule, _)| series.behind.get(rule).copied());
+        Row { is_group, name, last: series.last, rule, behind }
+    })
 }
 
 /// The events among stored `rows`.
@@ -426,6 +501,8 @@ fn own_fields() -> Vec<Field> {
         Field::new("last", time_type(), true),
         // Null if no rule remembers anything of the series.
         Field::new("rule", DataType::Utf8, true),
+        // Null if the rule has looked at all rows up to `last`.
+        Field::new("behind", time_type(), true),
     ];
     let numbers = NUMBERS.iter().map(|number| Field::new(number.name, number.kind.data_type(), true));
     let last = [
@@ -445,6 +522,7 @@ fn columns(rows: &[Row<'_>]) -> Result<Vec<ArrayRef>, ArrowError> {
         Arc::new(StringArray::from_iter_values(rows.iter().map(|row| row.name))),
         cast(&Int64Array::from_iter_values(rows.iter().map(|row| row.last)), &time_type())?,
         Arc::new(StringArray::from_iter(rows.iter().map(|row| row.rule.map(|(name, _)| name)))),
+        cast(&rows.iter().map(|row| row.behind).collect::<Int64Array>(), &time_type())?,
     ];
     for Number { kind, get, .. } in &NUMBERS {
         let numbers: Int64Array = memories().map(|memory| get(memory?)).collect();
@@ -479,6 +557,7 @@ struct Columns {
     series: StringArray,
     last: Int64Array,
     rule: StringArray,
+    behind: Option<Int64Array>,
     /// Those of [`NUMBERS`].
     numbers: Vec<Option<Int64Array>>,
     before_value: Option<Float64Array>,
@@ -508,6 +587,7 @@ impl Columns {
             series,
             last: last.ok_or(r#"it has no column "last""#)?,
             rule: text("rule")?,
+            behind: number("behind", Kind::Time)?,
             numbers,
             before_value: value("before_value")?.cloned(),
             held_value: value("held_value")?.cloned(),
@@ -562,7 +642,7 @@ fn typed<'a, T>(
 /// `memory` after it was stored and read.
 #[cfg(test)]
 pub(super) fn stored(memory: &Memory) -> Memory {
-    let series = Series { last: 0, rules: BTreeMap::from([("r".into(), memory.clone())]) };
+    let series = Series { rules: BTreeMap::from([("r".into(), memory.clone())]), ..Series::default() };
     let state = State { series: HashMap::from([("s".into(), series)]), ..State::default() };
     let file = state.encode("t", &[]).unwrap();
     State::decode(file.into(), "t").unwrap().unwrap().0.series["s"].rules["r"].clone()
@@ -578,7 +658,7 @@ mod tests {
     fn series(last: i64, raised: bool) -> Series {
         let before = Some(Reading { time: last, value: 0.1 + 0.2 });
         let memory = Memory { since: Some(last - 1), raised, before, ..Memory::default() };
-        Series { last, rules: BTreeMap::from([("hot".into(), memory)]) }
+        Series { last, rules: BTreeMap::from([("hot".into(), memory)]), ..Series::default() }
     }
 
     /// A memory with everything that there is, each with a value of its own.
@@ -645,10 +725,13 @@ mod tests {
         several.rules.insert("often".into(), everything());
         several.rules.insert("fast".into(), Memory::default());
         state.series.insert(r#"{"device":"a\"\n"}"#.into(), several);
-        state.series.insert("{}".into(), Series { last: i64::MIN, rules: BTreeMap::new() });
+        state.series.insert("{}".into(), Series { last: i64::MIN, ..Series::default() });
         // A group can have the name of a series.
         state.groups.insert("{}".into(), series(9, true));
         let skipped = Skipped {
+            file: "f".into(),
+            at: 7,
+            tries: 1,
             rule: Some("hot".into()),
             batches: vec!["a".into(), "b".into()],
             times: Some((1, 2)),
@@ -727,13 +810,31 @@ mod tests {
         State::decode(Bytes::from_static(b"{}"), "one").unwrap_err();
     }
 
+    #[test]
+    fn how_far_a_rule_has_come_is_stored() {
+        let mut state = State::default();
+        for (name, behind) in [("a", 3), ("b", i64::MIN)] {
+            let mut series = series(7, name == "a");
+            // One remembers something of the series, and the other one doesn't.
+            series.behind = [("hot", behind), ("other", 5)].map(|(rule, time)| (rule.into(), time)).into();
+            state.series.insert(name.into(), series);
+        }
+        let read = State::decode(state.encode("t", &[]).unwrap().into(), "t").unwrap().unwrap().0;
+        assert_eq!(read, state);
+        assert_eq!((read.series["b"].last_of("hot"), read.series["b"].last_of("third")), (i64::MIN, 7));
+        // Only as long as there is something to look at again.
+        let mut state = read;
+        state.tidy_behind();
+        assert!(state.series.values().all(|series| series.behind.is_empty()));
+    }
+
     /// The columns of a kind of rule that came later are missing in an older file, and those of one that
     /// this version doesn't know are left alone.
     #[test]
     fn a_state_with_other_columns_is_read() {
         let memory = everything();
         let schema = Arc::new(Schema::new(own_fields()));
-        let row = Row { is_group: false, name: "s", last: 7, rule: Some(("hot", &memory)) };
+        let row = Row { is_group: false, name: "s", last: 7, rule: Some(("hot", &memory)), behind: None };
         let rows = RecordBatch::try_new(schema, columns(&[row]).unwrap()).unwrap();
         let read = |names: &[&str]| {
             let kept = names.iter().map(|name| (*name, rows[*name].clone(), true));
@@ -777,7 +878,10 @@ mod tests {
         for (name, times) in [("a", vec![1, 5, 9]), ("b", vec![2, 3])] {
             let waits = Waits { hashes: vec![7; times.len()], times, ..Waits::default() };
             let memory = Memory { waits: Some(Box::new(waits)), ..Memory::default() };
-            state.series.insert(name.into(), Series { last: 9, rules: BTreeMap::from([("r".into(), memory)]) });
+            state.series.insert(
+                name.into(),
+                Series { last: 9, rules: BTreeMap::from([("r".into(), memory)]), ..Series::default() },
+            );
         }
         let times = |state: &State, name| {
             let waits = state.series[name].rules["r"].waits.clone().unwrap();

@@ -1048,3 +1048,249 @@ async fn a_state_that_cannot_be_read_stops_the_pipeline() {
     commit(&pipeline, ndjson(&[reading("a", 1, 90.0)])).await;
     assert_eq!(events(&dir).await, ["1 raised hot a 1 90.0"]);
 }
+
+/// Review of #517: the panic isn't caught, and comes again with each attempt.
+#[tokio::test]
+async fn review_the_pipeline_goes_on_with_too_many_occurrences() {
+    let dir = TempDir::new().unwrap();
+    let rules = "limits: {max_rule_series: 2}
+rules:
+  - {name: all, late_rows: count, too_often: {count: 20, within: 1h}}
+  - {name: signals, too_often: {count: 3, within: 1h}}\n";
+    let pipeline = Pipeline::open(config(&dir, rules)).await.unwrap();
+    commit(&pipeline, ndjson(&[ago("a", 100), ago("a", 99)])).await;
+    let many: Vec<_> = (0..40).map(|n| ago("b", 90 - n)).collect();
+    let committed = tokio::time::timeout(Duration::from_secs(20), commit(&pipeline, ndjson(&many))).await;
+    assert!(committed.is_ok(), "{:?}", pipeline.stats());
+}
+
+fn rules_of(pipeline: &Pipeline) -> Arc<crate::rules::Rules> {
+    pipeline.shared.steps.current().rules.clone().unwrap()
+}
+
+/// A rule fails on a batch. The process ends before it answers, so the batch comes again to another one, where the
+/// rule fails (or not) once more. Then it comes a third time, after the retry.
+#[tokio::test]
+async fn review_a_batch_that_comes_again_after_a_failure_counts_once() {
+    let mut wrong = vec![];
+    for rule in [
+        "{name: r, settle: 9000h, too_often: {count: 2, within: 1h}}",
+        "{name: r, settle: 9000h, late_rows: count, too_often: {count: 2, within: 1h}}",
+        "{name: r, range: {column: value, max: 80, count: 2}}",
+        "{name: r, range: {column: value, max: 80}}",
+    ] {
+        for fails_again in [false, true] {
+            let dir = TempDir::new().unwrap();
+            let config = config(&dir, &format!("rules: [{rule}]\n"));
+            let one = ndjson(&[reading("a", 1, 90.0)]).with_id("one");
+            for fails in [true, fails_again] {
+                let pipeline = Pipeline::open(config.clone()).await.unwrap();
+                rules_of(&pipeline).fail(if fails { u32::MAX } else { 0 });
+                commit(&pipeline, one.clone()).await;
+            }
+            let pipeline = Pipeline::open(config).await.unwrap();
+            let left = rules_of(&pipeline).retry_all(Otherwise::Keep).await.unwrap();
+            rules_of(&pipeline).publish(WHOLE).await.unwrap();
+            commit(&pipeline, one).await;
+            let expected = usize::from(rule.ends_with("80}}"));
+            let events = events(&dir).await;
+            if left != 0 || events.len() != expected {
+                wrong.push(format!("{rule} fails again: {fails_again}, left: {left}, {events:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Two processes, failures, restarts, and batches that come again, with and without ids. Each row counts once.
+#[tokio::test]
+async fn review_each_row_counts_once_in_any_order_of_failures() {
+    let mut wrong = vec![];
+    for seed in 0..40 {
+        let mut random = StdRng::seed_from_u64(seed);
+        let count = 12 + u32::try_from(seed % 2).unwrap();
+        let rule = format!("{{name: r, settle: 9000h, late_rows: count, too_often: {{count: {count}, within: 1h}}}}");
+        let dir = TempDir::new().unwrap();
+        let config = config(&dir, &format!("rules: [{rule}]\n"));
+        let batches: Vec<Batch> = (0..6_u32)
+            .map(|n| {
+                let batch = ndjson(&[reading("a", n, 1.0), reading("a", n + 100, 1.0)]);
+                if n % 3 == 0 { batch } else { batch.with_id(format!("b{n}")) }
+            })
+            .collect();
+        let mut open = [Pipeline::open(config.clone()).await.unwrap(), Pipeline::open(config.clone()).await.unwrap()];
+        for step in 0..14 {
+            let at = random.random_range(0..2);
+            if random.random_bool(0.2) {
+                open[at] = Pipeline::open(config.clone()).await.unwrap();
+            }
+            let pipeline = &open[at];
+            rules_of(pipeline).fail(if random.random_bool(0.4) { u32::MAX } else { 0 });
+            let first = if step < 6 { step } else { random.random_range(0..6) };
+            let pushed = [first, random.random_range(0..6)].map(|n| pipeline.push(batches[n].clone()).unwrap());
+            pipeline.flush().await.unwrap();
+            for one in pushed {
+                one.committed().await.unwrap();
+            }
+            rules_of(pipeline).fail(0);
+            if random.random_bool(0.2) {
+                rules_of(pipeline).retry_all(Otherwise::Keep).await.unwrap();
+            }
+        }
+        let last = Pipeline::open(config).await.unwrap();
+        let left = rules_of(&last).retry_all(Otherwise::Keep).await.unwrap();
+        rules_of(&last).publish(WHOLE).await.unwrap();
+        let events = events(&dir).await;
+        if left != 0 || events.len() != usize::from(count == 12) {
+            wrong.push(format!("seed {seed}, left {left}: {events:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// As `process_that_ends`, with any rules. The first of them fails on `batch` if `fails`.
+fn review_process_that_ends(dir: &TempDir, rules: &str, stop: Stop, before: Vec<Batch>, batch: Batch, fails: bool) {
+    let process = Runtime::new().unwrap();
+    let unblock = process.block_on(async {
+        let last = before.last().cloned();
+        deliver(dir, rules, before).await;
+        let saved = newest_state(dir, "_all");
+        let fault = match stop {
+            Stop::Rows => Fault::HangBefore,
+            Stop::State => Fault::HangAfter,
+            Stop::Events | Stop::Acknowledgement => Fault::None,
+        };
+        let (pipeline, table) = open_faulty(dir, rules, fault).await;
+        let mut unblock = None;
+        if matches!(stop, Stop::Events) {
+            if let Some(last) = last {
+                commit(&pipeline, last).await;
+            }
+            unblock = Some(block_events(dir));
+        }
+        rules_of(&pipeline).fail(if fails { u32::MAX } else { 0 });
+        let receipt = pipeline.push(batch).unwrap();
+        match stop {
+            Stop::Rows | Stop::State => reach(pipeline.clone(), table, receipt).await,
+            Stop::Events => {
+                let stored = async {
+                    while newest_state(dir, "_all") == saved {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                };
+                tokio::select! {
+                    flushed = pipeline.flush() => panic!("acknowledged without its events: {flushed:?}"),
+                    stored = tokio::time::timeout(SOON, stored) => stored.expect("no state is stored"),
+                }
+            }
+            Stop::Acknowledgement => pipeline.flush().await.unwrap(),
+        }
+        std::mem::forget(pipeline);
+        unblock
+    });
+    process.shutdown_background();
+    if let Some(unblock) = unblock {
+        unblock();
+    }
+}
+
+/// What the source sends after a process ended: what wasn't acknowledged, or all of it. Batches with ids are cut as
+/// before, and others by `size`.
+fn review_again(lines: &[String], from: usize, committed: usize, ended: &Batch, size: usize, ids: bool) -> Vec<Batch> {
+    if !ids {
+        return cut(lines, from..lines.len(), size, false);
+    }
+    let mut batches = cut(lines, from..committed, 3, true);
+    batches.push(ended.clone());
+    batches.extend(cut(lines, committed + 7..lines.len(), size, true));
+    batches
+}
+
+const REVIEW_STOPS: [Stop; 4] = [Stop::Rows, Stop::State, Stop::Events, Stop::Acknowledgement];
+
+/// The new kinds give the same events, with the same ids, wherever a process ends.
+#[test]
+fn review_the_new_kinds_give_the_same_events_wherever_a_process_ends() {
+    let rules = format!(
+        "{HELD}  - {{name: often, settle: 9000h, late_rows: count, too_often: {{count: 4, within: 3s}}}}
+  - {{name: signals, settle: 9000h, too_often: {{when: value > 80, count: 2, within: 2s}}}}
+  - {{name: answer, settle: 9000h, expected: {{start: value > 90, expect: value < 75, within: 1s}}}}
+  - {{name: twice, range: {{column: value, max: 80, count: 2}}}}
+  - {{name: rare, settle: 9000h, min_interval: 3s, range: {{column: value, max: 80}}}}\n"
+    );
+    let lines = arriving();
+    let now = |dir: &TempDir| Runtime::new().unwrap().block_on(events_with(dir, "id, incident"));
+    let undisturbed = TempDir::new().unwrap();
+    Runtime::new().unwrap().block_on(deliver(&undisturbed, &rules, cut(&lines, 0..lines.len(), 1, false)));
+    let expected = now(&undisturbed);
+    for rule in ["often", "signals", "answer", "twice", "rare"] {
+        assert!(expected.iter().any(|event| event.contains(rule)), "{rule}: {expected:#?}");
+    }
+    let mut wrong = vec![];
+    for stop in REVIEW_STOPS {
+        for (ids, committed, size) in [(false, 0, 5), (false, 6, 4), (false, 9, 18), (true, 6, 4), (true, 0, 18)] {
+            let dir = TempDir::new().unwrap();
+            let [ended] = <[Batch; 1]>::try_from(cut(&lines, committed..committed + 7, 7, ids)).unwrap();
+            review_process_that_ends(&dir, &rules, stop, cut(&lines, 0..committed, 3, ids), ended.clone(), false);
+            for from in [committed, 0] {
+                let batches = review_again(&lines, from, committed, &ended, size, ids);
+                Runtime::new().unwrap().block_on(deliver(&dir, &rules, batches));
+                let events = now(&dir);
+                if events != expected {
+                    let more: Vec<_> = events.iter().filter(|event| !expected.contains(event)).collect();
+                    let less: Vec<_> = expected.iter().filter(|event| !events.contains(event)).collect();
+                    wrong.push(format!("{stop:?} {committed} {size} ids {ids} from {from}: + {more:?} - {less:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A rule fails on the commit in which the process ends, and maybe once more when the batch comes again. Each device
+/// has nine rows, and each counts once: nine are reached, and ten never are.
+#[test]
+fn review_a_failed_commit_counts_once_wherever_a_process_ends() {
+    let times = [1, 2, 4, 3, 5, 7, 6, 8, 9];
+    let values = [70.0, 99.0, 60.0, 95.0, 70.0, 99.0, 10.0, 96.0, 70.0];
+    let lines: Vec<String> =
+        times.iter().zip(values).flat_map(|(s, v)| [reading("a", *s, v), reading("b", *s, 100.0 - v)]).collect();
+    let mut wrong = vec![];
+    for count in [9, 10] {
+        let often = format!(
+            "  - {{name: often, settle: 9000h, late_rows: count, too_often: {{count: {count}, within: 1h}}}}\n"
+        );
+        let rules = HELD.replacen("rules:\n", &format!("rules:\n{often}"), 1);
+        for stop in REVIEW_STOPS {
+            for (ids, committed, size) in [(false, 0, 5), (false, 6, 4), (true, 6, 4), (true, 0, 18)] {
+                for fails_again in [false, true] {
+                    let dir = TempDir::new().unwrap();
+                    let [ended] = <[Batch; 1]>::try_from(cut(&lines, committed..committed + 7, 7, ids)).unwrap();
+                    let before = cut(&lines, 0..committed, 3, ids);
+                    review_process_that_ends(&dir, &rules, stop, before, ended.clone(), true);
+                    let events = Runtime::new().unwrap().block_on(async {
+                        for from in [committed, 0] {
+                            let pipeline = Pipeline::open(config(&dir, &rules)).await.unwrap();
+                            for batch in review_again(&lines, from, committed, &ended, size, ids) {
+                                rules_of(&pipeline).fail(if fails_again { u32::MAX } else { 0 });
+                                commit(&pipeline, batch).await;
+                            }
+                            rules_of(&pipeline).fail(0);
+                            assert_eq!(rules_of(&pipeline).retry_all(Otherwise::Keep).await.unwrap(), 0);
+                            rules_of(&pipeline).publish(WHOLE).await.unwrap();
+                            pipeline.close(LONG).await.unwrap();
+                        }
+                        events(&dir).await
+                    });
+                    let often = events.iter().filter(|event| event.contains("often")).count();
+                    let mut once = events.clone();
+                    once.dedup();
+                    if often != if count == 9 { 2 } else { 0 } || once != events {
+                        wrong.push(format!("{count} {stop:?} {committed} {size} ids {ids} {fails_again}: {events:?}"));
+                    }
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}

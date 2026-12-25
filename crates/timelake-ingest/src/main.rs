@@ -40,7 +40,7 @@ enum RulesCommand {
         /// The pipeline's configuration (YAML).
         #[arg(env = "TIMELAKE_INGEST_CONFIG")]
         config: PathBuf,
-        /// Give up those that a rule fails on again, and those that the table's history doesn't have any more.
+        /// Give up those that a rule fails on again, and those whose rows somebody has deleted.
         #[arg(long)]
         forget: bool,
     },

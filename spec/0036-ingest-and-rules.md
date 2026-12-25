@@ -377,24 +377,33 @@ no `inf` and no `NaN`. They are written as text, which a column of numbers can't
 **If a rule fails on a commit** (D48), its rows stay in the table and are acknowledged. For a rule that counts rows
 they would be missing for good. So:
 - The rule alone is left out. The others look at the commit, and their state is stored.
-- It is tried again twice, since a failure can pass, such as one for lack of memory. Then the state records what was
-  skipped, in the same step as everything else: the rule, the commit, the span of its rows, their number, and the
-  reason.
+- It is tried again twice at once. Then the state records what was skipped, in the same step as everything else: the
+  rule, the commit, the span of its rows, their number, when they came, and the reason.
 - That shows in the log and in a metric that stays above 0. The command line and HTTP follow with
   [#488](https://github.com/polythings/timelake/issues/488).
-- What was skipped is looked at again once after a pipeline has started or has met the part, and on `timelake-ingest
-  rules retry`. When a rule changes it is, too, once rules can change
-  ([#484](https://github.com/polythings/timelake/issues/484)). The rows come from the table, by the ids that they were
-  appended under. A rule that counts takes all of them in the order of their times, late or not. Any other judges those
-  that are still the newest ones of their series, since the earlier ones are late. The record goes away in the same
-  step.
+- **The rule catches up in order** (D62). A failure can pass, such as one for lack of memory. Each later look, with rows
+  or every 10 seconds without, first tries the commit again, and what came after it waits for the rule. So the rule
+  finds what it would have found without the failure, only later. Its clock stands still meanwhile, since the row that
+  ends a wait can be among those it hasn't looked at.
+- After five such looks it goes on without the commit, or one commit that it can never look at would silence it. As long
+  as such a commit is recorded, the next failure isn't taken for one that passes, and the rule goes on at once.
+- What it went on without is looked at again once after a pipeline has started or has met the part, and on
+  `timelake-ingest rules retry`. When a rule changes it is, too, once rules can change
+  ([#484](https://github.com/polythings/timelake/issues/484)). The state has the time up to which the rule itself has
+  looked at each series of such a commit. Rows that are later count. The others are late by then, and count only for a
+  rule with `late_rows: count`. So an incident that began and ended in such a commit can be missing, and none is raised
+  that a later row has already shown to be over. The record goes away in the same step.
+- **The rows are kept in a file of their own** beside the state, `<part>/rows/<id>.arrows`, from before the state that
+  refers to it until no state does. The table has them too, but not in the order in which they came, and nothing there
+  says which part of the source they came through, or that there were two rows with the same series and time. A process
+  that ends between the two steps leaves a file that nobody refers to. It goes with the table's folder.
 - A batch that comes again together with new ones, and that this process has shown to the rules, isn't part of the
   record: the rules get no rows of it. If a rule failed on it the first time, its own record is still there.
-- A commit can have rows from several parts. So a named part takes only those of series that it knows, and `_all`
-  takes all.
-- If the commit's snapshot has expired by then, the rows can't be told from others any more. The record then stays, and
-  says so, until somebody removes it with `retry --forget`. At most 100 records are kept for each part; more only raise
-  the number.
+- If somebody deletes the file, the record stays, and says so, until it is removed with `retry --forget`. At most 100
+  records are kept for each part. Of more, only the number is, and the rule goes on as if it had looked at them.
+- If looking at the clock fails, what the rule remembers of that series stays as it was, and it is tried again after 10
+  seconds. If the events can't be made, or series can't be forgotten, the state is read again and nothing of the look
+  counts but the record.
 
 **Rule sets** (D39, D40). Rules and settings that change while the service runs come from named rule sets, each stored
 as `<table>/ingest/<pipeline>/rule-sets/<name>/v<number>.json`:
@@ -437,6 +446,9 @@ as `<table>/ingest/<pipeline>/rule-sets/<name>/v<number>.json`:
   a mistake in it is an error when the pipeline opens, if the rule has never run. One that has run before is set aside.
 - **Known and retired series.** `never_sent` counts from when a series was put into `series`. A retired one has no
   events, and its open incidents end.
+
+Until [#484](https://github.com/polythings/timelake/issues/484) is built, a rule whose kind changes under the same name
+goes on with what it remembers, and has to be renamed to begin anew.
 
 **What a change does.** Each row of the state has two hashes of what its rule and setting were: one of the limits and
 times, and one of the rest that matters. So a change is noticed also if it was made while nothing ran. Text,
@@ -586,6 +598,7 @@ batch. Its tests run offline on recorded events; `bench/e2e/kinesis.py` runs it 
 | D54 | `settle` belongs to every rule for which the clock decides something, and is twice `buffer.max_age` by default. Alternative: a setting of `expected` alone, which leaves `too_often` and `min_interval` without one | Accepted |
 | D55 | A process goes through all waits after each write, and looks once a minute for parts that nobody works on. Alternatives: a queue of deadlines at once, which saves nothing while each commit writes the complete state; or looking at every part each second, which costs a listing a second | Accepted |
 | D56 | All occurrences of a part together are limited to ten for each series that may be remembered. Beyond that, the oldest are forgotten, and older rows don't count any more. Alternative: only the limit for each group, with which the state can outgrow the memory | Accepted |
+| D62 | A rule that failed on a commit tries it again at the next looks before it looks at anything later, up to five times, and the rows are kept beside the state. Alternatives: go on at once and look at the commit later, which misses incidents although the failure has passed, or raises old ones; or read the rows from the table, which has neither their order nor the part they came through | Accepted |
 | D63 | What a process finds waiting when it starts gets `settle` from the start on, as `missing_data` counts from there. Alternative: go by the deadline alone, which raises for every row that waited for the pipeline to start | Accepted |
 
 - **Commit every 10 s by default**, not the 60 s first planned: a sender waits for the commit, and HTTP clients give up
@@ -642,3 +655,5 @@ batch. Its tests run offline on recorded events; `bench/e2e/kinesis.py` runs it 
   (#521)
 - 2026-12-25: groups, `count`, `too_often`, `expected`, `min_interval`, occurrences, and commits that a rule failed on
   (#482); D54 to D56. No `missing_data` event is raised for a series with a row from the future any more
+- 2026-12-25: after the review of #517: a rule that failed catches up in order, and a start gives rows time to come;
+  D62 and D63 (D57 to D61 belong to #484)

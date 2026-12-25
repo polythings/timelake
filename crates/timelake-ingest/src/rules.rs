@@ -40,15 +40,16 @@ use timelake::datafusion::common::DFSchema;
 use timelake::datafusion::execution::session_state::SessionState;
 use timelake::{Lake, Session, Table, TableName};
 use timelake_format::contract::duration_micros;
+use uuid::Uuid;
 
 use self::check::Check;
 use self::condition::Condition;
 use self::events::{Event, Events};
 use self::journal::Journal;
 use self::missing::{Missing, MissingData, Silent};
-use self::readings::{Found, ReadingRule};
+use self::readings::{AGAIN, Commit, Found, ReadingRule};
 pub(crate) use self::skipped::Otherwise;
-use self::state::{Forgotten, Skipped, State};
+use self::state::{Forgotten, State, Whole};
 use self::telling::Telling;
 use crate::config::{Config, LateRows, RuleConfig, RuleKind};
 use crate::destination::AppendError;
@@ -108,6 +109,21 @@ struct Seen {
     newest: u64,
     /// Whether this process knows what it waits for.
     looked: bool,
+}
+
+/// What the rules look at.
+#[derive(Clone, Copy)]
+struct Look<'a> {
+    /// Committed rows in the order they arrived. Without any, only the clock can change something.
+    rows: &'a [RecordBatch],
+    /// The ids that they were appended under.
+    batches: &'a [Arc<str>],
+    /// What the clock says (µs).
+    now: i64,
+    /// A wait begins then at the earliest (µs).
+    from: i64,
+    /// Whether to look again at every commit that a rule failed on.
+    retry: Option<Otherwise>,
 }
 
 /// What came of looking at rows.
@@ -264,63 +280,88 @@ impl Rules {
         batches: &[Arc<str>],
         now: i64,
     ) -> Result<Looked, AppendError> {
-        self.look_from(journal, part, rows, batches, now, self.from()).await
+        self.look_from(journal, part, Look { rows, batches, now, from: self.from(), retry: None }).await
     }
 
     fn from(&self) -> i64 {
         self.from.load(Ordering::SeqCst)
     }
 
-    /// As [`Self::look`]. A wait begins at `from` (µs) at the earliest.
-    async fn look_from(
-        &self,
-        journal: &Journal,
-        part: &str,
-        rows: &[RecordBatch],
-        batches: &[Arc<str>],
-        now: i64,
-        from: i64,
-    ) -> Result<Looked, AppendError> {
+    /// A look at the clock.
+    fn clock(&self) -> Look<'static> {
+        Look { rows: &[], batches: &[], now: Utc::now().timestamp_micros(), from: self.from(), retry: None }
+    }
+
+    /// Goes on from the state that `journal` has of `part`.
+    async fn look_from(&self, journal: &Journal, part: &str, look: Look<'_>) -> Result<Looked, AppendError> {
         let mut known = journal.read(part).await?;
-        let state = &mut known.state;
         // Rules that are gone are no reason to store anything.
-        state.keep_rules(&self.names);
-        let before = state.whole.clone();
-        let mut found = if rows.is_empty() {
-            Found::default()
-        } else {
-            let looked = guarded(|| self.look_at(rows, batches, state, now));
-            looked.unwrap_or_else(|reason| self.leave_out(rows, batches, state, reason))
+        known.state.keep_rules(&self.names);
+        let before = known.state.whole.clone();
+        let mut found = self.catch_up(journal, part, &mut known.state, look.retry).await?;
+        // A name of its own: whoever removes a file must not remove one that another process refers to.
+        let file = Uuid::new_v4().to_string();
+        let commit = Commit { rows: look.rows, batches: look.batches, at: look.now, file: &file };
+        let (due, events) = match guarded(|| self.go_on(part, commit, look.from, &mut known.state, &mut found, &before))
+        {
+            Ok(done) => done,
+            Err(reason) => {
+                // The state can be half of what it should be. It is read again, and nothing of this look counts.
+                tracing::error!(pipeline = %self.counters.pipeline, part, "the rules can't look at a commit: {reason}");
+                known = journal.read(part).await?;
+                known.state.keep_rules(&self.names);
+                let failed = look.rows.iter().map(RecordBatch::num_rows).sum();
+                found = Found { failed, ..Found::default() };
+                if !look.rows.is_empty() {
+                    Self::leave_out(commit, &mut known.state, reason);
+                }
+                (Some(look.now.saturating_add(AGAIN)), (!look.rows.is_empty()).then(Vec::new))
+            }
         };
-        let due = self.what_is_over(state, now, from, &mut found);
-        let Found { events, skipped, failed, changed } = found;
-        let mut count = events.len();
-        let skipped_commits = if changed || state.whole != before {
-            let events = self.finish(part, state, events).map_err(timelake::Error::from)?;
-            count = events.iter().map(RecordBatch::num_rows).sum();
-            let skipped_commits = state.whole.count_skipped();
+        let (skipped_commits, count) =
+            (known.state.whole.count_skipped(), events.iter().flatten().map(RecordBatch::num_rows).sum());
+        if let Some(events) = events {
+            let files = known.state.whole.files();
+            let is_new = files.contains(&file);
+            if is_new {
+                journal.put_rows(part, &file, look.rows).await?;
+            }
             if !journal.write(part, known, events).await? {
+                journal.remove_rows(part, is_new.then_some(file)).await;
                 return Ok(Looked::Refused);
             }
-            skipped_commits
+            journal.remove_rows(part, before.files().into_iter().filter(|file| !files.contains(file))).await;
         } else {
-            let skipped_commits = state.whole.count_skipped();
             journal.keep(part, known);
-            skipped_commits
-        };
+        }
         self.note(journal, part, due, skipped_commits);
-        add(&self.counters.rule_skips, skipped);
-        add(&self.counters.rule_errors, failed);
+        add(&self.counters.rule_skips, found.skipped);
+        add(&self.counters.rule_errors, found.failed);
         Ok(Looked::Stored { events: count })
     }
 
-    /// No rule could look at `rows`. It would be the same the next time, and the rows are in the table. They are
-    /// acknowledged, or a mistake in the rules would keep the pipeline from storing anything.
-    fn leave_out(&self, rows: &[RecordBatch], batches: &[Arc<str>], state: &mut State, reason: String) -> Found {
-        tracing::error!(pipeline = %self.counters.pipeline, "the rules can't look at a commit: {reason}");
-        let rows = rows.iter().map(RecordBatch::num_rows).sum();
-        state.whole.skip(Skipped { rule: None, batches: batches.to_vec(), times: None, rows, reason });
-        Found { failed: rows, ..Found::default() }
+    /// Looks at `commit` and at the clock, and adds what comes of it to `found`. Returns when the clock changes something
+    /// next, and the rows of the events table, unless there is nothing to store: `before` is what was stored.
+    fn go_on(
+        &self,
+        part: &str,
+        commit: Commit<'_>,
+        from: i64,
+        state: &mut State,
+        found: &mut Found,
+        before: &Whole,
+    ) -> Result<(Option<i64>, Option<Vec<RecordBatch>>), ArrowError> {
+        if !commit.rows.is_empty() {
+            if state.whole.waits(None) {
+                Self::leave_out(commit, state, "the rules have to look at an earlier commit first".into());
+            } else {
+                found.join(self.look_at(commit, state)?);
+            }
+        }
+        let due = self.what_is_over(state, commit.at, from, found);
+        let has_changed = found.changed || state.whole != *before;
+        let events = has_changed.then(|| self.finish(part, state, std::mem::take(&mut found.events))).transpose()?;
+        Ok((due, events))
     }
 
     /// Forgets what there are too many of, and makes the rows of the events table for `events` and for what ends with
@@ -430,7 +471,7 @@ impl Rules {
 
     /// Does what it is time for in `part`, whoever has looked at it last. A wait begins at `from` (µs) at the earliest.
     async fn look_at_clock(&self, part: &str, from: i64) -> Result<(), AppendError> {
-        let look = || self.look_from(&self.journal, part, &[], &[], Utc::now().timestamp_micros(), from);
+        let look = || self.look_from(&self.journal, part, Look { from, ..self.clock() });
         if self.until_stored(part, look).await? {
             self.publish_now(part).await?;
         }
