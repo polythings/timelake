@@ -450,7 +450,7 @@ async fn a_batch_whose_series_has_another_name_the_second_time_is_looked_at() {
         TableOptions { time_column: Some("time".into()), series_key: vec!["id".into()], ..TableOptions::default() };
     let names = lake(&dir).create_table("iot.names", &schema, options).await.unwrap();
     let name = |name: &str| {
-        let time = TimestampMicrosecondArray::from(vec![0]).with_timezone("UTC");
+        let time = TimestampMicrosecondArray::from(vec![0]).with_timezone("+00:00");
         let [id, name] = ["a", name].map(|text| Arc::new(StringArray::from(vec![text])) as ArrayRef);
         [RecordBatch::try_new(schema.clone(), vec![Arc::new(time), id, name]).unwrap()]
     };

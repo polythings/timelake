@@ -175,11 +175,15 @@ impl Committer {
         let mut known = known.into_iter();
         let mut there = vec![];
         for (batch, id) in batches.into_iter().zip(ids) {
-            if id.is_some() && known.next() == Some(true) {
+            let seen = look && self.key(&batch).is_some_and(|id| self.seen.has(&id));
+            let found = id.is_some() && known.next() == Some(true);
+            if seen || found {
                 add(&self.counters.duplicates, 1);
+            }
+            if found {
                 there.push(InTable { batch, id, how: In::Before });
             } else {
-                batch.settle(false);
+                batch.settle(seen);
             }
         }
         Ok(there)
@@ -474,6 +478,22 @@ mod tests {
     use std::collections::HashSet;
 
     use super::*;
+
+    #[test]
+    fn the_last_ids_are_kept() {
+        let seen = Seen::default();
+        let ids: Vec<Arc<str>> = (0..SEEN + 2).map(|n| n.to_string().into()).collect();
+        for id in &ids[..SEEN] {
+            seen.add(id);
+        }
+        // One that comes again takes no place of another.
+        seen.add(&ids[1]);
+        assert!(ids[..SEEN].iter().all(|id| seen.has(id)));
+        for (forgotten, id) in ids[SEEN..].iter().enumerate() {
+            seen.add(id);
+            assert!(!seen.has(&ids[forgotten]) && ids[forgotten + 1..=SEEN + forgotten].iter().all(|id| seen.has(id)));
+        }
+    }
 
     /// Two batches with one key would be one batch to the table, and the second would be lost.
     #[test]
