@@ -2,7 +2,7 @@ export const metadata = { title: "Storage & configuration" }
 
 # Storage & configuration
 
-Timelake uses the Rust `object_store` crate for everything: Iceberg metadata, Parquet data, and query scans. The warehouse URL picks the backend.
+Timelake uses the Rust `object_store` crate for everything: Iceberg metadata, Parquet data, and query scans. The warehouse URL picks the backend. [Object stores](/docs/storage/stores) says how to set up each store, and what we have tested on it.
 
 | Scheme | Backend | Credentials |
 | --- | --- | --- |
@@ -176,7 +176,8 @@ Before an opened lake creates its first table, Timelake writes an object of its 
 | Local disk, RustFS | Tested by CI on every change, with several writers that commit at once. |
 | AWS S3 | Used by the weekly [benchmark](/benchmarks), with one writer per table. |
 | S3 Express One Zone | Tested once, for correctness only. |
-| Tigris, GCS, Azure Blob Storage, Cloudflare R2, MinIO, and others | Documented by the stores, not tested with several Timelake writers. For Tigris, see below. |
+| Tigris, GCS, Azure Blob Storage, Cloudflare R2, and MinIO | Documented by the stores, not tested with several Timelake writers. For Tigris, see below. |
+| Wasabi, Backblaze B2 | Not mentioned in their documentation, and not tested. See [Object stores](/docs/storage/stores#wasabi). |
 
 A table created elsewhere isn't tested when it is opened. To test a store by hand, check that a second put-if-absent of the same key fails (add `--endpoint-url` for the store):
 

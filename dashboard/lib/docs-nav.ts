@@ -120,7 +120,11 @@ export const DOCS_NAV: { title: string; items: DocsLink[] }[] = [
       { href: "/docs/rollups", label: "Rollups" },
       { href: "/docs/ingestion", label: "Ingestion" },
       { href: "/docs/settings", label: "Settings" },
-      { href: "/docs/storage", label: "Storage & configuration" },
+      {
+        href: "/docs/storage",
+        label: "Storage & configuration",
+        items: [{ href: "/docs/storage/stores", label: "Object stores" }],
+      },
       { href: "/docs/upgrading", label: "Upgrading" },
     ],
   },
