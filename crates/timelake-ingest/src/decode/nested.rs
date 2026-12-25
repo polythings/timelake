@@ -3,7 +3,6 @@
 
 use std::borrow::Cow;
 use std::fmt;
-use std::io::Read as _;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -135,7 +134,7 @@ impl Nesting {
         let _ = items(&message, |_, item| match &read {
             Ok(layout) => self.list(item, layout, Some(&around), each),
             Err(reason) => {
-                each(Found { text: item, layout: Err(reason.clone()), around: std::slice::from_ref(&around) })
+                each(Found { text: item, layout: Err(reason.clone()), around: std::slice::from_ref(&around) });
             }
         });
     }

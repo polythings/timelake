@@ -15,16 +15,16 @@ use rand::seq::IndexedRandom;
 use rand::{RngExt, SeedableRng};
 use tempfile::TempDir;
 use timelake::arrow::array::{
-    ArrayRef, DictionaryArray, Float64Array, Int8Array, ListArray, RecordBatch, StringArray, StructArray,
+    ArrayRef, AsArray, DictionaryArray, Float64Array, Int8Array, ListArray, RecordBatch, StringArray, StructArray,
     TimestampMicrosecondArray,
 };
 use timelake::arrow::compute::cast;
 use timelake::arrow::datatypes::{DataType, Int64Type};
 use timelake::arrow::ipc::CompressionType;
 use timelake::arrow::ipc::writer::{IpcWriteOptions, StreamWriter};
-use timelake::{Lake, TableOptions};
+use timelake::{Lake, Session, TableOptions};
 use timelake_ingest::config::EpochUnit;
-use timelake_ingest::{Config, Payload, Pipeline};
+use timelake_ingest::{Batch, Config, Message, Payload, Pipeline};
 
 /// Counts this process's memory, so this file has one test.
 #[global_allocator]
@@ -188,6 +188,33 @@ fn bombs() -> Vec<Payload> {
     ]
 }
 
+/// A message of 1.4 MB with 100,000 readings, and a text next to them that each of them gets: 10 GB as
+/// rows. It is a dead letter as it was sent, and the message that came with it is stored. Returns how
+/// much memory that took.
+async fn one_text_for_many_readings(pipeline: &Pipeline, lake: &Lake) -> usize {
+    let message = |readings: usize| {
+        let readings = vec![r#"{"value": 1}"#; readings].join(",");
+        format!(r#"{{"device": "{}", "readings": [{readings}]}}"#, "x".repeat(100_000))
+    };
+    let (large, small) = (message(100_000), message(3));
+    let batch = [&large, &small].map(|text| Message::new(Payload::Json(text.clone().into())));
+    let before = MEMORY.current_usage();
+    MEMORY.reset_peak_usage();
+    let receipt = pipeline.input("nested").unwrap().push(batch.into_iter().collect::<Batch>()).unwrap();
+    pipeline.flush().await.unwrap();
+    let done = receipt.committed_within(Duration::from_secs(60)).await.unwrap();
+    let most = MEMORY.peak_usage() - before;
+    assert_eq!((done.rows, done.rejected, done.rejections[0].message), (3, 1, 0));
+    assert!(done.rejections[0].reason.contains("limits.max_held_bytes"), "{:?}", done.rejections);
+    assert_eq!(pipeline.stats().failing, None);
+    let sql = "SELECT payload FROM iot.r_dead_letter WHERE input = 'nested'";
+    let letters = Session::new(lake.clone()).sql(sql).await.unwrap().collect().await.unwrap();
+    let letters: Vec<_> = letters.iter().flat_map(|rows| cast(rows.column(0), &DataType::Utf8)).collect();
+    let letters: Vec<_> = letters.iter().flat_map(|payload| payload.as_string::<i32>().iter().flatten()).collect();
+    assert!(letters == [large], "{} dead letters", letters.len());
+    most
+}
+
 #[tokio::test]
 async fn garbage_is_answered_within_the_memory_limit() {
     let dir = TempDir::new().unwrap();
@@ -202,6 +229,7 @@ async fn garbage_is_answered_within_the_memory_limit() {
     lake.create_table("iot.r", &schema, options).await.unwrap();
     let yaml = format!(
         "name: p\nwarehouse: {warehouse}\noutputs: {{table: {{name: iot.r}}}}\n\
+         inputs: [{{type: push}}, {{type: push, name: nested, decode: {{records: readings}}}}]\n\
          buffer: {{max_age: 1h, max_bytes: 1MiB}}\nlimits: {{max_held_bytes: {HELD}}}"
     );
     let pipeline = Pipeline::open(Config::from_yaml(&yaml).unwrap()).await.unwrap();
@@ -247,12 +275,16 @@ async fn garbage_is_answered_within_the_memory_limit() {
         assert!(took < Duration::from_secs(10), "{reason}: {took:?}");
     }
     let most = MEMORY.peak_usage() - before;
+    let most_of_nested = one_text_for_many_readings(&pipeline, &lake).await;
     pipeline.close(Duration::from_secs(60)).await.unwrap();
     let stats = pipeline.stats();
     assert_eq!(stats.panics, 0, "a body made the pipeline panic: see its message above");
-    assert_eq!((stats.batches, stats.held_batches), (u64::try_from(1 + bodies.len() + costly.len()).unwrap(), 0));
+    assert_eq!((stats.batches, stats.held_batches), (u64::try_from(2 + bodies.len() + costly.len()).unwrap(), 0));
     assert!(rows > 3_000 && rejected > 3_000, "{stats:?}");
     // Several batches are decoded at the same time, each into rows of its own, and a commit has
     // copies of what it writes.
     assert!(most < 100 * MIB, "{} MiB", most / MIB);
+    // Rows that grow are copied to a place of twice the size.
+    println!("{} KiB for the nested one", most_of_nested / 1024);
+    assert!(most_of_nested < 8 * HELD, "{} MiB", most_of_nested / MIB);
 }

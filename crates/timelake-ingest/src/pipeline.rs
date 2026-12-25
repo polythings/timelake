@@ -1,6 +1,5 @@
 //! [`Pipeline`]: opened from a [`Config`], fed through its inputs.
 
-use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 

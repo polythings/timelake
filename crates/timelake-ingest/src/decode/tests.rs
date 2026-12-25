@@ -640,7 +640,7 @@ fn arrow_rows_count_with_their_defaults_and_without_ignored_columns() {
     let ignored = |array: ArrayRef| ("nope", array);
     let runs = cast(&StringArray::from(vec!["y"; 1_000]), &run_ends()).unwrap();
     let batch = |columns: Vec<(&str, ArrayRef)>| Payload::Arrow(vec![RecordBatch::try_from_iter(columns).unwrap()]);
-    let decode = |columns| d.decode(&batch(columns), 0, &mut Budget::new(LIMIT));
+    let decode = |columns| d.decode(&[Message::new(batch(columns))], 0, &mut Budget::new(LIMIT));
     let too_much = |whole: Whole| assert!(whole.reason.contains("limits.max_held_bytes"), "{}", whole.reason);
     too_much(decode(vec![count.clone()]).unwrap_err());
     too_much(decode(vec![device(&long), ignored(runs.clone())]).unwrap_err());

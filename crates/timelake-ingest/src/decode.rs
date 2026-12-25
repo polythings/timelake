@@ -267,58 +267,57 @@ impl Decoder {
         };
         let mut first = Place { message: position, record: 0 };
         for batch in &*batches {
-            self.arrow_batch(&layout, batch, first, max_bad, budget, out)?;
+            arrow_batch(&layout, batch, first, max_bad, budget, out)?;
             first.record += batch.num_rows();
         }
         Ok(())
     }
+}
 
-    /// Adds the rows of `batch` that fit to `out`, and the others as rejected. `first` is the place of
-    /// its first row in what the client sent, and `max_bad` how many bad rows may still be looked for
-    /// in that.
-    fn arrow_batch(
-        &self,
-        layout: &Layout,
-        batch: &RecordBatch,
-        first: Place,
-        max_bad: &mut usize,
-        budget: &mut Budget,
-        out: &mut Decoded,
-    ) -> Result<(), String> {
-        if batch.num_rows() == 0 {
-            return Ok(());
-        }
-        // Counted before anything is converted.
-        budget.take(layout.values(batch).max(batch.num_rows().saturating_mul(layout.row_width())))?;
-        let place = |row| Place { record: first.record + row, ..first };
-        let mut reject = |rows: &RecordBatch, at: Place, reason: &str| {
-            let text = text(std::slice::from_ref(rows), budget)?;
-            out.rejected.push(Rejected::new(at, rows.num_rows(), reason, text));
-            Ok(())
-        };
-        // Without rows, what fails is the schema: every row would have the same reason.
-        if let Err(reason) = layout.columns(&batch.slice(0, 0)) {
-            return reject(batch, first, &reason);
-        }
-        let (mut fitting, mut failed) = (vec![], vec![]);
-        let mut halves = Halves::new(batch.num_rows(), *max_bad);
-        while let Some(range) = halves.pop() {
-            match layout.columns(&batch.slice(range.start, range.len())) {
-                Ok(rows) => fitting.push((range, rows)),
-                Err(reason) if !halves.split(&range) => failed.push((range, reason)),
-                Err(_) => {}
-            }
-        }
-        *max_bad = halves.left();
-        fitting.sort_unstable_by_key(|(range, _)| range.start);
-        failed.sort_unstable_by_key(|(range, _)| range.start);
-        for (range, reason) in failed {
-            reject(&batch.slice(range.start, range.len()), place(range.start), &together(range.len(), reason))?;
-        }
-        out.records.extend(fitting.iter().flat_map(|(range, _)| range.clone().map(place)));
-        out.rows.extend(joined(fitting.into_iter().map(|(_, rows)| rows).collect()));
-        Ok(())
+/// Adds the rows of `batch` that fit to `out`, and the others as rejected. `first` is the place of
+/// its first row in what the client sent, and `max_bad` how many bad rows may still be looked for
+/// in that.
+fn arrow_batch(
+    layout: &Layout,
+    batch: &RecordBatch,
+    first: Place,
+    max_bad: &mut usize,
+    budget: &mut Budget,
+    out: &mut Decoded,
+) -> Result<(), String> {
+    if batch.num_rows() == 0 {
+        return Ok(());
     }
+    // Counted before anything is converted.
+    budget.take(layout.values(batch).max(batch.num_rows().saturating_mul(layout.row_width())))?;
+    let place = |row| Place { record: first.record + row, ..first };
+    let mut reject = |rows: &RecordBatch, at: Place, reason: &str| {
+        let text = text(std::slice::from_ref(rows), budget)?;
+        out.rejected.push(Rejected::new(at, rows.num_rows(), reason, text));
+        Ok(())
+    };
+    // Without rows, what fails is the schema: every row would have the same reason.
+    if let Err(reason) = layout.columns(&batch.slice(0, 0)) {
+        return reject(batch, first, &reason);
+    }
+    let (mut fitting, mut failed) = (vec![], vec![]);
+    let mut halves = Halves::new(batch.num_rows(), *max_bad);
+    while let Some(range) = halves.pop() {
+        match layout.columns(&batch.slice(range.start, range.len())) {
+            Ok(rows) => fitting.push((range, rows)),
+            Err(reason) if !halves.split(&range) => failed.push((range, reason)),
+            Err(_) => {}
+        }
+    }
+    *max_bad = halves.left();
+    fitting.sort_unstable_by_key(|(range, _)| range.start);
+    failed.sort_unstable_by_key(|(range, _)| range.start);
+    for (range, reason) in failed {
+        reject(&batch.slice(range.start, range.len()), place(range.start), &together(range.len(), reason))?;
+    }
+    out.records.extend(fitting.iter().flat_map(|(range, _)| range.clone().map(place)));
+    out.rows.extend(joined(fitting.into_iter().map(|(_, rows)| rows).collect()));
+    Ok(())
 }
 
 impl Layout {
