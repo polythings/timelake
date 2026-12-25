@@ -2,7 +2,7 @@ export const metadata = { title: "Storage & configuration" }
 
 # Storage & configuration
 
-Timelake uses the Rust `object_store` crate for everything: Iceberg metadata, Parquet data, and query scans. The warehouse URL picks the backend.
+Timelake uses the Rust `object_store` crate for everything: Iceberg metadata, Parquet data, and query scans. The warehouse URL picks the backend. [Object stores](/docs/storage/stores) says how to set up each store, and what we have tested on it.
 
 | Scheme | Backend | Credentials |
 | --- | --- | --- |
@@ -30,6 +30,7 @@ Timelake’s own options work with every backend:
 | --- | --- |
 | `timelake_version_lookup` | How a table’s first load in a process finds the newest version: `list` (one LIST of `metadata/v…`, sent with the head GET) or `hint` (GET `version-hint.text` with the head, then a HEAD of the next version). Default `list` where the store can list by prefix. See [trade-offs](#request-options-trade-offs). |
 | `timelake_freshness_check` | How a reader that already has a table version checks for a newer one: `head` (a HEAD of the next metadata file) or `list` (a LIST of that exact name). Default `head`; `list` on Tigris. `list` needs S3, GCS, or Azure. |
+| `timelake_list_prefix` | What a LIST of a table’s versions asks for: `name` (the files whose names start with `metadata/v`) or `directory` (all of `metadata/`, from which Timelake picks the versions). Default `directory` in [S3 directory buckets](#s3-directory-buckets), `name` otherwise. With `directory`, `timelake_freshness_check` can’t be `list`. |
 | `timelake_warm_connections` | How many connections a table’s first load opens ahead of the data reads, with small HEAD requests. Default `0`. |
 | `timelake_request_rate` | How many requests a second go to the store: `adaptive` (no limit until the store throttles), a number (a cap), or `off`. Default `adaptive`. See [trade-offs](#request-options-trade-offs). |
 | `timelake_cache` | The [block cache](#block-cache): `off`, `memory`, or `disk` (memory and a directory shared by every process on the machine). Default `memory` for object stores and HTTPS, `off` for local disk. |
@@ -80,7 +81,7 @@ Object stores charge per request as well as per GB. On AWS S3 Standard (us-east-
 | PUT | 2 | the version hint and the head, in the background |
 | GET | 2 | the head’s first bytes (so it never moves backwards) and the new file’s footer, in the background |
 
-So about 7 PUTs, 1 LIST, 2 GETs, and 1 HEAD: at one append per second, about $3.50 a day on S3. Each extra partition adds 1 PUT (and 1 GET for its footer); a large file is uploaded in parts. Inline maintenance adds the reads and writes of the files it compacts. With `timelake.head-format=none` a table has no head: 1 PUT and 2 GETs fewer per commit, and slower first queries. The WebAssembly writer also GETs `vN.metadata.json` once, with the LIST. If another writer commits right after or before, the check reads its metadata file (1 GET), and a retry may read one more. After a server error or a timeout, the conditional PUT is sent again, each time after a GET that looks for the file. A LIST covers 1,000 metadata files; a table has far fewer unless it keeps thousands of snapshots.
+So about 7 PUTs, 1 LIST, 2 GETs, and 1 HEAD: at one append per second, about $3.50 a day on S3. Each extra partition adds 1 PUT (and 1 GET for its footer); a large file is uploaded in parts. Inline maintenance adds the reads and writes of the files it compacts. With `timelake.head-format=none` a table has no head: 1 PUT and 2 GETs fewer per commit, and slower first queries. The WebAssembly writer also GETs `vN.metadata.json` once, with the LIST. If another writer commits right after or before, the check reads its metadata file (1 GET), and a retry may read one more. After a server error or a timeout, the conditional PUT is sent again, each time after a GET that looks for the file. A LIST covers 1,000 metadata files; a table has far fewer unless it keeps thousands of snapshots. In [S3 directory buckets](#s3-directory-buckets), a commit takes more of them.
 
 **Storing.** S3 Standard storage costs $0.023 per GB-month; an EBS gp3 disk, where a database keeps its data, costs $0.08. In the [TimescaleDB comparison](https://github.com/polythings/timelake/blob/main/bench/results/TIMESCALE.md) the same TSBS IoT data took 413 MB in TimescaleDB’s columnstore and 228 MB of Parquet in Timelake: about 6× less to keep in the bucket, before counting the server the database runs on.
 
@@ -175,8 +176,9 @@ Before an opened lake creates its first table, Timelake writes an object of its 
 | --- | --- |
 | Local disk, RustFS | Tested by CI on every change, with several writers that commit at once. |
 | AWS S3 | Used by the weekly [benchmark](/benchmarks), with one writer per table. |
-| S3 Express One Zone | Tested once, for correctness only. |
-| Tigris, GCS, Azure Blob Storage, Cloudflare R2, MinIO, and others | Documented by the stores, not tested with several Timelake writers. For Tigris, see below. |
+| S3 Express One Zone | Tested by hand in December 2026, with six writers that committed at once (see [below](#s3-directory-buckets)). |
+| Tigris, GCS, Azure Blob Storage, Cloudflare R2, and MinIO | Documented by the stores, not tested with several Timelake writers. For Tigris, see below. |
+| Wasabi, Backblaze B2 | Not mentioned in their documentation, and not tested. See [Object stores](/docs/storage/stores#wasabi). |
 
 A table created elsewhere isn't tested when it is opened. To test a store by hand, check that a second put-if-absent of the same key fails (add `--endpoint-url` for the store):
 
@@ -188,6 +190,22 @@ aws s3api delete-object --bucket my-bucket --key probe.txt
 ```
 
 A probe from one place doesn't show what writers in different regions see. Tigris checks a conditional write against the latest state in one region only on its default `global` and dual-region buckets ([Tigris docs](https://www.tigrisdata.com/docs/objects/conditionals)), so writers in two regions could both commit the same version. Create a Tigris lake bucket as single-region or multi-region, or keep every writer in one region.
+
+## S3 directory buckets
+
+A bucket of S3 Express One Zone is a directory bucket. Its name ends in `--x-s3`, and it needs the option `aws_s3_express`:
+
+```bash
+export AWS_S3_EXPRESS=true AWS_REGION=us-east-2
+export TIMELAKE_WAREHOUSE=s3://my-lake--use2-az1--x-s3/lake
+```
+
+These buckets [differ from others](https://docs.aws.amazon.com/AmazonS3/latest/userguide/s3-express-differences.html) in what a LIST can do: it takes only prefixes that end in `/`, and answers in no order. So Timelake lists all of a table’s `metadata/` there, and picks the versions itself (`timelake_list_prefix=directory`). Timelake 0.7.0 and older ask for `metadata/v`, which these buckets refuse, so appends and queries fail with an error.
+
+- **Each commit takes more LISTs.** `metadata/` also has the manifests and last-value indexes, about 4 files per append, and one LIST gives 1,000 files. They are sent one after the other. A table with 10,000 files there takes 10 LISTs per commit, where another bucket takes 1. The first query of a process still takes 1: if that doesn’t list all files, `version-hint.text` leads to the newest version.
+- **How many files there are** depends on how often you append, since files stay for an hour after nothing uses them any more: about 13,000 with an append every second, and 1,300 with one every 10 seconds. Larger and fewer appends help most. A shorter `expired-file-retention` helps, too, but a query that runs for longer than that can fail.
+- **A commit can’t do without the listing:** only it tells whether the new version is [the table’s](/docs/architecture#commit-protocol), or was written where expiry had just deleted another one.
+- **Tested by hand** on 25 December 2026, in a bucket in `us-east-2`: 40 appends by one process and 240 by six at once, maintenance, queries, and dropping and creating the table again. No append failed, and all rows were there. CI has a store that refuses the same requests and answers in a shuffled order. The weekly benchmark doesn’t use these buckets.
 
 ## Environment
 

@@ -4,7 +4,7 @@ export const metadata = { title: "Limitations" }
 
 ## Known limitations in v0
 
-- **No REST catalog.** Tables are found by path (Hadoop-catalog layout). Engines that only speak the Iceberg REST protocol can’t attach yet.
+- **No REST catalog.** Tables are found by path (Hadoop-catalog layout). Engines that only speak the Iceberg REST protocol can’t attach yet. A program that serves it is in the repository ([spec 32](/spec/0032-rest-catalog)), for reading so far, but no release has it.
 - **Freshness is per commit.** Data is visible when its append commits; there is no hot tier or write-ahead log for sub-commit freshness.
 - **No deletes.** Row-level deletes, the delete audit trail, and GDPR erasure are designed but not built. Retention drops whole partitions only. A table with delete files another engine (Spark, Trino) wrote is refused, for reads and writes, by the engine, the CLI, Python and the TypeScript client: they don't apply them, so the deleted rows would come back. Compact the deletes away with that engine first.
 - **No schema evolution.** Timelake can't change the columns of a table after it was created. If another program renames, adds, drops, or widens columns, queries, appends, and compaction follow it, by the Iceberg field ids ([more](/docs/settings#key-columns-that-another-program-renamed)). These don't yet:
@@ -59,7 +59,7 @@ export const metadata = { title: "Limitations" }
 - **A batch id is forgotten when its snapshot expires:** by default after an hour, or after 100 more commits by any writer. A batch that is [repeated](/docs/python#retries-with-a-batch-id) later is written twice, also one repeated after “commit outcome unknown” ([#48](https://github.com/polythings/timelake/issues/48)).
 - **A space in the path of a local warehouse.** If the path has a space, `%`, `#`, `?`, `{`, `}`, or a letter such as `ü`, Timelake writes to another folder beside it, whose name has the encoded character: `/data/my lake` becomes `/data/my%20lake`. It finds the tables there again, but the folder you named stays empty, so a backup of it has no data. If the character is in the name of a mounted volume, the data isn’t on that volume, or writing fails. In Timelake 0.7.0, queries on such a warehouse fail too ([#322](https://github.com/polythings/timelake/issues/322)). Use a path without these characters, or an object store ([#323](https://github.com/polythings/timelake/issues/323)).
 - **Benchmarks are our own.** They have three workloads (TSBS IoT, TSBS DevOps, and an industrial one that we generate), mostly at small and standard scale. The weekly runs use one type of instance in one AWS region. The numbers on the [Performance](/docs/performance) page are from a laptop, so those for AWS S3 include the trip to the region.
-- **Tested storage.** Local disk, RustFS, and AWS S3 are tested regularly. Tigris was measured by hand, and S3 Express One Zone tested once, for correctness only. GCS, Azure, R2, and MinIO use the same code paths but haven’t been tested yet. [Storage](/docs/storage) says where several writers at once were tested.
+- **Tested storage.** Local disk, RustFS, and AWS S3 are tested regularly. Tigris was measured by hand, and [S3 Express One Zone](/docs/storage#s3-directory-buckets) was tested by hand. GCS, Azure, R2, and MinIO use the same code paths but haven’t been tested yet. [Storage](/docs/storage) says where several writers at once were tested.
 
 ## Planned
 

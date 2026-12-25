@@ -3,14 +3,14 @@ number: 3
 title: Object-store catalog
 area: Tables and storage
 status: done
-updated: 2026-12-24
+updated: 2026-12-25
 versions: [0.1.0, unreleased]
 related: [2, 7, 32]
 ---
 
 # 3. Object-store catalog
 
-**Done** · updated 2026-12-24 · versions 0.1.0, unreleased · milestone: [v0: a maintenance-free time-series table on S3](milestones/v0.md)
+**Done** · updated 2026-12-25 · versions 0.1.0, unreleased · milestone: [v0: a maintenance-free time-series table on S3](milestones/v0.md)
 · related: [spec 2](0002-commits.md), [spec 7](0007-table-head.md), [spec 32](0032-rest-catalog.md)
 
 ## Summary
@@ -58,6 +58,13 @@ concurrent writers need nothing but the bucket.
   process each time), it takes 350 ms instead of 330 with 3 versions per table, and 455 ms instead of 335 with 51.
 - **Stores:** any store with conditional writes, and listings that show a file as soon as it is written: S3, GCS, Azure, R2, Tigris, MinIO, RustFS, local disk. HTTPS for
   reading only.
+- **Listing by directory (2026-12-25):** S3 directory buckets (S3 Express One Zone) refuse a prefix that doesn't end in `/`
+  and a start, and list in no order. The versions of a table are listed with the prefix `metadata/v` elsewhere, and there
+  with `metadata/`, from which the engine picks them: storage option `timelake_list_prefix` (`name` or `directory`),
+  by default `directory` for buckets whose names end in `--x-s3` or `--xa-s3`. One request gives up to 1,000 files, and
+  `metadata/` has about 4 per commit of the last hour, so a commit with 10,000 of them takes 10 LISTs, in sequence.
+  Nothing relies on the order of a listing, on any store: `v10` comes before `v9` in every one. A HEAD for `vN+1` can't
+  replace the listing after a commit ([spec 2](0002-commits.md)).
 - **Testing the store:** before an opened lake creates its first table in object storage, it writes an object of its
   own (`<namespace>/<uuid>.probe`) twice and deletes it. If the store takes the second write, or answers that it has no
   conditional writes, the create fails and names the store. The object isn't one of the table's files, and lies beside
@@ -97,3 +104,5 @@ concurrent writers need nothing but the bucket.
   all look for, and the put-if-absent decides between them. The marker doesn't have the old table's id under the key
   `table-uuid`, so that a Timelake which checks its commits, but doesn't know markers, can't take it for a version of
   the table.
+- 2026-12-25: tables in S3 directory buckets, which list whole directories only (#451). Tested by hand in a real one,
+  with one writer and with six: 280 appends, none failed, no rows missing.
