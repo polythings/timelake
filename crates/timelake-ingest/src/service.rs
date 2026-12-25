@@ -217,6 +217,9 @@ fn render(stats: &Stats) -> String {
     out
 }
 
+/// The values of a metric, each with its labels.
+type Values = Vec<(String, f64)>;
+
 /// The metrics that each input has for itself.
 fn of_inputs(stats: &Stats, out: &mut String) {
     // Names have no character that would need an escape.
@@ -231,7 +234,7 @@ fn of_inputs(stats: &Stats, out: &mut String) {
             .iter()
             .map(move |(shard, behind)| (format!("{},shard=\"{shard}\"", of(input)), behind.as_secs_f64()))
     });
-    let metrics: [(&str, &str, &str, Vec<(String, f64)>); 4] = [
+    let metrics: [(&str, &str, &str, Values); 4] = [
         ("connected", "gauge", "1 while the service that the input reads from answers.", connected.collect()),
         ("stream_reading", "gauge", "1 while this process reads the stream, and not another.", reading.collect()),
         (
