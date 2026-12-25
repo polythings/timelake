@@ -30,7 +30,7 @@ So upgrade every reader and writer of a table before you upgrade the table.
 
 ### Tables with a retention and rollups
 
-Timelake 0.7 and older drop partitions without a record of how far. Later versions need it: a reading that arrives for a dropped day must not replace that day’s buckets in the rollups. The first `timelake upgrade` or `timelake maintain` with the new version finds out from the files and the rollups, and records it. If the table’s first day has no row that was inserted before the day was over, as after a load of older data, it reads each rollup once for that.
+Timelake 0.7 and older drop partitions without a record of how far. Later versions need it: a reading that arrives for a dropped day must not replace that day’s buckets in the rollups. The first `timelake upgrade` or `timelake maintain` with the new version finds out from the files and the rollups, and records it. If the table’s first day has no row that was inserted before the day was over, as after a load of older data, it compares that day’s rows with what each rollup counts, and reads the rest of the rollup only if some are missing.
 
 **Run one of the two before you make a table’s retention longer or remove it.** After that, only the rollups can tell which days were dropped: they count more rows for those than the table has.
 
@@ -38,6 +38,7 @@ It can still miss days that were dropped, if no day is missing in the table by t
 
 - Rows arrived again for the first dropped day, or for an even older one, and 0.7.0 refreshed the rollup with them. The rollup then counts no more rows for its first day than the table has, so it looks as if nothing was dropped.
 - At least as many rows arrived again for the last dropped day as it had.
+- None of the table’s rollups has a `count(*)`, and a few rows arrived again for the first dropped day. A rollup without any `count` only shows that a bucket had a row, and one with `count(temperature)` only how many rows had a temperature. So these few can be as many as it shows.
 
 Later readings for such a day then replace its buckets.
 
