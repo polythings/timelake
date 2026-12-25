@@ -99,7 +99,7 @@ If several instances share the work, and a batch can be sent again to another in
 
 ### Where the guarantee ends
 
-A table knows an id for 7 days after its commit (`batch-id-retention`). It keeps 100,000 ids at most (`max-batch-ids`), and 4 MB of them, with the names of the pipeline and the input. The oldest go first, so with 10 batches a second an id is known for less than 3 hours. This holds for the pipeline’s own retry too: if a commit reached the store, its answer was lost, and the pipeline stood still until the id was forgotten, it writes the batch a second time. Give an id to batches of many records rather than to single ones if senders can be away for long.
+A table knows an id for 7 days after its commit (`batch-id-retention`). It keeps 100,000 ids at most (`max-batch-ids`), and 4 MB of them, with the names of the pipeline and the input. The oldest go first, so with 10 batches a second an id is known for less than 3 hours. This holds for the pipeline’s own retry too: if a commit reached the store, its answer was lost, and the pipeline stood still until the id was forgotten, it writes the batch a second time. Give an id to batches of many records rather than to single ones if senders can be away for long. The [Kinesis input](/docs/ingestion/kinesis) numbers its batches, and a table knows those without a limit.
 
 A batch sent again after that is written again. What queries then return depends on the table:
 

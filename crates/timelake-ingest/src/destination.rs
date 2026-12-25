@@ -6,7 +6,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
 use timelake::arrow::array::RecordBatch;
-use timelake::{AppendOptions, Table};
+use timelake::{AppendOptions, BatchId, BatchNumber, Table};
 
 use crate::config::WhenReplaced;
 use crate::target::{Inserted, Target};
@@ -14,7 +14,7 @@ use crate::target::{Inserted, Target};
 /// The rows of one client batch, or of all the batches without an id in a flush.
 #[derive(Clone, Debug)]
 pub(crate) struct Part {
-    pub id: String,
+    pub id: BatchId,
     pub rows: Vec<RecordBatch>,
 }
 
@@ -54,7 +54,11 @@ pub(crate) trait Destination: fmt::Debug + Send + Sync {
     async fn append(&self, parts: &[Part]) -> Result<Appended, AppendError>;
 
     /// Which of the parts `ids` the newest version of the table has.
-    async fn known(&self, ids: &[String]) -> Result<Vec<bool>, AppendError>;
+    async fn known(&self, ids: &[BatchId]) -> Result<Vec<bool>, AppendError>;
+
+    /// The number of the last batch of the input `of` that the newest version of the table has, 0 if there is none.
+    #[cfg(feature = "kinesis")]
+    async fn last_number(&self, of: &str) -> Result<u64, AppendError>;
 
     /// The rows of a part that is in the table, with the values they have there. `None` if they can't be told from
     /// others any more, since the table's history doesn't have that commit.
@@ -83,6 +87,21 @@ impl LakeTable {
 
     fn lock(&self) -> MutexGuard<'_, Table> {
         self.table.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The newest version of the table. `None` if it is another one with the name: the next append says what to do
+    /// about that.
+    async fn newest(&self) -> Result<Option<Table>, AppendError> {
+        let known = self.lock().clone();
+        let newest = match known.refresh().await {
+            Ok(newest) => newest,
+            Err(e) => return Err(self.judge(e, &[]).await),
+        };
+        if newest.metadata().uuid() != known.metadata().uuid() {
+            return Ok(None);
+        }
+        *self.lock() = newest.clone();
+        Ok(Some(newest))
     }
 
     /// What an append of `parts` that failed with `error` means. The engine doesn't say whether the
@@ -123,7 +142,7 @@ impl Destination for LakeTable {
 
     async fn append(&self, parts: &[Part]) -> Result<Appended, AppendError> {
         let table = self.lock().clone();
-        let batch_ids = parts.iter().map(|part| part.id.clone().into()).collect();
+        let batch_ids = parts.iter().map(|part| part.id.clone()).collect();
         let options = AppendOptions { batch_ids, ..AppendOptions::default() };
         let rows: Vec<RecordBatch> = parts.iter().flat_map(|part| part.rows.iter().cloned()).collect();
         let (table, result) = match table.append(&rows, options).await {
@@ -140,22 +159,21 @@ impl Destination for LakeTable {
         Ok(if result.commit.duplicate { Appended::AllKnown(version) } else { Appended::Written(version) })
     }
 
-    async fn known(&self, ids: &[String]) -> Result<Vec<bool>, AppendError> {
-        let known = self.lock().clone();
-        let newest = match known.refresh().await {
-            Ok(newest) => newest,
-            Err(e) => return Err(self.judge(e, &[]).await),
-        };
-        // The next append says what to do about another table with the name.
-        if newest.metadata().uuid() != known.metadata().uuid() {
-            return Ok(vec![false; ids.len()]);
-        }
-        let found = newest.find_batches(ids).await;
-        *self.lock() = newest;
-        match found {
-            Ok(found) => Ok(ids.iter().map(|id| found.contains_key(id)).collect()),
+    async fn known(&self, ids: &[BatchId]) -> Result<Vec<bool>, AppendError> {
+        let Some(newest) = self.newest().await? else { return Ok(vec![false; ids.len()]) };
+        let names: Vec<_> = ids.iter().map(|id| id.id.clone()).collect();
+        match newest.find_batches(&names).await {
+            Ok(found) => {
+                let reached = |BatchNumber { of, number }: &BatchNumber| newest.batch_number(of) >= Some(*number);
+                Ok(ids.iter().map(|id| found.contains_key(&id.id) || id.number.as_ref().is_some_and(reached)).collect())
+            }
             Err(e) => Err(self.judge(e, &[]).await),
         }
+    }
+
+    #[cfg(feature = "kinesis")]
+    async fn last_number(&self, of: &str) -> Result<u64, AppendError> {
+        Ok(self.newest().await?.and_then(|table| table.batch_number(of)).unwrap_or(0))
     }
 
     async fn rows(&self, id: &str) -> Result<Option<Vec<RecordBatch>>, AppendError> {
@@ -208,6 +226,33 @@ mod tests {
             lake.create_table("iot.r", &schema, TableOptions::default()).await.unwrap();
             assert_eq!(judge().await, replaced);
         }
+    }
+
+    /// The table forgets the ids of old batches, but not the number of an input's last one.
+    #[cfg(feature = "kinesis")]
+    #[tokio::test]
+    async fn a_batch_is_known_by_its_id_or_by_its_number() {
+        let dir = TempDir::new().unwrap();
+        let lake = Lake::open(&dir.path().display().to_string(), HashMap::new()).unwrap();
+        let schema = timelake::parse_schema("device:string").unwrap();
+        let table = lake.create_table("iot.r", &schema, TableOptions::default()).await.unwrap();
+        let table = LakeTable::new(table, WhenReplaced::Stop);
+        let id =
+            |id: &str, of: &str, number| BatchId { id: id.into(), number: Some(BatchNumber { of: of.into(), number }) };
+        let part = |id| Part {
+            id,
+            rows: vec![RecordBatch::try_new(schema.clone(), vec![Arc::new(StringArray::from(vec!["a"]))]).unwrap()],
+        };
+        assert_eq!(table.last_number("p/a").await.unwrap(), 0);
+        let parts = [part(id("1", "p/a", 7)), part(id("2", "p/b", 1)), part("3".into())];
+        assert!(matches!(table.append(&parts).await.unwrap(), Appended::Written(_)));
+        assert_eq!([table.last_number("p/a").await.unwrap(), table.last_number("p/b").await.unwrap()], [7, 1]);
+
+        let ids = [id("other", "p/a", 7), id("other", "p/a", 8), id("other", "p/b", 2), "2".into(), "4".into()];
+        assert_eq!(table.known(&ids).await.unwrap(), [true, false, false, true, false]);
+        let again = table.append(&[part(id("before", "p/a", 6)), part(id("next", "p/b", 2))]).await.unwrap();
+        assert_eq!(again, Appended::SomeKnown(vec!["before".into()]));
+        assert!(matches!(table.append(&[part(id("other", "p/a", 7))]).await.unwrap(), Appended::AllKnown(_)));
     }
 
     /// An append whose outcome isn't known is made again on top of what others have committed since.

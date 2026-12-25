@@ -295,6 +295,48 @@ async fn another_process_goes_on() {
     assert_eq!(table.current_snapshot().unwrap().summary().additional_properties["total-records"], "3");
 }
 
+/// After a rollback of the table the input goes on where it was: what was rolled back isn't read again, and a new batch
+/// isn't taken for one of those.
+#[tokio::test]
+async fn a_rollback_does_not_read_the_stream_again() {
+    let (dir, served) = (TempDir::new().unwrap(), serve(1, Duration::from_hours(24)));
+    let read = async |second, value| {
+        let process = Process::start(&served, config(&dir, "", ""), None).await;
+        served.stream.put("a", reading("a", second, value));
+        process.until("the record", |stats| stats.rows == 1).await;
+        process.stop().await;
+        let lake = Lake::open(&dir.path().display().to_string(), HashMap::new()).unwrap();
+        lake.table("iot.r").await.unwrap()
+    };
+    let first = read(1, 1).await;
+    let second = read(2, 2).await;
+    assert_eq!([&first, &second].map(|table| table.batch_number("p/plant")), [Some(1), Some(2)]);
+    let back = second.rollback(first.current_snapshot().unwrap().snapshot_id()).await.unwrap();
+    assert_eq!(back.batch_number("p/plant"), Some(1));
+    let third = read(3, 3).await;
+    assert_eq!(third.batch_number("p/plant"), Some(3));
+    assert_eq!(rows(&dir, "SELECT CAST(value AS INT) FROM iot.r ORDER BY 1").await, ["1", "3"]);
+}
+
+/// Somebody deletes the files to have the stream read once more. The batches are other ones than those that the table
+/// has.
+#[tokio::test]
+async fn a_stream_can_be_read_again() {
+    let (dir, served) = (TempDir::new().unwrap(), serve(1, Duration::from_hours(24)));
+    let path = dir.path().display().to_string();
+    for (value, all) in [(1, 1), (2, 3)] {
+        served.stream.put("a", reading("a", value, value));
+        let process = Process::start(&served, config(&dir, "", ""), None).await;
+        process.until("the records", |stats| stats.rows == u64::from(value)).await;
+        process.stop().await;
+        std::fs::remove_dir_all(dir.path().join("iot/r/ingest/p/positions")).unwrap();
+        let table = Lake::open(&path, HashMap::new()).unwrap().table("iot.r").await.unwrap();
+        let summary = &table.current_snapshot().unwrap().summary().additional_properties;
+        assert_eq!(summary["total-records"], all.to_string());
+    }
+    assert_eq!(rows(&dir, "SELECT CAST(value AS INT) FROM iot.r ORDER BY 1").await, ["1", "2"]);
+}
+
 /// How far the stream was read belongs to the table: one that is dropped and created again gets every record
 /// that the stream has, and nothing is left of the first one.
 #[tokio::test]

@@ -164,13 +164,16 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
     same id. The next file says that the batch is in the table. It comes with the next batch, or within 15 s of the
     last one by default: after one and a half times `max_age`, so that a stream with records all the time gets one file
     for each batch, but after no less than a third and no more than half of `takeover_after`.
-  - **Rows can be there twice** as long as the table knows a batch only by an id that it forgets (#48): if a process
-    ends between a commit and that file, and none reads on until the table has forgotten the id, or if one stands still
-    between its last look at the files and the commit for that long. With `dedup` on, queries return them once. The
-    batches of an input have ascending numbers for this, which are in the files already. Once the table keeps the
-    highest one, it knows a batch without a time limit, which has to come before a release
-    ([#551](https://github.com/polythings/timelake/issues/551)). It needs them in their order. So an input commits one
-    batch at a time, and a test fails if one comes after a higher number.
+  - **A batch is written once, without a time limit.** The table forgets the ids of old batches, so those of an input
+    have ascending numbers, too, and the table keeps the last one ([spec 2](0002-commits.md)): it knows a batch with
+    that number or a lower one. It needs them in their order, or it would take a batch that comes later for known. So an
+    input commits one batch at a time, and a test fails if one comes after a higher number. A process that takes over
+    goes on after the higher one of the table's number and the file's: somebody can have deleted the files. After a
+    rollback the table's is the lower one, and the input goes on where it was, without the rows that were rolled back.
+  - **One case is left in which rows are there twice** with `dedup` off: a process stands still between its last look at
+    the files and the commit, and the next one, with a lower limit, makes smaller batches of that one. The first batch is
+    written if none of those is in the table by then. Closing this takes a commit that depends on the last number not
+    having changed, for a case that needs two rare things at once.
   - **A batch that is read again has exactly the records it had**, with the same insertion times, also after shards
     were split or merged and with records that were packed together. The table looks only at the id, so it depends on
     this. Records of shards that were found later stay out, and a shard is only read once its range of hash keys is

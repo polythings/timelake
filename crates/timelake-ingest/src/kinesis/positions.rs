@@ -94,6 +94,8 @@ impl Position {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Pending {
     pub id: String,
+    /// One more than that of the batch before it.
+    pub number: u64,
     /// The positions after it, of the shards that were read for it.
     pub shards: Shards,
     /// What was found missing. The positions don't tell.

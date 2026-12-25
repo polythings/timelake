@@ -176,9 +176,9 @@ impl Preparer {
     /// batch gets its turn for more of `room`.
     pub(crate) async fn prepare(&self, batch: Accepted, room: Room) -> Ready {
         let Accepted { input, batch, received_at, mut share, reply, .. } = batch;
-        let Batch { messages, id, partition, claim, too_large } = batch;
+        let Batch { messages, id, partition, number, claim, too_large } = batch;
         let source = &self.sources[input];
-        let origin = Arc::new(Origin { input: source.name.clone(), id, partition, received_at, claim });
+        let origin = Arc::new(Origin { input: source.name.clone(), id, partition, number, received_at, claim });
         let in_parts = too_large.is_some();
         let prepared = if in_parts && messages.is_empty() {
             None
@@ -403,7 +403,8 @@ mod tests {
         let preparer = Preparer::new(&lake, &Config::from_yaml(&yaml).unwrap(), &counters, &table).await.unwrap();
 
         let messages = [Message::new(Payload::Ndjson("{}\n{}".into()))];
-        let origin = Origin { input: "push".into(), id: None, partition: None, received_at: 0, claim: None };
+        let origin =
+            Origin { input: "push".into(), id: None, partition: None, number: None, received_at: 0, claim: None };
         let read = async { panic!("out of bounds") };
         let whole = preparer.answer(&preparer.sources[0], &messages, &origin, read).await.unwrap_err();
         assert_eq!(whole, Whole { records: 2, reason: "reading it panicked: out of bounds".into() });

@@ -860,7 +860,7 @@ mod tests {
         assert_eq!(sent.0, short);
         until(&mut first, |reading| reading.shards.values().all(|open| open.empty_at.is_some())).await;
         let taken = first.take();
-        let batch = Pending { id: "b".into(), shards: taken.shards.clone(), gaps: vec![] };
+        let batch = Pending { id: "b".into(), number: 1, shards: taken.shards.clone(), gaps: vec![] };
 
         stream.put("a", "later");
         stream.split(&short);
@@ -945,7 +945,7 @@ mod tests {
         let mut second = reading(&stream, &clock, &read);
         until(&mut second, |reading| !reading.taken.gaps.is_empty()).await;
         let taken = second.take();
-        let batch = Pending { id: "b".into(), shards: taken.shards.clone(), gaps: taken.gaps.clone() };
+        let batch = Pending { id: "b".into(), number: 1, shards: taken.shards.clone(), gaps: taken.gaps.clone() };
         let again = reading(&stream, &clock, &read).again("s".into(), batch).await;
         assert_eq!((again.gaps, again.records.len()), (taken.gaps, taken.records.len()));
     }

@@ -13,7 +13,7 @@ use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::{AbortHandle, JoinHandle};
 use tokio::time::Instant;
 
-use crate::commit::{Committer, Seen};
+use crate::commit::{Committer, Seen, numbered};
 use crate::config::{Config, TableConfig};
 use crate::dead_letter::DeadLetters;
 use crate::destination::{AppendError, Destination, LakeTable};
@@ -73,6 +73,8 @@ pub(crate) struct Place {
     pub buffer: crate::config::BufferConfig,
     /// Bytes that a batch may take.
     pub memory: usize,
+    pub pipeline: String,
+    pub table: Arc<dyn Destination>,
 }
 
 /// What `worker` comes to, or `None` if that takes longer than `limit`. `after` gets the rest of the time.
@@ -168,6 +170,8 @@ impl Pipeline {
                 positions: storage.path(&ingest_dir(table.location(), &config.name, "positions", id))?,
                 buffer: config.buffer.clone(),
                 memory: config.limits.max_batch_bytes(),
+                pipeline: config.name.clone(),
+                table: destination.clone(),
             }
         };
         let (sender, queue) = mpsc::unbounded_channel();
@@ -390,6 +394,22 @@ impl Input {
     pub(crate) fn stream(&self) -> Arc<crate::stats::StreamStatus> {
         let shared = &self.pipeline.shared;
         shared.counters.stream(&shared.inputs[self.index])
+    }
+
+    /// The number of the last of this input's batches that the table has, 0 if there is none. Tries until it works.
+    #[cfg(feature = "kinesis")]
+    pub(crate) async fn last_number(&self) -> u64 {
+        let Shared { inputs, counters, place, .. } = &*self.pipeline.shared;
+        let of = numbered(&place.pipeline, &inputs[self.index]);
+        let mut retry = counters.retry("look for the last batch of an input");
+        loop {
+            match place.table.last_number(&of).await {
+                Ok(number) => return number,
+                Err(AppendError::Retry(e)) => retry.after(e).await,
+                // The next append finds the same, and ends the pipeline.
+                Err(AppendError::Never(_)) => return 0,
+            }
+        }
     }
 
     /// Commits a batch at once, without waiting for others. The first `Err` says that the pipeline has ended, and the

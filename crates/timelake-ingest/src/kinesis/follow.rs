@@ -21,11 +21,21 @@ use crate::stats::{Backoff, LONGEST_RETRY, StreamStatus};
 
 /// Where the records go.
 pub(super) trait Output: Clone + Send + Sync + 'static {
-    /// Stores what was read as the batch `id`, unless the table has that already. Before each attempt to
+    /// The number of the last batch that the table has, 0 if there is none.
+    fn last_number(&self) -> BoxFuture<'static, u64>;
+
+    /// Stores what was read as `batch`, unless the table has that already. Before each attempt to
     /// write, `claim` says whether the batch is still this process's. Returns how many bytes it took as
     /// rows. Several records that take too much memory together are left alone, or those behind them would be
     /// refused, though each fits.
-    fn commit(&self, id: String, taken: Arc<Taken>, claim: Claim) -> BoxFuture<'static, Result<usize, Unsettled>>;
+    fn commit(&self, batch: Name, taken: Arc<Taken>, claim: Claim) -> BoxFuture<'static, Result<usize, Unsettled>>;
+}
+
+/// What the table knows a batch by: the id for some time, and the number for good.
+#[derive(Clone, Debug)]
+pub(super) struct Name {
+    pub id: String,
+    pub number: u64,
 }
 
 /// Why this process hasn't stored a batch.
@@ -269,18 +279,17 @@ impl<S: Stream, O: Output> Follower<S, O> {
     /// Stores what `taken` resolves to, unless there is a gap and the input stops at one.
     fn commit(
         &self,
-        id: &str,
+        batch: Name,
         taken: impl Future<Output = Arc<Taken>> + Send + 'static,
     ) -> BoxFuture<'static, Settled> {
-        let claim = Claim { holding: self.holding.clone(), batch: id.into() };
-        let (output, id, stops, status) =
-            (self.output.clone(), id.into(), self.settings.stop_at_gaps, self.status.clone());
+        let claim = Claim { holding: self.holding.clone(), batch: batch.id.clone() };
+        let (output, stops, status) = (self.output.clone(), self.settings.stop_at_gaps, self.status.clone());
         async move {
             let taken = taken.await;
             if let Some(gap) = taken.gaps.first().filter(|_| stops) {
                 return Err(gap.clone());
             }
-            let settled = output.commit(id, taken.clone(), claim).await;
+            let settled = output.commit(batch, taken.clone(), claim).await;
             if !matches!(settled, Err(Unsettled::TooLarge)) {
                 status.lock().gaps += u64::try_from(taken.gaps.len()).unwrap_or(0);
             }
@@ -301,10 +310,13 @@ impl<S: Stream, O: Output> Follower<S, O> {
         let mut committing = match state.batch.clone() {
             Some(batch) => {
                 let again = self.reading(stream, &state.shards, held.start());
-                self.commit(&batch.id.clone(), again.again(self.settings.name.clone(), batch).map(Arc::new))
+                let name = Name { id: batch.id.clone(), number: batch.number };
+                self.commit(name, again.again(self.settings.name.clone(), batch).map(Arc::new))
             }
             None => future::pending().boxed(),
         };
+        // The table has a higher number if somebody has deleted the files, or put old ones back.
+        state.batches = state.batches.max(self.output.last_number().await);
         let mut reporter = Reporter::new(self.settings.clone(), self.clock.clone(), self.status.clone());
         let (mut since, mut stopping, mut replaced) = (None, false, false);
         loop {
@@ -316,8 +328,8 @@ impl<S: Stream, O: Output> Follower<S, O> {
             if stopping && state.batch.is_none() {
                 return self.give_up(&held, state, Left::Stopped).await;
             }
-            // One batch at a time, each with the next number. The table will know a batch by its number, too: one that
-            // came after a later one would count as known, and its records would be missing.
+            // One batch at a time, each with the next number. The table knows a batch by its number, too: one that came
+            // after a later one would count as known, and its records would be missing.
             if state.batch.is_none() {
                 let full = replaced || reading.bytes() >= room.now / 2 || due.is_some_and(|due| due <= Instant::now());
                 let read = || {
@@ -334,14 +346,15 @@ impl<S: Stream, O: Output> Follower<S, O> {
                         tracing::error!(input = %self.settings.name, "{gap}");
                     }
                     state.batches += 1;
-                    let id = format!("{}-{}", state.batches, uuid::Uuid::new_v4());
+                    let number = state.batches;
+                    let id = format!("{number}-{}", uuid::Uuid::new_v4());
                     let (shards, gaps) = (taken.shards.clone(), taken.gaps.clone());
-                    state.batch = Some(Pending { id: id.clone(), shards, gaps });
+                    state.batch = Some(Pending { id: id.clone(), number, shards, gaps });
                     held = match self.store(&held, &state).await {
                         Ok(held) => held,
                         Err(left) => return left,
                     };
-                    committing = self.commit(&id, future::ready(taken));
+                    committing = self.commit(Name { id, number }, future::ready(taken));
                 }
             }
             let waiting = room.later.iter().map(|taken| taken.bytes).sum();

@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use async_trait::async_trait;
 use futures::{StreamExt, TryStreamExt, stream};
 use timelake::arrow::array::RecordBatch;
+use timelake::{BatchId, BatchNumber};
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 
@@ -41,6 +42,8 @@ pub(crate) struct Origin {
     pub id: Option<String>,
     /// The part of the source, if it has parts.
     pub partition: Option<String>,
+    /// Which one of its input's batches it is, if that numbers them.
+    pub number: Option<u64>,
     /// When it arrived (µs).
     pub received_at: i64,
     pub claim: Option<Arc<dyn Claim>>,
@@ -189,7 +192,8 @@ impl Committer {
         let asks = |batch: &Ready, id: &str| (look && !self.seen.has(id)) || batch.unread.is_some();
         let ids = batches.iter().map(|batch| self.key(batch).filter(|id| asks(batch, id)));
         let ids: Vec<_> = ids.collect();
-        let asked: Arc<[String]> = ids.iter().flatten().map(ToString::to_string).collect();
+        let named = batches.iter().zip(&ids).filter_map(|(batch, id)| Some(self.batch_id(batch, id.as_ref()?)));
+        let asked: Arc<[BatchId]> = named.collect();
         let mut known = vec![];
         if !asked.is_empty() {
             let found = self.persist("look for batches that were committed before", || {
@@ -302,6 +306,13 @@ impl Committer {
         id.as_deref().map(|id| batch_key(&self.pipeline, input, id).into())
     }
 
+    /// What the table is told of `batch`, whose [key](Self::key) this is.
+    fn batch_id(&self, batch: &Ready, key: &str) -> BatchId {
+        let Origin { input, number, .. } = &*batch.origin;
+        let number = number.map(|number| BatchNumber { of: numbered(&self.pipeline, input), number });
+        BatchId { id: key.into(), number }
+    }
+
     /// `batches` by the id they are appended under: each batch the client named under its own, and
     /// neighbours without one together. They stay in the order of arrival. Where no insertion time
     /// says which copy of a row is the last, or records brought the same one, the last in this order does.
@@ -310,21 +321,25 @@ impl Committer {
         for batch in batches {
             if let Some(key) = self.key(&batch) {
                 if !together.is_empty() {
-                    groups.push(Group::new(format!("{flush}/{}", groups.len()), std::mem::take(&mut together)));
+                    let id = format!("{flush}/{}", groups.len());
+                    groups.push(Group::new(id.into(), std::mem::take(&mut together)));
                 }
-                groups.push(Group { has_id: true, ..Group::new(key.to_string(), vec![batch]) });
+                groups.push(Group { has_id: true, ..Group::new(self.batch_id(&batch, &key), vec![batch]) });
             } else {
                 together.push(batch);
             }
         }
         if !together.is_empty() {
-            groups.push(Group::new(format!("{flush}/{}", groups.len()), together));
+            groups.push(Group::new(format!("{flush}/{}", groups.len()).into(), together));
         }
         groups
     }
 
     /// Appends `groups` in one commit, leaving out those already in the table.
     async fn append(&self, mut groups: Vec<Group>, committed: &mut Vec<InTable>) -> Result<(), String> {
+        // Whether an attempt may have landed whose outcome isn't known. It had all of these groups, and those besides
+        // that are left to another process since.
+        let mut uncertain = false;
         while !groups.is_empty() {
             let parts: Arc<[Part]> = groups.iter().map(|g| g.part.clone()).collect();
             let claims: Arc<[_]> = groups.iter().enumerate().filter_map(|(i, g)| Some((i, g.claim()?))).collect();
@@ -337,9 +352,11 @@ impl Committer {
                     if lost.is_empty() { append_to(&*destination, &steps, &parts).await.map(Ok) } else { Ok(Err(lost)) }
                 }
             });
-            let appended = match appended.await? {
-                (Ok(appended), uncertain) => (appended, uncertain),
-                (Err(lost), _) => {
+            let (appended, not_known) = appended.await?;
+            uncertain |= not_known;
+            let appended = match appended {
+                Ok(appended) => appended,
+                Err(lost) => {
                     let mut position = 0..;
                     groups.retain(|group| {
                         let lost = position.next().is_some_and(|i| lost.contains(&i));
@@ -352,18 +369,18 @@ impl Committer {
             // What is committed is acknowledged also if nothing can follow it.
             let followed = follow(&*self.destination, &self.steps).await.map_err(|why| self.stop(why));
             match appended {
-                (Appended::Written(_), _) => {
+                Appended::Written(_) => {
                     add(&self.counters.commits, 1);
                     groups.drain(..).for_each(|g| self.is_in(g, In::Written, committed));
                 }
                 // An earlier attempt of ours whose outcome wasn't known had landed.
-                (Appended::AllKnown(_), true) => {
+                Appended::AllKnown(_) if uncertain => {
                     add(&self.counters.commits, 1);
                     groups.drain(..).for_each(|g| self.is_in(g, In::Landed, committed));
                 }
-                (Appended::AllKnown(_), false) => groups.drain(..).for_each(|g| self.is_in(g, In::Before, committed)),
-                (Appended::SomeKnown(ids), _) => {
-                    let (known, new): (Vec<_>, Vec<_>) = groups.into_iter().partition(|g| ids.contains(&g.part.id));
+                Appended::AllKnown(_) => groups.drain(..).for_each(|g| self.is_in(g, In::Before, committed)),
+                Appended::SomeKnown(ids) => {
+                    let (known, new): (Vec<_>, Vec<_>) = groups.into_iter().partition(|g| ids.contains(&g.part.id.id));
                     if known.is_empty() {
                         return Err(self.stop(format!("the table knows {ids:?}, none of which were in the append")));
                     }
@@ -391,7 +408,7 @@ impl Committer {
     /// `group` is in the table. Without rules, that is all its senders wait for.
     fn is_in(&self, group: Group, how: In, committed: &mut Vec<InTable>) {
         let has_rules = self.steps.current().rules.is_some();
-        let id = group.has_id.then(|| Arc::<str>::from(group.part.id));
+        let id = group.has_id.then(|| Arc::<str>::from(group.part.id.id));
         for batch in group.batches {
             if how == In::Before {
                 add(&self.counters.duplicates, 1);
@@ -461,6 +478,11 @@ fn batch_key(pipeline: &str, input: &str, id: &str) -> String {
     format!("{pipeline}/{input}/batch/{id}")
 }
 
+/// Whose batches the table counts: those of an input of a pipeline. Neither name has a `/`.
+pub(crate) fn numbered(pipeline: &str, input: &str) -> String {
+    format!("{pipeline}/{input}")
+}
+
 /// The positions of the claims that don't hold any more.
 async fn lost(claims: &[(usize, Arc<dyn Claim>)]) -> Result<Vec<usize>, AppendError> {
     let mut lost = vec![];
@@ -511,7 +533,7 @@ struct Group {
 }
 
 impl Group {
-    fn new(id: String, batches: Vec<Ready>) -> Self {
+    fn new(id: BatchId, batches: Vec<Ready>) -> Self {
         let rows = batches.iter().flat_map(|b| b.rows.iter().cloned()).collect();
         Self { part: Part { id, rows }, has_id: false, batches }
     }

@@ -30,7 +30,7 @@ use tokio::sync::Notify;
 use tokio::time::{Instant, Sleep};
 
 use super::fake::{FakeStream, Faults};
-use super::follow::{Claim, Follower, Output, Settings, Unsettled};
+use super::follow::{Claim, Follower, Name, Output, Settings, Unsettled};
 use super::positions::{Clock, From, Journal, State};
 use super::reading::{Arrived, Gap, Pace, Taken};
 use super::stream::{Description, Problem, Read, Record, Shard, Stream, millis};
@@ -306,7 +306,7 @@ fn number(id: &str) -> u64 {
     id.split_once('-').unwrap().0.parse().unwrap()
 }
 
-/// A table that remembers ids for some time only.
+/// A table that remembers ids for some time only, and the number of the last batch for good.
 #[derive(Debug, Default)]
 struct Table {
     /// Bytes that a record takes as a row, besides a few.
@@ -318,6 +318,8 @@ struct Table {
     /// What came with each id the last time.
     sent: Mutex<HashMap<String, Sent>>,
     known: Mutex<Vec<(String, Instant)>>,
+    /// How many batches came again when the id was forgotten.
+    known_by_number: AtomicUsize,
     gaps: Mutex<Vec<Gap>>,
 }
 
@@ -329,12 +331,12 @@ impl Table {
         *least = least.into_iter().chain(most).min();
     }
 
-    /// Adds the rows, unless it still knows the id. Whoever sends a batch has to send the same records each
+    /// Adds the rows, unless it knows the batch. Whoever sends a batch has to send the same records each
     /// time, or some would be lost, or there twice. What the stream deletes meanwhile is a gap: for the one who
     /// reads the batch again, which can come before the one who read it first, and stood still since.
     ///
-    /// Batches come the first time in the order of their numbers, each with one of its own. A table that knows
-    /// batches by their numbers, too, would take one that comes later for known.
+    /// Batches come the first time in the order of their numbers, each with one of its own: the table takes one that
+    /// comes later for known, and its rows would be missing.
     fn append(&self, id: &str, taken: &Taken) {
         let now = Sent::new(taken);
         let mut sent = self.sent.lock().unwrap();
@@ -368,7 +370,16 @@ impl Table {
     fn knows(&self, id: &str) -> bool {
         let mut known = self.known.lock().unwrap();
         known.retain(|(_, since)| since.elapsed() < REMEMBERED);
-        known.iter().any(|(other, _)| other == id)
+        if known.iter().any(|(other, _)| other == id) {
+            return true;
+        }
+        let is_known = number(id) <= self.last();
+        self.known_by_number.fetch_add(usize::from(is_known), Ordering::Relaxed);
+        is_known
+    }
+
+    fn last(&self) -> u64 {
+        self.rows.lock().unwrap().iter().map(|row| number(&row.batch)).max().unwrap_or(0)
     }
 }
 
@@ -381,7 +392,20 @@ struct Writer {
 }
 
 impl Output for Writer {
-    fn commit(&self, id: String, taken: Arc<Taken>, claim: Claim) -> BoxFuture<'static, Result<usize, Unsettled>> {
+    fn last_number(&self) -> BoxFuture<'static, u64> {
+        let (steps, table) = (self.steps.clone(), self.table.clone());
+        async move {
+            steps.step().await;
+            let last = table.last();
+            steps.step().await;
+            last
+        }
+        .boxed()
+    }
+
+    fn commit(&self, batch: Name, taken: Arc<Taken>, claim: Claim) -> BoxFuture<'static, Result<usize, Unsettled>> {
+        let id = batch.id;
+        assert_eq!(number(&id), batch.number);
         let is_too_large = taken.records.len() > self.table.most.lock().unwrap().unwrap_or(usize::MAX).max(1);
         let mut jobs = self.jobs.lock().unwrap();
         if let Some((_, first)) = jobs.iter().find(|(other, _)| *other == id) {
@@ -649,7 +673,8 @@ impl World {
     }
 
     /// Checks what a table with `dedup` returns, and returns how many rows are there twice. That may only be if
-    /// their batch was sent again, and the table had forgotten it.
+    /// another process has made smaller batches of theirs, which was too large for it, when the one that had it stood
+    /// still.
     fn check(&self) -> usize {
         let rows = self.table.rows.lock().unwrap();
         let put = self.put.lock().unwrap();
@@ -680,7 +705,7 @@ impl World {
         let least = self.table.least.lock().unwrap().unwrap_or(usize::MAX);
         let sent = self.table.sent.lock().unwrap();
         for (row, batches) in &batches {
-            // One that the table had forgotten comes in parts if it is too large by now.
+            // One that landed when the next process had looked for it already, and made parts of it.
             let large = batches.iter().filter(|id| sent[**id].records.len() > least).count();
             assert!(batches.len() <= 1 + large, "{row:?} came with {batches:?}");
         }
@@ -700,8 +725,9 @@ impl World {
 }
 
 /// One process reads, and is harmed at the step `at`. A second one waits to take over. Meanwhile the values
-/// change, and a shard is split. Returns how many steps the first one did, and whether rows are there twice.
-async fn harmed(at: usize, harm: Harm) -> (usize, usize, bool) {
+/// change, and a shard is split. Returns how many steps the first one did, and whether it stood still right before it
+/// wrote to the table.
+async fn harmed(at: usize, harm: Harm) -> (usize, bool) {
     let world = World::new(2, Duration::from_hours(24), 1);
     let keys = ["a", "b", "c", "d"];
     for key in keys {
@@ -731,7 +757,7 @@ async fn harmed(at: usize, harm: Harm) -> (usize, usize, bool) {
     // Long enough for a takeover, and for the one that stood still to do what it has begun.
     tokio::time::sleep(3 * TAKEOVER).await;
     world.settle().await;
-    let twice = world.check();
+    assert_eq!(world.check(), 0, "{harm:?} at {at}: rows are there twice");
     assert_eq!(world.table.gaps.lock().unwrap().clone(), []);
     let (steps, stood) = (first.steps.clone(), first.steps.stood_before_the_table.load(Ordering::SeqCst));
     // One that has ended can't say that it doesn't read any more.
@@ -739,29 +765,23 @@ async fn harmed(at: usize, harm: Harm) -> (usize, usize, bool) {
     assert_eq!(now.iter().filter(|(reads, ended)| *reads && !ended).count(), 1, "{harm:?} at {at}: {now:?}");
     world.stop(vec![first, second]).await;
     world.settle().await;
-    (steps.done.load(Ordering::SeqCst), twice, stood)
+    (steps.done.load(Ordering::SeqCst), stood)
 }
 
 /// A process ends, stands still for a moment, for longer than another one waits, or for longer than the table
-/// remembers ids, at each of its steps in 15 seconds.
+/// remembers ids, at each of its steps in 15 seconds. No row is there twice after any of this.
 #[tokio::test(start_paused = true)]
 async fn a_process_can_be_harmed_at_any_step() {
-    let mut twice_after = BTreeSet::new();
-    let mut cases = 0;
+    let mut stood_before_the_table = 0;
     for harm in [Harm::Ends, Harm::Stands(TAKEOVER / 2), Harm::Stands(2 * TAKEOVER), Harm::Stands(2 * REMEMBERED)] {
         for at in 0..400 {
-            let (steps, twice, stood) = harmed(at, harm).await;
+            let (steps, stood) = harmed(at, harm).await;
             assert!(steps > at, "{steps} steps, and none was {at}");
-            cases += 1;
-            if twice > 0 {
-                // Only what stood still right before it wrote to the table, until that had forgotten the id.
-                assert!(stood && harm == Harm::Stands(2 * REMEMBERED), "step {at}, {harm:?}: {twice} rows twice");
-                twice_after.insert(at);
-            }
+            stood_before_the_table += u32::from(stood && harm == Harm::Stands(2 * REMEMBERED));
         }
     }
-    println!("{cases} cases, rows twice after standing still at {twice_after:?}");
-    assert!(!twice_after.is_empty(), "the window that the documentation names is never hit");
+    // It has looked whether the batch is still its own, and writes it when the table has forgotten the id.
+    assert!(stood_before_the_table > 0);
 }
 
 /// A stream of 4 minutes that is older than that has deleted records before anybody asked. That is no gap,
@@ -933,11 +953,10 @@ async fn what_was_there_at_the_first_start_and_is_deleted_is_a_gap() {
 }
 
 /// A process ends after a commit and before the next file, and the next one comes when the table has forgotten the id
-/// of that batch. Its rows are there twice then, as the documentation says, until the table knows a batch by its number
-/// (#48).
+/// of that batch. The table knows it by its number.
 #[tokio::test(start_paused = true)]
-async fn a_batch_that_is_sent_again_after_the_table_has_forgotten_it_is_there_twice() {
-    let mut twice = BTreeSet::new();
+async fn a_batch_that_is_sent_again_after_the_table_has_forgotten_its_id_is_there_once() {
+    let mut sent_again = 0;
     for at in 0..120 {
         let world = World::new(1, Duration::from_hours(24), 1);
         let first = world.process(&[(at, Harm::Ends)], None, 0.0);
@@ -949,12 +968,40 @@ async fn a_batch_that_is_sent_again_after_the_table_has_forgotten_it_is_there_tw
         tokio::time::sleep(2 * REMEMBERED).await;
         let second = world.process(&[], None, 0.0);
         world.settle().await;
-        if world.check() > 0 {
-            twice.insert(at);
-        }
+        assert_eq!(world.check(), 0, "ended at step {at}");
+        sent_again += world.table.known_by_number.load(Ordering::Relaxed);
         world.stop(vec![first, second]).await;
     }
-    assert!(!twice.is_empty(), "the window that the documentation names is never hit");
+    assert!(sent_again > 0);
+}
+
+/// Somebody deletes the files, so that the stream is read once more. The next batches have higher numbers than those
+/// that the table has, or it would take them for known.
+#[tokio::test(start_paused = true)]
+async fn the_numbers_go_on_without_the_files() {
+    for at in 0..60 {
+        let world = World::new(1, Duration::from_hours(24), 1);
+        for _ in 0..5 {
+            world.put("a");
+        }
+        let first = world.process(&[], None, 0.0);
+        world.settle().await;
+        world.stop(vec![first]).await;
+        let files: Vec<_> = world.objects.list(None).map(|file| file.unwrap().location).collect().await;
+        for file in &files {
+            world.objects.delete(file).await.unwrap();
+        }
+        world.put("a");
+        // The first one to come can end at any step.
+        let second = world.process(&[(at, Harm::Ends)], None, 0.0);
+        tokio::time::sleep(20 * SECOND).await;
+        let third = world.process(&[], None, 0.0);
+        world.settle().await;
+        let mut there: Vec<_> = world.table.rows.lock().unwrap().iter().map(|row| row.value).collect();
+        there.sort_unstable();
+        assert_eq!(there, [0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5], "ended at step {at}");
+        world.stop(vec![second, third]).await;
+    }
 }
 
 /// Nobody reads for two days. The stream had been told to keep its records for one day, and is told a week at some time

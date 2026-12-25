@@ -121,7 +121,7 @@ A later record for the same `(series key, time)` replaces the earlier one, in a 
 
 Files next to the table say how far each shard was read, so the process needs no disk of its own, and there is no DynamoDB table. They are in `<table>/ingest/<pipeline>/positions/<table id>/<input>/`, as `v1.json`, `v2.json`, and so on, of which the newest two are kept. Timelake’s maintenance leaves them alone.
 
-Before a batch goes to the table, a file says which records are in it. After a crash, the next process reads the same records again, also if shards were split or merged in the meantime, and sends them as the same batch. The table [recognizes a batch that it has](/docs/ingestion#batch-ids), but not for ever: see [below](#when-rows-are-written-twice).
+Before a batch goes to the table, a file says which records are in it. After a crash, the next process reads the same records again, also if shards were split or merged in the meantime, and sends them as the same batch. The batches of an input are numbered, and the table keeps the number of the last one, so it recognizes one that it has, however much later it comes again.
 
 Each batch costs one file and one listing. With `buffer.max_age` at 10 s, its default, that is about 8,600 of each a day, which is about $0.09 a day on S3, or less than $3 a month. While nothing arrives, a file is written every 15 s with the defaults: one and a half times `max_age`, but at least a third and at most half of `takeover_after`. With `takeover_after: never`, for a pipeline that has only one process, it is one an hour.
 
@@ -145,14 +145,18 @@ A process that has stood still, for example with its container paused, checks th
 
 ### When rows are written twice
 
-A batch that is sent again isn’t written again, as long as the table knows it. The table [forgets a batch](/docs/ingestion#where-the-guarantee-ends) after an hour, or after about 100 later commits by anyone, which takes minutes if many programs write to it. So the rows of a batch are written twice in these cases:
+A batch that is sent again after a crash isn’t written again. Rows are written twice in these cases:
 
-- A process ends right after a commit, before the next file says so. That file comes within 15 seconds by default. No other process reads the stream until the table has forgotten the batch.
-- A process stands still between its last check and the commit. Another one takes over meanwhile, and the table forgets the batch before the first one goes on, or the other one has a lower `limits.max_held_bytes` and had to make smaller batches of it.
+- The stream is read once more from its `start`, since the input has another name, or somebody has deleted its files.
+- A process stands still between its last check and the commit. Another one takes over meanwhile, has a lower `limits.max_held_bytes`, and has to make smaller batches of that one. The first process goes on before the second has committed any of them.
+
+With `dedup` on, queries return each row once, and corrections that came in the meantime still count. With `dedup` off, both copies stay.
 
 The dead letters of a batch that is sent again are always written again, as with [every input](/docs/ingestion#what-is-guaranteed).
 
-With `dedup` on, queries return each row once, and corrections that came in the meantime still count. With `dedup` off, both copies stay. A second process that waits takes over within `takeover_after`, long before the table forgets anything. If the pipeline can be down for longer, raise `snapshot-retention` and `max-snapshots` of the table. This limit is to go away ([#551](https://github.com/polythings/timelake/issues/551)).
+### After a rollback
+
+If the table is [rolled back](/docs/cli#rollback), the input goes on where it was: the records whose rows are gone aren’t read again. To have them once more, give the input another name, and a `start` before they arrived.
 
 ### Records that were lost
 

@@ -10,7 +10,7 @@ use timelake::arrow::array::{
     ArrayRef, AsArray, DictionaryArray, Float64Array, Int8Array, RecordBatch, StringArray, TimestampMicrosecondArray,
 };
 use timelake::arrow::datatypes::{Int64Type, Schema};
-use timelake::{AppendOptions, MaintainOptions, Session, TableOptions};
+use timelake::{AppendOptions, BatchId, MaintainOptions, Session, TableOptions};
 use tokio::runtime::Runtime;
 use tokio::sync::Semaphore;
 
@@ -441,7 +441,8 @@ impl Destination for Faulty {
     }
 
     fn parts_per_append(&self) -> usize {
-        1
+        // Most tests count the appends of a batch.
+        if matches!(self.fault, Fault::UnknownOnce) { self.table.parts_per_append() } else { 1 }
     }
 
     async fn append(&self, parts: &[Part]) -> Result<Appended, AppendError> {
@@ -475,8 +476,13 @@ impl Destination for Faulty {
         std::future::pending().await
     }
 
-    async fn known(&self, ids: &[String]) -> Result<Vec<bool>, AppendError> {
+    async fn known(&self, ids: &[BatchId]) -> Result<Vec<bool>, AppendError> {
         self.table.known(ids).await
+    }
+
+    #[cfg(feature = "kinesis")]
+    async fn last_number(&self, of: &str) -> Result<u64, AppendError> {
+        self.table.last_number(of).await
     }
 
     async fn rows(&self, id: &str) -> Result<Option<Vec<RecordBatch>>, AppendError> {
@@ -1058,22 +1064,27 @@ impl Destination for Remembering {
     async fn append(&self, parts: &[Part]) -> Result<Appended, AppendError> {
         self.appends.fetch_add(1, Ordering::SeqCst);
         let mut known = self.known.lock().unwrap();
-        let found: Vec<String> = parts.iter().map(|p| p.id.clone()).filter(|id| known.contains(id)).collect();
+        let found: Vec<String> = parts.iter().map(|p| p.id.id.clone()).filter(|id| known.contains(id)).collect();
         if found.len() == parts.len() {
             return Ok(Appended::AllKnown(1));
         }
         if !found.is_empty() {
             return Ok(Appended::SomeKnown(found));
         }
-        known.extend(parts.iter().map(|p| p.id.clone()));
+        known.extend(parts.iter().map(|p| p.id.id.clone()));
         let rows = parts.iter().flat_map(|p| &p.rows).map(RecordBatch::num_rows).sum();
         self.rows.fetch_add(rows, Ordering::SeqCst);
         Ok(Appended::Written(1))
     }
 
-    async fn known(&self, ids: &[String]) -> Result<Vec<bool>, AppendError> {
+    async fn known(&self, ids: &[BatchId]) -> Result<Vec<bool>, AppendError> {
         let known = self.known.lock().unwrap();
-        Ok(ids.iter().map(|id| known.contains(id)).collect())
+        Ok(ids.iter().map(|id| known.contains(&id.id)).collect())
+    }
+
+    #[cfg(feature = "kinesis")]
+    async fn last_number(&self, _: &str) -> Result<u64, AppendError> {
+        Ok(0)
     }
 
     async fn rows(&self, _: &str) -> Result<Option<Vec<RecordBatch>>, AppendError> {

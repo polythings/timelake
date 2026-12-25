@@ -11,7 +11,7 @@ use futures::FutureExt;
 use futures::future::{self, BoxFuture};
 
 use self::api::Api;
-use self::follow::{Claim, Follower, Output, Settings, Unsettled};
+use self::follow::{Claim, Follower, Name, Output, Settings, Unsettled};
 use self::packed::unpack;
 use self::positions::{Clock, From, Journal};
 use self::reading::{Arrived, Gap, Pace, Taken, time};
@@ -300,7 +300,12 @@ impl ToPipeline {
 }
 
 impl Output for ToPipeline {
-    fn commit(&self, id: String, taken: Arc<Taken>, claim: Claim) -> BoxFuture<'static, Result<usize, Unsettled>> {
+    fn last_number(&self) -> BoxFuture<'static, u64> {
+        let input = self.input.clone();
+        async move { input.last_number().await }.boxed()
+    }
+
+    fn commit(&self, batch: Name, taken: Arc<Taken>, claim: Claim) -> BoxFuture<'static, Result<usize, Unsettled>> {
         let in_parts = taken.records.len() > 1;
         let messages = match self.messages(&taken) {
             // Nothing was packed in them.
@@ -317,7 +322,8 @@ impl Output for ToPipeline {
             // The rules see the stream as a whole. A shard has no part of its own there, since its keys move to
             // others when it is split or merged.
             let claim: Arc<dyn commit::Claim> = Arc::new(claim);
-            let batch = Batch { claim: Some(claim), ..Batch::from_iter(messages).with_id(id) };
+            let Name { id, number } = batch;
+            let batch = Batch { claim: Some(claim), number: Some(number), ..Batch::from_iter(messages).with_id(id) };
             let done = this.input.commit(batch, in_parts).await;
             if !matches!(done, Ok(Err(LeftAlone::TooLarge))) {
                 this.forget(&decoded);

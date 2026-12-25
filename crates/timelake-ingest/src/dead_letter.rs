@@ -135,7 +135,14 @@ mod tests {
     /// No part has more text than a column holds, and none is lost.
     #[test]
     fn letters_are_written_in_parts() {
-        let origin = Arc::new(Origin { input: "a".into(), id: None, partition: None, received_at: 0, claim: None });
+        let origin = Arc::new(Origin {
+            input: "a".into(),
+            id: None,
+            partition: None,
+            number: None,
+            received_at: 0,
+            claim: None,
+        });
         let letter = |bytes: usize, source: Option<&str>| Letter {
             origin: origin.clone(),
             source: source.map(Into::into),

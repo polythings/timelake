@@ -42,6 +42,53 @@ async fn nothing_is_written_of_a_batch_that_another_process_has() {
     assert_eq!((done.rows, done.rejected, stored(&dir).await), (1, 1, 1));
 }
 
+/// A batch goes to another process between two attempts to write a flush, of which the first one landed without anybody
+/// knowing. The batches besides it are ours, and no duplicates.
+#[tokio::test]
+async fn a_batch_that_is_lost_between_two_attempts_makes_no_duplicates() {
+    let dir = TempDir::new().unwrap();
+    let (pipeline, table) = open_faulty(&dir, "buffer: {max_age: 1h}", Fault::UnknownOnce).await;
+    let input = pipeline.input("push").unwrap();
+    let message = |s| [Message::new(Payload::Json(record("a", s).into()))];
+    let others = [input.push(Batch::from_iter(message(1)).with_id("1")), input.push(Batch::from_iter(message(2)))];
+    let left = input.commit(claimed("3", 2, message(3)), false).await.unwrap();
+    assert!(matches!(left, Err(LeftAlone::NotOurs)), "{left:?}");
+    for receipt in others {
+        let done = receipt.unwrap().committed().await.unwrap();
+        assert_eq!((done.rows, done.duplicate), (1, false));
+    }
+    let stats = pipeline.stats();
+    assert_eq!((stats.rows, stats.duplicates, stats.commits), (2, 0, 1));
+    assert_eq!((stored(&dir).await, table.attempts.load(Ordering::Relaxed)), (3, 2));
+}
+
+/// The table can have forgotten the id of a batch that is sent again, or it can have had another one. An input's last
+/// number is of that input of that pipeline.
+#[tokio::test]
+async fn a_batch_is_known_by_its_number() {
+    let dir = TempDir::new().unwrap();
+    let two = "inputs:\n  - {type: push, name: push}\n  - {type: push, name: other}\n";
+    let pipeline = Pipeline::open(config(&dir, two)).await.unwrap();
+    let [push, other] = ["push", "other"].map(|name| pipeline.input(name).unwrap());
+    let numbered = |id, number, messages| Batch { number: Some(number), ..claimed(id, usize::MAX, messages) };
+    let message = |s| vec![Message::new(Payload::Json(record("a", s).into()))];
+    let commit = async |input: &Input, batch| {
+        let done = input.commit(batch, true).await.unwrap().unwrap();
+        (done.rows, done.duplicate)
+    };
+    assert_eq!(push.last_number().await, 0);
+    assert_eq!(commit(&push, numbered("a", 2, message(1))).await, (1, false));
+    assert_eq!(commit(&push, numbered("b", 2, message(1))).await, (0, true));
+    assert_eq!(commit(&push, numbered("c", 1, message(2))).await, (0, true), "{:?}", pipeline.stats());
+    // Nobody has read this one, since it is too large.
+    assert_eq!(commit(&push, numbered("d", 2, vec![])).await, (0, true));
+    let left = push.commit(numbered("e", 3, vec![]), true).await.unwrap();
+    assert!(matches!(left, Err(LeftAlone::TooLarge)), "{left:?}");
+    assert_eq!(commit(&push, numbered("f", 3, message(2))).await, (1, false));
+    assert_eq!(commit(&other, numbered("g", 1, message(3))).await, (1, false));
+    assert_eq!((push.last_number().await, other.last_number().await, stored(&dir).await), (3, 1, 3));
+}
+
 /// The messages of an input that can send them in parts are no dead letters if each fits. The input learns that they
 /// don't fit together, and nothing of them is written. A batch that the table has, from a time with a higher limit, is
 /// known however large it is, and the rules get to see its rows.
