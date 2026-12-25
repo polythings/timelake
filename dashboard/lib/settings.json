@@ -85,6 +85,18 @@
   },
   {
     "default": {
+      "value": "one-append"
+    },
+    "description": "Which append does the maintenance that is due. With `one-append`, it is the one that made it due, or the first one after a compaction that did. If it's still due 16 appends or 10 minutes later, another append takes over. With `every-append`, each append does what it finds due: with several writers, all of them merge the same files, and one of the merges is committed.",
+    "kind": "one-append or every-append",
+    "levels": ["table"],
+    "name": "auto-maintain-by",
+    "property": "timelake.auto-maintain-by",
+    "since": "0.8.0",
+    "sql": "timelake.auto_maintain_by"
+  },
+  {
+    "default": {
       "value": "8"
     },
     "description": "Inline compaction merges a size tier of a partition once it has this many files.",
