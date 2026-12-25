@@ -564,7 +564,7 @@
     "title": "Benchmark harness: timebench",
     "area": "Benchmarks",
     "status": "in-progress",
-    "updated": "2026-12-24",
+    "updated": "2026-12-25",
     "versions": [],
     "summary": "One reproducible suite run against Timelake and every alternative with each system's own tooling: TSBS IoT and DevOps plus lake-specific workloads (streaming ingest, late data, maintenance, cost), local and on object storage, every run kept with its commit, and a weekly regression run.",
     "related": [8, 45, 46],
