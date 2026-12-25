@@ -134,12 +134,11 @@ impl Events {
         let id = |Event { rule, name, told }: &Event| {
             // Settings for a series don't exist yet.
             let setting = None::<&str>;
-            let since = told.change.since;
-            let about = serde_json::json!([self.pipeline, self.source, self.rules[*rule].name, setting, name, since]);
+            // Not `since`: rows of a group can have the same time, and more than one incident with it.
+            let at = told.raised_at;
+            let about = serde_json::json!([self.pipeline, self.source, self.rules[*rule].name, setting, name, at]);
             let incident = Uuid::new_v5(&NAMESPACE, about.to_string().as_bytes());
-            // An incident can be raised more than once, at other times.
-            let event = format!("{} {}", state(told), told.change.time);
-            (Uuid::new_v5(&incident, event.as_bytes()), incident)
+            (Uuid::new_v5(&incident, state(told).as_bytes()), incident)
         };
         events.iter().map(id).collect()
     }
@@ -228,7 +227,7 @@ fn state(told: &Told) -> &'static str {
 
 /// What happened, for people.
 fn message(kind: &RuleKind, told: &Told) -> String {
-    let Told { change, value, periods } = told;
+    let Told { change, value, periods, .. } = told;
     let message = match (change.reason, change.raised) {
         (Reason::Forgotten, _) => "forgotten: nothing is known of it any more".into(),
         (_, true) => raised(kind, change.reason, value.unwrap_or(f64::NAN)),
@@ -329,10 +328,14 @@ mod tests {
         Events::new(lake, name, pipeline, &source, keys.fields(), &rules).unwrap()
     }
 
-    /// About the incident of `name` that began at `since`.
+    /// About the incident of `name` that began at `since`, and was raised 2 µs later if this is its end.
     fn event(name: &str, raised: bool, time: i64, since: i64) -> Event {
         let change = Change { raised, time, since, until: time + 1, rows: Some(4), reason: Reason::Rows };
-        Event { rule: 0, name: name.into(), told: Told { change, value: Some(-2.0), periods: 1 } }
+        Event {
+            rule: 0,
+            name: name.into(),
+            told: Told { change, value: Some(-2.0), periods: 1, raised_at: if raised { time } else { since + 2 } },
+        }
     }
 
     /// A consumer removes what it has seen by the id. So the two events of an incident have
@@ -350,13 +353,10 @@ mod tests {
         let mut again = first.clone();
         (again.told.periods, again.told.change.rows, again.told.change.reason) = (2, None, Reason::Delay);
         assert_eq!(id(&p, &again), (raised, incident));
-        for other in [Event { rule: 1, ..first.clone() }, event("two", true, 5, 3), event("one", true, 5, 4)] {
+        for other in [Event { rule: 1, ..first.clone() }, event("two", true, 5, 3), event("one", true, 6, 3)] {
             assert_ne!(id(&p, &other).1, incident, "{other:?}");
         }
         assert_ne!(id(&events("q", "a:long"), &first).1, incident);
-        // One that is raised again has the same incident, and is another event.
-        let (later, of_incident) = id(&p, &event("one", true, 6, 3));
-        assert_eq!((later == raised, of_incident), (false, incident));
     }
 
     /// Who reads the events of a part one after the other goes by the numbers.

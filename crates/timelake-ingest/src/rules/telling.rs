@@ -57,6 +57,9 @@ pub(super) struct Told {
     pub value: Option<f64>,
     /// How many incidents it stands for.
     pub periods: i64,
+    /// The time of the event `raised`: its own, or that of the one which it ends. No other one of the same rule and
+    /// group has it.
+    pub raised_at: i64,
 }
 
 /// The way out for the events of one rule.
@@ -181,8 +184,10 @@ fn told(memory: &mut Memory, mut change: Change, value: Option<f64>, periods: i6
     if let Some(newest) = memory.newest_event {
         change.time = change.time.max(newest.saturating_add(1));
     }
+    // Nothing goes out between an event `raised` and its end.
+    let raised_at = memory.newest_event.filter(|_| !change.raised).unwrap_or(change.time);
     memory.newest_event = Some(change.time);
-    Told { change, value, periods }
+    Told { change, value, periods, raised_at }
 }
 
 #[cfg(test)]
