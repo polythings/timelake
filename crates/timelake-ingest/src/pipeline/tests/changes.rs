@@ -78,6 +78,10 @@ impl Destination for Watched {
     async fn append(&self, parts: &[Part]) -> Result<Appended, AppendError> {
         self.table.append(parts).await
     }
+
+    async fn rows(&self, id: &str) -> Result<Option<Vec<RecordBatch>>, AppendError> {
+        self.table.rows(id).await
+    }
 }
 
 /// Whoever is told that a batch is committed can use the table's new column at once. So the
@@ -298,7 +302,7 @@ async fn records_wait_for_a_table_a_processor_cant_read() {
     };
     for harm in [&hide as &dyn Fn(&Path), &cut] {
         let dir = TempDir::new().unwrap();
-        let pipeline = open_with_broken_join(&dir, harm).await;
+        let pipeline = Box::pin(open_with_broken_join(&dir, harm)).await;
         let receipt = pipeline.push(ndjson(&[record("a", 2)])).unwrap();
         begins_to_fail(&pipeline).await;
         assert!(pipeline.stats().failures > 0);

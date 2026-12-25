@@ -54,13 +54,14 @@ impl Payload {
 pub struct Batch {
     pub(crate) payload: Payload,
     pub(crate) id: Option<String>,
+    pub(crate) partition: Option<String>,
 }
 
 impl Batch {
     /// A batch without an id. Sent twice, its rows are written twice; a table with `dedup` on
     /// (the default for time series) then keeps the later copy of each `(series key, time)`.
     pub fn new(payload: Payload) -> Self {
-        Self { payload, id: None }
+        Self { payload, id: None, partition: None }
     }
 
     /// Names the batch, so that sending it again writes nothing if it was committed. An id has 1 to
@@ -70,6 +71,17 @@ impl Batch {
     #[must_use]
     pub fn with_id(mut self, id: impl Into<String>) -> Self {
         self.id = Some(id.into());
+        self
+    }
+
+    /// Names the part of the source that the batch comes from, such as `shardId-000000000001`: 1 to
+    /// 128 letters, digits, `.`, `_`, and `-`, beginning with a letter or a digit. What the
+    /// [rules](crate::config::RuleConfig) remember is kept for each part by itself, so processes that
+    /// share a source by its parts don't get in each other's way. All rows of a series have to come
+    /// from one part.
+    #[must_use]
+    pub fn with_partition(mut self, partition: impl Into<String>) -> Self {
+        self.partition = Some(partition.into());
         self
     }
 }
