@@ -32,7 +32,7 @@ impl Warehouse {
             let url = Url::from_directory_path(Path::new(given).canonicalize()?);
             let url = url.map_err(|()| bad(&"not a path"))?;
             let folder = decoded(url.path()).map_err(|e| bad(&e))?;
-            return Ok(Self::on_disk(&folder, url.path()));
+            return Self::on_disk(&folder, url.path());
         }
         let given = given.trim_end_matches('/');
         let url = Url::parse(given).map_err(|e| bad(&e))?;
@@ -43,7 +43,7 @@ impl Warehouse {
                 let escaped = given.replace('#', "%23").replace('?', "%3F");
                 let escaped = Url::parse(&escaped).map_err(|e| bad(&e))?;
                 let folder = decoded(escaped.path()).map_err(|e| bad(&e))?;
-                return Ok(Self::on_disk(&folder, url.as_str().strip_prefix(&base).unwrap_or_default()));
+                return Self::on_disk(&folder, url.as_str().strip_prefix(&base).unwrap_or_default());
             }
             // The client encodes the path of each request.
             "http" | "https" => decoded(url.path()).map_err(|e| bad(&e))?,
@@ -58,7 +58,7 @@ impl Warehouse {
 
     /// The warehouse in `folder`. Timelake 0.7.0 and older wrote it to `encoded`, the folder with the percent-encoded
     /// path. If only that one has tables, it goes on to be the warehouse.
-    fn on_disk(folder: &str, encoded: &str) -> Self {
+    fn on_disk(folder: &str, encoded: &str) -> Result<Self> {
         let [folder, encoded] = [folder, encoded].map(|path| path.trim_end_matches('/'));
         let is_old = folder != encoded && !has_tables(folder) && has_tables(encoded);
         let warning = is_old.then(|| {
@@ -68,15 +68,10 @@ impl Warehouse {
             )
         });
         let location = format!("file://{}", if is_old { encoded } else { folder });
-        Self { store: LOCAL_FILES.clone(), location, warning }
+        let store = Url::parse("file:///").map_err(|e| Error::config(e.to_string()))?;
+        Ok(Self { store, location, warning })
     }
 }
-
-/// The URL of the store of all local files.
-static LOCAL_FILES: std::sync::LazyLock<Url> = std::sync::LazyLock::new(|| {
-    #[expect(clippy::expect_used, reason = "a constant")]
-    Url::parse("file:///").expect("a valid URL")
-});
 
 /// The path that a URL's `path` is the encoded form of.
 fn decoded(path: &str) -> Result<String, std::str::Utf8Error> {
@@ -94,7 +89,6 @@ fn has_tables(path: &str) -> bool {
 }
 
 #[cfg(test)]
-#[expect(clippy::unwrap_used, reason = "test code")]
 mod tests {
     use super::*;
 

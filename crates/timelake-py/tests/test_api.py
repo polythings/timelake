@@ -29,7 +29,7 @@ def test_a_lake_is_in_the_folder_that_was_named(tmp_path: Path, monkeypatch: pyt
         table = lake.create_table("iot.readings", SCHEMA, time_column="time", series_key=["device"])
         table.append(readings())
         assert lake.sql("SELECT count(*) AS n FROM iot.readings").to_pylist() == [{"n": 300}]
-        assert (folder / "iot/readings/metadata/v2.metadata.json").exists()
+        assert (folder / f"iot/readings/metadata/v{table.version}.metadata.json").exists()
         lake.drop_table("iot.readings")
     assert [entry.name for entry in tmp_path.iterdir()] == [name]
 
