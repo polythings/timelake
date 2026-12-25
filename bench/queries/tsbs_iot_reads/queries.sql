@@ -5,6 +5,10 @@
 -- One truck's latest position.
 SELECT time, latitude, longitude FROM readings WHERE tags_id = @SERIES ORDER BY time DESC LIMIT 1;
 
+-- name: alarms
+-- One truck's last 10 readings with a velocity over 90.
+SELECT time, velocity FROM readings WHERE tags_id = @SERIES AND velocity > 90 ORDER BY time DESC LIMIT 10;
+
 -- name: latest-all
 -- Every truck's latest position.
 SELECT tags_id, time, latitude, longitude

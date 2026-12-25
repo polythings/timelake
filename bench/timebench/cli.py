@@ -276,7 +276,9 @@ def add_reads(commands: argparse._SubParsersAction[argparse.ArgumentParser]) -> 
     )
     r.add_argument("--reads", type=int, default=1000, help="reads in one process that keeps its reader open")
     r.add_argument("--fresh", type=int, default=100, help="reads that get a new process each; 0 = none")
-    r.add_argument("--mix", help="share of each kind, e.g. latest=85,latest-all=5,hour=9,range=1 (the default)")
+    r.add_argument(
+        "--mix", help="share of each kind, e.g. latest=84,alarms=1,latest-all=5,hour=9,range=1 (the default)"
+    )
     r.add_argument("--zipf", type=float, default=1.1, help="how skewed the choice of series is; 0 = all alike")
     r.add_argument("--seed", type=int, default=1, help="of the stream; the same seed gives the same reads")
     r.add_argument("--ttfb-ms", type=int, default=0, help="latency the proxy adds per request (local object stores)")
@@ -376,6 +378,7 @@ def cmd_compat(args: argparse.Namespace, _: BenchConfig) -> None:
         args.engine,
         compat.install(version),
         version,
+        args.partitions,
     )
     if not compat.main(options, args.out):
         sys.exit(1)
@@ -398,6 +401,11 @@ def add_compat(commands: argparse._SubParsersAction[argparse.ArgumentParser]) ->
         "--jobs", type=at_least_one, default=os.cpu_count() or 1, help="kinds at once (default: one per core)"
     )
     c.add_argument("--engine", type=Path, help="a folder with the timelake package to check (default: the installed)")
+    c.add_argument(
+        "--partitions",
+        type=at_least_one,
+        help="of each query (default: 4 with the head json, else the engine's, which depends on the cores)",
+    )
     c.add_argument("--out", type=Path, help="a JSON Lines file for the outcome of each case")
     c.set_defaults(func=cmd_compat)
 

@@ -182,7 +182,7 @@ class InfluxDB3(System):
         files = query(self.url, self.database, sql)
         n = int(files["files"][0].as_py() or 0) if files.num_rows else 0
         size = int(files["bytes"][0].as_py() or 0) if files.num_rows else 0
-        return {"objects": n, "bytes": size, "data_files": n, "data_bytes": size}
+        return {"objects": n, "bytes": size, "data_files": n, "data_bytes": size, "expiring_bytes": 0}
 
     @override
     @classmethod

@@ -55,7 +55,7 @@ pub use background::flush;
 pub use cache::MetadataCacheStats;
 pub use commit::CommitInfo;
 pub use error::{Error, Result};
-pub use info::{ColumnInfo, PartitionInfo, SnapshotInfo, TableInfo};
+pub use info::{ColumnInfo, PartitionInfo, RollupInfo, SnapshotInfo, TableInfo};
 pub use lake::Lake;
 pub use maintain::{MaintainOptions, MaintainReport, MaintainSteps};
 pub use query::{
