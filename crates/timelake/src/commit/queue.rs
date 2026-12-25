@@ -313,6 +313,21 @@ mod tests {
         assert!(attempts_of_eight(false).await > 1);
     }
 
+    /// A commit waits for those to its own table only, and not for those to an earlier one of the name.
+    #[tokio::test(start_paused = true)]
+    async fn commits_to_other_tables_do_not_wait() {
+        let (lake, _store) = faulty_lake();
+        let table = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+        let (_stuck, started) = (lake.commit_queues().free(&key_of(&table)).unwrap(), Instant::now());
+        let rows = [batch(&[(T0, 1, 1.0)])];
+        let other = lake.create_table("iot.other", &schema(), opts()).await.unwrap();
+        other.append(&rows, no_maintenance()).await.unwrap();
+        lake.drop_table("iot.r").await.unwrap();
+        let again = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+        again.append(&rows, no_maintenance()).await.unwrap();
+        assert_eq!(started.elapsed(), Duration::ZERO);
+    }
+
     /// The wait counts for the time a commit has. It makes one attempt when that is up, and the error of one that
     /// fails says where the time went.
     #[tokio::test(start_paused = true)]

@@ -83,7 +83,7 @@ Timelake writes its own commits rather than using iceberg-rust’s transaction A
 
 ### Several writers in one process
 
-Commits that one lake object makes to the same table don’t race. They wait in a queue, first come, first served, and each starts from the version that the one before it made, so none of them loses an attempt to another. So open one lake for all threads or tasks of a process. Commits to different tables, and those of different lake objects or processes, don’t wait for each other.
+Commits that one lake object makes to the same table don’t race. They wait in a queue, first come, first served, and each starts from the version that the one before it made, so none of them loses an attempt to another. So open one lake for all threads or tasks of a process: if a program opens the same warehouse twice, the commits of the two lake objects race, as those of two processes do. Commits to different tables never wait for each other.
 
 - Only the commit itself waits: reading, sorting, and encoding the rows, uploading files of 1 MiB and more, and the maintenance after an append go on beside it. Smaller data files are uploaded while the commit waits.
 - The wait counts for [`commit-timeout`](/docs/settings). When that time is up, the commit makes one attempt outside the queue. If that loses to another process, the error says how long it waited.
