@@ -299,7 +299,7 @@ impl Turns {
     /// then the snapshot of their commit has expired.
     fn knows_before(&self, cold: i64) -> bool {
         let before = self.commits.iter().take_while(|c| c.sequence_number < cold);
-        before.filter(|c| c.maintains.is_some() && c.newest_time.is_some()).count() >= TAKE_OVER_AFTER
+        before.filter(|c| c.maintains.is_some()).count() >= TAKE_OVER_AFTER
     }
 
     /// Whose turn it is with the append `own` to do what is due `since` then, among those of which `counts` says that
