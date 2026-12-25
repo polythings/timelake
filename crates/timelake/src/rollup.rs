@@ -38,6 +38,7 @@ use crate::ranges::{FAR, Ranges, ceil, complement, floor, merge};
 use crate::storage::Uploads;
 use crate::table::{LiveEntry, Table};
 use crate::upgrade::build_index;
+use crate::write::file_partition;
 use crate::{format_duration, parse_duration, property, summary};
 
 use columns::CREATE_AGAIN;
@@ -845,13 +846,15 @@ async fn record_dropped(raw: &Table, end: i64) -> Result<(Table, bool)> {
 }
 
 /// Whether `newer`, a later version of `raw`, still has a file of each partition from before `raw` was committed. One
-/// that has only newer files may have been dropped and begun again.
+/// that has only newer files may have been dropped and begun again. This compares the partitions' values, whatever they
+/// mean: by [`Table::partition_of`], all files whose value isn't their time would count as one partition, and one of them
+/// that is left would hide that another is gone.
 async fn has_partitions_of(newer: &Table, raw: &Table) -> Result<bool> {
     let Some(snapshot) = raw.current_snapshot().filter(|_| newer.version() != raw.version()) else { return Ok(true) };
     let files = newer.files().await?;
     let old = files.iter().filter(|f| f.sequence_number <= snapshot.sequence_number());
-    let there: HashSet<_> = old.map(|f| newer.partition_of(f)).collect();
-    Ok(raw.files().await?.iter().all(|f| there.contains(&raw.partition_of(f))))
+    let there: HashSet<_> = old.map(|f| file_partition(&f.data_file)).collect();
+    Ok(raw.files().await?.iter().all(|f| there.contains(&file_partition(&f.data_file))))
 }
 
 /// The record of a table whose retention has dropped nothing that a rollup has.
@@ -1128,7 +1131,6 @@ mod tests {
         Cut, FaultyStore, Op, answer, append_by_sort_order, append_without_index, away_from_midnight, batch,
         change_metadata, faulty_lake, no_maintenance, opts, reopen, schema,
     };
-    use crate::write::file_partition;
     use crate::{MaintainOptions, MaintainReport, Session, TableOptions, UpgradeOptions, UpgradeStep};
 
     #[test]

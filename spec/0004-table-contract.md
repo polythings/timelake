@@ -66,8 +66,8 @@ a day as the number of a bucket, and readers that skip files by partition would 
 manifest of another spec, whatever the current one is: merged with others, its files would be listed in the current one.
 Reading isn't stopped, and neither are changes of settings.
 
-Two versions of a row can then be in files whose partition values have nothing to do with each other: 20455 is a day, 672
-a month, and 7 a device. So for a table with such a spec in its metadata (`Contract::other_partitionings`), queries,
+Two versions of a row can then be in files whose partition values have nothing to do with each other: 20455 is a day,
+672 a month, and 7 a device. So for a table with such a spec in its metadata (`Contract::other_partitionings`), queries,
 rollups, and `timelake info` don't go by the values, but by the files' time bounds, which have field ids (#528, [spec
 21](0021-reader.md)). They do so also after the partitioning was set back, since the metadata keeps old specs, and a
 merged manifest doesn't tell which of its files were written with one.

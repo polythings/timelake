@@ -58,23 +58,24 @@ Timelake 0.7.0 and older go by the names. If a name of a key column, now or befo
 their files can be in the order of that one and hold copies of a reading, though they name the key's sort order. So
 queries on such a table sort each file and remove its copies, except those whose footer has the key's field ids
 (`Contract::in_key_order`, [spec 19](0019-compaction.md)). They also choose a row's partition by the time column's name,
-so two copies can lie in two partitions (#344, see below). If a name of any column has been another's, their last-value index can be wrong, and
-queries find the newest rows in the data files (`Contract::index_counts`, [spec 6](0006-last-value-index.md)). All of
-this also holds if the metadata has lost a schema and can't tell, and if the settings of the key named other columns until
-`alter` set them back ([spec 4](0004-table-contract.md), #342). Not yet: the default value of an added column for older
-rows, which are null instead (#291).
+so two copies can lie in two partitions (#344, see below). If a name of any column has been another's, their last-value
+index can be wrong, and queries find the newest rows in the data files (`Contract::index_counts`, [spec
+6](0006-last-value-index.md)). All of this also holds if the metadata has lost a schema and can't tell, and if the
+settings of the key named other columns until `alter` set them back ([spec 4](0004-table-contract.md), #342). Not yet:
+the default value of an added column for older rows, which are null instead (#291).
 
 **Copies in two partitions:** two copies of a reading have the same time, so in a table that only Timelake 0.8.0 and
 newer write they are in the same partition. They needn't be if a name of the time column has moved (#344), or if another
 program has partitioned the table in another way (#528, [spec 4](0004-table-contract.md)). Then
 (`Table::partitions_tell_times`), queries tell by the files' time and key bounds which files can hold copies of the same
-readings, and read the newest rows first in steps of files that share no time with the others. A file without time bounds
-can share a time with every other one, so then there is one step. Where a partition's value is read as a time (what
-retention dropped, `timelake info`), a file counts as in that partition only if its bounds lie in it
+readings, and read the newest rows first in steps of files that share no time with the others. A file without time
+bounds can share a time with every other one, so then there is one step. Where a partition's value is read as a time
+(what retention dropped, `timelake info`), a file counts as in that partition only if its bounds lie in it
 (`Table::partition_of`), and otherwise as in none. All other tables are planned by partition, as before.
 
 Bounds leave nulls out, and nulls are equal in a key. So two files that may both have nulls in a column can share a key,
-whatever their bounds on it are.
+whatever their bounds on it are. If the time can be null, the files that may have rows without one are in one step. A
+file with NaN in a float column counts as having no bounds on it.
 
 **Files that aren't sorted by the key:** a scan takes a file as sorted if the order it names is by the key, not if it is
 the table's default one, which another program can change (#305), and if its footer says that Timelake wrote it: a sort

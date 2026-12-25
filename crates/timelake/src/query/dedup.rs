@@ -16,7 +16,7 @@ use std::sync::Arc;
 use arrow::array::{BooleanArray, RecordBatch};
 use arrow::compute::kernels::cmp::not_distinct;
 use arrow::compute::{and, concat_batches, filter_record_batch};
-use arrow::datatypes::SchemaRef;
+use arrow::datatypes::{Field, SchemaRef};
 use datafusion::common::Statistics;
 use datafusion::common::tree_node::TreeNodeRecursion;
 use datafusion::config::ConfigOptions;
@@ -52,7 +52,7 @@ use crate::write::file_partition;
 pub(super) const RANK: &str = "__timelake_rank";
 
 /// `files` (indices) in sets that have no time in common: by partition, or by their bounds if
-/// [the partitions don't tell](Table::partitions_tell_times).
+/// [the partitions don't tell](Table::partitions_tell_times). Files that may have rows without a time are in one set then.
 pub(super) fn apart_in_time(table: &Table, files: &[LiveEntry]) -> Vec<Vec<usize>> {
     if table.partitions_tell_times() {
         let mut partitions: BTreeMap<Option<i32>, Vec<usize>> = BTreeMap::new();
@@ -61,7 +61,7 @@ pub(super) fn apart_in_time(table: &Table, files: &[LiveEntry]) -> Vec<Vec<usize
         }
         return partitions.into_values().collect();
     }
-    let mut spans: Vec<_> = files.iter().map(|f| time_span(table, f)).zip(0..).collect();
+    let mut spans: Vec<_> = files.iter().map(|f| times(table, f)).zip(0..).collect();
     spans.sort_unstable();
     let mut sets: Vec<Vec<usize>> = vec![];
     let mut end = i64::MIN;
@@ -91,7 +91,7 @@ pub(super) fn overlapping_groups(table: &Table, files: &[LiveEntry]) -> DfResult
     let mut parent: Vec<usize> = (0..files.len()).collect();
     for mut members in apart_in_time(table, files) {
         // Sweep in order of the earliest time: a file can only overlap the files still open.
-        let span = |i: usize| time_span(table, &files[i]);
+        let span = |i: usize| times(table, &files[i]);
         members.sort_by_key(|&i| span(i));
         let mut open: Vec<usize> = vec![];
         for &i in &members {
@@ -118,12 +118,31 @@ pub(super) fn time_span(table: &Table, f: &LiveEntry) -> (i64, i64) {
     (lo.unwrap_or(i64::MIN), hi.unwrap_or(i64::MAX))
 }
 
+/// The times that rows of `f` can share with rows of other files: its bounds, or all if some of its rows
+/// [may have no time](may_lack_times). Bounds leave these rows out, and any other such file can have another version of them.
+fn times(table: &Table, f: &LiveEntry) -> (i64, i64) {
+    if may_lack_times(table, f) { (i64::MIN, i64::MAX) } else { time_span(table, f) }
+}
+
+/// Whether rows of the file may have no time: the table allows it, and the file's manifest entry doesn't say that none is
+/// null.
+pub(super) fn may_lack_times(table: &Table, f: &LiveEntry) -> bool {
+    let schema = table.schema();
+    let time = table.contract().time_column.as_ref().and_then(|time| schema.field_with_name(time).ok());
+    time.is_some_and(Field::is_nullable) && table.time_field_id().is_some_and(|id| may_have_nulls(f, id))
+}
+
+/// Whether the file's manifest entry doesn't say that no row has a null in the column.
+fn may_have_nulls(f: &LiveEntry, id: i32) -> bool {
+    f.data_file.null_value_counts().get(&id) != Some(&0)
+}
+
 /// Whether two files may have the same value in a column, given by its id and whether it can be null: their bounds overlap
-/// or can't be compared, or both may have nulls. These are equal in a key, and bounds leave them out.
+/// or can't be compared, as with a NaN in one of them, or both may have nulls. These are equal in a key, and bounds leave
+/// them out.
 fn may_share_values(a: &LiveEntry, b: &LiveEntry, (id, nullable): (Option<i32>, bool)) -> bool {
     let Some(id) = id else { return true };
-    let may_have_nulls = |f: &LiveEntry| nullable && f.data_file.null_value_counts().get(&id) != Some(&0);
-    if may_have_nulls(a) && may_have_nulls(b) {
+    if nullable && may_have_nulls(a, id) && may_have_nulls(b, id) {
         return true;
     }
     let before = |x: &LiveEntry, y: &LiveEntry| match (x.bounds(id).1, y.bounds(id).0) {
@@ -606,7 +625,7 @@ fn same_keys(keys: &[usize], a: &RecordBatch, b: &RecordBatch) -> DfResult<Boole
 #[cfg(test)]
 mod tests {
     use arrow::array::{Array, ArrayRef, AsArray, Float64Array, Int32Array, StringArray, TimestampMicrosecondArray};
-    use arrow::datatypes::{DataType, Field, Float64Type, Schema};
+    use arrow::datatypes::{DataType, Float64Type, Schema};
 
     use super::*;
 
@@ -654,6 +673,27 @@ mod tests {
             let rows: Vec<_> =
                 found.lines().skip(3).map(|row| row.replace(' ', "")).filter(|row| row.contains('|')).collect();
             assert_eq!(rows, ["||2.0|", "|1|1.0|", "|5|2.0|"], "{strategy}");
+        }
+    }
+
+    /// The same for a series whose number is NaN, which bounds leave out, too.
+    #[tokio::test]
+    async fn older_versions_of_a_series_that_is_nan_go() {
+        use crate::testing::{T0, answer, batch, faulty_lake, no_maintenance, opts, schema};
+
+        let (lake, _store) = faulty_lake();
+        let options = crate::TableOptions { series_key: vec!["value".into()], ..opts() };
+        let mut t = lake.create_table("iot.r", &schema(), options).await.unwrap();
+        for (version, other) in [(1, 1.0), (2, 5.0)] {
+            t = t.append(&[batch(&[(T0, version, other), (T0, version, f64::NAN)])], no_maintenance()).await.unwrap().0;
+        }
+        for strategy in ["merge", "keys-first"] {
+            let session = crate::Session::new(lake.clone());
+            session.sql(&format!("SET timelake.read_dedup_strategy = '{strategy}'")).await.unwrap();
+            let found = answer(&session, "SELECT value, device FROM iot.r ORDER BY value").await.unwrap();
+            let rows: Vec<_> =
+                found.lines().skip(3).map(|row| row.replace(' ', "")).filter(|row| row.contains('|')).collect();
+            assert_eq!(rows, ["|1.0|1|", "|5.0|2|", "|NaN|2|"], "{strategy}");
         }
     }
 

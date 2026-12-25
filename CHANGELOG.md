@@ -166,7 +166,7 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   from such rows keeps the wrong sums: drop it and create it again.
 - A row with a null in its series key that was written twice came back twice until compaction removed the older version,
   if the other series in the two files were apart, and a rollup could count both. Queries went by the lowest and highest
-  value in each file, which leave nulls out.
+  value in each file, which leave nulls out ([#538](https://github.com/polythings/timelake/pull/538)).
 - A warehouse is in the folder that you name ([#323](https://github.com/polythings/timelake/issues/323)). If the path had
   a space, `%`, `#`, `?`, `{`, `}`, or a letter such as `ü`, Timelake wrote to another folder beside it, whose name had
   the encoded character: `/data/my lake` became `/data/my%20lake`. The tables' metadata has the path as it is now, too,

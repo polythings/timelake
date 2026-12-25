@@ -39,8 +39,8 @@ use timelake_format::rows::ASCENDING;
 use timelake_format::{Contract, ReadDedupStrategy};
 
 use super::dedup::{
-    DedupExec, InOrder, Keep, RANK, Split, SplitBy, apart_in_time, order_of_groups, overlapping_groups, series_values,
-    time_span,
+    DedupExec, InOrder, Keep, RANK, Split, SplitBy, apart_in_time, may_lack_times, order_of_groups, overlapping_groups,
+    series_values, time_span,
 };
 use super::in_list::{InList, SplitInLists, access_plan, long_in_lists};
 use super::nested::with_nested_casts;
@@ -751,15 +751,6 @@ fn around(
     }
     let (before, after) = rest.into_iter().partition(|f| bounds(f).1 < lo);
     (merged, before, after)
-}
-
-/// Whether rows of the file may have no time: the table allows it, and the file's manifest entry doesn't say that none is
-/// null.
-fn may_lack_times(table: &Table, f: &LiveEntry) -> bool {
-    let schema = table.schema();
-    let time = table.contract().time_column.as_ref().and_then(|time| schema.field_with_name(time).ok());
-    time.is_some_and(Field::is_nullable)
-        && table.time_field_id().is_some_and(|id| f.data_file.null_value_counts().get(&id) != Some(&0))
 }
 
 /// What [`Scan::select_files`] picks: the files to scan as they are, the groups of files to

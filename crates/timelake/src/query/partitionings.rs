@@ -5,7 +5,8 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use arrow::array::RecordBatch;
+use arrow::array::{ArrayRef, Float64Array, Int32Array, RecordBatch, TimestampMicrosecondArray};
+use arrow::datatypes::Schema;
 use iceberg::spec::{DataFile, Literal, ManifestListWriter, ManifestWriterBuilder, Struct};
 use serde_json::json;
 use timelake_format::layout::{manifest_list_uri, manifest_uri};
@@ -13,8 +14,8 @@ use timelake_format::rows::{align_batch, with_ingest_time};
 
 use crate::storage::Uploads;
 use crate::testing::{
-    FaultyStore, T0, answer, batch, builder_of, change_metadata, faulty_lake, no_maintenance, opts, reopen, schema,
-    write_properties,
+    FaultyStore, T0, answer, batch, builder_of, change_fields, change_metadata, faulty_lake, no_maintenance, opts,
+    reopen, schema, write_properties,
 };
 use crate::write::{write_partition, writer_properties};
 use crate::{Session, Table, property};
@@ -360,5 +361,41 @@ async fn a_time_range_opens_the_files_that_may_have_it() {
         let sql = "SELECT count(*) FROM iot.r WHERE time >= '2026-01-03T00:00:00Z' AND time < '2026-01-04T00:00:00Z'";
         let result = Session::new(reopen(&repartitioned(by).await)).sql_with_stats(sql).await.unwrap();
         assert_eq!(result.stats.scan.files_opened, files, "by {}", by.what);
+    }
+}
+
+/// A row without a time can be in any file of a table without partitions, and the bounds of the file don't tell.
+#[tokio::test]
+async fn older_versions_without_a_time_go() {
+    let (lake, store) = faulty_lake();
+    let table = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+    table.append(&[batch(&[(T0, 1, 0.0)])], no_maintenance()).await.unwrap();
+    crate::flush().await;
+    let load = async || reopen(&store).table("iot.r").await.unwrap();
+    change_fields(&load().await, |fields| fields[0]["required"] = json!(false)).await;
+    let by = *PARTITIONINGS.iter().find(|p| p.what == "nothing").unwrap();
+    partition(&load().await, by).await;
+    for (day, value) in [(1, 1.0), (3, 2.0)] {
+        let table = load().await;
+        let fields = schema().fields().iter().map(|f| f.as_ref().clone().with_nullable(true)).collect::<Vec<_>>();
+        let columns: Vec<ArrayRef> = vec![
+            Arc::new(TimestampMicrosecondArray::from(vec![None, Some(T0 + day * DAY + 1)]).with_timezone("UTC")),
+            Arc::new(Int32Array::from(vec![1; 2])),
+            Arc::new(Float64Array::from(vec![value; 2])),
+        ];
+        let rows = RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap();
+        commit(&table, "append", write(&table, by, vec![], rows).await).await;
+    }
+    for strategy in ["merge", "keys-first"] {
+        let session = Session::new(reopen(&store));
+        answer(&session, &format!("SET timelake.read_dedup_strategy = '{strategy}'")).await.unwrap();
+        for query in [
+            "SELECT count(*) AS n, sum(value) AS total FROM iot.r WHERE time IS NULL",
+            // The newest rows first, and these are the first of them.
+            "SELECT count(*) AS n, sum(value) AS total FROM (SELECT * FROM iot.r ORDER BY time DESC LIMIT 2) WHERE time IS NULL",
+        ] {
+            let found = answer(&session, query).await.unwrap();
+            assert!(found.contains("| 1 | 2.0   |"), "{strategy}, {query}:\n{found}");
+        }
     }
 }
