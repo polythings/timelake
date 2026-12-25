@@ -486,6 +486,7 @@ impl Rules {
             }
         }
         if !forgotten.is_empty() {
+            state.remember_told(&forgotten);
             add(&self.counters.rule_series_forgotten, forgotten.len());
             tracing::warn!(
                 pipeline = %self.counters.pipeline, part, incidents,

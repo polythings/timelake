@@ -162,11 +162,14 @@ impl MissingData {
         let mut told = vec![];
         for (name, newest) in names.iter().zip(newest) {
             let before = known.get(name).map(|series| series.last);
-            let Some(last) = newest.counting.or(newest.any).or(before) else { continue };
+            let heard = newest.counting.or(newest.any);
+            let Some(last) = heard.or(before) else { continue };
             let mut memory =
                 known.get(name).and_then(|series| series.rules.get(&self.name)).cloned().unwrap_or_default();
             let old = memory.clone();
-            if let Some(since) = memory.since.filter(|since| last > *since) {
+            memory.set_right(now);
+            // Only a row says so. What the state knows of a group can be from another rule, which is about other rows.
+            if let Some(since) = memory.since.filter(|since| heard.is_some_and(|heard| heard > *since)) {
                 (memory.raised, memory.since) = (false, None);
                 let until = last.saturating_add(1);
                 let change = Change { raised: false, time: last, since, until, rows: None, reason: Reason::Rows };
@@ -232,6 +235,8 @@ impl MissingData {
 #[cfg(test)]
 mod tests {
     use timelake::arrow::array::{ArrayRef, StringArray, TimestampMicrosecondArray};
+    use timelake::datafusion::common::DFSchema;
+    use timelake::datafusion::prelude::SessionContext;
 
     use super::*;
 
@@ -291,6 +296,38 @@ mod tests {
         assert_eq!(look(104, 101), [""; 0]);
         assert_eq!(look(106, 101), [""; 0]);
         assert_eq!(look(107, 101), ["a raised silent 107 101"]);
+    }
+
+    /// Another machine's clock was ahead when it found the event, and nobody waits until that time has come.
+    #[test]
+    fn an_event_that_is_held_does_not_wait_for_a_clock_that_was_ahead() {
+        let (mut missing, mut state) = (missing(), State::default());
+        missing.rules.truncate(1);
+        (missing.rules[0].telling, missing.rules[0].settle) = (Telling { interval: 10 * HOUR }, HOUR);
+        let mut look = |now, newest| look(&missing, &mut state, now, &[("a", newest)]).0;
+        assert_eq!(look(100, 95), ["a raised silent 97 95"]);
+        assert_eq!(look(102, 101), ["a cleared silent 101 95"]);
+        assert_eq!(look(9_000, 101), [""; 0]);
+        assert_eq!(look(107, 101), [""; 0]);
+        assert_eq!(look(108, 101), ["a raised silent 107 101"]);
+    }
+
+    /// One rule is about one series of the group, and the other one about all of them. What the second one knows of the
+    /// group is no news for the first one.
+    #[test]
+    fn a_rule_is_not_cleared_by_what_another_one_knows_of_the_group() {
+        let (mut missing, mut state) = (missing(), State::default());
+        let schema = DFSchema::try_from(missing.schema.clone()).unwrap();
+        let of_a = Condition::new(&SessionContext::new().state(), &schema, "device = 'a'").unwrap();
+        (missing.rules[0].filter, missing.rules[1].after) = (Some(of_a), 2 * HOUR);
+        missing.rules.iter_mut().for_each(|rule| rule.per = Some(vec![]));
+        let mut look = |now, newest: &[(&str, i64)]| look(&missing, &mut state, now, newest).0;
+        let both = look(103, &[("a", 50), ("b", 99)]);
+        assert_eq!(both, ["all raised silent 52 50", "all raised longer 101 99"]);
+        // Nobody knows whether they were heard of.
+        assert_eq!(look(104, &[("a", 9_000), ("b", 9_000)]), [""; 0]);
+        let both = look(104, &[("a", 103), ("b", 99)]);
+        assert_eq!(both, ["all cleared silent 103 50", "all cleared longer 103 99"]);
     }
 
     /// The series can have been heard of a moment ago, whatever the state knows of it.

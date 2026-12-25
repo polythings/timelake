@@ -55,10 +55,10 @@ rules without an end. The columns besides the first ones:
   And each event of a rule, setting, and group is later than the one before it: if its `time` isn't, it gets the next
   microsecond. The state has the time of the last one. That matters for two occurrences with the same time, for one
   that arrives late, and for a limit that moves twice on the same newest row. `since` and `until` keep the times of the
-  rows.
-- `incident` is made from the pipeline, the table, the rule, `setting`, the group, and `since`. `id` is made from it,
-  `state`, and `time`, since a repeat has the incident of the first event, and two events that fire can have one
-  `since`.
+  rows, which can come in any order in a group: `since` is before `until` all the same.
+- `incident` is made from the pipeline, the table, the rule, `setting`, the group, and the time of its event `raised`:
+  two incidents of a group can have one `since`. `id` is made from it and `state`, and that of a repeat from its `time`
+  too, since a repeat has the incident of the first event.
 - **The columns of the series key have the widest type** that Iceberg lets their own become: `long` for `int`, `double`
   for `float`, and 38 digits for a decimal. So the events table still fits when another engine widens one.
 - **All of these columns are there from the start,** null where nothing fills them yet. An events table without one of

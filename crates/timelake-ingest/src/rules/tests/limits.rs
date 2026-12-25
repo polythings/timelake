@@ -285,6 +285,53 @@ async fn an_incident_of_a_forgotten_series_is_cleared_and_not_raised_again() {
     assert_eq!(log.lines().iter().filter(|line| line.contains("raised x/a")).count(), 2);
 }
 
+/// An event that `min_interval` held goes out when its series is forgotten, with the time at which it would have gone out
+/// anyway, which is later than all rows of the series. A row with that very time is another incident.
+#[tokio::test]
+async fn a_series_that_comes_back_has_no_event_at_the_time_of_an_earlier_one() {
+    let rule = "{name: r, min_interval: 60s, range: {column: value, max: 80}}";
+    let kind = Kind::with_limits(rule, "{max_rule_series: 2}").await;
+    let (objects, log) = (Arc::new(InMemory::new()), Arc::<Log>::default());
+    let journal = kind.journal(&objects, &log);
+    kind.look(&journal, &[row(1, "a", 90.0), row(2, "a", 20.0), row(3, "a", 90.0)], 3).await;
+    kind.look(&journal, &[row(4, "b", 90.0), row(5, "c", 90.0)], 5).await;
+    // Another process goes on from what is stored.
+    let journal = kind.journal(&objects, &log);
+    kind.look(&journal, &[row(61, "a", 90.0)], 61).await;
+    journal.publish(WHOLE).await.unwrap();
+    let of_a: Vec<_> = log.lines().into_iter().filter(|line| line.contains("x/a")).collect();
+    let expected = [
+        "1 raised x/a 1-1.000001 1 x1 rows",
+        "2 cleared x/a 1-2.000001 2 x1 rows",
+        "61 raised x/a 3-3.000001 1 x1 delay",
+        "61.000001 cleared x/a 3-3.000001 1 x1 forgotten",
+        "61.000002 raised x/a 61-61.000001 1 x1 rows",
+    ];
+    assert_eq!(of_a, expected);
+}
+
+/// A group is forgotten, and a series of it isn't. A row of that one can have the time of the group's last event.
+#[tokio::test]
+async fn a_group_that_comes_back_has_no_event_at_the_time_of_an_earlier_one() {
+    let rules = [("site", "site"), ("device", "device"), ("all", "")]
+        .map(|(name, per)| format!("{{name: {name}, per: [{per}], range: {{column: value, max: 80}}}}"));
+    let kind = Kind::with_limits(&rules.join(", "), "{max_rule_series: 4}").await;
+    let (objects, log) = (Arc::new(InMemory::new()), Arc::<Log>::default());
+    let journal = kind.journal(&objects, &log);
+    let at_y = |row| Row { site: "y", ..row };
+    kind.look(&journal, &[row(1, "b", 20.0), row(5, "a", 90.0), at_y(row(6, "a", 90.0))], 6).await;
+    kind.look(&journal, &[at_y(row(7, "c", 90.0))], 7).await;
+    let site_x = |log: &Log| log.lines().into_iter().filter(|line| line.contains(" x/* ")).collect::<Vec<_>>();
+    journal.publish(WHOLE).await.unwrap();
+    let mut expected = vec!["5 raised x/* 5-5.000001 1 x1 rows", "5.000001 cleared x/* 5-5.000001 1 x1 forgotten"];
+    assert_eq!(site_x(&log), expected);
+    let journal = kind.journal(&objects, &log);
+    kind.look(&journal, &[row(5, "b", 90.0)], 7).await;
+    journal.publish(WHOLE).await.unwrap();
+    expected.push("5.000002 raised x/* 5-5.000001 1 x1 rows");
+    assert_eq!(site_x(&log)[..3], expected);
+}
+
 /// Otherwise each look would store the state again, or keep what no rule needs for ever.
 #[tokio::test]
 async fn what_a_rule_remembers_goes_with_the_rule() {

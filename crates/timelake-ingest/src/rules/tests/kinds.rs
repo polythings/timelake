@@ -435,6 +435,40 @@ fn bad_readings(rows: &[Row]) -> Vec<String> {
     events.into_iter().map(|(_, line)| line).collect()
 }
 
+/// Two bad readings of any device of the site in a row, in the order in which they arrive. Each event is later than the
+/// one before it, and its span has the times of the rows, whichever came first. A row that isn't later than those of its
+/// device doesn't count.
+fn two_as_they_come(rows: &[Row]) -> Vec<String> {
+    let mut events = vec![];
+    for site in ["x", "y"] {
+        // Since when, how many rows, and whether it is raised.
+        let (mut run, mut newest) = (None::<(i64, i64, bool)>, i64::MIN);
+        let mut of_device = HashMap::new();
+        for row in rows.iter().filter(|row| row.site == site) {
+            let last = of_device.entry(row.device).or_insert(i64::MIN);
+            if row.time <= *last {
+                continue;
+            }
+            *last = row.time;
+            let (is_bad, before) = (row.value > 80.0, run);
+            let (since, count, raised) = before.unwrap_or((row.time, 0, false));
+            let (span, count) = (if raised { since } else { since.min(row.time) }, count + 1);
+            run = (is_bad || raised).then_some((span, count, raised || count == 2));
+            if raised == is_bad || !raised && count != 2 {
+                continue;
+            }
+            run = run.filter(|_| is_bad);
+            newest = (START + row.time * SECOND).max(newest.saturating_add(1));
+            let (time, state) = (seconds(newest), if is_bad { "raised" } else { "cleared" });
+            let until = since.max(row.time);
+            events.push(format!("{time} {state} {site}/* {span}-{until}.000001 {count} x1 rows"));
+        }
+    }
+    let time = |line: &str| line.split(' ').next().unwrap().parse::<f64>().unwrap();
+    events.sort_by(|a, b| time(a).total_cmp(&time(b)).then(a.cmp(b)));
+    events
+}
+
 async fn all_are_like_their_models(seeds: Range<u64>) {
     let rule = "{name: r, settle: 20s, too_often: {when: kind = 'cmd', count: 3, within: 10s}}";
     let events = is_like(seeds.clone(), rule, A, rows, Some(too_often)).await;
@@ -442,7 +476,10 @@ async fn all_are_like_their_models(seeds: Range<u64>) {
     let events = is_like(seeds.clone(), &format!("{{name: r, {ANSWER}}}"), A, rows, Some(expected)).await;
     assert!(events > 300, "{events}");
     let rule = "{name: r, per: [site], range: {column: value, max: 80, count: 3, for: 4s}}";
-    let events = is_like(seeds, rule, PUMPS, rows, Some(bad_readings)).await;
+    let events = is_like(seeds.clone(), rule, PUMPS, rows, Some(bad_readings)).await;
+    assert!(events > 300, "{events}");
+    let rule = "{name: r, per: [site], range: {column: value, max: 80, count: 2}}";
+    let events = is_like(seeds, rule, PUMPS, out_of_order, Some(two_as_they_come)).await;
     assert!(events > 300, "{events}");
 }
 
