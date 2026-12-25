@@ -883,9 +883,10 @@ pub(crate) async fn begin_record(raw: &Table) -> Result<Option<FirstRecord>> {
             Dropped::Nothing => -FAR,
             Dropped::Unclear => return Ok(None),
         };
-        let there = labels(&raw, &raw.files().await?, end);
         let (newest, is_ours) = record_dropped(&raw, end).await?;
-        (raw, refilled) = (newest, if is_ours { there } else { vec![] });
+        // Also of partitions that began again since the look: they count as dropped, too.
+        refilled = if is_ours { labels(&newest, &newest.files().await?, end) } else { vec![] };
+        raw = newest;
     }
     Ok(Some(FirstRecord { table: raw, refilled }))
 }
