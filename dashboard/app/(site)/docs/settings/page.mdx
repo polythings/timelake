@@ -94,6 +94,19 @@ queries served from the block cache were 5–8% faster. So `auto` turns it on
 for local files and off on object storage. Timelake's scans ignore DataFusion's own
 `datafusion.execution.parquet.pushdown_filters`; scans that remove duplicates use pushdown either way.
 
+## Memory of compaction
+
+`compact-memory` limits what the files of the merges that run at the same time take, all together. What counts:
+
+- **Of a file in the order of the key,** a compressed row group, which can be the whole file, and the rows of two windows: 20,000 rows each, or a half to an eighth of that if they are wide. The Parquet footer says how much that is.
+- **Of any other file,** such as another engine’s, all its rows. If those of all these files fit into the limit, they are held as they are, and the files are sorted side by side, on all cores. If they don’t, they are held compressed, and one file is sorted after the other, which takes more CPU time.
+
+If a merge needs more, it is done in parts, and files that don’t fit [stay as they are](/docs/cli#files-that-compaction-leaves-alone). With `0`, nothing is merged.
+
+**What comes on top** doesn’t depend on the number of files: up to 256 MiB of rows that are being sorted, a decompressed row group in each merge that is being written, the files read ahead, and what the process needs otherwise.
+
+@ENGINEMEM@
+
 ## Iceberg properties set at creation
 
 - `write.format.default = parquet` and `write.parquet.compression-codec = zstd`. Timelake writes data files with the codec this names, at `write.parquet.compression-level` where the codec has levels (ZSTD 3 by default). Table creation and `timelake alter` reject an unknown codec, or a level the codec doesn't have such as `high` or a negative one for `gzip`; set by another engine, such a value fails writes, never reads. Codecs: `zstd`, `lz4`, `snappy`, `gzip`, `brotli`, or `uncompressed` (from JavaScript: `zstd` and `snappy`). Set it with `timelake alter tsbs.readings --set write.parquet.compression-codec=lz4`. On TSBS IoT, repeat queries on local disk took 11.5 ms with ZSTD 3, 11.1 ms with ZSTD 1, 12.3 ms with LZ4 and 10.8 ms with Snappy, while the data took 200, 204, 242 and 277 MB: reading doesn't wait on decompression, and on object storage bytes cost time and money, so ZSTD 3 stays the default.

@@ -3674,13 +3674,14 @@ async fn compaction_sorts_as_much_as_it_may_hold() {
         }
         outcomes.dedup();
         let (sorted, stays) = (false, true);
-        let expected = [
-            // Nothing is sorted: only the files of the engine are merged.
-            (vec![(2, 1, false)], vec![stays, stays, stays]),
-            (vec![(4, 2, false)], vec![sorted, stays, sorted]),
-            (vec![(5, 1, false)], vec![sorted, sorted, sorted]),
-        ];
-        assert_eq!(outcomes, expected, "engine: {engine}");
+        // Without memory, nothing is merged, and the report names all files.
+        assert_eq!(outcomes.first(), Some(&(vec![], vec![stays, stays, stays], 5)), "engine: {engine}: {outcomes:?}");
+        // The large file stays by itself.
+        let without_it = (vec![(4, 2, false)], vec![sorted, stays, sorted], 1);
+        assert!(outcomes.contains(&without_it), "engine: {engine}: {outcomes:?}");
+        assert_eq!(outcomes.last(), Some(&(vec![(5, 1, false)], vec![sorted, sorted, sorted], 0)), "engine: {engine}");
+        // More memory never leaves more files.
+        assert!(outcomes.is_sorted_by(|less, more| less.2 >= more.2), "engine: {engine}: {outcomes:?}");
     }
 }
 
