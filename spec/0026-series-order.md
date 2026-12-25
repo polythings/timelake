@@ -45,6 +45,7 @@ contiguous stretch of time, and only the files that overlap merged in series ord
     a `DISTINCT` or a `GROUP BY`, it gets them back. After a join it doesn't, since every query with a table of tags
     would carry them.
   - `segments` adds no sort. No setting of its own: without the sort the query fails.
+  - Rollup routing comes before it: a rollup answers the aggregates of a scan, not those of sorted rows.
   - Measured alternative: rewriting to windows (`lead` per group in time order): hourly means of 370 M IIoT readings
     550 s and 20 GB peak, against 2.0 s with segments.
 - **Windows** partitioned by the series key and ordered by time (`lead(…) OVER (PARTITION BY <series key> ORDER BY

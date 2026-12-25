@@ -68,9 +68,11 @@ table of tags, and an [ASOF join](#asof-join). Other rows are sorted: those of a
 `UNION ALL`, a join of two large tables, or a table that isn’t Timelake’s.
 
 `EXPLAIN` shows an `InTimeOrderExec` below the aggregate for each such query, and a `SortExec` below that if the rows
-are sorted. `InTimeOrderExec: …, as read` needs no sort. @SORT@ With a
-[`memory-limit`](#limits), the sort writes to temporary files instead. The setting `series-order` = `segments` never
-sorts, and rows in another order are an error.
+are sorted. `InTimeOrderExec: …, as read` needs no sort. The sort takes time, and memory for the columns it carries: on 8
+cores and 43 million readings of 1,000 tags, `integral` per tag over a `DISTINCT` took 1.7 s where `avg` took 1.1 s, both
+with 2.7 GB, and over a `UNION ALL` of the readings with themselves under other tags 1.7 s and 2.7 GB, where `avg` took
+0.5 s and 0.4 GB. With a [`memory-limit`](#limits) of 1 GiB, that `UNION ALL` took 1.7 s and 0.6 GB: the sort then writes
+to temporary files. The setting `series-order` = `segments` never sorts, and rows in another order are an error.
 
 ### Time in a state
 
