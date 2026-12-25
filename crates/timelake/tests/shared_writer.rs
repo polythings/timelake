@@ -4183,7 +4183,7 @@ fn marker(dir: &Path) -> Option<u64> {
 }
 
 fn expire_only() -> MaintainOptions {
-    MaintainOptions { compact: false, retention: false, ..MaintainOptions::default() }
+    MaintainOptions { compact: false, retention: false, index: false, ..MaintainOptions::default() }
 }
 
 /// Appends value `i` with the shared writer.

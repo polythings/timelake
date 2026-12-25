@@ -50,8 +50,8 @@ mod put;
 mod verify;
 
 pub(crate) use put::{PutResult, put_version};
-pub(crate) use verify::{BaseFile, dropped, find, look, remove_own};
-use verify::{Confirmed, confirm, has_expired, look_ahead, replaced, unless_deleted};
+pub(crate) use verify::{BaseFile, dropped, find, has_expired, look, remove_own};
+use verify::{Confirmed, confirm, look_ahead, replaced, unless_deleted};
 
 /// What a commit changes, with iceberg-rust's data files and the engine's manifest entries.
 pub(crate) type Change = timelake_format::commit::Change<DataFile, LiveEntry>;

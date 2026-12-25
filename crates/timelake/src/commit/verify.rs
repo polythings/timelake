@@ -138,7 +138,7 @@ pub(crate) async fn find(base: &Table) -> Result<(VersionId, BTreeSet<u64>)> {
 /// gone on: a file that `base` uses expired. The metadata file of `base` can still be there, if its delete
 /// hasn't arrived yet, or failed, or with settings that keep metadata files longer than snapshots. A load
 /// can then take `base` for the newest version, as the next one is gone. Any other `e` is returned.
-pub(super) async fn has_expired(base: &Table, e: Error) -> Result<Option<VersionId>> {
+pub(crate) async fn has_expired(base: &Table, e: Error) -> Result<Option<VersionId>> {
     if !is_not_found(&e) && !matches!(e, Error::BatchIdsLost(_)) {
         return Err(e);
     }
