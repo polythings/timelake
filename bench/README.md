@@ -155,10 +155,13 @@ uv run timebench run iiot --scale tiny --target s3 --systems timelake,iceberg --
 uv run timebench reads iiot --scale tiny --target s3 --ttfb-ms 20 --mibps 50
 ```
 Dashboards and APIs send many small reads, not a few big queries. `timebench reads` draws 1,000 (`--reads`) from a seed
-and sends them, one after the other, to each system that an earlier run left tables of. By default 85% ask for one
-series' latest value, 5% for every series' latest value, 9% for one series' last hour, and 1% for a long range
-(`--mix`; the queries are in `queries/<suite>_reads`). Some series are asked for far more often than others: the r-th
-most popular one in proportion to 1 / r^1.1 (`--zipf`).
+and sends them, one after the other, to each system that an earlier run left tables of. By default 84% ask for one
+series' latest value, 1% for a machine's last 10 alarms, 5% for every series' latest value, 9% for one series' last
+hour, and 1% for a long range (`--mix`; the queries are in `queries/<suite>_reads`). Some series are asked for far more
+often than others: the r-th most popular one in proportion to 1 / r^1.1 (`--zipf`).
+
+To compare with results from before the alarms were added, use `--mix latest=85,latest-all=5,hour=9,range=1`. The
+reads of the other three kinds are the same with both mixes.
 
 One process keeps its reader open for the whole stream (`kept`), as a backend does. The first 100 reads (`--fresh`) also
 run in a new process each (`fresh`), as in a function that starts for every request: their times include opening the
@@ -262,13 +265,16 @@ uv run timebench compat --quick                       # those that CI runs
 uv run timebench compat --tables nan --heads arrow    # some; --list says what they are
 uv run timebench compat --release 0.6.0               # beside another version than the last release
 uv run timebench compat --engine DIR                  # another build of the Python package
+uv run timebench compat --partitions 32               # as on a machine with up to 8 cores, such as CI's
 ```
 An upgrade doesn't reach every process at once, so this version and the last release use the same tables for a while.
 The command lets each of the two read, append to, and maintain what the other has written, for many kinds of tables,
 each form of the table head, and several orders of who does what, such as "append, query, append again" in one process,
-after which a head carries what the query has cached. The answers must be those worked out from the rows: all rows,
-counts, filters, statistics per day, the newest rows, and the latest row of each series. A rollup must give the answers
-of the same query of the table itself, by this version. The TypeScript clients of both versions read the tables too.
+after which a head carries what the query has cached. With the head `json`, queries use 4 partitions. With the others,
+the engine chooses by the number of cores, 32 or more. The answers must be those worked out from the rows: all rows,
+counts, filters, statistics per day, the newest rows (of all, or of a device that has stopped sending), and the latest
+row of each series. A rollup must give the answers of the same query of the table itself, by this version. The
+TypeScript clients of both versions read the tables too.
 After each write, PyIceberg reads the files, so a row that a version loses or changes shows at that step, and the next
 steps go on from what is in the files.
 

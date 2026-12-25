@@ -1,9 +1,13 @@
 -- The small reads that dashboards and APIs send all day (`timebench reads`), over the tables of the iiot suite.
--- @SERIES is one tag, a new one per read; the other placeholders are those of the iiot suite.
+-- @SERIES is one tag, a new one per read, and @MACHINE its machine; the other placeholders are those of the iiot suite.
 
 -- name: latest
 -- One tag's latest value.
 SELECT tag, time, value, quality FROM readings WHERE tag = '@SERIES' ORDER BY time DESC LIMIT 1;
+
+-- name: alarms
+-- The last 10 times that a machine's pressure alarm was on: often days ago, while the tag itself sends every hour.
+SELECT time, value FROM readings WHERE tag = '@MACHINE.alarm' AND value = 1 ORDER BY time DESC LIMIT 10;
 
 -- name: latest-all
 -- Every tag's latest value.

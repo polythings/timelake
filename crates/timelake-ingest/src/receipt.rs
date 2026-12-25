@@ -23,6 +23,9 @@ pub struct Committed {
     pub rejected: usize,
     /// Why the first of them were rejected (at most 20 reasons). One can be about several records.
     pub rejections: Vec<Rejection>,
+    /// Lines of line protocol left out because none of their fields has a column, with
+    /// `unknown_fields: ignore`.
+    pub ignored: usize,
     /// The batch was in the table already, so its rows were not written again.
     pub duplicate: bool,
 }
@@ -59,7 +62,7 @@ impl Receipt {
 }
 
 /// A batch's name in the pipeline: the input it came to, and the id its sender gave it.
-type Key = (usize, String);
+pub(crate) type Key = (usize, String);
 
 /// Batches with an id that are in the pipeline: one sent again meanwhile shares the first one's
 /// outcome instead of being decoded and buffered twice.
