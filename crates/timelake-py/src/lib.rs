@@ -280,7 +280,7 @@ impl Lake {
     /// If a drop was cut short, dropping the table again deletes the rest.
     fn drop_table(&self, py: Python<'_>, name: String) -> PyResult<()> {
         let lake = self.inner.clone();
-        run(py, async move { lake.drop_table(&name).await })
+        run(py, async move { lake.drop_table(&name).await.map(|_| ()) })
     }
 
     /// Runs SQL and returns a pyarrow Table. Unqualified names resolve in `namespace`.

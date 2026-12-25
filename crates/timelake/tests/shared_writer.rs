@@ -1573,12 +1573,45 @@ async fn expire(dir: &tempfile::TempDir, shared: bool) -> Result<MaintainReport,
 async fn make_lists_due(lake: &Lake, location: &str) {
     use timelake_format::layout::{expired_files_due, expired_files_uri};
 
-    for (i, o) in lake.storage().list(location).await.unwrap().iter().enumerate() {
+    for o in lake.storage().list(location).await.unwrap() {
         if expired_files_due(&o.uri).is_some_and(|due| due > 1000) {
             let list = lake.storage().read(&o.uri).await.unwrap();
-            lake.storage().write(&expired_files_uri(location, 1, format!("due-{i}")), list).await.unwrap();
+            lake.storage().write(&expired_files_uri(location, 1, uuid::Uuid::now_v7()), list).await.unwrap();
             lake.storage().delete(&o.uri).await.unwrap();
         }
+    }
+}
+
+/// The files kept of a table that was dropped without them stay under the next one of the name, whose maintenance
+/// deletes its own.
+#[tokio::test(flavor = "multi_thread")]
+async fn shared_maintenance_leaves_files_that_a_drop_kept() {
+    let (dir, lake) = temp_lake();
+    for first in [0, 100] {
+        let mut o = expiring(1, "1h");
+        o.properties.insert(timelake::property::METADATA_PREVIOUS_VERSIONS_MAX.into(), "2".into());
+        // What the table before left, but for the head, which every table has under the same name.
+        let mut kept = files_under(dir.path());
+        kept.retain(|path| !path.ends_with("timelake-head"));
+        let table = lake.create_table("iot.r", &schema(), o).await.unwrap();
+        timelake::flush().await;
+        let host = EngineHost::new(&lake);
+        for i in first..first + 8 {
+            let state = TableState::load(&&host, table.location()).await.unwrap();
+            shared_append(&host, &state, i).await.unwrap();
+            let state = TableState::load(&&host, table.location()).await.unwrap();
+            timelake_format::maintain::maintain(&&host, state, &MaintainOptions::default()).await.unwrap();
+            make_lists_due(&lake, table.location()).await;
+        }
+        for file in &kept {
+            assert!(file.exists(), "{} is gone", file.display());
+        }
+        assert_eq!(values(dir.path()).await, expected(first..first + 8));
+        let versions = lake.storage().list(table.location()).await.unwrap().into_iter();
+        let own = versions.filter_map(|o| metadata_version(&o.uri)).filter(|&version| version > table.version());
+        assert!(own.count() < 8, "the table's own old versions are deleted");
+        reopen(&dir).drop_table_keeping_files("iot.r").await.unwrap();
+        timelake::flush().await;
     }
 }
 
@@ -3827,7 +3860,7 @@ async fn shared_writer_leaves_recreated_and_dropped_tables_alone() {
         let host = EngineHost::new(&lake);
         let state = TableState::load(&&host, t.location()).await.unwrap();
         let path = dir.path().to_path_buf();
-        let drop = async move { open(&path).drop_table("iot.r").await.unwrap() };
+        let drop = async move { assert!(open(&path).drop_table("iot.r").await.unwrap()) };
         if held {
             host.faults.before_metadata_put.set(drop);
         } else {

@@ -66,9 +66,25 @@ So a commit waits for three round trips to the store: the uploads, the condition
 
 The next table created under the name goes on from the marker: its first version is N+2. So a version number is never used twice under a name, and whatever a process still writes for the old table (a version, the hint, or the head) has a lower number than everything of the new one. A commit to the old table fails.
 
-Several processes may drop a table at the same time, and create the next one while others still drop the old one: a call of `drop_table` deletes nothing of a table that isn’t the one it began with, except the head if the next table has just written it. If a drop is cut short, the table is there with everything it has, or it is dropped, and a second `drop_table` deletes the rest of the files. The second call goes by the name alone, though: if there is a new table by then, it drops that one. Dropping the next table leaves a new marker, and deletes the old one.
+Several processes may drop a table at the same time, and create the next one while others still drop the old one: a call of `drop_table` deletes nothing of a table that isn’t the one it began with, except the head if the next table has just written it. If the next table is there before the old one’s files are deleted, they stay, and `drop_table` fails with an error that says so. They go when the new table is dropped. If a drop is cut short, the table is there with everything it has, or it is dropped, and a second `drop_table` deletes the rest of the files. The second call goes by the name alone, though: if there is a new table by then, it drops that one. Dropping the next table leaves a new marker, and deletes the old one.
 
 A drop deletes every file in the table’s directory, whoever wrote it. If there is neither a table nor a marker, the directory may be another program’s, such as a table of another Iceberg catalog, or plain Parquet files. `drop_table` then deletes nothing if there is a file whose name isn’t one that Timelake gives, and returns an error, as `create_table` does. Files whose names start with a dot or an underscore don’t count.
+
+#### Drops that leave the files
+
+`DROP TABLE` in DuckDB, Spark, and other engines, and `drop_table` in PyIceberg, leave a table’s files in the bucket, also when they go through Timelake’s [REST catalog](https://github.com/polythings/timelake/tree/main/crates/timelake-catalog). Such a drop puts a marker that says so (`timelake-files-kept`), and deletes nothing. The table is gone for every reader and writer, and its name can be used again. **The data still costs storage, and whoever has access to the bucket can read it.** If you have to delete data, for example because a person asks for it, that isn’t enough.
+
+To delete the files for good, before or after such a drop, use one of these:
+
+- `timelake drop iot.readings`, or `lake.drop_table("iot.readings")` in Python;
+- in PyIceberg, `catalog.purge_table("iot.readings")`;
+- in DuckDB, `DROP TABLE` in a catalog that was attached with `PURGE_REQUESTED true`.
+
+They delete everything in the table’s directory. A new table under the same name neither reads the files that were left there nor deletes them, whatever maintenance it runs. They go when that table is dropped with its files, and only then, so delete them before you create it. If the bucket has versioning or soft delete, it keeps deleted files for as long as it is set to.
+
+If files of the dropped table were waiting to be deleted, for example after a compaction, their lists stay, too. Each maintenance of the next table reads them to see whose they are: one request per list, and a few to find out which files the table uses. That ends when the files are deleted.
+
+#### Older versions
 
 This holds if every process that writes to the table, or drops it, has a Timelake that knows markers. What happens otherwise is under [Limitations](/docs/limitations).
 

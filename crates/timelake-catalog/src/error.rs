@@ -27,7 +27,7 @@ pub enum Error {
     /// The API has it, and this catalog doesn't.
     #[error("{0}")]
     Unsupported(String),
-    /// Object storage failed, and nothing was changed.
+    /// Object storage failed: nothing was committed. A drop can be cut short by it, and repeating it does the rest.
     #[error("{0}")]
     Unavailable(String),
     /// The catalog can't read what is in the bucket.

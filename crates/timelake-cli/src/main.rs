@@ -131,7 +131,7 @@ enum Cmd {
     },
     /// Print the DuckDB SQL that reads a table without Timelake.
     Duckdb { table: String },
-    /// Delete a table and all its files.
+    /// Delete a table and all its files, also those that a `DROP TABLE` in another engine left there.
     Drop { table: String },
     /// Rewrite timelake-tables.json, the table index for readers that cannot list (HTTPS, browsers).
     Index,
@@ -274,8 +274,11 @@ async fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Cmd::Drop { table } => {
-            lake.drop_table(&table).await?;
-            println!("dropped {table}");
+            if lake.drop_table(&table).await? {
+                println!("dropped {table}");
+            } else {
+                println!("there is no table {table}, and no files of one");
+            }
             Ok(())
         }
     }

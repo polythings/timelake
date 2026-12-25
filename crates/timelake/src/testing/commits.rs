@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use futures::FutureExt;
 use futures::future::LocalBoxFuture;
+use timelake_format::layout::{expired_files_due, expired_files_uri};
 use timelake_format::property;
 
 use super::{FaultyStore, T0, batch, no_maintenance, opts, reopen, schema};
@@ -76,6 +77,18 @@ pub(crate) async fn drop_without_a_marker(lake: &Lake) {
     crate::flush().await;
     let files = lake.storage().list(&format!("{}/iot/r", lake.location())).await.unwrap();
     lake.storage().delete_many(files.into_iter().map(|file| file.uri).collect()).await.unwrap();
+}
+
+/// Lets the time of every list of expired files come.
+pub(crate) async fn make_lists_due(lake: &Lake, location: &str) {
+    let storage = lake.storage();
+    for (i, o) in storage.list(location).await.unwrap().iter().enumerate() {
+        if expired_files_due(&o.uri).is_some_and(|due| due > 1000) {
+            let list = storage.read(&o.uri).await.unwrap();
+            storage.write(&expired_files_uri(location, 1, format!("due-{i}")), list).await.unwrap();
+            storage.delete(&o.uri).await.unwrap();
+        }
+    }
 }
 
 /// The `device` of every row, as a new process reads them. The files have no row twice.

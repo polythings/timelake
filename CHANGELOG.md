@@ -64,13 +64,16 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   request with the same measurement, tags, and time make one row, as in InfluxDB.
 - `timelake-ingest`, a program that runs a pipeline as a service, with a health check and Prometheus metrics. When it is
   told to stop, it commits what it holds and answers the requests that wait for it.
-- `timelake-catalog`, an Iceberg REST catalog over a warehouse's tables, for engines that find tables through a catalog. It
-  keeps no state, so tables need no registration, and what others commit to the bucket is there at the next request. So
-  far it serves the configuration, namespaces, tables, and commits to a table, while Timelake's own writers commit to the
-  same bucket. A commit after which Timelake couldn't read or write the table is refused with the reason, such as one with
-  row-level deletes. The program listens on this machine only unless told otherwise, and needs a token
-  (`TIMELAKE_CATALOG_TOKEN` or `--token-file`) or `--allow-anonymous` where other machines reach it. In the repository, not
-  on crates.io yet ([spec 32](https://timelake.dev/spec/0032-rest-catalog)).
+- `timelake-catalog`, an Iceberg REST catalog over a warehouse's tables, for engines that find tables through a catalog.
+  It keeps no state, so tables need no registration, and what others commit to the bucket is there at the next request.
+  So far it serves the configuration, namespaces, tables, commits to a table, and drops, while Timelake's own writers
+  commit to the same bucket. A commit after which Timelake couldn't read or write the table is refused with the reason,
+  such as one with row-level deletes. The program listens on this machine only unless told otherwise, and needs a token
+  (`TIMELAKE_CATALOG_TOKEN` or `--token-file`) or `--allow-anonymous` where other machines reach it. In the repository,
+  not on crates.io yet ([spec 32](https://timelake.dev/spec/0032-rest-catalog)).
+- `Lake::drop_table_keeping_files` (Rust) drops a table and leaves its files, as `DROP TABLE` in most engines does, and
+  they ask the REST catalog for it. A new table under the name has nothing to do with them, and `timelake drop` deletes
+  them, before or after ([Dropping a table](https://timelake.dev/docs/architecture#dropping-a-table)).
 - For programs that commit what another engine wrote (Rust): `Table::commit_metadata` publishes metadata made of a table's
   newest version as an append is published, and refuses settings and columns that Timelake can't go on with.
   `Lake::on_store` opens a warehouse on an `ObjectStore` that the program made.

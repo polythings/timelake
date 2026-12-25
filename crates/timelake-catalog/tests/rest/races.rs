@@ -1,11 +1,13 @@
 //! Commits through the catalog beside commits and drops that go straight to the bucket. Each test holds one writer's
 //! conditional write at the store until the other one is through, so the race is there every time.
 
+use std::sync::Arc;
+
 use futures::FutureExt;
 use serde_json::json;
 use tokio::task::JoinHandle;
 
-use crate::store::Fault;
+use crate::store::{Fault, FaultyStore};
 use crate::{Client, TABLE, append, error, foreign, options, rows, schema, setup};
 
 /// A commit of `body` through the catalog, in a task of its own.
@@ -72,37 +74,58 @@ async fn a_change_of_settings_is_made_again_on_the_newer_version() {
     assert_eq!(rows(&store).await, "|0|1|1.0|");
 }
 
+/// Who drops the table: Timelake, straight in the bucket, or a client of the catalog, with its files or without.
+const DROPS: [Option<&str>; 3] = [None, Some("?purgeRequested=true"), Some("")];
+
+async fn drop_as(who: Option<&str>, store: &Arc<FaultyStore>, client: &Client) {
+    match who {
+        None => assert!(store.lake().drop_table("iot.r").await.unwrap()),
+        Some(query) => assert_eq!(client.delete(&format!("{TABLE}{query}")).await.0, 204, "{query}"),
+    }
+}
+
+/// Whether there is no table, and what is left of its data is what the drop was to leave.
+async fn is_dropped(who: Option<&str>, store: &Arc<FaultyStore>, client: &Client) {
+    assert_eq!(client.get(TABLE).await.0, 404, "{who:?}");
+    let has_data = store.paths().await.iter().any(|path| path.ends_with(".parquet"));
+    assert_eq!(has_data, who == Some(""), "{who:?}: {:?}", store.paths().await);
+}
+
 /// The table is dropped while a commit is about to be written: the commit doesn't bring it back.
 #[tokio::test]
 async fn a_drop_wins_over_a_commit() {
-    let (_, store, client) = setup().await;
-    let body = foreign::append(&client, &store.lake(), &[(1, 1, 2.0)]).await;
-    let mut held = store.hold();
-    let catalogs = commit(&client, &body);
-    held.arrived().await;
-    store.lake().drop_table("iot.r").await.unwrap();
-    held.release();
-    let (status, answer) = catalogs.await.unwrap();
-    assert_eq!((status, error(&answer)), (404, "NoSuchTableException"), "{answer}");
-    assert_eq!(client.get(TABLE).await.0, 404);
-    assert!(!store.paths().await.iter().any(|path| path.ends_with(".parquet")), "{:?}", store.paths().await);
+    for who in DROPS {
+        let (_, store, client) = setup().await;
+        let body = foreign::append(&client, &store.lake(), &[(1, 1, 2.0)]).await;
+        let mut held = store.hold();
+        let catalogs = commit(&client, &body);
+        held.arrived().await;
+        drop_as(who, &store, &client).await;
+        held.release();
+        let (status, answer) = catalogs.await.unwrap();
+        assert_eq!((status, error(&answer)), (404, "NoSuchTableException"), "{who:?}: {answer}");
+        is_dropped(who, &store, &client).await;
+    }
 }
 
 /// The commit is written while the drop is about to be: it was in the table, and goes with it.
 #[tokio::test]
 async fn a_commit_before_a_drop_goes_with_the_table() {
-    let (_, store, client) = setup().await;
-    let body = foreign::append(&client, &store.lake(), &[(1, 1, 2.0)]).await;
-    let mut held = store.hold();
-    let lake = store.lake();
-    let dropped = tokio::spawn(async move { lake.drop_table("iot.r").await });
-    held.arrived().await;
-    assert_eq!(client.post(TABLE, &body).await.0, 200);
-    assert_eq!(rows(&store).await, "|1|1|2.0|");
-    held.release();
-    dropped.await.unwrap().unwrap();
-    assert_eq!(client.get(TABLE).await.0, 404);
-    assert!(!store.paths().await.iter().any(|path| path.ends_with(".parquet")), "{:?}", store.paths().await);
+    for who in DROPS {
+        let (_, store, client) = setup().await;
+        let body = foreign::append(&client, &store.lake(), &[(1, 1, 2.0)]).await;
+        let mut held = store.hold();
+        let dropped = tokio::spawn({
+            let (store, client) = (store.clone(), client.clone());
+            async move { drop_as(who, &store, &client).await }
+        });
+        held.arrived().await;
+        assert_eq!(client.post(TABLE, &body).await.0, 200);
+        assert_eq!(rows(&store).await, "|1|1|2.0|");
+        held.release();
+        dropped.await.unwrap();
+        is_dropped(who, &store, &client).await;
+    }
 }
 
 /// Another table has the name by the time the commit is written: it gets none of the old one's rows.

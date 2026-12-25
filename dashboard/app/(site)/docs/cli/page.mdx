@@ -229,3 +229,5 @@ Rewrite `timelake-tables.json` in the warehouse root, the list of tables that re
 ## drop
 
 Delete a table and its files. This cannot be undone. [A marker and the version hint stay](/docs/architecture#dropping-a-table), two small files, so that a process that still writes to the table notices. If a drop was cut short, run it again to delete the rest, unless another process has created a table under the name since: the second drop would delete that one.
+
+It also deletes what a `DROP TABLE` in another engine [left in the bucket](/docs/architecture#drops-that-leave-the-files): the files of the tables that had the name before.

@@ -114,6 +114,8 @@ class Lake:
     def drop_table(self, name: str) -> None:
         """Deletes a table and its files. Dropping a table that doesn't exist does nothing.
 
+        It deletes everything in the table's directory, also what a ``DROP TABLE`` in another engine left there.
+
         A marker and the version hint stay in its directory. By them, a process that still writes to the table
         notices the drop, and the next table created under the name goes on from the marker's version number.
         If a drop was cut short, dropping the table again deletes the rest.
