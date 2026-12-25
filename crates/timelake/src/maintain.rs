@@ -1277,6 +1277,23 @@ mod tests {
         }
     }
 
+    /// Merges run at the same time as long as their files fit in the memory of one. If files have to be sorted, a merge
+    /// has all of it, since it isn't known what they take.
+    #[tokio::test]
+    async fn a_merge_that_sorts_has_all_the_room() {
+        let (_, _, checked) = to_sort(2).await;
+        let sorted = checked.iter().map(|file| PieceFile { to_sort: false, memory: Memory::UNIT, ..*file });
+        let sorted: Vec<_> = sorted.collect();
+        let memory = Memory::new(4 * Memory::UNIT);
+        let first = memory.room_for(&sorted).await;
+        assert!(futures::poll!(std::pin::pin!(memory.room_for(&checked))).is_pending());
+        let second = memory.room_for(&sorted).await;
+        assert!(futures::poll!(std::pin::pin!(memory.room_for(&sorted))).is_pending());
+        drop((first, second));
+        let _all = memory.room_for(&checked).await;
+        assert!(futures::poll!(std::pin::pin!(memory.room_for(&sorted))).is_pending());
+    }
+
     /// A check of a file's order takes room for the key columns while it reads them.
     #[tokio::test]
     async fn a_check_of_the_order_waits_for_room() {
