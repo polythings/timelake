@@ -63,7 +63,8 @@ pub(super) struct Position {
 pub(super) enum From {
     /// The oldest record that the stream still has.
     Oldest,
-    /// The first one that arrived at this time (ms) or later.
+    /// The first one that arrived at this time (ms) or later. This is a place, and says nothing about the records
+    /// behind it: the stream's times are approximate, and don't always rise from one record to the next.
     Time(i64),
     /// The one after this sequence number.
     After(String),

@@ -369,8 +369,9 @@ impl Output for Writer {
 struct Put {
     shard: String,
     arrived_at: i64,
-    /// The latest time of the records of the shard up to this one. A start at a time is a place in the shard, the
-    /// first record of that time or a later one, so this one lies behind it if this time isn't before the start.
+    /// The latest time of the records up to this one, of the shard and of those that it was made from. A start at a
+    /// time is a place, the first record of that time or a later one, so this one lies behind it if this time isn't
+    /// before the start.
     latest: i64,
 }
 
@@ -658,15 +659,23 @@ async fn a_first_start_misses_nothing_that_was_deleted_before() {
 }
 
 /// The shortest form of what history 6534 found. Of the records behind the first one that counts, some arrived a few
-/// ms before the start by their own times. They belong to the batch each time it is read, in one answer or in several.
+/// ms before the start by their own times. They belong to the batch each time it is read, in one answer or in several,
+/// and also if the shard was split in between.
 #[tokio::test(start_paused = true)]
-async fn a_time_to_begin_at_is_a_place_in_the_shard() {
-    for (first, second) in [(1, 1_000), (1_000, 1)] {
+async fn a_time_to_begin_at_is_a_place_in_the_stream() {
+    // How many records there are before each split. Between two in the same place, a shard has none.
+    let splits: [&[usize]; 5] = [&[], &[1], &[2], &[2, 2], &[3]];
+    for (splits, (first, second)) in splits.into_iter().flat_map(|splits| [(splits, (1, 1_000)), (splits, (1_000, 1))])
+    {
         for at in 0..60 {
             let mut world = World::new(1, Duration::from_hours(24), 1);
             world.start = From::Time(START + 60_000);
             tokio::time::sleep(61 * SECOND).await;
-            for ms in [-9, 5, -3, 7] {
+            for (n, ms) in [-9, 5, -3, 7].into_iter().enumerate() {
+                for _ in splits.iter().filter(|before| **before == n) {
+                    let open = world.stream.open_shards();
+                    world.stream.split(&open.iter().find(|shard| world.stream.has(&shard.id, "a")).unwrap().id);
+                }
                 world.put_at("a", START + 60_000 + ms);
             }
             world.stream.set(first, Faults::default());
@@ -677,7 +686,7 @@ async fn a_time_to_begin_at_is_a_place_in_the_shard() {
             world.settle().await;
             assert_eq!((world.check(), world.table.gaps.lock().unwrap().clone()), (0, vec![]));
             let there: BTreeSet<_> = world.table.rows.lock().unwrap().iter().map(|row| row.value).collect();
-            assert_eq!(there, BTreeSet::from([1, 2, 3]), "ended at step {at}");
+            assert_eq!(there, BTreeSet::from([1, 2, 3]), "split at {splits:?}, ended at step {at}");
             world.stop(vec![one, two]).await;
         }
     }
@@ -795,7 +804,7 @@ async fn history(seed: u64) {
 /// later shards when it was read again, a gap that began too late, shards after a closed one that were never
 /// found, and a gap that nobody told of because its batch was read again. In the last one, a process that
 /// stood still comes with a record that the stream had deleted when the next process read the batch again. The mistake
-/// that 6534 found was the model's: [`a_time_to_begin_at_is_a_place_in_the_shard`].
+/// that 6534 found was the model's: [`a_time_to_begin_at_is_a_place_in_the_stream`].
 const TAUGHT: [u64; 9] = [1017, 6043, 2019, 4046, 5026, 266, 1111, 1547, 6534];
 
 #[tokio::test(start_paused = true)]

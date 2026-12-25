@@ -129,11 +129,18 @@ impl FakeStream {
         (shard.shard.id.clone(), record)
     }
 
-    /// The latest time at which a record of `shard` has arrived.
+    /// The latest time at which a record of `shard` has arrived, or of those that it was made from.
     pub(super) fn latest(&self, shard: &str) -> Option<i64> {
         let state = self.lock();
-        let shard = state.shards.iter().find(|s| s.shard.id == shard)?;
-        shard.records.iter().map(|record| record.arrived_at).max()
+        let (mut before, mut latest) = (vec![shard.to_string()], None);
+        // Each is listed after those that it was made from.
+        for shard in state.shards.iter().rev() {
+            if before.contains(&shard.shard.id) {
+                latest = latest.max(shard.records.iter().map(|record| record.arrived_at).max());
+                before.extend(shard.shard.parents.clone());
+            }
+        }
+        latest
     }
 
     /// Whether the records of `key` can be in `shard`.

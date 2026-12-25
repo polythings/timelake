@@ -375,6 +375,7 @@ impl<S: Stream> Reading<S> {
         ready.sort_unstable();
         let mut asked: usize = self.shards.values().filter_map(|open| open.asked).sum();
         for (due, id, after) in ready {
+            let from = self.place(&id);
             let Some(open) = self.shards.get_mut(&id) else { continue };
             let expected = open.expected();
             // How large an answer is shows only when it is there. One call is always possible.
@@ -393,7 +394,7 @@ impl<S: Stream> Reading<S> {
             }
             open.position.waits = false;
             let (stream, clock) = (self.stream.clone(), self.clock.clone());
-            let (pointer, from) = (open.pointer.take(), open.position.from.clone());
+            let pointer = open.pointer.take();
             let call = async move {
                 let pointer = match pointer {
                     Some(pointer) => pointer,
@@ -409,6 +410,22 @@ impl<S: Stream> Reading<S> {
             self.calls.push(call.boxed());
         }
         None
+    }
+
+    /// Where to go on in the shard `id`. A time to begin at is a place in the stream: the first record of that time
+    /// or a later one. All that lies behind it counts, also if it arrived a little earlier by its own time. So if a
+    /// record was read of a shard that this one was made from, this one counts from its first record on.
+    fn place(&self, id: &str) -> From {
+        let Some(open) = self.shards.get(id) else { return From::Oldest };
+        let (mut before, mut seen) = (open.shard.parents.iter().collect::<Vec<_>>(), BTreeSet::new());
+        while let (From::Time(_), Some(id)) = (&open.position.from, before.pop()) {
+            let Some(parent) = self.shards.get(id).filter(|_| seen.insert(id)) else { continue };
+            if matches!(parent.position.from, From::After(_)) {
+                return From::Oldest;
+            }
+            before.extend(&parent.shard.parents);
+        }
+        open.position.from.clone()
     }
 
     /// Asks for the list of shards.
