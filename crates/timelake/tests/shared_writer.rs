@@ -3630,7 +3630,7 @@ fn numbers(batch: &RecordBatch) -> Vec<Vec<Option<i64>>> {
     (0..batch.num_rows()).map(value).collect()
 }
 
-/// A merge holds the rows of files that aren't in order, so it takes only as many of them as `compact-sort-memory` has
+/// A merge holds the rows of files that aren't in order, so it takes only as many of them as `compact-memory` has
 /// room for. A larger file stays as it is and is in the report, and no file is merged with one on its other side. However
 /// far compaction comes, reads give the same rows.
 #[tokio::test(flavor = "multi_thread")]
@@ -3648,7 +3648,7 @@ async fn compaction_sorts_as_much_as_it_may_hold() {
             // The insertion times of the second file are the same, and it was committed later.
             let large = add_file_in_order(&dir, newer_first_and_more, false).await;
             let last = add_file(&dir, newer_first).await;
-            table.set_properties(&[("compact-sort-memory", Some(memory.to_string().as_str()))]).await.unwrap();
+            table.set_properties(&[("compact-memory", Some(memory.to_string().as_str()))]).await.unwrap();
             let mut runs = vec![];
             loop {
                 let (table, report) = compacted(&dir, engine, &MaintainOptions::default()).await;
@@ -3657,10 +3657,10 @@ async fn compaction_sorts_as_much_as_it_may_hold() {
                     "SELECT CAST(device AS BIGINT), CAST(time AS BIGINT), CAST(a AS BIGINT) FROM iot.r ORDER BY 1, 2";
                 let read: Vec<_> = rows(&session, sql).await.iter().flat_map(numbers).collect();
                 assert_eq!(read, expected, "{what}");
-                let unsorted: Vec<_> = [&small, &large, &last].map(|f| report.files_unsorted.contains(f)).into();
+                let unsorted: Vec<_> = [&small, &large, &last].map(|f| report.files_too_large.contains(f)).into();
                 assert_eq!(
                     unsorted.iter().filter(|unsorted| **unsorted).count(),
-                    report.files_unsorted.len(),
+                    report.files_too_large.len(),
                     "{what}"
                 );
                 if report.files_rewritten == 0 {

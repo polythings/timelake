@@ -119,7 +119,7 @@ duplicates on its own ([spec 12](0012-late-data-and-dedup.md)). Compaction becom
   streamed like any other. Most files of a table whose key was renamed are. If not, its rows are sorted in runs of
   64 MiB in Arrow's format (16 MiB in WebAssembly), each kept as compressed Parquet in memory, and merged from there.
   Before, such a file was sorted at once, which takes three times its size in Arrow's format.
-- What a merge holds of sorted rows is limited by `compact-sort-memory` (unreleased): by default three times
+- What a merge holds of sorted rows is limited by `compact-memory` (unreleased): by default three times
   `target-file-size-bytes`, because the runs of a file take one to two and a half times its size, so one file of the
   target size fits. The bytes that count are those that are held: the compressed runs, and what the merge has of each of
   them in Arrow's format. The run being filled and the one being sorted come on top. The engine has one merge at a time
@@ -132,7 +132,7 @@ duplicates on its own ([spec 12](0012-late-data-and-dedup.md)). Compaction becom
   the other in commit order. When the next one doesn't fit any more, the ones so far are merged, up to the last commit that
   is complete, and the rest goes on in the next piece. The pieces are merged one after the other and committed together.
   If there is more than one, `more_to_compact` is set: the next run merges them as streams. A file that doesn't fit
-  on its own stays, nothing is merged across it, and it's in the report (`files_unsorted`). Each full run tries it again,
+  on its own stays, nothing is merged across it, and it's in the report (`files_too_large`). Each full run tries it again,
   since its footer says that it isn't sorted.
 - The merge is a state machine with no I/O (it says which input needs its next batch, and takes batches as they come),
   so the engine (async, object store) and the WASM writer (JS store) run the same code.
@@ -186,6 +186,6 @@ them ignore them):
 - 2026-12-23: a file's columns are found by field id; a file that can't be matched stays (#291).
 - 2026-12-24: partitions past the retention are left as they are; a commit's files are merged with older ones all together
   or not at all (#362).
-- 2026-12-24: files that aren't in order are sorted in runs, within `compact-sort-memory`.
+- 2026-12-24: files that aren't in order are sorted in runs, within `compact-memory`.
 - 2026-12-24: a file is sorted if the order it names is the key's, and, once a name of a key column has moved, if its
   footer has the key's field ids (#305).

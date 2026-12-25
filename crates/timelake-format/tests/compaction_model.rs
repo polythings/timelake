@@ -142,18 +142,21 @@ impl Table {
         groups.iter().flat_map(|group| self.pieces(group, opts)).collect()
     }
 
-    /// The pieces that `group` is merged in. Sorted, a file takes one to three times its size.
+    /// The pieces that `group` is merged in. A merge holds one to three times the size of a file.
     fn pieces(&mut self, group: &[File], opts: &MaintainOptions) -> Vec<Vec<File>> {
         let files = group.iter().map(|f| PieceFile {
             sequence_number: f.sequence_number,
+            memory: usize::try_from(f.size).unwrap() * (1 + self.random.below(3)),
             size: f.size,
             // Without a sort order by the key, no footer counts, but most files are in order.
             to_sort: !f.sorted,
             known_sorted: f.sorted && !self.contract.key_sort_orders.is_empty(),
         });
+        let files: Vec<PieceFile> = files.collect();
         let memory = opts.sort_memory(&self.contract);
-        let mut pieces = Pieces::new(&self.contract, files.collect(), memory);
-        let (mut merged, mut held) = (vec![], vec![0; group.len()]);
+        let mut held: Vec<usize> = files.iter().map(|f| if f.to_sort { 0 } else { f.memory }).collect();
+        let mut pieces = Pieces::new(&self.contract, files, memory);
+        let mut merged = vec![];
         loop {
             match pieces.next_step() {
                 PieceStep::Sort { file, room } => {
@@ -169,8 +172,12 @@ impl Table {
                 PieceStep::Done => break,
             }
         }
-        let too_large = pieces.too_large();
-        assert!(too_large.iter().all(|&i| !group[i].sorted), "{too_large:?} of {group:?}");
+        for &i in pieces.too_large() {
+            assert!(
+                merged.iter().flatten().all(|f: &File| f.path != group[i].path),
+                "file {i} of {group:?} was merged"
+            );
+        }
         assert!(!merged.is_empty() || !pieces.more_to_compact());
         merged
     }

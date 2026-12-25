@@ -3,27 +3,33 @@
 //!
 //! A file can have many times its size in Arrow's format. So [`RunSorter`] sorts runs of bounded size, keeps each
 //! compressed, and merges them. It counts what it holds ([`RunSorter::held`]): the compressed runs, which are one to two
-//! and a half times as large as the file, and what the merge of the runs has of each of them in Arrow's format. The run
-//! that is being filled or sorted comes on top.
+//! and a half times as large as the file, and what the merge of the runs has of each of them in Arrow's format
+//! ([`crate::windows`]). The run that is being filled or sorted comes on top.
 //!
 //! Most files that have to be checked turn out to be in order, such as those from before a column was renamed.
 //! [`OrderCheck`] tells from the key columns alone, and such a file is then read as a stream.
 
-use arrow_array::{ArrayRef, RecordBatch};
+use std::sync::Arc;
+
+use arrow_array::{Array, ArrayRef, RecordBatch};
 use arrow_row::{OwnedRow, RowConverter, SortField};
 use arrow_schema::{ArrowError, SchemaRef};
 use arrow_select::concat::concat;
-use arrow_select::interleave::interleave_record_batch;
+use arrow_select::interleave::{interleave, interleave_record_batch};
 use bytes::Bytes;
-use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ParquetRecordBatchReaderBuilder};
-use parquet::arrow::{ArrowWriter, ProjectionMask};
+use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
+use parquet::arrow::{ArrowSchemaConverter, ProjectionMask};
 use parquet::basic::{Compression, ZstdLevel};
+use parquet::file::metadata::PageIndexPolicy;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
+use parquet::file::writer::SerializedFileWriter;
 
 use crate::error::WriteResult;
+use crate::file::encode_column;
 use crate::maintain::MAX_MERGE_INPUTS;
 use crate::merge::{Merge, MergeOptions, Step};
 use crate::rows::{ASCENDING, columns, stable_sort_indices};
+use crate::windows::{RowGroupReader, WindowSize, Windows};
 
 /// Rows of this many bytes in Arrow's format, or fewer, can stay as they are instead of being compressed.
 const KEEP_BYTES: usize = 8 << 20;
@@ -76,7 +82,7 @@ impl RunSorter {
 
     /// The bytes that the runs so far hold, and that their merge will.
     pub fn held(&self) -> usize {
-        self.runs.iter().map(|run| run.file.len() + run.merging).sum()
+        self.runs.iter().map(|run| run.windows.memory()).sum()
     }
 
     /// All rows, sorted, or `None` if they hold more than there is room for.
@@ -95,8 +101,7 @@ impl RunSorter {
         if held > self.room {
             return Ok(None);
         }
-        let files = self.runs.into_iter().map(|run| run.file).collect();
-        Ok(Some(SortedRows { held, rows: Box::new(MergedRuns::new(self.schema, &self.order, files)?) }))
+        Ok(Some(SortedRows { held, rows: Box::new(MergedRuns::new(self.schema, &self.order, self.runs)?) }))
     }
 }
 
@@ -110,29 +115,46 @@ pub struct UnsortedRun {
 }
 
 impl UnsortedRun {
-    /// Sorts the rows and compresses them.
+    /// Sorts the rows and compresses them, one column after the other.
     pub fn sort(self) -> WriteResult<SortedRun> {
         let properties = WriterProperties::builder()
             .set_compression(Compression::ZSTD(ZstdLevel::try_new(1)?))
-            // A dictionary would be held as well, for each column of each run.
+            // It would be decoded again for each window.
             .set_dictionary_enabled(false)
             .set_statistics_enabled(EnabledStatistics::None)
-            .set_offset_index_disabled(true)
             .set_write_batch_size(BATCH_ROWS)
             .set_data_page_row_count_limit(BATCH_ROWS)
-            .set_max_row_group_row_count(None)
             .build();
-        let rows: usize = self.batches.iter().map(RecordBatch::num_rows).sum();
-        let merging = (self.bytes / rows.max(1)).saturating_mul(2 * BATCH_ROWS.min(rows));
-        let mut writer = ArrowWriter::try_new(vec![], self.schema.clone(), Some(properties))?;
-        for batch in self.sorted()? {
-            writer.write(&batch?)?;
+        let properties = Arc::new(properties);
+        let order = self.sorted_places()?;
+        let parquet_schema = ArrowSchemaConverter::new().convert(&self.schema)?;
+        let mut file = SerializedFileWriter::new(vec![], parquet_schema.root_schema_ptr(), properties.clone())?;
+        let mut group = file.next_row_group()?;
+        for (i, field) in self.schema.fields().iter().enumerate() {
+            let parts: Vec<&dyn Array> = self.batches.iter().map(|batch| batch.column(i).as_ref()).collect();
+            let sorted = order.chunks(BATCH_ROWS).map(|places| Ok(interleave(&parts, places)?));
+            encode_column(&mut group, &properties, field, sorted)?;
         }
-        Ok(SortedRun { file: writer.into_inner()?.into(), merging })
+        group.close()?;
+        let file = Bytes::from(file.into_inner()?);
+        let options =
+            ArrowReaderOptions::new().with_schema(self.schema).with_offset_index_policy(PageIndexPolicy::Required);
+        let metadata = ArrowReaderMetadata::load(&file, options)?;
+        let size = WindowSize { rows: BATCH_ROWS, bytes: usize::MAX };
+        Ok(SortedRun { file, windows: Windows::new(metadata, &ProjectionMask::all(), size) })
     }
 
     /// The rows in order, in batches that are made on demand: only the columns of the key are copied before.
     fn sorted(self) -> WriteResult<impl Iterator<Item = WriteResult<RecordBatch>>> {
+        let order = self.sorted_places()?;
+        Ok((0..order.len()).step_by(BATCH_ROWS).map(move |from| {
+            let places = &order[from..order.len().min(from + BATCH_ROWS)];
+            Ok(interleave_record_batch(&self.batches.iter().collect::<Vec<_>>(), places)?)
+        }))
+    }
+
+    /// The rows in order: the batch and the place in it of each.
+    fn sorted_places(&self) -> WriteResult<Vec<(usize, usize)>> {
         let mut starts = vec![];
         let mut rows = 0;
         for batch in &self.batches {
@@ -143,25 +165,29 @@ impl UnsortedRun {
         let key = |i: usize| concat(&keys.iter().map(|batch| batch[i].as_ref()).collect::<Vec<_>>());
         let key: Vec<ArrayRef> =
             if keys.is_empty() { vec![] } else { (0..self.order.len()).map(key).collect::<Result<_, _>>()? };
-        let sorted = stable_sort_indices(&key, rows)?;
-        Ok((0..rows).step_by(BATCH_ROWS).map(move |from| {
-            let of_batch = |row: &u32| {
-                let row = *row as usize;
-                let batch = starts.partition_point(|start| *start <= row) - 1;
-                (batch, row - starts[batch])
-            };
-            let rows: Vec<_> = sorted.values()[from..rows.min(from + BATCH_ROWS)].iter().map(of_batch).collect();
-            Ok(interleave_record_batch(&self.batches.iter().collect::<Vec<_>>(), &rows)?)
-        }))
+        let place = |row: &u32| {
+            let row = *row as usize;
+            let batch = starts.partition_point(|start| *start <= row) - 1;
+            (batch, row - starts[batch])
+        };
+        Ok(stable_sort_indices(&key, rows)?.values().iter().map(place).collect())
     }
 }
 
-/// The rows of a run in order: a Parquet file ([`UnsortedRun::sort`]).
+/// The rows of a run in order: a Parquet file with one row group ([`UnsortedRun::sort`]).
 #[derive(Debug)]
 pub struct SortedRun {
     file: Bytes,
-    /// What a merge has of it in Arrow's format.
-    merging: usize,
+    /// How a merge reads it.
+    windows: Windows,
+}
+
+impl SortedRun {
+    fn rows(self) -> RowGroupReader {
+        let range = self.windows.range(0).unwrap_or(0..0);
+        let part = |at: u64| usize::try_from(at).expect("the file is in memory");
+        self.windows.read(0, self.file.slice(part(range.start)..part(range.end)))
+    }
 }
 
 /// The rows of a [`RunSorter`] in order, in batches that are made on demand.
@@ -189,19 +215,15 @@ impl Iterator for SortedRows {
 struct MergedRuns {
     schema: SchemaRef,
     merge: Merge,
-    runs: Vec<Box<dyn Iterator<Item = Result<RecordBatch, ArrowError>> + Send>>,
+    runs: Vec<RowGroupReader>,
 }
 
 impl MergedRuns {
-    fn new(schema: SchemaRef, order: &[String], files: Vec<Bytes>) -> WriteResult<Self> {
+    fn new(schema: SchemaRef, order: &[String], runs: Vec<SortedRun>) -> WriteResult<Self> {
         let keys: Vec<&str> = order.iter().map(String::as_str).collect();
-        let merge =
-            Merge::new(schema.clone(), &keys, MergeOptions { inputs: files.len(), unique: 0, batch_rows: BATCH_ROWS })?;
-        let mut runs: Vec<Box<dyn Iterator<Item = _> + Send>> = vec![];
-        for file in files {
-            runs.push(Box::new(ParquetRecordBatchReaderBuilder::try_new(file)?.with_batch_size(BATCH_ROWS).build()?));
-        }
-        Ok(Self { schema, merge, runs })
+        let options = MergeOptions { inputs: runs.len(), unique: 0, batch_rows: BATCH_ROWS };
+        let merge = Merge::new(schema.clone(), &keys, options)?;
+        Ok(Self { schema, merge, runs: runs.into_iter().map(SortedRun::rows).collect() })
     }
 
     fn step(&mut self) -> WriteResult<Option<RecordBatch>> {

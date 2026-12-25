@@ -361,7 +361,7 @@ fn list(r: &MaintainReport) {
              stay as they are"
         );
     }
-    for file in r.files_unmatched.iter().chain(&r.files_unsorted).take(LISTED_FILES) {
+    for file in r.files_unmatched.iter().chain(&r.files_too_large).take(LISTED_FILES) {
         println!("  left {file}");
     }
 }
@@ -412,9 +412,9 @@ fn maintained(r: &MaintainReport) -> String {
         0 => String::new(),
         n => format!("; left {n} files whose columns can't be matched with the table's"),
     };
-    let unsorted = match r.files_unsorted.len() {
+    let unsorted = match r.files_too_large.len() {
         0 => String::new(),
-        n => format!("; left {n} files that take too much memory to sort (compact-sort-memory)"),
+        n => format!("; left {n} files that take too much memory to sort (compact-memory)"),
     };
     let skipped = match r.rollup_rows_skipped {
         0 => String::new(),
@@ -538,7 +538,7 @@ mod tests {
         assert!(line.contains("still in use, left 1 no longer used in another store in "), "{line}");
         let line = maintained(&MaintainReport { files_unmatched: vec!["a".into(), "b".into()], ..Default::default() });
         assert!(line.contains("0.0 MB read; left 2 files whose columns can't be matched"), "{line}");
-        let line = maintained(&MaintainReport { files_unsorted: vec!["a".into()], ..Default::default() });
+        let line = maintained(&MaintainReport { files_too_large: vec!["a".into()], ..Default::default() });
         assert!(line.contains("0.0 MB read; left 1 files that take too much memory to sort"), "{line}");
     }
 

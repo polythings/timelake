@@ -75,7 +75,7 @@ pub struct MaintainOptions {
     /// run only merges what still fits.
     pub max_bytes: Option<u64>,
     /// How many bytes of sorted rows a merge may hold in memory, if it has files that aren't in the order of the key.
-    /// `None`: as the table's `compact-sort-memory` says.
+    /// `None`: as the table's `compact-memory` says.
     pub sort_memory: Option<u64>,
     /// Which of the table's rollups to bring up to date, after compaction.
     pub rollups: RollupRefresh,
@@ -189,15 +189,15 @@ pub struct MaintainReport {
     /// Duplicate `(series, time)` rows compaction removed.
     pub duplicates_removed: u64,
     /// `true`: there is more to merge. This run stopped at `max_bytes`, or merged a group in parts, because it has more than
-    /// [`MAX_MERGE_INPUTS`] files or takes more than `compact-sort-memory` to sort. `false`: usually nothing, but another
+    /// [`MAX_MERGE_INPUTS`] files or takes more than `compact-memory` to sort. `false`: usually nothing, but another
     /// run can find something, since how large the new files are is only known after the merge (#442).
     pub more_to_compact: bool,
     /// The data files that compaction would have merged but left alone, because their columns can't
     /// be matched with the table's for certain. Later runs leave them alone too.
     pub files_unmatched: Vec<String>,
     /// The files compaction left alone because they aren't in the order of the key, and sorting one of them takes more
-    /// memory than `compact-sort-memory`. Queries sort them each time.
-    pub files_unsorted: Vec<String>,
+    /// memory than `compact-memory`. Queries sort them each time.
+    pub files_too_large: Vec<String>,
     /// Partitions dropped by retention.
     pub partitions_dropped: usize,
     /// Data files dropped by retention.

@@ -37,7 +37,7 @@ pub struct AppendOptions {
     /// [`MaintainOptions::max_bytes`]).
     pub max_compact_bytes: Option<u64>,
     /// How many bytes of sorted rows inline compaction may hold (see [`MaintainOptions::sort_memory`]).
-    pub compact_sort_memory: Option<u64>,
+    pub compact_memory: Option<u64>,
 }
 
 /// What [`append`] did.
@@ -56,15 +56,17 @@ pub struct AppendReport {
     pub maintenance: Option<WriteResult<MaintainReport>>,
 }
 
-/// Appends `batches` to `table` as one commit; returns the new version.
+/// Appends `batches` to `table` as one commit; returns the new version. Given batches rather than a reference to them,
+/// it lets go of them as early as it can: maintenance after the append may need the memory.
 pub async fn append<H: Host>(
     host: &H,
     table: TableState,
-    batches: &[RecordBatch],
+    batches: impl AsRef<[RecordBatch]>,
     opts: &AppendOptions,
 ) -> WriteResult<(TableState, AppendReport)> {
     let now_us = host.now_ms().saturating_mul(1000);
-    let partitions = sort_and_split(&table.schema, &table.contract, batches, now_us)?;
+    let partitions = sort_and_split(&table.schema, &table.contract, batches.as_ref(), now_us)?;
+    drop(batches);
     let rows = partitions.iter().flat_map(|(_, b)| b).map(RecordBatch::num_rows).sum();
     let touched: HashSet<Option<i32>> = partitions.iter().map(|(p, _)| *p).collect();
     let latest = latest_of_sorted(&table.schema, &table.contract, &partitions)?;
@@ -80,6 +82,7 @@ pub async fn append<H: Host>(
         Ok::<_, crate::error::WriteError>(())
     }
     .await;
+    drop(partitions);
     let paths: Vec<String> = files.iter().map(|f: &DataFile| f.path.clone()).collect();
     if let Err(e) = result {
         let _ = host.delete(&paths).await;
@@ -113,7 +116,7 @@ pub async fn append<H: Host>(
     }
     let snapshot_times = table.metadata.snapshot_list().into_iter().map(|s| s.timestamp_ms);
     let mut maintain_opts = MaintainOptions::inline(&table.contract, snapshot_times, touched, host.now_ms());
-    (maintain_opts.max_bytes, maintain_opts.sort_memory) = (opts.max_compact_bytes, opts.compact_sort_memory);
+    (maintain_opts.max_bytes, maintain_opts.sort_memory) = (opts.max_compact_bytes, opts.compact_memory);
     // Boxed, or the future of every append has its size.
     match Box::pin(maintain(host, table.clone(), &maintain_opts)).await {
         Ok((maintained, done)) => {
@@ -232,7 +235,13 @@ impl<'a, H: Host> PartitionFiles<'a, H> {
         };
         // Kept in `open` until closed, so `abort` finds its upload if anything below fails.
         let file = self.open.insert(file);
+        let target = self.table.contract.target_file_size;
         file.writer.write(batch)?;
+        if file.writer.size() >= target {
+            // The size was an estimate.
+            file.writer.end_row_group()?;
+        }
+        let full = file.writer.size() >= target;
         file.pending.extend(file.writer.take_chunks());
         // Parts of exactly PART_BYTES: R2 requires every part but the last to have the same size.
         while file.pending.len >= PART_BYTES {
@@ -243,9 +252,7 @@ impl<'a, H: Host> PartitionFiles<'a, H> {
                 upload.put_part(file.pending.take(PART_BYTES)).await?;
             }
         }
-        if file.writer.size() >= self.table.contract.target_file_size
-            && let Some(file) = self.open.take()
-        {
+        if full && let Some(file) = self.open.take() {
             self.close(file).await?;
         }
         Ok(())
