@@ -725,6 +725,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   Text may now write a whole number as `1.0` or `2e3`. In JavaScript objects, ISO strings keep their microseconds instead
   of milliseconds only, and a number or a boolean for a `string` column is stored as its text instead of being an error.
   A number for a `date` column is an error now; it was read as days since 1970, not as milliseconds as in a time column.
+- An append no longer fails because other writers committed first ten times in a row, which with several busy writers can
+  be a few seconds. It starts over for up to a minute (new table setting `commit-timeout`, for every kind of commit). A
+  function with a shorter time limit needs a lower value.
 - `ORDER BY time DESC, device LIMIT k` reads the newest time partitions first and stops there, as `ORDER BY time DESC LIMIT
   k` does (setting `newest-first`). With a second sort column, it read the whole table
   ([#419](https://github.com/polythings/timelake/issues/419)).
