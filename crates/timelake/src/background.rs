@@ -2,54 +2,79 @@
 //! metadata is written; updating the version hint and the head after that are only shortcuts for
 //! readers, so a commit doesn't wait for them (spec 2, P4).
 
+use std::collections::BTreeSet;
 use std::future::Future;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use tokio::sync::Notify;
 
-/// Background writes started and not yet finished or dropped.
-static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+/// The background writes of this process.
+static WRITES: Mutex<Writes> = Mutex::new(Writes { started: 0, open: BTreeSet::new() });
 static FINISHED: Notify = Notify::const_new();
 
-/// Counts a task as in flight until it completes or is dropped with its runtime.
-struct InFlight {
+struct Writes {
+    started: u64,
+    /// The numbers of those that haven't finished, and weren't dropped.
+    open: BTreeSet<u64>,
+}
+
+fn writes() -> MutexGuard<'static, Writes> {
+    WRITES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// A write that is open until it completes or is dropped with its runtime.
+struct Open {
+    number: u64,
     /// For the message of a test's flush that waits for this one too long.
     #[cfg(test)]
     _open: crate::testing::waits::Open,
 }
 
-impl InFlight {
+impl Open {
     #[track_caller]
     fn start() -> Self {
-        IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+        let mut writes = writes();
+        let number = writes.started;
+        writes.started += 1;
+        writes.open.insert(number);
         Self {
+            number,
             #[cfg(test)]
             _open: crate::testing::waits::Open::write(std::panic::Location::caller()),
         }
     }
 }
 
-impl Drop for InFlight {
+impl Drop for Open {
     fn drop(&mut self) {
-        IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+        writes().open.remove(&self.number);
         FINISHED.notify_waiters();
     }
 }
 
 #[cfg(test)]
 tokio::task_local! {
-    /// Set in the background writes.
-    static BACKGROUND: ();
+    /// The number of the background write that runs.
+    static CURRENT: u64;
 }
 
-/// A background write that doesn't count as in flight for a while.
+/// A background write that doesn't count as open for a while.
 #[cfg(test)]
-struct Aside;
+struct Aside(u64);
+
+#[cfg(test)]
+impl Aside {
+    fn new(number: u64) -> Self {
+        writes().open.remove(&number);
+        FINISHED.notify_waiters();
+        Self(number)
+    }
+}
 
 #[cfg(test)]
 impl Drop for Aside {
     fn drop(&mut self) {
-        IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+        writes().open.insert(self.0);
     }
 }
 
@@ -57,45 +82,74 @@ impl Drop for Aside {
 /// that one meanwhile: it is another process's, as far as the test goes.
 #[cfg(test)]
 pub(crate) async fn held(request: impl Future<Output = ()>) {
-    let _aside = is_current().then(|| {
-        IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
-        FINISHED.notify_waiters();
-        Aside
-    });
+    let _aside = CURRENT.try_with(|&number| Aside::new(number)).ok();
     request.await;
 }
 
 /// Whether a background write runs this.
 #[cfg(test)]
 pub(crate) fn is_current() -> bool {
-    BACKGROUND.try_with(|()| ()).is_ok()
+    CURRENT.try_with(|_| ()).is_ok()
 }
 
 /// Runs `task` on the current Tokio runtime without waiting for it.
 #[track_caller]
 pub(crate) fn spawn(task: impl Future<Output = ()> + Send + 'static) {
-    let in_flight = InFlight::start();
+    let open = Open::start();
     #[cfg(test)]
-    let task = BACKGROUND.scope((), task);
+    let task = CURRENT.scope(open.number, task);
     tokio::spawn(async move {
         task.await;
-        drop(in_flight);
+        drop(open);
     });
 }
 
-/// Waits for the background writes this process started. Call it before the process exits, or
-/// the last commit's version hint and head may not be updated: readers still find the newest
-/// version, but need extra requests to do so. The CLI and the Python package call it for you.
+/// Waits for the background writes that this process has started so far, but not for those of commits that
+/// come later. Call it after the last commit and before the process exits, or that commit's version hint and
+/// head may not be updated: readers still find the newest version, but need extra requests to do so. After an
+/// earlier commit, they may not be either, since a write leaves its work to a newer commit of the same table.
+/// The CLI and the Python package call it for you.
 pub async fn flush() {
+    let started = writes().started;
     #[cfg(test)]
     let watch = crate::testing::waits::Watch::new(|| FINISHED.notify_waiters());
     loop {
         let finished = FINISHED.notified();
-        if IN_FLIGHT.load(Ordering::SeqCst) == 0 {
+        if writes().open.first().is_none_or(|&oldest| oldest >= started) {
             return;
         }
         #[cfg(test)]
         watch.check();
         finished.await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use tokio::sync::oneshot;
+
+    use super::*;
+
+    /// A write that goes on until the sender is used or dropped.
+    fn held() -> oneshot::Sender<()> {
+        let (done, wait) = oneshot::channel();
+        spawn(async move { drop(wait.await) });
+        done
+    }
+
+    /// In a process that commits all the time, there is always one that has just started.
+    #[tokio::test]
+    async fn a_flush_waits_for_the_writes_before_it_only() {
+        let before = held();
+        let mut flushed = std::pin::pin!(flush());
+        let early = tokio::time::timeout(Duration::from_millis(50), &mut flushed).await;
+        assert!(early.is_err(), "a write from before the flush is open");
+        let after = held();
+        before.send(()).unwrap();
+        let limit = Duration::from_secs(60);
+        tokio::time::timeout(limit, flushed).await.expect("the flush waits for a write that started after it");
+        drop(after);
     }
 }

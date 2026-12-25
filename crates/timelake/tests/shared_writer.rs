@@ -2450,16 +2450,38 @@ async fn an_expiry_that_loaded_a_dropped_table_leaves_its_lists() {
     }
 }
 
+/// The two files that each commit overwrites.
+const POINTERS: [&str; 2] = ["version-hint.text", "timelake-head"];
+
+fn pointer(dir: &Path, name: &str) -> Vec<u8> {
+    std::fs::read(dir.join("iot/r/metadata").join(name)).unwrap()
+}
+
+/// Both writers, each as a new process, find the table with the values `there`, and append to it.
+async fn both_writers_go_on(dir: &Path, location: &str, mut there: Vec<f64>, case: &str) {
+    let host = EngineHost::new(&open(dir));
+    let mut state = TableState::load(&&host, location).await.unwrap();
+    let rows: u64 = state.live_files(&&host).await.unwrap().iter().map(|entry| entry.file.record_count).sum();
+    assert_eq!(rows, there.len() as u64, "{case}");
+    shared_append(&host, &state, 300).await.unwrap();
+    append_values(open(dir).table("iot.r").await.unwrap(), 301..302).await;
+    there.extend([300.0, 301.0]);
+    assert_eq!(values(dir).await, there, "{case}");
+}
+
 /// #293 for the shared writer: right before each operation of an expiry in turn, the table is dropped
 /// and created again, with fewer and with more versions than the old one. The new one keeps its rows, and all
 /// its files. Without a marker, that isn't so if the operation is the one that deletes metadata files: nothing
-/// can call that back. The expiry reads manifests several at a time, so the others go on meanwhile.
+/// can call that back. The expiry reads manifests several at a time, so the others go on meanwhile. It writes the version
+/// hint and the head at the same time, too: the one that it was to write arrives beside the new table, where no reader or
+/// writer may go by it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_shared_expiry_deletes_nothing_of_a_table_created_meanwhile() {
     use timelake_format::maintain::maintain;
 
     for (appends, marked) in [0, 3, 12].into_iter().flat_map(|n| [(n, true), (n, false)]) {
         let (mut too_late, mut manifests, mut while_reading) = (0, 0, 0);
+        let mut late_pointers = vec![];
         for operation in 1.. {
             let (dir, lake) = temp_lake();
             let t = append_values(lake.create_table("iot.r", &schema(), short_log()).await.unwrap(), 0..6).await;
@@ -2469,6 +2491,8 @@ async fn a_shared_expiry_deletes_nothing_of_a_table_created_meanwhile() {
             host.faults.operations.store(0, Ordering::Relaxed);
             let (path, there) = (dir.path().to_path_buf(), Arc::<Mutex<Vec<_>>>::default());
             let (files, recreated) = (there.clone(), Arc::new(AtomicBool::new(false)));
+            let own_pointers = Arc::<Mutex<[Vec<u8>; 2]>>::default();
+            let own = own_pointers.clone();
             let done = recreated.clone();
             let recreate = async move {
                 if marked {
@@ -2480,6 +2504,7 @@ async fn a_shared_expiry_deletes_nothing_of_a_table_created_meanwhile() {
                 // Without those that the old process is writing: the local store gives a file its name once it is complete.
                 let complete = |file: &PathBuf| !file.to_string_lossy().contains('#');
                 files.lock().unwrap().extend(files_under(&path).into_iter().filter(complete));
+                *own.lock().unwrap() = POINTERS.map(|name| pointer(&path, name));
                 done.store(true, Ordering::Relaxed);
             };
             let recreate = recreate.boxed().shared();
@@ -2490,6 +2515,7 @@ async fn a_shared_expiry_deletes_nothing_of_a_table_created_meanwhile() {
                 result.unwrap();
                 assert!(names.len() > 15 && too_late == 1, "{names:?}");
                 assert!(manifests > 5 && while_reading > 0, "{while_reading} of {manifests}");
+                assert_eq!(late_pointers, POINTERS);
                 break;
             };
             if name.starts_with("get") && name.contains(".avro") {
@@ -2513,6 +2539,12 @@ async fn a_shared_expiry_deletes_nothing_of_a_table_created_meanwhile() {
             assert_eq!(values(dir.path()).await, expected, "{case}");
             let gone: Vec<_> = there.lock().unwrap().iter().filter(|file| !file.exists()).cloned().collect();
             assert_eq!(gone, Vec::<PathBuf>::new(), "{case}");
+            let late = POINTERS.iter().position(|pointer| name.starts_with("put") && name.ends_with(pointer));
+            if let Some(late) = late {
+                assert_ne!(pointer(dir.path(), POINTERS[late]), own_pointers.lock().unwrap()[late], "{case}");
+                late_pointers.push(POINTERS[late]);
+                both_writers_go_on(dir.path(), t.location(), expected, &case).await;
+            }
         }
     }
 }
@@ -3946,8 +3978,21 @@ async fn recreate(dir: PathBuf, n: i32) {
 /// The same, but the table is dropped as Timelake 0.7.0 does it, or by hand: without a marker.
 async fn recreate_without_a_marker(dir: &Path, options: timelake::TableOptions, n: i32) -> timelake::Table {
     timelake::flush().await;
-    std::fs::remove_dir_all(dir.join("iot/r")).unwrap();
+    remove_by_hand(&dir.join("iot/r"));
     append_values(open(dir).create_table("iot.r", &schema(), options).await.unwrap(), 200..200 + n).await
+}
+
+/// Deletes the folder of a table, as `rm -r` would. A shared writer that a test holds back at one request can have others
+/// on their way, such as the version hint and the head, which it writes at the same time. The file of one that arrives
+/// between the listing of a folder and its removal is in the way of that, so then it starts again.
+fn remove_by_hand(table: &Path) {
+    for _ in 0..100 {
+        match std::fs::remove_dir_all(table) {
+            Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => {}
+            removed => return removed.unwrap(),
+        }
+    }
+    panic!("something keeps creating files in {}", table.display());
 }
 
 /// The version whose metadata file is the marker of a dropped table.
