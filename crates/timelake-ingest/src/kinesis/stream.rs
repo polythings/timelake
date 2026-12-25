@@ -19,8 +19,15 @@ pub(super) trait Stream: Send + Sync + 'static {
     /// The records from `pointer` on. It can be none although there are more.
     async fn read(&self, pointer: &str) -> Result<Read, Problem>;
 
-    /// How long the stream keeps records.
-    async fn retention(&self) -> Result<Duration, Problem>;
+    async fn describe(&self) -> Result<Description, Problem>;
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Description {
+    /// Tells the stream from another one that had its name before.
+    pub id: String,
+    /// How long it keeps records.
+    pub retention: Duration,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -30,6 +37,18 @@ pub(super) struct Shard {
     pub parents: Vec<String>,
     /// The first and the last hash of the partition keys that belong here.
     pub hashes: (u128, u128),
+}
+
+impl Shard {
+    /// A shard that was read before, and isn't in the list any more.
+    pub(super) fn unknown(id: &str) -> Self {
+        // No key belongs here.
+        Self { id: id.into(), parents: vec![], hashes: (1, 0) }
+    }
+
+    pub(super) fn is_known(&self) -> bool {
+        self.hashes.0 <= self.hashes.1
+    }
 }
 
 #[derive(Clone, Debug, Default)]

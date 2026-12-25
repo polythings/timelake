@@ -2,8 +2,8 @@
 //! so that a process needs no disk of its own, and no other service.
 //!
 //! The process that wrote the newest file reads. Before a batch goes to the table, a file names it, with
-//! where its records begin and end. Whoever takes over sends the same records under the same id again,
-//! which writes nothing if they are in the table:
+//! where its records end. Whoever takes over sends the same records under the same id again, which writes
+//! nothing if they are in the table:
 //!
 //! ```text
 //! file: done up to a, batch b goes to c → batch b in the table → file: done up to c, batch d …
@@ -17,7 +17,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use object_store::Result;
+use object_store::{Error, Result};
 use serde::{Deserialize, Serialize};
 use tokio::time::Instant;
 
@@ -25,11 +25,11 @@ use crate::numbered::{Numbered, Version};
 
 /// The version of the file's format.
 const FORMAT: u32 = 1;
-/// How often a process looks for a file by which the other gives up, or writes one, if nobody takes over
-/// because of silence.
-const LOOK_AGAIN: Duration = Duration::from_secs(10);
-/// How often a file is written if nobody waits for one: how far a shard without records was read is
-/// known by it, too.
+/// How long until something new is written if there is no batch to write it with, and how often a process
+/// looks for a file by which the other gives up, if `takeover_after` doesn't say.
+const SOON: Duration = Duration::from_secs(10);
+/// How often a file is written if nothing is new and nobody waits for one. How far a shard without
+/// records was read is known by it, too.
 const SELDOM: Duration = Duration::from_secs(3600);
 
 /// How far each shard was read, by its id.
@@ -42,8 +42,8 @@ pub(super) struct Position {
     /// The insertion time (µs) of the last record that was read. Those of the next ones are later,
     /// whoever reads them and whenever.
     pub inserted: i64,
-    /// Whatever arrived before this time (ms) was read. `None` if nobody can tell yet.
-    pub complete_until: Option<i64>,
+    /// Whatever arrived before this time (ms) was read.
+    pub complete_until: i64,
     /// The shard was split or merged, and is read to its end.
     pub ended: bool,
 }
@@ -61,8 +61,9 @@ pub(super) enum From {
 }
 
 impl Position {
-    pub(super) fn new(from: From) -> Self {
-        Self { from, inserted: 0, complete_until: None, ended: false }
+    /// A shard of which nothing was read. What arrived before `complete_until` isn't missed.
+    pub(super) fn new(from: From, complete_until: i64) -> Self {
+        Self { from, inserted: 0, complete_until, ended: false }
     }
 }
 
@@ -70,7 +71,7 @@ impl Position {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Pending {
     pub id: String,
-    /// The positions after it, of the shards that have records in it.
+    /// The positions after it, of the shards that were read for it.
     pub shards: Shards,
 }
 
@@ -80,6 +81,7 @@ struct File {
     format: u32,
     /// The id of the table, since another one can get its name and its folder.
     table: String,
+    /// The id of the stream, since the input can be given another one.
     stream: String,
     /// The process that reads. `None` if it has given up.
     reader: Option<String>,
@@ -88,6 +90,12 @@ struct File {
     /// What is in the table.
     shards: Shards,
     batch: Option<Pending>,
+}
+
+/// The part of a file that every version of the format has.
+#[derive(Deserialize)]
+struct Format {
+    format: u32,
 }
 
 /// The time of day (ms), which also goes on while the machine sleeps.
@@ -143,12 +151,10 @@ pub(super) struct Journal {
     /// `takeover_after`, or `None` for `never`.
     takeover_after: Option<Duration>,
     clock: Clock,
-    /// Whether this process has looked before.
-    looked: bool,
 }
 
 /// What the process that reads has written last.
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct Held {
     version: Version,
     file: File,
@@ -170,16 +176,22 @@ impl Held {
     }
 }
 
+/// What a process that waits has seen of the files.
+#[derive(Debug, Default)]
+pub(super) struct Seen {
+    /// The newest one, and since when.
+    newest: Option<(Version, Instant, Option<File>)>,
+    /// Whether it has looked at all.
+    looked: bool,
+}
+
 /// What a look at the files says.
-enum Look {
-    Mine(Held),
+#[derive(Debug)]
+pub(super) enum Look {
+    Mine(Box<Held>),
     /// Somebody else reads. Look again then.
     Wait(Duration),
 }
-
-/// The newest file that a process has seen, and since when.
-#[derive(Debug, Default)]
-pub(super) struct Seen(Option<(Version, Instant, Option<File>)>);
 
 impl Journal {
     pub(super) fn new(
@@ -191,22 +203,13 @@ impl Journal {
         clock: Clock,
     ) -> Self {
         let me = uuid::Uuid::new_v4().to_string();
-        Self { files, table, stream, start, me, takeover_after, clock, looked: false }
+        Self { files, table, stream, start, me, takeover_after, clock }
     }
 
-    /// Waits until this process is the one that reads.
-    pub(super) async fn claim(&mut self, seen: &mut Seen) -> Result<Held> {
-        loop {
-            match self.look(seen).await? {
-                Look::Mine(held) => return Ok(held),
-                Look::Wait(wait) => tokio::time::sleep(wait).await,
-            }
-        }
-    }
-
-    async fn look(&mut self, seen: &mut Seen) -> Result<Look> {
+    /// Takes over if nobody reads the stream.
+    pub(super) async fn look(&self, seen: &mut Seen) -> Result<Look> {
         let version = self.files.newest().await?;
-        let since = match seen.0.take() {
+        let (version, since, file) = match seen.newest.take() {
             Some(known) if known.0.is(&version) => known,
             _ => {
                 let file = self.read(&version).await?;
@@ -214,12 +217,12 @@ impl Journal {
                 (version, Instant::now(), file)
             }
         };
-        let (version, since, file) = since;
-        let first = !std::mem::replace(&mut self.looked, true);
+        let first = !std::mem::replace(&mut seen.looked, true);
         let silent = self.takeover_after.map_or(first, |limit| since.elapsed() >= limit);
-        let mine = |reader: &Option<String>| reader.as_ref().is_none_or(|reader| *reader == self.me);
-        if silent || file.as_ref().is_none_or(|file| mine(&file.reader)) {
-            let file = file.unwrap_or_else(|| File {
+        let free = |file: &File| file.reader.as_ref().is_none_or(|reader| *reader == self.me);
+        if silent || file.as_ref().is_none_or(free) {
+            let known = file.filter(|file| file.table == self.table && file.stream == self.stream);
+            let file = known.unwrap_or_else(|| File {
                 format: FORMAT,
                 table: self.table.clone(),
                 stream: self.stream.clone(),
@@ -228,27 +231,35 @@ impl Journal {
                 shards: Shards::new(),
                 batch: None,
             });
-            if let Some(held) = self.write(version, File { reader: Some(self.me.clone()), ..file }).await? {
-                return Ok(Look::Mine(held));
-            }
-            // Somebody else was faster.
-            return Ok(Look::Wait(Duration::ZERO));
+            return Ok(match self.write(version, File { reader: Some(self.me.clone()), ..file }).await? {
+                Some(held) => Look::Mine(Box::new(held)),
+                // Somebody else was faster.
+                None => Look::Wait(Duration::ZERO),
+            });
         }
-        *seen = Seen(Some((version, since, file)));
-        Ok(Look::Wait(self.takeover_after.map_or(LOOK_AGAIN, |limit| limit / 3)))
+        seen.newest = Some((version, since, file));
+        Ok(Look::Wait(self.takeover_after.map_or(SOON, |limit| limit / 3)))
     }
 
-    /// The file `version`. `None` if there is none, or if it is about another table or another stream.
+    /// The file `version`, if it is there.
     async fn read(&self, version: &Version) -> Result<Option<File>> {
         let Some(bytes) = self.files.read(version).await? else { return Ok(None) };
-        let file: File = serde_json::from_slice(&bytes)
-            .map_err(|e| object_store::Error::Generic { store: "positions", source: Box::new(e) })?;
-        Ok(Some(file).filter(|file| file.table == self.table && file.stream == self.stream))
+        let unreadable = |why: String| {
+            let why = format!("{} can't be read: {why}", self.files.path(version));
+            Error::Generic { store: "positions", source: why.into() }
+        };
+        let Format { format } = serde_json::from_slice(&bytes).map_err(|e| unreadable(e.to_string()))?;
+        if format != FORMAT {
+            return Err(unreadable(format!(
+                "its format is {format}, and this version of timelake-ingest knows {FORMAT}"
+            )));
+        }
+        serde_json::from_slice(&bytes).map(Some).map_err(|e| unreadable(e.to_string()))
     }
 
     async fn write(&self, version: Version, file: File) -> Result<Option<Held>> {
         let written = Moment::now(&self.clock);
-        let bytes = serde_json::to_vec(&file).unwrap_or_default();
+        let bytes = serde_json::to_vec(&file).map_err(|e| Error::Generic { store: "positions", source: e.into() })?;
         let version = self.files.write(version, bytes.into()).await?;
         Ok(version.map(|version| Held { version, file, written }))
     }
@@ -259,14 +270,15 @@ impl Journal {
         self.write(held.version.clone(), File { shards, batch, ..held.file.clone() }).await
     }
 
-    /// Lets another process take over at once.
-    pub(super) async fn give_up(&self, held: &Held) -> Result<()> {
-        self.write(held.version.clone(), File { reader: None, ..held.file.clone() }).await.map(drop)
+    /// Says how far the table has the stream, and lets another process take over at once.
+    pub(super) async fn give_up(&self, held: &Held, shards: Shards, batch: Option<Pending>) -> Result<()> {
+        self.write(held.version.clone(), File { shards, batch, reader: None, ..held.file.clone() }).await.map(drop)
     }
 
-    /// How long until the next file has to be written, so that nobody takes over.
-    pub(super) fn renew_in(&self, held: &Held) -> Duration {
-        let limit = self.takeover_after.map_or(SELDOM, |limit| limit / 3);
+    /// How long until the next file has to be written, so that nobody takes over, and so that something
+    /// `new` isn't lost.
+    pub(super) fn renew_in(&self, held: &Held, new: bool) -> Duration {
+        let limit = self.takeover_after.map_or(if new { SOON } else { SELDOM }, |limit| limit / 3);
         limit.saturating_sub(held.written.elapsed(&self.clock))
     }
 
@@ -276,6 +288,11 @@ impl Journal {
         if self.takeover_after.is_some_and(|limit| held.written.elapsed(&self.clock) < limit) {
             return Ok(true);
         }
-        Ok(self.files.newest().await?.is(&held.version))
+        let newest = self.files.newest().await?;
+        if newest.is(&held.version) {
+            return Ok(true);
+        }
+        // It can be one that this process is about to know of.
+        Ok(self.read(&newest).await?.is_some_and(|file| file.reader.as_ref() == Some(&self.me)))
     }
 }
