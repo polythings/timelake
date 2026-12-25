@@ -112,4 +112,5 @@ concurrent writers need nothing but the bucket.
 - 2026-12-25: tables in S3 directory buckets, which list whole directories only (#451). Tested by hand in a real one,
   with one writer and with six: 280 appends, none failed, no rows missing.
 - 2026-12-25: a warehouse is in the folder that was named, whatever characters its path has (#323). Considered: refusing
-  such paths for new warehouses, and moving old ones, whose metadata has the paths of all files.
+  such paths for new warehouses, and moving old ones, whose metadata has the paths of all files. PyIceberg 0.12 and
+  DuckDB 2.0 read tables in such folders, except for `#` and `?` (PyIceberg), and `"` (DuckDB).

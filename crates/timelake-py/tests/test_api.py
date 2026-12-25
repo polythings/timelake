@@ -396,7 +396,7 @@ def test_info_has_documented_keys(table: timelake.Table) -> None:
 
 
 @pytest.mark.network  # DuckDB downloads its iceberg extension on first use
-@pytest.mark.parametrize("name", ["warehouse", "my lake", "a%20b", "100% #1?"])
+@pytest.mark.parametrize("name", ["warehouse", "my lake", "a%20b", "100% #1", "{ü}"])
 def test_duckdb_reads_the_table(tmp_path: Path, name: str) -> None:
     lake = timelake.Lake(str(tmp_path / name))
     table = lake.create_table("iot.readings", SCHEMA, time_column="time", series_key=["device"])
