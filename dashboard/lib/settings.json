@@ -433,6 +433,18 @@
   },
   {
     "default": {
+      "value": "1m"
+    },
+    "description": "How long a commit may begin new attempts while other writers commit first. An attempt under way by then is finished. If it loses as well, the commit fails with a conflict, and nothing is committed. `0s` makes one attempt. A writer that something else stops after a time, such as a serverless function, needs a value well below that time. The maintenance in an append makes commits of its own, each with this time.",
+    "kind": "duration",
+    "levels": ["table"],
+    "name": "commit-timeout",
+    "property": "timelake.commit-timeout",
+    "since": "0.8.0",
+    "sql": "timelake.commit_timeout"
+  },
+  {
+    "default": {
       "unset": "none"
     },
     "description": "On a raw table: its rollups, comma-separated. `CREATE` and `DROP MATERIALIZED ROLLUP` keep it.",

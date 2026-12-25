@@ -730,6 +730,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Changed
 
+- An append no longer fails because other writers committed first ten times in a row, which with several busy writers can
+  be a few seconds. It starts over for up to a minute (new table setting `commit-timeout`, for every kind of commit). A
+  function with a shorter time limit needs a lower value.
 - `ORDER BY time DESC, device LIMIT k` reads the newest time partitions first and stops there, as `ORDER BY time DESC LIMIT
   k` does (setting `newest-first`). With a second sort column, it read the whole table
   ([#419](https://github.com/polythings/timelake/issues/419)).

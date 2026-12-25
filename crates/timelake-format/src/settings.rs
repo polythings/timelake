@@ -671,6 +671,18 @@ pub static SETTINGS: &[Setting] = &[
                       every query. This process's own commits are seen at once, and writers always check.",
     },
     Setting {
+        name: "commit-timeout",
+        kind: Kind::Duration,
+        default: DefaultValue::Value("1m"),
+        levels: &[Level::Table],
+        since: "0.8.0",
+        description: "How long a commit may begin new attempts while other writers commit first. An attempt under way \
+                      by then is finished. If it loses as well, the commit fails with a conflict, and nothing is \
+                      committed. `0s` makes one attempt. A writer that something else stops after a time, such as a \
+                      serverless function, needs a value well below that time. The maintenance in an append makes \
+                      commits of its own, each with this time.",
+    },
+    Setting {
         name: "rollups",
         kind: Kind::TableNames,
         default: DefaultValue::Unset("none"),
@@ -837,6 +849,7 @@ mod tests {
             property::ROLLUP_CREATED_AFTER,
             property::ROLLUP_REFRESH_INTERVAL,
             property::VERSION_CHECK_INTERVAL,
+            property::COMMIT_TIMEOUT,
             property::DATA_PAGE_ROWS,
             property::FLOAT_ENCODING,
             property::MEMORY_LIMIT,
