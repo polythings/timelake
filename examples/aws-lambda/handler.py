@@ -172,15 +172,14 @@ def to_table(readings: Sequence[tuple[str, Any]], schema: pa.Schema) -> tuple[pa
     data = convert([r for _, r in readings], schema)
     if isinstance(data, pa.Table):
         return data, []
-    # Some don't fit: convert one at a time to find them.
-    each = [(source, reading, convert([reading], schema)) for source, reading in readings]
-    rejected = [
-        {"source": source, "error": data, "body": json.dumps(reading)}
-        for source, reading, data in each
-        if isinstance(data, str)
-    ]
-    fit = [data for _, _, data in each if isinstance(data, pa.Table)]
-    return pa.concat_tables([schema.empty_table(), *fit]), rejected
+    if len(readings) == 1:
+        [(source, reading)] = readings
+        return schema.empty_table(), [{"source": source, "error": data, "body": json.dumps(reading)}]
+    # Halves find the few that don't fit without converting each one on its own.
+    middle = len(readings) // 2
+    first, unfit = to_table(readings[:middle], schema)
+    second, others = to_table(readings[middle:], schema)
+    return pa.concat_tables([first, second]), unfit + others
 
 
 def convert(readings: Sequence[Any], schema: pa.Schema) -> pa.Table | str:

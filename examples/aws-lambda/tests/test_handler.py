@@ -9,7 +9,7 @@ import io
 import json
 import os
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import quote_plus
 
 import handler
@@ -18,6 +18,9 @@ import pyarrow.parquet as pq
 import pytest
 
 import timelake
+
+if TYPE_CHECKING:
+    from collections.abc import Sequence
 
 EVENTS = Path(__file__).parent / "events"
 SCHEMA = pa.schema(
@@ -138,6 +141,21 @@ def test_only_the_bad_reading_of_a_list_is_rejected(s3: FakeS3) -> None:
     handler.ingest_kinesis(kinesis([reading(0), reading(1, temp="hot"), reading(2)]), None)
     assert len(rows()) == 2
     assert [json.loads(r["body"])["temp"] for r in s3.rejected()] == ["hot"]
+
+
+def test_one_bad_reading_of_many_is_found_with_few_conversions(s3: FakeS3, monkeypatch: pytest.MonkeyPatch) -> None:
+    convert, sizes = handler.convert, []
+
+    def counted(readings: Sequence[object], schema: pa.Schema) -> pa.Table | str:
+        sizes.append(len(readings))
+        return convert(readings, schema)
+
+    monkeypatch.setattr(handler, "convert", counted)
+    readings = [reading(i % 60, f"pump-{i}", temp="hot" if i in {1_234, 7_000} else 1.5) for i in range(10_000)]
+    handler.ingest_kinesis(kinesis(readings[:5_000], readings[5_000:]), None)
+    assert len(sizes) <= 1 + 2 * 2 * 14  # both halves of at most 14 levels for each
+    assert [json.loads(r["body"])["device_id"] for r in s3.rejected()] == ["pump-1234", "pump-7000"]
+    assert len(rows()) == 9_998
 
 
 def test_a_batch_of_only_unreadable_records_commits_nothing(s3: FakeS3) -> None:
