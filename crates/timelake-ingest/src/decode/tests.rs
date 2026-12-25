@@ -164,6 +164,12 @@ fn a_text_can_have_escapes() {
         assert_eq!(one(&d, "device", written).unwrap(), text, "{written}");
     }
     assert!(one(&d, "device", r#""\ud800""#).unwrap_err().contains("not JSON text"));
+    // Without an escape, a text isn't checked again: whoever found it has to refuse these.
+    for text in ["\"a\tb\"", "\"a\nb\""] {
+        let out = json(&d, &format!("{{\"device\": {text}}}"));
+        assert_eq!((rows(&out), out.rejected.len()), (0, 1), "{text:?}");
+        assert!(out.rejected[0].reason.contains("control character"), "{:?}", out.rejected);
+    }
 }
 
 /// A whole number that the column can't hold isn't the nearest one that it can. A fraction is
