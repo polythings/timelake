@@ -1,5 +1,7 @@
 import { NumberCell, SystemRow, SystemTable } from "@/components/bench-detail/system-table"
+import { WhyTooLong, upTo } from "@/components/too-long"
 import { TableCell } from "@/components/ui/table"
+import { MARKED_FROM } from "@/lib/bench-faults"
 import { type Run, liveRows } from "@/lib/benchmarks"
 import { formatNumber, formatTime, orDash } from "@/lib/format"
 
@@ -31,7 +33,14 @@ export function LivePanel({ run }: { run: Run }) {
               {r.behind} of {r.probes}
             </NumberCell>
             <NumberCell>{r.behind ? `${formatNumber(r.maxLag, 1)} s` : "—"}</NumberCell>
-            <NumberCell>{orDash(r.queryMedian, formatTime)}</NumberCell>
+            <NumberCell>
+              {orDash(r.queryMedian, formatTime)}
+              {r.queryMedian !== null && r.tooHigh >= MARKED_FROM && (
+                <span className="block text-xs text-muted-foreground">
+                  {upTo(r.tooHigh)}. <WhyTooLong />
+                </span>
+              )}
+            </NumberCell>
           </SystemRow>
         ),
       )}

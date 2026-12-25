@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 
 use arrow_array::RecordBatch;
 
+use crate::AutoMaintainBy;
 use crate::batch_ids::{self, BatchId, Named};
 use crate::commit::{Change, CommitInfo, commit};
 use crate::error::{WriteError, WriteResult};
@@ -13,9 +14,8 @@ use crate::file::{FileStats, FileWriter, writer_properties};
 use crate::footer;
 use crate::iceberg::{DataFile, partition_values};
 use crate::layout::{data_file_uri, partition_dir};
-use crate::maintain::{MaintainOptions, MaintainReport, maintain_this};
-use crate::metadata::TimelakeMetadata;
-use crate::rows::{latest_of_sorted, sort_and_split};
+use crate::maintain::{Appended, MaintainOptions, MaintainReport, Maintains, PastCommit, maintain_this};
+use crate::rows::{latest_of_sorted, newest_time, sort_and_split};
 use crate::store::{Host, Upload, uuid_v4, uuid_v7};
 use crate::table::TableState;
 
@@ -70,6 +70,7 @@ pub async fn append<H: Host>(
     let rows: usize = partitions.iter().flat_map(|(_, b)| b).map(RecordBatch::num_rows).sum();
     let touched: HashSet<Option<i32>> = partitions.iter().map(|(p, _)| *p).collect();
     let latest = latest_of_sorted(&table.schema, &table.contract, &partitions)?;
+    let newest = newest_time(&table.contract, latest.as_ref())?;
     let batch_id = opts.batch_id.iter().map(|id| id.as_str().into());
     let batch_ids = batch_ids::distinct(batch_id.chain(opts.batch_ids.iter().cloned()));
     let Named { properties: named, file: ids_file } = Named::new(&batch_ids, &table.location, uuid_v4(host))?;
@@ -105,6 +106,10 @@ pub async fn append<H: Host>(
     let (n_files, bytes) = (files.len(), files.iter().map(|f| f.file_size).sum());
     let mut props = opts.properties.clone();
     props.extend(named);
+    let maintains = opts.maintain.unwrap_or(table.contract.auto_maintain);
+    if maintains && table.contract.auto_maintain_by == AutoMaintainBy::OneAppend {
+        props.extend(Maintains::Files.summary(newest));
+    }
     let committed = commit(host, table, &Change::Append { files, latest, batch_ids }, &props).await;
     if !matches!(&committed, Ok((_, info)) if !info.duplicate)
         && !matches!(committed, Err(WriteError::CommitUnknown(_)))
@@ -119,11 +124,16 @@ pub async fn append<H: Host>(
     table.footers.extend(footers);
     table.write_pointers(host).await;
     let mut report = AppendReport { rows, files: n_files, bytes, commit: info, maintenance: None };
-    if !opts.maintain.unwrap_or(table.contract.auto_maintain) {
+    if !maintains {
         return Ok((table, report));
     }
-    let snapshot_times = table.metadata.snapshot_list().into_iter().map(|s| s.timestamp_ms);
-    let mut maintain_opts = MaintainOptions::inline(&table.contract, snapshot_times, touched, host.now_ms());
+    // With a commit that landed though its answer was lost, the current snapshot can be another writer's. If its own has
+    // expired since, it counts as number 0, before all listed ones: what they made due is another append's turn.
+    let snapshots = table.metadata.snapshots();
+    let own = snapshots.iter().find(|s| s.snapshot_id == report.commit.snapshot_id).map_or(0, |s| s.sequence_number);
+    let commits = snapshots.iter().map(|s| PastCommit::new(s.sequence_number, s.timestamp_ms, &s.summary));
+    let appended = Appended::new(own, touched);
+    let mut maintain_opts = MaintainOptions::inline(&table.contract, commits, appended, host.now_ms());
     maintain_opts.max_bytes = opts.max_compact_bytes;
     // Boxed, or the future of every append has its size.
     match Box::pin(maintain_this(host, table.clone(), &maintain_opts)).await {

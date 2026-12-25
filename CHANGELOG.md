@@ -811,6 +811,26 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Changed
 
+- Rust and Python: commits that one lake object makes to the same table wait in a queue, first come, first served, so
+  threads and tasks of one process no longer race for the next version. On S3 with 8 writers in one process, each with an
+  append a second, one in twenty appends took more than 0.7 seconds instead of 2.4, half of them more than 0.3 instead of
+  0.4, and requests per append went from 36 to 14. If all 8 append without a pause, one in a hundred took more than 2.6
+  seconds instead of 12. The median rises if there are more commits than the table takes, since each waits for its turn: from
+  0.1 seconds to 0.7 with those 8, and from 0.9 to 2.7 with 32 writers that each append once a second. Nothing changes
+  with one writer per process. The new storage option `timelake_commit_queue=off` turns the queue off.
+- With several writers on a table, one append does the maintenance that is due. Before, each writer merged the same files
+  at the same time, and one of the merges could be committed. If the append whose turn it is fails or its process ends,
+  another one takes over after 16 appends or 10 minutes. Nothing changes with one writer. On S3 with 8 writers that
+  append every few seconds, the median append took 41 to 45% less time, the 99th percentile was 21 to 28% lower, and an
+  append sent less than half as many requests. For writers that never pause, the median is 36 to 54% lower, and the 99th
+  percentile 5 to 26% higher. Writers with 0.7.0 on the same table still do all that they find due. The new table setting
+  `auto-maintain-by` is `one-append`, or `every-append` for the behavior of before
+  ([#443](https://github.com/polythings/timelake/issues/443)).
+- The TypeScript client's writer keeps the manifests it has written when another writer commits first, and uses them in
+  its next attempt. Before, each attempt of a commit that merges manifests read and wrote them all again
+  ([#443](https://github.com/polythings/timelake/issues/443)).
+- Rust: `AppendOptions::maintain_later` leaves an append's maintenance to a later `Table::maintain_after`, which takes the
+  `AppendResult::appended` of one append or of several joined ones.
 - The TypeScript client's writer waits for less after a commit. It writes the version hint and the head at once, and
   encodes a head once instead of three times ([#460](https://github.com/polythings/timelake/issues/460)). The expiry of
   snapshots that runs with an append from time to time reads 8 manifests at a time, not one

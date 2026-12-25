@@ -48,6 +48,11 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: timelake-format by itself, with the features that others turn on
+        run: |
+          for features in "" head write; do
+            cargo clippy -p timelake-format --all-targets --features "$features" -- -D warnings
+          done
       - run: cargo test --workspace
       - name: Commits on an S3-compatible server
         env:
@@ -186,7 +191,7 @@ jobs:
         run: bun run --cwd packages/timelake-client check:wasm
       - run: bun test scripts
       - name: Website runs match bench/results/runs
-        run: bun dashboard/scripts/sync-results.ts && git diff --exit-code dashboard/data/runs
+        run: bun dashboard/scripts/sync-results.ts && git diff --exit-code dashboard/data
       # Vercel builds the site on every push, without the files in .vercelignore; build it here in the same way, so a
       # change that breaks it fails CI. The last step, since the other files are gone afterwards.
       - name: Website builds from the files that Vercel gets
