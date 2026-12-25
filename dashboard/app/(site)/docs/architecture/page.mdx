@@ -69,7 +69,7 @@ The next table created under the name goes on from the marker: its first version
 
 Several processes may drop a table at the same time, and create the next one while others still drop the old one: a call of `drop_table` deletes nothing of a table that isn’t the one it began with, except the head if the next table has just written it. If a drop is cut short, the table is there with everything it has, or it is dropped, and a second `drop_table` deletes the rest of the files. The second call goes by the name alone, though: if there is a new table by then, it drops that one. Dropping the next table leaves a new marker, and deletes the old one.
 
-A drop deletes every file in the table’s directory, whoever wrote it. If there is neither a table nor a marker, the directory may be another program’s, such as a table of another Iceberg catalog, or plain Parquet files. `drop_table` then deletes nothing if there is a file whose name isn’t one that Timelake gives, and returns an error, as `create_table` does. Files whose names start with a dot or an underscore don’t count.
+A drop deletes every file in the table’s directory, whoever wrote it. That includes what [pipelines](/docs/ingestion#what-the-rules-remember) keep there about the table. If there is neither a table nor a marker, the directory may be another program’s, such as a table of another Iceberg catalog, or plain Parquet files. `drop_table` then deletes nothing if there is a file whose name isn’t one that Timelake gives, and returns an error, as `create_table` does. Files whose names start with a dot or an underscore don’t count.
 
 This holds if every process that writes to the table, or drops it, has a Timelake that knows markers. What happens otherwise is under [Limitations](/docs/limitations).
 
