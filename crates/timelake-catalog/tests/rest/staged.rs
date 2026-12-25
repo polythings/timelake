@@ -177,6 +177,7 @@ async fn a_commit_that_makes_another_table_is_refused() {
     let layout = "aren't those of a Timelake table";
     let before = store.paths().await;
     for (commit, why) in [
+        (without(0), "assign-uuid"),
         (no_schema, "needs a schema"),
         (with(1, "/format-version", json!(3)), "format version 2, and not 3"),
         (with(2, "/schema/fields/2/id", json!(9)), "stage-create"),
@@ -301,10 +302,50 @@ async fn a_commit_that_is_repeated_creates_one_table() {
         let (got, answer) = client.post(TABLE, &other).await;
         assert_eq!((got, error(&answer)), (409, "CommitFailedException"), "{fault:?}: {answer}");
 
-        // Dropped since, it doesn't come back.
+        // Dropped since, it doesn't come back. Told that the commit failed, the client would delete the files kept.
         assert_eq!(client.delete(TABLE).await.0, 204);
         let (got, answer) = client.post(TABLE, &commit).await;
+        assert_eq!((got, error(&answer)), (500, unknown), "{fault:?}: {answer}");
+        assert!(message(&answer).contains("its files were kept"), "{fault:?}: {answer}");
+        assert_eq!(client.delete(&format!("{TABLE}?purgeRequested=true")).await.0, 204);
+        let (got, answer) = client.post(TABLE, &commit).await;
         assert_eq!((got, error(&answer)), (404, "NoSuchTableException"), "{fault:?}: {answer}");
+        assert_eq!(client.get(TABLE).await.0, 404, "{fault:?}");
+    }
+}
+
+/// Another process drops the name with its files once the client has written them all, or only the data files.
+#[tokio::test]
+async fn files_that_a_drop_deleted_make_no_table() {
+    for has_manifests in [true, false] {
+        let (store, client) = empty().await;
+        let staged = stage(&client, &by_device()).await;
+        let first = snapshot(&store, &staged, &[(0, 1, 1.0)], Writes::Data).await;
+        let lake = store.lake();
+        let mut manifests = vec![];
+        for path in store.paths().await.into_iter().filter(|path| path.ends_with(".avro")) {
+            let uri = format!("memory://test/{path}");
+            manifests.push((lake.storage().read(&uri).await.unwrap(), uri));
+        }
+        assert_eq!(client.delete(&format!("{TABLE}?purgeRequested=true")).await.0, 204);
+        for (manifest, uri) in manifests.into_iter().filter(|_| has_manifests) {
+            lake.storage().write(&uri, manifest).await.unwrap();
+        }
+        let (status, answer) = client.post(TABLE, &create(&staged, Some(&first))).await;
+        let (expected, why) = if has_manifests {
+            ((404, "NoSuchTableException"), "may have deleted the files")
+        } else {
+            ((400, "BadRequestException"), "doesn't exist")
+        };
+        assert_eq!((status, error(&answer)), expected, "{answer}");
+        assert!(message(&answer).contains(why), "{answer}");
+        assert_eq!(client.get(TABLE).await.0, 404);
+
+        // The next attempt has a place of its own.
+        let staged = stage(&client, &by_device()).await;
+        let first = snapshot(&store, &staged, &[(0, 1, 1.0)], Writes::Data).await;
+        assert_eq!(client.post(TABLE, &create(&staged, Some(&first))).await.0, 200);
+        assert_eq!(rows(&store).await, "|0|1|1.0|");
     }
 }
 

@@ -57,9 +57,12 @@ impl Lake {
     /// [`time_series_metadata`](Self::time_series_metadata) does it for them; what is missing of the properties that such
     /// a table has is added.
     ///
-    /// The files have to be written after [`reserve_table`](Self::reserve_table). Without that, they are taken for those
-    /// of another program, and this is an error. [`Error::CommitUnknown`] means that the table may be there, so nothing
-    /// that `metadata` references may be deleted. After any other error it isn't.
+    /// The place has to be reserved for a table with a snapshot ([`reserve_table`](Self::reserve_table)) before its files
+    /// are written. If it isn't, or another process has dropped the name with its files since, the files may be gone, and
+    /// this is an [`Error::NotFound`].
+    ///
+    /// [`Error::CommitUnknown`] means that the table may be there, or was there and its files were kept, so nothing that
+    /// `metadata` references may be deleted. After any other error it isn't there.
     pub async fn create_table_from_metadata(&self, name: &TableName, metadata: TableMetadata) -> Result<Table> {
         let metadata = self.completed(name, metadata)?;
         self.create_table_of(name, metadata).await
@@ -73,15 +76,17 @@ impl Lake {
         Table::new(self.clone(), name.clone(), self.table_location(name), 0, metadata)
     }
 
-    /// Prepares the place of a table that another engine creates with its first snapshot: it writes the files first, and
-    /// then asks for the table ([`create_table_from_metadata`](Self::create_table_from_metadata)). Where nothing was
-    /// before, this puts a small file, the same as a dropped table leaves behind. So the engine's files aren't taken for
-    /// those of another program, and if it never asks for the table, [`drop_table`](Self::drop_table) deletes them.
+    /// Reserves the place of a table that another engine creates with its first snapshot. It writes the files first, and
+    /// then asks for the table ([`create_table_from_metadata`](Self::create_table_from_metadata)), whose metadata has this
+    /// `table_uuid`. If the engine never does, [`drop_table`](Self::drop_table) deletes the files.
+    ///
+    /// This puts a small file, as a dropped table leaves one behind. It keeps nobody from creating a table of this name:
+    /// whoever comes first has it. But a drop that would delete the files is noticed when the engine asks for the table.
     ///
     /// An error if there is a table ([`Error::AlreadyExists`]), or if there are files of another program.
-    pub async fn reserve_table(&self, name: &TableName) -> Result<()> {
+    pub async fn reserve_table(&self, name: &TableName, table_uuid: uuid::Uuid) -> Result<()> {
         self.check_conditional_writes(name).await?;
-        self.reserve(name, &self.table_location(name)).await
+        self.reserve(name, &self.table_location(name), &table_uuid.to_string()).await
     }
 
     /// `metadata` of a new table with the properties that a table with its settings has. An error if it isn't at the

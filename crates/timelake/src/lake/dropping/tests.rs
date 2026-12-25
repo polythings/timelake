@@ -760,11 +760,12 @@ async fn the_files_of_a_pipeline_are_dropped_with_the_table() {
 /// another program's: a table can be created beside them, and a drop deletes them.
 #[tokio::test]
 async fn files_at_a_reserved_place_are_a_tables() {
-    let name = crate::TableName::try_from("iot.r").unwrap();
+    let (name, id) = (crate::TableName::try_from("iot.r").unwrap(), uuid::Uuid::now_v7());
     for created in [false, true] {
         let (lake, store) = faulty_lake();
-        lake.reserve_table(&name).await.unwrap();
-        lake.reserve_table(&name).await.unwrap();
+        lake.reserve_table(&name, id).await.unwrap();
+        // Asked again, it has nothing to do.
+        lake.reserve_table(&name, id).await.unwrap();
         assert_eq!(files(&store).await, ["metadata/v1.metadata.json"]);
         nothing_there(&store).await;
         let loaded = reopen(&store).table("iot.r").await.unwrap_err().to_string();
@@ -778,7 +779,7 @@ async fn files_at_a_reserved_place_are_a_tables() {
             crate::flush().await;
         }
         assert!(lake.drop_table("iot.r").await.unwrap());
-        assert!(!files(&store).await.contains(&left[0]), "{created}: {:?}", files(&store).await);
+        assert_eq!(files(&store).await.len(), 2, "{created}: {:?}", files(&store).await);
         nothing_there(&store).await;
     }
 }
@@ -786,10 +787,10 @@ async fn files_at_a_reserved_place_are_a_tables() {
 /// Neither a table nor another program's files are in a reserved place, whoever is there first.
 #[tokio::test]
 async fn a_place_that_is_taken_isnt_reserved() {
-    let name = crate::TableName::try_from("iot.r").unwrap();
+    let (name, id) = (crate::TableName::try_from("iot.r").unwrap(), uuid::Uuid::now_v7());
     let (lake, store) = faulty_lake();
     let foreign = put_files(&store, &["data/readings.parquet"]).await;
-    let refused = lake.reserve_table(&name).await.unwrap_err().to_string();
+    let refused = lake.reserve_table(&name, id).await.unwrap_err().to_string();
     assert!(refused.contains("another program's files are where the table would be"), "{refused}");
     assert_eq!(files(&store).await, foreign);
 
@@ -801,7 +802,7 @@ async fn a_place_that_is_taken_isnt_reserved() {
         put.release();
         table
     };
-    let (reserved, table) = tokio::join!(lake.reserve_table(&name), other);
+    let (reserved, table) = tokio::join!(lake.reserve_table(&name, id), other);
     assert!(matches!(reserved, Err(Error::AlreadyExists(_))), "{reserved:?}");
     there(&store, &table, "the table came first").await;
 
@@ -809,7 +810,7 @@ async fn a_place_that_is_taken_isnt_reserved() {
     let mut put = store.hold(Op::Put, "/v1.metadata.json");
     let other = async {
         put.arrived().await;
-        reopen(&store).reserve_table(&name).await.unwrap();
+        reopen(&store).reserve_table(&name, id).await.unwrap();
         put.release();
     };
     let (table, ()) = tokio::join!(table_with(&lake, opts(), 0..2), other);

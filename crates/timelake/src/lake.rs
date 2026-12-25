@@ -44,8 +44,6 @@ use timelake_format::{CompressionCodec, INGEST_TIME_COLUMN};
 
 mod dropping;
 
-use dropping::There;
-
 /// Where a cold load starts.
 enum Start {
     /// The head, known to be the newest version.
@@ -193,15 +191,14 @@ impl Lake {
             return Ok(self.indexed_tables().await?.into_iter().filter(|t| t.namespace() == namespace).collect());
         }
         let dirs = self.storage().list_dirs(&format!("{}/{namespace}", self.inner.root)).await?;
-        let checks: Vec<_> = dirs
-            .iter()
-            // Directories with names a table can't have are not tables.
-            .filter_map(|d| TableName::new(namespace, d).ok())
-            .map(|name| async move {
-                let there = self.there(&self.table_location(&name)).await?;
-                Ok::<_, Error>(matches!(there, There::Table(_)).then_some(name))
-            })
-            .collect();
+        let checks: Vec<_> =
+            dirs.iter()
+                // Directories with names a table can't have are not tables.
+                .filter_map(|d| TableName::new(namespace, d).ok())
+                .map(|name| async move {
+                    Ok::<_, Error>(self.has_table(&self.table_location(&name)).await?.then_some(name))
+                })
+                .collect();
         let found: Vec<Option<TableName>> =
             futures::stream::iter(checks).buffered(LIST_CONCURRENCY).try_collect().await?;
         let mut tables: Vec<TableName> = found.into_iter().flatten().collect();

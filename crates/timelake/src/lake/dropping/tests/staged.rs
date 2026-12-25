@@ -46,7 +46,7 @@ impl Engine {
     }
 
     async fn reserve(&self, lake: &Lake) -> Result<(), Error> {
-        lake.reserve_table(&name()).await
+        lake.reserve_table(&name(), self.metadata.uuid()).await
     }
 
     async fn write(&self, lake: &Lake) {
@@ -401,13 +401,14 @@ async fn a_reservation_that_comes_too_late() {
 /// Two engines, drops with the files and without, and `timelake create`, all at once, their requests in an order that is
 /// another one for each seed. The table that is there in the end has every file that it needs, and so has one that was
 /// dropped without its files. Nobody is told that a table isn't there that is.
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn everybody_at_once_in_any_order() {
     const SEEDS: u64 = 400;
     let engines = [Engine::new(200..202).await, Engine::new(300..303).await];
     let rows_of = [200..202, 300..303];
     let places = places().await;
     let (mut created, mut refused, mut there, mut kept) = ([0; 2], [0; 2], 0, 0);
+    tokio::time::pause();
     for seed in 0..SEEDS {
         let mut random = StdRng::seed_from_u64(seed);
         let (place, before) = &places[random.random_range(0..places.len())];

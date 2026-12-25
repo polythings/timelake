@@ -61,12 +61,12 @@ impl Catalog {
     /// `assert-create`). The table isn't there until then, and somebody else can create it first. The errors are those of
     /// [`create_table`](Self::create_table).
     ///
-    /// Where nothing was before, a small file is left that says that the files there are a table's
-    /// ([`Lake::reserve_table`]). If the client gives up, a drop with `purge` deletes what it wrote.
+    /// The place is reserved for the table ([`Lake::reserve_table`]), so that a drop that deletes the client's files
+    /// doesn't go unnoticed. If the client gives up, a drop with `purge` deletes what it wrote.
     pub async fn stage_table(&self, name: &TableName, new: NewTable) -> Result<TableMetadata> {
         self.namespace(name.namespace()).await?;
         let metadata = metadata(self.lake(), name, new)?;
-        self.lake().reserve_table(name).await.map_err(Error::of_commit)?;
+        self.lake().reserve_table(name, metadata.uuid()).await.map_err(Error::of_commit)?;
         Ok(metadata)
     }
 
@@ -76,6 +76,13 @@ impl Catalog {
         match self.lake().table(name.clone()).await {
             Err(timelake::Error::NotFound(_)) => {}
             found => return created_before(&found?, &commit),
+        }
+        let has_uuid = commit.updates.iter().any(|u| matches!(u, TableUpdate::AssignUuid { .. }));
+        if commit.snapshots().next().is_some() && !has_uuid {
+            return Err(Error::BadRequest(format!(
+                "{name}: a commit that creates a table with rows has to say for which one they were written \
+                 (assign-uuid, with the table-uuid that stage-create returned)"
+            )));
         }
         let metadata = defined(name, &self.lake().table_location(name), &commit)?;
         let base = self.lake().table_to_be(name, metadata).map_err(Error::of_commit)?;
