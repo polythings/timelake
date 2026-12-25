@@ -49,11 +49,14 @@ hundreds of thousands of series; making its cost per commit independent of the s
   - An append whose index file is gone goes on without one, and so does a retention. If the table has a newer version, the
     file may only have expired: the append starts over from that version, and extends its index.
   - Readers scan the data files, as for a table without an index. That holds for `latest`, the rewritten queries, and the
-    TypeScript client. If the head is still there and has the index inline, it's read from there.
+    TypeScript client. If the head is still there and has the index inline, it's read from there. A session looks for the
+    index before it plans a query. A query on its DataFusion context (`Session::context`) fails once instead, and says to
+    run it again.
   - It costs speed, not rows, so it's a warning and not an error: once per table and process in the log of the CLI and the
     ingestion, `index_deleted` in what an append returns, and `warnings` in `timelake info`.
   - A missing file of batch ids stays an error ([spec 11](0011-appends.md)), since going on could double rows.
-- **`maintain` builds a missing index** (#481), after compaction, so that it reads the merged files. It has the bytes read
+- **`maintain` builds a missing index** (#481), after compaction, so that it reads the merged files. To know whether the
+  index is there, each run sends one request more, also one that has nothing else to do. It has the bytes read
   in its report (`index_built`, `index_bytes_read`), and is switched off by `--no-index`. It reads the keys and times of
   the whole table, and then the newest rows, so the maintenance in an append leaves it alone. Where another engine commits
   often, each scheduled run does that again. Going on from the last snapshot with an index, and reading only the files
