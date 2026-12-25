@@ -160,10 +160,10 @@ table's, its files go, as after any drop.
   repeated, it could arrive when another writer has used the number, where a drop left no marker. After an error the
   writer reads the file again, and if it is gone, the DELETE has worked.
 - The attempt's other files: a commit keeps them all. A lost race deletes its manifests, manifest list and last-value
-  index, and the next attempt uses the data files again, unless one of them failed to upload: that is an error for this
-  attempt and every later one. A dropped or replaced table: all of them are deleted, data files included; if the
-  metadata file can't be removed, the outcome is unknown instead, since that version may be the newest under the
-  table's name. Unknown: all of them stay.
+  index (the shared writer keeps some for the next attempt, below), and the next attempt uses the data files again,
+  unless one of them failed to upload: that is an error for this attempt and every later one. A dropped or replaced
+  table: all of them are deleted, data files included; if the metadata file can't be removed, the outcome is unknown
+  instead, since that version may be the newest under the table's name. Unknown: all of them stay.
 - "Unknown" is a commit outcome unknown (above). It takes a writer whose version N is still there, or was when it
   looked, while others have committed more versions than the metadata log lists, and either every snapshot of that time
   has expired since, or the change adds no snapshot (settings, expiry). And the write has to have landed under a number
@@ -302,6 +302,48 @@ gave up had only been unlucky ten times, and its caller had to send the rows aga
 - Considered: more attempts, or longer waits after several lost races. Longer waits let others go first, and don't change
   when to give up.
 
+### What a lost attempt leaves to the next one (2026-12-25)
+
+In the shared writer (`timelake-format`). A commit that merges manifests, or removes files, reads the table's manifests
+and writes new ones. With 10,000 files that is 14 MiB. It did so again in each attempt, though the winner of the race had
+mostly only added a file.
+
+- **Kept from one attempt to the next:** the manifest of the files added, the manifests written in place of others, with
+  the paths of those that they replace, and the paths of the manifests read that have none of the files to remove. That
+  is a few paths and list entries per manifest, and never their contents.
+- **When they are used again:** if every manifest that they replace is still in the newest snapshot. A manifest never
+  changes, and a file is live in one manifest only, so the files in them are then as the attempt before had read them.
+  If one is gone, because another writer merged or removed files, the manifests are read again. So they are if a merge
+  would leave more than 8 manifests with those added since.
+- After losing to an append, an attempt so reads the newest version and its manifest list, and writes one manifest list
+  and the metadata file.
+- **Sequence numbers** differ between attempts. The files added inherit theirs from the manifest list, as the
+  specification of Iceberg has it, so the manifest doesn't name one that is wrong later.
+- **One snapshot id for all attempts,** as the manifests' entries name it. An attempt begins only once the one before is
+  known to have failed. The check compares the manifest list, too: if the newest version had the snapshot with that of an
+  earlier attempt, the outcome would be unknown, and nothing would be deleted.
+- **After "already exists",** when the file read back is another writer's, the attempt asks for no listing: the next one
+  loads the newest version anyway, and the check judges by that, with the rules above. Only if that one doesn't tell, it
+  reads version N+2. If the commit is in the table, it's done. That is the case of a write that was doubled on the way,
+  whose version has expired since, and whose number another writer has taken. The commit ends there and then, also if
+  its snapshot has expired in the newest version and only N+2 shows it: another attempt would write the rows again, and
+  the files that this one left would be deleted though the table uses them. If the time for attempts is up, the writer
+  loads the newest version once more for the check, before it reports that. An expiry has no snapshot of its own, so it
+  just begins again on the newest version.
+- **Files of a lost attempt** that the next one doesn't use are deleted beside the next one, once the newest version is
+  known not to have the snapshot, and the rest when the commit ends. If the process stops before that, they stay. No
+  snapshot uses them, so they only take space. Nothing deletes such files yet
+  ([#50](https://github.com/polythings/timelake/issues/50)).
+
+In a simulation (30 ms ± 50% per request, 60 MiB/s, no pause between appends, 480 appends per cell), together with one
+append doing the maintenance ([spec 20](0020-maintenance.md)), p50 is 47 to 56% lower than before both, and p95 21 to 30%
+lower with 4 writers and 9 to 18% with 8. The slowest 1% are 7 to 19% slower with 8 writers: that is the append that does
+a merge, while others commit. Without what a lost attempt leaves, that one append was so slow with 10,000 files that p95
+was 37% higher than with every writer merging.
+
+The engine doesn't keep anything yet: it reads manifests through its cache of metadata files, so it saves the requests,
+and not the writes.
+
 ### iceberg-rust's write support (Q7, answered 2026-10-11)
 
 Append and read are solid and DuckDB-compatible on v2 and v3. Replace, row-delta, delete writers, branch commits,
@@ -342,6 +384,7 @@ commit layer on iceberg-rust's public types (D13). Details: `spikes/iceberg-writ
   delete hitting the new table (#274), and an old writer's version or head hiding it (#51, #277). Now they delete no
   version but their own.
 - 2026-12-25: a commit keeps trying for a time (`commit-timeout`), not ten times.
+- 2026-12-25: in the shared writer, an attempt after a lost race uses the manifests of the one before it (#443).
 - 2026-12-25: a write that another writer's file refused is a lost race only if something shows it: the metadata log, the
   sequence numbers, or version N+2. Before, it always was one, also if the write had landed the first time and expired
   since. Its manifests were then deleted while the table used them, and an append wrote its rows twice (#518).

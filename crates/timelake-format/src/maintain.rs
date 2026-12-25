@@ -21,7 +21,7 @@ use parquet::file::reader::{ChunkReader, Length};
 use crate::append::PartitionFiles;
 use crate::batch_ids::{Committed, IdFiles, Leaving, Limits, Lost, NextRecord, Sources};
 use crate::bounds::{self, Bound};
-use crate::commit::{Attempts, Change, MAX_ATTEMPTS, commit, find, publish, reload, still_there};
+use crate::commit::{Attempts, Change, MAX_ATTEMPTS, Published, commit, find, publish, reload, still_there};
 use crate::error::{WriteError, WriteResult};
 use crate::footer;
 use crate::iceberg::{DataFile, Entry, ManifestFile, read_manifest, read_manifest_list, time_partition};
@@ -36,9 +36,11 @@ use crate::{property, summary};
 
 mod expired;
 mod plan;
+mod turn;
 
 pub use expired::*;
 pub use plan::*;
+pub use turn::*;
 
 /// Rows per batch read from an input, and per batch the merge hands the writer: the WebAssembly
 /// writer's, small because a merge holds a batch per input (measured: 1,024 and 8,192 rows peak at
@@ -79,7 +81,7 @@ pub(crate) async fn maintain_this<H: Host>(
     let mut table = table;
     // Boxed, or the future of every caller has the size of the largest.
     if opts.retention {
-        table = Box::pin(retention(host, table, &mut report)).await?;
+        table = Box::pin(retention(host, table, opts, &mut report)).await?;
     }
     if opts.compact {
         table = Box::pin(compact(host, table, opts, &mut report)).await?;
@@ -92,10 +94,20 @@ pub(crate) async fn maintain_this<H: Host>(
 }
 
 /// Drops whole time partitions entirely older than the retention period.
-async fn retention<H: Host>(host: &H, mut table: TableState, report: &mut MaintainReport) -> WriteResult<TableState> {
+async fn retention<H: Host>(
+    host: &H,
+    mut table: TableState,
+    opts: &MaintainOptions,
+    report: &mut MaintainReport,
+) -> WriteResult<TableState> {
     let looked = past_retention(host, &mut table).await;
-    if looked.as_ref().is_ok_and(|(_, removed)| removed.is_empty()) {
-        return Ok(table);
+    if let Ok((_, removed)) = &looked {
+        let time_id = time_field_id(&table);
+        let expired: Vec<_> = removed.iter().map(|e| plan_file(e, time_id)).collect();
+        let own = opts.turns.as_ref().is_none_or(|turns| turns.retention(&table.contract, &expired));
+        if removed.is_empty() || !own {
+            return Ok(table);
+        }
     }
     // By the newest version's retention: `table` may be from before a longer one was set.
     let (mut newest, mut plans) = (reload(host, &table).await?, 1);
@@ -325,7 +337,8 @@ async fn merge_groups<H: Host>(
     let committed = match outcome {
         Ok(()) => {
             let change = Change::Replace { removed, added, sequence_numbers };
-            commit(host, table, &change, &HashMap::<String, String>::new()).await
+            let more = report.more_to_compact.then(|| (summary::MORE_TO_COMPACT.to_string(), "true".to_string()));
+            commit(host, table, &change, &more.into_iter().collect::<HashMap<_, _>>()).await
         }
         Err(e) => Err(e),
     };
@@ -412,6 +425,7 @@ fn plan_file(e: &Entry, time_id: Option<i32>) -> PlanFile<'_> {
         partition: time_partition(&e.file),
         size: e.file.file_size,
         sequence_number: e.sequence_number,
+        added_by: e.file_sequence_number,
         sorted: true,
         oldest_time: time_id.and_then(|id| time(e.file.lower_bounds.get(&id))),
         newest_time: time_id.and_then(|id| time(e.file.upper_bounds.get(&id))),
@@ -794,7 +808,9 @@ async fn publish_expiry<H: Host>(host: &H, table: &TableState, run: &mut ExpiryR
     }
     // Loaded first: metadata this Timelake can't load is never committed.
     let next = TableState::from_metadata(&table.location, table.version + 1, metadata)?;
-    if !publish(host, table, &next).await? {
+    // Without a snapshot of its own, one that was refused and is in the table all the same does no harm: what it expired
+    // isn't due any more.
+    if !matches!(publish(host, table, &next).await?, Published::Yes) {
         return Ok(Expiry::Lost);
     }
     // Expiry keeps the current snapshot: its files, index and footers stay.

@@ -47,6 +47,7 @@ use super::dropped::Dropped;
 use super::put::Put;
 use super::versions::{Facts, VersionId, is_table};
 use crate::layout::metadata_uri;
+use crate::metadata::Metadata;
 
 /// A version a writer put on top of another, and what tells it from one of the same number.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -55,6 +56,9 @@ pub struct NewVersion {
     pub id: VersionId,
     /// The id and sequence number of the snapshot it adds, if it adds one.
     pub snapshot: Option<(i64, i64)>,
+    /// That snapshot's manifest list, which tells it from one of an earlier attempt of the same commit: they have the
+    /// same id.
+    pub manifest_list: Option<String>,
 }
 
 /// What became of a [`NewVersion`].
@@ -86,6 +90,8 @@ pub enum Doubt {
     Unreadable(u64),
     /// The listings, and the files read, don't agree.
     Listings,
+    /// The table has the snapshot of an earlier attempt of this commit.
+    Attempt,
     /// The table's log has another version of this number, though this one could be put.
     Log,
     /// Newer versions say nothing about this one any more.
@@ -102,6 +108,7 @@ impl fmt::Display for Doubt {
                 return write!(f, "v{version}.metadata.json isn't the metadata of a table with a table-uuid");
             }
             Self::Listings => "the listings of the metadata files don't agree with each other, or with the files",
+            Self::Attempt => "the table has the snapshot of an earlier attempt of this commit",
             Self::Log => "the metadata log of a newer version has another version of this number",
             Self::Expired => "the table is many versions further, and no longer says whether this one is among them",
             Self::OtherTable => "the newest version is another table's",
@@ -214,6 +221,14 @@ impl Check {
     /// The check of `new`, built on `base`, whose put went as `put` says.
     pub fn new(base: VersionId, new: NewVersion, put: Put) -> Self {
         Self { put: Some((new, put)), ..Self::find(base) }
+    }
+
+    /// The check of `new`, built on `base`, whose put was [refused](Put::Refused), by the `newest` version of the table,
+    /// loaded since. It asks for no listing, and only for a file if that version doesn't tell.
+    pub fn refused(base: VersionId, new: NewVersion, newest: u64, metadata: &Metadata) -> Self {
+        let mut check = Self::new(base, new, Put::Refused);
+        check.next = Facts::of(metadata).map_or(Self::unknown(Doubt::Expired), |facts| check.judge(newest, &facts));
+        check
     }
 
     /// Finds the newest version of the table that `base` is a version of, to go on from
@@ -466,8 +481,8 @@ impl Check {
             // Two writers may have built their versions in the same millisecond.
             Some(true) | None => {}
         }
-        if let Some(verdict) = by_snapshots(new, facts) {
-            return Self::done(verdict, id);
+        if let Some(step) = by_snapshots(new, facts, &id) {
+            return step;
         }
         let next = found <= own.saturating_add(1);
         match put {
@@ -492,8 +507,8 @@ impl Check {
     fn next_version(&self, file: &[u8], newest: VersionId) -> Step {
         let of_table = Facts::read(file).filter(|facts| facts.is_table(&self.base.table_uuid));
         let (Some(facts), Some((new, _))) = (of_table, &self.put) else { return Self::unknown(Doubt::Expired) };
-        if let Some(verdict) = by_snapshots(new, &facts) {
-            return Self::done(verdict, newest);
+        if let Some(step) = by_snapshots(new, &facts, &newest) {
+            return step;
         }
         match facts.logged(self.own()) {
             Some(entry) if entry.timestamp_ms != new.id.updated_ms => Self::done(Verdict::Outdated, newest),
@@ -536,15 +551,20 @@ impl Check {
     }
 }
 
-/// What the snapshots of a later version of the table say about `new`, if they do.
-fn by_snapshots(new: &NewVersion, facts: &Facts) -> Option<Verdict> {
+/// The outcome, if the snapshots in the `facts` of a later version of the table tell what became of `new`. Its `newest`
+/// version is that one, or one after it.
+fn by_snapshots(new: &NewVersion, facts: &Facts, newest: &VersionId) -> Option<Step> {
     let (ours, number) = new.snapshot?;
-    if facts.snapshots.iter().any(|s| s.snapshot_id == ours) {
-        return Some(Verdict::Committed);
+    if let Some(found) = facts.snapshots.iter().find(|s| s.snapshot_id == ours) {
+        // No attempt begins before the one before it is known to have failed. If one is there all the same, its files
+        // must stay.
+        let another = found.manifest_list.is_some() && found.manifest_list != new.manifest_list;
+        let committed = || Check::done(Verdict::Committed, newest.clone());
+        return Some(if another { Check::unknown(Doubt::Attempt) } else { committed() });
     }
     // Each snapshot of a table has a sequence number of its own.
     let given = number > 0 && facts.snapshots.iter().any(|s| s.sequence_number == number);
-    given.then_some(Verdict::Outdated)
+    given.then(|| Check::done(Verdict::Outdated, newest.clone()))
 }
 
 /// Whether the table, by the `facts` of a version of it, has given no snapshot the sequence number of `new`'s yet.
@@ -565,7 +585,10 @@ mod tests {
     fn version(uuid: &str, v: u64, snapshots: &[(i64, i64)], log: &[(u64, i64)]) -> (u64, Vec<u8>) {
         let snapshots: Vec<_> = snapshots
             .iter()
-            .map(|(id, n)| serde_json::json!({"snapshot-id": id, "sequence-number": n, "summary": {}}))
+            .map(|(id, n)| {
+                let list = format!("s3://b/t/{id}-{n}");
+                serde_json::json!({"snapshot-id": id, "sequence-number": n, "summary": {}, "manifest-list": list})
+            })
             .collect();
         let log: Vec<_> = log
             .iter()
@@ -598,7 +621,7 @@ mod tests {
 
     /// The writer's version 8, which adds snapshot 8 with sequence number 5.
     fn ours() -> NewVersion {
-        NewVersion { id: id("aaaa", 8), snapshot: Some((8, 5)) }
+        NewVersion { id: id("aaaa", 8), snapshot: Some((8, 5)), manifest_list: Some("s3://b/t/8-5".into()) }
     }
 
     /// Runs `check`, with a listing from each of `listings` (the last one again after that) and the
@@ -827,6 +850,8 @@ mod tests {
             assert_eq!(judge(put.clone(), &[(3, 5), (9, 90)], &[(70, 80)]), Verdict::Outdated);
             assert_eq!(judge(put, &[(9, 90)], &[(89, 80)]), expired);
         }
+        // The snapshot has our id, and not our manifest list: it is of an earlier attempt.
+        assert_eq!(judge(UNSURE, &[(8, 4), (9, 90)], &[]), Verdict::Unknown(Doubt::Attempt));
         // Its log has a version 8. If ours landed, then it is ours, or else something is wrong.
         assert_eq!(judge(Put::Landed, &[], &[(8, 80), (9, 90)]), Verdict::Committed);
         assert_eq!(judge(Put::Landed, &[], &[(8, 81)]), Verdict::Unknown(Doubt::Log));
@@ -862,6 +887,43 @@ mod tests {
             assert_eq!(found(of(&[], &[(7, 70)])).0, unknown, "{put:?}");
             assert_eq!(found(version("bbbb", 9, &[], &[(8, 75)])).0, unknown, "{put:?}");
             assert_eq!(found((9, b"{}".to_vec())).0, unknown, "{put:?}");
+        }
+    }
+
+    /// A writer that has loaded the newest version already gets the same answer, and needs no listing for it.
+    #[test]
+    fn a_refused_put_is_judged_the_same_by_a_version_loaded_since() {
+        let loaded = |file: &[u8]| {
+            let mut metadata: serde_json::Value = serde_json::from_slice(file).unwrap();
+            metadata["format-version"] = 2.into();
+            Metadata::from_json(metadata).unwrap()
+        };
+        let next = |log: &[(u64, i64)]| version("aaaa", 9, &[], log);
+        let mut verdicts = vec![];
+        for (v, newest) in [
+            version("aaaa", 8, &[(8, 90)], &[]),
+            version("aaaa", 90, &[(8, 5)], &[(89, 890)]),
+            version("aaaa", 90, &[(8, 4)], &[(89, 890)]),
+            version("aaaa", 90, &[(9, 5)], &[(89, 890)]),
+            version("aaaa", 90, &[(9, 90)], &[(8, 75)]),
+            numbered(90, &[], &[(89, 890)], 4),
+            numbered(90, &[(9, 90)], &[(89, 890)], 90),
+        ] {
+            // Version 9, if there is one between them.
+            let between = [None, Some(next(&[(8, 75)])), Some(next(&[(7, 70)]))];
+            for next in between.into_iter().filter(|next| v > 9 || next.is_none()) {
+                let files: Files = next.into_iter().chain([(v, newest.clone())]).collect();
+                let (expected, asked) = run(Check::new(base(), ours(), Put::Refused), std::slice::from_ref(&files));
+                let check = Check::refused(base(), ours(), v, &loaded(&newest));
+                let without = asked.strip_prefix(&format!("list {v}")).unwrap().trim_start().to_string();
+                assert_eq!(run(check, &[files]), (expected.clone(), without));
+                verdicts.push(expected.verdict);
+            }
+        }
+        for verdict in
+            [Verdict::Committed, Verdict::Outdated, Verdict::Unknown(Doubt::Attempt), Verdict::Unknown(Doubt::Expired)]
+        {
+            assert!(verdicts.contains(&verdict), "{verdict:?}");
         }
     }
 

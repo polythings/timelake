@@ -161,6 +161,16 @@ impl AutoBool {
 }
 
 choice! {
+    /// Which append does the maintenance that is due (`auto-maintain-by`, spec 20).
+    pub enum AutoMaintainBy {
+        /// The one that made it due, or the next one after that. Others take over if it doesn't.
+        OneAppend = "one-append" | "one_append",
+        /// Every append. With several writers, all of them merge the same files at the same time.
+        EveryAppend = "every-append" | "every_append",
+    }
+}
+
+choice! {
     /// How the Timelake reader removes copies of a `(series…, time)` (`read-dedup-strategy`, spec 12).
     pub enum ReadDedupStrategy {
         /// Merge the files that may share keys in key order.
