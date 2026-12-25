@@ -12,8 +12,9 @@ use lakekit_core::{Rng, SeededRng};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use serde_json::{Value, json};
 
+use super::taken::tests::refreshed_rollups;
 use super::tests::{
-    DAY, WIDTHS, before_retention, check_answers, completes_after_any, create_rollup, days_ago, maintain,
+    DAY, WIDTHS, before_retention, check_answers, completes_after_any, create_rollup, days, days_ago, maintain,
     maintain_with, stored, without_record,
 };
 use super::*;
@@ -140,9 +141,14 @@ async fn append_one(store: &Arc<FaultyStore>) {
 
 /// What rollup `iot.<name>` has if it is created now.
 pub(super) async fn created_now(store: &Arc<FaultyStore>, name: &str) -> String {
+    let (_, width) = WIDTHS.iter().find(|(n, _)| *n == name).unwrap();
+    created_as(store, name, width).await
+}
+
+/// The same if its buckets are of `width`.
+async fn created_as(store: &Arc<FaultyStore>, name: &str, width: &str) -> String {
     let store = store.fork();
     let s = Session::new(reopen(&store));
-    let (_, width) = WIDTHS.iter().find(|(n, _)| *n == name).unwrap();
     answer(&s, &format!("DROP MATERIALIZED ROLLUP iot.{name}")).await.unwrap();
     answer(&s, &create_rollup(name, width)).await.unwrap();
     crate::flush().await;
@@ -285,6 +291,26 @@ async fn a_gap_in_the_record_is_not_taken_for_no_change() {
         expired_by_timelake(&store).await;
         assert_eq!(unused(&store).await, Vec::<String>::new(), "{case}");
         assert_eq!(refresh_only(&store).await.partitions_taken_for_dropped, Vec::<String>::new(), "{case}");
+    }
+}
+
+/// Counts also tell which buckets have deleted rows if buckets begin and end inside of days. With 16 hours, a day has as
+/// many rows left as the only bucket counts that begins in it. With 36 hours, the day has none left, and its bucket
+/// begins on the day before.
+#[tokio::test]
+async fn counts_tell_of_deleted_rows_in_buckets_that_end_inside_a_day() {
+    for (width, hours, after, gone) in [("16 hours", 16, 1, 8), ("36 hours", 36, 2, 0)] {
+        let first = (10..20).find(|age| days_ago(*age).rem_euclid(hours * HOUR) == 0).unwrap();
+        let ages = [first + 6, first, first - 1, first - 2, 0];
+        let rows = [1, 10].map(|hour| days(&ages, hour * 60, &[1, 2]));
+        let store = refreshed_rollups(&[("r_wide", width)], &rows).await;
+        without_record(&store).await;
+        let day = days_ago(first - after);
+        change_rows(&store, |t, _| (day + gone * HOUR..day + DAY).contains(&t), &[]).await;
+        append_one(&store).await;
+        expired_by_others(&store).await;
+        assert_eq!(refresh_only(&store).await.partitions_taken_for_dropped, Vec::<String>::new(), "{width}");
+        assert_eq!(stored(&store, "r_wide").await, created_as(&store, "r_wide", width).await, "{width}");
     }
 }
 

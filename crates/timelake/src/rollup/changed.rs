@@ -13,10 +13,11 @@ use timelake_format::history::Commit;
 use super::{Definition, Reflects, RollupFunction, partition_times, partitions};
 use crate::error::Result;
 use crate::maintain::is_not_found;
+use crate::query::time::DAY_MICROS;
 use crate::ranges::{FAR, Ranges, ceil, floor, merge};
 use crate::table::{LiveEntry, Table};
 use crate::write::file_partition;
-use crate::{property, summary};
+use crate::{Chunk, property, summary};
 
 /// The current snapshot of `table` and those before it, newest first, and what each did to the rows that were there.
 fn past_commits(table: &Table) -> impl Iterator<Item = (Commit, OldRows)> {
@@ -130,28 +131,32 @@ pub(super) async fn outdated_buckets(
     }
     let after = Reflects::of(rollup).and_then(Reflects::sequence);
     if let (true, Some(after)) = (since.unrecorded, after) {
-        times.extend(miscounted(raw, files, (rollup, def), after).await?);
+        let Some(miscounted) = miscounted(raw, files, (rollup, def), after).await? else { return Ok(None) };
+        times.extend(miscounted);
     }
     Ok(Some(buckets_of(times, def.width)))
 }
 
-/// The partitions of `raw`, or the buckets of `rollup` if those are wider, of which the rollup counts other rows than
-/// were there at commit `after`, the one it reflects. For a table from a release that kept no record. None if the
-/// rollup has no `count(*)`, or a file is in no partition: nothing tells then. Files with several copies of a reading
-/// have more rows than the rollup counts, so those partitions are computed again without need.
+/// The times of which `rollup` counts other rows than were in `raw` at commit `after`, the one it reflects: a partition,
+/// a bucket, or several, as [`unit`] says. For a table from a release that kept no record. Empty if the rollup has no
+/// `count(*)`, or a file is in no partition: nothing tells then. `None` if it can be any time. Files with several copies
+/// of a reading have more rows than the rollup counts, so those times are computed again without need.
 async fn miscounted(
     raw: &Table,
     files: &[LiveEntry],
     (rollup, def): (&Table, &Definition),
     after: i64,
-) -> Result<Ranges> {
+) -> Result<Option<Ranges>> {
     let counts = def.aggregates.iter().find(|a| a.function == RollupFunction::Count && a.column.is_none());
     let (Some(counts), Some(chunk), Some(whole)) = (counts, raw.contract().chunk, partitions(raw, files)) else {
-        return Ok(vec![]);
+        return Ok(Some(vec![]));
     };
     // What the raw table has nothing of before its first partition may have been dropped.
-    let Some(from) = whole.first().map(|first| ceil(first.start, def.width)) else { return Ok(vec![]) };
-    let unit_of = |partition: i32| Some(unit(&partition_times(raw, partition)?, def.width));
+    let Some(from) = whole.first().map(|first| ceil(first.start, def.width)) else { return Ok(Some(vec![])) };
+    if whole.first().is_some_and(|first| unit(chunk, first, def.width).is_none()) {
+        return Ok(None);
+    }
+    let unit_of = |partition: i32| unit(chunk, &partition_times(raw, partition)?, def.width);
     // The end of each, how many rows it has, and how many the rollup counts.
     let mut rows: BTreeMap<i64, (i64, u64, u64)> = BTreeMap::new();
     for f in files.iter().filter(|f| f.sequence_number <= after) {
@@ -164,17 +169,24 @@ async fn miscounted(
             rows.entry(unit.start).or_insert((unit.end, 0, 0)).2 += counted[0];
         }
     }
-    let other = rows.into_iter().filter(|(start, (_, there, counted))| *start >= from && there != counted);
-    Ok(other.map(|(start, (end, ..))| start..end).collect())
+    let other = rows.into_iter().filter(|(_, (_, there, counted))| there != counted);
+    let other = other.map(|(start, (end, ..))| start.max(from)..end).filter(|time| !time.is_empty());
+    Ok(Some(other.collect()))
 }
 
-/// The time in which a rollup with buckets of `width` tells about `partition`: that of the partition, or of its bucket
-/// if that is longer.
-fn unit(partition: &Range<i64>, width: i64) -> Range<i64> {
-    if width > partition.end - partition.start {
-        let start = floor(partition.start, width);
-        start..start.saturating_add(width)
-    } else {
-        partition.clone()
+/// The shortest time around `partition` that whole partitions of `chunk` and whole buckets of `width` make up, so that
+/// both have the same rows: a day with daily partitions and buckets of an hour, a week with buckets of a week, and three
+/// days with buckets of 36 hours. None if there is none, as with months and weeks.
+fn unit(chunk: Chunk, partition: &Range<i64>, width: i64) -> Option<Range<i64>> {
+    if chunk == Chunk::Month {
+        return (DAY_MICROS % width == 0).then(|| partition.clone());
     }
+    let length = partition.end - partition.start;
+    let (mut divisor, mut rest) = (length, width);
+    while rest != 0 {
+        (divisor, rest) = (rest, divisor % rest);
+    }
+    let both = (length / divisor).checked_mul(width)?;
+    let start = floor(partition.start, both);
+    Some(start..start.saturating_add(both))
 }

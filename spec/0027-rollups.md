@@ -291,10 +291,12 @@ Dedup on read keeps the newest copy of each bucket, and the rollup's own compact
   - **From an earlier release.** 0.7.0 and older refresh a rollup as if no row had been deleted. A rollup without field
     ids (see below) was written by one of them last, so the first refresh looks at all changes that the snapshots and
     the record tell of, not only at those after the last refresh. For commits from before the record it compares counts:
-    a partition, or a bucket if that is wider, where the rollup's `count(*)` isn't the number of rows in the raw
-    table's files is computed again. That finds deleted rows, but not overwritten ones, and nothing if the rollup has no
-    `count(*)`. Rows that were written twice and not merged yet cost a computation without need. As long as 0.7.0 goes
-    on writing to the rollup, each refresh looks again.
+    where the rollup's `count(*)` isn't the number of rows in the raw table's files, that time is computed again. It is a
+    partition, or a bucket if that is wider. If neither divides the other, it is the shortest time that both divide, such
+    as three days for buckets of 36 hours in partitions of a day. With partitions of a month and buckets that don't
+    divide a day, there is none, and all buckets are computed again. That finds deleted rows, but not overwritten ones,
+    and nothing if the rollup has no `count(*)`. Rows that were written twice and not merged yet cost a computation
+    without need. As long as 0.7.0 goes on writing to the rollup, each refresh looks again.
 - If the recorded raw snapshot is no longer in the history of the raw table's current snapshot (a rollback past it),
   the rollup may hold rows the raw table no longer has. Routing skips it, and the next refresh replaces its buckets, in the
   same way as those of deleted rows, but of all time.
