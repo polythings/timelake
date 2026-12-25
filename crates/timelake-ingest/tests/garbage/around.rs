@@ -37,7 +37,7 @@ fn packed(message: &[u8]) -> String {
 /// The fields around records are kept while those are read. A field with an empty name takes 5 bytes of text, and
 /// 8 times that in memory.
 pub(crate) async fn much_around_the_records(warehouse: &str, bombs: Vec<Payload>) {
-    // Only reading is measured, and takes twice the limit at most, the same in every run. The commit of such a
+    // Only reading is measured, and takes about twice the limit at most, the same in every run. The commit of such a
     // message's dead letter takes several times as much (#539). So none is due while a message is read, and
     // `memory_for` waits for what the engine writes after the last one. If the bound fails, look for a commit in
     // between before raising it.

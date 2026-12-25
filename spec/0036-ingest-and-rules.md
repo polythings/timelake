@@ -135,7 +135,8 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
 
   The process needs more than the limit: the engine's metadata cache, sorting and encoding a commit, compaction, and
   what the allocator keeps. That last part is the largest on Linux with glibc
-  ([#526](https://github.com/polythings/timelake/issues/526)). The page names the measured peaks.
+  ([#526](https://github.com/polythings/timelake/issues/526)). The commit of a dead letter takes about nine times its
+  text ([#539](https://github.com/polythings/timelake/issues/539)). The page names the measured peaks.
 - **HTTP** (`http.rs`, feature `http`): a request costs its token check first, then room in the pipeline, its body,
   decompression, and decoding, each only if the one before passed (#54). It is answered after the commit, or with 503
   before the client's own timeout; an `Idempotency-Key` makes the retry safe. It listens on localhost unless told
