@@ -239,7 +239,7 @@ const CHANGES: [Change; 4] = [Change::Append, Change::Compaction, Change::Retent
 async fn a_process_killed_at_any_request() {
     for change in CHANGES {
         for expired_file_retention in ["off", "1h"] {
-            kill_at_every_request(Stage::in_memory(), change, expired_file_retention).await;
+            Box::pin(kill_at_every_request(Stage::in_memory(), change, expired_file_retention)).await;
         }
     }
 }
@@ -247,6 +247,6 @@ async fn a_process_killed_at_any_request() {
 #[tokio::test]
 async fn a_process_killed_at_any_request_on_disk() {
     for change in CHANGES {
-        kill_at_every_request(Stage::on_disk(), change, "off").await;
+        Box::pin(kill_at_every_request(Stage::on_disk(), change, "off")).await;
     }
 }

@@ -17,7 +17,7 @@ use crate::table::{LiveEntry, Table};
 use timelake_format::AutoMaintainBy;
 use timelake_format::batch_ids::{BatchId, Named, distinct};
 use timelake_format::maintain::{Maintains, PastCommit};
-use timelake_format::rows::{PartitionRows, latest_of_sorted, newest_time, sort_and_split};
+use timelake_format::rows::{PartitionRows, check_ahead, latest_of_sorted, newest_time, sort_and_split};
 
 use crate::write::{row_groups, write_partition, writer_properties};
 
@@ -45,6 +45,9 @@ pub struct AppendOptions {
     /// Leave the inline maintenance, if this append is to have any, to a later [`Table::maintain_after`]. Other writers
     /// count on it, as they do if the append runs the maintenance itself.
     pub maintain_later: bool,
+    /// The caller has checked with [`Contract::check_ahead`](crate::Contract::check_ahead) that the rows aren't too far
+    /// ahead of the clock (`max-time-ahead`), so this append doesn't. For rows that were taken before now.
+    pub times_checked: bool,
     /// Extra snapshot summary properties. Those whose names start with `timelake.ingest.` are the state of an
     /// ingestion: every later snapshot has them, too, until an append sets a new value.
     pub properties: HashMap<String, String>,
@@ -84,6 +87,9 @@ impl Table {
         rows_writable(self)?;
         let now = chrono::Utc::now().timestamp_micros();
         let partitions = sort_and_split(&self.schema(), self.contract(), batches, now)?;
+        if !opts.times_checked {
+            check_ahead(self.contract(), &partitions, now)?;
+        }
         let rows = partitions.iter().flat_map(|(_, b)| b).map(RecordBatch::num_rows).sum();
         let touched: HashSet<Option<i32>> = partitions.iter().map(|(p, _)| *p).collect();
         // Each partition is sorted: its last row per series is its newest (no second sort).

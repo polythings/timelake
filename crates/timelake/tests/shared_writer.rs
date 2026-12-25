@@ -3732,6 +3732,55 @@ async fn key_columns_keep_their_field_ids_in_both_writers() {
     }
 }
 
+/// #532: with `max-time-ahead`, an append that has a row further ahead of the clock writes nothing, not even its other
+/// rows. Without it, as before, every time is taken, and rows that are there already stay.
+#[tokio::test(flavor = "multi_thread")]
+async fn both_writers_refuse_rows_too_far_ahead_of_the_clock() {
+    let (minute, year) = (60_000_000, 365 * DAY);
+    for shared in [false, true] {
+        let (dir, lake) = temp_lake();
+        let t = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+        let host = EngineHost::new(&lake);
+        // One row of now, and one that is `ahead`.
+        let append_at = async |ahead: i64| {
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_micros();
+            let rows = [0, ahead].map(|ahead| batch(i64::try_from(now).unwrap() + ahead, 1, 1, 1, |_, _| 0.0));
+            if shared {
+                let state = TableState::load(&&host, t.location()).await.unwrap();
+                let done = append(&&host, state, &rows, &shared_no_maintenance()).await;
+                done.map(|(_, report)| report.rows).map_err(|e| e.to_string())
+            } else {
+                let table = open(dir.path()).table("iot.r").await.unwrap();
+                let done = table.append(&rows, no_maintenance()).await;
+                done.map(|(_, report)| report.rows).map_err(|e| e.to_string())
+            }
+        };
+        let set = async |value| {
+            let table = open(dir.path()).table("iot.r").await.unwrap();
+            table.set_properties(&[("max-time-ahead", value)]).await.unwrap();
+            timelake::flush().await;
+        };
+        assert_eq!(append_at(100 * year).await, Ok(2), "shared: {shared}");
+
+        set(Some("1h")).await;
+        assert_eq!(append_at(50 * minute).await, Ok(2), "shared: {shared}");
+        timelake::flush().await;
+        let before = files_under(dir.path());
+        for ahead in [70 * minute, 100 * year] {
+            let refused = append_at(ahead).await.unwrap_err();
+            assert!(refused.contains("more than 1h ahead of"), "shared: {shared}: {refused}");
+            assert!(refused.contains("the table's max-time-ahead"), "shared: {shared}: {refused}");
+        }
+        timelake::flush().await;
+        assert_eq!(files_under(dir.path()), before, "shared: {shared}");
+
+        set(None).await;
+        assert_eq!(append_at(70 * minute).await, Ok(2), "shared: {shared}");
+        timelake::flush().await;
+        assert_eq!(scalar_i64(&Session::new(open(dir.path())), "SELECT count(*) FROM iot.r").await, 6);
+    }
+}
+
 /// The shared writer refuses such a table with the engine's words. The engine can't even open one
 /// whose partition spec uses the column.
 #[tokio::test(flavor = "multi_thread")]

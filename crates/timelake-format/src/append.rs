@@ -14,7 +14,7 @@ use crate::footer;
 use crate::iceberg::{DataFile, partition_values};
 use crate::layout::{data_file_uri, partition_dir};
 use crate::maintain::{Appended, MaintainOptions, MaintainReport, Maintains, PastCommit, maintain};
-use crate::rows::{latest_of_sorted, newest_time, sort_and_split};
+use crate::rows::{check_ahead, latest_of_sorted, newest_time, sort_and_split};
 use crate::store::{Host, Upload, uuid_v4, uuid_v7};
 use crate::table::TableState;
 use crate::{AutoMaintainBy, summary};
@@ -67,6 +67,7 @@ pub async fn append<H: Host>(
 ) -> WriteResult<(TableState, AppendReport)> {
     let now_us = host.now_ms().saturating_mul(1000);
     let partitions = sort_and_split(&table.schema, &table.contract, batches, now_us)?;
+    check_ahead(&table.contract, &partitions, now_us)?;
     let rows: usize = partitions.iter().flat_map(|(_, b)| b).map(RecordBatch::num_rows).sum();
     let touched: HashSet<Option<i32>> = partitions.iter().map(|(p, _)| *p).collect();
     let latest = latest_of_sorted(&table.schema, &table.contract, &partitions)?;

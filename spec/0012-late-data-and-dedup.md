@@ -3,7 +3,7 @@ number: 12
 title: Late data and dedup on read
 area: Writing
 status: done
-updated: 2026-12-24
+updated: 2026-12-25
 versions: [0.5.0, unreleased]
 related: [4, 19, 27, 30]
 issues: [38, 66, 106]
@@ -11,7 +11,7 @@ issues: [38, 66, 106]
 
 # 12. Late data and dedup on read
 
-**Done** · updated 2026-12-24 · versions 0.5.0, unreleased · milestone: [Exact answers before compaction](milestones/exact-before-compaction.md)
+**Done** · updated 2026-12-25 · versions 0.5.0, unreleased · milestone: [Exact answers before compaction](milestones/exact-before-compaction.md)
 · related: [spec 4](0004-table-contract.md), [spec 19](0019-compaction.md), [spec 27](0027-rollups.md), [spec 30](0030-signal-aggregates.md)
 
 ## Summary
@@ -49,6 +49,24 @@ Late data is normal: it lands in its time partition and each commit records the 
 
 **Cold partitions compact sooner (built 2026-10-16, setting `compact-cold-after`).** Inline maintenance rewrites a partition into one sorted, duplicate-free file once its time range ended longer ago than the setting (default 1 hour) and it has more than one file. Backfill into a cold partition triggers the same rewrite after `compact-min-files` new files, not after every append. Dedup on read then only touches the current partitions, and DuckDB sees copies for a shorter time.
 
+**Times ahead of the clock (#532).** A row from the future is an ordinary row: a forecast has them. One from a device with
+a wrong clock isn't, and it does harm: it is the newest row of its series in the last-value index until its time has come,
+and no retention drops it before.
+- **Setting `max-time-ahead`** of the table, off by default: a duration that the time of an appended row may be ahead of
+  the writer's clock. Off, since a limit would break tables of forecasts and appends that work today.
+- **Both writers** refuse an append with a later row as a whole, with the row's time and the setting in the error. Leaving
+  the row out and storing the others would lose data without a word. The rows are checked before the batch ids, as with
+  all other errors about them: a batch that the table has, sent again after the limit was lowered, can end with this
+  error instead of as a duplicate.
+- **The ingest pipeline** ([spec 36](0036-ingest-and-rules.md)) has a place for such a record, the dead-letter table, and
+  stores the others. It checks when it reads a batch, against the time of its arrival, and tells the append that it has
+  (`AppendOptions::times_checked`). An append that checked again could refuse a row that passed, after a change of the
+  setting or of the clock, and it would do so each time it's tried.
+- **Rollups** take the buckets of all rows that their raw table has.
+- Rows that are in the table stay, and so does what they do to the index. Taking them out is for row deletes
+  ([spec 17](0017-deletes.md)).
+- Timelake 0.7.0 doesn't know the setting and takes every time.
+
 ## Open questions and issues
 
 - [#38](https://github.com/polythings/timelake/issues/38) Reader: deduplicate only files that may overlap, flagged at write time
@@ -62,3 +80,4 @@ Late data is normal: it lands in its time partition and each commit records the 
 - 2026-10-19: specs regrouped one per feature, with milestones on the roadmap.
 - 2026-12-24: files that aren't sorted by the key are merged with `keys-first` too (#291); it lists older copies by row
   number (#305)
+- 2026-12-25: a table can refuse rows that are too far ahead of the clock, with `max-time-ahead` (#532)
