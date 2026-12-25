@@ -1,0 +1,17 @@
+export const metadata = { title: "Recipes" }
+
+# Recipes
+
+Each of these pages is one kind of data from start to end: the tables, the questions that people ask of them with their answers, and what to watch. They make their own small data, so the commands work as they are, on your machine and without an account. On the page about other databases, that goes for loading the files, not for exporting them.
+
+| Page | Data | Shows |
+| --- | --- | --- |
+| [Factory sensors](/docs/recipes/factory-sensors) | Tags of machines, every few seconds | Time above a limit, silent and stuck sensors |
+| [Vehicles](/docs/recipes/vehicles) | Positions and odometers | Newest position, distances, trips |
+| [Energy meters](/docs/recipes/energy-meters) | Registers that only grow | Use per hour, meters that were replaced, tariffs |
+| [Buildings](/docs/recipes/buildings) | Points that report when they change | Averages by time, one value next to another at the same moment |
+| [Service metrics](/docs/recipes/service-metrics) | Counters and gauges of servers | Requests per second, share of errors, restarts |
+| [Trades and quotes](/docs/recipes/trades) | Prices at irregular times | Bars, the quote at each trade, moving averages |
+| [Moving from another database](/docs/recipes/migrations) | Exports of TimescaleDB, InfluxDB, S3 Tables, and Glue | Loading and comparing, and what queries become |
+
+The pages use the [command line](/docs/cli). The SQL is the same in [Python](/docs/python), Rust, and [TypeScript](/docs/typescript). To get readings into a table all the time, see the [quick starts](/docs/quick-start#ingestion-setups).

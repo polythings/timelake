@@ -3,10 +3,12 @@
 use std::error::Error as StdError;
 
 use axum::Json;
-use axum::extract::FromRequestParts;
+use axum::extract::{FromRequest, FromRequestParts, Request};
 use axum::http::StatusCode;
 use axum::http::request::Parts;
 use axum::response::{IntoResponse, Response};
+use bytes::Bytes;
+use serde::de::DeserializeOwned;
 
 use super::types::ErrorBody;
 use crate::error::Error;
@@ -63,9 +65,21 @@ impl<S: Send + Sync, E: FromRequestParts<S, Rejection: StdError>> FromRequestPar
     type Rejection = Failure;
 
     async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Failure> {
-        E::from_request_parts(parts, state).await.map(Self).map_err(|e| {
-            let why = e.source().map_or_default(|source| format!(": {source}"));
-            Error::BadRequest(format!("{e}{why}")).into()
-        })
+        E::from_request_parts(parts, state).await.map(Self).map_err(|e| refusal(&e))
     }
+}
+
+/// A body: not every client says that it is JSON (`Content-Type`), which axum's own extractor asks for.
+impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for Read<Json<T>> {
+    type Rejection = Failure;
+
+    async fn from_request(request: Request, state: &S) -> Result<Self, Failure> {
+        let bytes = Bytes::from_request(request, state).await.map_err(|e| refusal(&e))?;
+        Json::from_bytes(&bytes).map(Self).map_err(|e| refusal(&e))
+    }
+}
+
+fn refusal(e: &impl StdError) -> Failure {
+    let why = e.source().map_or_default(|source| format!(": {source}"));
+    Error::BadRequest(format!("{e}{why}")).into()
 }

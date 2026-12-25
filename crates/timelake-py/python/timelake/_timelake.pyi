@@ -45,18 +45,23 @@ class Lake:
         """Opens a warehouse.
 
         Args:
-            location: A local path, or an ``s3://``, ``gs://``, ``az://`` or ``file://`` URL.
+            location: A local path, or an ``s3://``, ``gs://``, ``az://`` or ``file://`` URL. A ``file://`` URL can be
+                percent-encoded. A prefix in a bucket is taken as it is.
             storage_options: Object store options, such as ``{"aws_region": "us-east-1"}``.
             settings: Session settings for every query, such as ``{"read_dedup": "false"}``; they override the
                 tables' own. ``datafusion.*`` keys set DataFusion options.
 
         Raises:
             ValueError: The location, an option or a setting is invalid.
+
+        Warns:
+            UserWarning: The tables aren't in the folder ``location``, but in the one with the percent-encoded name,
+                where Timelake 0.7.0 and older put them. The lake is the one there.
         """
 
     @property
     def location(self) -> str:
-        """The warehouse URL."""
+        """The warehouse URL, with its path as it is, not percent-encoded."""
 
     def create_table(
         self,

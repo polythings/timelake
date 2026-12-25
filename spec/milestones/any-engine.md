@@ -33,4 +33,4 @@ function library, Snowflake set up in one command, and documented patterns for m
 ## History
 
 - 2026-10-19: milestone written when the specs were regrouped one per feature.
-- 2026-12-25: in progress, with the reading part of the REST catalog ([spec 32](../0032-rest-catalog.md)).
+- 2026-12-25: in progress, with reading and commits through the REST catalog ([spec 32](../0032-rest-catalog.md)).

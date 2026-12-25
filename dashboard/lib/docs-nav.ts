@@ -129,6 +129,19 @@ export const DOCS_NAV: { title: string; items: DocsLink[] }[] = [
     ],
   },
   {
+    title: "Recipes",
+    items: [
+      { href: "/docs/recipes", label: "All recipes" },
+      { href: "/docs/recipes/factory-sensors", label: "Factory sensors" },
+      { href: "/docs/recipes/vehicles", label: "Vehicles" },
+      { href: "/docs/recipes/energy-meters", label: "Energy meters" },
+      { href: "/docs/recipes/buildings", label: "Buildings" },
+      { href: "/docs/recipes/service-metrics", label: "Service metrics" },
+      { href: "/docs/recipes/trades", label: "Trades and quotes" },
+      { href: "/docs/recipes/migrations", label: "From another database" },
+    ],
+  },
+  {
     title: "Internals",
     items: [
       { href: "/docs/architecture", label: "Architecture" },

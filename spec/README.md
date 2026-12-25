@@ -77,7 +77,7 @@ Milestones are done, in progress, planned, or exploring (an idea being looked in
 | 13 | [Writes from WebAssembly](0013-wasm-writes.md) | Done | 0.6.0, unreleased | 2026-12-01 |
 | 14 | [Hot tier and seconds-fresh reads](0014-hot-tier.md) | Planned | – | 2026-10-12 |
 | 15 | [Backfill](0015-backfill.md) | Planned | – | 2026-10-11 |
-| 16 | [Import and migration](0016-import.md) | In progress | 0.1.0 | 2026-11-30 |
+| 16 | [Import and migration](0016-import.md) | In progress | 0.1.0, unreleased | 2026-12-25 |
 | 17 | [Deletes](0017-deletes.md) | Planned | – | 2026-12-24 |
 | 18 | [GDPR erasure](0018-gdpr-erasure.md) | Planned | – | 2026-12-24 |
 
