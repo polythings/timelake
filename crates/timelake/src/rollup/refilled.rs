@@ -232,7 +232,7 @@ mod tests {
 
     /// The age of an old day that a bucket of `hours` begins with.
     fn begins_a_bucket(hours: i64) -> i64 {
-        (10..).find(|age| (days_ago(*age) / (DAY / 24)).rem_euclid(hours) == 0).unwrap()
+        (10..20).find(|age| (days_ago(*age) / (DAY / 24)).rem_euclid(hours) == 0).unwrap()
     }
 
     /// 0.7.0 dropped the oldest day, and a bucket ends inside the day after it, or begins there. That day's other

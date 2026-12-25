@@ -1099,6 +1099,11 @@ def fewer(got: list[Row], want: list[Row]) -> bool:
     return not Counter(repr(canonical(r)) for r in got) - Counter(repr(canonical(r)) for r in want)
 
 
+def more(got: list[Row], want: list[Row]) -> bool:
+    """Whether the only difference is that there are more rows."""
+    return fewer(want, got)
+
+
 def fewer_in_order(got: list[Row], want: list[Row]) -> bool:
     """Whether rows are missing, and the others are in the right order."""
     rest = iter([repr(canonical(r)) for r in want])
@@ -1332,10 +1337,21 @@ KNOWN = (
         370,
         "a late reading for a dropped day",
         "main$",
-        "history-(day|hour)$",
+        "history-(day|hour|36-hours)$",
         f"{UNRECORDED}check (days|lowest|rollup$)",  # the first maintenance ends it, and the rollup itself is right
         as_many,
         orders="kept-late$",
+        release=(0, 7, 0),
+        lasting=True,
+    ),
+    Known(
+        370,
+        "a drop by the last release after the record",
+        "main$",
+        "history-36-hours$",
+        "rollup files after maintain",
+        more,  # late readings of a time that the rollup had no bucket of
+        orders="kept-shorter$",
         release=(0, 7, 0),
         lasting=True,
     ),

@@ -183,7 +183,8 @@ one recomputes the same buckets.
   - `timelake upgrade` writes the record as a step of its own, before the steps that change data. If it stops halfway,
     the next run finds it done. Its report says what the record holds, which can be more than the plan of a dry run said.
   - Queries compare no counts. So until the first maintenance or upgrade, a query on the raw table counts what a rollup
-    with buckets no wider than a partition still has of a dropped partition that 0.7.0 refreshed with late readings.
+    still has of a dropped partition that 0.7.0 refreshed with late readings: its other buckets, and the rows of devices
+    that have no reading in the refreshed bucket any more.
   - So these cases are left, each until there is a record, while the retention has been made longer or removed. In the
     first five, a late reading replaces a bucket in a rollup, and for buckets narrower than a partition, queries on the
     raw table count what the rollup still has of that partition:

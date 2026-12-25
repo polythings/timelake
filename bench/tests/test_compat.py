@@ -468,6 +468,15 @@ def test_buckets_of_a_dropped_day_are_a_known_issue_only_before_the_first_mainte
     assert [p.issue for p in case.result.problems] == [370, 0, 0, 0, 0, 0, 0, 0]
 
 
+def test_a_drop_after_the_record_explains_more_buckets_but_no_other_ones(cases: compat.Cases) -> None:
+    case = compat.Case(cases, "history-36-hours", "arrow", "kept-shorter")
+    case.done("main", "maintain", [])
+    changed = ONE_DAY | {"n": -1}
+    for got, want in (([ONE_DAY, OTHER_DAY], [ONE_DAY]), ([ONE_DAY], [ONE_DAY, OTHER_DAY]), ([changed], [ONE_DAY])):
+        case.compare("main", "rollup files after maintain", {"ok": got}, want)
+    assert [p.issue for p in case.result.problems] == [370, 0, 0]
+
+
 @pytest.mark.parametrize("kind", ["wider", "added", "removed"])
 @pytest.mark.parametrize("who", ["release", "release's client"])
 def test_rows_that_the_release_loses_after_a_change_of_columns_are_no_known_issue(
@@ -525,6 +534,12 @@ SHOWN = {
     374: ("deleted-day", "arrow", "changed-maintained", shown("main", "changed, check days", OTHER, None)),
     372: ("numbers", "arrow", "cached", compat.Problem("release's client", "check rows", NO_KEYS)),
     370: ("history-day", "arrow", "kept-late", shown("main", "unrecorded, check days", OTHER, ONE)),
+    "a drop by the last release after the record": (
+        "history-36-hours",
+        "arrow",
+        "kept-shorter",
+        shown("main", "rollup files after maintain", ONE, None),
+    ),
 }
 """How each known issue shows: the table, its head, and the order, and who does what wrong.
 
