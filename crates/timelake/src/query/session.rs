@@ -4,15 +4,16 @@ use std::time::{Duration, Instant};
 
 use arrow::array::{RecordBatch, StringArray, UInt64Array};
 use arrow::datatypes::{DataType, Field, Schema};
-use datafusion::common::TableReference;
-use datafusion::execution::SessionStateBuilder;
+use datafusion::common::{DFSchema, TableReference};
+use datafusion::execution::{SessionState, SessionStateBuilder};
 use datafusion::functions_window::expr_fn::row_number;
-use datafusion::logical_expr::{AggregateUDF, ExprFunctionExt};
+use datafusion::logical_expr::{AggregateUDF, Expr, ExprFunctionExt, LogicalPlan};
 use datafusion::prelude::{DataFrame, SessionConfig, SessionContext, ident, lit};
-use datafusion::sql::sqlparser::dialect::dialect_from_str;
+use datafusion::sql::sqlparser::dialect::{Dialect, dialect_from_str};
 
 use super::CATALOG;
 use super::catalog::{INFORMATION_SCHEMA, LakeCatalog};
+use super::depth::{self, MaxDepth};
 use super::limits::{QueryLimits, SessionMemory, check_time_buckets, query_timeout, within};
 use super::map_entries::split_map_entries;
 use super::provider::{TimelakeProvider, keys_known};
@@ -84,6 +85,8 @@ impl Session {
         let state = SessionStateBuilder::new()
             .with_config(config)
             .with_default_features()
+            .with_analyzer_rules(depth::analyzer_rules())
+            .with_optimizer_rules(depth::optimizer_rules())
             .with_optimizer_rule(Arc::new(LatestRewrite))
             .with_optimizer_rule(Arc::new(super::newest::NewestFirst))
             // Before the rule that sorts readings: rollups answer aggregates of a scan, not of rows that are sorted.
@@ -127,11 +130,25 @@ impl Session {
     /// Splits SQL text into statements (so a `;` inside a string literal or comment doesn't
     /// split), for running a script one statement at a time with [`Self::execute`].
     pub fn parse(&self, sql: &str) -> Result<Vec<Statement>> {
-        let state = self.ctx.state();
-        let options = &state.config().options().sql_parser;
-        let dialect = dialect_from_str(options.dialect)
-            .ok_or_else(|| Error::config(format!("unsupported SQL dialect {}", options.dialect)))?;
-        statement::parse(sql, dialect.as_ref(), options.recursion_limit.get())
+        parse(&self.ctx.state(), sql)
+    }
+
+    /// Plans the SQL expression `sql`, such as a condition, on rows with the columns of `schema`.
+    pub fn expression(&self, sql: &str, schema: &DFSchema) -> Result<Expr> {
+        let (state, max_depth) = (self.ctx.state(), self.max_depth());
+        let tokens = statement::tokens(sql, dialect(&state)?.as_ref())?;
+        max_depth.check_tokens(&tokens)?;
+        depth::parsing(depth::operators(&tokens), || {
+            let mut parsed = state.sql_to_expr_with_alias(sql, &state.config().options().sql_parser.dialect)?;
+            depth::balance_condition(&mut parsed.expr);
+            let steps = max_depth.check_expression(&parsed.expr)?;
+            Ok(depth::with_steps(steps, || state.create_logical_expr_from_sql_expr(parsed, schema))?)
+        })
+    }
+
+    /// The limit of the setting `max-query-depth`.
+    fn max_depth(&self) -> MaxDepth {
+        MaxDepth::of(self.ctx.state().config().options())
     }
 
     /// Plans one parsed statement. Statements about rollups run here and return a summary.
@@ -142,7 +159,7 @@ impl Session {
     /// Plans `statement` for a query that has already taken `spent` of its timeout.
     async fn plan(&self, statement: Statement, spent: Duration) -> Result<DataFrame> {
         match statement {
-            Statement::Sql(s) => self.limited(self.plan_sql(*s), spent).await,
+            Statement::Sql(s) => self.limited(self.plan_sql(s), spent).await,
             Statement::Rollup(r) => self.execute_rollup(r).await,
         }
     }
@@ -188,17 +205,23 @@ impl Session {
         Ok(QueryResult { schema, batches, stats })
     }
 
-    async fn plan_sql(&self, statement: datafusion::sql::parser::Statement) -> Result<DataFrame> {
+    async fn plan_sql(&self, statement: Arc<datafusion::sql::parser::Statement>) -> Result<DataFrame> {
+        let steps = self.max_depth().check_statement(&statement)?;
+        depth::planning(steps, self.plan_statement(&statement)).await
+    }
+
+    async fn plan_statement(&self, statement: &datafusion::sql::parser::Statement) -> Result<DataFrame> {
         let started = Instant::now();
-        let tables = self.load_tables(&statement).await?;
+        let tables = self.load_tables(statement).await?;
         let plan = match self.ctx.state().statement_to_plan(statement.clone()).await {
             // It can name a column that a table only has in a newer version. No scan is there to look for one.
             Err(_) if self.lake.any_newer(&tables, started).await? => {
-                self.load_tables(&statement).await?;
-                self.ctx.state().statement_to_plan(statement).await?
+                self.load_tables(statement).await?;
+                self.ctx.state().statement_to_plan(statement.clone()).await?
             }
             plan => plan?,
         };
+        self.max_depth().check_plan(&plan)?;
         Ok(self.ctx.execute_logical_plan(plan).await?)
     }
 
@@ -289,7 +312,7 @@ impl Session {
         let Some(Statement::Sql(select)) = only(planner.parse(query)?) else {
             return Err(Error::invalid(format!("rollup {name}: AS must be followed by one SELECT")));
         };
-        let plan = planner.plan_sql(*select).await?.into_optimized_plan()?;
+        let plan = planner.plan_sql(select).await?.into_optimized_plan()?;
         let (raw, def, order) = definition_of(&plan, name)?;
         let ctx = refresh_session(&self.lake, raw.name(), name).await?;
         let order: Vec<&str> = order.iter().map(String::as_str).collect();
@@ -512,10 +535,39 @@ impl datafusion::execution::context::QueryPlanner for Planner {
         let plan = async {
             check_time_buckets(logical_plan, session.config_options()).await?;
             let plan = split_map_entries(logical_plan)?;
-            planner.create_physical_plan(&plan, session).await
+            depth::physical_planning(&plan, planner.create_physical_plan(&plan, session)).await
         };
         QueryLimits::of(session.config()).enforce(plan).await
     }
+}
+
+/// Plans one SQL query for a DataFusion session of one's own, made from the state of [`Session::context`]. Like
+/// [`Session::sql`], it refuses a query that is too deep, and doesn't need more stack for a longer one. The tables of the lake
+/// aren't loaded ahead, all at once.
+pub async fn plan_query(state: &SessionState, sql: &str) -> Result<LogicalPlan> {
+    let Some(Statement::Sql(statement)) = only(parse(state, sql)?) else {
+        return Err(Error::invalid("expected one SQL query"));
+    };
+    let max_depth = MaxDepth::of(state.config().options());
+    let steps = max_depth.check_statement(&statement)?;
+    let plan = async {
+        let plan = state.statement_to_plan(statement.as_ref().clone()).await?;
+        max_depth.check_plan(&plan).map(|()| plan)
+    };
+    depth::planning(steps, plan).await
+}
+
+/// Splits `sql` into statements, as the settings of a session say.
+fn parse(state: &SessionState, sql: &str) -> Result<Vec<Statement>> {
+    let options = state.config().options();
+    let recursion_limit = options.sql_parser.recursion_limit.get();
+    statement::parse(sql, dialect(state)?.as_ref(), recursion_limit, MaxDepth::of(options))
+}
+
+/// The SQL dialect that the settings of a session name.
+fn dialect(state: &SessionState) -> Result<Box<dyn Dialect>> {
+    let name = state.config().options().sql_parser.dialect;
+    dialect_from_str(name).ok_or_else(|| Error::config(format!("unsupported SQL dialect {name}")))
 }
 
 #[cfg(test)]

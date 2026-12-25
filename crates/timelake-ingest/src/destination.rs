@@ -9,6 +9,7 @@ use timelake::arrow::array::RecordBatch;
 use timelake::{AppendOptions, INDEX_DELETED, Table};
 
 use crate::config::WhenReplaced;
+use crate::error::Error;
 use crate::target::Target;
 
 /// The rows of one client batch, or of all the batches without an id in a flush.
@@ -38,6 +39,15 @@ pub(crate) enum AppendError {
     Never(String),
 }
 
+impl From<AppendError> for Error {
+    fn from(e: AppendError) -> Self {
+        match e {
+            AppendError::Retry(e) => Self::Engine(e),
+            AppendError::Never(why) => Self::Config(why),
+        }
+    }
+}
+
 impl From<timelake::Error> for AppendError {
     fn from(e: timelake::Error) -> Self {
         Self::Retry(e)
@@ -57,7 +67,7 @@ pub(crate) trait Destination: fmt::Debug + Send + Sync {
     async fn known(&self, ids: &[String]) -> Result<Vec<bool>, AppendError>;
 
     /// The rows of a part that is in the table, with the values they have there. `None` if they can't be told from
-    /// others any more, since the table's history doesn't have that commit.
+    /// others: its append had other parts, too, or the table's history doesn't have that commit any more.
     async fn rows(&self, id: &str) -> Result<Option<Vec<RecordBatch>>, AppendError>;
 
     /// The table as the last append left it, if this is one.

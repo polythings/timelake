@@ -136,6 +136,19 @@ setting turns this off: it changes no answer, and leaves out only requests that 
   so it is checked only if k is above the cap.
   The count is an upper bound: for a filter on one of many series, the rows of all count. So a default would refuse
   queries that return few rows. Rollup refreshes have no cap.
+- `max-query-depth` (default 500, 100 in a debug build) is on, since a thread without stack left ends the whole process.
+  - The parser reads a chain of operators in a loop, and makes a tree as deep as the chain is long. It's parsed and planned
+    on a stack of the size it needs (`stacker`), and so are DataFusion's optimizer rules that go down a plan by themselves.
+    DataFusion's own `recursive_protection` is on, and covers the other rules and all visitors.
+  - Everything else works with the stack of the thread that asks for the result: copying, printing, and dropping the plan,
+    and running it. So the limit is half of what runs with 2 MB, and a test runs the deepest queries that it lets through
+    with 1 MB, each in a process of its own.
+  - It counts the plan that DataFusion gets, before it optimizes it. Views and common table expressions that read each other
+    are in each other there. The plan that runs would be a later place: by then, DataFusion has gone down the first one on
+    the caller's stack, and `EXPLAIN` makes a row of an error.
+  - An operator in an expression is a level, and a node of the plan is four, since running it takes about that much more.
+    `UNION`s, projections, and aliases are a quarter: the optimizer makes one of many. Long chains of `OR` in conditions are
+    made into a tree of a few levels.
 
 **Engine:** a DataFusion `TableProvider` per table, optimizer rules (rollup routing, latest-row rewrites, newest-first,
 series order) and the function library ([spec 28](0028-function-library.md)); why DataFusion is in
@@ -188,3 +201,4 @@ Structs, also in lists and maps, get the fields the table has now, a missing one
 - 2026-12-25: files in no order are sorted by all of it, also past a float column (#343).
 - 2026-12-25: copies are found in other partitions if another program partitioned the table in another way (#528).
 - 2026-12-25: copies with a null in the series key are found whatever the other series of their files are.
+- 2026-12-25: a limit on the depth of a query (#559).
