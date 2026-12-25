@@ -209,7 +209,13 @@ async fn an_outdated_query_is_planned_again() {
         } else {
             session.sql_with_stats(query).await
         };
-        result.map(|result| pretty_format_batches_with_schema(result.schema, &result.batches).unwrap().to_string())
+        let rows = result.map(|r| pretty_format_batches_with_schema(r.schema, &r.batches).unwrap().to_string())?;
+        let mut rows: Vec<String> = rows.lines().map(str::to_string).collect();
+        // The newest reading of each series comes in no particular order.
+        if query.is_empty() {
+            rows.sort();
+        }
+        Ok::<_, crate::Error>(rows)
     };
     for (what, change) in changes {
         for query in queries {

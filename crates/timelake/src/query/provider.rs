@@ -47,6 +47,7 @@ use super::scan_files::ScanFiles;
 use super::series_order::Order;
 use super::settings::{FILTER_PUSHDOWN, IN_LIST_PRUNING, READ_DEDUP, READ_DEDUP_STRATEGY};
 use super::stats::{FileStats, file_statistics};
+use crate::error::Error;
 use crate::storage::Storage;
 use crate::summary;
 use crate::table::{LiveEntry, Table};
