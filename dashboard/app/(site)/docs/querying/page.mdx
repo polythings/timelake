@@ -144,6 +144,11 @@ found first. The right side is held in memory, sorted by time per key, and each 
 industrial benchmark's one-second readings (8.6 M rows) with their machines' states took 0.23 s, against 78 s as a
 range join.
 
+- **The right side** can be a table, a subquery, a CTE, `VALUES`, a table function, or another join in parentheses. A statement can have several ASOF joins, also inside each other.
+- **Without keys**, as in `ASOF JOIN s ON p.time >= s.time`, all rows are one series.
+- **Nulls and ties:** a row whose key or time is null has no match. If several right rows have the nearest time, one of them is taken, and which one isn’t defined.
+- **What gives an error:** `USING`, `RIGHT`, `FULL`, `SEMI`, and `ANTI`, conditions in `ON` other than equalities and the one comparison, and anything else that Timelake doesn’t understand. An ASOF join is never run as an ordinary join.
+
 ## Changes, rolling windows and statistics
 
 Window functions over the window's order, named as in pandas:
