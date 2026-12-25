@@ -138,6 +138,30 @@ fn a_new_table_keeps_the_zeros_of_ids() {
     assert_eq!(place.rows("SELECT device FROM a.late WHERE device LIKE '0%'"), ["0012"]);
 }
 
+/// Ids can look like floats, dates, or booleans. Each stays a series of its own, under its name.
+#[test]
+fn a_new_table_has_text_for_ids_that_are_no_whole_numbers() {
+    let place = Place::new();
+    for (name, ids) in [
+        ("exponents", ["12E4", "120000", "13E5"]),
+        ("decimals", ["1.10", "1.1", "2"]),
+        ("dates", ["2026-01-05", "2026-01-06", "2026-01-07"]),
+        ("booleans", ["true", "TRUE", "false"]),
+    ] {
+        let rows: String = ids.iter().map(|id| format!("2026-01-05T00:00:00Z,{id},1e2\n")).collect();
+        let csv = place.file(&format!("{name}.csv"), &format!("time,device,value\n{rows}"));
+        let table = format!("a.{name}");
+        place.run(&[&["import", &table, &csv, "--series-key", "device"], &TIME]);
+        let mut expected = ids.map(|id| format!("{id},100.0"));
+        expected.sort();
+        assert_eq!(place.rows(&format!("SELECT device, value FROM {table} ORDER BY device")), expected);
+    }
+    let numbers =
+        place.file("numbers.csv", "time,device,value\n2026-01-05T00:00:00Z,12,1\n2026-01-05T00:00:00Z,-7,1\n");
+    place.run(&[&["import", "a.numbers", &numbers, "--series-key", "device"], &TIME]);
+    assert_eq!(place.rows("SELECT device + 1 FROM a.numbers ORDER BY device"), ["-6", "13"]);
+}
+
 /// Two series, 12 and 0012, don't become one because the table has numbers. Another number may lose its zeros: it is said.
 #[test]
 fn a_number_in_the_series_key_keeps_its_zeros() {

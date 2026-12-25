@@ -81,7 +81,7 @@ impl TableDef {
             return Ok(Columns { schema: files::parquet_schema(&ctx, &files).await?, guessed: false });
         }
         for file in &files {
-            if let Some(schema) = guess(&ctx, file).await? {
+            if let Some(schema) = guess(&ctx, file, &self.series_key).await? {
                 return Ok(Columns { schema, guessed: true });
             }
         }
@@ -98,8 +98,9 @@ pub(crate) struct Columns {
 }
 
 /// What the first rows of a CSV file look like, or None if it has no rows. Numbers that wouldn't keep all of their digits
-/// are text: they are ids.
-async fn guess(ctx: &SessionContext, file: &Input) -> Result<Option<SchemaRef>> {
+/// are text: they are ids. The columns of the series key are ids too, so only whole numbers aren't text there: `12E4` and
+/// `2026-01-05` name a series, and are no number and no date.
+async fn guess(ctx: &SessionContext, file: &Input, series_key: &[String]) -> Result<Option<SchemaRef>> {
     let Some(rows) = first_rows(ctx, file, ROWS_TO_GUESS_FROM).await? else { return Ok(None) };
     let schema = file.guess(ctx, ROWS_TO_GUESS_FROM).await?;
     let mut fields = vec![];
@@ -113,8 +114,9 @@ async fn guess(ctx: &SessionContext, file: &Input) -> Result<Option<SchemaRef>> 
                 values.len()
             );
         }
-        let numbers = to.is_numeric() && !is_kept(&values, to)?;
-        fields.push(if numbers { Field::new(field.name(), DataType::Utf8, true) } else { field.as_ref().clone() });
+        let is_other_id = series_key.contains(field.name()) && *to != DataType::Int64;
+        let is_text = is_other_id || to.is_numeric() && !is_kept(&values, to)?;
+        fields.push(if is_text { Field::new(field.name(), DataType::Utf8, true) } else { field.as_ref().clone() });
     }
     Ok(Some(Arc::new(Schema::new(fields))))
 }

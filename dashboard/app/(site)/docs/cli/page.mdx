@@ -67,7 +67,7 @@ timelake import iot.readings readings/*.parquet --time-column time --series-key 
 **Types.** A CSV file doesn’t say what its columns are:
 
 - If the table exists, or `--schema` is given, its types count. `0012`, `1e5`, and `2026-01-05` stay as they are in a string column.
-- If `import` creates the table without `--schema`, the types are guessed from the first 1,000 rows of the first file. Numbers that begin with a zero (`0012`) become a string column.
+- If `import` creates the table without `--schema`, the types are guessed from the first 1,000 rows of the first file. Numbers that begin with a zero (`0012`) become a string column. So does each column of the series key, unless it has whole numbers only: `12E4` is an id there, not 120000.
 - An empty field is null.
 
 A value that would change is an error that names the file, the row, and the column, for example `1.239` for a `decimal(10,2)`, a time with nanoseconds, or a later `0012` in a column that was guessed to be a number. The rows of earlier commits stay in the table. If there are none yet, `import` doesn’t create the table. Zeros at the start of a number are an exception, as in `007.5`: in a number column that isn’t part of the series key, they are dropped, and the command says so.
