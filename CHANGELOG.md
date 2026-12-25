@@ -74,6 +74,11 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   request with the same measurement, tags, and time make one row, as in InfluxDB.
 - `timelake-ingest`, a program that runs a pipeline as a service, with a health check and Prometheus metrics. When it is
   told to stop, it commits what it holds and answers the requests that wait for it.
+- Rules in `timelake-ingest` ([docs](https://timelake.dev/docs/ingestion#rules)): a value over or under a limit with
+  hysteresis, one that changes too fast or not at all, a series without new rows, or any condition in SQL on a row. When
+  it begins and when it ends, an event goes to the table `<table>_events`, before the batch is acknowledged. Several
+  processes can take the rows of one source: each incident is raised once and cleared once, also if one of them ends.
+- `Table::rows_of_batch` in Rust returns the rows that the append with a batch id wrote, while the table's history has it.
 - `timelake-catalog`, an Iceberg REST catalog over a warehouse's tables, for engines that find tables through a catalog. It
   keeps no state, so tables need no registration, and what others commit to the bucket is there at the next request. So
   far it serves the configuration, namespaces, tables, and commits to a table, while Timelake's own writers commit to the
@@ -540,6 +545,16 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   conversions: a value it would change is an error. A supplied `_ingest_ts` that doesn't parse is an error too; it was
   replaced with the time of the append.
 - The CLI prints a failed query's error once: DataFusion's errors repeat their cause, and each was printed again.
+- Signal functions (`time_weighted_mean`, `integral`, `counter_diff`, `counter_rate`, and those for gaps and stuck
+  sensors) failed with "runs that overlap in time" on a table with fewer files than the machine has cores, such as one
+  small file ([#499](https://github.com/polythings/timelake/issues/499)), with a filter on few series if files had to be
+  deduplicated on read, on a table without a series key that has to be, and on readings from a `DISTINCT`, a `GROUP BY`,
+  a window, a `UNION ALL`, a join, or a table that isn't Timelake's
+  ([#459](https://github.com/polythings/timelake/issues/459)). Rows that don't come in the order of their time are now
+  sorted first; `EXPLAIN` shows it. Queries of one table that worked before are planned as they were. A `UNION ALL` of
+  large tables that have no series in common worked too, and is sorted now, since the plan doesn't tell whether they do:
+  over 86 million readings, 1.7 s and 2.7 GB instead of 0.5 s and 0.4 GB. The setting `series-order` = `segments` sorts
+  nothing, as before ([#516](https://github.com/polythings/timelake/issues/516)).
 - `time_weighted_mean` over a span of several files per scan partition, such as a month of daily files grouped by
   tag, failed with "runs that overlap in time": each partition now reads a stretch of time, kept to its files. Files
   that need merging are merged with the files of the time they span, not with the whole table.
@@ -726,9 +741,11 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 - With several writers on a table, one append does the maintenance that is due. Before, each writer merged the same files
   at the same time, and one of the merges could be committed. If the append whose turn it is fails or its process ends,
-  another one takes over after 16 appends or 10 minutes. Nothing changes with one writer. Writers with 0.7.0 on the same
-  table still do all that they find due. The new table setting `auto-maintain-by` is `one-append`, or `every-append` for
-  the behavior of before ([#443](https://github.com/polythings/timelake/issues/443)).
+  another one takes over after 16 appends or 10 minutes. Nothing changes with one writer. In a simulation of the
+  TypeScript client with 4 and 8 writers, half of the appends took about half as long. With 8 writers, one in a hundred
+  took longer than before, by 7 to 19%, since one append does the merge. Writers with 0.7.0 on the same table still do
+  all that they find due. The new table setting `auto-maintain-by` is `one-append`, or `every-append` for the behavior of
+  before ([#443](https://github.com/polythings/timelake/issues/443)).
 - The TypeScript client's writer keeps the manifests it has written when another writer commits first, and uses them in
   its next attempt. Before, each attempt of a commit that merges manifests read and wrote them all again
   ([#443](https://github.com/polythings/timelake/issues/443)).
@@ -738,6 +755,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   encodes a head once instead of three times ([#460](https://github.com/polythings/timelake/issues/460)). The expiry of
   snapshots that runs with an append from time to time reads 8 manifests at a time, not one
   ([#479](https://github.com/polythings/timelake/issues/479)).
+- Queries that start together on a table that nothing has loaded yet, such as the panels of a dashboard, load it once,
+  with its manifests, last-value index, and Parquet footers. Each query sent these requests itself ([#56](https://github.com/polythings/timelake/issues/56)).
 - An append no longer fails because other writers committed first ten times in a row, which with several busy writers can
   be a few seconds. It starts over for up to a minute (new table setting `commit-timeout`, for every kind of commit). A
   function with a shorter time limit needs a lower value.

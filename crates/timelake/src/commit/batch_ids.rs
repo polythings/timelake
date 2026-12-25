@@ -16,8 +16,8 @@ use super::history;
 use crate::cache::MetadataFile;
 use crate::error::Result;
 use crate::maintain::is_not_found;
-use crate::property;
 use crate::table::Table;
+use crate::{property, summary};
 
 #[cfg(test)]
 mod tests;
@@ -59,6 +59,30 @@ pub(super) async fn known(table: &Table, ids: &[String]) -> Result<Known> {
     let (files, record) = futures::join!(files.collect::<Vec<_>>(), record);
     let files = files.into_iter().collect::<Result<Vec<_>>>()?;
     Ok(sources.known(ids, &files, record?.as_deref()))
+}
+
+/// The snapshot of the append with the batch id `id`, if the table's history still has it.
+pub(crate) async fn snapshot_of_batch<'t>(table: &'t Table, id: &str) -> Result<Option<&'t SnapshotRef>> {
+    let mut with_files = vec![];
+    for snapshot in history(table) {
+        let summary = &snapshot.summary().additional_properties;
+        if summary.get(summary::BATCH_ID).is_some_and(|known| known == id) {
+            return Ok(Some(snapshot));
+        }
+        with_files.extend(summary.get(summary::BATCH_IDS).map(|uri| (snapshot, uri)));
+    }
+    let files: Vec<_> = with_files
+        .into_iter()
+        .map(|(snapshot, uri)| async move { Ok((snapshot, ids_in(table, uri).await?)) })
+        .collect();
+    let mut files = futures::stream::iter(files).buffered(READS_AT_ONCE);
+    while let Some(read) = files.next().await {
+        let (snapshot, ids) = read?;
+        if ids.contains(id) {
+            return Ok(Some(snapshot));
+        }
+    }
+    Ok(None)
 }
 
 /// Keeps what this process writes to `uri`, a name that nobody has used: the next append doesn't read it.

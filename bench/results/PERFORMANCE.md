@@ -3,6 +3,13 @@
 Measurements for the steps of the performance plan ([the milestone "Fast first queries on object storage"](../../spec/milestones/fast-first-queries.md)), newest first. Each step is
 measured from a laptop (M1 Pro) over the internet, against the numbers before it.
 
+## Exact values in loads and in appends from JavaScript (2026-12-25, #463, #464)
+
+A load takes the types of the table and checks that every value stays as it is. That costs 11% for CSV (5 million rows
+3.01 → 3.35 s) and 5% for Parquet (10 million rows 6.08 → 6.39 s). JavaScript objects are decoded as text and read exactly:
+50,000 objects 117 → 128 ms, or 119 → 133 ms with times as ISO strings. Release builds in turns on a c8gd.2xlarge. Runs and
+method in [`experiments/2026-12-25`](experiments/2026-12-25/README.md).
+
 ## Newest rows by several columns, and of conditions that few rows meet (2026-12-24, #419, #421)
 
 The first query of a process, before → after, with the setting `newest-first` on. Debug builds on a laptop, with a local S3 server.
@@ -743,7 +750,7 @@ hourly Parquet files and imported with `timelake import --no-maintain` (one file
 Measured on the benchmark instance (c8gd.2xlarge, us-east-2) on the S3 tables of the weekly run of 2026-10-16, with
 `timebench run … --reuse --checkpoints maintained --runs 3 --concurrency 1,4,16` and `TIMEBENCH_TIMELAKE_OPTIONS`
 setting the cache; one run per setting, commit `7e38163` (branch `block-cache`). Geometric means over the queries,
-requests over all queries:
+requests over all queries (runs in [`experiments/2026-10-17`](experiments/2026-10-17/README.md)):
 
 | TSBS IoT, S3 | Cache off | Memory (default, 1 MiB blocks) | 256 KiB blocks | Disk, second process |
 |---|---:|---:|---:|---:|

@@ -43,6 +43,8 @@ use crate::table::{LiveEntry, Table};
 use crate::{background, head, lvi};
 
 pub(crate) mod batch_ids;
+#[cfg(test)]
+mod crash;
 mod put;
 mod verify;
 

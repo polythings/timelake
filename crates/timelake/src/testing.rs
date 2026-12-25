@@ -15,6 +15,7 @@ use arrow::array::{Float64Array, Int32Array, RecordBatch, TimestampMicrosecondAr
 use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 use async_trait::async_trait;
 use bytes::Bytes;
+use datafusion::catalog::{CatalogProvider, MemTable, MemoryCatalogProvider, MemorySchemaProvider};
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use object_store::list::{PaginatedListOptions, PaginatedListResult, PaginatedListStore};
@@ -198,11 +199,12 @@ async fn pass(gates: &Mutex<Vec<Gate>>, op: Op, path: &str) {
 /// Which paths a listing leaves out.
 type Hidden = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
-/// An in-memory store with switchable faults, gates and latency, which counts the multipart
-/// uploads left open.
-#[derive(Default)]
+/// A store, in memory unless a test says otherwise, with switchable faults, gates and latency, which counts the
+/// multipart uploads left open.
 pub(crate) struct FaultyStore {
-    inner: Arc<InMemory>,
+    inner: Arc<dyn ObjectStore>,
+    /// The same, if it is in memory.
+    memory: Option<Arc<InMemory>>,
     requests: Arc<Mutex<Requests>>,
     faults: Arc<Mutex<Vec<Fault>>>,
     gates: Arc<Mutex<Vec<Gate>>>,
@@ -221,7 +223,35 @@ impl fmt::Debug for FaultyStore {
     }
 }
 
+impl Default for FaultyStore {
+    fn default() -> Self {
+        Self::in_memory(InMemory::new())
+    }
+}
+
 impl FaultyStore {
+    /// The objects of `inner`, with no faults, and nothing counted.
+    pub(crate) fn on(inner: Arc<dyn ObjectStore>) -> Self {
+        Self {
+            inner,
+            memory: None,
+            requests: Arc::default(),
+            faults: Arc::default(),
+            gates: Arc::default(),
+            latency: Arc::default(),
+            open_uploads: Arc::default(),
+            deleted: Arc::default(),
+            read: Arc::default(),
+            hidden: Arc::default(),
+            no_e_tags: Arc::default(),
+        }
+    }
+
+    fn in_memory(objects: InMemory) -> Self {
+        let objects = Arc::new(objects);
+        Self { memory: Some(objects.clone()), ..Self::on(objects) }
+    }
+
     /// Every path a delete was asked for, in order (whether it existed or not).
     pub(crate) fn deleted(&self) -> Vec<String> {
         self.deleted.lock().unwrap_or_else(PoisonError::into_inner).clone()
@@ -314,9 +344,9 @@ impl FaultyStore {
         self.hidden.lock().unwrap_or_else(PoisonError::into_inner).extend(versions.into_iter().map(newer));
     }
 
-    /// A store with the same objects, no faults, and nothing counted.
+    /// A store with the same objects, no faults, and nothing counted. Only of one in memory.
     pub(crate) fn fork(&self) -> Arc<Self> {
-        Arc::new(Self { inner: Arc::new(self.inner.fork()), ..Self::default() })
+        Arc::new(Self::in_memory(self.memory.as_ref().expect("the objects are in memory").fork()))
     }
 
     /// Every object path in the store.
@@ -803,6 +833,18 @@ pub(crate) fn faulty_lake() -> (Lake, Arc<FaultyStore>) {
 pub(crate) async fn answer(s: &Session, sql: &str) -> Result<String> {
     let rows = s.sql(sql).await?.collect().await?;
     Ok(arrow::util::pretty::pretty_format_batches(&rows)?.to_string())
+}
+
+/// Makes `rows` the table `memory.t.<name>` of `s`, which isn't one of the lake.
+pub(crate) fn memory_table(s: &Session, name: &str, rows: RecordBatch) {
+    let catalog = s.context().catalog("memory").unwrap_or_else(|| {
+        let catalog: Arc<dyn CatalogProvider> = Arc::new(MemoryCatalogProvider::new());
+        catalog.register_schema("t", Arc::new(MemorySchemaProvider::new())).unwrap();
+        s.context().register_catalog("memory", Arc::clone(&catalog));
+        catalog
+    });
+    let table = MemTable::try_new(rows.schema(), vec![vec![rows]]).unwrap();
+    catalog.schema("t").unwrap().register_table(name.to_string(), Arc::new(table)).unwrap();
 }
 
 /// A query's rows as a text table, from a session on an empty lake: for SQL over literal rows.

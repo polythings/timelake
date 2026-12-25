@@ -119,7 +119,7 @@ pub(crate) async fn read(table: &Table, file: &LiveEntry, prefetch: Option<usize
     let decoded = encoded.and_then(|bytes| Some((footer::decode(&bytes, PageIndexPolicy::Optional).ok()?, bytes)));
     let footer = match decoded {
         Some((metadata, bytes)) => DecodedFooter::new(metadata, Some(bytes), file, columns)?,
-        None => DecodedFooter::new(fetch(table.lake(), uri, size, prefetch).await?, None, file, columns)?,
+        None => DecodedFooter::new(fetch_once(table.lake(), uri, size, prefetch).await?, None, file, columns)?,
     };
     cache.insert(uri.to_string(), MetadataFile::Footer(footer.clone()));
     Ok(footer)
@@ -131,7 +131,7 @@ pub(crate) async fn encoded(lake: &Lake, uri: &str, size: u64) -> Result<Bytes> 
         Some(MetadataFile::EncodedFooter(bytes)) => Ok(bytes),
         Some(MetadataFile::Footer(footer)) => footer.encoded(),
         _ => {
-            let bytes = encode(&fetch(lake, uri, size, None).await?)?;
+            let bytes = encode(&fetch_once(lake, uri, size, None).await?)?;
             keep_encoded(lake, uri.to_string(), bytes.clone());
             Ok(bytes)
         }
@@ -196,6 +196,16 @@ fn without_bounds(metadata: ParquetMetaData, columns: &[usize]) -> Result<Parque
 /// cache would hold without counting it.
 fn encode(metadata: &ParquetMetaData) -> Result<Bytes> {
     Ok(footer::encode(metadata)?.into_boxed_slice().into())
+}
+
+/// Like [`fetch`], once for all who need the footer at the same time.
+async fn fetch_once(lake: &Lake, uri: &str, size: u64, prefetch: Option<usize>) -> Result<ParquetMetaData> {
+    let load = || {
+        let (lake, uri) = (lake.clone(), uri.to_string());
+        async move { Ok(Arc::new(fetch(&lake, &uri, size, prefetch).await?)) }
+    };
+    let (_, footer) = lake.caches().loading.footers.load(&uri.to_string(), load).await?;
+    Ok(Arc::unwrap_or_clone(footer))
 }
 
 async fn fetch(lake: &Lake, uri: &str, size: u64, prefetch: Option<usize>) -> Result<ParquetMetaData> {

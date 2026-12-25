@@ -1,0 +1,895 @@
+//! Rules over whole pipelines: the events they write, and that a crash doesn't change them.
+
+use std::ops::Range;
+use std::path::PathBuf;
+
+use rand::rngs::StdRng;
+use rand::{RngExt, SeedableRng};
+use timelake::arrow::util::display::{ArrayFormatter, FormatOptions};
+
+use super::*;
+
+/// A reading of `device` at second `s`.
+fn reading(device: &str, s: u32, value: f64) -> String {
+    format!(r#"{{"time": "2026-01-01T00:{:02}:{:02}Z", "device": "{device}", "value": {value}}}"#, s / 60, s % 60)
+}
+
+/// Every event, in the order of their times: `second state rule device since value`, with `columns`
+/// after them.
+async fn events_with(dir: &TempDir, columns: &str) -> Vec<String> {
+    let more = if columns.is_empty() { String::new() } else { format!(", {columns}") };
+    let second = |column: &str| {
+        format!("CAST(date_part('epoch', {column}) - date_part('epoch', TIMESTAMP '2026-01-01') AS BIGINT)")
+    };
+    let sql = format!(
+        "SELECT {}, state, rule, device, {}, value{more} FROM iot.r_events ORDER BY time, rule, device, state",
+        second("time"),
+        second("since")
+    );
+    let lake = lake(dir);
+    if lake.table("iot.r_events").await.is_err() {
+        return vec![];
+    }
+    let batches = Session::new(lake).sql(&sql).await.unwrap().collect().await.unwrap();
+    let mut lines = vec![];
+    for batch in batches {
+        let options = FormatOptions::default().with_null("-");
+        let columns: Vec<_> = batch.columns().iter().map(|c| ArrayFormatter::try_new(c, &options).unwrap()).collect();
+        let line = |row| columns.iter().map(|c| c.value(row).to_string()).collect::<Vec<_>>().join(" ");
+        lines.extend((0..batch.num_rows()).map(line));
+    }
+    lines
+}
+
+async fn events(dir: &TempDir) -> Vec<String> {
+    events_with(dir, "").await
+}
+
+/// The folder of what the rules keep for the table that has its name now.
+fn kept_for_the_table(dir: &TempDir) -> PathBuf {
+    let versions = std::fs::read_dir(dir.path().join("iot/r/metadata")).unwrap().map(Result::unwrap);
+    let numbered = versions.filter_map(|file| {
+        let name = file.file_name().into_string().ok()?;
+        let number: u64 = name.strip_prefix('v')?.strip_suffix(".metadata.json")?.parse().ok()?;
+        Some((number, file.path()))
+    });
+    let (_, newest) = numbered.max().unwrap();
+    let newest: serde_json::Value = serde_json::from_slice(&std::fs::read(newest).unwrap()).unwrap();
+    dir.path().join("iot/r/ingest/p/rules").join(newest["table-uuid"].as_str().unwrap())
+}
+
+/// The file with version `number` of the state of `part`.
+fn state_file(dir: &TempDir, part: &str, number: u64) -> PathBuf {
+    kept_for_the_table(dir).join(format!("{part}/v{number}.parquet"))
+}
+
+/// Which version of the state of `part` is the newest, or 0 without one.
+fn newest_state(dir: &TempDir, part: &str) -> u64 {
+    if !dir.path().join("iot/r/metadata").is_dir() {
+        return 0;
+    }
+    (1..100).rev().find(|number| state_file(dir, part, *number).is_file()).unwrap_or(0)
+}
+
+const HOT: &str = "rules:\n  - {name: hot, severity: high, range: {column: value, max: 80, hysteresis: 5}}\n";
+const SILENT: &str = "rules: [{name: silent, missing_data: {after: 2h}}]\n";
+
+/// A reading of `device`, `minutes` before now.
+fn ago(device: &str, minutes: i64) -> String {
+    let time = (chrono::Utc::now() - chrono::Duration::minutes(minutes)).to_rfc3339();
+    format!(r#"{{"time": "{time}", "device": "{device}", "value": 1}}"#)
+}
+
+#[tokio::test]
+async fn what_a_rule_finds_is_in_the_events_table_once_a_batch_is_acknowledged() {
+    let dir = TempDir::new().unwrap();
+    let pipeline = Pipeline::open(config(&dir, HOT)).await.unwrap();
+    let first = [reading("a", 1, 81.0), reading("b", 1, 20.0), reading("a", 2, 90.0), "bad".into()];
+    commit(&pipeline, ndjson(&first)).await;
+    assert_eq!(events(&dir).await, ["1 raised hot a 1 81.0"]);
+    // 79 is under the limit, but not by the hysteresis.
+    commit(&pipeline, ndjson(&[reading("a", 3, 79.0), reading("a", 4, 75.0)])).await;
+    let columns = "severity, message, pipeline, source";
+    let expected = [
+        "1 raised hot a 1 81.0 high value is 81, over 80 p iot.r",
+        "4 cleared hot a 1 75.0 high value is 75, back in its range p iot.r",
+    ];
+    assert_eq!(events_with(&dir, columns).await, expected);
+    // One incident with two events, which a consumer can tell apart.
+    let ids = "SELECT count(DISTINCT id) * 10 + count(DISTINCT incident) FROM iot.r_events";
+    assert_eq!(count(&dir, ids).await, 21);
+    let stats = pipeline.stats();
+    assert_eq!((stats.events, stats.rule_skips, stats.rule_errors), (2, 0, 0));
+}
+
+#[tokio::test]
+async fn each_kind_of_rule_looks_at_each_series_by_itself() {
+    let dir = TempDir::new().unwrap();
+    let rules = "rules:
+  - {name: jump, where: device <> 'c', rate_of_change: {column: value, max: 10, per: 1s}}
+  - {name: stuck, flatline: {column: value, for: 3s}}
+  - {name: odd, sql: {when: 12 / value > 2 AND device = 'b', for: 1s, column: value}}\n";
+    let pipeline = Pipeline::open(config(&dir, rules)).await.unwrap();
+    let mut lines = vec![];
+    for (s, a, b, c) in
+        [(0, 1.0, 9.0, 0.0), (1, 30.0, 5.0, 50.0), (2, 30.0, 5.0, 0.0), (3, 30.0, 0.0, 50.0), (4, 30.0, 6.0, 0.0)]
+    {
+        lines.extend([reading("a", s, a), reading("b", s, b), reading("c", s, c)]);
+    }
+    // In commits of their own, or in one: what is remembered makes no difference.
+    for line in &lines[..8] {
+        commit(&pipeline, ndjson(std::slice::from_ref(line))).await;
+    }
+    commit(&pipeline, ndjson(&lines[8..])).await;
+    let expected = [
+        "1 raised jump a 1 30.0",
+        "2 cleared jump a 1 30.0",
+        "2 raised odd b 1 5.0",
+        "4 cleared odd b 1 6.0",
+        "4 raised stuck a 1 30.0",
+    ];
+    assert_eq!(events(&dir).await, expected);
+    // A float divided by zero is infinite, and no error.
+    assert_eq!(pipeline.stats().rule_errors, 0);
+}
+
+/// Readings of two devices in the order they arrive: some late, and two with one time.
+fn arriving() -> Vec<String> {
+    let of = |device: &'static str| move |(s, value): (u32, f64)| reading(device, s, value);
+    let a = [(1, 70.0), (2, 85.0), (4, 90.0), (3, 60.0), (4, 60.0), (5, 74.0), (7, 99.0), (6, 10.0), (8, 95.0)]
+        .map(of("a"));
+    let b = [(1, 99.0), (2, 98.0), (3, 97.0), (5, 70.0), (4, 99.0), (6, 81.0), (7, 82.0), (8, 75.0), (9, 85.0)]
+        .map(of("b"));
+    a.into_iter().zip(b).flat_map(|(a, b)| [a, b]).collect()
+}
+
+/// Those of `lines` in `range`, cut to batches of `size`. With `ids`, a batch has the same id each time it is
+/// cut in this way.
+fn cut(lines: &[String], range: Range<usize>, size: usize, ids: bool) -> Vec<Batch> {
+    let batch = |from: usize| {
+        let until = range.end.min(from + size);
+        let batch = ndjson(&lines[from..until]);
+        if ids { batch.with_id(format!("{from}-{until}")) } else { batch }
+    };
+    range.clone().step_by(size).map(batch).collect()
+}
+
+/// One pipeline commits each of `batches`.
+async fn deliver(dir: &TempDir, rules: &str, batches: Vec<Batch>) {
+    let pipeline = Pipeline::open(config(dir, rules)).await.unwrap();
+    for batch in batches {
+        commit(&pipeline, batch).await;
+    }
+    pipeline.close(LONG).await.unwrap();
+}
+
+const HELD: &str = "rules:
+  - {name: hot, range: {column: value, max: 80, hysteresis: 5}}
+  - {name: longer, range: {column: value, max: 80, for: 2s}}
+  - {name: jump, rate_of_change: {column: value, max: 20, per: 1s}}\n";
+
+/// What a process that ends while it commits a batch was about to store or to send.
+#[derive(Clone, Copy, Debug)]
+enum Stop {
+    Rows,
+    State,
+    Events,
+    Acknowledgement,
+}
+
+/// Puts a file in the place of the events table's data, or of the table if there is none. Nothing can
+/// be written to it until the returned function is called.
+fn block_events(dir: &TempDir) -> impl FnOnce() + use<> {
+    let table = dir.path().join("iot/r_events");
+    let (place, aside) =
+        if table.is_dir() { (table.join("data"), table.join("aside")) } else { (table, dir.path().join("aside")) };
+    let there = place.is_dir();
+    if there {
+        std::fs::rename(&place, &aside).unwrap();
+    }
+    std::fs::write(&place, "").unwrap();
+    move || {
+        std::fs::remove_file(&place).unwrap();
+        if there {
+            std::fs::rename(&aside, &place).unwrap();
+        }
+    }
+}
+
+/// A process that commits `before` and ends at `stop` while it commits `batch`.
+fn process_that_ends(dir: &TempDir, stop: Stop, before: Vec<Batch>, batch: Batch) {
+    let process = Runtime::new().unwrap();
+    let unblock = process.block_on(async {
+        let last = before.last().cloned();
+        deliver(dir, HELD, before).await;
+        let saved = newest_state(dir, "_all");
+        let fault = match stop {
+            Stop::Rows => Fault::HangBefore,
+            Stop::State => Fault::HangAfter,
+            Stop::Events | Stop::Acknowledgement => Fault::None,
+        };
+        let (pipeline, table) = open_faulty(dir, HELD, fault).await;
+        let mut unblock = None;
+        if matches!(stop, Stop::Events) {
+            // The first thing it does is to write the events of the state that is there.
+            if let Some(last) = last {
+                commit(&pipeline, last).await;
+            }
+            unblock = Some(block_events(dir));
+        }
+        let receipt = pipeline.push(batch).unwrap();
+        match stop {
+            Stop::Rows | Stop::State => reach(pipeline.clone(), table, receipt).await,
+            Stop::Events => {
+                let stored = async {
+                    while newest_state(dir, "_all") == saved {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                };
+                tokio::select! {
+                    flushed = pipeline.flush() => panic!("acknowledged without its events: {flushed:?}"),
+                    stored = tokio::time::timeout(SOON, stored) => stored.expect("no state is stored"),
+                }
+            }
+            Stop::Acknowledgement => pipeline.flush().await.unwrap(),
+        }
+        std::mem::forget(pipeline);
+        let stored = matches!(stop, Stop::Events | Stop::Acknowledgement);
+        assert_eq!(newest_state(dir, "_all"), saved + u64::from(stored), "{stop:?}");
+        unblock
+    });
+    process.shutdown_background();
+    if let Some(unblock) = unblock {
+        unblock();
+    }
+}
+
+/// Whatever a process was doing when it ended, the events are the same: no other ones, none twice, with the
+/// same ids. That is so however the source cuts its records into batches the next time, and also if it sends
+/// batches again that the table knows by their ids.
+#[test]
+fn the_events_are_the_same_wherever_a_process_ends() {
+    let lines = arriving();
+    let now = |dir: &TempDir| Runtime::new().unwrap().block_on(events_with(dir, "id, incident"));
+    let undisturbed = TempDir::new().unwrap();
+    Runtime::new().unwrap().block_on(deliver(&undisturbed, HELD, cut(&lines, 0..lines.len(), 1, false)));
+    let expected = now(&undisturbed);
+    assert!(expected.len() > 8, "{expected:?}");
+    for stop in [Stop::Rows, Stop::State, Stop::Events, Stop::Acknowledgement] {
+        // In the third case, the batch has two values for one time, and an older time between them.
+        for (ids, committed, size) in
+            [(false, 0, 5), (false, 6, 4), (false, 6, 7), (false, 9, 18), (true, 4, 3), (true, 6, 4), (true, 0, 18)]
+        {
+            let dir = TempDir::new().unwrap();
+            let (before, batch) = (0..committed, committed..committed + 7);
+            let [ended] = <[Batch; 1]>::try_from(cut(&lines, batch.clone(), 7, ids)).unwrap();
+            process_that_ends(&dir, stop, cut(&lines, before.clone(), 3, ids), ended.clone());
+            // The source goes back to what was acknowledged, or further.
+            for from in [committed, 0] {
+                let batches = if ids {
+                    let mut batches = cut(&lines, from..committed, 3, ids);
+                    batches.push(ended.clone());
+                    batches.extend(cut(&lines, batch.end..lines.len(), size, ids));
+                    batches
+                } else {
+                    cut(&lines, from..lines.len(), size, ids)
+                };
+                Runtime::new().unwrap().block_on(deliver(&dir, HELD, batches));
+                let ids = if ids { "with" } else { "without" };
+                let what = format!("{stop:?} after {committed}, then batches of {size} {ids} ids from {from}");
+                assert_eq!(now(&dir), expected, "{what}");
+            }
+        }
+    }
+}
+
+/// Only the state has them, and nobody may ever send the batch again.
+#[test]
+fn events_that_a_process_left_are_written_without_new_rows() {
+    let dir = TempDir::new().unwrap();
+    process_that_ends(&dir, Stop::Events, vec![], ndjson(&[reading("a", 1, 70.0), reading("a", 2, 90.0)]));
+    Runtime::new().unwrap().block_on(async {
+        assert_eq!(events(&dir).await, [""; 0]);
+        let pipeline = Pipeline::open(config(&dir, HELD)).await.unwrap();
+        let written = async {
+            while pipeline.stats().events == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(SOON, written).await.expect("nobody writes them");
+        assert_eq!(events(&dir).await, ["2 raised hot a 2 90.0"]);
+        // The next ones come from the state, and none of these again.
+        commit(&pipeline, ndjson(&[reading("a", 3, 60.0)])).await;
+        assert_eq!(events(&dir).await.len(), 3);
+        assert_eq!(pipeline.stats().events, 3);
+    });
+}
+
+/// A pipeline that takes line protocol.
+fn with_lines(dir: &TempDir) -> Config {
+    let mut config = config(dir, HOT);
+    let schema = "time:timestamptz, measurement:string, device:string, value:double";
+    config.outputs.table.create.as_mut().unwrap().schema = schema.into();
+    config
+}
+
+/// Lines with the time at the end, or without one, which get that of their arrival.
+fn protocol(id: &str, lines: &str) -> Batch {
+    Batch::new(Payload::LineProtocol { lines: lines.to_owned().into(), unit: EpochUnit::Seconds }).with_id(id)
+}
+
+/// Events, and those of them that are about a row in the table.
+async fn events_and_rows(dir: &TempDir) -> (i64, i64) {
+    let about_rows = "SELECT count(*) FROM iot.r_events e JOIN iot.r USING (time, device, value)";
+    (count(dir, "SELECT count(*) FROM iot.r_events").await, count(dir, about_rows).await)
+}
+
+/// A record without a time gets that of its arrival, which is another one when its batch is sent again. The table
+/// keeps the first, so an event is about that one, also if the first process ended before it got to the rules.
+#[test]
+fn a_batch_sent_again_is_looked_at_as_the_table_has_it() {
+    let config = with_lines;
+    let lines = |id: &str, device: &str, value: u8| protocol(id, &format!("m,device={device} value={value}"));
+    for ends in [false, true] {
+        let dir = TempDir::new().unwrap();
+        if ends {
+            let process = Runtime::new().unwrap();
+            process.block_on(async {
+                let (pipeline, table) = start_faulty(&dir, config(&dir), Fault::HangAfter).await;
+                let receipt = pipeline.push(lines("one", "a", 90)).unwrap();
+                reach(pipeline.clone(), table, receipt).await;
+                std::mem::forget(pipeline);
+            });
+            process.shutdown_background();
+        }
+        Runtime::new().unwrap().block_on(async {
+            let pipeline = Pipeline::open(config(&dir)).await.unwrap();
+            assert_eq!(commit(&pipeline, lines("one", "a", 90)).await.duplicate, ends);
+            assert_eq!(events_and_rows(&dir).await, (1, 1), "ended: {ends}");
+            commit(&pipeline, lines("two", "a", 20)).await;
+            // The sender got no answer to the first one.
+            assert!(commit(&pipeline, lines("one", "a", 90)).await.duplicate);
+            assert_eq!(count(&dir, "SELECT count(*) FROM iot.r").await, 2);
+            assert_eq!(events_and_rows(&dir).await, (2, 2), "ended: {ends}");
+        });
+    }
+}
+
+/// `batch` is in the table, and its process ended before the rules looked at it.
+async fn committed_without_rules(dir: &TempDir, batch: Batch) {
+    let mut without = with_lines(dir);
+    without.rules.clear();
+    commit(&Pipeline::open(without).await.unwrap(), batch).await;
+}
+
+/// The table has its rows in the order of their times, and the rules go by that in which they were sent: what comes
+/// after a newer row is late, also if it is over the limit.
+#[tokio::test]
+async fn rows_that_are_read_back_keep_the_order_in_which_they_were_sent() {
+    let dir = TempDir::new().unwrap();
+    let one = ndjson(&[reading("a", 5, 70.0), reading("a", 4, 99.0)]).with_id("one");
+    let two = [reading("a", 7, 99.0), reading("b", 7, 70.0), reading("a", 6, 20.0), reading("b", 6, 99.0)];
+    let two = ndjson(&two).with_id("two");
+    // Their process ended before the rules looked at them.
+    let without = Pipeline::open(config(&dir, "")).await.unwrap();
+    for batch in [&one, &two] {
+        commit(&without, batch.clone()).await;
+    }
+    let pipeline = Pipeline::open(config(&dir, HOT)).await.unwrap();
+    assert!(commit(&pipeline, one.clone()).await.duplicate);
+    assert_eq!(events(&dir).await, [""; 0]);
+    // Several batches in one flush, one of which is new.
+    let three = ndjson(&[reading("a", 9, 20.0), reading("a", 8, 99.0)]).with_id("three");
+    let receipts = [one, two, three].map(|batch| pipeline.push(batch).unwrap());
+    pipeline.flush().await.unwrap();
+    for (receipt, duplicate) in receipts.into_iter().zip([true, true, false]) {
+        assert_eq!(receipt.committed().await.unwrap().duplicate, duplicate);
+    }
+    assert_eq!(events(&dir).await, ["7 raised hot a 7 99.0", "9 cleared hot a 7 20.0"]);
+}
+
+/// Otherwise the first of them would be late.
+#[tokio::test]
+async fn batches_of_one_flush_are_looked_at_in_the_order_in_which_they_arrived() {
+    for ids in [false, true] {
+        let dir = TempDir::new().unwrap();
+        let pipeline = Pipeline::open(config(&dir, HOT)).await.unwrap();
+        for (s, value) in [(1, 90.0), (2, 20.0), (3, 91.0), (4, 21.0)] {
+            let batch = ndjson(&[reading("a", s, value)]);
+            pipeline.push(if ids { batch.with_id(s.to_string()) } else { batch }).unwrap();
+        }
+        pipeline.flush().await.unwrap();
+        let all =
+            ["1 raised hot a 1 90.0", "2 cleared hot a 1 20.0", "3 raised hot a 3 91.0", "4 cleared hot a 3 21.0"];
+        assert_eq!(events(&dir).await, all, "with ids: {ids}");
+    }
+}
+
+/// Each reading of a batch takes some requests, and a source can send thousands of them again.
+#[tokio::test]
+async fn a_batch_is_read_from_the_table_only_if_the_rules_have_not_seen_it() {
+    let dir = TempDir::new().unwrap();
+    let (pipeline, table) = start_faulty(&dir, with_lines(&dir), Fault::None).await;
+    let batches = [0, 60, 120].map(|s| protocol(&s.to_string(), &format!("m,device=a value=90 {}", 1_767_225_600 + s)));
+    for _ in 0..2 {
+        for batch in &batches {
+            commit(&pipeline, batch.clone()).await;
+        }
+    }
+    assert_eq!((pipeline.stats().duplicates, table.looked_up.load(Ordering::SeqCst)), (3, 0));
+    let unseen = protocol("unseen", "m,device=a value=20 1767225900");
+    committed_without_rules(&dir, unseen.clone()).await;
+    for _ in 0..2 {
+        assert!(commit(&pipeline, unseen.clone()).await.duplicate);
+        assert_eq!(table.looked_up.load(Ordering::SeqCst), 1);
+    }
+    assert_eq!(events_and_rows(&dir).await, (2, 2));
+}
+
+/// Without an answer nobody is told, and the rules don't go on without the rows.
+#[tokio::test]
+async fn rows_that_cannot_be_read_right_now_are_read_again() {
+    let dir = TempDir::new().unwrap();
+    let batch = protocol("one", "m,device=a value=90");
+    committed_without_rules(&dir, batch.clone()).await;
+    let (pipeline, table) = start_faulty(&dir, with_lines(&dir), Fault::None).await;
+    *table.history.lock().unwrap() = History::FailsOnce;
+    assert!(commit(&pipeline, batch).await.duplicate);
+    assert_eq!((table.looked_up.load(Ordering::SeqCst), events_and_rows(&dir).await), (2, (1, 1)));
+}
+
+/// The rows of a batch can't be told from others once its snapshot has expired. Those with a time of their own are
+/// what they were, so nothing that the rules haven't seen is lost. The others have another time in the table.
+#[tokio::test]
+async fn rows_that_the_table_has_forgotten_count_if_they_have_a_time() {
+    let dir = TempDir::new().unwrap();
+    let batch = protocol("one", "m,device=a value=90 1767225600\nm,device=b value=95");
+    committed_without_rules(&dir, batch.clone()).await;
+    let (pipeline, table) = start_faulty(&dir, with_lines(&dir), Fault::None).await;
+    *table.history.lock().unwrap() = History::Expired;
+    assert!(commit(&pipeline, batch).await.duplicate);
+    assert_eq!(events(&dir).await, ["0 raised hot a 0 90.0"]);
+    let stats = pipeline.stats();
+    assert_eq!((events_and_rows(&dir).await, stats.rule_unknown_times, stats.rule_skips), ((1, 1), 1, 0));
+}
+
+/// A table that was dropped has taken what the rules knew of it along, or left it there if whoever dropped it keeps
+/// the files. Another one that gets the name has other rows, and a pipeline that still runs for the old one
+/// doesn't touch what is kept for the new one.
+#[tokio::test]
+async fn a_table_created_again_begins_without_a_state() {
+    let hot = [reading("a", 10, 90.0), reading("b", 10, 20.0)];
+    let rules = format!("{HOT}  - {{name: silent, missing_data: {{after: 2h}}}}\n");
+    for keeps_files in [false, true] {
+        let dir = TempDir::new().unwrap();
+        let old = Pipeline::open(config(&dir, &rules)).await.unwrap();
+        commit(&old, ndjson(&hot)).await;
+        old.sweep().await.unwrap();
+        assert_eq!(events(&dir).await.len(), 3);
+        let (table, aside) = (dir.path().join("iot/r"), dir.path().join("aside"));
+        let kept = kept_for_the_table(&dir).join("_all/v1.parquet");
+        assert!(kept.is_file());
+        if keeps_files {
+            std::fs::rename(&table, &aside).unwrap();
+        } else {
+            lake(&dir).drop_table("iot.r").await.unwrap();
+            assert!(!kept.exists());
+        }
+        // As if there had been no incidents before.
+        lake(&dir).drop_table("iot.r_events").await.unwrap();
+        let new = Pipeline::open(config(&dir, &rules)).await.unwrap();
+        if keeps_files {
+            std::fs::rename(aside.join("ingest"), table.join("ingest")).unwrap();
+            assert!(kept.is_file());
+        }
+        commit(&new, ndjson(&[reading("a", 5, 90.0)])).await;
+        assert_eq!(events(&dir).await, ["5 raised hot a 5 90.0"], "keeps files: {keeps_files}");
+        let states = (newest_state(&dir, "_all"), newest_state(&dir, "_missing_data"));
+        assert_eq!(states, (1, 0));
+
+        old.sweep().await.unwrap();
+        assert!(old.push(ndjson(&[reading("a", 20, 20.0)])).is_err() || old.flush().await.is_err());
+        assert_eq!((newest_state(&dir, "_all"), newest_state(&dir, "_missing_data")), states);
+        commit(&new, ndjson(&[reading("a", 6, 20.0)])).await;
+        assert_eq!(events(&dir).await, ["5 raised hot a 5 90.0", "6 cleared hot a 5 20.0"]);
+    }
+}
+
+/// The state is what keeps rows from being looked at twice, and has the events, so it is stored before
+/// anyone is told.
+#[cfg(unix)]
+#[tokio::test]
+async fn nobody_is_told_before_the_state_is_stored() {
+    let dir = TempDir::new().unwrap();
+    let pipeline = Pipeline::open(config(&dir, &format!("{HOT}buffer: {{max_rows: 1}}"))).await.unwrap();
+    // A link to nothing: there is no state to read, and none can be created.
+    let state = state_file(&dir, "_all", 1);
+    std::fs::create_dir_all(state.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(dir.path().join("nowhere"), &state).unwrap();
+    let receipt = pipeline.push(ndjson(&[reading("a", 1, 90.0)])).unwrap();
+    begins_to_fail(&pipeline).await;
+    assert_eq!(events(&dir).await, [""; 0]);
+    assert_eq!(receipt.committed_within(Duration::ZERO).await, Err(WaitError::TimedOut(Duration::ZERO)));
+
+    std::fs::remove_file(&state).unwrap();
+    assert_eq!(receipt.committed_within(LONG).await.unwrap().rows, 1);
+    assert_eq!(events(&dir).await, ["1 raised hot a 1 90.0"]);
+}
+
+/// Rows that are late, and rows from the future, would change what was found before.
+#[tokio::test]
+async fn rows_out_of_order_are_not_looked_at() {
+    let dir = TempDir::new().unwrap();
+    let pipeline = Pipeline::open(config(&dir, HOT)).await.unwrap();
+    commit(&pipeline, ndjson(&[reading("a", 5, 70.0), reading("a", 4, 99.0), reading("a", 5, 99.0)])).await;
+    let future = r#"{"time": "2999-01-01T00:00:00Z", "device": "a", "value": 99}"#;
+    commit(&pipeline, ndjson(&[future.into(), reading("a", 3, 99.0)])).await;
+    assert_eq!((events(&dir).await, pipeline.stats().rule_skips), (vec![], 4));
+    commit(&pipeline, ndjson(&[reading("a", 6, 99.0)])).await;
+    assert_eq!(events(&dir).await, ["6 raised hot a 6 99.0"]);
+    assert_eq!(count(&dir, "SELECT count(*) FROM iot.r").await, 5);
+}
+
+/// A device that couldn't send for half an hour sends its readings then, in their order. Another one, which
+/// reached another process all the while, is far ahead by that time.
+#[tokio::test]
+async fn a_device_that_was_offline_raises_its_alarms_when_its_readings_arrive() {
+    let dir = TempDir::new().unwrap();
+    let rules = "rules:
+  - {name: hot, range: {column: value, max: 80, hysteresis: 5}}
+  - {name: longer, range: {column: value, max: 80, for: 1m}}\n";
+    let pipeline = Pipeline::open(config(&dir, rules)).await.unwrap();
+    let other = Pipeline::open(config(&dir, rules)).await.unwrap();
+    commit(&pipeline, ndjson(&[reading("a", 0, 20.0), reading("b", 0, 20.0)])).await;
+    for (s, value) in [(600, 90.0), (900, 20.0), (1_800, 21.0)] {
+        commit(&other, ndjson(&[reading("b", s, value)])).await;
+    }
+    // The time after the device is `since`. When an incident ends, it is still the time at which it began,
+    // since both events are about the same incident, and its ids are made from that time.
+    let ahead = ["600 raised hot b 600 90.0", "900 cleared hot b 600 20.0"];
+    assert_eq!(events(&dir).await, ahead);
+
+    let kept = [(60, 85.0), (90, 86.0), (120, 87.0), (300, 20.0), (900, 95.0), (1_200, 60.0)];
+    for (n, readings) in kept.chunks(2).enumerate() {
+        // Together with newer ones of the other device.
+        let newer = reading("b", 1_801 + u32::try_from(n).unwrap(), 21.0);
+        let lines: Vec<_> = readings.iter().map(|(s, value)| reading("a", *s, *value)).chain([newer]).collect();
+        commit(&pipeline, ndjson(&lines)).await;
+    }
+    let expected = [
+        "60 raised hot a 60 85.0",
+        "120 raised longer a 60 87.0",
+        "300 cleared hot a 60 20.0",
+        "300 cleared longer a 60 20.0",
+        ahead[0],
+        "900 raised hot a 900 95.0",
+        ahead[1],
+        "1200 cleared hot a 900 60.0",
+    ];
+    assert_eq!(events(&dir).await, expected);
+    assert_eq!((pipeline.stats().rule_skips, other.stats().rule_skips), (0, 0));
+}
+
+/// Such a device sends what it measures now first, and what it kept after that: this is stored, but late.
+#[tokio::test]
+async fn readings_that_were_kept_raise_nothing_after_a_newer_one() {
+    let dir = TempDir::new().unwrap();
+    let pipeline = Pipeline::open(config(&dir, HOT)).await.unwrap();
+    commit(&pipeline, ndjson(&[reading("a", 0, 20.0)])).await;
+    commit(&pipeline, ndjson(&[reading("a", 1_800, 90.0), reading("a", 60, 95.0)])).await;
+    commit(&pipeline, ndjson(&[reading("a", 120, 20.0), reading("a", 180, 99.0)])).await;
+    commit(&pipeline, ndjson(&[reading("a", 1_860, 20.0)])).await;
+    assert_eq!(events(&dir).await, ["1800 raised hot a 1800 90.0", "1860 cleared hot a 1800 20.0"]);
+    assert_eq!((pipeline.stats().rule_skips, count(&dir, "SELECT count(*) FROM iot.r").await), (3, 6));
+}
+
+/// Processes that share a source by its parts each write the state of theirs.
+#[tokio::test]
+async fn each_part_of_a_source_has_its_own_state() {
+    let dir = TempDir::new().unwrap();
+    let pipeline = Pipeline::open(config(&dir, HOT)).await.unwrap();
+    let other = Pipeline::open(config(&dir, HOT)).await.unwrap();
+    let from = |part: &str, device: &str, s, value| ndjson(&[reading(device, s, value)]).with_partition(part);
+    commit(&pipeline, from("shard-1", "a", 1, 90.0)).await;
+    commit(&other, from("shard-2", "b", 1, 90.0)).await;
+    commit(&other, ndjson(&[reading("c", 1, 90.0)])).await;
+    commit(&pipeline, from("shard-1", "a", 2, 91.0)).await;
+    assert_eq!(events(&dir).await, ["1 raised hot a 1 90.0", "1 raised hot b 1 90.0", "1 raised hot c 1 90.0"]);
+    for part in ["shard-1", "shard-2", "_all"] {
+        assert!(newest_state(&dir, part) > 0, "{part}");
+    }
+    for name in ["", "_all", "../x", "a/b", ".", &"a".repeat(129)] {
+        let refused = pipeline.push(from(name, "a", 3, 1.0)).unwrap_err();
+        assert_eq!(refused, PushError::BadPartition, "{name:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_series_without_new_rows_is_found_by_the_clock() {
+    let dir = TempDir::new().unwrap();
+    let rules = "rules:
+  - {name: silent, missing_data: {after: 2h}, where: device <> 'spare'}
+  - {name: longer, missing_data: {after: 1d, check_every: 10m}}\n";
+    let pipeline = Pipeline::open(config(&dir, rules)).await.unwrap();
+    pipeline.sweep().await.unwrap();
+    assert_eq!(events(&dir).await, [""; 0]);
+
+    let now = chrono::Utc::now();
+    let ago = |device: &str, hours: i64| {
+        let time = (now - chrono::Duration::hours(hours)).to_rfc3339();
+        format!(r#"{{"time": "{time}", "device": "{device}", "value": 1}}"#)
+    };
+    commit(&pipeline, ndjson(&[ago("a", 30), ago("a", 3), ago("b", 1), ago("spare", 5), ago("c", 40)])).await;
+    let found = "SELECT count(*) FROM iot.r_events WHERE ";
+    for _ in 0..2 {
+        pipeline.sweep().await.unwrap();
+        assert_eq!(count(&dir, &format!("{found} true")).await, 3);
+        assert_eq!(count(&dir, &format!("{found} device = 'c' AND state = 'raised'")).await, 2);
+        // The time at which it was overdue, not the one at which somebody looked.
+        let time = format!("{found} rule = 'silent' AND time = since + INTERVAL '2 hours'");
+        assert_eq!(count(&dir, &time).await, 2);
+    }
+    assert!(newest_state(&dir, "_missing_data") > 0);
+
+    commit(&pipeline, ndjson(&[ago("a", 1), ago("c", 25)])).await;
+    pipeline.sweep().await.unwrap();
+    // `a` is back. So is `c`, and by now overdue again.
+    assert_eq!(count(&dir, &format!("{found} device = 'a' AND state = 'cleared'")).await, 1);
+    assert_eq!(count(&dir, &format!("{found} device = 'c' AND state = 'cleared'")).await, 2);
+    assert_eq!(count(&dir, &format!("{found} device = 'c' AND state = 'raised'")).await, 4);
+    assert_eq!(pipeline.stats().events, 8);
+}
+
+/// A device whose clock is wrong is as silent as before, or as heard of.
+#[tokio::test]
+async fn a_row_from_the_future_neither_begins_nor_ends_missing_data() {
+    let dir = TempDir::new().unwrap();
+    let pipeline = Pipeline::open(config(&dir, SILENT)).await.unwrap();
+    commit(&pipeline, ndjson(&[ago("a", 300), ago("b", 60)])).await;
+    pipeline.sweep().await.unwrap();
+    let open = events(&dir).await;
+    assert_eq!(open.len(), 1, "{open:?}");
+    let future = |device: &str| format!(r#"{{"time": "2999-01-01T00:00:00Z", "device": "{device}", "value": 1}}"#);
+    commit(&pipeline, ndjson(&[future("a"), future("b"), future("c")])).await;
+    let state = newest_state(&dir, "_missing_data");
+    pipeline.sweep().await.unwrap();
+    assert_eq!((events(&dir).await, newest_state(&dir, "_missing_data")), (open, state));
+    // Such rows can be kept out.
+    let processor = "processors: [{sql: \"SELECT * FROM batch WHERE time < now() + INTERVAL '1 hour'\"}]\n";
+    let pipeline = Pipeline::open(config(&dir, processor)).await.unwrap();
+    assert_eq!(commit(&pipeline, ndjson(&[future("d"), ago("d", 1)])).await.rows, 1);
+}
+
+/// `config` for a table of which a process may use what it knows for an hour. That is a setting for queries.
+fn with_old_versions(dir: &TempDir, rules: &str) -> Config {
+    let mut config = config(dir, rules);
+    let properties = &mut config.outputs.table.create.as_mut().unwrap().properties;
+    properties.insert("timelake.version-check-interval".into(), "1h".into());
+    config
+}
+
+#[tokio::test]
+async fn a_sweep_sees_what_another_writer_has_just_committed() {
+    let dir = TempDir::new().unwrap();
+    let (sweeps, writes) = (
+        Pipeline::open(with_old_versions(&dir, SILENT)).await.unwrap(),
+        Pipeline::open(with_old_versions(&dir, SILENT)).await.unwrap(),
+    );
+    commit(&sweeps, ndjson(&[ago("a", 300), ago("b", 300)])).await;
+    commit(&writes, ndjson(&[ago("a", 1)])).await;
+    sweeps.sweep().await.unwrap();
+    assert_eq!(count(&dir, "SELECT count(*) FROM iot.r_events WHERE device = 'b'").await, 1);
+    assert_eq!(count(&dir, "SELECT count(*) FROM iot.r_events").await, 1);
+}
+
+/// By an older view, the first device is silent again, and cleared again later, at another time. That the second one
+/// comes back with it makes the append another one: the events table would know the same one.
+#[tokio::test]
+async fn a_process_that_saw_the_table_earlier_does_not_repeat_an_incident() {
+    let dir = TempDir::new().unwrap();
+    let one = Pipeline::open(with_old_versions(&dir, SILENT)).await.unwrap();
+    let two = Pipeline::open(with_old_versions(&dir, SILENT)).await.unwrap();
+    commit(&one, ndjson(&[ago("a", 300), ago("c", 299)])).await;
+    one.sweep().await.unwrap();
+    // The table as the second one knows it from now on.
+    commit(&two, ndjson(&[ago("b", 0)])).await;
+    commit(&one, ndjson(&[ago("a", 60)])).await;
+    one.sweep().await.unwrap();
+    two.sweep().await.unwrap();
+    commit(&one, ndjson(&[ago("a", 30), ago("c", 30)])).await;
+    one.sweep().await.unwrap();
+    let events = events(&dir).await;
+    assert_eq!(events.len(), 4, "{events:#?}");
+}
+
+/// Each commits rows of two devices, sweeps, now and then at the same time as the other, and starts again. An
+/// incident that is raised or cleared twice has two events that differ, or none is there to end it.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_processes_that_sweep_raise_and_clear_every_incident_once() {
+    let rules =
+        "rules:\n  - {name: silent, missing_data: {after: 2h}}\n  - {name: hot, range: {column: value, max: 80}}\n";
+    let mut incidents = 0;
+    for seed in 0..20 {
+        let mut rng = StdRng::seed_from_u64(seed);
+        let dir = TempDir::new().unwrap();
+        let open = async || Pipeline::open(with_old_versions(&dir, rules)).await.unwrap();
+        let mut both = [open().await, open().await];
+        let (mut minutes, mut over, mut times_over) = (6_000, HashSet::new(), 0);
+        for _ in 0..16 {
+            let (who, device) = (rng.random_range(0..2), ["a", "b"][rng.random_range(0..2)]);
+            match rng.random_range(0..12) {
+                0..5 => {
+                    minutes -= rng.random_range(1..350);
+                    let is_over = rng.random_bool(0.5);
+                    let value = if is_over { "\"value\": 90" } else { "\"value\": 1" };
+                    commit(&both[who], ndjson(&[ago(device, minutes).replace("\"value\": 1", value)])).await;
+                    times_over += i64::from(is_over && !over.contains(device));
+                    if is_over {
+                        over.insert(device)
+                    } else {
+                        over.remove(device)
+                    };
+                }
+                5..9 => both[who].sweep().await.unwrap(),
+                9 | 10 => drop(tokio::try_join!(both[0].sweep(), both[1].sweep()).unwrap()),
+                _ => both[who] = open().await,
+            }
+        }
+        commit(&both[0], ndjson(&[ago("a", 1), ago("b", 1)])).await;
+        both[0].sweep().await.unwrap();
+        let of_each = "SELECT incident FROM iot.r_events GROUP BY incident";
+        let wrong = "HAVING count(*) <> 2 OR count(DISTINCT state) <> 2";
+        let wrong = count(&dir, &format!("SELECT count(*) FROM ({of_each} {wrong})")).await;
+        let hot = count(&dir, "SELECT count(DISTINCT incident) FROM iot.r_events WHERE rule = 'hot'").await;
+        assert_eq!((wrong, hot), (0, times_over), "history {seed}: {:#?}", events(&dir).await);
+        incidents += count(&dir, &format!("SELECT count(*) FROM ({of_each})")).await;
+    }
+    assert!(incidents > 40, "{incidents}");
+}
+
+/// The pipeline looks by itself. What came in while it didn't run gets the time to arrive.
+#[tokio::test]
+async fn missing_data_is_looked_for_while_the_pipeline_runs() {
+    let dir = TempDir::new().unwrap();
+    let rules = "rules: [{name: silent, missing_data: {after: 2s, check_every: 1s}}]\nbuffer: {max_age: 1s}\n";
+    commit(&Pipeline::open(config(&dir, "")).await.unwrap(), ndjson(&[reading("a", 1, 1.0)])).await;
+    let pipeline = Pipeline::open(config(&dir, rules)).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(pipeline.stats().events, 0);
+    let found = async {
+        while pipeline.stats().events == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(SOON, found).await.expect("nothing looks for missing data");
+    pipeline.close(LONG).await.unwrap();
+}
+
+/// A mistake in a rule is found when the pipeline is opened, not when nothing is reported.
+#[tokio::test]
+async fn a_rule_that_does_not_fit_the_table_is_refused() {
+    let dir = TempDir::new().unwrap();
+    for (rule, expected) in [
+        ("range: {column: valeu, max: 1}", "no column \"valeu\""),
+        ("flatline: {column: device, for: 1m}", "isn't a number"),
+        ("where: devise = 'a', range: {column: value, max: 1}", "where: "),
+        ("sql: {when: value}", "not a condition"),
+        ("sql: {when: value > 1, clear_when: now() > time}", "sql.clear_when: "),
+        ("where: random() > 0.5, missing_data: {after: 2h}", "random"),
+    ] {
+        let config = config(&dir, &format!("rules: [{{name: r1, {rule}}}]"));
+        let error = Pipeline::open(config).await.expect_err(rule).to_string();
+        assert!(error.contains("r1") && error.contains(expected), "{rule}: {error}");
+    }
+    assert!(lake(&dir).table("iot.r_events").await.is_err(), "there are no rules to write events");
+}
+
+/// A table of that name with something else in it isn't taken for the events.
+#[tokio::test]
+async fn an_events_table_with_other_columns_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let schema = timelake::parse_schema("time:timestamptz, note:string").unwrap();
+    let options = TableOptions { time_column: Some("time".into()), ..TableOptions::default() };
+    lake(&dir).create_table("iot.r_events", &schema, options).await.unwrap();
+    let error = Pipeline::open(config(&dir, HOT)).await.unwrap_err().to_string();
+    assert!(error.contains("outputs.events.table") && error.contains("iot.r_events"), "{error}");
+    // Without rules nobody needs it, and another name helps.
+    drop(Pipeline::open(config(&dir, "")).await.unwrap());
+    let mut other = config(&dir, HOT);
+    other.outputs.events.table = Some("iot.alarms".parse().unwrap());
+    let pipeline = Pipeline::open(other).await.unwrap();
+    commit(&pipeline, ndjson(&[reading("a", 1, 90.0)])).await;
+    assert_eq!(count(&dir, "SELECT count(*) FROM iot.alarms WHERE device = 'a'").await, 1);
+}
+
+/// Nobody is told of a batch before its events are written. So a table that can't take them would be found out
+/// with the first event, and hold up every batch from then on.
+#[tokio::test]
+async fn an_events_table_that_cannot_be_created_is_an_error_at_the_start() {
+    let dir = TempDir::new().unwrap();
+    let place = dir.path().join("iot/r_events");
+    std::fs::create_dir_all(&place).unwrap();
+    std::fs::write(place.join("notes.txt"), "of another program").unwrap();
+    let error = Pipeline::open(config(&dir, HOT)).await.unwrap_err();
+    assert!(matches!(error, Error::Config(_)), "{error:?}");
+    let error = error.to_string();
+    assert!(error.contains("outputs.events.table") && error.contains("notes.txt"), "{error}");
+}
+
+/// A pipeline whose events go to a table that others share.
+fn sharing(dir: &TempDir, name: &str, key: &str) -> Config {
+    let mut config = config(dir, HOT);
+    config.name = name.into();
+    config.outputs.table.name = format!("iot.{name}").parse().unwrap();
+    config.outputs.events.table = Some("iot.alarms".parse().unwrap());
+    let create = config.outputs.table.create.as_mut().unwrap();
+    create.schema = format!("time:timestamptz, {key}:string, value:double");
+    create.series_key = vec![key.into()];
+    config
+}
+
+/// Two pipelines whose series keys differ share a table that isn't there yet.
+#[tokio::test]
+async fn an_events_table_without_the_series_key_is_refused_before_there_are_events() {
+    let dir = TempDir::new().unwrap();
+    let one = Pipeline::open(sharing(&dir, "one", "device")).await.unwrap();
+    let error = Pipeline::open(sharing(&dir, "two", "site")).await.unwrap_err().to_string();
+    assert!(error.contains("iot.alarms") && error.contains("site"), "{error}");
+    drop(Pipeline::open(sharing(&dir, "three", "device")).await.unwrap());
+    commit(&one, ndjson(&[reading("a", 1, 90.0)])).await;
+    assert_eq!(count(&dir, "SELECT count(*) FROM iot.alarms WHERE source = 'iot.one'").await, 1);
+}
+
+/// Both find that the table isn't there. The one that comes second to create it has to look at the other's.
+#[tokio::test(flavor = "multi_thread")]
+async fn of_two_pipelines_that_create_one_events_table_the_second_is_refused() {
+    for _ in 0..20 {
+        let dir = TempDir::new().unwrap();
+        let [one, two] = [("one", "device"), ("two", "site")].map(|(name, key)| {
+            let config = sharing(&dir, name, key);
+            tokio::spawn(async move { Pipeline::open(config).await })
+        });
+        let (one, two) = tokio::try_join!(one, two).unwrap();
+        let refused = [&one, &two].map(|opened| opened.as_ref().err().map(ToString::to_string));
+        let whys: Vec<_> = refused.iter().flatten().collect();
+        assert!(whys.len() == 1 && whys[0].contains("iot.alarms"), "{refused:?}");
+        let (pipeline, key) = if let Ok(one) = one { (one, "device") } else { (two.unwrap(), "site") };
+        commit(&pipeline, ndjson(&[reading("a", 1, 90.0).replace("device", key)])).await;
+        assert_eq!(count(&dir, "SELECT count(*) FROM iot.alarms").await, 1);
+    }
+}
+
+/// A column that gets another name in the events table, since its own is taken there, could get that of the next.
+#[tokio::test]
+async fn columns_of_the_series_key_keep_apart_in_the_events_table() {
+    let dir = TempDir::new().unwrap();
+    let mut config = config(&dir, HOT);
+    let create = config.outputs.table.create.as_mut().unwrap();
+    create.schema = "time:timestamptz, state:string, series_state:string, Rule:long, value:double".into();
+    create.series_key = vec!["state".into(), "series_state".into(), "Rule".into()];
+    let pipeline = Pipeline::open(config).await.unwrap();
+    let row = r#"{"time": "2026-01-01T00:00:01Z", "state": "x", "series_state": "y", "Rule": 7, "value": 90}"#;
+    commit(&pipeline, ndjson(&[row.into()])).await;
+    let sql = "SELECT count(*) FROM iot.r_events WHERE state = 'raised' AND series_series_state = 'x' AND \
+               series_state = 'y' AND \"series_Rule\" = 7";
+    assert_eq!(count(&dir, sql).await, 1);
+}
+
+/// Beginning anew without being asked to could raise what was raised before.
+#[tokio::test]
+async fn a_state_that_cannot_be_read_stops_the_pipeline() {
+    let dir = TempDir::new().unwrap();
+    let pipeline = Pipeline::open(config(&dir, HOT)).await.unwrap();
+    let file = state_file(&dir, "_all", 1);
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "damaged").unwrap();
+    let receipt = pipeline.push(ndjson(&[reading("a", 1, 90.0)])).unwrap();
+    assert_eq!(pipeline.flush().await, Err(WaitError::Stopped));
+    assert_eq!(receipt.committed().await, Err(WaitError::Stopped));
+    assert!(pipeline.stats().failing.unwrap().contains("_all/v1.parquet"), "{:?}", pipeline.stats());
+
+    std::fs::remove_file(&file).unwrap();
+    let pipeline = Pipeline::open(config(&dir, HOT)).await.unwrap();
+    commit(&pipeline, ndjson(&[reading("a", 1, 90.0)])).await;
+    assert_eq!(events(&dir).await, ["1 raised hot a 1 90.0"]);
+}

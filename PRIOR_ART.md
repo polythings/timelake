@@ -138,8 +138,8 @@ columns such as `trace_id`, which aren't in the sort order.
 - [ ] Delta encoding for monotonic integer counters (meters), after a benchmark. ([#55](https://github.com/polythings/timelake/issues/55))
 
 *Read path*
-- [ ] Load each table once when many queries arrive together: one task reloads, the others wait and reuse the
-  result. A dashboard opening sends 10–20 cold queries at once; `Lake::table_recent` doesn't merge concurrent loads. ([#56](https://github.com/polythings/timelake/issues/56))
+- [x] Load each table once when many queries arrive together: one task reloads, the others wait and reuse the
+  result (`flights.rs`). A dashboard opening sends 10–20 cold queries at once. ([#56](https://github.com/polythings/timelake/issues/56))
 - [ ] Answer "list the series" (`SELECT DISTINCT <series key>`) from the last-value index, like the latest-value
   rewrite. ([#57](https://github.com/polythings/timelake/issues/57))
 - [ ] For the local cache (§19.1 P5): a sparse byte-range cache on disk that fetches only the missing gaps, plus

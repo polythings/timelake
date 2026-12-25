@@ -28,18 +28,17 @@ use arrow::array::{Array, ArrayRef, AsArray, Float64Array, Int64Array, ListArray
 use arrow::datatypes::{DataType, Field, FieldRef, Fields, Float64Type, Int64Type, TimeUnit, TimestampMicrosecondType};
 use datafusion::common::{ScalarValue, exec_err, plan_datafusion_err, plan_err};
 use datafusion::error::Result as DfResult;
-use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
-use datafusion::logical_expr::utils::format_state_name;
+use datafusion::logical_expr::function::AccumulatorArgs;
 use datafusion::logical_expr::{
-    Accumulator, AggregateUDF, AggregateUDFImpl, ColumnarValue, GroupsAccumulator, ScalarFunctionArgs, ScalarUDF,
-    ScalarUDFImpl, Signature, Volatility,
+    Accumulator, AggregateUDF, ColumnarValue, GroupsAccumulator, ScalarFunctionArgs, ScalarUDF, ScalarUDFImpl,
+    Signature, Volatility,
 };
 use timelake_format::rollup::FunctionFamily;
 
 use super::functions::literal_arg;
 use super::groups::{AllGroups, OneGroup};
 use super::lists::{list_items, list_of_structs, list_type};
-use super::runs::{Input, Run, RunAggregate, Runs};
+use super::runs::{self, Input, Run, RunAggregate, RunFunction, Runs};
 
 /// What an aggregate returns from a group's joined segment, and how the signal moves between
 /// readings: timelake-format's, as rollups name them.
@@ -47,7 +46,7 @@ pub(crate) use timelake_format::rollup::{Method, SignalFunction as Output};
 
 /// The aggregate function for `output`.
 pub(crate) fn udaf(output: Output) -> AggregateUDF {
-    AggregateUDF::from(SignalAggregate { output, signature: Signature::user_defined(Volatility::Immutable) })
+    runs::udaf(output.name(), output)
 }
 
 /// The scalar function giving what `output` returns for a column of states (`integral_of_state`),
@@ -93,12 +92,6 @@ pub(crate) fn state_type() -> DataType {
     list_type(segment_fields())
 }
 
-#[derive(Debug, PartialEq, Eq, Hash)]
-struct SignalAggregate {
-    output: Output,
-    signature: Signature,
-}
-
 /// The method a call names (its last argument, a string literal), else `forward_fill`.
 fn method_of(args: &AccumulatorArgs<'_>) -> DfResult<Method> {
     // After the readings `(time, value)`, or after a state.
@@ -119,21 +112,13 @@ fn is_list(field: &FieldRef) -> bool {
     matches!(field.data_type(), DataType::List(_))
 }
 
-impl AggregateUDFImpl for SignalAggregate {
-    fn name(&self) -> &'static str {
-        self.output.name()
-    }
-
-    fn signature(&self) -> &Signature {
-        &self.signature
-    }
-
-    fn coerce_types(&self, arg_types: &[DataType]) -> DfResult<Vec<DataType>> {
+impl RunFunction for Output {
+    fn coerce_types(&self, given: &[DataType]) -> DfResult<Vec<DataType>> {
         let text = |t: &DataType| matches!(t, DataType::Utf8 | DataType::LargeUtf8 | DataType::Utf8View);
         // A condition counts as 1 while true: `integral(time, value > limit)` is the seconds above it.
         let value = |t: &DataType| t.is_numeric() || *t == DataType::Boolean;
-        let method = self.output.takes_method();
-        match arg_types {
+        let method = self.takes_method();
+        match given {
             [DataType::List(_)] => Ok(vec![state_type()]),
             [DataType::List(_), m] if method && text(m) => Ok(vec![state_type(), DataType::Utf8]),
             [DataType::Timestamp(_, tz), v] if value(v) => {
@@ -147,24 +132,20 @@ impl AggregateUDFImpl for SignalAggregate {
         }
     }
 
-    fn return_type(&self, _arg_types: &[DataType]) -> DfResult<DataType> {
-        Ok(if self.output == Output::State { state_type() } else { DataType::Float64 })
+    fn return_type(&self) -> DataType {
+        if *self == Self::State { state_type() } else { DataType::Float64 }
     }
 
-    fn state_fields(&self, args: StateFieldsArgs<'_>) -> DfResult<Vec<FieldRef>> {
-        Ok(vec![Arc::new(Field::new(format_state_name(args.name, "segments"), state_type(), true))])
+    fn state_type(&self) -> DataType {
+        state_type()
     }
 
-    fn accumulator(&self, args: AccumulatorArgs<'_>) -> DfResult<Box<dyn Accumulator>> {
-        Ok(Box::new(OneGroup::new(Signal { output: self.output, method: method_of(&args)? })))
+    fn one_group(&self, args: &AccumulatorArgs<'_>) -> DfResult<Box<dyn Accumulator>> {
+        Ok(Box::new(OneGroup::new(Signal { output: *self, method: method_of(args)? })))
     }
 
-    fn groups_accumulator_supported(&self, _args: AccumulatorArgs<'_>) -> bool {
-        true
-    }
-
-    fn create_groups_accumulator(&self, args: AccumulatorArgs<'_>) -> DfResult<Box<dyn GroupsAccumulator>> {
-        Ok(Box::new(AllGroups::new(Signal { output: self.output, method: method_of(&args)? })))
+    fn all_groups(&self, args: &AccumulatorArgs<'_>) -> DfResult<Box<dyn GroupsAccumulator>> {
+        Ok(Box::new(AllGroups::new(Signal { output: *self, method: method_of(args)? })))
     }
 }
 

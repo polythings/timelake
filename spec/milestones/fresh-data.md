@@ -25,7 +25,7 @@ stream.
 |---:|---|---|---|
 | 14 | [Hot tier and seconds-fresh reads](../0014-hot-tier.md) | Planned | – |
 | 36 | [Ingestion and rules](../0036-ingest-and-rules.md) | In progress | unreleased |
-| 37 | [Data to events](../0037-data-to-events.md) | Planned | – |
+| 37 | [Data to events](../0037-data-to-events.md) | In progress | unreleased |
 
 <!-- specs:end -->
 

@@ -39,6 +39,7 @@ flate2 = { workspace = true, optional = true }
 flatbuffers.workspace = true
 futures.workspace = true
 lz4_flex.workspace = true
+object_store.workspace = true
 rand.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
@@ -47,7 +48,8 @@ thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber = { workspace = true, optional = true }
-uuid.workspace = true
+# Ids of events are made from what the event is about.
+uuid = { workspace = true, features = ["v5"] }
 yaml_serde.workspace = true
 zstd = { workspace = true, optional = true }
 

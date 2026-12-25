@@ -14,21 +14,18 @@
 use std::sync::Arc;
 
 use arrow::array::{Array, ArrayRef, AsArray, Float64Array, Int64Array};
-use arrow::datatypes::{
-    DataType, Field, FieldRef, Fields, Int64Type, IntervalUnit, TimeUnit, TimestampMicrosecondType,
-};
+use arrow::datatypes::{DataType, Field, Fields, Int64Type, IntervalUnit, TimeUnit, TimestampMicrosecondType};
 use datafusion::common::{ScalarValue, exec_err, plan_err};
 use datafusion::error::Result as DfResult;
-use datafusion::logical_expr::function::{AccumulatorArgs, StateFieldsArgs};
-use datafusion::logical_expr::utils::format_state_name;
-use datafusion::logical_expr::{Accumulator, AggregateUDF, AggregateUDFImpl, GroupsAccumulator, Signature, Volatility};
+use datafusion::logical_expr::function::AccumulatorArgs;
+use datafusion::logical_expr::{Accumulator, AggregateUDF, GroupsAccumulator};
 use datafusion::prelude::{Expr, lit};
 use timelake_format::rollup::FunctionFamily;
 
 use super::functions::literal_arg;
 use super::groups::{AllGroups, OneGroup};
 use super::lists::{list_items, list_of_structs, list_type};
-use super::runs::{Input, Run, RunAggregate, Runs};
+use super::runs::{self, Input, Run, RunAggregate, RunFunction, Runs};
 use super::time;
 
 /// What a gap aggregate returns from a group's joined run: timelake-format's, as rollups name it.
@@ -36,7 +33,7 @@ pub(crate) use timelake_format::rollup::GapFunction as Output;
 
 /// The aggregate function for `output`.
 pub(crate) fn udaf(output: Output) -> AggregateUDF {
-    AggregateUDF::from(GapAggregate { output, signature: Signature::user_defined(Volatility::Immutable) })
+    runs::udaf(output.name(), output)
 }
 
 /// A threshold (µs) as the interval literal the aggregates take.
@@ -65,12 +62,6 @@ pub(crate) fn state_type() -> DataType {
     list_type(run_fields())
 }
 
-#[derive(Debug, PartialEq, Eq, Hash)]
-struct GapAggregate {
-    output: Output,
-    signature: Signature,
-}
-
 /// The threshold a call names (its last argument, an interval literal of days and smaller units),
 /// in microseconds.
 fn threshold_of(args: &AccumulatorArgs<'_>) -> DfResult<i64> {
@@ -81,18 +72,10 @@ fn threshold_of(args: &AccumulatorArgs<'_>) -> DfResult<i64> {
     Ok(threshold)
 }
 
-impl AggregateUDFImpl for GapAggregate {
-    fn name(&self) -> &'static str {
-        self.output.name()
-    }
-
-    fn signature(&self) -> &Signature {
-        &self.signature
-    }
-
-    fn coerce_types(&self, arg_types: &[DataType]) -> DfResult<Vec<DataType>> {
+impl RunFunction for Output {
+    fn coerce_types(&self, given: &[DataType]) -> DfResult<Vec<DataType>> {
         let interval = DataType::Interval(IntervalUnit::MonthDayNano);
-        match arg_types {
+        match given {
             [DataType::List(_), DataType::Interval(_)] => Ok(vec![state_type(), interval]),
             [DataType::Timestamp(_, tz), DataType::Interval(_)] => {
                 Ok(vec![DataType::Timestamp(TimeUnit::Microsecond, tz.clone()), interval])
@@ -101,28 +84,24 @@ impl AggregateUDFImpl for GapAggregate {
         }
     }
 
-    fn return_type(&self, _arg_types: &[DataType]) -> DfResult<DataType> {
-        Ok(match self.output {
-            Output::Count => DataType::Int64,
-            Output::Seconds => DataType::Float64,
-            Output::State => state_type(),
-        })
+    fn return_type(&self) -> DataType {
+        match self {
+            Self::Count => DataType::Int64,
+            Self::Seconds => DataType::Float64,
+            Self::State => state_type(),
+        }
     }
 
-    fn state_fields(&self, args: StateFieldsArgs<'_>) -> DfResult<Vec<FieldRef>> {
-        Ok(vec![Arc::new(Field::new(format_state_name(args.name, "runs"), state_type(), true))])
+    fn state_type(&self) -> DataType {
+        state_type()
     }
 
-    fn accumulator(&self, args: AccumulatorArgs<'_>) -> DfResult<Box<dyn Accumulator>> {
-        Ok(Box::new(OneGroup::new(Gaps { output: self.output, threshold: threshold_of(&args)? })))
+    fn one_group(&self, args: &AccumulatorArgs<'_>) -> DfResult<Box<dyn Accumulator>> {
+        Ok(Box::new(OneGroup::new(Gaps { output: *self, threshold: threshold_of(args)? })))
     }
 
-    fn groups_accumulator_supported(&self, _args: AccumulatorArgs<'_>) -> bool {
-        true
-    }
-
-    fn create_groups_accumulator(&self, args: AccumulatorArgs<'_>) -> DfResult<Box<dyn GroupsAccumulator>> {
-        Ok(Box::new(AllGroups::new(Gaps { output: self.output, threshold: threshold_of(&args)? })))
+    fn all_groups(&self, args: &AccumulatorArgs<'_>) -> DfResult<Box<dyn GroupsAccumulator>> {
+        Ok(Box::new(AllGroups::new(Gaps { output: *self, threshold: threshold_of(args)? })))
     }
 }
 

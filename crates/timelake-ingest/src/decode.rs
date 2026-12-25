@@ -22,6 +22,7 @@ use crate::error::{Error, Result};
 use crate::halves::Halves;
 use crate::memory::{Budget, values_of};
 use crate::payload::Payload;
+pub(crate) use original::json_lines;
 use original::{items, lines, text};
 use points::{Points, Record, grouped};
 use rows::{Layout, Rows, Value, readable, shorten};

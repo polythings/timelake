@@ -357,7 +357,7 @@ impl From<PushError> for Refusal {
         let status = match e {
             PushError::Full { .. } => StatusCode::TOO_MANY_REQUESTS,
             PushError::TooLarge { .. } => StatusCode::PAYLOAD_TOO_LARGE,
-            PushError::BadId { .. } => StatusCode::BAD_REQUEST,
+            PushError::BadId { .. } | PushError::BadPartition => StatusCode::BAD_REQUEST,
             PushError::Closed => StatusCode::SERVICE_UNAVAILABLE,
         };
         Self::new(status, e.to_string())

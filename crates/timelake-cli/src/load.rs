@@ -411,6 +411,7 @@ impl<'a> Loader<'a> {
             batch_id: id.clone(),
             maintain: self.args.no_maintain.then_some(false),
             properties: id.iter().map(|_| (LOAD_PART.to_owned(), part.clone())).collect(),
+            ..AppendOptions::default()
         };
         let batches = std::mem::take(&mut self.pending);
         let (table, r) = table.append(&batches, opts).await?;
