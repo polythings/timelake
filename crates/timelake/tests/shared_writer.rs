@@ -47,6 +47,8 @@ use timelake_format::table::TableState;
 /// The shared writer's host over the engine's storage.
 struct EngineHost {
     storage: Storage,
+    /// Its clock goes on from here with Tokio's, which a test can pause.
+    opened: (std::time::SystemTime, tokio::time::Instant),
     seed: AtomicU64,
     faults: Arc<Faults>,
     row_group_bytes: Option<usize>,
@@ -94,6 +96,8 @@ struct Faults {
     /// The end of URIs that no GET or no DELETE gets through to.
     unreadable: Mutex<Option<&'static str>>,
     undeletable: Mutex<Option<&'static str>>,
+    /// How many seconds each request takes.
+    seconds: AtomicU64,
 }
 
 /// Work of other writers that a test runs between two steps of a commit.
@@ -169,6 +173,7 @@ impl Upload for BufferedUpload<'_> {
     }
 
     async fn complete(self) -> StoreResult<()> {
+        self.faults.takes_time().await;
         self.faults.open_uploads.fetch_sub(1, Ordering::Relaxed);
         self.storage.write(&self.uri, Bytes::from(self.bytes)).await.map_err(|e| err(&e))
     }
@@ -180,7 +185,9 @@ impl Upload for BufferedUpload<'_> {
 
 impl EngineHost {
     fn new(lake: &Lake) -> Self {
-        Self { storage: lake.storage().clone(), seed: AtomicU64::new(7), faults: Arc::default(), row_group_bytes: None }
+        let opened = (std::time::SystemTime::now(), tokio::time::Instant::now());
+        let (storage, seed) = (lake.storage().clone(), AtomicU64::new(7));
+        Self { storage, opened, seed, faults: Arc::default(), row_group_bytes: None }
     }
 
     /// Another writer commits the version at `uri`: the one before it, a millisecond later.
@@ -195,6 +202,13 @@ impl EngineHost {
 }
 
 impl Faults {
+    async fn takes_time(&self) {
+        let seconds = self.seconds.load(Ordering::Relaxed);
+        if seconds > 0 {
+            tokio::time::sleep(std::time::Duration::from_secs(seconds)).await;
+        }
+    }
+
     /// Carries out an operation, unless it is one that fails.
     async fn run<T>(&self, name: String, operation: impl Future<Output = StoreResult<T>>) -> StoreResult<T> {
         let n = self.operations.fetch_add(1, Ordering::Relaxed) + 1;
@@ -218,6 +232,7 @@ impl Store for &EngineHost {
     type Upload = BufferedUpload<'static>;
 
     async fn get(&self, uri: &str) -> StoreResult<Option<Vec<u8>>> {
+        self.faults.takes_time().await;
         refuse(&self.faults.unreadable, uri)?;
         self.faults.read.lock().unwrap().push(uri.to_string());
         let read = async { Ok(self.storage.read_opt(uri).await.map_err(|e| err(&e))?.map(|b| b.to_vec())) };
@@ -226,6 +241,7 @@ impl Store for &EngineHost {
 
     async fn get_range(&self, uri: &str, start: u64, len: u64) -> StoreResult<Vec<u8>> {
         refuse(&self.faults.unreadable, uri)?;
+        self.faults.takes_time().await;
         let bytes = self.storage.read(uri).await.map_err(|e| err(&e))?;
         let start = usize::try_from(start).unwrap().min(bytes.len());
         let end = start.saturating_add(usize::try_from(len).unwrap()).min(bytes.len());
@@ -233,16 +249,19 @@ impl Store for &EngineHost {
     }
 
     async fn exists(&self, uri: &str) -> StoreResult<bool> {
+        self.faults.takes_time().await;
         self.storage.exists(uri).await.map_err(|e| err(&e))
     }
 
     async fn put(&self, uri: &str, bytes: Vec<u8>) -> StoreResult<()> {
+        self.faults.takes_time().await;
         self.faults.data_write(uri)?;
         let write = async { self.storage.write(uri, Bytes::from(bytes)).await.map_err(|e| err(&e)) };
         self.faults.run(format!("put {uri}"), write).await
     }
 
     async fn put_if_absent(&self, uri: &str, bytes: Vec<u8>) -> StoreResult<bool> {
+        self.faults.takes_time().await;
         self.faults.before_metadata_put.run().await;
         let fault =
             if uri.ends_with(".metadata.json") { self.faults.metadata_put.swap(0, Ordering::Relaxed) } else { 0 };
@@ -285,6 +304,7 @@ impl Store for &EngineHost {
     }
 
     async fn list(&self, prefix: &str) -> StoreResult<Vec<Listed>> {
+        self.faults.takes_time().await;
         self.faults.before_listing.run().await;
         let dir = &prefix[..prefix.rfind('/').unwrap()];
         let list = async { self.storage.list(dir).await.map_err(|e| err(&e)) };
@@ -307,6 +327,7 @@ impl Store for &EngineHost {
     }
 
     async fn delete(&self, uris: &[String]) -> StoreResult<()> {
+        self.faults.takes_time().await;
         if self.faults.refuse_deletes.load(Ordering::Relaxed) && !uris.is_empty() {
             self.faults.refused_deletes.fetch_add(1, Ordering::Relaxed);
             return Err(StoreError::Store("injected refusal to delete".into()));
@@ -329,7 +350,7 @@ impl Store for &EngineHost {
 
 impl Clock for &EngineHost {
     fn now(&self) -> std::time::SystemTime {
-        std::time::SystemTime::now()
+        self.opened.0 + self.opened.1.elapsed()
     }
 
     async fn sleep(&self, duration: std::time::Duration) {
@@ -4296,6 +4317,63 @@ async fn shared_writer_with_an_outdated_head_reads_what_is_new() {
         let all = TableState::load_version(&&host, t.location(), appended.version).await.unwrap();
         assert_eq!(live_entries(&host, from_head).await, live_entries(&host, all).await, "{case}");
     }
+}
+
+/// How many requests an append waits for one after the other, which is most of its time on an object store: each takes a
+/// second here, and nothing else takes any. "Request and byte counts" in CI has the number of all requests; one that is
+/// sent beside another costs no time.
+#[tokio::test(start_paused = true)]
+async fn requests_in_a_row_of_an_append() {
+    let (dir, lake) = temp_lake();
+    let head = dir.path().join("iot/r/metadata/timelake-head");
+    let t = append_values(lake.create_table("iot.r", &schema(), opts()).await.unwrap(), 0..3).await;
+    // Until the table is open, until the version is written, and until the append is done; and the files merged.
+    let append_one = async |i: i32, maintain: bool| {
+        let host = EngineHost::new(&open(dir.path()));
+        host.faults.seconds.store(1, Ordering::Relaxed);
+        let began = tokio::time::Instant::now();
+        let state = TableState::load(&&host, t.location()).await.unwrap();
+        let opened = began.elapsed().as_secs();
+        let committed = Arc::new(AtomicU64::new(0));
+        let at = committed.clone();
+        host.faults.after_metadata_put.set(async move { at.store(began.elapsed().as_secs(), Ordering::Relaxed) });
+        let options = SharedAppend { maintain: Some(maintain), ..SharedAppend::default() };
+        let report = append(&&host, state, &[value(i)], &options).await.unwrap().1;
+        let merged = report.maintenance.map_or(0, |done| done.unwrap().files_rewritten);
+        ([opened, committed.load(Ordering::Relaxed), began.elapsed().as_secs()], merged)
+    };
+    // To the version: the data file, the manifest list and the last-value index of before, the new ones with the
+    // manifest, and the version. After it: its check, the look at the stored head beside the hint, and the new head. To
+    // go on from a head that isn't the newest, or without one, it reads manifests before that look.
+    assert_eq!(append_one(10, false).await, ([1, 5, 8], 0));
+    let outdated = std::fs::read(&head).unwrap();
+    append_one(11, false).await;
+    std::fs::write(&head, &outdated).unwrap();
+    assert_eq!(append_one(12, false).await, ([2, 7, 11], 0), "a head that is one version behind");
+    std::fs::remove_file(&head).unwrap();
+    assert_eq!(append_one(13, false).await, ([2, 7, 11], 0), "no head");
+    assert_eq!(append_one(14, true).await, ([1, 5, 29], 8), "a merge");
+    assert_eq!(append_one(15, true).await, ([1, 5, 8], 0), "nothing to merge");
+}
+
+/// The manifests of all snapshots, which are 100 by default, are read several at a time. A request takes a second, as
+/// above.
+#[tokio::test(start_paused = true)]
+async fn an_expiry_reads_manifests_at_once() {
+    use timelake_format::maintain::{MaintainOptions as SharedMaintain, maintain};
+
+    let (dir, lake) = temp_lake();
+    let mut o = opts();
+    o.properties.insert(property::MAX_SNAPSHOTS.into(), "40".into());
+    let t = append_values(lake.create_table("iot.r", &schema(), o).await.unwrap(), 0..64).await;
+    let host = EngineHost::new(&open(dir.path()));
+    let state = TableState::load(&&host, t.location()).await.unwrap();
+    host.faults.seconds.store(1, Ordering::Relaxed);
+    let began = tokio::time::Instant::now();
+    let expire_only = SharedMaintain { compact: false, retention: false, ..SharedMaintain::default() };
+    let report = maintain(&&host, state, &expire_only).await.unwrap().1;
+    // One after another, it took 150.
+    assert_eq!((report.snapshots_expired, began.elapsed().as_secs()), (24, 31));
 }
 
 /// With a head from before a compaction, a writer reads the manifests that the compaction and later commits have

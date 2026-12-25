@@ -107,7 +107,7 @@ pub async fn append<H: Host>(
         return Ok((table, AppendReport { commit: info, ..AppendReport::default() }));
     }
     table.footers.extend(footers);
-    let _ = table.write_head(host).await;
+    table.write_pointers(host).await;
     let mut report = AppendReport { rows, files: n_files, bytes, commit: info, maintenance: None };
     if !maintains {
         return Ok((table, report));

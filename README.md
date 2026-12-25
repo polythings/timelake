@@ -103,7 +103,7 @@ SELECT * FROM iceberg_scan('s3://lake/wh/iot/readings');   -- reads metadata/ver
 | `timelake.chunk-interval` | `day` | `hour`, `day` or `month` partitions |
 | `timelake.dedup` | on if a series key is set | Rows with the same `(series, time)` count once, the latest write winning: within an append, when the Timelake reader reads, and at compaction |
 | `timelake.retention` | forever | Drop partitions older than this, e.g. `90d` |
-| `timelake.auto-maintain` | `true` | Run compaction, retention and expiry inline after appends |
+| `timelake.auto-maintain` | `true` | Run compaction, retention and expiry inline after appends. Turn it off for tables that a Cloudflare Worker writes to ([why](https://timelake.dev/docs/limitations)) |
 | `timelake.auto-maintain-by` | `one-append` | With several writers, one append does the maintenance that is due, not all of them (`every-append`) |
 | `timelake.compact-min-files` | `8` | Inline compaction merges a size tier once it has this many files |
 | `timelake.compact-cold-after` | `1h` | Inline maintenance rewrites a partition whole once newer data is this far past its end (`off`: size tiers only) |
@@ -125,7 +125,9 @@ SELECT * FROM iceberg_scan('s3://lake/wh/iot/readings');   -- reads metadata/ver
 |---|---|
 | `crates/timelake` | Core library: storage (any object store, read-only HTTPS), catalog, writer, commit layer, maintenance, DataFusion reader |
 | `crates/timelake-format` | Table conventions shared by the engine and the WASM reader (contract, partitions, Iceberg bounds) |
+| `crates/timelake-catalog` | Optional Iceberg REST catalog over the same tables, as a library and a program: reading, so far |
 | `crates/timelake-ingest` | Ingestion library: decode JSON and Arrow, buffer, commit, dead letters |
+| `crates/timelake-service` | What the ingestion and catalog services share: serving HTTP with limits, checking a token |
 | `crates/timelake-cli` | `timelake` command |
 | `crates/timelake-py` | Python package (PyO3 + maturin) |
 | `crates/timelake-wasm` | WebAssembly reader: metadata, pruning, Parquet decoding, latest/range/bucket queries (no I/O) |

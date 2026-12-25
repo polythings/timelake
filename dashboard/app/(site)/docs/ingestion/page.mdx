@@ -7,10 +7,10 @@ export const metadata = { title: "Ingestion" }
 The library is in the repository and not on crates.io yet:
 
 ```bash
-cargo add timelake-ingest --git https://github.com/polythings/timelake
+cargo add timelake-ingest --git https://github.com/polythings/timelake --no-default-features --features http
 ```
 
-It takes batches from the program it runs in, and by [HTTP](#http). Inputs that read from MQTT, Kafka, or Kinesis, a `timelake ingest` command, and rules are [planned](/spec/0036-ingest-and-rules).
+It takes batches from the program it runs in, and by [HTTP](#http). It can also run [as a service](#as-a-service) of its own. Inputs that read from MQTT, Kafka, or Kinesis, and rules are [planned](/spec/0036-ingest-and-rules).
 
 ## A pipeline
 
@@ -228,6 +228,37 @@ This differs from InfluxDB:
 - **With `unknown_fields: ignore`**, a measurement or a tag without a column is left out, and lines that differ in nothing else replace each other. A line none of whose fields has a column makes no row. `stats().ignored` counts such lines, and so does `ignored` in the answer at the input’s own path.
 
 **Set the client’s timeout above `buffer.max_age`.** An answer comes after the commit, 10 s later by default, and Telegraf gives up after 5 s unless its `timeout` says otherwise. It then sends the lines again. These clients give no batch id, so the lines are also written again, and only a table with `dedup` on returns them once ([above](#where-the-guarantee-ends)).
+
+## As a service
+
+The program `timelake-ingest` runs one pipeline with its HTTP inputs:
+
+```bash
+cargo install --git https://github.com/polythings/timelake timelake-ingest
+timelake-ingest pipeline.yaml
+```
+
+`TIMELAKE_INGEST_CONFIG` can name the file instead. `--check` reads it, reports a mistake, and exits, without opening the lake. Logs go to stderr, and `RUST_LOG` sets their level (`info` by default).
+
+```yaml
+service:
+  listen: 0.0.0.0:9464
+  shutdown_timeout: 25s
+```
+
+At `service.listen`, `127.0.0.1:9464` by default, it answers:
+
+- **`/health`** with 200 while the process runs
+- **`/ready`** with 200 while the pipeline can commit, and with 503 while a table can’t be read or written, or the service is stopping
+- **`/metrics`** with counts in Prometheus’ text format: batches, rows, rejected and ignored records, failures, and what the pipeline holds
+
+These paths need no token, and show no data and nothing of the configuration.
+
+**Stopping:** on SIGTERM or Ctrl-C the service takes no new requests, commits what it holds, and answers the requests that wait for it. That takes `shutdown_timeout` at most, and a second more for the last answers. If batches are left then, they weren’t acknowledged, and the service exits with an error. Keep the timeout below the time that the platform waits before it kills the process, 30 s by default in Kubernetes and 10 s for `docker stop`. A second signal ends the service at once, and so does a signal while it is still opening the table.
+
+The service closes its ports as soon as it is told to stop, but a load balancer can go on sending requests there for a few seconds. With several replicas in Kubernetes, give the container a `preStop` pause of about 5 s, and lower `shutdown_timeout` by as much, since the pause counts towards the 30 s.
+
+If the pipeline can’t go on, for example because [the table was dropped](#when-the-table-changes), the service exits with the reason. Let the platform start it again.
 
 ## When the table changes
 
