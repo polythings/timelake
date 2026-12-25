@@ -162,7 +162,15 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - Appends and compaction on a table that another program partitioned, or whose partitioning or `chunk-interval` it
   changed, are an error that says so, in the engine and in the TypeScript client
   ([#318](https://github.com/polythings/timelake/issues/318)). They panicked, or wrote files with a partition value by
-  which other engines skip them, such as the day as the number of a bucket. Queries read such a table as before.
+  which other engines skip them, such as the day as the number of a bucket.
+- Queries on such a table gave a row twice if it had been written again in the other partitioning, `latest` could return
+  the old version, and rollups counted both, without an error
+  ([#528](https://github.com/polythings/timelake/issues/528)). Queries now look for older versions by the files' time
+  and key bounds if the table's metadata has a partitioning that isn't Timelake's. A rollup that an earlier release
+  filled from such rows keeps the wrong sums: drop it and create it again.
+- A row with a null in its series key that was written twice came back twice until compaction removed the older version,
+  if the other series in the two files were apart, and a rollup could count both. Queries went by the lowest and highest
+  value in each file, which leave nulls out ([#538](https://github.com/polythings/timelake/pull/538)).
 - A warehouse is in the folder that you name ([#323](https://github.com/polythings/timelake/issues/323)). If the path had
   a space, `%`, `#`, `?`, `{`, `}`, or a letter such as `ü`, Timelake wrote to another folder beside it, whose name had
   the encoded character: `/data/my lake` became `/data/my%20lake`. The tables' metadata has the path as it is now, too,
@@ -315,9 +323,11 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   says what to do. 0.7.0 and older also go by name when they write. If a name of any
   column has gone to another column, their last-value index can lack series or have values in the wrong column, so
   queries find the newest rows in the data files. If it was the name of a key column, their data files can be sorted by
-  the wrong column and hold copies of readings, so queries also sort each file and remove the copies. Both take longer,
-  the second until `timelake maintain` has rewritten the files, each of them once.
-  Both also happen after `timelake alter` has set `series-key` or `time-column` back that another program had changed
+  the wrong column and hold copies of readings, so queries also sort each file and remove the copies. If it was the time
+  column's, a copy can also lie in another time partition, so queries look for copies by the files' bounds
+  ([#344](https://github.com/polythings/timelake/issues/344)). All of this takes longer, the sorting until `timelake
+  maintain` has rewritten the files, each of them once.
+  It also happens after `timelake alter` has set `series-key` or `time-column` back that another program had changed
   ([#342](https://github.com/polythings/timelake/issues/342)).
   The same goes for a table whose metadata has lost an old schema, whatever changed in it, since the names in it can't
   be checked any more. Some programs remove old schemas when they clean up.
@@ -767,6 +777,10 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Changed
 
+- The TypeScript client's writer waits for less after a commit. It writes the version hint and the head at once, and
+  encodes a head once instead of three times ([#460](https://github.com/polythings/timelake/issues/460)). The expiry of
+  snapshots that runs with an append from time to time reads 8 manifests at a time, not one
+  ([#479](https://github.com/polythings/timelake/issues/479)).
 - **An append keeps the values of its rows as they are, or is an error.** Text and rows from JavaScript could change on
   the way without one. These now fail, with the column and the value in the message, and nothing is written
   ([#464](https://github.com/polythings/timelake/issues/464)):

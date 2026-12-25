@@ -27,7 +27,7 @@ use object_store::{
 };
 use tokio::sync::oneshot;
 
-use iceberg::spec::DataFileBuilder;
+use iceberg::spec::{DataFile, DataFileBuilder};
 use parquet::file::properties::WriterProperties;
 use serde_json::{Value, json};
 use timelake_format::file;
@@ -40,6 +40,7 @@ use crate::write::{write_partition, writer_properties};
 use crate::{AppendOptions, Contract, Lake, Result, Session, Table, TableOptions};
 
 pub(crate) mod commits;
+pub(crate) mod waits;
 
 /// Which operation a [`Fault`] breaks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -172,6 +173,7 @@ struct Gate {
 
 impl Gate {
     async fn pass(self, op: Op, path: &str) {
+        let _open = waits::Open::held(op, path);
         let _ = self.arrived.send((op, path.to_string()));
         let _ = self.release.await;
     }
@@ -649,12 +651,7 @@ pub(crate) async fn append_inserted_at(table: &Table, batches: &[RecordBatch], m
 }
 
 /// Data files of `table` with `batches`, inserted at `micros`, that no commit has.
-pub(crate) async fn new_files(
-    table: &Table,
-    batches: &[RecordBatch],
-    micros: i64,
-    uploads: &Uploads,
-) -> Vec<iceberg::spec::DataFile> {
+pub(crate) async fn new_files(table: &Table, batches: &[RecordBatch], micros: i64, uploads: &Uploads) -> Vec<DataFile> {
     let props = writer_properties(table).unwrap();
     let mut files = vec![];
     for (partition, batches) in sort_and_split(&table.schema(), table.contract(), batches, micros).unwrap() {
@@ -747,24 +744,30 @@ async fn append_as(table: &Table, partition: Option<i32>, batch: RecordBatch, an
         let bytes = rewrite(&storage.read(f.file_path()).await.unwrap());
         let size = bytes.len() as u64;
         storage.write(f.file_path(), bytes).await.unwrap();
-        let mut file = DataFileBuilder::default();
-        file.content(f.content_type())
-            .file_path(f.file_path().to_string())
-            .file_format(f.file_format())
-            .partition(f.partition().clone())
-            .partition_spec_id(spec_id)
-            .record_count(f.record_count())
-            .file_size_in_bytes(size)
-            .column_sizes(f.column_sizes().clone())
-            .value_counts(f.value_counts().clone())
-            .null_value_counts(f.null_value_counts().clone())
-            .nan_value_counts(f.nan_value_counts().clone())
-            .lower_bounds(f.lower_bounds().clone())
-            .upper_bounds(f.upper_bounds().clone());
+        let mut file = builder_of(&f);
+        file.partition_spec_id(spec_id).file_size_in_bytes(size);
         change(&mut file, table);
         files.push(file.build().unwrap());
     }
     commit(table, Change::Append { files, latest: None }, HashMap::new(), uploads).await.unwrap().0
+}
+
+/// A builder of the manifest entry of `f`, without its partitioning and its sort order.
+pub(crate) fn builder_of(f: &DataFile) -> DataFileBuilder {
+    let mut file = DataFileBuilder::default();
+    file.content(f.content_type())
+        .file_path(f.file_path().to_string())
+        .file_format(f.file_format())
+        .partition(f.partition().clone())
+        .record_count(f.record_count())
+        .file_size_in_bytes(f.file_size_in_bytes())
+        .column_sizes(f.column_sizes().clone())
+        .value_counts(f.value_counts().clone())
+        .null_value_counts(f.null_value_counts().clone())
+        .nan_value_counts(f.nan_value_counts().clone())
+        .lower_bounds(f.lower_bounds().clone())
+        .upper_bounds(f.upper_bounds().clone());
+    file
 }
 
 /// Commits table properties that nothing checks.

@@ -20,7 +20,7 @@ use crate::error::{WriteError, WriteResult};
 use crate::head::content::{Contents, HeadBuilder, footer_order};
 use crate::head::{Header, MAX_HEADER, built_in};
 use crate::iceberg::{Entry, ManifestFile};
-use crate::layout::{head_uri, metadata_prefix, metadata_uri, metadata_version};
+use crate::layout::{head_uri, hint_uri, metadata_prefix, metadata_uri, metadata_version};
 use crate::lvi;
 use crate::metadata::{Metadata, TimelakeMetadata};
 use crate::store::Store;
@@ -73,7 +73,7 @@ impl TableState {
         let head = head_uri(location);
         let (head, newest) = futures_util::future::join(host.get(&head), newest_listed(host, location)).await;
         let newest = newest?.ok_or_else(|| WriteError::NotFound(location.to_string()))?;
-        let Some(head) = head?.and_then(|bytes| decode_head(location, &bytes).ok()) else {
+        let Some(mut head) = head?.and_then(|bytes| decode_head(location, &bytes).ok()) else {
             return Self::load_version(host, location, newest).await;
         };
         if head.version == newest {
@@ -82,7 +82,7 @@ impl TableState {
         // The head is of a version committed since, or an older one, or of a dropped table.
         let mut table = Self::load_version(host, location, newest).await?;
         if head.version < newest && head.id().table_uuid == table.id().table_uuid {
-            table.earlier = EarlierFiles::of(&head);
+            table.earlier = head.files.take().map(|files| EarlierFiles::new(&head, files));
         }
         Ok(table)
     }
@@ -155,6 +155,13 @@ impl TableState {
             self.last_values = Some(lvi::fit(&lvi::decode(Bytes::from(bytes))?, &self.schema)?);
         }
         Ok(self.last_values.clone())
+    }
+
+    /// Writes what names this version once it is committed: the version hint, and at the same time the head. Readers
+    /// don't rely on them, so a failure is ignored.
+    pub(crate) async fn write_pointers<S: Store>(&mut self, host: &S) {
+        let (hint, version) = (hint_uri(&self.location), self.version.to_string().into_bytes());
+        let _ = futures_util::future::join(host.put(&hint, version), self.write_head(host)).await;
     }
 
     /// Writes the head of this version unless the stored one is as new. Two writers racing can
