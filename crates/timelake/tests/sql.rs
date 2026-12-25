@@ -4,8 +4,8 @@ pub mod common;
 
 use std::collections::HashMap;
 
-use common::{T0, assert_usable, batch, opts, rows, scalar_i64, schema, strings, temp_lake};
-use timelake::{AppendOptions, Lake, Session, TableOptions};
+use common::{T0, assert_usable, batch, opts, rows, scalar_i64, schema, session, strings, temp_lake};
+use timelake::{AppendOptions, Lake, TableOptions};
 
 /// `SHOW TABLES` and `information_schema` list the lake without blocking the runtime, so they
 /// work on a single-threaded runtime too.
@@ -14,7 +14,7 @@ async fn information_schema_on_current_thread_runtime() {
     let (_dir, lake) = temp_lake();
     lake.create_table("iot.readings", &schema(), opts()).await.unwrap();
     lake.create_table("tags", &schema(), TableOptions::default()).await.unwrap();
-    let s = Session::new(lake.clone());
+    let s = session(lake.clone());
 
     let tables = rows(
         &s,
@@ -39,7 +39,7 @@ async fn queries_run_on_current_thread_runtime() {
     let (_dir, lake) = temp_lake();
     let t = lake.create_table("iot.readings", &schema(), opts()).await.unwrap();
     t.append(&[batch(T0, 10, 1_000_000, 3, |_, _| 1.0)], AppendOptions::default()).await.unwrap();
-    let s = Session::new(lake);
+    let s = session(lake);
     assert_eq!(scalar_i64(&s, "SELECT count(*) FROM iot.readings").await, 30);
 }
 

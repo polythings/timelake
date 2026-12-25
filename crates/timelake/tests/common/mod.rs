@@ -64,10 +64,19 @@ pub fn temp_lake() -> (tempfile::TempDir, Lake) {
     (dir, lake)
 }
 
+/// A session that reads a file of any size in parts, in eight partitions, each of which reads its own: `testing::in_parts`
+/// in the library says why.
+pub fn session(lake: Lake) -> Session {
+    let mut config = Session::config().with_target_partitions(8);
+    config.options_mut().optimizer.repartition_file_min_size = 0;
+    config.options_mut().execution.enable_file_stream_work_stealing = false;
+    Session::with_config(lake, config)
+}
+
 /// Writes to a new table of `lake`, and reads it: files on their own, files that share readings, the latest rows, and a
 /// compacted table. Then it drops another one.
 pub async fn assert_usable(lake: &Lake) {
-    let session = Session::new(lake.clone());
+    let session = session(lake.clone());
     let sum = "SELECT CAST(sum(value) AS BIGINT) FROM iot.readings";
     let mut table = lake.create_table("iot.readings", &schema(), opts()).await.unwrap();
     for (value, expected) in [(1.0, 30), (2.0, 60)] {
