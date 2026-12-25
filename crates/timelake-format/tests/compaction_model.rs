@@ -101,12 +101,13 @@ impl Table {
         }
     }
 
-    /// The options of an inline run or a full one, with or without a limit. Half of the inline ones do only what is an
-    /// append's turn.
+    /// The options of an inline run or a full one, with or without a limit. Most of the inline ones do only what is an
+    /// append's turn, and groups of few files have more parts for that.
     fn options(&mut self, tiered: bool) -> MaintainOptions {
         let max_bytes = self.random.one_in(3).then(|| self.random.below(3 * TARGET));
-        let min_small_files = if tiered { 2 + self.random.index(9) } else { 2 };
-        let turns = (tiered && self.commits > 0 && self.random.one_in(2)).then(|| self.turns());
+        let turns = (tiered && self.commits > 0 && !self.random.one_in(4)).then(|| self.turns());
+        let most = if turns.is_some() { 3 } else { 9 };
+        let min_small_files = if tiered { 2 + self.random.index(most) } else { 2 };
         MaintainOptions { tiered, min_small_files, max_bytes, turns, ..MaintainOptions::default() }
     }
 
