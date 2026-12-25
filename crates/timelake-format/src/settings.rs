@@ -597,11 +597,11 @@ pub static SETTINGS: &[Setting] = &[
     Setting {
         name: "head-read-bytes",
         kind: Kind::Bytes,
-        default: DefaultValue::Value("1048576"),
+        default: DefaultValue::Value("4194304"),
         levels: &[Level::Table],
         since: "0.8.0",
         description: "The most bytes of manifests that `TableWriter` in the TypeScript client reads for the head \
-                      after a commit (1 MiB, about 2,500 data files), if it opened the table when there was no head \
+                      after a commit (4 MiB, about 10,000 data files), if it opened the table when there was no head \
                       of the newest version. After an outdated head it reads only what was added since, whatever the \
                       size of the table. If that is more than this, it writes no head, deletes an older one, and \
                       the first queries take longer. `0` reads nothing.",
