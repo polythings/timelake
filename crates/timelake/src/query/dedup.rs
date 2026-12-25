@@ -646,7 +646,7 @@ mod tests {
             session.sql(&format!("SET datafusion.execution.target_partitions = {partitions}")).await.unwrap();
             for (filter, count) in [("", 1200), ("WHERE value = 0", 800), ("WHERE value = 0 AND device < 5", 800)] {
                 let sql = format!("SELECT count(*) AS n, sum(device) AS s FROM iot.r {filter}");
-                let expected = format!("| {count:<4} | {:<4} |", 2 * count);
+                let expected = format!("| {count} | {} |", 2 * count);
                 let found = answer(&session, &sql).await.unwrap();
                 assert!(found.contains(&expected), "{setting}, {partitions}, {sql}:\n{found}");
             }
