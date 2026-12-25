@@ -531,14 +531,11 @@ impl<S: Stream> Reading<S> {
         }
     }
 
-    /// A closed shard has others that go on with its keys. The list may not have them at once. After another
-    /// process has read the stream, it may not even have a shard that was read already.
+    /// A closed shard has others that go on with its keys. The list may not have them at once, even if another process
+    /// has read them already.
     fn look_for_new_shards(&mut self, wait: Duration) {
         let parents: BTreeSet<_> = self.shards.values().flat_map(|open| &open.shard.parents).collect();
-        let is_missing = |(id, open): (&String, &Open)| {
-            if open.position.ended { !parents.contains(id) } else { !open.is_read() && !open.shard.is_known() }
-        };
-        if self.shards.iter().any(is_missing) {
+        if self.shards.iter().any(|(id, open)| open.position.ended && !parents.contains(id)) {
             self.list(wait);
         }
     }
@@ -649,13 +646,15 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn the_shards_after_one_that_the_list_does_not_have_are_found() {
         let (stream, clock) = stream(1, 24 * 3_600 * SECOND);
+        // The list always has the first shard. One without any would only be asked for again.
+        tokio::time::advance(10 * SECOND).await;
         stream.split(&stream.open_shards()[0].id);
         let mut reading = reading(&stream, &clock, &Shards::new());
         until(&mut reading, |reading| reading.shards.values().filter(|open| !open.position.waits).count() == 3).await;
         stream.set(1_000, Faults { old_list: 1.0, ..Faults::default() });
         let closed = stream.open_shards()[0].id.clone();
         stream.split(&closed);
-        assert!(FakeStream::shards(&stream).unwrap().iter().all(|shard| shard.id != closed));
+        assert_eq!(FakeStream::shards(&stream).unwrap().len(), 1);
         until(&mut reading, |reading| reading.shards.len() == 5).await;
     }
 
@@ -664,12 +663,14 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_shard_is_read_once_the_list_has_it() {
         let (stream, clock) = stream(1, 24 * 3_600 * SECOND);
+        // The list always has the first shard. One without any would only be asked for again.
+        tokio::time::advance(10 * SECOND).await;
         stream.split(&stream.open_shards()[0].id);
         let mut first = reading(&stream, &clock, &Shards::new());
         until(&mut first, |reading| reading.shards.values().filter(|open| !open.position.waits).count() == 3).await;
         stream.set(1_000, Faults { old_list: 1.0, ..Faults::default() });
-        let (shard, _) = stream.put("a", "1");
-        assert!(FakeStream::shards(&stream).unwrap().iter().all(|listed| listed.id != shard));
+        stream.put("a", "1");
+        assert_eq!(FakeStream::shards(&stream).unwrap().len(), 1);
         let mut second = reading(&stream, &clock, &positions(&first));
         until(&mut second, Reading::has_more).await;
         let taken = second.take();
