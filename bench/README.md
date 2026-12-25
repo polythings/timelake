@@ -332,8 +332,8 @@ test of the quick set fails when an entry no longer shows.
 
 ## Beside the last release
 ```bash
-uv run timebench compat                               # all of them: before a release (scripts/release.py runs it)
-uv run timebench compat --quick                       # those that CI runs
+uv run timebench compat                               # all: before a release (scripts/release.py) and once a week
+uv run timebench compat --quick                       # those that CI runs for each pull request
 uv run timebench compat --tables nan --heads arrow    # some; --list says what they are
 uv run timebench compat --release 0.6.0               # beside another version than the last release
 uv run timebench compat --engine DIR                  # another build of the Python package
@@ -387,6 +387,9 @@ its entry and the line in `SHOWN` (`tests/test_compat.py`). If the entry is abou
 with `release=` that version, and the line in `SHOWN` then shows the problem with that release. A full run, and the one
 in CI, fails while an entry about this version no longer shows. An entry is called lasting if it's about damage that the
 last release does to a table, which this version can't repair: that's not an open bug.
+
+All cases run every Sunday in the workflow "Beside the last release", which can also be started by hand. Its summary
+names what was wrong without an issue.
 
 ## Local S3 (RustFS + 20 ms per request)
 On macOS, run RustFS natively (the `rustfs-macos-aarch64` build from its GitHub releases): behind Docker Desktop's
