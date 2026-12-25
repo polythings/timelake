@@ -1,4 +1,5 @@
 /** How the benchmark pages name and color systems, and the shape of a ranking: shared by server and client code. */
+import type { TooLong } from "./bench-faults"
 
 /**
  * A system as a run's header describes it (timebench's `System.title` and `readers`, its own reader first). Runs
@@ -282,6 +283,9 @@ export type Rank = {
   timelake: boolean
   /** Of the queries ranked, how many answers didn't match the reference. */
   wrong?: number
+  /** For query times that faults of the harness made too high: the least that the right value can be, and by how much. */
+  low?: number
+  tooLong?: TooLong
   /** For query times: the best repeat, and a first run's requests, their price and the bytes it read (averaged over
    * the queries; on object storage only). */
   repeat?: number
