@@ -33,7 +33,7 @@ use super::fake::{FakeStream, Faults};
 use super::follow::{Claim, Follower, Output, Settings, Unsettled};
 use super::positions::{Clock, From, Journal};
 use super::reading::{Arrived, Gap, Pace, Taken};
-use super::stream::{Description, Problem, Read, Shard, Stream};
+use super::stream::{Description, Problem, Read, Record, Shard, Stream};
 use crate::commit::Claim as _;
 use crate::numbered::Numbered;
 use crate::stats::StreamStatus;
@@ -364,6 +364,16 @@ impl Output for Writer {
     }
 }
 
+/// A value that was put into the stream.
+#[derive(Clone, Debug)]
+struct Put {
+    shard: String,
+    arrived_at: i64,
+    /// The latest time of the records of the shard up to this one. A start at a time is a place in the shard, the
+    /// first record of that time or a later one, so this one lies behind it if this time isn't before the start.
+    latest: i64,
+}
+
 struct World {
     began: Instant,
     stream: Arc<FakeStream>,
@@ -374,8 +384,8 @@ struct World {
     start: From,
     /// Whether each process would begin at its own beginning, instead of at `start`.
     starts_at_the_newest: bool,
-    /// For each key, the values it was given, in order, with the shard and the time.
-    put: Mutex<BTreeMap<String, Vec<(String, i64)>>>,
+    /// For each key, the values it was given, in order.
+    put: Mutex<BTreeMap<String, Vec<Put>>>,
     /// The time from which on the stream is read, once a process has decided it.
     begins: Mutex<Option<i64>>,
 }
@@ -419,10 +429,19 @@ impl World {
 
     /// Gives `key` its next value.
     fn put(&self, key: &str) {
-        let mut put = self.put.lock().unwrap();
-        let values = put.entry(key.into()).or_default();
-        let (shard, record) = self.stream.put(key, values.len().to_string());
-        values.push((shard, record.arrived_at));
+        self.put_with(key, |value| self.stream.put(key, value));
+    }
+
+    fn put_at(&self, key: &str, arrived_at: i64) {
+        self.put_with(key, |value| self.stream.put_at(key, value, arrived_at));
+    }
+
+    fn put_with(&self, key: &str, put: impl FnOnce(String) -> (String, Record)) {
+        let mut all = self.put.lock().unwrap();
+        let values = all.entry(key.into()).or_default();
+        let (shard, Record { arrived_at, .. }) = put(values.len().to_string());
+        let latest = self.stream.latest(&shard).unwrap();
+        values.push(Put { shard, arrived_at, latest });
     }
 
     fn process(&self, harms: &[(usize, Harm)], random: Option<StdRng>, store_fails: f64) -> Running {
@@ -474,7 +493,7 @@ impl World {
     async fn settle(&self) {
         let left = || {
             let mut missing = self.missing();
-            missing.retain(|(key, n)| !self.is_left_out(key, self.put.lock().unwrap()[key][*n].1));
+            missing.retain(|(key, n)| !self.is_left_out(key, &self.put.lock().unwrap()[key][*n]));
             missing
         };
         let all = async {
@@ -496,15 +515,14 @@ impl World {
         }
     }
 
-    /// Whether what arrived for `key` at this time came before the start, or was deleted before a process
-    /// read it, and one has said so.
-    fn is_left_out(&self, key: &str, arrived_at: i64) -> bool {
-        if self.begins.lock().unwrap().is_some_and(|begins| arrived_at < begins) {
+    /// Whether a value of `key` lies before the start, or was deleted before a process read it, and one has said so.
+    fn is_left_out(&self, key: &str, put: &Put) -> bool {
+        if self.begins.lock().unwrap().is_some_and(|begins| put.latest < begins) {
             return true;
         }
         let gaps = self.table.gaps.lock().unwrap();
         // The shard is the one that they were in, or one before or after it if nobody has seen that one.
-        gaps.iter().any(|gap| covers(gap, arrived_at) && self.stream.has(&gap.shard, key))
+        gaps.iter().any(|gap| covers(gap, put.arrived_at) && self.stream.has(&gap.shard, key))
     }
 
     /// Checks what a table with `dedup` returns, and returns how many rows are there twice. That may only be if
@@ -522,12 +540,12 @@ impl World {
         for (key, row) in &newest {
             let last = put[*key].len() - 1;
             let mut after = put[*key][usize::try_from(row.value).unwrap() + 1..].iter();
-            let lost = after.all(|(_, arrived_at)| self.is_left_out(key, *arrived_at));
+            let lost = after.all(|put| self.is_left_out(key, put));
             assert!(lost, "{key} is {row:?}, and its last value {last}");
         }
         if let Some(begins) = *self.begins.lock().unwrap() {
             // Nobody asked for what came before, so it is neither stored nor missed.
-            let early = rows.iter().find(|row| put[&row.key][usize::try_from(row.value).unwrap()].1 < begins);
+            let early = rows.iter().find(|row| put[&row.key][usize::try_from(row.value).unwrap()].latest < begins);
             assert!(early.is_none(), "{early:?} came before {begins}");
             let gaps = self.table.gaps.lock().unwrap();
             assert!(gaps.iter().all(|gap| gap.times.0 >= begins), "begins at {begins}: {gaps:?}");
@@ -636,6 +654,32 @@ async fn a_first_start_misses_nothing_that_was_deleted_before() {
         there.sort_unstable();
         assert_eq!(there, (first..=11).collect::<Vec<_>>(), "{start:?}");
         world.stop(vec![process]).await;
+    }
+}
+
+/// The shortest form of what history 6534 found. Of the records behind the first one that counts, some arrived a few
+/// ms before the start by their own times. They belong to the batch each time it is read, in one answer or in several.
+#[tokio::test(start_paused = true)]
+async fn a_time_to_begin_at_is_a_place_in_the_shard() {
+    for (first, second) in [(1, 1_000), (1_000, 1)] {
+        for at in 0..60 {
+            let mut world = World::new(1, Duration::from_hours(24), 1);
+            world.start = From::Time(START + 60_000);
+            tokio::time::sleep(61 * SECOND).await;
+            for ms in [-9, 5, -3, 7] {
+                world.put_at("a", START + 60_000 + ms);
+            }
+            world.stream.set(first, Faults::default());
+            let one = world.process(&[(at, Harm::Ends)], None, 0.0);
+            tokio::time::sleep(20 * SECOND).await;
+            world.stream.set(second, Faults::default());
+            let two = world.process(&[], None, 0.0);
+            world.settle().await;
+            assert_eq!((world.check(), world.table.gaps.lock().unwrap().clone()), (0, vec![]));
+            let there: BTreeSet<_> = world.table.rows.lock().unwrap().iter().map(|row| row.value).collect();
+            assert_eq!(there, BTreeSet::from([1, 2, 3]), "ended at step {at}");
+            world.stop(vec![one, two]).await;
+        }
     }
 }
 
@@ -750,8 +794,9 @@ async fn history(seed: u64) {
 /// Histories in which a mistake was found: a list without shards that counted, a batch that got the records of
 /// later shards when it was read again, a gap that began too late, shards after a closed one that were never
 /// found, and a gap that nobody told of because its batch was read again. In the last one, a process that
-/// stood still comes with a record that the stream had deleted when the next process read the batch again.
-const TAUGHT: [u64; 8] = [1017, 6043, 2019, 4046, 5026, 266, 1111, 1547];
+/// stood still comes with a record that the stream had deleted when the next process read the batch again. The mistake
+/// that 6534 found was the model's: [`a_time_to_begin_at_is_a_place_in_the_shard`].
+const TAUGHT: [u64; 9] = [1017, 6043, 2019, 4046, 5026, 266, 1111, 1547, 6534];
 
 #[tokio::test(start_paused = true)]
 async fn whatever_happens_every_record_is_stored_and_the_later_one_counts() {

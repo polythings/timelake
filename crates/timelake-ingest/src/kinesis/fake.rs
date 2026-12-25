@@ -111,10 +111,14 @@ impl FakeStream {
 
     /// Puts a record. Its time of arrival can be a little before that of the one before it.
     pub(super) fn put(&self, key: &str, data: impl Into<Bytes>) -> (String, Record) {
-        let (now, hash) = (self.clock.now(), packed::hash(key));
+        let arrived_at = self.clock.now() - self.lock().random.random_range(0..20);
+        self.put_at(key, data, arrived_at)
+    }
+
+    pub(super) fn put_at(&self, key: &str, data: impl Into<Bytes>, arrived_at: i64) -> (String, Record) {
+        let hash = packed::hash(key);
         let mut state = self.lock();
         state.sequence += state.random.random_range(1..40);
-        let arrived_at = now - state.random.random_range(0..20);
         let sequence_number = state.sequence.to_string();
         let record = Record { sequence_number, partition_key: key.into(), arrived_at, data: data.into() };
         let shard = state.shards.iter_mut().find(|s| {
@@ -123,6 +127,13 @@ impl FakeStream {
         let shard = shard.unwrap();
         shard.records.push(record.clone());
         (shard.shard.id.clone(), record)
+    }
+
+    /// The latest time at which a record of `shard` has arrived.
+    pub(super) fn latest(&self, shard: &str) -> Option<i64> {
+        let state = self.lock();
+        let shard = state.shards.iter().find(|s| s.shard.id == shard)?;
+        shard.records.iter().map(|record| record.arrived_at).max()
     }
 
     /// Whether the records of `key` can be in `shard`.
@@ -208,14 +219,15 @@ impl FakeStream {
         }
         let (kept_since, empty, most) = (state.kept_since(now), state.fails(empty), state.most);
         let shard = state.shards.iter().find(|s| s.shard.id == id).unwrap();
-        let after = |record: &&Record| match &from {
-            From::Oldest => true,
-            From::Time(time) => record.arrived_at >= *time,
-            From::After(last) => record.sequence_number.parse::<u128>().unwrap() > last.parse().unwrap(),
+        let before = |record: &&Record| match &from {
+            From::Oldest => false,
+            From::Time(time) => record.arrived_at < *time,
+            From::After(last) => record.sequence_number.parse::<u128>().unwrap() <= last.parse().unwrap(),
         };
         // The first ones are deleted together, whatever their times say exactly.
         let deleted = shard.records.iter().rposition(|r| r.arrived_at < kept_since).map_or(0, |last| last + 1);
-        let mut there = shard.records[deleted..].iter().filter(after).peekable();
+        // Each of them is a place in the shard. What lies behind it is read, also if it arrived a little earlier.
+        let mut there = shard.records[deleted..].iter().skip_while(before).peekable();
         let records: Vec<_> = if empty { vec![] } else { there.by_ref().take(most).cloned().collect() };
         let behind = there.peek().map_or(0, |next| (now - next.arrived_at).max(1));
         let ended = there.peek().is_none() && shard.closed_at.is_some();
