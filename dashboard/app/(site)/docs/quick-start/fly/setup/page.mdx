@@ -9,11 +9,11 @@ export APP=timelake-ingest BUCKET=timelake-ingest-lake     # names must be uniqu
 export INGEST_TOKEN=$(openssl rand -hex 32)                  # devices and Tigris send it as a bearer token
 fly apps create $APP
 fly storage create --app $APP --name $BUCKET
-fly secrets set --app $APP --stage AWS_ENDPOINT_URL_S3=https://t3.storage.dev AWS_ENDPOINT=https://t3.storage.dev \
-  AWS_REGION=auto INGEST_TOKEN=$INGEST_TOKEN
+fly secrets set --app $APP --stage AWS_ENDPOINT_URL_S3=https://t3.storage.dev AWS_REGION=auto \
+  INGEST_TOKEN=$INGEST_TOKEN
 ```
 
-`fly storage create` makes a Tigris bucket, billed on your Fly bill, and sets four secrets on the app: `BUCKET_NAME`, `AWS_ENDPOINT_URL_S3`, `AWS_ACCESS_KEY_ID`, and `AWS_SECRET_ACCESS_KEY`. It prints the keys once; note them. The second command points the endpoint at `t3.storage.dev`, which Fly recommends for new code, and adds `AWS_ENDPOINT`: Timelake recognises Tigris from `AWS_ENDPOINT`, not from `AWS_ENDPOINT_URL_S3`, and on Tigris it checks for new table versions with a LIST, which is faster there than a HEAD ([Storage](/docs/storage#request-options-trade-offs)).
+`fly storage create` makes a Tigris bucket, billed on your Fly bill, and sets four secrets on the app: `BUCKET_NAME`, `AWS_ENDPOINT_URL_S3`, `AWS_ACCESS_KEY_ID`, and `AWS_SECRET_ACCESS_KEY`. It prints the keys once; note them. The second command points the endpoint at `t3.storage.dev`, which Fly recommends for new code. Timelake recognises Tigris from it, and checks for new table versions with a LIST, which is faster there than a HEAD ([Storage](/docs/storage#request-options-trade-offs)).
 
 ## The table
 

@@ -1,0 +1,44 @@
+[package]
+name = "timelake-catalog"
+description = "An optional, stateless Iceberg REST catalog for Timelake tables, with object storage as its only backend"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+readme = "README.md"
+keywords = ["iceberg", "catalog", "rest", "time-series", "lakehouse"]
+categories = ["database", "web-programming::http-server"]
+# Not on crates.io yet (spec 32).
+publish = false
+
+[features]
+default = ["service"]
+# The binary `timelake-catalog`. A program that has the catalog in it can leave it out.
+service = ["dep:anyhow", "dep:clap", "dep:tracing-subscriber"]
+
+[[bin]]
+name = "timelake-catalog"
+required-features = ["service"]
+
+[dependencies]
+timelake.workspace = true
+timelake-format.workspace = true
+timelake-service.workspace = true
+anyhow = { workspace = true, optional = true }
+axum.workspace = true
+clap = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber = { workspace = true, optional = true }
+
+[dev-dependencies]
+http-body-util.workspace = true
+tempfile.workspace = true
+tower.workspace = true
+
+[lints]
+workspace = true
