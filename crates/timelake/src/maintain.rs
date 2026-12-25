@@ -47,6 +47,9 @@ const WINDOW: Reading = Reading {
     open: 16 << 20,
     at_once: 3,
 };
+/// The same for a file that is sorted, which holds its rows anyway: the fewer windows, the less a sort has to do.
+const WINDOW_TO_SORT: Reading =
+    Reading { window: WindowSize { rows: timelake_format::file::DATA_PAGE_ROWS, bytes: 16 << 20 }, ..WINDOW };
 /// Batches each input of a compaction reads ahead of the merge (decoding overlaps merging).
 const READ_AHEAD: usize = 1;
 /// Rows per batch the merge hands the writer.
@@ -518,7 +521,7 @@ async fn rewrite_partition<'a>(
                     Some(rows).filter(|rows| rows.held <= room)
                 } else {
                     let sorter = RunSorter::new(table.schema(), order.clone(), hold, RUNS, room);
-                    in_task(sort(opened[file].rows(table.schema()), sorter, None)).await?
+                    in_task(sort(opened[file].rows_to_sort(table.schema()), sorter, None)).await?
                 };
                 pieces.sorted(rows.as_ref().map(|rows| rows.held));
                 if rows.is_none() {
@@ -572,7 +575,7 @@ async fn sort_at_once(
     let sorts: Vec<_> = to_sort()
         .map(|(i, (file, _))| {
             let sorter = RunSorter::new(table.schema(), order.clone(), Hold::Rows, RUNS, room);
-            let sort = sort(file.rows(table.schema()), sorter, Some(Arc::clone(&together)));
+            let sort = sort(file.rows_to_sort(table.schema()), sorter, Some(Arc::clone(&together)));
             async move { Ok::<_, Error>((i, in_task(sort).await?)) }
         })
         .collect();
@@ -755,6 +758,11 @@ impl Opened {
     /// The rows in the order of the file, in batches aligned to `schema`, the table's.
     fn rows(&self, schema: SchemaRef) -> FileRows {
         FileRows { reader: self.reader.clone(), windows: self.windows.clone(), schema, rows: None, next_group: 0 }
+    }
+
+    /// Like [`Self::rows`], in larger batches.
+    fn rows_to_sort(&self, schema: SchemaRef) -> FileRows {
+        FileRows { windows: self.windows.clone().read_as(WINDOW_TO_SORT), ..self.rows(schema) }
     }
 
     /// Like [`Self::rows`], but only the columns `order`.

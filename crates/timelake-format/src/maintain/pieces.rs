@@ -10,7 +10,7 @@ use crate::Contract;
 use crate::sort::Hold;
 
 /// The most memory that a merge uses for its files, in target file sizes, unless `compact-memory` says otherwise.
-/// Sorted, a file takes up to two and a half times its size, so one of the target size fits.
+/// Sorted, a file mostly takes up to twice its size, so one of the target size fits.
 const MEMORY_TARGETS: u64 = 3;
 
 impl MaintainOptions {

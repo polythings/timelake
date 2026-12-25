@@ -3,7 +3,7 @@
 //!
 //! A file can have many times its size in Arrow's format. If there is no room for that, [`RunSorter`] sorts runs of
 //! bounded size, compresses each, and merges them ([`Hold`]). It counts what it holds ([`RunSorter::held`]). Compressed
-//! runs are one to two and a half times as large as the file, and the merge has a window of the rows of each in Arrow's
+//! runs are mostly one to two times as large as the file, and the merge has a window of the rows of each in Arrow's
 //! format ([`crate::windows`]). The run that is being filled or sorted comes on top.
 //!
 //! Most files that have to be checked turn out to be in order, such as those from before a column was renamed.

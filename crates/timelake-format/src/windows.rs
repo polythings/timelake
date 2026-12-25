@@ -90,10 +90,16 @@ impl Windows {
         leaves.retain(|leaves| !leaves.is_empty());
         let mut windows = Self { metadata, columns: leaves, how, rows: 1, row_bytes: 0 };
         windows.row_bytes = (0..windows.row_groups()).map(|group| windows.row_bytes_of(group)).max().unwrap_or(0);
+        windows.read_as(how)
+    }
+
+    /// The same columns, read in another way.
+    #[must_use]
+    pub fn read_as(self, how: Reading) -> Self {
         // Texts of unknown length can be far longer than taken here. In the smallest window, that weighs least.
-        let known = windows.all_rows().is_some();
-        windows.rows = if known { how.window.rows_of(windows.row_bytes) } else { how.window.smallest() };
-        windows
+        let known = self.all_rows().is_some();
+        let rows = if known { how.window.rows_of(self.row_bytes) } else { how.window.smallest() };
+        Self { how, rows, ..self }
     }
 
     /// About how much a row takes in Arrow's format, in the row group with the largest ones.
