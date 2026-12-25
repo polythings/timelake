@@ -19,12 +19,13 @@ const WRITERS: i64 = 8;
 enum What {
     Merge,
     Cold,
-    Retention,
+    /// Rows that are past the retention when they are written.
+    Backfill,
     Expiry,
     Rollup,
 }
 
-const ALL: [What; 5] = [What::Merge, What::Cold, What::Retention, What::Expiry, What::Rollup];
+const ALL: [What; 5] = [What::Merge, What::Cold, What::Backfill, What::Expiry, What::Rollup];
 
 impl What {
     /// Table `iot.r`, for which this is due after one more append at `now` µs.
@@ -32,7 +33,7 @@ impl What {
         let (lake, store) = faulty_lake();
         let mut o = opts();
         let set: &[(&str, &str)] = match self {
-            Self::Retention => &[(property::RETENTION, "100h")],
+            Self::Backfill => &[(property::RETENTION, "100h")],
             Self::Expiry => &[(property::MIN_SNAPSHOTS, "1"), (property::MAX_SNAPSHOTS, "2")],
             Self::Merge | Self::Cold | Self::Rollup => &[],
         };
@@ -48,7 +49,7 @@ impl What {
         let (n, first, step) = match self {
             Self::Merge => (7, now, 1),
             Self::Cold => (4, now - 3 * HOUR, 1),
-            Self::Retention => (2, now - 120 * HOUR, 1),
+            Self::Backfill => (2, now - 120 * HOUR, 1),
             // One in each partition, so that there is nothing to merge.
             Self::Expiry => (21, now - 80 * HOUR, HOUR),
             Self::Rollup => (1, now, 1),
@@ -64,7 +65,7 @@ impl What {
         let done = [
             (Self::Merge, report.files_rewritten >= 8),
             (Self::Cold, report.files_rewritten == 4),
-            (Self::Retention, report.files_dropped == 2),
+            (Self::Backfill, report.files_dropped == 2),
             (Self::Expiry, report.snapshots_expired > 0),
             (Self::Rollup, report.rollups_refreshed == 1),
         ];
@@ -189,7 +190,7 @@ async fn one_run_does_the_maintenance_after_several_appends() {
         let again = after.maintain_after(&appended).await.unwrap().1;
         assert!(again.is_noop(), "{what:?}: {again:?}");
         crate::flush().await;
-        let dropped = what == What::Retention;
+        let dropped = what == What::Backfill;
         assert_eq!(count(&reopen(&store)).await == before, !dropped, "{what:?}");
     }
 }

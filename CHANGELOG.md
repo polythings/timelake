@@ -663,9 +663,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 - With several writers on a table, one append does the maintenance that is due. Before, each writer merged the same files
   at the same time, and one of the merges could be committed. If the append whose turn it is fails or its process ends,
-  another one takes over after 16 appends or 10 minutes. CHANGED Nothing changes with one writer. Writers with 0.7.0 on the
-  same table still do all that they find due. The new table setting `auto-maintain-by` is `one-append`, or `every-append`
-  for the behavior of before ([#443](https://github.com/polythings/timelake/issues/443)).
+  another one takes over after 16 appends or 10 minutes. Nothing changes with one writer. Writers with 0.7.0 on the same
+  table still do all that they find due. The new table setting `auto-maintain-by` is `one-append`, or `every-append` for
+  the behavior of before ([#443](https://github.com/polythings/timelake/issues/443)).
 - A commit that others keep getting ahead of tries again for a minute (new table setting `commit-timeout`), not ten times.
 - Rust: `AppendOptions::maintain_later` leaves an append's maintenance to a later `Table::maintain_after`, which takes the
   `AppendResult::appended` of one append or of several joined ones.

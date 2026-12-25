@@ -367,14 +367,26 @@ mod tests {
         let drops = |t: &Turns| t.retention(&c, &[file()]);
         assert_eq!(who(&times(20, 1), drops), [3, 19]);
         assert_eq!(who(&times(6, 60 * MINUTE), drops), [3, 4, 5, 6]);
-        // Rows that are too old when they are written.
-        let late = |t: &Turns| t.retention(&c, &[PlanFile { added_by: 5, ..file() }]);
-        assert_eq!(who(&times(20, 1), late), [5]);
-        let first = |t: &Turns| t.retention(&c, &[PlanFile { added_by: 3, ..file() }]);
-        assert_eq!(who(&times(20, 1)[2..], first), [3, 19]);
-        // The commit that added the file isn't listed anymore.
-        assert_eq!(who(&times(20, 1)[3..], first), (4..=20).collect::<Vec<_>>());
         assert_eq!(who(&times(2, 1), drops), [0; 0]);
+    }
+
+    #[test]
+    fn one_append_drops_a_backfill_that_was_past_the_retention_when_it_was_written() {
+        let c = contract(&[(property::RETENTION, "1h")]);
+        let mut all = commits(&"a".repeat(20), 1);
+        for commit in &mut all {
+            commit.timestamp_ms += 30 * 24 * 60 * MINUTE;
+        }
+        let added_by = |n: i64| {
+            let files = [PlanFile { added_by: n, ..file() }];
+            let c = &c;
+            move |t: &Turns| t.retention(c, &files)
+        };
+        assert_eq!(who(&all, added_by(5)), [5]);
+        assert_eq!(who(&all, added_by(3)), [3, 19]);
+        assert_eq!(who(&all[2..], added_by(3)), [3, 19]);
+        // The commit that added the file isn't listed anymore.
+        assert_eq!(who(&all[3..], added_by(3)), (4..=20).collect::<Vec<_>>());
     }
 
     #[test]
