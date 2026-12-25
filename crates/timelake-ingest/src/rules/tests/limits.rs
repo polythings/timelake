@@ -165,6 +165,101 @@ async fn a_rule_for_missing_data_that_fails_keeps_no_other_from_looking() {
     }
 }
 
+/// So many groups have a place, as well as so many series. An older row of another group can't be told from one that was
+/// forgotten.
+#[tokio::test]
+async fn groups_are_forgotten_like_series() {
+    let rule = "{name: r, per: [site], late_rows: count, settle: 1h, too_often: {count: 2, within: 1h}}";
+    let (kind, _, log) = alone(rule, "{max_rule_series: 2}").await;
+    let at = |site, time| Row { site, ..row(time, "a", 0.0) };
+    kind.commit("one", &[at("p", 10), at("p", 11), at("q", 12), at("r", 13), at("s", 14)]).await;
+    let known = kind.rules.journal.read(WHOLE).await.unwrap();
+    assert!((1..=2).contains(&known.state.groups.len()), "{:?}", known.state.groups.keys());
+    let border = known.state.whole.border.unwrap();
+    assert!(border >= START + 12 * SECOND, "{border}");
+    kind.rules.journal.keep(WHOLE, known);
+    let before = kind.rules.counters.snapshot().rule_skips;
+    let mut events = log.keys();
+    kind.commit("two", &[at("p", 10), at("p", 11), at("t", 10), at("t", 11)]).await;
+    events.sort();
+    let mut after = log.keys();
+    after.sort();
+    assert_eq!(after, events);
+    assert_eq!(
+        kind.rules.counters.snapshot().rule_skips,
+        before + 2,
+        "those of p have a place, since it has an incident"
+    );
+}
+
+/// Nobody can tell whether a row that is older than all that are remembered has counted.
+#[tokio::test]
+async fn rows_that_are_no_longer_remembered_are_counted() {
+    let rule = "{name: r, late_rows: count, too_often: {count: 2, within: 1s}}";
+    let (kind, _, _) = alone(rule, "{max_occurrences: 2}").await;
+    let counted = || {
+        let stats = kind.rules.counters.snapshot();
+        (stats.rule_rows_forgotten, stats.rule_skips)
+    };
+    kind.commit("one", &[row(1, "a", 0.0), row(11, "a", 0.0)]).await;
+    assert_eq!(counted(), (0, 0));
+    kind.commit("two", &[row(21, "a", 0.0), row(31, "a", 0.0)]).await;
+    assert_eq!(counted(), (2, 0));
+    kind.commit("three", &[row(5, "a", 0.0)]).await;
+    assert_eq!(counted(), (2, 1));
+
+    // All series together have a limit, too.
+    let (kind, _, _) = alone(rule, "{max_rule_series: 1, max_occurrences: 100}").await;
+    kind.commit("one", &(1..=11).map(|n| row(n * 10, "a", 0.0)).collect::<Vec<_>>()).await;
+    let known = kind.rules.journal.read(WHOLE).await.unwrap();
+    let left: usize = known.state.series.values().map(|s| s.rules["r"].waits.as_ref().unwrap().hashes.len()).sum();
+    assert!(left <= 10);
+    let forgotten = usize::try_from(kind.rules.counters.snapshot().rule_rows_forgotten).unwrap();
+    assert_eq!(forgotten, 11 - left);
+}
+
+/// The clock of the device is wrong, and its rows would hide all later ones.
+#[tokio::test]
+async fn an_occurrence_from_the_future_does_not_count() {
+    let kind = Kind::new("{name: r, late_rows: count, too_often: {count: 2, within: 1h}}").await;
+    let (objects, log) = (Arc::new(InMemory::new()), Arc::<Log>::default());
+    let journal = kind.journal(&objects, &log);
+    kind.look(&journal, &[row(4_000, "a", 1.0), row(4_001, "a", 1.0)], 1).await;
+    journal.publish(WHOLE).await.unwrap();
+    assert_eq!((log.lines(), kind.rules.counters.snapshot().rule_skips), (vec![], 2));
+}
+
+/// A run of late rows from before the end of an incident isn't another one.
+#[tokio::test]
+async fn late_rows_begin_no_incident_before_the_end_of_the_last_one() {
+    let kind = Kind::new("{name: r, settle: 20s, late_rows: count, too_often: {count: 2, within: 10s}}").await;
+    let (objects, log) = (Arc::new(InMemory::new()), Arc::<Log>::default());
+    let journal = kind.journal(&objects, &log);
+    kind.look(&journal, &[row(1, "a", 1.0), row(2, "a", 1.0)], 2).await;
+    kind.look(&journal, &[], 100).await;
+    kind.look(&journal, &[row(3, "a", 1.0)], 101).await;
+    kind.look(&journal, &[], 1_000).await;
+    journal.publish(WHOLE).await.unwrap();
+    let states: Vec<String> = log.keys();
+    assert_eq!(states, ["r x/a cleared", "r x/a raised"]);
+}
+
+/// What `min_interval` holds waits for rows that are on their way, from when it came.
+#[tokio::test]
+async fn an_event_that_is_held_waits_since_it_came() {
+    let kind = Kind::new("{name: r, min_interval: 60s, settle: 20s, range: {column: value, max: 80}}").await;
+    let (objects, log) = (Arc::new(InMemory::new()), Arc::<Log>::default());
+    let journal = kind.journal(&objects, &log);
+    // Sent long after their time.
+    kind.look(&journal, &[row(1, "a", 90.0), row(2, "a", 20.0), row(3, "a", 90.0)], 1_000).await;
+    kind.look(&journal, &[], 1_019).await;
+    journal.publish(WHOLE).await.unwrap();
+    assert_eq!(log.lines().len(), 2);
+    kind.look(&journal, &[], 1_020).await;
+    journal.publish(WHOLE).await.unwrap();
+    assert_eq!(log.lines()[2..], ["61 raised x/a 3-3.000001 1 x1 delay"]);
+}
+
 /// The incident of a series that is forgotten would never end, and be raised again with its next row.
 #[tokio::test]
 async fn an_incident_of_a_forgotten_series_is_cleared_and_not_raised_again() {
@@ -230,4 +325,68 @@ async fn a_deadline_that_a_process_left_is_found_by_looking_around() {
     kind.rules.look_around(true).await.unwrap();
     kind.rules.on_time(now()).await.unwrap();
     assert_eq!(log.lines().len(), 1);
+}
+
+/// Nothing else would tell this process when it is time.
+#[tokio::test]
+async fn a_process_looks_at_the_clock_when_it_starts() {
+    let (kind, _, log) = alone(ANSWERED, "{}").await;
+    kind.look(&kind.rules.journal, &[row(1, "a", 0.0)], 1).await;
+    lock(&kind.rules.due).clear();
+    kind.rules.publish_left().await.unwrap();
+    assert_eq!(log.lines(), ["16 raised x/a 1-16 - x1 overdue"]);
+}
+
+/// A row without its answer. Nobody waits for late rows.
+const ANSWERED: &str = "{name: r, settle: 0s, expected: {start: kind = 'cmd', expect: kind = 'ok', within: 15s}}";
+
+/// The states of other processes would take the memory of all parts, and a request for each of them every minute.
+#[tokio::test]
+async fn a_part_of_another_process_is_looked_at_once_and_not_kept() {
+    let (mut kind, objects, log) = alone(ANSWERED, "{}").await;
+    let part = "shard-1";
+    let theirs = kind.journal(&objects, &log);
+    kind.rules.look(&theirs, part, &kind.batch(&[row(1, "a", 0.0)]), &[], START + SECOND).await.unwrap();
+    // As in a process that hasn't looked at anything yet.
+    (kind.rules.looked_at, kind.rules.due) = Default::default();
+    for _ in 0..2 {
+        kind.rules.look_around(true).await.unwrap();
+    }
+    // Its own look has made another state.
+    kind.rules.look_around(true).await.unwrap();
+    kind.rules.look_around(true).await.unwrap();
+    assert_eq!(log.lines().len(), 1);
+    assert_eq!(kind.rules.journal.number(part), 0, "the state is kept");
+    lock(&kind.rules.due).insert(part.into(), 7);
+    kind.rules.look_around(true).await.unwrap();
+    assert_eq!(lock(&kind.rules.due).get(part), Some(&7), "it is looked at again");
+}
+
+/// Doesn't take the next so many events.
+#[derive(Debug)]
+struct Busy(AtomicUsize, Arc<Log>);
+
+#[async_trait]
+impl EventLog for Busy {
+    async fn append(&self, id: &str, rows: &[RecordBatch]) -> Result<bool, AppendError> {
+        if self.0.try_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1)).is_ok() {
+            return Err(timelake::Error::Invalid("busy".into()).into());
+        }
+        self.1.append(id, rows).await
+    }
+}
+
+/// No sender waits for an event that the clock has found, so nothing else would try it again.
+#[tokio::test]
+async fn an_event_of_the_clock_that_can_not_be_written_is_tried_again() {
+    let mut kind = Kind::new(ANSWERED).await;
+    let (objects, log) = (Arc::new(InMemory::new()), Arc::<Log>::default());
+    let busy = Arc::new(Busy(AtomicUsize::new(1), log.clone()));
+    let id = kind.table.metadata().uuid().to_string();
+    kind.rules.journal = Journal::new(objects, Path::from("rules"), id, busy, Arc::default());
+    kind.look(&kind.rules.journal, &[row(1, "a", 0.0)], 1).await;
+    assert!(kind.rules.on_time(START + 16 * SECOND).await.is_err());
+    assert_eq!(log.lines(), [""; 0]);
+    kind.rules.on_time(START + 16 * SECOND).await.unwrap();
+    assert_eq!(log.lines(), ["16 raised x/a 1-16 - x1 overdue"]);
 }

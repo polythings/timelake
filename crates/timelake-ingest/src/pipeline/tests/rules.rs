@@ -905,13 +905,10 @@ async fn a_sweep_ends_the_waits_in_every_part_of_the_source() {
     let rules = rules.replace("1h", "0s");
     let sweeps = Pipeline::open(config(&dir, &rules)).await.unwrap();
     let cleared = "SELECT count(*) FROM iot.r_events WHERE state = 'cleared' AND part = 'shard-1'";
-    let found = async {
-        while count(&dir, cleared).await == 0 {
-            sweeps.sweep().await.unwrap();
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-    };
-    tokio::time::timeout(SOON, found).await.expect("the sweep doesn't look at the part");
+    tokio::time::sleep(Duration::from_millis(2_100)).await;
+    // One is enough: it doesn't leave the part to a process that may be there.
+    sweeps.sweep().await.unwrap();
+    assert_eq!(count(&dir, cleared).await, 1);
     sweeps.sweep().await.unwrap();
     assert_eq!(count(&dir, "SELECT count(*) FROM iot.r_events").await, 2);
 }

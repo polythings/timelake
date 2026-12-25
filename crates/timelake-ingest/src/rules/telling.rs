@@ -239,6 +239,17 @@ mod tests {
         assert_eq!(events(20, &[(1, 3), (5, 6)], 20).len(), 2);
     }
 
+    #[test]
+    fn an_event_that_is_held_keeps_its_value() {
+        let (telling, mut memory, mut out) = (Telling { interval: 20 }, Memory::default(), vec![]);
+        for (raised, time, value) in [(true, 1, 1.0), (false, 2, 2.0), (true, 3, 3.0)] {
+            telling.tell(&mut memory, change(raised, time, time), Some(value), 0, &mut out);
+        }
+        telling.over(&mut memory, &mut out);
+        let values: Vec<_> = out.iter().map(|told| told.value).collect();
+        assert_eq!(values, [Some(1.0), Some(2.0), Some(3.0)]);
+    }
+
     /// Whatever is joined, the incidents that the events stand for and those that are still held are all that the
     /// rule has found. And none ends without an event `cleared` if there was one `raised`.
     #[test]

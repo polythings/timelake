@@ -871,6 +871,42 @@ mod tests {
         State::decode(Bytes::from_static(b"{}"), "one").unwrap_err();
     }
 
+    /// An incident that is held back is one that somebody will hear of.
+    #[test]
+    fn a_series_with_an_event_that_is_held_is_forgotten_last() {
+        let mut state = State::default();
+        for (name, last) in [("held", 1), ("newer", 2)] {
+            state.series.insert(name.into(), series(last, false));
+        }
+        let held = Joined { last: 0, open: None, held: Some(Held::default()) };
+        let memory = Memory { joined: Some(Box::new(held)), ..Memory::default() };
+        state.series.get_mut("held").unwrap().rules.insert("r".into(), memory);
+        state.shrink(1);
+        assert!(state.series.keys().map(|name| &**name).eq(["held"]));
+    }
+
+    /// The records are read and written with each commit.
+    #[test]
+    fn what_was_skipped_takes_little_space() {
+        let mut whole = Whole::default();
+        for n in 0..=MOST_SKIPPED {
+            whole.skip(Skipped {
+                rule: Some("r".into()),
+                file: "0".repeat(36),
+                at: 1,
+                tries: 0,
+                went_on: false,
+                batches: vec!["i".repeat(1_000).into(); 10_000],
+                times: Some((1, 2)),
+                rows: n,
+                reason: "\u{e9}".repeat(10_000),
+            });
+        }
+        assert_eq!(whole.count_skipped(), MOST_SKIPPED + 1);
+        let size = serde_json::to_string(&whole).unwrap().len();
+        assert!(size < 150_000, "{size}");
+    }
+
     #[test]
     fn how_far_a_rule_has_come_is_stored() {
         let mut state = State::default();

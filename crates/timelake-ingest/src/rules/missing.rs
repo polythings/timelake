@@ -284,6 +284,19 @@ mod tests {
         missing.look_at(&[rows], state, 0, now * HOUR).unwrap()
     }
 
+    #[test]
+    fn an_event_that_is_held_goes_out_when_its_time_has_come() {
+        let (mut missing, mut state) = (missing(), State::default());
+        missing.rules.truncate(1);
+        missing.rules[0].telling = Telling { interval: 10 * HOUR };
+        let mut look = |now, newest| look(&missing, &mut state, now, &[("a", newest)]).0;
+        assert_eq!(look(100, 95), ["a raised silent 97 95"]);
+        assert_eq!(look(102, 101), ["a cleared silent 101 95"]);
+        assert_eq!(look(104, 101), [""; 0]);
+        assert_eq!(look(106, 101), [""; 0]);
+        assert_eq!(look(107, 101), ["a raised silent 107 101"]);
+    }
+
     /// The series can have been heard of a moment ago, whatever the state knows of it.
     #[test]
     fn a_row_from_the_future_is_not_gone_by() {
