@@ -11,7 +11,7 @@ use timelake::arrow::error::ArrowError;
 use timelake::arrow::ipc::writer::StreamWriter;
 use timelake::arrow::json::LineDelimitedWriter;
 
-use super::ipc;
+use super::{ipc, line_protocol};
 use crate::memory::{Budget, Limited, written_out};
 use crate::payload::Payload;
 use crate::slices::Slices;
@@ -27,6 +27,7 @@ impl Payload {
                 }
             }
             Self::Ndjson(body) => count = lines(body).count(),
+            Self::LineProtocol { lines, .. } => count = line_protocol::lines(lines).count(),
             Self::ArrowIpc(_) => return 1,
             Self::Arrow(batches) => count = batches.iter().map(RecordBatch::num_rows).sum(),
         }
@@ -34,12 +35,16 @@ impl Payload {
     }
 
     /// The records of each group of positions as one text: a line for each as it was sent, or as
-    /// JSON if it came as Arrow. Positions ascend through all groups.
-    pub(crate) fn records_at(&self, groups: &[&[usize]], limit: usize) -> Result<Vec<Bytes>, String> {
+    /// JSON if it came as Arrow. Positions ascend in each group.
+    pub(crate) fn records_at(&self, groups: &[Vec<usize>], limit: usize) -> Result<Vec<Bytes>, String> {
         if groups.is_empty() {
             return Ok(vec![]);
         }
-        let mut wanted = groups.iter().enumerate().flat_map(|(g, records)| records.iter().map(move |r| (*r, g)));
+        let wanted = groups.iter().enumerate().flat_map(|(g, records)| records.iter().map(move |r| (*r, g)));
+        // The lines of two points can be mixed.
+        let mut wanted: Vec<_> = wanted.collect();
+        wanted.sort_unstable();
+        let mut wanted = wanted.into_iter();
         let mut next = wanted.next();
         // Copies, or one bad record would keep the whole body in memory until its commit.
         let mut texts = vec![vec![]; groups.len()];
@@ -56,6 +61,7 @@ impl Payload {
         match self {
             Self::Json(body) => items(body, copy)?,
             Self::Ndjson(body) => lines(body).for_each(|(position, line)| copy(position, line)),
+            Self::LineProtocol { lines, .. } => line_protocol::lines(lines).for_each(|(n, line)| copy(n, line)),
             Self::ArrowIpc(body) => return rows_at(&ipc::read(body, &mut Budget::new(limit))?, groups, limit),
             Self::Arrow(batches) => return rows_at(batches, groups, limit),
         }
@@ -66,7 +72,9 @@ impl Payload {
     /// can make a text far larger than the batches; those are kept as Arrow.
     pub(crate) fn whole(&self, limit: usize) -> Bytes {
         match self {
-            Self::Json(body) | Self::Ndjson(body) | Self::ArrowIpc(body) => body.clone(),
+            Self::Json(body) | Self::Ndjson(body) | Self::ArrowIpc(body) | Self::LineProtocol { lines: body, .. } => {
+                body.clone()
+            }
             Self::Arrow(batches) => text(batches, &mut Budget::new(limit)).unwrap_or_else(|_| {
                 write_ipc(batches, vec![]).map_or_else(|e| format!("can't be written: {e}").into(), Bytes::from)
             }),
@@ -74,9 +82,9 @@ impl Payload {
     }
 }
 
-fn rows_at(batches: &[RecordBatch], groups: &[&[usize]], limit: usize) -> Result<Vec<Bytes>, String> {
+fn rows_at(batches: &[RecordBatch], groups: &[Vec<usize>], limit: usize) -> Result<Vec<Bytes>, String> {
     let (slices, mut budget) = (Slices::new(batches), Budget::new(limit));
-    let rows = |group: &&[usize]| {
+    let rows = |group: &Vec<usize>| {
         let runs = group.chunk_by(|a, b| a + 1 == *b);
         let rows: Vec<_> = runs.flat_map(|run| slices.get(run[0]..run[0] + run.len())).collect();
         text(&rows, &mut budget)

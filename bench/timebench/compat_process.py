@@ -62,12 +62,24 @@ class Client:
     def __init__(self, root: str, options: dict[str, str]) -> None:
         self.root = root
         self.options = options
+        self.partitions: int | None = None
         self.open()
 
     def open(self, table: str | None = None) -> None:
         """A lake that has read nothing yet, as in a new process, and a table of it."""
-        self.lake = timelake.Lake(self.root, storage_options=self.options)
+        self.lake = self.new_lake()
         self.table = self.lake.table(table) if table else None
+
+    def new_lake(self, **settings: str) -> timelake.Lake:
+        """A lake with nothing in its caches."""
+        lake = timelake.Lake(self.root, storage_options=self.options, settings=settings)
+        if self.partitions:  # as a setting of the lake, one per core would count as not set
+            lake.sql(f"SET datafusion.execution.target_partitions = {self.partitions}")
+        return lake
+
+    def use(self, partitions: int | None) -> None:
+        """Sets how many partitions the queries of each new lake use; null leaves it to the engine."""
+        self.partitions = partitions
 
     @property
     def held(self) -> timelake.Table:
@@ -126,8 +138,7 @@ class Client:
 
     def unrouted(self, query: str) -> list[Any]:
         """The same by a new lake that doesn't answer from rollups."""
-        settings = {"rollup_routing": "false"}
-        return rows(timelake.Lake(self.root, storage_options=self.options, settings=settings).sql(query))
+        return rows(self.new_lake(rollup_routing="false").sql(query))
 
     def latest(self, table: str) -> list[Any]:
         """The newest row of every series."""
