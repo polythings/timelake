@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, override
 
 from pyiceberg.io.pyarrow import PyArrowFileIO
+from pyiceberg.table import TableProperties
 from pyiceberg.table.metadata import TableMetadataUtil
 
 from timebench import meta
@@ -36,6 +37,7 @@ if TYPE_CHECKING:
     from collections.abc import Set as AbstractSet
 
     from pyiceberg.io import FileIO
+    from pyiceberg.manifest import ManifestFile
 
     from timebench.s3_memory import Rule
 
@@ -392,6 +394,20 @@ FILE_IO = {
 }
 """PyIceberg's properties, and what Timelake calls them."""
 
+# What PyIceberg 0.12.0 takes for the codec of a file that names none, as those of the JavaScript writer (#540). Such a
+# file is uncompressed.
+TableProperties.WRITE_AVRO_COMPRESSION_DEFAULT = "null"
+
+
+def data_files(manifest: ManifestFile, files: FileIO) -> set[str]:
+    """The locations of the data files in a manifest that are part of the table."""
+    try:
+        return {entry.data_file.file_path for entry in manifest.fetch_manifest_entry(files)}
+    except ValueError:
+        # PyIceberg can't read a manifest of the JavaScript writer (#540). All files in it are added, and as plain text.
+        with files.new_input(manifest.manifest_path).open() as file:
+            return {path.decode() for path in re.findall(rb"s3://[ -~]+?\.parquet", file.read())}
+
 
 def used_by(metadata_file: bytes, files: FileIO, known: dict[str, set[str]]) -> set[str]:
     """The locations of the files that a version of the table refers to. ``known``: those of a manifest list."""
@@ -399,9 +415,8 @@ def used_by(metadata_file: bytes, files: FileIO, known: dict[str, set[str]]) -> 
     found = {entry.metadata_file for entry in metadata.metadata_log}
     for snapshot in metadata.snapshots:
         if snapshot.manifest_list not in known:
-            manifests = snapshot.manifests(files)
-            data = {entry.data_file.file_path for m in manifests for entry in m.fetch_manifest_entry(files)}
-            known[snapshot.manifest_list] = {snapshot.manifest_list, *(m.manifest_path for m in manifests), *data}
+            manifests = {m.manifest_path: data_files(m, files) for m in snapshot.manifests(files)}
+            known[snapshot.manifest_list] = {snapshot.manifest_list, *manifests}.union(*manifests.values())
         summary = snapshot.summary.additional_properties.values() if snapshot.summary else ()
         found |= known[snapshot.manifest_list] | {value for value in summary if value.startswith("s3://")}
     return found
