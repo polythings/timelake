@@ -233,7 +233,8 @@ async fn records_go_to_the_table_with_what_the_stream_knows_of_them() {
     let found = rows(&dir, sql).await;
     assert_eq!(found.len(), 3, "{found:?}");
     assert_eq!(found[0], format!("a 5 a {}", later.sequence_number));
-    assert!(found[1].starts_with("a 2 a ") && found[2].starts_with("b 7 b "), "{found:?}");
+    assert!(found[1].starts_with("a 2 a ") && found[1].ends_with("/0"), "{found:?}");
+    assert!(found[2].starts_with("b 7 b ") && found[2].ends_with("/1"), "{found:?}");
     let arrived = "SELECT count(*) FROM iot.r WHERE shard LIKE 'shardId-%' AND arrived > now() - INTERVAL '1 minute' \
                    AND arrived <= now()";
     assert_eq!(rows(&dir, arrived).await, ["3"]);

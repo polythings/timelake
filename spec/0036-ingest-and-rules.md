@@ -6,7 +6,7 @@ status: in-progress
 updated: 2026-12-25
 versions: [unreleased]
 related: [2, 11, 14, 37, 42]
-issues: [48, 109, 110, 270, 426, 446, 450]
+issues: [48, 109, 110, 270, 426, 446]
 ---
 
 # 36. Ingestion and rules
@@ -137,6 +137,29 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
   series key and microseconds, so that two points aren't mixed. If one of them doesn't fit, all are rejected: the
   corrected line, sent alone, would replace the row of the others. Lines in different requests aren't joined
   ([#426](https://github.com/polythings/timelake/issues/426)).
+- **Kinesis** (`kinesis/`, feature `kinesis`, in the default): it uses `object_store` to sign and send the four calls it
+  needs, so it brings no AWS SDK. One process reads all shards of a stream.
+  - **How far it has read** (`positions.rs`) is in numbered files,
+    `<table>/ingest/<pipeline>/positions/<input>/<n>.json`, each created only if it isn't there, as commits are. The
+    process that wrote the newest one reads. A file names the next batch, with where its records end in each shard,
+    before the batch goes to the table. Whoever takes over reads the same records again and sends them under the same
+    id.
+  - **Two processes** (a rolling update, or a standby) don't stop each other in turns: one that waits takes over when
+    the other gives up, or when it has seen no new file for `takeover_after`. It measures that itself, so clocks aren't
+    compared. Before each attempt to commit, a process that hasn't written a file for that long looks whether it still
+    reads.
+  - **The insertion time comes from the stream**: the time of arrival, made to ascend within a shard with the sequence
+    number. So a record that is written again, by anyone and at any time, has the rank it had, and can't replace a
+    correction. What is left is a process that stands still between its last look and the commit until the table has
+    forgotten the batch id (#48): then rows are there twice, which matters without `dedup` only.
+  - **Resharding:** a shard is read once those it came from are at their end. Lost records are a line in the log, a dead
+    letter, and a metric; `on_gap: stop` ends the service instead.
+  - **The model** (`model.rs`) runs these parts as they are, with a stream, a store, and a clock that are made up.
+    Processes end or stand still at each step, for longer than the table remembers ids, and thousands of random
+    histories have splits, merges, refused calls, and records that expire. Each record has to be in the table or in a
+    reported gap, and the later value has to count.
+  - Records that Amazon's producer library has packed together are taken apart (`packed.rs`). A decoder of one's own
+    gets the records of a key in order, which leaves room for formats with state.
 - **As a service** (`service.rs`, `main.rs`, feature `service`): the program `timelake-ingest FILE` opens the inputs
   and answers `/health`, `/ready`, and `/metrics` at an address of its own, whose connections have limits too
   (`timelake-service`). On SIGTERM it takes no more requests, commits, answers those that wait, and exits. A second signal, or
@@ -180,6 +203,11 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
   after about 30 s. It costs six times the commits; `buffer.max_age` changes it.
 - **Dead letters are a Timelake table**, so they need no other service and are queried like the data.
 - **The configuration is YAML**, read with `yaml_serde`, the YAML organization's continuation of `serde_yaml`.
+- **How far a stream was read is stored next to the table** (#450), in numbered files, not in DynamoDB: a pipeline then
+  needs no other service and no disk. A process reads a whole stream alone. Several that share the shards of one are
+  left to AWS Lambda, which keeps the positions itself.
+- **After a gap in a stream, reading goes on** and says so. Waiting would only make the gap larger. `on_gap: stop` is
+  for those who want to look first.
 - **Numeric times need a unit.** Guessing seconds or milliseconds from the size would store wrong times silently.
 
 ## Open questions and issues
@@ -188,7 +216,6 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
 - [#426](https://github.com/polythings/timelake/issues/426) Line protocol: fields of one point in different requests replace each other
 - [#270](https://github.com/polythings/timelake/issues/270) Question: which defaults and settings `timelake-ingest` should have
 - [#446](https://github.com/polythings/timelake/issues/446) Acknowledge after the commit, not after the compaction that follows it
-- [#450](https://github.com/polythings/timelake/issues/450) Question: where the Kinesis input keeps how far it has read
 - [#109](https://github.com/polythings/timelake/issues/109) Question: rule engine scope, a rules DSL or YAML presets with a SQL escape hatch
 - [#110](https://github.com/polythings/timelake/issues/110) Question: rule state on Lambda, and the sweep cadence for heartbeat rules
 
@@ -209,3 +236,4 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
 - 2026-12-24: the later of two copies of a row counts, also after a join and with an insertion time that records bring
 - 2026-12-25: serving HTTP is the crate `timelake-service`, shared with the REST catalog (spec 32)
 - 2026-12-25: records in an envelope and in an array, and batches of several messages
+- 2026-12-25: the Kinesis input, with its positions next to the table (#450)

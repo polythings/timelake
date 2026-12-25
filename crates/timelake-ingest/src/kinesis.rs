@@ -11,9 +11,10 @@ use futures::future::{self, BoxFuture};
 
 use self::api::Api;
 use self::follow::{Claim, Follower, Output, Settings, Unsettled};
-use self::packed::unpack;
+use self::packed::{Packed, unpack};
 use self::positions::{Clock, From, Journal};
 use self::reading::{Arrived, Pace, Taken, time};
+use self::stream::Record;
 use crate::config::{KinesisConfig, OnGap, StreamStart};
 use crate::error::{Error, Result};
 use crate::numbered::Numbered;
@@ -42,7 +43,8 @@ pub struct StreamRecord<'a> {
     pub shard: &'a str,
     /// Its partition key: the records of a key come in the order in which the stream got them.
     pub partition_key: &'a str,
-    /// Its sequence number. Records that a producer packed into one have the same.
+    /// Its sequence number. Records that a producer packed into one have the same, so each has its place
+    /// there after it, as in `4959…8898/0`.
     pub sequence_number: &'a str,
     /// When the stream got it (ms since the epoch).
     pub arrived_at: i64,
@@ -55,6 +57,39 @@ pub struct StreamRecord<'a> {
 /// It gets them one after the other, those of a partition key in the order in which the stream got them.
 /// So what an earlier record says about later ones can be kept in between. After a restart, or when another
 /// process takes over, a new decoder goes on where the table is, and some records can come once more.
+///
+/// ```no_run
+/// # async fn demo() -> Result<(), Box<dyn std::error::Error>> {
+/// use timelake_ingest::config::InputConfig;
+/// use timelake_ingest::{Config, KinesisReader, Payload, Pipeline, RecordDecoder, StreamRecord};
+///
+/// /// Reads a device's 12 bytes: its time in ms, and a temperature.
+/// struct Sensor;
+///
+/// impl RecordDecoder for Sensor {
+///     fn decode(&mut self, record: &StreamRecord<'_>) -> Result<Payload, String> {
+///         let bytes: [u8; 12] = record.data.as_ref().try_into().map_err(|_| "not 12 bytes")?;
+///         let (time, value) = bytes.split_at(8);
+///         let time = u64::from_be_bytes(time.try_into().map_err(|_| "no time")?);
+///         let value = f32::from_be_bytes(value.try_into().map_err(|_| "no value")?);
+///         let device = record.partition_key;
+///         let row = format!(r#"{{"device_id": "{device}", "time": {time}, "value": {value}}}"#);
+///         Ok(Payload::Json(row.into()))
+///     }
+/// }
+///
+/// let config = Config::read("pipeline.yaml")?;
+/// let inputs = config.inputs.clone();
+/// let pipeline = Pipeline::open(config).await?;
+/// for input in inputs {
+///     if let InputConfig::Kinesis(kinesis) = input {
+///         let reader = KinesisReader::new(&pipeline, kinesis)?.with_decoder(Sensor);
+///         reader.run(async { tokio::signal::ctrl_c().await.unwrap_or_default() }).await?;
+///     }
+/// }
+/// pipeline.close(std::time::Duration::from_secs(25)).await?;
+/// # Ok(()) }
+/// ```
 pub trait RecordDecoder: Send {
     /// The rows in `record`, for example as [`Payload::Json`] or [`Payload::Arrow`], or why there are none.
     /// Then it is a dead letter as it was sent.
@@ -151,18 +186,30 @@ impl ToPipeline {
         let mut messages: Vec<_> = gaps.collect();
         for arrived in taken.records {
             match unpack(&arrived.record.data) {
-                None => messages.push(self.message(&arrived, &arrived.record.partition_key, &arrived.record.data)),
+                None => {
+                    let Record { sequence_number, partition_key, data, .. } = &arrived.record;
+                    messages.push(self.message(&arrived, sequence_number, partition_key, data));
+                }
                 Some(packed) => {
-                    let here = packed.iter().filter(|packed| packed.belongs_to(arrived.shard.hashes));
-                    messages.extend(here.map(|packed| self.message(&arrived, &packed.partition_key, &packed.data)));
+                    let here = packed.iter().enumerate().filter(|(_, p)| p.belongs_to(arrived.shard.hashes));
+                    messages.extend(here.map(|(n, Packed { partition_key, data, .. })| {
+                        let number = format!("{}/{n}", arrived.record.sequence_number);
+                        self.message(&arrived, &number, partition_key, data)
+                    }));
                 }
             }
         }
         messages
     }
 
-    fn message(&self, Arrived { shard, record, inserted }: &Arrived, partition_key: &str, data: &Bytes) -> Message {
-        let (shard, sequence_number, config) = (shard.id.as_str(), record.sequence_number.as_str(), &self.config);
+    fn message(
+        &self,
+        Arrived { shard, record, inserted }: &Arrived,
+        sequence_number: &str,
+        partition_key: &str,
+        data: &Bytes,
+    ) -> Message {
+        let (shard, config) = (shard.id.as_str(), &self.config);
         let mut message = match &self.decoder {
             None => Message::new(config.format.payload(data.clone(), &config.decode)),
             Some(decoder) => {
