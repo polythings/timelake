@@ -559,10 +559,10 @@ mod tests {
     /// are in each other for both.
     #[tokio::test]
     async fn the_text_never_counts_more_than_the_plan() {
-        let joins = |n: usize| (0..n).map(|i| format!(" JOIN t t{i} ON t{i}.a = t.a")).collect::<String>();
+        let joins = |n: usize| (0..n).map(|i| format!(" JOIN t t{i} ON t{i}.a = t.a")).collect::<Vec<_>>().concat();
         let ctes = "WITH t AS (SELECT 1 AS a), c0 AS (SELECT a FROM t), c1 AS (SELECT a FROM c0), c2 AS (SELECT a FROM c1), \
                     \"C2\" AS (SELECT 1 AS a) ";
-        let unions = vec!["SELECT a FROM t"; 9].join(" UNION ALL ");
+        let unions = ["SELECT a FROM t"; 9].join(" UNION ALL ");
         let (most, more) = (joins(3), joins(2));
         let session = Session::new(faulty_lake().0);
         for (query, exact) in [

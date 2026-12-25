@@ -372,7 +372,7 @@ Settings of a session bound what its queries may use. Only `max-query-depth` is 
 | `spill-to-disk` | `true` | Whether a query at the memory limit writes to temporary files or fails. |
 | `query-timeout` | `off` | How long a query may run, loading its tables and planning included. |
 | `max-time-buckets` | no limit | How many time buckets a query may group by, or `time_buckets` may make (10 million if this isn’t set). |
-| `max-query-depth` | 500 | How many levels the plan of a query may have. |
+| `max-query-depth` | 500 | How deep a query may be: about 500 operators that work on each other’s result, or 80 joins. |
 
 ```sql
 SET timelake.memory_limit = 1073741824;  -- 1 GiB
