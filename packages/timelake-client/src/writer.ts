@@ -116,6 +116,10 @@ export interface MaintainReport {
   rollupRows: number
   /** Rows that retention dropped and that rollups don't have, counted for each rollup. */
   rollupRowsSkipped: number
+  /** Always false here: the engine builds a last-value index for a table without one, the WebAssembly writer doesn't. */
+  indexBuilt: boolean
+  /** Always 0 here, as `indexBuilt`. */
+  indexBytesRead: number
   snapshotsExpired: number
   objectsDeleted: number
   /** Files of the expired snapshots kept for running queries (`expired-file-retention`): a later run deletes them. */
@@ -152,6 +156,11 @@ export interface AppendReport {
   attempts: number
   /** The batch id was already committed; nothing was written. */
   duplicate: boolean
+  /**
+   * Another program had deleted the table's last-value index, so `latest` reads the data files until the engine has
+   * built one (`timelake maintain`). Later appends don't report it again.
+   */
+  indexDeleted: boolean
   /** Inline maintenance after the append, if it did something. */
   maintenance?: MaintainReport
   /** Why inline maintenance failed; the append is committed either way. Don't retry the append. */

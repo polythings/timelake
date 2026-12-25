@@ -55,7 +55,7 @@ pub(crate) async fn tag(table: &Table, name: &str) -> Table {
 }
 
 pub(crate) async fn expire(table: &Table) -> Table {
-    let only = MaintainOptions { compact: false, retention: false, ..MaintainOptions::default() };
+    let only = MaintainOptions { compact: false, retention: false, index: false, ..MaintainOptions::default() };
     table.maintain(only).await.unwrap().0
 }
 

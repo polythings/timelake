@@ -292,7 +292,7 @@ async fn requests_for_kept_lists_of_files() {
     }
     let [(_, without), (lists, with)] = requests[..] else { unreachable!() };
     // Three more to find out what the table uses, as beside its own lists.
-    assert_eq!((lists, without, with), (3, 4, 4 + 3 + 3));
+    assert_eq!((lists, without, with), (3, 5, 5 + 3 + 3));
 }
 
 /// A table dropped without its files can be taken back: with its last metadata as the version after the marker, it is
@@ -842,7 +842,9 @@ async fn a_put_below_the_marker_is_no_commit() {
             let case = format!("created again: {created_again}, {behind} versions behind");
             let (lake, store) = faulty_lake();
             let mut t = table_with(&lake, opts(), 0..3).await;
-            let held = t.clone();
+            crate::flush().await;
+            // In another process: this one would go on from the newest version that it has made.
+            let held = reopen(&store).table("iot.r").await.unwrap();
             for i in 3..3 + behind {
                 t = append(&t, i).await.unwrap();
             }

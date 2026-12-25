@@ -48,7 +48,7 @@ Tables have a column `_ingest_ts` unless they were created with `--no-ingest-tim
 time of the insert, by which the latest version of a row is told.
 
 Another engine's commit has no last-value index, so queries for the newest row of each series read the data files after
-it, until `timelake upgrade` builds an index again ([#481](https://github.com/polythings/timelake/issues/481)).
+it, until `timelake maintain` builds an index again.
 
 ## Creating tables
 

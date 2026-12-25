@@ -189,7 +189,10 @@ async fn scan_latest(table: &Table, projection: Option<&Vec<usize>>) -> DfResult
         // The query was planned with an earlier version.
         DataFusionError::Plan(format!("another program changed {}: run the query again", table.name()))
     })?;
-    let batch = crate::lvi::read(table, &uri).await?;
+    let batch = crate::lvi::for_query(table).await?.ok_or_else(|| {
+        // The session looks for it before it plans a query. This one didn't come through the session.
+        DataFusionError::Plan(format!("the last-value index of {} is gone ({uri}): run the query again", table.name()))
+    })?;
     Ok(MemorySourceConfig::try_new_exec(&[vec![batch]], table.schema(), projection.cloned())?)
 }
 

@@ -200,6 +200,11 @@ impl<D, E> Change<D, E> {
             Self::Index { latest } => IndexAction::Set(latest),
         }
     }
+
+    /// Whether this append had to leave out the last-value index, since the file of the one `before` was gone.
+    pub fn lost_index(&self, before: Option<&str>, after: Option<&str>) -> bool {
+        matches!(self, Self::Append { latest: Some(_), .. }) && before.is_some() && after.is_none()
+    }
 }
 
 /// Files, rows and bytes of a set of data files.
@@ -483,6 +488,10 @@ pub fn rewrite_manifests<'a, E: ManifestEntry + 'a, S: BuildHasher>(
     Ok(out)
 }
 
+/// What to tell a user about [`CommitInfo::index_deleted`].
+pub const INDEX_DELETED: &str = "another program had deleted the table's last-value index, so queries for the newest \
+     rows read the data files until `timelake maintain` has built one";
+
 /// How a commit went.
 #[derive(Clone, Debug, Default)]
 pub struct CommitInfo {
@@ -496,6 +505,10 @@ pub struct CommitInfo {
     pub duration: Duration,
     /// True if the batch id was already committed and nothing was written.
     pub duplicate: bool,
+    /// Another program had deleted the table's last-value index, so the new version of an append has none. Queries for
+    /// the newest rows read the data files then, until maintenance or an upgrade has built one. Later appends don't
+    /// report it again.
+    pub index_deleted: bool,
 }
 
 // The shared write path's commit.
@@ -579,7 +592,9 @@ async fn commit_written<H: Host, S: BuildHasher>(
         let (ended, ()) = futures_util::future::join(attempt, delete_unused(host, &unused)).await;
         base = match ended? {
             Attempt::Committed(table, snapshot_id) => {
-                let info = attempts.ended(host, &table, snapshot_id, false);
+                let index_deleted =
+                    change.lost_index(base.last_value_index().as_deref(), table.last_value_index().as_deref());
+                let info = CommitInfo { index_deleted, ..attempts.ended(host, &table, snapshot_id, false) };
                 return Ok((*table, info));
             }
             Attempt::Lost(None) => attempts.lost(host, &base).await?,
@@ -608,7 +623,14 @@ impl Attempts {
     /// How the commit went that made `table` the newest version, or found that it is in it.
     fn ended<H: Host>(&self, host: &H, table: &TableState, snapshot_id: i64, duplicate: bool) -> CommitInfo {
         let duration = self.elapsed(host);
-        CommitInfo { snapshot_id, version: table.version, attempts: self.made, duration, duplicate }
+        CommitInfo {
+            snapshot_id,
+            version: table.version,
+            attempts: self.made,
+            duration,
+            duplicate,
+            index_deleted: false,
+        }
     }
 
     /// The commit was made by an attempt that seemed to be lost: it is in `newest`, or its snapshot has expired there.
@@ -688,6 +710,16 @@ pub(crate) async fn still_there<H: Host>(host: &H, base: &VersionId, uri: &str) 
 async fn has_expired<S: Store>(host: &S, base: &TableState, e: WriteError) -> WriteResult<()> {
     let expired = matches!(e, WriteError::NotFound(_)) && reload(host, base).await?.version > base.version;
     if expired { Ok(()) } else { Err(e) }
+}
+
+/// The last-value index of `base`. Also `None` if its file is gone though `base` is the newest version: Iceberg's
+/// metadata doesn't name the file, so a program that removes orphan files takes it (#555). If the table has gone on, the
+/// file expired with `base`, and that stays an error, for [`has_expired`].
+async fn last_values<S: Store>(host: &S, base: &mut TableState) -> WriteResult<Option<RecordBatch>> {
+    match base.last_values(host).await {
+        Err(WriteError::NotFound(_)) if reload(host, base).await?.version <= base.version => Ok(None),
+        read => read,
+    }
 }
 
 /// The newest version of the table `base` is a version of, and every version listed. An error if the table
@@ -1115,14 +1147,15 @@ async fn new_index<H: Host>(
     let index = match action {
         IndexAction::Keep => return Ok(NewIndex { location: base.last_value_index(), written: None }),
         IndexAction::Drop => None,
-        IndexAction::Extend(latest) => {
-            let mut parts: Vec<RecordBatch> = base.last_values(host).await?.into_iter().collect();
-            parts.push(latest.clone());
-            merge_latest(&base.schema, &base.contract, &parts)?
-        }
-        IndexAction::Trim(cutoff) => match (base.last_values(host).await?, &time_column) {
+        IndexAction::Extend(latest) => match last_values(host, base).await? {
+            Some(before) => merge_latest(&base.schema, &base.contract, &[before, latest.clone()])?,
+            // Without the one before, the new one would lack the series that aren't in this append.
+            None if base.last_value_index().is_some() => None,
+            None => merge_latest(&base.schema, &base.contract, std::slice::from_ref(latest))?,
+        },
+        IndexAction::Trim(cutoff) => match (last_values(host, base).await?, &time_column) {
             (Some(index), Some(time)) => Some(lvi::retain_since(&index, time, cutoff)?),
-            _ => return Ok(NewIndex { location: base.last_value_index(), written: None }),
+            _ => None,
         },
         IndexAction::Set(latest) => Some(latest.clone()),
     };
