@@ -210,3 +210,5 @@ batch. Its tests run offline on recorded events; `bench/e2e/kinesis.py` runs it 
 - 2026-12-24: the program `timelake-ingest`, with health, metrics, and a stop that commits
 - 2026-12-24: the later of two copies of a row counts, also after a join and with an insertion time that records bring
 - 2026-12-25: serving HTTP is the crate `timelake-service`, shared with the REST catalog (spec 32)
+- 2026-12-25: the quick start's Lambda handler ran end to end on AWS with main (after #276 and #294): all 1,200,000
+  readings are there once, with the lake opened in each call and with it kept open.

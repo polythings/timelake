@@ -97,7 +97,21 @@ jobs:
       - run: uv run --no-sync ty check
       - run: uv run --no-sync pytest crates/timelake-py/tests
       # PyIceberg and DuckDB on the REST catalog, compared with the CLI's reads. DuckDB's package has no extensions.
-      - run: uv run --no-sync python -c "import duckdb; duckdb.execute('INSTALL httpfs; INSTALL avro; INSTALL iceberg')"
+      # They are for one version of it: a download is kept until that changes, and tried a few times.
+      - id: duckdb
+        run: echo "version=$(uv run --no-sync python -c 'import duckdb; print(duckdb.__version__)')" >> "$GITHUB_OUTPUT"
+      - id: extensions
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.duckdb/extensions
+          key: duckdb-extensions-${{ steps.duckdb.outputs.version }}-${{ runner.os }}-${{ runner.arch }}
+      - if: steps.extensions.outputs.cache-hit != 'true'
+        run: |
+          for wait in 5 15 45 0; do
+            uv run --no-sync python -c "import duckdb; duckdb.execute('INSTALL httpfs; INSTALL avro; INSTALL iceberg')" && exit 0
+            sleep "$wait"
+          done
+          exit 1
       - run: cargo build -p timelake-cli -p timelake-catalog
       - run: uv run --no-sync pytest crates/timelake-catalog/tests/clients
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0

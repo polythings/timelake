@@ -187,6 +187,26 @@ docker build --platform linux/arm64 --provenance=false -t REPOSITORY:COMMIT imag
 uv run python bench/e2e/kinesis.py run --minutes 10 --image REPOSITORY:COMMIT
 ```
 
+Results of 10 minutes of readings from 2,000 devices, 4 shards, and up to 4 copies of the function:
+
+| | Timelake 0.7.0, lake kept open | main at 49af0a57, lake opened in each call | main at 49af0a57, lake kept open |
+| --- | --- | --- | --- |
+| Readings in the table | 821,160 of 1,200,000 ([#256](https://github.com/polythings/timelake/issues/256)) | all 1,200,000, each once | all 1,200,000, each once |
+| Unreadable records kept | 299 of 299 | 299 of 299 | 299 of 299 |
+| Batches that came again and were skipped | 45 | 134 | 104 |
+| Commit, p50 and p95 | 67 and 305 ms | 394 and 1,175 ms | 154 and 1,003 ms |
+| Commits that needed more than one attempt | 33 of 458, at most 3 attempts | 532 of 957, at most 5 attempts | 370 of 743, at most 6 attempts |
+| S3 requests | 11,735 | 78,882 | 29,123 |
+| Cost at list prices | $0.05 | $0.15 | $0.09 |
+| Lag from sending to the commit, p50 | 4 s | 673 s, see below | 212 s, see below |
+
+The lags of the two newer runs say nothing about Timelake: the laptop that sent the readings was overloaded and fell 902
+and 448 seconds behind the clock (`behind_s`), so the function waited for records. Their other numbers compare with the
+first run's only roughly for the same reason, since the records came in bursts. What the runs do show is that no reading
+is lost, and that half of the commits lose a race with only four writers
+([#443](https://github.com/polythings/timelake/issues/443) and
+[#428](https://github.com/polythings/timelake/issues/428) are about that).
+
 ## A stream of small reads
 ```bash
 uv run timebench run iiot --scale tiny --target s3 --systems timelake,iceberg --checkpoints maintained   # the tables
