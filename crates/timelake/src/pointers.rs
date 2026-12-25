@@ -201,7 +201,9 @@ mod tests {
         for uri in [hint_uri(table.location()), head_uri(table.location())] {
             let name = uri.rsplit('/').next().unwrap();
             let written: Vec<_> = store.written_at(name).into_iter().filter(|at| *at > started).collect();
-            assert!(written[0] - started < 2 * one, "{name}: the first one after a pause at once");
+            // The append and the requests of one head take 240 ms.
+            let first = written[0] - started;
+            assert!(first < SECOND / 2, "{name}: the first one after a pause doesn't wait: {first:?}");
             assert!(written.windows(2).all(|two| two[1] - two[0] >= SECOND), "{name}: {written:?}");
             let most = usize::try_from(took.as_secs()).unwrap() + 2;
             assert!((most - 3..=most).contains(&written.len()), "{name}: {} in {took:?}", written.len());
