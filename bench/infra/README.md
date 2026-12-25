@@ -69,6 +69,10 @@ On Tuesdays and Fridays, the job "Look for a start that never came" fails if Git
 Same machine, workloads and pinned competitor versions every week, so the history shows Timelake's changes. Stopped,
 the instance costs only its 100 GB EBS volume.
 
+Only the first run of a session finds an empty disk. In each run after it, one commit of the bulk load takes several
+seconds longer, for Timelake as for Iceberg (#436, cause not known yet). So compare the slowest commit and the load rate
+of a run with those of a run at the same place in the session. The runs with late rows come first since 2026-12-24.
+
 One-time setup (with `aws login --profile timelake`; the commit must be pushed):
 ```bash
 export STACK=timelake-bench-weekly

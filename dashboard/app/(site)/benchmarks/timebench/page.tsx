@@ -127,6 +127,16 @@ export default function TimebenchPage() {
             included yet, and S3 Tables&apos; own storage and compaction fees aren&apos;t modeled.
           </li>
           <li>
+            <span className="text-foreground">Order of the runs.</span> The weekly runs of a benchmark follow one
+            another on one machine, and only the first finds an empty disk. In each of the others, one commit of the
+            bulk load takes several seconds longer, for Timelake as for Iceberg (
+            <a className="underline underline-offset-4" href={`${REPO_URL}/issues/436`}>
+              #436
+            </a>
+            , cause not known yet). So compare a load rate with the same run of another week, not a tuned run with the
+            default run after it.
+          </li>
+          <li>
             <span className="text-foreground">Database servers</span> keep data in memory between queries, so their
             first run is warmer than a fresh process reading object storage.
           </li>

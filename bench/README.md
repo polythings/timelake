@@ -128,6 +128,16 @@ uv run timebench history --workload tsbs-iot                  # one line per run
 - Cost: on AWS targets, every query, ingest and maintenance record carries `usd` (its requests at S3 list prices,
   `timebench/cost.py`), and ingest and maintenance of systems on S3 `storage_usd_month` (not database servers or S3
   Tables, whose storage isn't billed at S3's prices). Machines aren't priced yet.
+- Storage: `bytes` is everything that is there after a phase, files the tables no longer use included. `expiring_bytes`
+  is how much of it, at least, the system deletes by itself, with the run's settings and no further command. For Timelake,
+  those are files that wait for `expired-file-retention` (an hour by default) and go with the next expiry after it, but
+  not the ones that kept snapshots still use. For ClickHouse, they are parts that a merge replaced (8 minutes); runs
+  before 2026-12-25 leave them out of `bytes`. It is 0 for a system whose old files stay until someone cleans up. The
+  monthly cost leaves this part out, for every system: a run writes days of data in less than an hour, so all the files
+  that wait are still there.
+- Slowest commits: `slowest_commits` has the five that took longest, with their number, stage, and table, the CPU time
+  they used (a slow commit with little of it waited), and what the commit did besides appending, for systems that say so
+  (Timelake's maintenance report).
 
 ### Request and byte counts (`gate`)
 How many requests and bytes an append, a merge, or a query takes doesn't depend on the machine, so a small run catches
@@ -297,7 +307,9 @@ Three groups of orders are about more than taking turns:
   keep the buckets of dropped days, and the table must not count them. In `kept-changed…`, another program also deletes
   readings, before or after a drop. The rollup must lose what was deleted of the days that the table still
   has, and keep the buckets of dropped days. Or it writes the rollup's own rows into new files, as its compaction
-  would. No bucket may change by that, although its snapshot doesn't say what the rollup was computed from.
+  would. No bucket may change by that, although its snapshot doesn't say what the rollup was computed from. If 0.7.0
+  may have dropped partitions, of which there is no record, this version may also refuse to use the rollup, with the
+  reason, as long as it deletes nothing.
 - **Tables that are dropped and created again** (`dropped…`) while the last release has the old one open and goes on
   writing. If this version drops the table, everything in the next one must stay right. If 0.7.0 drops it, a late
   writer with 0.7.0 can hide the next table or delete its metadata, and this version can't repair that. The orders check

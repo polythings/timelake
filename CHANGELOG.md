@@ -58,7 +58,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   repository, not on crates.io yet.
 - `timelake-ingest` takes batches by HTTP too: JSON, newline-delimited JSON, Arrow IPC, and InfluxDB line protocol, with
   gzip or zstd. A request is answered once its rows are committed, with 429 when the pipeline is full, and with 503 when
-  the commit takes too long. It listens on localhost by default, and other addresses need a bearer token.
+  the commit takes too long. It listens on localhost by default, and other addresses need a bearer token. Lines of one
+  request with the same measurement, tags, and time make one row, as in InfluxDB.
 - `timelake::parse_schema` reads a schema written as `name:type,…`, as `timelake create --schema` takes it. A column
   given twice is an error that names it.
 - The website has a light theme. It follows the system's setting, and a button in the header switches between light and
@@ -126,6 +127,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Fixed
 
+- On the local disk, opening a table looked at every file in its `metadata/` directory, which took longer the more files
+  there were. Only the files of its versions are looked at now
+  ([#433](https://github.com/polythings/timelake/issues/433)).
 - On the local disk, the head of an older version could replace that of a newer one if a process committed twice in a
   short time. No answer was wrong, but each load of the table read the manifests until the next commit. On object stores,
   that could happen if more than five writers wrote their heads at the same time.
@@ -181,6 +185,20 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - After a rollback of a raw table, queries could count the rows it took out, from a rollup that wasn't refreshed before
   the snapshots in between expired, by default an hour later (#334). Rollbacks and expiry now record what was rolled
   back (`timelake.rolled-back`), so such a rollup isn't used until its next refresh, which computes it again.
+- Rollups: after `timelake rollback` on a raw table, the next refresh computed its rollups again from scratch and deleted
+  the buckets of partitions that the raw table's retention had dropped. Those buckets now stay (#307). If 0.7.0 or
+  older dropped the partitions, let this version maintain the table once before you change its retention or roll it back:
+  without that, they can still go.
+- Rollups: after another program renamed or swapped columns that a rollup names, queries got the values of the wrong
+  column from it, and a refresh mixed two columns in one. Such a rollup is no longer used. Changing the names back is
+  enough, unless Timelake 0.7.0 or older, or another program, wrote to the rollup or compacted the raw table in between.
+  Until then, or until the rollup is created again, `REFRESH` and `maintain` fail with the column's name, and
+  `timelake info` on the rollup shows the reason (#292).
+- Rollups: after another program wrote to a rollup, as Spark's `rewrite_data_files` does, a refresh could replace buckets
+  of dropped partitions with ones of late readings, and rows that a rollback had taken out of the raw table stayed. The
+  next refresh now computes such a rollup again, but for the buckets of dropped partitions. That needs a rollup that this
+  version created, and a raw table that no other program has compacted since. Otherwise nothing is deleted, and the
+  rollup is out of use until it is rolled back to its version from before, or created again (#409).
 - Settings changed by a process with an older version of the table were checked against that version, and maintenance
   went by its retention. Both now go by the newest version.
 - A lake that had loaded a table was never freed ([#341](https://github.com/polythings/timelake/issues/341)): its cache

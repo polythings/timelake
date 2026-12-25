@@ -6,7 +6,7 @@ status: in-progress
 updated: 2026-12-24
 versions: []
 related: [8, 45, 46]
-issues: [64, 81, 90, 94, 132, 137, 138, 139, 147, 148, 149, 150, 151, 152, 153, 326]
+issues: [64, 81, 90, 94, 132, 137, 138, 139, 147, 148, 149, 150, 151, 152, 153, 326, 436]
 ---
 
 # 44. Benchmark harness: timebench
@@ -118,7 +118,7 @@ QuestDB, InfluxDB).
   - **Tigris** answers GET, HEAD, PUT and LIST faster than S3 us-east-2 (small GET 37 vs 67 ms, PUT 80 vs 110 ms), but a request for a key that doesn't exist (HEAD or GET 404) takes about 285 ms, against 55 ms on S3. Timelake's reader asks for `vN+1.metadata.json` on every table load, so on Tigris each cold load paid it. A LIST of that exact name answers the same question in about 40 ms; it is the default check on Tigris since P1 ([spec 7](0007-table-head.md)).
   - **Tigris global buckets** are strongly consistent within a region and eventually consistent across regions; a conditional write is decided by the bucket's leader only with `X-Tigris-Consistent: true`. Writers to one table from different regions need that header or a single-region bucket. To verify in the compatibility matrix.
 - **Cold and warm runs reported separately:** cold means no local caches.
-- **Results include:** p50/p99 latency, bytes read, **object-store request counts**, and **estimated $** (per query, per GB ingested, per month of storage).
+- **Results include:** p50/p99 latency, bytes read, **object-store request counts**, and **estimated $** (per query, per GB ingested, per month of storage). Storage is everything that is there. The part that a system deletes by itself later, such as files that wait for running queries, is given beside it and not in the monthly price, for every system.
 - **Configurations:** Every system's configuration and version is committed, in a default and a tuned form (above), and vendors are invited to review.
 - **Harness (built 2026-10-15):** `timebench` in `bench/timebench`, named on its own because it may move to its own repository: only its Timelake adapter knows Timelake. The website explains its method at /benchmarks/timebench. Our own benchmark system, extended over time with new workloads and systems: public benchmarks miss most of what a time-series lake has to do in practice (streaming commits, late data, maintenance, cost), and it isn't limited to Iceberg.
   - A **workload** is data at a named scale, the order its rows arrive in (in stages, each optionally ending at a checkpoint), and its queries (written once with dialect placeholders; a reader-specific version only where its SQL lacks a construct). Now: TSBS IoT (`small`, `standard`, `large`), TSBS DevOps cpu-only (`small`, `standard` = 4,000 hosts) and IIoT ([spec 45](0045-iiot-benchmark.md)).
@@ -220,3 +220,4 @@ We run the public benchmarks that fit a time-series lake, so results compare wit
 - 2026-12-24: a retention and a rollup's refresh in the orders of events, with the last-value index compared (`timebench orders`).
 - 2026-12-24: results name the build of Timelake by its SHA-256: all builds between two releases have one version.
 - 2026-12-24: the newest rows that meet a condition, which 0.7.0 gets wrong on object storage (#416): in `timebench compat` a silent device and rare alarms, in `timebench reads` a machine's last alarms.
+- 2026-12-24: runs record how much of the storage the system deletes by itself later, and their five slowest commits (#436).
