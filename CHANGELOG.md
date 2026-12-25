@@ -89,7 +89,8 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   newest version as an append is published, and refuses settings and columns that Timelake can't go on with.
   `Lake::time_series_metadata` makes the first metadata of a table out of an Iceberg schema and properties, and
   `Lake::create_table_from_metadata` creates a table with it, also with a first snapshot. `Lake::reserve_table`
-  reserves its place before its files are written, so that a drop beside it is noticed.
+  reserves its place before its files are written, so that a drop beside it is noticed, and `Lake::check_reservation`
+  says whether a missing file is one that such a drop has deleted.
   `Lake::on_store` opens a warehouse on an `ObjectStore` that the program made.
 - `timelake import` and `append` say how many rows the table's `retention` dropped after their commits, and how to keep
   them ([#477](https://github.com/polythings/timelake/issues/477)). A load of old data into a table with a retention

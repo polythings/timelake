@@ -12,7 +12,7 @@ import json
 import os
 import signal
 import sys
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, TextIO
 
 import pyarrow as pa
 from pyiceberg.catalog.rest import RestCatalog
@@ -21,7 +21,8 @@ if TYPE_CHECKING:
     from pyiceberg.table import CreateTableTransaction
 
 START = dt.datetime(2026, 1, 1, tzinfo=dt.UTC)
-SCHEMA = pa.schema([("time", pa.timestamp("us", tz="UTC")), ("name", pa.string()), ("value", pa.float64())])
+TIME = pa.field("time", pa.timestamp("us", tz="UTC"), nullable=False)
+SCHEMA = pa.schema([TIME, ("name", pa.string()), ("value", pa.float64())])
 SETTINGS = {"timelake.time-column": "time", "timelake.series-key": "name"}
 
 
@@ -72,15 +73,22 @@ class Client:
 
 def main() -> None:
     """Answers commands until the input ends, and then ends the catalog's program, too."""
-    client = Client(sys.argv[1], json.loads(sys.argv[2]))
+    # What a library prints isn't an answer: PyIceberg prints two schemas that differ, for one.
+    with os.fdopen(os.dup(1), "w") as answers:
+        os.dup2(2, 1)
+        serve(Client(sys.argv[1], json.loads(sys.argv[2])), answers)
+    os.kill(int(sys.argv[3]), signal.SIGTERM)
+
+
+def serve(client: Client, answers: TextIO) -> None:
+    """Answers commands until the input ends."""
     for line in sys.stdin:
         name, args, options = json.loads(line)
         try:
             answer = {"ok": getattr(client, name)(*args, **options)}
         except Exception as e:  # noqa: BLE001 (reported to the caller, which judges it)
             answer = {"error": f"{type(e).__name__}: {e}"[:400]}
-        print(json.dumps(answer), flush=True)
-    os.kill(int(sys.argv[3]), signal.SIGTERM)
+        print(json.dumps(answer), file=answers, flush=True)
 
 
 if __name__ == "__main__":

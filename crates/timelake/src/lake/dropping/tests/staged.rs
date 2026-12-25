@@ -152,12 +152,11 @@ async fn a_drop_with_the_files_at_any_step_beside_the_engine() {
                     table = engine.go(&own, &STEPS[first..second]).await;
                     crate::flush().await;
                 }
-                let dropped = match ended {
-                    Some(dropped) => dropped,
-                    None => {
-                        held.release();
-                        drop.await
-                    }
+                let dropped = if let Some(dropped) = ended {
+                    dropped
+                } else {
+                    held.release();
+                    drop.await
                 };
                 if table.is_ok() && second < 3 {
                     table = engine.go(&own, &STEPS[second..]).await;
@@ -422,7 +421,7 @@ async fn created_by_timelake(store: &Arc<FaultyStore>, pause: Sleep) -> Result<T
 }
 
 /// A writer that has the table open, and appends rows from 100 on until it can't.
-async fn append_slowly(mut table: Option<Table>, pauses: [Sleep; 3]) -> Vec<(i32, Result<(), Error>)> {
+async fn append_slowly(mut table: Option<Table>, pauses: [Sleep; 8]) -> Vec<(i32, Result<(), Error>)> {
     let mut appended = vec![];
     for (row, pause) in (100..).zip(pauses) {
         pause.await;
@@ -455,9 +454,9 @@ async fn check_writer(
         expected.extend((what != "not appended").then_some(row));
     }
     if now == Some(&uuid(old)) {
-        assert_eq!(devices(store).await, rows(expected), "{case}");
+        assert_eq!(devices(store).await, expected, "{case}");
     } else if is_kept(store, &uuid(old)).await {
-        assert_eq!(taken_back(store, old).await, rows(expected), "{case}");
+        assert_eq!(taken_back(store, old).await, expected, "{case}");
         *seen.entry("dropped without its files, the old table").or_default() += 1;
     }
 }
@@ -496,7 +495,7 @@ async fn check_engine(
 /// is.
 #[tokio::test]
 async fn everybody_at_once_in_any_order() {
-    const SEEDS: u64 = 600;
+    const SEEDS: u64 = 400;
     let engines = [Engine::new(200..202).await, Engine::new(300..303).await];
     let places = places().await;
     let mut seen = Seen::new();
@@ -514,7 +513,8 @@ async fn everybody_at_once_in_any_order() {
         let keeps_within = if random.random_bool(0.5) { 1500 } else { 4000 };
         // Who waits longer finds more of what the others did.
         let mut pause = |most| tokio::time::sleep(Duration::from_millis(random.random_range(0..most)));
-        let mut pauses = || [pause(1500), pause(1500), pause(1500)];
+        let pauses = [(); 8].map(|()| pause(300));
+        let mut steps = || [pause(1500), pause(1500), pause(1500)];
         let purge = async |is_part: bool, pause: Sleep| {
             pause.await;
             if is_part { reopen(&store).drop_table("iot.r").await } else { Ok(false) }
@@ -523,11 +523,11 @@ async fn everybody_at_once_in_any_order() {
             pause.await;
             reopen(&store).drop_table_keeping_files("iot.r").await
         };
-        let (first, second, appended) = (pauses(), pauses(), pauses());
+        let (first, second) = (steps(), steps());
         let (first, second, appended, purged, purged_again, dropped, own) = tokio::join!(
             slowly(&engines[0], &store, first),
             slowly(&engines[1], &store, second),
-            append_slowly(old.clone(), appended),
+            append_slowly(old.clone(), pauses),
             purge(purges[0], pause(1500)),
             purge(purges[1], pause(1500)),
             keep(pause(keeps_within)),

@@ -99,8 +99,8 @@ concurrent writers need nothing but the bucket.
   first files before it creates the table ([spec 32](0032-rest-catalog.md)). A drop beside it must not delete them
   unnoticed, and in a directory without a version they would look like another program's. So the place is reserved first
   (`Lake::reserve_table`), with a marker of its own above whatever is there. It has the `table-uuid` of the table to come
-  (`timelake-reserved-for`), and repeats the marker below it, so a writer of the table before learns the same from both.
-  Where nothing was, it names no table, and says that files are kept.
+  (`timelake-reserved-for`), and repeats the marker below it. It says nothing of its own about a drop, and a writer of
+  the table before looks at the marker below. Where nothing was, it names no table, and says that files are kept.
   - **A drop that deletes files** puts its marker above a reservation, also when the marker below says that the files are
     deleted. Taking the reservation for a drop to finish, it would delete the new files.
   - **The first version is put** only if the reservation is listed, and no marker above it says that files were deleted.

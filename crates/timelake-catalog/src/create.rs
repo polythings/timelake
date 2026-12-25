@@ -13,6 +13,7 @@ use iceberg::spec::{
 };
 use iceberg::{TableRequirement, TableUpdate};
 use timelake::{Lake, Table, TableName};
+use uuid::Uuid;
 
 use crate::catalog::Catalog;
 use crate::commit::Commit;
@@ -89,13 +90,24 @@ impl Catalog {
         let first = commit.without_definition();
         first.check(name, base.metadata())?;
         guard::check_request(&base, &first)?;
-        let files = guard::new_files(&base, &first).await?;
+        let files = match guard::new_files(&base, &first).await {
+            Ok(files) => files,
+            Err(e) => return Err(self.why_unreadable(name, base.metadata().uuid(), e).await),
+        };
         let builder = TableMetadataBuilder::new_from_metadata(base.metadata().clone(), None);
         let next = first.apply(name, builder)?.unwrap_or_else(|| base.metadata().clone());
         guard::check(&base, &next, &files).await?.map_err(|why| Error::BadRequest(format!("{name}: {why}")))?;
         match self.lake().create_table_from_metadata(name, next).await {
             Err(timelake::Error::AlreadyExists(_)) => created_before(&self.table(name).await?, &commit),
             created => created.map_err(Error::of_commit),
+        }
+    }
+
+    /// The error of a commit whose files can't be read, which is `error` if no drop has deleted them.
+    async fn why_unreadable(&self, name: &TableName, uuid: Uuid, error: Error) -> Error {
+        match self.lake().check_reservation(name, uuid).await {
+            Err(gone @ (timelake::Error::NotFound(_) | timelake::Error::CommitUnknown(_))) => Error::of_commit(gone),
+            _ => error,
         }
     }
 }

@@ -89,6 +89,13 @@ impl Lake {
         self.reserve(name, &self.table_location(name), &table_uuid.to_string()).await
     }
 
+    /// Whether the files that were written for a table since [`reserve_table`](Self::reserve_table) are still there, as
+    /// far as drops go. If not, the error is that of [`create_table_from_metadata`](Self::create_table_from_metadata),
+    /// which checks this as well: it is only needed to say why a file is missing.
+    pub async fn check_reservation(&self, name: &TableName, table_uuid: uuid::Uuid) -> Result<()> {
+        self.check_reserved(name, &self.table_location(name), &table_uuid.to_string()).await
+    }
+
     /// `metadata` of a new table with the properties that a table with its settings has. An error if it isn't at the
     /// table's place, or not laid out as its settings say. That of a plain table stays as it is.
     fn completed(&self, name: &TableName, metadata: TableMetadata) -> Result<TableMetadata> {

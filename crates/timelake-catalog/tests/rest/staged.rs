@@ -1,6 +1,7 @@
 //! Creating a table with its first rows: the client asks what the table will be (`stage-create`), writes its files, and
 //! commits all of it (`assert-create`).
 
+use std::path::Path;
 use std::sync::Arc;
 
 use iceberg::spec::TableMetadata;
@@ -323,7 +324,8 @@ async fn files_that_a_drop_deleted_make_no_table() {
         let first = snapshot(&store, &staged, &[(0, 1, 1.0)], Writes::Data).await;
         let lake = store.lake();
         let mut manifests = vec![];
-        for path in store.paths().await.into_iter().filter(|path| path.ends_with(".avro")) {
+        let is_manifest = |path: &String| Path::new(path).extension().is_some_and(|extension| extension == "avro");
+        for path in store.paths().await.into_iter().filter(is_manifest) {
             let uri = format!("memory://test/{path}");
             manifests.push((lake.storage().read(&uri).await.unwrap(), uri));
         }
@@ -332,13 +334,8 @@ async fn files_that_a_drop_deleted_make_no_table() {
             lake.storage().write(&uri, manifest).await.unwrap();
         }
         let (status, answer) = client.post(TABLE, &create(&staged, Some(&first))).await;
-        let (expected, why) = if has_manifests {
-            ((404, "NoSuchTableException"), "may have deleted the files")
-        } else {
-            ((400, "BadRequestException"), "doesn't exist")
-        };
-        assert_eq!((status, error(&answer)), expected, "{answer}");
-        assert!(message(&answer).contains(why), "{answer}");
+        assert_eq!((status, error(&answer)), (404, "NoSuchTableException"), "{answer}");
+        assert!(message(&answer).contains("may have deleted the files"), "{answer}");
         assert_eq!(client.get(TABLE).await.0, 404);
 
         // The next attempt has a place of its own.

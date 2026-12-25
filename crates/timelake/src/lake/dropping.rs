@@ -184,17 +184,22 @@ impl Lake {
         Err(gave_up(name))
     }
 
+    /// Errors if the place isn't reserved for the table with `table_uuid`, as [`put_first`](Self::put_first) does.
+    pub(crate) async fn check_reserved(&self, name: &TableName, location: &str, table_uuid: &str) -> Result<()> {
+        check_files(name, table_uuid, true, &self.markers_before(name, location).await?)
+    }
+
     /// Puts the first version of a new table with `metadata`: version 1, or the one after the newest marker. An error if
     /// there is a table, if this one was there and is dropped, or if it has files, and they may be deleted by now.
     pub(super) async fn put_first(&self, name: &TableName, location: &str, metadata: TableMetadata) -> Result<Table> {
         let bytes = Bytes::from(serde_json::to_vec(&metadata)?);
-        let (uuid, is_empty) = (metadata.uuid().to_string(), metadata.current_snapshot_id().is_none());
+        let is_empty = metadata.current_snapshot_id().is_none();
         for attempt in 1..=MAX_ATTEMPTS {
             if attempt > 1 {
                 back_off(attempt).await;
             }
             let markers = self.markers_before(name, location).await?;
-            check_files(name, &metadata, &markers)?;
+            check_files(name, &metadata.uuid().to_string(), metadata.snapshots().next().is_some(), &markers)?;
             let version = version_after(&markers);
             let table = Table::new(self.clone(), name.clone(), location.to_string(), version, metadata.clone())?;
             if let Placed::Newest(e_tag) = self.place(&table, &bytes).await? {
@@ -530,13 +535,11 @@ fn is_reserved(markers: &Markers, table_uuid: &str) -> bool {
     })
 }
 
-/// Errors if a new table can't have `metadata`, by the `markers` at its place: the table was there already, and is
-/// dropped, as who created it asks again after an answer that got lost; or it has snapshots, and another process may have
-/// deleted their files.
-fn check_files(name: &TableName, metadata: &TableMetadata, markers: &Markers) -> Result<()> {
-    let uuid = metadata.uuid().to_string();
-    let has_files = metadata.snapshots().next().is_some();
-    let of_it = markers.iter().find(|(_, marker)| marker.table_uuid.as_deref() == Some(uuid.as_str()));
+/// Errors if the table with `table_uuid` can't be created, by the `markers` at its place: it was there already, and is
+/// dropped, as who created it asks again after an answer that got lost; or it has files, and another process may have
+/// deleted them.
+fn check_files(name: &TableName, table_uuid: &str, has_files: bool, markers: &Markers) -> Result<()> {
+    let of_it = markers.iter().find(|(_, marker)| marker.table_uuid.as_deref() == Some(table_uuid));
     if let Some((version, _)) = of_it {
         let is_kept = markers.range(version..).all(|(_, marker)| marker.files_kept);
         // After any other error, whoever wrote the files deletes them.
@@ -546,7 +549,7 @@ fn check_files(name: &TableName, metadata: &TableMetadata, markers: &Markers) ->
             dropped(name)
         });
     }
-    if has_files && !is_reserved(markers, &uuid) {
+    if has_files && !is_reserved(markers, table_uuid) {
         return Err(Error::NotFound(format!(
             "{name}: another process may have deleted the files that were written for this table, since the name was \
              dropped with its files. Create the table again"
