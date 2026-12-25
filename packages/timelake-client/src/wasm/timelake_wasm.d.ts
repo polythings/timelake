@@ -115,7 +115,7 @@ export class Writer {
     appendIpc(ipc: Uint8Array, options: any): Promise<any>;
     /**
      * Appends rows given as newline-delimited JSON objects. Timestamps are epoch milliseconds or
-     * ISO strings (millisecond precision; use `appendIpc` for microseconds).
+     * ISO strings (up to microseconds).
      */
     appendJson(rows_json: string, options: any): Promise<any>;
     /**

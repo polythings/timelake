@@ -20,7 +20,7 @@ use parquet::file::reader::{ChunkReader, Length};
 
 use crate::append::PartitionFiles;
 use crate::bounds::{self, Bound};
-use crate::commit::{Change, MAX_ATTEMPTS, backoff_millis, commit, find, publish, reload, still_there};
+use crate::commit::{Attempts, Change, MAX_ATTEMPTS, commit, find, publish, reload, still_there};
 use crate::error::{WriteError, WriteResult};
 use crate::footer;
 use crate::iceberg::{DataFile, Entry, ManifestFile, read_manifest, read_manifest_list, time_partition};
@@ -683,17 +683,14 @@ async fn expire<H: Host>(host: &H, table: TableState, report: &mut MaintainRepor
     let lists = RunLists::new(&table.location, &table.id().table_uuid);
     let mut run = ExpiryRun { lists, manifests: Manifests::default() };
     // Built again on the newer version when another writer publishes first, as a commit is.
-    for attempt in 1..=MAX_ATTEMPTS {
-        if attempt > 1 {
-            host.sleep_ms(backoff_millis(attempt, host.random_u64())).await;
-            table = reload(host, &table).await?;
-        }
+    let mut attempts = Attempts::new(host, &table);
+    loop {
         match publish_expiry(host, &table, &mut run).await? {
             Expiry::Nothing => {
                 clean_up(host, &table, false, run, report).await?;
                 return Ok(table);
             }
-            Expiry::Lost => {}
+            Expiry::Lost => table = attempts.lost(host, &table).await?,
             Expiry::Published { table, snapshots, outside } => {
                 report.snapshots_expired += snapshots;
                 report.objects_waiting += run.lists.waiting();
@@ -705,7 +702,6 @@ async fn expire<H: Host>(host: &H, table: TableState, report: &mut MaintainRepor
             }
         }
     }
-    Err(WriteError::Conflict(format!("{}: gave up after {MAX_ATTEMPTS} attempts", table.location)))
 }
 
 /// What an expiry run keeps over its attempts to publish.

@@ -3,7 +3,7 @@ number: 21
 title: Timelake reader
 area: Reading
 status: in-progress
-updated: 2026-12-24
+updated: 2026-12-25
 versions: [0.1.0, unreleased]
 related: [1, 6, 12, 22, 27, 33]
 issues: [17, 32, 36, 56, 62, 285, 286, 291]
@@ -11,7 +11,7 @@ issues: [17, 32, 36, 56, 62, 285, 286, 291]
 
 # 21. Timelake reader
 
-**In progress** · updated 2026-12-24 · versions 0.1.0, unreleased · milestone: [v0: a maintenance-free time-series table on S3](milestones/v0.md)
+**In progress** · updated 2026-12-25 · versions 0.1.0, unreleased · milestone: [v0: a maintenance-free time-series table on S3](milestones/v0.md)
 · related: [spec 1](0001-iceberg-tables.md), [spec 6](0006-last-value-index.md), [spec 12](0012-late-data-and-dedup.md), [spec 22](0022-block-cache.md), [spec 27](0027-rollups.md), [spec 33](0033-duckdb-extension.md)
 
 ## Summary
@@ -97,6 +97,15 @@ filters, bytes, metadata and block cache hits, and requests by kind. Files and r
 physical plan's metrics). Caches and requests are the lake's counters, compared before and after, since a request often serves several
 queries. Requests are counted where `object_store` sends HTTP, so listings, retries and throttled answers are in.
 
+**Concurrent queries (#56):** queries that need a table this process hasn't seen, or the same manifest, last-value
+index, or footer, at the same time read it once (`flights.rs`). A load goes on while any query waits for it, so it
+doesn't matter whether the one that started it is dropped. If it fails, that one gets the error, and each of those that
+joined loads on its own. So an outage costs each query at most two loads, and an error is always that of a load of one's
+own: a commit or maintenance can tell from it that a file is gone. A load that began before a query can have
+looked up the version before another process's commit, so a query that joined one longer ago than
+`version-check-interval` allows checks for a newer version again. Data pages are shared by the block cache already. No
+setting turns this off: it changes no answer, and leaves out only requests that repeat one another.
+
 **Limits** are session settings ([spec 9](0009-settings.md)), and a query past one fails with an error that names it:
 - `memory-limit` (default none) is one DataFusion memory pool for the session's queries (`FairSpillPool`), so queries that
   run together share it. Sorts and aggregations spill to the temporary directory (`spill-to-disk`, default on). A query
@@ -105,7 +114,8 @@ queries. Requests are counted where `object_store` sends HTTP, so listings, retr
   function works on, since DataFusion's window operators don't ask the pool, and what `time_buckets` makes (8 bytes per
   bucket).
 - `query-timeout` (default off) counts loading tables, planning, optimizing, and running. At the deadline the plan's root stops
-  polling its input and drops it, which cancels requests and tasks.
+  polling its input and drops it, which cancels requests and tasks. A query that is planned again, because another program
+  changed its columns meanwhile ([spec 7](0007-table-head.md)), has one timeout for both plans.
 - `max-time-buckets` (default none) is checked on the optimized plan: the range of the time filters and of the files they
   leave, divided by the bucket width, and at most the files' rows. Counting what can exist rather than what was asked for
   keeps sparse tables and open-ended filters working. The series per bucket aren't counted; the memory limit covers them.
@@ -143,7 +153,6 @@ Structs, also in lists and maps, get the fields the table has now, a missing one
 - [#17](https://github.com/polythings/timelake/issues/17) Metrics: scan counters, table health in info, last maintenance time
 - [#32](https://github.com/polythings/timelake/issues/32) Query: read string columns as Utf8View
 - [#36](https://github.com/polythings/timelake/issues/36) Reader: a series index that covers some files, with statistics pruning for the rest
-- [#56](https://github.com/polythings/timelake/issues/56) Query: load each table once when concurrent queries need it
 - [#62](https://github.com/polythings/timelake/issues/62) Permissions: re-apply row filters that the scan only uses for pruning
 - [#285](https://github.com/polythings/timelake/issues/285) Skip files at run time by bounds that cover the values, not exact ones
 - [#286](https://github.com/polythings/timelake/issues/286) NaN on write: keep, clear the sign bit, or store one NaN
@@ -160,5 +169,6 @@ Structs, also in lists and maps, get the fields the table has now, a missing one
 - 2026-12-24: scans declare their order only up to the first float column (#302); columns are found by field id, by
   queries (#291) and by the browser reader (#287), which also reads nested columns whole (#303); fields inside maps and
   lists of any kind are cast by name (#371).
-- 2026-12-24: files in no order are sorted by all of it, also past a float column (#343).
+- 2026-12-24: concurrent queries load a table once (#56).
 - 2026-12-24: only files in the key's own sort order count as sorted (#305); the last copy in a file counts (#315).
+- 2026-12-25: files in no order are sorted by all of it, also past a float column (#343).

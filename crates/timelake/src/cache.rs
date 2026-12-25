@@ -11,21 +11,44 @@ use std::time::Instant;
 use arrow::array::{Array, RecordBatch};
 use bytes::Bytes;
 use iceberg::spec::{DataFile, ManifestFile};
+use parquet::file::metadata::ParquetMetaData;
 use serde::Serialize;
 
 use crate::TableName;
+use crate::flights::Flights;
 use crate::footer::DecodedFooter;
-use crate::table::{LiveEntry, TableVersion};
+use crate::table::{LiveEntry, Table, TableVersion};
 
 /// The caches of one [`Lake`](crate::Lake).
 #[derive(Debug)]
 pub(crate) struct Caches {
     pub(crate) metadata: MetadataCache,
-    /// Table versions this process loaded or committed, with when (see `Lake::known`). Nothing in
-    /// a lake's caches may hold the lake.
-    pub(crate) tables: LruCache<TableName, (Instant, TableVersion)>,
+    /// Table versions this process loaded or committed (see `Lake::known`). Nothing in a lake's caches may hold the lake.
+    pub(crate) tables: LruCache<TableName, Seen>,
     /// Heads (by URI) this process deleted and hasn't written since: not deleted again.
     pub(crate) deleted_heads: LruCache<String, ()>,
+    pub(crate) loading: Loading,
+}
+
+/// A table version that this process loaded or committed.
+#[derive(Clone, Debug)]
+pub(crate) struct Seen {
+    /// When it was there.
+    pub(crate) at: Instant,
+    /// When the load or the commit began. A version that was committed later can be missing.
+    pub(crate) asked: Instant,
+    pub(crate) version: TableVersion,
+}
+
+/// What is being loaded into the [`Caches`]: tables that aren't there by name, and metadata files by path.
+/// It holds a load, and with it the lake, only as long as somebody waits for it.
+#[derive(Debug, Default)]
+pub(crate) struct Loading {
+    pub(crate) tables: Flights<TableName, Table>,
+    pub(crate) manifest_lists: Flights<String, Arc<Vec<ManifestFile>>>,
+    pub(crate) manifests: Flights<String, Arc<Vec<LiveEntry>>>,
+    pub(crate) last_values: Flights<String, RecordBatch>,
+    pub(crate) footers: Flights<String, Arc<ParquetMetaData>>,
 }
 
 /// How many tables' newest versions are kept.
@@ -38,6 +61,7 @@ impl Caches {
             metadata: MetadataCache::new(metadata_bytes),
             tables: LruCache::new(TABLES),
             deleted_heads: LruCache::new(TABLES),
+            loading: Loading::default(),
         }
     }
 }

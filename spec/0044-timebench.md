@@ -127,6 +127,7 @@ QuestDB, InfluxDB).
   - **Under load (2026-10-15):** fresh readers probe each system while it ingests (query latency under writes, and whether they see every finished commit); then 1, 4 and 16 dashboard clients query at once (queries per second, p50/p95/p99). On AWS, every record carries its cost at S3 list prices; machines are not priced yet.
   - **History:** every run is one file in `bench/results/runs/` with the commit, machine, versions and all measurements. The website charts it per target. Runs from before the harness (v0, Tiger Cloud) were converted.
   - `timebench run tsbs-iot --scale small` reproduces a run; `report` and `history` read them back.
+- **End-to-end run on AWS:** `bench/e2e/kinesis.py` deploys the quick start's Kinesis path (`examples/aws-lambda`) in one CloudFormation stack, sends synthetic readings with repeats, unreadable records, and calls that fail after their commit, and passes only if every reading is in the table exactly once, no two function copies report the same table version, and every unreadable record was kept. Missing rows are counted by shard. It reports append lag, commits, retries, requests, and cost, and deletes the stack. Run by hand; results in `bench/results/e2e/`.
 - **Many writers on one table:** `timebench writers` runs N processes that append to one Timelake table at once (closed loop or paced), with a share of batches sent twice, and compares every row with what was sent. It reports commits per second, append latency (p50, p95, maximum), commit attempts, appends that gave up, compaction's share, and requests per commit. Results in `bench/results/writers/`.
 - **What ingest costs the store (2026-12-23):** a run reports write amplification (rows written to data files, merges included, per row appended), files per partition at the peak and at the end, and requests by kind, uploads, and dollars per GB of rows appended. The IIoT workload can let a share of its rows arrive late (`late=20:6`: 20%, up to 6 hours), with even or exponential delays; the weekly run has it as the variant `late`.
 - **A stream of small reads:** `timebench reads` sends a seeded stream (84% one series' latest value, 1% a machine's last 10 alarms, 5% every series' latest value, 9% one series' last hour, 1% a long range; popular series far more often) to tables a run left, in one process that keeps its reader open and in a new process per read. It reports p50, p90, and p99 per kind of read, requests and bytes, and the share of blocks from memory, disk, and the store. The baseline is DuckDB on plain Iceberg, and both systems' tables must be in the same state: after their maintenance, unless the run asks for them as ingest left them. The results name the run that made the tables, and their live files and rows. Results in `bench/results/reads/`.
@@ -207,6 +208,7 @@ We run the public benchmarks that fit a time-series lake, so results compare wit
 - 2026-10-20: default and tuned runs of every system decided (D23); work in #147–#153.
 - 2026-10-20: default and tuned lake systems (#149): tuning statements and tuned queries in the harness.
 - 2026-10-20: default and tuned database servers (#150–#153), measured on IIoT.
+- 2026-12-23: the Kinesis quick start runs end to end on AWS (`bench/e2e`); its first long run lost rows (#256).
 - 2026-12-23: a benchmark of many writers on one table (`timebench writers`).
 - 2026-12-23: the weekly start waits for capacity: on 2026-12-21 AWS had none and the week had no run.
 - 2026-12-23: write amplification, requests per GB, files per partition, and rows that arrive late (#64).
@@ -223,3 +225,8 @@ We run the public benchmarks that fit a time-series lake, so results compare wit
 - 2026-12-24: runs record how much of the storage the system deletes by itself later, and their five slowest commits (#436).
 - 2026-12-24: CI and the runs on AWS reserve the benchmark's ports, which an outgoing connection could hold by chance.
 - 2026-12-24: for the slowest commits, runs on Linux record what the machine waited for (#436).
+- 2026-12-25: a system without results in a run is named on the website, with the error, and in the pull request with new runs. ClickHouse and QuestDB had been missing from the `iiot` runs with default settings since 2026-10-22.
+- 2026-12-25: the benchmark's ports are below 32768, where no outgoing connection can have one. Reserving them came too
+  late in CI: the runner is connected before a job's first step.
+- 2026-12-25: ClickHouse and QuestDB start in the runs with default settings, which had only errors for them since October.
+- 2026-12-25: the Kinesis quick start lost nothing on AWS with main, in two runs (`bench/results/e2e/`).
