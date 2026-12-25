@@ -39,7 +39,7 @@ use timelake_format::layout::{metadata_uri, metadata_version};
 use timelake_format::rows::{align_batch, sort_and_split, with_ingest_time};
 
 use crate::commit::{Change, commit};
-use crate::storage::{Storage, Uploads};
+use crate::storage::{CommitQueue, Storage, Uploads};
 use crate::write::{write_partition, writer_properties};
 use crate::{AppendOptions, Contract, Lake, Result, Session, Table, TableOptions};
 
@@ -961,9 +961,9 @@ pub(crate) fn reopen_remote(store: &Arc<FaultyStore>) -> Lake {
     Lake::with_storage(Storage::from_store(store.clone(), "memory://test").into_remote(), "memory://test/wh")
 }
 
-/// Like [`reopen`], with `timelake_commit_queue=off`.
-pub(crate) fn reopen_without_queue(store: &Arc<FaultyStore>) -> Lake {
-    let storage = Storage::from_store(store.clone(), "memory://test").without_commit_queue();
+/// Like [`reopen`], with `timelake_commit_queue=<queue>`.
+pub(crate) fn reopen_with_queue(store: &Arc<FaultyStore>, queue: CommitQueue) -> Lake {
+    let storage = Storage::from_store(store.clone(), "memory://test").queue_commits(queue);
     Lake::with_storage(storage, "memory://test/wh")
 }
 

@@ -75,8 +75,8 @@ pub struct Storage {
     requests: Arc<Requests>,
     /// How much table metadata a lake on this store keeps in memory.
     metadata_cache_bytes: u64,
-    /// Whether the commits of a lake on this store wait in a queue.
-    commit_queue: bool,
+    /// How the commits of a lake on this store wait for each other.
+    commit_queue: CommitQueue,
     /// Whether conditional writes need no test: one passed, the option is `off`, or the files are on the local disk.
     /// Clones share it.
     conditional_writes_trusted: Arc<AtomicBool>,
@@ -163,10 +163,22 @@ pub(crate) struct Listed {
     pub e_tag: ETag,
 }
 
-/// Storage option choosing whether the commits that a lake makes to the same table at the same time wait in a
-/// queue (spec 2): `on` (the default) or `off`. With `off`, they race as those of several processes do: one of them is
-/// committed, and the others try again.
+/// Storage option choosing how the commits that a lake makes to the same table at the same time wait for each other
+/// (spec 2):
+///
+/// - `on` (the default): in a queue, and the appends that wait there one behind the other go into one commit.
+/// - `one-by-one`: in a queue, and each is a commit of its own.
+/// - `off`: they don't. They race as those of several processes do: one is committed, and the others try again.
 pub const COMMIT_QUEUE_OPTION: &str = "timelake_commit_queue";
+
+/// The values of [`COMMIT_QUEUE_OPTION`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum CommitQueue {
+    #[default]
+    On,
+    OneByOne,
+    Off,
+}
 
 /// Storage option mapping a warehouse URL onto a local directory (see [`Storage::open`]).
 pub const LOCAL_ROOT_OPTION: &str = "timelake_local_root";
@@ -357,6 +369,17 @@ fn take_switch(options: &mut HashMap<String, String>, key: &str) -> Result<Optio
     options.remove(key).map(read).transpose()
 }
 
+/// Removes [`COMMIT_QUEUE_OPTION`] from `options`.
+fn take_commit_queue(options: &mut HashMap<String, String>) -> Result<CommitQueue> {
+    let Some(value) = options.remove(COMMIT_QUEUE_OPTION) else { return Ok(CommitQueue::default()) };
+    match value.trim().to_ascii_lowercase().as_str() {
+        "on" => Ok(CommitQueue::On),
+        "one-by-one" => Ok(CommitQueue::OneByOne),
+        "off" => Ok(CommitQueue::Off),
+        _ => Err(Error::config(format!("{COMMIT_QUEUE_OPTION} must be on, one-by-one, or off, got {value:?}"))),
+    }
+}
+
 /// Removes option `key`, a number of bytes, from `options`.
 fn take_bytes(options: &mut HashMap<String, String>, key: &str, default: u64) -> Result<u64> {
     options.remove(key).map_or(Ok(default), |v| {
@@ -523,7 +546,7 @@ impl Storage {
     /// [`CONDITIONAL_WRITE_CHECK_OPTION`]).
     pub fn open(url: &Url, mut options: HashMap<String, String>) -> Result<Self> {
         let metadata_cache_bytes = take_bytes(&mut options, METADATA_CACHE_BYTES_OPTION, DEFAULT_METADATA_CACHE_BYTES)?;
-        let commit_queue = take_switch(&mut options, COMMIT_QUEUE_OPTION)?.unwrap_or(true);
+        let commit_queue = take_commit_queue(&mut options)?;
         Ok(Self { metadata_cache_bytes, commit_queue, ..Self::open_store(url, options, ReqwestConnector::default())? })
     }
 
@@ -585,7 +608,7 @@ impl Storage {
             cache: None,
             requests: Arc::default(),
             metadata_cache_bytes: DEFAULT_METADATA_CACHE_BYTES,
-            commit_queue: true,
+            commit_queue: CommitQueue::default(),
             conditional_writes_trusted: Arc::default(),
             upload_buffer: UPLOAD_BUFFER,
         })
@@ -601,8 +624,8 @@ impl Storage {
         self.metadata_cache_bytes
     }
 
-    /// Whether the commits of a lake on this store wait in a queue (see [`COMMIT_QUEUE_OPTION`]).
-    pub(crate) fn commit_queue(&self) -> bool {
+    /// How the commits of a lake on this store wait for each other (see [`COMMIT_QUEUE_OPTION`]).
+    pub(crate) fn commit_queue(&self) -> CommitQueue {
         self.commit_queue
     }
 
@@ -626,10 +649,10 @@ impl Storage {
         self
     }
 
-    /// This store as `timelake_commit_queue=off` would open it.
+    /// This store as `timelake_commit_queue=<queue>` would open it.
     #[cfg(test)]
-    pub(crate) fn without_commit_queue(mut self) -> Self {
-        self.commit_queue = false;
+    pub(crate) fn queue_commits(mut self, queue: CommitQueue) -> Self {
+        self.commit_queue = queue;
         self
     }
 
@@ -1830,15 +1853,18 @@ mod tests {
     }
 
     #[test]
-    fn commits_wait_in_a_queue_unless_told() {
+    fn appends_that_wait_go_into_one_commit_unless_told() {
         let queue = |value: Option<&str>| {
             let options = value.map(|value| (COMMIT_QUEUE_OPTION.to_string(), value.to_string())).into_iter().collect();
             Storage::open(&Url::parse("memory://").unwrap(), options)
                 .map(|s| s.commit_queue())
                 .map_err(|e| e.to_string())
         };
-        assert_eq!([queue(None), queue(Some("on")), queue(Some(" Off "))], [Ok(true), Ok(true), Ok(false)]);
-        assert_eq!(queue(Some("1")), Err("timelake_commit_queue must be on or off, got \"1\"".to_string()));
+        assert_eq!([queue(None), queue(Some("on"))], [Ok(CommitQueue::On), Ok(CommitQueue::On)]);
+        assert_eq!(queue(Some("one-by-one")), Ok(CommitQueue::OneByOne));
+        assert_eq!(queue(Some(" Off ")), Ok(CommitQueue::Off));
+        let error = "timelake_commit_queue must be on, one-by-one, or off, got \"1\"";
+        assert_eq!(queue(Some("1")), Err(error.to_string()));
     }
 
     /// The options of an S3, a GCS, and an Azure store whose URL names another bucket than they do.

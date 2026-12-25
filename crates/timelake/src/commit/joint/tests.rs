@@ -1,0 +1,705 @@
+//! Appends that wait for a turn that the test has, and what becomes of them when it ends.
+
+use std::thread;
+
+use arrow::array::AsArray;
+use arrow::datatypes::Float64Type;
+use timelake_format::batch_ids::BatchNumber;
+use timelake_format::property;
+use timelake_format::rows::with_ingest_time;
+use tokio::runtime::Runtime;
+use tokio::task::JoinHandle;
+
+use super::*;
+use crate::testing::commits::{devices, table_with};
+use crate::testing::{
+    Cut, FaultyStore, Op, T0, batch, builder_of, faulty_lake, new_files, no_maintenance, opts, reopen,
+    reopen_with_queue, schema,
+};
+use crate::{AppendOptions, AppendResult, MaintainOptions, Session, TableOptions, lvi};
+
+type Appending = JoinHandle<Result<(Table, AppendResult)>>;
+
+/// A table, and the appends that wait for its turn, which the test has.
+struct Line {
+    store: Arc<FaultyStore>,
+    table: Table,
+    turn: Option<Turn>,
+    appends: Vec<Appending>,
+}
+
+impl Line {
+    async fn new(options: TableOptions) -> Self {
+        let (lake, store) = faulty_lake();
+        let table = lake.create_table("iot.r", &schema(), options).await.unwrap();
+        crate::flush().await;
+        let turn = Some(table.lake().commit_queues().turn_of(&table));
+        Self { store, table, turn, appends: vec![] }
+    }
+
+    /// Appends these rows, once those before them wait with their data files uploaded.
+    async fn append(&mut self, rows: &[(i64, i32, f64)], options: AppendOptions) {
+        self.batch(batch(rows), options).await;
+    }
+
+    async fn batch(&mut self, rows: RecordBatch, options: AppendOptions) {
+        let table = self.table.clone();
+        self.appends.push(tokio::spawn(async move { table.append(&[rows], options).await }));
+        self.ready(self.appends.iter().filter(|append| !append.is_finished()).count()).await;
+    }
+
+    /// Appends a row of `device`.
+    async fn row(&mut self, device: i32, options: AppendOptions) {
+        self.append(&[row(device)], options).await;
+    }
+
+    async fn ready(&self, appends: usize) {
+        ready(&self.table, appends).await;
+    }
+
+    /// Ends the turn. Returns what became of the appends.
+    async fn go(mut self) -> (Arc<FaultyStore>, Vec<Result<(Table, AppendResult)>>) {
+        self.turn = None;
+        let mut done = vec![];
+        for append in self.appends {
+            done.push(append.await.unwrap());
+        }
+        (self.store, done)
+    }
+}
+
+/// Waits until so many appends to `table` wait with their data files uploaded.
+async fn ready(table: &Table, appends: usize) {
+    while table.lake().commit_queues().ready(table) < appends {
+        tokio::task::yield_now().await;
+    }
+}
+
+fn row(device: i32) -> (i64, i32, f64) {
+    (T0 + i64::from(device), device, f64::from(device))
+}
+
+fn batch_id(id: &str) -> AppendOptions {
+    AppendOptions { batch_id: Some(id.into()), ..no_maintenance() }
+}
+
+fn batch_ids(ids: &[&str]) -> AppendOptions {
+    AppendOptions { batch_ids: ids.iter().map(|id| (*id).into()).collect(), ..no_maintenance() }
+}
+
+/// The batch with this number of the input `of`.
+fn numbered(of: &str, number: u64) -> AppendOptions {
+    let batch = BatchId { id: format!("{of}-{number}"), number: Some(BatchNumber { of: of.into(), number }) };
+    AppendOptions { batch_ids: vec![batch], ..no_maintenance() }
+}
+
+fn versions(done: &[Result<(Table, AppendResult)>]) -> Vec<u64> {
+    done.iter().map(|done| done.as_ref().unwrap().1.commit.version).collect()
+}
+
+async fn data_files(store: &FaultyStore) -> usize {
+    store.paths().await.iter().filter(|path| path.contains("/data/")).count()
+}
+
+async fn newest(store: &Arc<FaultyStore>) -> Table {
+    crate::flush().await;
+    reopen(store).table("iot.r").await.unwrap()
+}
+
+/// Four appends make one version. Each has its own rows, files, and batches in its answer, and the table has all of them.
+#[tokio::test]
+async fn appends_that_wait_go_into_one_commit() {
+    let mut line = Line::new(opts()).await;
+    let mut named = batch_id("a");
+    named.properties.insert("source".into(), "one".into());
+    line.append(&[row(1), row(2)], named).await;
+    line.row(3, no_maintenance()).await;
+    line.row(4, batch_ids(&["b", "c"])).await;
+    line.append(&[row(5), (T0 + 86_400_000_000, 5, 5.0)], numbered("input", 7)).await;
+    let before = line.store.round_trips();
+    let (store, done) = line.go().await;
+
+    assert_eq!(versions(&done), [2; 4]);
+    let results: Vec<_> = done.iter().map(|done| &done.as_ref().unwrap().1).collect();
+    assert_eq!(results.iter().map(|r| (r.rows, r.files)).collect::<Vec<_>>(), [(2, 1), (1, 1), (1, 1), (2, 2)]);
+    assert!(results.iter().all(|r| r.bytes > 0 && r.commit.attempts == 1 && !r.commit.duplicate));
+    let snapshot = results[0].commit.snapshot_id;
+    assert!(results.iter().all(|r| r.commit.snapshot_id == snapshot));
+    let table = newest(&store).await;
+    // Metadata and its check, the manifest, the list, the index, and the batch ids, besides what the background wrote.
+    let requests = store.round_trips() - before;
+    assert!(requests <= 20, "{requests} requests for four appends");
+
+    assert_eq!(devices(&store).await, [1, 2, 3, 4, 5, 5]);
+    let summary = &table.metadata().current_snapshot().unwrap().summary().additional_properties;
+    assert_eq!((summary[APPENDS].as_str(), summary["source"].as_str()), ("4", "one"));
+    assert_eq!((summary["added-data-files"].as_str(), summary["added-records"].as_str()), ("5", "6"));
+    let ids = ["a", "b", "c", "input-7"].map(String::from);
+    let found = table.find_batches(&ids).await.unwrap();
+    assert!(ids.iter().all(|id| found[id] == Some(snapshot)));
+    assert_eq!(table.batch_number("input"), Some(7));
+    assert_eq!(lvi::read(&table, &table.last_value_index().unwrap()).await.unwrap().num_rows(), 5);
+}
+
+/// Which rows came with which append isn't in the table, so nobody gets those of another one as their own.
+#[tokio::test]
+async fn the_rows_of_an_append_with_others_cannot_be_told() {
+    let mut line = Line::new(opts()).await;
+    line.row(1, batch_id("a")).await;
+    line.row(2, no_maintenance()).await;
+    let (_store, done) = line.go().await;
+    let (table, together) = done[1].as_ref().unwrap();
+    assert!(table.rows_of_append(together.commit.snapshot_id).await.unwrap().is_none());
+    assert!(table.rows_of_batch("a").await.unwrap().is_none());
+
+    let (table, single) = table.append(&[batch(&[row(3)])], batch_id("b")).await.unwrap();
+    assert_eq!(table.rows_of_append(single.commit.snapshot_id).await.unwrap().unwrap()[0].num_rows(), 1);
+    assert_eq!(table.rows_of_batch("b").await.unwrap().unwrap()[0].num_rows(), 1);
+}
+
+/// An append that doesn't go with those before it has the next turn, and those behind it wait for that one: none
+/// overtakes another.
+#[tokio::test]
+async fn an_append_that_does_not_fit_has_the_next_turn() {
+    let property = |value: &str| AppendOptions { properties: [("p".into(), value.into())].into(), ..no_maintenance() };
+    for (first, second) in [
+        (property("1"), property("2")),
+        (numbered("input", 1), numbered("input", 2)),
+        (AppendOptions { batch_ids: vec!["x".into(); 1], ..property("1") }, property("2")),
+    ] {
+        let mut line = Line::new(opts()).await;
+        line.row(1, first).await;
+        line.row(2, second).await;
+        line.row(3, no_maintenance()).await;
+        let (store, done) = line.go().await;
+        assert_eq!(versions(&done), [2, 3, 3]);
+        assert_eq!(devices(&store).await, [1, 2, 3]);
+    }
+    // Properties that say the same go together.
+    let mut line = Line::new(opts()).await;
+    line.row(1, property("1")).await;
+    line.row(2, property("1")).await;
+    assert_eq!(versions(&line.go().await.1), [2, 2]);
+}
+
+/// The same batch sent twice at once is written once, whether or not others wait with it.
+#[tokio::test]
+async fn a_batch_that_waits_twice_is_written_once() {
+    let mut line = Line::new(opts()).await;
+    line.row(1, batch_id("a")).await;
+    line.row(1, batch_id("a")).await;
+    line.row(2, batch_id("b")).await;
+    let (store, done) = line.go().await;
+    let duplicates: Vec<_> = done.iter().map(|done| done.as_ref().unwrap().1.commit.duplicate).collect();
+    assert_eq!(duplicates, [false, true, false]);
+    assert_eq!(devices(&store).await, [1, 2]);
+    assert_eq!(data_files(&store).await, 2);
+}
+
+/// A batch that the table has already doesn't keep the others from their commit. Nor does an append of which it has a
+/// part, which is an error for that one alone.
+#[tokio::test]
+async fn batches_that_the_table_has_are_taken_out() {
+    let mut line = Line::new(opts()).await;
+    let other = reopen(&line.store).table("iot.r").await.unwrap();
+    other.append(&[batch(&[row(1)])], batch_ids(&["a", "x"])).await.unwrap();
+    crate::flush().await;
+    line.row(2, batch_id("b")).await;
+    line.row(1, batch_id("a")).await;
+    line.row(3, batch_ids(&["x", "c"])).await;
+    line.row(4, no_maintenance()).await;
+    let (store, done) = line.go().await;
+    assert_eq!([0, 3].map(|i| done[i].as_ref().unwrap().1.commit.version), [3, 3]);
+    assert!(done[1].as_ref().unwrap().1.commit.duplicate);
+    assert!(matches!(&done[2], Err(Error::BatchesKnown(ids)) if ids == &["x"]), "{:?}", done[2]);
+    assert_eq!(devices(&store).await, [1, 2, 4]);
+    assert_eq!(data_files(&store).await, 3, "the files of the others are gone");
+}
+
+/// If nobody can tell whether the metadata landed, no append can.
+#[tokio::test]
+async fn an_unknown_outcome_is_unknown_for_each() {
+    let mut line = Line::new(opts()).await;
+    for device in 1..4 {
+        line.row(device, batch_ids(&[&format!("{device}"), &format!("{device}b")])).await;
+    }
+    line.store.fail(Op::Put, "v2.metadata.json");
+    let (store, done) = line.go().await;
+    assert!(done.iter().all(|done| matches!(done, Err(Error::CommitUnknown(_)))), "{done:?}");
+    let files = store.paths().await;
+    let left = |part: &str| files.iter().filter(|path| path.contains(part)).count();
+    assert_eq!((left("/data/"), left("batch-ids"), left("snap-")), (3, 1, 1), "{files:?}");
+}
+
+/// If the commit fails, nothing of it is in the table, and each append tries it alone: it gets the error that it has then.
+#[tokio::test]
+async fn after_a_failure_each_goes_on_alone() {
+    let mut line = Line::new(opts()).await;
+    for device in 1..4 {
+        line.row(device, batch_ids(&[&format!("{device}"), &format!("{device}b")])).await;
+    }
+    line.store.fail(Op::Put, "-m.avro");
+    let (store, done) = line.go().await;
+    let of_the_store = |done: &Result<_>| done.as_ref().is_err_and(|e| e.to_string().contains("503"));
+    assert!(done.iter().all(of_the_store), "{done:?}");
+    let files = store.paths().await;
+    let left =
+        files.iter().filter(|p| ["/data/", "batch-ids", "snap-", "lvi-", "-m.avro"].iter().any(|k| p.contains(k)));
+    assert_eq!(left.count(), 0, "{files:?}");
+}
+
+/// Whichever request fails, with or without an effect: an append that says it is committed is there once, one with an
+/// error not at all, and one that can't tell has all its rows or none.
+#[tokio::test(start_paused = true)]
+async fn whichever_request_fails_each_append_knows_its_outcome() {
+    for takes_effect in [false, true] {
+        let mut failed = 0;
+        for request in 1.. {
+            let mut line = Line::new(opts()).await;
+            for device in 1..4 {
+                line.append(&[row(device), row(device + 10)], batch_id(&device.to_string())).await;
+            }
+            let store = line.store.clone();
+            store.cut(Some(Cut { request, takes_effect, stays_down: false }));
+            let made = store.requests();
+            let (_, done) = line.go().await;
+            crate::flush().await;
+            let all = store.requests() - made;
+            store.cut(None);
+
+            let there = devices(&store).await;
+            for (device, done) in (1..4).zip(&done) {
+                let rows = [device, device + 10].map(|d| there.iter().filter(|&&there| there == d).count());
+                match done {
+                    Ok(_) => assert_eq!(rows, [1, 1], "request {request}"),
+                    Err(Error::CommitUnknown(_)) => assert!(rows == [1, 1] || rows == [0, 0], "request {request}"),
+                    Err(e) => assert_eq!(rows, [0, 0], "request {request}: {e}"),
+                }
+            }
+            failed += usize::from(versions_differ(&done));
+            if request > all {
+                break;
+            }
+        }
+        assert!(takes_effect || failed > 0, "no failure made them go on alone");
+    }
+}
+
+fn versions_differ(done: &[Result<(Table, AppendResult)>]) -> bool {
+    let mut versions: Vec<_> = done.iter().flatten().map(|(_, result)| result.commit.version).collect();
+    versions.dedup();
+    versions.len() > 1
+}
+
+/// An append whose caller leaves while it waits isn't committed. Once it is part of a commit, it is, also if the caller
+/// of the append leaves that began the commit.
+#[tokio::test]
+async fn a_caller_that_leaves() {
+    let mut line = Line::new(opts()).await;
+    for device in 1..5 {
+        line.row(device, no_maintenance()).await;
+    }
+    line.appends.remove(1).abort();
+    line.ready(3).await;
+    while line.table.lake().commit_queues().ready(&line.table) > 3 {
+        tokio::task::yield_now().await;
+    }
+    let mut held = line.store.hold(Op::Put, "/snap-");
+    line.turn = None;
+    held.arrived().await;
+    line.appends.remove(0).abort();
+    line.appends.remove(0).abort();
+    tokio::task::yield_now().await;
+    held.release();
+    let (store, done) = line.go().await;
+    assert_eq!(versions(&done), [2]);
+    assert_eq!(devices(&store).await, [1, 3, 4]);
+}
+
+/// The first of three appends is on a runtime that stops during the commit of all three, at a request that is held.
+struct Stopped {
+    line: Line,
+    runtime: Runtime,
+    first: Appending,
+    held: crate::testing::Held,
+}
+
+impl Stopped {
+    /// Stops where the commit writes `at`.
+    async fn new(at: &str) -> Self {
+        let mut line = Line::new(opts()).await;
+        let table = line.table.clone();
+        let first = thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            let waiting = table.clone();
+            let first = runtime.spawn(async move { waiting.append(&[batch(&[row(1)])], batch_id("1")).await });
+            runtime.block_on(ready(&table, 1));
+            (runtime, first)
+        });
+        let (runtime, first) = first.join().unwrap();
+        for device in 2..4 {
+            let (table, rows) = (line.table.clone(), [batch(&[row(device)])]);
+            let options = batch_id(&device.to_string());
+            line.appends.push(tokio::spawn(async move { table.append(&rows, options).await }));
+            line.ready(line.appends.len() + 1).await;
+        }
+        let mut held = line.store.hold(Op::Put, at);
+        line.turn = None;
+        let (runtime, held) = thread::spawn(move || {
+            runtime.block_on(held.arrived());
+            (runtime, held)
+        })
+        .join()
+        .unwrap();
+        Self { line, runtime, first, held }
+    }
+
+    /// Lets the runtime of the first append go on, until that append has its answer.
+    fn goes_on(runtime: Runtime, first: Appending) -> Result<(Table, AppendResult)> {
+        thread::spawn(move || runtime.block_on(first).unwrap()).join().unwrap()
+    }
+}
+
+/// If the runtime that has the commit stands still before the metadata is on its way, the others go on without it. When
+/// it runs again, it commits its own append alone.
+#[tokio::test(start_paused = true)]
+async fn the_others_leave_a_commit_that_stands_still() {
+    let Stopped { line, runtime, first, held } = Stopped::new("/snap-").await;
+    let started = Instant::now();
+    let (store, done) = line.go().await;
+    assert_eq!(versions(&done), [2, 3]);
+    assert!(started.elapsed() <= 2 * STUCK_AFTER, "{:?}", started.elapsed());
+
+    held.release();
+    let (_, late) = Stopped::goes_on(runtime, first).unwrap();
+    assert_eq!((late.commit.version, late.commit.attempts), (4, 2));
+    assert_eq!(devices(&store).await, [1, 2, 3]);
+}
+
+/// If it stands still while the metadata is on its way, the others can't know what becomes of it, and hear that. When it
+/// runs again, all are committed, and a batch sent once more is known.
+#[tokio::test(start_paused = true)]
+async fn the_others_hear_that_their_outcome_is_unknown() {
+    let Stopped { line, runtime, first, held } = Stopped::new("v2.metadata.json").await;
+    let started = Instant::now();
+    let (store, done) = line.go().await;
+    for done in &done {
+        assert!(matches!(done, Err(Error::CommitUnknown(why)) if why.starts_with("iot.r: another append")), "{done:?}");
+    }
+    assert_eq!(started.elapsed(), STUCK_AFTER * GIVE_UP_AFTER);
+
+    held.release();
+    assert_eq!(Stopped::goes_on(runtime, first).unwrap().1.commit.version, 2);
+    let again = newest(&store).await.append(&[batch(&[row(2)])], batch_id("2")).await.unwrap();
+    assert!(again.1.commit.duplicate);
+    assert_eq!(devices(&store).await, [1, 2, 3]);
+}
+
+/// The same if the runtime ends, which the others notice at once.
+#[tokio::test(start_paused = true)]
+async fn the_runtime_with_the_commit_ends() {
+    for (at, unknown) in [("/snap-", false), ("v2.metadata.json", true)] {
+        let Stopped { line, runtime, first, held } = Stopped::new(at).await;
+        let started = Instant::now();
+        runtime.shutdown_background();
+        assert!(first.await.unwrap_err().is_cancelled());
+        drop(held);
+        let (store, done) = line.go().await;
+        assert_eq!(started.elapsed(), Duration::ZERO);
+        if unknown {
+            assert!(done.iter().all(|done| matches!(done, Err(Error::CommitUnknown(_)))), "{done:?}");
+            assert_eq!(devices(&store).await, [0; 0], "the request never got to the store");
+        } else {
+            assert_eq!(versions(&done), [2, 3]);
+            assert_eq!(devices(&store).await, [2, 3]);
+        }
+    }
+}
+
+/// A commit that is slow, but goes on, keeps its appends: they wait for it as they would for a commit of their own.
+#[tokio::test(start_paused = true)]
+async fn the_others_stay_with_a_commit_that_is_slow() {
+    for at in ["/snap-", "v2.metadata.json"] {
+        let mut line = Line::new(opts()).await;
+        for device in 1..4 {
+            line.row(device, no_maintenance()).await;
+        }
+        let mut held = line.store.hold(Op::Put, at);
+        line.turn = None;
+        held.arrived().await;
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(50)).await;
+            held.release();
+        });
+        let (store, done) = line.go().await;
+        release.await.unwrap();
+        assert_eq!(versions(&done), [2; 3]);
+        assert_eq!(devices(&store).await, [1, 2, 3]);
+    }
+}
+
+/// Another process commits first, with one of the batches. The others go on from its version.
+#[tokio::test]
+async fn a_commit_that_lost_a_race_goes_on_without_a_known_batch() {
+    let mut line = Line::new(opts()).await;
+    for device in 1..4 {
+        line.row(device, batch_id(&device.to_string())).await;
+    }
+    let mut held = line.store.hold(Op::Put, "v2.metadata.json");
+    line.turn = None;
+    held.arrived().await;
+    let other = reopen(&line.store).table("iot.r").await.unwrap();
+    assert_eq!(other.append(&[batch(&[row(2)])], batch_id("2")).await.unwrap().0.version(), 2);
+    held.release();
+    let (store, done) = line.go().await;
+    let results: Vec<_> = done.iter().map(|done| &done.as_ref().unwrap().1.commit).collect();
+    assert_eq!(results.iter().map(|c| c.duplicate).collect::<Vec<_>>(), [false, true, false]);
+    assert_eq!([results[0], results[2]].map(|c| (c.version, c.attempts)), [(3, 2), (3, 2)]);
+    assert_eq!(devices(&store).await, [1, 2, 3]);
+    let table = newest(&store).await;
+    assert_eq!(table.metadata().current_snapshot().unwrap().summary().additional_properties[APPENDS], "2");
+}
+
+/// Each append has its own time for attempts. One whose time is up gets its error, and the others try on.
+#[tokio::test(start_paused = true)]
+async fn an_append_whose_time_is_up_leaves_the_others() {
+    let mut options = opts();
+    options.properties.insert(property::COMMIT_TIMEOUT.into(), "4s".into());
+    let mut line = Line::new(options).await;
+    line.row(1, no_maintenance()).await;
+    line.table = line.table.set_properties(&[(property::COMMIT_TIMEOUT, Some("1m"))]).await.unwrap();
+    crate::flush().await;
+    line.row(2, no_maintenance()).await;
+    line.row(3, no_maintenance()).await;
+    line.store.fail(Op::LoseCreate, ".metadata.json");
+    let (store, started) = (line.store.clone(), Instant::now());
+    let heal = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(12)).await;
+        store.heal();
+    });
+    let (store, done) = line.go().await;
+    heal.await.unwrap();
+    let why = done[0].as_ref().unwrap_err().to_string();
+    assert!(why.contains("nothing was committed") && why.contains("commit-timeout"), "{why}");
+    // The store let another writer win each time.
+    let others = versions(&done[1..]);
+    assert!(others[0] > 10 && others[0] == others[1], "{others:?}");
+    assert!(started.elapsed() < Duration::from_secs(30), "{:?}", started.elapsed());
+    assert_eq!(devices(&store).await, [2, 3]);
+    assert_eq!(data_files(&store).await, 2);
+}
+
+/// One append of a commit does the maintenance that it made due, for all of them: the last one that does any and whose
+/// caller is still there. The others report none.
+#[tokio::test]
+async fn one_append_does_the_maintenance() {
+    for by in ["one-append", "every-append"] {
+        let mut options = opts();
+        options.properties.insert(property::COMPACT_MIN_FILES.into(), "3".into());
+        options.properties.insert(property::AUTO_MAINTAIN_BY.into(), by.into());
+        let mut line = Line::new(options).await;
+        for device in 1..4 {
+            line.row(device, AppendOptions::default()).await;
+        }
+        line.row(4, no_maintenance()).await;
+        line.row(5, AppendOptions::default()).await;
+        let mut held = line.store.hold(Op::Put, "/snap-");
+        line.turn = None;
+        held.arrived().await;
+        // The last one's caller leaves.
+        line.appends.pop().unwrap().abort();
+        tokio::task::yield_now().await;
+        held.release();
+        let (store, done) = line.go().await;
+        let mut merged = vec![];
+        for (table, result) in done.into_iter().map(Result::unwrap) {
+            assert_eq!(result.commit.version, 2);
+            let report = result.maintenance.map(Result::unwrap);
+            assert_eq!(result.appended.is_empty(), report.is_none());
+            merged.push((table.version(), report.map(|report| report.files_rewritten)));
+        }
+        assert_eq!(merged, [(2, None), (2, None), (3, Some(5)), (2, None)], "{by}");
+        assert_eq!(devices(&store).await, [1, 2, 3, 4, 5]);
+    }
+}
+
+/// The append that is to do the maintenance can leave it to a later call, as one alone can.
+#[tokio::test]
+async fn the_maintenance_can_be_left_to_later() {
+    let mut options = opts();
+    options.properties.insert(property::COMPACT_MIN_FILES.into(), "2".into());
+    let mut line = Line::new(options).await;
+    let later = || AppendOptions { maintain_later: true, ..AppendOptions::default() };
+    line.row(1, later()).await;
+    line.append(&[(T0 + 86_400_000_000, 2, 2.0)], later()).await;
+    line.append(&[row(3), (T0 + 86_400_000_001, 3, 3.0)], later()).await;
+    let (_store, done) = line.go().await;
+    let done: Vec<_> = done.into_iter().map(Result::unwrap).collect();
+    assert!(done[0].1.appended.is_empty() && done[1].1.appended.is_empty());
+    let (table, report) = done[2].0.maintain_after(&done[2].1.appended).await.unwrap();
+    assert_eq!((report.files_rewritten, table.files().await.unwrap().len()), (4, 2));
+}
+
+/// The value of device 1's row at `time`, its newest, by a scan and from the last-value index.
+async fn value(store: &Arc<FaultyStore>, time: i64) -> [f64; 2] {
+    let table = newest(store).await;
+    let index = lvi::read(&table, &table.last_value_index().unwrap()).await.unwrap();
+    let of_one = index.column_by_name("device").unwrap().as_primitive::<arrow::datatypes::Int32Type>();
+    let i = of_one.values().iter().position(|&device| device == 1).unwrap();
+    let indexed = index.column_by_name("value").unwrap().as_primitive::<Float64Type>().value(i);
+    let sql = format!("SELECT value FROM iot.r WHERE device = 1 AND time = to_timestamp_micros({time})");
+    let rows = Session::new(reopen(store)).sql(&sql).await.unwrap().collect().await.unwrap();
+    let rows: Vec<f64> =
+        rows.iter().flat_map(|b| b.column(0).as_primitive::<Float64Type>().values().to_vec()).collect();
+    assert_eq!(rows.len(), 1);
+    [rows[0], indexed]
+}
+
+/// Two appends have the same row. The one inserted later counts, for a scan, in the last-value index, and after a
+/// compaction. If no insertion time says which that is, each has a commit of its own, unless they wrote to different days.
+#[tokio::test]
+async fn appends_with_the_same_row_leave_one_value() {
+    let given = batch(&[(T0, 1, 8.0)]);
+    let given = with_ingest_time(&given, "_ingest_ts", T0).unwrap();
+    for (ingest_time, brings, next_day, expected) in [
+        (true, false, false, [2, 2]),
+        (true, true, false, [2, 3]),
+        (false, false, false, [2, 3]),
+        (false, false, true, [2, 2]),
+    ] {
+        let mut line = Line::new(TableOptions { ingest_time: Some(ingest_time), ..opts() }).await;
+        let later = if next_day { T0 + 86_400_000_000 } else { T0 };
+        line.append(&[(T0, 1, 7.0)], no_maintenance()).await;
+        if brings {
+            line.batch(given.clone(), no_maintenance()).await;
+        } else {
+            line.append(&[(later, 1, 8.0)], no_maintenance()).await;
+        }
+        let (store, done) = line.go().await;
+        assert_eq!(versions(&done), expected, "{ingest_time} {brings} {next_day}");
+        // The insertion time that came with the row is from long ago.
+        let counts = if brings { 7.0 } else { 8.0 };
+        assert_eq!(value(&store, later).await, [counts; 2]);
+        newest(&store).await.maintain(MaintainOptions::default()).await.unwrap();
+        assert_eq!(value(&store, later).await, [counts; 2]);
+    }
+}
+
+/// An append of rows with the insertion time `inserted` to these partitions.
+fn offer(inserted: Option<i64>, partitions: &[i32]) -> Offer {
+    let partitions = partitions.iter().copied().map(Some).collect();
+    let append = Append { inserted, partitions, latest: Some(batch(&[row(1)])), ..Append::default() };
+    Offer { append, schema: 0, until: Instant::now(), uploaded: AtomicBool::new(true) }
+}
+
+#[test]
+fn appends_that_may_have_the_same_row_are_not_apart() {
+    for (one, other, apart) in [
+        (offer(Some(1), &[1, 2]), offer(Some(2), &[2, 3]), true),
+        (offer(Some(1), &[1, 2]), offer(Some(1), &[2, 3]), false),
+        (offer(Some(1), &[1, 2]), offer(Some(1), &[3]), true),
+        (offer(None, &[1, 2]), offer(Some(1), &[2, 3]), false),
+        (offer(None, &[1, 2]), offer(None, &[2, 3]), false),
+        (offer(None, &[1, 2]), offer(None, &[3]), true),
+    ] {
+        assert_eq!((one.is_apart_from(&other), other.is_apart_from(&one)), (apart, apart));
+    }
+}
+
+/// How many of `offers` go into one commit.
+fn taken(offers: impl IntoIterator<Item = Offer>) -> usize {
+    let mut offers = offers.into_iter().map(Arc::new);
+    let mut group = Group::new(&offers.next().unwrap());
+    1 + offers.take_while(|offer| group.takes(offer)).count()
+}
+
+/// A commit has at most 1,000 files and 1,000 batches. An append that is larger goes alone.
+#[tokio::test]
+async fn a_commit_does_not_get_too_large() {
+    let (lake, _store) = faulty_lake();
+    let table = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+    let file = new_files(&table, &[batch(&[row(1)])], T0, &Uploads::default()).await.remove(0);
+    let named = |name: usize| builder_of(&file).file_path(format!("d/{name:09}.parquet")).build().unwrap();
+    let with = |i: usize, files: usize, batches: usize| {
+        let files = (0..files).map(|n| named(i * 10_000 + n)).collect();
+        let batch_ids = (0..batches).map(|n| format!("{i}-{n}").into()).collect();
+        let append = Append { files, batch_ids, ..Append::default() };
+        let offer = Offer::new(&table, append, Instant::now());
+        offer.set_uploaded();
+        offer
+    };
+    assert_eq!(taken((0..5).map(|i| with(i, 300, 1))), 3);
+    assert_eq!(taken((0..5).map(|i| with(i, 1, 250))), 4);
+    assert_eq!(taken((0..3).map(|i| with(i, 1_000, 1))), 1);
+    assert_eq!(taken((0..3).map(|i| with(i, 1_001, 1_001))), 1);
+    let not_uploaded = with(1, 1, 1);
+    not_uploaded.uploaded.store(false, Ordering::Release);
+    assert_eq!(taken([with(0, 1, 1), not_uploaded]), 1);
+    assert_eq!(taken([with(0, 1, 1), Offer { schema: 7, ..with(1, 1, 1) }]), 1);
+}
+
+/// `one-by-one` leaves each append its own commit.
+#[tokio::test]
+async fn one_by_one_makes_a_commit_of_each_append() {
+    let (_, store) = faulty_lake();
+    let lake = reopen_with_queue(&store, CommitQueue::OneByOne);
+    let table = lake.create_table("iot.r", &schema(), opts()).await.unwrap();
+    let turn = lake.commit_queues().turn_of(&table);
+    let appends: Vec<_> = (1..4)
+        .map(|device| {
+            let table = table.clone();
+            tokio::spawn(async move { table.append(&[batch(&[row(device)])], no_maintenance()).await })
+        })
+        .collect();
+    while data_files(&store).await < 3 {
+        tokio::task::yield_now().await;
+    }
+    drop(turn);
+    let mut versions = vec![];
+    for append in appends {
+        versions.push(append.await.unwrap().unwrap().1.commit.version);
+    }
+    versions.sort_unstable();
+    assert_eq!(versions, [2, 3, 4]);
+    assert_eq!(devices(&store).await, [1, 2, 3]);
+}
+
+/// Two processes with six writers each. Some callers leave, and send the same batch again. Every batch is there once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn every_batch_is_there_once() {
+    let (lake, store) = faulty_lake();
+    table_with(&lake, opts(), 0..0).await;
+    crate::flush().await;
+    store.set_uneven_latency(Duration::from_millis(2));
+    let lakes = [reopen(&store), reopen(&store)];
+    let writers = (0..12).map(|writer| {
+        let lake = lakes[usize::try_from(writer % 2).unwrap()].clone();
+        tokio::spawn(async move {
+            let mut together = 0;
+            for n in 0..10 {
+                let device = writer * 100 + n;
+                let table = lake.table("iot.r").await.unwrap();
+                let append = || async {
+                    let options = AppendOptions { batch_id: Some(device.to_string()), ..AppendOptions::default() };
+                    table.append(&[batch(&[row(device)])], options).await
+                };
+                if rand::random_ratio(1, 3) {
+                    let _ = timeout(Duration::from_millis(rand::random_range(1..30)), append()).await;
+                }
+                let (table, done) = append().await.unwrap();
+                let snapshot = table.metadata().snapshot_by_id(done.commit.snapshot_id);
+                let several = snapshot.is_some_and(|s| s.summary().additional_properties.contains_key(APPENDS));
+                together += usize::from(several && !done.commit.duplicate);
+            }
+            together
+        })
+    });
+    let mut together = 0;
+    for writer in writers.collect::<Vec<_>>() {
+        together += writer.await.unwrap();
+    }
+    store.set_latency(Duration::ZERO);
+    let all: Vec<_> = (0..12).flat_map(|writer| (0..10).map(move |n| writer * 100 + n)).collect();
+    assert_eq!(devices(&store).await, all);
+    assert!(together > 20, "{together} appends went into a commit with others");
+}

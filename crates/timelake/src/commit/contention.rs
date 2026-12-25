@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use tokio::time::Instant;
 
-use crate::testing::{T0, batch, faulty_lake, opts, reopen, reopen_without_queue, schema};
+use crate::storage::CommitQueue;
+use crate::testing::{T0, batch, faulty_lake, opts, reopen, reopen_with_queue, schema};
 use crate::{AppendOptions, Error, Lake};
 
 const RTT: Duration = Duration::from_millis(30);
@@ -54,7 +55,7 @@ struct Writers {
     each: i32,
     period: Duration,
     /// `timelake_commit_queue`.
-    queue: bool,
+    queue: CommitQueue,
     maintain: bool,
 }
 
@@ -66,8 +67,7 @@ async fn contend(writers: &Writers, run: Duration) -> Outcome {
     crate::flush().await;
     store.set_uneven_latency(RTT);
     let before = store.round_trips();
-    let lakes: Vec<_> =
-        (0..processes).map(|_| if queue { reopen(&store) } else { reopen_without_queue(&store) }).collect();
+    let lakes: Vec<_> = (0..processes).map(|_| reopen_with_queue(&store, queue)).collect();
     let tasks: Vec<_> = (0..processes * each)
         .map(|w| {
             let lake = lakes[usize::try_from(w % processes).unwrap()].clone();
@@ -128,12 +128,12 @@ async fn measure() {
     let cases = [(1, 1, 0), (1, 4, 0), (1, 8, 0), (1, 32, 0), (1, 8, 1000), (2, 4, 0), (4, 8, 0), (8, 1, 0)];
     for maintain in [false, true] {
         for (processes, each, period) in cases {
-            for queue in [false, true] {
+            for queue in [CommitQueue::OneByOne, CommitQueue::On] {
                 let writers = Writers { processes, each, period: Duration::from_millis(period), queue, maintain };
                 for round in 1..=rounds {
                     let line = contend(&writers, run).await.line();
                     println!(
-                        "SIM queue {queue:5} maintenance {maintain:5} {processes} x {each} every {period:4} round {round}: {line}"
+                        "SIM queue {queue:?} maintenance {maintain:5} {processes} x {each} every {period:4} round {round}: {line}"
                     );
                 }
             }
