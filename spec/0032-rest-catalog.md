@@ -2,22 +2,25 @@
 number: 32
 title: REST catalog
 area: Integrations
-status: planned
-updated: 2026-12-24
+status: in-progress
+updated: 2026-12-25
+versions: [unreleased]
 related: [2, 3, 27, 34, 35]
 issues: [129]
 ---
 
 # 32. REST catalog
 
-**Planned** · updated 2026-12-24 · milestones: [Any engine can attach](milestones/any-engine.md), [Technical preview](milestones/technical-preview.md)
+**In progress** · updated 2026-12-25 · versions unreleased · milestones: [Any engine can attach](milestones/any-engine.md), [Technical preview](milestones/technical-preview.md)
 · related: [spec 2](0002-commits.md), [spec 3](0003-object-store-catalog.md), [spec 27](0027-rollups.md), [spec 34](0034-snowflake.md), [spec 35](0035-multitenancy.md)
 
 ## Summary
 
 `timelake-catalog`, an Iceberg REST catalog that is optional and can scale to zero, so Snowflake, Trino, Athena and
 Spark attach to Timelake tables in place. Beyond the standard API it queues commits, caches metadata and plans scans
-with Timelake's indexes. Planned; the object-store catalog ([spec 3](0003-object-store-catalog.md)) is what is built.
+with Timelake's indexes. Built: the part of the API that readers need, as a library and a program over the object-store
+catalog ([spec 3](0003-object-store-catalog.md)). To come: commits, creating and dropping tables, a
+metadata cache, commit queueing, scan planning, and commit events.
 
 ## Design
 
@@ -85,6 +88,54 @@ So `timelake-catalog` is a crate on top of the engine (D31): a commit through it
 fine-grained authorization, credential vending or views today is better served by one of the catalogs above, and
 Timelake's tables can be registered there, with the reduced capabilities in the first table.
 
+### The REST API
+
+The crate `timelake-catalog` has `Catalog`, a method per operation over a `Lake`, `router`, the API as an `axum` router to
+call in-process or to put into another server, and `serve`, which serves it (below). It keeps no state, so any number of
+them can serve one warehouse, next to writers that commit to the bucket directly: every request looks at the bucket, as
+any other Timelake process does.
+
+| Served | Not served, and what a client is told |
+|---|---|
+| The configuration, with the list of endpoints and no settings. A `warehouse` other than the catalog's is 400 | |
+| Namespaces: list, load, exists. They are the warehouse's directories, have one level, and no properties yet | A namespace inside one: 404 |
+| Tables: list, load, exists. `snapshots=refs` leaves out snapshots that no branch or tag names | `If-None-Match`: ignored, the whole table is sent |
+| | Paging of lists: `pageToken` is ignored, and the answer is always complete, as the API allows |
+| | Commits, creating, and dropping: to come. Until then not listed in the configuration, and 406 |
+| | Renaming, views, functions, scan planning, metrics reports, `oauth/tokens`: not listed, 406 |
+| | Credentials for clients (`X-Iceberg-Access-Delegation`): none are sent. A client brings its own ([spec 35](0035-multitenancy.md)) |
+
+- **What isn't supported** is 406 `UnsupportedOperationException`, the API's answer for an operation that a server doesn't
+  have. The configuration lists only what is there, and clients that read it don't try the rest.
+- **A table that isn't there and one that can't be read are different answers.** The first is 404, on which a client may
+  create it. If the metadata is unreadable that is 500, and if object storage doesn't answer it is 503.
+- **Errors have no answer of the storage service in them.** It can repeat what it was sent, such as the id of the access
+  key and the signature. Only its error code is kept.
+- **Names from a path are checked** against what a table's name can be before they become a path in the bucket. A name
+  that no table can have is 404.
+
+### The service
+
+`serve`, and the program `timelake-catalog --warehouse <location>` around it, serve the API over HTTP. TLS is for what is
+in front of it. It is a binary of its own: `timelake catalog serve` would make the published CLI depend on a crate that
+isn't published yet, so that is decided with the release.
+
+- **Where:** `--listen`, by default `127.0.0.1:8181`, which only this machine reaches.
+- **Who:** clients send a token (`Authorization: Bearer …`), which comes from `TIMELAKE_CATALOG_TOKEN` or `--token-file`. A
+  flag that takes it would show it to the machine's other users. It is compared in constant time, and neither the token
+  nor what clients send for one is written to the log. Without it every path is 401, so that nobody learns what is
+  there.
+- **Without a token** the catalog starts only on a loopback address. `--allow-anonymous` lifts that, for a proxy in front
+  that checks requests. On loopback it answers requests that name this machine (`Host`) and don't come from a web page
+  (`Origin`): else any page open in a browser here could read the tables' metadata through a name that it points at
+  127.0.0.1.
+- **How much:** `--max-connections` (1024), `--client-timeout` (30 s to send a request or to take a part of the answer, and
+  for a connection without requests), and 64 KiB of headers, before a client has shown a token. After SIGTERM or
+  Ctrl-C, requests under way get `--stop-timeout` (10 s).
+
+The serving loop, the comparison, and the signals are the crate `timelake-service`, which `timelake-ingest` uses too
+([spec 36](0036-ingest-and-rules.md)).
+
 ## Decisions
 
 | ID | Decision | Status |
@@ -103,3 +154,4 @@ Timelake's tables can be registered there, with the reduced capabilities in the 
 - 2026-10-19: moved from SPEC.md into spec 4, then into this spec when the specs were regrouped one per feature.
 - 2026-12-23: build a focused catalog (D31, #105); where rollup definitions live (D32, #108).
 - 2026-12-24: access rights and scoped credentials are a later step; what stands in front of the service until then.
+- 2026-12-25: the REST API for reading, and the program `timelake-catalog` that serves it, with a token.
