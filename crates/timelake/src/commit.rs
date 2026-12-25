@@ -136,7 +136,7 @@ async fn commit_with(
     props: &HashMap<String, String>,
     data: &Uploads,
 ) -> Result<Outcome> {
-    let mut base = table.clone();
+    let (mut base, mut looked) = (table.clone(), false);
     let mut attempts = Attempts::new(table);
     loop {
         rows_writable(&base)?;
@@ -149,6 +149,13 @@ async fn commit_with(
                 continue;
             }
         };
+        if known.any()
+            && !std::mem::replace(&mut looked, true)
+            && let Some(newest) = newer(&base).await?
+        {
+            base = newest;
+            continue;
+        }
         if known.is_duplicate()? {
             let snapshot_id = base.metadata().current_snapshot_id().unwrap_or_default();
             let info = CommitInfo {
@@ -189,6 +196,13 @@ async fn commit_with(
             }
         }
     }
+}
+
+/// The newest version, if there is a newer one than `base`. What a handle knows can be from long ago: another process may
+/// have dropped the table since, or have taken batches out of it with a rollback.
+async fn newer(base: &Table) -> Result<Option<Table>> {
+    let (newest, _) = verify::find(base).await?;
+    if newest.version == base.version() { Ok(None) } else { rebase(base, Some(newest)).await.map(Some) }
 }
 
 /// The attempts to commit one change, as many as the table's `commit-timeout` allows.

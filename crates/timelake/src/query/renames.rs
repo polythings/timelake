@@ -300,17 +300,17 @@ async fn assert_followed(changes: &[(&str, Change, [&str; 6])]) {
 
 #[tokio::test]
 async fn renamed_values_are_read_by_field_id() {
-    assert_followed(&CHANGES[..3]).await;
+    Box::pin(assert_followed(&CHANGES[..3])).await;
 }
 
 #[tokio::test]
 async fn moved_and_widened_values_are_read_by_field_id() {
-    assert_followed(&CHANGES[3..6]).await;
+    Box::pin(assert_followed(&CHANGES[3..6])).await;
 }
 
 #[tokio::test]
 async fn renamed_keys_are_read_by_field_id() {
-    assert_followed(&CHANGES[6..]).await;
+    Box::pin(assert_followed(&CHANGES[6..])).await;
 }
 
 /// `rows` without field ids, and with nulls allowed.

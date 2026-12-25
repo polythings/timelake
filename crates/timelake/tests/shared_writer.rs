@@ -4305,7 +4305,7 @@ async fn shared_version_put_twice_is_an_unknown_outcome_with_another_writers_in_
         match written {
             Ok(_) => assert!(!expired && !down, "{case}: {written:?}"),
             Err(WriteError::CommitUnknown(_)) => assert!(expired || down, "{case}: {written:?}"),
-            Err(_) => panic!("{case}: {written:?}"),
+            Err(e) => panic!("{case}: {e}"),
         }
         assert_eq!(values(dir.path()).await, expected((0..if compacts { 8 } else { 9 }).chain([100])), "{case}");
     }
@@ -5527,6 +5527,36 @@ async fn shared_sends(host: &EngineHost, state: TableState, ids: &[i32]) -> Resu
         Ok((state, report)) => Ok((state, report.commit.duplicate)),
         Err(WriteError::BatchesKnown(ids)) => Err(ids),
         Err(e) => panic!("{e}"),
+    }
+}
+
+/// A shared writer has a version with the batches, and another process has taken them out of the table since, or the table
+/// is gone. The writer doesn't say that they are in it.
+#[tokio::test]
+async fn shared_writer_knows_only_the_batches_of_the_newest_version() {
+    for ids in [&[1, 2][..], &[1, 5]] {
+        let (dir, lake) = temp_lake();
+        let t = append_values(lake.create_table("iot.r", &schema(), opts()).await.unwrap(), 0..1).await;
+        let to = t.current_snapshot().unwrap().snapshot_id();
+        let host = EngineHost::new(&lake);
+        let state = TableState::load(&&host, t.location()).await.unwrap();
+        let (old, _) = shared_sends(&host, state, &[1, 2]).await.unwrap();
+        assert!(shared_sends(&host, old.clone(), &[1, 2]).await.unwrap().1);
+
+        open(dir.path()).table("iot.r").await.unwrap().rollback(to).await.unwrap();
+        timelake::flush().await;
+        let (old, duplicate) = shared_sends(&host, old, ids).await.unwrap();
+        assert!(!duplicate, "{ids:?}");
+        assert_eq!(values(dir.path()).await, expected(std::iter::once(0).chain(ids.iter().copied())));
+
+        open(dir.path()).drop_table("iot.r").await.unwrap();
+        let (rows, batch_ids) = batches(ids);
+        let options = SharedAppend { batch_ids, ..shared_no_maintenance() };
+        let e = append(&&host, old.clone(), &rows, &options).await.unwrap_err();
+        assert!(matches!(e, WriteError::NotFound(_)), "{ids:?}: {e}");
+        open(dir.path()).create_table("iot.r", &schema(), opts()).await.unwrap();
+        let e = append(&&host, old, &rows, &options).await.unwrap_err();
+        assert!(e.to_string().contains("created again"), "{ids:?}: {e}");
     }
 }
 

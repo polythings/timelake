@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use arrow::array::AsArray;
+use arrow::array::{AsArray, RecordBatch};
 use arrow::datatypes::Int32Type;
 use futures::FutureExt;
 use iceberg::spec::{SnapshotReference, SnapshotRetention};
@@ -305,6 +305,42 @@ async fn a_rollback_forgets_the_batches_it_takes_out() {
     assert_eq!(devices(&store).await, [1, 2, 3, 4, 5, 6]);
 }
 
+/// A writer has a version with the batches, and another process has taken them out of the table since, or the table is
+/// gone. The writer doesn't say that they are in it.
+#[tokio::test]
+async fn batches_are_known_only_if_the_newest_version_has_them() {
+    for ids in [&[1, 2][..], &[1, 5]] {
+        let (lake, store) = faulty_lake();
+        let empty = table_with(&lake, opts(), 0..1).await;
+        let to = empty.metadata().current_snapshot_id().unwrap();
+        let old = send(&empty, &[1, 2]).await.unwrap().0;
+        // The same version: one more request, and none for a batch that is new.
+        crate::flush().await;
+        store.cut(None);
+        assert!(send(&old, &[1, 2]).await.unwrap().1);
+        assert_eq!(store.requests(), 1);
+
+        table(&store).await.rollback(to).await.unwrap();
+        assert!(!send(&old, ids).await.unwrap().1, "{ids:?}");
+        assert_eq!(devices(&store).await, [&[0], ids].concat());
+
+        for again in [false, true] {
+            let old = table(&store).await;
+            reopen(&store).drop_table("iot.r").await.unwrap();
+            if again {
+                reopen(&store).create_table("iot.r", &crate::testing::schema(), opts()).await.unwrap();
+            }
+            let e = send(&old, ids).await.unwrap_err();
+            let expected = if again { "created again" } else { "the table was dropped" };
+            assert!(e.to_string().contains(expected), "{ids:?}: {e}");
+            if !again {
+                let new = reopen(&store).create_table("iot.r", &crate::testing::schema(), opts()).await.unwrap();
+                send(&new, ids).await.unwrap();
+            }
+        }
+    }
+}
+
 /// A tag keeps an older snapshot than the newest ones that expired. The record has the batches of both.
 #[tokio::test]
 async fn batches_before_a_tag_are_known() {
@@ -357,7 +393,7 @@ async fn batches_are_found_with_their_append() {
     };
     assert_eq!(devices(&reopened, current(&first)).await.unwrap(), [1, 2, 3]);
     let of_a_batch = reopened.rows_of_batch("2").await.unwrap().unwrap();
-    assert_eq!(of_a_batch.iter().map(|rows| rows.num_rows()).sum::<usize>(), 3);
+    assert_eq!(of_a_batch.iter().map(RecordBatch::num_rows).sum::<usize>(), 3);
     assert!(reopened.rows_of_batch("7").await.unwrap().is_none());
 
     // The table still knows the batches of expired snapshots, but not which rows were theirs.

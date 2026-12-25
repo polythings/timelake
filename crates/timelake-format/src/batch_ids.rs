@@ -54,10 +54,15 @@ impl Known {
         Self { all: known.len() == ids.len(), ids: known }
     }
 
+    /// Whether the table has any of them.
+    pub fn any(&self) -> bool {
+        !self.ids.is_empty()
+    }
+
     /// Whether the table has the append already, so that nothing is left to commit. An error if it has some of its
     /// batches and not the others, since the rows can't be told apart by batch.
     pub fn is_duplicate(self) -> WriteResult<bool> {
-        if self.ids.is_empty() {
+        if !self.any() {
             return Ok(false);
         }
         if self.all { Ok(true) } else { Err(WriteError::BatchesKnown(self.ids)) }

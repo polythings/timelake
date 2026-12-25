@@ -209,6 +209,9 @@ knows which row belongs to which batch.
   after each expiry. The oldest go first. `batch-id-retention: off` keeps no record.
 - **Which count.** Those of the current snapshot and its ancestors. A rollback takes the later ones out of the record,
   as their rows leave the table.
+- **Only the newest version says that an ID is known.** A writer's version can be from long ago, and another process may
+  have dropped the table since, or rolled it back. So before an append ends for a known ID, the writer looks for the
+  newest version (one LIST), and if there is a newer one, for the IDs in it. A new ID costs nothing more.
 - **Files.** The record before, and the one an expiry is about to write, are on the list of expired files before the
   commit, so an expiry that stops anywhere leaves nothing for good, and forgets nothing. A writer that finds a file of
   IDs missing has an outdated version, and goes on from the newest.

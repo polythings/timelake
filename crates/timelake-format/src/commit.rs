@@ -557,7 +557,7 @@ async fn commit_written<H: Host, S: BuildHasher>(
     props: &HashMap<String, String, S>,
     written: &mut Vec<String>,
 ) -> WriteResult<(TableState, CommitInfo)> {
-    let (mut base, mut kept) = (base, Kept::default());
+    let (mut base, mut kept, mut looked) = (base, Kept::default(), false);
     let mut attempts = Attempts::new(host, &base);
     loop {
         if let Some(snapshot_id) = kept.committed_in(&base.metadata) {
@@ -578,6 +578,12 @@ async fn commit_written<H: Host, S: BuildHasher>(
             }
             known => known?,
         };
+        // What a writer knows can be from long ago: another one may have dropped the table since, or have taken batches out
+        // of it with a rollback.
+        if known.any() && !std::mem::replace(&mut looked, true) && find(host, &base).await?.0.version > base.version {
+            base = reload(host, &base).await?;
+            continue;
+        }
         if known.is_duplicate()? {
             let info = attempts.ended(host, &base, base.metadata.current_snapshot_id().unwrap_or_default(), true);
             return Ok((base, info));
