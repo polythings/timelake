@@ -43,7 +43,9 @@ class MaintainReport(TypedDict):
     merged in parts. If it's false, there is usually nothing, but another run can find something, since the sizes of the
     new files are only known after the merge. ``files_unmatched`` has the files compaction left alone because it
     can't match their columns with the table's for certain, and ``files_unsorted`` those that take more memory to sort
-    than the setting ``compact-sort-memory`` allows. ``rollup_rows_skipped`` counts rows that rollups will never have,
+    than the setting ``compact-sort-memory`` allows. ``partitions_taken_for_dropped`` names partitions that count as
+    dropped although they are there: Timelake 0.7.0 or older dropped them, by what the rollups count, and rows arrived
+    for them later. ``rollup_rows_skipped`` counts rows that rollups will never have,
     since retention dropped them or the rest of their bucket before a refresh saw them. It goes by the files, so rows
     that they do have count too once compaction has merged both. ``objects_waiting`` counts files of expired snapshots
     that stay for running queries until ``expired-file-retention`` has passed; a later run deletes them.
@@ -64,6 +66,7 @@ class MaintainReport(TypedDict):
     files_unsorted: list[str]
     partitions_dropped: int
     files_dropped: int
+    partitions_taken_for_dropped: list[str]
     rollups_refreshed: int
     rollup_rows: int
     rollup_rows_skipped: int
@@ -195,6 +198,19 @@ class SnapshotInfo(TypedDict):
     total_records: int
 
 
+class RollupInfo(TypedDict):
+    """What a table is a rollup of: the raw table, and the bucket width such as ``"1h"``.
+
+    ``problem`` says why no query uses the rollup and no refresh extends it. Another program renamed or replaced a
+    column it is made from, or one of its own, or wrote to the rollup so that nothing tells which buckets it has to
+    keep. Or the raw table can't be read.
+    """
+
+    source: str
+    bucket: str
+    problem: str | None
+
+
 class TableInfo(TypedDict):
     """Contract, size and layout of a table version, as ``timelake info --json`` gives them.
 
@@ -223,5 +239,6 @@ class TableInfo(TypedDict):
     last_commit_ms: int | None
     current_snapshot: str | None
     last_value_index: str | None
+    rollup: RollupInfo | None
     partitions: list[PartitionInfo]
     snapshots: list[SnapshotInfo]

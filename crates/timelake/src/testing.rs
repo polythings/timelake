@@ -4,9 +4,10 @@
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::future::ready;
+use std::io::Write;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use arrow::array::{Float64Array, Int32Array, RecordBatch, TimestampMicrosecondArray};
@@ -717,6 +718,25 @@ pub(crate) async fn change_fields(table: &Table, change: impl FnOnce(&mut Vec<Va
         metadata["last-column-id"] = json!(100);
     })
     .await;
+}
+
+/// Waits for the next day (UTC) if the tests of this process began less than ten minutes before it. A test that counts
+/// days back from today could see two of them otherwise, and so could the engine. All tests together take less than
+/// that. To be called before a test asks for the time.
+pub(crate) async fn away_from_midnight() {
+    const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+    static UNTIL: OnceLock<Option<i64>> = OnceLock::new();
+    let now = || chrono::Utc::now().timestamp_millis();
+    let until = UNTIL.get_or_init(|| {
+        let midnight = (now() / DAY_MS + 1) * DAY_MS;
+        let until = (midnight - now() < 10 * 60 * 1000).then_some(midnight)?;
+        // The test runner holds back what `eprintln!` prints.
+        let _ = writeln!(std::io::stderr(), "tests that count days wait until 00:00 UTC, since the day ends soon");
+        Some(until)
+    });
+    if let Some(left) = until.and_then(|until| u64::try_from(until - now()).ok()) {
+        tokio::time::sleep(Duration::from_millis(left + 1)).await;
+    }
 }
 
 /// A lake on a [`FaultyStore`].

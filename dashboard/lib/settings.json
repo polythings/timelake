@@ -505,6 +505,18 @@
   },
   {
     "default": {
+      "unset": "none"
+    },
+    "description": "On a rollup: the sequence number of the raw table's snapshot when the rollup was created. After another program wrote to the rollup, it tells whether the raw table has a record of all partitions that were dropped since.",
+    "kind": "count",
+    "levels": [],
+    "name": "rollup-created-after",
+    "property": "timelake.rollup-created-after",
+    "since": "0.8.0",
+    "sql": "timelake.rollup_created_after"
+  },
+  {
+    "default": {
       "derived": "taken from the table's first sort order if absent"
     },
     "description": "The Iceberg field ids of the series key, the time column, and the insertion-time column. They stay the same when another program renames a column.",

@@ -171,6 +171,8 @@ pub mod property {
     pub const ROLLUP_BUCKET: &str = "timelake.rollup-bucket";
     /// On a rollup: its aggregates, as JSON (`[{"name": "avg_value", "function": "avg", "column": "value"}]`).
     pub const ROLLUP_AGGREGATES: &str = "timelake.rollup-aggregates";
+    /// On a rollup: the sequence number of the raw table's snapshot when the rollup was created, 0 if there was none.
+    pub const ROLLUP_CREATED_AFTER: &str = "timelake.rollup-created-after";
     /// On a rollup: inline maintenance of the raw table refreshes the rollup once its last refresh
     /// is this old, or `off`.
     pub const ROLLUP_REFRESH_INTERVAL: &str = "timelake.rollup-refresh-interval";
@@ -199,6 +201,14 @@ pub mod summary {
     /// On a rollup: the sequence number of that snapshot. Data files of the raw table with a higher
     /// data sequence number hold rows the rollup doesn't reflect yet.
     pub const ROLLUP_SOURCE_SEQUENCE: &str = "timelake.rollup-source-sequence";
+    /// On a rollup: the Iceberg field ids of the columns that its definition names, in the raw table and in the rollup,
+    /// as JSON ([`crate::rollup::RollupFieldIds`]). A commit of Timelake 0.7.0 or older, which goes by the names, loses
+    /// them: it carries over the two above and nothing else.
+    pub const ROLLUP_FIELD_IDS: &str = "timelake.rollup-field-ids";
+    /// All commits after this sequence number, up to the snapshot, were made by a Timelake that finds columns by their
+    /// field ids, or only added files. Each commit of such a Timelake carries it over; one of 0.7.0 or older, or of
+    /// another program, leaves it out.
+    pub const BY_FIELD_ID_AFTER: &str = "timelake.by-field-id-after";
 
     /// Data files added by the snapshot.
     pub const ADDED_DATA_FILES: &str = "added-data-files";

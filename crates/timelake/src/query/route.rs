@@ -40,7 +40,9 @@ use super::time;
 use crate::TableName;
 use crate::lake::Lake;
 use crate::ranges::{FAR, Ranges, ceil, complement, floor, merge, subtract};
-use crate::rollup::{Definition, Reflects, RollupFunction, changed, cut_buckets, in_history, layout, partitions};
+use crate::rollup::{
+    Definition, Reflects, RollupFunction, changed, cut_buckets, field_ids, in_history, layout, partitions,
+};
 use crate::table::{LiveEntry, Table};
 
 /// The rollups that may answer queries on one version of a raw table.
@@ -134,7 +136,7 @@ async fn candidate(
     let rollup = lake.table_recent(name, interval, PLANNING_REUSE).await.ok()?;
     let def = Definition::of(&rollup).ok()?;
     let reflects = Reflects::of(&rollup)?;
-    if def.source != *raw.name() || !in_history(raw, &rollup) {
+    if def.source != *raw.name() || !in_history(raw, &rollup) || field_ids(&def, raw, &rollup).is_err() {
         return None;
     }
     let mut dirty = changed(raw, files, reflects.sequence(), def.width)?;

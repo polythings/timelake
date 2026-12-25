@@ -176,10 +176,13 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   or removed, a late reading can still replace that one.
 - Rollups: after the retention of a raw table was lengthened or removed, queries on it counted rows it had dropped
   before, from the rollup's history; after that of a rollup was, they missed rows the raw table still has. Queries now
-  see from the tables' files which rows are gone, also in tables from earlier releases. One case is left: if 0.7.0 or
-  earlier dropped partitions, the retention was made longer or removed, and a late reading for the last of these
-  partitions reached a rollup before the first maintenance with this version, queries still count what the rollup has of
-  that partition. Create the rollup again then.
+  see from the tables' files which rows are gone, also in tables from earlier releases. Late readings can hide what
+  0.7.0 or earlier dropped, if the retention was made longer or removed before the first maintenance with this version
+  ([#370](https://github.com/polythings/timelake/issues/370)). So that maintenance compares the rows with what the
+  rollups count: a partition that only has rows from after its end, and fewer than they count, was dropped, and its
+  buckets stay. The report names it in `partitions_taken_for_dropped`. `timelake upgrade` records what was dropped, too.
+  Run one of the two before you change the retention: a dropped partition still isn't found if 0.7.0 has refreshed a
+  rollup with the late readings, if there are as many as were dropped, or if no rollup has a `count(*)`.
 - Maintenance dropped partitions before it refreshed the rollups, so rows that no refresh had seen yet were missing from
   the rollups for good. It now refreshes first. If a rollup can't be refreshed, the partitions whose rows it lacks stay,
   and the raw table grows until a refresh works; the error says which, and what to do.
@@ -192,6 +195,20 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 - After a rollback of a raw table, queries could count the rows it took out, from a rollup that wasn't refreshed before
   the snapshots in between expired, by default an hour later (#334). Rollbacks and expiry now record what was rolled
   back (`timelake.rolled-back`), so such a rollup isn't used until its next refresh, which computes it again.
+- Rollups: after `timelake rollback` on a raw table, the next refresh computed its rollups again from scratch and deleted
+  the buckets of partitions that the raw table's retention had dropped. Those buckets now stay (#307). If 0.7.0 or
+  older dropped the partitions, let this version maintain the table once before you change its retention or roll it back:
+  without that, they can still go.
+- Rollups: after another program renamed or swapped columns that a rollup names, queries got the values of the wrong
+  column from it, and a refresh mixed two columns in one. Such a rollup is no longer used. Changing the names back is
+  enough, unless Timelake 0.7.0 or older, or another program, wrote to the rollup or compacted the raw table in between.
+  Until then, or until the rollup is created again, `REFRESH` and `maintain` fail with the column's name, and
+  `timelake info` on the rollup shows the reason (#292).
+- Rollups: after another program wrote to a rollup, as Spark's `rewrite_data_files` does, a refresh could replace buckets
+  of dropped partitions with ones of late readings, and rows that a rollback had taken out of the raw table stayed. The
+  next refresh now computes such a rollup again, but for the buckets of dropped partitions. That needs a rollup that this
+  version created, and a raw table that no other program has compacted since. Otherwise nothing is deleted, and the
+  rollup is out of use until it is rolled back to its version from before, or created again (#409).
 - Settings changed by a process with an older version of the table were checked against that version, and maintenance
   went by its retention. Both now go by the newest version.
 - A lake that had loaded a table was never freed ([#341](https://github.com/polythings/timelake/issues/341)): its cache

@@ -12,12 +12,15 @@ use iceberg::spec::{
     SortOrderRef, TableMetadata, TableMetadataBuilder, Transform, Type,
 };
 use timelake_format::columns::{NAME_MAPPING, TableColumns};
-use timelake_format::commit::{ManifestCounts, VersionId, count_rows, is_table, rows_uncounted, table_uuid_in};
+use timelake_format::commit::{
+    ManifestCounts, PastSnapshot, VersionId, by_field_id_after, count_rows, is_table, rows_uncounted, table_uuid_in,
+};
 use timelake_format::iceberg as shared;
 use timelake_format::keys::{ColumnHistory, PastColumn, PastSchema, PastSortOrder};
 use timelake_format::maintain::Owner;
 
 use crate::TableName;
+use crate::commit::history;
 use crate::contract::{Chunk, Contract};
 use crate::error::{Error, Result};
 use crate::footer::FileColumns;
@@ -114,6 +117,13 @@ impl LiveEntry {
     /// above every number, or below them if its sign bit is set. So bounds say nothing about a column with NaN.
     pub(crate) fn has_no_nan(&self, id: i32) -> bool {
         self.data_file.nan_value_counts().get(&id) == Some(&0)
+    }
+
+    /// How many of the file's rows have a value in the column with field id `column` (all for `None`). `None` if the
+    /// manifest entry doesn't tell.
+    pub(crate) fn values(&self, column: Option<i32>) -> Option<u64> {
+        let rows = self.data_file.record_count();
+        column.map_or(Some(rows), |id| Some(rows.saturating_sub(*self.data_file.null_value_counts().get(&id)?)))
     }
 
     /// The file's lowest and highest value of the time column, field `time_id`, as its manifest
@@ -446,6 +456,12 @@ impl Table {
         Some(self.version.metadata.current_schema().field_by_name(time)?.id)
     }
 
+    /// The field id of the insertion-time column, if the table has one.
+    pub(crate) fn ingest_time_field_id(&self) -> Option<i32> {
+        let inserted = self.version.contract.ingest_time_column.as_ref()?;
+        Some(self.version.metadata.current_schema().field_by_name(inserted)?.id)
+    }
+
     /// Arrow schema of the table (fields carry Iceberg field ids as `PARQUET:field_id` metadata).
     pub fn schema(&self) -> SchemaRef {
         self.version.schema.clone()
@@ -482,6 +498,16 @@ impl Table {
         self.current_snapshot()?.summary().additional_properties.get(key).map(String::as_str)
     }
 
+    /// The sequence number after which all commits went by the field ids of columns, not by their names, or left the
+    /// rows alone that were there.
+    pub(crate) fn by_field_id_after(&self) -> i64 {
+        let past = history(self).map(|s| {
+            let summary = s.summary();
+            PastSnapshot::new(&summary.additional_properties, summary.operation.as_str(), s.sequence_number())
+        });
+        by_field_id_after(past, self.metadata().last_sequence_number())
+    }
+
     /// Location of the last-value index for the current snapshot, if the table has one.
     pub fn last_value_index(&self) -> Option<String> {
         self.summary_value(summary::LAST_VALUE_INDEX).map(str::to_string)
@@ -496,7 +522,13 @@ impl Table {
     /// engine wrote) is an error: Timelake doesn't apply them, so it would read the deleted rows
     /// back, and carry the delete files over as data when it writes.
     pub async fn manifests(&self) -> Result<Arc<Vec<ManifestFile>>> {
-        let Some(snapshot) = self.current_snapshot() else { return Ok(Arc::default()) };
+        match self.current_snapshot() {
+            Some(snapshot) => self.manifests_at(snapshot).await,
+            None => Ok(Arc::default()),
+        }
+    }
+
+    async fn manifests_at(&self, snapshot: &SnapshotRef) -> Result<Arc<Vec<ManifestFile>>> {
         let manifests =
             self.lake.manifest_list(snapshot.manifest_list(), self.version.metadata.format_version()).await?;
         match manifests.iter().find(|m| m.content != ManifestContentType::Data) {
@@ -526,16 +558,22 @@ impl Table {
     /// All live data files of the current snapshot (an error with delete files, as [`Self::manifests`]).
     /// Shared with the table version that knows them, not copied.
     pub async fn files(&self) -> Result<Arc<Vec<LiveEntry>>> {
-        if let Some(files) = &self.version.files {
-            return Ok(Arc::clone(files));
+        match (&self.version.files, self.current_snapshot()) {
+            (Some(files), _) => Ok(Arc::clone(files)),
+            (None, Some(snapshot)) => Ok(Arc::new(self.files_at(snapshot).await?)),
+            (None, None) => Ok(Arc::default()),
         }
-        let manifests = self.manifests().await?;
+    }
+
+    /// The live data files of `snapshot`, one of this table.
+    pub(crate) async fn files_at(&self, snapshot: &SnapshotRef) -> Result<Vec<LiveEntry>> {
+        let manifests = self.manifests_at(snapshot).await?;
         let loaded = futures::future::try_join_all(manifests.iter().map(|m| self.lake.manifest(m))).await?;
         let live: Vec<LiveEntry> =
             loaded.iter().flat_map(|es| es.iter().filter(|e| e.status != ManifestStatus::Deleted).cloned()).collect();
         match live.iter().find(|e| e.data_file.content_type() != DataContentType::Data) {
             Some(e) => Err(self.has_deletes(e.data_file.file_path())),
-            None => Ok(Arc::new(live)),
+            None => Ok(live),
         }
     }
 
