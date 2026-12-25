@@ -28,6 +28,11 @@ impl Budget {
         Self { limit, left: limit }
     }
 
+    /// Bytes that aren't used yet.
+    pub(crate) fn left(&self) -> usize {
+        self.left
+    }
+
     /// Counts `bytes`, or says that the batch takes too much.
     pub(crate) fn take(&mut self, bytes: usize) -> Result<(), String> {
         let left = self.left.checked_sub(bytes);

@@ -14,20 +14,35 @@ use crate::error::{Error, Result};
 
 /// The table's columns. `encoding` says how `payload` holds the record: `text`, or `base64` for
 /// bytes that aren't UTF-8.
-pub(crate) const SCHEMA: &str = "received_at:timestamptz, pipeline:string, input:string, batch_id:string, record:long, \
-                      records:long, reason:string, payload:string, encoding:string";
+pub(crate) const SCHEMA: &str = "received_at:timestamptz, pipeline:string, input:string, source:string, \
+                      batch_id:string, record:long, records:long, reason:string, payload:string, encoding:string";
 
 /// The columns a letter may have no value for.
-const NULLS: [&str; 2] = ["batch_id", "record"];
+const NULLS: [&str; 3] = ["source", "batch_id", "record"];
+
+/// Where a batch came from.
+#[derive(Debug)]
+pub(crate) struct Origin {
+    pub input: Arc<str>,
+    pub id: Option<String>,
+    /// When it arrived (µs).
+    pub received_at: i64,
+}
 
 /// Rejected records and where they came from.
 #[derive(Clone, Debug)]
 pub(crate) struct Letter {
-    /// When the batch arrived (µs).
-    pub received_at: i64,
-    pub input: Arc<str>,
-    pub batch_id: Option<String>,
+    pub origin: Arc<Origin>,
+    /// What the input knows of the message, such as its topic.
+    pub source: Option<Arc<str>>,
     pub rejected: Rejected,
+}
+
+impl Letter {
+    /// Bytes it takes in memory.
+    pub(crate) fn size(&self) -> usize {
+        size_of::<Self>() - size_of::<Rejected>() + self.source.as_ref().map_or(0, |s| s.len()) + self.rejected.size()
+    }
 }
 
 /// Writes dead letters to their table, created with the first one.
@@ -109,13 +124,14 @@ impl DeadLetters {
                 encodings.push("base64");
             }
         }
-        let times = TimestampMicrosecondArray::from_iter_values(letters.iter().map(|l| l.received_at));
+        let times = TimestampMicrosecondArray::from_iter_values(letters.iter().map(|l| l.origin.received_at));
         // The columns of `SCHEMA`, in its order.
         RecordBatch::try_from_iter_with_nullable([
             ("received_at", Arc::new(times.with_timezone("UTC")) as _, false),
             ("pipeline", Arc::new(StringArray::from_iter_values(letters.iter().map(|_| &self.pipeline))) as _, true),
-            ("input", Arc::new(text(|l| Some(&l.input))) as _, true),
-            ("batch_id", Arc::new(text(|l| l.batch_id.as_deref())) as _, true),
+            ("input", Arc::new(text(|l| Some(&l.origin.input))) as _, true),
+            ("source", Arc::new(text(|l| l.source.as_deref())) as _, true),
+            ("batch_id", Arc::new(text(|l| l.origin.id.as_deref())) as _, true),
             ("record", Arc::new(Int64Array::from_iter(letters.iter().map(|l| l.rejected.record.map(long)))) as _, true),
             (
                 "records",
@@ -182,11 +198,11 @@ mod tests {
     /// No part has more text than a column holds, and none is lost.
     #[test]
     fn letters_are_written_in_parts() {
+        let origin = Arc::new(Origin { input: "a".into(), id: None, received_at: 0 });
         let letter = |bytes: usize| Letter {
-            received_at: 0,
-            input: "a".into(),
-            batch_id: None,
-            rejected: Rejected::new(Some(bytes), 1, "", vec![b'x'; bytes].into()),
+            origin: origin.clone(),
+            source: None,
+            rejected: Rejected::whole(0, 1, "", vec![b'x'; bytes].into()),
         };
         let sizes = |letters: &[usize]| {
             let parts = parts(letters.iter().map(|n| letter(*n)).collect(), 100);

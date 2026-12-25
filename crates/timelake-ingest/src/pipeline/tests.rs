@@ -15,13 +15,14 @@ use tokio::sync::Semaphore;
 use super::*;
 use crate::config::EpochUnit;
 use crate::destination::{AppendError, Appended, Part};
-use crate::payload::Payload;
+use crate::payload::{Message, Payload};
 use crate::receipt::Committed;
 
 mod changes;
 #[cfg(feature = "http")]
 mod http;
 mod limits;
+mod messages;
 
 const LONG: Duration = Duration::from_secs(60);
 /// Far longer than what is waited for takes, for tests that would otherwise wait for a bug.
@@ -509,7 +510,7 @@ fn a_crash_while_rows_are_buffered_loses_only_unacknowledged_ones() {
     let buffered = |pipeline: Pipeline, _, _| async move {
         // Decoded, the batch takes more memory than its text.
         let decoded = async {
-            while pipeline.stats().held_bytes == delivery().payload.size() {
+            while pipeline.stats().held_bytes == delivery().size() {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         };
@@ -766,6 +767,37 @@ async fn a_query_over_several_records_fails_as_a_whole() {
     let done = receipt.committed().await.unwrap();
     assert!(done.rejections.len() == 1 && done.rejections[0].reason.starts_with("not a JSON array"), "{done:?}");
     assert!(!done.rejections[0].reason.contains("the processors"), "{done:?}");
+}
+
+/// Messages came together by chance, so one that can't be used takes no other with it: not where a
+/// query needs whole batches, and not where all of them take more memory than a batch may.
+#[tokio::test]
+async fn messages_are_rejected_without_the_others() {
+    let message = |n: usize, lines: Vec<String>| {
+        Message::new(Payload::Ndjson(lines.join("\n").into())).with_source(format!("topic/{n}"))
+    };
+    let total = format!("processors: [{{sql: '{TOTAL}'}}]");
+    // With 40 columns a row takes about 370 bytes, so one of the long messages fits into 1 MiB, but
+    // not both.
+    let columns: Vec<_> = (0..40).map(|c| format!("c{c}:double")).collect();
+    let wide = format!(
+        "inputs: [{{type: push, name: a, decode: {{schema: 'time:timestamptz, device:string, value:double, {}'}}}}]\n\
+         processors: [{{sql: SELECT time, device, value FROM batch}}]\n\
+         buffer: {{max_bytes: 1MiB, max_age: 1h}}\nlimits: {{max_held_bytes: 1MiB}}",
+        columns.join(", ")
+    );
+    for (more, records) in [(total, 1), (wide, 1_500)] {
+        let long = |device: &str| (0..records).map(|s| record(device, s)).collect::<Vec<_>>();
+        let messages = [long("a"), vec!["{".into()], long("b")];
+        let dir = TempDir::new().unwrap();
+        let pipeline = Pipeline::open(config(&dir, &more)).await.unwrap();
+        let batch: Batch = messages.into_iter().enumerate().map(|(n, lines)| message(n, lines)).collect();
+        let done = commit(&pipeline, batch).await;
+        let rows = 2 * usize::try_from(records).unwrap();
+        assert_eq!((done.rows, done.rejected, done.rejections[0].message), (rows, 1, 1), "{done:?}");
+        let letters = "SELECT count(*) FROM iot.r_dead_letter WHERE source = 'topic/1' AND payload = '{'";
+        assert_eq!(count(&dir, letters).await, 1);
+    }
 }
 
 /// What can't be stored is kept as the client sent it, with its place in the batch, whichever step

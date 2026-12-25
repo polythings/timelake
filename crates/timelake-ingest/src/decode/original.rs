@@ -1,5 +1,5 @@
-//! The records of a payload as they arrived: to decode them, and again for the dead letters of
-//! those that turn out not to fit.
+//! The records of messages as they arrived: to decode them, and again for the dead letters of those
+//! that turn out not to fit.
 
 use std::fmt;
 
@@ -11,14 +11,54 @@ use timelake::arrow::error::ArrowError;
 use timelake::arrow::ipc::writer::StreamWriter;
 use timelake::arrow::json::LineDelimitedWriter;
 
-use super::{ipc, line_protocol};
+use super::nested::Nesting;
+use super::rows::Layout;
+use super::{Place, ipc, line_protocol};
 use crate::memory::{Budget, Limited, written_out};
-use crate::payload::Payload;
+use crate::payload::{Message, Payload};
 use crate::slices::Slices;
 
+/// How many records are in `messages`. One whose records can't be told apart counts as one.
+pub(crate) fn count(messages: &[Message]) -> usize {
+    messages.iter().map(|m| m.payload.count()).fold(0, usize::saturating_add)
+}
+
+/// The records of each group of places as one text: a line for each as it was sent, with the fields that
+/// are around it in its message, or as JSON if it came as Arrow. Places ascend in each group, and no
+/// message comes after a later one. Errs if a message's texts take more than `limit`.
+pub(super) fn records_at(
+    messages: &[Message],
+    groups: &[Vec<Place>],
+    limit: usize,
+    nesting: &Nesting,
+    layout: &Layout,
+) -> Result<Vec<Bytes>, String> {
+    // A group can go through several messages, and a message can have several groups.
+    let alike = groups.iter().enumerate().flat_map(|(g, places)| {
+        places.chunk_by(|a, b| a.message == b.message).map(move |places| {
+            let records: Vec<_> = places.iter().map(|p| p.record).collect();
+            (places[0].message, g, records)
+        })
+    });
+    let parts: Vec<(usize, usize, Vec<usize>)> = alike.collect();
+    let mut texts: Vec<Vec<Bytes>> = vec![vec![]; groups.len()];
+    for parts in parts.chunk_by(|(a, ..), (b, ..)| a == b) {
+        let records: Vec<&[usize]> = parts.iter().map(|(.., records)| &records[..]).collect();
+        let found = messages[parts[0].0].payload.records_at(&records, limit, nesting, layout)?;
+        parts.iter().zip(found).for_each(|((_, group, _), text)| texts[*group].push(text));
+    }
+    let lines = |mut texts: Vec<Bytes>| if texts.len() == 1 { texts.remove(0) } else { texts.join(&b'\n').into() };
+    Ok(texts.into_iter().map(lines).collect())
+}
+
 impl Payload {
+    /// Whether its records are texts.
+    pub(super) fn is_text(&self) -> bool {
+        !matches!(self, Self::ArrowIpc(_) | Self::Arrow(_))
+    }
+
     /// How many records there are, or 1 for a body whose records can't be told apart.
-    pub(crate) fn count(&self) -> usize {
+    fn count(&self) -> usize {
         let mut count = 0;
         match self {
             Self::Json(body) => {
@@ -28,15 +68,21 @@ impl Payload {
             }
             Self::Ndjson(body) => count = lines(body).count(),
             Self::LineProtocol { lines, .. } => count = line_protocol::lines(lines).count(),
-            Self::ArrowIpc(_) => return 1,
-            Self::Arrow(batches) => count = batches.iter().map(RecordBatch::num_rows).sum(),
+            Self::ArrowIpc(_) | Self::Raw(_) => return 1,
+            Self::Arrow(batches) => count = batches.iter().map(RecordBatch::num_rows).fold(0, usize::saturating_add),
         }
         count
     }
 
     /// The records of each group of positions as one text: a line for each as it was sent, or as
     /// JSON if it came as Arrow. Positions ascend in each group.
-    pub(crate) fn records_at(&self, groups: &[Vec<usize>], limit: usize) -> Result<Vec<Bytes>, String> {
+    fn records_at(
+        &self,
+        groups: &[&[usize]],
+        limit: usize,
+        nesting: &Nesting,
+        layout: &Layout,
+    ) -> Result<Vec<Bytes>, String> {
         if groups.is_empty() {
             return Ok(vec![]);
         }
@@ -48,33 +94,45 @@ impl Payload {
         let mut next = wanted.next();
         // Copies, or one bad record would keep the whole body in memory until its commit.
         let mut texts = vec![vec![]; groups.len()];
-        let mut copy = |position, record: &[u8]| {
-            if let Some((_, group)) = next.filter(|(wanted, _)| *wanted == position) {
-                let text: &mut Vec<u8> = &mut texts[group];
+        // What is around a record is repeated for each.
+        let (mut budget, mut over) = (Budget::new(limit), None);
+        let mut copy = |position, record: &dyn Fn() -> Vec<u8>| {
+            if let Some((_, group)) = next.filter(|(wanted, _)| over.is_none() && *wanted == position) {
+                let (text, record): (&mut Vec<u8>, _) = (&mut texts[group], record());
+                if let Err(why) = budget.take(record.len()) {
+                    over = Some(why);
+                    return;
+                }
                 if !text.is_empty() {
                     text.push(b'\n');
                 }
-                text.extend_from_slice(record);
+                text.extend_from_slice(&record);
                 next = wanted.next();
             }
         };
         match self {
-            Self::Json(body) => items(body, copy)?,
-            Self::Ndjson(body) => lines(body).for_each(|(position, line)| copy(position, line)),
-            Self::LineProtocol { lines, .. } => line_protocol::lines(lines).for_each(|(n, line)| copy(n, line)),
+            Self::Json(_) | Self::Ndjson(_) => {
+                nesting.records(self, layout, &mut |position, found| copy(position, &|| found.alone()))?;
+            }
+            Self::LineProtocol { lines, .. } => {
+                line_protocol::lines(lines).for_each(|(n, line)| copy(n, &|| line.to_vec()));
+            }
+            Self::Raw(message) => copy(0, &|| message.to_vec()),
             Self::ArrowIpc(body) => return rows_at(&ipc::read(body, &mut Budget::new(limit))?, groups, limit),
             Self::Arrow(batches) => return rows_at(batches, groups, limit),
         }
-        Ok(texts.into_iter().map(Bytes::from).collect())
+        over.map_or(Ok(texts.into_iter().map(Bytes::from).collect()), Err)
     }
 
     /// All of it: the body, or the text of Arrow batches that came without one. Repeated values
     /// can make a text far larger than the batches; those are kept as Arrow.
     pub(crate) fn whole(&self, limit: usize) -> Bytes {
         match self {
-            Self::Json(body) | Self::Ndjson(body) | Self::ArrowIpc(body) | Self::LineProtocol { lines: body, .. } => {
-                body.clone()
-            }
+            Self::Json(body)
+            | Self::Ndjson(body)
+            | Self::ArrowIpc(body)
+            | Self::LineProtocol { lines: body, .. }
+            | Self::Raw(body) => body.clone(),
             Self::Arrow(batches) => text(batches, &mut Budget::new(limit)).unwrap_or_else(|_| {
                 write_ipc(batches, vec![]).map_or_else(|e| format!("can't be written: {e}").into(), Bytes::from)
             }),
@@ -82,9 +140,9 @@ impl Payload {
     }
 }
 
-fn rows_at(batches: &[RecordBatch], groups: &[Vec<usize>], limit: usize) -> Result<Vec<Bytes>, String> {
+fn rows_at(batches: &[RecordBatch], groups: &[&[usize]], limit: usize) -> Result<Vec<Bytes>, String> {
     let (slices, mut budget) = (Slices::new(batches), Budget::new(limit));
-    let rows = |group: &Vec<usize>| {
+    let rows = |group: &&[usize]| {
         let runs = group.chunk_by(|a, b| a + 1 == *b);
         let rows: Vec<_> = runs.flat_map(|run| slices.get(run[0]..run[0] + run.len())).collect();
         text(&rows, &mut budget)

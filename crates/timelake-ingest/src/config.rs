@@ -230,6 +230,11 @@ impl fmt::Debug for Secret {
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct DecodeConfig {
+    /// What is around the records of a JSON message, if another service has packed it.
+    pub envelope: Option<EnvelopeConfig>,
+    /// The field of a JSON message that lists its records, such as `readings`. Each record has the
+    /// message's other fields too, unless it brings its own. A message without the field is one record.
+    pub records: Option<String>,
     /// The columns records are read as, `name:type,…` as in `timelake create --schema`. The
     /// default is the table's columns; processors that rename or compute columns need it.
     pub schema: Option<String>,
@@ -251,6 +256,8 @@ pub struct DecodeConfig {
 impl Default for DecodeConfig {
     fn default() -> Self {
         Self {
+            envelope: None,
+            records: None,
             schema: None,
             rename: BTreeMap::new(),
             set: BTreeMap::new(),
@@ -259,6 +266,46 @@ impl Default for DecodeConfig {
             join_lines: true,
         }
     }
+}
+
+/// A JSON object with the message in one of its fields, such as an AWS `IoT` rule makes. Its other fields
+/// belong to every record of the message, unless a record brings its own.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EnvelopeConfig {
+    /// The field with the message. If it is an object or an array instead of a text, it is the message as
+    /// it is.
+    pub field: String,
+    /// How the message is written there (default `base64`).
+    #[serde(default)]
+    pub encoding: ContentEncoding,
+    /// How the message was compressed before that (default `none`).
+    #[serde(default)]
+    pub compression: Compression,
+}
+
+/// How a message is written in a text field.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContentEncoding {
+    /// As base64.
+    #[default]
+    Base64,
+    /// As it is.
+    Text,
+}
+
+/// How a message is compressed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Compression {
+    /// It isn't.
+    #[default]
+    None,
+    /// With gzip.
+    Gzip,
+    /// With zstd.
+    Zstd,
 }
 
 /// What happens to a record with a field that has no column.
