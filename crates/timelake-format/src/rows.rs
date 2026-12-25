@@ -263,12 +263,23 @@ fn cast_values(values: &ArrayRef, to: &DataType) -> Result<ArrayRef, ArrowError>
     }
     let out = cast_with_options(values, to, &CastOptions { safe: false, ..CastOptions::default() })
         .map_err(|e| ArrowError::CastError(format!("{from} can't be cast to the table's {to}: {e}")))?;
-    if how == Some(Conversion::RoundTrip) && *cast(&out, from)? != **values {
-        return Err(ArrowError::CastError(format!(
-            "some {from} values are not exactly {to}, the table's type; cast them first"
-        )));
+    if how == Some(Conversion::RoundTrip) {
+        let back = cast(&out, from)?;
+        if *back != **values {
+            let example = first_changed(values, &back).map_or_default(|value| format!(", such as {value}"));
+            return Err(ArrowError::CastError(format!(
+                "some {from} values are not exactly {to}, the table's type{example}; cast them first"
+            )));
+        }
     }
     Ok(out)
+}
+
+/// The first of `values` that isn't the same `back`, as text.
+fn first_changed(values: &ArrayRef, back: &ArrayRef) -> Option<String> {
+    let row = (0..values.len()).find(|row| *values.slice(*row, 1) != *back.slice(*row, 1))?;
+    let text = cast(&values.slice(row, 1), &DataType::Utf8).ok()?;
+    text.is_valid(0).then(|| text.as_string::<i32>().value(0).to_string())
 }
 
 /// The lists or maps of `column`, whose `offsets` lead into `values`, without the values that no row
@@ -911,7 +922,8 @@ mod tests {
         assert!(given(text(Some("1970-01-01T00:00:01.1234567Z"))).is_err());
         let nanos = |last| Arc::new(TimestampNanosecondArray::from(vec![Some(1_000), None, last])) as ArrayRef;
         assert_eq!(given(nanos(Some(2_000))).unwrap().values(), &[1, 7, 2]);
-        assert!(given(nanos(Some(2_001))).unwrap_err().to_string().contains("not exactly"));
+        let error = given(nanos(Some(2_001))).unwrap_err().to_string();
+        assert!(error.contains("not exactly") && error.contains("such as 1970-01-01T00:00:00.000002001"), "{error}");
     }
 
     #[test]
