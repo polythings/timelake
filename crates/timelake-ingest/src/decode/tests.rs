@@ -629,9 +629,9 @@ fn a_batch_that_takes_too_much_memory_is_rejected_whole() {
         assert!(whole.reason.contains("limits.max_held_bytes"), "{}", whole.reason);
         // Kept as it came: written out it would take as much.
         assert!(
-            payload.whole(&Budget::new(LIMIT)).len() < 2_000_000,
+            payload.whole(&mut Budget::new(LIMIT)).len() < 2_000_000,
             "{} bytes",
-            payload.whole(&Budget::new(LIMIT)).len()
+            payload.whole(&mut Budget::new(LIMIT)).len()
         );
     }
 }
@@ -725,7 +725,7 @@ fn a_payload_kept_as_arrow_has_each_batch_with_its_own_columns() {
         batch([("device", text("b")), ("v", text("2")), ("nope", union(vec![2]))]),
         batch([("v", text("3")), ("device", text("c")), ("nope", union(vec![3]))]),
     ];
-    let whole = Payload::Arrow(batches.to_vec()).whole(&Budget::new(LIMIT));
+    let whole = Payload::Arrow(batches.to_vec()).whole(&mut Budget::new(LIMIT));
     let (mut rest, mut kept) = (whole.as_ref(), vec![]);
     while !rest.is_empty() {
         kept.extend(StreamReader::try_new(&mut rest, None).unwrap().map(Result::unwrap));

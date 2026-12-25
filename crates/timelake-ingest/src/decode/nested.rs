@@ -234,8 +234,9 @@ fn taken_apart<'a>(
                 } else if name == self.0 {
                     wrong = found.replace(value).map(|_| format!("field {:?} is given twice", quoted(self.0)));
                 } else {
-                    wrong = self.1.take(size_of::<Other<'_>>() + copied(&name)).err();
-                    others.push((name, value));
+                    let other = (name, value);
+                    wrong = self.1.take(size(&other)).err();
+                    others.push(other);
                 }
             }
             Ok(wrong.map_or(Ok((found, others)), Err))
@@ -248,12 +249,10 @@ fn taken_apart<'a>(
     parts.map_err(|e| format!("not a JSON object: {e}"))?
 }
 
-/// Bytes that a name with escapes takes.
-fn copied(name: &Cow<'_, str>) -> usize {
+/// Bytes that a field takes besides the message. A name with escapes is a copy.
+fn size((name, _): &Other<'_>) -> usize {
     /// The least that an allocation takes.
     const ALLOCATION: usize = 32;
-    match name {
-        Cow::Borrowed(_) => 0,
-        Cow::Owned(name) => ALLOCATION + name.capacity(),
-    }
+    let copied = if let Cow::Owned(name) = name { ALLOCATION + name.capacity() } else { 0 };
+    size_of::<Other<'_>>() + copied
 }

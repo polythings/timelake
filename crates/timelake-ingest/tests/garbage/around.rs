@@ -9,9 +9,9 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use timelake::arrow::array::{ArrayRef, AsArray, DictionaryArray, Int8Array, RecordBatch, StringArray};
 use timelake::arrow::datatypes::Int64Type;
 use timelake::{Lake, Session};
-use timelake_ingest::{Batch, Config, Message, Payload, Pipeline};
+use timelake_ingest::{Config, Message, Payload, Pipeline};
 
-use super::{HELD, MEMORY, MIB, json, memory_for, memory_for_all};
+use super::{HELD, MEMORY, MIB, json, memory_for};
 
 const SOON: Duration = Duration::from_secs(60);
 
@@ -20,7 +20,7 @@ async fn open(name: &str, warehouse: &str) -> Pipeline {
     let yaml = format!(
         "name: {name}\nwarehouse: {warehouse}\noutputs: {{table: {{name: iot.r}}}}\n\
          inputs: [{{name: push, type: push, decode: {{envelope: {{field: payload, compression: gzip}}, \
-         records: readings, unknown_fields: ignore}}}}]\nbuffer: {{max_age: 1h, max_bytes: {HELD}}}\n\
+         records: readings, unknown_fields: ignore}}}}]\nbuffer: {{max_age: 1h, max_bytes: 1MiB}}\n\
          limits: {{max_held_bytes: {HELD}}}\nstorage: {{timelake_metadata_cache_bytes: '{MIB}'}}"
     );
     Pipeline::open(Config::from_yaml(&yaml).unwrap()).await.unwrap()
@@ -63,8 +63,17 @@ pub(crate) async fn much_around_the_records(warehouse: &str, bombs: Vec<Payload>
             bodies.push(bomb);
         }
     }
-    let (most, done) = memory_for_all(&pipeline, bodies.into_iter().map(Batch::from).collect()).await;
-    assert!(done.iter().all(|one| one.rejected > 0), "{done:?}");
+    let (before, input, mut receipts) = (MEMORY.current_usage(), pipeline.input("push").unwrap(), vec![]);
+    MEMORY.reset_peak_usage();
+    for body in bodies {
+        receipts.push(input.push_when_ready(body).await.unwrap());
+    }
+    pipeline.flush().await.unwrap();
+    for receipt in receipts {
+        let done = receipt.committed_within(SOON).await.unwrap();
+        assert!(done.rejected > 0, "{done:?}");
+    }
+    let most = MEMORY.peak_usage() - before;
     println!("all of them: {} MiB", most / MIB);
     assert!(most < 100 * MIB, "{} MiB", most / MIB);
 
