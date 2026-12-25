@@ -34,8 +34,8 @@ reading).
   2.30 s, as plain `f64`s (80 bytes) 2.17 s, the same as the mean alone before; the open segment kept inline in each
   group instead of behind the vector's pointer 2.95 s (the group array doubles and DataFusion moves it as it grows).
 - **Series order:** no partition may have readings of a series inside another partition's run of it. Scans under a
-  signal aggregate read each series whole and in time order, merging only the files that need it
-  ([spec 26](0026-series-order.md), setting `series-order`).
+  signal aggregate read each series whole and in time order, merging only the files that need it, and rows from other
+  plans are sorted ([spec 26](0026-series-order.md), setting `series-order`).
 - **Rollups** store the state (`time_weighted_state`); routing merges it with the query's aggregate
   (`integral(state [, method])`), at the rollup's width too. One stored state answers all four for its column and
   method; the counters from either method's state.
