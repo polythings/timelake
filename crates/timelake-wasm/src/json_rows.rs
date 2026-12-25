@@ -96,7 +96,7 @@ mod tests {
     /// What an append of rows with these values in the column `v`, of type `to`, stores.
     fn stored(to: &DataType, values: &[&str]) -> Result<Vec<String>, String> {
         let schema = Arc::new(Schema::new(vec![Field::new("v", to.clone(), true)]));
-        let json: String = values.iter().map(|value| format!("{{\"v\":{value}}}\n")).collect();
+        let json = values.iter().map(|value| format!("{{\"v\":{value}}}")).collect::<Vec<_>>().join("\n");
         let rows = rows_from_json(&json, &schema).map_err(|e| e.to_string())?;
         let rows = align_batch(&rows[0], &schema).map_err(|e| e.to_string())?;
         let shown = cast(rows.column(0), &DataType::Utf8).unwrap();

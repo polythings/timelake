@@ -93,13 +93,39 @@ pub fn scaled(number: &str, scale: i64) -> Option<i128> {
     if whole.is_empty() && fraction.is_empty() {
         return None;
     }
+    let power = exponent.checked_add(scale)?.checked_sub(i64::try_from(fraction.len()).ok()?)?;
+    let all = whole.bytes().chain(fraction.bytes());
+    // 19 digits fit into 64 bits. Nearly every number has fewer, and is read several times as fast as with 128 bits.
+    let value = if whole.len() + fraction.len() <= 19 { moved_u64(all, power)? } else { moved(all, power)? };
+    Some(if digits.starts_with('-') { -value } else { value })
+}
+
+/// The number that `digits` make, times ten to the power of `power`, if it's a whole one. For at most 19 digits.
+fn moved_u64(mut digits: impl Iterator<Item = u8>, power: i64) -> Option<i128> {
+    let value = digits.try_fold(0_u64, |value, d| d.is_ascii_digit().then(|| value * 10 + u64::from(d - b'0')))?;
+    if value == 0 {
+        return Some(0);
+    }
+    let shift = u32::try_from(power.unsigned_abs()).ok()?;
+    if power < 0 {
+        let unit = 10_u64.checked_pow(shift)?;
+        return value.is_multiple_of(unit).then(|| i128::from(value / unit));
+    }
+    match 10_u64.checked_pow(shift).and_then(|unit| value.checked_mul(unit)) {
+        Some(value) => Some(value.into()),
+        None => i128::from(value).checked_mul(10_i128.checked_pow(shift)?),
+    }
+}
+
+/// [`moved_u64`] for any number of digits.
+fn moved(digits: impl Iterator<Item = u8>, power: i64) -> Option<i128> {
     // Zeros at the end only move the point, so they are added once another digit follows.
     let (mut value, mut zeros) = (0_i128, 0_u32);
-    for byte in whole.bytes().chain(fraction.bytes()) {
-        match byte {
+    for digit in digits {
+        match digit {
             b'0' => zeros += u32::from(value != 0),
             b'1'..=b'9' => {
-                value = value.checked_mul(10_i128.checked_pow(zeros + 1)?)?.checked_add(i128::from(byte - b'0'))?;
+                value = value.checked_mul(10_i128.checked_pow(zeros + 1)?)?.checked_add(i128::from(digit - b'0'))?;
                 zeros = 0;
             }
             _ => return None,
@@ -108,9 +134,8 @@ pub fn scaled(number: &str, scale: i64) -> Option<i128> {
     if value == 0 {
         return Some(0);
     }
-    let power = exponent.checked_add(scale)?.checked_add(i64::from(zeros))? - i64::try_from(fraction.len()).ok()?;
-    let value = value.checked_mul(10_i128.checked_pow(u32::try_from(power).ok()?)?)?;
-    Some(if digits.starts_with('-') { -value } else { value })
+    let power = u32::try_from(power.checked_add(i64::from(zeros))?).ok()?;
+    value.checked_mul(10_i128.checked_pow(power)?)
 }
 
 /// The first row whose value in `text` is rounded or cut off in `parsed`.
@@ -262,6 +287,21 @@ mod tests {
         ] {
             assert_eq!(parsed(value, &to), None, "{value} as {to}");
         }
+    }
+
+    #[test]
+    fn numbers_with_few_and_with_many_digits_are_read_alike() {
+        for number in
+            ["0", "0.00", "7", "1.5", "1.500", "1200", "1767571200000", "9999999999999999999", "12e3", "5e-1", "1a"]
+        {
+            for scale in [-20, -3, 0, 1, 3, 19, 30] {
+                let long = format!("00000000000000000000{number}");
+                assert_eq!(scaled(number, scale), scaled(&long, scale), "{number} times ten to the power of {scale}");
+            }
+        }
+        assert_eq!(scaled("1767571200000.5", 3), Some(1_767_571_200_000_500));
+        assert_eq!(scaled("9999999999999999999", 1), Some(99_999_999_999_999_999_990));
+        assert_eq!(scaled("1", i64::MIN), None);
     }
 
     #[test]

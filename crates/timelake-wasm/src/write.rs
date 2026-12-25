@@ -7,7 +7,6 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::rc::Rc;
-use std::sync::Arc;
 
 use arrow_array::RecordBatch;
 use arrow_ipc::reader::StreamReader;
@@ -459,6 +458,7 @@ fn rows_from_ipc(ipc: &[u8]) -> WriteResult<Vec<RecordBatch>> {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::sync::Arc;
 
     use timelake_format::Contract;
     use timelake_format::metadata::Metadata;
