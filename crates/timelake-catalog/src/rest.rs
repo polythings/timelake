@@ -1,0 +1,118 @@
+//! The [Iceberg REST catalog API](https://iceberg.apache.org/rest-catalog-spec/) over a
+//! [`Catalog`]: which paths there are, and what they answer.
+
+pub(crate) mod answer;
+mod types;
+
+use axum::Router;
+use axum::extract::{Path, Query, State};
+use axum::http::{Method, StatusCode, Uri};
+use axum::routing::get;
+use timelake::{Lake, TableName};
+
+use self::answer::{Answer, NoContent, Read, json};
+use self::types::{
+    Config, ConfigQuery, ErrorBody, ListNamespaces, ListTables, LoadQuery, LoadTable, Namespace, NamespaceProperties,
+    NamespacesQuery, table_name,
+};
+use crate::catalog::Catalog;
+use crate::error::Error;
+
+/// What a client is told that it can call (`GET /v1/config`): the rest of the API isn't there, and a client that reads
+/// this won't try it.
+const ENDPOINTS: [&str; 6] = [
+    "GET /v1/{prefix}/namespaces",
+    "GET /v1/{prefix}/namespaces/{namespace}",
+    "HEAD /v1/{prefix}/namespaces/{namespace}",
+    "GET /v1/{prefix}/namespaces/{namespace}/tables",
+    "GET /v1/{prefix}/namespaces/{namespace}/tables/{table}",
+    "HEAD /v1/{prefix}/namespaces/{namespace}/tables/{table}",
+];
+
+/// The REST API of `catalog`, to serve over HTTP or to call in-process as a [`tower::Service`]. It
+/// doesn't ask who a client is, as [`serve`](crate::serve) does: whoever reaches it can read every table of the
+/// warehouse.
+///
+/// [`tower::Service`]: https://docs.rs/tower/latest/tower/trait.Service.html
+pub fn router(catalog: Catalog) -> Router {
+    Router::new()
+        .route("/v1/config", get(config))
+        .route("/v1/namespaces", get(list_namespaces))
+        .route("/v1/namespaces/{namespace}", get(load_namespace).head(namespace_exists))
+        .route("/v1/namespaces/{namespace}/tables", get(list_tables))
+        .route("/v1/namespaces/{namespace}/tables/{table}", get(load_table).head(table_exists))
+        .fallback(unsupported)
+        .method_not_allowed_fallback(unsupported)
+        .with_state(catalog)
+}
+
+async fn config(State(catalog): State<Catalog>, Read(Query(query)): Read<Query<ConfigQuery>>) -> Answer<Config> {
+    if let Some(warehouse) = query.warehouse.filter(|given| !given.is_empty() && !serves(catalog.lake(), given)) {
+        return Err(Error::BadRequest(format!(
+            "This catalog has one warehouse, {}, not {warehouse}. Leave the warehouse out, or give that",
+            catalog.lake().location()
+        ))
+        .into());
+    }
+    json(Config::with(&ENDPOINTS))
+}
+
+/// Whether `warehouse` means the catalog's: its location, or the last part of it.
+fn serves(lake: &Lake, warehouse: &str) -> bool {
+    let (given, location) = (warehouse.trim_end_matches('/'), lake.location());
+    given == location || location.rsplit('/').next() == Some(given)
+}
+
+async fn list_namespaces(
+    State(catalog): State<Catalog>,
+    Read(Query(query)): Read<Query<NamespacesQuery>>,
+) -> Answer<ListNamespaces> {
+    let namespaces = match query.parent.filter(|parent| !parent.is_empty()) {
+        None => catalog.namespaces().await?,
+        // Namespaces have one level, so there are none in one.
+        Some(parent) => catalog.check_namespace(&parent).await.map(|()| vec![])?,
+    };
+    json(ListNamespaces::of(namespaces))
+}
+
+async fn load_namespace(
+    State(catalog): State<Catalog>,
+    Read(Path(namespace)): Read<Path<String>>,
+) -> Answer<NamespaceProperties> {
+    catalog.check_namespace(&namespace).await?;
+    json(NamespaceProperties::of(Namespace::of(namespace)))
+}
+
+async fn namespace_exists(State(catalog): State<Catalog>, Read(Path(namespace)): Read<Path<String>>) -> NoContent {
+    catalog.check_namespace(&namespace).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn list_tables(State(catalog): State<Catalog>, Read(Path(namespace)): Read<Path<String>>) -> Answer<ListTables> {
+    json(ListTables::of(&catalog.tables(&namespace).await?))
+}
+
+/// The table that a path names.
+type InPath = Read<Path<(String, String)>>;
+
+fn in_path(Read(Path((namespace, table))): InPath) -> Result<TableName, Error> {
+    table_name(&namespace, &table)
+}
+
+async fn load_table(
+    State(catalog): State<Catalog>,
+    path: InPath,
+    Read(Query(query)): Read<Query<LoadQuery>>,
+) -> Answer<LoadTable> {
+    json(LoadTable::of(&catalog.table(&in_path(path)?).await?, query)?)
+}
+
+async fn table_exists(State(catalog): State<Catalog>, path: InPath) -> NoContent {
+    catalog.table(&in_path(path)?).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Every other endpoint, whether the API has it or not.
+async fn unsupported(method: Method, uri: Uri) -> NoContent {
+    Err(ErrorBody::unsupported(&method, uri.path()).into())
+}

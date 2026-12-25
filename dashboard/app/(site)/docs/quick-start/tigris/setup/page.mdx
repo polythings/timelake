@@ -19,10 +19,9 @@ Bucket names are global: choose your own. **Create the lake in a single region (
 ```bash
 tigris access-keys create timelake --bucket my-lake,my-lake-landing --role Editor,Editor --env timelake.env --for aws
 set -a; . ./timelake.env; set +a
-export AWS_ENDPOINT=$AWS_ENDPOINT_URL_S3
 ```
 
-The key may read, write, and delete in both buckets. `timelake.env` holds `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_ENDPOINT_URL_S3` (`https://t3.storage.dev`), and `AWS_REGION=auto`; keep it private, since the secret is shown only once. Timelake, boto3, and the AWS CLI read these variables. The last line also sets `AWS_ENDPOINT`, so Timelake recognises Tigris and uses its faster freshness check ([Tigris settings](#tigris-settings-for-timelake)).
+The key may read, write, and delete in both buckets. `timelake.env` holds `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_ENDPOINT_URL_S3` (`https://t3.storage.dev`), and `AWS_REGION=auto`; keep it private, since the secret is shown only once. Timelake, boto3, and the AWS CLI read these variables.
 
 ## Check conditional writes and create the table
 
@@ -41,6 +40,6 @@ timelake create iot.readings --schema "time:timestamptz,device_id:string,temp:do
 
 ## Tigris settings for Timelake
 
-- **Freshness check.** A reader that already has a table version checks for a newer one before each query. On most stores that is a HEAD request. On Tigris a HEAD of a missing key took about 285 ms and a LIST of the same name about 40 ms ([Storage & configuration](/docs/storage#request-options-trade-offs)), so Timelake uses `list` on Tigris. It recognises Tigris when the S3 endpoint option (`AWS_ENDPOINT` or `-o aws_endpoint=…`) contains `tigris` or `storage.dev`. An endpoint given only as `AWS_ENDPOINT_URL_S3`, as the Tigris CLI and Fly.io set it, is not recognised. Every check then takes the slower HEAD. Set `AWS_ENDPOINT` as well (Shared setup does), or pass `-o timelake_freshness_check=list`.
+- **Freshness check.** A reader that already has a table version checks for a newer one before each query. On most stores that is a HEAD request. On Tigris a HEAD of a missing key took about 285 ms and a LIST of the same name about 40 ms ([Storage & configuration](/docs/storage#request-options-trade-offs)), so Timelake uses `list` on Tigris. It recognises Tigris when the S3 endpoint (`AWS_ENDPOINT_URL_S3`, `AWS_ENDPOINT`, or `-o aws_endpoint=…`) contains `tigris` or `storage.dev`. Timelake 0.6 and older didn’t look at `AWS_ENDPOINT_URL_S3`.
 - **Bucket location.** Use a single-region or multi-region bucket for the lake, as above.
 - **Region.** `AWS_REGION=auto`; Tigris routes each request.

@@ -1,0 +1,57 @@
+"""DuckDB on a Timelake warehouse, through the catalog.
+
+DuckDB's extensions for it aren't part of its package. `INSTALL httpfs; INSTALL avro; INSTALL iceberg` downloads them
+once; the tests only load what is installed, so they run offline, and are skipped without it.
+"""
+
+from __future__ import annotations
+
+import os
+from typing import TYPE_CHECKING
+
+import duckdb
+import pytest
+from conftest import TOKEN
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+    from conftest import Warehouse
+
+COUNTS = "SELECT device, count(*) AS n, sum(value) AS total FROM iot.readings GROUP BY device ORDER BY device"
+
+
+@pytest.fixture
+def duck() -> Iterator[duckdb.DuckDBPyConnection]:
+    """DuckDB with its extensions loaded; skips the test without them, except in CI, which installs them."""
+    with duckdb.connect(config={"autoinstall_known_extensions": "false"}) as connection:
+        try:
+            connection.execute("LOAD httpfs; LOAD avro; LOAD iceberg")
+        except duckdb.Error as error:
+            message = f"DuckDB's extensions aren't installed: {error}"
+            if os.environ.get("CI"):
+                pytest.fail(message)
+            pytest.skip(message)
+        connection.execute("SET TimeZone = 'UTC'")
+        yield connection
+
+
+def text(rows: list[tuple[object, ...]]) -> list[tuple[str, ...]]:
+    return [tuple(str(value) for value in row) for row in rows]
+
+
+def test_reads_what_timelake_reads(duck: duckdb.DuckDBPyConnection, catalog: str, warehouse: Warehouse) -> None:
+    duck.execute(f"ATTACH '' AS lake (TYPE iceberg, ENDPOINT '{catalog}', AUTHORIZATION_TYPE 'none')")
+    assert duck.execute("SELECT table_schema, table_name FROM information_schema.tables").fetchall() == [
+        ("iot", "readings")
+    ]
+    query = COUNTS.replace("iot.", "lake.iot.")
+    assert text(duck.execute(query).fetchall()) == warehouse.rows(COUNTS)
+    warehouse.append("iot.readings", "time,device,value\n2026-01-01T00:00:00Z,4,1.0\n")
+    assert text(duck.execute(query).fetchall()) == warehouse.rows(COUNTS)
+
+
+def test_sends_the_token(duck: duckdb.DuckDBPyConnection, guarded: str) -> None:
+    duck.execute(f"CREATE SECRET catalog (TYPE iceberg, TOKEN '{TOKEN}')")
+    duck.execute(f"ATTACH '' AS lake (TYPE iceberg, ENDPOINT '{guarded}', SECRET catalog)")
+    assert duck.execute("SELECT count(*) FROM lake.iot.readings").fetchone() == (4,)

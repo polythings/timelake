@@ -9,6 +9,7 @@ use axum::extract::State;
 use axum::http::{StatusCode, header};
 use axum::response::IntoResponse;
 use axum::routing::get;
+use timelake_service::Limits;
 use tokio::net::TcpListener;
 use tokio::sync::{oneshot, watch};
 use tokio::task::JoinSet;
@@ -17,7 +18,6 @@ use crate::config::{Config, InputConfig, ServiceConfig};
 use crate::error::{Error, Result};
 use crate::http::HttpServer;
 use crate::pipeline::Pipeline;
-use crate::server::{self, Limits};
 use crate::stats::Stats;
 
 /// How long the last answers may take once the pipeline has ended, as far as the time to stop allows.
@@ -92,7 +92,7 @@ impl Service {
             .with_state((pipeline.clone(), stopped));
         // Answers until everything is committed.
         let (until_closed, closing) = oneshot::channel::<()>();
-        servers.spawn(server::serve(status, routes, STATUS_LIMITS, async {
+        servers.spawn(timelake_service::serve(status, routes, STATUS_LIMITS, async {
             let _ = closing.await;
         }));
         tokio::select! {
