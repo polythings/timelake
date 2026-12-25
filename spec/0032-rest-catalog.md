@@ -18,9 +18,9 @@ issues: [129]
 
 `timelake-catalog`, an Iceberg REST catalog that is optional and can scale to zero, so Snowflake, Trino, Athena and
 Spark attach to Timelake tables in place. Beyond the standard API it queues commits, caches metadata and plans scans
-with Timelake's indexes. Built: the part of the API that readers need, as a library and a program over the object-store
-catalog ([spec 3](0003-object-store-catalog.md)). To come: commits, creating and dropping tables, a
-metadata cache, commit queueing, scan planning, and commit events.
+with Timelake's indexes. Built: the part of the API for reading and changing tables, as a library and a program over the
+object-store catalog ([spec 3](0003-object-store-catalog.md)). To come: creating and dropping tables, a metadata cache,
+commit queueing, scan planning, and commit events.
 
 ## Design
 
@@ -101,7 +101,9 @@ any other Timelake process does.
 | Namespaces: list, load, exists. They are the warehouse's directories, have one level, and no properties yet | A namespace inside one: 404 |
 | Tables: list, load, exists. `snapshots=refs` leaves out snapshots that no branch or tag names | `If-None-Match`: ignored, the whole table is sent |
 | | Paging of lists: `pageToken` is ignored, and the answer is always complete, as the API allows |
-| | Commits, creating, and dropping: to come. Until then not listed in the configuration, and 406 |
+| Commits to a table, also as a transaction over one | A transaction over several tables: 406. It would take one place that has every table's version |
+| | Idempotency keys: not offered. A repeated commit is recognized by its snapshots |
+| | Creating and dropping: to come. Until then not listed in the configuration, and 406 |
 | | Renaming, views, functions, scan planning, metrics reports, `oauth/tokens`: not listed, 406 |
 | | Credentials for clients (`X-Iceberg-Access-Delegation`): none are sent. A client brings its own ([spec 35](0035-multitenancy.md)) |
 
@@ -113,6 +115,62 @@ any other Timelake process does.
   key and the signature. Only its error code is kept.
 - **Names from a path are checked** against what a table's name can be before they become a path in the bucket. A name
   that no table can have is 404.
+
+### Commits
+
+The catalog loads the table's newest version, checks the client's requirements, applies its updates with `iceberg-rust`,
+and hands the result to the engine (`Table::commit_metadata`), which publishes it as its own commits: a put-if-absent of
+the next metadata version, and a look at which version is the newest ([spec 2](0002-commits.md)). A Timelake writer that
+knows nothing of the catalog puts the same file, so exactly one of the two gets the version. The hint and the head follow
+as after any other commit.
+
+- **A lost race** is looked at again: requirements, updates, and the checks below are made anew on the newest version,
+  up to ten times. What still holds is committed there, such as a change of settings. What doesn't is 409
+  `CommitFailedException`, on which engines make the change again. So requirements always hold for the version that the
+  new one is built on.
+- **An unknown outcome is never 409**, since engines delete their files after that. If the store's answer is lost, the
+  version is read back. If that fails too, the answer is 500 `CommitStateUnknownException`. Every other error means that
+  nothing was committed: 503 if object storage doesn't answer.
+- **A repeated commit** of a client whose answer was lost is answered as done if its snapshots, with the same files, are
+  in the table.
+- **Moving `main`** takes `assert-ref-snapshot-id`, or a new snapshot whose parent is the current one. Without either, a
+  careless client could drop another writer's commit: 400 or 409.
+- **The table was dropped** meanwhile: 404. If there is another one under its name, that one isn't touched: 409.
+- A commit runs to its end when the client hangs up.
+
+**What another engine can't do** to a table with `timelake.*` settings ([spec 4](0004-table-contract.md)) is refused with
+400 and what is wrong, before anything is written:
+
+- change the partitioning or the sort order, which follow from the settings;
+- change settings in a way that `timelake alter` wouldn't: ones that are fixed at creation or that Timelake sets itself,
+  unknown ones, and values that aren't valid;
+- change columns so that rows that are there can't be read, or key columns are gone. Columns can be renamed, added,
+  dropped, and widened, which Timelake follows by their field ids. Making one required, dropping a field inside a
+  column, and other changes of a type are refused;
+- mark rows as deleted (merge-on-read), or add data files that aren't Parquet, are outside the table's directory, are in
+  another partitioning or in the partition of another time, or have rows without a required column, as far as the
+  manifests say;
+- with `dedup`, remove or rewrite a file while other files may have versions of its rows. Rows that stay in a rewritten
+  file are committed again and would win over later ones, and without a row's newest version an older one would show. In a
+  table with insertion times that can also be one committed later: of two writers at once, the first to insert may be the
+  last to commit. After a compaction there is one version of each row, and the change is accepted. What another engine
+  wrote twice in one commit isn't seen (#502);
+- delete or replace rows of a table with rollups, which would keep them, or write to a rollup;
+- write Timelake's keys into a snapshot's summary, such as a last-value index that doesn't have the new rows;
+- call a snapshot an append that removes files, since rollups and the last-value index go by what a snapshot says it does;
+- expire snapshots that an upgrade keeps for a rollback ([spec 8](0008-format-versions.md)).
+
+For every table, also one without Timelake settings, the UUID, the location, and the format version stay, and the current
+snapshot can't be removed.
+
+**`_ingest_ts`**, which Timelake's tables have by default ([spec 12](0012-late-data-and-dedup.md)), is for the engine to
+fill: it is a required column, and an engine refuses rows without it. Among the versions of a row the latest insertion
+counts, not the latest commit.
+
+**After an engine's commit** the hint and the head are of its version, and the next refresh of a rollup has its rows. The
+snapshot has no last-value index ([spec 6](0006-last-value-index.md)), and Timelake's appends start none, since it would
+lack the engine's rows. So queries for the newest row of each series stay right, and read the data files for it, which is
+slower. `timelake upgrade` builds an index again. That maintenance does it is #481.
 
 ### The service
 
@@ -130,8 +188,8 @@ isn't published yet, so that is decided with the release.
   (`Origin`): else any page open in a browser here could read the tables' metadata through a name that it points at
   127.0.0.1.
 - **How much:** `--max-connections` (1024), `--client-timeout` (30 s to send a request or to take a part of the answer, and
-  for a connection without requests), and 64 KiB of headers, before a client has shown a token. After SIGTERM or
-  Ctrl-C, requests under way get `--stop-timeout` (10 s).
+  for a connection without requests), and 64 KiB of headers, before a client has shown a token. A body has 8 MiB at most,
+  and is read only then. After SIGTERM or Ctrl-C, requests under way get `--stop-timeout` (10 s).
 
 The serving loop, the comparison, and the signals are the crate `timelake-service`, which `timelake-ingest` uses too
 ([spec 36](0036-ingest-and-rules.md)).
@@ -147,6 +205,11 @@ The serving loop, the comparison, and the signals are the crate `timelake-servic
 ## Open questions and issues
 
 - [#129](https://github.com/polythings/timelake/issues/129) timelake-catalog: an Iceberg REST catalog service
+- [#502](https://github.com/polythings/timelake/issues/502) Compare a commit's manifest list with its parent's: what it
+  leaves out, and manifests of other snapshots, aren't noticed
+- [#503](https://github.com/polythings/timelake/issues/503) A repeated commit whose snapshot has expired gets 409
+- [#481](https://github.com/polythings/timelake/issues/481) Maintenance: build the last-value index again after another
+  engine's commit
 
 ## History
 
@@ -155,3 +218,4 @@ The serving loop, the comparison, and the signals are the crate `timelake-servic
 - 2026-12-23: build a focused catalog (D31, #105); where rollup definitions live (D32, #108).
 - 2026-12-24: access rights and scoped credentials are a later step; what stands in front of the service until then.
 - 2026-12-25: the REST API for reading, and the program `timelake-catalog` that serves it, with a token.
+- 2026-12-25: commits, and what another engine can't do to a Timelake table.
