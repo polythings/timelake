@@ -268,6 +268,7 @@ An expiry that listed the files, or was about to, when another process did that 
 - [#18](https://github.com/polythings/timelake/issues/18) Maintenance: --shard i/n so concurrent runs don't repeat work
 - [#50](https://github.com/polythings/timelake/issues/50) Maintenance: delete orphan files
 - [#271](https://github.com/polythings/timelake/issues/271) Maintenance: expiry pages through all waiting lists of expired files
+- [#563](https://github.com/polythings/timelake/issues/563) Commits: appends that wait in the queue could go into one commit
 
 ## History
 

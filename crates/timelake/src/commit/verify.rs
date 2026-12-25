@@ -352,7 +352,8 @@ mod tests {
             if only_opened {
                 t = reopen(&store).table("iot.r").await.unwrap();
             }
-            append(&lake.table("iot.r").await.unwrap(), 1).await.unwrap();
+            // Others commit: this process would go on from the newest version that it has made.
+            append(&reopen(&store).table("iot.r").await.unwrap(), 1).await.unwrap();
             append(&reopen(&store).table("iot.r").await.unwrap(), 50).await.unwrap();
             crate::flush().await;
             let left: Vec<_> = (2..=last_left).map(|v| metadata_uri(t.location(), v)).collect();
