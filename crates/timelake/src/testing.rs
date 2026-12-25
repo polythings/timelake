@@ -615,7 +615,7 @@ pub(crate) async fn append_without_index(table: &Table, batches: &[RecordBatch])
 pub(crate) async fn append_inserted_at(table: &Table, batches: &[RecordBatch], micros: i64) -> Table {
     let uploads = Uploads::default();
     let files = new_files(table, batches, micros, &uploads).await;
-    commit(table, Change::Append { files, latest: None }, HashMap::new(), uploads).await.unwrap().0
+    commit(table, Change::Append { files, latest: None, batch_ids: vec![] }, HashMap::new(), uploads).await.unwrap().0
 }
 
 /// Data files of `table` with `batches`, inserted at `micros`, that no commit has.
@@ -734,7 +734,7 @@ async fn append_as(table: &Table, partition: Option<i32>, batch: RecordBatch, an
         change(&mut file, table);
         files.push(file.build().unwrap());
     }
-    commit(table, Change::Append { files, latest: None }, HashMap::new(), uploads).await.unwrap().0
+    commit(table, Change::Append { files, latest: None, batch_ids: vec![] }, HashMap::new(), uploads).await.unwrap().0
 }
 
 /// Commits table properties that nothing checks.

@@ -6,10 +6,20 @@ from typing import TYPE_CHECKING
 
 from conftest import readings
 
+import timelake
+
 if TYPE_CHECKING:
     import pyarrow as pa
 
-    import timelake
+
+def test_the_known_batches_are_typed(table: timelake.Table) -> None:
+    table.append(readings(), batch_ids=["b1"])
+    known: list[str] = []
+    try:
+        table.append(readings(), batch_ids=("b1", "b2"))
+    except timelake.BatchesKnownError as error:
+        known = error.known
+    assert known == ["b1"]
 
 
 def test_results_are_typed(table: timelake.Table) -> None:

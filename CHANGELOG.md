@@ -10,6 +10,15 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Added
 
+- An append can carry the ids of several batches: `append(…, batch_ids=[…])` in Python, `batchIds` in JavaScript,
+  `AppendOptions::batch_ids` in Rust. They are committed with the rows, all or none, in one commit. If the table has them
+  all, the append is a duplicate. If it has some, nothing is written, and the error names those (`BatchesKnownError`,
+  `known`). 0.7.0 doesn't find these ids: update every writer.
+- A table knows a batch id for 7 days after its commit, no longer only while the snapshot is kept, which was an hour, or
+  100 commits by any writer. The settings `batch-id-retention` and `max-batch-ids` change that. The ids of expired
+  snapshots are in one file that writers read and queries don't.
+- Snapshot summary properties that start with `timelake.ingest.` go on to every later snapshot, through compaction,
+  retention, and other writers' appends: for programs that keep their position in a stream in the table.
 - `timebench compat` lets this version and the last release append to, maintain, and read the same tables in turns: many
   kinds of tables, each form of the head, and several orders of who does what. The Python package and the TypeScript
   client of both versions have to give the answers worked out from the rows. CI runs a part, the release script all.
@@ -54,10 +63,11 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   and the five slowest commits, with what they did and what the machine waited for meanwhile.
 - `timelake-ingest`, a Rust library for programs that receive records ([docs](https://timelake.dev/docs/ingestion)): a
   pipeline from one YAML file takes JSON, newline-delimited JSON or Arrow batches, changes them with SQL if asked to,
-  and commits them by age, size or row count. Batches sent again to an input with the same id are written once while
-  the table's history has their commit; records that can't be read or don't fit go to a dead-letter table as they were
-  sent, with the reason; a full pipeline refuses new batches at once, and a batch can take only so much memory. Of two
-  values for one reading, the one accepted later counts, also after a join. In the repository, not on crates.io yet.
+  and commits them by age, size or row count. Batches sent again to an input with the same id are written once for as
+  long as the table knows the id, a week by default; records that can't be read or don't fit go to a dead-letter table
+  as they were sent, with the reason; a full pipeline refuses new batches at once, and a batch can take only so much
+  memory. Of two values for one reading, the one accepted later counts, also after a join. In the repository, not on
+  crates.io yet.
 - `timelake-ingest` takes batches by HTTP too: JSON, newline-delimited JSON, Arrow IPC, and InfluxDB line protocol, with
   gzip or zstd. A request is answered once its rows are committed, with 429 when the pipeline is full, and with 503 when
   the commit takes too long. It listens on localhost by default, and other addresses need a bearer token. Lines of one
@@ -422,8 +432,7 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
   error, which adds up to 1.5 seconds of waiting. A `Store` of your own for the JavaScript writer must not repeat
   `putIfAbsent` itself (the AWS SDK does by default).
 - The error "commit outcome unknown", its documentation, and that of batch ids say what to do: repeat an append with the
-  same batch id. The id is known only as long as the snapshot of the first append is kept, which the documentation left
-  out in places. Before repeating a rollback, look whether the first one went through: a second rollback takes out what
+  same batch id. Before repeating a rollback, look whether the first one went through: a second rollback takes out what
   others appended after the first. After this error, a Python `Table` goes on from the newest version.
 - A process that had a table open and was idle while others committed and expired kept reading its old version. It now
   finds the newest one, as it does a table that was dropped and created again.

@@ -123,7 +123,6 @@ impl Pipeline {
         let wanted = Arc::new(Notify::new());
         let committer = Committer {
             pipeline: config.name,
-            commit_per_batch_id: config.buffer.commit_per_batch_id,
             destination,
             dead_letters: Arc::new(dead_letters),
             steps: steps.clone(),

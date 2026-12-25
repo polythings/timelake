@@ -6,7 +6,7 @@ status: done
 updated: 2026-12-25
 versions: [0.1.0, 0.2.0, unreleased]
 related: [1, 3, 11]
-issues: [26, 39, 47, 48, 312]
+issues: [26, 39, 312]
 ---
 
 # 2. Commits
@@ -189,11 +189,33 @@ interface has no `ETag`s, so beside the LIST it also reads version N's metadata 
 instead of 57 ms, nearly all of it the LIST ([#312](https://github.com/polythings/timelake/issues/312), with the
 measurements).
 
-**Idempotency.** A batch can carry an ID that is recorded in the snapshot summary. An append whose ID is in the history
-of the current snapshot is a no-op and reports 0 rows. The ID is known as long as that snapshot is kept: by default for
-an hour, and at most 100 commits. So after an unknown outcome, a retry with the same ID leaves the rows in the table once
-unless the first commit landed and its snapshot has expired by then
-([#48](https://github.com/polythings/timelake/issues/48)).
+**Idempotency.** An append carries the ID of its batch, or the IDs of several, and commits them with the rows
+(`timelake_format::batch_ids`). Each attempt looks for them in the version it builds on: none known, commit; all known,
+a duplicate, which does nothing; some known, an error that lists those, and nothing is written, since only the caller
+knows which row belongs to which batch.
+
+- **Where they are.** One ID is in the snapshot's summary (`timelake.batch-id`). Several are in a Parquet file of their
+  own, `metadata/batch-ids-<uuid>.parquet`, which the summary names (`timelake.batch-ids`): hundreds of IDs in a summary
+  would be in the metadata file, and so in every reader's way, for as long as the snapshot is kept. The file goes out
+  with the data, so an append with several IDs makes one request more than one with one, and none one after another.
+- **After expiry.** An expiry moves the IDs of the snapshots that go to the table's record, a file that a table property
+  names (`timelake.batch-id-record`), in the same commit. It keeps an ID for `batch-id-retention` (7 days) after its
+  commit, `max-batch-ids` (100,000) at most, and 4 MB of IDs at most: every process that appends with IDs reads it once
+  after each expiry. The oldest go first. `batch-id-retention: off` keeps no record.
+- **Which count.** Those of the current snapshot and its ancestors. A rollback takes the later ones out of the record,
+  as their rows leave the table.
+- **Files.** The record before, and the one an expiry is about to write, are on the list of expired files before the
+  commit, so an expiry that stops anywhere leaves nothing for good, and forgets nothing. A writer that finds a file of
+  IDs missing has an outdated version, and goes on from the newest.
+- **Mixed versions.** Timelake 0.7.0 doesn't know the record or the files: its expiry forgets the IDs of the snapshots
+  that it removes, and its appends don't find those in files.
+- Considered: IDs in table properties, or in the summary of each snapshot, carried on. Both are in the metadata file that
+  every open reads and every commit writes.
+
+**State that is carried on.** Snapshot summary properties whose names start with `timelake.ingest.` are the state of an
+ingestion, such as the offsets of a stream. Every commit takes them over from the snapshots before it: appends,
+compaction, and retention, of both writers. A commit by another engine doesn't have them; the next one of Timelake's
+takes them from the newest ancestor that has any.
 
 ### Two-step commit (P4, built 2026-10-13)
 
@@ -280,8 +302,6 @@ commit layer on iceberg-rust's public types (D13). Details: `spikes/iceberg-writ
 
 - [#26](https://github.com/polythings/timelake/issues/26) Tests: crash at every step of a commit
 - [#39](https://github.com/polythings/timelake/issues/39) Commit: specify how each pair of concurrent operations resolves
-- [#47](https://github.com/polythings/timelake/issues/47) Commit: carry Timelake state forward on every commit, compaction included
-- [#48](https://github.com/polythings/timelake/issues/48) Commit: batch-id idempotency ends when snapshots expire
 
 ## History
 
@@ -308,3 +328,5 @@ commit layer on iceberg-rust's public types (D13). Details: `spikes/iceberg-writ
   version but their own.
 - 2026-12-25: a commit keeps trying for a time (`commit-timeout`), not ten times.
 - 2026-12-25: in the shared writer, an attempt after a lost race uses the manifests of the one before it (#443).
+- 2026-12-25: an append takes the IDs of several batches, and a table knows them after their snapshots have expired
+  (#48). The state of an ingestion is carried on by every commit (#47).

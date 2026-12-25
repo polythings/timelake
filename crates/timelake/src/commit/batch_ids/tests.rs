@@ -1,0 +1,346 @@
+//! Batches sent again: in a race, after their snapshots expired, and after a crash.
+
+use std::sync::Arc;
+
+use futures::FutureExt;
+use iceberg::spec::{SnapshotReference, SnapshotRetention};
+use timelake_format::error::WriteError;
+use timelake_format::property;
+
+use crate::commit::publish_retrying;
+use crate::testing::commits::{append, devices, expire, expiring, make_lists_due, table_with};
+use crate::testing::{FaultyStore, Op, T0, batch, faulty_lake, no_maintenance, opts, reopen};
+use crate::{AppendOptions, Error, MaintainOptions, Table, summary};
+
+/// Appends the batches `ids` in one commit, each of which is the row of its number. Whether it was a duplicate.
+async fn send(table: &Table, ids: &[i32]) -> crate::Result<(Table, bool)> {
+    let rows: Vec<_> = ids.iter().map(|i| batch(&[(T0 + i64::from(*i), *i, f64::from(*i))])).collect();
+    let batch_ids = ids.iter().map(ToString::to_string).collect();
+    let (table, report) = table.append(&rows, AppendOptions { batch_ids, ..no_maintenance() }).await?;
+    Ok((table, report.commit.duplicate))
+}
+
+/// The batches an append found in the table, which kept it from being written.
+fn known(sent: crate::Result<(Table, bool)>) -> Vec<String> {
+    match sent {
+        Err(Error::BatchesKnown(ids)) => ids,
+        sent => panic!("{sent:?}"),
+    }
+}
+
+/// The table as a new process finds it.
+async fn table(store: &Arc<FaultyStore>) -> Table {
+    crate::flush().await;
+    reopen(store).table("iot.r").await.unwrap()
+}
+
+/// Tags the current snapshot, as another engine would.
+async fn tag(table: &Table, name: &str) -> Table {
+    let name = name.to_string();
+    let tagged = publish_retrying(table, move |base| {
+        let name = name.clone();
+        async move {
+            let snapshot = base.metadata().current_snapshot_id().unwrap();
+            let reference = SnapshotReference::new(snapshot, SnapshotRetention::Tag { max_ref_age_ms: None });
+            Ok(Some((base.next_metadata().set_ref(&name, reference)?.build()?.metadata, None, ())))
+        }
+        .boxed()
+    });
+    tagged.await.unwrap().0
+}
+
+/// The files of batch ids in the store, those of appends and records.
+async fn id_files(store: &Arc<FaultyStore>) -> Vec<String> {
+    store.paths().await.into_iter().filter(|path| path.contains("/batch-ids-")).collect()
+}
+
+#[tokio::test]
+async fn an_append_of_several_batches_is_written_once() {
+    let (lake, store) = faulty_lake();
+    let t = lake.create_table("iot.r", &crate::testing::schema(), opts()).await.unwrap();
+    let (t, duplicate) = send(&t, &[1, 2, 3]).await.unwrap();
+    assert!(!duplicate);
+    for t in [t.clone(), table(&store).await] {
+        for again in [&[1, 2, 3][..], &[3, 1], &[2], &[2, 2]] {
+            let (same, duplicate) = send(&t, again).await.unwrap();
+            assert!(duplicate && same.version() == t.version(), "{again:?}");
+        }
+        assert_eq!(known(send(&t, &[4, 3, 5, 1]).await), ["3", "1"]);
+    }
+    assert_eq!(table(&store).await.version(), t.version());
+    let (t, duplicate) = send(&t, &[4, 5]).await.unwrap();
+    assert!(!duplicate);
+    // One id by itself, as before, and beside others.
+    let one = |id: &str, ids: &[&str]| AppendOptions {
+        batch_id: Some(id.into()),
+        batch_ids: ids.iter().map(ToString::to_string).collect(),
+        ..no_maintenance()
+    };
+    let row = [batch(&[(T0 + 6, 6, 6.0)])];
+    let (t, report) = t.append(&row, one("6", &[])).await.unwrap();
+    assert!(!report.commit.duplicate);
+    assert!(t.append(&row, one("6", &["1", "5"])).await.unwrap().1.commit.duplicate);
+    assert!(send(&t, &[6]).await.unwrap().1);
+    assert_eq!(devices(&store).await, [1, 2, 3, 4, 5, 6]);
+    let files = store.paths().await;
+    assert_eq!(files.iter().filter(|p| p.contains("/data/")).count(), 3, "nothing is left of the others: {files:?}");
+    assert_eq!(id_files(&store).await.len(), 2, "{files:?}");
+}
+
+/// Another process commits some, all, or none of the batches first. The loser looks at what it lost to.
+#[tokio::test]
+async fn two_writers_of_overlapping_batches_write_each_once() {
+    for (theirs, expected) in [(&[1, 2][..], "all"), (&[2, 3], "some"), (&[3, 4], "none")] {
+        let (lake, store) = faulty_lake();
+        let t = table_with(&lake, opts(), 0..1).await;
+        let other = table(&store).await;
+        let mut put = store.hold(Op::Put, "/v3.metadata.json");
+        let (ours, ()) = tokio::join!(send(&t, &[1, 2]), async {
+            put.arrived().await;
+            assert!(!send(&other, theirs).await.unwrap().1);
+            put.release();
+        });
+        let mut rows: Vec<i32> = [0].iter().chain(theirs).copied().collect();
+        match expected {
+            "all" => assert!(ours.unwrap().1),
+            "some" => assert_eq!(known(ours), ["2"]),
+            _ => {
+                assert!(!ours.unwrap().1);
+                rows.extend([1, 2]);
+            }
+        }
+        rows.sort_unstable();
+        assert_eq!(devices(&store).await, rows, "{expected}");
+        // What the loser had written for its attempt is gone.
+        let lost = usize::from(expected != "none");
+        assert_eq!(id_files(&store).await.len(), 2 - lost, "{expected}");
+    }
+}
+
+/// The ids are known after the snapshots that had them are gone, by this process and by a new one.
+#[tokio::test]
+async fn batches_are_known_after_their_snapshots_expired() {
+    let (lake, store) = faulty_lake();
+    let mut o = expiring(1);
+    o.properties.insert(property::EXPIRED_FILE_RETENTION.into(), "off".into());
+    let mut t = table_with(&lake, o, 0..1).await;
+    for round in 0..3 {
+        let first = 10 * round + 1;
+        t = send(&t, &[first, first + 1, first + 2]).await.unwrap().0;
+        t = send(&t, &[first + 3]).await.unwrap().0;
+        t = append(&t, first + 4).await.unwrap();
+        t = expire(&t).await;
+        assert_eq!(t.metadata().snapshots().count(), 1);
+        for t in [t.clone(), table(&store).await] {
+            for round in 0..=round {
+                let first = 10 * round + 1;
+                for sent in [&[first, first + 1, first + 2][..], &[first + 3], &[first + 3, first]] {
+                    let (same, duplicate) = send(&t, sent).await.unwrap();
+                    assert!(duplicate && same.version() == t.version(), "{sent:?}");
+                }
+                assert_eq!(known(send(&t, &[100, first + 3]).await), [(first + 3).to_string()]);
+            }
+        }
+    }
+    let rows: Vec<i32> = (0..3).flat_map(|round| 10 * round + 1..10 * round + 6).collect();
+    assert_eq!(devices(&store).await[1..], rows);
+    // The table's record is the only one left: neither those before it nor the files of the appends.
+    let record = super::record_uri(&t).unwrap();
+    let files = id_files(&store).await;
+    assert!(files.len() == 1 && record.ends_with(&files[0]), "{files:?}");
+}
+
+/// An ingestion's state is in every snapshot's summary, whatever made it, until an append sets it again.
+#[tokio::test]
+async fn an_ingestions_state_is_carried_on() {
+    let (lake, store) = faulty_lake();
+    let t = lake.create_table("iot.r", &crate::testing::schema(), expiring(1)).await.unwrap();
+    let state = |t: &Table, name: &str| {
+        t.metadata().current_snapshot().unwrap().summary().additional_properties.get(name).cloned()
+    };
+    let with = |i: i32, props: &[(&str, &str)]| {
+        let o = AppendOptions {
+            batch_ids: vec![i.to_string(), format!("{i}-2")],
+            properties: props.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect(),
+            ..no_maintenance()
+        };
+        (vec![batch(&[(T0 + i64::from(i), i, 1.0)])], o)
+    };
+    let (rows, o) = with(1, &[("timelake.ingest.offset.shard-1", "17"), ("app.note", "x")]);
+    let t = t.append(&rows, o).await.unwrap().0;
+    let (rows, o) = with(2, &[("timelake.ingest.offset.shard-2", "5")]);
+    let t = t.append(&rows, o).await.unwrap().0;
+    assert_eq!(state(&t, "app.note"), None);
+    // Compaction rewrites the files, and expiry takes the snapshots that set the state.
+    let (t, report) = t.maintain(MaintainOptions::default()).await.unwrap();
+    assert!(report.partitions_compacted == 1 && report.snapshots_expired == 2, "{report:?}");
+    let (rows, o) = with(3, &[("timelake.ingest.offset.shard-1", "18")]);
+    let after = t.append(&rows, o).await.unwrap().0;
+    for (t, shard_1) in [(&t, "17"), (&after, "18"), (&table(&store).await, "18")] {
+        assert_eq!(state(t, "timelake.ingest.offset.shard-1").as_deref(), Some(shard_1));
+        assert_eq!(state(t, "timelake.ingest.offset.shard-2").as_deref(), Some("5"));
+    }
+    // The batches of a snapshot are its own.
+    assert_eq!(state(&t, summary::BATCH_IDS), None);
+}
+
+/// How much the record keeps.
+#[tokio::test]
+async fn the_record_has_limits() {
+    let kept = async |settings: &[(&str, &str)]| {
+        let (lake, store) = faulty_lake();
+        let mut o = expiring(1);
+        o.properties.extend(settings.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())));
+        let mut t = lake.create_table("iot.r", &crate::testing::schema(), o).await.unwrap();
+        for ids in [&[1, 2][..], &[3], &[4], &[5]] {
+            t = send(&t, ids).await.unwrap().0;
+        }
+        t = append(&expire(&t).await, 6).await.unwrap();
+        t = expire(&t).await;
+        assert_eq!(super::record_uri(&t).is_some(), t.contract().batch_id_retention.is_some());
+        let all = [1, 2, 3, 4, 5].map(|i| i.to_string());
+        match super::known(&table(&store).await, &all).await.unwrap().is_duplicate() {
+            Ok(has_all) => {
+                if has_all {
+                    all.to_vec()
+                } else {
+                    vec![]
+                }
+            }
+            Err(WriteError::BatchesKnown(ids)) => ids,
+            Err(e) => panic!("{e}"),
+        }
+    };
+    assert_eq!(kept(&[]).await, ["1", "2", "3", "4", "5"]);
+    assert_eq!(kept(&[(property::MAX_BATCH_IDS, "2")]).await, ["4", "5"]);
+    assert_eq!(kept(&[(property::BATCH_ID_RETENTION, "off")]).await, Vec::<String>::new());
+}
+
+/// An expiry that stops after any of its requests, for good or with the store back right away: every batch is
+/// known, and the next expiry deletes what it left.
+#[tokio::test]
+async fn a_stopped_expiry_forgets_no_batch() {
+    let (lake, base) = faulty_lake();
+    let mut o = expiring(1);
+    o.properties.insert(property::EXPIRED_FILE_RETENTION.into(), "off".into());
+    let mut t = table_with(&lake, o, 0..1).await;
+    t = send(&t, &[1, 2]).await.unwrap().0;
+    t = expire(&send(&t, &[3]).await.unwrap().0).await;
+    t = send(&t, &[4, 5]).await.unwrap().0;
+    append(&t, 6).await.unwrap();
+    crate::flush().await;
+    let mut stops = 0;
+    loop {
+        let store = base.fork();
+        let t = reopen(&store).table("iot.r").await.unwrap();
+        let mut held = store.hold_request(stops + 1);
+        let done = tokio::select! {
+            t = expire(&t).boxed_local() => Some(t),
+            _ = held.arrived() => None,
+        };
+        drop(held);
+        store.heal();
+        store.cut(None);
+        for sent in [&[1, 2][..], &[3], &[4, 5], &[5, 1, 3]] {
+            assert!(send(&table(&store).await, sent).await.unwrap().1, "stopped at request {}: {sent:?}", stops + 1);
+        }
+        assert_eq!(devices(&store).await, [0, 1, 2, 3, 4, 5, 6], "stopped at request {}", stops + 1);
+        // One more commit, so that the next expiry has something to do.
+        make_lists_due(&reopen(&store), t.location()).await;
+        let t = expire(&append(&table(&store).await, 7).await.unwrap()).await;
+        assert!(send(&table(&store).await, &[4, 1]).await.unwrap().1);
+        let files = id_files(&store).await;
+        let orphaned = files.iter().filter(|file| !super::record_uri(&t).unwrap().ends_with(*file)).count();
+        assert_eq!(orphaned, 0, "stopped at request {}: {files:?}", stops + 1);
+        if done.is_some() {
+            break;
+        }
+        stops += 1;
+    }
+    assert!(stops > 15, "{stops} requests");
+}
+
+/// A writer has a version whose files of ids are gone. It goes on from the newest.
+#[tokio::test]
+async fn a_writer_with_an_expired_version_finds_the_batches() {
+    let (lake, store) = faulty_lake();
+    let mut o = expiring(1);
+    o.properties.insert(property::EXPIRED_FILE_RETENTION.into(), "off".into());
+    let t = table_with(&lake, o, 0..1).await;
+    let old = send(&t, &[1, 2]).await.unwrap().0;
+    crate::flush().await;
+    // This process read none of the files itself.
+    let old = Table::cached(reopen(&store), old.without_lake());
+    let mut t = table(&store).await;
+    t = expire(&send(&t, &[3]).await.unwrap().0).await;
+    t = expire(&append(&t, 4).await.unwrap()).await;
+    assert!(send(&old, &[1, 3]).await.unwrap().1);
+    assert_eq!(known(send(&old, &[1, 5]).await), ["1"]);
+    let (new, duplicate) = send(&old, &[5, 6]).await.unwrap();
+    assert!(!duplicate && new.version() == t.version() + 1);
+    assert_eq!(devices(&store).await, [0, 1, 2, 3, 4, 5, 6]);
+}
+
+/// The batches a rollback takes out of the table can be sent again, also those that the record had. Those before
+/// stay known.
+#[tokio::test]
+async fn a_rollback_forgets_the_batches_it_takes_out() {
+    let (lake, store) = faulty_lake();
+    let mut t = lake.create_table("iot.r", &crate::testing::schema(), expiring(1)).await.unwrap();
+    t = expire(&send(&send(&t, &[1, 2]).await.unwrap().0, &[3]).await.unwrap().0).await;
+    let to = t.metadata().current_snapshot_id().unwrap();
+    t = send(&t, &[4, 5]).await.unwrap().0;
+    t = t.rollback(to).await.unwrap();
+    for t in [t.clone(), table(&store).await] {
+        assert!(send(&t, &[1, 2, 3]).await.unwrap().1);
+        assert_eq!(known(send(&t, &[4, 3]).await), ["3"]);
+    }
+    t = send(&t, &[4, 5]).await.unwrap().0;
+    // The snapshot that was rolled back expires, and says nothing about the table.
+    t = expire(&append(&t, 6).await.unwrap()).await;
+    assert!(send(&t, &[1, 2, 3, 4, 5]).await.unwrap().1);
+    assert_eq!(devices(&store).await, [1, 2, 3, 4, 5, 6]);
+}
+
+/// A tag keeps an older snapshot than the newest ones that expired. The record has the batches of both.
+#[tokio::test]
+async fn batches_before_a_tag_are_known() {
+    let (lake, store) = faulty_lake();
+    let mut o = expiring(1);
+    o.properties.insert(property::EXPIRED_FILE_RETENTION.into(), "off".into());
+    let t = table_with(&lake, o, 0..1).await;
+    let t = send(&t, &[1, 2]).await.unwrap().0;
+    let mut t = tag(&t, "backup").await;
+    for i in 3..6 {
+        t = send(&t, &[i]).await.unwrap().0;
+    }
+    let t = expire(&t).await;
+    assert_eq!(t.metadata().snapshots().count(), 2, "the tag's and the newest");
+    assert!(send(&table(&store).await, &[1, 2, 3, 4, 5]).await.unwrap().1);
+}
+
+/// How many requests an append with ids makes, beside one without: its file goes out with the data, and nothing is
+/// read for it.
+#[tokio::test]
+async fn ids_cost_one_request() {
+    let (lake, store) = faulty_lake();
+    let mut t = table_with(&lake, opts(), 0..1).await;
+    let mut requests = async |ids: &[i32]| {
+        crate::flush().await;
+        store.cut(None);
+        t = match ids {
+            [] => append(&t, 50).await.unwrap(),
+            ids => send(&t, ids).await.unwrap().0,
+        };
+        crate::flush().await;
+        store.requests()
+    };
+    let without = requests(&[]).await;
+    assert_eq!(requests(&[1]).await, without);
+    // Two partitions of rows would be two files of data: these are all of one hour.
+    let several = requests(&[2, 3, 4]).await;
+    assert_eq!(several, without + 1);
+    // The table has files of ids now, which this process wrote and has kept.
+    assert_eq!(requests(&[5, 6, 7]).await, several);
+    assert_eq!(requests(&[8]).await, without);
+}

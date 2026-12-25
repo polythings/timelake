@@ -82,8 +82,6 @@ impl Ready {
 #[derive(Debug)]
 pub(crate) struct Committer {
     pub pipeline: String,
-    /// `buffer.commit_per_batch_id`.
-    pub commit_per_batch_id: bool,
     pub destination: Arc<dyn Destination>,
     pub dead_letters: Arc<DeadLetters>,
     pub steps: Arc<Steps>,
@@ -114,11 +112,11 @@ impl Committer {
 
     /// `batches` by the id they are appended under: each batch the client named under its own, and
     /// neighbours without one together. They stay in the order of arrival. Where no insertion time
-    /// says which copy of a row is the last, or records brought the same one, the last commit does.
+    /// says which copy of a row is the last, or records brought the same one, the last in this order does.
     fn groups(&self, flush: &str, batches: Vec<Ready>) -> Vec<Group> {
         let (mut groups, mut together) = (vec![], vec![]);
         for batch in batches {
-            if let Some(id) = batch.id.as_deref().filter(|_| self.commit_per_batch_id) {
+            if let Some(id) = batch.id.as_deref() {
                 let key = batch_key(&self.pipeline, &batch.input, id);
                 if !together.is_empty() {
                     groups.push(Group::new(format!("{flush}/{}", groups.len()), std::mem::take(&mut together)));

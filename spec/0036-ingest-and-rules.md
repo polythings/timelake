@@ -72,17 +72,16 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
   ids, and the senders still have what wasn't acknowledged, so stopping loses nothing.
   `outputs.table.when_replaced: continue` goes on with it, if the rows fit and the configuration works with the new
   table (#296).
-- **Redelivery:** a client's batch id, with the names of the pipeline and the input, is recorded in the snapshot
-  summary ([spec 2](0002-commits.md)), looked up on every commit attempt, and forgotten when the snapshot expires (#48).
-  So each batch with an id is an append of its own; batches without one share an append under a new id, which makes the
-  pipeline's own retries safe. Only neighbours share one, so that commits keep the order of arrival (below). A batch
-  sent again while the first is still in the pipeline shares its receipt. Instances that share the work need the same
-  pipeline name, and different pipelines on one table different names. The table knows a batch by
+- **Redelivery:** a client's batch id, with the names of the pipeline and the input, is committed with the batch's rows
+  ([spec 2](0002-commits.md)), looked up on every commit attempt, and known for `batch-id-retention` after that (#48).
+  The batches of a flush are one append with all their ids, 1,000 at most. Those without one share a new id, which makes
+  the pipeline's own retries safe; only neighbours share one, so that the append has the rows in the order of arrival
+  (below). A batch sent again while the first is still in the pipeline shares its receipt. Instances that share the work
+  need the same pipeline name, and different pipelines on one table different names. The table knows a batch by
   `<pipeline>/<input>/batch/<id>`. The names can't have a slash, so two batches never share a key. If the form ever
   changes, the new one has to begin with a character that names can't have.
   Measured on local S3 with 20 ms per request (2026-12-23): 50 batches of 1,000 records in one flush took 481 requests
-  with ids and 27 without, setup included, so about nine requests per batch with an id. An id is remembered for about
-  the last 100 commits to the table by any writer (`max-snapshots`).
+  with ids, one commit each, and 27 without, setup included. With all ids in one commit it took REQUESTS (2026-12-25).
 - **Of two copies of a row, the one accepted later counts**, and in one batch the later record. Batches are decoded a
   few at a time and taken over in the order they arrived, each gets a later insertion time than the one before, and
   commits follow that order too: it decides on a table without an insertion time, and when records bring the same one.
@@ -90,12 +89,11 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
   record's number goes through the query as a column that the query doesn't see, and the result is sorted by it where the
   plan lost the order. That works for rows made of one record each. For others, as after a `GROUP BY`, the query
   decides: refusing two rows for one reading would reject the whole batch over a copy that may not matter.
-- **`commit_per_batch_id: false`** makes a flush one commit without ids, on tables with dedup only. The sender isn't told
-  of duplicates, and since the copy that arrived last wins ([spec 12](0012-late-data-and-dedup.md)), a batch sent again
-  after a correction undoes it. The default stays exact.
+- **Without an id** a batch sent again is written again, and since the copy that arrived last wins
+  ([spec 12](0012-late-data-and-dedup.md)), it can undo a correction. A setting that made one commit of a flush by not
+  recording ids (`commit_per_batch_id`) is gone, since the ids no longer cost a commit each.
 - **One interface for that check** (`destination.rs`): an append of several batches answers *written*, *all known* or
-  *some known*, and in the last case the flush is sent again without the known ones. When the engine takes several ids
-  per commit and keeps them beyond snapshot expiry, only this file changes.
+  *some known*, and in the last case the flush is sent again without the known ones.
 - **Memory:** every accepted batch counts against `limits` until it is committed, with its rejected records; over the
   limit `push` refuses before decoding (#54), and what is buffered is committed. Writes that fail are tried again
   without end, so a store that is down fills the pipeline. A batch is counted at three points:
@@ -175,7 +173,6 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
 
 ## Open questions and issues
 
-- [#48](https://github.com/polythings/timelake/issues/48) Batch ids are forgotten when their snapshot expires
 - [#426](https://github.com/polythings/timelake/issues/426) Line protocol: fields of one point in different requests replace each other
 - [#270](https://github.com/polythings/timelake/issues/270) Question: which defaults and settings `timelake-ingest` should have
 - [#446](https://github.com/polythings/timelake/issues/446) Acknowledge after the commit, not after the compaction that follows it
@@ -199,3 +196,4 @@ receipt that resolves once the batch is settled. One pipeline writes one table.
 - 2026-12-24: the program `timelake-ingest`, with health, metrics, and a stop that commits
 - 2026-12-24: the later of two copies of a row counts, also after a join and with an insertion time that records bring
 - 2026-12-25: serving HTTP is the crate `timelake-service`, shared with the REST catalog (spec 32)
+- 2026-12-25: the batches of a flush are one commit with their ids, and ids are known for 7 days (#48)

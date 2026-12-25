@@ -7,13 +7,14 @@ use arrow::array::RecordBatch;
 use futures::StreamExt;
 use iceberg::spec::DataFile;
 
-use crate::commit::{Change, CommitInfo, commit, rebase, rows_writable};
+use crate::commit::{Change, CommitInfo, batch_ids, commit, rebase, rows_writable};
 use crate::error::{Error, Result};
 use crate::maintain::{Appended, MaintainOptions, MaintainReport};
 use crate::storage::Uploads;
 use crate::summary;
 use crate::table::Table;
 use timelake_format::AutoMaintainBy;
+use timelake_format::batch_ids::{Named, distinct};
 use timelake_format::maintain::{Maintains, PastCommit};
 use timelake_format::rows::{PartitionRows, sort_and_split};
 
@@ -28,15 +29,20 @@ const CONCURRENT_PARTITION_WRITES: usize = 8;
 /// Options for [`Table::append`].
 #[derive(Clone, Debug, Default)]
 pub struct AppendOptions {
-    /// Idempotency key: appending the same batch id twice commits once, as long as the snapshot of the
-    /// first append is kept.
+    /// Idempotency key: appending the same batch id twice commits once, as long as the table knows the id
+    /// (`batch-id-retention`).
     pub batch_id: Option<String>,
+    /// The ids of several batches, appended as one. They are committed with the rows, all or none. If the table
+    /// knows them all, nothing is written; if it knows some of them only, that is an [`Error::BatchesKnown`], and
+    /// nothing is written either.
+    pub batch_ids: Vec<String>,
     /// Override the table's `timelake.auto-maintain`.
     pub maintain: Option<bool>,
     /// Leave the inline maintenance, if this append is to have any, to a later [`Table::maintain_after`]. Other writers
     /// count on it, as they do if the append runs the maintenance itself.
     pub maintain_later: bool,
-    /// Extra snapshot summary properties.
+    /// Extra snapshot summary properties. Those whose names start with `timelake.ingest.` are the state of an
+    /// ingestion: every later snapshot has them, too, until an append sets a new value.
     pub properties: HashMap<String, String>,
 }
 
@@ -91,17 +97,23 @@ impl Table {
             return Ok((self.clone(), AppendResult::nothing(commit)));
         }
         let (n_files, bytes) = (files.len(), files.iter().map(DataFile::file_size_in_bytes).sum());
-        let paths: Vec<String> = files.iter().map(|f| f.file_path().to_string()).collect();
+        let mut paths: Vec<String> = files.iter().map(|f| f.file_path().to_string()).collect();
 
         let mut props = opts.properties;
-        if let Some(id) = opts.batch_id {
-            props.insert(summary::BATCH_ID.into(), id);
+        let batch_ids = distinct(opts.batch_id.into_iter().chain(opts.batch_ids));
+        if let Some(named) = Named::new(&batch_ids, self.location(), uuid::Uuid::new_v4())? {
+            props.extend([named.property]);
+            if let Some((uri, bytes)) = named.file {
+                uploads.put(self.lake().storage(), &uri, bytes.into())?;
+                batch_ids::remember(self, &uri, &batch_ids);
+                paths.push(uri);
+            }
         }
         let maintains = opts.maintain.unwrap_or(self.contract().auto_maintain);
         if maintains && self.contract().auto_maintain_by == AutoMaintainBy::OneAppend {
             props.insert(summary::MAINTAINS.into(), Maintains::All.as_str().into());
         }
-        let committed = commit(self, Change::Append { files, latest }, props, uploads).await;
+        let committed = commit(self, Change::Append { files, latest, batch_ids }, props, uploads).await;
         if !matches!(&committed, Ok((_, info)) if !info.duplicate) && !matches!(committed, Err(Error::CommitUnknown(_)))
         {
             // Nothing references the data files: a failed cleanup only wastes space, and the

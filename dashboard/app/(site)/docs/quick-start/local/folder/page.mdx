@@ -74,7 +74,7 @@ $ timelake sql "SELECT device_id, count(*) AS n, max(temp) AS max_temp FROM iot.
 +-----------+---+----------+
 ```
 
-Batch ids are remembered while their commits are kept: by default the last hour, and at most 100 commits (the `snapshot-retention` and `max-snapshots` [settings](/docs/settings)). A file loaded again after that adds its rows again, and deduplication still keeps one row per pump and time.
+Batch ids are remembered for 7 days by default (the `batch-id-retention` [setting](/docs/settings)). A file loaded again after that adds its rows again, and deduplication still keeps one row per pump and time.
 
 ## 3. Run it on a schedule
 

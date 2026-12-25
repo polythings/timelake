@@ -196,38 +196,20 @@ async fn a_pipeline_can_go_on_with_a_table_created_again() {
     assert_eq!(stored(&dir).await, 0);
 }
 
-/// The configuration has to work with the table as it is, not only as it was at the start.
+/// The configuration has to work with the table as it is, not only as it was at the start. What was
+/// committed before that shows is acknowledged.
 #[tokio::test]
-async fn a_table_without_dedup_stops_a_pipeline_that_needs_it() {
+async fn a_processor_that_makes_a_dropped_column_stops_the_pipeline() {
     let dir = TempDir::new().unwrap();
-    let pipeline = Pipeline::open(config(&dir, "buffer: {max_age: 1h, commit_per_batch_id: false}")).await.unwrap();
+    let query = "processors: [{sql: 'SELECT time, device, value FROM batch'}]";
+    let pipeline = Pipeline::open(config(&dir, query)).await.unwrap();
     commit(&pipeline, ndjson(&[record("a", 1)])).await;
-    alter(&dir, |metadata| metadata["properties"]["timelake.dedup"] = json!("false")).await;
+    alter_fields(&dir, |fields| fields.retain(|f| f["name"] != "value")).await;
     let last = pipeline.push(ndjson(&[record("a", 2)])).unwrap();
     assert_eq!(pipeline.flush().await, Err(WaitError::Stopped));
     assert_eq!(last.committed().await.unwrap().rows, 1);
-    assert!(pipeline.stats().failing.unwrap().contains("needs a table with dedup on"));
-}
-
-/// That goes for a table that took the place of the first one, too: nothing is written to it.
-#[tokio::test]
-async fn a_replacement_without_dedup_stops_a_pipeline_that_needs_it() {
-    let dir = TempDir::new().unwrap();
-    let mut going_on = config(&dir, "buffer: {max_age: 1h, commit_per_batch_id: false}");
-    going_on.outputs.table.when_replaced = WhenReplaced::Continue;
-    let pipeline = Pipeline::open(going_on).await.unwrap();
-    commit(&pipeline, ndjson(&[record("a", 1)])).await;
-    let lake = lake(&dir);
-    lake.drop_table("iot.r").await.unwrap();
-    let schema = timelake::parse_schema("time:timestamptz, device:string, value:double").unwrap();
-    let time_column = Some("time".into());
-    let options = TableOptions { time_column, dedup: Some(false), ..TableOptions::default() };
-    lake.create_table("iot.r", &schema, options).await.unwrap();
-    let receipt = pipeline.push(ndjson(&[record("a", 2)])).unwrap();
-    let flushed = tokio::time::timeout(SOON, pipeline.flush()).await.expect("the pipeline stalls");
-    assert_eq!((flushed, receipt.committed().await), (Err(WaitError::Stopped), Err(WaitError::Stopped)));
-    assert!(pipeline.stats().failing.unwrap().contains("needs a table with dedup on"));
-    assert_eq!(stored(&dir).await, 0);
+    let failing = pipeline.stats().failing.unwrap();
+    assert!(failing.contains("the schema of iot.r changed") && failing.contains("don't fit iot.r"), "{failing}");
 }
 
 /// Tables of other engines may allow a time to be null. No partition holds such a row, so the

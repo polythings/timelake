@@ -40,8 +40,9 @@ use crate::cache::MetadataFile;
 use crate::error::{Error, Result};
 use crate::storage::{ETag, Uploads};
 use crate::table::{LiveEntry, Table};
-use crate::{background, head, lvi, summary};
+use crate::{background, head, lvi};
 
+pub(crate) mod batch_ids;
 mod put;
 mod verify;
 
@@ -137,7 +138,16 @@ async fn commit_with(
     let mut attempts = Attempts::new(table);
     loop {
         rows_writable(&base)?;
-        if is_duplicate(&base, change, props) {
+        let known = match batch_ids::known(&base, change.batch_ids()).await {
+            Ok(known) => known,
+            // A file that says it went with a version that expired.
+            Err(e) => {
+                let newest = has_expired(&base, e).await?;
+                base = attempts.lost(&base, newest).await?;
+                continue;
+            }
+        };
+        if known.is_duplicate()? {
             let snapshot_id = base.metadata().current_snapshot_id().unwrap_or_default();
             let info = CommitInfo {
                 snapshot_id,
@@ -286,15 +296,6 @@ pub(crate) fn writable(table: &Table) -> Result<()> {
 pub(crate) fn rows_writable(table: &Table) -> Result<()> {
     writable(table)?;
     table.contract().check_keys().map_err(|e| Error::invalid(format!("{}: {e}", table.name())))
-}
-
-/// Idempotency: an append whose batch id is already in the table's history (the current snapshot
-/// and its ancestors, so not snapshots a rollback left behind) is a no-op.
-fn is_duplicate(base: &Table, change: &Change, props: &HashMap<String, String>) -> bool {
-    let Some(id) = change.batch_id(props) else { return false };
-    let ids =
-        |s: &SnapshotRef| s.summary().additional_properties.get(summary::BATCH_ID).is_some_and(|known| known == id);
-    history(base).any(ids)
 }
 
 /// How publishing a version went.
@@ -453,7 +454,7 @@ impl<'a> SnapshotWriter<'a> {
 
     /// Uploads the files of the new snapshot, and makes the metadata of the version that adds it.
     async fn prepare(&self, props: &HashMap<String, String>, data: &Uploads) -> Result<Prepared> {
-        let base_summary = self.base.summary().await?;
+        let base_summary = batch_ids::base_summary(self.base).await?;
         // Manifests and the last-value index don't depend on each other: prepare them concurrently.
         let (manifests, index) = futures::join!(self.write_manifests(), self.write_index(base_summary.as_ref()));
         let (manifests, index) = (manifests?, index?);

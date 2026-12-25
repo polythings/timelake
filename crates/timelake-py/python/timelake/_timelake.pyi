@@ -19,7 +19,13 @@ from timelake._types import (
     UpgradeReport,
 )
 
-__all__ = ["ConflictError", "Lake", "RollupError", "Table"]
+__all__ = ["BatchesKnownError", "ConflictError", "Lake", "RollupError", "Table"]
+
+class BatchesKnownError(RuntimeError):
+    """The table has some of an append's batches already, and others not. Nothing was written: append the others."""
+
+    known: list[str]
+    """The ids of the batches that the table has."""
 
 class ConflictError(RuntimeError):
     """Another writer committed first and the operation could not be rebased onto its commit."""
@@ -194,6 +200,7 @@ class Table:
         data: ArrowArrayExportable | ArrowStreamExportable,
         batch_id: str | None = None,
         maintain: bool | None = None,
+        batch_ids: Sequence[str] | None = None,
     ) -> AppendResult:
         """Appends Arrow data as one commit.
 
@@ -203,11 +210,15 @@ class Table:
             data: A pyarrow RecordBatch, Table or RecordBatchReader, a polars DataFrame, or anything with
                 ``__arrow_c_stream__``.
             batch_id: Idempotency key: a batch id that was already committed is skipped and reported with
-                ``duplicate=True``, as long as the snapshot of that commit is kept.
+                ``duplicate=True``, for as long as the table knows it (the setting ``batch-id-retention``, 7 days).
             maintain: Overrides the table's auto-maintenance setting for this append.
+            batch_ids: The ids of several batches that ``data`` holds. They are committed together. If the table knows
+                them all, the append is a duplicate.
 
         Raises:
             ValueError: The data doesn't fit the table schema.
+            BatchesKnownError: The table knows some of the ``batch_ids``, its ``known``, and not the others. Nothing was
+                written. Append the rows of the other batches.
             ConflictError: A concurrent commit could not be rebased.
             RuntimeError: "commit outcome unknown": the rows may be in the table or not. Append them again with the
                 same batch id.
