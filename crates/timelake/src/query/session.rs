@@ -58,7 +58,10 @@ pub struct Session {
 impl Session {
     /// A session with DataFusion's default configuration.
     pub fn new(lake: Lake) -> Self {
-        Self::with_config(lake, Self::config())
+        let config = Self::config();
+        #[cfg(test)]
+        let config = crate::testing::in_parts(config);
+        Self::with_config(lake, config)
     }
 
     /// DataFusion's default configuration with Timelake's own defaults, and with its settings registered, so `timelake.*`
@@ -650,7 +653,7 @@ mod tests {
     #[tokio::test]
     async fn files_split_from_ten_mib_unless_set() {
         let min_size = |s: &Session| s.context().state().config().options().optimizer.repartition_file_min_size;
-        assert_eq!(min_size(&Session::new(faulty_lake().0)), FILE_MIN_SIZE);
+        assert_eq!(min_size(&Session::with_config(faulty_lake().0, Session::config())), FILE_MIN_SIZE);
         for size in [4096, SessionConfig::new().options().optimizer.repartition_file_min_size] {
             let mut config = Session::config();
             config.options_mut().optimizer.repartition_file_min_size = size;
@@ -667,7 +670,7 @@ mod tests {
         let remote =
             Lake::with_storage(Storage::from_store(Arc::new(FaultyStore::default()), "s3://bucket"), "s3://bucket/wh");
         for (lake, default) in [(local, cores), (remote, (4 * cores).max(32))] {
-            assert_eq!(partitions(&Session::new(lake.clone())), default);
+            assert_eq!(partitions(&Session::with_config(lake.clone(), Session::config())), default);
             for asked in [1, cores, default, default + 1] {
                 let mut config = Session::config();
                 config.options_mut().set("datafusion.execution.target_partitions", &asked.to_string()).unwrap();

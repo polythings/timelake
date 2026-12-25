@@ -1,6 +1,7 @@
 /**
- * Copies the benchmark run files (../bench/results/runs) into data/runs, so the app builds and runs where only this
- * directory exists (e.g. a Vercel deploy rooted here). The weekly benchmark workflow runs it after each run.
+ * Copies the benchmark run files (../bench/results/runs) into data/runs, and the list of what the harness measured wrong
+ * in them into data/faults.json, so the app builds and runs where only this directory exists (e.g. a Vercel deploy
+ * rooted here). The weekly benchmark workflow runs it after each run.
  *
  *   bun run sync-results
  */
@@ -20,4 +21,5 @@ if (files.length === 0) {
 await rm(dst, { recursive: true, force: true })
 await mkdir(dst, { recursive: true })
 for (const f of files) await copyFile(path.join(src, f), path.join(dst, f))
+await copyFile(path.resolve(src, "../faults.json"), path.resolve(dst, "../faults.json"))
 console.log(`copied ${files.length} runs to ${path.relative(root, dst)}`)
