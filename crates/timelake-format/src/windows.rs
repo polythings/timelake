@@ -279,12 +279,11 @@ impl RowGroupReader {
             if matches!(self.columns[column], Column::ToOpen) {
                 self.columns[column] = Column::Open(self.reader(column, self.rows, self.windows.rows)?);
             }
-            let (schema, parts) = match &mut self.columns[column] {
-                Column::Open(reader) => (reader.schema(), reader.next().into_iter().collect()),
-                _ => {
-                    let reader = self.reader(column, rows, rows)?;
-                    (reader.schema(), reader.collect::<Vec<_>>())
-                }
+            let (schema, parts) = if let Column::Open(reader) = &mut self.columns[column] {
+                (reader.schema(), reader.next().into_iter().collect())
+            } else {
+                let reader = self.reader(column, rows, rows)?;
+                (reader.schema(), reader.collect::<Vec<_>>())
             };
             fields.push(schema.field(0).clone());
             let parts = parts.into_iter().map(|batch| Ok(Arc::clone(batch?.column(0))));

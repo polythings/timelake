@@ -3,7 +3,7 @@
 //!
 //! A file can have many times its size in Arrow's format. If there is no room for that, [`RunSorter`] sorts runs of
 //! bounded size, compresses each, and merges them ([`Hold`]). It counts what it holds ([`RunSorter::held`]). Compressed
-//! runs are one to three and a half times as large as the file, and the merge has a window of the rows of each in Arrow's
+//! runs are one to two and a half times as large as the file, and the merge has a window of the rows of each in Arrow's
 //! format ([`crate::windows`]). The run that is being filled or sorted comes on top.
 //!
 //! Most files that have to be checked turn out to be in order, such as those from before a column was renamed.
@@ -19,7 +19,7 @@ use arrow_select::take::take;
 use bytes::Bytes;
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
 use parquet::arrow::{ArrowSchemaConverter, ProjectionMask};
-use parquet::basic::Compression;
+use parquet::basic::{Compression, ZstdLevel};
 use parquet::errors::ParquetError;
 use parquet::file::metadata::PageIndexPolicy;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
@@ -50,8 +50,6 @@ pub struct Runs {
     pub bytes: usize,
     /// Rows per batch of a run, and of the result. The merge holds a batch of each run.
     pub batch_rows: usize,
-    /// The codec of compressed runs.
-    pub codec: Compression,
     /// How many bytes the readers of a compressed run may hold ([`Reading::open`]).
     pub open: usize,
 }
@@ -179,9 +177,9 @@ impl UnsortedRun {
 
     /// The rows in this `order` as a Parquet file with one row group.
     fn compress(self, order: &UInt32Array) -> WriteResult<SortedRun> {
-        let Runs { batch_rows, codec, open, .. } = self.how;
+        let Runs { batch_rows, open, .. } = self.how;
         let properties = WriterProperties::builder()
-            .set_compression(codec)
+            .set_compression(Compression::ZSTD(ZstdLevel::try_new(1)?))
             // It would be decoded again for each window.
             .set_dictionary_enabled(false)
             .set_statistics_enabled(EnabledStatistics::None)
@@ -418,7 +416,6 @@ mod tests {
     use arrow_array::{Float64Array, Int32Array, Int64Array, StringArray, StructArray};
     use arrow_schema::{DataType, Field, Fields, Schema};
     use arrow_select::concat::concat_batches;
-    use parquet::basic::ZstdLevel;
 
     use super::*;
     use crate::rows::stable_sort;
@@ -452,7 +449,7 @@ mod tests {
     }
 
     fn runs_of(bytes: usize, open: usize) -> Runs {
-        Runs { bytes, batch_rows: 1024, codec: Compression::ZSTD(ZstdLevel::default()), open }
+        Runs { bytes, batch_rows: 1024, open }
     }
 
     fn order() -> Vec<String> {

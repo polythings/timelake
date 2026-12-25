@@ -7,7 +7,6 @@ use arrow_schema::SchemaRef;
 use bytes::Bytes;
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::ArrowReaderMetadata;
-use parquet::basic::{Compression, ZstdLevel};
 use parquet::errors::ParquetError;
 use parquet::file::metadata::{PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader};
 
@@ -19,11 +18,8 @@ use crate::store::Host;
 use crate::table::TableState;
 use crate::windows::{Reading, RowGroupReader, WindowSize, Windows};
 
-/// How an input that isn't in order is sorted: in smaller runs than in the engine, which are compressed more, since a
-/// Worker has 128 MB.
-fn runs() -> Runs {
-    Runs { bytes: 16 << 20, batch_rows: 1024, codec: Compression::ZSTD(ZstdLevel::default()), open: 0 }
-}
+/// How an input that isn't in order is sorted: in smaller runs than in the engine, since a Worker has 128 MB.
+const RUNS: Runs = Runs { bytes: 16 << 20, batch_rows: 1024, open: 0 };
 /// What is decoded of an input at once: a page of the files written from WebAssembly. There is no room for readers of
 /// each input that stay open. The merge can still have a window while it gets the next.
 const WINDOW: Reading =
@@ -86,7 +82,7 @@ impl Input {
         (room, hold): (usize, Hold),
     ) -> WriteResult<Option<SortedRows>> {
         let mut rows = self.again(self.windows.clone());
-        let mut sorter = RunSorter::new(table.schema.clone(), order.to_vec(), hold, runs(), room);
+        let mut sorter = RunSorter::new(table.schema.clone(), order.to_vec(), hold, RUNS, room);
         while let Some(batch) = rows.next_in_file(host, &table.schema).await? {
             if let Some(run) = sorter.push(batch)
                 && !sorter.add(run.sort()?)

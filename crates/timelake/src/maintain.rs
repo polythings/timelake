@@ -14,7 +14,6 @@ use futures::{StreamExt, TryStreamExt, stream};
 use iceberg::spec::{DataFile, ManifestStatus, SnapshotRef, TableMetadata};
 use parquet::arrow::arrow_reader::{ArrowReaderMetadata, ArrowReaderOptions};
 use parquet::arrow::async_reader::AsyncFileReader;
-use parquet::basic::Compression;
 use timelake_format::columns::TableColumns;
 use timelake_format::commit::MAX_ATTEMPTS;
 use timelake_format::error::WriteResult;
@@ -53,9 +52,11 @@ const READ_AHEAD: usize = 1;
 /// Rows per batch the merge hands the writer.
 const MERGED_BATCH_ROWS: usize = 64 * 1024;
 /// How a file that isn't in order is sorted. The next run is read while one is sorted.
-const RUNS: Runs = Runs { bytes: 64 << 20, batch_rows: 4096, codec: Compression::LZ4_RAW, open: 2 << 20 };
-/// How many bytes of runs are sorted at once if there is room for the rows of all files of a merge.
-const SORTING_BYTES: usize = 4 * RUNS.bytes;
+const RUNS: Runs = Runs { bytes: 128 << 20, batch_rows: 8192, open: 2 << 20 };
+/// How many bytes of rows are sorted at once if there is room for the rows of all files of a merge, or how many files, if
+/// that is more: sorting takes a copy of a column at a time.
+const SORTING_BYTES: usize = 256 << 20;
+const CONCURRENT_SORTS: usize = 4;
 /// Groups compaction rewrites at once, at most: each holds the row group it is writing.
 const CONCURRENT_REWRITES: usize = 4;
 /// How many manifest lists or manifests expiry reads at once.
@@ -565,8 +566,7 @@ async fn sort_at_once(
     let room = room.saturating_sub(others);
     let together = Arc::new(Together { room, held: AtomicUsize::new(0) });
     let to_sort = || files.iter().zip(checked).enumerate().filter(|(_, (_, checked))| checked.to_sort);
-    let run = |file: &PieceFile| file.rows.map_or(RUNS.bytes, |rows| rows.clamp(1, RUNS.bytes));
-    let largest = to_sort().map(|(_, (_, checked))| run(checked)).max().unwrap_or(1);
+    let largest = to_sort().map(|(_, (_, file))| file.rows.unwrap_or(SORTING_BYTES).max(1)).max().unwrap_or(1);
     let order = table.contract().write_order();
     // The futures are created up front so the returned future stays `Send`.
     let sorts: Vec<_> = to_sort()
@@ -576,7 +576,7 @@ async fn sort_at_once(
             async move { Ok::<_, Error>((i, in_task(sort).await?)) }
         })
         .collect();
-    let at_once = (SORTING_BYTES / largest).clamp(1, MAX_MERGE_INPUTS);
+    let at_once = (SORTING_BYTES / largest).clamp(CONCURRENT_SORTS, MAX_MERGE_INPUTS);
     let mut sorts = futures::stream::iter(sorts).buffered(at_once);
     let mut sorted: Vec<_> = files.iter().map(|_| None).collect();
     while let Some((i, rows)) = sorts.try_next().await? {
