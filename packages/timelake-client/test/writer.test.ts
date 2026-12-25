@@ -104,6 +104,21 @@ test("rows appended from JavaScript read back in the engine and the client", asy
   expect(fx.cli("info", "iot.live")).toContain("files")
 })
 
+test("the engine and the client find a warehouse whose name has a space", async () => {
+  const spaced = buildFixture("my lake")
+  try {
+    const latest = () => new Lake(spaced.url).table("iot.readings").latest()
+    const series = (await latest()).length
+    const writer = new TableWriter(dirStore(spaced.dir), spaced.url, "iot.readings")
+    await writer.append([{ time: "2026-02-01T00:00:00Z", tags_id: 1000, velocity: 1.5, name: "new" }])
+    expect(await latest()).toHaveLength(series + 1)
+    expect(spaced.sql("SELECT velocity FROM iot.readings WHERE tags_id = 1000")).toEqual([{ velocity: 1.5 }])
+    expect(readdirSync(spaced.dir).filter((name) => !name.endsWith(".csv"))).toEqual(["my lake"])
+  } finally {
+    spaced.close()
+  }
+})
+
 test("a table that JavaScript writes is read from its head", async () => {
   fx.cli(
     "create",
@@ -139,6 +154,19 @@ test("bigints beyond 2^53 are written exactly", async () => {
   } finally {
     if (rawJSON) Object.defineProperty(JSON, "rawJSON", rawJSON)
   }
+})
+
+test("values are written as they are, or not at all", async () => {
+  const schema = ["--schema", "time:timestamptz,price:decimal(10,2),n:long,name:string"]
+  fx.cli("create", "iot.exact", ...schema, "--time-column", "time")
+  const writer = new TableWriter(dirStore(fx.dir), fx.url, "iot.exact")
+  const time = "2026-01-01T00:00:00.123456Z"
+  for (const row of [{ price: 1.239 }, { price: "1.239" }, { n: 1.7 }, { time: "2026-01-01T00:00:00.1234567Z" }])
+    await expect(writer.append([{ time, ...row }])).rejects.toThrow(/can't be stored/)
+  await expect(writer.append([{ time: 0 }, { time: "1767571200" }])).rejects.toThrow(/time.*no quotes/)
+  await writer.append([{ time, price: "1.23", n: 2, name: 5 }])
+  const rows = fx.sql("SELECT CAST(time AS VARCHAR) AS time, CAST(price AS VARCHAR) AS price, n, name FROM iot.exact")
+  expect(rows).toEqual([{ time, price: "1.23", n: 2, name: "5" }])
 })
 
 test("bad rows are rejected before anything is written", async () => {
@@ -213,6 +241,7 @@ test("appends compact small files inline, and maintain compacts the rest", async
     partitionsDropped: true,
     filesDropped: true,
     rowsDropped: true,
+    partitionsTakenForDropped: true,
     rollupsRefreshed: true,
     rollupRows: true,
     rollupRowsSkipped: true,

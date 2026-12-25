@@ -195,6 +195,10 @@ pub struct MaintainReport {
     pub files_dropped: usize,
     /// Rows in them, with those of a series and time that a later row had replaced.
     pub rows_dropped: u64,
+    /// The partitions that count as dropped although they are there: Timelake 0.7.0 or older dropped them without a
+    /// record, by what the rollups count, and rows arrived for them later. Their buckets in the rollups stay as they
+    /// are, and queries on the raw table read its rows. Only the run that begins the record names them.
+    pub partitions_taken_for_dropped: Vec<String>,
     /// Rollups that took new rows.
     pub rollups_refreshed: usize,
     /// Rows appended to them.
@@ -234,6 +238,7 @@ impl MaintainReport {
             && self.objects_deleted == 0
             && self.objects_kept == 0
             && self.objects_outside == 0
+            && self.partitions_taken_for_dropped.is_empty()
             && self.rollups_refreshed == 0
             && self.rollup_rows_skipped == 0
     }

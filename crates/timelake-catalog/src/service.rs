@@ -3,8 +3,10 @@
 
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
 use std::{fmt, io};
 
+use axum::body::to_bytes;
 use axum::extract::{Request, State};
 use axum::http::uri::Authority;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -14,8 +16,9 @@ use timelake_service::{Limits, has_token};
 use tokio::net::TcpListener;
 
 use crate::catalog::Catalog;
+use crate::error::Error;
 use crate::rest::answer::Failure;
-use crate::rest::router;
+use crate::rest::{MAX_REQUEST_BYTES, router};
 
 /// A secret that clients send (`Authorization: Bearer …`). It isn't printed.
 #[derive(Clone, PartialEq, Eq)]
@@ -98,8 +101,13 @@ pub async fn serve(
     stop: impl Future<Output = ()> + Send,
 ) -> io::Result<()> {
     access.check_address(listener.local_addr()?)?;
-    let routes = router(catalog).layer(from_fn_with_state(Arc::new(access), authorize));
+    let routes = router(catalog)
+        .layer(from_fn_with_state(limits.client_timeout, read_body))
+        // The outer one, so that a body is only read for those who may send one.
+        .layer(from_fn_with_state(Arc::new(access), authorize));
     timelake_service::serve(listener, routes, limits, stop).await;
+    // The version hints and heads of the last commits.
+    timelake::flush().await;
     Ok(())
 }
 
@@ -110,6 +118,17 @@ async fn authorize(State(access): State<Arc<Access>>, request: Request, next: Ne
         response.headers_mut().insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
     }
     response
+}
+
+/// Reads the body before the catalog has the request: a client that stops sending it doesn't keep its place.
+async fn read_body(State(limit): State<Duration>, request: Request, next: Next) -> Response {
+    let (parts, body) = request.into_parts();
+    let refused = |why: String| Failure::from(Error::BadRequest(why)).into_response();
+    match tokio::time::timeout(limit, to_bytes(body, MAX_REQUEST_BYTES)).await {
+        Ok(Ok(body)) => next.run(Request::from_parts(parts, body.into())).await,
+        Ok(Err(e)) => refused(format!("the body can't be read, or has more than {MAX_REQUEST_BYTES} bytes: {e}")),
+        Err(_) => refused(format!("the body didn't arrive within {limit:?}")),
+    }
 }
 
 #[cfg(test)]

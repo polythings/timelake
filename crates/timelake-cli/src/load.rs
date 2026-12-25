@@ -10,6 +10,7 @@ use timelake::arrow::array::{Array, ArrayRef, RecordBatch, StringArray};
 use timelake::arrow::compute::concat_batches;
 use timelake::arrow::datatypes::{DataType, Field, Schema, SchemaRef};
 use timelake::datafusion::prelude::SessionContext;
+use timelake::text::{Misfit, is_read_as, parse};
 use timelake::{
     AppendOptions, AppendResult, Chunk, Contract, Error, Lake, MaintainReport, Table, TableOptions, format_duration,
 };
@@ -18,7 +19,7 @@ use crate::ahead::{Ahead, Limits};
 use crate::files::{self, Input};
 use crate::info::megabytes;
 use crate::parse_kv;
-use crate::text::{self, Misfit};
+use crate::text;
 
 /// How many rows of a CSV file its columns' types are guessed from.
 const ROWS_TO_GUESS_FROM: usize = 1_000;
@@ -143,7 +144,7 @@ fn first(values: &StringArray, is_so: impl Fn(&str) -> bool) -> Option<usize> {
 
 /// Whether each value stays what it is as type `to`.
 fn is_kept(values: &StringArray, to: &DataType) -> Result<bool> {
-    Ok(first(values, |value| !text::is_plain(value, to)).is_none() && text::parse(values, to)?.is_ok())
+    Ok(first(values, |value| !text::is_plain(value, to)).is_none() && parse(values, to)?.is_ok())
 }
 
 /// How to append.
@@ -243,11 +244,15 @@ impl Converter {
             {
                 bail!(misfit(row, &unlike_guess(to.data_type())));
             }
-            let parsed = text::parse(&values, to.data_type())?.map_err(|Misfit(row)| {
-                let changed =
-                    || format!("can't be stored as {}, the table's type, without changing it", to.data_type());
-                anyhow!(misfit(row, &if self.is_guessed { unlike_guess(to.data_type()) } else { changed() }))
-            })?;
+            let parsed = if is_read_as(to.data_type()) {
+                parse(&values, to.data_type())?.map_err(|Misfit(row)| {
+                    let changed =
+                        || format!("can't be stored as {}, the table's type, without changing it", to.data_type());
+                    anyhow!(misfit(row, &if self.is_guessed { unlike_guess(to.data_type()) } else { changed() }))
+                })?
+            } else {
+                Arc::new(values.clone())
+            };
             if to.data_type().is_numeric()
                 && let Some(row) = first(&values, text::begins_with_zero)
             {

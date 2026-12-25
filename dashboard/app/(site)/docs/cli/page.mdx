@@ -116,7 +116,7 @@ timelake maintain iot.readings --no-expire
 | `--no-expire` | Skip snapshot expiry and file cleanup. |
 | `--no-rollups` | Skip refreshing the tables' [rollups](/docs/rollups). |
 
-Each table gets a line saying what each step did: partitions and files compacted, rows, duplicates removed and megabytes read, partitions, files, and rows dropped, rollups refreshed (and up to how many rows they will never have, [counted by file](/docs/rollups#refresh)), snapshots expired, objects deleted, files that wait for `expired-file-retention` before a later run deletes them, and files that were due for deletion but kept because the newest version uses them (listed by an expiry that was cut short or gave up before it published, or by a writer with an outdated version). One merge reads at most 24 files; when a partition needed more, the line ends its compaction part with "more to compact, run again".
+Each table gets a line saying what each step did: partitions and files compacted, rows, duplicates removed and megabytes read, partitions, files, and rows dropped, rollups refreshed (and up to how many rows they will never have, [counted by file](/docs/rollups#refresh)), snapshots expired, objects deleted, files that wait for `expired-file-retention` before a later run deletes them, and files that were due for deletion but kept because the newest version uses them (listed by an expiry that was cut short or gave up before it published, or by a writer with an outdated version). The first run on a table from Timelake 0.7 or older also names the partitions that it [took for dropped](/docs/upgrading#tables-with-a-retention-and-rollups) although they have rows. One merge reads at most 24 files; when a partition needed more, the line ends its compaction part with "more to compact, run again".
 
 ### Files that compaction leaves alone
 
@@ -165,7 +165,7 @@ No rows are lost, but such a file stays small: later runs leave it alone too, an
 
 ## upgrade
 
-Bring tables to the current format: record the format version, build a missing last-value index, rewrite unsorted or small files, write the head. Every step is a commit, and no snapshot expires for `--keep-snapshots`, so `rollback` undoes it. All tables if none are given. See [Upgrading](/docs/upgrading).
+Bring tables to the current format: record the format version, build a missing last-value index, rewrite unsorted or small files, write the head. Every step is a commit, and no snapshot expires for `--keep-snapshots`, so `rollback` brings back the rows and files from before. All tables if none are given. See [Upgrading](/docs/upgrading).
 
 ```bash
 timelake upgrade --dry-run
@@ -205,7 +205,7 @@ timelake settings iot.readings --json
 
 ## rollback
 
-Make an earlier snapshot current again: `timelake rollback <table> <snapshot id>`. The ids are in `timelake info`; `upgrade` prints the command that undoes it.
+Make an earlier snapshot current again: `timelake rollback <table> <snapshot id>`. The ids are in `timelake info`; `upgrade` prints the command for the one from before it.
 
 ## info
 

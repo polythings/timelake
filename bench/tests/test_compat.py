@@ -270,7 +270,7 @@ def test_a_rollup_keeps_the_bucket_that_a_cut_halves() -> None:
     assert history.replaced == half
 
 
-@pytest.mark.parametrize("width", [compat_retention.DAY, compat_retention.WEEK])
+@pytest.mark.parametrize("width", [compat_retention.DAY, compat_retention.ACROSS, compat_retention.WEEK])
 def test_a_rollup_loses_what_another_program_deletes_and_keeps_what_was_dropped(width: int) -> None:
     history = compat_retention.History(width)
     rows = history.maintain(compat_retention.readings(0), "medium")
@@ -294,6 +294,18 @@ def test_a_bucket_goes_on_if_a_release_replaced_it_or_no_row_of_it_was_dropped()
     assert [left[key] == history.buckets[key] for key in (first, second, third)] == [False, True, False]
     history.go_on(history.buckets | {first: left[first]}, kept, damaged=True)
     assert history.replaced.keys() == {first, second}
+
+
+def test_late_readings_are_behind_the_bucket_of_36_hours_that_a_cut_drops() -> None:
+    history = compat_retention.History(compat_retention.ACROSS)
+    history.maintain(compat_retention.readings(0), "medium")
+    start = compat_retention.day(-33)
+    had = sum(row["n"] for (bucket, _), row in history.buckets.items() if bucket == start)
+    late = compat_retention.late_across(1)
+    inside = [row for row in late if row["time"] < start + compat_retention.ACROSS]
+    next_day = [row for row in late if row["time"] >= start + compat_retention.DAY]
+    assert len(inside) < had <= len(next_day), "they would make up for the dropped ones"
+    assert {row["time"] // compat_retention.DAY for row in late} == {start // compat_retention.DAY + i for i in (0, 1)}
 
 
 def test_a_table_goes_with_the_orders_made_for_it() -> None:
@@ -446,11 +458,34 @@ def test_the_newest_rows_in_a_wrong_order_are_no_known_issue(
     assert [p.issue for p in case.result.problems] == [issue]
 
 
-def test_a_late_reading_replaces_a_bucket_and_takes_none_away(cases: compat.Cases) -> None:
+def test_buckets_of_a_dropped_day_are_a_known_issue_only_before_the_first_maintenance(cases: compat.Cases) -> None:
     case = compat.Case(cases, "history-day", "arrow", "kept-late")
-    for got in ([ONE_DAY | {"n": 1}, OTHER_DAY], [ONE_DAY]):
-        case.compare("main", "rollup files after maintain", {"ok": got}, [ONE_DAY, OTHER_DAY])
-    assert [p.issue for p in case.result.problems] == [370, 0]
+    for _ in range(2):
+        for got, want in (([ONE_DAY, OTHER_DAY], [ONE_DAY]), ([ONE_DAY], [ONE_DAY, OTHER_DAY])):
+            case.compare("main", "check days", {"ok": got}, want)
+            case.compare("main", "rollup files after maintain", {"ok": got}, want)
+        case.done("main", "maintain", [])
+    assert [p.issue for p in case.result.problems] == [370, 0, 0, 0, 0, 0, 0, 0]
+
+
+def test_a_drop_after_the_record_only_explains_the_buckets_of_late_readings(cases: compat.Cases) -> None:
+    case = compat.Case(cases, "history-36-hours", "arrow", "kept-shorter")
+    case.done("main", "maintain", [])
+    kept = [*compat_retention.buckets(compat_retention.readings(0), compat_retention.ACROSS).values()]
+    late = compat_retention.unnoticed()
+    assert [(row["device"], row["n"]) for row in late] == [("d0", 5), ("d1", 5), ("d2", 5)]
+    for got in (
+        kept + late,
+        kept + late + kept[:1],  # a bucket that is there twice
+        kept + late + late[:1],
+        kept + late + [late[0] | {"day": late[0]["day"] - compat_retention.ACROSS}],  # before that time
+        kept + late + [late[0] | {"day": compat_retention.day(-15)}],  # after it
+        kept + late[1:] + [late[0] | {"total": late[0]["total"] + 1}],
+        kept + late[1:],
+        kept[1:] + late,
+    ):
+        case.compare("main", "rollup files after maintain", {"ok": got}, kept)
+    assert [p.issue for p in case.result.problems] == [370, 0, 0, 0, 0, 0, 0, 0]
 
 
 @pytest.mark.parametrize("kind", ["wider", "added", "removed"])
@@ -507,9 +542,15 @@ SHOWN = {
     290: ("no-total", "arrow", "changed-refreshed", shown("main", "changed, check latest", None, ONE)),
     366: ("no-total", "arrow", "changed", shown("release", "changed, check latest", None, ONE)),
     369: ("renamed", "arrow", "changed-held", compat.Problem("main", "changed, check rows", MISSING)),
-    370: ("history-day", "arrow", "kept-late", shown("main", "check days", OTHER, ONE)),
     374: ("deleted-day", "arrow", "changed-maintained", shown("main", "changed, check days", OTHER, None)),
     372: ("numbers", "arrow", "cached", compat.Problem("release's client", "check rows", NO_KEYS)),
+    370: ("history-day", "arrow", "kept-late", shown("main", "unrecorded, check days", OTHER, ONE)),
+    "a drop by the last release after the record": (
+        "history-36-hours",
+        "arrow",
+        "kept-shorter",
+        compat.Problem("main", "rollup files after maintain", "", answers=(compat_retention.unnoticed(), [])),
+    ),
 }
 """How each known issue shows: the table, its head, and the order, and who does what wrong.
 

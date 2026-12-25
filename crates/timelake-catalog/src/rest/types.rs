@@ -3,11 +3,13 @@
 use std::collections::BTreeMap;
 
 use axum::http::Method;
+use iceberg::{TableRequirement, TableUpdate};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use timelake::{Table, TableName};
 use timelake_format::layout::metadata_uri;
 
+use crate::commit::Commit;
 use crate::error::{Error, Result};
 
 /// Separates the levels of a namespace in a path.
@@ -80,7 +82,7 @@ impl ListNamespaces {
 }
 
 /// A namespace: its levels, of which there is one here.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub(super) struct Namespace(Vec<String>);
 
 impl Namespace {
@@ -109,7 +111,7 @@ pub(super) fn table_name(namespace: &str, table: &str) -> Result<TableName> {
 }
 
 /// A table's name, in its namespace.
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 struct Identifier {
     namespace: Namespace,
     name: String,
@@ -160,7 +162,7 @@ impl LoadTable {
             keep_referenced(&mut metadata);
         }
         // The oldest first, as they were committed: the library has them in no order.
-        if let Some(snapshots) = metadata["snapshots"].as_array_mut() {
+        if let Some(snapshots) = snapshots_mut(&mut metadata) {
             snapshots.sort_by_key(|s| s["sequence-number"].as_i64());
         }
         let metadata_location = metadata_uri(table.location(), table.version());
@@ -168,11 +170,44 @@ impl LoadTable {
     }
 }
 
+/// A change to a table; in a transaction, with the table's name.
+#[derive(Debug, Deserialize)]
+pub(super) struct CommitTable {
+    identifier: Option<Identifier>,
+    requirements: Vec<TableRequirement>,
+    updates: Vec<TableUpdate>,
+}
+
+impl CommitTable {
+    pub(super) fn name(&self) -> Result<TableName> {
+        let Some(Identifier { namespace, name }) = &self.identifier else {
+            return Err(Error::BadRequest("a table change in a transaction needs the table's identifier".into()));
+        };
+        table_name(&namespace.0.join(&LEVELS.to_string()), name)
+    }
+
+    pub(super) fn commit(self) -> Commit {
+        Commit { requirements: self.requirements, updates: self.updates }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub(super) struct CommitTransaction {
+    pub(super) table_changes: Vec<CommitTable>,
+}
+
+/// The snapshots in a table's metadata. One without any has no such field, and `null`, which `metadata["snapshots"]` would
+/// leave behind, is an error to `PyIceberg`.
+fn snapshots_mut(metadata: &mut Value) -> Option<&mut Vec<Value>> {
+    metadata.get_mut("snapshots")?.as_array_mut()
+}
+
 /// Leaves the snapshots in a table's metadata that its branches and tags refer to.
 fn keep_referenced(metadata: &mut Value) {
     let refs = metadata["refs"].as_object().into_iter().flat_map(|refs| refs.values());
     let referenced: Vec<i64> = refs.filter_map(|r| r["snapshot-id"].as_i64()).collect();
-    if let Some(snapshots) = metadata["snapshots"].as_array_mut() {
+    if let Some(snapshots) = snapshots_mut(metadata) {
         snapshots.retain(|s| s["snapshot-id"].as_i64().is_some_and(|id| referenced.contains(&id)));
     }
 }
