@@ -199,7 +199,7 @@ class StageRecord(TypedDict, total=False):
     data_files: int
     data_bytes: int
     expiring_bytes: int
-    """Of ``bytes``, those the system deletes by itself later (since 2026-12-24)."""
+    """How many of ``bytes``, at least, the system deletes by itself later (since 2026-12-25)."""
     partition_files: int
     """The most live files of one time partition: how many small files a reader of it opens."""
 
@@ -238,13 +238,13 @@ class IngestRecord(TypedDict, total=False):
     commit_ms_p95: float
     commit_ms_max: float
     slowest_commits: list[CommitRecord]
-    """The five that took longest, the slowest first (since 2026-12-24)."""
+    """The five that took longest, the slowest first (since 2026-12-25)."""
     objects: int | None
     bytes: int
     data_files: int
     data_bytes: int
     expiring_bytes: int
-    """Of ``bytes``, those the system deletes by itself later (since 2026-12-24)."""
+    """How many of ``bytes``, at least, the system deletes by itself later (since 2026-12-25)."""
     inline_compactions: int
     input_bytes: int
     """The rows appended, as Arrow buffers: the same for every system, so its requests and uploads compare per GB."""

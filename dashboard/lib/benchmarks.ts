@@ -79,7 +79,7 @@ const PhaseSchema = z.object({
   bytes: z.number().optional(),
   data_files: z.number().optional(),
   data_bytes: z.number().optional(),
-  /** Of `bytes`, those the system deletes by itself later (runs since 2026-12-24). */
+  /** How many of `bytes`, at least, the system deletes by itself later (runs since 2026-12-25). */
   expiring_bytes: z.number().optional(),
   requests: z.number().optional(),
   compaction_after_ingest_s: z.record(z.string(), z.number()).optional(),

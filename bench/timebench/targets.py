@@ -36,7 +36,7 @@ class StorageStats(TypedDict):
     data_files: int
     data_bytes: int
     expiring_bytes: int
-    """Of ``bytes``, those the system deletes by itself later, with the run's settings and no further command."""
+    """How many of ``bytes``, at least, the system deletes by itself, with the run's settings and no further command."""
 
 
 class TableStats(TypedDict):

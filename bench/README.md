@@ -129,11 +129,12 @@ uv run timebench history --workload tsbs-iot                  # one line per run
   `timebench/cost.py`), and ingest and maintenance of systems on S3 `storage_usd_month` (not database servers or S3
   Tables, whose storage isn't billed at S3's prices). Machines aren't priced yet.
 - Storage: `bytes` is everything that is there after a phase, files the tables no longer use included. `expiring_bytes`
-  is the part that the system deletes by itself later, with the run's settings and no further command: for Timelake,
-  files that wait for `expired-file-retention` (an hour by default), but not those that kept snapshots still use, and
-  for ClickHouse, parts that a merge replaced (8 minutes). It is 0 for a system whose old files stay until someone cleans
-  up. The monthly cost leaves this part out, for every system: a run writes days of data in less than an hour, so all
-  the files that wait are still there.
+  is how much of it, at least, the system deletes by itself, with the run's settings and no further command. For Timelake,
+  those are files that wait for `expired-file-retention` (an hour by default) and go with the next expiry after it, but
+  not the ones that kept snapshots still use. For ClickHouse, they are parts that a merge replaced (8 minutes); runs
+  before 2026-12-25 leave them out of `bytes`. It is 0 for a system whose old files stay until someone cleans up. The
+  monthly cost leaves this part out, for every system: a run writes days of data in less than an hour, so all the files
+  that wait are still there.
 - Slowest commits: `slowest_commits` has the five that took longest, with their number, stage, and table, the CPU time
   they used (a slow commit with little of it waited), and what the commit did besides appending, for systems that say so
   (Timelake's maintenance report).

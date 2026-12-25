@@ -40,7 +40,7 @@ function IngestPanel({ run }: { run: Run }) {
           {staged ? "; commit times are the live day's, a 5-minute window per commit" : ""}. Storage is all files after
           maintenance, counting replaced files still waiting for cleanup.
           {expiring &&
-            " Deleted later is the part of it that the system deletes by itself, without another command, such as files that Timelake keeps for an hour for running queries. Files that stay until someone cleans up aren't in it."}
+            " Deleted later is how much of it, at least, the system deletes by itself, without another command. Timelake keeps replaced files for an hour for running queries, and deletes them with the next expiry after that. Files that stay until someone cleans up aren't counted. Runs before 2026-12-25 don't have this number, and leave such files out of ClickHouse's storage."}
         </>
       }
       columns={[
