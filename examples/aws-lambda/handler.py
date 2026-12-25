@@ -9,6 +9,7 @@ from __future__ import annotations
 import base64
 import datetime as dt
 import functools
+import hashlib
 import io
 import json
 import os
@@ -76,9 +77,11 @@ def ingest_sqs(event: Event, _context: object) -> None:
     """Appends a batch of messages."""
     records = event["Records"]
     # SQS regroups messages when it redelivers them, so a batch has no stable id. Deduplication
-    # keeps one row per device and time instead.
+    # keeps one row per device and time instead. Rejects are named after all of the messages, so that another group
+    # with the same first message doesn't replace them.
     messages = ((r["messageId"], r["body"].encode()) for r in records)
-    load_messages(messages, name=f"sqs-{records[0]['messageId']}", batch_id=None)
+    ids = hashlib.sha256("".join(r["messageId"] for r in records).encode())
+    load_messages(messages, name=f"sqs-{ids.hexdigest()}", batch_id=None)
 
 
 def maintain(_event: Event, _context: object) -> None:

@@ -257,6 +257,14 @@ def test_sqs_messages_in_another_grouping_read_once(s3: FakeS3) -> None:
     assert [(r["source"], r["body"]) for r in s3.rejected()] == [("bad", "oops")]
 
 
+def test_a_group_of_sqs_messages_replaces_no_rejects_of_another(s3: FakeS3) -> None:
+    one = event("sqs")["Records"][0]
+    batch = [{**one, "messageId": name, "body": f"oops {name}"} for name in ("a", "b")]
+    for records in (batch, batch, batch[:1]):
+        handler.ingest_sqs({"Records": records}, None)
+    assert sorted(r["body"] for r in s3.rejected()) == ["oops a", "oops a", "oops b"]
+
+
 def upload(s3: FakeS3, key: str, body: bytes) -> Event:
     """The event S3 sends for a new object, whose key it URL-encodes."""
     s3.objects[f"landing/{key}"] = body

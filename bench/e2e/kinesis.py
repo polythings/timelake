@@ -23,6 +23,7 @@ import base64
 import datetime as dt
 import gzip
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -112,7 +113,7 @@ class Cloud:
 
     def __init__(self, table: str = "iot.readings") -> None:
         self.table = table
-        self.session = boto3.Session()
+        self.session = boto3.Session(region_name=os.environ.get("AWS_REGION"))  # as the aws CLI, which deploys
         self.cfn = self.session.client("cloudformation")
         self.outputs: dict[str, str] = {}
 
@@ -419,7 +420,10 @@ def verify(cloud: Cloud, plan: Plan, shards: dict[str, str]) -> dict[str, Any]:
 def cost(
     args: argparse.Namespace, sent: dict[str, float], log: dict[str, Any], s3: dict[str, float], hours: float
 ) -> dict[str, float]:
-    """Dollars of the run at list prices, and per million readings."""
+    """Dollars from the first record to the last commit at list prices, and per million readings.
+
+    Deploying and checking cost a cent or two more, for the stream's shards.
+    """
     writes = s3["PutRequests"] + s3["PostRequests"] + s3["ListRequests"]
     parts = {
         "kinesis": args.shards * hours * PRICES["shard_hour"] + sent["put_units"] * PRICES["put_unit"],

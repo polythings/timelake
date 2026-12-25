@@ -99,7 +99,7 @@ class Plan:
         second = table["time"].cast(pa.int64()).to_numpy() // 1_000_000 - self.start
         known = (device < self.devices) & (second >= 0) & (second < self.seconds)
         times_seen = np.bincount(device[known] * self.seconds + second[known], minlength=self.rows)
-        right = np.isclose(table["temp"].to_numpy(), temp(device, second)) & (
+        right = (table["temp"].to_numpy() == temp(device, second)) & (
             table["humidity"].to_numpy() == humidity(device, second)
         )
         missing = (times_seen == 0).reshape(self.devices, self.seconds).sum(axis=1)
@@ -116,7 +116,7 @@ class Plan:
 
 
 def temp(device: np.ndarray, second: np.ndarray | int) -> np.ndarray:
-    """The devices' temperature at these seconds: whole and fractional numbers."""
+    """The devices' temperature at these seconds: whole numbers and quarters, which a double holds exactly."""
     return 20 + (device * 7 + second) % 160 / 4
 
 
