@@ -909,6 +909,23 @@ mod tests {
         assert_eq!(own, [vec![0, 1, 2, 3], vec![6, 7]]);
     }
 
+    /// Rows can still come after data has moved on, also as many as fill a file that isn't small. The append that brings
+    /// them merges it with the others, and the next one leaves that to it.
+    #[test]
+    fn a_large_file_makes_a_merge_of_a_cold_partition_due() {
+        let c = contract(&[]);
+        let files = [file("a", 1, 90 * MB, 1), file("b", 1, 90 * MB, 5), file("c", 2, MB, 2)];
+        let summary = HashMap::from([(summary::MAINTAINS.to_string(), "all".to_string())]);
+        for (own, merged) in [(5, vec![vec![0, 1]]), (6, vec![])] {
+            let commits = (1..=own).map(|n| PastCommit::new(n, n, &summary));
+            let turns = Turns::new(commits, Appended::new(own, [Some(1)].into()));
+            let opts = MaintainOptions { turns: Some(turns), ..MaintainOptions::default() };
+            let (partition, cold) = (Some(1), Chunk::Day.start_micros(2).ok());
+            let due = Due { contract: &c, files: &files, opts: &opts, partition, min_files: 2, cold };
+            assert_eq!(due.of(vec![0, 1]), merged, "append {own}");
+        }
+    }
+
     /// Partitions past the retention are left alone, by a full run and by one after an append, also if they are cold.
     /// The one that the retention ends in isn't past it.
     #[test]

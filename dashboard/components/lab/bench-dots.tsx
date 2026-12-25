@@ -1,6 +1,7 @@
 import { DotGrid } from "@/components/dots"
+import { MARKED_FROM, excess, leastFirstRun, shownRatio } from "@/lib/bench-faults"
 import { SYSTEM_ORDER, engineOf, systemColor, systemLabel, systemOf, systemOrder } from "@/lib/bench-systems"
-import { type Run, engineLabel, isOk, ownEngineIn } from "@/lib/benchmarks"
+import { FAULTS, type Run, engineLabel, isOk, ownEngineIn } from "@/lib/benchmarks"
 import { formatNumber } from "@/lib/format"
 import { cn } from "@/lib/utils"
 
@@ -90,6 +91,17 @@ export function BucketObjects({ run }: { run: Run }) {
   )
 }
 
+/** The first run of `engine` on a query: its time as measured, and the least that it can have taken. */
+type FirstRun = { key: string; label: string; value: number; low: number }
+
+/** What a square's title says of a first run; how many times the fastest it took only where that's certain. */
+function firstRunTitle(run: FirstRun | undefined, fastest: FirstRun | undefined): string {
+  if (!run || !fastest) return "no result"
+  const time = `${run.value - run.low >= MARKED_FROM ? "at most " : ""}${run.value.toFixed(3)} s`
+  const ratio = shownRatio(run, fastest, (n) => (n > 1.05 ? `, ${n.toFixed(1)}× the fastest` : ", fastest"))
+  return time + (ratio ?? "")
+}
+
 /**
  * Every query against every engine at one checkpoint: a square per pair in the engine's color, as bright as it is
  * fast (the fastest on a query is full strength). Hover a square for its time.
@@ -97,9 +109,12 @@ export function BucketObjects({ run }: { run: Run }) {
 export function QueryMatrix({ run, checkpoint, title }: { run: Run; checkpoint: string; title: string }) {
   const es = engines(run)
   const qs = queries(run)
-  const time = (e: string, query: string) =>
-    run.queries.filter(isOk).find((q) => engineOf(q) === e && q.query === query && q.checkpoint === checkpoint)
-      ?.times[0]
+  const firstRun = (e: string, query: string): FirstRun | undefined => {
+    const q = run.queries
+      .filter(isOk)
+      .find((x) => engineOf(x) === e && x.query === query && x.checkpoint === checkpoint)
+    return q && { key: e, label: e, value: q.times[0], low: leastFirstRun(q.times, excess(FAULTS, run.header, q)) }
+  }
   return (
     <div className="flex min-w-0 flex-col gap-3">
       <div className="text-sm font-medium">{title}</div>
@@ -108,20 +123,20 @@ export function QueryMatrix({ run, checkpoint, title }: { run: Run; checkpoint: 
         style={{ gridTemplateColumns: `minmax(10rem, 1fr) repeat(${es.length}, 14px)` }}
       >
         {qs.map((query) => {
-          const times = es.map((e) => time(e, query))
-          const fastest = Math.min(...times.flatMap((t) => (t === undefined ? [] : [t])))
+          const runs = es.map((e) => firstRun(e, query))
+          const fastest = runs.reduce((a, b) => (a && b ? (b.value < a.value ? b : a) : (a ?? b)), undefined)
           return [
             <span key={query} className="truncate pr-2 font-mono text-[11px] text-muted-foreground" title={query}>
               {query}
             </span>,
             ...es.map((e, i) => {
-              const t = times[i]
+              const own = runs[i]
               const { color, alpha } = engineStyle(run, e)
-              const ratio = t === undefined ? null : t / fastest
+              const ratio = own && fastest ? own.value / fastest.value : null
               return (
                 <span
                   key={`${query}-${e}`}
-                  title={`${engineLabel(e, run.header.systems)} · ${query}: ${t === undefined ? "no result" : `${t.toFixed(3)} s${ratio && ratio > 1.05 ? `, ${ratio.toFixed(1)}× the fastest` : ", fastest"}`}`}
+                  title={`${engineLabel(e, run.header.systems)} · ${query}: ${firstRunTitle(own, fastest)}`}
                   className={ratio === null ? "size-3.5 border border-dashed" : "size-3.5"}
                   style={
                     ratio === null ? undefined : { background: color, opacity: Math.max(0.1, alpha / ratio ** 0.6) }
