@@ -127,6 +127,9 @@ version is a [tag on GitHub](https://github.com/polythings/timelake/tags), so it
 
 ### Fixed
 
+- On the local disk, opening a table looked at every file in its `metadata/` directory, which took longer the more files
+  there were. Only the files of its versions are looked at now
+  ([#433](https://github.com/polythings/timelake/issues/433)).
 - On the local disk, the head of an older version could replace that of a newer one if a process committed twice in a
   short time. No answer was wrong, but each load of the table read the manifests until the next commit. On object stores,
   that could happen if more than five writers wrote their heads at the same time.
