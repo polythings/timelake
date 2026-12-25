@@ -84,6 +84,16 @@ The error that a data file “doesn’t tell which of its columns” is one of t
 - Set the table property `schema.name-mapping.default`, with [`timelake alter`](/docs/cli#files-that-compaction-leaves-alone) or an Iceberg library. This [name mapping](https://iceberg.apache.org/spec/#column-projection) says which columns the names in files without field ids are, and which fields the names in a struct whose fields have no ids. It doesn’t count for a file in which some columns have ids and others don’t, or for a struct with ids on some of its fields.
 - Replace the file, with a program that writes field ids.
 
+## Partitions that another program changed
+
+Timelake writes only to tables that are partitioned as their settings say: by the time column and `chunk-interval`, or not at all without a time column. If another program changed the partitioning or removed `chunk-interval`, or if it created the table with partitions of its own, appends and compaction stop with an error that says what the table is partitioned by. Queries go on. There are these ways out:
+
+- Set the partitioning or the setting back, with the program that changed it.
+- Write to the table with the program that partitioned it.
+- Copy the rows into a new table that Timelake creates.
+
+If files were written in the other partitioning in the meantime, setting it back isn’t enough: they have to be rewritten with a program that knows both.
+
 ## Filter pushdown
 
 With `filter-pushdown` on, a scan decodes the filter columns of a row group, evaluates the filters, and decodes the
