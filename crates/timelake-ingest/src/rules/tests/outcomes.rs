@@ -520,7 +520,7 @@ async fn later_commits_are_looked_at_once() {
 }
 
 /// Two processes with the same batches at the same time, and one of them fails now and then.
-async fn both(seeds: std::ops::Range<u64>) {
+async fn both(seeds: std::ops::Range<u64>, again: bool) {
     let kinds = [Kind::new(&KINDS.join(", ")).await, Kind::new(&KINDS.join(", ")).await];
     let mut wrong = vec![];
     for seed in seeds {
@@ -545,6 +545,9 @@ async fn both(seeds: std::ops::Range<u64>) {
                     }
                 }
                 let now = rows[..rows_of.end].iter().map(|row| row.arrives).max().unwrap();
+                if again && at == 0 && rows_of.start % 2 == 0 {
+                    *world.store.state.lock().unwrap() = Next::Again;
+                }
                 look(&kinds[at], &journal, &rows[rows_of.clone()], now).await;
             }
         };
@@ -557,7 +560,7 @@ async fn both(seeds: std::ops::Range<u64>) {
         }
         let left = left(&journal).await;
         let differ = differences(&world.log.sorted(), &expected);
-        if left > 0 || differ.is_some() || world.files().await > 0 {
+        if left > 0 || differ.is_some() || !again && world.files().await > 0 {
             wrong.push(format!(
                 "seed {seed}, left {left}, files {}: {}",
                 world.files().await,
@@ -570,12 +573,12 @@ async fn both(seeds: std::ops::Range<u64>) {
 
 #[tokio::test]
 async fn two_processes_at_once_change_nothing_a() {
-    both(0..60).await;
+    both(0..60, false).await;
 }
 
 #[tokio::test]
 async fn two_processes_at_once_change_nothing_b() {
-    both(500..560).await;
+    both(500..560, false).await;
 }
 
 /// Whatever is forgotten, late, or looked at again: no two events have one id, and those of an incident belong together.
@@ -730,4 +733,96 @@ async fn a_clock_that_was_ahead_leaves_time_to_arrive() {
     look(&kind, &journal, &[], 102).await;
     look(&kind, &journal, &[Row { kind: "ok", ..row(5, "a", 0.0) }], 105).await;
     assert_eq!(world.log.sorted(), [""; 0]);
+}
+
+#[tokio::test]
+async fn two_processes_and_a_store_that_asks_twice_change_nothing() {
+    both(0..60, true).await;
+}
+
+/// 101 commits of another site that the rule failed on, and looked at again, but for the one there was no place for.
+async fn lose_one(kind: &Kind, journal: &Journal) {
+    fail(kind, 0, u32::MAX);
+    for n in 0..101 {
+        look(kind, journal, &[Row { kind: "other", site: "y", ..row(n - 200, "b", 0.0) }], 2).await;
+    }
+    fail(kind, 0, 0);
+    let retry = Look { rows: &[], batches: &[], now: START + 3 * SECOND, from: i64::MIN, retry: Some(Otherwise::Keep) };
+    kind.rules.look_from(journal, WHOLE, retry).await.unwrap();
+    assert_eq!(left(journal).await, 1);
+}
+
+/// Long after a commit was lost, a failure that passes with the next look still changes nothing.
+#[tokio::test]
+async fn a_failure_that_passes_long_after_a_loss_changes_nothing() {
+    let mut found = vec![];
+    for loses in [false, true] {
+        for (what, rule) in [
+            ("answer", format!("{{name: r, settle: 20s, {ANSWER}}}")),
+            ("run", "{name: r, range: {column: value, max: 80, count: 2}}".into()),
+        ] {
+            let kind = Kind::new(&rule).await;
+            let world = World::new(&kind);
+            let journal = world.journal();
+            if loses {
+                lose_one(&kind, &journal).await;
+            }
+            look(&kind, &journal, &[Row { kind: "cmd", ..row(100_000, "a", 90.0) }], 100_000).await;
+            fail(&kind, 0, 3);
+            look(&kind, &journal, &[Row { kind: "other", ..row(100_001, "a", 90.0) }], 100_001).await;
+            look(&kind, &journal, &[], 100_002).await;
+            look(&kind, &journal, &[], 200_000).await;
+            found.push((loses, what, world.log.sorted().len()));
+        }
+    }
+    assert_eq!(found, [(false, "answer", 1), (false, "run", 1), (true, "answer", 1), (true, "run", 1)]);
+}
+
+/// Neither of two lost commits has a row of the time in which the answer was due, but their span has.
+#[tokio::test]
+async fn two_losses_far_apart_hide_nothing_between_them() {
+    let mut found = vec![];
+    for second_loss in [false, true] {
+        let kind = Kind::new(&format!("{{name: r, settle: 20s, {ANSWER}}}")).await;
+        let world = World::new(&kind);
+        let journal = world.journal();
+        fail(&kind, 0, u32::MAX);
+        for n in 0..101 {
+            look(&kind, &journal, &[Row { kind: "other", site: "y", ..row(n - 200, "b", 0.0) }], 2).await;
+        }
+        fail(&kind, 0, 0);
+        look(&kind, &journal, &[Row { kind: "cmd", ..row(1_000, "a", 0.0) }], 1_000).await;
+        if second_loss {
+            fail(&kind, 0, 3);
+            look(&kind, &journal, &[Row { kind: "other", site: "y", ..row(1_020, "b", 0.0) }], 1_020).await;
+            fail(&kind, 0, 0);
+        }
+        for second in [1_034, 1_035, 1_100] {
+            look(&kind, &journal, &[], second).await;
+        }
+        found.push((second_loss, world.log.sorted().len()));
+    }
+    assert_eq!(found, [(false, 1), (true, 1)]);
+}
+
+/// A rule that has lost a commit goes on after the newest row of a series that it can have had, in the order of the
+/// times, and with a group as with a series.
+#[tokio::test]
+async fn a_loss_ends_only_the_runs_that_it_can_have_been_in() {
+    let mut found = vec![];
+    for per in ["", ", per: [site]"] {
+        // The commit that was lost has rows up to -100. Whoever has seen a later one can't have missed any.
+        for first in [-150, -99, 100] {
+            let kind = Kind::new(&format!("{{name: r, range: {{column: value, max: 80, count: 2}}{per}}}")).await;
+            let world = World::new(&kind);
+            let journal = world.journal();
+            look(&kind, &journal, &[Row { kind: "other", ..row(first, "a", 90.0) }], 101).await;
+            lose_one(&kind, &journal).await;
+            fail(&kind, 0, 3);
+            look(&kind, &journal, &[Row { kind: "other", ..row(200, "a", 90.0) }], 200).await;
+            look(&kind, &journal, &[], 201).await;
+            found.push(world.log.sorted().len());
+        }
+    }
+    assert_eq!(found, [0, 1, 1, 0, 1, 1]);
 }

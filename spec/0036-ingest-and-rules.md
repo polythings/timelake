@@ -470,9 +470,16 @@ they would be missing for good. So:
   read, that counts as a failure of the rule, and doesn't hold up new rows.
 - A record names the first three batches and has the reason, cut to 300 characters, since a commit can have thousands of
   batches. At most 100 records are kept for each part, together less than about 100 kB in the state.
-  Of more, only the number is, and the span of their times for each rule, and the rule goes on without their rows for
-  good. A wait that such a row could have ended is dropped without an event. So is one that a row could have ended in a
-  commit that is given up with `--forget`.
+  Of more, only the number is, and from when to when their rows are, and the rule goes on without them for good. A wait
+  that such a row could have ended is dropped without an event. So is one that a row could have ended in a commit that
+  is given up with `--forget`.
+  - **From when on a lost commit no longer counts:** for a series or group, as soon as the rule has looked at a row of it
+    that is later than all rows of the commit (or than the time at which it came, if nobody could read the times of its
+    rows). Before that, a run of rows or a wait begins anew when the rule catches up. So a failure that passes costs
+    nothing long after a loss.
+  - **How much time it hides:** the times of lost commits are kept apart, up to 20 spans for each rule, so that the state
+    stays small. With more, the two that are the nearest to each other become one, and what is between them counts as
+    lost, too. One span for all would hide what happened between two losses that are days apart.
 - A rule that goes on without a commit is one of `stats().failing_rules`, with the reason.
 - If looking at the clock fails, what the rule remembers of that series stays as it was, and it is tried again after 10
   seconds. If the events can't be made, or series can't be forgotten, the state is read again and nothing of the look
@@ -732,3 +739,5 @@ batch. Its tests run offline on recorded events; `bench/e2e/kinesis.py` runs it 
 - 2026-12-25: after the review of #517: a rule that failed catches up in order, and a start gives rows time to come;
   D62 and D63 (D57 to D61 belong to #484)
 - 2026-12-25: a rule whose column is gone is left out, and the events table follows a wider series key (#522)
+- 2026-12-25: commits that are lost, beyond 100, hide nothing between them or long after them, and the rows that are kept
+  go with a table that is dropped also if it has no marker (second review of #517)

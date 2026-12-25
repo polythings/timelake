@@ -1,6 +1,6 @@
 //! Looking at the rows of a flush: each series or group by itself, one row after the other.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use timelake::align_batch;
@@ -235,6 +235,10 @@ impl Rules {
     pub(super) fn look_at(&self, commit: Commit<'_>, state: &mut State) -> Result<Found, ArrowError> {
         let flush = self.flush(commit.rows, |name| state.last(name), commit.at)?;
         let before: Vec<_> = flush.located.names.iter().map(|name| state.last(name).unwrap_or(i64::MIN)).collect();
+        // Other rules can have the same groups, and see the new rows of them before one fails.
+        let all_groups = flush.groups.values().flat_map(|(_, names)| names);
+        let groups_before: HashMap<Arc<str>, i64> =
+            all_groups.filter_map(|name| Some((name.clone(), state.groups.get(name)?.last))).collect();
         let mut found = Found::default();
         let mut left_out: Vec<bool> = flush.timely.iter().map(|timely| !timely).collect();
         let (mut behind, mut given_up) = (vec![], 0);
@@ -291,7 +295,10 @@ impl Rules {
                     for name in flush.groups_of(rule, &order) {
                         let group = state.groups.get_mut(name);
                         let Some(group) = group else { continue };
-                        group.behind.insert(rule.name.clone(), if is_kept { group.last } else { i64::MIN });
+                        let before = groups_before.get(name).copied().unwrap_or(i64::MIN);
+                        // As long as the rule hasn't looked, the first one that it has missed counts.
+                        let newest = group.behind.entry(rule.name.clone()).or_insert(before);
+                        *newest = if is_kept { *newest } else { i64::MIN };
                     }
                 }
             }
@@ -354,18 +361,22 @@ impl Rules {
         let order: Vec<usize> = (0..looks_at.len()).filter(|row| looks_at[*row]).collect();
         let is_too_late = skipped.went_on && rule.grouping > 0 && !rule.is_order_free();
         let (all, order) = (order.clone(), if is_too_late { vec![] } else { order });
-        // An earlier commit that the rule goes on without can have had rows of any series.
-        let has_missed = state.whole.has_given_up(Some(&rule.name)) || state.whole.has_lost(&rule.name);
+        // An earlier commit that the rule goes on without can have had rows of any series, and one that it never looks at
+        // of those that it has seen no later row of.
+        let has_missed = state.whole.has_given_up(Some(&rule.name));
         let outcome = self.look_with(rule, &flush, &order, state, commit.at, &|series| {
-            has_missed || rule.grouping > 0 && series.behind.get(&rule.name) == Some(&i64::MIN)
+            let last = series.last_of(&rule.name);
+            has_missed || rule.grouping > 0 && last == i64::MIN || state.whole.has_lost_after(&rule.name, last)
         })?;
+        let newest: HashMap<Arc<str>, i64> =
+            outcome.memories.iter().map(|(name, last, _)| (name.clone(), *last)).collect();
         for name in flush.groups_of(rule, &all) {
             let Some(group) = state.groups.get_mut(name) else { continue };
-            let marker = group.behind.get(&rule.name).copied();
-            if is_too_late && marker.is_some() {
-                group.behind.insert(rule.name.clone(), i64::MIN);
-            } else if marker == Some(i64::MIN) {
-                group.behind.remove(&rule.name);
+            let Some(marker) = group.behind.get_mut(&rule.name) else { continue };
+            if is_too_late {
+                *marker = i64::MIN;
+            } else {
+                *marker = newest.get(name).copied().unwrap_or(*marker).max(*marker);
             }
         }
         let left_out = skipped.rows.saturating_sub(order.len()) + outcome.too_old.len();

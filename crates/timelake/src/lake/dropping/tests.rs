@@ -736,7 +736,8 @@ async fn files_of_another_program_are_not_dropped() {
 #[tokio::test]
 async fn the_files_of_a_pipeline_are_dropped_with_the_table() {
     let folder = "ingest/gateways/rules/0b8f1c9e-6d1c-4c52-8f43-0d5c1f4a7e21/_all";
-    let kept = [format!("{folder}/v7.parquet"), format!("{folder}/v8.parquet")];
+    let rows = "rows/5b3f0a52-6a53-4d0b-b0f4-1f3b1a0c2d9e.arrows";
+    let kept = [format!("{folder}/{rows}"), format!("{folder}/v7.parquet"), format!("{folder}/v8.parquet")];
     let kept = kept.each_ref().map(String::as_str);
     let (lake, store) = faulty_lake();
     table_with(&lake, opts(), 0..2).await;
@@ -752,6 +753,16 @@ async fn the_files_of_a_pipeline_are_dropped_with_the_table() {
     put_files(&store, &kept).await;
     lake.drop_table("iot.r").await.unwrap();
     assert_eq!(files(&store).await, [""; 0]);
+
+    // What isn't a pipeline's stays, and what is stays with it.
+    for foreign in ["rows/readings.arrows", "5b3f0a52-6a53-4d0b-b0f4-1f3b1a0c2d9e.arrows"] {
+        let (lake, store) = faulty_lake();
+        let foreign = format!("{folder}/{foreign}");
+        let before = put_files(&store, &[kept[0], &foreign]).await;
+        let why = lake.drop_table("iot.r").await.unwrap_err().to_string();
+        assert!(why.contains("files of another program") && why.ends_with(&foreign), "{why}");
+        assert_eq!(files(&store).await, before);
+    }
 }
 
 /// The files that a file manager leaves say nothing about a directory.

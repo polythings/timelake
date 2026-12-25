@@ -77,8 +77,8 @@ struct Lost {
     /// `None` if it was no rule by itself that failed.
     rule: Option<Arc<str>>,
     count: usize,
-    /// The times of their first and their last row (µs), as far as they are known.
-    times: Option<(i64, i64)>,
+    /// From when to when their rows are (µs), as far as that is known: in ascending order, and apart from each other.
+    times: Vec<(i64, i64)>,
     /// When the last one came whose rows' times aren't known (µs).
     unknown: Option<i64>,
 }
@@ -110,6 +110,10 @@ const LOOKS: u32 = 5;
 
 /// How many commits are remembered that rules failed on.
 const MOST_SKIPPED: usize = 100;
+
+/// How many spans of time are remembered of the commits that a rule never looks at. With more, the two that are the
+/// nearest to each other become one.
+const MOST_SPANS: usize = 20;
 
 impl Whole {
     /// The numbers of `count` more events, from the returned one on. A state that begins anew has higher
@@ -163,15 +167,14 @@ impl Whole {
     /// Remembers only that `skipped` was there. No rule looks at it again.
     pub(super) fn lose(&mut self, skipped: &Skipped) {
         let place = self.lost.iter().position(|lost| lost.rule == skipped.rule).unwrap_or_else(|| {
-            self.lost.push(Lost { rule: skipped.rule.clone(), count: 0, times: None, unknown: None });
+            self.lost.push(Lost { rule: skipped.rule.clone(), count: 0, times: vec![], unknown: None });
             self.lost.len() - 1
         });
         let lost = &mut self.lost[place];
         lost.count += 1;
-        match (skipped.times, lost.times) {
-            (Some((first, last)), Some((from, to))) => lost.times = Some((from.min(first), to.max(last))),
-            (Some(times), None) => lost.times = Some(times),
-            (None, _) => lost.unknown = lost.unknown.max(Some(skipped.at)),
+        match skipped.times {
+            Some(times) => lost.add(times),
+            None => lost.unknown = lost.unknown.max(Some(skipped.at)),
         }
     }
 
@@ -180,12 +183,21 @@ impl Whole {
         self.lost.iter().any(|lost| lost.rule.as_ref().is_none_or(|other| other == rule))
     }
 
+    /// Whether `rule` can have missed rows for good of a series or group whose newest row that it has looked at is of
+    /// the time `last`. Those of an unknown time are at most as new as the commit.
+    pub(super) fn has_lost_after(&self, rule: &Arc<str>, last: i64) -> bool {
+        self.lost.iter().filter(|lost| lost.rule.as_ref().is_none_or(|other| other == rule)).any(|lost| {
+            let newest = lost.times.last().map(|(_, to)| *to);
+            newest.max(lost.unknown).is_some_and(|newest| last <= newest)
+        })
+    }
+
     /// Whether a row can be in one of these commits that matters to a wait of `rule` for rows of the times from `began`
     /// to `due`, which began at `arrived` by the clock.
     pub(super) fn has_lost_for(&self, rule: &Arc<str>, (began, due, arrived): (i64, i64, i64)) -> bool {
         let of_rule = self.lost.iter().filter(|lost| lost.rule.as_ref().is_none_or(|other| other == rule));
         of_rule.into_iter().any(|lost| {
-            lost.times.is_some_and(|(first, last)| first <= due && began <= last)
+            lost.times.iter().any(|(first, last)| *first <= due && began <= *last)
                 || lost.unknown.is_some_and(|at| arrived <= at)
         })
     }
@@ -232,6 +244,28 @@ impl Whole {
     }
 }
 
+impl Lost {
+    /// Adds the times of one more commit.
+    fn add(&mut self, (mut first, mut last): (i64, i64)) {
+        self.times.retain(|(from, to)| {
+            let is_apart = *to < first || last < *from;
+            if !is_apart {
+                (first, last) = (first.min(*from), last.max(*to));
+            }
+            is_apart
+        });
+        let place = self.times.partition_point(|(from, _)| *from < first);
+        self.times.insert(place, (first, last));
+        if self.times.len() > MOST_SPANS {
+            let gap = |next: &usize| self.times[*next].0.saturating_sub(self.times[next - 1].1);
+            if let Some(next) = (1..self.times.len()).min_by_key(gap) {
+                let (_, last) = self.times.remove(next);
+                self.times[next - 1].1 = last;
+            }
+        }
+    }
+}
+
 impl Skipped {
     /// Cuts what only a person reads. All records are read and written with every commit, and a commit can have
     /// thousands of batches.
@@ -263,7 +297,7 @@ pub(super) struct Series {
     /// By the rule's name, for those that remember something.
     pub rules: BTreeMap<Arc<str>, Memory>,
     /// For a rule that has missed the newest rows: the time of the newest one that it has looked at, or `i64::MIN`. Of
-    /// a group, it only says that some were missed: `i64::MIN` if the rule never looks at them.
+    /// a group, `i64::MIN` also says that the rule never looks at them.
     pub behind: BTreeMap<Arc<str>, i64>,
 }
 

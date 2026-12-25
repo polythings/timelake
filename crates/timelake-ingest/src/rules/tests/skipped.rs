@@ -422,3 +422,53 @@ async fn nothing_is_raised_that_a_missed_commit_would_deny() {
 async fn nothing_is_raised_that_a_missed_commit_would_deny_with_many_seeds() {
     nothing_wrong_is_raised(0..400).await;
 }
+
+/// What another process left can wait for a row that this one gets first, or with one of the next commits.
+#[tokio::test]
+async fn the_first_commit_after_a_start_ends_no_wait_of_before() {
+    let rule = "{name: r, expected: {start: value > 1, expect: value < 1, within: 5s}}";
+    let (kind, _, log) = alone(rule, "{}").await;
+    kind.look(&kind.rules.journal, &[row(1, "a", 5.0)], 1).await;
+    assert_eq!(kind.rules.from(), i64::MIN, "nobody has looked with this clock");
+    kind.commit("first", &[row(2, "b", 1.0)]).await;
+    assert_eq!(log.lines(), [""; 0]);
+    kind.commit("second", &[row(3, "a", 0.0)]).await;
+    kind.look(&kind.rules.journal, &[], 1_000_000_000).await;
+    kind.rules.publish(WHOLE).await.unwrap();
+    assert_eq!(log.lines(), [""; 0]);
+}
+
+/// The state stays small, however many commits are lost, and what is far from them isn't hidden.
+#[test]
+fn the_times_of_lost_commits_are_kept_apart_up_to_a_limit() {
+    let rule: Arc<str> = "r".into();
+    let mut whole = state::Whole::default();
+    let mut lose = |first: i64, last: i64| {
+        whole.lose(&state::Skipped {
+            rule: Some(rule.clone()),
+            file: String::new(),
+            at: 0,
+            tries: 0,
+            went_on: false,
+            batches: vec![],
+            times: Some((first, last)),
+            rows: 1,
+            reason: String::new(),
+        });
+        let hides = |time: i64| whole.has_lost_for(&rule, (time, time, 0));
+        (0..25_000).step_by(5).filter(|time| hides(*time)).collect::<Vec<_>>()
+    };
+    let mut expected = vec![];
+    for n in (0..20).rev() {
+        expected.splice(0..0, [n * 1_000, n * 1_000 + 5, n * 1_000 + 10]);
+        assert_eq!(lose(n * 1_000, n * 1_000 + 10), expected);
+    }
+    // One that touches another adds no span.
+    let place = expected.iter().position(|time| *time == 7_010).unwrap() + 1;
+    expected.splice(place..place, [7_015, 7_020]);
+    assert_eq!(lose(7_005, 7_020), expected);
+    // One span too many: the two that are the nearest to each other become one, with what is between them.
+    let place = expected.iter().position(|time| *time == 5_010).unwrap() + 1;
+    expected.splice(place..place, (5_015..=5_050).step_by(5));
+    assert_eq!(lose(5_040, 5_050), expected);
+}
