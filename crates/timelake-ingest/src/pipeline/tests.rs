@@ -2,7 +2,7 @@
 //! down while a commit is held at a chosen step: whatever wasn't written then never is.
 
 use std::collections::HashSet;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use async_trait::async_trait;
 use tempfile::TempDir;
