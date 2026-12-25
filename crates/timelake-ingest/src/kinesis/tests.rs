@@ -287,9 +287,11 @@ async fn another_process_goes_on() {
 #[tokio::test]
 async fn a_new_table_begins_at_the_start() {
     let (dir, served) = (TempDir::new().unwrap(), serve(1, Duration::from_hours(24)).await);
+    // A drop leaves the empty folders of a local disk.
     let positions = || {
-        let all = std::fs::read_dir(dir.path().join("iot/r/ingest/p/positions")).unwrap();
-        all.map(|one| one.unwrap().file_name().into_string().unwrap()).collect::<Vec<_>>()
+        let all = std::fs::read_dir(dir.path().join("iot/r/ingest/p/positions")).unwrap().map(Result::unwrap);
+        let kept = all.filter(|table| std::fs::read_dir(table.path().join("plant")).unwrap().next().is_some());
+        kept.map(|table| table.file_name().into_string().unwrap()).collect::<Vec<_>>()
     };
     served.stream.put("a", reading("a", 1, 1));
     let first = Process::start(&served, config(&dir, &served, "", ""), None).await;
@@ -299,13 +301,13 @@ async fn a_new_table_begins_at_the_start() {
     let lake = Lake::open(&dir.path().display().to_string(), HashMap::new()).unwrap();
     assert_eq!(before, [lake.table("iot.r").await.unwrap().metadata().uuid().to_string()]);
     lake.drop_table("iot.r").await.unwrap();
-    assert!(!dir.path().join("iot/r/ingest").join("p/positions").join(&before[0]).join("plant").exists());
+    assert_eq!(positions(), <[String; 0]>::default());
 
     served.stream.put("a", reading("a", 2, 2));
     let second = Process::start(&served, config(&dir, &served, "", ""), None).await;
     second.until("both records", |stats| stats.rows == 2).await;
     second.stop().await;
-    assert!(!positions().contains(&before[0]));
+    assert!(positions().len() == 1 && positions() != before);
     assert_eq!(rows(&dir, "SELECT CAST(value AS INT) FROM iot.r ORDER BY 1").await, ["1", "2"]);
 
     let goes_on = "outputs: {table: {name: iot.r, when_replaced: continue}}\n\
